@@ -30,13 +30,13 @@
 //! it produces is embedded by [`mod@serve`]. It is a JS project rather than a
 //! workspace member because the Rust half of the inspector is this module.
 
-pub mod live;
-pub mod reload;
+pub(crate) mod live;
+pub(crate) mod reload;
 mod serve;
 #[cfg(test)]
 pub(crate) mod wire_check;
 
-pub use serve::{ServedSnapshot, serve, serve_compiled, snapshot_body_pretty};
+pub(crate) use serve::{ServedSnapshot, serve, serve_compiled, snapshot_body_pretty};
 
 use crate::ccl::context::CompiledProgram;
 use crate::inspector_model::InspectedProgram;
@@ -50,13 +50,17 @@ use crate::inspector_model::InspectedProgram;
 /// maps with non-string keys, no custom errors), so a failure is a bug; we
 /// surface it via `expect` rather than leaking a `serde_json::Error` into the
 /// signature the server wants.
-pub fn snapshot_json(compiled: &CompiledProgram, name: &str) -> String {
+pub(crate) fn snapshot_json(compiled: &CompiledProgram, name: &str) -> String {
     snapshot_json_at_version(compiled, name, 0)
 }
 
 /// [`snapshot_json`] for a running program: `meta.version` is `version`, the
 /// branch version `compiled` is running as.
-pub fn snapshot_json_at_version(compiled: &CompiledProgram, name: &str, version: u64) -> String {
+pub(crate) fn snapshot_json_at_version(
+    compiled: &CompiledProgram,
+    name: &str,
+    version: u64,
+) -> String {
     let inspected = InspectedProgram::new(compiled);
     let mut payload = inspected.build_payload(name);
     payload.meta.version = version;
@@ -64,7 +68,7 @@ pub fn snapshot_json_at_version(compiled: &CompiledProgram, name: &str, version:
 }
 
 /// Pretty-printed [`snapshot_json`], which `--dump-snapshot` prints.
-pub fn snapshot_json_pretty(compiled: &CompiledProgram, name: &str) -> String {
+pub(crate) fn snapshot_json_pretty(compiled: &CompiledProgram, name: &str) -> String {
     let inspected = InspectedProgram::new(compiled);
     let payload = inspected.build_payload(name);
     serde_json::to_string_pretty(&payload).expect("snapshot payload serializes")

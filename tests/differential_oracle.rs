@@ -14,16 +14,12 @@ use std::rc::Rc;
 
 mod type_gen;
 
-use cambra::ccl::infer::solver::coalesce::{coalesce_position, coalesce_witness_kind};
-use cambra::ccl::infer::solver::compact::{
-    AtomKey, CompactType, CompactTypeKind, KindPin, TupleWidth, compact_type,
-};
-use cambra::ccl::infer::solver::constrain::admits_resolved;
-use cambra::ccl::infer::solver::smt::NoScope;
-use cambra::ccl::infer::solver::{CoalesceError, ConstrainCache, Solver, constrain_subtype};
-use cambra::ccl::{
-    BaseType, BinOpKind, CompareKind, FieldKey, FunKind, InferVar, InferVarId, Lit, Name, Openness,
-    ProjKey, Refinement, Telescope, Type, TypeKind, TypedExpr, TypedExprNode, ccl_utils,
+use cambra::{
+    AtomKey, BaseType, BinOpKind, CoalesceError, CompactType, CompactTypeKind, CompareKind,
+    ConstrainCache, FieldKey, FunKind, InferVar, InferVarId, KindPin, Lit, Name, NoScope, Openness,
+    ProjKey, Refinement, Solver, Telescope, TupleWidth, Type, TypeKind, TypedExpr, TypedExprNode,
+    admits_resolved, cast_target_refinement, coalesce_position, coalesce_witness_kind,
+    compact_type, constrain_subtype, refine_with_bare,
 };
 use type_gen::{Fragment, Rng, edit, env_or, gen_leaf, gen_pred, gen_ty, maybe_kind_var};
 
@@ -99,7 +95,7 @@ fn gen_pair(rng: &mut Rng, depth: u32) -> (Type, Type) {
                 fun_kind: k,
                 domain: Box::new(d),
                 codomain: Box::new(c),
-                capabilities: cambra::ccl::capabilities::Capabilities::none(),
+                capabilities: cambra::Capabilities::none(),
             };
             (fun(nl, kl, dl, cl), fun(nr, kr, dr, cr))
         }
@@ -248,7 +244,7 @@ fn pred_json(e: &TypedExpr, scope: &mut Vec<Name>) -> Option<String> {
         // a target predicate may reference a binder the outer predicate
         // introduced.
         TypedExprNode::Cast { value, target } => {
-            let mut refs: Vec<String> = match ccl_utils::cast_target_refinement(target) {
+            let mut refs: Vec<String> = match cast_target_refinement(target) {
                 Some(set) => set
                     .iter()
                     .map(|r| pred_json(&r.predicate, scope))
@@ -335,7 +331,7 @@ fn key_json(k: &FieldKey) -> String {
 /// the natural way to write them; this normalizes each case into the form
 /// both the solver's construction sites and the model's grammar mean.
 fn close_all(solver: &mut Solver, ty: &Type) -> Type {
-    use cambra::ccl::subst::close_pi_binder;
+    use cambra::close_pi_binder;
     match ty {
         Type::Fun {
             binder,
@@ -347,7 +343,7 @@ fn close_all(solver: &mut Solver, ty: &Type) -> Type {
             let domain = close_all(solver, domain);
             let codomain = close_all(solver, codomain);
             let codomain = match binder.whole() {
-                Some(b) => close_pi_binder(solver, b, &codomain, cambra::ccl::Ids::Fresh),
+                Some(b) => close_pi_binder(solver, b, &codomain, cambra::Ids::Fresh),
                 None => codomain,
             };
             Type::Fun {
@@ -394,8 +390,8 @@ fn ty_json(t: &Type) -> Option<String> {
         } => {
             // The model has no components binder.
             let binder = match binder {
-                cambra::ccl::FunBinder::None => "null".to_string(),
-                cambra::ccl::FunBinder::Whole(Name::Raw(s)) => format!(r#""{s}""#),
+                cambra::FunBinder::None => "null".to_string(),
+                cambra::FunBinder::Whole(Name::Raw(s)) => format!(r#""{s}""#),
                 _ => return None,
             };
             let kind = match fun_kind {
@@ -714,11 +710,11 @@ fn strip_binders(t: &Type) -> Type {
             codomain,
             capabilities: _,
         } => Type::Fun {
-            binder: cambra::ccl::FunBinder::None,
+            binder: cambra::FunBinder::None,
             fun_kind: fun_kind.clone(),
             domain: Box::new(strip_binders(domain)),
             codomain: Box::new(strip_binders(codomain)),
-            capabilities: cambra::ccl::capabilities::Capabilities::none(),
+            capabilities: cambra::Capabilities::none(),
         },
         Type::Tuple(ts) => Type::Tuple(ts.iter().map(strip_binders).collect()),
         Type::OpenTuple(ts) => Type::OpenTuple(ts.iter().map(strip_binders).collect()),
@@ -905,7 +901,7 @@ fn scoped_ty_json(ty: &Type, reference: &impl Fn(&Type) -> Option<usize>) -> Opt
             format!(r#"{{"k":"pair","left":{left},"right":{right}}}"#)
         }
         Type::Fun {
-            binder: cambra::ccl::FunBinder::None,
+            binder: cambra::FunBinder::None,
             fun_kind: kind @ (FunKind::Data(None) | FunKind::Compute),
             domain,
             codomain,
@@ -926,7 +922,7 @@ fn scoped_ty_json(ty: &Type, reference: &impl Fn(&Type) -> Option<usize>) -> Opt
 
 #[test]
 fn differential_dependent_witness_membership_vs_lean_model() {
-    use cambra::ccl::{FunBinder, Witness};
+    use cambra::{FunBinder, Witness};
 
     fn witness(kind: TypeKind) -> Witness {
         Type::sum_over(kind, FunBinder::None, Type::Base(BaseType::Int))
@@ -965,7 +961,7 @@ fn differential_dependent_witness_membership_vs_lean_model() {
             TypeKind::SubtypesOf(Box::new(Type::UIntRange(n + 1))),
         ]));
         let bare = Type::WitnessRef(*inner.id());
-        let filtered = ccl_utils::refine_with_bare(bare.clone(), &filter);
+        let filtered = refine_with_bare(bare.clone(), &filter);
         let scope = [outer, alias, inner];
         let context = scope
             .iter()
@@ -975,7 +971,7 @@ fn differential_dependent_witness_membership_vs_lean_model() {
             .join(",");
         let dense = TypeKind::UIntRanges;
         let union = TypeKind::Union(vec![dense.clone(), TypeKind::Enumerated(vec![int.clone()])]);
-        let exact = TypeKind::Enumerated(vec![ccl_utils::refine_with_bare(range, &filter)]);
+        let exact = TypeKind::Enumerated(vec![refine_with_bare(range, &filter)]);
         for (ty, kind) in [
             (&bare, &dense),
             (&bare, &union),
@@ -1005,7 +1001,7 @@ fn differential_dependent_witness_membership_vs_lean_model() {
 
 #[test]
 fn differential_dependent_scheme_transformations_vs_lean_model() {
-    use cambra::ccl::{PolyParam, PolyType, TypeParam, scheme_oracle};
+    use cambra::{PolyParam, PolyType, TypeParam, scheme_oracle};
 
     fn encode(ty: &Type, params: &[PolyParam]) -> String {
         scoped_ty_json(ty, &|ty| match ty {
@@ -1166,7 +1162,7 @@ fn gen_leaf_kind(rng: &mut Rng) -> TypeKind {
 }
 
 fn gen_type_kind(rng: &mut Rng) -> TypeKind {
-    use cambra::ccl::KindConnective;
+    use cambra::KindConnective;
     if rng.chance(1, 3) {
         let connective = if rng.chance(1, 2) {
             KindConnective::Union
@@ -1312,10 +1308,8 @@ fn differential_admits_vs_lean_model() {
 
 #[test]
 fn differential_finite_kind_queries_vs_lean_model() {
-    use cambra::ccl::infer::solver::constrain::{
-        contains_resolved, kind_comparison_type_for_oracle,
-    };
-    use cambra::ccl::infer::solver::smt::NoScope;
+    use cambra::NoScope;
+    use cambra::{contains_resolved, kind_comparison_type_for_oracle};
     let Some(oracle) = oracle_or_skip("differential_finite_kind_queries_vs_lean_model") else {
         return;
     };
@@ -1376,8 +1370,8 @@ fn differential_finite_kind_queries_vs_lean_model() {
 
 #[test]
 fn differential_dense_range_kind_queries_vs_lean_model() {
-    use cambra::ccl::infer::solver::constrain::contains_resolved;
-    use cambra::ccl::infer::solver::smt::NoScope;
+    use cambra::NoScope;
+    use cambra::contains_resolved;
 
     fn length(rng: &mut Rng) -> u64 {
         match rng.below(3) {
@@ -1457,8 +1451,8 @@ fn differential_dense_range_kind_queries_vs_lean_model() {
 /// sides of the forgetting steps.
 #[test]
 fn differential_bound_kind_containment_vs_lean_model() {
-    use cambra::ccl::KindConnective;
-    use cambra::ccl::infer::solver::constrain::contains_resolved;
+    use cambra::KindConnective;
+    use cambra::contains_resolved;
 
     /// A bound near the others: one of `pool`, or a directed edit of one, in the model's
     /// concrete fragment.
@@ -1602,7 +1596,7 @@ fn differential_bound_kind_containment_vs_lean_model() {
 
 #[test]
 fn differential_scoped_witness_equality_vs_lean_model() {
-    use cambra::ccl::{FunBinder, WitnessId};
+    use cambra::{FunBinder, WitnessId};
     use std::collections::HashMap;
 
     fn witness_type_json(ty: &Type, names: &mut HashMap<WitnessId, usize>) -> Option<String> {

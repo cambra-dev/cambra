@@ -359,7 +359,7 @@ impl ScalarProgram {
     ///
     /// Reserve the output for all input rows before evaluation. Intermediate operations retain
     /// only one block each; inputs and constants are read through borrowed views.
-    pub fn eval(&self, input: &Tile) -> Tile {
+    pub(crate) fn eval(&self, input: &Tile) -> Tile {
         let mut buffers = Buffers::default();
         let mut out = self.empty_result(input, Captures::NONE, &mut buffers);
         out.reserve(input.len());

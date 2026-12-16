@@ -16,6 +16,7 @@ use crate::interpreter::CurryLevel;
 use crate::interpreter::sinks::ProducerSlot;
 use crate::interpreter::tile_operators::StoreCell;
 use crate::interpreter::tile_operators::{ExternalSource, SinkOutput, SourceSubscription};
+#[cfg(test)]
 use crate::interpreter::tiling::Tile;
 use crate::interpreter::{BaseType, DataSink, Extent};
 
@@ -53,7 +54,11 @@ use crate::interpreter::{BaseType, DataSink, Extent};
 /// # Panics
 ///
 /// As [`run_program_into`].
-pub fn run_program(program: &mut CompiledProgram, morsel_rows: usize) -> Result<Run, Refused> {
+#[cfg(test)]
+pub(crate) fn run_program(
+    program: &mut CompiledProgram,
+    morsel_rows: usize,
+) -> Result<Run, Refused> {
     run_program_polling(program, morsel_rows, &mut sleep_when_idle)
 }
 
@@ -82,7 +87,8 @@ pub(crate) fn default_workers() -> usize {
 /// # Panics
 ///
 /// Where `workers` is zero, and as [`run_program`].
-pub fn run_program_with_workers(
+#[cfg(test)]
+pub(crate) fn run_program_with_workers(
     program: &mut CompiledProgram,
     morsel_rows: usize,
     workers: usize,
@@ -103,7 +109,8 @@ pub fn run_program_with_workers(
 /// # Panics
 ///
 /// As [`run_program`].
-pub fn run_program_polling(
+#[cfg(test)]
+pub(crate) fn run_program_polling(
     program: &mut CompiledProgram,
     morsel_rows: usize,
     on_idle: &mut dyn FnMut(),
@@ -123,6 +130,7 @@ pub(crate) fn run_program_polling_with_workers(
 }
 
 /// [`run_program_polling`] with `workers` workers.
+#[cfg(test)]
 fn collect_run(
     program: &mut CompiledProgram,
     morsel_rows: usize,
@@ -137,7 +145,7 @@ fn collect_run(
     })
 }
 
-/// [`run_program_polling`] handing `main` the answers of the `main` output (`SinkBreaker::main`):
+/// `run_program_polling` handing `main` the answers of the `main` output (`SinkBreaker::main`):
 /// with no live source, one answer at the output pipeline's finish, its packages' answers merged
 /// with what the producer states complete; over a live
 /// source, each package's answer as it is consumed, and at the finish the answer that states the
@@ -147,14 +155,14 @@ fn collect_run(
 ///
 /// # Errors
 ///
-/// As [`run_program`].
+/// As `run_program`.
 ///
 /// # Panics
 ///
-/// Where [`run`] panics. In a debug build, where a run that returns has not released the `main`
+/// Where `run` panics. In a debug build, where a run that returns has not released the `main`
 /// output's producer whole, where the pull at the output's finish answers a key or a value no
 /// package consumed, and where the answers do not add up to a terminal one.
-pub fn run_program_into(
+pub(crate) fn run_program_into(
     program: &mut CompiledProgram,
     morsel_rows: usize,
     main: Arc<dyn DataSink>,
@@ -204,7 +212,7 @@ fn run_into(
     let result =
         run_targets(&targets, morsel_rows, workers, &mut Idle(on_idle)).map(|ended| match ended {
             Ended::Done(planned) => planned,
-            Ended::Paused(_) => unreachable!("an observer that never breaks pauses no run"),
+            Ended::Paused => unreachable!("an observer that never breaks pauses no run"),
         });
     drop(returned);
     if let Some((at, slot)) = &taken {
@@ -260,7 +268,7 @@ fn complete_sinks(targets: &[RunTarget]) {
 /// What a run's driver is told at a run's boundaries, on the run's thread, inside the run
 /// (`dispatcher::in_a_run`): a pass of a run over live sources polls them, then runs until nothing
 /// is claimable. A run with no live source has no boundary.
-pub trait RunObserver {
+pub(crate) trait RunObserver {
     /// A test configures its dispatcher before the first claim, including in finite runs.
     #[cfg(test)]
     fn configure_dispatcher(&mut self, _dispatcher: &mut Dispatcher) {}
@@ -286,21 +294,21 @@ impl RunObserver for Idle<'_> {
 }
 
 /// How a run ended, with what it planned for each pipeline.
-pub enum Ended {
+pub(crate) enum Ended {
     /// Every live source yields everything and every pipeline has finished. The run has taken its
     /// last pull of each sink.
     Done(Vec<Planned>),
     /// The observer broke at a drained boundary. The run left nothing placed and pulled no sink.
-    Paused(Vec<Planned>),
+    Paused,
 }
 
 /// The roots of a run over one compiled program's outputs, which `program` keeps.
 #[derive(Default)]
-pub struct Targets(Vec<RunTarget>);
+pub(crate) struct Targets(Vec<RunTarget>);
 
 impl Targets {
     /// Every sink output of `program`.
-    pub fn add_sinks(&mut self, program: &CompiledProgram) {
+    pub(crate) fn add_sinks(&mut self, program: &CompiledProgram) {
         for output in &program.outputs {
             if let Some(consumer) = &output.sink_consumer {
                 self.0.push((
@@ -318,7 +326,7 @@ impl Targets {
     /// # Panics
     ///
     /// Where `program` has no `main` output.
-    pub fn add_main(
+    pub(crate) fn add_main(
         &mut self,
         program: &CompiledProgram,
         slot: ProducerSlot,
@@ -337,8 +345,8 @@ impl Targets {
     ///
     /// # Errors
     ///
-    /// As [`run_program`]. A refused run leaves nothing placed.
-    pub fn run(
+    /// As `run_program`. A refused run leaves nothing placed.
+    pub(crate) fn run(
         &self,
         morsel_rows: usize,
         observer: &mut dyn RunObserver,
@@ -362,12 +370,14 @@ impl Targets {
 }
 
 /// [`run_program`]'s `on_idle`: a millisecond's sleep before the next poll.
+#[cfg(test)]
 fn sleep_when_idle() {
     thread::sleep(std::time::Duration::from_millis(1));
 }
 
 /// What a dispatched run planned, and what the `main` output answered.
-pub struct Run {
+#[cfg(test)]
+pub(crate) struct Run {
     /// What the run planned for each pipeline, in pipeline order.
     pub planned: Vec<Planned>,
     /// The `main` output's answers, merged: terminal.
@@ -376,6 +386,7 @@ pub struct Run {
 }
 
 /// A `main` output's answers, merged as a sink merges what it is handed.
+#[cfg(test)]
 #[derive(Default)]
 struct Collected {
     // shared-state-ok: the I/O boundary at a `main` output, which nothing reads back into the
@@ -383,6 +394,7 @@ struct Collected {
     tile: Mutex<Option<Tile>>,
 }
 
+#[cfg(test)]
 impl Collected {
     fn take(&self) -> Option<Tile> {
         self.tile
@@ -392,6 +404,7 @@ impl Collected {
     }
 }
 
+#[cfg(test)]
 impl DataSink for Collected {
     fn process(&self, tile: &Tile) {
         let mut slot = self.tile.lock().unwrap_or_else(PoisonError::into_inner);
@@ -523,8 +536,8 @@ fn run_targets(
             workers_used: 0,
             #[cfg(test)]
             incremental_claims: 0,
+            #[cfg(test)]
             name: planner.names[id].clone(),
-            follows: Vec::new(),
             started: false,
             #[cfg(test)]
             external_inputs: external_sources(
@@ -533,6 +546,7 @@ fn run_targets(
                     .filter(|leaf| leaf.readers.iter().any(|&(reader, _)| reader == id)),
             )
             .len(),
+            #[cfg(test)]
             held,
         });
     }
@@ -613,7 +627,7 @@ fn run_targets(
         false => {
             // The next run plans the graph afresh and places what it reaches.
             unplace(&planner.placements, targets);
-            Ended::Paused(planned)
+            Ended::Paused
         }
     })
 }
@@ -725,7 +739,7 @@ fn unplace(placements: &[Vec<Placement>], targets: &[RunTarget]) {
 
 /// Why the planner refuses a program before any pipeline runs.
 #[derive(Debug)]
-pub struct Refused(String);
+pub(crate) struct Refused(String);
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -775,9 +789,9 @@ enum TargetEntry {
     Main(Placement),
 }
 
-/// What [`run_program`] planned for one pipeline.
+/// What `run_program` planned for one pipeline.
 #[cfg_attr(test, derive(Debug, Default))]
-pub struct Planned {
+pub(crate) struct Planned {
     /// Claims the worker pool consumed, for the pool's tests.
     #[cfg(test)]
     pub worker_claims: usize,
@@ -788,15 +802,15 @@ pub struct Planned {
     #[cfg(test)]
     pub incremental_claims: usize,
     /// Its breaker's name.
+    #[cfg(test)]
     pub name: String,
-    /// Pipelines whose completion this pipeline follows ([`Dispatcher::follow`]).
-    pub follows: Vec<usize>,
     /// Whether a leaf delivered a region to this pipeline on the first poll.
     pub started: bool,
     /// External inputs reached directly by the pipeline's subscriptions.
     #[cfg(test)]
     pub external_inputs: usize,
     /// Whether it takes its rows from the pushes of the pipelines it reads.
+    #[cfg(test)]
     pub held: bool,
 }
 
@@ -952,7 +966,7 @@ pub(super) fn probe(
         .collect()
 }
 
-/// Where [`run_program`] finds a pipeline's breaker.
+/// Where `run_program` finds a pipeline's breaker.
 enum Located {
     /// The shared cell owning a breaker subscription.
     Chain(BreakerHandle),

@@ -160,7 +160,7 @@ impl std::hash::Hash for ImportSpace {
 
 impl Label {
     /// The root module's label spelled `name`.
-    pub fn new(name: impl Into<SmolStr>) -> Self {
+    pub(crate) fn new(name: impl Into<SmolStr>) -> Self {
         let name = name.into();
         debug_assert_spelling(&name);
         Label { name, space: None }
@@ -168,7 +168,7 @@ impl Label {
 
     /// [`Label::new`] for a spelling known at compile time, so a label the
     /// compiler builds for itself can be a constant.
-    pub const fn fixed(name: &'static str) -> Self {
+    pub(crate) const fn fixed(name: &'static str) -> Self {
         Label {
             name: SmolStr::new_static(name),
             space: None,
@@ -176,7 +176,7 @@ impl Label {
     }
 
     /// The label spelled `name` that belongs to `module`.
-    pub fn in_module(module: ModulePath, name: impl Into<SmolStr>) -> Self {
+    pub(crate) fn in_module(module: ModulePath, name: impl Into<SmolStr>) -> Self {
         let name = name.into();
         debug_assert_spelling(&name);
         Label {
@@ -187,7 +187,7 @@ impl Label {
 
     /// The tag of a declared nominal type's constructor spelled `name`, whose payload compares
     /// in `payload_order` ([`crate::ccl::nominal::NominalDecl::tag`]).
-    pub fn ctor_tag(
+    pub(crate) fn ctor_tag(
         name: impl Into<SmolStr>,
         payload_order: std::sync::Arc<crate::interpreter::ValueOrder>,
     ) -> Self {
@@ -201,7 +201,7 @@ impl Label {
 
     /// The order the payload of the constructor whose tag the label is compares in, or `None`
     /// for any other label ([`Label::ctor_tag`]).
-    pub fn payload_order(&self) -> Option<&std::sync::Arc<crate::interpreter::ValueOrder>> {
+    pub(crate) fn payload_order(&self) -> Option<&std::sync::Arc<crate::interpreter::ValueOrder>> {
         match &self.space {
             Some(Space::Ctor(CtorOrder(order))) => Some(order),
             _ => None,
@@ -210,7 +210,7 @@ impl Label {
 
     /// The label spelled `name` of a top-level mutable variable of the run at `run`
     /// ([`crate::ccl::Name::field_key`]).
-    pub fn in_run(run: RunPath, name: impl Into<SmolStr>) -> Self {
+    pub(crate) fn in_run(run: RunPath, name: impl Into<SmolStr>) -> Self {
         let name = name.into();
         debug_assert_spelling(&name);
         Label {
@@ -221,7 +221,7 @@ impl Label {
 
     /// The label spelled `name` of a top-level induction variable of the shared import
     /// `shared` ([`crate::ccl::Name::field_key`]).
-    pub fn in_import(shared: SharedImport, name: impl Into<SmolStr>) -> Self {
+    pub(crate) fn in_import(shared: SharedImport, name: impl Into<SmolStr>) -> Self {
         let name = name.into();
         debug_assert_spelling(&name);
         Label {
@@ -237,7 +237,7 @@ impl Label {
     /// no `::`, so the key's last `::` separates the module, the run or the shared
     /// import from the spelling, a leading `@@` marks a shared import and a leading `@`
     /// a run, and a key without `::` is a root label's.
-    pub fn from_runtime_key(key: &SmolStr) -> Self {
+    pub(crate) fn from_runtime_key(key: &SmolStr) -> Self {
         match key.rsplit_once("::") {
             Some((space, name)) if space.starts_with("@@") => Label {
                 name: SmolStr::from(name),
@@ -261,22 +261,13 @@ impl Label {
     }
 
     /// The spelling, without the module.
-    pub fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         &self.name
-    }
-
-    /// The module the label belongs to, or `None` for the root's namespace and a
-    /// run's.
-    pub fn module(&self) -> Option<&ModulePath> {
-        match &self.space {
-            Some(Space::Module(module)) => Some(module),
-            Some(Space::Run(_) | Space::Import(_) | Space::Ctor(_)) | None => None,
-        }
     }
 
     /// The run whose top-level mutable variable the label is the store field of, or
     /// `None` for a root or a module's label ([`Label::in_run`]).
-    pub fn run(&self) -> Option<&RunPath> {
+    pub(crate) fn run(&self) -> Option<&RunPath> {
         match &self.space {
             Some(Space::Run(run)) => Some(run),
             Some(Space::Module(_) | Space::Import(_) | Space::Ctor(_)) | None => None,
@@ -286,7 +277,7 @@ impl Label {
     /// The shared import whose top-level induction variable the label is the history
     /// field of, or `None` for any other label ([`Label::in_import`]). A label read
     /// back from a run-time key has none ([`ImportSpace`]), and nothing asks one.
-    pub fn import(&self) -> Option<&SharedImport> {
+    pub(crate) fn import(&self) -> Option<&SharedImport> {
         match &self.space {
             Some(Space::Import(space)) => Some(space.shared.as_ref().unwrap_or_else(|| {
                 panic!("`{self}` was read back from a run-time key, which keeps no shared import")
@@ -302,7 +293,7 @@ impl Label {
     /// share a key, and [`Label::from_runtime_key`] inverts it. A root label's key
     /// is its spelling, shared rather than copied. A constructor's tag keys by its spelling
     /// too: a tag is never a store's or a record's key, which is what the key is for.
-    pub fn runtime_key(&self) -> SmolStr {
+    pub(crate) fn runtime_key(&self) -> SmolStr {
         match &self.space {
             Some(Space::Ctor(_)) => self.name.clone(),
             Some(Space::Module(module)) => smol_str::format_smolstr!("{module}::{}", self.name),
@@ -343,14 +334,6 @@ impl fmt::Display for Label {
 impl fmt::Debug for Label {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(self.runtime_key().as_str(), f)
-    }
-}
-
-/// So a borrowed label compares against a constant, as `&str` does against
-/// `String`.
-impl PartialEq<Label> for &Label {
-    fn eq(&self, other: &Label) -> bool {
-        **self == *other
     }
 }
 

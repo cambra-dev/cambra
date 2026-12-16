@@ -28,28 +28,28 @@ use crate::ccl::{
 };
 
 /// The name `std` gives `Option`, the type the checked lookup `c[k]` answers.
-pub const OPTION: &str = "Option";
+pub(crate) const OPTION: &str = "Option";
 
 /// The path of the module that declares [`OPTION`] (`stdlib/src/std.cambra`). The compiler
 /// recognizes `Option` by this path and its name (`docs/chl-spec.md`, "9.16 The std root").
-pub const OPTION_MODULE: [&str; 1] = ["std"];
+pub(crate) const OPTION_MODULE: [&str; 1] = ["std"];
 
 /// The path of the module that declares [`DEFAULT_REALM`] and the `Realm` trait
 /// (`stdlib/src/std/txn.cambra`).
-pub const REALM_MODULE: [&str; 2] = ["std", "txn"];
+pub(crate) const REALM_MODULE: [&str; 2] = ["std", "txn"];
 
 /// The name of the compiler-supplied type of a reference to a cell ([`NominalDecl::reference`]).
-pub const REF: &str = "Ref";
+pub(crate) const REF: &str = "Ref";
 
 /// The name `std::txn` gives the realm that a cell, a `with begin():` block and a `Transaction`
 /// requirement are in when they name none (`docs/chl-spec.md`, "Named realms"). The compiler
 /// recognizes it by [`REALM_MODULE`] and this name, as it recognizes [`OPTION`].
-pub const DEFAULT_REALM: &str = "Default";
+pub(crate) const DEFAULT_REALM: &str = "Default";
 
 /// The names of the two types bounding the variables that stand for clauses: every effect is
 /// below `Effect`, and every requirement below `Context` (`docs/chl-spec.md`, "6.9 Capabilities").
-pub const EFFECT: &str = "Effect";
-pub const CONTEXT: &str = "Context";
+pub(crate) const EFFECT: &str = "Effect";
+pub(crate) const CONTEXT: &str = "Context";
 
 thread_local! {
     static EFFECT_DECL: Rc<NominalDecl> = clause_bound_declaration(&mut Closed::default(), EFFECT);
@@ -74,7 +74,7 @@ fn clause_bound_declaration(vars: &mut dyn Vars, name: &str) -> Rc<NominalDecl> 
 /// without lowering `std::txn`. Declarations are equal by identity, so it equals the one
 /// `std::txn` declares.
 #[cfg(any(test, feature = "test-helpers"))]
-pub fn default_realm_for_tests() -> Rc<NominalDecl> {
+pub(crate) fn default_realm_for_tests() -> Rc<NominalDecl> {
     let decl = NominalDecl::declared_in(
         REALM_MODULE
             .iter()
@@ -93,13 +93,13 @@ pub fn default_realm_for_tests() -> Rc<NominalDecl> {
 
 /// The compiler-provided `Effect`, which a variable standing for a `causes` clause is bounded
 /// by (`docs/chl-spec.md`, "Kinds and bounds").
-pub fn effect() -> Rc<NominalDecl> {
+pub(crate) fn effect() -> Rc<NominalDecl> {
     EFFECT_DECL.with(Rc::clone)
 }
 
 /// The compiler-provided `Context`, which a variable standing for a `requires` clause is
 /// bounded by.
-pub fn context() -> Rc<NominalDecl> {
+pub(crate) fn context() -> Rc<NominalDecl> {
     CONTEXT_DECL.with(Rc::clone)
 }
 
@@ -124,7 +124,7 @@ fn runtime_order(order: &WrittenOrder) -> crate::interpreter::ValueOrder {
 
 /// `value ▷ ctor_is(N::c)`: whether `value`, an `N(args)`, was built by `ctor`
 /// ([`crate::ccl::Builtin::CtorIs`]).
-pub fn ctor_is(
+pub(crate) fn ctor_is(
     value: crate::ccl::TypedExpr,
     ctor: &CtorRef,
     args: &[Type],
@@ -139,7 +139,7 @@ pub fn ctor_is(
 
 /// `value ▷ ctor_payload(N::c)`: the payload of `value`, an `N(args)` built by `ctor`
 /// ([`crate::ccl::Builtin::CtorPayload`]).
-pub fn ctor_payload(
+pub(crate) fn ctor_payload(
     vars: &mut dyn Vars,
     value: crate::ccl::TypedExpr,
     ctor: &CtorRef,
@@ -182,7 +182,7 @@ fn observe(
 /// fragment.
 ///
 /// [`is_term`]: crate::ccl::infer::solver::smt::is_term
-pub fn ctor_refinements(
+pub(crate) fn ctor_refinements(
     solver: &mut Solver,
     ctor: &CtorRef,
     args: &[Type],
@@ -219,7 +219,7 @@ pub fn ctor_refinements(
 /// `std`'s `Option` alone does. The encoding, the arm facts and the coverage proof are general;
 /// a refinement on every nominal value is not yet, since trait selection and the passes after
 /// inlining do not read a refined nominal type.
-pub fn states_constructors(decl: &NominalDecl) -> bool {
+pub(crate) fn states_constructors(decl: &NominalDecl) -> bool {
     decl.is_option()
 }
 
@@ -234,7 +234,7 @@ pub fn states_constructors(decl: &NominalDecl) -> bool {
 /// facts.
 ///
 /// [`is_term`]: crate::ccl::infer::solver::smt::is_term
-pub fn arm_facts(
+pub(crate) fn arm_facts(
     vars: &mut dyn Vars,
     scrutinee: &crate::ccl::TypedExpr,
     decl: &Rc<NominalDecl>,
@@ -274,7 +274,7 @@ pub fn arm_facts(
 ///
 /// `None` when `scrutinee` is not a term, as for [`arm_facts`]. A `match` arm has no guard, so an
 /// arm before the default one rejects only the values its constructor did not build.
-pub fn default_arm_facts(
+pub(crate) fn default_arm_facts(
     vars: &mut dyn Vars,
     scrutinee: &crate::ccl::TypedExpr,
     decl: &Rc<NominalDecl>,
@@ -297,7 +297,7 @@ pub fn default_arm_facts(
 ///
 /// For a pass walking a tree inference typed, so the facts' nodes are machinery of the
 /// scrutinee they read.
-pub fn typed_case_facts(
+pub(crate) fn typed_case_facts(
     vars: &mut dyn Vars,
     scrutinee: &crate::ccl::TypedExpr,
     branches: &[crate::ccl::Branch],
@@ -350,7 +350,7 @@ impl CtorRef {
     /// The payload the constructor takes, at the declaration's arguments `args`, without its
     /// refinements: the type a predicate's `ctor_payload` read is typed at. What the
     /// refinements state, the refinement encoding reads off the declaration.
-    pub fn payload_at(&self, vars: &mut dyn Vars, args: &[Type]) -> Type {
+    pub(crate) fn payload_at(&self, vars: &mut dyn Vars, args: &[Type]) -> Type {
         let ctor = self.decl.ctor(&self.ctor).unwrap_or_else(|| {
             panic!(
                 "`{}` declares no constructor `{}`",
@@ -380,7 +380,7 @@ impl CtorRef {
 /// a program reaches form a graph through their constructors' parameter types. Lowering
 /// refuses a cycle in that graph before defining any declaration on it, so no `Rc` cycle
 /// forms.
-pub struct NominalDecl {
+pub(crate) struct NominalDecl {
     /// The path of the module that declares it: empty for the program's root module.
     pub module: Vec<SmolStr>,
     /// The name the declaration binds.
@@ -445,21 +445,21 @@ pub struct NominalDecl {
 /// included, then the member parameters its named requirements' associated types are, and the
 /// requirements over them, as a `Poly` holds them ([`crate::ccl::ty::PolyType`]).
 #[derive(Debug, Default)]
-pub struct DeclRequirements {
+pub(crate) struct DeclRequirements {
     pub params: Vec<crate::ccl::ty::PolyParam>,
     pub requires: Vec<Rc<crate::ccl::ty::TraitRequirement>>,
 }
 
 impl DeclRequirements {
     /// Whether the clause states nothing: no requirement and no bound on a family's values.
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.requires.is_empty() && self.params.iter().all(|p| p.kind.family_bound().is_none())
     }
 }
 
 /// What a [`NominalDecl`] declares after its head.
 #[derive(Debug)]
-pub struct NominalBody {
+pub(crate) struct NominalBody {
     /// In declaration order. A value names its constructor by name, so the order is only
     /// for display.
     pub ctors: Vec<NominalCtor>,
@@ -484,7 +484,7 @@ fn runtime_orders(
 }
 /// One constructor of a [`NominalDecl`].
 #[derive(Debug)]
-pub struct NominalCtor {
+pub(crate) struct NominalCtor {
     pub name: SmolStr,
     pub span: Span,
     /// The declared parameters: the name each is documented by, and its type.
@@ -500,7 +500,7 @@ pub struct NominalCtor {
 /// parameter types is the declaration's, kept here rather than read off [`Type::Record`],
 /// whose fields no pass keeps in any order.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum WrittenOrder {
+pub(crate) enum WrittenOrder {
     /// By the type's own order: a base type, a type parameter or a nominal type. A type
     /// with no order, such as a function, is one too, and no `Orderable` instance accepts
     /// it, nor a record a type argument names in place of a type parameter.
@@ -514,7 +514,7 @@ pub enum WrittenOrder {
 impl WrittenOrder {
     /// The order of `ty` where no declaration writes it: a tuple by position, and a record
     /// none.
-    pub fn of_type(ty: &Type) -> WrittenOrder {
+    pub(crate) fn of_type(ty: &Type) -> WrittenOrder {
         match ty.peel_refinements() {
             Type::Tuple(elems) => WrittenOrder::Fields(
                 elems
@@ -529,7 +529,7 @@ impl WrittenOrder {
     }
 
     /// Whether every product this order reaches has an order.
-    pub fn is_ordered(&self) -> bool {
+    pub(crate) fn is_ordered(&self) -> bool {
         match self {
             WrittenOrder::Whole => true,
             WrittenOrder::Fields(fields) => fields.iter().all(|(_, o)| o.is_ordered()),
@@ -541,7 +541,11 @@ impl WrittenOrder {
 impl NominalCtor {
     /// A constructor whose parameter types no declaration writes, ordered as
     /// [`WrittenOrder::of_type`] reads them.
-    pub fn unwritten(name: SmolStr, span: Span, params: Vec<(Option<SmolStr>, Type)>) -> Self {
+    pub(crate) fn unwritten(
+        name: SmolStr,
+        span: Span,
+        params: Vec<(Option<SmolStr>, Type)>,
+    ) -> Self {
         let orders = params
             .iter()
             .map(|(_, t)| WrittenOrder::of_type(t))
@@ -556,7 +560,7 @@ impl NominalCtor {
 
     /// The order of [`payload`](Self::payload): its one parameter's, or its parameters' by
     /// position.
-    pub fn payload_order(&self) -> WrittenOrder {
+    pub(crate) fn payload_order(&self) -> WrittenOrder {
         match self.orders.as_slice() {
             [] => WrittenOrder::Whole,
             [one] => one.clone(),
@@ -573,7 +577,7 @@ impl NominalCtor {
     /// The type of the one argument the constructor takes: `Unit` for none, the
     /// parameter's type for one, and their tuple for several. `Shape::rect(w: Int, h: Int)`
     /// takes `{Int, Int}`.
-    pub fn payload(&self) -> Type {
+    pub(crate) fn payload(&self) -> Type {
         match self.params.as_slice() {
             [] => Type::Base(BaseType::Unit),
             [(_, ty)] => ty.clone(),
@@ -585,7 +589,7 @@ impl NominalCtor {
     /// predicates read a name other than the refined value. Such a predicate reads a `const`
     /// parameter of the declaring module, which only the constructor's own function, bound
     /// where the name is in scope, can read. Each construction discharged it there.
-    pub fn destructured(&self) -> Type {
+    pub(crate) fn destructured(&self) -> Type {
         fn drop_named(ty: &mut Type) {
             if let Type::Refinement(base, refinements) = ty {
                 let kept: Vec<Refinement> = refinements
@@ -625,7 +629,7 @@ impl NominalCtor {
 /// position is `Bipolar`: its argument has an input side, read by its negative
 /// occurrences, and an output side, read by its positive ones ([`Type::Split`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Variance {
+pub(crate) enum Variance {
     Covariant,
     Contravariant,
     Bipolar,
@@ -635,7 +639,7 @@ pub enum Variance {
 impl Variance {
     /// The variance of a position reached through `inner` from a position of variance
     /// `self`.
-    pub fn compose(self, inner: Variance) -> Variance {
+    pub(crate) fn compose(self, inner: Variance) -> Variance {
         match (self, inner) {
             (Variance::Invariant, _) | (_, Variance::Invariant) => Variance::Invariant,
             (Variance::Bipolar, _) | (_, Variance::Bipolar) => Variance::Bipolar,
@@ -649,7 +653,7 @@ impl Variance {
     /// and kept for a covariant or an invariant one, as a history's children keep it. A
     /// bipolar argument is read at both, its output side at `pol` and its input side
     /// flipped ([`sides`]); this answers the output's.
-    pub fn polarity(self, pol: bool) -> bool {
+    pub(crate) fn polarity(self, pol: bool) -> bool {
         match self {
             Variance::Contravariant => !pol,
             Variance::Covariant | Variance::Bipolar | Variance::Invariant => pol,
@@ -668,7 +672,7 @@ impl Variance {
 
 /// The input and output sides of an argument: a [`Type::Split`]'s two, and any other
 /// type as both.
-pub fn sides(arg: &Type) -> (&Type, &Type) {
+pub(crate) fn sides(arg: &Type) -> (&Type, &Type) {
     match arg {
         Type::Split { input, output } => (input, output),
         other => (other, other),
@@ -677,7 +681,7 @@ pub fn sides(arg: &Type) -> (&Type, &Type) {
 
 /// The argument of a bipolar parameter whose sides are `input` and `output`: one type where
 /// they agree, a [`Type::Split`] otherwise.
-pub fn split(input: Type, output: Type) -> Type {
+pub(crate) fn split(input: Type, output: Type) -> Type {
     if input == output {
         output
     } else {
@@ -690,7 +694,8 @@ pub fn split(input: Type, output: Type) -> Type {
 
 impl NominalDecl {
     /// The declaration of `name`, with no constructors yet.
-    pub fn declared(
+    #[cfg(test)]
+    pub(crate) fn declared(
         name: SmolStr,
         params: Vec<Rc<TypeParam>>,
         span: Span,
@@ -700,7 +705,7 @@ impl NominalDecl {
     }
 
     /// The declaration of `name` in the module at `module`, with no constructors yet.
-    pub fn declared_in(
+    pub(crate) fn declared_in(
         module: Vec<SmolStr>,
         name: SmolStr,
         params: Vec<Rc<TypeParam>>,
@@ -736,7 +741,7 @@ impl NominalDecl {
     /// and its variances are stated, as a builtin's are (`docs/chl-spec.md`, "Collection
     /// operations"): invariant in `V` and `R`, and covariant in the address, so that a join of
     /// two references unions their sites.
-    pub fn reference() -> Rc<NominalDecl> {
+    pub(crate) fn reference() -> Rc<NominalDecl> {
         let content = TypeParam::declared("V");
         let realm = TypeParam::declared("R");
         let address = TypeParam::anonymous("A");
@@ -773,14 +778,14 @@ impl NominalDecl {
     }
 
     /// Parameters written by the declaration, before elaborating its constructors.
-    pub fn declared_params(&self) -> &[Rc<TypeParam>] {
+    pub(crate) fn declared_params(&self) -> &[Rc<TypeParam>] {
         &self.declared_params
     }
 
     /// The written parameters: the declared parameters before the first anonymous one, which
     /// every application writes. They are all declared, so this is ready before the
     /// declaration's parameters settle.
-    pub fn written_params(&self) -> &[Rc<TypeParam>] {
+    pub(crate) fn written_params(&self) -> &[Rc<TypeParam>] {
         let count = self
             .declared_params
             .iter()
@@ -796,7 +801,7 @@ impl NominalDecl {
     ///
     /// Before the parameters settle, which is no later than the declaration's definition
     /// ([`Self::define_in`]). A reader that runs earlier reads [`Self::declared_params`].
-    pub fn params(&self) -> &[Rc<TypeParam>] {
+    pub(crate) fn params(&self) -> &[Rc<TypeParam>] {
         self.params.get().unwrap_or_else(|| {
             panic!(
                 "the parameters of `{}` are read before they settle; an early reader takes \
@@ -821,7 +826,7 @@ impl NominalDecl {
     /// # Panics
     ///
     /// When recorded twice.
-    pub fn set_implicit(&self, params: Vec<Rc<TypeParam>>) {
+    pub(crate) fn set_implicit(&self, params: Vec<Rc<TypeParam>>) {
         let set = self.implicit.set(params);
         assert!(
             set.is_ok(),
@@ -832,13 +837,13 @@ impl NominalDecl {
 
     /// The declaring module's type parameters the type reaches: empty until that module has
     /// lowered.
-    pub fn implicit(&self) -> &[Rc<TypeParam>] {
+    pub(crate) fn implicit(&self) -> &[Rc<TypeParam>] {
         self.implicit.get().map_or(&[], Vec::as_slice)
     }
 
     /// The argument each implicit parameter takes: the parameter itself in the declaration
     /// as its module names it.
-    pub fn implicit_args(&self) -> Vec<Type> {
+    pub(crate) fn implicit_args(&self) -> Vec<Type> {
         match &self.implicit_args {
             Some(args) => args.clone(),
             None => self
@@ -852,7 +857,10 @@ impl NominalDecl {
     /// The instance whose implicit arguments are this one's after `substitute`, or `None`
     /// when `substitute` leaves them unchanged. A run or an import reaches the type through
     /// it, so two imports or runs given different arguments reach two types.
-    pub fn substituted(&self, substitute: &mut dyn FnMut(&mut Type)) -> Option<Rc<NominalDecl>> {
+    pub(crate) fn substituted(
+        &self,
+        substitute: &mut dyn FnMut(&mut Type),
+    ) -> Option<Rc<NominalDecl>> {
         let before = self.implicit_args();
         let mut after = before.clone();
         after.iter_mut().for_each(&mut *substitute);
@@ -867,7 +875,10 @@ impl NominalDecl {
     /// Copy the declaration with its constructor parameter types transported. The transport
     /// preserves type parameters and variance, as renaming a source-domain atom does. A
     /// declaration whose constructors are not defined yet has no types to transport.
-    pub fn map_declared_types(&self, map: &mut dyn FnMut(&mut Type) -> bool) -> Option<Rc<Self>> {
+    pub(crate) fn map_declared_types(
+        &self,
+        map: &mut dyn FnMut(&mut Type) -> bool,
+    ) -> Option<Rc<Self>> {
         let body = self.body.get()?;
         let mut changed = false;
         let ctors = body
@@ -906,7 +917,7 @@ impl NominalDecl {
     /// # Panics
     ///
     /// When recorded twice.
-    pub fn set_implicit_consts(&self, params: Vec<ConstParam>) {
+    pub(crate) fn set_implicit_consts(&self, params: Vec<ConstParam>) {
         let set = self.implicit_consts.set(params);
         assert!(
             set.is_ok(),
@@ -917,13 +928,13 @@ impl NominalDecl {
 
     /// The declaring module's `const` parameters the type reaches: empty until that module
     /// has lowered.
-    pub fn implicit_consts(&self) -> &[ConstParam] {
+    pub(crate) fn implicit_consts(&self) -> &[ConstParam] {
         self.implicit_consts.get().map_or(&[], Vec::as_slice)
     }
 
     /// The term each of [`Self::implicit_consts`] takes: the parameter itself in the
     /// declaration as its module names it.
-    pub fn const_args(&self) -> Vec<ConstTerm> {
+    pub(crate) fn const_args(&self) -> Vec<ConstTerm> {
         match &self.const_args {
             Some(args) => args.clone(),
             None => self
@@ -941,7 +952,7 @@ impl NominalDecl {
     /// # Errors
     ///
     /// An argument the substitution leaves with no value, such as one dividing by zero.
-    pub fn substituted_consts(
+    pub(crate) fn substituted_consts(
         &self,
         values: &HashMap<TypeParamId, ConstTerm>,
     ) -> Result<Option<Rc<NominalDecl>>, NoValue> {
@@ -986,7 +997,7 @@ impl NominalDecl {
     /// # Panics
     ///
     /// When recorded twice.
-    pub fn set_requirements(&self, requirements: DeclRequirements) {
+    pub(crate) fn set_requirements(&self, requirements: DeclRequirements) {
         let set = self.requirements.set(requirements);
         assert!(
             set.is_ok(),
@@ -996,7 +1007,7 @@ impl NominalDecl {
     }
 
     /// The declaration's `requires` clause, where it states something.
-    pub fn requirements(&self) -> Option<&DeclRequirements> {
+    pub(crate) fn requirements(&self) -> Option<&DeclRequirements> {
         self.requirements.get().filter(|r| !r.is_empty())
     }
 
@@ -1004,7 +1015,7 @@ impl NominalDecl {
     /// the declaration declares, such as `extract`. A family parameter is passed as the family
     /// it applies to its binders, `\k -> V(k)`, each term of which `mint` makes from the
     /// binder and its type.
-    pub fn applied_to_params(
+    pub(crate) fn applied_to_params(
         self: &Rc<Self>,
         vars: &mut dyn Vars,
         mint: &mut dyn FnMut(Name, Type) -> crate::ccl::Expr,
@@ -1038,7 +1049,7 @@ impl NominalDecl {
 
     /// Whether any parameter is a family parameter. Only a declared parameter is one: an
     /// anonymous parameter takes no index.
-    pub fn has_family_params(&self) -> bool {
+    pub(crate) fn has_family_params(&self) -> bool {
         self.declared_params.iter().any(|p| p.arity > 0)
     }
 
@@ -1048,7 +1059,7 @@ impl NominalDecl {
     ///
     /// On a declaration whose domains are set twice, or on `domains` not giving each
     /// parameter one index type per term it is applied to.
-    pub fn set_family_domains(&self, domains: Vec<Vec<Type>>) {
+    pub(crate) fn set_family_domains(&self, domains: Vec<Vec<Type>>) {
         assert!(
             self.declared_params.len() == domains.len()
                 && self
@@ -1069,7 +1080,7 @@ impl NominalDecl {
     /// The index types of parameter `i` in an application whose arguments are `args`, which
     /// they read at the parameters that are not families. An argument at a family position is
     /// not read.
-    pub fn family_domains_at(&self, i: usize, args: &[Type]) -> Vec<Type> {
+    pub(crate) fn family_domains_at(&self, i: usize, args: &[Type]) -> Vec<Type> {
         // An index type names declared parameters only.
         fn go(ty: &Type, decl: &NominalDecl, args: &[Type]) -> Type {
             if let Type::Param(p) = ty
@@ -1093,7 +1104,7 @@ impl NominalDecl {
     ///
     /// On a family parameter read before [`Self::set_family_domains`]: lowering sets them
     /// before it lowers any type.
-    pub fn family_domains(&self, i: usize) -> &[Type] {
+    pub(crate) fn family_domains(&self, i: usize) -> &[Type] {
         let Some(param) = self.declared_params.get(i) else {
             // A parameter past the declared ones is anonymous, and no family.
             assert!(
@@ -1126,7 +1137,7 @@ impl NominalDecl {
     /// # Panics
     ///
     /// On a declaration defined twice.
-    pub fn define_in(
+    pub(crate) fn define_in(
         &self,
         vars: &mut dyn Vars,
         ctors: Vec<NominalCtor>,
@@ -1162,7 +1173,7 @@ impl NominalDecl {
 
     /// [`Self::define_in`] outside every typing run, through
     /// [`Closed`](crate::ccl::infer::solver::Closed).
-    pub fn define(&self, ctors: Vec<NominalCtor>) -> Result<(), Rc<TypeParam>> {
+    pub(crate) fn define(&self, ctors: Vec<NominalCtor>) -> Result<(), Rc<TypeParam>> {
         self.define_in(&mut Closed::default(), ctors)
     }
 
@@ -1172,7 +1183,7 @@ impl NominalDecl {
     ///
     /// Before [`define`](Self::define): lowering defines every declaration before anything
     /// reads one.
-    pub fn body(&self) -> &NominalBody {
+    pub(crate) fn body(&self) -> &NominalBody {
         self.body.get().unwrap_or_else(|| {
             panic!(
                 "nominal type `{}` read before its constructors were defined",
@@ -1186,7 +1197,7 @@ impl NominalDecl {
     /// covariant ([`sides`]), and every other parameter's as itself. The solver's
     /// compaction holds an application's arguments in this layout, so that a join merges
     /// each side at its own polarity.
-    pub fn sided_variances(&self) -> Vec<Variance> {
+    pub(crate) fn sided_variances(&self) -> Vec<Variance> {
         self.body()
             .variances
             .iter()
@@ -1204,7 +1215,7 @@ impl NominalDecl {
     /// An instance's module is written with its implicit arguments, as an import or a
     /// run passes them: `shop(Receipt=stripe::Receipt)::Order`. The root has one run, so its
     /// instances are written bare too.
-    pub fn spelled(&self) -> String {
+    pub(crate) fn spelled(&self) -> String {
         if self.prelude_shadowed {
             return format!("{}::{}", self.module.join("::"), self.name);
         }
@@ -1224,17 +1235,17 @@ impl NominalDecl {
 
     /// Whether the declaration is `std`'s `Option` or a bound of the variables standing for
     /// clauses ([`effect`], [`context`]).
-    pub fn is_builtin(&self) -> bool {
+    pub(crate) fn is_builtin(&self) -> bool {
         self.is_option() || *self == *effect() || *self == *context()
     }
 
     /// Whether the declaration is `std`'s `Option` ([`OPTION_MODULE`]).
-    pub fn is_option(&self) -> bool {
+    pub(crate) fn is_option(&self) -> bool {
         self.name == OPTION && self.module.iter().map(SmolStr::as_str).eq(OPTION_MODULE)
     }
 
     /// Whether the declaration is `std::txn`'s default realm ([`DEFAULT_REALM`]).
-    pub fn is_default_realm(&self) -> bool {
+    pub(crate) fn is_default_realm(&self) -> bool {
         self.name == DEFAULT_REALM && self.module.iter().map(SmolStr::as_str).eq(REALM_MODULE)
     }
 
@@ -1252,7 +1263,7 @@ impl NominalDecl {
     /// # Panics
     ///
     /// Where `ctor` names no constructor of the declaration.
-    pub fn tag(&self, ctor: &str) -> Label {
+    pub(crate) fn tag(&self, ctor: &str) -> Label {
         if self.is_builtin() {
             return Label::new(ctor);
         }
@@ -1266,22 +1277,22 @@ impl NominalDecl {
 
     /// Whether another module reaches `extract`: the single-constructor form's, exported with
     /// `new` unless the type is `abstract` (`docs/chl-spec.md`, "9.5 Visibility").
-    pub fn exports_extract(&self) -> bool {
+    pub(crate) fn exports_extract(&self) -> bool {
         self.declares_extract && !self.is_abstract
     }
 
     /// The constructor named `name`.
-    pub fn ctor(&self, name: &str) -> Option<&NominalCtor> {
+    pub(crate) fn ctor(&self, name: &str) -> Option<&NominalCtor> {
         self.body().ctors.iter().find(|c| c.name == name)
     }
 
     /// The position of the constructor named `name` in declaration order.
-    pub fn ctor_index(&self, name: &str) -> Option<usize> {
+    pub(crate) fn ctor_index(&self, name: &str) -> Option<usize> {
         self.body().ctors.iter().position(|c| c.name == name)
     }
 
     /// The number of constructors the declaration declares.
-    pub fn ctor_count(&self) -> usize {
+    pub(crate) fn ctor_count(&self) -> usize {
         self.body().ctors.len()
     }
 
@@ -1289,7 +1300,7 @@ impl NominalDecl {
     /// replaced by the matching one of `args`: a bipolar parameter by its argument's output
     /// side where it occurs positively and by its input side where it occurs negatively
     /// ([`sides`]).
-    pub fn instantiate(&self, vars: &mut dyn Vars, ty: &Type, args: &[Type]) -> Type {
+    pub(crate) fn instantiate(&self, vars: &mut dyn Vars, ty: &Type, args: &[Type]) -> Type {
         assert_eq!(
             args.len(),
             self.params().len(),
@@ -1346,7 +1357,7 @@ impl NominalDecl {
     /// them during inference, and the predicates the declaration holds were never typed:
     /// the constructor's function carries its own copy, which inference types
     /// (`lower::nominal`). A refinement in `args` stays: the use that wrote it typed it.
-    pub fn representation(&self, vars: &mut dyn Vars, args: &[Type]) -> Type {
+    pub(crate) fn representation(&self, vars: &mut dyn Vars, args: &[Type]) -> Type {
         let mut arms: Vec<(FieldKey, Type)> = self
             .body()
             .ctors
@@ -1364,7 +1375,7 @@ impl NominalDecl {
     }
 
     /// The declarations the constructors' parameter types name directly.
-    pub fn references(ctors: &[NominalCtor]) -> Vec<Rc<NominalDecl>> {
+    pub(crate) fn references(ctors: &[NominalCtor]) -> Vec<Rc<NominalDecl>> {
         let mut out: Vec<Rc<NominalDecl>> = Vec::new();
         for ctor in ctors {
             for (_, ty) in &ctor.params {
@@ -1459,7 +1470,7 @@ impl std::hash::Hash for NominalDecl {
 /// as sets of entries. A position of a type holds one type, or two when it has none, so the
 /// linear search costs nothing.
 #[derive(Debug, Clone)]
-pub struct DeclMap<V>(Vec<(Rc<NominalDecl>, V)>);
+pub(crate) struct DeclMap<V>(Vec<(Rc<NominalDecl>, V)>);
 
 impl<V> Default for DeclMap<V> {
     fn default() -> Self {
@@ -1468,19 +1479,19 @@ impl<V> Default for DeclMap<V> {
 }
 
 impl<V> DeclMap<V> {
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.0.len()
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    pub fn get(&self, decl: &NominalDecl) -> Option<&V> {
+    pub(crate) fn get(&self, decl: &NominalDecl) -> Option<&V> {
         self.0.iter().find(|(d, _)| **d == *decl).map(|(_, v)| v)
     }
 
-    pub fn get_mut(&mut self, decl: &NominalDecl) -> Option<&mut V> {
+    pub(crate) fn get_mut(&mut self, decl: &NominalDecl) -> Option<&mut V> {
         self.0
             .iter_mut()
             .find(|(d, _)| **d == *decl)
@@ -1488,27 +1499,27 @@ impl<V> DeclMap<V> {
     }
 
     /// Insert `value` under `decl`, replacing the value an equal key held in its place.
-    pub fn insert(&mut self, decl: Rc<NominalDecl>, value: V) {
+    pub(crate) fn insert(&mut self, decl: Rc<NominalDecl>, value: V) {
         match self.get_mut(&decl) {
             Some(held) => *held = value,
             None => self.0.push((decl, value)),
         }
     }
 
-    pub fn remove(&mut self, decl: &NominalDecl) -> Option<V> {
+    pub(crate) fn remove(&mut self, decl: &NominalDecl) -> Option<V> {
         let at = self.0.iter().position(|(d, _)| **d == *decl)?;
         Some(self.0.remove(at).1)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&Rc<NominalDecl>, &V)> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&Rc<NominalDecl>, &V)> {
         self.0.iter().map(|(d, v)| (d, v))
     }
 
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&Rc<NominalDecl>, &mut V)> {
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (&Rc<NominalDecl>, &mut V)> {
         self.0.iter_mut().map(|(d, v)| (&*d, v))
     }
 
-    pub fn values(&self) -> impl Iterator<Item = &V> {
+    pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
         self.0.iter().map(|(_, v)| v)
     }
 }
@@ -1540,17 +1551,6 @@ impl<V> IntoIterator for DeclMap<V> {
     type IntoIter = std::vec::IntoIter<(Rc<NominalDecl>, V)>;
     fn into_iter(self) -> Self::IntoIter {
         self.0.into_iter()
-    }
-}
-
-impl<'a, V> IntoIterator for &'a DeclMap<V> {
-    type Item = (&'a Rc<NominalDecl>, &'a V);
-    type IntoIter = std::iter::Map<
-        std::slice::Iter<'a, (Rc<NominalDecl>, V)>,
-        fn(&'a (Rc<NominalDecl>, V)) -> (&'a Rc<NominalDecl>, &'a V),
-    >;
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.iter().map(|(d, v)| (d, v))
     }
 }
 

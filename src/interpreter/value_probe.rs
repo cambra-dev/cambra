@@ -46,10 +46,10 @@ use crate::{
 };
 
 /// Rows kept per reading.
-pub const ROWS_PER_READING: usize = 32;
+pub(crate) const ROWS_PER_READING: usize = 32;
 
 /// Characters kept per rendered key or value, however deeply the value nests.
-pub const CHARS_PER_CELL: usize = 256;
+pub(crate) const CHARS_PER_CELL: usize = 256;
 
 /// The probe table of one program's producers, or nothing while no one is
 /// watching.
@@ -67,7 +67,7 @@ pub const CHARS_PER_CELL: usize = 256;
 ///
 /// [`SubscribeContext`]: crate::interpreter::SubscribeContext
 #[derive(Clone, Default)]
-pub struct ProbeSlot(
+pub(crate) struct ProbeSlot(
     // shared-state-ok: the observation boundary. A producer writes what it has
     // already returned to its consumer, rendered; nothing reads it back into
     // the graph, and no operator reaches another operator's rows. Shared
@@ -97,32 +97,32 @@ impl Probes {
 
 impl ProbeSlot {
     /// Start probing with an empty [`ProbeTable`], if not already probing.
-    pub fn enable(&self) {
+    pub(crate) fn enable(&self) {
         let mut table = self.0.lock();
         table.get_or_insert_with(ProbeTable::with_defaults);
         self.0.enabled.store(true, Ordering::Release);
     }
 
     /// Stop probing and drop every reading taken so far.
-    pub fn disable(&self) {
+    pub(crate) fn disable(&self) {
         let mut table = self.0.lock();
         self.0.enabled.store(false, Ordering::Release);
         *table = None;
     }
 
     /// Whether producers are taking readings.
-    pub fn is_enabled(&self) -> bool {
+    pub(crate) fn is_enabled(&self) -> bool {
         self.0.enabled.load(Ordering::Acquire)
     }
 
     /// Read the table, or `None` while probing is off.
-    pub fn with_table<R>(&self, read: impl FnOnce(&ProbeTable) -> R) -> Option<R> {
+    pub(crate) fn with_table<R>(&self, read: impl FnOnce(&ProbeTable) -> R) -> Option<R> {
         self.0.lock().as_ref().map(read)
     }
 
     /// A copy of the table, or `None` while probing is off. The readings are shared, so the copy
     /// costs one entry per probe, and a frame rendered from it holds no lock a `get` waits on.
-    pub fn snapshot(&self) -> Option<ProbeTable> {
+    pub(crate) fn snapshot(&self) -> Option<ProbeTable> {
         self.0.lock().clone()
     }
 
@@ -160,7 +160,7 @@ impl ProbeSlot {
 
 /// One row of a probed tile.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReadingRow {
+pub(crate) struct ReadingRow {
     /// The domain key this row sits at, or `None` for a shape whose positions
     /// are implicit.
     pub key: Option<String>,
@@ -177,7 +177,7 @@ pub struct ReadingRow {
 
 /// What one `get` returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Reading {
+pub(crate) struct Reading {
     /// Position in the probe table's total order, so a consumer can tell
     /// "nothing arrived" from "readings were evicted".
     pub seq: u64,
@@ -216,13 +216,13 @@ pub struct Reading {
 
 impl Reading {
     /// Rows the tile held that this reading does not carry.
-    pub fn dropped(&self) -> usize {
+    pub(crate) fn dropped(&self) -> usize {
         self.total.saturating_sub(self.rows.len())
     }
 
     /// Whether the call returned nothing. A producer pulled twice in one pass
     /// answers the second call empty.
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.total == 0
     }
 }
@@ -233,7 +233,7 @@ impl Reading {
 /// several producers. Which of them a reader is shown is a rendering choice,
 /// and keeping both keys leaves it open.
 #[derive(Clone)]
-pub struct ProbeTable {
+pub(crate) struct ProbeTable {
     next_seq: u64,
     next_flow: u64,
     rows_per_reading: usize,
@@ -264,7 +264,7 @@ struct Probe {
 
 /// One probe's last flow, and its newest reading beside it.
 #[derive(Debug, Clone, Copy)]
-pub struct Flow<'a> {
+pub(crate) struct Flow<'a> {
     /// The newest reading that carried rows.
     pub rows: &'a Reading,
     /// The newest reading, which is `rows` unless later calls carried nothing.
@@ -273,14 +273,14 @@ pub struct Flow<'a> {
 
 impl Flow<'_> {
     /// Whether readings newer than the rows exist that carried nothing.
-    pub fn stale(&self) -> bool {
+    pub(crate) fn stale(&self) -> bool {
         self.rows.seq != self.newest.seq
     }
 }
 
 impl ProbeTable {
     /// A probe table keeping `rows_per_reading` rows per reading.
-    pub fn new(rows_per_reading: usize) -> Self {
+    pub(crate) fn new(rows_per_reading: usize) -> Self {
         Self {
             next_seq: 0,
             next_flow: 0,
@@ -290,7 +290,7 @@ impl ProbeTable {
     }
 
     /// A probe table with [`ROWS_PER_READING`].
-    pub fn with_defaults() -> Self {
+    pub(crate) fn with_defaults() -> Self {
         Self::new(ROWS_PER_READING)
     }
 
@@ -300,14 +300,15 @@ impl ProbeTable {
     /// A count of all readings would advance on every poll of the driver's
     /// sink loop, since a poll that delivers nothing still takes an empty
     /// reading from every producer it pulls.
-    pub fn flows(&self) -> u64 {
+    pub(crate) fn flows(&self) -> u64 {
         self.next_flow
     }
 
     /// Render `tile`, and the `obsolete` guard the producer held when it
     /// returned it, as a reading of this producer's probe, evicting the probe's
     /// oldest reading once the ring is full.
-    pub fn observe(
+    #[cfg(test)]
+    pub(crate) fn observe(
         &mut self,
         node_id: Option<NodeId>,
         producer_id: usize,
@@ -324,7 +325,7 @@ impl ProbeTable {
         );
     }
 
-    /// [`observe`](Self::observe), computing the producer's display name only
+    /// `observe`, computing the producer's display name only
     /// when its probe is first attached. `TileProducer::get` calls this on every
     /// pull, and a name is a fresh `String` each time it is asked for.
     pub(crate) fn observe_named(
@@ -398,12 +399,12 @@ impl ProbeTable {
     /// Nothing else detaches a probe. A running producer whose probe was
     /// detached would read on the wire as a node that has produced nothing,
     /// which is what an idle node looks like.
-    pub fn detach(&mut self, node_id: Option<NodeId>, producer_id: usize) {
+    pub(crate) fn detach(&mut self, node_id: Option<NodeId>, producer_id: usize) {
         self.probes.remove(&(node_id, producer_id));
     }
 
     /// The key of every attached probe.
-    pub fn probe_keys(&self) -> impl Iterator<Item = (Option<NodeId>, usize)> + '_ {
+    pub(crate) fn probe_keys(&self) -> impl Iterator<Item = (Option<NodeId>, usize)> + '_ {
         self.probes.keys().copied()
     }
 
@@ -417,7 +418,11 @@ impl ProbeTable {
     /// same tile twice, so neither last-write-wins nor `Tile::merge` is
     /// correct. Two consumers pulling with different projection guards could
     /// return disjoint partial answers, of which this keeps the later.
-    pub fn last_flow(&self, node_id: Option<NodeId>, producer_id: usize) -> Option<Flow<'_>> {
+    pub(crate) fn last_flow(
+        &self,
+        node_id: Option<NodeId>,
+        producer_id: usize,
+    ) -> Option<Flow<'_>> {
         let probe = self.probes.get(&(node_id, producer_id))?;
         Some(Flow {
             rows: probe.last_flow.as_deref()?,
@@ -432,7 +437,7 @@ impl ProbeTable {
 /// what has arrived and not yet been released, read through `&self`, so
 /// sampling it moves nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SourceWindow {
+pub(crate) struct SourceWindow {
     /// The `IterateExtent`s over the source's domain, which is what a click on
     /// the window resolves to: a source is not a node of the operator graph.
     pub node_ids: Vec<NodeId>,
@@ -446,7 +451,7 @@ pub struct SourceWindow {
 
 impl SourceWindow {
     /// Keys the window held that this does not carry.
-    pub fn dropped(&self) -> usize {
+    pub(crate) fn dropped(&self) -> usize {
         self.total.saturating_sub(self.rows.len())
     }
 }
@@ -454,7 +459,7 @@ impl SourceWindow {
 /// The last `limit` indices of a source's retained `window`: the keys a
 /// sample fetches, so its cost is bounded by `limit` rather than by how much
 /// the source retains.
-pub fn window_tail(window: std::ops::Range<u64>, limit: usize) -> std::ops::Range<u64> {
+pub(crate) fn window_tail(window: std::ops::Range<u64>, limit: usize) -> std::ops::Range<u64> {
     window
         .end
         .saturating_sub(super::uint_of_row(limit))
@@ -468,7 +473,7 @@ pub fn window_tail(window: std::ops::Range<u64>, limit: usize) -> std::ops::Rang
 /// fetches the window's last keys, following the rule a reading uses: a source
 /// domain is index-ordered, so the last keys are the most recent arrivals.
 /// `total` is the whole window's length, of which `keys` is the end.
-pub fn render_source_window(
+pub(crate) fn render_source_window(
     node_ids: Vec<NodeId>,
     name: &str,
     total: usize,

@@ -177,7 +177,7 @@ pub(crate) fn assert_no_absent_cells(
 }
 
 /// Converts a Scalar tile or Record of Scalars to its underlying [`Tile`].
-pub fn scalar_tile_to_column_value(tile: Tile) -> Tile {
+pub(crate) fn scalar_tile_to_column_value(tile: Tile) -> Tile {
     try_scalar_tile_to_column_value(tile).expect("Not scalar")
 }
 
@@ -188,7 +188,7 @@ pub fn scalar_tile_to_column_value(tile: Tile) -> Tile {
 /// invariant — a seed drained from a producer, where a record with a collection-valued
 /// field is a program the store cannot seed. Such a caller reports it; only a caller
 /// whose tile shape is an invariant may take the panicking form.
-pub fn try_scalar_tile_to_column_value(tile: Tile) -> Option<Tile> {
+pub(crate) fn try_scalar_tile_to_column_value(tile: Tile) -> Option<Tile> {
     tile.is_complete_column().then_some(tile)
 }
 

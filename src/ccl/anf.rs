@@ -192,7 +192,7 @@ use crate::ccl::{
 /// contracts (an application spine, a statement's effect, a refined cast's
 /// value, a value-position `match`'s scrutinee, and a tupled builtin's
 /// argument).
-pub fn run(expr: Expr) -> Expr {
+pub(crate) fn run(expr: Expr) -> Expr {
     // One recording covers every `Let`/`Var` this pass mints: they are all
     // the same kind of rewrite (hoisting a compound sub-expression into a
     // fresh binding), so nothing inside needs its own narrower scope.
@@ -223,7 +223,7 @@ pub fn run(expr: Expr) -> Expr {
 /// [`read_respelling`](crate::ccl::mut_read::read_respelling) spells as its variable. Like
 /// `read_respelling`, this is for diagnostics only. It is applied before `read_respelling`,
 /// because a temp's definition can name a read's binder.
-pub fn temp_respelling(expr: &Expr, ids: crate::ccl::Ids) -> Subst {
+pub(crate) fn temp_respelling(expr: &Expr, ids: crate::ccl::Ids) -> Subst {
     temp_respelling_in(&mut Closed::default(), expr, ids)
 }
 

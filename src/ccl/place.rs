@@ -3,7 +3,7 @@
 use crate::ccl::{Duplicate, Expr, Ids, Lit, Name, Occurrence, ProjKey, Type, TypedExprNode};
 
 /// The declaration of a root cell.
-pub struct RootCell {
+pub(crate) struct RootCell {
     /// The tag of the cell's allocation site, which its references' address carries
     /// ([`address_type`]). `None` for a cell no source declaration writes.
     pub site: Option<crate::ccl::Label>,
@@ -13,7 +13,7 @@ pub struct RootCell {
 /// [`crate::ccl::StorageKind::Cell`]. A cell's identity is its α-unique binder, so a local
 /// spelled like one is not one. A borrowed parameter has no storage of its own; on the
 /// inlined tree its writes name the caller's cell instead.
-pub fn root_cells(expr: &Expr) -> std::collections::HashMap<Name, RootCell> {
+pub(crate) fn root_cells(expr: &Expr) -> std::collections::HashMap<Name, RootCell> {
     fn go(expr: &Expr, out: &mut std::collections::HashMap<Name, RootCell>) {
         if let TypedExprNode::MutDecl {
             binding, storage, ..
@@ -34,7 +34,7 @@ pub fn root_cells(expr: &Expr) -> std::collections::HashMap<Name, RootCell> {
 }
 
 /// The allocation-site tag of every root cell declared by a program.
-pub fn root_cell_sites(expr: &Expr) -> std::collections::HashMap<Name, crate::ccl::Label> {
+pub(crate) fn root_cell_sites(expr: &Expr) -> std::collections::HashMap<Name, crate::ccl::Label> {
     root_cells(expr)
         .into_iter()
         .filter_map(|(name, cell)| Some((name, cell.site?)))
@@ -50,7 +50,7 @@ pub(crate) fn address_type(site: &crate::ccl::Label, key: Type) -> Type {
 /// How a source parameter receives its argument. Lowering infers a borrow from a parameter
 /// the body writes, feeds or passes on with `&`, or from a place annotation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ParameterMode {
+pub(crate) enum ParameterMode {
     /// The parameter receives a value; a place passed to it is read.
     #[default]
     Value,
@@ -60,7 +60,7 @@ pub enum ParameterMode {
 
 /// What a place holds, which decides how it may be borrowed and captured.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PlaceKind {
+pub(crate) enum PlaceKind {
     /// An induction `Mut(V)`.
     Mutable,
     /// A root cell.
@@ -71,18 +71,18 @@ pub enum PlaceKind {
 
 impl PlaceKind {
     /// Whether one call may hold this place at most once: its writes overwrite.
-    pub fn is_exclusive(self) -> bool {
+    pub(crate) fn is_exclusive(self) -> bool {
         matches!(self, Self::Mutable | Self::Cell)
     }
 
     /// Whether this binding class admits captured writes.
-    pub fn allows_captured_writes(self) -> bool {
+    pub(crate) fn allows_captured_writes(self) -> bool {
         matches!(self, Self::Cell | Self::Deferred)
     }
 }
 
 /// The type of a place and the ordinary value obtained by reading it.
-pub struct PlaceType<'a> {
+pub(crate) struct PlaceType<'a> {
     pub kind: PlaceKind,
     /// The type a value read of the place has: a `Mut`'s value, a `Feed`'s collection.
     pub value: &'a Type,
@@ -109,7 +109,7 @@ impl StorageRoots {
 /// A region of a place named by a capability. Type operands identify their
 /// inference variables independently of the variables' bounds.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Footprint {
+pub(crate) struct Footprint {
     pub root: FootprintRoot,
     pub path: Vec<FootprintStep>,
 }
@@ -117,7 +117,7 @@ pub struct Footprint {
 /// A lexical place or a cell region. A directly named cell retains its lexical
 /// name for scope and substitution; the address type identifies its storage.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum FootprintRoot {
+pub(crate) enum FootprintRoot {
     Binding(Name),
     Cell {
         binding: Option<Name>,
@@ -323,7 +323,7 @@ fn keys_overlap(a: &Option<EvaluatedKey>, b: &Option<EvaluatedKey>) -> bool {
 /// One step in an access region. An unknown index ranges over every entry;
 /// subsequent steps still restrict the region within each entry.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum FootprintStep {
+pub(crate) enum FootprintStep {
     Field(ProjKey),
     Index(Option<EvaluatedKey>),
 }
@@ -332,7 +332,7 @@ pub enum FootprintStep {
 /// name or the program did (a `let` or a parameter). Names identify evaluated values, not the
 /// computations that produced them.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum EvaluatedKey {
+pub(crate) enum EvaluatedKey {
     Literal(Lit),
     Value(Name),
 }
@@ -419,7 +419,7 @@ impl FootprintStep {
 }
 
 impl Footprint {
-    pub fn reference(addresses: Type, key: Option<EvaluatedKey>) -> Self {
+    pub(crate) fn reference(addresses: Type, key: Option<EvaluatedKey>) -> Self {
         Self {
             root: FootprintRoot::Cell {
                 binding: None,
@@ -445,7 +445,7 @@ impl Footprint {
         }
     }
 
-    pub fn binding(&self) -> Option<&Name> {
+    pub(crate) fn binding(&self) -> Option<&Name> {
         self.root.binding()
     }
 
@@ -564,7 +564,7 @@ impl Footprint {
     }
 
     /// Every part of `other` lies within this region.
-    pub fn covers(&self, other: &Self) -> bool {
+    pub(crate) fn covers(&self, other: &Self) -> bool {
         self.root.covers(&other.root)
             && self.path.len() <= other.path.len()
             && self.path.iter().zip(&other.path).all(|(a, b)| a.covers(b))
@@ -572,7 +572,7 @@ impl Footprint {
 
     /// The regions may reach the same part. Prefixes overlap descendants;
     /// unrecognized key expressions are never evidence of disjointness.
-    pub fn overlaps(&self, other: &Self) -> bool {
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
         self.root_overlaps(other)
             && self
                 .path
@@ -700,7 +700,7 @@ impl Footprint {
 
     /// The expressible common region. Distinct symbolic keys may coincide, but without an
     /// equality the region algebra cannot name their conditional intersection.
-    pub fn intersection(&self, other: &Self) -> Option<Self> {
+    pub(crate) fn intersection(&self, other: &Self) -> Option<Self> {
         if !self.overlaps(other) {
             return None;
         }
@@ -718,7 +718,7 @@ impl Footprint {
     }
 
     /// A region relative to a parameter, restated at the argument lent to it.
-    pub fn under(&self, prefix: &Self) -> Self {
+    pub(crate) fn under(&self, prefix: &Self) -> Self {
         let mut path = prefix.path.clone();
         path.extend(self.path.iter().cloned());
         let root = match (&self.root, &prefix.root) {
@@ -765,7 +765,7 @@ impl Footprint {
         }
     }
 
-    pub fn renamed(&self, root: Name) -> Self {
+    pub(crate) fn renamed(&self, root: Name) -> Self {
         Self {
             root: root.into(),
             path: self.path.clone(),
@@ -822,7 +822,7 @@ impl std::fmt::Display for Footprint {
 
 /// A step from a place to one of its parts.
 #[derive(Debug, PartialEq)]
-pub enum Projection {
+pub(crate) enum Projection {
     Field {
         key: ProjKey,
         occurrence: Occurrence,
@@ -832,7 +832,7 @@ pub enum Projection {
 
 /// A place starts at a named storage binding or at the cell addressed by a Ref.
 #[derive(Debug, PartialEq)]
-pub enum PlaceRoot {
+pub(crate) enum PlaceRoot {
     Binding(Name),
     Reference {
         operand: Box<Expr>,
@@ -856,7 +856,7 @@ impl PlaceRoot {
     /// How a diagnostic names this root: a binding by its source spelling, `stock`, and a
     /// reference by the variable that holds it, `*r`. `None` for a reference the program
     /// computes, as `*pick()` does, and for a binding the source does not spell.
-    pub fn source_name(&self) -> Option<String> {
+    pub(crate) fn source_name(&self) -> Option<String> {
         match self {
             Self::Binding(name) => name.source_spelling().map(str::to_string),
             Self::Reference { operand, .. } => match &operand.node {
@@ -881,7 +881,7 @@ impl std::fmt::Display for PlaceRoot {
 /// A place is a root and a path from it. The reference operand, if present, and
 /// index operands are ordinary value expressions, the place's children in that order.
 #[derive(Debug, PartialEq)]
-pub struct Place {
+pub(crate) struct Place {
     pub root: PlaceRoot,
     pub occurrence: Occurrence,
     pub path: Vec<Projection>,
@@ -916,7 +916,7 @@ impl Duplicate for Place {
 }
 
 impl Place {
-    pub fn whole(root: impl Into<Name>, occurrence: Occurrence) -> Self {
+    pub(crate) fn whole(root: impl Into<Name>, occurrence: Occurrence) -> Self {
         Self {
             root: PlaceRoot::Binding(root.into()),
             occurrence,
@@ -926,7 +926,7 @@ impl Place {
         }
     }
 
-    pub fn reference(
+    pub(crate) fn reference(
         operand: Expr,
         decl: std::rc::Rc<crate::ccl::nominal::NominalDecl>,
         occurrence: Occurrence,
@@ -943,7 +943,7 @@ impl Place {
         }
     }
 
-    pub fn binding(&self) -> Option<&Name> {
+    pub(crate) fn binding(&self) -> Option<&Name> {
         match &self.root {
             PlaceRoot::Binding(name) => Some(name),
             PlaceRoot::Reference { .. } => None,
@@ -979,7 +979,7 @@ impl Place {
         Some((value, realm, addresses))
     }
 
-    pub fn operands(&self) -> impl Iterator<Item = &Expr> {
+    pub(crate) fn operands(&self) -> impl Iterator<Item = &Expr> {
         let operand = match &self.root {
             PlaceRoot::Reference { operand, .. } => Some(operand.as_ref()),
             PlaceRoot::Binding(_) => None,
@@ -987,7 +987,7 @@ impl Place {
         operand.into_iter().chain(self.indices())
     }
 
-    pub fn operands_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+    pub(crate) fn operands_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
         let operand = match &mut self.root {
             PlaceRoot::Reference { operand, .. } => Some(operand.as_mut()),
             PlaceRoot::Binding(_) => None,
@@ -1002,7 +1002,7 @@ impl Place {
 
     /// The region named by the place's evaluated index operands. An operand that is
     /// neither a literal nor a value name ranges over the collection.
-    pub fn footprint(&self) -> Footprint {
+    pub(crate) fn footprint(&self) -> Footprint {
         Footprint {
             root: match &self.root {
                 PlaceRoot::Binding(name) => name.clone().into(),
@@ -1026,7 +1026,7 @@ impl Place {
         }
     }
 
-    pub fn is_whole(&self) -> bool {
+    pub(crate) fn is_whole(&self) -> bool {
         self.path.is_empty()
     }
 
@@ -1082,14 +1082,14 @@ impl Place {
         })
     }
 
-    pub fn indices(&self) -> impl Iterator<Item = &Expr> {
+    pub(crate) fn indices(&self) -> impl Iterator<Item = &Expr> {
         self.path.iter().filter_map(|step| match step {
             Projection::Index(key) => Some(key.as_ref()),
             Projection::Field { .. } => None,
         })
     }
 
-    pub fn indices_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+    pub(crate) fn indices_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
         self.path.iter_mut().filter_map(|step| match step {
             Projection::Index(key) => Some(key.as_mut()),
             Projection::Field { .. } => None,
@@ -1137,7 +1137,7 @@ pub(crate) fn select_entry(container: Expr, key: Expr) -> Expr {
 /// a record, a collection's or a feed's values, a `Mut`'s value or a function's result, and a
 /// place type nests in nothing (`docs/chl-spec.md`, "Places and values"). Lowering refuses a
 /// written type by this rule, and the check after inference applies it to every inferred one.
-pub fn visit_places<'a>(ty: &'a Type, at_top: bool, visit: &mut impl FnMut(&'a Type, bool)) {
+pub(crate) fn visit_places<'a>(ty: &'a Type, at_top: bool, visit: &mut impl FnMut(&'a Type, bool)) {
     match ty {
         Type::History { .. } => {
             visit(ty, at_top);
@@ -1168,7 +1168,7 @@ pub fn visit_places<'a>(ty: &'a Type, at_top: bool, visit: &mut impl FnMut(&'a T
 }
 
 /// The first place type in `ty` that stands where no place may ([`visit_places`]).
-pub fn misplaced(ty: &Type, at_top: bool) -> Option<&Type> {
+pub(crate) fn misplaced(ty: &Type, at_top: bool) -> Option<&Type> {
     let mut found = None;
     visit_places(ty, at_top, &mut |place, allowed| {
         if !allowed && found.is_none() {
@@ -1179,7 +1179,7 @@ pub fn misplaced(ty: &Type, at_top: bool) -> Option<&Type> {
 }
 
 /// The refusal of a place type `ty` standing inside another type.
-pub fn nested_place_message(ty: &str) -> String {
+pub(crate) fn nested_place_message(ty: &str) -> String {
     format!(
         "a `Mut(…)` or `Feed(…)` type cannot be part of another type, such as a tuple, a record, \
          a feed's values or a function's result: {ty}"

@@ -224,7 +224,7 @@ pub(super) fn lower_generator_for(
 }
 
 /// Build the `Compose([source, Lambda(iter_var, body)])` loop encoding (the
-/// shape of [`Expr::for_loop`]), tagging **both** minted nodes — the `Compose`
+/// shape of `Expr::for_loop`), tagging **both** minted nodes — the `Compose`
 /// and the interior `Lambda` — as the for statement's direct image. The comprehension phase
 /// indexes it by its position before inference ([`crate::ccl::comprehension`]).
 ///

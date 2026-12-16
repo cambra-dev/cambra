@@ -19,7 +19,7 @@ use crate::{
 /// Every [`TileOperator`](crate::interpreter::tile_operators::TileOperator) has a tiling that
 /// describes what kind of [`Tile`] it produces.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Tiling {
+pub(crate) enum Tiling {
     /// A single value, which may or may not be known.
     Scalar(Extent),
     /// A record of tilings.
@@ -60,7 +60,7 @@ pub enum Tiling {
 
 impl Tiling {
     /// The layout of materialized cells. Collections inside a cell remain boxed values.
-    pub fn cells(extent: Extent) -> Self {
+    pub(crate) fn cells(extent: Extent) -> Self {
         match extent {
             Extent::Record(fields) => Self::Record(
                 fields
@@ -80,7 +80,7 @@ impl Tiling {
     /// [`Self::extent`] for these shapes.
     ///
     /// See `src/interpreter/design-operators.md`, "A collection inside a value stays a tile".
-    pub fn from_extent(extent: &Extent) -> Tiling {
+    pub(crate) fn from_extent(extent: &Extent) -> Tiling {
         match extent {
             Extent::Function { domain, codomain } => {
                 Tiling::data_function((**domain).clone(), Tiling::from_extent(codomain))
@@ -96,7 +96,7 @@ impl Tiling {
         }
     }
 
-    pub fn extent(&self) -> Extent {
+    pub(crate) fn extent(&self) -> Extent {
         match self {
             Tiling::Scalar(e) => e.clone(),
             Tiling::Record(m) => Extent::Record(transform_hashmap_values(m, Tiling::extent)),
@@ -118,11 +118,11 @@ impl Tiling {
     /// its accumulator carries presence in its row count, so an empty one must have none.
     ///
     /// [`empty_tile`](Self::empty_tile) is the same tile at one row.
-    pub fn empty_at_no_rows(&self) -> Tile {
+    pub(crate) fn empty_at_no_rows(&self) -> Tile {
         self.empty_at_rows(0)
     }
 
-    pub fn universal_guard(&self) -> TileGuard {
+    pub(crate) fn universal_guard(&self) -> TileGuard {
         match self {
             Tiling::Scalar(..) => TileGuard::Scalar(Predicate::True),
             Tiling::Record(m) => {
@@ -136,7 +136,7 @@ impl Tiling {
         }
     }
 
-    pub fn empty_guard(&self) -> TileGuard {
+    pub(crate) fn empty_guard(&self) -> TileGuard {
         match self {
             Tiling::Scalar(..) => TileGuard::Scalar(Predicate::False),
             Tiling::Record(m) => {
@@ -155,7 +155,7 @@ impl Tiling {
     /// hold a replacement or entry edits. [`Tile::check_from`] validates this shape.
     ///
     /// Panics on any tiling but a [`Tiling::Store`].
-    pub fn store_state(&self) -> Tiling {
+    pub(crate) fn store_state(&self) -> Tiling {
         let Tiling::Store { domain, codomain } = self else {
             panic!("store_state: not a store tiling: {self}")
         };
@@ -175,7 +175,7 @@ impl Tiling {
         }))
     }
 
-    pub fn codomain(&self) -> Option<Tiling> {
+    pub(crate) fn codomain(&self) -> Option<Tiling> {
         match self {
             Tiling::Scalar(Extent::Function { codomain, .. }) => {
                 Some(Tiling::cells(*codomain.clone()))
@@ -188,7 +188,7 @@ impl Tiling {
 
     /// Return the domain extent if the the tiling represents a function.  This returns Some
     /// for Scalar(Function), Function, and Store.
-    pub fn domain_extent(&self) -> Option<Extent> {
+    pub(crate) fn domain_extent(&self) -> Option<Extent> {
         match self {
             Tiling::Scalar(Extent::Function { domain, .. }) => Some(*domain.clone()),
             Tiling::Store { domain, .. } => Some(domain.clone()),
@@ -198,7 +198,7 @@ impl Tiling {
     }
 
     /// Gets the domain and codomain extents if the tiling represents a function, otherwise None.
-    pub fn split_function_extent(&self) -> Option<(Extent, Extent)> {
+    pub(crate) fn split_function_extent(&self) -> Option<(Extent, Extent)> {
         match self {
             Tiling::Scalar(Extent::Function { domain, codomain }) => {
                 Some((*domain.clone(), *codomain.clone()))
@@ -222,7 +222,7 @@ impl Tiling {
     /// Returning this from a shape mismatch buries that claim: a tile that fails to
     /// destructure is a broken contract, and answering "nothing is complete" turns it into
     /// a wrong answer somewhere downstream. Assert the shape instead.
-    pub fn empty_tile(&self) -> Tile {
+    pub(crate) fn empty_tile(&self) -> Tile {
         self.empty_at_rows(1)
     }
 
@@ -285,7 +285,7 @@ impl Tiling {
 
     /// Whether a tile of this tiling fits in one column: a `Scalar`, or a `Record` of such
     /// tilings at any depth, which `scalar_tile_to_column_value` turns into one column of records.
-    pub fn is_scalar(&self) -> bool {
+    pub(crate) fn is_scalar(&self) -> bool {
         match self {
             Tiling::Scalar(..) => true,
             Tiling::Record(m) => m.values().all(Tiling::is_scalar),
@@ -294,7 +294,7 @@ impl Tiling {
         }
     }
 
-    pub fn has_domain(&self) -> bool {
+    pub(crate) fn has_domain(&self) -> bool {
         self.domain_extent().is_some()
     }
 
@@ -303,7 +303,7 @@ impl Tiling {
     ///
     /// Narrower than [`Self::has_domain`], which a materialized function cell and a store
     /// also answer: only this variant has its keys in a column and a tiling under them.
-    pub fn is_data_function(&self) -> bool {
+    pub(crate) fn is_data_function(&self) -> bool {
         matches!(self, Tiling::DataFunction { .. })
     }
 
@@ -325,7 +325,7 @@ impl Tiling {
     ///
     /// [`Extent::holds_a_collection`] asks the other question, whether the value type contains
     /// a collection at all, which a column of maps answers yes and this one no.
-    pub fn holds_a_level(&self) -> bool {
+    pub(crate) fn holds_a_level(&self) -> bool {
         match self {
             Tiling::DataFunction { .. } => true,
             Tiling::Record(fields) => fields.values().any(Tiling::holds_a_level),
@@ -336,7 +336,7 @@ impl Tiling {
 
     /// The tiling at `level`, which is `self` at [`CurryLevel::OUTERMOST`] — the static
     /// counterpart of [`Tile::values_at`].
-    pub fn values_at(&self, level: CurryLevel) -> &Tiling {
+    pub(crate) fn values_at(&self, level: CurryLevel) -> &Tiling {
         match (level.index(), self) {
             (0, _) => self,
             (_, Tiling::DataFunction { codomain, .. }) => codomain.values_at(level.in_codomain()),
@@ -347,7 +347,7 @@ impl Tiling {
     /// The tiling sitting under this chain, the static counterpart of
     /// [`Tile::deepest_values`], which carries the rule. A tiling that is not a collection
     /// is its own deepest values, a record included.
-    pub fn deepest_values(&self) -> &Tiling {
+    pub(crate) fn deepest_values(&self) -> &Tiling {
         match self {
             Tiling::DataFunction { codomain, .. } => codomain.deepest_values(),
             other => other,
@@ -356,7 +356,7 @@ impl Tiling {
 
     /// How many collection levels this tiling carries before its values — the number of
     /// `⤇` in the curried data function `K₀ ⤇ … ⤇ V`.
-    pub fn levels(&self) -> usize {
+    pub(crate) fn levels(&self) -> usize {
         match self {
             Tiling::DataFunction { codomain, .. } => 1 + codomain.levels(),
             _ => 0,
@@ -369,7 +369,8 @@ impl Tiling {
     /// If `self` has no domain (i.e. is scalar), returns `Tiling::Scalar(output_extent)`.
     /// If `self` is a function, returns a one-level function with the same domain but
     /// `Tiling::Scalar(output_extent)` as the codomain.
-    pub fn map_output(&self, output_extent: Extent) -> Tiling {
+    #[cfg(test)]
+    pub(crate) fn map_output(&self, output_extent: Extent) -> Tiling {
         match self.domain_extent() {
             None => Tiling::cells(output_extent),
             Some(domain) => Tiling::data_function(domain, Tiling::cells(output_extent)),
@@ -377,7 +378,7 @@ impl Tiling {
     }
 
     /// The collection `domain ⤇ codomain`.
-    pub fn data_function(domain: Extent, codomain: Tiling) -> Tiling {
+    pub(crate) fn data_function(domain: Extent, codomain: Tiling) -> Tiling {
         Tiling::DataFunction {
             domain,
             codomain: Box::new(codomain),
@@ -389,7 +390,8 @@ impl Tiling {
     ///
     /// A collection is the base case, so an operator that appends a level tiles one deeper
     /// than its input at whatever depth it arrives, and is closed under its own output.
-    pub fn append_level(&self, domain: Extent, codomain: Tiling) -> Tiling {
+    #[cfg(test)]
+    pub(crate) fn append_level(&self, domain: Extent, codomain: Tiling) -> Tiling {
         match self {
             Tiling::DataFunction {
                 domain: outer,
@@ -411,7 +413,7 @@ impl Tiling {
     }
 
     /// Helper to create a tuple tiling, i.e. a Record tiling where all fields are from `tuple_field`
-    pub fn tuple(tilings: &[Tiling]) -> Tiling {
+    pub(crate) fn tuple(tilings: &[Tiling]) -> Tiling {
         Tiling::Record(
             tilings
                 .iter()

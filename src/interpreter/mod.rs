@@ -4,16 +4,16 @@
 //! Execution proceeds via the tile producer/consumer protocol using guards and tilings.
 
 mod binop;
-pub mod commit_operator;
-pub mod dispatcher;
-pub mod http_server;
+pub(crate) mod commit_operator;
+pub(crate) mod dispatcher;
+pub(crate) mod http_server;
 mod notifications;
-pub mod operator_conversion;
-pub mod operator_graph;
+pub(crate) mod operator_conversion;
+pub(crate) mod operator_graph;
 mod primitive_op;
 mod producer_releases;
 mod scalar_expr;
-pub mod sinks;
+pub(crate) mod sinks;
 mod stdio;
 mod store_change;
 mod stream_buffer;
@@ -22,27 +22,29 @@ mod subscribe_context;
 // built only where a test is.
 #[cfg(test)]
 mod test_sink;
+#[cfg(test)]
 mod test_source;
-pub mod tile_operators;
-pub mod tiling;
+pub(crate) mod tile_operators;
+pub(crate) mod tiling;
 mod types;
 mod unary_op;
-pub mod value_probe;
+pub(crate) mod value_probe;
 
-pub use binop::*;
-pub use http_server::HttpServerDataSource;
-pub use notifications::*;
-pub use primitive_op::*;
-pub use producer_releases::SourceReaderRetirement;
-pub use scalar_expr::ScalarProgram;
-pub use stdio::*;
-pub use subscribe_context::*;
+pub(crate) use binop::*;
+pub(crate) use http_server::HttpServerDataSource;
+pub(crate) use notifications::*;
+pub(crate) use primitive_op::*;
+pub(crate) use producer_releases::SourceReaderRetirement;
+pub(crate) use scalar_expr::ScalarProgram;
+pub(crate) use stdio::*;
+pub(crate) use subscribe_context::*;
 #[cfg(test)]
-pub use test_sink::*;
-pub use test_source::*;
-pub use tiling::*;
-pub use types::*;
-pub use unary_op::*;
+pub(crate) use test_sink::*;
+#[cfg(test)]
+pub(crate) use test_source::*;
+pub(crate) use tiling::*;
+pub(crate) use types::*;
+pub(crate) use unary_op::*;
 
 use smol_str::{SmolStr, format_smolstr};
 use std::sync::{Arc, Weak};
@@ -60,7 +62,7 @@ use std::sync::{Arc, Weak};
 /// that takes them. What `notify` does only for a delivery ([`dispatcher::Landing::is_delivery`])
 /// is not walked. A delivery that reaches a reader the walk of its pipeline did not reach fails
 /// the run (`src/interpreter/design-dispatcher.md`, "Running a compiled program").
-pub trait Consumer: Send + Sync {
+pub(crate) trait Consumer: Send + Sync {
     /// The writer whose attempt decisions this direct store subscription reads, if any.
     fn attempt_writer(&self) -> Option<usize> {
         None
@@ -123,6 +125,6 @@ impl<F: Fn() + Send + Sync> Consumer for F {
 ///
 /// Returns `"_0"`, `"_1"`, etc., used throughout the interpreter to represent
 /// positional tuple fields as named record fields.
-pub fn tuple_field(i: usize) -> SmolStr {
+pub(crate) fn tuple_field(i: usize) -> SmolStr {
     format_smolstr!("_{i}")
 }

@@ -15,7 +15,7 @@ use crate::ccl::{AggregateKind, FieldKey, Label};
 /// result either way. The `refine-ops` feature turns it on. It is temporary scaffolding, removed
 /// with the `^` siblings: see `src/ccl/design/type-inference.md`, "An operator is refined by the
 /// operation it computes".
-pub const REFINE_OPS: bool = cfg!(feature = "refine-ops");
+pub(crate) const REFINE_OPS: bool = cfg!(feature = "refine-ops");
 
 /// Primitive base types shared between the CCL type system and the interpreter.
 ///
@@ -55,7 +55,7 @@ impl BaseType {
     /// Total round-trip over every variant (`from_keyword(b.keyword()) ==
     /// Some(b)`), so all five spellings — `UInt` and `Unit` included — are
     /// accepted wherever a primitive annotation is read.
-    pub fn from_keyword(s: &str) -> Option<Self> {
+    pub(crate) fn from_keyword(s: &str) -> Option<Self> {
         Some(match s {
             "Int" => BaseType::Int,
             "UInt" => BaseType::UInt,
@@ -93,7 +93,7 @@ impl Lit {
     }
 
     /// The base type every value of this literal's kind has.
-    pub fn base_type(&self) -> BaseType {
+    pub(crate) fn base_type(&self) -> BaseType {
         match self {
             Lit::Int(_) => BaseType::Int,
             Lit::String(_) => BaseType::String,
@@ -105,7 +105,7 @@ impl Lit {
 
 /// Arithmetic sub-operations for [`BinOpKind::Arithmetic`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum ArithmeticKind {
+pub(crate) enum ArithmeticKind {
     /// Integer addition (`+`).
     Add,
     /// Integer addition whose result type records the sum (`^+`).
@@ -168,22 +168,31 @@ pub enum CompareKind {
 
 /// Boolean logic sub-operations for [`BinOpKind::BoolLogic`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum LogicKind {
+pub(crate) enum LogicKind {
     /// Logical AND.
     And,
     /// Logical AND whose result type records the operation (`^and`).
     AndRefined,
     /// Logical NAND.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no CHL syntax lowers to it; tests build it")
+    )]
     Nand,
     /// Logical OR.
     Or,
     /// Logical OR whose result type records the operation (`^or`).
     OrRefined,
     /// Logical NOR.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no CHL syntax lowers to it; tests build it")
+    )]
     Nor,
     /// Logical XOR.
     Xor,
     /// Logical XNOR.
+    #[expect(dead_code, reason = "no CHL syntax lowers to it")]
     Xnor,
 }
 
@@ -256,7 +265,7 @@ impl From<BinOpKind> for crate::scalar_ops::BinOpKind {
 impl BinOpKind {
     /// Whether this is the `^` sibling of another operator (`^+`, `^<`, `^and`, …), whose
     /// result type records the operation.
-    pub fn is_refined(self) -> bool {
+    pub(crate) fn is_refined(self) -> bool {
         self != self.unrefined()
     }
 
@@ -264,7 +273,7 @@ impl BinOpKind {
     /// an operator with no `^`. A `^` sibling differs from its operator only in the type
     /// inference gives its result, so evaluation, solver encoding, folding and planning
     /// read an operator through this.
-    pub fn unrefined(self) -> Self {
+    pub(crate) fn unrefined(self) -> Self {
         use ArithmeticKind as A;
         use CompareKind as C;
         use LogicKind as L;
@@ -286,7 +295,7 @@ impl BinOpKind {
     /// The `^` sibling of this operator: `^+` for `+`, `^<` for `<`, and `None` for an
     /// operator with no sibling or one that is itself a sibling. The inverse of
     /// [`unrefined`](Self::unrefined) where it answers.
-    pub fn refined(self) -> Option<Self> {
+    pub(crate) fn refined(self) -> Option<Self> {
         use ArithmeticKind as A;
         use CompareKind as C;
         use LogicKind as L;
@@ -312,7 +321,7 @@ impl BinOpKind {
     /// Used by formatters such as the symbolic printer and the pretty-tree
     /// printer so that the mapping lives once on the type rather than being
     /// duplicated in each formatter.
-    pub fn sym(&self) -> &'static str {
+    pub(crate) fn sym(&self) -> &'static str {
         match self {
             Self::Arithmetic(ArithmeticKind::Add) => "+",
             Self::Arithmetic(ArithmeticKind::AddRefined) => "^+",
@@ -347,7 +356,7 @@ impl BinOpKind {
 
     /// Returns the operator's CHL spelling: [`BinOpKind::sym`], except xor, which CHL writes
     /// `^`, and string concatenation, which it writes `+`.
-    pub fn chl_sym(&self) -> &'static str {
+    pub(crate) fn chl_sym(&self) -> &'static str {
         match self {
             Self::BoolLogic(LogicKind::Xor) => "^",
             Self::Concat => "+",
@@ -362,7 +371,7 @@ impl BinOpKind {
     /// `Apply(Tuple([a, b]), Builtin(BinOp(op)))`; this is the printable name
     /// of that built-in, used by [`Builtin::name`] and by the symbolic /
     /// pretty printers.
-    pub fn fn_name(&self) -> &'static str {
+    pub(crate) fn fn_name(&self) -> &'static str {
         match self {
             Self::Arithmetic(ArithmeticKind::Add) => "add",
             Self::Arithmetic(ArithmeticKind::AddRefined) => "add_refined",
@@ -410,13 +419,13 @@ pub enum UnaryOpKind {
 impl UnaryOpKind {
     /// Whether this is the `^` sibling of another operator, whose result type records the
     /// operation.
-    pub fn is_refined(self) -> bool {
+    pub(crate) fn is_refined(self) -> bool {
         self != self.unrefined()
     }
 
     /// The operator computing what this one computes: `Not` for `NotRefined`, itself
     /// otherwise.
-    pub fn unrefined(self) -> Self {
+    pub(crate) fn unrefined(self) -> Self {
         match self {
             Self::NotRefined => Self::Not,
             op => op,
@@ -424,7 +433,7 @@ impl UnaryOpKind {
     }
 
     /// The `^` sibling of this operator: `NotRefined` for `Not`, `None` otherwise.
-    pub fn refined(self) -> Option<Self> {
+    pub(crate) fn refined(self) -> Option<Self> {
         match self {
             Self::Not => Some(Self::NotRefined),
             _ => None,
@@ -461,14 +470,14 @@ impl UnaryOpKind {
 /// - The handful of built-ins that *are* visible to inference (the binary
 ///   operators, the aggregations, `final_or_default`, `get_prev_seq`,
 ///   `get_prev_txn`, `await_final`) additionally carry a polymorphic scheme in
-///   [`OperatorSchemes`](crate::ccl::infer::OperatorSchemes), which is the
+///   `OperatorSchemes`, which is the
 ///   authority for those. The rest are minted post-inference: their type is
 ///   stamped on the node at emission, and the post-phase CHECK-mode
 ///   `typecheck` trusts the stamp.
 /// - A primitive ([`Builtin::Primitive`]) is visible to inference too, and carries no scheme:
 ///   lowering stamps on its node the type its `@Builtin def` declares, and inference reads that.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Builtin {
+pub(crate) enum Builtin {
     // Categorical combinators (introduced by lambda elimination).
     /// `id : A → A` — identity morphism.
     Id,
@@ -579,7 +588,7 @@ pub enum Builtin {
     /// `𝑛 ≥ 2`, each `𝐴ᵢ` reading the keys outside it — flatten `𝑛` collection levels into one
     /// collection keyed by the tuple of their keys, a dependent tuple where a level's keys read
     /// an outer key. Visible to inference
-    /// ([`OperatorSchemes`](crate::ccl::infer::OperatorSchemes) builds the scheme for each
+    /// (`OperatorSchemes` builds the scheme for each
     /// arity).
     Uncurry(usize),
     /// `restrict : (D ⤇ Bool) ⇒ (D ⤇ T) ⇒ ({d: D | p(d)} ⤇ T)` —
@@ -635,7 +644,7 @@ pub enum Builtin {
 
     /// `binop(op) : (𝐴, 𝐵) ⇒ 𝐶` — a binary scalar operation lifted to a function
     /// on a 2-tuple (`(a, b) ▷ BinOp(op)`). The concrete instance is the
-    /// operator's own scheme in [`crate::ccl::infer::OperatorSchemes`]
+    /// operator's own scheme in `crate::ccl::infer::schemes::OperatorSchemes`
     /// (`(Int, Int) ⇒ Int` for arithmetic, `(𝐴, 𝐴) ⇒ Bool` for comparison, …).
     ///
     /// Covers all arithmetic / string / comparison / boolean-logic operators;
@@ -711,7 +720,7 @@ pub enum Builtin {
     /// Applied as a tupled argument, same convention as [`Self::FinalOrDefault`]:
     /// `Apply(Tuple([history, position, default]), Builtin(GetPrevSeq))`.
     /// The polymorphic scheme `∀ι ν. ((ι ⇒ ν), ι, ν) ⇒ ν` lives in
-    /// [`crate::ccl::infer::OperatorSchemes`] (shared variables
+    /// `crate::ccl::infer::schemes::OperatorSchemes` (shared variables
     /// across positions, like `FinalOrDefault`).
     ///
     /// This is the **guard accessor** for induction-domain recursion in a
@@ -734,7 +743,7 @@ pub enum Builtin {
     /// Applied as a tupled argument, same convention as [`Self::GetPrevSeq`]:
     /// `Apply(Tuple([history, time, default]), Builtin(GetPrevTxn))`. Its
     /// polymorphic scheme `∀ι τ ν. ((ι ⤇ {time: τ, write: ν}), τ, ν) ⇒ ν`
-    /// lives in [`crate::ccl::infer::OperatorSchemes`].
+    /// lives in `crate::ccl::infer::schemes::OperatorSchemes`.
     ///
     /// This is the **transaction-domain guard accessor** for a
     /// [`crate::ccl::TypedExprNode::LetRec`]: a binding whose reference to a
@@ -757,7 +766,7 @@ pub enum Builtin {
     ///
     /// Minted by [`crate::ccl::transact_phase`] — one application per site,
     /// *after* inference, so it carries no scheme in
-    /// [`crate::ccl::infer::OperatorSchemes`]. Its type `𝐼 ⇒ 𝐷` is
+    /// `crate::ccl::infer::schemes::OperatorSchemes`. Its type `𝐼 ⇒ 𝐷` is
     /// stamped on the node at emission and the post-phase CHECK-mode `typecheck`
     /// (which trusts a builtin's recorded type) validates it directly. Opaque
     /// and consumed by [`crate::ccl::planning::plan_loops`], which reads the
@@ -780,7 +789,7 @@ pub enum Builtin {
     /// borrowing argument or a write target (see
     /// `src/ccl/design/mutability.md`, "A mutable variable read is an explicit operation").
     /// Its scheme `∀τ ν. Mut(ν, τ) ⇒ ν` lives in
-    /// [`crate::ccl::infer::OperatorSchemes`]. Lowering requires a declared transactional place.
+    /// `crate::ccl::infer::schemes::OperatorSchemes`. Lowering requires a declared transactional place.
     ///
     /// This is the only surface term that waits for a `Txn` history's
     /// *completeness*, and the only read of one outside a `with begin():` block. It is a
@@ -856,7 +865,7 @@ pub enum Builtin {
     /// **A tag the scrutinee does not carry is not an error** — it projects empty.
     /// That is what makes a width-subtype scrutinee well-formed here.
     ///
-    /// Minted after inference, so it carries no [`crate::ccl::infer::OperatorSchemes`]
+    /// Minted after inference, so it carries no `crate::ccl::infer::schemes::OperatorSchemes`
     /// scheme: its type `Union ⇒ P_c` is stamped on the node and the post-phase
     /// CHECK-mode `typecheck` trusts it (like [`Self::BeginTxn`]).
     VariantProject(FieldKey),
@@ -879,7 +888,7 @@ pub enum Builtin {
     /// [`crate::interpreter::tile_operators::VariantWrap`] tile, which wraps the
     /// payload stream element-wise (preserving the domain).
     ///
-    /// Minted after inference, so it carries no [`crate::ccl::infer::OperatorSchemes`]
+    /// Minted after inference, so it carries no `crate::ccl::infer::schemes::OperatorSchemes`
     /// scheme: its type `P_c ⇒ Union` is stamped on the node and the post-phase
     /// CHECK-mode `typecheck` trusts it (like [`Self::BeginTxn`]).
     VariantWrap(FieldKey),
@@ -892,7 +901,7 @@ pub enum Builtin {
     ///
     /// The `⤇` is load-bearing — membership in a collection's outputs is defined only where
     /// the domain is the data. Unlike the other type-carried builtins this one has an
-    /// [`crate::ccl::infer::OperatorSchemes`] scheme, `∀ι κ. (ι ⤇ κ) ⇒ (κ ⇒ Bool)`, because
+    /// `crate::ccl::infer::schemes::OperatorSchemes` scheme, `∀ι κ. (ι ⤇ κ) ⇒ (κ ⇒ Bool)`, because
     /// `κ` is shared between the morphism's codomain and the predicate's domain.
     ///
     /// **Never executed.** Membership would be evaluated at a keyed lookup or an `x in s`
@@ -943,7 +952,7 @@ pub enum Builtin {
     /// (`src/ccl/design/collections.md`).
     ///
     /// Minted by [`crate::ccl::mut_elim::prepare_mutable_writes`] *after* inference,
-    /// so it carries no scheme in [`crate::ccl::infer::OperatorSchemes`]; its type is
+    /// so it carries no scheme in `crate::ccl::infer::schemes::OperatorSchemes`; its type is
     /// stamped on the node at emission and the post-phase CHECK-mode `typecheck`
     /// validates it directly, as [`Self::BeginTxn`]'s is.
     Insert,
@@ -965,7 +974,7 @@ pub enum Builtin {
     /// **A tag the scrutinee does not carry is not an error** — it answers `false`
     /// everywhere, matching [`Self::VariantProject`]'s empty projection.
     ///
-    /// Minted after inference, so it carries no [`crate::ccl::infer::OperatorSchemes`]
+    /// Minted after inference, so it carries no `crate::ccl::infer::schemes::OperatorSchemes`
     /// scheme: its type `Union ⇒ Bool` is stamped on the node and the post-phase
     /// CHECK-mode `typecheck` trusts it (like [`Self::VariantProject`]).
     VariantIs(FieldKey),
@@ -977,7 +986,7 @@ pub enum Builtin {
     /// The codomain is empty when `𝑥` is outside `0..=u64::MAX`. The runtime operator faults
     /// in that case. The solver assumes `𝑥 == __elem` and the bounds of `UInt` for every result.
     ///
-    /// Monomorphic, so it carries no [`crate::ccl::infer::OperatorSchemes`] scheme: lowering
+    /// Monomorphic, so it carries no `crate::ccl::infer::schemes::OperatorSchemes` scheme: lowering
     /// stamps [`crate::ccl::ty::int_to_uint_type`] on the node.
     ///
     /// `IntToUInt` is a temporary feature supporting development of
@@ -1026,7 +1035,7 @@ pub enum Builtin {
 /// A constructor of a nominal type, as [`Builtin::CtorIs`] and [`Builtin::CtorPayload`] name
 /// it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct CtorRef {
+pub(crate) struct CtorRef {
     pub decl: std::rc::Rc<crate::ccl::nominal::NominalDecl>,
     pub ctor: SmolStr,
 }
@@ -1049,7 +1058,7 @@ impl Ord for CtorRef {
 impl CtorRef {
     /// The constructor's position in its declaration: the value of the constructor tag the
     /// refinement encoding gives a value it built.
-    pub fn index(&self) -> usize {
+    pub(crate) fn index(&self) -> usize {
         self.decl.ctor_index(&self.ctor).unwrap_or_else(|| {
             panic!(
                 "`{}` declares no constructor `{}`",
@@ -1067,7 +1076,7 @@ impl CtorRef {
 /// one evaluation is one reading, and two calls are two. Equality includes the site, so two
 /// calls are unequal terms (`src/ccl/design/ir.md`, "Readings").
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Reading {
+pub(crate) struct Reading {
     pub kind: ReadingKind,
     pub site: std::rc::Rc<crate::ccl::site::Site>,
 }
@@ -1075,7 +1084,7 @@ pub struct Reading {
 impl Reading {
     /// This reading reached through the call `call`, which inlining replaced by the body
     /// holding it.
-    pub fn through(&mut self, call: &crate::ccl::site::Site) {
+    pub(crate) fn through(&mut self, call: &crate::ccl::site::Site) {
         self.site = self.site.through(call);
     }
 }
@@ -1084,7 +1093,7 @@ impl Reading {
 /// (`docs/chl-spec.md`, "Inputs from outside the program"). The compiler supplies the function's
 /// body by its path (`docs/chl-spec.md`, "9.16 The std root").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum ReadingKind {
+pub(crate) enum ReadingKind {
     /// `std::time::clock()`: the runtime's clock, in nanoseconds since the Unix epoch.
     Clock,
     /// `std::random::next()`: a random `Int`.
@@ -1093,10 +1102,10 @@ pub enum ReadingKind {
 
 impl ReadingKind {
     /// Every kind of reading.
-    pub const ALL: [ReadingKind; 2] = [ReadingKind::Clock, ReadingKind::Random];
+    pub(crate) const ALL: [ReadingKind; 2] = [ReadingKind::Clock, ReadingKind::Random];
 
     /// The std module and the name of the `@Builtin` function whose body this reading is.
-    pub fn declared_at(self) -> (&'static str, &'static str) {
+    pub(crate) fn declared_at(self) -> (&'static str, &'static str) {
         match self {
             ReadingKind::Clock => ("std::time", "clock"),
             ReadingKind::Random => ("std::random", "next"),
@@ -1104,7 +1113,7 @@ impl ReadingKind {
     }
 
     /// The reading the `@Builtin` function `name` of the std module `module` takes, if any.
-    pub fn supplied_by(module: &str, name: &str) -> Option<ReadingKind> {
+    pub(crate) fn supplied_by(module: &str, name: &str) -> Option<ReadingKind> {
         Self::ALL
             .into_iter()
             .find(|k| k.declared_at() == (module, name))
@@ -1120,7 +1129,7 @@ impl fmt::Display for ReadingKind {
 
 /// A root cell's address ([`Builtin::CellAddress`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct CellAddress {
+pub(crate) struct CellAddress {
     /// The compiler-supplied `Ref` ([`crate::ccl::nominal::NominalDecl::reference`]).
     pub decl: std::rc::Rc<crate::ccl::nominal::NominalDecl>,
     /// The tag of the cell's declaration site, which the reference's address type carries.
@@ -1137,7 +1146,7 @@ impl Builtin {
     /// Stable, source-style display name for this built-in, used by
     /// [`crate::ccl::symbolic`] and the pretty-printer when rendering
     /// applied primitives.
-    pub fn name(&self) -> &'static str {
+    pub(crate) fn name(&self) -> &'static str {
         match self {
             Self::Id => "id",
             Self::Box => "box",
@@ -1195,7 +1204,7 @@ impl Builtin {
 
     /// Built-in name for a unary [`UnaryOpKind`].
     /// A `^` sibling takes its operator's: the refinement it states is on the node's type.
-    pub fn for_unaryop(op: UnaryOpKind) -> Self {
+    pub(crate) fn for_unaryop(op: UnaryOpKind) -> Self {
         match op.unrefined() {
             UnaryOpKind::Neg => Self::Neg,
             UnaryOpKind::Not | UnaryOpKind::NotRefined => Self::NotFn,
@@ -1203,7 +1212,7 @@ impl Builtin {
     }
 
     /// Built-in name for an [`AggregateKind`].
-    pub fn for_aggregate(kind: AggregateKind) -> Self {
+    pub(crate) fn for_aggregate(kind: AggregateKind) -> Self {
         match kind {
             AggregateKind::Sum => Self::Sum,
             AggregateKind::Max => Self::Max,
@@ -1220,7 +1229,7 @@ impl Builtin {
     /// `Aggregation` arms on it, and [`iterates_arg`](Self::iterates_arg) derives the
     /// aggregate half of the input-internalising group from it. A hand-maintained second
     /// list is what let `Sole` fall out of that group.
-    pub fn as_aggregate(&self) -> Option<AggregateKind> {
+    pub(crate) fn as_aggregate(&self) -> Option<AggregateKind> {
         Some(match self {
             Self::Sum => AggregateKind::Sum,
             Self::Max => AggregateKind::Max,
@@ -1262,7 +1271,7 @@ impl Builtin {
     /// neither iterating from arg nor providing its own iteration.
     ///
     /// Keep in sync with the corresponding arms in operator_conversion.rs.
-    pub fn iterates_arg(self) -> bool {
+    pub(crate) fn iterates_arg(self) -> bool {
         // Every aggregate folds a function-typed input to a scalar, so every aggregate
         // internalises its input. Deriving that half of the group from
         // [`as_aggregate`](Self::as_aggregate) keeps a newly added `AggregateKind` in it
@@ -1315,7 +1324,7 @@ pub enum ProjKey {
 impl ProjKey {
     /// The field a value's runtime record holds this component under: a record field's
     /// [`Label::runtime_key`], or `_i` for tuple position `i`.
-    pub fn runtime_key(&self) -> SmolStr {
+    pub(crate) fn runtime_key(&self) -> SmolStr {
         match self {
             ProjKey::Index(i) => smol_str::format_smolstr!("_{i}"),
             ProjKey::Field(label) => label.runtime_key(),
@@ -1346,7 +1355,7 @@ impl fmt::Display for ProjKey {
 /// Renders the paths of a [`TypedExprNode::Source`](crate::ccl::TypedExprNode::Source) as its
 /// second argument: a path is its keys joined by `.`, and the argument is the path itself for
 /// one path, or the list for several: `1`, `1.0`, `[0, 2]`.
-pub fn source_projection_label(paths: &[Vec<ProjKey>]) -> String {
+pub(crate) fn source_projection_label(paths: &[Vec<ProjKey>]) -> String {
     let path = |keys: &Vec<ProjKey>| {
         keys.iter()
             .map(ProjKey::to_string)

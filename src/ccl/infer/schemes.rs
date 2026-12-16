@@ -29,7 +29,7 @@ use super::product;
 /// whichever instance answers: `^-`'s result is `Subtractable`'s `Output` refined by
 /// `__elem == 𝑎 - 𝑏`, and `^<`'s is `Bool` refined by `__elem == (𝑎 < 𝑏)`.
 #[derive(Debug, Clone)]
-pub enum OperatorResult {
+pub(super) enum OperatorResult {
     /// An associated type of the required trait — `+`'s result is `Addable`'s
     /// `Output`.
     Associated(Assoc, Option<crate::ccl::RefinementTemplate>),
@@ -99,7 +99,7 @@ fn refinement_of_unary(op: UnaryOpKind) -> Option<crate::ccl::RefinementTemplate
 /// every other lattice dimension to agree. They state a
 /// [`Trait`](crate::ccl::infer::solver::traits::Trait) instead — see [`OpSignature`], which is
 /// what a lookup here returns.
-pub struct OperatorSchemes {
+pub(crate) struct OperatorSchemes {
     /// `Bool → Bool → Bool`.
     bool_logic: PolyScheme,
     /// `String → String → String`.
@@ -171,7 +171,7 @@ impl OperatorSchemes {
     /// Build the registry. Schemes are quantified at level 0; their
     /// internal fresh vars live at level 1 so `instantiate(0)` mints
     /// fresh copies at the active inference level.
-    pub fn new(solver: &mut Solver) -> Self {
+    pub(crate) fn new(solver: &mut Solver) -> Self {
         // Box: ∀δ ε. ((k: δ) ⤇ ε) ⇒ Σ (σ : [δ]). (k: σ) ⤇ ε — the sum over the one
         // candidate δ, the argument's *domain*. `δ` occurs among the candidates, which is
         // an *invariant* position, so the domain is pinned exactly rather than widened on

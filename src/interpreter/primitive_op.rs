@@ -20,7 +20,7 @@ use super::{ColumnValue, ColumnView, Tile, UnionArm, tuple_field};
 
 /// The empty column of `p`'s results: a column of its result's base type, or for an `Option` a
 /// union of the arms `none`, holding `Unit`, and `some`, holding the base type.
-pub fn primitive_result_column(p: Primitive) -> Tile {
+pub(crate) fn primitive_result_column(p: Primitive) -> Tile {
     match p.signature().result {
         ResultType::Base(t) => base_column(t),
         ResultType::Option(t) => Tile::Union(TagMap::from_arms(vec![
@@ -130,7 +130,7 @@ fn extend_options<T>(
 ///
 /// Only co-present rows combine, as for a binary operation (`apply_binop_views`): the result has
 /// one row per row of the operands' common prefix.
-pub fn apply_primitive_views(p: Primitive, operands: &[ColumnView<'_>], out: &mut Tile) {
+pub(crate) fn apply_primitive_views(p: Primitive, operands: &[ColumnView<'_>], out: &mut Tile) {
     macro_rules! input {
         (String, $arg:ident) => {
             strings($arg).map(SmolStr::as_str)
@@ -201,7 +201,7 @@ pub fn apply_primitive_views(p: Primitive, operands: &[ColumnView<'_>], out: &mu
 /// Apply `p` to the column of its argument, into a newly allocated column of its result type: the
 /// argument itself for one parameter, and the record column of the tuple of the arguments for
 /// several.
-pub fn apply_primitive_column(p: Primitive, argument: &Tile) -> Tile {
+pub(crate) fn apply_primitive_column(p: Primitive, argument: &Tile) -> Tile {
     let columns: Vec<&Tile> = match (p.arity(), argument) {
         (1, column) => vec![column],
         (n, Tile::Record { fields, .. }) => (0..n)

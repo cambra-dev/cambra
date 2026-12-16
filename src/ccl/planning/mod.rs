@@ -146,7 +146,11 @@ pub(crate) use predicates::fn_of_bare_predicate;
 /// no filter materializes ([`per_group_filter::reject_unmaterialized_narrowings`]).
 ///
 /// Every term planning builds is checked in `mode`, the mode of the check `expr` answers to.
-pub fn run(expr: Expr, instances: &Rc<InstanceTable>, mode: CheckMode) -> Result<Expr, String> {
+pub(crate) fn run(
+    expr: Expr,
+    instances: &Rc<InstanceTable>,
+    mode: CheckMode,
+) -> Result<Expr, String> {
     // Planning compiles the predicates it reaches by eliminating their lambdas, so one memo
     // serves every binder conversion of a predicate shared across sites.
     let mut expr = crate::ccl::subst::with_conversion_memo(|| {

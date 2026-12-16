@@ -55,7 +55,7 @@ use crate::ccl::{
 /// `holes` is lowering's [`Type::SharedHole`] mint, shared so the domain
 /// equation an unfiltered comprehension states cannot collide with one lowering
 /// already spelled on the same tree.
-pub fn run(mut expr: Expr, holes: &mut SharedHoleMint) -> Expr {
+pub(crate) fn run(mut expr: Expr, holes: &mut SharedHoleMint) -> Expr {
     Rewrite {
         holes,
         // The phase reaches every occurrence of every predicate it rebuilds —
@@ -200,7 +200,7 @@ fn index_loop(e: &mut Expr) {
 /// Asked by [`crate::ccl::anf`], which runs before this phase and so has to
 /// decide whether a comprehension needs naming in an operand position from the
 /// shape it will take. Stated here, beside [`encode`], which is what decides it.
-pub fn encodes_to_lambda(generators: &[Generator]) -> bool {
+pub(crate) fn encodes_to_lambda(generators: &[Generator]) -> bool {
     generators.iter().all(|g| g.guards.is_empty())
 }
 

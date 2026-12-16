@@ -156,7 +156,7 @@ pub(super) struct CheckCtx {
 /// [`crate::ccl::erase_refinements`] keeps refinements on data function domains only, so from
 /// that phase on a node's recorded type no longer carries the refinement its rule derives.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum CheckMode {
+pub(crate) enum CheckMode {
     /// Every refinement, under [`Derivation::PostPass`]: the tree's types carry every
     /// refinement their rules derive.
     Full,
@@ -1588,7 +1588,7 @@ fn check_slot_predicates(expr: &Expr, ctx: &mut CheckCtx) {
     }
     fn in_type_go(ty: &Type, ctx: &mut CheckCtx) {
         if let Type::Refinement(base, refinements) = ty {
-            for r in refinements {
+            for r in refinements.iter() {
                 if !ctx.checked_predicates.insert(Rc::as_ptr(&r.predicate)) {
                     continue;
                 }

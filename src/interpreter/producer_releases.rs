@@ -124,10 +124,10 @@ impl ReleaseRecords {
 
 /// A source reader's registration, retired without acquiring the source's data lock.
 /// Its callback must only touch independent release bookkeeping.
-pub struct SourceReaderRetirement(Option<Box<dyn FnOnce() + Send + Sync>>);
+pub(crate) struct SourceReaderRetirement(Option<Box<dyn FnOnce() + Send + Sync>>);
 
 impl SourceReaderRetirement {
-    pub fn new(retire: impl FnOnce() + Send + Sync + 'static) -> Self {
+    pub(crate) fn new(retire: impl FnOnce() + Send + Sync + 'static) -> Self {
         Self(Some(Box::new(retire)))
     }
 }

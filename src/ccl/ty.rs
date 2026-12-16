@@ -26,7 +26,7 @@ use crate::ccl::{
 /// would split one channel into two atoms — every `PartialEq`/`Ord`/`Hash`
 /// here says "equal".
 #[derive(Debug, Clone, Copy)]
-pub struct ChanLevel(pub crate::ccl::Level);
+pub(crate) struct ChanLevel(pub crate::ccl::Level);
 
 impl PartialEq for ChanLevel {
     fn eq(&self, _: &Self) -> bool {
@@ -103,11 +103,11 @@ impl fmt::Display for FieldKey {
 /// structure, so named and positional sums share one representation — mirroring
 /// [`Type::Variant`], which already keys on [`FieldKey`] for both.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct TagMap<T>(Vec<(FieldKey, T)>);
+pub(crate) struct TagMap<T>(Vec<(FieldKey, T)>);
 
 impl<T> TagMap<T> {
     /// An empty map — a sum with no arms.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         TagMap(Vec::new())
     }
 
@@ -116,7 +116,7 @@ impl<T> TagMap<T> {
     /// The `a ++ b` / union-of-restricts case, where a tag *is* its position, so
     /// this is the one place a positional vector legitimately becomes a `TagMap`.
     /// `Index` keys sort numerically, so the canonical order matches the input.
-    pub fn from_positional(arms: Vec<T>) -> Self {
+    pub(crate) fn from_positional(arms: Vec<T>) -> Self {
         TagMap(
             arms.into_iter()
                 .enumerate()
@@ -126,7 +126,7 @@ impl<T> TagMap<T> {
     }
 
     /// The arms in canonical order, dropping their tags.
-    pub fn into_values(self) -> Vec<T> {
+    pub(crate) fn into_values(self) -> Vec<T> {
         self.0.into_iter().map(|(_, v)| v).collect()
     }
 
@@ -136,7 +136,7 @@ impl<T> TagMap<T> {
     /// If a key repeats — an arm set with a duplicate tag has no meaning (which of
     /// the two would a value with that tag belong to?). Checked in every build: one
     /// pass over the vector the line above just sorted.
-    pub fn from_arms(mut arms: Vec<(FieldKey, T)>) -> Self {
+    pub(crate) fn from_arms(mut arms: Vec<(FieldKey, T)>) -> Self {
         arms.sort_by(|(a, _), (b, _)| a.cmp(b));
         assert!(
             arms.windows(2).all(|w| w[0].0 != w[1].0),
@@ -150,12 +150,12 @@ impl<T> TagMap<T> {
     /// `None` is the width-subtyping case and is not an error: a producer of
     /// fewer tags is a subtype, so a consumer asking for a tag it handles but the
     /// producer never emits gets nothing, which is correct.
-    pub fn get(&self, key: &FieldKey) -> Option<&T> {
+    pub(crate) fn get(&self, key: &FieldKey) -> Option<&T> {
         self.position(key).map(|i| &self.0[i].1)
     }
 
     /// Mutable access to the arm for `key`.
-    pub fn get_mut(&mut self, key: &FieldKey) -> Option<&mut T> {
+    pub(crate) fn get_mut(&mut self, key: &FieldKey) -> Option<&mut T> {
         self.position(key).map(|i| &mut self.0[i].1)
     }
 
@@ -164,7 +164,11 @@ impl<T> TagMap<T> {
     /// The "widen by one tag" operation: merging two sums keyed on different tag
     /// sets grows the result to their union, so a missing arm is created rather
     /// than being an error.
-    pub fn get_or_insert_with(&mut self, key: FieldKey, default: impl FnOnce() -> T) -> &mut T {
+    pub(crate) fn get_or_insert_with(
+        &mut self,
+        key: FieldKey,
+        default: impl FnOnce() -> T,
+    ) -> &mut T {
         let i = match self.0.binary_search_by(|(k, _)| k.cmp(&key)) {
             Ok(i) => i,
             Err(i) => {
@@ -180,42 +184,37 @@ impl<T> TagMap<T> {
     /// Positions are only meaningful *within this map*; never compare one against
     /// a position taken from a different sum (that is the renumbering hazard the
     /// keying exists to remove).
-    pub fn position(&self, key: &FieldKey) -> Option<usize> {
+    pub(crate) fn position(&self, key: &FieldKey) -> Option<usize> {
         self.0.binary_search_by(|(k, _)| k.cmp(key)).ok()
     }
 
     /// Number of arms.
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.0.len()
     }
 
-    /// Whether this sum has no arms.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     /// Arms in canonical order.
-    pub fn iter(&self) -> impl Iterator<Item = (&FieldKey, &T)> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&FieldKey, &T)> {
         self.0.iter().map(|(k, v)| (k, v))
     }
 
     /// Mutable arms in canonical order.
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&FieldKey, &mut T)> {
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (&FieldKey, &mut T)> {
         self.0.iter_mut().map(|(k, v)| (&*k, v))
     }
 
     /// The tags, in canonical order.
-    pub fn keys(&self) -> impl Iterator<Item = &FieldKey> {
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &FieldKey> {
         self.0.iter().map(|(k, _)| k)
     }
 
     /// The arms, in canonical order.
-    pub fn values(&self) -> impl Iterator<Item = &T> {
+    pub(crate) fn values(&self) -> impl Iterator<Item = &T> {
         self.0.iter().map(|(_, v)| v)
     }
 
     /// Rebuild with each arm mapped, preserving tags (and so canonical order).
-    pub fn map<U>(&self, mut f: impl FnMut(&FieldKey, &T) -> U) -> TagMap<U> {
+    pub(crate) fn map<U>(&self, mut f: impl FnMut(&FieldKey, &T) -> U) -> TagMap<U> {
         TagMap(self.0.iter().map(|(k, v)| (k.clone(), f(k, v))).collect())
     }
 }
@@ -287,7 +286,7 @@ pub enum Openness {
 
 impl Openness {
     /// Whether a subtype may carry tags this arm set does not list.
-    pub fn permits_extra_tags(self) -> bool {
+    pub(crate) fn permits_extra_tags(self) -> bool {
         matches!(self, Openness::Open)
     }
 }
@@ -374,7 +373,7 @@ fn acting_on_kind(
 impl FunKind {
     /// The Σ binders this kind carries — empty for everything but a sum-carrying
     /// [`FunKind::Data`]. Outermost first.
-    pub fn witnesses(&self) -> &[Witness] {
+    pub(crate) fn witnesses(&self) -> &[Witness] {
         match self {
             FunKind::Data(Some(ws)) => ws,
             _ => &[],
@@ -386,7 +385,7 @@ impl FunKind {
     /// A variable has binder IDs once its arity is known, but its candidate kinds still
     /// depend on the bound graph. Use `binder_ids` for correspondence and this query for
     /// the stated kind premise. See `src/ccl/design/type-inference.md`, "The Σ rule".
-    pub fn sum_binders(&self) -> Option<Rc<Vec<Witness>>> {
+    pub(crate) fn sum_binders(&self) -> Option<Rc<Vec<Witness>>> {
         match self {
             FunKind::Data(Some(ws)) if !ws.is_empty() => Some(Rc::clone(ws)),
             _ => None,
@@ -405,7 +404,7 @@ impl FunKind {
     /// reference from one to the other is the substitution the relating edge draws, which is
     /// what makes a reference correct across a change of context without every context
     /// having to agree on a name.
-    pub fn named_binders(&self) -> Vec<Witness> {
+    pub(crate) fn named_binders(&self) -> Vec<Witness> {
         match self {
             FunKind::Var(_) => Vec::new(),
             other => other.witnesses().to_vec(),
@@ -414,7 +413,7 @@ impl FunKind {
 
     /// The identities of the binders a function of this kind is over, one per position —
     /// available whether or not the kind states what they range over.
-    pub fn binder_ids(&self, solver: &mut Solver) -> Vec<WitnessId> {
+    pub(crate) fn binder_ids(&self, solver: &mut Solver) -> Vec<WitnessId> {
         match self {
             FunKind::Var(v) => v.binder_ids(solver),
             other => other.witnesses().iter().map(|w| *w.id()).collect(),
@@ -433,7 +432,7 @@ impl FunKind {
     /// The display arrow for this kind: `⇒` for compute, `⤇` for data. A variable
     /// renders by its pin, so a consumer function reads as the collection it is; an
     /// unpinned one renders `⇒`.
-    pub fn arrow(&self, solver: &Solver) -> &'static str {
+    pub(crate) fn arrow(&self, solver: &Solver) -> &'static str {
         match self {
             FunKind::Compute => "⇒",
             FunKind::Data(..) => "⤇",
@@ -451,7 +450,7 @@ impl FunKind {
     /// A concrete kind is its own answer; a variable's is what its component was pinned to.
     /// There is no second encoding of these states, so no phase can lose a distinction an
     /// earlier one made by translating between two spellings of the lattice.
-    pub fn resolved_in(&self, vars: &dyn Vars) -> KindPin {
+    pub(crate) fn resolved_in(&self, vars: &dyn Vars) -> KindPin {
         match self {
             FunKind::Compute => KindPin::Compute,
             FunKind::Data(None) => KindPin::Plain,
@@ -462,7 +461,7 @@ impl FunKind {
 
     /// [`Self::resolved_in`] outside every typing run, through
     /// [`Closed`](crate::ccl::infer::solver::Closed).
-    pub fn resolved(&self) -> KindPin {
+    pub(crate) fn resolved(&self) -> KindPin {
         self.resolved_in(&Closed::default())
     }
 
@@ -471,18 +470,18 @@ impl FunKind {
     /// collection's keys, which have no join, so it is kept rather than dropped
     /// ([`crate::ccl::subst::Mapping::Join`]). A kind nothing has settled counts, so an
     /// undecided domain is reported rather than widened.
-    pub fn has_data_domain(&self, vars: &dyn Vars) -> bool {
+    pub(crate) fn has_data_domain(&self, vars: &dyn Vars) -> bool {
         !matches!(self.resolved_in(vars), KindPin::Compute)
     }
 
     /// How many binders a function of this kind is over, where anything has said.
-    pub fn arity(&self, vars: &dyn Vars) -> Option<usize> {
+    pub(crate) fn arity(&self, vars: &dyn Vars) -> Option<usize> {
         self.resolved_in(vars).arity()
     }
 
     /// A fresh inferred kind (a new [`FunKindVar`] with empty bounds), owned by `solver`, for
     /// a function standing at `level`.
-    pub fn fresh_var(
+    pub(crate) fn fresh_var(
         solver: &mut Solver,
         level: crate::ccl::infer_var::Level,
         telescope: &crate::ccl::infer_var::Telescope,
@@ -494,13 +493,13 @@ impl FunKind {
     /// the slot but a collection by construction (`src/ccl/design/type-inference.md`,
     /// "Consuming a sum: pinning the consumer's kind"). The kind equation relates it to
     /// a plain collection and to a sum alike; a compute function flowing in is the conflict.
-    pub fn fresh_data() -> FunKind {
+    pub(crate) fn fresh_data() -> FunKind {
         FunKind::Var(FunKindVar::unowned_data(false))
     }
 
     /// [`fresh_data`](Self::fresh_data) for a function an annotation's normalization mints at
     /// `level`.
-    pub fn fresh_data_at(
+    pub(crate) fn fresh_data_at(
         solver: &mut Solver,
         level: crate::ccl::infer_var::Level,
         telescope: &crate::ccl::infer_var::Telescope,
@@ -517,7 +516,7 @@ impl FunKind {
     /// use of a type alias or a trait's signature clones, so the variable is a marker:
     /// normalization replaces it with a fresh data funkind at each occurrence, and nothing
     /// relates two occurrences through it.
-    pub fn data_hole() -> FunKind {
+    pub(crate) fn data_hole() -> FunKind {
         FunKind::Var(FunKindVar::unowned_data(true))
     }
 }
@@ -557,7 +556,7 @@ fn kind_var_owners(solver: &Solver) -> std::collections::HashMap<u32, Vec<String
 ///
 /// Debug-only: nothing outside a diagnostic consults it.
 #[cfg(debug_assertions)]
-pub fn dump_kind_vars(solver: &Solver) -> String {
+pub(crate) fn dump_kind_vars(solver: &Solver) -> String {
     solver
         .funkind_vars()
         .iter()
@@ -613,7 +612,7 @@ impl KindPin {
     /// variable's pin independent of the order the pins arrive in: every reader
     /// folds the same set and no fold step reads a value a later step can
     /// change.
-    pub fn join(self, other: KindPin) -> KindPin {
+    pub(crate) fn join(self, other: KindPin) -> KindPin {
         use KindPin::{Compute, Conflict, Data, Plain, Sum, Unpinned};
         match (self, other) {
             (Unpinned, p) | (p, Unpinned) => p,
@@ -638,7 +637,7 @@ impl KindPin {
     }
 
     /// Whether this pin admits only data — a collection, in either spelling.
-    pub fn is_data(&self) -> bool {
+    pub(crate) fn is_data(&self) -> bool {
         matches!(self, KindPin::Data | KindPin::Plain | KindPin::Sum(_))
     }
 
@@ -647,7 +646,7 @@ impl KindPin {
     /// **A plain collection binds nothing, and that is an answer.** `Plain` is one of the
     /// three settled points, so its arity is zero rather than unknown. `Data` is the genuine
     /// absence: data with plain-vs-sum still open.
-    pub fn arity(&self) -> Option<usize> {
+    pub(crate) fn arity(&self) -> Option<usize> {
         match self {
             KindPin::Sum(n) => Some(*n),
             KindPin::Plain => Some(0),
@@ -759,7 +758,7 @@ impl FunKindVarFixed {
 
 /// What a run has recorded on a [`FunKindVar`].
 #[derive(Default)]
-pub struct FunKindState {
+pub(crate) struct FunKindState {
     bounds: FunKindBounds,
     /// [`FunKindVar::component`]'s answer, at the funkind revision it was computed at. Weak
     /// references, so a kind does not keep its relations alive through the cache.
@@ -798,7 +797,7 @@ impl FunKindState {
 /// substitution ([`FunKindVar::binder_position`]). A copy is in no class with its original: a
 /// pin the definition acquires later must not reach the instantiation.
 #[derive(Default)]
-pub struct PinClasses {
+pub(crate) struct PinClasses {
     /// Each variable's node, made where the run first records on the variable.
     index: std::collections::HashMap<FunKindVarId, usize>,
     /// Each node's parent, the node itself at a class's root.
@@ -956,7 +955,7 @@ impl FunKindVar {
     /// Mint a proxy of `original` at `level`: a fresh funkind variable in `original`'s
     /// telescope that binds `original`'s binders ([`FunKindVarFixed::binders_of`]). The caller
     /// relates the two by the edges the extrusion's polarity draws.
-    pub fn proxy(
+    pub(crate) fn proxy(
         solver: &mut Solver,
         level: crate::ccl::infer_var::Level,
         original: &Rc<FunKindVar>,
@@ -1024,7 +1023,7 @@ impl FunKindVar {
     }
 
     /// Record `k` below (or above) this variable, with no substitution between the two.
-    pub fn record(&self, solver: &mut Solver, k: FunKind, lower: bool) {
+    pub(crate) fn record(&self, solver: &mut Solver, k: FunKind, lower: bool) {
         self.record_under(solver, k, lower, crate::ccl::subst::Subst::id());
     }
 
@@ -1034,7 +1033,7 @@ impl FunKindVar {
     /// (`Bound::render_subst`). A sum's candidates read across the edge are read under it, as
     /// the bound's content is ([`Self::lower_edges`]). Deduplicated by the point it denotes
     /// and the substitution, so one edge drawn twice records once.
-    pub fn record_under(
+    pub(crate) fn record_under(
         &self,
         solver: &mut Solver,
         k: FunKind,
@@ -1083,19 +1082,19 @@ impl FunKindVar {
     /// rather than bounding it, and which side the fact arrived on says nothing. So the answer
     /// is what the kind's pin class says ([`PinClasses`]), and what construction said of a kind
     /// the run has recorded nothing on.
-    pub fn resolved_in(&self, vars: &dyn Vars) -> KindPin {
+    pub(crate) fn resolved_in(&self, vars: &dyn Vars) -> KindPin {
         vars.class_pin(self)
             .unwrap_or_else(|| self.fixed.minted.clone())
     }
 
     /// [`Self::resolved_in`] outside every typing run, through
     /// [`Closed`](crate::ccl::infer::solver::Closed).
-    pub fn resolved(&self) -> KindPin {
+    pub(crate) fn resolved(&self) -> KindPin {
         self.resolved_in(&Closed::default())
     }
 
     /// How many binders this kind's function is over, where anything has said.
-    pub fn arity(&self, vars: &dyn Vars) -> Option<usize> {
+    pub(crate) fn arity(&self, vars: &dyn Vars) -> Option<usize> {
         self.resolved_in(vars).arity()
     }
 
@@ -1106,7 +1105,7 @@ impl FunKindVar {
     /// its position, which is `CompactTypeKind::merge`'s question and not the kind graph's
     /// (`var_binder_kind` in `crate::ccl::infer::solver::compact`). A second answer derived
     /// here is a second answer, and the two differ by whatever each walk did instead.
-    pub fn binder_ids(&self, vars: &mut dyn Vars) -> Vec<WitnessId> {
+    pub(crate) fn binder_ids(&self, vars: &mut dyn Vars) -> Vec<WitnessId> {
         let Some(arity) = self.arity(vars) else {
             return Vec::new();
         };
@@ -1124,13 +1123,13 @@ impl FunKindVar {
     }
 
     /// Whether this is an annotation's funkind hole ([`FunKind::data_hole`]).
-    pub fn is_hole(&self) -> bool {
+    pub(crate) fn is_hole(&self) -> bool {
         self.fixed.hole
     }
 
     /// The name of this funkind's binder at `position`, minted now whatever its arity
     /// turns out to be. A position past the arity is never bound.
-    pub fn binder_id_at(&self, vars: &mut dyn Vars, position: usize) -> WitnessId {
+    pub(crate) fn binder_id_at(&self, vars: &mut dyn Vars, position: usize) -> WitnessId {
         let owner = self.names_owner();
         if owner.bounds(vars).settled.len() <= position {
             vars.solver_mut()
@@ -1141,7 +1140,7 @@ impl FunKindVar {
     }
 
     /// Every binder name minted so far, arity known or not.
-    pub fn named_binder_ids(&self, vars: &dyn Vars) -> Vec<WitnessId> {
+    pub(crate) fn named_binder_ids(&self, vars: &dyn Vars) -> Vec<WitnessId> {
         self.names_owner()
             .bounds(vars)
             .settled
@@ -1153,7 +1152,7 @@ impl FunKindVar {
 
     /// Stamp this kind **data** — a collection whatever slot it turns out to have. The one
     /// fact that is not an edge, because no `FunKind` spells it.
-    pub fn stamp_data(&self, solver: &mut Solver) {
+    pub(crate) fn stamp_data(&self, solver: &mut Solver) {
         solver.funkind_state_mut(self).bounds.stamped = KindPin::Data;
         let classes = solver.pin_classes_mut();
         let node = classes.node(self);
@@ -1161,7 +1160,8 @@ impl FunKindVar {
     }
 
     /// A one-line rendering of everything recorded, for tracing.
-    pub fn debug_dump(&self, solver: &Solver) -> String {
+    #[cfg(debug_assertions)]
+    pub(crate) fn debug_dump(&self, solver: &Solver) -> String {
         let b = self.bounds(solver);
         let stamped = self.stamped(solver);
         let lower: Vec<FunKind> = b.lower.iter().map(|(k, _)| k.clone()).collect();
@@ -1205,7 +1205,7 @@ impl FunKindVar {
 
     /// The kinds recorded **below** this variable, for a reader deriving the correspondences
     /// between its binders and theirs.
-    pub fn lower(&self, solver: &Solver) -> Vec<FunKind> {
+    pub(crate) fn lower(&self, solver: &Solver) -> Vec<FunKind> {
         self.bounds(solver)
             .lower
             .iter()
@@ -1214,7 +1214,7 @@ impl FunKindVar {
     }
 
     /// The kinds recorded **above** this one.
-    pub fn upper(&self, solver: &Solver) -> Vec<FunKind> {
+    pub(crate) fn upper(&self, solver: &Solver) -> Vec<FunKind> {
         self.bounds(solver)
             .upper
             .iter()
@@ -1224,12 +1224,12 @@ impl FunKindVar {
 
     /// [`Self::lower`] with each edge's substitution ([`Self::record_under`]), for a reader of
     /// what a kind below states — a sum's candidates — which is read under it.
-    pub fn lower_edges(&self, solver: &Solver) -> Vec<(FunKind, crate::ccl::subst::Subst)> {
+    pub(crate) fn lower_edges(&self, solver: &Solver) -> Vec<(FunKind, crate::ccl::subst::Subst)> {
         self.bounds(solver).lower.clone()
     }
 
     /// [`Self::upper`] with each edge's substitution.
-    pub fn upper_edges(&self, solver: &Solver) -> Vec<(FunKind, crate::ccl::subst::Subst)> {
+    pub(crate) fn upper_edges(&self, solver: &Solver) -> Vec<(FunKind, crate::ccl::subst::Subst)> {
         self.bounds(solver).upper.clone()
     }
 
@@ -1271,7 +1271,7 @@ impl FunKindVar {
 
     /// Record that this kind is a copy of `original` — see
     /// [`instantiated_from`](FunKindBounds::instantiated_from).
-    pub fn copied_from(&self, solver: &mut Solver, original: &Rc<FunKindVar>) {
+    pub(crate) fn copied_from(&self, solver: &mut Solver, original: &Rc<FunKindVar>) {
         if self
             .bounds(solver)
             .instantiated_from
@@ -1284,21 +1284,21 @@ impl FunKindVar {
     }
 
     /// What this kind is a copy of, where it is one.
-    pub fn instantiated_from(&self, vars: &dyn Vars) -> Option<Rc<FunKindVar>> {
+    pub(crate) fn instantiated_from(&self, vars: &dyn Vars) -> Option<Rc<FunKindVar>> {
         self.bounds(vars).instantiated_from.clone()
     }
 
     /// Whether a part of a function of this kind can name `w`: one of the kind's own binders,
     /// or of a sum related to it by a kind edge, whose occurrences arrive spelled in that sum's
     /// binder before the correspondence renames them.
-    pub fn may_bind(&self, solver: &Solver, w: &WitnessId) -> bool {
+    pub(crate) fn may_bind(&self, solver: &Solver, w: &WitnessId) -> bool {
         self.binder_position(solver, w).is_some()
     }
 
     /// Which of this kind's binders `w` is, where a part of a function of this kind can name
     /// it ([`Self::may_bind`]): its position in the sum binding it, since binders correspond
     /// by position across a kind edge.
-    pub fn binder_position(&self, vars: &dyn Vars, w: &WitnessId) -> Option<usize> {
+    pub(crate) fn binder_position(&self, vars: &dyn Vars, w: &WitnessId) -> Option<usize> {
         let now = vars.funkind_names_revision();
         if let Some(positions) = vars.funkind_state(self).binder_positions_at.at(&now) {
             return positions.get(w).copied();
@@ -1390,12 +1390,12 @@ impl FunKindVar {
     }
 
     /// Whether `other` is in this kind's [`component`](Self::component).
-    pub fn same_component(self: &Rc<Self>, vars: &dyn Vars, other: &Rc<FunKindVar>) -> bool {
+    pub(crate) fn same_component(self: &Rc<Self>, vars: &dyn Vars, other: &Rc<FunKindVar>) -> bool {
         self.uid == other.uid || self.component(vars).ids.contains(&other.uid)
     }
 
     /// Every binder name minted so far by a kind in this one's [`component`](Self::component).
-    pub fn component_binder_ids(self: &Rc<Self>, solver: &Solver) -> Vec<WitnessId> {
+    pub(crate) fn component_binder_ids(self: &Rc<Self>, solver: &Solver) -> Vec<WitnessId> {
         let component = self.component(solver);
         let now = solver.funkind_names_revision();
         if let Some(ids) = component.binders_at.at(&now) {
@@ -1413,7 +1413,7 @@ impl FunKindVar {
 
     /// What this kind was stamped at construction or since — the one fact no edge spells
     /// ([`stamp_data`](Self::stamp_data)).
-    pub fn stamped(&self, solver: &Solver) -> KindPin {
+    pub(crate) fn stamped(&self, solver: &Solver) -> KindPin {
         self.fixed
             .minted
             .clone()
@@ -1439,12 +1439,6 @@ fn same_fun_kind(solver: &Solver, a: &FunKind, b: &FunKind) -> bool {
     }
 }
 
-/// Reset the kind-variable counter to zero (test-only, for predictable output).
-#[cfg(test)]
-pub fn reset_fun_kind_var_counter() {
-    FUN_KIND_VAR_COUNTER.store(0, Ordering::Relaxed);
-}
-
 /// The [`Type::SharedHole`] id mint: one counter, so two positions carrying the
 /// same id are two positions one desugaring held to one type.
 ///
@@ -1453,7 +1447,7 @@ pub fn reset_fun_kind_var_counter() {
 /// the same tree, so a second counter would spell one relation with an id the
 /// other had already spent on a different one.
 #[derive(Debug, Default, Clone)]
-pub struct SharedHoleMint {
+pub(crate) struct SharedHoleMint {
     next: u32,
 }
 
@@ -1464,7 +1458,7 @@ impl SharedHoleMint {
     /// every position that relation covers: inference normalizes equal ids to
     /// one variable, so two positions carrying the same id are held to the same
     /// type.
-    pub fn fresh(&mut self) -> Type {
+    pub(crate) fn fresh(&mut self) -> Type {
         let id = self.next;
         self.next += 1;
         Type::SharedHole(id)
@@ -1486,30 +1480,30 @@ pub struct SourceName {
 
 impl SourceName {
     /// The source `name`, spelled `spelling` in the program.
-    pub fn spelled(name: impl Into<String>, spelling: impl Into<SmolStr>) -> Self {
+    pub(crate) fn spelled(name: impl Into<String>, spelling: impl Into<SmolStr>) -> Self {
         Self {
             name: name.into(),
             spelling: Some(spelling.into()),
         }
     }
 
-    pub fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         &self.name
     }
 
     /// How the program writes the type, where a declaration names it.
-    pub fn spelling(&self) -> Option<&str> {
+    pub(crate) fn spelling(&self) -> Option<&str> {
         self.spelling.as_deref()
     }
 
     /// Preserve the written alias a type reference uses, independently of its source identity.
-    pub fn set_spelling(&mut self, spelling: impl Into<SmolStr>) {
+    pub(crate) fn set_spelling(&mut self, spelling: impl Into<SmolStr>) {
         self.spelling = Some(spelling.into());
     }
 
     /// The source renamed to `name`, reached through the run `run`, which qualifies the
     /// spelling; the root reaches it through none.
-    pub fn renamed(&mut self, name: &str, run: Option<&str>) {
+    pub(crate) fn renamed(&mut self, name: &str, run: Option<&str>) {
         self.name = name.to_string();
         if let (Some(spelling), Some(run)) = (&mut self.spelling, run) {
             *spelling = format!("{run}::{spelling}").into();
@@ -1601,7 +1595,7 @@ impl FunBinder {
     /// [`Whole`](Self::Whole), any other count a [`Parameters`](Self::Parameters) list. Lowering
     /// stamps a `def`'s clauses with it and inference types the lambda under it, so the keys
     /// the clauses close resolve only while the two agree.
-    pub fn of_parameters<'a>(names: impl IntoIterator<Item = &'a crate::ccl::Name>) -> Self {
+    pub(crate) fn of_parameters<'a>(names: impl IntoIterator<Item = &'a crate::ccl::Name>) -> Self {
         let mut names: Vec<&crate::ccl::Name> = names.into_iter().collect();
         match names.as_slice() {
             [name] => Self::Whole((*name).clone()),
@@ -1618,13 +1612,13 @@ impl FunBinder {
     }
 
     /// Whether the binder names nothing.
-    pub fn is_none(&self) -> bool {
+    pub(crate) fn is_none(&self) -> bool {
         matches!(self, FunBinder::None)
     }
 
     /// The length of the parameter list a [`FunBinder::Parameters`] binds, and `None` for a
     /// binder of one parameter: two function types relate only when these agree.
-    pub fn parameter_count(&self) -> Option<usize> {
+    pub(crate) fn parameter_count(&self) -> Option<usize> {
         match self {
             FunBinder::Parameters(ps) => Some(ps.len()),
             _ => None,
@@ -1668,7 +1662,7 @@ impl FunBinder {
     }
 
     /// The names a [`FunBinder::Parameters`] gives its parameters.
-    pub fn parameters(&self) -> Option<&[Option<crate::ccl::Name>]> {
+    pub(crate) fn parameters(&self) -> Option<&[Option<crate::ccl::Name>]> {
         match self {
             FunBinder::Parameters(ps) => Some(ps),
             _ => None,
@@ -1677,7 +1671,7 @@ impl FunBinder {
 
     /// The binder of a function whose codomain reads none of its input: none at all, except
     /// that a parameter list keeps its length, which is part of the type.
-    pub fn unread(&self) -> FunBinder {
+    pub(crate) fn unread(&self) -> FunBinder {
         match self {
             FunBinder::Parameters(ps) => FunBinder::Parameters(vec![None; ps.len()]),
             _ => FunBinder::None,
@@ -1685,7 +1679,10 @@ impl FunBinder {
     }
 
     /// `self` with each name `rename` gives, the shape kept.
-    pub fn map_names(&self, mut rename: impl FnMut(&crate::ccl::Name) -> crate::ccl::Name) -> Self {
+    pub(crate) fn map_names(
+        &self,
+        mut rename: impl FnMut(&crate::ccl::Name) -> crate::ccl::Name,
+    ) -> Self {
         match self {
             FunBinder::None => FunBinder::None,
             FunBinder::Whole(n) => FunBinder::Whole(rename(n)),
@@ -1696,7 +1693,7 @@ impl FunBinder {
     }
 
     /// Every name the binder binds.
-    pub fn names(&self) -> impl Iterator<Item = &crate::ccl::Name> {
+    pub(crate) fn names(&self) -> impl Iterator<Item = &crate::ccl::Name> {
         let (whole, components): (Option<&crate::ccl::Name>, &[Option<crate::ccl::Name>]) =
             match self {
                 FunBinder::None => (None, &[]),
@@ -1708,7 +1705,7 @@ impl FunBinder {
 
     /// The binder as a debug rendering writes it: `x` for a whole binder, `(a, _)` for a
     /// parameter list naming some parameter, nothing for none.
-    pub fn spelled(&self) -> Option<String> {
+    pub(crate) fn spelled(&self) -> Option<String> {
         match self {
             FunBinder::None => None,
             FunBinder::Whole(n) => Some(n.to_string()),
@@ -1726,7 +1723,7 @@ impl FunBinder {
     }
 
     /// Whether the binder binds `name`.
-    pub fn binds(&self, name: &crate::ccl::Name) -> bool {
+    pub(crate) fn binds(&self, name: &crate::ccl::Name) -> bool {
         self.names().any(|n| n == name)
     }
 }
@@ -2175,13 +2172,13 @@ pub struct TypeParam {
 
 impl TypeParam {
     /// A declared parameter: what lowering writes for `T` in `forall (T) V`.
-    pub fn declared(spelling: impl Into<SmolStr>) -> Rc<TypeParam> {
+    pub(crate) fn declared(spelling: impl Into<SmolStr>) -> Rc<TypeParam> {
         TypeParam::declared_except(spelling, Default::default(), None)
     }
 
     /// A declared parameter lowering makes for a `_` in a written bound: `spelling` names it in
     /// diagnostics, and no source writes it.
-    pub fn bound_hole(spelling: impl Into<SmolStr>) -> Rc<TypeParam> {
+    pub(crate) fn bound_hole(spelling: impl Into<SmolStr>) -> Rc<TypeParam> {
         let mut param = TypeParam::declared(spelling);
         Rc::get_mut(&mut param)
             .expect("a parameter just made has one owner")
@@ -2192,7 +2189,7 @@ impl TypeParam {
     /// An anonymous parameter, which lowering introduces for an omitted nominal argument
     /// (`src/ccl/design/nominal-types.md`, "Anonymous parameters"). `spelling` names it in
     /// diagnostics.
-    pub fn anonymous(spelling: impl Into<SmolStr>) -> Rc<TypeParam> {
+    pub(crate) fn anonymous(spelling: impl Into<SmolStr>) -> Rc<TypeParam> {
         let mut param = TypeParam::declared(spelling);
         Rc::get_mut(&mut param)
             .expect("a parameter just made has one owner")
@@ -2207,7 +2204,7 @@ impl TypeParam {
         reason = "a `Capability` reaches a `Type` only through its requirement's trait declaration, \
                   and a trait hashes and orders by its module path and name"
     )]
-    pub fn declared_except(
+    pub(crate) fn declared_except(
         spelling: impl Into<SmolStr>,
         except: std::collections::BTreeSet<crate::ccl::capabilities::Capability>,
         bound_at: Option<chl_parser::ast::Span>,
@@ -2230,13 +2227,14 @@ impl TypeParam {
     /// A parameter a pass generalizes a type over: a type the instance stated and its
     /// new position cannot, below `bound` (`src/ccl/design/type-parameters.md`, "Generalized
     /// types").
+    #[cfg(any(test, feature = "test-helpers"))]
     pub fn generalized(spelling: impl Into<SmolStr>, bound: Option<Type>) -> Rc<TypeParam> {
         Self::generalized_family(spelling, bound, 0)
     }
 
     /// A generalized parameter applied to `arity` terms, a type per value of the type's binders
     /// they read, each below `bound` (`src/ccl/design/type-parameters.md`, "Generalized types").
-    pub fn generalized_family(
+    pub(crate) fn generalized_family(
         spelling: impl Into<SmolStr>,
         bound: Option<Type>,
         arity: usize,
@@ -2258,7 +2256,7 @@ impl TypeParam {
 
     /// A declared family parameter, `V` in `V: K => Type`, applied to `arity` terms
     /// (`src/ccl/design/nominal-types.md`, "Family parameters").
-    pub fn declared_family(spelling: impl Into<SmolStr>, arity: usize) -> Rc<TypeParam> {
+    pub(crate) fn declared_family(spelling: impl Into<SmolStr>, arity: usize) -> Rc<TypeParam> {
         Rc::new(TypeParam {
             id: TypeParamId(TYPE_PARAM_COUNTER.fetch_add(1, Ordering::Relaxed)),
             spelling: spelling.into(),
@@ -2275,7 +2273,7 @@ impl TypeParam {
     }
 
     /// An opened parameter at `level`, no other equal to it.
-    pub fn opened(
+    pub(crate) fn opened(
         spelling: impl Into<SmolStr>,
         level: crate::ccl::Level,
         bound: Option<Type>,
@@ -2286,7 +2284,7 @@ impl TypeParam {
 
     /// An opened parameter at `level` applied to `arity` terms, the one a declared family
     /// parameter opens to.
-    pub fn opened_family(
+    pub(crate) fn opened_family(
         spelling: impl Into<SmolStr>,
         level: crate::ccl::Level,
         bound: Option<Type>,
@@ -2314,7 +2312,7 @@ impl TypeParam {
         reason = "a `Capability` reaches a `Type` only through its requirement's trait declaration, \
                   and a trait hashes and orders by its module path and name"
     )]
-    pub fn with_clause_except(
+    pub(crate) fn with_clause_except(
         self: &Rc<TypeParam>,
         except: std::collections::BTreeSet<crate::ccl::capabilities::Capability>,
     ) -> Rc<TypeParam> {
@@ -2347,7 +2345,7 @@ impl TypeParam {
     /// On a declared parameter: normalization replaces every declared occurrence inside
     /// the right-hand side that opens its `Poly`, so one reaching the solver was never
     /// opened.
-    pub fn level(&self) -> crate::ccl::Level {
+    pub(crate) fn level(&self) -> crate::ccl::Level {
         // A generalized parameter is rigid and born after inference: no variable's level is below
         // it, so it sits at the outermost one.
         if self.generalized {
@@ -2463,7 +2461,7 @@ impl std::hash::Hash for TraitRequirement {
 
 impl TraitRequirement {
     /// This requirement with `f` applied to each operand, associated type and binder's type.
-    pub fn map_types(&self, mut f: impl FnMut(&Type) -> Type) -> TraitRequirement {
+    pub(crate) fn map_types(&self, mut f: impl FnMut(&Type) -> Type) -> TraitRequirement {
         TraitRequirement {
             trait_: self.trait_.clone(),
             args: self.args.iter().map(&mut f).collect(),
@@ -2481,7 +2479,10 @@ impl TraitRequirement {
 
     /// This requirement with each term argument and each binder through `name`: the names it
     /// reads and the ones it binds.
-    pub fn map_names(&self, mut name: impl FnMut(&crate::ccl::Name) -> crate::ccl::Name) -> Self {
+    pub(crate) fn map_names(
+        &self,
+        mut name: impl FnMut(&crate::ccl::Name) -> crate::ccl::Name,
+    ) -> Self {
         TraitRequirement {
             terms: self.terms.iter().map(&mut name).collect(),
             binders: self
@@ -2495,7 +2496,7 @@ impl TraitRequirement {
 
     /// This requirement with its binders renamed to `names`, one each: a use proves a
     /// quantified requirement at binders of its own, which nothing else reads.
-    pub fn with_binders_named(
+    pub(crate) fn with_binders_named(
         &self,
         vars: &mut dyn Vars,
         names: &[crate::ccl::Name],
@@ -2520,7 +2521,11 @@ impl TraitRequirement {
     /// This requirement at the terms `terms`, one per binder, which it no longer binds: an
     /// application `V(t)` reaching an obligation reads the assumption
     /// `forall (k: K) Iterable(V(k))` at `t` ([`crate::ccl::subst::discharge_binders`]).
-    pub fn discharged(&self, vars: &mut dyn Vars, terms: &[Rc<TypedExpr>]) -> TraitRequirement {
+    pub(crate) fn discharged(
+        &self,
+        vars: &mut dyn Vars,
+        terms: &[Rc<TypedExpr>],
+    ) -> TraitRequirement {
         let names: Vec<crate::ccl::Name> = self.binders.iter().map(|(n, _)| n.clone()).collect();
         let mut at = |t: &Type| crate::ccl::subst::discharge_binders(vars, &names, t, terms);
         TraitRequirement {
@@ -2537,7 +2542,7 @@ impl TraitRequirement {
     /// Read the binders determined by the family application at operand `pos`, retaining
     /// those another operand must determine. Repeated arguments must agree, including terms
     /// fixed by an earlier operand. Associated types are deposited only after no binder remains.
-    pub fn at_application(
+    pub(crate) fn at_application(
         &self,
         solver: &mut Solver,
         path: &[u8],
@@ -2597,13 +2602,16 @@ impl TraitRequirement {
     }
 
     /// The type this requirement associates with `name`, if it names one.
-    pub fn assoc_ty(&self, name: &crate::ccl::infer::solver::traits::Assoc) -> Option<&Type> {
+    pub(crate) fn assoc_ty(
+        &self,
+        name: &crate::ccl::infer::solver::traits::Assoc,
+    ) -> Option<&Type> {
         self.assoc.iter().find(|(n, _)| n == name).map(|(_, t)| t)
     }
 
     /// Whether an operand names one of the type parameters `params`, at its root or inside a
     /// nominal type, as `Describe(Two(T))` names `T`.
-    pub fn mentions_any(&self, params: &[TypeParamId]) -> bool {
+    pub(crate) fn mentions_any(&self, params: &[TypeParamId]) -> bool {
         self.args
             .iter()
             .any(|t| params_at_or_below(t).any(|p| params.contains(&p)))
@@ -2611,7 +2619,7 @@ impl TraitRequirement {
 
     /// Whether an operand names a type parameter other than `params`, at its root or inside a
     /// nominal type.
-    pub fn mentions_other_than(&self, params: &[TypeParamId]) -> bool {
+    pub(crate) fn mentions_other_than(&self, params: &[TypeParamId]) -> bool {
         self.args
             .iter()
             .any(|t| params_at_or_below(t).any(|p| !params.contains(&p)))
@@ -2647,7 +2655,7 @@ fn params_at_or_below(ty: &Type) -> impl Iterator<Item = TypeParamId> {
 impl PolyType {
     /// Whether the compiler made this `Poly`, generalizing a type over parts a pass moved out
     /// of scope ([`TypeParam::generalized`]): it has parameters, all of them generalized.
-    pub fn is_generalized(&self) -> bool {
+    pub(crate) fn is_generalized(&self) -> bool {
         debug_assert!(
             self.params
                 .iter()
@@ -2663,7 +2671,7 @@ impl PolyType {
     /// `s::Writes` under `requires s: Sink(T)`: a parameter of this `Poly` that some
     /// requirement associates, spelled through the requirement's name. A `requires` clause
     /// writes its bound, and the parameter list leaves it out.
-    pub fn is_member(&self, param: &TypeParam) -> bool {
+    pub(crate) fn is_member(&self, param: &TypeParam) -> bool {
         param.spelling.contains("::")
             && self.requires.iter().any(|r| {
                 r.assoc
@@ -2677,7 +2685,7 @@ impl PolyType {
     /// respelled through a name minted for its requirement, `r::Name`, numbered apart from the
     /// clause's other names: the form CHL writes it in, which [`requires_text`](Self::requires_text)
     /// then names the requirement by.
-    pub fn with_member_names(&self) -> PolyType {
+    pub(crate) fn with_member_names(&self) -> PolyType {
         let taken: Vec<String> = self
             .params
             .iter()
@@ -2782,7 +2790,7 @@ impl PolyType {
     /// bounded as that parameter is, and unbounded writes nothing; any other is bounded by
     /// the type it is. A requirement with associated types and no member parameter, as an
     /// inferred one, is named `r`, numbered apart from the clause's other names.
-    pub fn requires_text(&self, mut write: impl FnMut(&Type) -> String) -> Vec<String> {
+    pub(crate) fn requires_text(&self, mut write: impl FnMut(&Type) -> String) -> Vec<String> {
         let member_binder = |r: &TraitRequirement| {
             let members = r
                 .assoc
@@ -2882,7 +2890,7 @@ impl PolyType {
 
     /// Every type this `Poly` holds: each kind's in declaration order, each
     /// requirement's operands and associated types, then the body.
-    pub fn types(&self) -> impl Iterator<Item = &Type> {
+    pub(crate) fn types(&self) -> impl Iterator<Item = &Type> {
         self.params
             .iter()
             .flat_map(|p| p.kind.children())
@@ -2895,7 +2903,7 @@ impl PolyType {
     }
 
     /// [`types`](Self::types), mutably.
-    pub fn types_mut(&mut self) -> impl Iterator<Item = &mut Type> {
+    pub(crate) fn types_mut(&mut self) -> impl Iterator<Item = &mut Type> {
         self.params
             .iter_mut()
             .flat_map(|p| p.kind.children_mut())
@@ -2908,7 +2916,7 @@ impl PolyType {
 
     /// This `Poly` with `f` applied to each kind's types, each requirement's types and
     /// the body; the parameters keep their identities.
-    pub fn map_types(&self, mut f: impl FnMut(&Type) -> Type) -> PolyType {
+    pub(crate) fn map_types(&self, mut f: impl FnMut(&Type) -> Type) -> PolyType {
         PolyType {
             params: self
                 .params
@@ -2962,7 +2970,7 @@ impl std::hash::Hash for PolyParam {
 
 impl PolyParam {
     /// `param` with kind `SubtypesOf(bound)`, or `Type` with no bound.
-    pub fn with_bound(
+    pub(crate) fn with_bound(
         param: Rc<TypeParam>,
         bound: Option<Type>,
         bound_at: Option<chl_parser::ast::Span>,
@@ -2977,7 +2985,7 @@ impl PolyParam {
     }
 
     /// The principal bound directly stated by the parameter's kind.
-    pub fn bound(&self) -> Option<&Type> {
+    pub(crate) fn bound(&self) -> Option<&Type> {
         match self.kind.type_kind()? {
             TypeKind::SubtypesOf(bound) | TypeKind::LosslessSubtypesOf(bound) => Some(bound),
             _ => None,
@@ -2996,7 +3004,7 @@ pub struct WitnessId(pub crate::ccl::infer_var::WitnessBinderId);
 
 impl WitnessId {
     /// The name this answers to.
-    pub fn bound(&self) -> crate::ccl::infer_var::WitnessBinderId {
+    pub(crate) fn bound(&self) -> crate::ccl::infer_var::WitnessBinderId {
         self.0
     }
 }
@@ -3023,14 +3031,14 @@ impl fmt::Debug for WitnessId {
 /// Lookup by name, not membership: what a caller needs from a reference is the kind, and
 /// asking the reference instead is what lets a second copy of it exist.
 #[derive(Clone, Default, Debug)]
-pub struct WitnessContext(Vec<Witness>);
+pub(crate) struct WitnessContext(Vec<Witness>);
 
 impl WitnessContext {
     /// `Γ, σ₀ : 𝐾₀, …` — this context under one more Σ's binders.
     ///
     /// Innermost last, so a shadowing binder is found first. Nothing rebinds a witness name
     /// today (every binder is minted distinct), and the order costs nothing if one ever does.
-    pub fn extended(&self, binders: &[Witness]) -> WitnessContext {
+    pub(crate) fn extended(&self, binders: &[Witness]) -> WitnessContext {
         if binders.is_empty() {
             return self.clone();
         }
@@ -3040,18 +3048,18 @@ impl WitnessContext {
     }
 
     /// The binders in scope, outermost first.
-    pub fn witnesses(&self) -> &[Witness] {
+    pub(crate) fn witnesses(&self) -> &[Witness] {
         &self.0
     }
 
     /// This context with each binder's kind's types mapped through `f`.
-    pub fn map_types(&self, mut f: impl FnMut(&Type) -> Type) -> WitnessContext {
+    pub(crate) fn map_types(&self, mut f: impl FnMut(&Type) -> Type) -> WitnessContext {
         WitnessContext(self.0.iter().map(|w| w.map_types(&mut f)).collect())
     }
 
     /// What `id` ranges over, or `None` where Γ does not classify it — a reference outside
     /// every binder, which is what the escape check reports.
-    pub fn type_kind_of(&self, id: &WitnessId) -> Option<TypeKind> {
+    pub(crate) fn type_kind_of(&self, id: &WitnessId) -> Option<TypeKind> {
         self.0
             .iter()
             .rev()
@@ -3175,7 +3183,7 @@ impl<T> TypeKind<T> {
     /// a bound, which states the types the kind admits: `SubtypesOf(𝐾)` admits every type below
     /// `𝐾`. Matching a bound as a candidate would admit the bound alone, and skipping it as a
     /// child would leave it out of substitution, freshening, extrusion and structural comparison.
-    pub fn children(&self) -> KindChildren<'_, T> {
+    pub(crate) fn children(&self) -> KindChildren<'_, T> {
         use itertools::Either::{Left, Right};
         match self {
             Self::Enumerated(types) => Left(types.iter()),
@@ -3189,7 +3197,7 @@ impl<T> TypeKind<T> {
         }
     }
 
-    pub fn children_mut(&mut self) -> KindChildrenMut<'_, T> {
+    pub(crate) fn children_mut(&mut self) -> KindChildrenMut<'_, T> {
         use itertools::Either::{Left, Right};
         match self {
             Self::Enumerated(types) => Left(types.iter_mut()),
@@ -3291,28 +3299,28 @@ pub enum TypeParamKind {
 }
 
 impl TypeParamKind {
-    pub fn family(domains: Vec<Type>, bound: Option<Type>) -> Self {
+    pub(crate) fn family(domains: Vec<Type>, bound: Option<Type>) -> Self {
         Self::Family {
             domains,
             bound: bound.map(Box::new),
         }
     }
 
-    pub fn family_domains(&self) -> Option<&[Type]> {
+    pub(crate) fn family_domains(&self) -> Option<&[Type]> {
         match self {
             Self::Family { domains, .. } => Some(domains),
             Self::Type(_) => None,
         }
     }
 
-    pub fn family_bound(&self) -> Option<&Type> {
+    pub(crate) fn family_bound(&self) -> Option<&Type> {
         match self {
             Self::Family { bound, .. } => bound.as_deref(),
             Self::Type(_) => None,
         }
     }
 
-    pub fn children(&self) -> impl Iterator<Item = &Type> {
+    pub(crate) fn children(&self) -> impl Iterator<Item = &Type> {
         use itertools::Either::{Left, Right};
         match self {
             Self::Type(kind) => Left(kind.children()),
@@ -3320,7 +3328,7 @@ impl TypeParamKind {
         }
     }
 
-    pub fn children_mut(&mut self) -> impl Iterator<Item = &mut Type> {
+    pub(crate) fn children_mut(&mut self) -> impl Iterator<Item = &mut Type> {
         use itertools::Either::{Left, Right};
         match self {
             Self::Type(kind) => Left(kind.children_mut()),
@@ -3330,7 +3338,7 @@ impl TypeParamKind {
         }
     }
 
-    pub fn map_children(&self, mut f: impl FnMut(&Type) -> Type) -> Self {
+    pub(crate) fn map_children(&self, mut f: impl FnMut(&Type) -> Type) -> Self {
         match self {
             Self::Type(kind) => Self::Type(kind.map_children(f)),
             Self::Family { domains, bound } => Self::Family {
@@ -3379,9 +3387,9 @@ impl fmt::Display for TypeParamKind {
 /// Named here because the runtime builds the same tag when it answers a checked lookup
 /// (`some_of` in `src/interpreter/tile_operators/lookup.rs`), and `std`'s declaration
 /// declares it, which lowering checks when that module lowers. One spelling, two builders.
-pub const V_SOME: Label = Label::fixed("some");
+pub(crate) const V_SOME: Label = Label::fixed("some");
 /// The name of `Option`'s constructor of an absent value, `Option::none`. See [`V_SOME`].
-pub const V_NONE: Label = Label::fixed("none");
+pub(crate) const V_NONE: Label = Label::fixed("none");
 
 /// The kind part of a `Σ… ⤇ V` rendering — candidates in brackets, every other kind by
 /// name. Brackets rather than braces because braces are the record type's, and candidates
@@ -3565,7 +3573,8 @@ impl Type {
     /// produce it **opens** the function binding the witness it instantiates
     /// ([`WitnessMapping::Discharge`](crate::ccl::subst::WitnessMapping::Discharge))
     /// instead of walking through it.
-    pub fn sum_binding(witness: Witness, body: Type) -> Type {
+    #[cfg(test)]
+    pub(crate) fn sum_binding(witness: Witness, body: Type) -> Type {
         debug_assert!(
             mentions_witness(&body, witness.id()),
             "a sum's body must mention its own witness, but {body} does not mention {:?}",
@@ -3629,7 +3638,7 @@ impl Type {
     /// Every Σ rule is stated in terms of this: subtyping is
     /// `∀ 𝑑 ∈ 𝐾₀. ∃ 𝑒 ∈ 𝐾₁. 𝐵₀[𝑑] <: 𝐵₁[𝑒]` and elimination is `∀ 𝑑 ∈ 𝐾. 𝐵[𝑑] <: 𝑈`
     /// (`src/ccl/design/type-inference.md`, "How a sum flows through the solver").
-    pub fn instantiate_sum_in(&self, vars: &mut dyn Vars, candidate: &Type) -> Type {
+    pub(crate) fn instantiate_sum_in(&self, vars: &mut dyn Vars, candidate: &Type) -> Type {
         let Some([first, ..]) = self.sum() else {
             unreachable!("instantiate_sum on a type that is not a sum: {self}")
         };
@@ -3650,7 +3659,7 @@ impl Type {
 
     /// [`Self::instantiate_sum_in`] outside every typing run, through
     /// [`Closed`](crate::ccl::infer::solver::Closed).
-    pub fn instantiate_sum(&self, candidate: &Type) -> Type {
+    pub(crate) fn instantiate_sum(&self, candidate: &Type) -> Type {
         self.instantiate_sum_in(&mut Closed::default(), candidate)
     }
 
@@ -3660,7 +3669,7 @@ impl Type {
     /// instantiation needs its own or every use names the ones the scheme wrote — and
     /// `box`'s scheme is a single sum, so sharing it would make every `box` in a program
     /// name one witness.
-    pub fn alpha_convert_sum(&self, solver: &mut Solver) -> Type {
+    pub(crate) fn alpha_convert_sum(&self, solver: &mut Solver) -> Type {
         let Some(ws) = self.sum() else {
             return self.clone();
         };
@@ -3685,7 +3694,7 @@ impl Type {
 
 impl Witness {
     /// The one candidate a **determined** witness ranges over, which it is wherever it is read.
-    pub fn sole_candidate(&self) -> Option<Type> {
+    pub(crate) fn sole_candidate(&self) -> Option<Type> {
         match self.type_kind() {
             TypeKind::Enumerated(ds) if ds.len() == 1 => Some(ds[0].clone()),
             _ => None,
@@ -3728,7 +3737,7 @@ impl Witness {
     /// [`CompactTypeKind`](crate::ccl::infer::solver::compact::CompactTypeKind) back to a
     /// [`TypeKind`], and `Type::without_witness_binders` re-binds on purpose to assign de
     /// Bruijn depth.
-    pub fn bound_to(
+    pub(crate) fn bound_to(
         binder: crate::ccl::infer_var::WitnessBinderId,
         type_kind: TypeKind,
     ) -> Witness {
@@ -3737,7 +3746,7 @@ impl Witness {
 
     /// A binder re-formed from an id already in circulation and what it ranges over — for a
     /// rename, which carries the binder to another id without changing what it stands for.
-    pub fn with_id(id: WitnessId, type_kind: TypeKind) -> Witness {
+    pub(crate) fn with_id(id: WitnessId, type_kind: TypeKind) -> Witness {
         Witness::formed(id, Rc::new(type_kind))
     }
 
@@ -3754,18 +3763,18 @@ impl Witness {
     }
 
     /// The type children this binder carries — its kind's candidates and bounds.
-    pub fn types(&self) -> impl Iterator<Item = &Type> {
+    pub(crate) fn types(&self) -> impl Iterator<Item = &Type> {
         self.range.children()
     }
 
     /// Mutable analog of [`types`](Self::types). Copy-on-write through the `Rc`, which keeps
     /// the identity: a binder whose candidates were rewritten is the same binder.
-    pub fn types_mut(&mut self) -> impl Iterator<Item = &mut Type> {
+    pub(crate) fn types_mut(&mut self) -> impl Iterator<Item = &mut Type> {
         Rc::make_mut(&mut self.range).children_mut()
     }
 
     /// This binder under another name, ranging over the same thing — an α-conversion.
-    pub fn renamed(&self, id: WitnessId) -> Witness {
+    pub(crate) fn renamed(&self, id: WitnessId) -> Witness {
         Witness::formed(id, Rc::clone(&self.range))
     }
 
@@ -3784,7 +3793,7 @@ impl Witness {
 /// specialization key holds a position's history contributions without having to
 /// pick a winner between two kinds (see `src/ccl/infer/solver/spec_key.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum HistoryKind {
+pub(crate) enum HistoryKind {
     /// A mutable variable introduced by `:=` — deref-on-read to the scalar `value`,
     /// a `get_prev_seq` / `get_prev_txn` recurrence, a `final_or_default` trailing
     /// read, and a carry-forward arm for off-path positions.
@@ -3862,7 +3871,7 @@ impl fmt::Display for Type {
 ///
 /// The solver stays inside: code outside this module asks a context only the rendering
 /// questions below, so no code reaches a detached solver except through rendering.
-pub struct RenderCtx<'s> {
+pub(crate) struct RenderCtx<'s> {
     solver: RefCell<RenderSolver<'s>>,
 }
 
@@ -3875,7 +3884,7 @@ enum RenderSolver<'s> {
 }
 
 impl<'s> RenderCtx<'s> {
-    pub fn new(solver: &'s mut Solver) -> Self {
+    pub(crate) fn new(solver: &'s mut Solver) -> Self {
         RenderCtx {
             solver: RefCell::new(RenderSolver::Run(solver)),
         }
@@ -3956,7 +3965,7 @@ impl<'s> RenderCtx<'s> {
 
 impl Type {
     /// This type rendered with `ctx`'s solver.
-    pub fn rendered_in<'a, 'r>(&'a self, ctx: &'a RenderCtx<'r>) -> TypeUnder<'a, 'a, 'r> {
+    pub(crate) fn rendered_in<'a, 'r>(&'a self, ctx: &'a RenderCtx<'r>) -> TypeUnder<'a, 'a, 'r> {
         TypeUnder(self, None, ctx)
     }
 }
@@ -3966,7 +3975,7 @@ impl Type {
 /// string. The symbolic printer takes this for the type slots it renders
 /// inside a refinement predicate, so a reference to an enclosing function
 /// prints as that function's binder name there too.
-pub struct TypeUnder<'a, 'b, 'r>(
+pub(crate) struct TypeUnder<'a, 'b, 'r>(
     pub(crate) &'a Type,
     pub(crate) Option<&'a symbolic::PiBinderEnv<'b>>,
     pub(crate) &'a RenderCtx<'r>,
@@ -4341,7 +4350,7 @@ pub(crate) fn singleton_value(ty: &Type) -> Option<&TypedExpr> {
 
 impl Type {
     /// The index range `0..len` of an in-memory sequence of `len` rows.
-    pub fn index_range(len: usize) -> Self {
+    pub(crate) fn index_range(len: usize) -> Self {
         Type::UIntRange(crate::interpreter::uint_of_row(len))
     }
 
@@ -4363,7 +4372,7 @@ impl Type {
     /// (which compares a node's recorded type against one rebuilt from its
     /// children) would reject the node — reporting the self-contradictory
     /// `expected (), found ()`, since both spellings render the same.
-    pub fn tuple(elems: Vec<Self>) -> Self {
+    pub(crate) fn tuple(elems: Vec<Self>) -> Self {
         if elems.is_empty() {
             return Type::Base(BaseType::Unit);
         }
@@ -4377,7 +4386,7 @@ impl Type {
     /// tuple has one spelling, each component's references to binders around the
     /// tuple lowered past the components before it (`src/ccl/design/type-inference.md`,
     /// "Representation").
-    pub fn dep_tuple_in(
+    pub(crate) fn dep_tuple_in(
         vars: &mut dyn Vars,
         components: Vec<(Option<crate::ccl::Name>, Self)>,
     ) -> Self {
@@ -4386,7 +4395,7 @@ impl Type {
 
     /// [`Self::dep_tuple_in`] outside every typing run, through
     /// [`Closed`](crate::ccl::infer::solver::Closed).
-    pub fn dep_tuple(components: Vec<(Option<crate::ccl::Name>, Self)>) -> Self {
+    pub(crate) fn dep_tuple(components: Vec<(Option<crate::ccl::Name>, Self)>) -> Self {
         Self::dep_tuple_in(&mut Closed::default(), components)
     }
 
@@ -4404,7 +4413,7 @@ impl Type {
     /// it by index: the plain tuple where none reads another, as a rewrite of a dependent
     /// tuple's components can leave it. Nothing is closed by name, so a free name spelled like
     /// a component stays free.
-    pub fn closed_dep_tuple(
+    pub(crate) fn closed_dep_tuple(
         vars: &mut dyn Vars,
         components: Vec<(Option<crate::ccl::Name>, Self)>,
         ids: crate::ccl::Ids,
@@ -4424,7 +4433,7 @@ impl Type {
 
     /// The generalized parameter `self` is, bare or applied as a family
     /// (`src/ccl/design/type-parameters.md`, "Generalized types").
-    pub fn generalized_param(&self) -> Option<&Rc<TypeParam>> {
+    pub(crate) fn generalized_param(&self) -> Option<&Rc<TypeParam>> {
         match self {
             Type::Param(p) if p.generalized => Some(p),
             Type::FamilyApp(app) => Some(&app.param),
@@ -4452,7 +4461,7 @@ impl Type {
     /// product type: a `Tuple`'s element, or a dependent tuple's component opened
     /// at `tuple.0 … tuple.(index − 1)`, outermost first. `project` builds the
     /// projection term `tuple.𝑗` with the type it is given, for the opening.
-    pub fn component_type_in(
+    pub(crate) fn component_type_in(
         &self,
         vars: &mut dyn Vars,
         index: usize,
@@ -4478,7 +4487,7 @@ impl Type {
 
     /// The function projecting component `index`, whose result reads earlier components of
     /// its own input. The caller records the projection terms the result type quotes.
-    pub fn projection_type(&self, index: usize) -> Option<Type> {
+    pub(crate) fn projection_type(&self, index: usize) -> Option<Type> {
         let input = crate::ccl::Name::fresh("__tuple");
         let result = self.component_type(index, |j, earlier| {
             let projection = TypedExpr::proj_index(j).with_ty(Type::fun_over(
@@ -4500,7 +4509,7 @@ impl Type {
 
     /// [`Self::component_type_in`] outside every typing run, through
     /// [`Closed`](crate::ccl::infer::solver::Closed).
-    pub fn component_type(
+    pub(crate) fn component_type(
         &self,
         index: usize,
         project: impl Fn(usize, &Type) -> TypedExpr,
@@ -4523,7 +4532,10 @@ impl Type {
     /// # Panics
     ///
     /// When `self` is not a function type.
-    pub fn with_capabilities(self, capabilities: crate::ccl::capabilities::Capabilities) -> Self {
+    pub(crate) fn with_capabilities(
+        self,
+        capabilities: crate::ccl::capabilities::Capabilities,
+    ) -> Self {
         match self {
             Type::Fun {
                 binder,
@@ -4544,7 +4556,7 @@ impl Type {
 
     /// Helper for creating a non-dependent **compute** function type
     /// (`name: None`, `kind: Compute`).
-    pub fn fun(domain: Self, codomain: Self) -> Self {
+    pub(crate) fn fun(domain: Self, codomain: Self) -> Self {
         Type::Fun {
             binder: FunBinder::None,
             fun_kind: FunKind::Compute,
@@ -4557,7 +4569,7 @@ impl Type {
     /// `Option(payload)`, an application of `option`, `std`'s `Option`
     /// ([`NominalDecl::is_option`](crate::ccl::nominal::NominalDecl::is_option)), which a
     /// checked lookup answers.
-    pub fn option_of(option: &Rc<crate::ccl::nominal::NominalDecl>, payload: Self) -> Self {
+    pub(crate) fn option_of(option: &Rc<crate::ccl::nominal::NominalDecl>, payload: Self) -> Self {
         debug_assert!(option.is_option(), "`{}` is not `Option`", option.spelled());
         Type::Nominal(Rc::clone(option), vec![payload])
     }
@@ -4566,7 +4578,7 @@ impl Type {
     ///
     /// The constructor's inverse, for a rule that recovers an answer it recorded earlier
     /// rather than recomputing it.
-    pub fn option_payload(&self) -> Option<&Self> {
+    pub(crate) fn option_payload(&self) -> Option<&Self> {
         match self {
             Type::Nominal(decl, args) if decl.is_option() => args.first(),
             _ => None,
@@ -4576,7 +4588,7 @@ impl Type {
     /// A **closed** tagged sum: these arms and no others.
     ///
     /// The constructor for every *producer* of a sum. See [`Openness`].
-    pub fn variant(arms: Vec<(FieldKey, Type)>) -> Self {
+    pub(crate) fn variant(arms: Vec<(FieldKey, Type)>) -> Self {
         Type::Variant(arms, Openness::Closed)
     }
 
@@ -4584,7 +4596,7 @@ impl Type {
     ///
     /// Only for a *demand* — the arm set a consumer commits to handling, where a
     /// subtype carrying further tags is admissible. See [`Openness`].
-    pub fn open_variant(arms: Vec<(FieldKey, Type)>) -> Self {
+    pub(crate) fn open_variant(arms: Vec<(FieldKey, Type)>) -> Self {
         Type::Variant(arms, Openness::Open)
     }
 
@@ -4596,7 +4608,7 @@ impl Type {
     /// constructed function never carries a free name for its own binder and
     /// two α-variant function types are structurally identical. See
     /// `src/ccl/design/type-inference.md`, "Where the conversions run".
-    pub fn pi_in(
+    pub(crate) fn pi_in(
         vars: &mut dyn Vars,
         name: impl Into<crate::ccl::Name>,
         domain: Self,
@@ -4607,7 +4619,7 @@ impl Type {
 
     /// [`Self::pi_in`] outside every typing run, through
     /// [`Closed`](crate::ccl::infer::solver::Closed).
-    pub fn pi(name: impl Into<crate::ccl::Name>, domain: Self, codomain: Self) -> Self {
+    pub(crate) fn pi(name: impl Into<crate::ccl::Name>, domain: Self, codomain: Self) -> Self {
         Self::pi_in(&mut Closed::default(), name, domain, codomain)
     }
 
@@ -4618,7 +4630,7 @@ impl Type {
     /// Closes its codomain exactly as [`Type::pi`] does — the kind is the only
     /// difference, and reaching for a bare [`Type::Fun`] literal to get it is what
     /// leaves a free binder name in a stored type.
-    pub fn pi_kinded_in(
+    pub(crate) fn pi_kinded_in(
         vars: &mut dyn Vars,
         name: impl Into<crate::ccl::Name>,
         domain: Self,
@@ -4637,7 +4649,7 @@ impl Type {
 
     /// [`Self::pi_kinded_in`] outside every typing run, through
     /// [`Closed`](crate::ccl::infer::solver::Closed).
-    pub fn pi_kinded(
+    pub(crate) fn pi_kinded(
         name: impl Into<crate::ccl::Name>,
         domain: Self,
         codomain: Self,
@@ -4716,7 +4728,7 @@ impl Type {
     /// A plain function over a codomain that reads its binder leaves the reference unbound
     /// in a stored type, so a rebuild whose codomain may read the binder states it through
     /// this rather than choosing between [`Type::pi_kinded`] and a plain [`Type::Fun`].
-    pub fn fun_over_in(
+    pub(crate) fn fun_over_in(
         vars: &mut dyn Vars,
         binder: impl Into<crate::ccl::Name>,
         domain: Self,
@@ -4740,7 +4752,7 @@ impl Type {
     /// product of the types, where the product of one type is that type and of none is the
     /// unit. Two or more make a dependent tuple, a later parameter's type reading the earlier
     /// ones by name, which is the plain tuple when none does ([`Type::dep_tuple`]).
-    pub fn params_domain(params: Vec<(crate::ccl::Name, Self)>) -> Self {
+    pub(crate) fn params_domain(params: Vec<(crate::ccl::Name, Self)>) -> Self {
         let mut params = params;
         match params.len() {
             0 => Type::Base(BaseType::Unit),
@@ -4756,7 +4768,7 @@ impl Type {
     /// parameter list ([`FunBinder::Parameters`]), each read by the parameter's name; a codomain
     /// reading none of them leaves them unnamed, the list's length kept. A function with no
     /// parameters takes the empty list, its domain unit.
-    pub fn fun_of_params(
+    pub(crate) fn fun_of_params(
         params: Vec<(crate::ccl::Name, Self)>,
         codomain: Self,
         fun_kind: FunKind,
@@ -4778,7 +4790,12 @@ impl Type {
     /// The function of `binder` that `codomain` is: `binder` bound over the codomain, its
     /// references closed into indices, where the codomain reads it, and unnamed otherwise
     /// ([`Type::fun_over`] for any [`FunBinder`]; [`FunBinder::unread`]).
-    pub fn fun_binding(binder: FunBinder, domain: Self, codomain: Self, fun_kind: FunKind) -> Self {
+    pub(crate) fn fun_binding(
+        binder: FunBinder,
+        domain: Self,
+        codomain: Self,
+        fun_kind: FunKind,
+    ) -> Self {
         let binder = if crate::ccl::subst::binder_reads(&binder, &codomain)
             || (binder.parameter_count().is_some()
                 && matches!(domain.peel_refinements(), Type::DepTuple(_)))
@@ -4804,7 +4821,7 @@ impl Type {
 
     /// [`Self::fun_over_in`] outside every typing run, through
     /// [`Closed`](crate::ccl::infer::solver::Closed).
-    pub fn fun_over(
+    pub(crate) fn fun_over(
         binder: impl Into<crate::ccl::Name>,
         domain: Self,
         codomain: Self,
@@ -4815,7 +4832,11 @@ impl Type {
 
     /// The family `\\𝑘₀: 𝐾₀, … -> body` ([`Type::Family`]), closing the body's references
     /// to the binders by name into indices, as [`Type::pi`] closes a codomain.
-    pub fn family(vars: &mut dyn Vars, binders: Vec<(crate::ccl::Name, Self)>, body: Self) -> Self {
+    pub(crate) fn family(
+        vars: &mut dyn Vars,
+        binders: Vec<(crate::ccl::Name, Self)>,
+        body: Self,
+    ) -> Self {
         Self::family_with_ids(vars, binders, body, crate::ccl::Ids::Fresh)
     }
 
@@ -4840,7 +4861,7 @@ impl Type {
     ///
     /// Argument order is `as_feed`'s return order, so a round trip reads the same way in
     /// both directions.
-    pub fn feed(domain: Self, value: Self) -> Self {
+    pub(crate) fn feed(domain: Self, value: Self) -> Self {
         Self::history(domain, value, HistoryKind::Append)
     }
 
@@ -4849,7 +4870,7 @@ impl Type {
     ///
     /// Argument order matches [`Type::feed`] and [`Type::as_feed`] rather than the
     /// rendering, so the two constructors do not disagree about which slot comes first.
-    pub fn mutable(domain: Self, value: Self) -> Self {
+    pub(crate) fn mutable(domain: Self, value: Self) -> Self {
         Self::history(domain, value, HistoryKind::Overwrite)
     }
 
@@ -4859,13 +4880,13 @@ impl Type {
     /// The function is unnamed: no value reads its position. A history holds its data
     /// function as a [`Type::Fun`], so the function's binding rules, closing included
     /// ([`Type::pi_kinded`]), are the history's too.
-    pub fn history(domain: Self, value: Self, history_kind: HistoryKind) -> Self {
+    pub(crate) fn history(domain: Self, value: Self, history_kind: HistoryKind) -> Self {
         Self::history_over(Type::data_fun(domain, value), history_kind)
     }
 
     /// A history whose value at position `key` may read `key`: the function
     /// `(key : domain) ⤇ value`, closed over `key` as [`Type::pi_kinded`] closes.
-    pub fn history_keyed(
+    pub(crate) fn history_keyed(
         solver: &mut Solver,
         key: impl Into<crate::ccl::Name>,
         domain: Self,
@@ -4881,7 +4902,7 @@ impl Type {
     /// The history denoting `function`, an unrefined data function. The one place a history
     /// is built: a rebuild that maps a history's function comes through here with the
     /// function it built.
-    pub fn history_over(function: Self, history_kind: HistoryKind) -> Self {
+    pub(crate) fn history_over(function: Self, history_kind: HistoryKind) -> Self {
         debug_assert!(
             matches!(function, Type::Fun { .. }),
             "a history denotes an unrefined data function `domain ⤇ value`, got {function}"
@@ -4894,7 +4915,7 @@ impl Type {
 
     /// The `(domain, value)` of this history's function, the value in its stored form: closed
     /// over the function's binder where the function names one. `None` if this is not a history.
-    pub fn history_parts(&self) -> Option<(&Type, &Type, HistoryKind)> {
+    pub(crate) fn history_parts(&self) -> Option<(&Type, &Type, HistoryKind)> {
         let Type::History {
             function,
             history_kind,
@@ -4915,7 +4936,7 @@ impl Type {
     ///
     /// A refined function (`{Fun | p}`) still carries a kind, and a match on the
     /// bare type drops it, so every reader that wants the kind wants this.
-    pub fn fun_kind(&self) -> Option<&FunKind> {
+    pub(crate) fn fun_kind(&self) -> Option<&FunKind> {
         match self.peel_refinements() {
             Type::Fun { fun_kind, .. } => Some(fun_kind),
             Type::Poly(p) if p.is_generalized() => p.body.fun_kind(),
@@ -4938,7 +4959,7 @@ impl Type {
     /// A **consumer's** collection function standing at `level`: data by construction,
     /// polymorphic in the slot ([`FunKind::fresh_data_at`]) so a plain collection and a sum
     /// satisfy it alike.
-    pub fn consumer_fun(
+    pub(crate) fn consumer_fun(
         solver: &mut Solver,
         level: crate::ccl::infer_var::Level,
         telescope: &crate::ccl::infer_var::Telescope,
@@ -4970,7 +4991,7 @@ impl Type {
     ///
     /// The domain and codomain still come from `rebuilt`, so a genuine disagreement about
     /// either survives whatever comparison follows.
-    pub fn sum_like(vars: &mut dyn Vars, exemplar: &Type, rebuilt: Type) -> Type {
+    pub(crate) fn sum_like(vars: &mut dyn Vars, exemplar: &Type, rebuilt: Type) -> Type {
         match (exemplar.sum(), rebuilt.domain(), rebuilt.codomain()) {
             (Some(_), Some(d), Some(c)) => Type::fun_like_in(vars, exemplar, d, c),
             _ => rebuilt,
@@ -4997,7 +5018,12 @@ impl Type {
     /// witness — dropping that binder is the same silent loss as flipping the kind, and
     /// it is worse, because the rebuilt domain is usually the witness itself and a
     /// `WitnessRef` outside its binder means nothing at all.
-    pub fn fun_like_in(vars: &mut dyn Vars, exemplar: &Type, domain: Self, codomain: Self) -> Self {
+    pub(crate) fn fun_like_in(
+        vars: &mut dyn Vars,
+        exemplar: &Type,
+        domain: Self,
+        codomain: Self,
+    ) -> Self {
         match exemplar {
             Type::Fun {
                 binder,
@@ -5036,7 +5062,7 @@ impl Type {
 
     /// [`Self::fun_like_in`] outside every typing run, through
     /// [`Closed`](crate::ccl::infer::solver::Closed).
-    pub fn fun_like(exemplar: &Type, domain: Self, codomain: Self) -> Self {
+    pub(crate) fn fun_like(exemplar: &Type, domain: Self, codomain: Self) -> Self {
         Self::fun_like_in(&mut Closed::default(), exemplar, domain, codomain)
     }
 
@@ -5046,7 +5072,7 @@ impl Type {
     /// The rebuilding constructors below refuse to build a function type over one:
     /// a type derived from a placeholder is a guess, and `Hole` is the answer
     /// inference can still fill.
-    pub fn is_unresolved(&self) -> bool {
+    pub(crate) fn is_unresolved(&self) -> bool {
         self.is_unresolved_variable()
             || matches!(
                 self,
@@ -5055,7 +5081,7 @@ impl Type {
     }
 
     /// An unresolved type variable, whether its run is still active or has closed it.
-    pub fn is_unresolved_variable(&self) -> bool {
+    pub(crate) fn is_unresolved_variable(&self) -> bool {
         matches!(
             self,
             Type::Infer(_) | Type::BarrierHole(_) | Type::Undetermined(_)
@@ -5067,7 +5093,7 @@ impl Type {
     /// The rebuilding passes set a result type only where concrete type information
     /// is available, leaving `Hole` for inference to fill rather than committing to a
     /// type built from one.
-    pub fn fun_like_or_hole(
+    pub(crate) fn fun_like_or_hole(
         vars: &mut dyn Vars,
         exemplar: &Type,
         domain: &Type,
@@ -5090,7 +5116,7 @@ impl Type {
     /// the caller computed. Rebuilding a morphism's own type is the other case and
     /// takes [`Self::fun_like_or_hole`]; `Compute` there reads a collection as a
     /// compute function and strands its consumer.
-    pub fn compute_fun_or_hole(domain: &Type, codomain: &Type) -> Self {
+    pub(crate) fn compute_fun_or_hole(domain: &Type, codomain: &Type) -> Self {
         if domain.is_unresolved() || codomain.is_unresolved() {
             Type::Hole
         } else {
@@ -5129,7 +5155,7 @@ impl Type {
     /// The refinements carried at this position — empty for an unrefined type, so a
     /// caller can compare or filter what two positions demand without
     /// case-splitting on whether either is refined.
-    pub fn refinements(&self) -> &[Refinement] {
+    pub(crate) fn refinements(&self) -> &[Refinement] {
         match self {
             Type::Refinement(_, refinements) => refinements.as_slice(),
             _ => &[],
@@ -5139,7 +5165,7 @@ impl Type {
     /// **binders included**, so a sum whose binder is renamed is α-converted rather than
     /// having its body's occurrences captured by a name it no longer introduces. The
     /// identity when `renaming` is empty.
-    pub fn rename_witnesses(&self, renaming: &WitnessRenaming) -> Type {
+    pub(crate) fn rename_witnesses(&self, renaming: &WitnessRenaming) -> Type {
         if renaming.is_empty() {
             return self.clone();
         }
@@ -5204,7 +5230,7 @@ impl Type {
     /// A variable answers too, which is what carries a fun kind along a variable-to-variable
     /// edge: a collection reaching `?a` and `?a` flowing into `?b` puts that collection below
     /// `?b`'s kind as well, without either edge having to know what the variables are.
-    pub fn fun_kind_of(&self) -> Option<FunKind> {
+    pub(crate) fn fun_kind_of(&self) -> Option<FunKind> {
         match self.peel_refinements() {
             Type::Fun { fun_kind, .. } => Some(fun_kind.clone()),
             Type::Infer(v) => Some(FunKind::Var(Rc::clone(v.fun_kind()))),
@@ -5219,7 +5245,7 @@ impl Type {
     /// of: a predicate is a term riding a type slot, and a pass that rewrites
     /// the term copy alone leaves the two unequal where inference dedups them by
     /// structural equality (`crate::ccl::anf`, the refined `Cast` contract).
-    pub fn carries_refinement(&self) -> bool {
+    pub(crate) fn carries_refinement(&self) -> bool {
         self.holds_type(&|ty| matches!(ty, Type::Refinement(..)))
     }
 
@@ -5232,7 +5258,7 @@ impl Type {
     /// (`src/ccl/design/nominal-types.md`, "After inference"). Only the head is replaced:
     /// a nominal type inside the representation is read through again where a walk reaches
     /// it.
-    pub fn structure_in(&self, vars: &mut dyn Vars) -> Cow<'_, Type> {
+    pub(crate) fn structure_in(&self, vars: &mut dyn Vars) -> Cow<'_, Type> {
         match self {
             Type::Nominal(decl, args) => Cow::Owned(decl.representation(vars, args)),
             _ => Cow::Borrowed(self),
@@ -5241,13 +5267,13 @@ impl Type {
 
     /// [`Self::structure_in`] outside every typing run, through
     /// [`Closed`](crate::ccl::infer::solver::Closed).
-    pub fn structure(&self) -> Cow<'_, Type> {
+    pub(crate) fn structure(&self) -> Cow<'_, Type> {
         self.structure_in(&mut Closed::default())
     }
 
     /// Whether this holds no inference variable and no type parameter: a type an instance head
     /// can be matched against.
-    pub fn names_no_variable(&self) -> bool {
+    pub(crate) fn names_no_variable(&self) -> bool {
         if matches!(
             self,
             Type::Infer(_)
@@ -5266,11 +5292,11 @@ impl Type {
     }
 
     /// Whether a [`Type::Nominal`] occurs anywhere in this type.
-    pub fn mentions_nominal(&self) -> bool {
+    pub(crate) fn mentions_nominal(&self) -> bool {
         self.holds_type(&|ty| matches!(ty, Type::Nominal(..)))
     }
 
-    pub fn peel_refinements(&self) -> &Type {
+    pub(crate) fn peel_refinements(&self) -> &Type {
         match self {
             // One layer suffices: `Type::refined` flattens, so a refinement's
             // base is never itself refined.
@@ -5286,7 +5312,7 @@ impl Type {
     /// this is `𝑉` — what one read of it yields. A feed channel is deliberately
     /// *not* one ([`Type::as_feed`]): it reads as its whole collection, so the two are
     /// never interchangeable at a read.
-    pub fn mut_value_type(&self) -> Option<&Type> {
+    pub(crate) fn mut_value_type(&self) -> Option<&Type> {
         match self.history_parts() {
             Some((_, value, HistoryKind::Overwrite)) => Some(value),
             _ => None,
@@ -5301,7 +5327,7 @@ impl Type {
     /// [`Type::mut_value_type`] returns a single value type. The value is in its stored
     /// form, closed over the function's binder where the value depends on its key; the read
     /// function itself is [`Type::read_view`].
-    pub fn as_feed(&self) -> Option<(&Type, &Type)> {
+    pub(crate) fn as_feed(&self) -> Option<(&Type, &Type)> {
         match self.history_parts() {
             Some((domain, value, HistoryKind::Append)) => Some((domain, value)),
             _ => None,
@@ -5321,13 +5347,13 @@ impl Type {
 
     /// The exact type of an ordinary value read. Mutable variables yield their
     /// value and Feeds yield their collection. Value refinements are retained.
-    pub fn read_value_type(&self) -> &Type {
+    pub(crate) fn read_value_type(&self) -> &Type {
         self.as_place().map_or(self, |place| place.value)
     }
 
     /// This type as a place, with its kind and the type a read of it has, or `None` for a
     /// value type.
-    pub fn as_place(&self) -> Option<crate::ccl::place::PlaceType<'_>> {
+    pub(crate) fn as_place(&self) -> Option<crate::ccl::place::PlaceType<'_>> {
         use crate::ccl::place::{PlaceKind, PlaceType};
         match self.peel_refinements() {
             Type::History {
@@ -5370,7 +5396,7 @@ impl Type {
     /// **No read view carries a Σ.** A history's function is `Data(None)`, with no witness
     /// binders, so a consumer reading witness binders off a channel's read view finds none —
     /// because a place holds none, not because the view dropped them.
-    pub fn read_view(&self) -> Cow<'_, Type> {
+    pub(crate) fn read_view(&self) -> Cow<'_, Type> {
         let mut peeled = self.peel_refinements();
         while let Some(value) = peeled.mut_value_type() {
             peeled = value.peel_refinements();
@@ -5386,7 +5412,7 @@ impl Type {
     }
 
     /// Whether this type names a mutable or deferred place.
-    pub fn is_place(&self) -> bool {
+    pub(crate) fn is_place(&self) -> bool {
         self.as_place().is_some()
     }
 
@@ -5395,7 +5421,7 @@ impl Type {
     /// A compute function tiles at a function extent too and is not swept, so [`FunKind`]
     /// separates the two. A refinement is a fact about the value rather than a different
     /// shape, so it peels first, and a filtered collection is a collection.
-    pub fn is_collection(&self) -> bool {
+    pub(crate) fn is_collection(&self) -> bool {
         matches!(
             self.peel_refinements(),
             Type::Fun {
@@ -5421,7 +5447,7 @@ impl Type {
     ///
     /// Contrast a conditional collection, whose kind is a *finite* candidate set
     /// ([`TypeKind::Enumerated`]).
-    pub fn list_of(elem: Type) -> Self {
+    pub(crate) fn list_of(elem: Type) -> Self {
         Type::sum_over(TypeKind::UIntRanges, None, elem)
     }
 
@@ -5443,7 +5469,7 @@ impl Type {
     /// (`src/ccl/design/type-inference.md`, "The invariant"). Coalesce strips a binder the
     /// codomain does not reference, so a non-dependent map renders and compares as
     /// `𝜎 ⤇ 𝑉` either way.
-    pub fn map_of(key: Type, value: Type) -> Self {
+    pub(crate) fn map_of(key: Type, value: Type) -> Self {
         Type::sum_over(
             TypeKind::LosslessSubtypesOf(Box::new(key)),
             Some(crate::ccl::Name::fresh("__map_k")),
@@ -5453,7 +5479,7 @@ impl Type {
 
     /// The type of a **set**: [`map_of`](Self::map_of) at a `unit` value, so the key domain
     /// is the payload and the codomain carries nothing.
-    pub fn set_of(key: Type) -> Self {
+    pub(crate) fn set_of(key: Type) -> Self {
         Type::map_of(key, Type::Base(BaseType::Unit))
     }
 
@@ -5472,7 +5498,7 @@ impl Type {
     ///
     /// The binder is **freshly minted**: two annotation sites are two binding sites and the
     /// closure check is a lookup by uid.
-    pub fn full_map_of(vars: &mut dyn Vars, key: Type, value: Type) -> Self {
+    pub(crate) fn full_map_of(vars: &mut dyn Vars, key: Type, value: Type) -> Self {
         Type::pi_kinded_in(
             vars,
             crate::ccl::Name::fresh("__map_k"),
@@ -5501,7 +5527,7 @@ impl Type {
     /// ([`TypeKind::Enumerated`] — a *finite* set of candidate domains) and
     /// [`list_of`](Self::list_of) (`TypeKind::UIntRanges` — every index range). This is
     /// the non-enumerable, opaque-domain sibling.
-    pub fn collection_of(elem: Type) -> Self {
+    pub(crate) fn collection_of(elem: Type) -> Self {
         Type::sum_over(TypeKind::Type, None, elem)
     }
 
@@ -5515,7 +5541,7 @@ impl Type {
     /// treating it as a domain it can read (`iterate` does, since an undetermined witness
     /// has no static extent).
     ///
-    pub fn domain(&self) -> Option<Type> {
+    pub(crate) fn domain(&self) -> Option<Type> {
         match self {
             Type::Fun { domain, .. } => Some(domain.as_ref().clone()),
             // A generalized type's structure is its body's, its parameters standing for any type
@@ -5529,7 +5555,7 @@ impl Type {
     ///
     /// Unlike [`domain`](Self::domain) this is always safe to read: a factored sum shares
     /// one element type across its candidates, so the codomain never mentions the witness.
-    pub fn codomain(&self) -> Option<Type> {
+    pub(crate) fn codomain(&self) -> Option<Type> {
         match self {
             Type::Fun { codomain, .. } => Some(codomain.as_ref().clone()),
             Type::Poly(p) if p.is_generalized() => p.body.codomain(),
@@ -5550,7 +5576,7 @@ impl Type {
     ///
     /// Refinements are peeled: a consumer's filter rides the witness (`{𝑤 | 𝑝}`), so a
     /// restricted collection is witness-indexed like an unrestricted one.
-    pub fn is_witness_indexed(&self) -> bool {
+    pub(crate) fn is_witness_indexed(&self) -> bool {
         let head = {
             let mut t = self;
             while let Type::Refinement(inner, _) = t {
@@ -5574,7 +5600,7 @@ impl Type {
     /// a `box`'s own function type states the sum it introduces, and no rewrite retypes it.
     /// Asking the *node* instead is how a determined witness goes unrecognized wherever the
     /// introduction is interior to a chain.
-    pub fn witness_kind(&self) -> Option<TypeKind> {
+    pub(crate) fn witness_kind(&self) -> Option<TypeKind> {
         match self {
             Type::Refinement(inner, _) => inner.witness_kind(),
             Type::Fun { fun_kind, .. } => fun_kind.witnesses().first().map(Witness::type_kind),
@@ -5595,7 +5621,7 @@ impl Type {
     /// one constant would make `Σ 𝑤₁. Σ 𝑤₂. 𝑤₁` and `Σ 𝑤₁. Σ 𝑤₂. 𝑤₂` compare equal, which is
     /// the distinction the ids exist to keep.
     #[cfg(test)]
-    pub fn without_witness_binders(&self) -> Type {
+    pub(crate) fn without_witness_binders(&self) -> Type {
         fn go(ty: &Type, scope: &mut Vec<WitnessId>) -> Type {
             use crate::ccl::infer_var::WitnessBinderId;
             match ty {
@@ -5686,7 +5712,7 @@ impl Type {
     /// preserve binders on rebuilt types, this helper can retire.
     /// `self` with every record's fields and every sum's arms in key order, recursively:
     /// the form two spellings of one type share when they differ only in that order.
-    pub fn canonical(&self) -> Type {
+    pub(crate) fn canonical(&self) -> Type {
         fn sort(ty: &mut Type) {
             ty.walk_children_mut(sort);
             match ty {
@@ -5700,7 +5726,7 @@ impl Type {
         ty
     }
 
-    pub fn without_pi_names(&self) -> Type {
+    pub(crate) fn without_pi_names(&self) -> Type {
         match self {
             Type::Fun {
                 binder,
@@ -5797,7 +5823,7 @@ impl Type {
     /// output), or to provide an unannotated parameter type that inference
     /// will fill in.
     #[cfg(test)]
-    pub fn infer(solver: &mut Solver) -> Self {
+    pub(crate) fn infer(solver: &mut Solver) -> Self {
         Type::Infer(InferVar::fresh(solver, 0))
     }
 
@@ -5816,7 +5842,7 @@ impl Type {
     /// — reading them needs `crate::ccl::ccl_utils::walk_refined_predicates` and its visited
     /// set. Answering "unresolved" instead abstains, which costs a refusal this has no
     /// measured caller for and never costs correctness.
-    pub fn holds_an_unresolved_position(&self) -> bool {
+    pub(crate) fn holds_an_unresolved_position(&self) -> bool {
         self.holds_type(&|ty| ty.is_unresolved() || matches!(ty, Type::Refinement(..)))
     }
 
@@ -5833,7 +5859,7 @@ impl Type {
     /// [`TypedExpr`], so its slots are an expression walk's business. A caller that needs
     /// them recurses itself, which `collect_tree_ids` and `predicate_id_collisions`
     /// (`crate::ccl::context`) both do.
-    pub fn walk_held_terms<'a>(&'a self, f: &mut impl FnMut(&'a Rc<TypedExpr>)) {
+    pub(crate) fn walk_held_terms<'a>(&'a self, f: &mut impl FnMut(&'a Rc<TypedExpr>)) {
         match self {
             Type::Refinement(_, refinements) => {
                 for r in refinements.iter() {
@@ -5848,7 +5874,7 @@ impl Type {
     /// The terms this type holds outside a refinement, at its own node and not its children's:
     /// a witness projection's sum and a family's arguments. A substitution, a binder walk or a
     /// hash treats each as it treats a refinement's predicate, except that it binds no element.
-    pub fn held_terms(&self) -> impl Iterator<Item = &Rc<TypedExpr>> {
+    pub(crate) fn held_terms(&self) -> impl Iterator<Item = &Rc<TypedExpr>> {
         let (projected, arguments) = match self {
             Type::WitnessProjection(p) => (Some(&p.term), None),
             Type::FamilyApp(app) => (None, Some(app.args.iter().map(|a| &a.term))),
@@ -5859,7 +5885,7 @@ impl Type {
 
     /// [`held_terms`](Self::held_terms), each as the [`HeldTerm`] holding it, for a
     /// rewrite that re-points it.
-    pub fn held_terms_mut(&mut self) -> impl Iterator<Item = &mut dyn HeldTerm> {
+    pub(crate) fn held_terms_mut(&mut self) -> impl Iterator<Item = &mut dyn HeldTerm> {
         let (projected, arguments) = match self {
             Type::WitnessProjection(p) => (Some(p as &mut dyn HeldTerm), None),
             Type::FamilyApp(app) => (
@@ -5882,7 +5908,7 @@ impl Type {
     /// [`TypedExpr`], not a `Type`).  Callers that need to walk a
     /// refinement's predicate must handle [`Type::Refinement`] explicitly
     /// — e.g. by matching on it before calling this helper.
-    pub fn walk_children<'a>(&'a self, mut f: impl FnMut(&'a Type)) {
+    pub(crate) fn walk_children<'a>(&'a self, mut f: impl FnMut(&'a Type)) {
         match self {
             Type::Base(_)
             | Type::UIntRange(_)
@@ -6036,7 +6062,7 @@ impl Type {
     ///
     /// Calls `f` on the children in [`Type::walk_children`] order until one returns `true`;
     /// the remaining children are visited without calling `f`.
-    pub fn any_child(&self, mut f: impl FnMut(&Type) -> bool) -> bool {
+    pub(crate) fn any_child(&self, mut f: impl FnMut(&Type) -> bool) -> bool {
         let mut found = false;
         self.walk_children(|t| {
             if !found && f(t) {
@@ -6047,7 +6073,7 @@ impl Type {
     }
 
     /// The commit domain of the realm `realm`.
-    pub fn txn(realm: Type) -> Self {
+    pub(crate) fn txn(realm: Type) -> Self {
         Type::Txn(Box::new(realm))
     }
 
@@ -6070,7 +6096,7 @@ impl Type {
     }
 
     /// Whether the domain sequences a transaction store.
-    pub fn is_txn(&self) -> bool {
+    pub(crate) fn is_txn(&self) -> bool {
         self.transaction_realm().is_some()
     }
 
@@ -6083,14 +6109,14 @@ impl Type {
     /// each child [`Self::walk_children`] reaches, at any depth. Refinement predicates are
     /// not entered, so a type a predicate's own nodes carry is not reached; that needs
     /// `crate::ccl::ccl_utils::walk_refined_predicates`.
-    pub fn holds_type<F: Fn(&Type) -> bool + ?Sized>(&self, hit: &F) -> bool {
+    pub(crate) fn holds_type<F: Fn(&Type) -> bool + ?Sized>(&self, hit: &F) -> bool {
         hit(self) || self.any_child(|child| child.holds_type(hit))
     }
 
     /// Call `f` on each inference variable in this type or a child [`Self::walk_children`]
     /// reaches, at any depth, in pre-order. Neither a variable's bounds nor a refinement
     /// predicate is entered.
-    pub fn walk_infer_vars(&self, f: &mut impl FnMut(&Rc<InferVar>)) {
+    pub(crate) fn walk_infer_vars(&self, f: &mut impl FnMut(&Rc<InferVar>)) {
         if let Type::Infer(v) = self {
             f(v);
         }
@@ -6100,7 +6126,7 @@ impl Type {
     /// [`Self::walk_infer_vars`], with each variable the term names this type binds around it:
     /// a function's binder over its codomain, a family's binders over its body, and a dependent
     /// tuple's component names over the components after them.
-    pub fn walk_infer_vars_under_binders(
+    pub(crate) fn walk_infer_vars_under_binders(
         &self,
         f: &mut impl FnMut(&Rc<InferVar>, &[crate::ccl::Name]),
     ) {
@@ -6256,7 +6282,7 @@ impl Refinement {
 /// the witness's kind and bound are read off it. The position, counted outermost first, survives
 /// the renaming inference applies to a sum's binder ids.
 #[derive(Clone)]
-pub struct WitnessProjection {
+pub(crate) struct WitnessProjection {
     /// The sum the witness is projected from.
     pub term: Rc<TypedExpr>,
     /// Which of the sum's binders, outermost first.
@@ -6267,7 +6293,7 @@ pub struct WitnessProjection {
 }
 
 impl WitnessProjection {
-    pub fn new(term: Rc<TypedExpr>, position: usize) -> Self {
+    pub(crate) fn new(term: Rc<TypedExpr>, position: usize) -> Self {
         WitnessProjection {
             term,
             position,
@@ -6281,13 +6307,13 @@ impl WitnessProjection {
     }
 
     /// The witness this projects, as the term's own type binds it.
-    pub fn witness(&self) -> Option<&Witness> {
+    pub(crate) fn witness(&self) -> Option<&Witness> {
         self.term.ty.peel_refinements().sum()?.get(self.position)
     }
 }
 
 /// The witnesses `ty` references, outside refinement predicates.
-pub fn witness_references(ty: &Type) -> std::collections::BTreeSet<WitnessId> {
+pub(crate) fn witness_references(ty: &Type) -> std::collections::BTreeSet<WitnessId> {
     fn go(t: &Type, out: &mut std::collections::BTreeSet<WitnessId>) {
         if let Type::WitnessRef(w) = t {
             out.insert(*w);
@@ -6303,7 +6329,7 @@ pub fn witness_references(ty: &Type) -> std::collections::BTreeSet<WitnessId> {
 /// candidate a determined witness has, which is what the projection is whatever term it reads.
 /// Every projection a pass builds from a sum it holds is spelled here, so a determined one has
 /// one spelling.
-pub fn projected_witness(term: &Rc<TypedExpr>, position: usize, witness: &Witness) -> Type {
+pub(crate) fn projected_witness(term: &Rc<TypedExpr>, position: usize, witness: &Witness) -> Type {
     witness.sole_candidate().unwrap_or_else(|| {
         Type::WitnessProjection(WitnessProjection::new(Rc::clone(term), position))
     })
@@ -6312,7 +6338,11 @@ pub fn projected_witness(term: &Rc<TypedExpr>, position: usize, witness: &Witnes
 /// The type `unbox(𝑡)` has for a term `𝑡` of the sum type `sum_ty`: the sum's body with each
 /// witness it binds replaced by its projection through `𝑡` (`src/ccl/design/collections.md`,
 /// "Projecting a sum's witness"). `None` when `sum_ty` binds no witness.
-pub fn unboxed_type_in(vars: &mut dyn Vars, sum_ty: &Type, term: &Rc<TypedExpr>) -> Option<Type> {
+pub(crate) fn unboxed_type_in(
+    vars: &mut dyn Vars,
+    sum_ty: &Type,
+    term: &Rc<TypedExpr>,
+) -> Option<Type> {
     let witnesses = sum_ty.peel_refinements().sum()?.to_vec();
     Some(
         witnesses
@@ -6327,7 +6357,7 @@ pub fn unboxed_type_in(vars: &mut dyn Vars, sum_ty: &Type, term: &Rc<TypedExpr>)
 
 /// [`unboxed_type_in`] outside every typing run, through
 /// [`Closed`](crate::ccl::infer::solver::Closed).
-pub fn unboxed_type(sum_ty: &Type, term: &Rc<TypedExpr>) -> Option<Type> {
+pub(crate) fn unboxed_type(sum_ty: &Type, term: &Rc<TypedExpr>) -> Option<Type> {
     unboxed_type_in(&mut Closed::default(), sum_ty, term)
 }
 
@@ -6335,7 +6365,7 @@ pub fn unboxed_type(sum_ty: &Type, term: &Rc<TypedExpr>) -> Option<Type> {
 /// `(𝑐 : sum_ty) ⇒ unboxed_type(sum_ty, 𝑐)`, closed over its binder. `None` when `sum_ty` binds
 /// no witness. The binder's reference lives in a type, so the caller opens the provenance frame
 /// it is minted under.
-pub fn unbox_type_in(vars: &mut dyn Vars, sum_ty: &Type) -> Option<Type> {
+pub(crate) fn unbox_type_in(vars: &mut dyn Vars, sum_ty: &Type) -> Option<Type> {
     let boxed = crate::ccl::Name::fresh("__boxed");
     let term = Rc::new(TypedExpr::var(boxed.clone()).with_ty(sum_ty.clone()));
     let body = unboxed_type_in(vars, sum_ty, &term)?;
@@ -6344,7 +6374,7 @@ pub fn unbox_type_in(vars: &mut dyn Vars, sum_ty: &Type) -> Option<Type> {
 
 /// [`unbox_type_in`] outside every typing run, through
 /// [`Closed`](crate::ccl::infer::solver::Closed).
-pub fn unbox_type(sum_ty: &Type) -> Option<Type> {
+pub(crate) fn unbox_type(sum_ty: &Type) -> Option<Type> {
     unbox_type_in(&mut Closed::default(), sum_ty)
 }
 
@@ -6353,7 +6383,7 @@ pub fn unbox_type(sum_ty: &Type) -> Option<Type> {
 ///
 /// The predicate's nodes are minted here and live in a type slot, which no fold over the term
 /// reaches, so `record` receives the predicate to record them.
-pub fn int_to_uint_type(vars: &mut dyn Vars, record: impl FnOnce(&TypedExpr)) -> Type {
+pub(crate) fn int_to_uint_type(vars: &mut dyn Vars, record: impl FnOnce(&TypedExpr)) -> Type {
     let int = Type::Base(BaseType::Int);
     let uint = Type::Base(BaseType::UInt);
     let x = crate::ccl::Name::fresh("__int");
@@ -6410,7 +6440,7 @@ impl fmt::Debug for WitnessProjection {
 /// A held term rides every type slot its type reaches, shared by `Rc`, so a pass rewriting the
 /// terms a type holds rebuilds it once and re-points every occurrence at the rebuild
 /// ([`crate::ccl::ccl_utils::PredMemo`]).
-pub trait HeldTerm {
+pub(crate) trait HeldTerm {
     /// The held term.
     fn held(&self) -> &Rc<TypedExpr>;
     /// Install `to` as the held term.
@@ -6449,19 +6479,19 @@ impl HeldTerm for WitnessProjection {
 /// Each argument is held as a refinement holds its predicate, and compared and hashed with
 /// its type slots skipped.
 #[derive(Clone)]
-pub struct FamilyApp {
+pub(crate) struct FamilyApp {
     pub param: Rc<TypeParam>,
     pub args: Vec<FamilyArg>,
 }
 
 /// One argument of a [`FamilyApp`].
 #[derive(Clone)]
-pub struct FamilyArg {
+pub(crate) struct FamilyArg {
     pub term: Rc<TypedExpr>,
 }
 
 impl FamilyApp {
-    pub fn new(param: Rc<TypeParam>, args: Vec<Rc<TypedExpr>>) -> Self {
+    pub(crate) fn new(param: Rc<TypeParam>, args: Vec<Rc<TypedExpr>>) -> Self {
         debug_assert_eq!(
             args.len(),
             param.arity,
@@ -6528,14 +6558,14 @@ impl HeldTerm for FamilyArg {
 /// [`Refinement`]'s structural `PartialEq`, and costs nothing to compute.
 /// Only meaningful while the `Rc` is alive — hold it no longer than a
 /// traversal over a tree that owns the `Rc`s (a freed address can be reused).
-pub type PredicateId = *const TypedExpr;
+pub(crate) type PredicateId = *const TypedExpr;
 
 /// The single reserved binder every [`Refinement`] implicitly introduces. It
 /// is free in a refinement's predicate and ranges over the refined base type.
 /// Disjoint from user identifiers by construction (lowering never produces
 /// it). A nested refinement reads an enclosing one's element by index
 /// ([`crate::ccl::Name::elem_at`]).
-pub const REFINEMENT_BINDER: &str = "__elem";
+pub(crate) const REFINEMENT_BINDER: &str = "__elem";
 
 /// The refinement an operator states of its result: the result is the operation applied to the
 /// operands of one use, `__elem == 𝑎 op 𝑏` or `__elem == op 𝑎`.
@@ -6549,7 +6579,7 @@ pub const REFINEMENT_BINDER: &str = "__elem";
 /// the result ([`OutputRefinement`](crate::ccl::infer::solver::traits::OutputRefinement)); a
 /// scheme-typed one applies it where its rule types the node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RefinementTemplate {
+pub(crate) enum RefinementTemplate {
     /// The result is `𝑎 op 𝑏`.
     BinOp(crate::ccl::BinOpKind),
     /// The result is `op 𝑎`.
@@ -6569,7 +6599,7 @@ impl RefinementTemplate {
     /// # Panics
     ///
     /// If `operands` does not hold one term per operand of the operation.
-    pub fn predicate(
+    pub(crate) fn predicate(
         self,
         solver: &mut Solver,
         result: &Type,
@@ -6605,7 +6635,7 @@ impl RefinementTemplate {
 
     /// `result` refined by [`Self::predicate`], or `result` unchanged where the predicate
     /// states nothing of it.
-    pub fn refine(self, solver: &mut Solver, result: Type, operands: &[TypedExpr]) -> Type {
+    pub(crate) fn refine(self, solver: &mut Solver, result: Type, operands: &[TypedExpr]) -> Type {
         match self.predicate(solver, &result, operands) {
             Some(predicate) => Type::refined_one(result, Refinement::born(Rc::new(predicate))),
             None => result,
@@ -6680,14 +6710,14 @@ impl Refinement {
     /// It is carried and never executed (`Builtin::CollectionContains`), which is what
     /// separates it from a filter the program wrote: a pass that compiles refinements into
     /// terms has to leave this one alone.
-    pub fn is_collection_membership(&self) -> bool {
+    pub(crate) fn is_collection_membership(&self) -> bool {
         self.membership_collection().is_some()
     }
 
     /// The collection `𝑚` of a [membership](Self::is_collection_membership) refinement
     /// `__elem ▷ (𝑚 ▷ collection_contains)`, whose keys are the ones present. `None` for any
     /// other refinement.
-    pub fn membership_collection(&self) -> Option<&TypedExpr> {
+    pub(crate) fn membership_collection(&self) -> Option<&TypedExpr> {
         let TypedExprNode::Apply { argument, function } = &self.predicate.node else {
             return None;
         };
@@ -6734,12 +6764,12 @@ impl Refinement {
     /// "this predicate did not exist before", this says "this predicate already
     /// exists and I mean to alias it". Together they are the only two spellings —
     /// a `Refinement { predicate }` literal states neither.
-    pub fn sharing(predicate: &Rc<TypedExpr>) -> Self {
+    pub(crate) fn sharing(predicate: &Rc<TypedExpr>) -> Self {
         Refinement::born(Rc::clone(predicate))
     }
 
     /// The [`PredicateId`] of this refinement's predicate term.
-    pub fn predicate_id(&self) -> PredicateId {
+    pub(crate) fn predicate_id(&self) -> PredicateId {
         Rc::as_ptr(&self.predicate)
     }
 }
@@ -7152,13 +7182,13 @@ fn cmp_capabilities_for_term(
 /// order by name. A cast target's refinement set orders by its size, then by its members sorted
 /// in this order. Two nominal declarations order by
 /// [`NominalDecl::term_order`](crate::ccl::nominal::NominalDecl::term_order).
-pub fn cmp_term_modulo_ty_slots(a: &TypedExpr, b: &TypedExpr) -> std::cmp::Ordering {
+pub(crate) fn cmp_term_modulo_ty_slots(a: &TypedExpr, b: &TypedExpr) -> std::cmp::Ordering {
     cmp_term_modulo_ty_slots_go(a, b, &mut Vec::new())
 }
 
 /// Whether `a` and `b` are structurally equal with their type slots skipped:
 /// [`cmp_term_modulo_ty_slots`] answers `Equal`.
-pub fn eq_term_modulo_ty_slots(a: &TypedExpr, b: &TypedExpr) -> bool {
+pub(crate) fn eq_term_modulo_ty_slots(a: &TypedExpr, b: &TypedExpr) -> bool {
     cmp_term_modulo_ty_slots(a, b).is_eq()
 }
 
@@ -7307,7 +7337,7 @@ fn cmp_cast_target_predicates(
 /// `in_scope` are the binders already open around this type — empty for a standalone
 /// type, and the enclosing tree's binders for a type slot inside a term (see
 /// `debug_assert_no_free_witness`).
-pub fn has_free_witness_ref(ty: &Type, in_scope: &[WitnessId]) -> bool {
+pub(crate) fn has_free_witness_ref(ty: &Type, in_scope: &[WitnessId]) -> bool {
     !free_witness_refs(ty, in_scope).is_empty()
 }
 
@@ -7319,7 +7349,7 @@ pub fn has_free_witness_ref(ty: &Type, in_scope: &[WitnessId]) -> bool {
 /// `(𝑤, 𝐷)`, the index of a summed collection iterated beside a second generator — names
 /// it just as much, and reading only the whole misses it. Every free occurrence is
 /// reported, in first-encounter order, without duplicates.
-pub fn free_witness_refs(ty: &Type, in_scope: &[WitnessId]) -> Vec<WitnessId> {
+pub(crate) fn free_witness_refs(ty: &Type, in_scope: &[WitnessId]) -> Vec<WitnessId> {
     fn go(ty: &Type, scope: &mut Vec<WitnessId>, found: &mut Vec<WitnessId>) {
         match ty {
             // Free iff it names no binder in scope. Testing the **name** rather than
@@ -7370,7 +7400,7 @@ pub fn free_witness_refs(ty: &Type, in_scope: &[WitnessId]) -> Vec<WitnessId> {
 /// occurrences with no binder to strip. A slot may equally still hold the **whole sum**,
 /// which this opens at `candidate` rather than walking through
 /// ([`WitnessMapping::Discharge`](crate::ccl::subst::WitnessMapping::Discharge)).
-pub fn instantiate_witness(
+pub(crate) fn instantiate_witness(
     vars: &mut dyn Vars,
     ty: &Type,
     binder: &WitnessId,
@@ -7386,7 +7416,7 @@ pub(crate) fn mentions_witness(ty: &Type, binder: &WitnessId) -> bool {
 }
 
 /// A renaming of witness references, applied by [`Type::rename_witnesses`].
-pub type WitnessRenaming = std::collections::BTreeMap<WitnessId, WitnessId>;
+pub(crate) type WitnessRenaming = std::collections::BTreeMap<WitnessId, WitnessId>;
 
 /// The order [`cmp_term_modulo_ty_slots`] gives nodes of different shapes.
 ///
@@ -8224,14 +8254,14 @@ mod refinement_order {
     }
 
     /// The order a compile builds its sets in, from [`ProgramOrder::enter`] until dropped.
-    pub struct ProgramOrder {
+    pub(crate) struct ProgramOrder {
         outer: Option<bool>,
     }
 
     impl ProgramOrder {
         /// Under `random`, draw this compile's order from the seed and `sources`, every file's
         /// path and text in order. Under `forward` and `reverse` the order is already fixed.
-        pub fn enter(sources: &SourceMap) -> Self {
+        pub(crate) fn enter(sources: &SourceMap) -> Self {
             let outer = PROGRAM.get();
             if ENABLED && let Setting::Random(seed) = &*SETTING {
                 let files: Vec<(&str, &str)> = sources
@@ -8255,12 +8285,12 @@ pub(crate) use refinement_order::ProgramOrder;
 
 impl RefinementSet {
     /// The empty set — an unrefined position.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         RefinementSet(Vec::new())
     }
 
     /// The singleton set carrying one refinement.
-    pub fn one(r: Refinement) -> Self {
+    pub(crate) fn one(r: Refinement) -> Self {
         RefinementSet(vec![r])
     }
 
@@ -8271,7 +8301,7 @@ impl RefinementSet {
     /// keeping the incumbent preserves whatever predicate `Rc` sharing the
     /// position already had. The exception is an incumbent spelled over its own
     /// narrowing, which the newcomer replaces ([`replaces_equal`]).
-    pub fn insert(&mut self, r: Refinement) -> bool {
+    pub(crate) fn insert(&mut self, r: Refinement) -> bool {
         if let Some(incumbent) = self.0.iter_mut().find(|e| **e == r) {
             if replaces_equal(incumbent, &r) {
                 *incumbent = r;
@@ -8287,7 +8317,7 @@ impl RefinementSet {
     }
 
     /// Add every refinement of `other`.
-    pub fn extend(&mut self, other: impl IntoIterator<Item = Refinement>) {
+    pub(crate) fn extend(&mut self, other: impl IntoIterator<Item = Refinement>) {
         for r in other {
             self.insert(r);
         }
@@ -8297,7 +8327,7 @@ impl RefinementSet {
     /// imposes.
     /// This is the *meet* of the refined types (a narrower value satisfies
     /// more), so it is what a negative-polarity merge performs.
-    pub fn union(mut self, other: &RefinementSet) -> Self {
+    pub(crate) fn union(mut self, other: &RefinementSet) -> Self {
         self.extend(other.iter().cloned());
         self
     }
@@ -8305,7 +8335,7 @@ impl RefinementSet {
     /// The intersection — only the refinements *both* sides guarantee, which is
     /// what a value known to be one of two things reliably carries (the
     /// positive-polarity merge, and the *join* of the refined types).
-    pub fn intersect(&self, other: &RefinementSet) -> Self {
+    pub(crate) fn intersect(&self, other: &RefinementSet) -> Self {
         RefinementSet(
             self.0
                 .iter()
@@ -8315,7 +8345,7 @@ impl RefinementSet {
         )
     }
 
-    pub fn contains(&self, r: &Refinement) -> bool {
+    pub(crate) fn contains(&self, r: &Refinement) -> bool {
         self.0.contains(r)
     }
 
@@ -8323,11 +8353,11 @@ impl RefinementSet {
         &self.0
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.0.len()
     }
 
@@ -8355,7 +8385,7 @@ impl RefinementSet {
     ///
     /// The closure sees each refinement's **physical** index, for a caller pairing
     /// per-position context onto the walk ([`application_elem_types`]).
-    pub fn rewrite_each(&mut self, mut f: impl FnMut(usize, &mut Refinement)) {
+    pub(crate) fn rewrite_each(&mut self, mut f: impl FnMut(usize, &mut Refinement)) {
         let outcome = self.try_rewrite_each(|i, r| {
             f(i, r);
             Ok::<(), std::convert::Infallible>(())
@@ -8366,7 +8396,7 @@ impl RefinementSet {
     /// [`rewrite_each`](Self::rewrite_each) for a rewrite that can fail. The
     /// dedup runs whether or not the walk completed, so a set is never left
     /// holding a duplicate on the error path.
-    pub fn try_rewrite_each<E>(
+    pub(crate) fn try_rewrite_each<E>(
         &mut self,
         mut f: impl FnMut(usize, &mut Refinement) -> Result<(), E>,
     ) -> Result<(), E> {
@@ -8396,7 +8426,7 @@ impl RefinementSet {
     /// For the positions built with exactly one predicate by construction — a
     /// `cast` target's domain refinement, a literal singleton's pin — where
     /// "the" refinement is a real notion rather than a position in a chain.
-    pub fn sole(&self) -> Option<&Refinement> {
+    pub(crate) fn sole(&self) -> Option<&Refinement> {
         match self.0.as_slice() {
             [r] => Some(r),
             _ => None,
@@ -8431,7 +8461,7 @@ impl RefinementSet {
 /// order-insensitive, so what planning fixes here never reaches an identity. That split —
 /// order-blind types, an order fixed once at planning — is what lets a cost model pick a
 /// different one later without touching anything above.
-pub fn application_order<'a>(
+pub(crate) fn application_order<'a>(
     refinements: &'a [Refinement],
     base: &'a Type,
 ) -> impl Iterator<Item = (&'a Refinement, Type)> + 'a {
@@ -8541,7 +8571,7 @@ fn replaces_equal(incumbent: &Refinement, newcomer: &Refinement) -> bool {
 /// another refinement narrowed ([`application_order`]), so zipping the ordered types onto a
 /// positional walk pairs refinements with the wrong element type — silently, since the two
 /// sequences have equal length. This does the permutation.
-pub fn application_elem_types(refinements: &[Refinement], base: &Type) -> Vec<Type> {
+pub(crate) fn application_elem_types(refinements: &[Refinement], base: &Type) -> Vec<Type> {
     let mut out = vec![base.clone(); refinements.len()];
     for (r, elem_ty) in application_order(refinements, base) {
         // `application_order` borrows the very slice it was handed, so pointer identity
@@ -8597,14 +8627,6 @@ impl IntoIterator for RefinementSet {
     type IntoIter = std::vec::IntoIter<Refinement>;
     fn into_iter(self) -> Self::IntoIter {
         self.0.into_iter()
-    }
-}
-
-impl<'a> IntoIterator for &'a RefinementSet {
-    type Item = &'a Refinement;
-    type IntoIter = std::slice::Iter<'a, Refinement>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.iter()
     }
 }
 

@@ -9,7 +9,7 @@
 //! protects ready and in-flight packages; acknowledgement removes an in-flight entry. Operator
 //! execution holds no queue lock. A worker sleeps while there is nothing to claim, and a change
 //! that can end a sleep wakes the sleepers. The dispatcher holds no breaker. The single-threaded
-//! driver, [`run`], reaches the breakers through
+//! driver, `run`, reaches the breakers through
 //! the handles its caller passes, indexed by pipeline. Nothing outside unit tests calls it, and
 //! only unit tests drive the dispatcher from several threads. See
 //! `src/interpreter/design-dispatcher.md`, "The dispatcher".
@@ -38,22 +38,21 @@ use crate::interpreter::{
 mod plan;
 mod workers;
 
-pub use plan::{
-    Ended, Planned, Refused, Run, RunObserver, Targets, run_program, run_program_into,
-    run_program_polling, run_program_with_workers,
-};
+pub(crate) use plan::{Ended, Refused, RunObserver, Targets, run_program_into};
+#[cfg(test)]
+pub(crate) use plan::{Planned, Run, run_program, run_program_polling, run_program_with_workers};
 #[cfg(test)]
 pub(crate) use plan::{default_workers, run_program_polling_with_workers};
 
 /// A pipeline, by its index in the [`Dispatcher`].
 #[derive(Clone, Copy)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
-pub struct PipelineId(pub usize);
+pub(crate) struct PipelineId(pub usize);
 
 /// A guard for one pipeline's breaker to consume: one morsel of a pushed guard, or of a source
 /// pipeline's input.
 #[cfg_attr(test, derive(Clone, Debug, PartialEq))]
-pub struct WorkPackage {
+pub(crate) struct WorkPackage {
     pub pipeline: PipelineId,
     pub guard: TileGuard,
     /// The package's index in its pipeline, never reused within a run.
@@ -73,11 +72,11 @@ impl WorkPackage {
     }
 }
 
-/// What a source's notify did with a region ([`Dispatcher::try_notify`]).
-pub enum Admission {
+/// What a source's notify did with a region (`Dispatcher::try_notify`).
+pub(crate) enum Admission {
     /// The region is queued, or names nothing.
     Queued,
-    /// The source has as many packages outstanding as its [limit](Dispatcher::limit); nothing is
+    /// The source has as many packages outstanding as its limit; nothing is
     /// queued.
     Full,
     /// The run's claims have stopped or the run has failed, so no claim takes a package; nothing
@@ -85,9 +84,9 @@ pub enum Admission {
     Stopped,
 }
 
-/// What a worker does next, as [`Dispatcher::try_claim`] answers.
+/// What a worker does next, as `Dispatcher::try_claim` answers.
 #[cfg_attr(test, derive(Debug))]
-pub enum Next {
+pub(crate) enum Next {
     /// Hand the package to its pipeline's breaker, then [`acknowledge`](Dispatcher::acknowledge)
     /// it.
     Package(WorkPackage),
@@ -108,10 +107,10 @@ pub enum Next {
 
 /// The count of the dispatcher's changes that can make a claim succeed, as a claim observed it.
 #[cfg_attr(test, derive(Debug))]
-pub struct Generation(u64);
+pub(crate) struct Generation(u64);
 
 /// Where a pipeline is in the run. It is `Finishing` from the claim, or the
-/// [`Dispatcher::begin_finish`], until its owner calls [`Dispatcher::finish`].
+/// `Dispatcher::begin_finish`, until its owner calls [`Dispatcher::finish`].
 /// That call owns final delivery while `Publishing` and marks it `Finished` once it lands.
 #[derive(PartialEq)]
 #[repr(u8)]
@@ -337,10 +336,10 @@ struct PipelineInfo {
     /// ([`order`](Dispatcher::order)).
     ordered: bool,
     /// The pipelines it reads that it takes no push from, and that it waits to be quiescent before
-    /// it takes a package ([`follow`](Dispatcher::follow)).
+    /// it takes a package (`follow`).
     follows: Vec<usize>,
     /// For a source, the most packages queued for it and not yet acknowledged that a notify finds
-    /// before it queues more ([`limit`](Dispatcher::limit)); `usize::MAX` for none.
+    /// before it queues more (`limit`); `usize::MAX` for none.
     limit: usize,
     /// Whether it takes the arrivals of live sources although it reads pipelines
     /// ([`take_arrivals`](Dispatcher::take_arrivals)).
@@ -420,7 +419,7 @@ type TransitionHook = Box<dyn FnOnce() + Send>;
 type StoreConsumeProbe = Arc<dyn Fn(PipelineId) + Sync + Send>;
 
 /// The graph of pipelines, the work packages queued for each pipeline, and what each has consumed.
-pub struct Dispatcher {
+pub(crate) struct Dispatcher {
     /// The held rows a cut of a work package targets, where its shape supports cutting.
     morsel_rows: usize,
     /// What each pipeline is, fixed before the dispatcher is shared.
@@ -636,7 +635,8 @@ impl Dispatcher {
     /// # Panics
     ///
     /// When `reader` does not read `read`.
-    pub fn follow(&mut self, reader: PipelineId, read: PipelineId) {
+    #[cfg(test)]
+    pub(crate) fn follow(&mut self, reader: PipelineId, read: PipelineId) {
         assert!(
             self.infos[reader.0].reads.contains(&read.0),
             "pipeline {} follows pipeline {}, which it reads",
@@ -672,16 +672,16 @@ impl Dispatcher {
     }
 
     /// Mark `pipeline`, which reads pipelines, as also taking leaf deliveries: it is
-    /// notified and closed as a source is ([`notify`](Self::notify), [`close`](Self::close)), and
+    /// notified and closed as a source is (`notify`, [`close`](Self::close)), and
     /// its queue closes once both its close and the finishes of the pipelines it reads have
     /// happened. It takes an arrival as it arrives, or once those pipelines are quiescent where it
-    /// follows them ([`follow`](Self::follow)).
+    /// follows them (`follow`).
     ///
     /// # Panics
     ///
     /// When `pipeline` reads no pipeline or takes arrivals already, and when a source has been
     /// notified or closed already.
-    pub fn take_arrivals(&mut self, pipeline: PipelineId) {
+    pub(crate) fn take_arrivals(&mut self, pipeline: PipelineId) {
         self.mark_arrivals(pipeline);
     }
 
@@ -770,7 +770,7 @@ impl Dispatcher {
     /// Mark `pipeline` as consuming its morsels one at a time, in the order they were queued, then
     /// its finish. Its breaker's state advances through them in order, as a loop's store completes
     /// its positions ascending.
-    pub fn order(&mut self, pipeline: PipelineId) {
+    pub(crate) fn order(&mut self, pipeline: PipelineId) {
         self.infos[pipeline.0].ordered = true;
     }
 
@@ -783,7 +783,8 @@ impl Dispatcher {
     /// # Panics
     ///
     /// When `pipeline` reads a pipeline, or `packages` is zero.
-    pub fn limit(&mut self, pipeline: PipelineId, packages: usize) {
+    #[cfg(test)]
+    pub(crate) fn limit(&mut self, pipeline: PipelineId, packages: usize) {
         let p = pipeline.0;
         assert!(
             self.infos[p].reads.is_empty(),
@@ -795,7 +796,7 @@ impl Dispatcher {
 
     /// The handle a breaker of `pipeline` pushes through. Its pushes land at
     /// [`land`](Self::land) or [`finish`](Self::finish).
-    pub fn pushes(&self, pipeline: PipelineId) -> Pushes<'_> {
+    pub(crate) fn pushes(&self, pipeline: PipelineId) -> Pushes<'_> {
         self.state(pipeline);
         Pushes {
             to: None,
@@ -808,7 +809,7 @@ impl Dispatcher {
 
     /// The handle a worker thread holds while it claims: when the thread panics, dropping the
     /// handle fails the run, so no other worker waits for a package the panicking one claimed.
-    pub fn worker(&self) -> Worker<'_> {
+    pub(crate) fn worker(&self) -> Worker<'_> {
         Worker(self)
     }
 
@@ -865,7 +866,8 @@ impl Dispatcher {
     ///
     /// When `pipeline` reads a pipeline, or is closed, and where the guard algebra has no exact
     /// difference of the input and `released` ([`guard_minus`]).
-    pub fn start_source(&self, pipeline: PipelineId, input: &Tiling, released: &TileGuard) {
+    #[cfg(test)]
+    pub(crate) fn start_source(&self, pipeline: PipelineId, input: &Tiling, released: &TileGuard) {
         self.queue_whole(pipeline, input, released);
         self.close(pipeline);
     }
@@ -876,6 +878,7 @@ impl Dispatcher {
     /// # Panics
     ///
     /// As [`start_source`](Self::start_source).
+    #[cfg(test)]
     fn queue_whole(&self, pipeline: PipelineId, input: &Tiling, released: &TileGuard) {
         let _publisher = self.publisher();
         self.ensure(self.infos[pipeline.0].reads.is_empty(), || {
@@ -920,7 +923,8 @@ impl Dispatcher {
     ///
     /// When `pipeline` takes no arrivals ([`take_arrivals`](Self::take_arrivals))
     /// or is closed; in a debug build, when `guard` meets a region queued for a source before.
-    pub fn notify(&self, pipeline: PipelineId, guard: &TileGuard) -> Admission {
+    #[cfg(test)]
+    pub(crate) fn notify(&self, pipeline: PipelineId, guard: &TileGuard) -> Admission {
         self.wait_for_admission(|| self.try_notify(pipeline, guard))
     }
 
@@ -953,7 +957,8 @@ impl Dispatcher {
     /// # Panics
     ///
     /// As [`notify`](Self::notify).
-    pub fn try_notify(&self, pipeline: PipelineId, guard: &TileGuard) -> Admission {
+    #[cfg(test)]
+    pub(crate) fn try_notify(&self, pipeline: PipelineId, guard: &TileGuard) -> Admission {
         self.try_admit(pipeline, guard, || {
             let morsels = cut_positions(guard, self.morsel_rows, None);
             debug_assert!(
@@ -1034,7 +1039,7 @@ impl Dispatcher {
     ///
     /// When `pipeline` takes no arrivals ([`take_arrivals`](Self::take_arrivals)), or is closed
     /// already.
-    pub fn close(&self, pipeline: PipelineId) {
+    pub(crate) fn close(&self, pipeline: PipelineId) {
         let _publisher = self.publisher();
         let p = pipeline.0;
         let state = self.state(pipeline);
@@ -1115,7 +1120,8 @@ impl Dispatcher {
     /// exactly one claim does so for each pipeline. Otherwise it answers [`Next::Done`] once every
     /// pipeline has finished, and [`Next::Wait`] before. After a failure it answers
     /// [`Next::Failed`].
-    pub fn try_claim(&self, preferred: Option<PipelineId>) -> Next {
+    #[cfg(test)]
+    pub(crate) fn try_claim(&self, preferred: Option<PipelineId>) -> Next {
         self.try_claim_with(preferred, &|_| true, &|_| Some(())).0
     }
 
@@ -1164,7 +1170,8 @@ impl Dispatcher {
 
     /// What to do next, blocking while there is nothing to: [`try_claim`](Self::try_claim) and
     /// [`wait`](Self::wait) until it answers something other than [`Next::Wait`].
-    pub fn claim(&self, preferred: Option<PipelineId>) -> Next {
+    #[cfg(test)]
+    pub(crate) fn claim(&self, preferred: Option<PipelineId>) -> Next {
         loop {
             match self.try_claim(preferred) {
                 Next::Wait(generation) => self.wait(generation),
@@ -1243,7 +1250,7 @@ impl Dispatcher {
     /// Block until the generation has advanced past `generation`, or the run has failed. A change
     /// between the claim that read `generation` and this call has advanced it already, so the
     /// wait returns at once rather than missing it.
-    pub fn wait(&self, generation: Generation) {
+    pub(crate) fn wait(&self, generation: Generation) {
         let changed =
             || self.signal.generation.load(Ordering::SeqCst) != generation.0 || self.has_failed();
         if changed() {
@@ -1270,7 +1277,7 @@ impl Dispatcher {
     /// # Panics
     ///
     /// When `package` is not one a claim handed out for its pipeline and not yet acknowledged.
-    pub fn acknowledge(&self, package: WorkPackage) {
+    pub(crate) fn acknowledge(&self, package: WorkPackage) {
         if self.has_failed() {
             return;
         }
@@ -1316,7 +1323,8 @@ impl Dispatcher {
     ///
     /// When the pipeline has begun to finish already, a package queued for it has not been
     /// acknowledged, a pipeline it reads has not finished, its queue is not closed, or it is held.
-    pub fn begin_finish(&self, pipeline: PipelineId) {
+    #[cfg(test)]
+    pub(crate) fn begin_finish(&self, pipeline: PipelineId) {
         let p = pipeline.0;
         self.state(pipeline);
         self.ensure(self.try_begin_finish(p, || Some(())).is_some(), || {
@@ -1333,7 +1341,7 @@ impl Dispatcher {
     /// # Panics
     ///
     /// When the pipeline has finished.
-    pub fn land(&self, mut pushes: Pushes<'_>) {
+    pub(crate) fn land(&self, mut pushes: Pushes<'_>) {
         let _publisher = self.publisher();
         debug_assert!(
             std::ptr::eq(pushes.dispatcher, self),
@@ -1409,7 +1417,7 @@ impl Dispatcher {
     ///
     /// When the pipeline is outside its finishing phase, or its final delivery reaches a reader
     /// whose queue closed through its input feeds.
-    pub fn finish(&self, mut pushes: Pushes<'_>) {
+    pub(crate) fn finish(&self, mut pushes: Pushes<'_>) {
         let _publisher = self.publisher();
         debug_assert!(
             std::ptr::eq(pushes.dispatcher, self),
@@ -1467,7 +1475,7 @@ impl Dispatcher {
     /// End the run: every claim from now answers [`Next::Failed`], and every waiter wakes. A thread
     /// that panics while it holds a [`Worker`], claiming or publishing, calls it by dropping the
     /// handle, so the others stop instead of waiting for what it held or would have published.
-    pub fn fail(&self) {
+    pub(crate) fn fail(&self) {
         self.run_state
             .store(RunState::Failed as u8, Ordering::SeqCst);
         self.advance();
@@ -1593,7 +1601,7 @@ fn unreleased(rows: &TileGuard, released: &TileGuard, input: &Tiling) -> Option<
 
 /// A handle on the dispatcher that fails the run when its thread unwinds: a worker holds one while
 /// it claims ([`Dispatcher::worker`]), and a call that publishes holds one while it publishes.
-pub struct Worker<'d>(&'d Dispatcher);
+pub(crate) struct Worker<'d>(&'d Dispatcher);
 
 impl Drop for Worker<'_> {
     /// Fails the run when the thread is unwinding from a panic.
@@ -1609,7 +1617,7 @@ impl Drop for Worker<'_> {
 /// [finishes](Dispatcher::finish) the pipeline: each morsel climbs the breaker's consumer as a push
 /// ([`Consumer::notify`]), each operator on the way restates it in its own keys, and the [`Entry`] of
 /// each breaker it reaches queues it for that breaker's pipeline.
-pub struct Pushes<'d> {
+pub(crate) struct Pushes<'d> {
     dispatcher: &'d Dispatcher,
     pipeline: usize,
     pending: Vec<Push>,
@@ -1714,7 +1722,7 @@ impl Pushes<'_> {
     ///
     /// Where the guard algebra has no exact difference of the two ([`guard_minus`]); in a debug
     /// build, when the morsels do not partition what is pushed ([`partition_gap`]).
-    pub fn push_final<B: BreakingProducer + ?Sized>(&mut self, breaker: &B) {
+    pub(crate) fn push_final<B: BreakingProducer + ?Sized>(&mut self, breaker: &B) {
         if !self.has_readers() {
             return;
         }
@@ -1827,7 +1835,7 @@ impl Drop for Pushes<'_> {
 
 /// Where a push lands: its target, which queues it or, in a planner's probe or route walk, records
 /// it; and the pipeline that pushed it.
-pub struct Landing<'d> {
+pub(crate) struct Landing<'d> {
     target: Target<'d>,
     from: usize,
     /// Per shared consumer this landing has notified, by address, the region it passed on
@@ -1971,14 +1979,14 @@ impl<'d> Landing<'d> {
 
     /// Queue `guard`, a guard of the input of `reader`'s breaker, as a package of `reader`, named as
     /// the rows of that input ([`Dispatcher::rows_named`]). A
-    /// reader that follows the pipeline that pushed ([`Dispatcher::follow`]) takes no push: a loop's
+    /// reader that follows the pipeline that pushed (`Dispatcher::follow`) takes no push: a loop's
     /// round queues its rows. A probe and a routing landing record the arrival and queue nothing.
     ///
     /// # Panics
     ///
     /// When `reader` does not read the pipeline that pushed or its queue closed through its input
     /// feeds. A retired queue ignores the guard.
-    pub fn queue(&mut self, reader: PipelineId, guard: &TileGuard) {
+    pub(crate) fn queue(&mut self, reader: PipelineId, guard: &TileGuard) {
         let dispatcher = match &mut self.target {
             Target::Queue { dispatcher } => *dispatcher,
             Target::Probe(arrivals) | Target::Subscription(_, arrivals) => {
@@ -2019,7 +2027,7 @@ impl<'d> Landing<'d> {
 
     /// Fail the run: the push re-entered a consumer it is passing through, so its chain is a
     /// cycle, which only a store closes.
-    pub fn reentered(&mut self) {
+    pub(crate) fn reentered(&mut self) {
         let message = format!(
             "a push of pipeline {} re-enters a consumer it is passing through",
             self.from
@@ -2047,7 +2055,7 @@ pub(crate) struct Route {
 /// A push arrives as a region of the input's keys at any level, which `Entry` takes as a guard of
 /// the input's tiling: `Everything` is the universal guard, and a region of keys is the guard of
 /// those keys.
-pub struct Entry {
+pub(crate) struct Entry {
     pipeline: Placement,
     inline: Option<Box<dyn Consumer>>,
     input: Tiling,
@@ -2056,18 +2064,18 @@ pub struct Entry {
 /// The pipeline an [`Entry`] queues for, which a planner sets once it has put the entry's breaker
 /// in one: `None` before, as in a run that only pulls, where the entry queues nothing.
 #[derive(Clone, Default)]
-pub struct Placement {
+pub(crate) struct Placement {
     // shared-state-ok: the breaker and the entry at its input both hold it, the planner writes it
     // before the run, and what crosses it is a pipeline's index, never a tile.
     pipeline: Arc<RwLock<Option<PipelineId>>>,
 }
 
 impl Placement {
-    pub fn get(&self) -> Option<PipelineId> {
+    pub(crate) fn get(&self) -> Option<PipelineId> {
         *self.pipeline.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn set(&self, pipeline: Option<PipelineId>) {
+    pub(crate) fn set(&self, pipeline: Option<PipelineId>) {
         *self
             .pipeline
             .write()
@@ -2078,7 +2086,7 @@ impl Placement {
 impl Entry {
     /// The entry of `pipeline`, whose breaker reads `input`.
     #[cfg(test)]
-    pub fn new(pipeline: PipelineId, input: Tiling) -> Self {
+    pub(crate) fn new(pipeline: PipelineId, input: Tiling) -> Self {
         let placement = Placement::default();
         placement.set(Some(pipeline));
         Entry {
@@ -2092,7 +2100,7 @@ impl Entry {
     /// the breaker keeps for a planner to set ([`ProducerBase::placement`]).
     ///
     /// [`ProducerBase::placement`]: crate::interpreter::tile_operators::ProducerBase
-    pub fn unplaced(input: Tiling) -> (Self, Placement) {
+    pub(crate) fn unplaced(input: Tiling) -> (Self, Placement) {
         let placement = Placement::default();
         (Self::at(placement.clone(), input), placement)
     }
@@ -2135,7 +2143,7 @@ pub(crate) fn in_a_run<R>(run: impl FnOnce() -> R) -> R {
 }
 
 /// Whether this thread is inside a compiled program's dispatched run ([`in_a_run`]).
-#[cfg(any(test, feature = "test-helpers"))]
+#[cfg(test)]
 pub(crate) fn is_in_a_run() -> bool {
     IN_A_RUN.with(Cell::get)
 }
@@ -2342,7 +2350,7 @@ fn uint_key(position: u128) -> Value {
 }
 
 /// One breaker subscription shared by the execution plan and its downstream readers.
-pub type BreakerHandle = Arc<dyn BreakingProducer>;
+pub(crate) type BreakerHandle = Arc<dyn BreakingProducer>;
 
 /// What the workers did.
 #[cfg(test)]
@@ -2367,7 +2375,8 @@ pub(crate) enum Event {
 /// debug build, when a package's guard is not a guard of the tiling its breaker's input answers,
 /// when a pipeline consumes a region it consumed before, or when a breaker's morsels do not
 /// partition its final guard; and at any of the invariants [`finish_pipeline`] asserts.
-pub fn run(dispatcher: &Dispatcher, breakers: &[BreakerHandle]) {
+#[cfg(test)]
+pub(crate) fn run(dispatcher: &Dispatcher, breakers: &[BreakerHandle]) {
     in_a_run(|| {
         assert_eq!(
             breakers.len(),
@@ -2379,7 +2388,7 @@ pub fn run(dispatcher: &Dispatcher, breakers: &[BreakerHandle]) {
 }
 
 /// Execute a component operation as one dispatched unit command.
-#[cfg(any(test, feature = "test-helpers"))]
+#[cfg(test)]
 pub(crate) fn in_pipeline_for_test<R>(work: impl FnOnce() -> R) -> R {
     if is_in_a_run() {
         return work();
@@ -2423,8 +2432,8 @@ pub(crate) fn in_pipeline_for_test<R>(work: impl FnOnce() -> R) -> R {
 }
 
 /// Evaluate a component query inside one dispatched unit command, for protocol fixtures.
-#[cfg(any(test, feature = "test-helpers"))]
-pub fn read_for_test<P: crate::interpreter::tile_operators::TileProducer + ?Sized>(
+#[cfg(test)]
+pub(crate) fn read_for_test<P: crate::interpreter::tile_operators::TileProducer + ?Sized>(
     producer: &P,
     guard: TileGuard,
 ) -> crate::interpreter::Tile {
@@ -2438,7 +2447,7 @@ pub(crate) fn notify_for_test<C: Consumer + ?Sized>(consumer: &C, region: &Proje
     consumer.notify(region, &mut landing);
 }
 
-/// Each pipeline's breaker, reached for one call at a time: through a handle ([`handles`]), or by
+/// Each pipeline's breaker, reached for one call at a time: through a handle (`handles`), or by
 /// walking a compiled program's producer chains (`run_program`).
 type Reach<'r> = dyn FnMut(PipelineId, &mut Call<'_>) + 'r;
 
@@ -2447,6 +2456,7 @@ type Reach<'r> = dyn FnMut(PipelineId, &mut Call<'_>) + 'r;
 type Call<'c> = dyn FnMut(&dyn Breaker, InputId) + 'c;
 
 /// The breakers `breakers` holds, by pipeline, each borrowed for one call.
+#[cfg(test)]
 fn handles(breakers: &[BreakerHandle]) -> impl FnMut(PipelineId, &mut Call<'_>) {
     move |pipeline, call| {
         let breaker = &*breakers[pipeline.0];
@@ -2460,6 +2470,7 @@ fn handles(breakers: &[BreakerHandle]) -> impl FnMut(PipelineId, &mut Call<'_>) 
 }
 
 /// [`run`] over the breakers `reach` reaches.
+#[cfg(test)]
 fn drive(dispatcher: &Dispatcher, reach: &mut Reach<'_>) {
     start_with(dispatcher, reach);
     loop {
@@ -2477,6 +2488,7 @@ fn drive(dispatcher: &Dispatcher, reach: &mut Reach<'_>) {
 
 /// Queue each source pipeline's input whole, as one package per morsel ([`cut_extent`]), and
 /// close it. [`run`] starts here.
+#[cfg(test)]
 fn start_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>) {
     for (pipeline, info) in dispatcher.infos.iter().enumerate() {
         if info.reads.is_empty() {
@@ -2523,7 +2535,12 @@ fn consume_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, package: WorkPac
 /// when its breaker's input has not released every guard the pipeline acknowledged
 /// ([`Breaker::input_released`]), and where the guard algebra has no exact difference of the
 /// acknowledged guards and the guard the input released ([`guard_minus`]).
-pub fn finish_pipeline(dispatcher: &Dispatcher, breakers: &[BreakerHandle], pipeline: PipelineId) {
+#[cfg(test)]
+pub(crate) fn finish_pipeline(
+    dispatcher: &Dispatcher,
+    breakers: &[BreakerHandle],
+    pipeline: PipelineId,
+) {
     dispatcher.begin_finish(pipeline);
     finish_with(dispatcher, &mut handles(breakers), pipeline);
 }

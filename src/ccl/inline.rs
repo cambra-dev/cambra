@@ -109,7 +109,7 @@ use std::collections::HashSet;
 ///
 /// Literal product projections fold here when the product holds a function or a feed's read
 /// ([`fold_product_projection`]); `crate::ccl::simplify` folds ordinary data tuples.
-pub fn inline_compute_lambdas(expr: Expr) -> Expr {
+pub(crate) fn inline_compute_lambdas(expr: Expr) -> Expr {
     let mut expr = inline_impl(expr, &mut BinderScope::default());
     reduce_parameter_list_calls_in_types(&mut expr, &PredMemo::new());
     let expr = crate::ccl::observe_world::eliminate(expr);

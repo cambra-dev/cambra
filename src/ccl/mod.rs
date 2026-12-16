@@ -6,19 +6,19 @@
 //!
 //! See the design docs in `src/ccl/design/` for the full design rationale.
 
-pub mod anf;
-pub mod capabilities;
-pub mod ccl_utils;
-pub mod channelize;
-pub mod chl_print;
-pub mod comprehension;
-pub mod constant;
-pub mod content_hash;
-pub mod context;
-pub mod diff;
-pub mod erase_refinements;
-pub mod exceptions;
-pub mod feed_nest;
+pub(crate) mod anf;
+pub(crate) mod capabilities;
+pub(crate) mod ccl_utils;
+pub(crate) mod channelize;
+pub(crate) mod chl_print;
+pub(crate) mod comprehension;
+pub(crate) mod constant;
+pub(crate) mod content_hash;
+pub(crate) mod context;
+pub(crate) mod diff;
+pub(crate) mod erase_refinements;
+pub(crate) mod exceptions;
+pub(crate) mod feed_nest;
 pub(crate) mod free_names;
 pub(crate) mod generalize;
 #[cfg(feature = "test-helpers")]
@@ -33,35 +33,35 @@ pub mod scheme_oracle {
         generalize::requantify(params, body)
     }
 }
-pub mod infer;
-pub mod inline;
-pub mod lambda_elim;
-pub mod letrec;
-pub mod load;
-pub mod lower;
-pub mod module_type;
-pub mod mut_elim;
-pub mod mut_read;
-pub mod mut_scope;
-pub mod names;
-pub mod nominal;
-pub mod observe_world;
-pub mod opaque_output;
+pub(crate) mod infer;
+pub(crate) mod inline;
+pub(crate) mod lambda_elim;
+pub(crate) mod letrec;
+pub(crate) mod load;
+pub(crate) mod lower;
+pub(crate) mod module_type;
+pub(crate) mod mut_elim;
+pub(crate) mod mut_read;
+pub(crate) mod mut_scope;
+pub(crate) mod names;
+pub(crate) mod nominal;
+pub(crate) mod observe_world;
+pub(crate) mod opaque_output;
 pub(crate) mod pairing;
-pub mod panes;
-pub mod place;
-pub mod planning;
-pub mod provenance;
-pub mod scope;
-pub mod simplify;
-pub mod site;
+pub(crate) mod panes;
+pub(crate) mod place;
+pub(crate) mod planning;
+pub(crate) mod provenance;
+pub(crate) mod scope;
+pub(crate) mod simplify;
+pub(crate) mod site;
 
-pub mod subst;
-pub mod symbolic;
+pub(crate) mod subst;
+pub(crate) mod symbolic;
 #[cfg(test)]
 pub(crate) mod test_corpus;
-pub mod transact_phase;
-pub mod uniquify;
+pub(crate) mod transact_phase;
+pub(crate) mod uniquify;
 #[cfg(debug_assertions)]
 pub(crate) mod well_scoped;
 
@@ -75,15 +75,15 @@ mod label;
 mod ops;
 mod ty;
 
-pub use names::{Home, KeyArgument, Name, PiRef, RunPath, SharedImport, TypeKey, TypeKeys};
+pub(crate) use names::{Home, KeyArgument, Name, RunPath, SharedImport, TypeKeys};
 
 // `pub` re-exports — every public item of each submodule reappears at
 // `crate::ccl::`, the path the rest of the crate (and the interpreter, which
 // re-exports `BaseType`) reaches them through.
-pub use aggregate::*;
+pub(crate) use aggregate::*;
 pub use expr::*;
 pub use infer_var::*;
-pub use label::Label;
+pub(crate) use label::Label;
 pub use ops::*;
 pub use ty::*;
 
@@ -92,15 +92,6 @@ pub use ty::*;
 // `crate::ccl::X` paths:
 //   - `fresh_infer_var_id` is used by `solver`.
 pub(crate) use infer_var::fresh_infer_var_id;
-
-/// Reset all IDs allocated by ccl module counters. Test-only convenience for
-/// differential harnesses that re-run lowering + inference and need stable
-/// IDs across the runs. Not safe to call concurrently.
-#[cfg(test)]
-pub fn reset_all_id_counters() {
-    reset_infer_var_counter();
-    reset_fun_kind_var_counter();
-}
 
 /// Convenience for the [`TypedExprNode::Error`] match arm in passes that run
 /// only after the lowering-error check in
@@ -114,4 +105,4 @@ macro_rules! unexpected_error_node {
 }
 
 mod source_definition;
-pub use source_definition::{SourceDefinition, SourceType};
+pub(crate) use source_definition::{SourceDefinition, SourceType};

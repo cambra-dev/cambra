@@ -41,7 +41,7 @@ use crate::ccl::{
 };
 
 /// Wrap every lambda body that binds an opaque variable. See the module docs.
-pub fn run(expr: Expr) -> Expr {
+pub(crate) fn run(expr: Expr) -> Expr {
     rewrite(expr)
 }
 
@@ -102,7 +102,7 @@ fn adopt_lowered_result(body: &mut Expr) {
 /// hoists onto the spine ahead of it. `𝑇` was written before those temporaries
 /// existed, so it names none of them, and the lambda's result is read at `𝑇`
 /// with or without them in scope.
-pub fn annotated_result(mut expr: &Expr) -> Option<&Expr> {
+pub(crate) fn annotated_result(mut expr: &Expr) -> Option<&Expr> {
     loop {
         match &expr.node {
             TypedExprNode::Let { binding, body, .. } if binding.name.is_anf_temp() => expr = body,
@@ -118,7 +118,7 @@ pub fn annotated_result(mut expr: &Expr) -> Option<&Expr> {
 }
 
 /// [`annotated_result`] by mutable reference.
-pub fn annotated_result_mut(expr: &mut Expr) -> Option<&mut Expr> {
+pub(crate) fn annotated_result_mut(expr: &mut Expr) -> Option<&mut Expr> {
     let mut expr = expr;
     while let TypedExprNode::Let { binding, .. } = &expr.node
         && binding.name.is_anf_temp()
@@ -132,7 +132,7 @@ pub fn annotated_result_mut(expr: &mut Expr) -> Option<&mut Expr> {
 }
 
 /// Whether `expr` ends in an annotated result ([`annotated_result`]).
-pub fn is_annotated_result(expr: &Expr) -> bool {
+pub(crate) fn is_annotated_result(expr: &Expr) -> bool {
     annotated_result(expr).is_some()
 }
 
@@ -203,7 +203,7 @@ fn opaque_binders(expr: &Expr, out: &mut Vec<Name>) {
 /// statements on that spine. Inlining carries the binding to the call site with
 /// the lambda body it wraps, where it stands as a statement, a `let`'s
 /// definiens, or a loop body's terminal.
-pub fn output_body(expr: &Expr) -> Option<&Expr> {
+pub(crate) fn output_body(expr: &Expr) -> Option<&Expr> {
     match &expr.node {
         TypedExprNode::Let {
             binding,
@@ -220,7 +220,7 @@ pub fn output_body(expr: &Expr) -> Option<&Expr> {
 
 /// [`output_body`] by value: `body` for `let __output : 𝑇 = body in __output`,
 /// `expr` itself otherwise.
-pub fn peel(expr: Expr) -> Expr {
+pub(crate) fn peel(expr: Expr) -> Expr {
     if output_body(&expr).is_none() {
         return expr;
     }

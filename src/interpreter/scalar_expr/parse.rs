@@ -572,7 +572,7 @@ fn is_plain(extent: &Extent) -> bool {
 /// An eligible prefix ends at an operation, a product or a variant and meets [`Parser::ops`]'s
 /// minimum count of two. See `src/ccl/design/optimization.md`, "Element-wise chains", for supported
 /// forms and conversion boundaries.
-pub fn fuse_prefix(
+pub(crate) fn fuse_prefix(
     chain: &[Expr],
     input: &Extent,
     extent_of: &dyn Fn(&Type) -> Option<Extent>,

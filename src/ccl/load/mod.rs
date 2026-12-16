@@ -19,10 +19,11 @@ mod graph;
 #[cfg(test)]
 mod tests;
 
-pub use disk::DiskFiles;
+pub(crate) use disk::DiskFiles;
 
 use crate::ccl::context::CompileError;
 use crate::chl_parser::ast::{self, Module, Span, Stmt};
+#[cfg(test)]
 use crate::chl_parser::module_path::segment_error;
 use crate::chl_parser::{FileId, ModulePath, ParseError, SourceMap, parse_module};
 use smol_str::SmolStr;
@@ -88,7 +89,7 @@ const PRELUDE: &str = include_str!("../../../stdlib/prelude.cambra");
 const PRELUDE_PATH: &str = "<std>/prelude.cambra";
 
 /// Whether `file` is part of the std root: a std module's file, or the prelude's.
-pub fn is_std_file(sources: &SourceMap, file: FileId) -> bool {
+pub(crate) fn is_std_file(sources: &SourceMap, file: FileId) -> bool {
     sources.module(file).is_some_and(ModulePath::is_std)
         || (sources.module(file).is_none() && sources.path(file) == PRELUDE_PATH)
 }
@@ -140,7 +141,7 @@ fn prelude_names() -> Vec<(ModulePath, SmolStr, SmolStr)> {
 
 /// The name the prelude binds the member `name` of the module `module` under, if the prelude
 /// names it (`docs/chl-spec.md`, "9.16 The std root").
-pub fn prelude_name(module: &[SmolStr], name: &str) -> Option<SmolStr> {
+pub(crate) fn prelude_name(module: &[SmolStr], name: &str) -> Option<SmolStr> {
     PRELUDE_NAMES.with(|names| {
         names
             .iter()
@@ -161,6 +162,10 @@ pub struct LoadedProgram {
     prelude: LoadedModule,
     /// Every module, each after every module it has an edge to, or `None` when
     /// the module graph has a cycle.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the tests read the link order")
+    )]
     link_order: Option<Vec<FileId>>,
     /// Every module in an acyclic graph; otherwise the std modules whose dependencies can
     /// be ordered, which supply the operators needed to check the root past a cycle.
@@ -192,7 +197,7 @@ struct Edge {
 
 /// The statement an [`Edge`] comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EdgeKind {
+pub(crate) enum EdgeKind {
     Import,
     Run,
 }
@@ -208,7 +213,7 @@ impl EdgeKind {
 
 /// The root file of a program.
 #[derive(Debug, Clone)]
-pub struct RootFile {
+pub(crate) struct RootFile {
     /// The name diagnostics show for the file.
     pub path: String,
     /// The root's module path, or `None` for an in-memory root that no module
@@ -218,7 +223,7 @@ pub struct RootFile {
 }
 
 /// Where loading finds the file of a module that is not under the std root.
-pub trait ModuleFiles {
+pub(crate) trait ModuleFiles {
     /// The file of `module`, or why it has none. `module` is not a std path,
     /// and loading asks for each module path at most once.
     fn fetch(&mut self, module: &ModulePath) -> Result<ModuleFile, MissingModule>;
@@ -226,7 +231,7 @@ pub trait ModuleFiles {
 
 /// A module's file, as a [`ModuleFiles`] finds it.
 #[derive(Debug, Clone)]
-pub struct ModuleFile {
+pub(crate) struct ModuleFile {
     /// The name diagnostics show for the file.
     pub path: String,
     pub text: String,
@@ -234,7 +239,7 @@ pub struct ModuleFile {
 
 /// Why a [`ModuleFiles`] has no file for a module.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MissingModule {
+pub(crate) enum MissingModule {
     /// No file exists where the module path names one.
     NoFile { file: String },
     /// No file has the name exactly, and `found` differs from it only in case.
@@ -253,12 +258,13 @@ pub enum MissingModule {
 /// A module's file is named by its path relative to the module root,
 /// `a/b.cambra`.
 #[derive(Debug, Clone, Default)]
-pub struct InMemory(BTreeMap<ModulePath, String>);
+pub(crate) struct InMemory(BTreeMap<ModulePath, String>);
 
 impl InMemory {
     /// Add the module spelled `module`, `a::b`, with `text`. Panics when a
     /// segment is not a module name.
-    pub fn with(mut self, module: &str, text: impl Into<String>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with(mut self, module: &str, text: impl Into<String>) -> Self {
         let segments = module.split("::").map(|segment| {
             if let Some(why) = segment_error(segment) {
                 panic!("`{module}` is not a module path: {why}");
@@ -286,7 +292,7 @@ impl ModuleFiles for InMemory {
 /// An error of loading: a statement names a module that has no file, or the
 /// module graph has a cycle.
 #[derive(Debug, Clone)]
-pub enum LoadError {
+pub(crate) enum LoadError {
     /// A statement names a module that is not under the std root and has no
     /// file. `span` is the module path as written.
     Missing {
@@ -303,7 +309,7 @@ pub enum LoadError {
 
 /// One statement of a module-graph cycle.
 #[derive(Debug, Clone)]
-pub struct CycleStep {
+pub(crate) struct CycleStep {
     /// The module path the statement writes.
     pub span: Span,
     pub kind: EdgeKind,
@@ -321,7 +327,7 @@ impl fmt::Display for CycleStep {
 
 impl LoadError {
     /// The span the error points at. A cycle points at its first statement.
-    pub fn span(&self) -> Span {
+    pub(crate) fn span(&self) -> Span {
         match self {
             LoadError::Missing { span, .. } | LoadError::NoStdModule { span, .. } => *span,
             LoadError::Cycle { steps } => steps[0].span,
@@ -382,7 +388,7 @@ impl fmt::Display for LoadError {
 impl LoadedProgram {
     /// Load the program rooted at `root`, reading every other module's file
     /// from `files`.
-    pub fn load(root: RootFile, files: &mut dyn ModuleFiles) -> Self {
+    pub(crate) fn load(root: RootFile, files: &mut dyn ModuleFiles) -> Self {
         load_with(root, files, STD)
     }
 
@@ -391,7 +397,7 @@ impl LoadedProgram {
     /// sources under the repository's `stdlib/src/`, of which the compiler embeds only the
     /// modules that compile (`stdlib/README.md`).
     #[cfg(test)]
-    pub fn load_with_std(
+    pub(crate) fn load_with_std(
         root: RootFile,
         files: &mut dyn ModuleFiles,
         std: &[(&str, &str)],
@@ -409,14 +415,14 @@ impl LoadedProgram {
     /// Fails when the root file cannot be read or its name is not a module
     /// path segment: the root's module path is its file name without
     /// `.cambra` (`docs/chl-spec.md`, "9.15 Module files").
-    pub fn read(path: &Path) -> Result<Self, String> {
+    pub(crate) fn read(path: &Path) -> Result<Self, String> {
         let (root, mut files) = DiskFiles::open(path)?;
         Ok(Self::load(root, &mut files))
     }
 
     /// The program whose only file is the in-memory root `text`, which diagnostics
     /// name `path`. A module it names has no file.
-    pub fn from_text(path: impl Into<String>, text: impl Into<String>) -> Self {
+    pub(crate) fn from_text(path: impl Into<String>, text: impl Into<String>) -> Self {
         let root = RootFile {
             path: path.into(),
             module: None,
@@ -426,32 +432,33 @@ impl LoadedProgram {
     }
 
     /// [`Self::from_text`] with the root named `<test>`.
+    #[cfg(any(test, feature = "compiler-scaling"))]
     pub fn test(text: impl Into<String>) -> Self {
         Self::from_text("<test>", text)
     }
 
     /// Every file the program reaches.
-    pub fn sources(&self) -> &SourceMap {
+    pub(crate) fn sources(&self) -> &SourceMap {
         &self.sources
     }
 
     /// The root's tree, or `None` when `parse_module` returned none for the root.
-    pub fn root(&self) -> Option<&Module> {
+    pub(crate) fn root(&self) -> Option<&Module> {
         self.modules[0].ast.as_ref()
     }
 
     /// The tree of `file`, or `None` when the lexer rejected it.
-    pub fn ast(&self, file: FileId) -> Option<&Module> {
+    pub(crate) fn ast(&self, file: FileId) -> Option<&Module> {
         self.module(file).ast.as_ref()
     }
 
     /// Whether `file` parsed without errors.
-    pub fn parsed_cleanly(&self, file: FileId) -> bool {
+    pub(crate) fn parsed_cleanly(&self, file: FileId) -> bool {
         self.module(file).parse_errors.is_empty()
     }
 
     /// The file of the module `path` names, if loading found one.
-    pub fn file_of(&self, path: &ModulePath) -> Option<FileId> {
+    pub(crate) fn file_of(&self, path: &ModulePath) -> Option<FileId> {
         self.modules
             .iter()
             .map(|m| m.file)
@@ -460,7 +467,8 @@ impl LoadedProgram {
 
     /// Every module, each after every module it has an edge to, or `None` when
     /// the module graph has a cycle (`docs/modules.md`, "Linking").
-    pub fn link_order(&self) -> Option<&[FileId]> {
+    #[cfg(test)]
+    pub(crate) fn link_order(&self) -> Option<&[FileId]> {
         self.link_order.as_deref()
     }
 
@@ -472,20 +480,21 @@ impl LoadedProgram {
 
     /// The modules `file` has an edge to, in statement order, with the
     /// statement's kind.
-    pub fn edges(&self, file: FileId) -> impl Iterator<Item = (EdgeKind, FileId)> + '_ {
+    #[cfg(test)]
+    pub(crate) fn edges(&self, file: FileId) -> impl Iterator<Item = (EdgeKind, FileId)> + '_ {
         self.module(file).edges.iter().map(|e| (e.kind, e.target))
     }
 
     /// The prelude's tree: the `import` statements whose `use` items reach every module
     /// outside the std root ([`Self::reaches_prelude`]). `None` only when the lexer rejects
     /// it, which `prelude_parses` in this module's tests refuses.
-    pub fn prelude(&self) -> Option<&Module> {
+    pub(crate) fn prelude(&self) -> Option<&Module> {
         self.prelude.ast.as_ref()
     }
 
     /// The prelude's statements, if its `use` items reach `file` ([`Self::reaches_prelude`]),
     /// and none otherwise.
-    pub fn prelude_for(&self, file: FileId) -> &[ast::Spanned<Stmt>] {
+    pub(crate) fn prelude_for(&self, file: FileId) -> &[ast::Spanned<Stmt>] {
         match self.prelude() {
             Some(prelude) if self.reaches_prelude(file) => &prelude.body,
             _ => &[],
@@ -493,20 +502,20 @@ impl LoadedProgram {
     }
 
     /// Whether `span` stands in the prelude's file.
-    pub fn in_prelude(&self, span: Span) -> bool {
+    pub(crate) fn in_prelude(&self, span: Span) -> bool {
         span.file == self.prelude.file
     }
 
     /// Whether the prelude's `use` items reach `file`: every module outside the std root
     /// (`docs/chl-spec.md`, "9.16 The std root").
-    pub fn reaches_prelude(&self, file: FileId) -> bool {
+    pub(crate) fn reaches_prelude(&self, file: FileId) -> bool {
         !self.sources.module(file).is_some_and(ModulePath::is_std)
     }
 
     /// The names the prelude binds that some module outside the std root declares itself, as
     /// a type or a trait. A diagnostic writes `std`'s declaration of such a name by its path, so it reads
     /// apart from the module's own (`NominalDecl::spelled`).
-    pub fn prelude_names_declared(&self) -> BTreeSet<SmolStr> {
+    pub(crate) fn prelude_names_declared(&self) -> BTreeSet<SmolStr> {
         let bound: BTreeSet<SmolStr> =
             PRELUDE_NAMES.with(|names| names.iter().map(|(_, _, bound)| bound.clone()).collect());
         self.modules
@@ -526,7 +535,7 @@ impl LoadedProgram {
 
     /// Every error loading found, each file's parse errors in file order, then
     /// loading's own.
-    pub fn compile_errors(&self) -> Vec<CompileError> {
+    pub(crate) fn compile_errors(&self) -> Vec<CompileError> {
         let parse = self
             .modules
             .iter()

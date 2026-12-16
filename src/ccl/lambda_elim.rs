@@ -107,7 +107,7 @@ fn first_read_of(param: &Name, e: &Expr) -> Option<provenance::NodeId> {
 
 /// Errors that can occur during lambda elimination.
 #[derive(Debug, Clone, PartialEq)]
-pub enum LambdaElimError {
+pub(crate) enum LambdaElimError {
     /// A node kind inside a lambda body is not handled by the elimination rules.
     Unsupported(String),
     /// A list literal inside a lambda body has an element that reads the lambda's binder.
@@ -150,7 +150,7 @@ impl std::fmt::Display for LambdaElimError {
 /// (as produced by [`crate::ccl::infer::infer`]).
 ///
 /// Returns `Ok(point_free_expr)` where the result contains no `Lambda` nodes.
-pub fn run(expr: Expr) -> Result<Expr, LambdaElimError> {
+pub(crate) fn run(expr: Expr) -> Result<Expr, LambdaElimError> {
     // Elimination builds a type per node, each closing or opening the binders it crosses,
     // so one memo serves every conversion of a shared predicate.
     crate::ccl::subst::with_conversion_memo(|| run_memoized(expr))
@@ -833,7 +833,8 @@ pub(crate) fn curry_at(f: Expr, curry_result: Type) -> Expr {
 ///
 /// Leaves the const built-in untyped; use the typed inline form in `elim_lambda`
 /// when the result type (param domain) is known.
-pub fn const_(c: Expr) -> Expr {
+#[cfg(test)]
+pub(crate) fn const_(c: Expr) -> Expr {
     Expr::apply(c, Expr::builtin(Builtin::Const))
 }
 

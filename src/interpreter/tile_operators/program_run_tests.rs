@@ -4026,7 +4026,7 @@ fn a_run_paused_at_every_boundary_answers_each_arrival_once(
             .run(rows, &mut PauseAtOnce)
             .unwrap_or_else(|refused| panic!("{refused}"))
         {
-            Ended::Paused(_) => {
+            Ended::Paused => {
                 paused += 1;
                 assert!(
                     placement.get().is_none(),
@@ -4896,7 +4896,7 @@ fn a_stale_retry_waits_for_a_dependency_its_first_attempt_did_not_read(
         true => {
             let mut targets = Targets::default();
             targets.add_sinks(&program);
-            while let Ended::Paused(_) = targets
+            while let Ended::Paused = targets
                 .run_with_workers(rows, 1, &mut PauseAtOnce)
                 .unwrap_or_else(|refused| panic!("{refused}"))
             {

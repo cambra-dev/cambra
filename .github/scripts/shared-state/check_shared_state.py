@@ -135,9 +135,6 @@ EXPECTED_EXCEPTIONS = [
     # The placement an entry and its breaker share, which the planner writes before a run; what
     # crosses it is a pipeline's index. See `Placement`.
     ("src/interpreter/dispatcher.rs", "shared cell of `Option<PipelineId>`"),
-    # What a dispatched run's `main` output answers, merged at the I/O boundary as a sink merges
-    # what it is handed; nothing reads it back into the graph. See `Collected`.
-    ("src/interpreter/dispatcher/plan.rs", "cell of `Option<Tile>`"),
     # The ordinary fan-out releases its slot lock before accessing the shared input producer.
     ("src/interpreter/tile_operators/fanout.rs", "shared cell of `Box<dyn TileProducer>`"),
     # A cyclic fan-out's store (`Store`, shared as `StoreCell`): its producer, held in a cell apart
@@ -189,7 +186,6 @@ EXPECTED_EXCEPTIONS = [
     # path, which the ambient pattern does not match. A debug build only; what crosses
     # it is the level a producer declares for each input, never a tile.
     ("src/interpreter/tile_operators/mod.rs", "ambient mutable state"),
-    ("src/interpreter/types/extent.rs", "shared cell of `Restriction`"),
     ("src/interpreter/types/extent.rs", "shared cell of `Restriction`"),
     # The probe table inside `Probes`, which a `ProbeSlot` shares through an `Arc`. Shared because
     # the publisher reads one table while every producer writes it, and the producer graph has no

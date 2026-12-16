@@ -154,7 +154,7 @@ pub enum CompileError {
 impl CompileError {
     /// The error's own message, with no span or stage: what the terminal report
     /// labels its span with.
-    pub fn message(&self) -> String {
+    pub(crate) fn message(&self) -> String {
         match self {
             CompileError::Parse(e) => e.to_string(),
             CompileError::Load(e) => e.to_string(),
@@ -192,7 +192,7 @@ impl CompileError {
 
     /// The source span the error points at: every variant's but
     /// [`CompileError::Internal`]'s.
-    pub fn span(&self) -> Option<Span> {
+    pub(crate) fn span(&self) -> Option<Span> {
         match self {
             CompileError::Parse(e) => Some(e.span()),
             CompileError::Load(e) => Some(e.span()),
@@ -211,7 +211,7 @@ impl CompileError {
     ///
     /// To render a whole [`Vec<CompileError>`] from `compile_program`, use
     /// [`render_errors`].
-    pub fn render(&self, sources: &SourceMap) -> String {
+    pub(crate) fn render(&self, sources: &SourceMap) -> String {
         let Rendering { report, detail } = self.rendering(sources, false);
         let mut buf: Vec<u8> = Vec::new();
         report
@@ -222,7 +222,7 @@ impl CompileError {
     }
 
     /// Print this single error to stderr, in colour, against `sources`.
-    pub fn eprint(&self, sources: &SourceMap) {
+    pub(crate) fn eprint(&self, sources: &SourceMap) {
         let Rendering { report, detail } = self.rendering(sources, true);
         report
             .eprint(sources)
@@ -349,7 +349,7 @@ fn labels_rendering(
 }
 
 /// Render every error in `errs` against `sources` and concatenate the output.
-pub fn render_errors(errs: &[CompileError], sources: &SourceMap) -> String {
+pub(crate) fn render_errors(errs: &[CompileError], sources: &SourceMap) -> String {
     let mut s = String::new();
     for e in errs {
         s.push_str(&e.render(sources));
@@ -358,7 +358,7 @@ pub fn render_errors(errs: &[CompileError], sources: &SourceMap) -> String {
 }
 
 /// Print every error in `errs` to stderr, in colour.
-pub fn eprint_errors(errs: &[CompileError], sources: &SourceMap) {
+pub(crate) fn eprint_errors(errs: &[CompileError], sources: &SourceMap) {
     for e in errs {
         e.eprint(sources);
     }
@@ -835,13 +835,15 @@ fn enclosing(tree: &Expr, node: NodeId) -> Option<Vec<NodeId>> {
 /// let compiled = compile_program(&mut ctx, &program, consumer)
 ///     .unwrap_or_render(&program);
 /// ```
-pub trait CompileResultExt<T> {
+#[cfg(test)]
+pub(crate) trait CompileResultExt<T> {
     /// Return `Ok` payload, or render every error via [`render_errors`] and
     /// panic with the rendering bundled into the panic message (so the
     /// output is captured by cargo test alongside the failing test).
     fn unwrap_or_render(self, program: &LoadedProgram) -> T;
 }
 
+#[cfg(test)]
 impl<T> CompileResultExt<T> for Result<T, Vec<CompileError>> {
     fn unwrap_or_render(self, program: &LoadedProgram) -> T {
         self.unwrap_or_else(|errs| {
@@ -864,7 +866,9 @@ impl<T> CompileResultExt<T> for Result<T, Vec<CompileError>> {
 /// [`GlobalContext::state_conflicts`] reads their answers as. Both are produced
 /// by operator conversion and returned from here, so this is the path a consumer
 /// of the compilation API imports them by.
-pub use crate::interpreter::operator_conversion::{ReuseTally, StateConflict, UnreadableInput};
+pub(crate) use crate::interpreter::operator_conversion::{
+    ReuseTally, StateConflict, UnreadableInput,
+};
 
 /// One open HTTP route: what lowering binds it by, plus the listener
 /// needed to stop serving it.
@@ -883,7 +887,7 @@ struct HttpRoute {
 /// a run serving a route already held binds it rather than opening a
 /// second listener on the same address.
 #[derive(Default)]
-pub struct SourceSinkRegistry {
+pub(crate) struct SourceSinkRegistry {
     /// Every open source, by the name `Source(name)` resolves against.
     sources: HashMap<String, crate::ccl::SourceDefinition>,
     /// The host-registered sources exposed as unqualified calls.
@@ -1002,7 +1006,7 @@ impl SourceSinkRegistry {
     /// Public for the caller of [`compile_to_opening`](Self::compile_to_opening)
     /// whose version is then refused: the ports that compile took are ones no
     /// route binds.
-    pub fn release_unrouted_ports(&mut self) {
+    pub(crate) fn release_unrouted_ports(&mut self) {
         let routed: HashSet<u16> = self.http_routes.values().map(|r| r.route.port).collect();
         self.shared_servers.retain(|port, _| {
             let keep = routed.contains(port);
@@ -1035,7 +1039,7 @@ impl SourceSinkRegistry {
     /// Compile `program` through `phase` against these sources and
     /// sinks, without touching the running program — see [`compile_to_in`] for
     /// why that is safe to do while it is serving.
-    pub fn compile_to(
+    pub(crate) fn compile_to(
         &self,
         program: &LoadedProgram,
         phase: Phase,
@@ -1067,7 +1071,7 @@ impl SourceSinkRegistry {
     /// the port between this compile and the one that installs the version. A
     /// port whose routes never materialize is dropped by
     /// [`release_unrouted_ports`](Self::release_unrouted_ports).
-    pub fn compile_to_opening(
+    pub(crate) fn compile_to_opening(
         &mut self,
         program: &LoadedProgram,
         phase: Phase,
@@ -1090,7 +1094,7 @@ impl SourceSinkRegistry {
 
 /// Bundles the per-phase registries needed to thread externally-managed data
 /// sources through the full CCL pipeline (lowering → type inference → compilation).
-pub struct GlobalContext {
+pub(crate) struct GlobalContext {
     /// Lowering-phase registry: maps source names to their implementations.
     lowering: LoweringContext,
     /// Inference-phase registry: supplies the CCL function type for each source.
@@ -1106,7 +1110,7 @@ pub struct GlobalContext {
 
 impl GlobalContext {
     /// Create a context with no open sources or sinks.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             lowering: LoweringContext::default(),
             inference: TypeInferenceContext::for_program(),
@@ -1134,13 +1138,13 @@ impl GlobalContext {
 
     /// The sources and sinks the program holds open — what a replacement version
     /// binds against rather than reopening.
-    pub fn sources_and_sinks(&self) -> &SourceSinkRegistry {
+    pub(crate) fn sources_and_sinks(&self) -> &SourceSinkRegistry {
         &self.sources_and_sinks
     }
 
     /// The sources and sinks the program holds open, for the compile that
     /// installs a version and so opens what the version adds.
-    pub fn sources_and_sinks_mut(&mut self) -> &mut SourceSinkRegistry {
+    pub(crate) fn sources_and_sinks_mut(&mut self) -> &mut SourceSinkRegistry {
         &mut self.sources_and_sinks
     }
 
@@ -1154,7 +1158,7 @@ impl GlobalContext {
     /// drops the producers of its outputs and their records with them. A kept
     /// operator keeps the registration it already has, and an element one of
     /// the predecessor's producers had not finished is still delivered.
-    pub fn carry_release_from(&mut self, predecessor: &HashSet<String>) {
+    pub(crate) fn carry_release_from(&mut self, predecessor: &HashSet<String>) {
         for source in self.sources_and_sinks.sources.values() {
             source
                 .write()
@@ -1179,14 +1183,14 @@ impl GlobalContext {
     /// keeps strong source handles across versions for inspection and route retirement
     /// ([`SourceRegistry::add_source_handle`]); retiring a route removes its handle with
     /// [`SourceRegistry::forget_source`].
-    pub fn offer_predecessor(&mut self, predecessor: &OperatorMap) {
+    pub(crate) fn offer_predecessor(&mut self, predecessor: &OperatorMap) {
         self.conversion = OpConversionContext::new();
         self.conversion.accept_offer(predecessor.handover());
     }
 
     /// The operator map of what the last compilation built and kept, for the
     /// branch that runs it to hold ([`OpConversionContext::take_operator_map`]).
-    pub fn take_operator_map(&mut self) -> OperatorMap {
+    pub(crate) fn take_operator_map(&mut self) -> OperatorMap {
         self.conversion.take_operator_map()
     }
 
@@ -1196,7 +1200,7 @@ impl GlobalContext {
     /// For deleting a branch, which installs no version: `still_bound` is the
     /// union of the routes every remaining branch's version binds. A reload runs
     /// the same retirement from the compile that installs its version.
-    pub fn retire_routes_absent_from(&mut self, still_bound: &HashSet<String>) {
+    pub(crate) fn retire_routes_absent_from(&mut self, still_bound: &HashSet<String>) {
         let GlobalContext {
             sources_and_sinks,
             subscribe,
@@ -1217,12 +1221,12 @@ impl GlobalContext {
     }
 
     /// Returns the context for lowering
-    pub fn lowering_ctx(&mut self) -> &mut LoweringContext {
+    pub(crate) fn lowering_ctx(&mut self) -> &mut LoweringContext {
         &mut self.lowering
     }
 
     /// Returns the context for type inference
-    pub fn inference_ctx(&mut self) -> &mut TypeInferenceContext {
+    pub(crate) fn inference_ctx(&mut self) -> &mut TypeInferenceContext {
         &mut self.inference
     }
 
@@ -1233,7 +1237,11 @@ impl GlobalContext {
     ///
     /// `predecessor` is the operator map the reload would offer: the branch's
     /// own, or the parent's for branch-and-reload.
-    pub fn state_conflicts(&self, predecessor: &OperatorMap, planned: &Expr) -> Vec<StateConflict> {
+    pub(crate) fn state_conflicts(
+        &self,
+        predecessor: &OperatorMap,
+        planned: &Expr,
+    ) -> Vec<StateConflict> {
         self.conversion.state_conflicts(predecessor, planned)
     }
 
@@ -1241,7 +1249,7 @@ impl GlobalContext {
     /// what it reads — see [`OpConversionContext::unreadable_inputs`].
     /// `previous` is the tree `predecessor`'s graph was built from
     /// ([`CompiledProgram::ast`]).
-    pub fn unreadable_inputs(
+    pub(crate) fn unreadable_inputs(
         &self,
         predecessor: &OperatorMap,
         previous: &Expr,
@@ -1252,21 +1260,21 @@ impl GlobalContext {
     }
 
     /// How much of the version it replaced the last compilation kept.
-    pub fn reuse(&self) -> ReuseTally {
+    pub(crate) fn reuse(&self) -> ReuseTally {
         self.conversion.reuse()
     }
 
     /// Returns the context for operator conversion
-    pub fn conversion_ctx(&mut self) -> &mut OpConversionContext {
+    pub(crate) fn conversion_ctx(&mut self) -> &mut OpConversionContext {
         &mut self.conversion
     }
 
-    pub fn source_registry(&mut self) -> &mut SourceRegistry {
+    pub(crate) fn source_registry(&mut self) -> &mut SourceRegistry {
         self.subscribe.source_registry()
     }
 
     /// What every `subscribe` of this context's compilations records.
-    pub fn subscribe_context(&mut self) -> &mut SubscribeContext {
+    pub(crate) fn subscribe_context(&mut self) -> &mut SubscribeContext {
         &mut self.subscribe
     }
 
@@ -1276,7 +1284,8 @@ impl GlobalContext {
     /// operator-conversion registration happen later in [`compile_program`] when
     /// [`LoweringContext::take_sources`] is called and every accumulated source
     /// (pre-registered and discovered) is registered in one uniform pass.
-    pub fn register_source(&mut self, source: impl Into<crate::ccl::SourceDefinition>) {
+    #[cfg(test)]
+    pub(crate) fn register_source(&mut self, source: impl Into<crate::ccl::SourceDefinition>) {
         let source = source.into();
         let name = source
             .read()
@@ -1300,7 +1309,7 @@ impl GlobalContext {
     /// between them both write the whole of their output to it, and the keys they share
     /// collide.
     #[cfg(test)]
-    pub fn register_test_sink(
+    pub(crate) fn register_test_sink(
         &mut self,
         name: impl Into<String>,
     ) -> Arc<crate::interpreter::TestSink> {
@@ -1333,11 +1342,18 @@ impl Default for GlobalContext {
 /// trailing expression for pure programs); sink outputs correspond to
 /// externally-managed [`DataSink`](crate::interpreter::DataSink)s such as
 /// an HTTP route's response Feed.
-pub struct CompiledOutput {
+pub(crate) struct CompiledOutput {
     /// Output name.  `"main"` for the program's primary output; otherwise the
     /// name of a registered sink binding.
     pub name: String,
     /// The compiled tile operator producing this output's collection.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "held for the output's lifetime; only the tests read it"
+        )
+    )]
     pub op: Arc<dyn TileOperator>,
     /// `Some` for `main` outputs — the producer the caller drives via
     /// [`TileProducer::get`] to consume primary-output values.  `None` for
@@ -1356,7 +1372,7 @@ pub struct CompiledOutput {
 
 impl CompiledOutput {
     /// Returns `true` if this is the program's `main` (primary) output.
-    pub fn is_main(&self) -> bool {
+    pub(crate) fn is_main(&self) -> bool {
         self.name == "main"
     }
 }
@@ -1374,13 +1390,13 @@ impl CompiledOutput {
 /// producer chain each one owns.
 #[must_use = "dropping a `CompiledProgram` stops its sinks: hold it for as long as the program \
               should run"]
-pub struct CompiledProgram {
+pub(crate) struct CompiledProgram {
     /// Join-planned CCL expression.  For sink programs this is `Let* Record{…}`;
     /// for pure programs it is the bare lowered expression at the tail of the
     /// `Let*` chain, with no trailing `Record` — there is nothing to name apart,
     /// and `compile_program` synthesises the `main` entry for it.
     ///
-    /// Boxed because a [`NodeId`](crate::ccl::content_hash::NodeId) is a node's
+    /// Boxed because a `NodeId` is a node's
     /// address. Conversion records the operator it built for a node under that
     /// address, and the version replacing this one looks its own nodes up against
     /// this tree — so the tree conversion walked and the tree kept here must be
@@ -1464,22 +1480,22 @@ impl CompiledProgram {
     /// [`lowering_projection`](Self::lowering_projection), the surface AST's
     /// spans) names a file of this map and a byte range of its text, so
     /// retaining it is what makes those spans resolvable to text.
-    pub fn sources(&self) -> &SourceMap {
+    pub(crate) fn sources(&self) -> &SourceMap {
         self.loaded.sources()
     }
 
     /// Returns a reference to the `main` output, if any.
-    pub fn main(&self) -> Option<&CompiledOutput> {
+    pub(crate) fn main(&self) -> Option<&CompiledOutput> {
         self.outputs.iter().find(|o| o.is_main())
     }
 
     /// Returns a mutable reference to the `main` output, if any.
-    pub fn main_mut(&mut self) -> Option<&mut CompiledOutput> {
+    pub(crate) fn main_mut(&mut self) -> Option<&mut CompiledOutput> {
         self.outputs.iter_mut().find(|o| o.is_main())
     }
 
     /// Iterates over the program's sink outputs (every output except `main`).
-    pub fn sinks(&self) -> impl Iterator<Item = &CompiledOutput> {
+    pub(crate) fn sinks(&self) -> impl Iterator<Item = &CompiledOutput> {
         self.outputs.iter().filter(|o| !o.is_main())
     }
 }
@@ -2094,7 +2110,7 @@ fn can_infer_after_lowering(errors: &[CompileError], contained: bool) -> bool {
 /// The compiler frontend: source in, a CCL tree at `stop`'s output out.
 ///
 /// Owns the phase sequence and its checks. [`compile_program`] runs through
-/// [`Phase::Planning`] before operator conversion; [`compile_to`] stops at the requested
+/// [`Phase::Planning`] before operator conversion; `compile_to` stops at the requested
 /// output. A stopped tree has passed only the checks reached before that stop; a later
 /// phase can still reject it. See `src/ccl/design/diffing.md`, "Which phase to diff".
 ///
@@ -3040,7 +3056,7 @@ fn annotate_arguments(
 
 /// A failed standalone check, including any export contracts it established.
 #[derive(Debug)]
-pub struct CheckErrors {
+pub(crate) struct CheckErrors {
     pub interface: Option<String>,
     pub errors: Vec<CompileError>,
 }
@@ -3050,7 +3066,7 @@ pub struct CheckErrors {
 /// its parameters abstract, after each module it imports and runs. Return its
 /// interface as [`Interface::written`](crate::ccl::lower::modules::Interface::written)
 /// writes it, or its established contracts alongside every error found.
-pub fn check_program(
+pub(crate) fn check_program(
     ctx: &mut GlobalContext,
     program: &LoadedProgram,
 ) -> Result<String, CheckErrors> {
@@ -3733,6 +3749,7 @@ fn run_passes(
 /// rejects. Capture boundaries do not each run a consistency check. A stop beyond the
 /// frontend returns its final planned tree, not an operator graph. See
 /// `src/ccl/design/diffing.md`, "Which phase to diff" for the phase contracts.
+#[cfg(any(test, feature = "compiler-scaling"))]
 pub fn compile_to(program: &LoadedProgram, phase: Phase) -> Result<Expr, Vec<CompileError>> {
     compile_to_in(GlobalContext::new().lowering, program, phase)
 }
@@ -3745,7 +3762,7 @@ pub fn compile_to(program: &LoadedProgram, phase: Phase) -> Result<Expr, Vec<Com
 /// registries are thrown away on return. So nothing here binds a port, registers
 /// a route, or mutates the live compilation contexts, which is what makes it safe
 /// to answer a diff query about a *running* program: the naive alternative —
-/// [`compile_to`]'s fresh [`GlobalContext`] — would try to bind a port the
+/// `compile_to`'s fresh [`GlobalContext`] — would try to bind a port the
 /// running program already holds and fail.
 fn compile_to_in(
     lowering: LoweringContext,
@@ -3772,7 +3789,7 @@ fn compile_to_in(
 ///   to the registered [`DataSink`](crate::interpreter::DataSink).  For
 ///   sink-only programs the supplied `main_consumer` is dropped before
 ///   returning.
-pub fn compile_program(
+pub(crate) fn compile_program(
     ctx: &mut GlobalContext,
     program: &LoadedProgram,
     main_consumer: Box<dyn Consumer>,
@@ -3793,7 +3810,7 @@ pub fn compile_program(
 /// `bound_elsewhere` is every route another branch's version binds. A route
 /// this version does not bind is retired only when no other branch binds it
 /// either, because the endpoint registry is the process's.
-pub fn compile_replacement(
+pub(crate) fn compile_replacement(
     ctx: &mut GlobalContext,
     program: &LoadedProgram,
     main_consumer: Box<dyn Consumer>,
@@ -3942,7 +3959,6 @@ fn compile_version(
                     producer.as_ref(),
                     &VizOptions {
                         max_depth: Some(30),
-                        ..Default::default()
                     }
                 )
             );
@@ -3977,7 +3993,6 @@ fn compile_version(
                     sink_producer.as_ref(),
                     &VizOptions {
                         max_depth: Some(30),
-                        ..Default::default()
                     }
                 )
             );

@@ -61,10 +61,10 @@ pub(crate) fn notify_shared<C: Consumer + ?Sized>(
 
 /// A consumer handle shared by notification forwarders.
 /// It carries notifications, not tile data.
-pub type SharedConsumer = Arc<dyn Consumer>;
+pub(crate) type SharedConsumer = Arc<dyn Consumer>;
 
 /// Share a consumer between its input paths. Pipeline entries end notification propagation.
-pub fn shared_consumer(consumer: Box<dyn Consumer>) -> SharedConsumer {
+pub(crate) fn shared_consumer(consumer: Box<dyn Consumer>) -> SharedConsumer {
     Arc::from(consumer)
 }
 
@@ -75,13 +75,13 @@ pub fn shared_consumer(consumer: Box<dyn Consumer>) -> SharedConsumer {
 /// input's keys say nothing of the operator's own unless the operator's outermost keys are its
 /// input's, which [`forwarding_consumer_keeping_keys`] is for, or its input's under a tag, which
 /// [`forwarding_consumer_tagging`] is for.
-pub fn forwarding_consumer(shared: &SharedConsumer) -> Box<dyn Consumer> {
+pub(crate) fn forwarding_consumer(shared: &SharedConsumer) -> Box<dyn Consumer> {
     widening(forwarding_consumer_keeping_keys(shared))
 }
 
 /// [`forwarding_consumer`] for an input whose outermost keys are the operator's: its region is
 /// forwarded as it is.
-pub fn forwarding_consumer_keeping_keys(shared: &SharedConsumer) -> Box<dyn Consumer> {
+pub(crate) fn forwarding_consumer_keeping_keys(shared: &SharedConsumer) -> Box<dyn Consumer> {
     Box::new(Forwarding {
         shared: shared.clone(),
     })
@@ -89,7 +89,10 @@ pub fn forwarding_consumer_keeping_keys(shared: &SharedConsumer) -> Box<dyn Cons
 
 /// [`forwarding_consumer`] for an arm of a tagged union, whose outermost keys are the arm's keys
 /// under the arm's tag ([`tagging`]).
-pub fn forwarding_consumer_tagging(shared: &SharedConsumer, tag: FieldKey) -> Box<dyn Consumer> {
+pub(crate) fn forwarding_consumer_tagging(
+    shared: &SharedConsumer,
+    tag: FieldKey,
+) -> Box<dyn Consumer> {
     tagging(tag, forwarding_consumer_keeping_keys(shared))
 }
 
@@ -98,7 +101,7 @@ pub fn forwarding_consumer_tagging(shared: &SharedConsumer, tag: FieldKey) -> Bo
 /// An operator passes this to its input in place of its own consumer unless its outermost keys
 /// are its input's: the input's region names the input's keys, which say nothing of the
 /// operator's own.
-pub fn widening(consumer: Box<dyn Consumer>) -> Box<dyn Consumer> {
+pub(crate) fn widening(consumer: Box<dyn Consumer>) -> Box<dyn Consumer> {
     Box::new(Widening(consumer))
 }
 
@@ -137,7 +140,7 @@ impl Consumer for Widening {
 /// `consumer` behind a consumer that passes each region on as `restate` names it: an operator that
 /// keeps its input's keys under another spelling, as `Uncurry`
 /// names an outer and an inner key as one pair, restates both exactly.
-pub fn restating(
+pub(crate) fn restating(
     restate: Box<dyn Fn(&Projection) -> Projection + Send + Sync>,
     consumer: Box<dyn Consumer>,
 ) -> Box<dyn Consumer> {
@@ -159,7 +162,7 @@ impl Consumer for Restating {
 /// values whose fields are `names` as that part of the record ([`Projection::of_field`],
 /// normalized by [`Projection::over_fields`]): `MakeRecord` passes this to each operand, since a
 /// record of values has no keys and its fields' regions name it field by field.
-pub fn fielding(
+pub(crate) fn fielding(
     name: smol_str::SmolStr,
     names: Vec<smol_str::SmolStr>,
     consumer: Box<dyn Consumer>,
@@ -182,7 +185,10 @@ impl Consumer for Fielding {
 /// names its field `name` ([`Projection::field`]), and nothing for a region naming none of it:
 /// `SelectField` passes this to a record of values, whose other fields' regions say nothing of
 /// the selected one.
-pub fn selecting_field(name: smol_str::SmolStr, consumer: Box<dyn Consumer>) -> Box<dyn Consumer> {
+pub(crate) fn selecting_field(
+    name: smol_str::SmolStr,
+    consumer: Box<dyn Consumer>,
+) -> Box<dyn Consumer> {
     Box::new(SelectingField(name, consumer))
 }
 
@@ -200,7 +206,7 @@ impl Consumer for SelectingField {
 /// `consumer` behind a consumer that forwards each notification as the same keys under `tag`
 /// ([`Projection::tagged`]): an arm of a tagged union passes this to the arm's input, since
 /// the union's outermost keys are each arm's keys under the arm's tag.
-pub fn tagging(tag: FieldKey, consumer: Box<dyn Consumer>) -> Box<dyn Consumer> {
+pub(crate) fn tagging(tag: FieldKey, consumer: Box<dyn Consumer>) -> Box<dyn Consumer> {
     Box::new(Tagging(tag, consumer))
 }
 
@@ -233,7 +239,7 @@ impl Consumer for Forwarding {
 /// values that become its keys there. Each input key stands beneath exactly one value, so the
 /// region names exactly the paths it changed. A region of the keys above `at` is forwarded as it
 /// is, since those levels stand.
-pub fn one_level_in(at: CurryLevel, consumer: Box<dyn Consumer>) -> Box<dyn Consumer> {
+pub(crate) fn one_level_in(at: CurryLevel, consumer: Box<dyn Consumer>) -> Box<dyn Consumer> {
     Box::new(OneLevelIn { at, consumer })
 }
 
@@ -270,19 +276,22 @@ impl Consumer for OneLevelIn {
 
 /// Source handles registered by subscriptions, for source-window inspection and route retirement.
 #[derive(Default)]
-pub struct SourceRegistry {
+pub(crate) struct SourceRegistry {
     source_handles: HashMap<String, Arc<RwLock<dyn DataSourceDomainExtentImpl>>>,
 }
 
 impl SourceRegistry {
-    pub fn sources(
+    pub(crate) fn sources(
         &self,
     ) -> impl Iterator<Item = (&str, &Arc<RwLock<dyn DataSourceDomainExtentImpl>>)> + '_ {
         self.source_handles
             .iter()
             .map(|(name, source)| (name.as_str(), source))
     }
-    pub fn add_source_handle(&mut self, source: Arc<RwLock<dyn DataSourceDomainExtentImpl>>) {
+    pub(crate) fn add_source_handle(
+        &mut self,
+        source: Arc<RwLock<dyn DataSourceDomainExtentImpl>>,
+    ) {
         let id = source
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -297,7 +306,7 @@ impl SourceRegistry {
             self.source_handles.insert(id, source);
         }
     }
-    pub fn forget_source(&mut self, id: &str) {
+    pub(crate) fn forget_source(&mut self, id: &str) {
         self.source_handles.remove(id);
     }
 }
@@ -867,7 +876,7 @@ impl Consumer for Aligned {
 /// selected field `name`: the same keys, and of a region within the records' values the part of
 /// the field `name` ([`Projection::field`]), and nothing for a part naming none of it.
 /// `SelectField` passes this to a stream of records, whose keys are the selected field's.
-pub fn selecting_field_beneath_keys(
+pub(crate) fn selecting_field_beneath_keys(
     name: smol_str::SmolStr,
     consumer: Box<dyn Consumer>,
 ) -> Box<dyn Consumer> {
@@ -1054,7 +1063,7 @@ fn split_beneath_rows(
 /// `consumer` behind a consumer in front of the input of an operator that computes each value
 /// anew from the input's value at the same key, as `MapResult` applies its function: a region of
 /// keys passes on unchanged, and a region naming part of some values as the rows it runs through.
-pub fn whole_values_at(consumer: Box<dyn Consumer>) -> Box<dyn Consumer> {
+pub(crate) fn whole_values_at(consumer: Box<dyn Consumer>) -> Box<dyn Consumer> {
     Box::new(WholeValuesAt(consumer))
 }
 

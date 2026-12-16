@@ -24,7 +24,7 @@ use crate::interpreter::{
 ///
 /// [`SinkConsumer::new`] hands one clone to the consumer and returns the other
 /// to the caller so it can be filled once [`crate::interpreter::tile_operators::TileOperator::subscribe`] completes.
-pub type ProducerSlot = Arc<RwLock<Option<Box<dyn TileProducer>>>>;
+pub(crate) type ProducerSlot = Arc<RwLock<Option<Box<dyn TileProducer>>>>;
 
 // ---------------------------------------------------------------------------
 // Completion notification
@@ -35,7 +35,7 @@ pub type ProducerSlot = Arc<RwLock<Option<Box<dyn TileProducer>>>>;
 /// Each [`SinkConsumer`] holds one `DoneNotifier`.  When a terminal tile is
 /// received, [`signal`](Self::signal) decrements the shared `remaining` counter;
 /// the last sink to complete sends `()` on `tx`, firing `SinksHandle::done`.
-pub struct DoneNotifier {
+pub(crate) struct DoneNotifier {
     /// Number of sinks that have not yet completed.
     remaining: Arc<AtomicUsize>,
     /// Fires `SinksHandle::done` when the last sink completes.
@@ -45,14 +45,14 @@ pub struct DoneNotifier {
 impl DoneNotifier {
     /// Record this sink's completion.  Sends on the shared channel iff this was the last one.
     /// The caller signals once.
-    pub fn signal(&self) {
+    pub(crate) fn signal(&self) {
         if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
             let _ = self.tx.send(());
         }
     }
 
     /// Create `n` notifiers all wired to the same completion channel.
-    pub fn create(n: usize) -> (Vec<Self>, Receiver<()>) {
+    pub(crate) fn create(n: usize) -> (Vec<Self>, Receiver<()>) {
         let (tx, rx) = mpsc::channel();
         let remaining = Arc::new(AtomicUsize::new(n));
         let notifiers = (0..n)
@@ -82,7 +82,7 @@ impl DoneNotifier {
 ///
 /// Every method takes `&self`: the compiled output shares the consumer with the runs that place
 /// it (`CompiledOutput::sink_consumer`), and a notification takes no lock on it.
-pub struct SinkConsumer {
+pub(crate) struct SinkConsumer {
     /// The compiled responses producer, filled in after subscribe returns.
     producer: ProducerSlot,
     /// The sink that receives completed packages and the final terminal tile.
@@ -99,7 +99,7 @@ pub struct SinkConsumer {
 
 impl SinkConsumer {
     /// Pair `sink` and `done` with an empty producer slot for the caller to fill after subscription.
-    pub fn new(sink: Arc<dyn DataSink>, done: DoneNotifier) -> (Self, ProducerSlot) {
+    pub(crate) fn new(sink: Arc<dyn DataSink>, done: DoneNotifier) -> (Self, ProducerSlot) {
         let producer = Arc::new(RwLock::new(None));
         (
             Self {

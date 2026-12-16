@@ -37,12 +37,11 @@ use crate::util::ScopeStack;
 /// and a registry of externally-registered data-source types. Type inference
 /// is performed by the inference pass ([`crate::ccl::infer`]).
 ///
-/// Scopes are entered and exited exclusively via [`enter_scope`](TypeInferenceContext::enter_scope);
-/// each lambda body and let binding gets its own scope.
+/// Each lambda body and let binding gets its own scope.
 ///
 /// A context holds the instance table of the program it infers, so the only public way to build
 /// one is [`with_instances`](TypeInferenceContext::with_instances), which takes the table.
-pub struct TypeInferenceContext {
+pub(crate) struct TypeInferenceContext {
     /// Lexical scopes mapping variable names to their types.
     scopes: ScopeStack<Name, Type>,
 
@@ -72,38 +71,10 @@ pub struct TypeInferenceContext {
     pub(crate) root_schemes: super::NotedSchemes,
 }
 
-/// RAII guard returned by [`TypeInferenceContext::enter_scope`].
-///
-/// Pops the innermost lexical scope when dropped, ensuring every
-/// `enter_scope` call is paired with a scope exit regardless of how
-/// control leaves the enclosing block.
-pub struct TypeInferenceContextGuard<'a> {
-    ctx: &'a mut TypeInferenceContext,
-}
-
-impl<'a> Deref for TypeInferenceContextGuard<'a> {
-    type Target = TypeInferenceContext;
-    fn deref(&self) -> &TypeInferenceContext {
-        self.ctx
-    }
-}
-
-impl<'a> DerefMut for TypeInferenceContextGuard<'a> {
-    fn deref_mut(&mut self) -> &mut TypeInferenceContext {
-        self.ctx
-    }
-}
-
-impl<'a> Drop for TypeInferenceContextGuard<'a> {
-    fn drop(&mut self) {
-        self.ctx.scopes.pop_scope();
-    }
-}
-
 impl TypeInferenceContext {
     /// An empty context with no scopes and no registered sources, for a tree of a program declaring
     /// `instances`.
-    pub fn with_instances(instances: impl Into<Rc<InstanceTable>>) -> Self {
+    pub(crate) fn with_instances(instances: impl Into<Rc<InstanceTable>>) -> Self {
         TypeInferenceContext {
             scopes: ScopeStack::default(),
             source_types: HashMap::new(),
@@ -122,15 +93,6 @@ impl TypeInferenceContext {
         Self::with_instances(InstanceTable::default())
     }
 
-    /// Push a fresh lexical scope and return a guard that pops it on drop.
-    ///
-    /// Use this for every lambda body and let binding to ensure shadowing
-    /// is correctly scoped.
-    pub fn enter_scope(&mut self) -> TypeInferenceContextGuard<'_> {
-        self.scopes.push_scope();
-        TypeInferenceContextGuard { ctx: self }
-    }
-
     /// Register an externally-managed data source by its **element type**.
     ///
     /// The source's CCL type is constructed here — a data function
@@ -141,7 +103,7 @@ impl TypeInferenceContext {
     /// could stamp wrong: taking only the element type makes a miscategorized
     /// source unrepresentable. Typically called by
     /// [`crate::ccl::context::GlobalContext`] when a source is registered.
-    pub fn register_source_type(&mut self, name: &str, elem_ty: Type) {
+    pub(crate) fn register_source_type(&mut self, name: &str, elem_ty: Type) {
         // `elem_ty` is the source's *element* type, not the whole source function.
         // A `Fun` over a `DataSource` domain is the source type itself, so seeing
         // one here means a caller passed the constructed source type by mistake
@@ -163,7 +125,7 @@ impl TypeInferenceContext {
     }
 
     /// The type of every registered source, by name.
-    pub fn source_types(&self) -> &HashMap<String, Type> {
+    pub(crate) fn source_types(&self) -> &HashMap<String, Type> {
         &self.source_types
     }
 }
@@ -191,7 +153,7 @@ impl DerefMut for TypeInferenceContext {
 /// rendered for display: types instead of bases, and the trait named rather than
 /// referenced, so nothing in a message borrows the solver's vocabulary.
 #[derive(Clone, PartialEq)]
-pub struct StatedRequirement {
+pub(crate) struct StatedRequirement {
     /// The trait that placed the requirement.
     pub trait_: String,
     /// Which of its operand positions the value stands at.
@@ -259,7 +221,7 @@ impl StatedRequirement {
 /// The location is [`LocatedInferError::node_id`], resolved to a source span by
 /// `compile_program`.
 #[derive(Clone, PartialEq)]
-pub enum InferError {
+pub(crate) enum InferError {
     /// A variable was referenced but not bound in the current scope.
     UnboundVariable(String),
     /// A statement whose value is discarded and which causes nothing, so it does nothing
@@ -852,7 +814,7 @@ pub enum InferError {
 
 /// What [`InferError::Place`] reports about a place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlaceDefect {
+pub(crate) enum PlaceDefect {
     /// Two exclusive borrows of one place in one call.
     BorrowedTwice,
     /// Two loans of one place in one call whose indices the compiler cannot show differ.
@@ -888,7 +850,7 @@ impl InferError {
 
     /// Where the program writes what this error is about, when that is its position rather
     /// than its node's: a written clause, which no node of its own stands for.
-    pub fn written_at(&self) -> Option<chl_parser::ast::Span> {
+    pub(crate) fn written_at(&self) -> Option<chl_parser::ast::Span> {
         match self {
             InferError::ClauseNamesNoVariable { at, .. } | InferError::WrittenClause { at, .. } => {
                 Some(*at)
@@ -901,7 +863,7 @@ impl InferError {
     /// spellings are presentation; the variant, semantic payload, and free identities
     /// distinguish failures. Callers compare source nodes or failing graph positions
     /// separately, so independent sites remain independent.
-    pub fn same_defect(&self, other: &InferError) -> bool {
+    pub(crate) fn same_defect(&self, other: &InferError) -> bool {
         fn identity(error: &InferError) -> (InferError, Vec<Type>) {
             let mut error = error.clone();
             match &mut error {
@@ -1201,7 +1163,7 @@ impl InferError {
 /// A [`Located`](crate::ccl::provenance::Located) beside its related positions rather than a `Located<InferError>`:
 /// the positions are the failing edge's, which only inference has.
 #[derive(Debug, Clone, PartialEq)]
-pub struct LocatedInferError {
+pub(crate) struct LocatedInferError {
     /// The underlying inference error.
     pub error: InferError,
     /// The node whose typing rule raised the error.
@@ -1223,7 +1185,7 @@ pub struct LocatedInferError {
 /// [`LocatedInferError`], so it stays under `clippy::result_large_err`'s threshold, and
 /// an error rarely has any.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct RelatedPositions(Option<Box<RelatedData>>);
+pub(crate) struct RelatedPositions(Option<Box<RelatedData>>);
 
 #[derive(Debug, Clone, Default, PartialEq)]
 struct RelatedData {
@@ -1233,7 +1195,7 @@ struct RelatedData {
 
 /// A concrete bound contributing to a position that failed to coalesce.
 #[derive(Debug, Clone, PartialEq)]
-pub struct BoundContribution {
+pub(crate) struct BoundContribution {
     pub origin: crate::ccl::infer_var::Origin,
     pub ty: Type,
 }
@@ -1241,12 +1203,12 @@ pub struct BoundContribution {
 impl RelatedPositions {
     /// Each position: the value's, the demand's, another place feeding the target, a nested
     /// transaction's commit, its block, then the function returning the value.
-    pub fn iter(&self) -> impl Iterator<Item = &Related> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Related> {
         self.0.iter().flat_map(|slots| slots.roles.iter().flatten())
     }
 
     /// Each concrete contribution, kept separately from the one position per role.
-    pub fn contributions(&self) -> impl Iterator<Item = &BoundContribution> {
+    pub(crate) fn contributions(&self) -> impl Iterator<Item = &BoundContribution> {
         self.0.iter().flat_map(|data| data.contributions.iter())
     }
 
@@ -1274,7 +1236,7 @@ impl RelatedPositions {
 
 /// A source position an error involves besides the node it was raised at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Related {
+pub(crate) struct Related {
     /// Where the position is.
     pub origin: crate::ccl::infer_var::Origin,
     /// What the position contributed to the failing edge.
@@ -1283,7 +1245,7 @@ pub struct Related {
 
 /// What a [`Related`] position contributed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RelatedRole {
+pub(crate) enum RelatedRole {
     /// The value on the failing edge's left came from here.
     Value,
     /// The demand on the failing edge's right was stated here.
@@ -1300,7 +1262,7 @@ pub enum RelatedRole {
 
 impl RelatedRole {
     /// The secondary label's text.
-    pub fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             RelatedRole::Value => "the value comes from here",
             RelatedRole::Demand => "required here",
@@ -1314,7 +1276,7 @@ impl RelatedRole {
 
 impl LocatedInferError {
     /// `error` raised at `node_id`, with no related positions.
-    pub fn new(error: InferError, node_id: NodeId) -> Self {
+    pub(crate) fn new(error: InferError, node_id: NodeId) -> Self {
         LocatedInferError {
             error,
             node_id,
@@ -1326,7 +1288,7 @@ impl LocatedInferError {
     /// This error with the origins of the failing edge's two sides
     /// ([`ConstrainCache::take_failure`](crate::ccl::infer::solver::ConstrainCache::take_failure))
     /// as related positions, each one the error's own node is not.
-    pub fn with_failure(
+    pub(crate) fn with_failure(
         mut self,
         (value, demand): (
             Option<crate::ccl::infer_var::Origin>,
@@ -1412,7 +1374,7 @@ impl LocatedInferError {
 /// What a value of a type parameter's type reaches when it escapes its definition
 /// ([`InferError::TypeParamEscapes`]).
 #[derive(Debug, Clone, PartialEq)]
-pub enum EscapeTarget {
+pub(crate) enum EscapeTarget {
     /// The argument of a call to `function`.
     Argument { function: String },
     /// A contribution to the feed `channel`.
@@ -1427,7 +1389,7 @@ impl LocatedInferError {
     /// resolve ids against; a diagnostic path must never discard the pairing, so
     /// there is no production affordance for doing it. Gated on `test`: the suite is
     /// this crate's test build.
-    pub fn bare(located: Vec<Self>) -> Vec<InferError> {
+    pub(crate) fn bare(located: Vec<Self>) -> Vec<InferError> {
         located.into_iter().map(|l| l.error).collect()
     }
 }
@@ -2588,7 +2550,7 @@ impl std::fmt::Debug for InferError {
 /// Each error carries its own blame node ([`LocatedInferError`]) so the caller
 /// can resolve it to a source span; there is no separate location channel to
 /// keep in step with the error list.
-pub fn infer(
+pub(crate) fn infer(
     expr: &mut Expr,
     ctx: &mut TypeInferenceContext,
 ) -> Result<Type, Vec<LocatedInferError>> {
@@ -2618,7 +2580,7 @@ pub fn infer(
 /// contracts; an omitted definition with no complete declaration supplies none. The tree
 /// is discarded, and no pass after inference runs on it. When `require_complete_interface` is
 /// true, an unresolved public contract is an error. Other checks leave it for concrete runs.
-pub fn check_module(
+pub(crate) fn check_module(
     expr: &mut Expr,
     ctx: &mut TypeInferenceContext,
     params: &[super::ModuleCheckParam],
@@ -2728,7 +2690,7 @@ pub fn check_module(
 }
 
 /// Contracts retained after checking a module, alongside its errors and omitted statements.
-pub struct ModuleCheckResult {
+pub(crate) struct ModuleCheckResult {
     pub(crate) before: Expr,
     /// Contracts established by surviving definitions or complete declarations.
     pub contracts: HashMap<Name, Contract>,
@@ -2744,7 +2706,7 @@ pub struct ModuleCheckResult {
 /// The contract a module's check infers for one of its public members
 /// (`docs/chl-spec.md`, "9.14 Checking a module on its own").
 #[derive(Debug, Clone)]
-pub enum Contract {
+pub(crate) enum Contract {
     /// A generalized member's scheme.
     Scheme(InferredPoly),
     /// Another member's type.
@@ -2753,7 +2715,7 @@ pub enum Contract {
 
 impl Contract {
     /// The contract written in CHL, as the module at `home` writes it.
-    pub fn written(&self, home: &[smol_str::SmolStr]) -> String {
+    pub(crate) fn written(&self, home: &[smol_str::SmolStr]) -> String {
         match self {
             Contract::Scheme(scheme) => {
                 crate::ccl::chl_print::chl_inferred_poly_in(scheme, Some(home))
@@ -2763,7 +2725,7 @@ impl Contract {
     }
 
     /// This contract with `f` applied to its type.
-    pub fn map_type(&self, f: impl Fn(&mut Type)) -> Contract {
+    pub(crate) fn map_type(&self, f: impl Fn(&mut Type)) -> Contract {
         match self {
             Contract::Scheme(scheme) => {
                 let mut scheme = scheme.clone();
@@ -2881,7 +2843,7 @@ fn assert_annotations_cleared(expr: &Expr, visited: &mut HashSet<crate::ccl::Pre
 
 /// How the annotation checks treat inference-transient type variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Strictness {
+pub(crate) enum Strictness {
     /// The contract of planning's output: [`Strict`](Self::Strict), with no
     /// exception for a refinement predicate. Planning compiles every predicate,
     /// and lifting one channelizes the `defer` blocks it holds
@@ -2922,7 +2884,7 @@ impl Strictness {
 /// though the slot sits beside that type rather than inside it. Reading the slot in
 /// isolation would report the one form the binder is allowed to have.
 #[cfg(debug_assertions)]
-pub fn debug_assert_no_free_witness(expr: &Expr, stage: &str) {
+pub(crate) fn debug_assert_no_free_witness(expr: &Expr, stage: &str) {
     fn check(t: &Type, scope: &[crate::ccl::ty::WitnessId], e: &Expr, stage: &str) {
         // **Named, not just counted.** A witness renders as a bare `σ` unless
         // `CCL_SHOW_BINDERS` is set, and this report is about *which* name is unbound — so
@@ -2957,7 +2919,7 @@ pub fn debug_assert_no_free_witness(expr: &Expr, stage: &str) {
             }
         }
         if let Type::Refinement(_, refinements) = t {
-            for r in refinements {
+            for r in refinements.iter() {
                 if visited.insert(Rc::as_ptr(&r.predicate)) {
                     go(&r.predicate, stage, scope, visited);
                 }
@@ -3008,7 +2970,7 @@ pub fn debug_assert_no_free_witness(expr: &Expr, stage: &str) {
 ///
 /// Runs as the first phase of [`typecheck`]; callers that want the combined
 /// hole-freeness + semantic check should call [`typecheck`] directly.
-pub fn check_fully_typed(expr: &Expr) -> Result<(), Vec<InferError>> {
+pub(crate) fn check_fully_typed(expr: &Expr) -> Result<(), Vec<InferError>> {
     check_annotated(expr, Strictness::Strict).map_err(unlocated)
 }
 
@@ -3525,7 +3487,7 @@ fn collect_type_errors(
             // and in [`crate::ccl::lambda_elim`]'s own predicate walk (via
             // [`crate::ccl::ccl_utils::walk_refined_predicates`]). This site doesn't share
             // either because it mixes per-node error checks with the refinement walk.
-            for refinement in refinements {
+            for refinement in refinements.iter() {
                 if seen_refinements.insert(refinement.predicate_id()) {
                     // A predicate holding its own `defer` is in source form until it is
                     // lifted, which channelizes it (`planning::predicates::eliminate_lifted`),
@@ -3728,7 +3690,10 @@ fn has_pre_channelize_artifacts(expr: &Expr) -> bool {
 /// (`src/ccl/design/type-inference.md`, "Checking a definition alone"). A definition reads
 /// places declared outside it. Every binder is bound at one site, so one map from each name to
 /// its place's kind serves every tree.
-pub fn check_places(expr: &Expr, checked_alone: &[Expr]) -> Result<(), Vec<LocatedInferError>> {
+pub(crate) fn check_places(
+    expr: &Expr,
+    checked_alone: &[Expr],
+) -> Result<(), Vec<LocatedInferError>> {
     fn collect_places(
         expr: &Expr,
         places: &mut HashMap<Name, crate::ccl::place::PlaceKind>,

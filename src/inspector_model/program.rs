@@ -35,7 +35,7 @@ pub(super) const DEFINITIONS_PANE: &str = "pre-inference";
 /// its own `(Expr, SourceProjection)` pair, never a sibling pane's projection.
 /// The `id`/`label`/`kind` are the wire identifiers a [`PaneEntry`] emits.
 ///
-/// [`PaneEntry`]: crate::inspector_model::PaneEntry
+/// [`PaneEntry`]: crate::inspector_model::wire::PaneEntry
 pub(super) struct PaneProjection<'a> {
     /// Stable machine id — the pane's declared [`PaneSpec::name`](crate::ccl::panes::PaneSpec::name), e.g.
     /// `"pre-inference"`, `"post-inference"`, `"post-channelize"`.
@@ -61,7 +61,7 @@ pub(super) struct PaneProjection<'a> {
 /// needs only `&self` — no second borrow of the [`CompiledProgram`].
 ///
 /// [`build_payload`]: Self::build_payload
-pub struct InspectedProgram<'a> {
+pub(crate) struct InspectedProgram<'a> {
     /// Every file the program was compiled from. The root's text is the
     /// payload's `source.text`.
     sources: &'a SourceMap,
@@ -157,7 +157,7 @@ impl<'a> InspectedProgram<'a> {
     /// pane. Adding a pane to `PANES` therefore adds a wire pane with no edit
     /// in this module — which is the whole reason the compiler declares the
     /// topology once.
-    pub fn new(compiled: &'a CompiledProgram) -> Self {
+    pub(crate) fn new(compiled: &'a CompiledProgram) -> Self {
         let materialized = compiled.materialize_panes();
         let mut trees = compiled.pane_trees().into_iter();
         // `PANES`, the pane contents and the materialized projections are the

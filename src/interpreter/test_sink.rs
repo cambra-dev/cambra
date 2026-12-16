@@ -9,7 +9,7 @@ use crate::interpreter::{DataSink, FuncBinding, Tile, Value, validate_tile};
 
 /// Why a sink could not state what the program wrote.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SinkReadError {
+pub(crate) enum SinkReadError {
     /// Nothing has been written yet.
     NothingWritten,
     /// Written, but the value is still growing: some part of it is undecided.
@@ -48,7 +48,7 @@ impl std::fmt::Display for SinkReadError {
 /// A sink outlives a version, so a reload's replacement keeps writing to the same one and it
 /// accumulates across the reload (`a_sink_accumulates_across_a_reload`).
 #[derive(Default)]
-pub struct TestSink {
+pub(crate) struct TestSink {
     // shared-state-ok: the I/O boundary, not the operator graph. A sink is a
     // terminal consumer — nothing reads this back into the graph, so no value crosses it
     // between operators — and `DataSink::process` takes `&self`, so a cell is what lets a
@@ -69,7 +69,7 @@ impl TestSink {
     }
 
     /// What the program wrote, once it is complete.
-    pub fn value(&self) -> Result<Value, SinkReadError> {
+    pub(crate) fn value(&self) -> Result<Value, SinkReadError> {
         let guard = self.accumulated.lock().unwrap();
         let tile = guard.as_ref().ok_or(SinkReadError::NothingWritten)?;
         if !tile.is_terminal() {

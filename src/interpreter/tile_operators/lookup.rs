@@ -37,7 +37,7 @@ use crate::{
 /// Terminality is therefore the **readiness** condition rather than the answer: until the
 /// domain is decided this operator emits nothing, exactly as any operator awaiting its
 /// input does.
-pub struct CheckedLookup {
+pub(crate) struct CheckedLookup {
     /// Identity and the answer's tiling, one `` {`none | `some{𝑉}} `` per key.
     base: OperatorBase,
     /// Where the collection and the keys come from — see [`LookupSource`].
@@ -65,7 +65,7 @@ enum LookupSource {
 impl CheckedLookup {
     /// Look keys up in `collection`, with both operands as their own sources. The answer
     /// takes the keys' shape: a scalar for `m[1]`, a stream wherever the keys are one.
-    pub fn split(
+    pub(crate) fn split(
         collection: Arc<dyn TileOperator>,
         keys: Arc<dyn TileOperator>,
         option_extent: Extent,
@@ -79,7 +79,10 @@ impl CheckedLookup {
 
     /// Look each row's key up in that row's collection, over an assembled stream of
     /// `(collection, key)` pairs. The answer's domain is the stream's own.
-    pub fn paired(pairs: Arc<dyn TileOperator>, option_extent: Extent) -> Result<Self, String> {
+    pub(crate) fn paired(
+        pairs: Arc<dyn TileOperator>,
+        option_extent: Extent,
+    ) -> Result<Self, String> {
         let Tiling::DataFunction { domain, codomain } = pairs.tiling() else {
             return Err(format!(
                 "`lookup?` over an assembled pair needs a stream of rows, got {}",
@@ -660,7 +663,7 @@ impl CheckedLookupProducer {
 /// record of columns, or a collection a level beneath the key. A value holding levels of its
 /// own is a group moved from beneath `(row, key)` to beneath `row`, so its predicates are
 /// restated as `src/interpreter/design-operators.md`, "Restating a moved group" says.
-pub struct Lookup {
+pub(crate) struct Lookup {
     /// The input's tiling with the pair at `level` replaced by the value read.
     base: OperatorBase,
     input: Arc<dyn TileOperator>,
@@ -669,7 +672,7 @@ pub struct Lookup {
 
 impl Lookup {
     /// Read each row's key in its collection, for the `(key, collection)` rows at `level`.
-    pub fn new_at(input: Arc<dyn TileOperator>, level: CurryLevel) -> Result<Self, String> {
+    pub(crate) fn new_at(input: Arc<dyn TileOperator>, level: CurryLevel) -> Result<Self, String> {
         let Tiling::Record(fields) = input.tiling().values_at(level) else {
             return Err(format!(
                 "`apply` reads a key in a collection, so its rows are `(key, collection)` \

@@ -23,7 +23,7 @@ use crate::interpreter::Value;
 /// Equivalent to `!self.difference(rhs).is_empty()`, without the set that `difference` builds.
 /// Each interval in `self` performs a binary search in `rhs`, then scans candidate touching runs.
 /// Returns at the first uncovered interval; the run scans can exceed the search cost.
-pub trait HasDifference {
+pub(crate) trait HasDifference {
     fn has_difference(&self, rhs: &Self) -> bool;
 }
 
@@ -229,7 +229,7 @@ pub(crate) mod test_support {
     pub(crate) struct Lcg(pub u64);
 
     impl Lcg {
-        pub fn next(&mut self, below: u64) -> u64 {
+        pub(crate) fn next(&mut self, below: u64) -> u64 {
             self.0 = self
                 .0
                 .wrapping_mul(6364136223846793005)
@@ -248,7 +248,7 @@ pub(crate) mod test_support {
     impl Key {
         /// The value at position `i` of the generated range: `i` itself for `UInt`, and `i - 6`
         /// for `Int`, so that a range of 12 straddles zero.
-        pub fn value(self, i: u64) -> Value {
+        pub(crate) fn value(self, i: u64) -> Value {
             match self {
                 Key::UInt => Value::UInt(i),
                 Key::Int => Value::int(i as i64 - 6),
@@ -256,14 +256,14 @@ pub(crate) mod test_support {
         }
 
         /// The least value of the type, where it has one.
-        pub fn lowest(self) -> Option<Value> {
+        pub(crate) fn lowest(self) -> Option<Value> {
             matches!(self, Key::UInt).then_some(Value::UInt(0))
         }
 
         /// The values to ask about for sets generated over `span` positions: the range and a margin
         /// above it, and for `Int` two values below the least bound, which stand for everything
         /// below it.
-        pub fn domain(self, span: u64) -> Vec<Value> {
+        pub(crate) fn domain(self, span: u64) -> Vec<Value> {
             let mut domain: Vec<Value> = (0..span + 3).map(|i| self.value(i)).collect();
             if matches!(self, Key::Int) {
                 domain.extend([Value::int(-9), Value::int(-8)]);

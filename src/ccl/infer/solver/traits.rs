@@ -103,7 +103,7 @@ use crate::ccl::Duplicate;
 /// lists; resolution does not depend on it: a candidate set is a set, and the verdict is an
 /// intersection.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Trait(Rc<TraitDecl>);
+pub(crate) struct Trait(Rc<TraitDecl>);
 
 /// A type a trait associates with the types satisfying it — Rust's *associated
 /// type*.
@@ -114,7 +114,7 @@ pub struct Trait(Rc<TraitDecl>);
 /// codomain) associates nothing, and saying so is better than manufacturing an
 /// output no one reads.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Assoc {
+pub(crate) enum Assoc {
     /// An associated type a declared trait names, `Elem` in `trait Container(C): Elem`.
     Declared(SmolStr),
     /// The function a method call reaches: the method its receiver's type declares, at the
@@ -124,12 +124,12 @@ pub enum Assoc {
 
 impl Assoc {
     /// An operator trait's `Output`, the type its operator's result takes ([`OUTPUT_ASSOC`]).
-    pub fn output() -> Assoc {
+    pub(crate) fn output() -> Assoc {
         Assoc::Declared(SmolStr::new_static(OUTPUT_ASSOC))
     }
 
     /// The name a program writes the associated type by.
-    pub fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         match self {
             Assoc::Declared(name) => name,
             Assoc::Method => "method",
@@ -145,7 +145,7 @@ impl fmt::Display for Assoc {
 
 /// A compiler-defined associated type obtained from its operand's structure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StructuralReading {
+pub(crate) enum StructuralReading {
     /// The collection rule: a structural collection is its own associated type.
     Collection,
     /// The deferred comparison of a lookup key with a collection's positions.
@@ -159,7 +159,7 @@ pub enum StructuralReading {
 ///
 /// Identified by the path of the module that declares it and its name, as a
 /// [`NominalDecl`] is: equality, ordering and hashing are by that pair.
-pub struct TraitDecl {
+pub(crate) struct TraitDecl {
     /// The path of the module that declares it: empty for the program's root module, and
     /// `std` for the compiler's.
     pub module: Vec<SmolStr>,
@@ -216,7 +216,7 @@ pub struct TraitDecl {
 /// of the trait rather than a new relation. Arithmetic has none, and neither has a module's
 /// trait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProductReading {
+pub(crate) enum ProductReading {
     /// No product satisfies the trait by its components.
     None,
     /// Any product, componentwise: `Equatable`.
@@ -235,7 +235,7 @@ pub enum ProductReading {
 /// Where a requirement of a trait is answered (`docs/chl-spec.md`, "Discharging requirements
 /// and effects").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Supplier {
+pub(crate) enum Supplier {
     /// A compiler predicate over types and clauses: `OrderableIfRequiredBy`.
     Conditional,
     /// Instance search, over the declared instances and the requirements in scope.
@@ -339,17 +339,17 @@ thread_local! {
 }
 
 /// `Iterable`'s function, the collection a loop walks.
-pub const ITERABLE_ELEMENTS: &str = "elements";
+pub(crate) const ITERABLE_ELEMENTS: &str = "elements";
 
 /// An operator trait's associated type, the type its operator's result takes.
-pub const OUTPUT_ASSOC: &str = "Output";
+pub(crate) const OUTPUT_ASSOC: &str = "Output";
 
 /// A trait the compiler names: one `std` declares (`stdlib/src/std.cambra`), which an
 /// operator, a loop or an aggregate requires. The compiler recognizes each by its path and
 /// name ([`Trait::is_std`]), and reaches a program's through its [`InstanceTable`]
 /// ([`InstanceTable::std_trait`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum StdTrait {
+pub(crate) enum StdTrait {
     /// `+`.
     Addable,
     /// `^+`, which computes what `+` computes on the numeric bases. `std` keeps it private,
@@ -377,7 +377,7 @@ pub enum StdTrait {
 }
 
 impl StdTrait {
-    pub const ALL: [StdTrait; 11] = [
+    pub(crate) const ALL: [StdTrait; 11] = [
         StdTrait::Addable,
         StdTrait::AddableRefined,
         StdTrait::Subtractable,
@@ -392,7 +392,7 @@ impl StdTrait {
     ];
 
     /// The name `std` declares the trait by.
-    pub fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             StdTrait::Addable => "Addable",
             StdTrait::AddableRefined => "AddableRefined",
@@ -409,7 +409,7 @@ impl StdTrait {
     }
 
     /// The trait `std` declares under `name`, if the compiler names it.
-    pub fn named(name: &str) -> Option<StdTrait> {
+    pub(crate) fn named(name: &str) -> Option<StdTrait> {
         StdTrait::ALL.into_iter().find(|t| t.name() == name)
     }
 
@@ -417,7 +417,7 @@ impl StdTrait {
     /// that satisfy it when their components do, and whether a structural collection does
     /// as itself. `None` for a trait the compiler answers by its instances alone, which is
     /// not `@Builtin`.
-    pub fn builtin_reading(self) -> Option<(ProductReading, bool)> {
+    pub(crate) fn builtin_reading(self) -> Option<(ProductReading, bool)> {
         match self {
             // Comparisons are by value, so a product compares by its components: any product
             // for equality, and a tuple, lexicographically, for order.
@@ -430,7 +430,7 @@ impl StdTrait {
 
     /// The primitive a `@Builtin` instance of this trait runs for its function `function`
     /// at the base types `bases`, or `None` where the compiler has none.
-    pub fn primitive(self, function: &str, bases: &[BaseType]) -> Option<InstanceBody> {
+    pub(crate) fn primitive(self, function: &str, bases: &[BaseType]) -> Option<InstanceBody> {
         use BaseType::{Int, String, UInt};
         let numeric = |kind| match bases {
             [Int, Int] | [UInt, UInt] => Some(InstanceBody::Binary(BinOpKind::Arithmetic(kind))),
@@ -491,7 +491,7 @@ fn context_trait(
 
 impl Trait {
     /// A trait a module declares.
-    pub fn declared(decl: TraitDecl) -> Trait {
+    pub(crate) fn declared(decl: TraitDecl) -> Trait {
         Trait(Rc::new(decl))
     }
 
@@ -500,13 +500,13 @@ impl Trait {
     }
 
     /// Conditional ordering, answered by its position and effect operands rather than instances.
-    pub fn orderable_if_required_by() -> Trait {
+    pub(crate) fn orderable_if_required_by() -> Trait {
         context_trait("OrderableIfRequiredBy", &[], &[], Supplier::Conditional)
     }
 
     /// Whether this is the trait `std` declares as `trait_` (`stdlib/src/std.cambra`), by
     /// its identity: its module's path and its name.
-    pub fn is_std(&self, trait_: StdTrait) -> bool {
+    pub(crate) fn is_std(&self, trait_: StdTrait) -> bool {
         self.is_compiler() && self.name == trait_.name()
     }
 
@@ -516,7 +516,7 @@ impl Trait {
     /// reaches. Its rows are the types declaring a method `name` that the call can reach,
     /// which only the call knows, so an obligation of it carries them
     /// ([`TraitObligation::new_method`]) and the program's table holds none.
-    pub fn method(name: &str) -> Trait {
+    pub(crate) fn method(name: &str) -> Trait {
         Trait(Rc::new(TraitDecl {
             module: Vec::new(),
             name: name.into(),
@@ -538,7 +538,7 @@ impl Trait {
     }
 
     /// Whether this is a method's trait ([`Trait::method`]).
-    pub fn is_method(&self) -> bool {
+    pub(crate) fn is_method(&self) -> bool {
         self.0.method
     }
 
@@ -565,12 +565,12 @@ impl Trait {
 
     /// Whether this trait has the collection rule: a structural collection satisfies it as
     /// itself.
-    pub fn reads_collections(&self) -> bool {
+    pub(crate) fn reads_collections(&self) -> bool {
         self.0.structural_reading == Some(StructuralReading::Collection)
     }
 
     /// The associated type that the collection rule equates to its operand.
-    pub fn collection_assoc(&self) -> Assoc {
+    pub(crate) fn collection_assoc(&self) -> Assoc {
         assert!(self.reads_collections(), "`{self}` has no collection rule");
         let [(assoc, _)] = self.0.assocs.as_slice() else {
             panic!("`{self}` has a collection rule but not one associated type");
@@ -580,7 +580,7 @@ impl Trait {
 
     /// Whether the structural rule admits these operands and associated types.
     /// A collection supplies itself; a place supplies its read type as `Output`.
-    pub fn structural_rule_admits(&self, args: &[Type], assoc: &[(Assoc, Type)]) -> bool {
+    pub(crate) fn structural_rule_admits(&self, args: &[Type], assoc: &[(Assoc, Type)]) -> bool {
         if self.reads_places() {
             let [operand] = args else {
                 return false;
@@ -625,28 +625,28 @@ impl Trait {
     }
 
     /// The snapshot of a transaction, which a `with begin():` block supplies to its body.
-    pub fn transaction() -> Trait {
+    pub(crate) fn transaction() -> Trait {
         CONTEXT_TRAITS.with(|c| c.transaction.clone())
     }
     /// An input from outside the program, which the run supplies: opening a source, or a
     /// reading.
-    pub fn observe_world() -> Trait {
+    pub(crate) fn observe_world() -> Trait {
         CONTEXT_TRAITS.with(|c| c.observe_world.clone())
     }
     /// The history of a root cell, which a read of it reads and the run
     /// supplies.
-    pub fn read_cell() -> Trait {
+    pub(crate) fn read_cell() -> Trait {
         CONTEXT_TRAITS.with(|c| c.read_cell.clone())
     }
     /// A position in the history of an induction variable, which a read of it stands at. The
     /// scope binding the variable supplies one to every call inside it.
-    pub fn read() -> Trait {
+    pub(crate) fn read() -> Trait {
         CONTEXT_TRAITS.with(|c| c.read.clone())
     }
 
     /// The context trait a clause names by `name`: `Transaction`, `ObserveWorld`, `ReadCell` or
     /// `Read`.
-    pub fn context_named(name: &str) -> Option<Trait> {
+    pub(crate) fn context_named(name: &str) -> Option<Trait> {
         [
             Trait::transaction(),
             Trait::observe_world(),
@@ -659,18 +659,18 @@ impl Trait {
 
     /// Whether `std` declares this trait, as it declares the compiler's
     /// ([`StdTrait`]).
-    pub fn is_compiler(&self) -> bool {
+    pub(crate) fn is_compiler(&self) -> bool {
         self.module.len() == 1 && self.module[0] == STD_MODULE
     }
 
     /// The functions this trait declares, in declaration order.
-    pub fn functions(&self) -> &[TraitFunction] {
+    pub(crate) fn functions(&self) -> &[TraitFunction] {
         &self.0.functions
     }
 
     /// What this trait requires of every instance, at an instance's `operands` and the
     /// associated types it fixes, `assoc`: `Equatable(T, T)` at `Ordered(T, T)`.
-    pub fn requirements_at(
+    pub(crate) fn requirements_at(
         &self,
         operands: &[Type],
         assoc: &[(Assoc, Type)],
@@ -690,7 +690,7 @@ impl Trait {
 
     /// Each of this trait's own parameters mapped to its type at `operands` and at the
     /// associated types `assoc` names; a parameter `assoc` leaves out is not mapped.
-    pub fn params_at(
+    pub(crate) fn params_at(
         &self,
         operands: &[Type],
         assoc: &[(Assoc, Type)],
@@ -722,28 +722,28 @@ impl Trait {
     }
 
     /// The function this trait declares by `name`.
-    pub fn function(&self, name: &str) -> Option<&TraitFunction> {
+    pub(crate) fn function(&self, name: &str) -> Option<&TraitFunction> {
         self.functions().iter().find(|f| f.name == name)
     }
 
     /// How many types this trait is over.
-    pub fn arity(&self) -> usize {
+    pub(crate) fn arity(&self) -> usize {
         self.operands.len()
     }
 
     /// The types this trait associates, by name. Empty for a pure requirement.
-    pub fn assocs(&self) -> Vec<Assoc> {
+    pub(crate) fn assocs(&self) -> Vec<Assoc> {
         self.assocs.iter().map(|(a, _)| a.clone()).collect()
     }
 
     /// The associated type this trait names `name`.
-    pub fn assoc_named(&self, name: &str) -> Option<Assoc> {
+    pub(crate) fn assoc_named(&self, name: &str) -> Option<Assoc> {
         self.assocs().into_iter().find(|a| a.name() == name)
     }
 
     /// The bound the associated type `name` is declared with, if it has one, over the
     /// trait's own operand and associated parameters ([`TraitDecl::assoc_bounds`]).
-    pub fn assoc_bound(&self, name: &Assoc) -> Option<&Type> {
+    pub(crate) fn assoc_bound(&self, name: &Assoc) -> Option<&Type> {
         self.assoc_bounds
             .iter()
             .find(|(a, _)| a == name)
@@ -751,24 +751,24 @@ impl Trait {
     }
 
     /// Whether no associated type of this trait has a bound.
-    pub fn assoc_bounds_empty(&self) -> bool {
+    pub(crate) fn assoc_bounds_empty(&self) -> bool {
         self.assoc_bounds.is_empty()
     }
 
     /// The parameter the associated type `name` is named by in the trait's own types.
-    pub fn assoc_param(&self, name: &Assoc) -> Option<&Rc<TypeParam>> {
+    pub(crate) fn assoc_param(&self, name: &Assoc) -> Option<&Rc<TypeParam>> {
         self.assocs.iter().find(|(a, _)| a == name).map(|(_, p)| p)
     }
 
     /// Whether some product satisfies this trait when its components do
     /// ([`TraitDecl::products`]).
-    pub fn is_structural(&self) -> bool {
+    pub(crate) fn is_structural(&self) -> bool {
         self.products != ProductReading::None
     }
 
     /// Whether this trait's comparison rule reads `product`: any product for `Equatable`, and
     /// only a tuple for `Orderable` ([`ProductReading`]).
-    pub fn admits_product(&self, product: &Type) -> bool {
+    pub(crate) fn admits_product(&self, product: &Type) -> bool {
         match self.products {
             ProductReading::None => false,
             ProductReading::AnyProduct => true,
@@ -777,12 +777,12 @@ impl Trait {
     }
 
     /// A variant compares by its tag and its payload. It has no order.
-    pub fn admits_variant(&self) -> bool {
+    pub(crate) fn admits_variant(&self) -> bool {
         self.is_std(StdTrait::Equatable)
     }
 
     /// The trait's name, for diagnostics.
-    pub fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         &self.0.name
     }
 }
@@ -812,7 +812,7 @@ impl fmt::Display for Trait {
 /// What an instance accepts at one operand position: the **head** of the types it matches,
 /// with refinements peeled.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum InstanceHead {
+pub(crate) enum InstanceHead {
     /// One base type.
     Base(BaseType),
     /// A nominal type, at any arguments: what an instance's pattern states below it is read
@@ -825,7 +825,7 @@ pub enum InstanceHead {
 impl InstanceHead {
     /// The head of an instance's pattern at an operand: a base type, a nominal type, or a
     /// type variable.
-    pub fn of_pattern(pattern: &Type) -> InstanceHead {
+    pub(crate) fn of_pattern(pattern: &Type) -> InstanceHead {
         match pattern {
             Type::Base(b) => InstanceHead::Base(b.clone()),
             Type::Nominal(decl, _) => InstanceHead::Nominal(Rc::clone(decl)),
@@ -838,7 +838,7 @@ impl InstanceHead {
     }
 
     /// The base this head is, if it is one.
-    pub fn base(&self) -> Option<&BaseType> {
+    pub(crate) fn base(&self) -> Option<&BaseType> {
         match self {
             InstanceHead::Base(b) => Some(b),
             InstanceHead::Nominal(_) | InstanceHead::Any => None,
@@ -846,13 +846,13 @@ impl InstanceHead {
     }
 
     /// Whether this head admits a contribution of head `other`.
-    pub fn admits(&self, other: &InstanceHead) -> bool {
+    pub(crate) fn admits(&self, other: &InstanceHead) -> bool {
         matches!(self, InstanceHead::Any) || self == other
     }
 
     /// The head as a type, for a diagnostic listing what a position accepts: a nominal type
     /// is applied to `_`s, and a variable is `_`.
-    pub fn as_type(&self) -> Type {
+    pub(crate) fn as_type(&self) -> Type {
         match self {
             InstanceHead::Base(b) => Type::Base(b.clone()),
             InstanceHead::Nominal(decl) => Type::Nominal(
@@ -878,7 +878,7 @@ impl fmt::Display for InstanceHead {
 /// functions are primitives where it is `@Builtin`, one of `std`'s over base types, and the
 /// bindings of its `def`s otherwise ([`TraitInstance::binds_functions`]).
 #[derive(Debug)]
-pub struct TraitInstance {
+pub(crate) struct TraitInstance {
     /// The head's type variables, `T` in `Bag(T)`, declared ([`TypeParam::declared`]).
     pub params: Vec<Rc<TypeParam>>,
     /// The operand types the head names, over `params`: each a **pattern**, built from base
@@ -909,7 +909,7 @@ pub struct TraitInstance {
 
 /// Where a module declares an instance, for diagnostics.
 #[derive(Debug)]
-pub struct DeclaredAt {
+pub(crate) struct DeclaredAt {
     /// The path of the module that declares it: empty for the program's root module.
     pub module: Vec<SmolStr>,
     /// The instance's head as its `instance` writes it, `Area(Circle)`.
@@ -920,12 +920,12 @@ pub struct DeclaredAt {
 
 impl TraitInstance {
     /// The accepted heads, positionally.
-    pub fn heads(&self) -> &[InstanceHead] {
+    pub(crate) fn heads(&self) -> &[InstanceHead] {
         &self.heads
     }
 
     /// The type this instance associates with `name`, if any, over its type variables.
-    pub fn assoc_ty(&self, name: &Assoc) -> Option<Type> {
+    pub(crate) fn assoc_ty(&self, name: &Assoc) -> Option<Type> {
         self.assoc
             .iter()
             .find(|(n, _)| n == name)
@@ -935,7 +935,7 @@ impl TraitInstance {
     /// Whether `def`s implement this instance's functions, which a call of one becomes a use
     /// of, rather than primitives the compiler runs (`@Builtin`). An instance of a trait that
     /// declares no function has neither.
-    pub fn binds_functions(&self) -> bool {
+    pub(crate) fn binds_functions(&self) -> bool {
         self.functions
             .iter()
             .any(|(_, f)| matches!(f, Implementation::Binding(_)))
@@ -999,31 +999,14 @@ impl TraitInstance {
             .position(|(p, a)| !consistent(solver, p, a, &mut seen))
     }
 
-    /// Whether this instance accepts `ty` at operand position `pos`, judged on `ty`'s head
-    /// as [`offered`] reads it.
-    pub fn accepts(&self, pos: u8, ty: &Type) -> bool {
-        match self.heads.get(pos as usize) {
-            Some(InstanceHead::Any) => true,
-            Some(head) => offered_head(ty).as_ref() == Some(head),
-            None => false,
-        }
-    }
-
     /// Whether this instance accepts any type at operand position `pos`.
-    pub fn accepts_anything_at(&self, pos: u8) -> bool {
+    pub(crate) fn accepts_anything_at(&self, pos: u8) -> bool {
         matches!(self.heads.get(pos as usize), Some(InstanceHead::Any))
     }
 
-    /// Whether this instance accepts `operands`, the types at every operand position: each
-    /// matches the head's pattern there, with each type variable standing for one type
-    /// throughout.
-    pub fn matches(&self, solver: &mut Solver, operands: &[Type]) -> bool {
-        self.bind(solver, operands).is_some()
-    }
-
     /// What each of the head's type variables stands for where the head matches `operands`,
-    /// or `None` where it does not ([`matches`](Self::matches)).
-    pub fn bind(
+    /// or `None` where it does not.
+    pub(crate) fn bind(
         &self,
         solver: &mut Solver,
         operands: &[Type],
@@ -1077,7 +1060,7 @@ impl TraitInstance {
 
     /// The type this instance accepts at operand position `pos`, for a diagnostic: the
     /// head's pattern with each variable `_`.
-    pub fn accepted_type(&self, pos: u8) -> Option<Type> {
+    pub(crate) fn accepted_type(&self, pos: u8) -> Option<Type> {
         self.operands.get(pos as usize).map(|t| {
             let holes: HashMap<TypeParamId, Type> =
                 self.params.iter().map(|p| (p.id, Type::Hole)).collect();
@@ -1086,7 +1069,7 @@ impl TraitInstance {
     }
 
     /// How this instance implements its trait's function `name`.
-    pub fn implementation(&self, name: &str) -> Option<&Implementation> {
+    pub(crate) fn implementation(&self, name: &str) -> Option<&Implementation> {
         self.functions
             .iter()
             .find(|(n, _)| n == name)
@@ -1096,7 +1079,7 @@ impl TraitInstance {
 
 /// How an instance implements one of its trait's functions.
 #[derive(Debug, Clone)]
-pub enum Implementation {
+pub(crate) enum Implementation {
     /// The function an instance's `def` binds, where its `instance` stands.
     Binding(Name),
     /// A compiler instance's primitive operation.
@@ -1106,7 +1089,7 @@ pub enum Implementation {
 /// The primitive operation a compiler instance's function runs: `Addable`'s `add` is `Add`
 /// at `Int` and `Concat` at `String`.
 #[derive(Debug, Clone, Copy)]
-pub enum InstanceBody {
+pub(crate) enum InstanceBody {
     /// Over the function's two parameters.
     Binary(BinOpKind),
     /// Over its one parameter.
@@ -1116,7 +1099,7 @@ pub enum InstanceBody {
 impl InstanceBody {
     /// The function as a term of `ty`, the type its call resolved to: `𝐴 ⇒ 𝑂` for one
     /// parameter, `(𝐴, 𝐵) ⇒ 𝑂` for two, the primitive reading its parameters by name.
-    pub fn build(&self, solver: &mut Solver, ty: &Type) -> TypedExpr {
+    pub(crate) fn build(&self, solver: &mut Solver, ty: &Type) -> TypedExpr {
         let Type::Fun {
             domain, codomain, ..
         } = ty.peel_refinements()
@@ -1216,13 +1199,13 @@ fn match_pattern(
 /// Whether two lists of types unify, reading every type parameter in either as a variable:
 /// whether some types are an instance of both. Two instance heads overlap exactly when they
 /// unify, and a requirement can be satisfied by an instance exactly when they do.
-pub fn unify_all(a: &[Type], b: &[Type]) -> bool {
+pub(crate) fn unify_all(a: &[Type], b: &[Type]) -> bool {
     unifier(a, b).is_some()
 }
 
 /// The most general substitution under which `a` and `b` are equal ([`unify_all`]), applied by
 /// [`apply_unifier`]: what an instance's head variables stand for at a requirement's operands.
-pub fn unifier(a: &[Type], b: &[Type]) -> Option<HashMap<TypeParamId, Type>> {
+pub(crate) fn unifier(a: &[Type], b: &[Type]) -> Option<HashMap<TypeParamId, Type>> {
     fn walk<'t>(ty: &'t Type, subst: &'t HashMap<TypeParamId, Type>) -> &'t Type {
         let mut ty = ty.peel_refinements();
         while let Type::Param(p) = ty {
@@ -1263,7 +1246,7 @@ pub fn unifier(a: &[Type], b: &[Type]) -> Option<HashMap<TypeParamId, Type>> {
 
 /// `ty` with each type parameter `subst` binds replaced by what it stands for, through any
 /// chain of others ([`unifier`]). The occurs check there keeps every chain finite.
-pub fn apply_unifier(ty: &Type, subst: &HashMap<TypeParamId, Type>) -> Type {
+pub(crate) fn apply_unifier(ty: &Type, subst: &HashMap<TypeParamId, Type>) -> Type {
     if let Type::Param(p) = ty
         && let Some(to) = subst.get(&p.id)
     {
@@ -1284,7 +1267,7 @@ pub fn apply_unifier(ty: &Type, subst: &HashMap<TypeParamId, Type>) -> Type {
 /// `Orderable`: a record has no order of its own. The order a nominal type's declaration
 /// writes for a record it writes is checked where the type's instance is declared, against
 /// that declaration.
-pub fn compares_by_value(
+pub(crate) fn compares_by_value(
     solver: &mut Solver,
     trait_: &Trait,
     ty: &Type,
@@ -1333,7 +1316,7 @@ pub(crate) fn compares_by_value_given(
 /// The trait an operator requires of its operands and the function of it the operator calls
 /// (`docs/chl-spec.md`, "Trait requirements"): `a + b` is `summon(Addable(_, _))::add(a, b)`.
 #[derive(Debug, Clone)]
-pub struct OperatorCall {
+pub(crate) struct OperatorCall {
     pub trait_: Trait,
 }
 
@@ -1344,7 +1327,7 @@ impl OperatorCall {
 
     /// The function called, the one its trait declares, or `None` for a comparison, which
     /// compares by value whichever instance answers, and for `^+`, whose trait declares none.
-    pub fn function(&self) -> Option<&SmolStr> {
+    pub(crate) fn function(&self) -> Option<&SmolStr> {
         let functions = self.trait_.functions();
         debug_assert!(
             functions.len() <= 1,
@@ -1358,7 +1341,7 @@ impl OperatorCall {
     ///
     /// A `^` sibling makes its operator's call, except `^+`, whose trait is
     /// `AddableRefined`.
-    pub fn trait_of_binop(op: BinOpKind) -> Option<StdTrait> {
+    pub(crate) fn trait_of_binop(op: BinOpKind) -> Option<StdTrait> {
         if op == BinOpKind::Arithmetic(ArithmeticKind::AddRefined) {
             return Some(StdTrait::AddableRefined);
         }
@@ -1379,13 +1362,13 @@ impl OperatorCall {
 
     /// The call a binary operator makes in a program whose table is `table`, or `None` for
     /// one with a fixed signature, a boolean connective or `++`.
-    pub fn of_binop(op: BinOpKind, table: &InstanceTable) -> Option<OperatorCall> {
+    pub(crate) fn of_binop(op: BinOpKind, table: &InstanceTable) -> Option<OperatorCall> {
         Self::trait_of_binop(op).map(|t| OperatorCall::new(table.std_trait(t)))
     }
 
     /// The call a unary operator makes in a program whose table is `table`, or `None` for
     /// `not`, whose signature is fixed.
-    pub fn of_unary(op: UnaryOpKind, table: &InstanceTable) -> Option<OperatorCall> {
+    pub(crate) fn of_unary(op: UnaryOpKind, table: &InstanceTable) -> Option<OperatorCall> {
         match op {
             UnaryOpKind::Neg => Some(OperatorCall::new(table.std_trait(StdTrait::Negatable))),
             UnaryOpKind::Not | UnaryOpKind::NotRefined => None,
@@ -1396,7 +1379,7 @@ impl OperatorCall {
 /// A function a trait declares: what a call of it is typed by, before any instance is
 /// chosen (`src/ccl/design/type-inference.md`, "Trait functions").
 #[derive(Debug, Clone)]
-pub struct TraitFunction {
+pub(crate) struct TraitFunction {
     pub name: SmolStr,
     /// The function's type.
     pub signature: Signature,
@@ -1406,7 +1389,7 @@ pub struct TraitFunction {
 /// operands and associated types and the function's own type parameters, which each call
 /// opens afresh.
 #[derive(Debug, Clone)]
-pub struct Signature {
+pub(crate) struct Signature {
     /// The function's own type parameters, `R` in `def fold(R, self: C, …)`.
     pub params: Vec<Rc<TypeParam>>,
     /// Each value parameter's type, `self`'s first.
@@ -1431,7 +1414,7 @@ struct StdRealms {
 ///
 /// Inference reads it wherever an obligation is minted.
 #[derive(Debug, Clone, Default)]
-pub struct InstanceTable {
+pub(crate) struct InstanceTable {
     instances: Vec<(Trait, Rc<TraitInstance>)>,
     /// The traits `std` declares that the compiler names, once `std` has lowered.
     std_traits: HashMap<StdTrait, Trait>,
@@ -1451,7 +1434,7 @@ pub struct InstanceTable {
 /// The type of a function over `inputs`, as a `def` over them lowers: a function of the one
 /// input, or of the parameter list of any other number, its domain the tuple of several or the
 /// unit for none ([`Type::fun_of_params`]).
-pub fn function_over(inputs: &[Type], output: Type) -> Type {
+pub(crate) fn function_over(inputs: &[Type], output: Type) -> Type {
     let (binder, domain) = match inputs {
         [one] => (crate::ccl::FunBinder::None, one.clone()),
         [] => (
@@ -1490,7 +1473,7 @@ impl InstanceTable {
     }
 
     /// Record `trait_`, which `std` declares, as the trait the compiler names `named`.
-    pub fn declare_std(&mut self, named: StdTrait, trait_: Trait) {
+    pub(crate) fn declare_std(&mut self, named: StdTrait, trait_: Trait) {
         debug_assert!(
             trait_.is_std(named),
             "`{trait_}` is not `std`'s `{}`",
@@ -1501,7 +1484,7 @@ impl InstanceTable {
 
     /// The trait `std` declares as `named`. Every program holds each: the prelude imports
     /// `std` into every module outside the std root.
-    pub fn std_trait(&self, named: StdTrait) -> Trait {
+    pub(crate) fn std_trait(&self, named: StdTrait) -> Trait {
         self.std_traits.get(&named).cloned().unwrap_or_else(|| {
             panic!(
                 "`std` declares `{}`, and every program lowers `std` before it names one",
@@ -1513,7 +1496,7 @@ impl InstanceTable {
     /// Record `std::txn`'s declarations: the trait `realm` every realm has an instance of, and
     /// the realm `default` that a cell, a block and a `Transaction` requirement naming none
     /// are in.
-    pub fn declare_realms(&mut self, realm: Trait, default: Type) {
+    pub(crate) fn declare_realms(&mut self, realm: Trait, default: Type) {
         debug_assert!(
             default.is_default_realm(),
             "`{default}` is not `std::txn`'s default realm"
@@ -1531,29 +1514,29 @@ impl InstanceTable {
 
     /// `std::txn`'s default realm, if `std::txn` has lowered. The prelude imports `std::txn`,
     /// so it lowers before every module outside the std root.
-    pub fn default_realm(&self) -> Option<&Type> {
+    pub(crate) fn default_realm(&self) -> Option<&Type> {
         self.realms.as_ref().map(|realms| &realms.default)
     }
 
     /// Add an instance of `trait_`.
-    pub fn add(&mut self, trait_: Trait, instance: Rc<TraitInstance>) {
+    pub(crate) fn add(&mut self, trait_: Trait, instance: Rc<TraitInstance>) {
         self.instances.push((trait_, instance));
     }
 
     /// Record that the run at `run` copies the module at `module`.
-    pub fn note_run(&mut self, run: crate::ccl::RunPath, module: Vec<SmolStr>) {
+    pub(crate) fn note_run(&mut self, run: crate::ccl::RunPath, module: Vec<SmolStr>) {
         self.run_modules.insert(run, module);
     }
 
     /// The path of the module the run at `run` copies.
-    pub fn run_module(&self, run: &crate::ccl::RunPath) -> &[SmolStr] {
+    pub(crate) fn run_module(&self, run: &crate::ccl::RunPath) -> &[SmolStr] {
         self.run_modules
             .get(run)
             .unwrap_or_else(|| panic!("linking notes the module of every run, `{run}` included"))
     }
 
     /// The binding each function of a declared instance is lowered to.
-    pub fn declared_bindings(&self) -> impl Iterator<Item = &Name> {
+    pub(crate) fn declared_bindings(&self) -> impl Iterator<Item = &Name> {
         self.instances.iter().flat_map(|(_, i)| {
             i.functions.iter().filter_map(|(_, f)| match f {
                 Implementation::Binding(b) => Some(b),
@@ -1564,12 +1547,12 @@ impl InstanceTable {
 
     /// Every binder of a declared instance's function: each declared binding and each copy of
     /// one.
-    pub fn function_binders(&self) -> impl Iterator<Item = &Name> {
+    pub(crate) fn function_binders(&self) -> impl Iterator<Item = &Name> {
         self.declared_bindings().chain(self.copies.keys())
     }
 
     /// Record that `copy` binds a module copy's function of the declared binding `declared`.
-    pub fn note_copy(&mut self, copy: Name, declared: Name) {
+    pub(crate) fn note_copy(&mut self, copy: Name, declared: Name) {
         debug_assert!(
             self.declared_bindings().any(|b| *b == declared),
             "a copy renames the binding of a declared instance's function, and `{declared}` is none"
@@ -1580,7 +1563,7 @@ impl InstanceTable {
 
     /// The declared binding `binder` binds a function of: itself for a declared binding, the
     /// binding it copies for a copy, and `None` for any other binder.
-    pub fn declared_binding<'a>(&'a self, binder: &'a Name) -> Option<&'a Name> {
+    pub(crate) fn declared_binding<'a>(&'a self, binder: &'a Name) -> Option<&'a Name> {
         self.copies
             .get(binder)
             .or_else(|| self.declared_bindings().find(|b| *b == binder))
@@ -1588,7 +1571,7 @@ impl InstanceTable {
 
     /// The trait, the declared instance and the name of the trait function whose `def` is
     /// lowered to `binding`, or to the binding `binding` copies.
-    pub fn declared_function(
+    pub(crate) fn declared_function(
         &self,
         binding: &Name,
     ) -> Option<(&Trait, &Rc<TraitInstance>, &SmolStr)> {
@@ -1605,7 +1588,7 @@ impl InstanceTable {
     /// function type `resolved` instantiates its type parameters at, each with its parameter's
     /// spelling: the head's variables, then the trait function's own. `None` where `resolved`
     /// does not have the signature's shape.
-    pub fn specialization_arguments(
+    pub(crate) fn specialization_arguments(
         &self,
         solver: &mut Solver,
         binding: &Name,
@@ -1634,7 +1617,7 @@ impl InstanceTable {
 
     /// Every instance of `trait_`: the compiler's, then the program's in declaration order.
     /// Whether `param` is an instance's parameter for one of its associated effect types.
-    pub fn is_instance_effect(&self, param: TypeParamId) -> bool {
+    pub(crate) fn is_instance_effect(&self, param: TypeParamId) -> bool {
         self.instances.iter().any(|(_, instance)| {
             instance
                 .effect_assocs
@@ -1643,7 +1626,7 @@ impl InstanceTable {
         })
     }
 
-    pub fn instances(&self, trait_: &Trait) -> Vec<Rc<TraitInstance>> {
+    pub(crate) fn instances(&self, trait_: &Trait) -> Vec<Rc<TraitInstance>> {
         self.instances
             .iter()
             .filter(|(t, _)| t == trait_)
@@ -1656,7 +1639,7 @@ impl InstanceTable {
     /// (`src/ccl/design/type-parameters.md`, "Specialization"). `None` where no instance
     /// accepts them or the one that does associates no `name`. No two instances accept one
     /// list of operands, so the first that accepts them is the one.
-    pub fn associated_at(
+    pub(crate) fn associated_at(
         &self,
         solver: &mut Solver,
         trait_: &Trait,
@@ -1725,7 +1708,7 @@ fn matches_pattern(pattern: &Type, ty: &Type, at: &mut HashMap<TypeParamId, Type
 
 /// What answers a [`TraitObligation`] ([`TraitObligation::answer`]).
 #[derive(Clone, Debug)]
-pub enum Answer {
+pub(crate) enum Answer {
     /// Nothing that has reached the obligation decides between its candidates yet.
     Open,
     /// One instance: a module's, or a compiler row.
@@ -1744,7 +1727,7 @@ pub enum Answer {
 
 /// Stable identity of a [`TraitObligation`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct TraitObligationId(pub(crate) u32);
+pub(crate) struct TraitObligationId(pub(crate) u32);
 
 static OBLIGATION_COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -1764,7 +1747,7 @@ static OBLIGATION_COUNTER: AtomicU32 = AtomicU32::new(0);
 /// arrives at the watch and is consumed there. A **product** does, because answering one
 /// means saying what the positions beside it hold, so the type at each position is
 /// recorded ([`operands`](TraitObligation::operands)).
-pub struct TraitObligation {
+pub(crate) struct TraitObligation {
     /// Stable, globally-unique identity. Freshening clones an obligation once per
     /// instantiation and keys the copy on this.
     pub uid: TraitObligationId,
@@ -1883,7 +1866,7 @@ enum Held {
 /// What a method call `𝑥.m(𝑎…)` reaches once its receiver's type is known
 /// (`src/ccl/design/nominal-types.md`, "Method calls"): for each type declaring `m`, the
 /// method's type as the call reaches it.
-pub struct MethodCall {
+pub(crate) struct MethodCall {
     /// Where the selected method's type is instantiated, as the `Var` rule instantiates a
     /// use's: the level and telescope of the call, or of the definition enclosing the
     /// generalized one the call was passed out of ([`TraitObligation::pass_method_call`]).
@@ -1899,7 +1882,7 @@ pub struct MethodCall {
 }
 
 /// One type's method a [`MethodCall`] may reach.
-pub struct MethodRow {
+pub(crate) struct MethodRow {
     /// The type declaring it.
     pub decl: Rc<NominalDecl>,
     /// The method the call reaches; otherwise the error selecting the type raises, which
@@ -1908,7 +1891,7 @@ pub struct MethodRow {
 }
 
 /// The method a [`MethodRow`] reaches.
-pub enum MethodTarget {
+pub(crate) enum MethodTarget {
     /// The scheme of a method bound where the call stands.
     Scheme(super::scheme::PolyScheme),
     /// A function of a block under emission that is not emitted yet, which emission emits
@@ -1961,7 +1944,7 @@ impl StructuralRule {
 
 /// A refinement an operator states of the associated type it asks for, which no instance
 /// states: `^-`'s result is the difference of its operands on whichever numeric row answers.
-pub struct OutputRefinement {
+pub(crate) struct OutputRefinement {
     /// The associated type it refines.
     pub assoc: Assoc,
     /// Builds the predicate from the operands.
@@ -1996,7 +1979,7 @@ struct AssocPosition {
 impl TraitObligation {
     /// Record an instance of `trait_` whose associated names stand at the given type
     /// positions, with every instance `table` holds of it still a candidate.
-    pub fn new(
+    pub(crate) fn new(
         table: &Rc<InstanceTable>,
         trait_: Trait,
         assoc: Vec<(Assoc, Type)>,
@@ -2018,7 +2001,7 @@ impl TraitObligation {
     /// Record the method call `call` of the method `name`, whose function stands at
     /// `function`: an obligation of [`Trait::method`] with a candidate for each of the call's
     /// rows, which `table`'s conditions answer the selected method's requirements by.
-    pub fn new_method(
+    pub(crate) fn new_method(
         solver: &mut Solver,
         table: &Rc<InstanceTable>,
         name: &str,
@@ -2221,18 +2204,24 @@ impl TraitObligation {
 
     /// The variables standing for the trait's associated effect types where a definition leaves
     /// this obligation to its uses ([`Self::effects`](TraitObligation)).
-    pub fn effects(&self) -> Vec<(TypeParamId, Rc<crate::ccl::capabilities::CapabilityVar>)> {
+    pub(crate) fn effects(
+        &self,
+    ) -> Vec<(TypeParamId, Rc<crate::ccl::capabilities::CapabilityVar>)> {
         self.effects.borrow().clone()
     }
 
     /// Record `var` as standing for the associated effect type `assoc` of what this obligation
     /// selects, at the definition that leaves it to its uses.
-    pub fn add_effect(&self, assoc: TypeParamId, var: Rc<crate::ccl::capabilities::CapabilityVar>) {
+    pub(crate) fn add_effect(
+        &self,
+        assoc: TypeParamId,
+        var: Rc<crate::ccl::capabilities::CapabilityVar>,
+    ) {
         self.effects.borrow_mut().push((assoc, var));
     }
 
     /// Set a freshened copy's variables, the copies of the original's.
-    pub fn set_effects(
+    pub(crate) fn set_effects(
         &self,
         effects: Vec<(TypeParamId, Rc<crate::ccl::capabilities::CapabilityVar>)>,
     ) {
@@ -2240,13 +2229,15 @@ impl TraitObligation {
     }
 
     /// Take the variables a use's copy links to what it selects, leaving none.
-    pub fn take_effects(&self) -> Vec<(TypeParamId, Rc<crate::ccl::capabilities::CapabilityVar>)> {
+    pub(crate) fn take_effects(
+        &self,
+    ) -> Vec<(TypeParamId, Rc<crate::ccl::capabilities::CapabilityVar>)> {
         std::mem::take(&mut *self.effects.borrow_mut())
     }
 
     /// State the refinement the minting operator gives the associated type `refinement.assoc`,
     /// before any deposit.
-    pub fn refine_output(&self, refinement: OutputRefinement) {
+    pub(crate) fn refine_output(&self, refinement: OutputRefinement) {
         *self.output_refinement.borrow_mut() = Some(refinement);
     }
 
@@ -2273,7 +2264,7 @@ impl TraitObligation {
     /// `ty` must be an inference variable: an operator's rule mints one per operand
     /// precisely so the operand's *own* type flows in as a bound rather than being
     /// read at emission, when it is not yet known.
-    pub fn watch(self: &Rc<Self>, solver: &mut Solver, ty: &Type, pos: u8) {
+    pub(crate) fn watch(self: &Rc<Self>, solver: &mut Solver, ty: &Type, pos: u8) {
         let Type::Infer(v) = ty else {
             debug_assert!(
                 false,
@@ -2324,13 +2315,13 @@ impl TraitObligation {
 
     /// Where this requirement was stated: the operator that needs it, or the
     /// `requires` clause it was instantiated from.
-    pub fn required_at(&self) -> crate::ccl::infer_var::Origin {
+    pub(crate) fn required_at(&self) -> crate::ccl::infer_var::Origin {
         self.required_at
     }
 
     /// The declared instance a contribution has selected ([`try_select`](Self::try_select)),
     /// if one has.
-    pub fn selected_instance(&self) -> Option<Rc<TraitInstance>> {
+    pub(crate) fn selected_instance(&self) -> Option<Rc<TraitInstance>> {
         if !self.selected.get() {
             return None;
         }
@@ -2340,24 +2331,24 @@ impl TraitObligation {
     /// Whether a method call's obligation waits for its receiver's type: nothing has
     /// selected a method, and no type reaching the receiver has raised the call's error
     /// (`src/ccl/design/nominal-types.md`, "Method calls").
-    pub fn is_waiting(&self) -> bool {
+    pub(crate) fn is_waiting(&self) -> bool {
         self.selected_instance().is_none() && !self.failed.get()
     }
 
     /// The assumptions still consistent with everything seen so far: the requirements in
     /// scope that could answer this obligation.
-    pub fn assumptions(&self) -> Vec<Rc<TraitRequirement>> {
+    pub(crate) fn assumptions(&self) -> Vec<Rc<TraitRequirement>> {
         self.assumptions.borrow().clone()
     }
 
     /// The candidates still live, for diagnostics and tests.
-    pub fn candidates(&self) -> Vec<Rc<TraitInstance>> {
+    pub(crate) fn candidates(&self) -> Vec<Rc<TraitInstance>> {
         self.candidates.borrow().clone()
     }
 
     /// Add the assumptions in scope where this obligation was minted, as rows beside
     /// its trait's instances. Only those about this obligation's trait are kept.
-    pub fn assume(&self, in_scope: &[Rc<TraitRequirement>]) {
+    pub(crate) fn assume(&self, in_scope: &[Rc<TraitRequirement>]) {
         let rows: Vec<Rc<TraitRequirement>> = in_scope
             .iter()
             .filter(|a| a.trait_ == self.trait_)
@@ -3614,7 +3605,7 @@ impl TraitObligation {
     /// answers the obligation. [`try_select`](Self::try_select) leaves a compiler row over
     /// bases unselected, because the deposit settles everything it states. The only candidate
     /// of a trait nothing has narrowed has not been chosen by any operand.
-    pub fn answer(&self) -> Answer {
+    pub(crate) fn answer(&self) -> Answer {
         if self.answered_structurally() {
             return if self.trait_.reads_places() {
                 Answer::Place
@@ -3748,7 +3739,7 @@ impl TraitObligation {
     /// there is no stale-read hazard and no reason to defer the write to a later
     /// phase. The [`Cell`] is set before constraining, so a re-entrant narrow reached
     /// through this very edge cannot deposit twice.
-    pub fn try_deposit(
+    pub(crate) fn try_deposit(
         self: &Rc<Self>,
         solver: &mut Solver,
         cache: &mut ConstrainCache,
@@ -3907,7 +3898,7 @@ impl TraitObligation {
 
     /// The function of a block a selected method call reaches, which emission is to emit
     /// and instantiate ([`MethodTarget::Member`]), and the call's placeholder.
-    pub fn selected_member(&self) -> (Name, provenance::NodeId) {
+    pub(crate) fn selected_member(&self) -> (Name, provenance::NodeId) {
         let selected = self
             .selected_instance()
             .expect("a method call is placed for emission once selected");
@@ -3922,7 +3913,7 @@ impl TraitObligation {
     /// instantiates a use of it, and give the call's function that type. Each bound of a type
     /// parameter the instantiation opens is checked, and each requirement becomes a
     /// condition, as an instance's do.
-    pub fn instantiate_method(
+    pub(crate) fn instantiate_method(
         &self,
         solver: &mut Solver,
         scheme: &super::scheme::PolyScheme,
@@ -3955,7 +3946,7 @@ impl TraitObligation {
     }
 
     /// The function a method call reaches: the type its selected method's flows into.
-    pub fn method_function(&self) -> Type {
+    pub(crate) fn method_function(&self) -> Type {
         let [position] = self.assoc.as_slice() else {
             unreachable!("a method's trait associates the function its call reaches")
         };
@@ -3966,7 +3957,7 @@ impl TraitObligation {
     /// the one enclosing it, at `level` and `telescope`, with `function` the type its
     /// selected method's flows into, below the call's own
     /// (`src/ccl/design/nominal-types.md`, "Method calls").
-    pub fn pass_method_call(
+    pub(crate) fn pass_method_call(
         &self,
         level: crate::ccl::Level,
         telescope: crate::ccl::infer_var::Telescope,
@@ -4045,7 +4036,7 @@ impl TraitObligation {
     /// Never empty for a position the trait's arity reaches: a candidate set is
     /// non-empty by invariant (emptying it is the error), and every instance of a
     /// trait carries a type at every position that trait declares.
-    pub fn accepted_at(&self, pos: u8) -> Vec<InstanceHead> {
+    pub(crate) fn accepted_at(&self, pos: u8) -> Vec<InstanceHead> {
         self.candidates
             .borrow()
             .iter()
@@ -4103,7 +4094,7 @@ impl TraitObligation {
 
     /// The bases among [`accepted_at`](Self::accepted_at): the types a pin can choose
     /// for a variable at `pos`. A nominal head names no one type, so it is no choice.
-    pub fn accepted_bases_at(&self, pos: u8) -> Vec<BaseType> {
+    pub(crate) fn accepted_bases_at(&self, pos: u8) -> Vec<BaseType> {
         self.accepted_at(pos)
             .iter()
             .filter_map(|h| h.base().cloned())
@@ -4199,7 +4190,7 @@ fn hold(solver: &mut Solver, obligation: &Rc<TraitObligation>) {
 }
 
 /// Forget every held answer of the run, whose emission failed.
-pub fn clear_held_answers(solver: &mut Solver) {
+pub(crate) fn clear_held_answers(solver: &mut Solver) {
     solver.held_answers.clear();
 }
 
@@ -4216,7 +4207,7 @@ pub(crate) fn discard_held_answers(solver: &mut Solver, params: &[TypeParamId]) 
 /// declaring it, so the definition settles its families' answers when it closes, before the
 /// method calls it deferred are closed. What a specialization's copy holds after its pin is
 /// settled once it has been redelivered.
-pub fn settle_held_answers(
+pub(crate) fn settle_held_answers(
     solver: &mut Solver,
     params: Option<&[TypeParamId]>,
     cache: &mut ConstrainCache,
@@ -4269,7 +4260,7 @@ pub fn settle_held_answers(
 /// *read* of the graph (`compact` → `simplify` → `coalesce`), never something that
 /// records a bound, or the check would perturb what it is checking.
 #[cfg(debug_assertions)]
-pub fn verify_narrowing_is_complete(
+pub(crate) fn verify_narrowing_is_complete(
     solver: &mut Solver,
     resolve: impl Fn(&mut Solver, &Type) -> Option<Type>,
 ) {
@@ -4318,7 +4309,7 @@ pub fn verify_narrowing_is_complete(
 /// held over from an earlier run would sit below every obligation this run mints, and
 /// [`assert_post_emission_narrowing_selects`] would pass without checking.
 #[cfg(debug_assertions)]
-pub fn seal_emission(solver: &mut Solver) {
+pub(crate) fn seal_emission(solver: &mut Solver) {
     debug_assert!(
         solver.emission_mark.is_none(),
         "sealing a window this run already sealed, at mark {:?}",
@@ -4380,7 +4371,7 @@ fn assert_post_emission_narrowing_selects(
 /// Several on one variable is the ordinary case — `𝑥 + 1 > 2` requires `Addable` and
 /// `Orderable` of `𝑥` — and they compose exactly when some type satisfies them all.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OperandRequirement {
+pub(crate) struct OperandRequirement {
     /// The trait that placed the requirement.
     pub trait_: Trait,
     /// Which of its operand positions this variable stands at.
@@ -4417,7 +4408,7 @@ pub struct OperandRequirement {
 /// and in the order the sweep reached them; the caller supplies blame, because node
 /// identity belongs to the tree and not to the solver. A place that fails deposits
 /// nothing, and the sweep goes on to the others.
-pub fn resolve_operand_requirements(
+pub(crate) fn resolve_operand_requirements(
     solver: &mut Solver,
     cache: &mut ConstrainCache,
 ) -> Vec<OperandFailure> {
@@ -4512,7 +4503,7 @@ fn group_operand_failures(
 /// obligations. It runs again over a specialization clone's variables once the pin has tied
 /// them to the use's types (`infer::solve::specialize_use`), since coalescing reads the
 /// answers of the clone's obligations.
-pub fn deliver_resolutions<'v>(
+pub(crate) fn deliver_resolutions<'v>(
     solver: &mut Solver,
     vars: impl IntoIterator<Item = &'v Rc<InferVar>>,
     cache: &mut ConstrainCache,
@@ -5095,7 +5086,7 @@ fn resolve_pass(
 }
 
 /// Why [`resolve_operand_requirements`] rejected a value.
-pub enum OperandFailure {
+pub(crate) enum OperandFailure {
     /// No type satisfies every requirement on it — ill-typed for every argument.
     Unsatisfiable {
         /// Blame candidates, narrowest first: the variables standing at the offending
@@ -5151,7 +5142,7 @@ pub enum OperandFailure {
 /// `Product`, `NotABase`, `Param` or `Family` contribution keeps those candidates and the
 /// assumptions stating that type (`TraitObligation::narrow_to_variables`). An argument position
 /// is narrowed by `TraitObligation::narrow_arg` instead.
-pub enum Offered<'a> {
+pub(crate) enum Offered<'a> {
     /// A base leaf, with refinements peeled — the fact narrowing consumes.
     Base(&'a BaseType),
     /// Nothing known here yet: an inference variable, a hole, or a transient place type
@@ -5311,7 +5302,7 @@ pub(in crate::ccl::infer) fn variant_payload_pairs<'a>(
 /// Refinements are peeled here and nowhere else, which is the whole of "a refinement
 /// does not affect a trait": the fact is read off the base, at the moment the base
 /// arrives.
-pub fn offered(ty: &Type) -> Offered<'_> {
+pub(crate) fn offered(ty: &Type) -> Offered<'_> {
     let mut cur = ty;
     while let Type::Refinement(inner, _) = cur {
         cur = inner;
@@ -5335,7 +5326,7 @@ pub fn offered(ty: &Type) -> Offered<'_> {
 }
 
 /// The base `ty` offers, if any — for callers that only need the narrowing fact.
-pub fn offered_base(ty: &Type) -> Option<&BaseType> {
+pub(crate) fn offered_base(ty: &Type) -> Option<&BaseType> {
     match offered(ty) {
         Offered::Base(b) => Some(b),
         _ => None,
@@ -5343,7 +5334,7 @@ pub fn offered_base(ty: &Type) -> Option<&BaseType> {
 }
 
 /// The instance head `ty` offers, if it offers one: a base or a nominal type.
-pub fn offered_head(ty: &Type) -> Option<InstanceHead> {
+pub(crate) fn offered_head(ty: &Type) -> Option<InstanceHead> {
     match offered(ty) {
         Offered::Base(b) => Some(InstanceHead::Base(b.clone())),
         Offered::Nominal(decl) => Some(InstanceHead::Nominal(Rc::clone(decl))),
@@ -5824,7 +5815,7 @@ pub(crate) fn tags_a_part(position: &Type) -> bool {
 /// Whether `ty`, refinements peeled, is a structural collection: a data function, a sum over
 /// one. A function whose kind is not settled
 /// yet counts, and a compute function does not: a function that is only called is no collection.
-pub fn is_structural_collection(solver: &Solver, ty: &Type) -> bool {
+pub(crate) fn is_structural_collection(solver: &Solver, ty: &Type) -> bool {
     match ty.peel_refinements() {
         Type::Fun { fun_kind, .. } => {
             fun_kind.resolved_in(solver) != crate::ccl::ty::KindPin::Compute
@@ -5854,7 +5845,7 @@ fn type_at<'t>(ty: &'t Type, path: &[u8]) -> Option<&'t Type> {
 /// The search ends: a product's components are shallower than the product, and every instance's
 /// conditions are no deeper than its head and shallower unless they name an earlier trait
 /// (`src/ccl/design/type-inference.md`, "An instance's conditions end").
-pub fn entailed(
+pub(crate) fn entailed(
     solver: &mut Solver,
     requirement: &TraitRequirement,
     assumptions: &[Rc<TraitRequirement>],

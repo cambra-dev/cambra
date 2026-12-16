@@ -26,7 +26,7 @@ use crate::interpreter::{
 /// Lines are read by a background thread, so `check_for_new_data` never blocks. It takes at most
 /// [`POLL_BUDGET`](crate::interpreter::stream_buffer::POLL_BUDGET) of the lines the thread has
 /// buffered, and leaves the rest to the next poll.
-pub struct StdinDataSource {
+pub(crate) struct StdinDataSource {
     /// Shared buffer, indexing, and predicate bookkeeping.
     buf: UIntStreamBuffer,
 
@@ -84,7 +84,7 @@ impl StdinDataSource {
         }
     }
 
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             buf: UIntStreamBuffer::new(),
             receiver: std::sync::Mutex::new(None),

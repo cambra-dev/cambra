@@ -352,7 +352,7 @@ pub struct ConstrainCache {
 /// The derivation a [`ConstrainCache`] serves: what the solver is doing when it
 /// draws an edge, which is what that question is answered against.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Derivation {
+pub(crate) enum Derivation {
     /// Emission and its specialization pins — where a recorded bound becomes
     /// solved output.
     LiveSolve,
@@ -386,7 +386,7 @@ impl ConstrainCache {
 
     /// The cache for one of the re-derivations — see [`Derivation`] for what
     /// each one changes.
-    pub fn for_derivation(derivation: Derivation) -> Self {
+    pub(crate) fn for_derivation(derivation: Derivation) -> Self {
         Self {
             edges: HashMap::new(),
             codomain_binders: Vec::new(),
@@ -408,7 +408,7 @@ impl ConstrainCache {
 
     /// This cache, relating no capabilities: each use's capabilities were collected apart at its
     /// instantiation, and a pin relates only what chooses its clone.
-    pub fn without_capabilities(mut self) -> Self {
+    pub(crate) fn without_capabilities(mut self) -> Self {
         self.relates_capabilities = false;
         self
     }
@@ -418,7 +418,7 @@ impl ConstrainCache {
     /// reaches, so no value arrives with the type it adds. The bound's base edge is ordinary
     /// and still applies (`src/ccl/design/type-inference.md`, "A variable base takes a guarded
     /// bound").
-    pub fn without_guarded_checks(mut self) -> Self {
+    pub(crate) fn without_guarded_checks(mut self) -> Self {
         self.checks_guarded = false;
         self
     }
@@ -426,7 +426,7 @@ impl ConstrainCache {
     /// Draw the next edge with its value from `value` and its demand from `demand`:
     /// ordinarily both the expression whose typing rule draws it. Clears any failure an
     /// earlier edge left unread.
-    pub fn at(&mut self, value: Option<Origin>, demand: Option<Origin>) -> &mut Self {
+    pub(crate) fn at(&mut self, value: Option<Origin>, demand: Option<Origin>) -> &mut Self {
         self.origins = (value, demand);
         self.failure = None;
         self.unreported.clear();
@@ -439,11 +439,15 @@ impl ConstrainCache {
     /// (`solver::barrier::solve_barrier_vars`), so a failure there reports what the edge's
     /// caller would have. `report` runs only when a bound was recorded.
     /// Whether an edge recorded a barrier bound that no report has been stamped on yet.
-    pub fn holds_unreported(&self) -> bool {
+    pub(crate) fn holds_unreported(&self) -> bool {
         !self.unreported.is_empty()
     }
 
-    pub fn report_recorded(&mut self, solver: &mut Solver, report: impl FnOnce() -> EdgeReport) {
+    pub(crate) fn report_recorded(
+        &mut self,
+        solver: &mut Solver,
+        report: impl FnOnce() -> EdgeReport,
+    ) {
         if !self.unreported.is_empty() {
             self.stamp_recorded(solver, &Rc::new(report()));
         }
@@ -457,7 +461,7 @@ impl ConstrainCache {
 
     /// The origins of the innermost edge of the last failure: the value's and the
     /// demand's.
-    pub fn take_failure(&mut self) -> (Option<Origin>, Option<Origin>) {
+    pub(crate) fn take_failure(&mut self) -> (Option<Origin>, Option<Origin>) {
         self.failure.take().unwrap_or_default()
     }
 
@@ -502,7 +506,7 @@ impl ConstrainCache {
 
     /// Start both sides' Γ from `ctx` — for a caller that knows what encloses the types it
     /// is relating, which an edge drawn between parts of a tree does and this cache cannot.
-    pub fn seed_context(&mut self, ctx: &crate::ccl::ty::WitnessContext) {
+    pub(crate) fn seed_context(&mut self, ctx: &crate::ccl::ty::WitnessContext) {
         self.lctx = ctx.clone();
         self.rctx = ctx.clone();
     }
@@ -583,7 +587,7 @@ impl ConstrainCache {
 /// occurrences of the same variable can be approximated independently
 /// (see Parreaux 2020 §3.4).
 #[derive(Debug, Default)]
-pub struct ExtrudeCache {
+pub(crate) struct ExtrudeCache {
     /// Original inference variable → its proxy at the target level, a barrier variable's
     /// included. Registered before the proxy's bounds are extruded, so a bound reaching the
     /// original again resolves to the proxy.
@@ -598,7 +602,8 @@ pub struct ExtrudeCache {
 }
 
 impl ExtrudeCache {
-    pub fn new() -> Self {
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 }
@@ -610,7 +615,7 @@ impl ExtrudeCache {
 /// [`ScopeEnv::is_skip_smt`](super::smt::ScopeEnv::is_skip_smt), which names the
 /// argument this wants to be instead. [`NoScope`](super::smt::NoScope) is the other
 /// empty scope and differs only in letting the query run.
-pub struct SkipSmtScope;
+pub(crate) struct SkipSmtScope;
 
 impl ScopeEnv for SkipSmtScope {
     fn binder_type(&self, _solver: &mut Solver, _name: &Name) -> Option<Type> {
@@ -697,7 +702,7 @@ pub fn constrain_subtype(
 /// [`smt_sub`](super::smt::smt_sub)). A caller with no scope — a probe over
 /// types built outside any program — passes [`NoScope`](super::smt::NoScope), which
 /// only weakens what the fallback can prove.
-pub fn constrain_subtype_in(
+pub(crate) fn constrain_subtype_in(
     solver: &mut Solver,
     lhs: &Type,
     rhs: &Type,
@@ -710,7 +715,7 @@ pub fn constrain_subtype_in(
 
 /// [`constrain_subtype_in`] with `rhs` read under `rhs_subst`: an argument against its
 /// parameter, whose type reads the parameters before it, discharged at their arguments.
-pub fn constrain_subtype_discharged_in(
+pub(crate) fn constrain_subtype_discharged_in(
     solver: &mut Solver,
     lhs: &Type,
     rhs: &Type,
@@ -796,7 +801,7 @@ pub(super) fn constrain_opaque_upper(
 /// `scope` is the lexical environment the deficit rule's semantic fallback reads, exactly
 /// as in [`constrain_subtype_in`]; [`NoScope`](super::smt::NoScope) leaves the query
 /// running with nothing assumed about the names its predicates mention.
-pub fn constrain_subtype_under_in(
+pub(crate) fn constrain_subtype_under_in(
     solver: &mut Solver,
     lhs: &Type,
     rhs: &Type,
@@ -1524,7 +1529,7 @@ pub(crate) fn comparison_type(solver: &mut Solver, ty: &Type) -> Type {
 }
 
 /// The comparison type of a settled kind, for the differential oracle.
-#[cfg(any(test, feature = "test-helpers"))]
+#[cfg(feature = "test-helpers")]
 pub fn kind_comparison_type_for_oracle(kind: &TypeKind) -> Option<Type> {
     match kind_comparison_type(kind, &[]) {
         super::type_kinds::ComparisonType::Uniform(ty) => Some(ty),
@@ -2066,7 +2071,7 @@ pub fn admits_resolved(
 /// solving: `d <: b` is recorded, which is what determines an unannotated `b`. The write pass
 /// settles these before the stamp pass reads the graph (`src/ccl/design/type-inference.md`,
 /// "Coalescing in two passes"). The caller keeps a refusal for the position that reports it.
-pub fn settle_open_membership(
+pub(crate) fn settle_open_membership(
     solver: &mut Solver,
     d: &Type,
     k: &TypeKind,
@@ -2092,7 +2097,7 @@ pub fn settle_open_membership(
 }
 
 /// [`admits_resolved`] under a walk's whole witness context rather than a list of binders.
-pub fn admits_in_context(
+pub(crate) fn admits_in_context(
     solver: &mut Solver,
     d: &Type,
     k: &TypeKind,
@@ -4032,7 +4037,7 @@ fn is_ordinary_var(ty: &Type) -> bool {
 /// no-op there; it fires for real once let-generalization (`scoped_let`) mints
 /// RHS variables at a deeper level and a cross-level constraint arises (the
 /// constrain_subtype solver's level-mismatch branches).
-pub fn extrude(
+pub(crate) fn extrude(
     solver: &mut Solver,
     ty: &Type,
     pol: bool,
@@ -4702,7 +4707,7 @@ fn extrude_exclusions(
 /// level"). The transitive walk keeps the level invariant, that a variable's bounds
 /// sit at or below it. A channel's level does not take part in its identity
 /// ([`crate::ccl::ChanLevel`]), so the lowered name is the same channel.
-pub fn lower_levels(solver: &mut Solver, ty: &Type, level: Level) -> Type {
+pub(crate) fn lower_levels(solver: &mut Solver, ty: &Type, level: Level) -> Type {
     lower_var_levels(solver, ty, level);
     let mut ty = ty.clone();
     lower_chan_levels(&mut ty, level);
@@ -4986,12 +4991,12 @@ pub(crate) mod bounds_probe {
         static RECORDED: Cell<usize> = const { Cell::new(0) };
     }
 
-    pub fn record() {
+    pub(crate) fn record() {
         RECORDED.with(|c| c.set(c.get() + 1));
     }
 
     /// Run `body`, returning how many bounds it recorded.
-    pub fn count(body: impl FnOnce()) -> usize {
+    pub(crate) fn count(body: impl FnOnce()) -> usize {
         RECORDED.with(|c| c.set(0));
         body();
         RECORDED.with(Cell::get)

@@ -2,7 +2,7 @@
 use super::{Extent, HashMap, Predicate, RecordTrie, SmolStr, Value};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum RecordPredicate {
+pub(crate) enum RecordPredicate {
     /// Every combination of the admitted field values is present.
     Factorized(HashMap<SmolStr, Predicate>),
     /// Ordered intervals for materialized record keys and indexed set operations.

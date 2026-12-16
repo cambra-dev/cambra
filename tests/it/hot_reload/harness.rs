@@ -312,7 +312,7 @@ pub(crate) mod fixtures {
 
     use indoc::indoc;
 
-    pub const BUMP_OVER_SOURCE: &str = indoc! {r#"
+    pub(crate) const BUMP_OVER_SOURCE: &str = indoc! {r#"
         import std::http as http_api
         n := ""
         run std::http::serve(port="{PORT}", method="POST", path="/bump") as http_resps
@@ -327,7 +327,7 @@ pub(crate) mod fixtures {
     /// `BUMP_OVER_SOURCE` with a different declared init, and nothing else
     /// changed — for the rule that a carried value wins over the init, which is
     /// only ever read on a fresh start.
-    pub const BUMP_OVER_SOURCE_RESEEDED: &str = indoc! {r#"
+    pub(crate) const BUMP_OVER_SOURCE_RESEEDED: &str = indoc! {r#"
         import std::http as http_api
         n := "seed"
         run std::http::serve(port="{PORT}", method="POST", path="/bump") as http_resps
@@ -343,7 +343,7 @@ pub(crate) mod fixtures {
     /// another type — for the "records included" half of the retype refusal.
     /// Neither program can be written with the field at two types, so the change
     /// only exists between versions.
-    pub const RECORD_ACCUMULATOR: &str = indoc! {r#"
+    pub(crate) const RECORD_ACCUMULATOR: &str = indoc! {r#"
         import std::http as http_api
         n := (a=0, b=1)
         run std::http::serve(port="{PORT}", method="POST", path="/bump") as http_resps
@@ -355,7 +355,7 @@ pub(crate) mod fixtures {
         http_resps::respond(http_resps_replies)
     "#};
 
-    pub const RECORD_ACCUMULATOR_RETYPED_FIELD: &str = indoc! {r#"
+    pub(crate) const RECORD_ACCUMULATOR_RETYPED_FIELD: &str = indoc! {r#"
         import std::http as http_api
         n := (a=0, b="x")
         run std::http::serve(port="{PORT}", method="POST", path="/bump") as http_resps
@@ -367,7 +367,7 @@ pub(crate) mod fixtures {
         http_resps::respond(http_resps_replies)
     "#};
 
-    pub const BUMP_OVER_A_FIXED_LIST: &str = indoc! {r#"
+    pub(crate) const BUMP_OVER_A_FIXED_LIST: &str = indoc! {r#"
         import std::http as http_api
         n := ""
         run std::http::serve(port="{PORT}", method="POST", path="/bump") as http_resps
@@ -380,7 +380,7 @@ pub(crate) mod fixtures {
         http_resps::respond(http_resps_replies)
     "#};
 
-    pub const BUMP_OVER_A_MARKED_LIST: &str = indoc! {r#"
+    pub(crate) const BUMP_OVER_A_MARKED_LIST: &str = indoc! {r#"
         import std::http as http_api
         n := ""
         run std::http::serve(port="{PORT}", method="POST", path="/bump") as http_resps
@@ -393,7 +393,7 @@ pub(crate) mod fixtures {
         http_resps::respond(http_resps_replies)
     "#};
 
-    pub const BUMP_OVER_ANOTHER_FIXED_LIST: &str = indoc! {r#"
+    pub(crate) const BUMP_OVER_ANOTHER_FIXED_LIST: &str = indoc! {r#"
         import std::http as http_api
         n := ""
         run std::http::serve(port="{PORT}", method="POST", path="/bump") as http_resps
@@ -406,7 +406,7 @@ pub(crate) mod fixtures {
         http_resps::respond(http_resps_replies)
     "#};
 
-    pub const GUESTBOOK_ADDS_ROUTE: &str = indoc! {r#"
+    pub(crate) const GUESTBOOK_ADDS_ROUTE: &str = indoc! {r#"
         import std::http as http_api
         entries := ""
 
@@ -434,7 +434,7 @@ pub(crate) mod fixtures {
         http_added_resps::respond(http_added_resps_replies)
     "#};
 
-    pub const GUESTBOOK_DROPS_ROUTE: &str = indoc! {r#"
+    pub(crate) const GUESTBOOK_DROPS_ROUTE: &str = indoc! {r#"
         import std::http as http_api
         entries := ""
 
@@ -448,7 +448,7 @@ pub(crate) mod fixtures {
         http_sign_resps::respond(http_sign_resps_replies)
     "#};
 
-    pub const GUESTBOOK_DROPS_STATE: &str = indoc! {r#"
+    pub(crate) const GUESTBOOK_DROPS_STATE: &str = indoc! {r#"
         import std::http as http_api
         run std::http::serve(port="{PORT}", method="POST", path="/sign") as http_sign_resps
         http_sign_resps_replies: Feed(http_api::Response)
@@ -466,7 +466,7 @@ pub(crate) mod fixtures {
         http_peek_resps::respond(http_peek_resps_replies)
     "#};
 
-    pub const GUESTBOOK_RETYPES_STATE: &str = indoc! {r#"
+    pub(crate) const GUESTBOOK_RETYPES_STATE: &str = indoc! {r#"
         import std::http as http_api
         entries := 0
 
@@ -487,7 +487,7 @@ pub(crate) mod fixtures {
         http_peek_resps::respond(http_peek_resps_replies)
     "#};
 
-    pub const GUESTBOOK_RETYPES_STATE_ADDS_ROUTE: &str = indoc! {r#"
+    pub(crate) const GUESTBOOK_RETYPES_STATE_ADDS_ROUTE: &str = indoc! {r#"
         import std::http as http_api
         entries := 0
 
@@ -515,7 +515,7 @@ pub(crate) mod fixtures {
         http_added_resps::respond(http_added_resps_replies)
     "#};
 
-    pub const GUESTBOOK_STATELESS_EDIT: &str = indoc! {r#"
+    pub(crate) const GUESTBOOK_STATELESS_EDIT: &str = indoc! {r#"
         import std::http as http_api
         entries := ""
 
@@ -536,7 +536,7 @@ pub(crate) mod fixtures {
         http_peek_resps::respond(http_peek_resps_replies)
     "#};
 
-    pub const LATEST_WRITE: &str = indoc! {r#"
+    pub(crate) const LATEST_WRITE: &str = indoc! {r#"
         import std::http as http_api
         run std::http::serve(port="{PORT}", method="POST", path="/set") as http_set_resps
         http_set_resps_replies: Feed(http_api::Response)
@@ -561,7 +561,7 @@ pub(crate) mod fixtures {
 
     /// [`LATEST_WRITE`] with `latest` retired and a new variable seeded from the
     /// value it held. The one program shape the `@LoadFrom` cases vary.
-    pub const LATEST_WRITE_MIGRATED: &str = indoc! {r#"
+    pub(crate) const LATEST_WRITE_MIGRATED: &str = indoc! {r#"
         import std::http as http_api
         run std::http::serve(port="{PORT}", method="POST", path="/set") as http_set_resps
         http_set_resps_replies: Feed(http_api::Response)
@@ -589,7 +589,7 @@ pub(crate) mod fixtures {
 
     /// [`LATEST_WRITE_MIGRATED`] keeping `latest` as well — the declared-and-loaded
     /// case, where a version seeds a new variable from one it goes on holding.
-    pub const LATEST_WRITE_MIGRATED_BESIDE: &str = indoc! {r#"
+    pub(crate) const LATEST_WRITE_MIGRATED_BESIDE: &str = indoc! {r#"
         import std::http as http_api
         run std::http::serve(port="{PORT}", method="POST", path="/set") as http_set_resps
         http_set_resps_replies: Feed(http_api::Response)
@@ -617,7 +617,7 @@ pub(crate) mod fixtures {
     "#};
 
     /// [`LATEST_WRITE_MIGRATED`] loading a name no version ever declared.
-    pub const LATEST_WRITE_LOADS_A_STRANGER: &str = indoc! {r#"
+    pub(crate) const LATEST_WRITE_LOADS_A_STRANGER: &str = indoc! {r#"
         import std::http as http_api
         run std::http::serve(port="{PORT}", method="POST", path="/set") as http_set_resps
         http_set_resps_replies: Feed(http_api::Response)
@@ -645,7 +645,7 @@ pub(crate) mod fixtures {
 
     /// [`LATEST_WRITE_MIGRATED`] reading the loaded value as an `Int`, which is
     /// not what `latest` holds.
-    pub const LATEST_WRITE_MIGRATED_RETYPED: &str = indoc! {r#"
+    pub(crate) const LATEST_WRITE_MIGRATED_RETYPED: &str = indoc! {r#"
         import std::http as http_api
         run std::http::serve(port="{PORT}", method="POST", path="/set") as http_set_resps
         http_set_resps_replies: Feed(http_api::Response)
@@ -671,7 +671,7 @@ pub(crate) mod fixtures {
         http_get_resps::respond(http_get_resps_replies)
     "#};
 
-    pub const LATEST_WRITE_WRITER_EDIT: &str = indoc! {r#"
+    pub(crate) const LATEST_WRITE_WRITER_EDIT: &str = indoc! {r#"
         import std::http as http_api
         run std::http::serve(port="{PORT}", method="POST", path="/set") as http_set_resps
         http_set_resps_replies: Feed(http_api::Response)
@@ -694,7 +694,7 @@ pub(crate) mod fixtures {
         http_get_resps::respond(http_get_resps_replies)
     "#};
 
-    pub const ONE_STATEFUL_LOOP: &str = indoc! {r#"
+    pub(crate) const ONE_STATEFUL_LOOP: &str = indoc! {r#"
         import std::http as http_api
         n := ""
         run std::http::serve(port="{PORT}", method="POST", path="/p") as http_pr
@@ -712,7 +712,7 @@ pub(crate) mod fixtures {
         http_qr::respond(http_qr_replies)
     "#};
 
-    pub const ONE_STATEFUL_LOOP_BOTH: &str = indoc! {r#"
+    pub(crate) const ONE_STATEFUL_LOOP_BOTH: &str = indoc! {r#"
         import std::http as http_api
         n := ""
         m := ""
@@ -732,7 +732,7 @@ pub(crate) mod fixtures {
         http_qr::respond(http_qr_replies)
     "#};
 
-    pub const ONE_STATEFUL_LOOP_MOVED: &str = indoc! {r#"
+    pub(crate) const ONE_STATEFUL_LOOP_MOVED: &str = indoc! {r#"
         import std::http as http_api
         n := ""
         run std::http::serve(port="{PORT}", method="POST", path="/p") as http_pr
@@ -750,7 +750,7 @@ pub(crate) mod fixtures {
         http_qr::respond(http_qr_replies)
     "#};
 
-    pub const RUNNING_LOG: &str = indoc! {r#"
+    pub(crate) const RUNNING_LOG: &str = indoc! {r#"
         import std::http as http_api
         run std::http::serve(port="{PORT}", method="POST", path="/set") as http_set_resps
         http_set_resps_replies: Feed(http_api::Response)
@@ -773,7 +773,7 @@ pub(crate) mod fixtures {
         http_get_resps::respond(http_get_resps_replies)
     "#};
 
-    pub const RUNNING_LOG_WRITER_EDIT: &str = indoc! {r#"
+    pub(crate) const RUNNING_LOG_WRITER_EDIT: &str = indoc! {r#"
         import std::http as http_api
         run std::http::serve(port="{PORT}", method="POST", path="/set") as http_set_resps
         http_set_resps_replies: Feed(http_api::Response)
@@ -796,7 +796,7 @@ pub(crate) mod fixtures {
         http_get_resps::respond(http_get_resps_replies)
     "#};
 
-    pub const TWO_ACCUMULATORS: &str = indoc! {r#"
+    pub(crate) const TWO_ACCUMULATORS: &str = indoc! {r#"
         import std::http as http_api
         left := ""
         right := ""
@@ -812,7 +812,7 @@ pub(crate) mod fixtures {
         http_resps::respond(http_resps_replies)
     "#};
 
-    pub const TWO_ACCUMULATORS_ADDED: &str = indoc! {r#"
+    pub(crate) const TWO_ACCUMULATORS_ADDED: &str = indoc! {r#"
         import std::http as http_api
         left := ""
         right := ""
@@ -830,7 +830,7 @@ pub(crate) mod fixtures {
         http_resps::respond(http_resps_replies)
     "#};
 
-    pub const TWO_ACCUMULATORS_REORDERED: &str = indoc! {r#"
+    pub(crate) const TWO_ACCUMULATORS_REORDERED: &str = indoc! {r#"
         import std::http as http_api
         right := ""
         left := ""
@@ -846,7 +846,7 @@ pub(crate) mod fixtures {
         http_resps::respond(http_resps_replies)
     "#};
 
-    pub const TWO_LOOPS: &str = indoc! {r#"
+    pub(crate) const TWO_LOOPS: &str = indoc! {r#"
         import std::http as http_api
         a := ""
         b := ""
@@ -869,7 +869,7 @@ pub(crate) mod fixtures {
         http_b_resps::respond(http_b_resps_replies)
     "#};
 
-    pub const TWO_LOOPS_ONE_EDITED: &str = indoc! {r#"
+    pub(crate) const TWO_LOOPS_ONE_EDITED: &str = indoc! {r#"
         import std::http as http_api
         a := ""
         b := ""
@@ -894,7 +894,7 @@ pub(crate) mod fixtures {
 
     /// `TWO_LOOPS` with each loop reading the other's route, so both
     /// variables keep their values and continue on the source they moved to.
-    pub const TWO_LOOPS_SWAPPED: &str = indoc! {r#"
+    pub(crate) const TWO_LOOPS_SWAPPED: &str = indoc! {r#"
         import std::http as http_api
         a := ""
         b := ""
@@ -917,7 +917,7 @@ pub(crate) mod fixtures {
         http_b_resps::respond(http_b_resps_replies)
     "#};
 
-    pub const ONE_TRANSACTIONAL_LOOP: &str = indoc! {r#"
+    pub(crate) const ONE_TRANSACTIONAL_LOOP: &str = indoc! {r#"
         import std::http as http_api
         run std::http::serve(port="{PORT}", method="POST", path="/a") as http_ok_a
         http_ok_a_replies: Feed(http_api::Response)
@@ -947,7 +947,7 @@ pub(crate) mod fixtures {
         http_out_a::respond(http_out_a_replies)
     "#};
 
-    pub const ONE_TRANSACTIONAL_LOOP_BOTH: &str = indoc! {r#"
+    pub(crate) const ONE_TRANSACTIONAL_LOOP_BOTH: &str = indoc! {r#"
         import std::http as http_api
         run std::http::serve(port="{PORT}", method="POST", path="/a") as http_ok_a
         http_ok_a_replies: Feed(http_api::Response)
@@ -988,7 +988,7 @@ pub(crate) mod fixtures {
         http_out_b::respond(http_out_b_replies)
     "#};
 
-    pub const TWO_TRANSACTIONS: &str = indoc! {r#"
+    pub(crate) const TWO_TRANSACTIONS: &str = indoc! {r#"
         import std::http as http_api
         run std::http::serve(port="{PORT}", method="POST", path="/a") as http_ok_a
         http_ok_a_replies: Feed(http_api::Response)
@@ -1029,7 +1029,7 @@ pub(crate) mod fixtures {
         http_out_b::respond(http_out_b_replies)
     "#};
 
-    pub const TWO_TRANSACTIONS_SWAPPED: &str = indoc! {r#"
+    pub(crate) const TWO_TRANSACTIONS_SWAPPED: &str = indoc! {r#"
         import std::http as http_api
         run std::http::serve(port="{PORT}", method="POST", path="/a") as http_ok_a
         http_ok_a_replies: Feed(http_api::Response)
@@ -1070,7 +1070,7 @@ pub(crate) mod fixtures {
         http_out_b::respond(http_out_b_replies)
     "#};
 
-    pub const TWO_TRANSACTIONS_ONE_WRITER_EDITED: &str = indoc! {r#"
+    pub(crate) const TWO_TRANSACTIONS_ONE_WRITER_EDITED: &str = indoc! {r#"
         import std::http as http_api
         run std::http::serve(port="{PORT}", method="POST", path="/a") as http_ok_a
         http_ok_a_replies: Feed(http_api::Response)

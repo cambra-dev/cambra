@@ -110,7 +110,7 @@ use std::rc::Rc;
 /// Answering it here is what keeps it from being re-spelled as
 /// `binders.iter().any(|b| &b.name == name)` once per fold.
 #[derive(Clone, Copy)]
-pub enum Binders<'a> {
+pub(crate) enum Binders<'a> {
     /// No binder: the child sits in the node's own scope.
     Ambient,
     /// A single binder — a [`Let`](TypedExprNode::Let) binding, a
@@ -144,7 +144,7 @@ pub enum Binders<'a> {
 impl<'a> Binders<'a> {
     /// Does this scope shadow `name`? A child under a scope that shadows it
     /// contributes no *free* occurrence of it.
-    pub fn shadows(self, name: &Name) -> bool {
+    pub(crate) fn shadows(self, name: &Name) -> bool {
         match self {
             Binders::Ambient => false,
             Binders::One(b) => &b.name == name,
@@ -159,7 +159,7 @@ impl<'a> Binders<'a> {
 
     /// The names bound, innermost last — the order a consumer maintaining an
     /// environment stack pushes them in.
-    pub fn names(self) -> impl Iterator<Item = &'a Name> {
+    pub(crate) fn names(self) -> impl Iterator<Item = &'a Name> {
         const EMPTY: &[(TypedBinding, TypedExpr)] = &[];
         const NO_GENERATORS: &[Generator] = &[];
         const NO_FED: &[(TypedBinding, Label)] = &[];
@@ -189,7 +189,7 @@ impl<'a> Binders<'a> {
     /// to know whether crossing to this child changes anything: pushing an
     /// environment frame, restricting a substitution, recording that a subtree
     /// binds new names.
-    pub fn is_empty(self) -> bool {
+    pub(crate) fn is_empty(self) -> bool {
         match self {
             Binders::Ambient => true,
             Binders::One(_) | Binders::Loop(..) | Binders::Position(_) => false,
@@ -208,7 +208,7 @@ impl<'a> Binders<'a> {
     /// environment frame for the other would be right only by accident.
     /// Consecutive children under one scope compare equal here, which is what
     /// lets [`for_each_scoped_item_mut`] group them into runs.
-    pub fn is_same_scope(self, other: Binders<'_>) -> bool {
+    pub(crate) fn is_same_scope(self, other: Binders<'_>) -> bool {
         match (self, other) {
             (Binders::Ambient, Binders::Ambient) => true,
             (Binders::One(a), Binders::One(b)) => std::ptr::eq(a, b),
@@ -233,7 +233,7 @@ impl<'a> Binders<'a> {
 
 /// One item of a node's scope structure, as yielded by
 /// [`for_each_scoped_item`].
-pub enum ScopedItem<'a> {
+pub(crate) enum ScopedItem<'a> {
     /// A direct child expression together with the binders that scope over it.
     Child {
         /// The child term.
@@ -275,7 +275,7 @@ pub enum ScopedItem<'a> {
 /// per mapped binder per node, so the fold body wants to inline. It is not
 /// itself recursive — the recursion lives in each consumer, which contributes a
 /// single closure type — so monomorphization stays flat.
-pub fn for_each_scoped_item<'a, F>(e: &'a TypedExpr, f: &mut F)
+pub(crate) fn for_each_scoped_item<'a, F>(e: &'a TypedExpr, f: &mut F)
 where
     F: FnMut(ScopedItem<'a>) + ?Sized,
 {
@@ -560,7 +560,7 @@ where
 
 /// One item of a node's scope structure, mutably — the `&mut` counterpart of
 /// [`ScopedItem`], as yielded by [`for_each_scoped_item_mut`].
-pub enum ScopedItemMut<'a> {
+pub(crate) enum ScopedItemMut<'a> {
     /// Opens the scope that the `Child` items following it sit in, until the
     /// next `Scope`. Every `Child` is preceded by the scope it sits in, and a
     /// scope is opened **once** (the consecutiveness invariant), so a consumer
@@ -598,7 +598,7 @@ pub enum ScopedItemMut<'a> {
 /// agreeing is the invariant this pairing rests on: it is documented on
 /// [`for_each_scoped_item`], checked pointer-for-pointer by this module's corpus
 /// test, and its arity half is asserted here.
-pub fn for_each_scoped_item_mut<F>(e: &mut TypedExpr, f: &mut F)
+pub(crate) fn for_each_scoped_item_mut<F>(e: &mut TypedExpr, f: &mut F)
 where
     F: FnMut(ScopedItemMut<'_>) + ?Sized,
 {

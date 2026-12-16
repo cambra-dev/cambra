@@ -13,7 +13,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use chl_parser::ast::{Span, Spanned, Stmt};
-pub use chl_parser::places::{Place, PlaceKind};
+pub(crate) use chl_parser::places::Place;
+#[cfg(test)]
+pub(crate) use chl_parser::places::PlaceKind;
 use chl_parser::places::{places, site_tag};
 use smol_str::SmolStr;
 
@@ -22,7 +24,7 @@ use crate::ccl::{FieldKey, RunPath, Type};
 /// A place, the calls that reached it, outermost first, and the run whose evaluation began
 /// with the first of them.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Site {
+pub(crate) struct Site {
     pub run: RunPath,
     pub calls: Arc<[Place]>,
     pub place: Place,
@@ -30,7 +32,7 @@ pub struct Site {
 
 impl Site {
     /// The site of `place`, reached by no call, in the root.
-    pub fn written(place: Place) -> Rc<Site> {
+    pub(crate) fn written(place: Place) -> Rc<Site> {
         Rc::new(Site {
             run: RunPath::default(),
             calls: Arc::from([]),
@@ -40,7 +42,7 @@ impl Site {
 
     /// This site reached through `call`: `call`'s run, its calls and its own place, then this
     /// site's calls.
-    pub fn through(&self, call: &Site) -> Rc<Site> {
+    pub(crate) fn through(&self, call: &Site) -> Rc<Site> {
         let calls: Vec<Place> = call
             .calls
             .iter()
@@ -56,7 +58,7 @@ impl Site {
     }
 
     /// This site in the run at `run`, which a run's copy of its module evaluates.
-    pub fn in_run(&self, run: &RunPath) -> Rc<Site> {
+    pub(crate) fn in_run(&self, run: &RunPath) -> Rc<Site> {
         Rc::new(Site {
             run: run.clone(),
             calls: self.calls.clone(),
@@ -65,7 +67,7 @@ impl Site {
     }
 
     /// The tag a channel's arm for this site carries ([`site_tag`]).
-    pub fn tag(&self) -> String {
+    pub(crate) fn tag(&self) -> String {
         site_tag(&self.run.to_string(), self.calls.iter(), &self.place)
     }
 }
@@ -78,13 +80,13 @@ impl fmt::Display for Site {
 
 /// Lowering's view of each module's places ([`places`]), by span.
 #[derive(Debug, Default)]
-pub struct Naming {
+pub(crate) struct Naming {
     places: HashMap<Span, Place>,
 }
 
 impl Naming {
     /// Name the places of the module at `module`, empty for the root, whose body is `body`.
-    pub fn add_module(&mut self, module: &[SmolStr], body: &[Spanned<Stmt>]) {
+    pub(crate) fn add_module(&mut self, module: &[SmolStr], body: &[Spanned<Stmt>]) {
         self.places.extend(places(module, body));
     }
 
@@ -93,7 +95,7 @@ impl Naming {
     /// # Panics
     /// When `at` is no place's span, which would leave the feed or call without the identity a
     /// channel's tag and an inlined copy's sites are built from.
-    pub fn site(&self, at: Span) -> Rc<Site> {
+    pub(crate) fn site(&self, at: Span) -> Rc<Site> {
         let place = self
             .places
             .get(&at)
@@ -124,7 +126,7 @@ pub(crate) fn root_site(kind: PlaceKind, spelling: &str, index: u32) -> Rc<Site>
 /// When the variant tags a channel's sites but has other than `n` arms: a pass spliced a
 /// channel's copairing into another or dropped one of its operands, and the arms would no longer
 /// say which site fed which.
-pub fn channel_tags(ty: &Type, n: usize) -> Option<Vec<FieldKey>> {
+pub(crate) fn channel_tags(ty: &Type, n: usize) -> Option<Vec<FieldKey>> {
     let domain = ty.domain()?;
     let Type::Variant(arms, _) = domain.peel_refinements() else {
         return None;

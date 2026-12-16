@@ -31,7 +31,7 @@ use crate::ccl::{
 
 /// Replace every `raise` and `try` in `expr`, which then raises nothing: every `Raise` is
 /// discharged (`src/ccl/design/type-inference.md`, "Discharging capabilities").
-pub fn eliminate(expr: Expr) -> Result<Expr, provenance::Located<String>> {
+pub(crate) fn eliminate(expr: Expr) -> Result<Expr, provenance::Located<String>> {
     use crate::ccl::capabilities::{Capability, Effect, Family};
     let mut expr = replace(expr)?;
     crate::ccl::capabilities::discharge(&mut expr, &|item| match item {

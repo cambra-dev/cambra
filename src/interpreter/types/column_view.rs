@@ -15,7 +15,7 @@ use super::{ColumnValue, IntView};
 /// Kernel dispatch and allocation rules are in `src/interpreter/design-operators.md`,
 /// "Column views".
 #[derive(Debug, Clone, Copy)]
-pub enum ColumnView<'a> {
+pub(crate) enum ColumnView<'a> {
     Ints(IntView<'a>),
     UInts(View<'a, u64>),
     Strings(View<'a, SmolStr>),
@@ -25,11 +25,12 @@ pub enum ColumnView<'a> {
 impl<'a> ColumnView<'a> {
     /// `value` repeated `len` times: a view of machine integers where it fits in `i64`, so a
     /// constant operand keeps an operation on its fast path.
-    pub fn repeated_int(value: &'a Int, len: usize) -> Self {
+    pub(crate) fn repeated_int(value: &'a Int, len: usize) -> Self {
         Self::Ints(IntView::repeated(value, len))
     }
 
-    pub fn ints(view: View<'a, i64>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn ints(view: View<'a, i64>) -> Self {
         Self::Ints(IntView::Small(view))
     }
 
@@ -39,7 +40,7 @@ impl<'a> ColumnView<'a> {
     }
 
     /// The number of values.
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         match self {
             ColumnView::Ints(v) => v.len(),
             ColumnView::UInts(v) => v.len(),
@@ -48,11 +49,7 @@ impl<'a> ColumnView<'a> {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub fn base_type(self) -> super::BaseType {
+    pub(crate) fn base_type(self) -> super::BaseType {
         match self {
             Self::Ints(_) => super::BaseType::Int,
             Self::UInts(_) => super::BaseType::UInt,
@@ -62,7 +59,7 @@ impl<'a> ColumnView<'a> {
     }
 
     /// The empty column of this view's element type.
-    pub fn empty_like(&self) -> Tile {
+    pub(crate) fn empty_like(&self) -> Tile {
         match self {
             ColumnView::Ints(_) => Tile::Scalar(ColumnValue::ints(Vec::new())),
             ColumnView::UInts(_) => Tile::Scalar(ColumnValue::UInts(Vec::new())),
@@ -183,12 +180,12 @@ impl<'a> ColumnView<'a> {
     }
 
     /// The first `rows` values.
-    pub fn prefix(self, rows: usize) -> Self {
+    pub(crate) fn prefix(self, rows: usize) -> Self {
         self.range(0..rows)
     }
 
     /// The values in `range`.
-    pub fn range(self, range: std::ops::Range<usize>) -> Self {
+    pub(crate) fn range(self, range: std::ops::Range<usize>) -> Self {
         match self {
             ColumnView::Ints(v) => ColumnView::Ints(v.range(range)),
             ColumnView::UInts(v) => ColumnView::UInts(v.range(range)),
@@ -212,7 +209,7 @@ impl<'a> ColumnView<'a> {
 impl Tile {
     /// Borrow an `Int`, `UInt`, `String`, or `Bool` column. Other variants, including `Units`,
     /// return `None`.
-    pub fn view(&self) -> Option<ColumnView<'_>> {
+    pub(crate) fn view(&self) -> Option<ColumnView<'_>> {
         match self {
             Tile::Scalar(ColumnValue::Ints(v)) => Some(ColumnView::Ints(v.view())),
             Tile::Scalar(ColumnValue::UInts(v)) => Some(ColumnView::UInts(View::Slice(v))),
@@ -223,7 +220,7 @@ impl Tile {
     }
 
     /// Append the values of `view`, a view of this column's element type.
-    pub fn extend_from_view(&mut self, view: ColumnView<'_>) {
+    pub(crate) fn extend_from_view(&mut self, view: ColumnView<'_>) {
         match (self, view) {
             (Tile::Scalar(ColumnValue::Ints(out)), ColumnView::Ints(v)) => out.extend_view(v),
             (Tile::Scalar(ColumnValue::UInts(out)), ColumnView::UInts(v)) => extend(out, v),

@@ -15,7 +15,7 @@ mod split;
 #[cfg(test)]
 mod tests;
 
-pub use parse::fuse_prefix;
+pub(super) use parse::fuse_prefix;
 
 use smol_str::SmolStr;
 
@@ -114,7 +114,7 @@ impl Instr {
 /// The last instruction produces the result. Structural equality compares instruction sequences;
 /// it does not establish equivalence between different expressions for the same function.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ScalarProgram {
+pub(crate) struct ScalarProgram {
     instrs: Vec<Instr>,
 }
 
@@ -352,7 +352,7 @@ impl std::fmt::Display for ScalarProgram {
 
 /// A fused chain: the program, the extent it yields, and how many of the chain's elements it
 /// replaces.
-pub struct Fused {
+pub(super) struct Fused {
     pub program: ScalarProgram,
     pub codomain: Extent,
     pub consumed: usize,

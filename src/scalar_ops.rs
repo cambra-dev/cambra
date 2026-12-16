@@ -15,7 +15,7 @@ use crate::view::View;
 
 /// Kinds of binary operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum BinOpKind {
+pub(crate) enum BinOpKind {
     Arithmetic(ArithmeticKind),
     BoolLogic(LogicKind),
     Concat,
@@ -23,7 +23,7 @@ pub enum BinOpKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ArithmeticKind {
+pub(crate) enum ArithmeticKind {
     Add,
     Sub,
     Mul,
@@ -32,7 +32,7 @@ pub enum ArithmeticKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CompareKind {
+pub(crate) enum CompareKind {
     Equals,
     NotEquals,
     Less,
@@ -42,7 +42,7 @@ pub enum CompareKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum LogicKind {
+pub(crate) enum LogicKind {
     And,
     Nand,
     Or,

@@ -10,7 +10,7 @@ use crate::ccl::Occurrence;
 /// compares with what its parameter states (`docs/modules.md`, "Checking a
 /// module on its own"), each as the declaring module writes it.
 #[derive(Debug, Clone)]
-pub struct TypeCheck {
+pub(crate) struct TypeCheck {
     /// The argument.
     pub span: Span,
     pub argument: Type,
@@ -114,7 +114,10 @@ pub(super) fn checked_by(
 /// created, and a check of each module, the root's file's included, pushed onto
 /// `ctx`'s module checks. Nothing is linked, and each route a module declares
 /// is a source that opens nothing. Returns the errors found.
-pub fn lower_for_check(program: &LoadedProgram, ctx: &mut LoweringContext) -> Vec<LoweringError> {
+pub(crate) fn lower_for_check(
+    program: &LoadedProgram,
+    ctx: &mut LoweringContext,
+) -> Vec<LoweringError> {
     let mut lowering = ProgramLowering::new(program);
     let order = program.lowering_order();
     let mut sites = HashMap::new();
@@ -136,7 +139,7 @@ pub fn lower_for_check(program: &LoadedProgram, ctx: &mut LoweringContext) -> Ve
 
 /// A module's check tree, which inference checks it on its own with
 /// (`docs/modules.md`, "Checking a module on its own").
-pub struct ModuleCheck {
+pub(crate) struct ModuleCheck {
     pub module: ModulePath,
     pub file: FileId,
     /// The module's chain with its parameters abstract, its runs created as
@@ -166,7 +169,7 @@ pub struct ModuleCheck {
 
 /// One `import` or `run` statement of a module, with the file it names.
 #[derive(Debug, Clone)]
-pub struct ModuleStatement {
+pub(crate) struct ModuleStatement {
     pub span: Span,
     pub target: FileId,
     pub runs: bool,
@@ -183,7 +186,7 @@ pub struct ModuleStatement {
 /// (`docs/modules.md`, "Checking a module on its own"): the `let` that binds it,
 /// by its spelling and its home, and the parameter it is for.
 #[derive(Debug, Clone)]
-pub struct InferredArgument {
+pub(crate) struct InferredArgument {
     /// The spelling of the `let` that binds the argument ([`argument_name`]).
     pub binder: String,
     /// The home that `let` is minted with: none for a run's argument, which the

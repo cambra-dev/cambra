@@ -1,8 +1,4 @@
-use cambra::ccl::{
-    Expr,
-    context::{Phase, compile_to},
-    load::LoadedProgram,
-};
+use cambra::{Expr, LoadedProgram, Phase, compile_to};
 use std::{path::Path, time::Instant};
 
 fn nodes(expr: &Expr) -> usize {
@@ -18,7 +14,7 @@ fn main() {
         std::process::exit(2);
     };
     if phase == "check" {
-        cambra::cli::main();
+        cambra::main();
         return;
     }
     let phase = match phase.to_str() {

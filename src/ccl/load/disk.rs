@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 /// only in case is not the root or the module, on a case-insensitive file system
 /// too.
 #[derive(Debug)]
-pub struct DiskFiles {
+pub(crate) struct DiskFiles {
     /// The module root as the root file's path gives it, empty for a root file
     /// named without a directory.
     root: PathBuf,
@@ -34,7 +34,7 @@ impl DiskFiles {
     /// Fails when the file cannot be read, when its name is not
     /// `<segment>.cambra` for a module path segment other than the std root's, or
     /// when its directory has no entry spelled exactly like it.
-    pub fn open(path: &Path) -> Result<(RootFile, Self), String> {
+    pub(crate) fn open(path: &Path) -> Result<(RootFile, Self), String> {
         let shown = path.display();
         let stem = match (path.file_stem(), path.extension()) {
             (Some(stem), Some(extension)) if extension == "cambra" => stem

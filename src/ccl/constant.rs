@@ -32,7 +32,7 @@ use crate::primitive::{Primitive, ResultType, ScalarResult, ScalarValue};
 
 /// A `const` value parameter of a module (`docs/chl-spec.md`, "9.4 Parameters").
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ConstParam {
+pub(crate) struct ConstParam {
     /// Tells apart the parameters of two modules that share a spelling. Drawn from the
     /// [`TypeParam`] counter, so it is distinct from every type parameter's id too.
     pub id: TypeParamId,
@@ -42,7 +42,7 @@ pub struct ConstParam {
 
 impl ConstParam {
     /// A new parameter spelled `spelling`, equal to no other.
-    pub fn declared(spelling: impl Into<SmolStr>) -> ConstParam {
+    pub(crate) fn declared(spelling: impl Into<SmolStr>) -> ConstParam {
         let spelling = spelling.into();
         ConstParam {
             id: TypeParam::declared(spelling.clone()).id,
@@ -53,7 +53,7 @@ impl ConstParam {
 
 /// A constant, as a term over `const` parameters, in normal form.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ConstTerm {
+pub(crate) enum ConstTerm {
     Lit(Lit),
     Param(ConstParam),
     /// A pure primitive over constant arguments.
@@ -83,7 +83,7 @@ pub enum ConstTerm {
 
 /// A primitive's operation and the constructors that represent its optional result.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ConstPrimitive {
+pub(crate) struct ConstPrimitive {
     operation: Primitive,
     option: Option<Rc<(CtorRef, CtorRef)>>,
 }
@@ -145,14 +145,14 @@ impl ConstPrimitive {
 /// values is the body with each parameter replaced by its argument; any other call stays a
 /// [`ConstTerm::Call`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ConstFunction {
+pub(crate) struct ConstFunction {
     pub params: Vec<ConstParam>,
     pub body: ConstTerm,
 }
 
 impl ConstFunction {
     /// The term a call with `args`, one per parameter, computes.
-    pub fn applied(&self, args: Vec<ConstTerm>) -> Result<ConstTerm, NoValue> {
+    pub(crate) fn applied(&self, args: Vec<ConstTerm>) -> Result<ConstTerm, NoValue> {
         debug_assert_eq!(
             args.len(),
             self.params.len(),
@@ -164,7 +164,7 @@ impl ConstFunction {
 
     /// The function with each `const` parameter of its module that `values` maps replaced
     /// by its term, as [`ConstTerm::substituted`] does.
-    pub fn substituted(
+    pub(crate) fn substituted(
         &self,
         values: &HashMap<TypeParamId, ConstTerm>,
     ) -> Result<ConstFunction, NoValue> {
@@ -177,11 +177,11 @@ impl ConstFunction {
 
 /// Why a constant has no value: an operation the runtime gives no result.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NoValue(pub String);
+pub(crate) struct NoValue(pub String);
 
 impl ConstTerm {
     /// Whether the term is a value: it reads no parameter.
-    pub fn is_value(&self) -> bool {
+    pub(crate) fn is_value(&self) -> bool {
         match self {
             ConstTerm::Lit(_) => true,
             ConstTerm::Tuple(items) | ConstTerm::List(items) | ConstTerm::Constructor(_, items) => {
@@ -194,7 +194,7 @@ impl ConstTerm {
 
     /// The parameters the term reads, each once, in the order it reads them. A call reads its
     /// arguments' parameters and the `const` parameters its function's body reads.
-    pub fn params(&self) -> Vec<&ConstParam> {
+    pub(crate) fn params(&self) -> Vec<&ConstParam> {
         /// `term`'s parameters other than `own`, the parameters of the function whose body
         /// `term` is. A function's body is walked once, however many calls reach it.
         fn go<'a>(
@@ -250,7 +250,7 @@ impl ConstTerm {
     /// # Errors
     ///
     /// An operation over values the inlined body computes that has no result.
-    pub fn inlined(&self) -> Result<Self, NoValue> {
+    pub(crate) fn inlined(&self) -> Result<Self, NoValue> {
         let ConstTerm::Call { function, args, .. } = self else {
             return self.mapped(&mut |t| t.inlined());
         };
@@ -315,7 +315,10 @@ impl ConstTerm {
     /// The term with each parameter `values` maps replaced by its term, in normal form. As
     /// the runtime does, a decided condition leaves the other arm unread, and so does an
     /// operand of `and` or `or` that decides the answer.
-    pub fn substituted(&self, values: &HashMap<TypeParamId, ConstTerm>) -> Result<Self, NoValue> {
+    pub(crate) fn substituted(
+        &self,
+        values: &HashMap<TypeParamId, ConstTerm>,
+    ) -> Result<Self, NoValue> {
         let sub = |t: &ConstTerm| t.substituted(values);
         let boxed = |t: &ConstTerm| sub(t).map(Box::new);
         let term = match self {
@@ -398,7 +401,7 @@ impl ConstTerm {
     /// An operation over values that has no result: a division by zero, a missing field, an
     /// index past the end, or an index into a tuple; or one whose result is larger than the
     /// compiler builds ([`binop`]).
-    pub fn normalized(self) -> Result<Self, NoValue> {
+    pub(crate) fn normalized(self) -> Result<Self, NoValue> {
         match self {
             ConstTerm::BinOp(op, l, r) => match (&*l, &*r) {
                 (ConstTerm::Lit(a), ConstTerm::Lit(b)) => binop(op, a, b).map(ConstTerm::Lit),
@@ -492,7 +495,7 @@ fn is_equality(op: BinOpKind) -> bool {
 }
 
 /// An optional fold for callers that can leave the computation in place.
-pub fn fold_binop(op: BinOpKind, a: &Lit, b: &Lit) -> Option<Lit> {
+pub(crate) fn fold_binop(op: BinOpKind, a: &Lit, b: &Lit) -> Option<Lit> {
     evaluate_binop(op, a, b).ok()
 }
 

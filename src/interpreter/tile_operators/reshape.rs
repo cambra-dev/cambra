@@ -16,7 +16,7 @@ use crate::interpreter::{Consumer, Extent, Projection, SubscribeContext, tuple_f
 ///
 /// For now, this only supports record types that represent tuples, but can
 /// be extended if needed.
-pub struct PermuteRecordDomain {
+pub(crate) struct PermuteRecordDomain {
     input: Arc<dyn TileOperator>,
     base: OperatorBase,
     permutation: Vec<usize>,
@@ -34,7 +34,7 @@ fn permute_record<T>(mut input: HashMap<SmolStr, T>, permutation: &[usize]) -> H
 }
 
 impl PermuteRecordDomain {
-    pub fn new(input: Arc<dyn TileOperator>, permutation: Vec<usize>) -> Self {
+    pub(crate) fn new(input: Arc<dyn TileOperator>, permutation: Vec<usize>) -> Self {
         let Tiling::DataFunction { domain, codomain } = input.tiling() else {
             panic!(
                 "PermuteRecordDomain requires a collection input, got {}",
@@ -469,7 +469,7 @@ fn flatten_result_correlation(
 ///
 /// The collection flattened can stand beneath enclosing levels ([`FlattenTupleDomain::new_at`]):
 /// each enclosing row's group is flattened on its own, and the standing levels stay as they are.
-pub struct FlattenTupleDomain {
+pub(crate) struct FlattenTupleDomain {
     /// Output tiling: `DataFunction` with a single-level `Record` domain at `level`, beneath the
     /// standing levels above it.
     base: OperatorBase,
@@ -490,14 +490,14 @@ impl FlattenTupleDomain {
     /// be expanded; all other outer fields are passed through as-is. Panics if the input tiling
     /// is not a `DataFunction` with a `Record` domain, or if a field marked for flattening is
     /// not a `Record`.
-    pub fn new(input: Arc<dyn TileOperator>, indices_to_flatten: Vec<usize>) -> Self {
+    pub(crate) fn new(input: Arc<dyn TileOperator>, indices_to_flatten: Vec<usize>) -> Self {
         Self::new_at(input, indices_to_flatten, CurryLevel::OUTERMOST)
     }
 
     /// [`FlattenTupleDomain::new`] at `level`, leaving every level above it standing: the
     /// collection whose keys are flattened is each enclosing row's group there, as an
     /// [`Uncurry`] beneath standing levels pairs each row's group.
-    pub fn new_at(
+    pub(crate) fn new_at(
         input: Arc<dyn TileOperator>,
         indices_to_flatten: Vec<usize>,
         level: CurryLevel,

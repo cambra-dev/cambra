@@ -37,7 +37,7 @@ use crate::control_port::{
 use crate::live_program::MAIN_BRANCH;
 
 /// The route's path.
-pub const RELOAD_PATH: &str = "/api/reload";
+pub(crate) const RELOAD_PATH: &str = "/api/reload";
 
 /// The body `POST /api/reload` takes.
 #[derive(Deserialize)]
@@ -48,7 +48,7 @@ struct ReloadBody {
 
 /// Whether a request with these headers may reload the program; see the module
 /// docs, "Admission".
-pub fn admit(
+pub(crate) fn admit(
     method: &str,
     host: Option<&str>,
     origin: Option<&str>,
@@ -80,7 +80,7 @@ pub fn admit(
 }
 
 /// The `GET /api/capabilities` body: what this run lets the page do.
-pub fn capabilities_body(reload: bool) -> String {
+pub(crate) fn capabilities_body(reload: bool) -> String {
     serde_json::json!({ "reload": reload }).to_string()
 }
 
@@ -107,7 +107,7 @@ fn message_body(message: &str) -> String {
 ///
 /// Called on a thread of its own, so the compile the main loop runs does not
 /// hold up the snapshot and live routes the page uses meanwhile.
-pub fn answer(mut request: tiny_http::Request, control: Option<ControlClient>) {
+pub(crate) fn answer(mut request: tiny_http::Request, control: Option<ControlClient>) {
     let admitted = admit(
         request.method().as_str(),
         header_value(&request, "Host").as_deref(),

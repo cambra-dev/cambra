@@ -15,7 +15,7 @@ use crate::util::fmt_record;
 /// An Extent represents the set of values a term can take on (its type).
 /// Each operator has an extent that corresponds exactly to its type.
 #[derive(Clone)]
-pub enum Extent {
+pub(crate) enum Extent {
     /// A base type (e.g., integer, string, boolean)
     Base(BaseType),
     /// A function type: domain -> codomain
@@ -34,6 +34,10 @@ pub enum Extent {
     UIntRange(IntervalSet<u64>),
     DataSourceDomain(Arc<RwLock<dyn DataSourceDomainExtentImpl>>),
     /// A restricted extent: wraps another extent with a restriction predicate.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the tests build a restricted extent")
+    )]
     Restricted {
         base: Box<Extent>,
         // shared-state-ok: part of the extent *value*, shared with its own clones so
@@ -112,7 +116,7 @@ impl Extent {
     ///
     /// Panics where a step does not name a field of a record extent: the paths a source is
     /// read for are checked against the registered type before they reach a reader.
-    pub fn at_path(&self, path: &[SmolStr]) -> &Extent {
+    pub(crate) fn at_path(&self, path: &[SmolStr]) -> &Extent {
         let mut extent = self;
         for field in path {
             let Extent::Record(fields) = extent else {
@@ -127,7 +131,7 @@ impl Extent {
 
     /// Whether a collection sits anywhere inside this extent, however a tile holds it
     /// (`src/interpreter/design-operators.md`, "A collection inside a value stays a tile").
-    pub fn holds_a_collection(&self) -> bool {
+    pub(crate) fn holds_a_collection(&self) -> bool {
         match self {
             Extent::Function { .. } => true,
             Extent::Record(fields) => fields.values().any(Extent::holds_a_collection),
@@ -137,7 +141,7 @@ impl Extent {
     }
 
     /// Whether this extent reaches at least one data source.
-    pub fn reads_a_source(&self) -> bool {
+    pub(crate) fn reads_a_source(&self) -> bool {
         let mut found = false;
         self.for_each_source(&mut |_| found = true);
         found
@@ -151,7 +155,7 @@ impl Extent {
     /// wake-up against each source here, decides from it whether to subscribe, and
     /// hands each source back its release record when the producer goes. All
     /// three read this one answer, so no walk can reach an arm the others miss.
-    pub fn for_each_source(
+    pub(crate) fn for_each_source(
         &self,
         f: &mut impl FnMut(&Arc<RwLock<dyn DataSourceDomainExtentImpl>>),
     ) {
@@ -174,7 +178,7 @@ impl Extent {
 
     /// Whether this extent includes all of `other` (i.e. `self` is a supertype of `other`,
     /// or equivalently every value in `other` is also a value in `self`).
-    pub fn includes(&self, other: &Extent) -> bool {
+    pub(crate) fn includes(&self, other: &Extent) -> bool {
         match (self, other) {
             // Base types include only the same base type.
             (Extent::Base(t1), Extent::Base(t2)) => t1 == t2,
@@ -266,11 +270,12 @@ impl Extent {
 /// This struct exists only to satisfy the [`Extent::Restricted`] variant's type requirement
 /// and will panic if any computation method is called.
 #[derive(Debug, Default)]
-pub struct Restriction;
+pub(crate) struct Restriction;
 
 impl Restriction {
     /// Create a new empty restriction.
-    pub fn new() -> Self {
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
         Self
     }
 }
@@ -284,7 +289,7 @@ impl Restriction {
 ///
 /// Receives a full [`Tile`] so the implementation can apply its own
 /// domain/codomain extraction and deduplication logic.
-pub trait DataSink: Send + Sync {
+pub(crate) trait DataSink: Send + Sync {
     /// Deliver the live rows of a package.
     fn process(&self, tile: &Tile);
 
@@ -295,14 +300,14 @@ pub trait DataSink: Send + Sync {
 }
 
 /// The field names that lead through nested records to a leaf of a source's values.
-pub type FieldPath = Vec<SmolStr>;
+pub(crate) type FieldPath = Vec<SmolStr>;
 
 /// The leaves of `values`, a column of records, at `paths`, moved out of it: the whole of
 /// `values` for no paths, one leaf's column for one, and for several a column of records whose
 /// component 𝑛 is the leaf at `paths[𝑛]`. This is
 /// [`DataSourceDomainExtentImpl::get_fields`] over a source's `get`. The paths are distinct and
 /// none lies inside another, since a leaf is moved out once.
-pub fn project_leaves(mut values: Tile, paths: &[FieldPath]) -> Tile {
+pub(crate) fn project_leaves(mut values: Tile, paths: &[FieldPath]) -> Tile {
     if paths.is_empty() {
         return values;
     }
@@ -336,7 +341,7 @@ pub fn project_leaves(mut values: Tile, paths: &[FieldPath]) -> Tile {
     }
 }
 
-pub trait DataSourceDomainExtentImpl: Send + Sync {
+pub(crate) trait DataSourceDomainExtentImpl: Send + Sync {
     fn get_id(&self) -> &str;
     fn check_for_new_data(&mut self) -> bool;
     /// Returns the current yield predicate: the region of domain values
@@ -382,7 +387,7 @@ pub trait DataSourceDomainExtentImpl: Send + Sync {
     fn output_value_extent(&self) -> Extent;
     /// Returns the CCL element type produced by this source (the codomain of its
     /// `Fun(DataSource(name), T)` type).  Used by
-    /// [`crate::ccl::context::GlobalContext::register_source`] to build the full
+    /// `crate::ccl::context::GlobalContext::register_source` to build the full
     /// inference type without needing to know the concrete source type.
     /// Release the region described by `obsolete` for the given producer — those domain values no longer
     /// need to be retained by the source.
@@ -602,14 +607,14 @@ impl Extent {
     ///
     /// The resulting interval set contains every unsigned integer in `0..n`.
     /// For `n == 0`, the set is empty.
-    pub fn uint_range(n: u64) -> Self {
+    pub(crate) fn uint_range(n: u64) -> Self {
         Self::uint_range_interval(0, n)
     }
 
     /// Construct a `UIntRange` extent covering `start..end`.
     ///
     /// Returns an empty set when `start >= end`.
-    pub fn uint_range_interval(start: u64, end: u64) -> Self {
+    pub(crate) fn uint_range_interval(start: u64, end: u64) -> Self {
         if start >= end {
             Extent::UIntRange(IntervalSet::from(Interval::<u64>::empty()))
         } else {
@@ -618,7 +623,8 @@ impl Extent {
     }
 
     /// Create a function extent from domain and codomain
-    pub fn function(domain: Extent, codomain: Extent) -> Self {
+    #[cfg(test)]
+    pub(crate) fn function(domain: Extent, codomain: Extent) -> Self {
         Extent::Function {
             domain: Box::new(domain),
             codomain: Box::new(codomain),
@@ -626,29 +632,21 @@ impl Extent {
     }
 
     /// Create a record extent from field extents
-    pub fn record(fields: HashMap<SmolStr, Extent>) -> Self {
+    pub(crate) fn record(fields: HashMap<SmolStr, Extent>) -> Self {
         Extent::Record(fields)
     }
 
     /// Wrap any extent in an [`Extent::Restricted`] with a fresh [`Restriction`].
-    pub fn restricted(base: Extent) -> Self {
+    #[cfg(test)]
+    pub(crate) fn restricted(base: Extent) -> Self {
         Extent::Restricted {
             base: Box::new(base),
             restriction: Arc::new(RwLock::new(Restriction::new())),
         }
     }
 
-    /// Return the restriction handle if this is an [`Extent::Restricted`] extent.
-    // shared-state-ok: hands out the extent's own restriction handle (see the field).
-    pub fn restriction(&mut self) -> Option<Arc<RwLock<Restriction>>> {
-        match self {
-            Extent::Restricted { restriction, .. } => Some(restriction.clone()),
-            _ => None,
-        }
-    }
-
     /// Return the field map if this extent is an [`Extent::Record`], or an [`Extent::Restricted`] wrapping one.
-    pub fn record_fields(&self) -> Option<&HashMap<SmolStr, Extent>> {
+    pub(crate) fn record_fields(&self) -> Option<&HashMap<SmolStr, Extent>> {
         match self {
             Extent::Record(fields) => Some(fields),
             Extent::Restricted { base, .. } => base.record_fields(),
@@ -657,7 +655,7 @@ impl Extent {
     }
 
     /// Split a function extent into domain and codomain
-    pub fn split_function(&self) -> Option<(&Extent, &Extent)> {
+    pub(crate) fn split_function(&self) -> Option<(&Extent, &Extent)> {
         match self {
             Extent::Function { domain, codomain } => Some((domain, codomain)),
             _ => None,
@@ -670,7 +668,7 @@ impl Extent {
 /// The authoritative definition lives in `ccl/mod.rs`; this re-export keeps
 /// all interpreter callsites (`crate::interpreter::BaseType`) working without
 /// changes.
-pub use crate::ccl::BaseType;
+pub(crate) use crate::ccl::BaseType;
 
 #[cfg(test)]
 mod tests {

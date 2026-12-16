@@ -41,7 +41,7 @@ use crate::chl_parser::ast::Span;
 /// this type's `Hash` is for identity-keyed collections.
 /// See `src/ccl/design/provenance.md`, "Node identity".
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NodeId(u64);
+pub(crate) struct NodeId(u64);
 
 static FRESH_NODE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -54,7 +54,7 @@ impl NodeId {
     pub(crate) const PLACEHOLDER: NodeId = NodeId(0);
 
     /// Allocate a fresh identity without calling the expression construction hooks.
-    pub fn fresh() -> Self {
+    pub(crate) fn fresh() -> Self {
         NodeId(FRESH_NODE_ID.fetch_add(1, Ordering::Relaxed))
     }
 
@@ -62,7 +62,7 @@ impl NodeId {
     ///
     /// It exposes identity, not a stable program position. Allocation counts affect
     /// later handles; internal folds also use mint order to resolve dependencies.
-    pub fn as_u64(self) -> u64 {
+    pub(crate) fn as_u64(self) -> u64 {
         self.0
     }
 }
@@ -73,7 +73,7 @@ impl NodeId {
 /// projection. Keeping the location beside `E` leaves the underlying error
 /// location-free and comparable independently of attribution.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Located<E> {
+pub(crate) struct Located<E> {
     /// The underlying error.
     pub error: E,
     /// The node the error was raised at.
@@ -84,7 +84,7 @@ pub struct Located<E> {
 
 impl<E> Located<E> {
     /// `error` raised at `node_id`.
-    pub fn new(error: E, node_id: NodeId) -> Self {
+    pub(crate) fn new(error: E, node_id: NodeId) -> Self {
         Located {
             error,
             node_id,
@@ -93,7 +93,7 @@ impl<E> Located<E> {
     }
 
     /// This error with `node` as a secondary label reading `label`.
-    pub fn with_related(mut self, node: NodeId, label: &'static str) -> Self {
+    pub(crate) fn with_related(mut self, node: NodeId, label: &'static str) -> Self {
         self.related.push((node, label));
         self
     }
@@ -118,7 +118,7 @@ impl serde::Serialize for NodeId {
 /// A stable, human-readable name for a rewrite, e.g. `"channelize.cluster"` or
 /// `"inline.beta"`. Fixed at the recording site, interned into every row's
 /// [`RewriteTag`], and surfaced from there for inspector tooltips.
-pub type RewriteLabel = &'static str;
+pub(crate) type RewriteLabel = &'static str;
 
 /// Attribution category selected by a recording site or lowering's root wrapper.
 ///
@@ -127,7 +127,7 @@ pub type RewriteLabel = &'static str;
 /// See `src/ccl/design/provenance.md`, "Lowering attribution" and
 /// "Choosing between `Expansion` and `Machinery`" for the guarantees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Nature {
+pub(crate) enum Nature {
     /// The root of a lowered source expression. Only lowering emits it;
     /// interior images do not qualify merely by corresponding to source text.
     Source,
@@ -210,38 +210,39 @@ struct LoweringRecord {
 /// ancestry. [`then`](Self::then) composes paths and [`union`](Self::union)
 /// combines alternative paths. See `src/ccl/design/provenance.md`, "The edge labels".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct EdgeLabels {
+pub(crate) struct EdgeLabels {
     ancestry: bool,
     blame: bool,
 }
 
 impl EdgeLabels {
     /// Ancestry-only hop and the identity for path composition.
-    pub const ANCESTRY: Self = EdgeLabels {
+    pub(crate) const ANCESTRY: Self = EdgeLabels {
         ancestry: true,
         blame: false,
     };
 
     /// Blame-only hop, without an ancestry claim.
-    pub const BLAME: Self = EdgeLabels {
+    pub(crate) const BLAME: Self = EdgeLabels {
         ancestry: false,
         blame: true,
     };
 
     /// Whether the pair is in the ancestry relation.
-    pub fn has_ancestry(self) -> bool {
+    pub(crate) fn has_ancestry(self) -> bool {
         self.ancestry
     }
 
     /// Whether the pair is in the blame relation.
-    pub fn has_blame(self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn has_blame(self) -> bool {
         self.blame
     }
 
     /// Compose path labels: ancestry requires both operands; blame requires either.
     /// Associative, with [`ANCESTRY`](Self::ANCESTRY) as identity.
     #[must_use]
-    pub fn then(self, hop: Self) -> Self {
+    pub(crate) fn then(self, hop: Self) -> Self {
         EdgeLabels {
             ancestry: self.ancestry && hop.ancestry,
             blame: self.blame || hop.blame,
@@ -250,7 +251,7 @@ impl EdgeLabels {
 
     /// Both readings of two paths that reach the same endpoint pair.
     #[must_use]
-    pub fn union(self, other: Self) -> Self {
+    pub(crate) fn union(self, other: Self) -> Self {
         EdgeLabels {
             ancestry: self.ancestry || other.ancestry,
             blame: self.blame || other.blame,
@@ -260,7 +261,7 @@ impl EdgeLabels {
 
 /// The opposite endpoint of an edge and its label set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Link<T> {
+pub(crate) struct Link<T> {
     /// The id at the far end of the edge.
     pub id: T,
     /// What the edge to it asserts.
@@ -273,8 +274,12 @@ pub struct Link<T> {
 /// Accessors expose those edges alongside rewritten-node edges; callers need
 /// not reconstruct identity edges. Both directions are stored with sorted
 /// adjacency lists. See `src/ccl/design/provenance.md`, "The fold".
-pub struct ProvenanceMap<U, D> {
+pub(crate) struct ProvenanceMap<U, D> {
     /// upstream → labelled downstream (fan-out).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the tests read the fan-out")
+    )]
     down: HashMap<U, Vec<Link<D>>>,
     /// downstream → labelled upstream (origins).
     up: HashMap<D, Vec<Link<U>>>,
@@ -288,20 +293,22 @@ where
     /// The upstream origins of a downstream id, each with what its edge asserts
     /// (empty if the id is unknown to the map). Sorted by id, one entry per
     /// origin.
-    pub fn upstream(&self, d: &D) -> &[Link<U>] {
+    #[cfg(test)]
+    pub(crate) fn upstream(&self, d: &D) -> &[Link<U>] {
         self.up.get(d).map_or(&[], Vec::as_slice)
     }
 
     /// The downstream fan-out of an upstream id, each with what its edge asserts
     /// (empty if the id is unknown to the map). Sorted by id, one entry per
     /// target.
-    pub fn downstream(&self, u: &U) -> &[Link<D>] {
+    #[cfg(test)]
+    pub(crate) fn downstream(&self, u: &U) -> &[Link<D>] {
         self.down.get(u).map_or(&[], Vec::as_slice)
     }
 
     /// Every edge as `(upstream, labelled downstream)`, in deterministic order.
     /// Includes the dense self-edges.
-    pub fn edges(&self) -> Vec<(U, Link<D>)> {
+    pub(crate) fn edges(&self) -> Vec<(U, Link<D>)> {
         let mut out: Vec<(U, Link<D>)> = self
             .up
             .iter()
@@ -324,11 +331,11 @@ where
 
 /// Source spans and a rewrite tag associated with a node.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SourceAttribution {
+pub(crate) struct SourceAttribution {
     /// Known source spans. An empty vector is a present attribution with no known
     /// anchor, distinct from an ID absent from [`SourceProjection`].
     pub spans: Vec<Span>,
-    /// The producing rewrite, or [`RewriteTag::direct_image`] for a lowered root.
+    /// The producing rewrite, or `RewriteTag::direct_image` for a lowered root.
     /// Mandatory internally; the inspector encodes a Source-nature tag as null.
     pub rewritten: RewriteTag,
 }
@@ -338,7 +345,7 @@ pub struct SourceAttribution {
 /// The table interns the whole triple. A phase scope supplies `via`; the
 /// recording site supplies `nature` and `label`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct RewriteTag {
+pub(crate) struct RewriteTag {
     /// The phase that performed the rewrite.
     pub via: Phase,
     /// Faithful expansion vs. pure machinery vs. direct source image.
@@ -350,7 +357,8 @@ pub struct RewriteTag {
 impl RewriteTag {
     /// The tag for a lowered source expression's root. Interior images can use the
     /// same label with `Nature::Machinery`; they do not use this constructor.
-    pub fn direct_image() -> Self {
+    #[cfg(test)]
+    pub(crate) fn direct_image() -> Self {
         RewriteTag {
             via: Phase::Lower,
             nature: Nature::Source,
@@ -362,7 +370,7 @@ impl RewriteTag {
 /// Node attribution at a pipeline boundary. The lowering projection is always
 /// computed; downstream projections are materialized by [`fold`] when requested
 /// by a consumer or the compile-time leak gate.
-pub type SourceProjection = HashMap<NodeId, SourceAttribution>;
+pub(crate) type SourceProjection = HashMap<NodeId, SourceAttribution>;
 
 /// A recording-integrity failure detected by a fold.
 ///
@@ -371,7 +379,7 @@ pub type SourceProjection = HashMap<NodeId, SourceAttribution>;
 /// are separate set-difference products, and live-ID duplication is checked by
 /// the tree-identity checks. See `src/ccl/design/provenance.md`, "Recording leaks".
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Leak {
+pub(crate) enum Leak {
     /// An output ID is neither an input ID nor a product known to the fold.
     Unrecorded { output: NodeId },
     /// A recorded ancestry hop names an ID unknown to the fold. Phase folding

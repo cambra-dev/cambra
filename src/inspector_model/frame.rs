@@ -21,7 +21,7 @@ use crate::interpreter::value_probe::{Flow, ProbeTable, ReadingRow, SourceWindow
 /// is built to be serialized at once, so copying every rendered string out of
 /// the table first would buy nothing.
 #[derive(Debug, serde::Serialize)]
-pub struct ProbeFrame<'a> {
+pub(crate) struct ProbeFrame<'a> {
     /// The `main` branch version whose payload this frame's node ids are meant
     /// against, as `meta.version` names it. A client holding a payload of a
     /// lower version refetches it rather than matching these ids against the
@@ -46,7 +46,7 @@ pub struct ProbeFrame<'a> {
 /// One operator's probes.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ProbedNode<'a> {
+pub(crate) struct ProbedNode<'a> {
     pub node_id: NodeId,
     /// In ascending `producer_id`.
     pub probes: Vec<ProbeWire<'a>>,
@@ -55,7 +55,7 @@ pub struct ProbedNode<'a> {
 /// One probe's last row-carrying reading, with the guards of its newest.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ProbeWire<'a> {
+pub(crate) struct ProbeWire<'a> {
     pub producer_id: usize,
     pub producer: &'a str,
     pub shape: &'static str,
@@ -83,7 +83,7 @@ pub struct ProbeWire<'a> {
 
 /// One rendered row.
 #[derive(Debug, serde::Serialize)]
-pub struct RowWire<'a> {
+pub(crate) struct RowWire<'a> {
     pub key: Option<&'a str>,
     pub value: &'a str,
     pub deleted: bool,
@@ -92,7 +92,7 @@ pub struct RowWire<'a> {
 /// A source's retained window.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SourceWindowWire<'a> {
+pub(crate) struct SourceWindowWire<'a> {
     /// The `IterateExtent`s over the source's domain. A source is not a graph
     /// node, so these are where a click on its window resolves.
     pub node_ids: &'a [NodeId],
@@ -114,7 +114,7 @@ pub struct SourceWindowWire<'a> {
 /// Completeness and the obsolete guard come from the newest reading instead.
 /// Both advance on readings that carry nothing, so the last flow's would report
 /// a region the producer has since grown past as current.
-pub fn probe_frame<'a>(
+pub(crate) fn probe_frame<'a>(
     probes: &'a ProbeTable,
     sources: &'a [SourceWindow],
     version: u64,
@@ -164,7 +164,7 @@ pub fn probe_frame<'a>(
 }
 
 /// [`probe_frame`], serialized: the text a publish sends.
-pub fn render_probe_frame(
+pub(crate) fn render_probe_frame(
     probes: &ProbeTable,
     sources: &[SourceWindow],
     version: u64,

@@ -27,7 +27,7 @@ use crate::ccl::ty::{FunKind, FunKindState, FunKindVar, RenderCtx};
 
 /// Identity of a [`Solver`], so a handle can tell the solver that minted it from any other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SolverId(u64);
+pub(crate) struct SolverId(u64);
 
 /// Never wraps in practice: a process that made one solver per nanosecond would take 584 years.
 /// A wrapped counter would let a new solver read a finished run's handles as its own.
@@ -382,8 +382,6 @@ pub trait Vars {
     fn transport_memo(&self) -> Option<&crate::ccl::subst::TransportMemo>;
     /// [`Self::transport_memo`], for opening, closing and recording.
     fn transport_memo_mut(&mut self) -> &mut Option<crate::ccl::subst::TransportMemo>;
-    /// Whether a read is in progress ([`Solver::read`]); never for closed types.
-    fn is_reading(&self) -> bool;
 }
 
 impl dyn Vars + '_ {
@@ -441,16 +439,13 @@ impl Vars for Solver {
     fn transport_memo_mut(&mut self) -> &mut Option<crate::ccl::subst::TransportMemo> {
         &mut self.transport_memo
     }
-    fn is_reading(&self) -> bool {
-        Solver::is_reading(self)
-    }
 }
 
 /// The variables of closed types: a type outside every typing run holds no inference or barrier
 /// variable, and only kinds no solver minted (`FunKindVar::unowned_data`, and the kinds a run
 /// closes as it ends). Such a kind reads as unrecorded, as it does through any solver.
 #[derive(Default)]
-pub struct Closed {
+pub(crate) struct Closed {
     unrecorded_kind: FunKindState,
     transport_memo: Option<crate::ccl::subst::TransportMemo>,
 }
@@ -486,9 +481,6 @@ impl Vars for Closed {
     }
     fn transport_memo_mut(&mut self) -> &mut Option<crate::ccl::subst::TransportMemo> {
         &mut self.transport_memo
-    }
-    fn is_reading(&self) -> bool {
-        false
     }
 }
 

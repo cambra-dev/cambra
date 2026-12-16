@@ -1,5 +1,5 @@
-//! The `cambra` executable. The command line lives in the library ([`cambra::cli`]).
+//! The `cambra` executable. The command line lives in the library ([`cambra::main`]).
 
 fn main() {
-    cambra::cli::main();
+    cambra::main();
 }

@@ -107,7 +107,7 @@ impl Bodies {
 /// Holding it for a whole response would let a client that stops reading block
 /// [`replace`](Self::replace), and with it the driver loop that calls it.
 #[derive(Clone)]
-pub struct ServedSnapshot(Arc<RwLock<Arc<str>>>);
+pub(crate) struct ServedSnapshot(Arc<RwLock<Arc<str>>>);
 
 impl ServedSnapshot {
     fn new(snapshot: String) -> Self {
@@ -123,7 +123,7 @@ impl ServedSnapshot {
     // TODO: this renders the payload on the driver thread, which costs seconds
     // in a debug build on a multi-megabyte payload. Rendering it off the
     // driver thread needs the compiled program shared with that thread.
-    pub fn replace(&self, compiled: &CompiledProgram, name: &str, version: u64) {
+    pub(crate) fn replace(&self, compiled: &CompiledProgram, name: &str, version: u64) {
         let snapshot: Arc<str> = snapshot_json_at_version(compiled, name, version).into();
         *self.0.write().expect("served snapshot lock") = snapshot;
     }
@@ -184,7 +184,7 @@ fn root_file(program: &LoadedProgram) -> (&str, &str) {
 ///
 /// One-shot: a dump does not stand up the never-exiting HTTP server. The HTTP
 /// route keeps the compact form.
-pub fn snapshot_body_pretty(program: &LoadedProgram) -> String {
+pub(crate) fn snapshot_body_pretty(program: &LoadedProgram) -> String {
     let (name, code) = root_file(program);
     let mut ctx = GlobalContext::default();
     let consumer: Box<dyn Consumer> = Box::new(|| {});
@@ -227,7 +227,7 @@ fn text_header() -> tiny_http::Header {
 /// Loopback, not `0.0.0.0`: the payload is the user's source text and the whole
 /// compiler IR for it, and this is a local development tool. Reaching it from
 /// another host is a port-forward.
-pub fn serve(program: &LoadedProgram, port: u16) -> io::Result<()> {
+pub(crate) fn serve(program: &LoadedProgram, port: u16) -> io::Result<()> {
     // Started even without a program running: the route completes its handshake
     // and sends nothing, because nothing publishes until a run does.
     let live = LiveServer::start();
@@ -258,7 +258,7 @@ pub fn serve(program: &LoadedProgram, port: u16) -> io::Result<()> {
 /// thread is detached, and outlives this call by design — a run finishes long
 /// before a reader is done looking at it, which is why the binary parks
 /// afterwards.
-pub fn serve_compiled(
+pub(crate) fn serve_compiled(
     compiled: &CompiledProgram,
     name: &str,
     port: u16,

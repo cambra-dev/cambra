@@ -104,7 +104,7 @@ fn path_levels(tiling: &Tiling) -> Vec<Extent> {
 /// be empty: such a tick is a decided position no key's changelog holds
 /// (`src/ccl/design/mutability.md`, "Every transaction takes a tick").
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Proposal {
+pub(crate) struct Proposal {
     /// The committed prefix the writer read — a decided timestamp.
     pub snapshot: Position,
     /// Keys observed at `snapshot`, with the values seen (the read set).
@@ -159,7 +159,7 @@ impl EntryAccesses {
 /// proposal consumes the next tick and writes; a stale one consumes nothing and
 /// the writer retries by re-reading and re-proposing.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CommitOutcome {
+pub(crate) enum CommitOutcome {
     Committed { ts: Position },
     Stale,
 }
@@ -169,7 +169,7 @@ pub enum CommitOutcome {
 /// **Allocate-on-validate**: a tick is consumed only by a valid proposal, whatever it
 /// writes, so the timestamp domain is dense and a stale proposal leaves no trace. Validates
 /// the read set with backward validation against each key's changelog.
-pub struct CommitEngine {
+pub(crate) struct CommitEngine {
     /// The store's value before any change: every key's initial value. Held beside
     /// the changelog rather than at a position of it, because a position-keyed
     /// changelog has no position below its first — see [`Tile::Store`]'s `seed`.
@@ -210,7 +210,7 @@ pub struct CommitEngine {
 impl CommitEngine {
     /// The values this engine holds: each key's seed, every change it keeps, and the
     /// positions it decided.
-    pub fn held_values(&self) -> usize {
+    pub(crate) fn held_values(&self) -> usize {
         self.seed.len()
             + self.changes.values().map(BTreeMap::len).sum::<usize>()
             + self.decided_positions.len()
@@ -221,7 +221,7 @@ impl CommitEngine {
     /// The commit clock's least tick is `0` — the state after no transaction — and
     /// it is decided from the start, so a writer reads the seed at a snapshot of `0`
     /// and the first commit allocates tick `1`.
-    pub fn new(init: HashMap<Value, Value>) -> Self {
+    pub(crate) fn new(init: HashMap<Value, Value>) -> Self {
         Self {
             seed: init,
             changes: HashMap::new(),
@@ -239,7 +239,7 @@ impl CommitEngine {
     /// no record of what those positions held, so they are not its domain: a read of the
     /// store as it stands folds to the seed, which is the value the predecessor handed
     /// over.
-    pub fn seeded_at(resumed_after: Option<Position>, init: HashMap<Value, Value>) -> Self {
+    pub(crate) fn seeded_at(resumed_after: Option<Position>, init: HashMap<Value, Value>) -> Self {
         Self {
             decided: resumed_after,
             // The predecessor's positions are decided but this store holds no record of
@@ -255,7 +255,7 @@ impl CommitEngine {
     /// What a store that is waiting for its seed renders as, and the state the `step`/carry
     /// unit tests exercise directly. A store that has a seed opens at it through
     /// [`seeded_at`](Self::seeded_at) instead.
-    pub fn unopened() -> Self {
+    pub(crate) fn unopened() -> Self {
         Self {
             seed: HashMap::new(),
             changes: HashMap::new(),
@@ -268,7 +268,7 @@ impl CommitEngine {
     /// before anything is decided (an induction engine before its first
     /// [`step`](Self::step); a transactional engine is decided at tick `0` from
     /// the start).
-    pub fn decided_watermark(&self) -> Option<&Position> {
+    pub(crate) fn decided_watermark(&self) -> Option<&Position> {
         self.decided.as_ref()
     }
 
@@ -281,7 +281,7 @@ impl CommitEngine {
     }
 
     /// Position-driven induction step (the sequential, no-conflict dual of
-    /// [`attempt`](Self::attempt)): advance the decided frontier to `position`
+    /// `attempt`): advance the decided frontier to `position`
     /// **unconditionally** — every iteration position is decided — and record a
     /// write there iff `writes` is `Some`. A `None` is a **carry**: no change, the
     /// accumulator holds from the latest earlier write or from the seed. The
@@ -289,7 +289,7 @@ impl CommitEngine {
     /// whole extent — so a store with a trailing run of carries still reports the
     /// right decided region. There is no conflict/retry: a single writer visits each
     /// position once in order.
-    pub fn step(&mut self, position: Position, writes: Option<HashMap<Value, Value>>) {
+    pub(crate) fn step(&mut self, position: Position, writes: Option<HashMap<Value, Value>>) {
         debug_assert!(
             self.decided.as_ref().is_none_or(|w| position > *w),
             "induction positions advance strictly monotonically (got {position}, watermark {:?})",
@@ -395,7 +395,8 @@ impl CommitEngine {
     /// proposal consumes the next tick and applies its write set; a stale one
     /// consumes no tick and returns [`CommitOutcome::Stale`], leaving the writer
     /// to retry.
-    pub fn attempt(&mut self, p: Proposal) -> CommitOutcome {
+    #[cfg(test)]
+    pub(crate) fn attempt(&mut self, p: Proposal) -> CommitOutcome {
         self.attempt_with_entry_accesses(p, None)
     }
 
@@ -494,7 +495,7 @@ impl CommitEngine {
     /// tick `≤ t`, folding past ticks that wrote other keys, and the seed where
     /// there is none — or `None` if `t` is beyond the watermark or `key` has
     /// neither a write at or below `t` nor a seed.
-    pub fn read_as_of(&self, t: &Position, key: &Value) -> Option<Value> {
+    pub(crate) fn read_as_of(&self, t: &Position, key: &Value) -> Option<Value> {
         if self.decided.as_ref().is_none_or(|w| t > w) {
             return None;
         }
@@ -518,7 +519,7 @@ impl CommitEngine {
     /// `src/interpreter/design-operators.md`, "Reclaiming the changelog". Soundness rests
     /// on the caller passing only a region every consumer has released (the `FanOut`'s
     /// meet), so nothing dropped here is read again.
-    pub fn gc_released_prefix(&mut self, through: &Position) {
+    pub(crate) fn gc_released_prefix(&mut self, through: &Position) {
         #[cfg(debug_assertions)]
         let (keys, live) = (
             self.changes
@@ -591,12 +592,12 @@ impl CommitEngine {
 
     /// Render one changelog per key and the engine's frontier as a [`Tile::Store`].
     /// Consumers recover a value at a tick by folding the changelog through that tick.
-    /// See [`store_value_at`] and [`store_snapshot_at`].
+    /// See [`store_value_at`] and `store_snapshot_at`.
     ///
     /// The key space comes from `tiling` rather than from the commits, so a key the
     /// engine has never written is present with an empty changelog. That is what a fold
     /// needs to distinguish "written nothing yet" from "not a key of this store".
-    pub fn render_full_store_tile(&self, tiling: &Tiling) -> Tile {
+    pub(crate) fn render_full_store_tile(&self, tiling: &Tiling) -> Tile {
         store_tile(&[(Vec::new(), self)], tiling, false)
     }
 
@@ -1277,7 +1278,7 @@ impl CommitProducer {
 /// **Positions are a store's own.** A composite `(enclosing, inner)` position exists only
 /// to tell a flat map which nest a position belongs to; the nesting says it instead, and a
 /// path is the row values down to a store plus a position inside it.
-pub enum Engines {
+pub(crate) enum Engines {
     /// One store's state, `None` until its seed arrives.
     ///
     /// A store holds a value before any of its positions, so it cannot exist before that
@@ -1295,7 +1296,7 @@ impl Engines {
     /// Reclaim the region `obsolete_guard` names. The guard is a release of the induction store
     /// these engines back; behind a `FanOut` it is the meet of the slots' releases. Each store
     /// reclaims its released prefix, and each row the guard names whole leaves the tree.
-    pub fn reclaim_released(&mut self, obsolete_guard: &TileGuard) {
+    pub(crate) fn reclaim_released(&mut self, obsolete_guard: &TileGuard) {
         // A release names a region of the induction store, one arm per level ([`domain_prefix`]),
         // so the prefix each store may reclaim is its own: the positions of that store the
         // guard covers. Asked of the store's own decided positions rather than of the
@@ -1333,7 +1334,7 @@ impl Engines {
     }
 
     /// The values every store in the tree holds ([`CommitEngine::held_values`]).
-    pub fn held_values(&self) -> usize {
+    pub(crate) fn held_values(&self) -> usize {
         match self {
             Engines::Store(engine) => engine.as_ref().map_or(0, CommitEngine::held_values),
             Engines::Rows(rows) => rows.iter().map(|(_, below)| below.held_values()).sum(),
@@ -1345,7 +1346,7 @@ impl Engines {
     ///
     /// The shape is read off the tiling rather than off a depth the caller counts, so the
     /// tree and the tile it renders to cannot disagree.
-    pub fn unopened(tiling: &Tiling) -> Engines {
+    pub(crate) fn unopened(tiling: &Tiling) -> Engines {
         if tiling.is_data_function() {
             Engines::Rows(Vec::new())
         } else {
@@ -1354,7 +1355,8 @@ impl Engines {
     }
 
     /// The rows of this level, or `&[]` at a store.
-    pub fn rows(&self) -> &[(Value, Engines)] {
+    #[cfg(test)]
+    pub(crate) fn rows(&self) -> &[(Value, Engines)] {
         match self {
             Engines::Store(_) => &[],
             Engines::Rows(rows) => rows,
@@ -1369,7 +1371,7 @@ impl Engines {
     /// moment the tile gains it. `seed` runs at most once per call — only where `path`
     /// named a store that was not open — so the caller closes over the path rather than
     /// being handed it back.
-    pub fn store_at(
+    pub(crate) fn store_at(
         &mut self,
         path: &[Value],
         seed: &mut dyn FnMut() -> CommitEngine,
@@ -1409,7 +1411,7 @@ impl Engines {
     }
 
     /// The store at `path`, or `None` where no row along it has been opened.
-    pub fn get(&self, path: &[Value]) -> Option<&CommitEngine> {
+    pub(crate) fn get(&self, path: &[Value]) -> Option<&CommitEngine> {
         match (self, path.split_first()) {
             (Engines::Store(engine), None) => engine.as_ref(),
             (Engines::Rows(rows), Some((row, rest))) => {
@@ -1424,7 +1426,10 @@ impl Engines {
     ///
     /// A callback rather than an iterator: the path is rebuilt as the walk descends, so
     /// handing it out would mean allocating one per store.
-    pub fn for_each_store_mut(&mut self, visit: &mut dyn FnMut(&[Value], &mut CommitEngine)) {
+    pub(crate) fn for_each_store_mut(
+        &mut self,
+        visit: &mut dyn FnMut(&[Value], &mut CommitEngine),
+    ) {
         fn walk(
             at: &mut Engines,
             path: &mut Vec<Value>,
@@ -1452,7 +1457,7 @@ impl Engines {
     /// the engine still holding it. A row is named whole once every slot of the induction store's
     /// `FanOut` names it — the drive for each row it has finished, a per-row reduction for
     /// each row its consumer has taken.
-    pub fn remove_covered(&mut self, guard: &TileGuard) {
+    pub(crate) fn remove_covered(&mut self, guard: &TileGuard) {
         fn walk(at: &mut Engines, path: &mut Vec<Value>, guard: &TileGuard) {
             let Engines::Rows(rows) = at else { return };
             rows.retain_mut(|(row, below)| {
@@ -1476,7 +1481,7 @@ impl Engines {
 /// `UInt` and its successor is the next integer. An induction store's domain is the
 /// loop extent instead, whose positions come from the source, which is why these two
 /// are the commit side's alone.
-pub fn commit_clock_start() -> Position {
+pub(crate) fn commit_clock_start() -> Position {
     Position::new(Value::UInt(0))
 }
 
@@ -1527,7 +1532,7 @@ fn seed_value(tile: &Tile) -> Option<Value> {
 /// The watermark is read off the frontier's own entry rather than decoded from the predicate
 /// `at_or_below(w)` would state: over a record or a union position that predicate is a
 /// staircase, with no single bound to read back.
-pub fn store_frontier(tile: &Tile) -> Option<Position> {
+pub(crate) fn store_frontier(tile: &Tile) -> Option<Position> {
     let Tile::Store { frontier, .. } = tile else {
         return None;
     };
@@ -1598,7 +1603,7 @@ pub(crate) fn current_values_release(store: &Tile, tiling: &Tiling) -> Option<Ti
 /// `None` if `tile` is not a store or the key has no value at that position. The
 /// tile-level analog of [`CommitEngine::read_as_of`] (which folds the engine's
 /// `BTreeMap`); this folds the rendered changelog a consumer holds.
-pub fn store_value_at(tile: &Tile, t: &Position, key: &Value) -> Option<Value> {
+pub(crate) fn store_value_at(tile: &Tile, t: &Position, key: &Value) -> Option<Value> {
     let (written, values) = changelog(tile, key)?;
     let changes = (0..written.len())
         .rev()
@@ -1610,7 +1615,7 @@ pub fn store_value_at(tile: &Tile, t: &Position, key: &Value) -> Option<Value> {
 /// `key`'s value before any change — the store's seed. `None` if `tile` is not a
 /// store, `key` is outside its key space, or the key has no value until its first
 /// change (a collection-valued one, whose log starts empty).
-pub fn store_seed_value(tile: &Tile, key: &Value) -> Option<Value> {
+pub(crate) fn store_seed_value(tile: &Tile, key: &Value) -> Option<Value> {
     Some(tile.store_seed(&store_key_name(key)?)?.index_at(0))
 }
 
@@ -1619,7 +1624,8 @@ pub fn store_seed_value(tile: &Tile, key: &Value) -> Option<Value> {
 /// write ≤ `t` forward), this reads only the change *at* `t`: the per-position
 /// event a reply tap is, so a position that did not fire the tap yields `None`
 /// (and the dense read omits it).
-pub fn store_delta_at(tile: &Tile, t: &Position, key: &Value) -> Option<Value> {
+#[cfg(test)]
+pub(crate) fn store_delta_at(tile: &Tile, t: &Position, key: &Value) -> Option<Value> {
     let (written, values) = changelog(tile, key)?;
     let index = (0..written.len()).find(|i| &written.index_at(*i) == t.value())?;
     match changelog_change(values, index) {
@@ -1632,7 +1638,7 @@ pub fn store_delta_at(tile: &Tile, t: &Position, key: &Value) -> Option<Value> {
 ///
 /// The positions are the collection's *keys*: a set is a collection holding nothing, so
 /// the values are [`ColumnValue::Units`] and only the keys carry information.
-pub fn store_decided_positions(decided: &Tile, row: usize) -> Vec<Position> {
+pub(crate) fn store_decided_positions(decided: &Tile, row: usize) -> Vec<Position> {
     let Tile::DataFunction { domain, .. } = decided else {
         return Vec::new();
     };
@@ -1671,7 +1677,7 @@ fn decided_positions_tile(rows: &[Vec<Position>], domain: &Extent, complete: Pre
 /// false`, a reply tap — `None` where the position did not write `key`). Requires
 /// `changes` ascending (the render invariant) and `query_positions` ascending; the
 /// cursor advances monotonically and never rewinds.
-pub fn fold_changelog_key_ascending(
+pub(crate) fn fold_changelog_key_ascending(
     tile: &Tile,
     query_positions: impl IntoIterator<Item = Position>,
     key: &Value,
@@ -1711,7 +1717,8 @@ pub fn fold_changelog_key_ascending(
 /// **snapshot-consistent** read — one fold yields a coherent record across all
 /// keys at a single commit time, which a bank of independent per-key
 /// `DataFunction` reads (the source of the read-skew divergence) cannot.
-pub fn store_snapshot_at(tile: &Tile, t: &Position) -> HashMap<Value, Value> {
+#[cfg(test)]
+pub(crate) fn store_snapshot_at(tile: &Tile, t: &Position) -> HashMap<Value, Value> {
     tile.store_keys()
         .filter_map(|name| {
             let key = store_key(&Label::from_runtime_key(name));
@@ -1728,7 +1735,7 @@ pub fn store_snapshot_at(tile: &Tile, t: &Position) -> HashMap<Value, Value> {
 /// [`store_current`], which asks what it is at a position the store has decided.
 /// A store that has decided nothing still holds its seed, and a store resumed from
 /// a retired version holds that version's value there.
-pub fn store_value_now(tile: &Tile, key: &Value) -> Option<Value> {
+pub(crate) fn store_value_now(tile: &Tile, key: &Value) -> Option<Value> {
     match store_frontier(tile) {
         Some(f) => store_value_at(tile, &f, key),
         None => store_seed_value(tile, key),
@@ -1741,7 +1748,7 @@ pub fn store_value_now(tile: &Tile, key: &Value) -> Option<Value> {
 /// defined *without the stream ever terminating*: it reads the decided frontier,
 /// which a live store advances on every commit. This is the read the writers
 /// perform on the store they read back through the cycle.
-pub fn store_current(tile: &Tile, key: &Value) -> Option<(Position, Value)> {
+pub(crate) fn store_current(tile: &Tile, key: &Value) -> Option<(Position, Value)> {
     let f = store_frontier(tile)?;
     store_value_at(tile, &f, key).map(|v| (f, v))
 }
@@ -1809,7 +1816,7 @@ pub(crate) fn read_tile(
 /// sets can have *different* key sets without a fixed `Record` extent or a
 /// `DataFunction` CSR layout. The multi-key operator and the E4 proposal
 /// wrapper both use this encoding.
-pub fn map_to_value(map: &HashMap<Value, Value>) -> Value {
+pub(crate) fn map_to_value(map: &HashMap<Value, Value>) -> Value {
     Value::Function(
         map.iter()
             .map(|(k, v)| crate::interpreter::FuncBinding {
@@ -1829,7 +1836,7 @@ pub fn map_to_value(map: &HashMap<Value, Value>) -> Value {
 /// fields as map-valued, and the writer renders them via [`map_to_value`]. A value other
 /// than a `Value::Function` would be a `Variants` cell holding something other than its
 /// declared map extent — impossible by construction.
-pub fn value_to_map(v: &Value) -> HashMap<Value, Value> {
+pub(crate) fn value_to_map(v: &Value) -> HashMap<Value, Value> {
     match v {
         Value::Function(bindings) => bindings
             .iter()
@@ -1862,7 +1869,7 @@ fn map_extent(key_extent: &Extent, value_extent: &Extent) -> Extent {
 /// key's [`store_key`] name. Carrying each key's tiling is what lets the keys differ: a
 /// single shared codomain could only describe a heterogeneous store as the union of its
 /// keys' extents, which names what any key might hold rather than what each one does.
-pub fn full_store_tiling(domain: Extent, values: HashMap<SmolStr, Tiling>) -> Tiling {
+pub(crate) fn full_store_tiling(domain: Extent, values: HashMap<SmolStr, Tiling>) -> Tiling {
     Tiling::Store {
         domain,
         codomain: Box::new(Tiling::Record(values)),
@@ -1876,7 +1883,7 @@ pub fn full_store_tiling(domain: Extent, values: HashMap<SmolStr, Tiling>) -> Ti
 /// into it, a different value whenever anything is written between the loops. And which rows
 /// are complete is the collection level's own `domain_predicate`, which a predicate over pairs
 /// cannot state.
-pub fn nested_store_tiling(
+pub(crate) fn nested_store_tiling(
     enclosing: Extent,
     inner: Extent,
     values: HashMap<SmolStr, Tiling>,
@@ -1885,7 +1892,7 @@ pub fn nested_store_tiling(
 }
 
 /// The enclosing and inner components of a pair position domain.
-pub fn split_pair_domain(domain: &Extent) -> Option<(Extent, Extent)> {
+pub(crate) fn split_pair_domain(domain: &Extent) -> Option<(Extent, Extent)> {
     let Extent::Record(fields) = domain else {
         return None;
     };
@@ -1900,7 +1907,7 @@ pub fn split_pair_domain(domain: &Extent) -> Option<(Extent, Extent)> {
 /// A flat store is returned unchanged, so a reader that does not care which it has may
 /// call this unconditionally. An empty collection answers with the empty store it tiles
 /// as, which folds to nothing rather than to a wrong value.
-pub fn current_row_store(store: &Tile) -> Tile {
+pub(crate) fn current_row_store(store: &Tile) -> Tile {
     let Tile::DataFunction {
         domain, codomain, ..
     } = store
@@ -1934,7 +1941,7 @@ fn last_row_group(level: &Tile, row: usize) -> Tile {
 /// An induction store with no rows above it answers with a path of one component, its own frontier.
 /// The path is the drive's cursor and nothing else's: it is not a tile key, so no predicate
 /// is written over it.
-pub fn frontier_path(store: &Tile) -> Option<Path> {
+pub(crate) fn frontier_path(store: &Tile) -> Option<Path> {
     let Tile::DataFunction {
         domain, codomain, ..
     } = store
@@ -2066,13 +2073,13 @@ fn decode_source_paths(tile: &Tile, levels: usize) -> Vec<(Path, Tile)> {
 /// Every field of a vectorized store is per row the way every other tile's is, so this is
 /// the ordinary row retain — which is what lets the fold, the frontier and the seed
 /// machinery read a nested row with no second implementation of any of them.
-pub fn store_row(store: &Tile, row: usize, rows: usize) -> Tile {
+pub(crate) fn store_row(store: &Tile, row: usize, rows: usize) -> Tile {
     assert!(matches!(store, Tile::Store { .. }) && row < rows && store.rows() == rows);
     store.select_rows(&[row])
 }
 
 /// The commit clock as a store domain: the `Txn` sequencing order, a `UInt` counter.
-pub fn commit_clock_domain() -> Extent {
+pub(crate) fn commit_clock_domain() -> Extent {
     Extent::Base(BaseType::UInt)
 }
 
@@ -2099,7 +2106,7 @@ const F_POS: &str = "pos";
 /// The tiling of a writer's proposal stream: `step → {snap, reads, writes, pos}`,
 /// where `reads`/`writes` are map-valued (`Key ⇀ Value`) cells and
 /// `pos` is a position of `item_positions`, the transaction source's.
-pub fn proposal_stream_tiling(
+pub(crate) fn proposal_stream_tiling(
     key_extent: &Extent,
     value_extent: &Extent,
     item_positions: &Extent,
@@ -2140,8 +2147,8 @@ fn proposal_rows_tiling(
 /// Dispatcher packages drive each writer. The store takes ready decisions and arbitrates their
 /// proposals; a stale proposal consumes no tick and is retried against the current snapshot.
 /// Reads return the published snapshot without advancing a writer.
-pub struct CommitOperator {
-    /// The concrete part of the tick-0 store state (the [`Self::new`] seed, used
+pub(crate) struct CommitOperator {
+    /// The concrete part of the tick-0 store state (the `Self::new` seed, used
     /// by engine-level tests). Computed scalar keys are layered on top from
     /// `seed_ops`.
     seed: HashMap<Value, Value>,
@@ -2170,7 +2177,8 @@ impl CommitOperator {
     /// `writer_write_keys[k]` is writer `k`'s **static** write footprint — every
     /// key that writer might write, whether or not it does on a given attempt.
     /// Its length is the writer count. See [`Self::writer_write_keys`].
-    pub fn new(
+    #[cfg(test)]
+    pub(crate) fn new(
         init: HashMap<Value, Value>,
         values: HashMap<SmolStr, Tiling>,
         writer_write_keys: Vec<Vec<Value>>,
@@ -2191,9 +2199,9 @@ impl CommitOperator {
     /// Create a commit operator whose scalar keys' tick-0 values are produced by
     /// `seed_ops`, one stream per key. This is the op-conversion path for
     /// cell keys; a literal init is a constant, and a collection key
-    /// contributes no entry (its log starts empty). ([`Self::new`] is the
+    /// contributes no entry (its log starts empty). (`Self::new` is the
     /// concrete-map constructor used by engine-level tests.)
-    pub fn with_seed_ops(
+    pub(crate) fn with_seed_ops(
         seed_ops: Vec<(Value, std::sync::Arc<dyn TileOperator>)>,
         values: HashMap<SmolStr, Tiling>,
         writer_write_keys: Vec<Vec<Value>>,
@@ -2219,7 +2227,7 @@ impl CommitOperator {
 
     /// Wire writer `k`'s input. Call after the operator is shared, so the writer
     /// can be built around a slot of the operator's store output (the cycle).
-    pub fn writer_input_setter(
+    pub(crate) fn writer_input_setter(
         &self,
         k: usize,
     ) -> impl FnOnce(std::sync::Arc<dyn TileOperator>) + use<> {
@@ -2346,7 +2354,7 @@ struct ReadyProposal {
 }
 
 #[doc(hidden)]
-pub struct CommitProducer {
+pub(crate) struct CommitProducer {
     base: ProducerBase,
     /// Entry placements of the seed and proposal subscriptions.
     seed_placements: Vec<crate::interpreter::dispatcher::Placement>,
@@ -2902,7 +2910,7 @@ fn decode_row_seeds(tile: &Tile, levels_above: usize) -> Vec<(Path, Value)> {
 /// store replicated per row of the loop around it, not an induction store that counts its own
 /// depth. `pair_domain` is the `(enclosing, inner)` domain the driver sequences positions in; the
 /// store splits it, keeping the enclosing component as the collection level above it.
-pub fn nested_engines_tiling(
+pub(crate) fn nested_engines_tiling(
     standing: &Tiling,
     depth: usize,
     pair_domain: &Extent,
@@ -2935,7 +2943,7 @@ pub fn nested_engines_tiling(
 /// A plain (unconditional) `mut` loop writes at every position (a dense changelog); a
 /// conditional write is sparse in position space (a position where it is idle appends
 /// nothing to its changelog) while the frontier still tracks the whole extent.
-pub struct InductionStore {
+pub(crate) struct InductionStore {
     /// The writer body `` λ (prev…, item) → {writes(, __to_<defer>…)} ``,
     /// compiled around an [`InductionDriver`]. Filled after construction through
     /// [`body_input_setter`](Self::body_input_setter): the body reads the driver,
@@ -2972,7 +2980,7 @@ impl InductionStore {
     /// opens; `write_keys` follows the commit store's writer convention, the accumulators
     /// followed by tap keys. `resumed_after` is where a predecessor store stopped, which
     /// only an induction store with no rows above it has.
-    pub fn new(
+    pub(crate) fn new(
         seed_ops: Vec<(Value, std::sync::Arc<dyn TileOperator>)>,
         write_keys: Vec<Value>,
         tap_fields: Vec<SmolStr>,
@@ -2997,7 +3005,9 @@ impl InductionStore {
     /// Install the decision body, which reads this store back through the cyclic
     /// `FanOut` — the same late wiring [`CommitOperator::writer_input_setter`]
     /// performs, and for the same reason.
-    pub fn body_input_setter(&self) -> impl FnOnce(std::sync::Arc<dyn TileOperator>) + use<> {
+    pub(crate) fn body_input_setter(
+        &self,
+    ) -> impl FnOnce(std::sync::Arc<dyn TileOperator>) + use<> {
         self.body_input.setter()
     }
 }
@@ -3097,7 +3107,7 @@ impl TileOperator for InductionStore {
 }
 
 /// An induction store with accumulator state and dispatcher-run control.
-pub struct InductionStoreProducer {
+pub(crate) struct InductionStoreProducer {
     base: ProducerBase,
     /// Per seed stream, the placement of the entry it is subscribed behind, which a planner sets
     /// to this store's pipeline.
@@ -3688,6 +3698,7 @@ impl TileProducer for InductionStoreProducer {
         state.engines.reclaim_released(&obsolete_guard);
     }
 
+    #[cfg(test)]
     fn as_induction_store(&self) -> Option<&InductionStoreProducer> {
         Some(self)
     }
@@ -3728,7 +3739,7 @@ impl InductionStoreProducer {
 ///
 /// A surface `await_final(x)` does not come through here: it is a [`StoreFinalRead`],
 /// sampling the key once its writers have drained.
-pub struct StoreValueStream {
+pub(crate) struct StoreValueStream {
     base: OperatorBase,
     store_op: std::sync::Arc<dyn TileOperator>,
     key: Value,
@@ -3743,7 +3754,7 @@ pub struct StoreValueStream {
 }
 
 impl StoreValueStream {
-    pub fn new(
+    pub(crate) fn new(
         store_op: std::sync::Arc<dyn TileOperator>,
         key: Value,
         value_extent: Extent,
@@ -3867,6 +3878,7 @@ impl TileProducer for StoreValueStreamProducer {
     fn base(&self) -> &ProducerBase {
         &self.base
     }
+    #[cfg(test)]
     fn base_mut(&mut self) -> &mut ProducerBase {
         &mut self.base
     }
@@ -3985,7 +3997,7 @@ impl TileProducer for StoreValueStreamProducer {
 /// **Under rows** — an inner loop's store, one per enclosing position — it is one such read
 /// per row, `K₀ ⤇ … ⤇ Kₙ₋₁ ⤇ V`: each row's value once the induction store calls that row complete,
 /// which is its seed where the row's inner loop ran no position.
-pub struct StoreFinalRead {
+pub(crate) struct StoreFinalRead {
     /// Output tiling [`Tiling::from_extent`] of `V` under the rows it reads one value for: a
     /// terminal read is one value per row, not a stream, and a collection-valued key's value
     /// is handed out as a level, the way every other store read hands it out ([`read_tiling`]).
@@ -4007,7 +4019,8 @@ impl StoreFinalRead {
     /// (`FanOut::current_slot`), whose release each publication of the store widens through the
     /// frontier (`Cycle::publish`). Over any other slot the read holds every version of the
     /// store until it retires.
-    pub fn new(
+    #[cfg(test)]
+    pub(crate) fn new(
         store_op: std::sync::Arc<dyn TileOperator>,
         key: Value,
         value_extent: Extent,
@@ -4016,7 +4029,7 @@ impl StoreFinalRead {
     }
 
     /// One read per row of the `levels_above` levels standing above the store. With
-    /// `levels_above` zero this is [`Self::new`], under the same precondition on `store_op`.
+    /// `levels_above` zero this is `Self::new`, under the same precondition on `store_op`.
     ///
     /// Under rows the read releases a row's store whole once its consumer releases the row, and
     /// nothing of a row before that. A row's history is released as the row runs only where
@@ -4024,7 +4037,7 @@ impl StoreFinalRead {
     /// each publication of the store widens to the positions strictly below every row's frontier.
     /// Over any other slot the read holds every version of a row until its consumer releases the
     /// row.
-    pub fn per_row_at(
+    pub(crate) fn per_row_at(
         store_op: std::sync::Arc<dyn TileOperator>,
         key: Value,
         value_extent: Extent,
@@ -4110,6 +4123,7 @@ impl TileProducer for StoreFinalReadProducer {
     fn base(&self) -> &ProducerBase {
         &self.base
     }
+    #[cfg(test)]
     fn base_mut(&mut self) -> &mut ProducerBase {
         &mut self.base
     }
@@ -4242,7 +4256,7 @@ impl StoreFinalReadProducer {
 /// This and [`StoreValueStream`] are the same changelog projection over different clocks:
 /// loop positions here, commit ticks there. Both share the changelog fold, where a carry
 /// holds and a tap is an event ([`fold_changelog_key_ascending`]).
-pub struct StoreDenseRead {
+pub(crate) struct StoreDenseRead {
     /// Output tiling [`read_tiling`] over `D`.
     base: OperatorBase,
     /// The induction store (a [`Tile::Store`] fan slot).
@@ -4270,7 +4284,7 @@ pub struct StoreDenseRead {
 }
 
 impl StoreDenseRead {
-    pub fn new(
+    pub(crate) fn new(
         store_op: std::sync::Arc<dyn TileOperator>,
         key: Value,
         value_extent: Extent,
@@ -5247,7 +5261,7 @@ impl Consumer for AttemptReader {
 /// Two facts, and nothing else: a nested body takes the enclosing parameter beside its
 /// slots, and a nested accumulator restarts at each enclosing position. Everything else about
 /// the drive is the same operation at a deeper path.
-pub struct NestedDrive<T> {
+pub(crate) struct NestedDrive<T> {
     /// The enclosing positions and parameter the body input carries.
     pub body: NestedBody,
     /// `Fun((outer, inner), (ᴘ, Pos))` — each position's enclosing parameter, which the
@@ -5307,7 +5321,7 @@ struct NestedAt {
 /// equals the previous position's final, since the enclosing writer writes back exactly that.
 /// An enclosing body that writes the accumulator between two runs of the inner loop makes
 /// them differ.
-pub struct InductionDriver {
+pub(crate) struct InductionDriver {
     base: OperatorBase,
     /// The store read back through the cyclic `FanOut`.
     store_op: std::sync::Arc<dyn TileOperator>,
@@ -5333,7 +5347,7 @@ pub struct InductionDriver {
 
 impl InductionDriver {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub(crate) fn new(
         store_op: std::sync::Arc<dyn TileOperator>,
         source_op: std::sync::Arc<dyn TileOperator>,
         nested: Option<NestedDrive<std::sync::Arc<dyn TileOperator>>>,
@@ -5395,7 +5409,7 @@ impl InductionDriver {
     /// `standing` are the levels the induction store sits under and leaves standing; `pair_domain`
     /// is the `(enclosing, inner)` domain the writer sequences its positions in, whose
     /// enclosing component is the level of the induction store's rows.
-    pub fn nested_parts(
+    pub(crate) fn nested_parts(
         pairs_op: std::sync::Arc<dyn TileOperator>,
         standing: Vec<Extent>,
         pair_domain: &Extent,
@@ -6238,7 +6252,7 @@ impl InductionDriverProducer {
 /// The store publishes the latest validation outcome for each writer. The driver reads the
 /// outcome for its pending item and snapshot before taking another item or retrying the same
 /// item. The writer releases validated attempt rows through both slots of the driver's fan-out.
-pub struct TransactDriver {
+pub(crate) struct TransactDriver {
     pub(crate) ordered: bool,
     base: OperatorBase,
     writer: usize,
@@ -6263,7 +6277,7 @@ pub struct TransactDriver {
 impl TransactDriver {
     /// A driver whose rows each carry their item's source position ([`F_ITEM_POSITION`]).
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub(crate) fn new(
         store_op: std::sync::Arc<dyn TileOperator>,
         writer: usize,
         source_op: std::sync::Arc<dyn TileOperator>,
@@ -6838,7 +6852,7 @@ fn body_input_tiling(
 
 /// What a **nested** writer's body input carries beyond a flat one's.
 #[derive(Clone, Debug)]
-pub struct NestedBody {
+pub(crate) struct NestedBody {
     /// The collection levels above the positions, outermost first.
     ///
     /// The last is the enclosing positions, one row of the induction store each; anything
@@ -6946,7 +6960,7 @@ const F_ATTEMPT_SNAPSHOT: &str = "attempt_snapshot";
 /// The `` `fired `` tag of a write's or a tap's `` {`fired{𝑉} | `idle} ``, matched by name
 /// so a variant materialized in any arm order reads the same.
 fn is_fired_tag(tag: &crate::ccl::FieldKey) -> bool {
-    matches!(tag, crate::ccl::FieldKey::Name(n) if n == crate::ccl::V_FIRED)
+    matches!(tag, crate::ccl::FieldKey::Name(n) if *n == crate::ccl::V_FIRED)
 }
 
 /// The newest position present in a body-input tile — the attempt a writer is
@@ -7200,7 +7214,7 @@ fn decision_writes(
 /// and append the proposal `{snap: frontier, reads: {key ↦ old}, writes: {key ↦ new}}`.
 /// Validation releases the driver row. The published commit outcome advances the driver to
 /// the next item. A rejection makes the driver emit a new attempt at the current frontier.
-pub struct TransactWriter {
+pub(crate) struct TransactWriter {
     base: OperatorBase,
     store_op: std::sync::Arc<dyn TileOperator>,
     body_op: std::sync::Arc<dyn TileOperator>,
@@ -7233,7 +7247,7 @@ pub struct TransactWriter {
 
 impl TransactWriter {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub(crate) fn new(
         store_op: std::sync::Arc<dyn TileOperator>,
         body_op: std::sync::Arc<dyn TileOperator>,
         driver_op: std::sync::Arc<dyn TileOperator>,
@@ -8309,7 +8323,7 @@ mod tests {
             };
             assert!(matches!(
                 fixture.targets().run(rows, &mut observer).unwrap(),
-                Ended::Paused(_)
+                Ended::Paused
             ));
             fixture.assert_run_cleared();
             assert_eq!(progress(&fixture.store), observer.observed.unwrap());

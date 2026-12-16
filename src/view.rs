@@ -10,7 +10,7 @@ use std::ops::Range;
 /// A borrowed region of a column: stored values, one value repeated `len` times, or the stored
 /// values at `positions`, in that order.
 #[derive(Debug)]
-pub enum View<'a, T> {
+pub(crate) enum View<'a, T> {
     Slice(&'a [T]),
     Constant {
         value: &'a T,
@@ -32,12 +32,12 @@ impl<T> Copy for View<'_, T> {}
 
 impl<'a, T> View<'a, T> {
     /// Borrow `value` as a sequence of length `len`, without allocating copies.
-    pub fn repeated(value: &'a T, len: usize) -> Self {
+    pub(crate) fn repeated(value: &'a T, len: usize) -> Self {
         View::Constant { value, len }
     }
 
     /// The number of values.
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         match *self {
             View::Slice(values) => values.len(),
             View::Constant { len, .. } => len,
@@ -46,12 +46,12 @@ impl<'a, T> View<'a, T> {
     }
 
     /// Whether there are no values.
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     /// The value at `i`.
-    pub fn get(&self, i: usize) -> &'a T {
+    pub(crate) fn get(&self, i: usize) -> &'a T {
         match *self {
             View::Slice(values) => &values[i],
             View::Constant { value, len } => {
@@ -64,7 +64,7 @@ impl<'a, T> View<'a, T> {
 
     /// The values in order. The iterator's variant is the view's, fixed when it is made, so a
     /// loop over it takes the same branch at every value.
-    pub fn iter(self) -> Iter<'a, T> {
+    pub(crate) fn iter(self) -> Iter<'a, T> {
         match self {
             View::Slice(values) => Iter::Slice(values.iter()),
             View::Constant { value, len } => Iter::Constant(repeat_n(value, len)),
@@ -76,7 +76,7 @@ impl<'a, T> View<'a, T> {
     }
 
     /// The values in `range`.
-    pub fn range(self, range: Range<usize>) -> Self {
+    pub(crate) fn range(self, range: Range<usize>) -> Self {
         match self {
             View::Slice(values) => View::Slice(&values[range]),
             View::Constant { value, len } => {
@@ -95,7 +95,7 @@ impl<'a, T> View<'a, T> {
 
     /// The values at `positions`, in that order, without copying them, or `None` for a view that
     /// is already a selection: composing two selections would build a new list of positions.
-    pub fn select(self, positions: &'a [RowIndex]) -> Option<Self> {
+    pub(crate) fn select(self, positions: &'a [RowIndex]) -> Option<Self> {
         match self {
             View::Slice(values) => Some(View::Selected { values, positions }),
             View::Constant { value, len } => {
@@ -111,7 +111,7 @@ impl<'a, T> View<'a, T> {
 }
 
 /// The values of a [`View`], in order ([`View::iter`]).
-pub enum Iter<'a, T> {
+pub(crate) enum Iter<'a, T> {
     Slice(std::slice::Iter<'a, T>),
     Constant(RepeatN<&'a T>),
     Selected {

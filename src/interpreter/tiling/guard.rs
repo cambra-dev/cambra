@@ -17,7 +17,7 @@ use crate::interpreter::{CurryLevel, Extent, Predicate, Tiling, Value};
 /// Specifies a sub-region of interest within a [`Tile`](crate::interpreter::Tile), used for
 /// demand-driven computation and incremental release.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TileGuard {
+pub(crate) enum TileGuard {
     /// A value with no keys of its own, named under the paths that reach it. The predicate
     /// is `True` (under every path), `False` (under none), or `Qualified { enclosing, here:
     /// True }`: under the enclosing paths `enclosing` admits, the value being the one cell
@@ -99,7 +99,7 @@ impl TileGuard {
     }
 
     /// A keyless leaf named under every path, or under none.
-    pub fn leaf(whole: bool) -> Predicate {
+    pub(crate) fn leaf(whole: bool) -> Predicate {
         match whole {
             true => Predicate::True,
             false => Predicate::False,
@@ -172,7 +172,7 @@ impl TileGuard {
     /// Whether the guard covers `path`, with one key per collection level, outermost first.
     /// A record path is covered only when every field covers it; partial field release
     /// does not release the row. Use this when reclaiming state indexed by complete paths.
-    pub fn covers_path(&self, path: &[Value]) -> bool {
+    pub(crate) fn covers_path(&self, path: &[Value]) -> bool {
         self.covers_at(path, 0)
     }
 
@@ -211,7 +211,7 @@ impl TileGuard {
 
     /// Outermost keys covered in full after normalization, for reclaiming whole-key state.
     /// Excludes partial value regions; producers must still suppress released cells there.
-    pub fn whole_keys(&self) -> Predicate {
+    pub(crate) fn whole_keys(&self) -> Predicate {
         match TileGuard::flatten_or(vec![self.clone()]) {
             TileGuard::Function(FunctionGuard::Domain(pred)) => pred,
             TileGuard::Or(arms) => arms
@@ -234,7 +234,7 @@ impl TileGuard {
     ///
     /// What a reader of a row beneath its outermost keys reads again whole: every chain can be
     /// pulled at its outermost keys (`TileProducer::restates`).
-    pub fn touched_keys(&self) -> Predicate {
+    pub(crate) fn touched_keys(&self) -> Predicate {
         // The outermost keys `keys`, the keys of a level `depth` levels beneath the outermost,
         // reach: through the paths that qualify them, or all of them where a level names no path.
         fn outermost(keys: &Predicate, depth: usize) -> Predicate {
@@ -280,7 +280,7 @@ impl TileGuard {
 
     /// Whether any predicate constrains an enclosing path. `Tile::remove_guarded` uses this
     /// to avoid constructing paths when the guard can be evaluated against keys alone.
-    pub fn names_a_path(&self) -> bool {
+    pub(crate) fn names_a_path(&self) -> bool {
         match self {
             TileGuard::Function(FunctionGuard::Domain(pred)) => pred.qualifies(),
             TileGuard::Scalar(pred) | TileGuard::Aggregation(pred) => pred.qualifies(),
@@ -870,7 +870,7 @@ impl TileGuard {
         }
     }
 
-    pub fn intersect(&self, other: &TileGuard) -> TileGuard {
+    pub(crate) fn intersect(&self, other: &TileGuard) -> TileGuard {
         self.intersect_at(other, 0)
     }
 
@@ -905,7 +905,7 @@ impl TileGuard {
     /// Accumulate the regions of two guards for the same tiling.
     /// Panics on incompatible variants or different record field sets.
     /// Function regions that cannot combine into one arm remain a normalized `Or`.
-    pub fn union(&self, other: &TileGuard) -> TileGuard {
+    pub(crate) fn union(&self, other: &TileGuard) -> TileGuard {
         match (self, other) {
             (TileGuard::Scalar(p), TileGuard::Scalar(q)) => TileGuard::Scalar(p.union(q)),
             (TileGuard::Aggregation(p), TileGuard::Aggregation(q)) => {
@@ -954,7 +954,7 @@ impl TileGuard {
     /// last position, which a difference of nested guards leaves (`guard_minus`). Over a union's
     /// tags they are the keys under no tag of the union. A guard every arm of
     /// which is dropped is the empty guard. Any other guard is answered as it is.
-    pub fn closed_over(self, tiling: &Tiling) -> TileGuard {
+    pub(crate) fn closed_over(self, tiling: &Tiling) -> TileGuard {
         self.closed_over_tags(tiling)
             .closed_over_levels(tiling, false)
     }
@@ -1012,7 +1012,7 @@ impl TileGuard {
         }
     }
 
-    pub fn is_universal(&self) -> bool {
+    pub(crate) fn is_universal(&self) -> bool {
         match self {
             TileGuard::Scalar(pred) | TileGuard::Aggregation(pred) => pred.as_bool() == Some(true),
             TileGuard::Record(m) => m.values().all(TileGuard::is_universal),
@@ -1023,7 +1023,7 @@ impl TileGuard {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         match self {
             TileGuard::Scalar(pred) | TileGuard::Aggregation(pred) => pred.as_bool() == Some(false),
             // Record: empty only when every field guard is empty — i.e., there
@@ -1043,7 +1043,7 @@ impl TileGuard {
     /// dropping a partial guard would leave them free to re-emit the released
     /// region, since a producer records the guard either way. `context` names the
     /// producer in the panic message.
-    pub fn expect_universal_or_empty(&self, context: &str) -> bool {
+    pub(crate) fn expect_universal_or_empty(&self, context: &str) -> bool {
         if self.is_empty() {
             false
         } else if self.is_universal() {
@@ -1058,7 +1058,7 @@ impl TileGuard {
     /// narrower value has no tag for holds nothing of it, so the guard names it empty, as a
     /// [`VariantWrap`](crate::interpreter::tile_operators::VariantWrap) names its
     /// other arms. [`Self::narrowed_to`] is the inverse.
-    pub fn widened_to(self, tiling: &Tiling) -> TileGuard {
+    pub(crate) fn widened_to(self, tiling: &Tiling) -> TileGuard {
         match (self, tiling) {
             (TileGuard::Or(arms), _) => {
                 TileGuard::flatten_or(arms.into_iter().map(|g| g.widened_to(tiling)).collect())
@@ -1096,7 +1096,7 @@ impl TileGuard {
     /// This guard, over `tiling`'s width-supertype, restated over `tiling`: the inverse of
     /// [`Self::widened_to`]. A union arm `tiling` has no tag for holds nothing of a value of
     /// `tiling`, so dropping it loses nothing.
-    pub fn narrowed_to(self, tiling: &Tiling) -> TileGuard {
+    pub(crate) fn narrowed_to(self, tiling: &Tiling) -> TileGuard {
         match (self, tiling) {
             (TileGuard::Or(arms), _) => {
                 TileGuard::flatten_or(arms.into_iter().map(|g| g.narrowed_to(tiling)).collect())
@@ -1138,7 +1138,7 @@ impl TileGuard {
     /// it was derived from — e.g., a [`TileGuard::Scalar`] guard belongs to a
     /// [`Tiling::Scalar`] tiling.  Used to assert that a guard passed to
     /// [`crate::interpreter::tile_operators::TileProducer::release`] is well-formed.
-    pub fn check_from(&self, tiling: &Tiling) -> bool {
+    pub(crate) fn check_from(&self, tiling: &Tiling) -> bool {
         self.check_from_under(tiling, &[])
     }
 
@@ -1266,7 +1266,7 @@ fn names_no_key_of_its_level(
 /// A guard on a [`Tile::DataFunction`](crate::interpreter::Tile::DataFunction), naming which
 /// part of it is of interest: its own keys, or what those keys hold.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FunctionGuard {
+pub(crate) enum FunctionGuard {
     Domain(Predicate),
     Codomain(Box<TileGuard>),
 }
@@ -1274,14 +1274,14 @@ pub enum FunctionGuard {
 /// Inclusive prefix in nested-key order: whole keys before each component, including the final
 /// component's whole subtree. Each inner arm is qualified by its enclosing path.
 /// Panics on an empty path. Union keys require domains; use [`domain_prefix_over`].
-pub fn domain_prefix(path: Vec<Value>) -> TileGuard {
+pub(crate) fn domain_prefix(path: Vec<Value>) -> TileGuard {
     domain_prefix_over(path, &[])
 }
 
 /// [`domain_prefix`] over the domains of the levels the path runs through, outermost first,
 /// which a union key's prefix needs to name the tags before it ([`Predicate::at_or_below_in`]).
 /// A level with no domain given takes the bound its key alone spells.
-pub fn domain_prefix_over(path: Vec<Value>, levels: &[Extent]) -> TileGuard {
+pub(crate) fn domain_prefix_over(path: Vec<Value>, levels: &[Extent]) -> TileGuard {
     assert!(
         !path.is_empty(),
         "a path prefix names at least one key; an empty path is neither the empty guard \
@@ -1361,11 +1361,12 @@ fn require_level(pred: &Predicate, p: &Predicate, at: usize, own: usize) -> Pred
 }
 
 impl FunctionGuard {
-    pub fn intersect(&self, other: &FunctionGuard) -> FunctionGuard {
+    #[cfg(test)]
+    pub(crate) fn intersect(&self, other: &FunctionGuard) -> FunctionGuard {
         self.intersect_at(other, 0)
     }
 
-    /// [`intersect`](Self::intersect) at the level these guards sit at.
+    /// `intersect` at the level these guards sit at.
     fn intersect_at(&self, other: &FunctionGuard, level: usize) -> FunctionGuard {
         match (self, other) {
             (a, _b) | (_b, a) if a.is_empty() => a.clone(),
@@ -1386,7 +1387,7 @@ impl FunctionGuard {
 
     /// Combine equal shapes after handling empty/universal operands. Return `None` for a
     /// remaining domain/codomain pair; the caller must represent that union with `TileGuard::Or`.
-    pub fn union(&self, other: &FunctionGuard) -> Option<FunctionGuard> {
+    pub(crate) fn union(&self, other: &FunctionGuard) -> Option<FunctionGuard> {
         Some(match (self, other) {
             (a, b) | (b, a) if a.is_empty() => b.clone(),
             (a, _b) | (_b, a) if a.is_universal() => a.clone(),
@@ -1403,14 +1404,14 @@ impl FunctionGuard {
         })
     }
 
-    pub fn is_universal(&self) -> bool {
+    pub(crate) fn is_universal(&self) -> bool {
         match self {
             FunctionGuard::Domain(p) => p.as_bool() == Some(true),
             FunctionGuard::Codomain(g) => g.is_universal(),
         }
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         match self {
             FunctionGuard::Domain(p) => p.as_bool() == Some(false),
             FunctionGuard::Codomain(g) => g.is_empty(),

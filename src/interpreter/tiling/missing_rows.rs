@@ -12,44 +12,44 @@ use bit_set::BitSet;
 /// the field's goes through this type. A field with no entry holds a cell at every record row;
 /// the free functions here take `Option<&MissingRows>` for that reason.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct MissingRows(BitSet);
+pub(crate) struct MissingRows(BitSet);
 
 impl MissingRows {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
     /// Whether the field holds no cell at record row `row`.
-    pub fn contains(&self, row: usize) -> bool {
+    pub(crate) fn contains(&self, row: usize) -> bool {
         self.0.contains(row)
     }
 
     /// How many record rows the field holds no cell at.
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.0.len()
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
     /// The record rows the field holds no cell at, ascending.
-    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = usize> + '_ {
         self.0.iter()
     }
 
     /// Record that the field holds no cell at `row`. Returns whether it held one before.
-    pub fn insert(&mut self, row: usize) -> bool {
+    pub(crate) fn insert(&mut self, row: usize) -> bool {
         self.0.insert(row)
     }
 
     /// The field's own row holding its cell at record row `row`, or `None` where it holds none.
-    pub fn slot(&self, row: usize) -> Option<usize> {
+    pub(crate) fn slot(&self, row: usize) -> Option<usize> {
         (!self.contains(row)).then(|| row - self.iter().take_while(|&r| r < row).count())
     }
 
     /// For each of the record's `rows` rows, the field's own row holding its cell there.
-    pub fn positions(&self, rows: usize) -> Vec<Option<usize>> {
+    pub(crate) fn positions(&self, rows: usize) -> Vec<Option<usize>> {
         let mut next = 0;
         (0..rows)
             .map(|row| {
@@ -62,13 +62,13 @@ impl MissingRows {
     }
 
     /// The record rows a field holding `held` cells stands over.
-    pub fn record_rows(&self, held: usize) -> usize {
+    pub(crate) fn record_rows(&self, held: usize) -> usize {
         held + self.len()
     }
 
     /// Of `per_row`, which holds a value at each record row, the values at the rows the field
     /// holds cells at, in order: what the field holds at each of its own rows.
-    pub fn pack<T: Clone>(&self, per_row: &[T]) -> Vec<T> {
+    pub(crate) fn pack<T: Clone>(&self, per_row: &[T]) -> Vec<T> {
         per_row
             .iter()
             .enumerate()
@@ -92,12 +92,12 @@ impl Extend<usize> for MissingRows {
 
 /// The field's own row holding its cell at record row `row`. With no `missing`, every record
 /// row holds one.
-pub fn field_slot(missing: Option<&MissingRows>, row: usize) -> Option<usize> {
+pub(crate) fn field_slot(missing: Option<&MissingRows>, row: usize) -> Option<usize> {
     missing.map_or(Some(row), |missing| missing.slot(row))
 }
 
 /// [`MissingRows::pack`], borrowing `per_row` where the field holds a cell at every record row.
-pub fn pack<'p, T: Clone>(per_row: &'p [T], missing: Option<&MissingRows>) -> Cow<'p, [T]> {
+pub(crate) fn pack<'p, T: Clone>(per_row: &'p [T], missing: Option<&MissingRows>) -> Cow<'p, [T]> {
     match missing {
         None => Cow::Borrowed(per_row),
         Some(missing) => Cow::Owned(missing.pack(per_row)),
@@ -105,7 +105,7 @@ pub fn pack<'p, T: Clone>(per_row: &'p [T], missing: Option<&MissingRows>) -> Co
 }
 
 /// [`MissingRows::positions`] for a field that may have no entry.
-pub fn field_positions(missing: Option<&MissingRows>, rows: usize) -> Vec<Option<usize>> {
+pub(crate) fn field_positions(missing: Option<&MissingRows>, rows: usize) -> Vec<Option<usize>> {
     missing.map_or_else(
         || (0..rows).map(Some).collect(),
         |missing| missing.positions(rows),
@@ -113,7 +113,7 @@ pub fn field_positions(missing: Option<&MissingRows>, rows: usize) -> Vec<Option
 }
 
 /// [`MissingRows::record_rows`] for a field that may have no entry.
-pub fn field_record_rows(missing: Option<&MissingRows>, held: usize) -> usize {
+pub(crate) fn field_record_rows(missing: Option<&MissingRows>, held: usize) -> usize {
     missing.map_or(held, |missing| missing.record_rows(held))
 }
 

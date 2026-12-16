@@ -251,7 +251,7 @@ type StoreWriters = (
 ///
 /// `root_cells` holds the storage keys: the cells' binders, with each product cell replaced by
 /// its component keys (`product_cells::split`).
-pub fn run(expr: Expr, root_cells: &HashSet<Name>) -> Result<Expr, Located<String>> {
+pub(crate) fn run(expr: Expr, root_cells: &HashSet<Name>) -> Result<Expr, Located<String>> {
     let mut out = compile_blocks(expr, root_cells)?;
     // Every block is a commit site and every root cell a store's history, so
     // nothing runs a transaction, needs one, or reads or writes a root cell.
@@ -2378,7 +2378,7 @@ fn strip_node(
 /// or one a call inlined into a feed's value, a comprehension or a function value. [`strip`]
 /// keys a block by the loop whose `For` encloses it, and a lambda's body runs once per
 /// application of the lambda rather than once per position of that loop.
-pub fn refuse_valued_blocks_under_lambdas(expr: &Expr) -> Result<(), Located<String>> {
+pub(crate) fn refuse_valued_blocks_under_lambdas(expr: &Expr) -> Result<(), Located<String>> {
     fn walk(e: &Expr, under_lambda: bool) -> Result<(), Located<String>> {
         if under_lambda
             && let TypedExprNode::Let { bound_expr, .. } = &e.node
@@ -2408,7 +2408,7 @@ pub fn refuse_valued_blocks_under_lambdas(expr: &Expr) -> Result<(), Located<Str
 /// block reads what its loop's iterations compute, while the loop reads the values the store
 /// commits, and [`splice_stores`] places no store between the two. A block in statement position
 /// commits nothing the loop reads, so its store follows the loop.
-pub fn refuse_valued_blocks_reading_their_loop(
+pub(crate) fn refuse_valued_blocks_reading_their_loop(
     expr: &Expr,
     root_cells: &HashSet<Name>,
 ) -> Result<(), Located<String>> {
@@ -2492,7 +2492,7 @@ pub fn refuse_valued_blocks_reading_their_loop(
 /// decides, where the abort must undo them (`docs/chl-spec.md`, "Exceptions"). A block that only
 /// reads a root cell is a site, and its abort sends nothing as a writing
 /// transaction's does.
-pub fn refuse_uncompiled_aborting_blocks(
+pub(crate) fn refuse_uncompiled_aborting_blocks(
     expr: &Expr,
     root_cells: &HashSet<Name>,
 ) -> Result<(), Located<String>> {
@@ -2563,7 +2563,7 @@ fn refuse_uncompiled_aborting_blocks_in(
 /// nothing raised, and a block in a loop an exception escapes in the branch where no earlier
 /// iteration raised (`crate::ccl::exceptions`). A block that mentions no root cell
 /// is unwrapped where it stands, so the branch still gates it.
-pub fn refuse_conditional_sites(
+pub(crate) fn refuse_conditional_sites(
     expr: &Expr,
     root_cells: &HashSet<Name>,
 ) -> Result<(), Located<String>> {
@@ -3255,7 +3255,7 @@ fn prepend_effects(effects: Vec<Expr>, rest: Expr) -> Expr {
 /// *only alongside* a mutable variable write (the mixed loop), where it rides its own
 /// domain. Mutability is a type, so this cannot be caught at lowering; it is
 /// caught here, on the inlined, typed tree.
-pub fn check_no_induction_only_transactions(
+pub(crate) fn check_no_induction_only_transactions(
     expr: &Expr,
     root_cells: &HashSet<Name>,
 ) -> Result<(), Located<String>> {
@@ -3297,7 +3297,7 @@ pub fn check_no_induction_only_transactions(
 /// **silently dropped** from the decision record — the worst failure for a DB
 /// substrate, and one a `debug_assert` alone would let through in release. Catch
 /// it here as a user-facing error before the phase runs.
-pub fn check_no_guarded_induction_write_in_txn(
+pub(crate) fn check_no_guarded_induction_write_in_txn(
     expr: &Expr,
     root_cells: &HashSet<Name>,
 ) -> Result<(), Located<String>> {
@@ -3341,7 +3341,7 @@ pub fn check_no_guarded_induction_write_in_txn(
 /// value (`cnt := cnt + 1`) stands where the write stands, and the lift preserves
 /// the relative order of the writes it moves. A binding made after the write it
 /// reads is already on the far side of it.
-pub fn check_no_induction_write_reading_past_a_write(
+pub(crate) fn check_no_induction_write_reading_past_a_write(
     expr: &Expr,
     root_cells: &HashSet<Name>,
 ) -> Result<(), Located<String>> {
@@ -3498,7 +3498,7 @@ fn collect_write_targets(expr: &Expr, out: &mut HashSet<Name>) {
 /// write once inlined. It also needs source order, which the
 /// continuation spine here supplies ([`Expr::walk_children`] visits `bound_expr` before `body`
 /// for every spine node) and lowering's right-to-left statement chain is not.
-pub fn check_await_final_linearity(expr: &Expr) -> Result<(), Located<String>> {
+pub(crate) fn check_await_final_linearity(expr: &Expr) -> Result<(), Located<String>> {
     /// A mention of `var` at `at`, after its await.
     fn used_up(var: &Name, at: &Expr) -> Located<String> {
         Located::new(

@@ -29,7 +29,7 @@ type FunctionHead = (KindPin, Option<usize>);
 /// monomorphization specialization: its two directed reads, kept apart (see the
 /// module docs for why merging them is wrong).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SpecKey {
+pub(crate) struct SpecKey {
     /// The stamping view — a domain resolved from the definition's demands.
     positive: KeyView,
     /// The clone's view — a domain resolved from the argument that flowed in.
@@ -491,7 +491,7 @@ struct KeyCtx {
 /// the use's pin will see — i.e. *before* the pin, matching every other use's
 /// key, so that both sides of a memo comparison are computed by one procedure at
 /// one point in the pin's lifecycle.
-pub fn spec_key(solver: &mut Solver, ty: &Type) -> SpecKey {
+pub(crate) fn spec_key(solver: &mut Solver, ty: &Type) -> SpecKey {
     let mut ctx = KeyCtx {
         walk: ComponentWalk::new(COMPONENT_ROUNDS),
         #[cfg(debug_assertions)]
@@ -699,7 +699,7 @@ fn key_go(
         // uses discharging different arguments *should* key apart.
         Type::Refinement(inner, refinements) => {
             let mut k = key_go(solver, inner, pol, subst_acc, ctx);
-            for r in refinements {
+            for r in refinements.iter() {
                 let r = subst_acc.force_refinement(solver, r);
                 // Closed against the walk's enclosing binders, as in `compact_go`:
                 // the key stores the index-spelled refinement, so α-variant

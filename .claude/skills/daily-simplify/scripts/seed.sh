@@ -157,7 +157,7 @@ if (( CLIPPY )); then
   cp clippy.toml "${CONF}/clippy.toml"
   printf '\ncognitive-complexity-threshold = 15\ntoo-many-lines-threshold = 120\n' >> "${CONF}/clippy.toml"
   LINTS=(cognitive_complexity too_many_lines match_same_arms redundant_clone unnecessary_wraps
-         needless_pass_by_value unused_self redundant_pub_crate needless_collect
+         needless_pass_by_value unused_self needless_collect
          option_if_let_else manual_let_else if_same_then_else branches_sharing_code)
   FLAGS=()
   for l in "${LINTS[@]}"; do FLAGS+=(-W "clippy::${l}"); done

@@ -153,7 +153,7 @@ pub enum CoalesceError {
 /// The position a [`CoalesceError`] failed at, as what identifies its defect: the inference
 /// variables merged there and where its concrete contributions were born.
 #[derive(Debug, Clone)]
-pub struct FailedPosition {
+pub(crate) struct FailedPosition {
     pub vars: Vec<InferVarId>,
     pub origins: super::compact::ContributionOrigins,
 }
@@ -169,7 +169,7 @@ impl FailedPosition {
 
 impl CoalesceError {
     /// The position the error failed at, for an error raised at one.
-    pub fn position(&self) -> Option<&FailedPosition> {
+    pub(crate) fn position(&self) -> Option<&FailedPosition> {
         match self {
             CoalesceError::IncompatibleBounds { position, .. }
             | CoalesceError::TupleWidthConflict { position, .. }
@@ -184,8 +184,9 @@ impl CoalesceError {
 /// Distinguishes a partial tuple (Index keys) from a partial record
 /// (Name keys) for [`CoalesceError::UnresolvedPartial`] diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PartialKind {
+pub(crate) enum PartialKind {
     /// Index-keyed; would coalesce to `Type::Tuple` if dense and closed.
+    #[expect(dead_code, reason = "coalescing reports no partial tuple yet")]
     Tuple,
     /// Name-keyed; would coalesce to `Type::Record` if closed.
     Record,
@@ -230,7 +231,7 @@ pub enum PartialKind {
 ///
 /// Read off the compacted term before simplification, which removes a variable that
 /// occurs at one polarity only, as the outer one at a join does.
-pub fn refuse_param_joined_with_outer_variable(
+pub(crate) fn refuse_param_joined_with_outer_variable(
     solver: &mut Solver,
     graph: &CompactGraph,
 ) -> Result<(), CoalesceError> {
@@ -261,7 +262,7 @@ pub fn refuse_param_joined_with_outer_variable(
             go(solver, &history.value, polarity)?;
             go(solver, &history.domain, polarity)?;
         }
-        for (decl, args) in &ct.nominal {
+        for (decl, args) in ct.nominal.iter() {
             for (arg, v) in args.iter().zip(decl.sided_variances()) {
                 go(solver, arg, v.polarity(polarity))?;
             }
@@ -477,7 +478,10 @@ fn relate_params_by_bounds(
 /// A successful lookup returns that variable, including its bounds and scope. Otherwise
 /// the position gets a fresh unresolved inference variable. Retained variables still reach
 /// their original bound graphs; materialization does not detach a polymorphic scheme.
-pub fn coalesce_compact(solver: &mut Solver, graph: &CompactGraph) -> Result<Type, CoalesceError> {
+pub(crate) fn coalesce_compact(
+    solver: &mut Solver,
+    graph: &CompactGraph,
+) -> Result<Type, CoalesceError> {
     if !graph.rec_vars.is_empty() {
         return Err(CoalesceError::RecursiveType {
             details: format!("{} recursive variable(s) in graph", graph.rec_vars.len()),
@@ -588,7 +592,7 @@ fn coalesce_type_kind(
     }
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
+#[cfg(feature = "test-helpers")]
 pub fn coalesce_witness_kind(
     solver: &mut Solver,
     kind: &super::compact::CompactTypeKind,
@@ -957,7 +961,7 @@ fn coalesce_compact_go(
     // Each declaration is one shape, so two at one position fall to the conflict below. A
     // bipolar argument's two sides are coalesced at their own polarities and joined back
     // into one argument (`nominal::split`).
-    for (decl, args) in &ct.nominal {
+    for (decl, args) in ct.nominal.iter() {
         let mut sides = args.iter().zip(decl.sided_variances());
         let mut slots = Vec::with_capacity(decl.params().len());
         for v in &decl.body().variances {

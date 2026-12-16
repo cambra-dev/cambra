@@ -7,7 +7,7 @@ use crate::interpreter::{ColumnValue, Extent, Tile, Tiling};
 
 /// Types of aggregations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum AggregateKind {
+pub(crate) enum AggregateKind {
     Sum,
     Max,
     Min,
@@ -44,7 +44,7 @@ impl AggregateKind {
     ///
     /// A fault today stops the process, which is a gap in the engine rather than in this
     /// law (`src/ccl/design/collections.md`, "A duplicate key is a process fault today").
-    pub fn is_partial(&self) -> bool {
+    pub(crate) fn is_partial(&self) -> bool {
         match self {
             AggregateKind::Sum | AggregateKind::Max | AggregateKind::Min | AggregateKind::Drain => {
                 false
@@ -59,14 +59,14 @@ impl AggregateKind {
     /// `Sole` yields **an element of the group**, so a collection-valued element keeps its
     /// levels rather than collapsing to a boxed cell. Every other fold reduces to a value,
     /// so it leaves a scalar.
-    pub fn output_tiling(&self, input: &Tiling) -> Option<Tiling> {
+    pub(crate) fn output_tiling(&self, input: &Tiling) -> Option<Tiling> {
         match self {
             AggregateKind::Sole => Some(input.clone()),
             _ => self.output_extent(&input.extent()).map(Tiling::cells),
         }
     }
 
-    pub fn output_extent(&self, input_extent: &Extent) -> Option<Extent> {
+    pub(crate) fn output_extent(&self, input_extent: &Extent) -> Option<Extent> {
         match (self, input_extent) {
             (AggregateKind::Sum, Extent::Base(BaseType::Int)) => Some(Extent::Base(BaseType::Int)),
             (AggregateKind::Max, Extent::Base(b)) => Some(Extent::Base(b.clone())),
@@ -94,7 +94,7 @@ impl AggregateKind {
     ///
     /// Used to seed the [`Tile::Aggregation`](crate::interpreter::tiling::Tile::Aggregation)
     /// accumulator before the first batch of values arrives.
-    pub fn initial_accumulator(&self, accumulator: &Tiling) -> Tile {
+    pub(crate) fn initial_accumulator(&self, accumulator: &Tiling) -> Tile {
         let seed = self.seed(accumulator);
         // **Presence is in-band exactly when the fold has an identity at the element type.**
         // Such an aggregate seeds it, so its accumulator is a column of one; a partial one has
@@ -183,7 +183,13 @@ impl AggregateKind {
     ///
     /// Both are tiles because a fold may yield an element rather than reduce to a value:
     /// `Sole`'s accumulator carries whatever shape the element has, levels included.
-    pub fn accumulate(&self, accumulator: &mut Tile, values: &Tile, start: usize, end: usize) {
+    pub(crate) fn accumulate(
+        &self,
+        accumulator: &mut Tile,
+        values: &Tile,
+        start: usize,
+        end: usize,
+    ) {
         // `Sole` selects rather than reduces, so it is stated over tiles; every other fold
         // reduces a column and is stated over columns.
         if let AggregateKind::Sole = self {
@@ -303,14 +309,14 @@ impl AggregateKind {
     /// stands before its first element. Interim, until `max` and `min` return `Option(T)`
     /// (`docs/chl-spec.md`, "7.1 Aggregates"). A partial fold's empty accumulator is a value,
     /// its identity.
-    pub fn awaits_first_element(&self, accumulator: &Tile) -> bool {
+    pub(crate) fn awaits_first_element(&self, accumulator: &Tile) -> bool {
         !self.is_partial() && accumulator.rows() == 0
     }
 
     /// Stop at the fold of a complete, empty collection where the fold has no identity, which
     /// has no value: an extreme, or `sole`. Interim, as `//` by zero stops: `max` and `min` are
     /// to return `Option::none` there (`docs/chl-spec.md`, "7.1 Aggregates").
-    pub fn no_value_of_nothing(&self) -> ! {
+    pub(crate) fn no_value_of_nothing(&self) -> ! {
         let name = match self {
             AggregateKind::Max => "max",
             AggregateKind::Min => "min",
@@ -322,7 +328,7 @@ impl AggregateKind {
 
     /// Convert accumulator state into output state.
     /// Currently, we only have aggregates where the extracted state is equal to the accumulators.
-    pub fn extract(&self, accumulator: Tile) -> Tile {
+    pub(crate) fn extract(&self, accumulator: Tile) -> Tile {
         // `Sole` yields the element it held, whatever shape that is.
         if let AggregateKind::Sole = self {
             return accumulator;

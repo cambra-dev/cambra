@@ -75,7 +75,7 @@ pub(crate) use primitives;
 /// A base type a primitive's implementation reads or answers, one of the base types a column
 /// holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ScalarType {
+pub(crate) enum ScalarType {
     Int,
     Bool,
     String,
@@ -83,7 +83,7 @@ pub enum ScalarType {
 
 /// The type a primitive's implementation answers: a base type, or std's `Option` of one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ResultType {
+pub(crate) enum ResultType {
     Base(ScalarType),
     Option(ScalarType),
 }
@@ -92,7 +92,7 @@ pub enum ResultType {
 /// declaration writes them, and the type it answers. The declaration states the primitive's type,
 /// and lowering checks it against this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Signature {
+pub(crate) struct Signature {
     pub params: &'static [ScalarType],
     pub result: ResultType,
 }
@@ -146,22 +146,22 @@ macro_rules! define_primitives {
     ($($variant:ident, $module:literal, $name:literal, $func:ident($($arg:ident: $ty:ident),*) -> $kind:ident($result:ident);)*) => {
         /// A pure function the compiler supplies to a std declaration.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-        pub enum Primitive {
+        pub(crate) enum Primitive {
             $(#[doc = concat!($module, "::", $name)]
             $variant,)*
         }
 
         impl Primitive {
             /// Every primitive.
-            pub const ALL: &'static [Self] = &[$(Self::$variant,)*];
+            pub(crate) const ALL: &'static [Self] = &[$(Self::$variant,)*];
 
             /// The module and name of the declaration.
-            pub fn declared_at(self) -> (&'static str, &'static str) {
+            pub(crate) fn declared_at(self) -> (&'static str, &'static str) {
                 match self { $(Self::$variant => ($module, $name),)* }
             }
 
             /// The types the implementation reads and answers.
-            pub fn signature(self) -> Signature {
+            pub(crate) fn signature(self) -> Signature {
                 match self {
                     $(Self::$variant => Signature {
                         params: &[$(ScalarType::$ty,)*],
@@ -197,7 +197,7 @@ primitives!(define_primitives);
 
 impl Primitive {
     /// The primitive supplied by a std declaration.
-    pub fn supplied_by(module: &str, name: &str) -> Option<Self> {
+    pub(crate) fn supplied_by(module: &str, name: &str) -> Option<Self> {
         Self::ALL
             .iter()
             .copied()
@@ -205,14 +205,14 @@ impl Primitive {
     }
 
     /// The qualified spelling of a call.
-    pub fn spelling(self) -> String {
+    pub(crate) fn spelling(self) -> String {
         let (module, name) = self.declared_at();
         let last = module.rsplit("::").next().unwrap_or(module);
         format!("{last}::{name}")
     }
 
     /// Number of parameters.
-    pub fn arity(self) -> usize {
+    pub(crate) fn arity(self) -> usize {
         self.signature().params.len()
     }
 
@@ -239,7 +239,7 @@ impl Primitive {
 }
 
 /// What each primitive computes on one row's values, one function per [`Primitive`].
-pub mod row {
+pub(crate) mod row {
     use smol_str::{SmolStr, format_smolstr};
 
     use crate::int::Int;
@@ -247,51 +247,51 @@ pub mod row {
     /// The number of characters in `s`, each a Unicode scalar value. A string's length never
     /// exceeds `isize::MAX` bytes, and each character takes at least one, so the count fits an
     /// `i64`.
-    pub fn len(s: &str) -> i64 {
+    pub(crate) fn len(s: &str) -> i64 {
         i64::try_from(s.chars().count()).expect("a string holds at most isize::MAX characters")
     }
 
     /// `n` in decimal, with a leading `-` when it is negative.
-    pub fn from_int(n: &Int) -> SmolStr {
+    pub(crate) fn from_int(n: &Int) -> SmolStr {
         format_smolstr!("{n}")
     }
 
     /// The full Unicode lowercase mapping of `s`, including contextual mappings.
-    pub fn to_lower(s: &str) -> SmolStr {
+    pub(crate) fn to_lower(s: &str) -> SmolStr {
         SmolStr::from(s.to_lowercase())
     }
 
     /// `s` with each character mapped to its Unicode uppercase.
-    pub fn to_upper(s: &str) -> SmolStr {
+    pub(crate) fn to_upper(s: &str) -> SmolStr {
         SmolStr::from(s.to_uppercase())
     }
 
     /// `s` with each character replaced by its full Unicode case folding, as Python's
     /// `s.casefold()`: `"Straße"` folds to `"strasse"`. Folding is for comparing strings without
     /// case, not for display.
-    pub fn casefold(s: &str) -> SmolStr {
+    pub(crate) fn casefold(s: &str) -> SmolStr {
         SmolStr::from(unicase::UniCase::unicode(s).to_folded_case())
     }
 
     /// `s` without the whitespace ([`is_whitespace`]) at either end.
-    pub fn trim(s: &str) -> SmolStr {
+    pub(crate) fn trim(s: &str) -> SmolStr {
         SmolStr::from(s.trim_matches(is_whitespace))
     }
 
     /// `s` without the whitespace ([`is_whitespace`]) at its start.
-    pub fn trim_start(s: &str) -> SmolStr {
+    pub(crate) fn trim_start(s: &str) -> SmolStr {
         SmolStr::from(s.trim_start_matches(is_whitespace))
     }
 
     /// `s` without the whitespace ([`is_whitespace`]) at its end.
-    pub fn trim_end(s: &str) -> SmolStr {
+    pub(crate) fn trim_end(s: &str) -> SmolStr {
         SmolStr::from(s.trim_end_matches(is_whitespace))
     }
 
     /// Whether `s` holds at least one character and each is an ASCII digit, `0` through `9`: the
     /// digits [`parse_int`] reads. Python's `str.isdigit` also accepts the digits of other
     /// scripts and superscripts, such as `٣` and `²`.
-    pub fn is_digit(s: &str) -> bool {
+    pub(crate) fn is_digit(s: &str) -> bool {
         !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
     }
 
@@ -299,20 +299,20 @@ pub mod row {
     /// Python's `str.isalpha` accepts letters only, Unicode's categories `Lu`, `Ll`, `Lt`, `Lm`
     /// and `Lo`, so it rejects the letter numbers, such as `Ⅻ`, and the marks, such as U+093E,
     /// that `Alphabetic` also holds.
-    pub fn is_alpha(s: &str) -> bool {
+    pub(crate) fn is_alpha(s: &str) -> bool {
         !s.is_empty() && s.chars().all(char::is_alphabetic)
     }
 
     /// Whether `s` holds at least one character and each is whitespace ([`is_whitespace`]), as
     /// Python's `str.isspace` answers.
-    pub fn is_space(s: &str) -> bool {
+    pub(crate) fn is_space(s: &str) -> bool {
         !s.is_empty() && s.chars().all(is_whitespace)
     }
 
     /// Whether `s` holds at least one character and each is a letter, as [`is_alpha`] reads one,
     /// or a digit, as [`is_digit`] reads one. Python's `str.isalnum` also accepts the digits of
     /// other scripts and numerals such as `½`.
-    pub fn is_alnum(s: &str) -> bool {
+    pub(crate) fn is_alnum(s: &str) -> bool {
         !s.is_empty() && s.chars().all(|c| c.is_alphabetic() || c.is_ascii_digit())
     }
 
@@ -320,13 +320,13 @@ pub mod row {
     /// Python's `str.isupper` answers. Uppercase and lowercase are Unicode's `Uppercase` and
     /// `Lowercase` properties, and a character with neither and no titlecase, such as a digit, is
     /// ignored: `is_upper("ABC1")` holds.
-    pub fn is_upper(s: &str) -> bool {
+    pub(crate) fn is_upper(s: &str) -> bool {
         cased_as(s, char::is_uppercase, char::is_lowercase)
     }
 
     /// Whether `s` holds at least one lowercase character and no uppercase or titlecase one, as
     /// Python's `str.islower` answers, reading cases as [`is_upper`] does.
-    pub fn is_lower(s: &str) -> bool {
+    pub(crate) fn is_lower(s: &str) -> bool {
         cased_as(s, char::is_lowercase, char::is_uppercase)
     }
 
@@ -362,21 +362,21 @@ pub mod row {
     }
 
     /// Whether `part` occurs in `s`.
-    pub fn contains(s: &str, part: &str) -> bool {
+    pub(crate) fn contains(s: &str, part: &str) -> bool {
         s.contains(part)
     }
 
     /// The position, in characters, of the first occurrence of `part` in `s`, as Python's
     /// `s.find(part)` answers it; `None` where `part` does not occur. The empty string occurs at
     /// position `0`.
-    pub fn find(s: &str, part: &str) -> Option<i64> {
+    pub(crate) fn find(s: &str, part: &str) -> Option<i64> {
         s.find(part).map(|byte| len(&s[..byte]))
     }
 
     /// The position, in characters, of the last occurrence of `part` in `s`, as Python's
     /// `s.rfind(part)` answers it; `None` where `part` does not occur. The empty string's last
     /// occurrence is at the end, position [`len`]`(s)`.
-    pub fn rfind(s: &str, part: &str) -> Option<i64> {
+    pub(crate) fn rfind(s: &str, part: &str) -> Option<i64> {
         s.rfind(part).map(|byte| len(&s[..byte]))
     }
 
@@ -384,23 +384,23 @@ pub mod row {
     /// [`replace`] finds them. The empty string occurs before each character and at the end, so
     /// it occurs one more time than `s` has characters. That count fits an `i64`, as [`len`]'s
     /// does.
-    pub fn count(s: &str, part: &str) -> i64 {
+    pub(crate) fn count(s: &str, part: &str) -> i64 {
         i64::try_from(s.matches(part).count()).expect("a string holds fewer than i64::MAX matches")
     }
 
     /// Whether `s` begins with `prefix`.
-    pub fn starts_with(s: &str, prefix: &str) -> bool {
+    pub(crate) fn starts_with(s: &str, prefix: &str) -> bool {
         s.starts_with(prefix)
     }
 
     /// Whether `s` ends with `suffix`.
-    pub fn ends_with(s: &str, suffix: &str) -> bool {
+    pub(crate) fn ends_with(s: &str, suffix: &str) -> bool {
         s.ends_with(suffix)
     }
 
     /// `s` with each occurrence of `part` replaced by `replacement`, the occurrences found left to
     /// right without overlap.
-    pub fn replace(s: &str, part: &str, replacement: &str) -> SmolStr {
+    pub(crate) fn replace(s: &str, part: &str, replacement: &str) -> SmolStr {
         SmolStr::from(s.replace(part, replacement))
     }
 
@@ -410,7 +410,7 @@ pub mod row {
     ///
     /// Where the result would take more than `isize::MAX` bytes, the most a string holds. A
     /// smaller result that memory cannot hold fails as any other allocation does.
-    pub fn repeat(s: &str, n: &Int) -> SmolStr {
+    pub(crate) fn repeat(s: &str, n: &Int) -> SmolStr {
         let count = repeat_count(s, n).unwrap_or_else(|| {
             panic!(
                 "`string::repeat` of {} bytes {n} times exceeds the largest string, isize::MAX bytes",
@@ -431,7 +431,7 @@ pub mod row {
 
     /// The Unicode scalar value of `s`'s one character, as Python's `ord(s)` answers it; `None`
     /// where `s` holds no character or more than one.
-    pub fn code_point(s: &str) -> Option<i64> {
+    pub(crate) fn code_point(s: &str) -> Option<i64> {
         let mut chars = s.chars();
         match (chars.next(), chars.next()) {
             (Some(c), None) => Some(i64::from(u32::from(c))),
@@ -443,7 +443,7 @@ pub mod row {
     /// `None` where `n` is no Unicode scalar value: negative, above U+10FFFF, or a surrogate,
     /// U+D800 through U+DFFF. Python's `chr` answers a surrogate too, but a string here holds
     /// scalar values only.
-    pub fn from_code_point(n: &Int) -> Option<SmolStr> {
+    pub(crate) fn from_code_point(n: &Int) -> Option<SmolStr> {
         let c = char::from_u32(u32::try_from(n.to_u64()?).ok()?)?;
         Some(SmolStr::new(c.encode_utf8(&mut [0; 4])))
     }
@@ -451,7 +451,7 @@ pub mod row {
     /// Whether `c` is whitespace: a character with Unicode's `White_Space` property, or one of
     /// the controls U+001C through U+001F (the file, group, record and unit separators). These
     /// are the characters Python's `str.isspace` accepts.
-    pub fn is_whitespace(c: char) -> bool {
+    pub(crate) fn is_whitespace(c: char) -> bool {
         c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
     }
 
@@ -462,7 +462,7 @@ pub mod row {
     /// One difference from Python: `int` rejects U+001C through U+001F around the digits,
     /// although `str.isspace` accepts them. This skips every character [`is_whitespace`] accepts,
     /// as [`trim`] removes them.
-    pub fn parse_int(s: &str) -> Option<Int> {
+    pub(crate) fn parse_int(s: &str) -> Option<Int> {
         let s = s.trim_matches(is_whitespace);
         let (sign, digits) = match s.strip_prefix('-') {
             Some(digits) => ("-", digits),
@@ -481,7 +481,7 @@ pub mod row {
     /// `s[start:end]` takes them. A negative position counts back from the end, so `-1` is the
     /// last character. Each position is then clamped to `0` through the number of characters,
     /// and the result is empty where `end` is at or before `start`.
-    pub fn slice(s: &str, start: &Int, end: &Int) -> SmolStr {
+    pub(crate) fn slice(s: &str, start: &Int, end: &Int) -> SmolStr {
         let len = len(s);
         // A negative `position` plus a non-negative `len` cannot overflow.
         let index = |position: i64| {
@@ -501,7 +501,7 @@ pub mod row {
 
     /// The base64 encoding of `s`'s UTF-8 bytes, with the standard alphabet and `=` padding
     /// (RFC 4648, section 4), as Python's `base64.b64encode(s.encode())` answers it.
-    pub fn base64_encode(s: &str) -> SmolStr {
+    pub(crate) fn base64_encode(s: &str) -> SmolStr {
         use base64::Engine as _;
         SmolStr::from(base64::engine::general_purpose::STANDARD.encode(s))
     }
@@ -512,7 +512,7 @@ pub mod row {
     /// the last byte must be zero. Python's `base64.b64decode(s, validate=True)` also accepts
     /// nonzero bits there, and without `validate=True` it also skips characters outside the
     /// alphabet, such as line breaks, and each `=` that is not the final padding.
-    pub fn base64_decode(s: &str) -> Option<SmolStr> {
+    pub(crate) fn base64_decode(s: &str) -> Option<SmolStr> {
         use base64::Engine as _;
         let bytes = base64::engine::general_purpose::STANDARD.decode(s).ok()?;
         String::from_utf8(bytes).ok().map(SmolStr::from)
@@ -529,7 +529,7 @@ pub mod row {
     /// `s` with each UTF-8 byte outside RFC 3986's unreserved characters written as `%` and two
     /// uppercase hexadecimal digits, as Python's `urllib.parse.quote(s, safe="")` answers it. The
     /// result is one URL component: `/`, `?`, `&`, `=` and `+` are encoded too.
-    pub fn url_encode(s: &str) -> SmolStr {
+    pub(crate) fn url_encode(s: &str) -> SmolStr {
         SmolStr::from(percent_encoding::utf8_percent_encode(s, URL_UNRESERVED).to_string())
     }
 
@@ -537,7 +537,7 @@ pub mod row {
     /// where the resulting bytes are not UTF-8. A `%` that two hexadecimal digits do not follow
     /// stays as it is, and so does `+`, as in Python's `urllib.parse.unquote(s, errors="strict")`.
     /// Python's default `unquote(s)` replaces bytes that are not UTF-8 with U+FFFD instead.
-    pub fn url_decode(s: &str) -> Option<SmolStr> {
+    pub(crate) fn url_decode(s: &str) -> Option<SmolStr> {
         let decoded = percent_encoding::percent_decode_str(s).decode_utf8().ok()?;
         Some(SmolStr::from(decoded.as_ref()))
     }
@@ -546,7 +546,7 @@ pub mod row {
     /// Python's `html.escape(s)` answers it: `&amp;`, `&lt;`, `&gt;`, `&quot;` and `&#x27;`. The
     /// result stands for `s` in the text of any element except `script` and `style`, and in a
     /// quoted attribute value that holds text, such as `title` or `alt`.
-    pub fn html_escape(s: &str) -> SmolStr {
+    pub(crate) fn html_escape(s: &str) -> SmolStr {
         let mut escaped = String::with_capacity(s.len());
         for c in s.chars() {
             match c {
@@ -565,7 +565,7 @@ pub mod row {
     /// `json.dumps(s, ensure_ascii=False)` answers it. `"` and `\` are escaped with `\`, the
     /// controls U+0000 through U+001F as `\b`, `\f`, `\n`, `\r`, `\t` or `\u00` and two
     /// lowercase hexadecimal digits, and every other character stands as itself.
-    pub fn json_quote(s: &str) -> SmolStr {
+    pub(crate) fn json_quote(s: &str) -> SmolStr {
         SmolStr::from(serde_json::to_string(s).expect("a string serializes as JSON"))
     }
 
@@ -576,7 +576,7 @@ pub mod row {
     /// stay as they are. Python's `urllib.parse.urlsplit(target).path` also takes `#` to begin a
     /// fragment, which no request target holds, and reads a target beginning with `//` as an
     /// authority, where a request target's path may begin with an empty segment.
-    pub fn path(target: &str) -> &str {
+    pub(crate) fn path(target: &str) -> &str {
         let before_query = target.split('?').next().unwrap_or_default();
         match before_query.split_once("://") {
             Some((scheme, rest)) if !scheme.contains('/') => {
@@ -594,7 +594,7 @@ pub mod row {
     /// `=` has the empty value. Names and values are decoded as [`url_decode`] decodes after the
     /// `+`s are read, so a name that is not UTF-8 names no field. Python's `parse_qsl` replaces
     /// bytes that are not UTF-8 with U+FFFD instead.
-    pub fn form_field(form: &str, name: &str) -> Option<SmolStr> {
+    pub(crate) fn form_field(form: &str, name: &str) -> Option<SmolStr> {
         let decode = |part: &str| url_decode(&part.replace('+', " "));
         let (_, value) = form
             .split('&')
@@ -605,13 +605,13 @@ pub mod row {
     }
 
     /// The request path as a string value.
-    pub fn path_owned(target: &str) -> SmolStr {
+    pub(crate) fn path_owned(target: &str) -> SmolStr {
         SmolStr::from(path(target))
     }
 
     /// The SHA-256 digest of `s`'s UTF-8 bytes (FIPS 180-4) in lowercase hexadecimal, as Python's
     /// `hashlib.sha256(s.encode()).hexdigest()` answers it.
-    pub fn sha256_hex(s: &str) -> SmolStr {
+    pub(crate) fn sha256_hex(s: &str) -> SmolStr {
         use sha2::Digest as _;
         lower_hex(&sha2::Sha256::digest(s.as_bytes()))
     }
@@ -632,14 +632,14 @@ pub mod row {
 
     /// The HMAC key of `s`'s UTF-8 bytes, as the lowercase hexadecimal of the key's bytes, which
     /// is how an `std::hash::HmacKey` holds a key: the bytes of a key need not be UTF-8.
-    pub fn hmac_key_utf8(s: &str) -> SmolStr {
+    pub(crate) fn hmac_key_utf8(s: &str) -> SmolStr {
         lower_hex(s.as_bytes())
     }
 
     /// The HMAC key whose bytes `s` encodes in base64 (as [`base64_encode`] writes it, so
     /// `base64_decode`'s strictness applies), as the lowercase hexadecimal of those bytes; `None`
     /// where `s` is not such an encoding. Unlike [`base64_decode`], the bytes need not be UTF-8.
-    pub fn hmac_key_from_base64(s: &str) -> Option<SmolStr> {
+    pub(crate) fn hmac_key_from_base64(s: &str) -> Option<SmolStr> {
         use base64::Engine as _;
         let bytes = base64::engine::general_purpose::STANDARD.decode(s).ok()?;
         Some(lower_hex(&bytes))
@@ -652,7 +652,7 @@ pub mod row {
     ///
     /// An `std::hash::HmacKey` holds only hexadecimal text, so a key that is not hexadecimal
     /// is unreachable from a program; it reads as the empty key.
-    pub fn hmac_sha256(key: &str, message: &str) -> SmolStr {
+    pub(crate) fn hmac_sha256(key: &str, message: &str) -> SmolStr {
         lower_hex(&hmac_tag(key, message).into_bytes())
     }
 
@@ -678,20 +678,20 @@ pub mod row {
     /// Whether `tag`, the lowercase hexadecimal of 32 bytes an `std::hash::HmacSha256` holds, is
     /// the HMAC-SHA-256 of `message` under `key` ([`hmac_sha256`]). A `tag` that is not
     /// hexadecimal is unreachable from a program, and verifies nothing.
-    pub fn hmac_verify(key: &str, message: &str, tag: &str) -> bool {
+    pub(crate) fn hmac_verify(key: &str, message: &str, tag: &str) -> bool {
         hex_bytes(tag).is_some_and(|tag| verifies(key, message, &tag))
     }
 
     /// Whether `tag`, a received tag written as 64 hexadecimal digits of either case, is the
     /// HMAC-SHA-256 of `message` under `key`; `false` for any other text.
-    pub fn hmac_verify_hex(key: &str, message: &str, tag: &str) -> bool {
+    pub(crate) fn hmac_verify_hex(key: &str, message: &str, tag: &str) -> bool {
         hex_bytes(tag).is_some_and(|tag| verifies(key, message, &tag))
     }
 
     /// Whether `tag`, a received tag written as the base64 of its 32 bytes (as
     /// [`base64_encode`] writes it), is the HMAC-SHA-256 of `message` under `key`; `false` for
     /// any other text.
-    pub fn hmac_verify_base64(key: &str, message: &str, tag: &str) -> bool {
+    pub(crate) fn hmac_verify_base64(key: &str, message: &str, tag: &str) -> bool {
         use base64::Engine as _;
         base64::engine::general_purpose::STANDARD
             .decode(tag)
@@ -703,7 +703,7 @@ pub mod row {
     ///
     /// An `std::hash::HmacSha256` holds only hexadecimal text, so a `tag` that is not
     /// hexadecimal is unreachable from a program; it reads as no bytes.
-    pub fn hmac_tag_to_base64(tag: &str) -> SmolStr {
+    pub(crate) fn hmac_tag_to_base64(tag: &str) -> SmolStr {
         use base64::Engine as _;
         let bytes = hex_bytes(tag).unwrap_or_default();
         SmolStr::from(base64::engine::general_purpose::STANDARD.encode(bytes))
@@ -713,7 +713,7 @@ pub mod row {
     /// result is from `0` through `2**256 - 1`. In Python,
     /// `int.from_bytes(hashlib.sha256(s.encode()).digest(), "big")`. The value is fixed by the
     /// algorithm, so it never changes between runs, builds or versions.
-    pub fn sha256_int(s: &str) -> Int {
+    pub(crate) fn sha256_int(s: &str) -> Int {
         use sha2::Digest as _;
         Int::from_unsigned_be_bytes(&sha2::Sha256::digest(s.as_bytes()))
     }
@@ -729,12 +729,12 @@ pub mod row {
     }
 
     /// The absolute value, defined for every `Int`.
-    pub fn abs(n: &Int) -> Int {
+    pub(crate) fn abs(n: &Int) -> Int {
         n.abs()
     }
 
     /// The remainder of floor division, which takes the divisor's sign ([`Int::floor_mod`]).
-    pub fn modulo(a: &Int, b: &Int) -> Int {
+    pub(crate) fn modulo(a: &Int, b: &Int) -> Int {
         a.floor_mod(b)
     }
 }

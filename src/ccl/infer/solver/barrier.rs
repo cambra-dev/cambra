@@ -24,7 +24,7 @@ use super::constrain::{ConstrainCache, ConstrainError, constrain_opaque_upper};
 /// recorded the bound raises when it fails as it is drawn. The check runs after emission, when
 /// that edge's typing rule is no longer there to choose it.
 #[derive(Debug)]
-pub enum EdgeReport {
+pub(crate) enum EdgeReport {
     /// The constraint's error, rendered by `map_constrain_err` under this label, as
     /// `InferCtx::require_sub` raises it.
     Labeled(String),
@@ -35,7 +35,7 @@ pub enum EdgeReport {
 
 /// A barrier variable whose check failed.
 #[derive(Debug, Clone)]
-pub enum BarrierFailure {
+pub(crate) enum BarrierFailure {
     /// The resolution keeps, at a negative position, a refinement naming an opaque binder
     /// the variable sits outside of (see `CompactType::resolve_barrier_refinements`).
     Escape {
@@ -76,7 +76,7 @@ const MAX_ROUNDS: usize = 64;
 ///
 /// Run once the emitted graph is complete, and again after each specialization pin, which
 /// adds bounds to the clone's freshened barrier variables (`solve::specialize_use`).
-pub fn solve_barrier_vars(solver: &mut Solver) -> Vec<BarrierFailure> {
+pub(crate) fn solve_barrier_vars(solver: &mut Solver) -> Vec<BarrierFailure> {
     let mut failures = Vec::new();
     for _ in 0..MAX_ROUNDS {
         let mut checked_any = false;

@@ -26,7 +26,7 @@ use crate::interpreter::{
 ///
 /// Used to enumerate all values in an extent: the resulting tile maps each
 /// element to itself (`identity`)
-pub struct IterateExtent {
+pub(crate) struct IterateExtent {
     /// The extent to iterate over.
     pub extent: Extent,
     /// The tiling — always the one-level `extent → extent`.
@@ -34,7 +34,7 @@ pub struct IterateExtent {
 }
 
 impl IterateExtent {
-    pub fn new(extent: Extent) -> Self {
+    pub(crate) fn new(extent: Extent) -> Self {
         let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent.clone()));
         Self {
             base: OperatorBase::new(tiling),

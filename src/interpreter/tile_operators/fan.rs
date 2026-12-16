@@ -25,7 +25,7 @@ use crate::interpreter::{
 /// one of them hold a collection while its sibling holds a column.
 ///
 /// Output fields are named `_0`, `_1`, … matching the input order.
-pub struct Zip {
+pub(crate) struct Zip {
     /// Output tiling: the standing levels, with a `Record` where the operands' values sat.
     base: OperatorBase,
     /// Field names in input order, used when producing the output Record tile.
@@ -37,7 +37,7 @@ pub struct Zip {
 }
 
 /// `tiling`'s levels above `level`, with `inner` at it.
-pub fn with_values_at(tiling: &Tiling, level: CurryLevel, inner: Tiling) -> Tiling {
+pub(crate) fn with_values_at(tiling: &Tiling, level: CurryLevel, inner: Tiling) -> Tiling {
     if level == CurryLevel::OUTERMOST {
         return inner;
     }
@@ -57,7 +57,11 @@ impl Zip {
     /// are the ones the operands were applied over. Two arms that agree beneath them (two
     /// projections of one grouped row, say) look pairable all the way down, and two that
     /// differ there are the collection-valued component case.
-    pub fn new_at(names: Vec<SmolStr>, ops: Vec<Arc<dyn TileOperator>>, level: CurryLevel) -> Self {
+    pub(crate) fn new_at(
+        names: Vec<SmolStr>,
+        ops: Vec<Arc<dyn TileOperator>>,
+        level: CurryLevel,
+    ) -> Self {
         assert!(!ops.is_empty(), "Zip requires at least one input");
         assert!(
             level != CurryLevel::OUTERMOST,
@@ -114,7 +118,10 @@ impl Zip {
 /// them. See the "CCL types vs. tilings" section of
 /// [`design-operators.md`](./design-operators.md) for why the same CCL-level `zip` compiles
 /// to two different tile operators.
-pub fn zip_arms_at(inputs: Vec<Arc<dyn TileOperator>>, level: CurryLevel) -> Arc<dyn TileOperator> {
+pub(crate) fn zip_arms_at(
+    inputs: Vec<Arc<dyn TileOperator>>,
+    level: CurryLevel,
+) -> Arc<dyn TileOperator> {
     if inputs.iter().all(|op| op.tiling().is_scalar()) {
         return Arc::new(MakeRecord::new(inputs));
     }
@@ -123,7 +130,7 @@ pub fn zip_arms_at(inputs: Vec<Arc<dyn TileOperator>>, level: CurryLevel) -> Arc
 }
 
 /// Named-field variant of [`zip_arms_at`], for record literals.
-pub fn zip_arms_named_at(
+pub(crate) fn zip_arms_named_at(
     inputs: Vec<(SmolStr, Arc<dyn TileOperator>)>,
     level: CurryLevel,
 ) -> Arc<dyn TileOperator> {
@@ -148,7 +155,7 @@ pub fn zip_arms_named_at(
 ///
 /// An input that is a bare value, with no collection above `level`, is a [`MakeRecord`]'s to
 /// wrap, which [`zip_arms_named_at`] checks first.
-pub struct RecordWrap {
+pub(crate) struct RecordWrap {
     /// Output tiling: the standing levels, with a one-field `Record` where the values sat.
     base: OperatorBase,
     name: SmolStr,
@@ -159,7 +166,7 @@ pub struct RecordWrap {
 
 impl RecordWrap {
     /// Wrap the values `input` holds at `level` as the field `name`.
-    pub fn new_at(name: SmolStr, input: Arc<dyn TileOperator>, level: CurryLevel) -> Self {
+    pub(crate) fn new_at(name: SmolStr, input: Arc<dyn TileOperator>, level: CurryLevel) -> Self {
         assert!(
             level != CurryLevel::OUTERMOST,
             "RecordWrap wraps the values of a collection, beneath at least one standing level"
@@ -182,6 +189,7 @@ impl RecordWrap {
 impl TileOperator for RecordWrap {
     impl_operator_base!();
 
+    #[cfg(test)]
     fn inspect_annotation(&self) -> Option<String> {
         Some(format!("field {}", self.name))
     }
@@ -1269,7 +1277,7 @@ fn align_keyless(values: Tile, cells: &[Option<usize>]) -> (Tile, Option<Missing
 ///
 /// [`SelectField`] is the eliminator. See `src/interpreter/design-operators.md`, "A product
 /// value is a record of tiles".
-pub struct MakeRecord {
+pub(crate) struct MakeRecord {
     base: OperatorBase,
     /// Field names in input order, used when producing `Tile::Record` tiles.
     names: Vec<SmolStr>,
@@ -1280,7 +1288,7 @@ impl MakeRecord {
     /// Construct a `MakeRecord` whose fields are `inputs`, named `_0`, `_1`, … in order.
     ///
     /// Each field keeps its input's tiling, whatever that is.
-    pub fn new(inputs: Vec<Arc<dyn TileOperator>>) -> Self {
+    pub(crate) fn new(inputs: Vec<Arc<dyn TileOperator>>) -> Self {
         assert!(!inputs.is_empty(), "MakeRecord requires at least one input");
         let names = (0..inputs.len()).map(tuple_field).collect();
         Self::new_impl(names, inputs)
@@ -1290,7 +1298,7 @@ impl MakeRecord {
     ///
     /// Like [`Self::new`] but uses the caller-supplied field names instead of
     /// the synthetic `_0`, `_1`, … names used for tuples.
-    pub fn new_named(inputs: Vec<(SmolStr, Arc<dyn TileOperator>)>) -> Self {
+    pub(crate) fn new_named(inputs: Vec<(SmolStr, Arc<dyn TileOperator>)>) -> Self {
         assert!(!inputs.is_empty(), "MakeRecord requires at least one input");
         let (names, ops) = inputs.into_iter().unzip();
         Self::new_impl(names, ops)
@@ -1449,7 +1457,7 @@ impl TileProducer for MakeRecordProducer {
 /// The `RecordField` application is the other projection, and it reads a record one row
 /// at a time, so every field must fit in a column. See
 /// `src/interpreter/design-operators.md`, "A product value is a record of tiles".
-pub struct SelectField {
+pub(crate) struct SelectField {
     base: OperatorBase,
     /// The product whose field this selects.
     input: Arc<dyn TileOperator>,
@@ -1539,7 +1547,7 @@ impl SelectField {
     /// # Panics
     ///
     /// Panics unless `input`'s deepest values are a `Tiling::Record` holding `name`.
-    pub fn new(input: Arc<dyn TileOperator>, name: impl Into<SmolStr>) -> Self {
+    pub(crate) fn new(input: Arc<dyn TileOperator>, name: impl Into<SmolStr>) -> Self {
         let name = name.into();
         let tiling = select_field_tiling(input.tiling(), &name);
         Self {

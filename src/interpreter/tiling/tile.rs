@@ -23,7 +23,7 @@ use crate::{
 /// One arm of a [`Tile::Union`]: the rows carrying its tag, ascending, and their payloads as
 /// one tile standing over those rows in that order.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UnionArm {
+pub(crate) struct UnionArm {
     pub rows: Vec<usize>,
     pub tile: Tile,
 }
@@ -52,7 +52,7 @@ impl CompleteKeys {
 /// What a collection level states about its keys through the level beneath it
 /// (`src/interpreter/design-operators.md`, "Keys that follow the level beneath").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeysFollow {
+pub(crate) enum KeysFollow {
     /// A key arrives at the level only with a key beneath it, so the level states every key
     /// complete where the level beneath states every key under every path complete.
     Follows,
@@ -66,7 +66,7 @@ pub enum KeysFollow {
 /// The latest validated proposal of one writer. An item and the snapshot it read identify
 /// an attempt within that writer. A rejection takes no position on the commit clock.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StoreAttempt {
+pub(crate) struct StoreAttempt {
     pub(crate) step: u64,
     pub(crate) item: Position,
     pub(crate) snapshot: Position,
@@ -79,7 +79,7 @@ pub struct StoreAttempt {
 /// `closed_keys` closes each key's write set. A store whose every key is closed still decides
 /// further ticks, each carrying every key's value forward.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StoreClosure {
+pub(crate) struct StoreClosure {
     /// Whether the store's domain is closed: no further commit will land, so a read waiting on
     /// the store's closure (`StoreFinalRead`, a carry `StoreValueStream`) resolves. It is
     /// distinct from how far each row is decided (`frontier`): a live store decided through `w`
@@ -95,7 +95,7 @@ pub struct StoreClosure {
 /// Store producers usually close every row together. Projected rows from different deliveries
 /// can have different closure, even when they share the same changelog columns.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum StoreClosures {
+pub(crate) enum StoreClosures {
     Uniform(StoreClosure),
     PerRow(Vec<StoreClosure>),
 }
@@ -179,7 +179,7 @@ impl StoreClosures {
 
 /// A materialized data tile produced by a [`TileProducer`](crate::interpreter::tile_operators::TileProducer).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Tile {
+pub(crate) enum Tile {
     /// Scalar cells in enclosing-row order; an empty root column is an unknown scalar.
     Scalar(ColumnValue),
     /// A record of tiles, one per field, standing over the same rows.
@@ -247,7 +247,7 @@ pub enum Tile {
     /// the latest earlier change** (step interpolation). The value at an
     /// arbitrary commit time is obtained by *folding* the changelog
     /// ([`store_value_at`](crate::interpreter::commit_operator::store_value_at) /
-    /// [`store_snapshot_at`](crate::interpreter::commit_operator::store_snapshot_at)),
+    /// `store_snapshot_at`),
     /// never by indexing a position directly, and the current value of a *live*
     /// store is
     /// [`store_current`](crate::interpreter::commit_operator::store_current) —
@@ -397,7 +397,7 @@ impl Tile {
     /// between them keep their order, and an aggregation or a store is left as it is. A
     /// collection's key order states nothing, and with more than one worker a collection's rows
     /// arrive in the order their packages land.
-    pub fn in_key_order(&self) -> Tile {
+    pub(crate) fn in_key_order(&self) -> Tile {
         let mut tile = self.clone();
         match &mut tile {
             Tile::DataFunction {
@@ -444,7 +444,7 @@ impl Tile {
     }
 
     /// Helper to create a tuple tile, i.e. a Record tile where all fields are from `tuple_field`
-    pub fn tuple(tiles: Vec<Tile>) -> Tile {
+    pub(crate) fn tuple(tiles: Vec<Tile>) -> Tile {
         Tile::record(
             tiles
                 .into_iter()
@@ -455,7 +455,7 @@ impl Tile {
     }
 
     /// A record holding a cell of every field at every row it stands over.
-    pub fn record(fields: HashMap<SmolStr, Tile>) -> Tile {
+    pub(crate) fn record(fields: HashMap<SmolStr, Tile>) -> Tile {
         Tile::Record {
             fields,
             absent: HashMap::new(),
@@ -468,7 +468,7 @@ impl Tile {
     /// columns of one entry per row under a codomain but independent collections in a
     /// product value, and a store counts decided positions rather than stored ones. Empty,
     /// though, means the same everywhere — nothing has arrived.
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         match self {
             Tile::Scalar(cv) => cv.is_empty(),
             // A product value is empty when every component is; a struct-of-arrays record
@@ -495,7 +495,7 @@ impl Tile {
     }
 
     /// Check whether this tile could have been produced by `tiling`.
-    pub fn check_from(&self, tiling: &Tiling) -> bool {
+    pub(crate) fn check_from(&self, tiling: &Tiling) -> bool {
         self.check_from_over(tiling, &[])
     }
 
@@ -578,7 +578,7 @@ impl Tile {
         }
     }
 
-    pub fn is_terminal(&self) -> bool {
+    pub(crate) fn is_terminal(&self) -> bool {
         match self {
             cv @ Tile::Scalar(_) => !cv.is_empty(),
             Tile::Record { fields: m, .. } => m.values().all(Tile::is_terminal),
@@ -615,7 +615,7 @@ impl Tile {
     /// [`validate_tile`] to report, since matching them would lose one of the values
     /// silently. At the top level the parts are keys of the outermost collection; beneath it
     /// they are rows, because a key of the level above is a row of the level below.
-    pub fn merge(&mut self, mut other: Tile) {
+    pub(crate) fn merge(&mut self, mut other: Tile) {
         other.state_held_complete();
         self.merge_stated_part(other);
     }
@@ -838,7 +838,7 @@ impl Tile {
     /// under a collection follow one another and a run shifts past the keys already there.
     /// An operator that concatenates collections — rather than reconciling two views of one
     /// — wants this.
-    pub fn merge_rows(&mut self, other: Tile) {
+    pub(crate) fn merge_rows(&mut self, other: Tile) {
         self.merge_part(other, false);
     }
 
@@ -1301,7 +1301,7 @@ impl Tile {
     ///
     /// The mask is over this tile's own rows, so a scalar keeps the entries it names, a
     /// record keeps them in every field, and a collection keeps those rows' whole groups.
-    pub fn retain_rows(&mut self, mask: &[bool]) {
+    pub(crate) fn retain_rows(&mut self, mask: &[bool]) {
         match self {
             // A column that carries no row has nothing to filter, and a mask over the rows
             // names nothing in it. A record's fields stand over the same rows without being
@@ -1362,7 +1362,7 @@ impl Tile {
     /// A gather rather than a filter: [`Tile::retain_rows`] is the case where every row goes to a
     /// row of its own or to none, and this is what an operator uses when it rebuilds a
     /// collection by looking rows up.
-    pub fn select_rows(&self, rows: &[usize]) -> Tile {
+    pub(crate) fn select_rows(&self, rows: &[usize]) -> Tile {
         match self {
             // An empty column has no rows to gather. A record whose fields all hold
             // scalars fills them together, but one holding a level does not: the scalar
@@ -1471,7 +1471,7 @@ impl Tile {
     /// A row may land in several groups, or in none. That is what a lookup does — it reads
     /// a key's group once per row that asks for it — and what collapsing a family of groups
     /// into one does, which is the whole of applying a keyed collection at a single key.
-    pub fn regroup_rows(&self, groups: &[Vec<usize>]) -> Tile {
+    pub(crate) fn regroup_rows(&self, groups: &[Vec<usize>]) -> Tile {
         let Tile::DataFunction {
             domain,
             codomain,
@@ -1627,7 +1627,7 @@ impl Tile {
     /// The mask is over this collection's keys, which is what a predicate over its elements
     /// produces. A key goes with the value under it, as a row goes with its group; what
     /// differs is the axis, so rows keep their identity and only their groups shrink.
-    pub fn retain_keys(&mut self, mask: &[bool]) {
+    pub(crate) fn retain_keys(&mut self, mask: &[bool]) {
         let Tile::DataFunction {
             row_starts,
             domain,
@@ -1680,7 +1680,7 @@ impl Tile {
     /// # Panics
     ///
     /// When the tile is no collection.
-    pub fn reject_keys(&mut self, mask: &[bool]) {
+    pub(crate) fn reject_keys(&mut self, mask: &[bool]) {
         let Tile::DataFunction {
             row_starts,
             domain,
@@ -1719,7 +1719,7 @@ impl Tile {
     /// names the level below. Compacting only the top leaves an inner key present but
     /// deleted, and the next delivery of that key lands beside it rather than replacing
     /// it — a row holding one key twice, which no collection admits ([`valid_over`]).
-    pub fn compact(&mut self) {
+    pub(crate) fn compact(&mut self) {
         match self {
             Tile::DataFunction {
                 domain, deleted, ..
@@ -1749,7 +1749,7 @@ impl Tile {
     /// Removes all data in this tile that is specified by the guard.
     /// TODO: the index_at calls here aren't very efficient; we should optmize this by applying the
     /// predicates in a more columnar way.
-    pub fn remove_guarded(&mut self, guard: TileGuard) {
+    pub(crate) fn remove_guarded(&mut self, guard: TileGuard) {
         if !guard.is_empty() {
             self.state_held_complete();
             self.remove_guarded_stated(guard);
@@ -1930,7 +1930,7 @@ impl Tile {
     }
 
     /// Whether this tile holds anything the guard names.
-    pub fn contains_guarded(&self, guard: &TileGuard) -> bool {
+    pub(crate) fn contains_guarded(&self, guard: &TileGuard) -> bool {
         let mut probe = self.clone();
         probe.remove_guarded_under(
             TileGuard::flatten_or(vec![guard.clone()]),
@@ -1959,7 +1959,7 @@ impl Tile {
     /// deleting keys via `deleted`, so `to_guard` includes logically-deleted keys when
     /// constructing the guards. Doing it this way significantly reduces the fragmentation of
     /// the obsolete guards, which lets them use smaller representations.
-    pub fn to_guard(&self) -> TileGuard {
+    pub(crate) fn to_guard(&self) -> TileGuard {
         #[cfg(test)]
         memo::check_cache_snapshot(self);
         // A guard names what the consumer may **release**: every key whose value is
@@ -2162,7 +2162,7 @@ impl Tile {
     /// Every position at which this store records a write, ascending and deduplicated: the
     /// union of its keys' changelogs. A position is a change of the store when any one key's
     /// changelog carries it, so a carry-forward read emits a position at each.
-    pub fn store_change_positions(&self) -> Vec<Position> {
+    pub(crate) fn store_change_positions(&self) -> Vec<Position> {
         let mut positions = std::collections::BTreeSet::new();
         for key in self.store_keys() {
             if let Some((written, _)) = self.store_changelog(key) {
@@ -2173,7 +2173,7 @@ impl Tile {
     }
 
     /// A collection over one row — the whole value — with dev-build-only validation.
-    pub fn data_function(
+    pub(crate) fn data_function(
         domain: Tile,
         codomain: Box<Tile>,
         domain_predicate: Predicate,
@@ -2183,7 +2183,7 @@ impl Tile {
     }
 
     /// A collection grouped under `row_starts`, with dev-build-only validation.
-    pub fn grouped(
+    pub(crate) fn grouped(
         row_starts: Vec<RowIndex>,
         domain: Tile,
         codomain: Box<Tile>,
@@ -2213,7 +2213,7 @@ impl Tile {
     /// The runtime counterpart of what
     /// [`change_tiling_result`](crate::interpreter::tile_operators::change_tiling_result)
     /// does to a tiling. A tile that is not a collection is its own deepest values.
-    pub fn deepest_values(&self) -> &Tile {
+    pub(crate) fn deepest_values(&self) -> &Tile {
         match self {
             Tile::DataFunction { codomain, .. } => codomain.deepest_values(),
             other => other,
@@ -2222,7 +2222,7 @@ impl Tile {
 
     /// The tile at `level`, preserving any deeper levels inside its values.
     /// Returns `self` at [`CurryLevel::OUTERMOST`]; panics if the collection chain is shorter.
-    pub fn values_at(&self, level: CurryLevel) -> &Tile {
+    pub(crate) fn values_at(&self, level: CurryLevel) -> &Tile {
         match (level.index(), self) {
             (0, _) => self,
             (_, Tile::DataFunction { codomain, .. }) => codomain.values_at(level.in_codomain()),
@@ -2231,7 +2231,7 @@ impl Tile {
     }
 
     /// [`Self::values_at`], to write through.
-    pub fn values_at_mut(&mut self, level: CurryLevel) -> &mut Tile {
+    pub(crate) fn values_at_mut(&mut self, level: CurryLevel) -> &mut Tile {
         if level == CurryLevel::OUTERMOST {
             return self;
         }
@@ -2250,7 +2250,7 @@ impl Tile {
     /// are no enclosing rows. At the outermost level, the result is `group(0)`.
     /// An operation that keeps the keys writes [`values_at_mut`](Self::values_at_mut) instead.
     /// See `src/interpreter/design-operators.md`, "Curry levels".
-    pub fn regroup_beneath(
+    pub(crate) fn regroup_beneath(
         &self,
         level: CurryLevel,
         empty_level: Tile,
@@ -2321,7 +2321,7 @@ impl Tile {
 
     /// [`Self::regroup_beneath`] with the zero-row tile derived from `out.values_at(level)`.
     /// The empty case uses the rebuilt collection's shape, not its codomain's shape.
-    pub fn per_group(
+    pub(crate) fn per_group(
         &self,
         out: &Tiling,
         level: CurryLevel,
@@ -2335,7 +2335,7 @@ impl Tile {
     /// whole tile as the single group. Completeness inherited from an enclosing level
     /// becomes explicit in the extracted group.
     /// See `src/interpreter/design-operators.md`, "Restating a moved group".
-    pub fn group_at(&self, level: CurryLevel, row: usize) -> Option<Cow<'_, Tile>> {
+    pub(crate) fn group_at(&self, level: CurryLevel, row: usize) -> Option<Cow<'_, Tile>> {
         // Borrowed at the outermost level: the whole tile *is* the one group, and this sits
         // on the nested read's per-pull path, where cloning it would copy the store every
         // lap.
@@ -2392,7 +2392,8 @@ impl Tile {
     /// This tile with its outermost statement closed over `tiling`, as [`TileGuard::closed_over`]
     /// closes a guard. Completion of every nested value and every absent outer key states the
     /// whole collection complete. Statements under all tags of a union close the same way.
-    pub fn closed_over(mut self, tiling: &Tiling) -> Tile {
+    #[cfg(test)]
+    pub(crate) fn closed_over(mut self, tiling: &Tiling) -> Tile {
         if self.is_data_function()
             && !self.is_terminal()
             && self.to_guard().closed_over(tiling).is_universal()
@@ -2812,7 +2813,7 @@ impl Tile {
     }
 
     /// [`Self::deepest_values`], to write through.
-    pub fn deepest_values_mut(&mut self) -> &mut Tile {
+    pub(crate) fn deepest_values_mut(&mut self) -> &mut Tile {
         match self {
             Tile::DataFunction { codomain, .. } => codomain.deepest_values_mut(),
             other => other,
@@ -2826,7 +2827,7 @@ impl Tile {
     /// how an operator acting on a chain's elements finds its work.
     ///
     /// A record ends the chain ([`Self::holds_a_level`]).
-    pub fn innermost_depth(&self) -> Option<usize> {
+    pub(crate) fn innermost_depth(&self) -> Option<usize> {
         let Tile::DataFunction { codomain, .. } = self else {
             return None;
         };
@@ -2834,7 +2835,8 @@ impl Tile {
     }
 
     /// The innermost collection of this chain ([`Self::innermost_depth`]), to write through.
-    pub fn innermost_level_mut(&mut self) -> Option<&mut Tile> {
+    #[cfg(test)]
+    pub(crate) fn innermost_level_mut(&mut self) -> Option<&mut Tile> {
         let depth = self.innermost_depth()?;
         Some(self.values_at_mut(CurryLevel::new(depth)))
     }
@@ -2844,7 +2846,7 @@ impl Tile {
     /// Depth 0 is the whole value: one row, whose path is empty. Each level down extends
     /// its row's path by that level's key, so the rows at `depth` are the keys at
     /// `depth - 1` and an element's path names it uniquely.
-    pub fn row_paths_at(&self, depth: usize) -> Vec<Vec<Value>> {
+    pub(crate) fn row_paths_at(&self, depth: usize) -> Vec<Vec<Value>> {
         let mut paths = vec![Vec::new()];
         let mut node = self;
         for _ in 0..depth {
@@ -2863,7 +2865,7 @@ impl Tile {
     ///
     /// A record ends the chain ([`Self::holds_a_level`]), so a caller comparing skeletons
     /// compares the levels the two tiles share above their values.
-    pub fn key_levels(&self) -> Vec<(&[RowIndex], &Tile)> {
+    pub(crate) fn key_levels(&self) -> Vec<(&[RowIndex], &Tile)> {
         let mut levels = Vec::new();
         let mut node = self;
         while let Tile::DataFunction {
@@ -2882,7 +2884,7 @@ impl Tile {
     /// How many values this tile holds: every key of every level and every cell beneath
     /// them, a record's fields each counted, and a store's changelog entries, decided
     /// positions, seeds and frontier.
-    pub fn cell_count(&self) -> usize {
+    pub(crate) fn cell_count(&self) -> usize {
         match self {
             Tile::Scalar(cv) => cv.len(),
             Tile::Record { fields, .. } => fields.values().map(Tile::cell_count).sum(),
@@ -2907,7 +2909,7 @@ impl Tile {
     }
 
     /// The rows this tile stands over, as it carries them.
-    pub fn rows(&self) -> usize {
+    pub(crate) fn rows(&self) -> usize {
         match self {
             Tile::Scalar(cv) => cv.len(),
             Tile::Record { fields, absent } => record_rows(fields, absent),
@@ -2925,7 +2927,7 @@ impl Tile {
     /// of collections it is encoded as stays this module's business — a reader folds the
     /// changelog ([`store_value_at`](crate::interpreter::commit_operator::store_value_at)
     /// and its neighbours) rather than indexing a tick.
-    pub fn store_changelog(&self, key: &str) -> Option<(&Tile, &Tile)> {
+    pub(crate) fn store_changelog(&self, key: &str) -> Option<(&Tile, &Tile)> {
         match self.store_state().get(key)? {
             Tile::DataFunction {
                 domain, codomain, ..
@@ -2938,7 +2940,7 @@ impl Tile {
     /// is held in. `None` for a tile that is not a store, for a key outside its key
     /// space, and for a key the seed omits (whose value is unknown until its first
     /// change).
-    pub fn store_seed(&self, key: &str) -> Option<&Tile> {
+    pub(crate) fn store_seed(&self, key: &str) -> Option<&Tile> {
         let Tile::Store { seed, .. } = self else {
             return None;
         };
@@ -2955,7 +2957,7 @@ impl Tile {
 
     /// A store's key space — the mutable variables and reply taps it holds, which is
     /// static and so complete whether or not a key has been written.
-    pub fn store_keys(&self) -> impl Iterator<Item = &SmolStr> {
+    pub(crate) fn store_keys(&self) -> impl Iterator<Item = &SmolStr> {
         self.store_state().keys()
     }
 
@@ -2974,7 +2976,10 @@ impl Tile {
 
     /// The arm of this union carrying `row`, with the row's slot in that arm's tile; `None` for
     /// a tile that is not a union, or a row it does not stand over.
-    pub fn union_arm_at(&self, row: usize) -> Option<(&crate::ccl::FieldKey, &UnionArm, usize)> {
+    pub(crate) fn union_arm_at(
+        &self,
+        row: usize,
+    ) -> Option<(&crate::ccl::FieldKey, &UnionArm, usize)> {
         let Tile::Union(arms) = self else {
             return None;
         };
@@ -2988,7 +2993,7 @@ impl Tile {
 
     /// Whether this tile is the keyed-data representation, the test an operator makes when
     /// it walks a chain of levels.
-    pub fn is_data_function(&self) -> bool {
+    pub(crate) fn is_data_function(&self) -> bool {
         matches!(self, Tile::DataFunction { .. })
     }
 
@@ -3028,7 +3033,7 @@ impl Tile {
     /// merge's key matching, and an operator putting a value into a column ask this one, a
     /// column having nowhere to put a level. The chain walks ([`Self::deepest_values`],
     /// [`Self::innermost_depth`], [`Self::key_levels`]) ask the first.
-    pub fn holds_a_level(&self) -> bool {
+    pub(crate) fn holds_a_level(&self) -> bool {
         match self {
             Tile::DataFunction { .. } => true,
             Tile::Record { fields, .. } => fields.values().any(Tile::holds_a_level),
@@ -3042,7 +3047,7 @@ impl Tile {
     /// `row_paths` holds one path per row, so the result — one path per key — is the
     /// `row_paths` of whatever collection sits in `codomain`. A key repeats across its
     /// siblings' groups, so below the top level only the whole path identifies an element.
-    pub fn key_paths(&self, row_paths: &[Vec<Value>]) -> Vec<Vec<Value>> {
+    pub(crate) fn key_paths(&self, row_paths: &[Vec<Value>]) -> Vec<Vec<Value>> {
         let Tile::DataFunction { domain, .. } = self else {
             panic!("key_paths is a collection's: {self:?}")
         };
@@ -3063,7 +3068,7 @@ impl Tile {
     /// How a row of one tile is found in another holding the same levels. Two operands
     /// pulled from their own branches need not hold the same rows, nor hold them at the
     /// same positions, so a row index read off one names an unrelated row of the other.
-    pub fn rows_by_path(&self, enclosing: CurryLevel) -> HashMap<Vec<Value>, usize> {
+    pub(crate) fn rows_by_path(&self, enclosing: CurryLevel) -> HashMap<Vec<Value>, usize> {
         self.paths_at(enclosing)
             .into_iter()
             .enumerate()
@@ -3077,7 +3082,7 @@ impl Tile {
     /// key repeats across its siblings' groups, so beneath a standing level only the whole
     /// path names an element — which is what two collections have to agree on before
     /// anything pairs them row for row.
-    pub fn paths_at(&self, level: CurryLevel) -> Vec<Vec<Value>> {
+    pub(crate) fn paths_at(&self, level: CurryLevel) -> Vec<Vec<Value>> {
         self.row_paths_at(level.index() + 1)
     }
 
@@ -3088,7 +3093,7 @@ impl Tile {
     /// row's run of keys. It builds one arm per row from the row's slice of the domain column,
     /// where the union of [`Predicate::exactly`] builds one per key. At the outermost level there
     /// is one row with the empty path, and the predicate is the one over the whole domain column.
-    pub fn paths_predicate(&self, level: CurryLevel) -> Predicate {
+    pub(crate) fn paths_predicate(&self, level: CurryLevel) -> Predicate {
         self.paths_predicate_where(level, None)
     }
 
@@ -3138,7 +3143,7 @@ impl Tile {
     /// Top-down, because a key the level above dropped takes its whole group with it: each
     /// level's mask is read against the survivors of the one above, and a prefix of a kept
     /// path is itself kept.
-    pub fn retain_paths(&mut self, level: CurryLevel, keep: &dyn Fn(&[Value]) -> bool) {
+    pub(crate) fn retain_paths(&mut self, level: CurryLevel, keep: &dyn Fn(&[Value]) -> bool) {
         self.retain_paths_under(level.index(), vec![Vec::new()], keep);
     }
 
@@ -3168,7 +3173,7 @@ impl Tile {
 
     /// A level appended beneath level `at`, in place of the values `at` holds, for groups
     /// that may still gain keys: `level` builds it from those values, as in
-    /// [`append_level`](Self::append_level), and level `at`'s `domain_predicate` is left as the
+    /// `append_level`, and level `at`'s `domain_predicate` is left as the
     /// caller stated it. The new level states `stated`, the keys the caller knows its groups
     /// will gain no more of, over the paths from level `at`. A later tile adding to a group
     /// re-states its key, which [`Tile::merge`] merges into the group.
@@ -3181,7 +3186,7 @@ impl Tile {
     ///
     /// When `level` builds a level that names complete keys or has removed any: what the level
     /// states is `stated`.
-    pub fn append_open_level_beneath(
+    pub(crate) fn append_open_level_beneath(
         mut self,
         at: CurryLevel,
         stated: Predicate,
@@ -3227,7 +3232,8 @@ impl Tile {
     /// the caller states.
     /// The levels above keep their own predicates: a row of one of them is complete once the
     /// level beneath it will gain no more keys, which appending says nothing about.
-    pub fn append_level(mut self, level: impl FnOnce(Tile) -> Tile) -> Tile {
+    #[cfg(test)]
+    pub(crate) fn append_level(mut self, level: impl FnOnce(Tile) -> Tile) -> Tile {
         assert!(
             self.is_data_function(),
             "append_level expects a collection tile, got {self:?}"
@@ -3729,7 +3735,7 @@ impl Tile {
     }
 
     /// The half-open run of `domain` belonging to row `row`.
-    pub fn row_run(&self, row: usize) -> (usize, usize) {
+    pub(crate) fn row_run(&self, row: usize) -> (usize, usize) {
         let Tile::DataFunction {
             row_starts, domain, ..
         } = self
@@ -3740,7 +3746,7 @@ impl Tile {
     }
 
     /// Every row's half-open run of `domain`, in row order: [`Self::row_run`] for each row.
-    pub fn row_runs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+    pub(crate) fn row_runs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         let Tile::DataFunction {
             row_starts, domain, ..
         } = self
@@ -3764,7 +3770,7 @@ impl Tile {
     /// When the tile stands over several rows and removes one: its rows' paths lie above it,
     /// so no guard it can build names a key under one row and not the others. Also when an
     /// aggregate's accumulator holds a deleted row, which its own guard has no spelling for.
-    pub fn deleted_keys_guard(&self) -> Option<TileGuard> {
+    pub(crate) fn deleted_keys_guard(&self) -> Option<TileGuard> {
         if !self.holds_deleted_rows() {
             return None;
         }
@@ -3929,7 +3935,7 @@ impl Tile {
     }
 
     /// [`live_keys`] of a collection, or `None` for any other tile.
-    pub fn live_keys(&self) -> Option<impl Iterator<Item = (usize, Value)> + '_> {
+    pub(crate) fn live_keys(&self) -> Option<impl Iterator<Item = (usize, Value)> + '_> {
         match self {
             Tile::DataFunction {
                 domain, deleted, ..
@@ -3946,7 +3952,7 @@ impl Tile {
 /// rather than dropping it, so the domain column still holds its extent's keys and a reader of
 /// the collection's values reads these. A raw read of `domain` is for what a deleted key is
 /// still owed: its release (`to_guard`), and the position a loop driver releases through.
-pub fn live_keys<'a>(
+pub(crate) fn live_keys<'a>(
     domain: &'a Tile,
     deleted: &'a BitSet,
 ) -> impl Iterator<Item = (usize, Value)> + 'a {
@@ -3982,7 +3988,7 @@ fn level_run(offsets: &[RowIndex], i: usize, below_len: usize) -> (usize, usize)
 /// `starts[k]` groups `levels[k + 1]` under `levels[k]`, so this is the nesting a flat CSR
 /// level list describes. Building one is what an operator does when it has the columns in
 /// hand rather than a tile to descend.
-pub fn nest_levels(
+pub(crate) fn nest_levels(
     levels: Vec<Tile>,
     starts: Vec<Vec<RowIndex>>,
     innermost: Tile,
@@ -4058,7 +4064,7 @@ pub(crate) fn row_watermark(frontier: &Tile, row: usize) -> Option<Value> {
 
 /// Row `row`'s frontier: `at_or_below(w)` for its watermark `w`, `False` for a row decided
 /// through nothing.
-pub fn row_frontier(frontier: &Tile, row: usize) -> Predicate {
+pub(crate) fn row_frontier(frontier: &Tile, row: usize) -> Predicate {
     row_watermark(frontier, row).map_or(Predicate::False, Predicate::at_or_below)
 }
 
@@ -4077,7 +4083,7 @@ pub(crate) fn one_row_decided(positions: Tile) -> Tile {
 
 /// The frontier of a store's last row — the one still running, a drive being sequential —
 /// or `False` for a store with no rows.
-pub fn running_frontier(frontier: &Tile) -> Predicate {
+pub(crate) fn running_frontier(frontier: &Tile) -> Predicate {
     match frontier.rows() {
         0 => Predicate::False,
         rows => row_frontier(frontier, rows - 1),
@@ -4726,7 +4732,7 @@ fn matched_keys(
 /// Nothing pins the row count at the top level: a tile there carries its own rows, as a
 /// `Scalar(Union)` stream does when its keys are the column's positions. Every depth below
 /// is pinned by the row count [`Tile::DataFunction`] states, which is what this checks.
-pub fn validate_tile(tile: &Tile) -> bool {
+pub(crate) fn validate_tile(tile: &Tile) -> bool {
     match tile {
         Tile::Scalar(_) => true,
         // A record at the top level is a record of whole values; only a collection's keys

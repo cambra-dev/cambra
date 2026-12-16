@@ -22,7 +22,7 @@ use crate::ccl::ty::{FunKind, FunKindVar, FunKindVarId, HeldTerm, TraitRequireme
 
 /// One handle to a typing run's state.
 #[derive(Clone)]
-pub enum Held {
+pub(crate) enum Held {
     Infer(Rc<InferVar>),
     FunKind(Rc<FunKindVar>),
     Capability(Rc<CapabilityVar>),
@@ -34,7 +34,7 @@ pub enum Held {
 
 /// A handle's identity: what a copy of solver state is keyed by ([`Held::key`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum HeldKey {
+pub(crate) enum HeldKey {
     Infer(InferVarId),
     FunKind(FunKindVarId),
     Capability(CapabilityVarId),
@@ -53,7 +53,7 @@ impl Held {
         }
     }
 
-    pub fn key(&self) -> HeldKey {
+    pub(crate) fn key(&self) -> HeldKey {
         match self {
             Held::Infer(v) => HeldKey::Infer(v.uid),
             Held::FunKind(k) => HeldKey::FunKind(k.uid),
@@ -70,7 +70,7 @@ impl Held {
 
 /// One kind of handle, as [`Held`] holds it: what a map of copies keyed by [`HeldKey`] stores and
 /// gives back for that kind.
-pub trait HeldKind: Sized {
+pub(crate) trait HeldKind: Sized {
     fn held_key(&self) -> HeldKey;
     fn into_held(self) -> Held;
     fn from_held(held: &Held) -> Option<&Self>;
@@ -106,7 +106,7 @@ held_kind!(Requirement, Ordering, |r| r
     .id);
 
 /// What a walk of held state does at each handle and at each held term.
-pub trait HeldVisitor {
+pub(crate) trait HeldVisitor {
     fn held(&mut self, held: Held);
 
     /// The type node itself, before its handles and children.
@@ -134,7 +134,7 @@ impl<F: FnMut(Held)> HeldVisitor for F {
 /// What a rewrite of held state replaces ([`HoldsSolverState::rewrite_held`]). The rewrite
 /// enters every part a walk reports; at each capability value and each ordering requirement it
 /// first asks the rewriter for a replacement.
-pub trait HeldRewriter {
+pub(crate) trait HeldRewriter {
     /// What `ty`, an inference variable, becomes, or `None` to keep it. The rewrite
     /// then enters what the answer holds.
     fn type_variable(&mut self, _ty: &Type) -> Option<Type> {
@@ -180,7 +180,7 @@ pub(crate) fn rewrite_held_term(
 }
 
 /// A value that can hold handles to a typing run's state.
-pub trait HoldsSolverState {
+pub(crate) trait HoldsSolverState {
     /// Report every handle this value holds, itself or inside what it holds.
     fn walk_held(&self, v: &mut dyn HeldVisitor);
 

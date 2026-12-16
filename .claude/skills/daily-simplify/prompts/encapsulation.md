@@ -42,8 +42,7 @@ out, the derivation is load-bearing. Then it is a candidate.
   its fields, or depends on its internal ordering, where the owner could expose the answer
   directly.
 - **Visibility that lets outsiders bypass a constructor.** `pub` fields or items let other modules
-  build a value that breaks an invariant, so every consumer has to defend against that value. The
-  seeds' `redundant_pub_crate` list is a starting point.
+  build a value that breaks an invariant, so every consumer has to defend against that value.
 - **Conventions with no owner.** Generated-name prefixes, magic strings, or "phase X has already
   removed Y" assumptions, decoded in several modules with no single definition.
 - **Implicit concepts.** A concept the code uses without naming it, or a special case that reveals

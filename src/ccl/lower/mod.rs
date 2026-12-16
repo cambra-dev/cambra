@@ -115,7 +115,7 @@ mod functions;
 mod http;
 mod loops;
 mod module_syntax;
-pub mod modules;
+pub(crate) mod modules;
 mod nominal;
 mod sinks;
 mod stdio;
@@ -126,12 +126,14 @@ mod traits;
 mod transactions;
 
 pub(crate) use functions::OUTPUT_BINDER;
-pub(crate) use stmts::TUPLE_ASSIGNMENT_LABEL;
 /// The names a type alias may not rebind, re-exported so the test that pins the
 /// refusal iterates the same source [`is_builtin_type_name`] reads.
-pub use stmts::{RESERVED_TYPE_NAMES, is_builtin_type_name};
 #[cfg(test)]
-pub use traits::std_instances;
+pub(crate) use stmts::RESERVED_TYPE_NAMES;
+pub(crate) use stmts::TUPLE_ASSIGNMENT_LABEL;
+pub(crate) use stmts::is_builtin_type_name;
+#[cfg(test)]
+pub(crate) use traits::std_instances;
 
 // Pull every submodule's `pub(super)` helpers into the `lower` namespace so
 // that sibling submodules can reach them via `use super::*`. The external
@@ -160,7 +162,7 @@ use transactions::*;
 /// Carries the source span of the offending construct, which
 /// [`crate::ccl::context::CompileError::render`] labels with the message.
 #[derive(Debug, Clone, PartialEq)]
-pub enum LoweringError {
+pub(crate) enum LoweringError {
     /// The AST node or construct is not yet supported by this lowering pass.
     Unsupported {
         /// Span of the offending construct (the [`Spanned<ChlExpr>`] /
@@ -231,7 +233,7 @@ impl LoweringError {
     /// Convenience over the struct-init form so call sites read
     /// `LoweringError::unsupported(span, "...")` rather than the verbose
     /// `LoweringError::Unsupported { span, message: "...".into() }`.
-    pub fn unsupported(span: Span, message: impl Into<String>) -> Self {
+    pub(crate) fn unsupported(span: Span, message: impl Into<String>) -> Self {
         LoweringError::Unsupported {
             span,
             message: message.into(),
@@ -241,13 +243,13 @@ impl LoweringError {
     }
 
     /// This error with `span` labelled `label` beside its primary span.
-    pub fn with_related(mut self, span: Span, label: impl Into<String>) -> Self {
+    pub(crate) fn with_related(mut self, span: Span, label: impl Into<String>) -> Self {
         self.related_mut().push((span, label.into()));
         self
     }
 
     /// Construct an `Internal` lowering error at the given span.
-    pub fn internal(span: Span, message: impl Into<String>) -> Self {
+    pub(crate) fn internal(span: Span, message: impl Into<String>) -> Self {
         LoweringError::Internal {
             span,
             message: message.into(),
@@ -282,7 +284,7 @@ impl LoweringError {
     }
 
     /// A [`LoweringError::ParseHole`] at `span`.
-    pub fn parse_hole(span: Span) -> Self {
+    pub(crate) fn parse_hole(span: Span) -> Self {
         LoweringError::ParseHole {
             span,
             related: Vec::new(),
@@ -291,7 +293,7 @@ impl LoweringError {
     }
 
     /// Whether this error is a [`LoweringError::ParseHole`], which its parse error reports.
-    pub fn is_parse_hole(&self) -> bool {
+    pub(crate) fn is_parse_hole(&self) -> bool {
         matches!(self, LoweringError::ParseHole { .. })
     }
 
@@ -313,7 +315,7 @@ impl LoweringError {
     }
 
     /// Primary source span of this error.
-    pub fn span(&self) -> Span {
+    pub(crate) fn span(&self) -> Span {
         match self {
             LoweringError::Unsupported { span, .. }
             | LoweringError::Internal { span, .. }
@@ -323,7 +325,7 @@ impl LoweringError {
     }
 
     /// The other positions the error names, each with its label.
-    pub fn related(&self) -> &Vec<(Span, String)> {
+    pub(crate) fn related(&self) -> &Vec<(Span, String)> {
         match self {
             LoweringError::Unsupported { related, .. }
             | LoweringError::Internal { related, .. }
@@ -333,7 +335,7 @@ impl LoweringError {
     }
 
     /// [`Self::related`], to extend.
-    pub fn related_mut(&mut self) -> &mut Vec<(Span, String)> {
+    pub(crate) fn related_mut(&mut self) -> &mut Vec<(Span, String)> {
         match self {
             LoweringError::Unsupported { related, .. }
             | LoweringError::Internal { related, .. }
@@ -343,7 +345,7 @@ impl LoweringError {
     }
 
     /// Whether `other` is this error, at its span and with its message, whatever its labels.
-    pub fn differs_only_in_labels(&self, other: &LoweringError) -> bool {
+    pub(crate) fn differs_only_in_labels(&self, other: &LoweringError) -> bool {
         match (self, other) {
             (
                 LoweringError::Unsupported { span, message, .. },
@@ -371,7 +373,7 @@ impl LoweringError {
 /// errors can leave the tree inconsistent outside a placeholder. No later pass reads a tree with
 /// lowering errors.
 #[derive(Debug, PartialEq)]
-pub struct LoweringResult {
+pub(crate) struct LoweringResult {
     /// The lowered expression. `Some` even on error if recovery produced
     /// anything usable; `None` only when there is nothing structural to
     /// return at all (e.g. an empty top-level statement list).
@@ -382,11 +384,6 @@ pub struct LoweringResult {
 }
 
 impl LoweringResult {
-    /// `true` iff lowering succeeded with no errors at all.
-    pub fn is_ok(&self) -> bool {
-        self.errors.is_empty() && self.value.is_some()
-    }
-
     /// Collapse into a `Result`, treating any errors as failure. Convenient
     /// for call sites that don't care about partial output (e.g. tests).
     ///
@@ -395,7 +392,8 @@ impl LoweringResult {
     /// produces an `Expr` (possibly with `Error` placeholders) or it records
     /// at least one error. The panic only fires on manually-constructed
     /// `LoweringResult { value: None, errors: vec![] }`.
-    pub fn into_result(self) -> Result<Expr, Vec<LoweringError>> {
+    #[cfg(test)]
+    pub(crate) fn into_result(self) -> Result<Expr, Vec<LoweringError>> {
         if !self.errors.is_empty() {
             Err(self.errors)
         } else {
@@ -413,7 +411,7 @@ impl LoweringResult {
 /// What a pass may do with an HTTP route the source/sink registry does not
 /// already hold.
 #[derive(Clone, Copy, Debug, Default)]
-pub enum Endpoints {
+pub(crate) enum Endpoints {
     /// Open it. The pass is compiling the version that will serve it, and serving
     /// an address the previous version did not is what adding an endpoint means.
     #[default]
@@ -441,7 +439,7 @@ pub enum Endpoints {
 /// One HTTP route as lowering knows it: its reply sink and the address
 /// it serves.
 #[derive(Clone)]
-pub struct LoweredRoute {
+pub(crate) struct LoweredRoute {
     pub(super) sink: Arc<dyn DataSink>,
     pub(super) port: u16,
     pub(super) method: String,
@@ -492,7 +490,7 @@ impl Default for RefDecl {
 /// [`take_sink_bindings`](Self::take_sink_bindings) to drain both maps and
 /// register each entry with the appropriate downstream contexts.
 #[derive(Default)]
-pub struct LoweringContext {
+pub(crate) struct LoweringContext {
     /// The names the prelude binds that some module of the program declares itself
     /// ([`crate::ccl::load::LoadedProgram::prelude_names_declared`]): `std`'s declaration of
     /// one is written by its path in diagnostics ([`NominalDecl::prelude_shadowed`],
@@ -982,7 +980,7 @@ pub(super) struct DeclaredAlias {
 /// lowering resolves"). Lowering erases the name, so no tree holds it; the inspector
 /// reads these rows beside the tree's binders.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedName {
+pub(crate) struct ResolvedName {
     pub use_span: Span,
     pub name: SmolStr,
     /// The declared name's span, or the empty span at the start of a module's file.
@@ -1009,11 +1007,12 @@ impl LoweringContext {
     /// The id mint lowering spent its [`Type::SharedHole`]s from, for the phase
     /// after it that states domain equations on the same tree
     /// ([`crate::ccl::comprehension`]).
-    pub fn shared_holes(&mut self) -> &mut SharedHoleMint {
+    pub(crate) fn shared_holes(&mut self) -> &mut SharedHoleMint {
         &mut self.shared_holes
     }
     /// Register a data source so that `name()` lowers to `Source(name)`.
-    pub fn register_source(
+    #[cfg(test)]
+    pub(crate) fn register_source(
         &mut self,
         name: impl Into<String>,
         source: impl Into<crate::ccl::SourceDefinition>,
@@ -1035,7 +1034,7 @@ impl LoweringContext {
     /// Perfom some action on the context with
     /// `in_refinement_predicate` set to true, then return that field
     /// to its previous value.
-    pub fn with_in_refinement_predicate<F, T>(&mut self, f: F) -> T
+    pub(crate) fn with_in_refinement_predicate<F, T>(&mut self, f: F) -> T
     where
         F: FnOnce(&mut Self) -> T,
     {
@@ -1050,7 +1049,7 @@ impl LoweringContext {
     /// [`SourceSinkRegistry`](crate::ccl::context::SourceSinkRegistry) that outlives
     /// the compilation. Unlike [`take_sources`](Self::take_sources) this leaves
     /// the map in place, so it may be called before the drain.
-    pub fn registered_sources(
+    pub(crate) fn registered_sources(
         &self,
     ) -> impl Iterator<Item = (&str, &crate::ccl::SourceDefinition)> {
         self.sources.iter().map(|(n, s)| (n.as_str(), s))
@@ -1064,14 +1063,14 @@ impl LoweringContext {
     }
 
     /// Every HTTP route this context knows, by source name.
-    pub fn registered_routes(&self) -> impl Iterator<Item = (&str, &LoweredRoute)> {
+    pub(crate) fn registered_routes(&self) -> impl Iterator<Item = (&str, &LoweredRoute)> {
         self.http_routes.iter().map(|(n, r)| (n.as_str(), r))
     }
 
     /// The routes this pass bound — every address the version being lowered
     /// serves. A route the registry holds and this set omits is one the version
     /// stopped serving.
-    pub fn routes_bound_this_pass(&self) -> &HashSet<String> {
+    pub(crate) fn routes_bound_this_pass(&self) -> &HashSet<String> {
         &self.http_routes_this_pass
     }
 
@@ -1082,17 +1081,19 @@ impl LoweringContext {
     /// until the next pass replaced this context, which is a compilation later
     /// than the pass that stopped serving it. Lowering is finished by the time
     /// this is called, so nothing looks a port up afterwards.
-    pub fn take_servers(&mut self) -> impl Iterator<Item = (u16, Arc<SharedHttpServer>)> + use<> {
+    pub(crate) fn take_servers(
+        &mut self,
+    ) -> impl Iterator<Item = (u16, Arc<SharedHttpServer>)> + use<> {
         std::mem::take(&mut self.shared_servers).into_iter()
     }
 
     /// Answer against the endpoints this context already holds, opening none.
-    pub fn inherit_endpoints_only(&mut self) {
+    pub(crate) fn inherit_endpoints_only(&mut self) {
         self.endpoints = Endpoints::Inherited;
     }
 
     /// Bind the port of each route this context does not hold, registering no route.
-    pub fn bind_ports_only(&mut self) {
+    pub(crate) fn bind_ports_only(&mut self) {
         self.endpoints = Endpoints::BindPort;
     }
 
@@ -1101,7 +1102,7 @@ impl LoweringContext {
     /// A call naming one of these binds it; a call naming anything else opens
     /// it. Both are allowed in every version — a replacement inherits what the
     /// running program has and may add to it.
-    pub fn adopt_sources_and_sinks(
+    pub(crate) fn adopt_sources_and_sinks(
         &mut self,
         sources: impl IntoIterator<Item = (String, crate::ccl::SourceDefinition)>,
         named_sources: impl IntoIterator<Item = String>,
@@ -1116,7 +1117,7 @@ impl LoweringContext {
 
     /// Seed this context with the test sinks a registry holds.
     #[cfg(test)]
-    pub fn adopt_test_sinks(
+    pub(crate) fn adopt_test_sinks(
         &mut self,
         test_sinks: impl IntoIterator<Item = (String, Arc<crate::interpreter::TestSink>)>,
     ) {
@@ -1130,7 +1131,7 @@ impl LoweringContext {
     /// after `lower_program` returns and pass each entry to
     /// [`GlobalContext`](crate::ccl::context::GlobalContext) for uniform
     /// registration with inference and operator-conversion.
-    pub fn take_sources(&mut self) -> HashMap<String, crate::ccl::SourceDefinition> {
+    pub(crate) fn take_sources(&mut self) -> HashMap<String, crate::ccl::SourceDefinition> {
         std::mem::take(&mut self.sources)
     }
 
@@ -1143,7 +1144,7 @@ impl LoweringContext {
     ///
     /// A name holds at most one sink. A second declaration would replace the first's
     /// entry, and the first's writes would reach no sink, so it is refused at `span`.
-    pub fn register_sink_binding(
+    pub(crate) fn register_sink_binding(
         &mut self,
         name: impl Into<String>,
         sink: Arc<dyn DataSink>,
@@ -1260,7 +1261,7 @@ impl LoweringContext {
     /// (e.g. an HTTP route's).  Call after `lower_program` returns and pass
     /// each entry to [`GlobalContext`](crate::ccl::context::GlobalContext) so
     /// it can extract the corresponding expressions and subscribe them.
-    pub fn take_sink_bindings(&mut self) -> HashMap<String, Arc<dyn DataSink>> {
+    pub(crate) fn take_sink_bindings(&mut self) -> HashMap<String, Arc<dyn DataSink>> {
         self.sink_reads.clear();
         std::mem::take(&mut self.sink_bindings)
     }
@@ -1686,7 +1687,7 @@ impl LoweringContext {
 
     /// How a diagnostic names the deferred binding `name`: the call a minted channel stands
     /// for, or the binding the program wrote, `deferred binding 'out'`.
-    pub fn deferred_subject(&self, name: &Name) -> String {
+    pub(crate) fn deferred_subject(&self, name: &Name) -> String {
         if let Some(subject) = self.sink_subjects.get(name) {
             return subject.clone();
         }
@@ -1700,7 +1701,7 @@ impl LoweringContext {
 /// Return the canonical data-source name for the requests side of
 /// the route at `port`, `method` and `path`. A route is keyed by this name, and the listener by the port
 /// as a number, so the name takes the number: `"8080"` and `"08080"` name one route.
-pub fn http_requests_source_name(port: u16, method: &str, path: &str) -> String {
+pub(crate) fn http_requests_source_name(port: u16, method: &str, path: &str) -> String {
     format!(
         "__http_requests_{}",
         http_route_id(&port.to_string(), method, path)
@@ -1734,7 +1735,7 @@ fn http_route_id(port: &str, method: &str, path: &str) -> String {
 /// Individual arms tag their interior products; this wrapper alone calls
 /// `tag_source` for the expression root. See `src/ccl/design/provenance.md`,
 /// "Lowering attribution".
-pub fn lower_expr(
+pub(crate) fn lower_expr(
     expr: &Spanned<ChlExpr>,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
@@ -2064,7 +2065,7 @@ pub(super) fn lower_root(module: &ChlModule, ctx: &mut LoweringContext) -> Lower
 /// (`docs/chl-spec.md`, "9.17 No trailing expressions"). A run or a shared import
 /// performs its whole top level, and whether the module is imported or run is decided
 /// once every module is checked (`docs/chl-spec.md`, "Shareable modules").
-pub fn lower_module_body(module: &ChlModule, ctx: &mut LoweringContext) -> LoweringResult {
+pub(crate) fn lower_module_body(module: &ChlModule, ctx: &mut LoweringContext) -> LoweringResult {
     lower_module(module, ctx, Lowered::Module)
 }
 
@@ -2081,7 +2082,7 @@ enum Lowered {
 /// state: a mutable variable, a write to one, a loaded declaration, a feed
 /// declaration, or a feed's definition. A shared import of such a module keys its state
 /// by its spelling (`ProgramLowering::shared_import`).
-pub fn state_site(module: &ChlModule) -> Option<Span> {
+pub(crate) fn state_site(module: &ChlModule) -> Option<Span> {
     module.body.iter().find_map(|stmt| {
         let inner = match &stmt.node {
             ChlStmt::Pub { stmt, .. } => &stmt.node,

@@ -65,7 +65,7 @@ use super::walk::{node_label, predicate_children};
 /// The current `/api/snapshot` wire-format version, emitted as `meta.schema` on
 /// both the success and degraded payloads. See [`Meta::schema`] for the
 /// versioning contract and the current version's field set.
-pub const SCHEMA_VERSION: u32 = 1;
+pub(crate) const SCHEMA_VERSION: u32 = 1;
 
 /// The `GET /api/snapshot` bulk payload — the whole static read-only model.
 ///
@@ -73,7 +73,7 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// the module note); `diagnostics` is always empty on the success path.
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct InspectorPayload {
+pub(crate) struct InspectorPayload {
     /// The program's name + full source text.
     pub source: SourceInfo,
     /// Every resolved use→definition pair.
@@ -102,7 +102,7 @@ pub struct InspectorPayload {
 /// own (`Expr`, `SourceProjection`) pair.
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PaneEntry {
+pub(crate) struct PaneEntry {
     /// Stable machine id — the pane's declared name, e.g. `"pre-inference"`,
     /// `"post-inference"`, `"post-channelize"`.
     pub id: &'static str,
@@ -135,7 +135,7 @@ pub struct PaneEntry {
 /// input edges, and neither field set is meaningful for the other.
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(untagged)]
-pub enum PaneNodes {
+pub(crate) enum PaneNodes {
     Ir(Vec<IrNode>),
     Operators(Vec<OperatorNode>),
 }
@@ -162,7 +162,7 @@ impl PaneNodes {
 /// One node of an operator pane: an operator, or the program's output boundary.
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct OperatorNode {
+pub(crate) struct OperatorNode {
     /// What to show: the operator's type name, or `Sink(name)` for a boundary.
     pub label: String,
     /// The node's [`NodeId`](crate::ccl::provenance::NodeId) as a number, in the
@@ -191,7 +191,7 @@ pub struct OperatorNode {
 /// recorded rather than subscribed.
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct OperatorEdge {
+pub(crate) struct OperatorEdge {
     /// What names this input at its consumer.
     pub role: OperatorEdgeRole,
     /// `"value"` for an exclusively owned input, `"share"` for one several
@@ -217,7 +217,7 @@ pub struct OperatorEdge {
 /// `"0"`, and a consumer that has to tell them apart cannot.
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
-pub enum OperatorEdgeRole {
+pub(crate) enum OperatorEdgeRole {
     /// A field of the consumer, e.g. `"input"`, `"predicate"`.
     Named { name: String },
     /// A position in a `Vec` of inputs, as `Zip` and `UnionOperator` have.
@@ -245,7 +245,7 @@ impl std::fmt::Display for OperatorEdgeRole {
 /// `src/inspector_model/design.md`, "A node on the wire".
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct IrNode {
+pub(crate) struct IrNode {
     /// The node's kind, rendered — `BinOp(Arithmetic(Mul))`, `Lit(Int(1))`,
     /// `Let(x)`. Built by `node_label`.
     pub label: String,
@@ -285,7 +285,7 @@ pub struct IrNode {
 /// predicates — so the position in [`children`](IrNode::children) is the label a
 /// consumer reads for a value child, and [`kind`](Self::kind) is what it branches on.
 #[derive(Clone, Debug, serde::Serialize)]
-pub struct IrChild {
+pub(crate) struct IrChild {
     /// The child node's id — an entry of the same pane's
     /// [`nodes`](PaneEntry::nodes).
     pub id: u64,
@@ -301,7 +301,7 @@ pub struct IrChild {
 /// label a tree pane draws for one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
-pub enum ChildKind {
+pub(crate) enum ChildKind {
     /// A value child, at its positional index.
     Value,
     /// A binding occurrence: the name a binder introduces.
@@ -339,7 +339,7 @@ impl ChildKind {
 /// [`RewriteTag`](crate::ccl::provenance::RewriteTag) of its attribution,
 /// rendered for the wire.
 #[derive(Clone, Debug, serde::Serialize)]
-pub struct RewriteInfo {
+pub(crate) struct RewriteInfo {
     /// The phase that performed the rewrite — the
     /// [`Phase`](crate::ccl::context::Phase) debug name, e.g. `"Infer"`.
     pub via: String,
@@ -361,7 +361,7 @@ pub struct RewriteInfo {
 /// `u != d` edges.
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PaneLinkEntry {
+pub(crate) struct PaneLinkEntry {
     /// The upstream pane id, e.g. `"pre-inference"`.
     pub from: &'static str,
     /// The downstream pane id, e.g. `"post-inference"`.
@@ -373,7 +373,7 @@ pub struct PaneLinkEntry {
 
 /// `{ name, text }` — the program identity + source.
 #[derive(Clone, Debug, serde::Serialize)]
-pub struct SourceInfo {
+pub(crate) struct SourceInfo {
     /// A program name (a placeholder; the server can override it).
     pub name: String,
     /// The full source text.
@@ -385,7 +385,7 @@ pub struct SourceInfo {
 /// not uniquify uids.
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DefinitionEntry {
+pub(crate) struct DefinitionEntry {
     /// The use-site span.
     pub use_span: Span,
     /// The binder's source span.
@@ -407,7 +407,7 @@ pub struct DefinitionEntry {
 /// [`CompileError`]: crate::ccl::context::CompileError
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Diagnostic {
+pub(crate) struct Diagnostic {
     /// Severity discriminant — `"error"` (no warnings).
     pub severity: String,
     /// The human-readable message (reuses the variant's rendered text).
@@ -429,7 +429,7 @@ impl Diagnostic {
     /// compiler error, which points at no source.
     ///
     /// [`CompileError`]: crate::ccl::context::CompileError
-    pub fn from_compile_error(error: &crate::ccl::context::CompileError) -> Self {
+    pub(crate) fn from_compile_error(error: &crate::ccl::context::CompileError) -> Self {
         Diagnostic {
             severity: "error".to_string(),
             message: error.message(),
@@ -445,7 +445,7 @@ impl Diagnostic {
 /// The payload carries one file, the root of `sources`. A diagnostic located in
 /// another file names that file in its message and carries no span, since a
 /// span is a range of the text the payload carries.
-pub fn diagnostics_from_compile_errors(
+pub(crate) fn diagnostics_from_compile_errors(
     errors: &[crate::ccl::context::CompileError],
     sources: &SourceMap,
 ) -> Vec<Diagnostic> {
@@ -468,7 +468,7 @@ pub fn diagnostics_from_compile_errors(
 /// `meta` — snapshot metadata + the forward-compat live seams.
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Meta {
+pub(crate) struct Meta {
     /// The payload kind discriminant — `"program"` for a successful compile,
     /// `"failed"` for a degraded (compile-error) payload.
     ///
@@ -527,7 +527,7 @@ pub struct Meta {
 ///
 /// [`ProvenanceMap::edges`] already yields sorted, deduplicated edges, one entry
 /// per pair; this only projects to the wire's `u64`.
-pub fn dense_edges(map: &ProvenanceMap<NodeId, NodeId>) -> Vec<(u64, u64)> {
+pub(super) fn dense_edges(map: &ProvenanceMap<NodeId, NodeId>) -> Vec<(u64, u64)> {
     map.edges()
         .into_iter()
         .map(|(u, d)| (u.as_u64(), d.id.as_u64()))
@@ -809,7 +809,7 @@ impl InspectedProgram<'_> {
     /// why, until the source pane shows several files (`docs/modules.md`, "Inspector"). The
     /// std root's files do not count: a node from a std module ships without its spans there
     /// ([`wire_spans`]).
-    pub fn build_payload(&self, name: impl Into<String>) -> InspectorPayload {
+    pub(crate) fn build_payload(&self, name: impl Into<String>) -> InspectorPayload {
         let sources = self.sources();
         let user_files = sources
             .files()
@@ -929,7 +929,7 @@ impl InspectorPayload {
     /// its partial panes rather than one error, so the change is mostly outside
     /// this module; see `src/inspector_model/design.md`, "Diagnostics and the
     /// degraded payload".
-    pub fn degraded(
+    pub(crate) fn degraded(
         name: impl Into<String>,
         text: impl Into<String>,
         diagnostics: Vec<Diagnostic>,

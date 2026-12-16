@@ -31,13 +31,15 @@ use log::trace;
 
 use crate::interpreter::DataSourceDomainExtentImpl;
 use crate::interpreter::dispatcher::Pushes;
+#[cfg(test)]
+use crate::interpreter::operator_graph::EdgeKind;
 use crate::interpreter::tiling::Restates;
-pub use crate::interpreter::tiling::{
+pub(crate) use crate::interpreter::tiling::{
     CurryLevel, FunctionGuard, Predicate, Tile, TileGuard, Tiling,
 };
 use crate::{
     ccl::provenance::NodeId,
-    interpreter::operator_graph::{EdgeKind, InputEdgeSpec},
+    interpreter::operator_graph::InputEdgeSpec,
     interpreter::value_probe::ProbeSlot,
     interpreter::{
         Consumer, Extent, Projection, SharedConsumer, SubscribeContext, Value, forwarding_consumer,
@@ -78,29 +80,29 @@ mod sink_breaker;
 mod store_breaker_tests;
 mod union;
 
-pub use aggregate::*;
-pub use combinators::*;
-pub use cycle_slot::*;
-pub use extract_final::*;
-pub use fan::*;
-pub use fanout::*;
-pub use helpers::*;
-pub use iterate::*;
-pub use lookup::*;
-pub use map::*;
-pub use reading::*;
-pub use rekey_sorted::*;
-pub use reshape::*;
-pub use scalar::*;
+pub(crate) use aggregate::*;
+pub(crate) use combinators::*;
+pub(crate) use cycle_slot::*;
+pub(crate) use extract_final::*;
+pub(crate) use fan::*;
+pub(crate) use fanout::*;
+pub(crate) use helpers::*;
+pub(crate) use iterate::*;
+pub(crate) use lookup::*;
+pub(crate) use map::*;
+pub(crate) use reading::*;
+pub(crate) use rekey_sorted::*;
+pub(crate) use reshape::*;
+pub(crate) use scalar::*;
 pub(crate) use sink_breaker::{SinkBreaker, SinkOutput};
-pub use union::*;
+pub(crate) use union::*;
 
 /// Static descriptor of a computation node in the tile dataflow graph.
 ///
 /// An operator knows its output [`Tiling`] and can instantiate a live
 /// [`TileProducer`] by subscribing a [`Consumer`].  Operators are
 /// constructed at compile time; producers are created on demand at runtime.
-pub trait TileOperator: Send + Sync {
+pub(crate) trait TileOperator: Send + Sync {
     /// Get the extent (type) of this operator.
     fn extent(&self) -> Extent {
         self.tiling().extent()
@@ -136,7 +138,7 @@ pub trait TileOperator: Send + Sync {
 
     /// The concrete type's short name, e.g. `"MapResult"`.
     ///
-    /// Split out of [`inspect`](Self::inspect) so a caller that wants only the
+    /// Split out of `inspect` so a caller that wants only the
     /// name pays for the name: `inspect` recurses into upstream operators, so
     /// reading a label off it is quadratic in the depth of the graph.
     fn kind(&self) -> &'static str {
@@ -160,11 +162,13 @@ pub trait TileOperator: Send + Sync {
     /// The default follows the value edges reported by [`visit_inputs`](Self::visit_inputs).
     /// Fan-out slots also follow their shared input once per inspection. Later visits
     /// draw a back-reference, including a recurrence leading back to the same fan-out.
+    #[cfg(test)]
     fn inspect(&self, opts: &VizOptions) -> InspectNode {
         self.inspect_in(&mut Inspection::new(opts))
     }
 
     /// Build this subtree using the current inspection's shared-input history.
+    #[cfg(test)]
     fn inspect_in(&self, walk: &mut Inspection<'_>) -> InspectNode {
         let mut node = InspectNode::new(self.kind()).with_tiling(self.tiling().to_string());
         if let Some(annotation) = self.inspect_annotation() {
@@ -184,6 +188,7 @@ pub trait TileOperator: Send + Sync {
     /// An extra label beyond this operator's kind and tiling — a constant's
     /// value, a variant arm's tag. What it holds is not this: that is
     /// [`visit_inputs`](Self::visit_inputs).
+    #[cfg(test)]
     fn inspect_annotation(&self) -> Option<String> {
         None
     }
@@ -369,7 +374,7 @@ pub(crate) use impl_operator_base;
 /// `subscribe` installs [`Self::consumer`] on the input before the producer exists;
 /// `Arc<RwLock<_>>` connects the two and carries no tile values.
 #[derive(Clone)]
-pub struct Arrivals(
+pub(crate) struct Arrivals(
     // shared-state-ok: see the type doc.
     Arc<RwLock<Projection>>,
 );
@@ -381,17 +386,11 @@ impl Arrivals {
     }
 
     /// The union of the regions that arrived since the last call, which resets it.
-    pub fn take(&self) -> Projection {
+    pub(crate) fn take(&self) -> Projection {
         std::mem::replace(
             &mut *self.0.write().unwrap_or_else(PoisonError::into_inner),
             Projection::Nothing,
         )
-    }
-
-    /// Whether a region has arrived since the last [`take`](Self::take), which it leaves
-    /// recorded.
-    pub fn pending(&self) -> bool {
-        *self.0.read().unwrap_or_else(PoisonError::into_inner) != Projection::Nothing
     }
 
     /// Record that `arrived` has arrived.
@@ -401,7 +400,7 @@ impl Arrivals {
     }
 
     /// An input consumer that records the region before forwarding it downstream.
-    pub fn consumer(&self, downstream: Box<dyn Consumer>) -> Box<dyn Consumer> {
+    pub(crate) fn consumer(&self, downstream: Box<dyn Consumer>) -> Box<dyn Consumer> {
         Box::new(RecordingConsumer {
             arrivals: self.clone(),
             downstream,
@@ -1013,7 +1012,7 @@ pub(crate) struct RecordedAnswer {
 }
 
 /// Identity, output shape, release state and notification/probe handles for a producer.
-pub struct ProducerBase {
+pub(crate) struct ProducerBase {
     /// Instance-unique ID, allocated by [`TileProducer::alloc_id`].
     pub id: usize,
     /// The operator that built this producer. `None` for an unprobed forwarding reader
@@ -1179,7 +1178,7 @@ impl Drop for ProducerBase {
     }
 }
 
-/// Implement [`TileProducer::base`] and [`TileProducer::base_mut`] for a concrete
+/// Implement [`TileProducer::base`] and `TileProducer::base_mut` for a concrete
 /// producer struct that stores its shared state in a field named `base: ProducerBase`.
 ///
 /// Usage: place `impl_producer_base!();` inside the `impl TileProducer for Foo` block
@@ -1189,6 +1188,7 @@ macro_rules! impl_producer_base {
         fn base(&self) -> &ProducerBase {
             &self.base
         }
+        #[cfg(test)]
         fn base_mut(&mut self) -> &mut ProducerBase {
             &mut self.base
         }
@@ -1854,11 +1854,11 @@ pub(crate) fn projection_of_one_value(name: &str, what: &str, guard: &TileGuard)
 /// Which of a breaker's inputs a work package, a tiling or a release is of, by its index from 0. A
 /// breaker of one input has only [`InputId::ONLY`].
 #[derive(Clone, Copy)]
-pub struct InputId(pub usize);
+pub(crate) struct InputId(pub usize);
 
 impl InputId {
     /// The input of a breaker that has one.
-    pub const ONLY: InputId = InputId(0);
+    pub(crate) const ONLY: InputId = InputId(0);
 }
 
 /// The end of a pipeline, as the dispatcher drives it: it consumes the pipeline's work packages.
@@ -1870,7 +1870,7 @@ impl InputId {
 /// breakers".
 ///
 /// [`consume_impl`]: Self::consume_impl
-pub trait Breaker {
+pub(crate) trait Breaker {
     /// Whether packages naming disjoint regions of the input may run this breaker's consume at
     /// once. The dispatcher runs a package beside others only where the input is also keyed by
     /// ordered keys (`src/interpreter/design-dispatcher.md`, "Shared native pipeline execution").
@@ -1937,7 +1937,7 @@ pub trait Breaker {
 /// it publishes in a later pass. The dispatcher calls [`Breaker::finish`] after the queue closes
 /// and every package is acknowledged.
 /// A placed producer's [`get_impl`](TileProducer::get_impl) reads state without pulling its input.
-pub trait BreakingProducer: TileProducer + Breaker {
+pub(crate) trait BreakingProducer: TileProducer + Breaker {
     /// Announce readable output to the current plan, on subscription and as the output advances.
     fn push_output(&self, pushes: &mut Pushes<'_>) {
         pushes.push_final(self);
@@ -2106,11 +2106,11 @@ pub(crate) fn compact_answer(
 }
 
 /// An external handle the run coordinator polls once per pass.
-pub type ExternalSource = Arc<RwLock<dyn DataSourceDomainExtentImpl>>;
+pub(crate) type ExternalSource = Arc<RwLock<dyn DataSourceDomainExtentImpl>>;
 
 /// A leaf's side of a subscription. The coordinator keeps this handle after it
 /// releases the producer chain. A leaf without external inputs is ready in full.
-pub trait Source: Send + Sync {
+pub(crate) trait Source: Send + Sync {
     fn available(&self) -> Projection {
         Projection::Everything
     }
@@ -2122,7 +2122,7 @@ pub trait Source: Send + Sync {
 }
 
 /// A leaf supplies its delivery methods and, for a live input, the handles to poll.
-pub struct SourceSubscription {
+pub(crate) struct SourceSubscription {
     pub source: Arc<dyn Source>,
     pub(crate) external: Option<Box<ExternalInputs>>,
 }
@@ -2134,7 +2134,7 @@ pub(crate) struct ExternalInputs {
 
 impl SourceSubscription {
     /// A source that needs no external polling.
-    pub fn ready(source: Arc<dyn Source>) -> Self {
+    pub(crate) fn ready(source: Arc<dyn Source>) -> Self {
         Self {
             source,
             external: None,
@@ -2146,7 +2146,11 @@ impl SourceSubscription {
     /// # Panics
     ///
     /// When `handles` is empty.
-    pub fn live(source: Arc<dyn Source>, probe: Projection, handles: Vec<ExternalSource>) -> Self {
+    pub(crate) fn live(
+        source: Arc<dyn Source>,
+        probe: Projection,
+        handles: Vec<ExternalSource>,
+    ) -> Self {
         assert!(
             !handles.is_empty(),
             "a live subscription has at least one external handle"
@@ -2165,7 +2169,7 @@ impl Source for Whole {}
 ///
 /// Created by [`TileOperator::subscribe`], a producer services `get` queries
 /// and accepts `release` notifications from its consumer.
-pub trait TileProducer: Send + Sync {
+pub(crate) trait TileProducer: Send + Sync {
     /// `guard`, a guard of this producer's tiling it pushes, cut into morsels that target `rows`
     /// held rows each where the shape supports cutting, and that partition `guard` exactly. The
     /// default answers `guard` whole, as a producer whose output is one value does; a producer
@@ -2183,6 +2187,7 @@ pub trait TileProducer: Send + Sync {
     fn base(&self) -> &ProducerBase;
 
     /// Return the shared identity/tiling state for this producer.
+    #[cfg(test)]
     fn base_mut(&mut self) -> &mut ProducerBase;
 
     /// Return the [`Tiling`] that describes this producer's output shape.
@@ -2201,6 +2206,7 @@ pub trait TileProducer: Send + Sync {
     /// One operator can build several producers — a `FanOut` slot is
     /// subscribed once per slot — so this identifies the operator and not the
     /// instance. [`producer_id`](Self::producer_id) is the instance.
+    #[cfg(test)]
     fn operator_id(&self) -> Option<NodeId> {
         self.base().node_id
     }
@@ -2266,7 +2272,7 @@ pub trait TileProducer: Send + Sync {
     /// Tiling conformance is asserted in every build; release, structural and completeness
     /// checks require debug assertions. Probe observations occur after those checks.
     /// A debug build also checks that the answer holds only what the projection guard names
-    /// ([`Tile::within`]); an operator that forwards the projection to its input answers inside
+    /// (`Tile::within`); an operator that forwards the projection to its input answers inside
     /// it because the input does, and any other cuts its own answer. A pull whose projection
     /// names keys at a level [`restates`](Self::restates) refuses is widened to the nearest level
     /// it restates, and the answer is cut to the projection.
@@ -2474,6 +2480,13 @@ pub trait TileProducer: Send + Sync {
     /// every input, which holds for an operator that keeps its input's keys level for level; an
     /// operator that shifts levels, or reads an input whole, overrides it. The `get` wrapper
     /// checks each pull against the declaration in a debug build (`check_input_level`).
+    #[cfg_attr(
+        not(any(debug_assertions, test)),
+        expect(
+            dead_code,
+            reason = "only the debug build's `get` wrapper and the tests read it"
+        )
+    )]
     fn input_level(&self, _role: &str, level: CurryLevel) -> Option<CurryLevel> {
         Some(level)
     }
@@ -2483,6 +2496,13 @@ pub trait TileProducer: Send + Sync {
     /// (`TransactDriverProducer`, `TransactWriterProducer`); `false` for every other producer. Such
     /// a pull starts no pull of any producer, which the `get` wrapper checks in a debug build
     /// (`check_not_answering_from_state`).
+    #[cfg_attr(
+        not(any(debug_assertions, test)),
+        expect(
+            dead_code,
+            reason = "only the debug build's `get` wrapper and the tests read it"
+        )
+    )]
     fn answers_from_state(&self) -> bool {
         false
     }
@@ -2609,6 +2629,7 @@ pub trait TileProducer: Send + Sync {
         None
     }
     /// The concrete induction store behind a cyclic store cell, where this is one.
+    #[cfg(test)]
     fn as_induction_store(
         &self,
     ) -> Option<&crate::interpreter::commit_operator::InductionStoreProducer> {
@@ -2665,7 +2686,7 @@ pub(crate) fn try_unpoison<T>(result: std::sync::TryLockResult<T>) -> Result<T, 
 /// The unit is values, not bytes.
 /// See `src/interpreter/design-operators.md`, "What a producer holds".
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ProducerStateInfo {
+pub(crate) struct ProducerStateInfo {
     /// The values held: a cached tile's cells ([`Tile::cell_count`]), an accumulator's, or a
     /// store's changelog entries, decided positions and seeds.
     pub values: usize,
@@ -2673,14 +2694,14 @@ pub struct ProducerStateInfo {
 
 impl ProducerStateInfo {
     /// `values` held.
-    pub fn holding(values: usize) -> Self {
+    pub(crate) fn holding(values: usize) -> Self {
         ProducerStateInfo { values }
     }
 }
 
 /// Represents a step on a path through a Tile structure
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum TilePathStep {
+pub(crate) enum TilePathStep {
     /// A step into a specific field of a Record
     Record(SmolStr),
     /// A step into the codomain of a function

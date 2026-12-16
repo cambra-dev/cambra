@@ -32,18 +32,18 @@ use crate::ccl::{BaseType, BinOpKind, Builtin, Expr, HistoryKind, Lit, Name, Typ
 use crate::ccl::{FieldKey, FunBinder, ProjKey, UnaryOpKind};
 
 /// What a written type says for a part CHL has no spelling for and no description fits.
-pub const NOT_PRINTABLE: &str = "‹not printable yet›";
+pub(crate) const NOT_PRINTABLE: &str = "‹not printable yet›";
 
 /// An argument bound outside the written type, which reads a function's parameter or a
 /// collection's key without its binder in scope.
-pub const OUTER_ARGUMENT: &str = "‹outer argument›";
+pub(crate) const OUTER_ARGUMENT: &str = "‹outer argument›";
 
 /// The key type of a collection outside the written type.
-pub const OUTER_KEYS: &str = "‹outer keys›";
+pub(crate) const OUTER_KEYS: &str = "‹outer keys›";
 
 /// `ty` written in CHL, numbering inference variables from 1 on each call. A message
 /// writing several types uses one [`Writer`] to keep their numbering consistent.
-pub fn chl_type(ty: &Type) -> String {
+pub(crate) fn chl_type(ty: &Type) -> String {
     Writer::default().ty(ty)
 }
 
@@ -56,14 +56,14 @@ pub(crate) fn chl_type_in_run(solver: &mut crate::ccl::infer::solver::Solver, ty
 /// the order the message first writes it, so one variable reads the same in every type
 /// the message writes.
 #[derive(Default)]
-pub struct Writer {
+pub(crate) struct Writer {
     /// Each variable written so far, by its checker's spelling, in the order first written.
     variables: Rc<RefCell<Vec<String>>>,
 }
 
 impl Writer {
     /// `ty` written in CHL ([`chl_type`]).
-    pub fn ty(&self, ty: &Type) -> String {
+    pub(crate) fn ty(&self, ty: &Type) -> String {
         self.ty_in(ty, None)
     }
 
@@ -78,7 +78,7 @@ impl Writer {
 
     /// `ty` written in CHL, reading its variables through `ctx`: a type a run renders while
     /// it holds the run's variables.
-    pub fn ty_with(&self, ctx: &crate::ccl::ty::RenderCtx<'_>, ty: &Type) -> String {
+    pub(crate) fn ty_with(&self, ctx: &crate::ccl::ty::RenderCtx<'_>, ty: &Type) -> String {
         Printer {
             ctx: Some(ctx),
             variables: Rc::clone(&self.variables),
@@ -90,7 +90,7 @@ impl Writer {
     /// An inferred polymorphic type written in CHL: its `Poly`, or its body alone when it
     /// has no parameters, with each join or meet the notation cannot write written as its
     /// operands, `A ∨ Int`.
-    pub fn inferred_poly(&self, inferred: &InferredPoly) -> String {
+    pub(crate) fn inferred_poly(&self, inferred: &InferredPoly) -> String {
         self.inferred_poly_in(inferred, None)
     }
 
@@ -110,19 +110,19 @@ impl Writer {
 }
 
 /// An operator as a diagnostic names it: its CHL spelling, in backticks.
-pub fn chl_operator(op: &BinOpKind) -> String {
+pub(crate) fn chl_operator(op: &BinOpKind) -> String {
     format!("`{}`", op.chl_sym())
 }
 
 /// Whether two types have the same diagnostic text, including any descriptions that hide
 /// structural differences. This compares what the reader sees, not type equality.
-pub fn renders_alike(a: &Type, b: &Type) -> bool {
+pub(crate) fn renders_alike(a: &Type, b: &Type) -> bool {
     let w = Writer::default();
     w.ty(a) == w.ty(b)
 }
 
 /// A refinement predicate written in CHL, `_` for the refined value.
-pub fn chl_predicate(predicate: &Expr) -> String {
+pub(crate) fn chl_predicate(predicate: &Expr) -> String {
     let mut taken = HashSet::new();
     expr_spellings(predicate, &mut taken);
     Printer {
@@ -134,7 +134,7 @@ pub fn chl_predicate(predicate: &Expr) -> String {
 
 /// `ty` written in the interface of the module at `home`: its own nominal types by their names
 /// alone, and each nominal type's anonymous arguments after its written ones, past a `;`.
-pub fn chl_type_in(ty: &Type, home: &[SmolStr]) -> String {
+pub(crate) fn chl_type_in(ty: &Type, home: &[SmolStr]) -> String {
     written_in(ty, Some(home))
 }
 
@@ -144,7 +144,7 @@ fn written_in(ty: &Type, home: Option<&[SmolStr]>) -> String {
 
 /// [`Writer::inferred_poly`], written as the module at `home` writes it when there is one
 /// ([`chl_type_in`]).
-pub fn chl_inferred_poly_in(inferred: &InferredPoly, home: Option<&[SmolStr]>) -> String {
+pub(crate) fn chl_inferred_poly_in(inferred: &InferredPoly, home: Option<&[SmolStr]>) -> String {
     Writer::default().inferred_poly_in(inferred, home)
 }
 

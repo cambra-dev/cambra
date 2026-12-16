@@ -9,16 +9,18 @@
 //! [`Diff::shared_roots`] reduce those classifications; see `src/ccl/design/diffing.md`,
 //! "The actionable form: divergences and shared roots".
 //!
-//! The matcher does not inspect [`Phase`] metadata. The caller chooses the trees and must
+//! The matcher does not inspect `Phase` metadata. The caller chooses the trees and must
 //! observe the phase qualifications in `src/ccl/design/diffing.md`, "Which phase to diff".
-//! [`diff_programs`] compiles sources to a common requested stop before diffing.
+//! `diff_programs` compiles sources to a common requested stop before diffing.
 
+#[cfg(test)]
 use crate::ccl::load::LoadedProgram;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::mem::Discriminant;
 
 use super::content_hash::{cast_target_predicates, content_hash, own_hash, resolved_hash};
+#[cfg(test)]
 use super::context::{CompileError, Phase, compile_to};
 use super::scope::{ScopedItem, for_each_scoped_item};
 use super::{Name, TypedExpr};
@@ -36,7 +38,7 @@ const MAX_RECOVERY_SIZE: u32 = 100;
 /// the node's own. Orthogonal to [`Placement`]: a node can keep its content and
 /// move, or stay put and change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Content {
+pub(crate) enum Content {
     /// Equal scope-resolved subtree fingerprints; not a runtime-value equality proof.
     Same,
     /// Different subtree fingerprints with equal own-content fingerprints.
@@ -49,7 +51,7 @@ pub enum Content {
 /// Whether a matched node's *position in the tree* changed. Orthogonal to
 /// [`Content`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Placement {
+pub(crate) enum Placement {
     /// The node hangs off the corresponding parent, in a corresponding
     /// position among its matched siblings.
     InPlace,
@@ -63,7 +65,7 @@ pub enum Placement {
 /// One node correspondence between the two programs, classified along both
 /// axes.
 #[derive(Debug, Clone, Copy)]
-pub struct Match<'a> {
+pub(crate) struct Match<'a> {
     /// The node in the old program.
     pub src: &'a TypedExpr,
     /// The node it corresponds to in the new program.
@@ -77,7 +79,7 @@ pub struct Match<'a> {
 /// The classified correspondence between two programs. All references borrow
 /// the two input trees.
 #[derive(Debug)]
-pub struct Diff<'a> {
+pub(crate) struct Diff<'a> {
     /// Every node correspondence, in source pre-order.
     pub matched: Vec<Match<'a>>,
     /// Source-only nodes: present in the old program, gone in the new.
@@ -93,20 +95,20 @@ pub struct Diff<'a> {
 impl<'a> Diff<'a> {
     /// Correspondences whose content is identical ([`Content::Same`]) — the
     /// computation the two versions share, whether or not it moved.
-    pub fn shared(&self) -> impl Iterator<Item = &Match<'a>> {
+    pub(crate) fn shared(&self) -> impl Iterator<Item = &Match<'a>> {
         self.matched.iter().filter(|m| m.content == Content::Same)
     }
 
     /// Correspondences whose subtree changed — "the same place in both
     /// programs, different content", whether the change is the node's own
     /// ([`Content::Changed`]) or entirely below it ([`Content::ChangedBelow`]).
-    pub fn updated(&self) -> impl Iterator<Item = &Match<'a>> {
+    pub(crate) fn updated(&self) -> impl Iterator<Item = &Match<'a>> {
         self.matched.iter().filter(|m| m.content != Content::Same)
     }
 
     /// Correspondences that were relocated ([`Placement::Moved`]), independent
     /// of whether their content also changed.
-    pub fn moved(&self) -> impl Iterator<Item = &Match<'a>> {
+    pub(crate) fn moved(&self) -> impl Iterator<Item = &Match<'a>> {
         self.matched
             .iter()
             .filter(|m| m.placement == Placement::Moved)
@@ -114,7 +116,7 @@ impl<'a> Diff<'a> {
 
     /// `true` when the two programs correspond node-for-node with no change in
     /// content or placement anywhere — the "these are the same program" test.
-    pub fn is_identical(&self) -> bool {
+    pub(crate) fn is_identical(&self) -> bool {
         self.deleted.is_empty()
             && self.new.is_empty()
             && self
@@ -132,7 +134,7 @@ impl<'a> Diff<'a> {
     /// The reduction rules and deletion-based suppression are specified in
     /// `src/ccl/design/diffing.md`, "The actionable form: divergences and shared roots".
     /// This is not a minimum edit script or a placement-only change list.
-    pub fn divergences(&self) -> Vec<Divergence<'a>> {
+    pub(crate) fn divergences(&self) -> Vec<Divergence<'a>> {
         let by_dst: HashMap<*const TypedExpr, &Match<'a>> = self
             .matched
             .iter()
@@ -240,7 +242,7 @@ impl<'a> Diff<'a> {
     /// at each result without separately checking its descendants. Matching term content
     /// does not establish equal runtime values when external definitions differ.
     /// See `src/ccl/design/diffing.md`, "The actionable form: divergences and shared roots".
-    pub fn shared_roots(&self) -> Vec<&Match<'a>> {
+    pub(crate) fn shared_roots(&self) -> Vec<&Match<'a>> {
         let by_dst: HashMap<*const TypedExpr, &Match<'a>> = self
             .matched
             .iter()
@@ -270,19 +272,28 @@ impl<'a> Diff<'a> {
 /// One reduced change site. Sites can nest, including sites of the same kind.
 /// See `Diff::divergences` for traversal order and suppression rules.
 #[derive(Debug, Clone, Copy)]
-pub enum Divergence<'a> {
+pub(crate) enum Divergence<'a> {
     /// Both programs have a node here and this node is the one that changed:
     /// either its own content differs ([`Content::Changed`]) or its subtree
     /// differs with nothing under it reported ([`Content::ChangedBelow`]).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the tests read a site's node")
+    )]
     Changed(Match<'a>),
     /// A subtree the new program has and the old one does not, at its root.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the tests read a site's node")
+    )]
     Inserted(&'a TypedExpr),
     /// A subtree the old program had and the new one does not, at its root.
+    #[expect(dead_code, reason = "nothing reads a deleted root's node yet")]
     Deleted(&'a TypedExpr),
 }
 
 /// Diff two programs (`src` = old, `dst` = new). See the module docs.
-pub fn diff<'a>(src: &'a TypedExpr, dst: &'a TypedExpr) -> Diff<'a> {
+pub(crate) fn diff<'a>(src: &'a TypedExpr, dst: &'a TypedExpr) -> Diff<'a> {
     let s = Indexed::build(src);
     let d = Indexed::build(dst);
     let mut m = Matching::new(s.len(), d.len());
@@ -316,7 +327,8 @@ fn anchor_roots(s: &Indexed, d: &Indexed, m: &mut Matching) {
 /// let (shared, new) = diff_programs(&v1, &v2, Phase::Infer,
 ///     |d| (d.shared().count(), d.new.len()))?;
 /// ```
-pub fn diff_programs<R>(
+#[cfg(test)]
+pub(crate) fn diff_programs<R>(
     src: &LoadedProgram,
     dst: &LoadedProgram,
     phase: Phase,

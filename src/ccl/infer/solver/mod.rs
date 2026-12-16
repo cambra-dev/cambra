@@ -41,61 +41,59 @@
 
 use crate::ccl::{BaseType, InferVar, Level, Type};
 
-pub mod barrier;
-pub mod coalesce;
-pub mod compact;
+pub(crate) mod barrier;
+pub(crate) mod coalesce;
+pub(crate) mod compact;
 mod component_walk;
-pub mod constrain;
+pub(crate) mod constrain;
 pub(crate) mod containment;
-pub mod display;
-pub mod held;
+pub(crate) mod display;
+pub(crate) mod held;
 mod levels;
-pub mod scheme;
-pub mod simplify_type;
-pub mod smt;
-pub mod spec_key;
-pub mod state;
-pub mod traits;
+pub(crate) mod scheme;
+pub(crate) mod simplify_type;
+pub(crate) mod smt;
+pub(crate) mod spec_key;
+pub(crate) mod state;
+pub(crate) mod traits;
 pub(crate) mod type_kinds;
-pub mod var;
+pub(crate) mod var;
 
 // Re-export every symbol that external modules reach through the
 // `crate::ccl::infer::solver::…` path (chiefly the inference engine), so the
 // directory split is path-transparent.
-pub use coalesce::{CoalesceError, coalesce_compact};
-pub use compact::{
-    CompactGraph, CompactType, compact_type, compact_type_for_display, compact_type_polarity_only,
+pub(crate) use coalesce::{CoalesceError, coalesce_compact};
+pub(crate) use compact::{compact_type, compact_type_polarity_only};
+pub(crate) use constrain::{
+    ConstrainCache, ConstrainError, Derivation, constrain_subtype, constrain_subtype_in,
+    constrain_subtype_under_in,
 };
-pub use constrain::{
-    ConstrainCache, ConstrainError, Derivation, ExtrudeCache, constrain_subtype,
-    constrain_subtype_in, constrain_subtype_under_in, extrude,
-};
-pub use scheme::{
+pub(crate) use scheme::{
     FreshenCache, FreshenLevel, PolyScheme, freshen_above, freshen_expr_type_slots,
     seed_chan_dom_pairings,
 };
-pub use simplify_type::simplify_type;
-pub use spec_key::{SpecKey, spec_key};
-pub use state::{Closed, Solver, Vars};
+pub(crate) use simplify_type::simplify_type;
+pub(crate) use spec_key::{SpecKey, spec_key};
+pub(crate) use state::{Closed, Solver, Vars};
 
 /// The deepest level a bound containing this type must stand at.
-pub fn type_level(solver: &Solver, ty: &Type) -> Level {
+pub(crate) fn type_level(solver: &Solver, ty: &Type) -> Level {
     levels::bound_level(solver, ty)
 }
 
 /// Construct a fresh inference variable at the given level, as a [`Type`]
 /// for direct use in constraint emission.
-pub fn fresh_var(solver: &mut Solver, level: Level) -> Type {
+pub(crate) fn fresh_var(solver: &mut Solver, level: Level) -> Type {
     Type::Infer(InferVar::fresh(solver, level))
 }
 
 /// Wrap a [`BaseType`] as a primitive [`Type`].
-pub fn prim(b: BaseType) -> Type {
+pub(crate) fn prim(b: BaseType) -> Type {
     Type::Base(b)
 }
 
 /// Build a function [`Type`] from domain and codomain.
-pub fn fun(d: Type, c: Type) -> Type {
+pub(crate) fn fun(d: Type, c: Type) -> Type {
     Type::Fun {
         binder: crate::ccl::FunBinder::None,
         fun_kind: crate::ccl::ty::FunKind::Compute,

@@ -178,7 +178,7 @@ pub(super) struct ParameterList<'a> {
 }
 
 impl<'a> ParameterList<'a> {
-    pub fn new(written: &'a [Param]) -> Self {
+    pub(super) fn new(written: &'a [Param]) -> Self {
         Self {
             written,
             implicit_receiver: None,

@@ -18,7 +18,7 @@ use crate::{
 /// Handle for simulating an arbitrary source in a program.
 /// Allows for directly setting the yield predicate and data,
 /// as well as reading the obsolete predicates pushed back to it.
-pub struct TestDataSource {
+pub(crate) struct TestDataSource {
     name: String,
     output_extent: Extent,
     yield_predicate: Predicate,
@@ -28,7 +28,7 @@ pub struct TestDataSource {
 }
 
 impl TestDataSource {
-    pub fn new(
+    pub(crate) fn new(
         name: &str,
         output_type: Type,
         output_extent: Extent,
@@ -52,14 +52,14 @@ impl TestDataSource {
     /// calls complete, and closing the source is one. So it notifies them on the next
     /// check, as a real source does at its end of input. Setting the predicate it already
     /// has changes nothing and notifies no one.
-    pub fn set_yield_predicate(&mut self, predicate: Predicate) {
+    pub(crate) fn set_yield_predicate(&mut self, predicate: Predicate) {
         if predicate != self.yield_predicate {
             self.has_data = true;
         }
         self.yield_predicate = predicate;
     }
 
-    pub fn add_data(&mut self, data: &[(Value, Value)]) {
+    pub(crate) fn add_data(&mut self, data: &[(Value, Value)]) {
         for (k, v) in data.iter() {
             self.data.insert(k.clone(), v.clone());
         }
@@ -68,7 +68,7 @@ impl TestDataSource {
     }
 
     /// Returns a predicate corresponding to the data that has been entirely released from the source.
-    pub fn get_released_predicate(&self) -> Predicate {
+    pub(crate) fn get_released_predicate(&self) -> Predicate {
         self.releases.agreed()
     }
 }

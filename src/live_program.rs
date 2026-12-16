@@ -64,30 +64,32 @@ use crate::ccl::{
 use crate::chl_parser::SourceMap;
 use crate::control_port::phase_spelling;
 use crate::interpreter::{
-    Consumer, DataSink, Value,
+    Consumer, DataSink,
     dispatcher::{Ended, Refused, RunObserver, Targets},
-    operator_conversion::{OperatorMap, ReuseTally, StateConflict, UnreadableInput, VarPath},
+    operator_conversion::{OperatorMap, ReuseTally, StateConflict, UnreadableInput},
     sinks::ProducerSlot,
     tile_operators::{FanOut, TileProducer},
     tiling::Tile,
 };
+#[cfg(test)]
+use crate::interpreter::{Value, operator_conversion::VarPath};
 
 /// The branch a request that names none addresses: a control-port verb without
 /// a branch segment, the single-branch accessors, and the unlabelled output of
 /// the binary's driver. The process starts with a branch of this name, and the
 /// name means whichever branch holds it, so once that branch is deleted a
 /// branch created under the name takes its place.
-pub const MAIN_BRANCH: &str = "main";
+pub(crate) const MAIN_BRANCH: &str = "main";
 
 /// Builds the consumer that wakes the driver for a program's `main` output.
 ///
 /// Called once per version: each compilation subscribes its own.
-pub type MainConsumerFactory<'a> = &'a dyn Fn() -> Box<dyn Consumer>;
+pub(crate) type MainConsumerFactory<'a> = &'a dyn Fn() -> Box<dyn Consumer>;
 
 /// Whether `name` is spelled as a branch name may be: a non-empty run of ASCII
 /// letters, digits, `-` and `_`, which is what one path segment of the control
 /// port carries.
-pub fn is_branch_name(name: &str) -> bool {
+pub(crate) fn is_branch_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .chars()
@@ -99,7 +101,7 @@ pub fn is_branch_name(name: &str) -> bool {
 /// Recorded once, at creation, and read by no reload, so it can name a version
 /// its parent has since replaced or a branch since deleted.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Origin {
+pub(crate) struct Origin {
     pub parent: String,
     pub version: u64,
 }
@@ -237,7 +239,7 @@ impl DataSink for MainOutput {
 
 /// One row of [`LiveProgram::branches`], rendered as `/branches` prints it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BranchSummary {
+pub(crate) struct BranchSummary {
     pub name: String,
     /// The current version number.
     pub version: u64,
@@ -266,7 +268,7 @@ impl fmt::Display for BranchSummary {
 
 /// Why a `/diff`, a `/reload` or a branch creation refused a version.
 #[derive(Debug)]
-pub enum ReloadError {
+pub(crate) enum ReloadError {
     /// The version does not compile. Each error's span names a file of the
     /// version's own [`SourceMap`].
     Compile(Vec<CompileError>),
@@ -282,7 +284,7 @@ pub enum ReloadError {
 impl ReloadError {
     /// The refusal as text, rendering compile errors against `sources`, the map of
     /// the version that was refused.
-    pub fn render(&self, sources: &SourceMap) -> String {
+    pub(crate) fn render(&self, sources: &SourceMap) -> String {
         match self {
             ReloadError::Compile(errs) => render_errors(errs, sources),
             ReloadError::Refused(reason) => format!("error: {reason}\n"),
@@ -301,7 +303,7 @@ impl From<Vec<CompileError>> for ReloadError {
 
 /// Why a branch operation did nothing.
 #[derive(Debug)]
-pub enum BranchError {
+pub(crate) enum BranchError {
     /// The table holds no branch of that name. The control port answers 404.
     Unknown(String),
     /// The table refuses the operation, and the string says why: a name that
@@ -332,7 +334,7 @@ impl From<Vec<CompileError>> for BranchError {
 /// Dropping the table drops every branch's program, which stops its sinks.
 #[must_use = "dropping a `LiveProgram` stops every branch's sinks: hold it for as long as the \
               program should run"]
-pub struct LiveProgram {
+pub(crate) struct LiveProgram {
     /// Every branch the table holds, in creation order.
     branches: Vec<Branch>,
     /// The last version number of every deleted name the table does not hold
@@ -341,7 +343,7 @@ pub struct LiveProgram {
 }
 
 /// What one accepted reload did.
-pub struct ReloadReport {
+pub(crate) struct ReloadReport {
     /// The rendered difference between the two versions, and nothing else: the
     /// report below is a second answer about the same pair, not part of it.
     pub diff: String,
@@ -355,7 +357,7 @@ pub struct ReloadReport {
 }
 
 /// What one accepted [`LiveProgram::create_branch`] did.
-pub struct Created {
+pub(crate) struct Created {
     /// The new branch's name and first version number.
     pub name: String,
     pub version: u64,
@@ -370,7 +372,7 @@ pub struct Created {
 /// The two answers a [`ReloadReport`] carries, minus what only a reload can say,
 /// so `/diff` and `/reload` render alike and an author reads the report before
 /// the swap in the shape it will have after it.
-pub struct DiffReport {
+pub(crate) struct DiffReport {
     /// The rendered difference between the two versions.
     pub diff: String,
     /// The loops the new version adds that would begin above the beginning of
@@ -397,7 +399,7 @@ fn phase_label(phase: Phase) -> String {
 /// raised it before a swap or `/reload` reported it after. It ends a reply
 /// rather than opening one: what changed is the answer, and this is the caveat
 /// on it.
-pub fn render_unreadable(unreadable: &[UnreadableInput]) -> String {
+pub(crate) fn render_unreadable(unreadable: &[UnreadableInput]) -> String {
     unreadable.iter().map(|u| format!("\n{u}")).collect()
 }
 
@@ -551,7 +553,7 @@ struct Checked {
 
 impl LiveProgram {
     /// Compile `loaded` and subscribe it as `main@1`.
-    pub fn start(
+    pub(crate) fn start(
         ctx: &mut GlobalContext,
         loaded: &LoadedProgram,
         main_consumer: MainConsumerFactory<'_>,
@@ -591,14 +593,15 @@ impl LiveProgram {
     /// creation after a delete, and is never repeated under the name: a
     /// re-created branch continues from its tombstone. So a change in the
     /// number is a change in the program.
-    pub fn program(&self, name: &str) -> Option<(u64, &CompiledProgram)> {
+    pub(crate) fn program(&self, name: &str) -> Option<(u64, &CompiledProgram)> {
         let at = self.index_of(name).ok()?;
         let branch = &self.branches[at];
         Some((branch.version, &branch.program))
     }
 
     /// Branch `name`'s `main` output's producer, for a driver to pull.
-    pub fn main_producer_mut(&mut self, name: &str) -> Option<&mut Box<dyn TileProducer>> {
+    #[cfg(test)]
+    pub(crate) fn main_producer_mut(&mut self, name: &str) -> Option<&mut Box<dyn TileProducer>> {
         let at = self.index_of(name).ok()?;
         self.branches[at].main_producer.as_mut()
     }
@@ -613,14 +616,14 @@ impl LiveProgram {
     ///
     /// # Errors
     ///
-    /// Where the planner refuses the table ([`run_program`](crate::interpreter::dispatcher::run_program)). The run then ran nothing
+    /// Where the planner refuses the table (`run_program`). The run then ran nothing
     /// and placed nothing.
     ///
     /// # Panics
     ///
     /// Where the run panics. Each branch keeps its `main` producer, and what else an unwind leaves
     /// is in `src/interpreter/design-dispatcher.md`, "A run that unwinds".
-    pub fn run(
+    pub(crate) fn run(
         &mut self,
         morsel_rows: usize,
         print: &dyn Fn(&str) -> Arc<dyn DataSink>,
@@ -630,8 +633,8 @@ impl LiveProgram {
     }
 
     /// Drive one branch in tests that model another branch's readers lagging behind.
-    #[cfg(any(test, feature = "test-helpers"))]
-    pub fn run_branch(
+    #[cfg(test)]
+    pub(crate) fn run_branch(
         &mut self,
         name: &str,
         morsel_rows: usize,
@@ -684,7 +687,7 @@ impl LiveProgram {
     ///
     /// Polls each branch's [`CompiledProgram::done`] and latches `sinks_done`
     /// for the branches that have just finished, so it changes state as it reads.
-    pub fn poll_finished(&mut self) -> bool {
+    pub(crate) fn poll_finished(&mut self) -> bool {
         let mut all = true;
         for branch in &mut self.branches {
             let has_sinks = branch.program.sinks().next().is_some();
@@ -728,7 +731,7 @@ impl LiveProgram {
     }
 
     /// Every branch, in creation order.
-    pub fn branches(&self) -> Vec<BranchSummary> {
+    pub(crate) fn branches(&self) -> Vec<BranchSummary> {
         let held: Vec<Vec<Arc<FanOut>>> = self
             .branches
             .iter()
@@ -758,14 +761,14 @@ impl LiveProgram {
     }
 
     /// `/branches`'s reply: one line per branch, fields separated by a tab.
-    pub fn render_branches(&self) -> String {
+    pub(crate) fn render_branches(&self) -> String {
         self.branches().iter().map(|b| format!("{b}\n")).collect()
     }
 
     /// `/branch/<name>/info`'s reply: the branch's `/branches` line, a
     /// blank line, one line per version of the entry with the tally of the
     /// reload that installed it, a blank line, and the current version's source.
-    pub fn render_info(&self, name: &str) -> Result<String, BranchError> {
+    pub(crate) fn render_info(&self, name: &str) -> Result<String, BranchError> {
         let at = self.index_of(name)?;
         let summary = &self.branches()[at];
         let branch = &self.branches[at];
@@ -785,7 +788,8 @@ impl LiveProgram {
     ///
     /// Weak so that asking keeps nothing alive: a handle that no longer upgrades
     /// is an operator no entry holds, which has been freed.
-    pub fn held_operators(&self, name: &str) -> Option<Vec<std::sync::Weak<FanOut>>> {
+    #[cfg(test)]
+    pub(crate) fn held_operators(&self, name: &str) -> Option<Vec<std::sync::Weak<FanOut>>> {
         let at = self.index_of(name).ok()?;
         Some(
             self.branches[at]
@@ -799,7 +803,8 @@ impl LiveProgram {
 
     /// The value each of branch `name`'s mutable variables holds, read off the
     /// stores its entry holds.
-    pub fn held_state(&self, name: &str) -> Option<HashMap<VarPath, Value>> {
+    #[cfg(test)]
+    pub(crate) fn held_state(&self, name: &str) -> Option<HashMap<VarPath, Value>> {
         let at = self.index_of(name).ok()?;
         Some(self.branches[at].operator_map.live_state())
     }
@@ -807,7 +812,7 @@ impl LiveProgram {
     /// Answer what `/diff/<branch>` asks: how `loaded` differs from branch
     /// `name`'s current version at `phase`, which is what its reload diffs
     /// against, and what reloading it would report. Changes nothing.
-    pub fn diff_against(
+    pub(crate) fn diff_against(
         &self,
         ctx: &GlobalContext,
         name: &str,
@@ -842,7 +847,7 @@ impl LiveProgram {
     /// The difference alone: the report of loops that begin above their input
     /// belongs to a reload, and no reload takes one branch's version to the
     /// other's.
-    pub fn diff_between(
+    pub(crate) fn diff_between(
         &self,
         ctx: &GlobalContext,
         a: &str,
@@ -954,7 +959,7 @@ impl LiveProgram {
     /// the registry holds, which cannot fail. Operator conversion runs only in
     /// the real compile, so a program it refuses
     /// (`ConversionError::Unsupported`) panics here.
-    pub fn reload(
+    pub(crate) fn reload(
         &mut self,
         ctx: &mut GlobalContext,
         name: &str,
@@ -1034,7 +1039,7 @@ impl LiveProgram {
     /// # Panics
     ///
     /// As [`reload`](Self::reload).
-    pub fn create_branch(
+    pub(crate) fn create_branch(
         &mut self,
         ctx: &mut GlobalContext,
         name: &str,
@@ -1117,7 +1122,7 @@ impl LiveProgram {
     ///
     /// Refused for the last branch in the table; `Unknown` for a name the table
     /// does not hold. Returns the version number the tombstone keeps.
-    pub fn delete_branch(
+    pub(crate) fn delete_branch(
         &mut self,
         ctx: &mut GlobalContext,
         name: &str,

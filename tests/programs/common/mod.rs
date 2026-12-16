@@ -95,13 +95,13 @@ use super::panic_message::panic_message;
 /// - GroupBy-style maps: `Function [ k0: v0, k1: v1 ]`, sorted by key.
 /// - Joins (Record-domain functions): `Function [ r0, r1, … ]`, sorted by
 ///   the codomain record's natural order (alphabetical fields).
-pub fn expect_scalar(source: &str, expected: &str) {
+pub(super) fn expect_scalar(source: &str, expected: &str) {
     expect_loaded_scalar(&LoadedProgram::test(source), expected);
 }
 
 /// As [`expect_scalar`], for the program whose root file is `root`, with the modules it names
 /// loaded from beside it.
-pub fn expect_scalar_file(root: &Path, expected: &str) {
+pub(super) fn expect_scalar_file(root: &Path, expected: &str) {
     let loaded = LoadedProgram::read(root).unwrap_or_else(|e| panic!("{e}"));
     expect_loaded_scalar(&loaded, expected);
 }
@@ -127,7 +127,7 @@ fn expect_loaded_scalar(loaded: &LoadedProgram, expected: &str) {
 ///
 /// Fires for panics from any pipeline stage (lower, infer, lambda_elim,
 /// operator_conversion, …) — not just lowering.
-pub fn expect_compile_error(source: &str, needle: &str) {
+pub(super) fn expect_compile_error(source: &str, needle: &str) {
     let _ = compile_error_message(source, needle);
 }
 
@@ -138,7 +138,7 @@ pub fn expect_compile_error(source: &str, needle: &str) {
 /// needle taken from the program's own text matches whenever any error lands on that line,
 /// and `needle` on its own therefore cannot say a blocker moved. Naming what must no longer
 /// appear is what makes the advance checkable.
-pub fn expect_compile_error_past(source: &str, needle: &str, cleared: &str) {
+pub(super) fn expect_compile_error_past(source: &str, needle: &str, cleared: &str) {
     let msg = compile_error_message(source, needle);
     assert!(
         !msg.contains(cleared),
@@ -174,7 +174,7 @@ fn compile_error_message(source: &str, needle: &str) -> String {
 /// what the *correct* output would be so the eventual fixer knows the
 /// target.
 #[allow(dead_code)] // Reserved for future "pin current buggy output" tests.
-pub fn expect_scalar_currently_buggy(source: &str, current_buggy_output: &str) {
+pub(super) fn expect_scalar_currently_buggy(source: &str, current_buggy_output: &str) {
     let tile = run_to_tile(source);
     let actual = tile_to_canonical(tile);
     assert_eq!(
@@ -209,14 +209,22 @@ pub fn expect_scalar_currently_buggy(source: &str, current_buggy_output: &str) {
 /// for exact equality would be brittle.  Substrings are precise enough to
 /// detect regressions (a missing or misformatted line breaks the
 /// assertion) without coupling to the Debug layout.
-pub fn expect_stdin_program(program_name: &str, stdin_input: &str, expected_substrings: &[&str]) {
+pub(super) fn expect_stdin_program(
+    program_name: &str,
+    stdin_input: &str,
+    expected_substrings: &[&str],
+) {
     let manifest = env!("CARGO_MANIFEST_DIR");
     let program_path = format!("{manifest}/tests/programs/{program_name}/program.cambra");
     expect_stdin_file(Path::new(&program_path), stdin_input, expected_substrings);
 }
 
 /// As [`expect_stdin_program`], for the program at `program_path`.
-pub fn expect_stdin_file(program_path: &Path, stdin_input: &str, expected_substrings: &[&str]) {
+pub(super) fn expect_stdin_file(
+    program_path: &Path,
+    stdin_input: &str,
+    expected_substrings: &[&str],
+) {
     let mut child = crate::it::cli::command()
         .arg(program_path)
         .stdin(Stdio::piped())
@@ -297,7 +305,7 @@ fn run_loaded_to_tile(loaded: &LoadedProgram) -> Tile {
 /// Other tile shapes (a `DataFunction` of more than one level, `Aggregation`, deeply-nested
 /// codomains) panic; extend this function when a new program needs a new
 /// shape.
-pub fn tile_to_canonical(tile: Tile) -> String {
+pub(super) fn tile_to_canonical(tile: Tile) -> String {
     match tile {
         cv @ Tile::Scalar(_) => {
             let v = cv

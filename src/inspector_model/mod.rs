@@ -57,13 +57,12 @@
 //! `src/inspector_model/design.md`, "The usage model".
 
 mod definitions;
-pub mod frame;
+pub(crate) mod frame;
 mod program;
 mod walk;
 mod wire;
 
-pub use program::InspectedProgram;
-pub use wire::{
-    DefinitionEntry, Diagnostic, InspectorPayload, IrChild, IrNode, Meta, PaneEntry, PaneLinkEntry,
-    RewriteInfo, SCHEMA_VERSION, SourceInfo, diagnostics_from_compile_errors,
-};
+pub(crate) use program::InspectedProgram;
+#[cfg(test)]
+pub(crate) use wire::SCHEMA_VERSION;
+pub(crate) use wire::{Diagnostic, InspectorPayload, diagnostics_from_compile_errors};
