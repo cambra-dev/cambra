@@ -1194,15 +1194,12 @@ impl BreakingProducer for CommitProducer {
         }
     }
 
-    /// What the store holds, whatever its readers released.
+    /// [`complete`](BreakingProducer::complete) whole, not the trait default's `complete` less
+    /// [`obsolete_guard`](TileProducer::obsolete_guard). A release of the store reclaims its
+    /// changelog and leaves its watermark (`CommitEngine::gc_released_prefix`); see
+    /// `src/interpreter/design-operators.md`, "A store as a breaker".
     fn final_guard(&self) -> TileGuard {
-        let mut state_guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-
-        self.complete_in_state(state)
+        self.complete()
     }
 
     /// The store pushes the ticks each consume decides.
@@ -1250,18 +1247,6 @@ impl CommitProducer {
             state.breaker.publish(tile);
         }
         validated
-    }
-
-    fn complete_in_state(&self, state: &CommitState) -> TileGuard {
-        if state.breaker.terminal() {
-            return self.tiling().universal_guard();
-        }
-        match state.breaker.snapshot.as_ref().and_then(store_frontier) {
-            Some(watermark) => TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(
-                watermark.into_value(),
-            ))),
-            None => self.tiling().empty_guard(),
-        }
     }
 }
 
@@ -6695,22 +6680,12 @@ impl BreakingProducer for TransactDriverProducer {
         state.rendered.to_guard()
     }
 
+    /// [`complete`](BreakingProducer::complete) whole, not the trait default's `complete` less
+    /// [`obsolete_guard`](TileProducer::obsolete_guard).
     fn final_guard(&self) -> TileGuard {
-        let mut state_guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-
-        self.complete_in_state(state)
+        self.complete()
     }
 }
-impl TransactDriverProducer {
-    fn complete_in_state(&self, state: &TransactionDriverState) -> TileGuard {
-        state.rendered.to_guard()
-    }
-}
-
 impl TransactDriverProducer {
     fn visit_inputs_in_state(
         &self,
@@ -7786,22 +7761,12 @@ impl BreakingProducer for TransactWriterProducer {
         self.render(state).to_guard()
     }
 
+    /// [`complete`](BreakingProducer::complete) whole, not the trait default's `complete` less
+    /// [`obsolete_guard`](TileProducer::obsolete_guard).
     fn final_guard(&self) -> TileGuard {
-        let mut state_guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-
-        self.complete_in_state(state)
+        self.complete()
     }
 }
-impl TransactWriterProducer {
-    fn complete_in_state(&self, state: &TransactionWriterState) -> TileGuard {
-        self.render(state).to_guard()
-    }
-}
-
 impl TransactWriterProducer {
     fn visit_inputs_in_state(
         &self,
