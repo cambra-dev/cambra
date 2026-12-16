@@ -1615,7 +1615,7 @@ pub(super) fn coalesce_pass(
         instances,
         defining: Vec::new(),
         scope: Vec::new(),
-        binders: Default::default(),
+        binders: crate::ccl::infer::solver::smt::BinderScope::new("coalescing"),
         bound_at_annotation,
         definition_scopes,
         current_node: expr.node_id(),
@@ -2472,7 +2472,7 @@ fn decide_memberships(
             &m.found,
             &kind,
             &m.witnesses,
-            &ResolvingScope(&ctx.binders),
+            &ResolvingScope::at(ctx),
         );
         if !admitted || (refused && kind.children().any(crate::ccl::subst::type_contains_infer)) {
             if with_origins.is_none() {
@@ -2568,7 +2568,7 @@ fn settle_open_memberships(solver: &mut Solver, ctx: &mut CoalesceCtx) {
                     &m.found,
                     &m.kind,
                     &m.witnesses,
-                    &ResolvingScope(&ctx.binders),
+                    &ResolvingScope::at(ctx),
                 );
                 if admitted {
                     settled.push(m);
@@ -2645,7 +2645,7 @@ fn decide_suspended_memberships(solver: &mut Solver, root: NodeId, ctx: &mut Coa
             &found,
             &required,
             m.witnesses.witnesses(),
-            &ResolvingScope(&ctx.binders),
+            &ResolvingScope::at(ctx),
         ) {
             continue;
         }
@@ -2663,18 +2663,45 @@ fn decide_suspended_memberships(solver: &mut Solver, root: NodeId, ctx: &mut Coa
 /// The coalesce walk's binders as a query reads them: a binder whose type is still an inference
 /// variable (a lambda's parameter, resolved from the lambda's domain after its body) answers
 /// with what that variable resolves to.
-struct ResolvingScope<'a>(&'a crate::ccl::infer::solver::smt::BinderScope);
+struct ResolvingScope<'a> {
+    binders: &'a crate::ccl::infer::solver::smt::BinderScope,
+    /// Whether the query pins a specialization to its use ([`specialize_use`]). The
+    /// specialization's types name binders of the definition, which are not in scope at the
+    /// use, and the query assumes nothing about them.
+    pins_a_specialization: bool,
+}
+
+impl<'a> ResolvingScope<'a> {
+    /// The scope of a query whose types name only binders in scope where the walk stands.
+    fn at(ctx: &'a CoalesceCtx) -> Self {
+        ResolvingScope {
+            binders: &ctx.binders,
+            pins_a_specialization: false,
+        }
+    }
+
+    /// The scope of a query that pins a specialization to its use.
+    fn pinning_a_specialization(ctx: &'a CoalesceCtx) -> Self {
+        ResolvingScope {
+            binders: &ctx.binders,
+            pins_a_specialization: true,
+        }
+    }
+}
 
 impl crate::ccl::infer::solver::smt::ScopeEnv for ResolvingScope<'_> {
     fn binder_type(&self, solver: &mut Solver, name: &Name) -> Option<Type> {
-        let ty = self.0.binder_type(solver, name)?;
+        if !self.pins_a_specialization {
+            self.binders.assert_binds(name);
+        }
+        let ty = self.binders.assumed_type(solver, name)?;
         Some(resolve_var_type(solver, &ty).unwrap_or(ty))
     }
     fn facts(&self) -> Vec<Expr> {
-        self.0.facts()
+        self.binders.facts()
     }
     fn literal_bindings(&self) -> super::solver::smt::LiteralBindings {
-        self.0.literal_bindings()
+        self.binders.literal_bindings()
     }
     fn is_skip_smt(&self) -> bool {
         false
@@ -2911,15 +2938,13 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
             // The kind is still a variable here — the node's type is coalesced in the tail,
             // below — so what this function's binders correspond to is readable, and it is
             // what every type inside its body is written against.
-            for param in params.iter() {
-                ctx.binders.push(&param.name, param.ty.clone());
-            }
+            let depth = ctx.binders.enter(Binders::Params(params));
             with_shadows(ctx, names.iter().cloned(), |ctx| {
                 coalesce_node(solver, body, level, ctx)
             });
             splice_placed(solver, ctx, &names, body);
+            ctx.binders.leave(depth);
             for _ in &names {
-                ctx.binders.pop();
                 ctx.lambda_params.pop();
             }
             // `param.ty` is resolved from the lambda's coalesced domain in
@@ -2969,12 +2994,12 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
                 ctx,
             );
             let binding_name = binding.name.clone();
-            ctx.binders.push_let(binding, Some(bound_expr));
+            let depth = ctx.binders.enter(Binders::Let(binding, bound_expr));
             with_shadows(ctx, [binding_name.clone()], |ctx| {
                 coalesce_node(solver, body, level, ctx)
             });
             splice_placed(solver, ctx, &[binding_name], body);
-            ctx.binders.pop();
+            ctx.binders.leave(depth);
         }
         TypedExprNode::LetType { .. } => {
             unreachable!("uniquify removes every `LetType`")
@@ -3000,12 +3025,12 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
                 ctx,
             );
             let binding_name = binding.name.clone();
-            ctx.binders.push(&binding_name, binding.ty.clone());
+            let depth = ctx.binders.enter(Binders::One(binding));
             with_shadows(ctx, [binding_name.clone()], |ctx| {
                 coalesce_node(solver, body, level, ctx)
             });
             splice_placed(solver, ctx, &[binding_name], body);
-            ctx.binders.pop();
+            ctx.binders.leave(depth);
         }
         TypedExprNode::List(elts)
         | TypedExprNode::Tuple(elts)
@@ -3107,9 +3132,11 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
         TypedExprNode::Try { body, handlers } => {
             coalesce_node(solver, body, level, ctx);
             for h in handlers.iter_mut() {
+                let depth = ctx.binders.enter(Binders::One(&h.binding));
                 with_shadows(ctx, Some(h.binding.name.clone()), |ctx| {
                     coalesce_node(solver, &mut h.body, level, ctx);
                 });
+                ctx.binders.leave(depth);
                 resolve_binder_slot(
                     solver,
                     &mut h.binding.ty,
@@ -3182,21 +3209,20 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
                 // A pattern's payload binding scopes the branch's guard and
                 // body, shadowing an outer generalized binding of its name.
                 let pattern_name = b.pattern.as_ref().map(|p| p.binding.name.clone());
-                let depth = ctx.binders.facts_len();
+                let facts_depth = ctx.binders.facts_len();
                 ctx.binders.extend_facts(facts);
-                if let Some(p) = &b.pattern {
-                    ctx.binders.push(&p.binding.name, p.binding.ty.clone());
-                }
+                let depth = ctx.binders.enter(match &b.pattern {
+                    Some(p) => Binders::One(&p.binding),
+                    None => Binders::Ambient,
+                });
                 with_shadows(ctx, pattern_name.clone(), |ctx| {
                     coalesce_node(solver, &mut b.guard, level, ctx);
                     ctx.binders
                         .extend_facts(super::solver::smt::guard_facts(solver, &b.guard));
                     coalesce_node(solver, &mut b.body, level, ctx);
                 });
-                if b.pattern.is_some() {
-                    ctx.binders.pop();
-                }
-                ctx.binders.truncate_facts(depth);
+                ctx.binders.leave(depth);
+                ctx.binders.truncate_facts(facts_depth);
                 assert_none_placed(ctx, pattern_name.as_slice(), "pattern");
                 // Binder slot: resolve the pattern's payload-binding type.
                 // `emit_case` wrote the per-tag narrowed var into
@@ -3293,11 +3319,11 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
             coalesce_node(solver, iter, level, ctx);
             // The loop's position and target bind only inside the body.
             let names = [(**position).clone(), target.name.clone()];
-            ctx.binders.push(&target.name, target.ty.clone());
+            let depth = ctx.binders.enter(Binders::Loop(position, target, iter));
             with_shadows(ctx, names.clone(), |ctx| {
                 coalesce_node(solver, body, level, ctx)
             });
-            ctx.binders.pop();
+            ctx.binders.leave(depth);
             splice_placed(solver, ctx, &names, body);
             // The target's slot resolves in place, like `Loop` params (`emit_for` wrote the
             // slot var).
@@ -3322,12 +3348,14 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
             // body (mutual recursion), so all of them shadow outer
             // generalized bindings throughout the group.
             let names: Vec<Name> = bindings.iter().map(|(b, _)| b.name.clone()).collect();
+            let depth = ctx.binders.enter(Binders::Group(bindings));
             with_shadows(ctx, names.clone(), |ctx| {
                 for (_, def) in bindings.iter_mut() {
                     coalesce_node(solver, def, level, ctx);
                 }
                 coalesce_node(solver, body, level, ctx);
             });
+            ctx.binders.leave(depth);
             assert_none_placed(ctx, &names, "letrec");
             // Binder slots: resolve each declared type in place (`emit_letrec`
             // normalized the slot, possibly to a fresh var for a `Hole`).
@@ -4053,7 +4081,7 @@ fn check_replacing_copy(
         Mint::Throwaway,
     );
     let error = {
-        let scope = ResolvingScope(&ctx.binders);
+        let scope = ResolvingScope::at(ctx);
         let below = |solver: &mut Solver, found: &Type, demand: &Type| {
             constrain_subtype_in(solver, found, demand, &mut ConstrainCache::new(), &scope)
         };
@@ -4114,11 +4142,10 @@ fn build_record_copy(
     )
     .expect("both operands' types are record types");
     if copy == RecordCopy::Replacing {
-        ctx.binders.push(&names[0], receiver.clone());
-        ctx.binders.push(&names[1], argument.clone());
+        let depth = ctx.binders.enter_built(&names[0], receiver.clone());
+        ctx.binders.enter_built(&names[1], argument.clone());
         check_replacing_copy(solver, &body, &receiver, &argument, ctx);
-        ctx.binders.pop();
-        ctx.binders.pop();
+        ctx.binders.leave(depth);
     }
     if ctx.discarding {
         return;
@@ -4919,7 +4946,10 @@ pub(super) fn specialize_use(
     // annotation check does, so a refinement the annotation states and the clone
     // meets is discharged (`Int@5 <: {Int | __elem > 0}`). Both edges run under the
     // binders in scope at the use ([`ResolvingScope`]): the use's types name them, as a
-    // dependent codomain does once the use's argument is substituted into it. The
+    // dependent codomain does once the use's argument is substituted into it. The clone's
+    // variables carry bounds that name the definition's binders, which are not in scope
+    // here, so the scope does not require a name it is asked for to be one the walk
+    // entered. The
     // inward edge re-delivers the use's own bounds into the clone, so a deficit it
     // decides without the solver lands on the clone's variable instead: for
     // `x.unwrap_or(2)` with `x = Option::some(1)` annotated `{Int where _ == 1}`, the
@@ -4937,7 +4967,7 @@ pub(super) fn specialize_use(
         &clone.ty,
         &use_expr.ty,
         &mut cache,
-        &ResolvingScope(&ctx.binders),
+        &ResolvingScope::pinning_a_specialization(ctx),
     )
     .and_then(|()| {
         if one_way {
@@ -4948,7 +4978,7 @@ pub(super) fn specialize_use(
                 &use_expr.ty,
                 &clone.ty,
                 &mut cache,
-                &ResolvingScope(&ctx.binders),
+                &ResolvingScope::pinning_a_specialization(ctx),
             )
         }
     });

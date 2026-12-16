@@ -96,7 +96,7 @@ are:
 | Node | Binder scope |
 |---|---|
 | `Lambda` | `params` bind in `body`, and each in the types of the ones after it. Its argument is the product of their types: the one's, the tuple of several, or the unit for none. A lambda of other than one parameter takes a parameter list, which inlining substitutes call by call, so past inlining every lambda left binds one parameter. |
-| `Let`, `MutDecl` | `binding` binds in `body`; `bound_expr` or `init` is outside its scope. |
+| `Let`, `MutDecl` | `binding` binds in `body`; `bound_expr` or `init` is outside its scope. A `Let`'s scope carries `bound_expr` as the binder's definition (`Binders::Let`); a `MutDecl`'s `init` is the variable's first value and not its definition. |
 | `LetRec`, `DefGroup` | Every group binder binds in every definition and in `body`. |
 | `For` | `position` and `target` bind in `body`, and `target`'s type is in `position`'s scope; `iter` is outside their scope. |
 | `Case` | A branch pattern's payload binder binds in that branch's `guard` and `body` only. |
@@ -110,8 +110,13 @@ each child. A comprehension's binders come into scope one generator at a time, s
 scope is a prefix of its generators (`Binders::Generators`) and the prefixes nest: each scope
 extends the one before it, and the last one matches `walk_bound_names`. Every other node's scopes
 are disjoint, and their concatenation matches `walk_bound_names`. A `For`'s position is a name with
-no type slot: its type is the domain of `iter` (`mut_elim::loop_domain`). `Transact` labels are
-emitted as `KeyRef`, distinct from the `VarRef` occurrences that free-variable analysis counts.
+no type slot: its type is the domain of `iter` (`mut_elim::loop_domain`), so its scopes carry `iter`
+(`Binders::Loop`, `Binders::Position`). `Transact` labels are emitted as `KeyRef`, distinct from the
+`VarRef` occurrences that free-variable analysis counts.
+
+A walk that decides refinement queries enters each scope's binders at their types from the same
+`Binders` value
+([A walk enters binders through one function](type-inference.md#a-walk-enters-binders-through-one-function)).
 
 The walk yields a type slot that a binder of the node scopes over, a `For` target's type under the
 position, as a `TypeSlot` item with those binders. The node's other type slots sit in its own scope,
