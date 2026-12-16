@@ -629,7 +629,6 @@ pub fn fuse_prefix(
     );
     Some(Fused {
         program,
-        domain: input.clone(),
         codomain,
         consumed,
     })

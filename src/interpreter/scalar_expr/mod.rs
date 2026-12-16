@@ -350,11 +350,10 @@ impl std::fmt::Display for ScalarProgram {
     }
 }
 
-/// A fused chain: the program, the extents it is applied between, and how many of the
-/// chain's elements it replaces.
+/// A fused chain: the program, the extent it yields, and how many of the chain's elements it
+/// replaces.
 pub struct Fused {
     pub program: ScalarProgram,
-    pub domain: Extent,
     pub codomain: Extent,
     pub consumed: usize,
 }

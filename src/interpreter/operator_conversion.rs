@@ -29,7 +29,6 @@ use crate::{
         FunctionDef,
         Position,
         Predicate,
-        ScalarProgram,
         Tile,
         UnaryOpKind,
         Value,
@@ -3196,18 +3195,13 @@ fn convert_impl_inner(
                             expr.ty
                         ))
                     })?;
-                    let fn_extent = Extent::Function {
-                        domain: Box::new(value_extent_at(input.tiling(), ctx.level())),
-                        codomain: Box::new(ctx.extent_of(&out_extent)?),
-                    };
-                    Ok(Arc::new(MapResult::new_at(
+                    let codomain = ctx.extent_of(&out_extent)?;
+                    Ok(map_function(
                         input,
-                        Arc::new(Constant::new(
-                            Value::ComputableFunction(FunctionDef::Insert),
-                            fn_extent,
-                        )),
+                        FunctionDef::Insert,
+                        codomain,
                         ctx.level(),
-                    )))
+                    ))
                 }
                 // `lookup?` over an assembled collection of `(collection, key)` rows — what the
                 // point-free form of a lookup inside an iteration composes to. The two
@@ -6140,16 +6134,12 @@ fn proj_named_field(
     }
     let record_extent = value_extent_at(input.tiling(), level);
     let field_extent = field_extent_of(&record_extent, name)?;
-    let fn_value = Value::ComputableFunction(FunctionDef::RecordField(SmolStr::new(name)));
-    let fn_extent = Extent::Function {
-        domain: Box::new(record_extent),
-        codomain: Box::new(field_extent),
-    };
-    Ok(Arc::new(MapResult::new_at(
+    Ok(map_function(
         input,
-        Arc::new(Constant::new(fn_value, fn_extent)),
+        FunctionDef::RecordField(SmolStr::new(name)),
+        field_extent,
         level,
-    )))
+    ))
 }
 
 /// Apply a built-in binary operation to `input`.
@@ -6164,20 +6154,17 @@ fn apply_binop(
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
     let record_extent = value_extent_at(input.tiling(), level);
     let out_extent = binop_output_extent(op, &field_extent_of(&record_extent, &tuple_field(0))?);
-    let fn_value = Value::ComputableFunction(FunctionDef::BinOp(op));
-    let fn_extent = Extent::Function {
-        domain: Box::new(record_extent),
-        codomain: Box::new(out_extent),
-    };
-    Ok(Arc::new(MapResult::new_at(
+    Ok(map_function(
         input,
-        Arc::new(Constant::new(fn_value, fn_extent)),
+        FunctionDef::BinOp(op),
+        out_extent,
         level,
-    )))
+    ))
 }
 
 /// `chain`'s elements applied in turn to `input`, each prefix that fuses converted to one
-/// [`ScalarProgram`] map ([`fusable_prefix`]) and every other element by [`convert_impl`].
+/// [`ScalarProgram`](scalar_expr::ScalarProgram) map ([`fusable_prefix`]) and every other element
+/// by [`convert_impl`].
 fn convert_chain(
     chain: &[Expr],
     input: Option<Arc<dyn TileOperator>>,
@@ -6207,10 +6194,9 @@ fn convert_chain(
                 last.ty
             );
             let _scope = crate::ccl::provenance::converting(last.node_id());
-            result = Some(apply_scalar_expr(
+            result = Some(map_function(
                 input,
-                fused.program,
-                fused.domain,
+                FunctionDef::Scalar(fused.program),
                 fused.codomain,
                 ctx.level(),
             ));
@@ -6228,8 +6214,9 @@ fn convert_chain(
     Ok(result.expect("a chain with no input has an element"))
 }
 
-/// The pointwise prefix of `chain` that fuses into one [`ScalarProgram`] map over `input`, when
-/// `input` holds a column of values at the level `ctx` converts at.
+/// The pointwise prefix of `chain` that fuses into one
+/// [`ScalarProgram`](scalar_expr::ScalarProgram) map over `input`, when `input` holds a column of
+/// values at the level `ctx` converts at.
 ///
 /// A bare product's fields are tiles and a value holding a level is not a column, so the
 /// function has nothing to read in either ([`selects_a_tile`]).
@@ -6247,15 +6234,16 @@ fn fusable_prefix(
     })
 }
 
-/// `MapResult(input, Constant(Scalar(expr)))`: one pass over the column the chain started from.
-fn apply_scalar_expr(
+/// `MapResult(input, Constant(def))`: `def`, typed `domain ⇒ codomain`, applied to each value of
+/// `input` at `level`. The `domain` is the extent `input` holds at `level`.
+fn map_function(
     input: Arc<dyn TileOperator>,
-    program: ScalarProgram,
-    domain: Extent,
+    def: FunctionDef,
     codomain: Extent,
     level: CurryLevel,
 ) -> Arc<dyn TileOperator> {
-    let fn_value = Value::ComputableFunction(FunctionDef::Scalar(program));
+    let domain = value_extent_at(input.tiling(), level);
+    let fn_value = Value::ComputableFunction(def);
     let fn_extent = Extent::Function {
         domain: Box::new(domain),
         codomain: Box::new(codomain),
@@ -6454,17 +6442,12 @@ fn apply_primitive(
             p.spelling()
         )));
     }
-    let in_extent = value_extent_at(input.tiling(), level);
-    let fn_value = Value::ComputableFunction(FunctionDef::Primitive(p));
-    let fn_extent = Extent::Function {
-        domain: Box::new(in_extent),
-        codomain: Box::new(codomain),
-    };
-    Ok(Arc::new(MapResult::new_at(
+    Ok(map_function(
         input,
-        Arc::new(Constant::new(fn_value, fn_extent)),
+        FunctionDef::Primitive(p),
+        codomain,
         level,
-    )))
+    ))
 }
 
 /// Apply a built-in unary operation to the input stream.
@@ -6476,18 +6459,13 @@ fn apply_unaryop(
     op: UnaryOpKind,
     level: CurryLevel,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
-    let in_extent = value_extent_at(input.tiling(), level);
     let out_extent = unaryop_output_extent(&op);
-    let fn_value = Value::ComputableFunction(FunctionDef::UnaryOp(op));
-    let fn_extent = Extent::Function {
-        domain: Box::new(in_extent),
-        codomain: Box::new(out_extent),
-    };
-    Ok(Arc::new(MapResult::new_at(
+    Ok(map_function(
         input,
-        Arc::new(Constant::new(fn_value, fn_extent)),
+        FunctionDef::UnaryOp(op),
+        out_extent,
         level,
-    )))
+    ))
 }
 
 fn apply_aggregate(
