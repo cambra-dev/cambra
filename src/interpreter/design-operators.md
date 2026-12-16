@@ -1891,10 +1891,11 @@ its keys. The operator validates proposals and serializes commits on the store's
   [mutability.md](../ccl/design/mutability.md#reading-an-induction-accumulator-in-a-commit-decision),
   "Reading an induction accumulator in a commit decision".
 
-  The body alone wakes the writer. A writer with an entry plan also reads the original map
-  bindings from a retained driver slot. Validation releases the attempt through the body and
-  any retained slot. The
-  source item remains the driver's responsibility and advances on a committed outcome.
+  The body alone wakes the writer. For each planned map entry the body carries the key
+  and a checked lookup in the attempt's original snapshot. A missing entry is an observation.
+  When a map write fires, the writer validates all its candidate keys, even those on branches
+  that did not fire. Only changed bindings enter the edit. Validation releases the attempt
+  through the body. The driver advances the source item on a committed outcome.
 
 - **`StoreFinalRead` / `StoreFinalReadProducer`** — the **settled read** of a store key: the key's carried value at the position its own writers finish, or the store's seed if nothing wrote it, in the tiling of `V` (`Tiling::from_extent`), so a collection-valued key arrives as a level, as every store read hands it out. Two terms reduce to it, differing in what mints them rather than in what they sample: a surface `await_final` on a `Txn` key, and `final_read`, an induction accumulator's trailing read. It samples through `store_current` at the store's closure, so it is neither a reduction nor a projection of the history, and needs no seed operand. Empty (and so non-terminal) until the store reports the key settled — `closed_keys.contains(key) || terminal`, so it settles once every writer that can write the key has drained rather than waiting on a store-mate's. It reads the store whole and cuts the settled value and its completeness to the requested output keys. Without enclosing rows, a partial output release hides those keys while retaining the store slot. A universal release retires it and releases the store slot; other readers hold their own guards through the fan, which the fan intersects, so the store still reclaims a version only once all of them have released it.
 - **`TransactionReplies` / `ReplyRead`** (`commit_operator/replies.rs`)
