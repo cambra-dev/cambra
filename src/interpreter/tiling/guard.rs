@@ -1149,7 +1149,7 @@ impl TileGuard {
     /// ([`Predicate::is_applicable_over`]), so a `Codomain` step has to hand the level it
     /// came from down with it. Checking a qualified predicate against its own level alone
     /// reads it as unqualified and refuses it.
-    fn check_from_under(&self, tiling: &Tiling, above: &[Extent]) -> bool {
+    fn check_from_under(&self, tiling: &Tiling, above: &[&Extent]) -> bool {
         match (self, tiling) {
             // A keyless leaf names the paths above it and nothing of its own.
             (TileGuard::Scalar(pred), Tiling::Scalar(_))
@@ -1171,7 +1171,7 @@ impl TileGuard {
             // unqualified and is refused.
             (TileGuard::Function(FunctionGuard::Domain(pred)), Tiling::Store { domain, .. }) => {
                 let mut levels = above.to_vec();
-                levels.push(domain.clone());
+                levels.push(domain);
                 pred.is_applicable_over(&levels)
             }
 
@@ -1183,7 +1183,7 @@ impl TileGuard {
                 Tiling::DataFunction { domain, .. },
             ) => {
                 let mut levels = above.to_vec();
-                levels.push(domain.clone());
+                levels.push(domain);
                 pred.is_applicable_over(&levels)
             }
             (
@@ -1191,7 +1191,7 @@ impl TileGuard {
                 Tiling::DataFunction { domain, codomain },
             ) => {
                 let mut levels = above.to_vec();
-                levels.push(domain.clone());
+                levels.push(domain);
                 g.check_from_under(codomain, &levels)
             }
 

@@ -495,7 +495,7 @@ impl Tile {
 
     /// [`check_from`](Self::check_from) for a tile standing beneath collection levels over
     /// `levels`, outermost first: what each level's statement names is a path through them.
-    fn check_from_over(&self, tiling: &Tiling, levels: &[Extent]) -> bool {
+    fn check_from_over(&self, tiling: &Tiling, levels: &[&Extent]) -> bool {
         match (self, tiling) {
             (cv @ Tile::Scalar(_), Tiling::Scalar(extent)) => cv.is_compatible_with_extent(extent),
             // A record's fields stand at the record's own level.
@@ -530,7 +530,7 @@ impl Tile {
                 },
                 Tiling::DataFunction { domain, codomain },
             ) => {
-                let levels = [levels, std::slice::from_ref(domain)].concat();
+                let levels = [levels, std::slice::from_ref(&domain)].concat();
                 key_column.is_compatible_with_extent(domain)
                     && domain_predicate.is_applicable_over(&levels)
                     && value_tile.check_from_over(codomain, &levels)
