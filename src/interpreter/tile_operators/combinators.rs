@@ -1775,28 +1775,7 @@ impl Product {
         inner: Arc<dyn TileOperator>,
         paired: CurryLevel,
     ) -> Self {
-        let row_domain = Self::per_row_domain(&*inner, paired);
-        Self::build(outer, inner, paired, row_domain, Paired::Key)
-    }
-
-    /// The domain of the collection a per-row inner side holds for each row, at `paired`.
-    fn per_row_domain(inner: &dyn TileOperator, paired: CurryLevel) -> Extent {
-        assert!(
-            inner.tiling().levels() > paired.index(),
-            "Product's inner side holds one collection per row of the outer at {paired}, \
-             got {:?}",
-            inner.tiling()
-        );
-        let Tiling::DataFunction {
-            domain: row_domain, ..
-        } = inner.tiling().values_at(paired)
-        else {
-            panic!(
-                "Product reads each row's domain off a collection of collections, got {:?}",
-                inner.tiling()
-            )
-        };
-        row_domain.clone()
+        Self::build(outer, inner, paired, Paired::Key)
     }
 
     /// [`Self::per_row_at`], pairing every row of `outer` with the **values** of the
@@ -1814,17 +1793,32 @@ impl Product {
         inner: Arc<dyn TileOperator>,
         paired: CurryLevel,
     ) -> Self {
-        let row_domain = Self::per_row_domain(&*inner, paired);
-        Self::build(outer, inner, paired, row_domain, Paired::Value)
+        Self::build(outer, inner, paired, Paired::Value)
     }
 
     fn build(
         outer: Arc<dyn TileOperator>,
         inner: Arc<dyn TileOperator>,
         paired: CurryLevel,
-        row_domain: Extent,
         second: Paired,
     ) -> Self {
+        assert!(
+            inner.tiling().levels() > paired.index(),
+            "Product's inner side holds one collection per row of the outer at {paired}, \
+             got {:?}",
+            inner.tiling()
+        );
+        // The collection `inner` holds for each row, at `paired`.
+        let Tiling::DataFunction {
+            domain: row_domain,
+            codomain: row_values,
+        } = inner.tiling().values_at(paired)
+        else {
+            panic!(
+                "Product reads each row's domain off a collection of collections, got {:?}",
+                inner.tiling()
+            )
+        };
         let outer_tiling = outer.tiling();
         assert!(
             outer_tiling.is_data_function() && paired.index() >= 1,
@@ -1833,15 +1827,10 @@ impl Product {
         let element = outer_tiling.values_at(paired).clone();
         let second_tiling = match second {
             Paired::Key => Tiling::cells(row_domain.clone()),
-            Paired::Value => {
-                let Tiling::DataFunction { codomain, .. } = inner.tiling().values_at(paired) else {
-                    unreachable!("a per-row inner side holds a collection per row")
-                };
-                (**codomain).clone()
-            }
+            Paired::Value => (**row_values).clone(),
         };
         let pair = Tiling::tuple(&[element, second_tiling]);
-        let tiling = level_beneath(outer_tiling, paired.index() - 1, row_domain, pair);
+        let tiling = level_beneath(outer_tiling, paired.index() - 1, row_domain.clone(), pair);
         Self {
             base: OperatorBase::new(tiling),
             outer,
