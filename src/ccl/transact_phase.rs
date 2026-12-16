@@ -249,8 +249,12 @@ type StoreWriters = (
 ///
 /// `root_cells` holds the storage keys: the cells' binders, with each product cell replaced by
 /// its component keys (`product_cells::split`).
-pub fn run(expr: Expr, root_cells: &HashSet<Name>) -> Result<Expr, Located<String>> {
-    let mut out = compile_blocks(expr, root_cells)?;
+pub fn run(
+    expr: Expr,
+    root_cells: &HashSet<Name>,
+    option: Option<&Rc<crate::ccl::nominal::NominalDecl>>,
+) -> Result<Expr, Located<String>> {
+    let mut out = compile_blocks(expr, root_cells, option)?;
     // Every block is a commit site and every root cell a store's history, so
     // nothing runs a transaction, needs one, or reads or writes a root cell.
     crate::ccl::capabilities::discharge(&mut out, &|item| {
@@ -277,7 +281,11 @@ pub fn run(expr: Expr, root_cells: &HashSet<Name>) -> Result<Expr, Located<Strin
 
 /// [`run`] up to its discharge: each block compiled to a commit site and each root
 /// cell to a store's history.
-fn compile_blocks(expr: Expr, root_cells: &HashSet<Name>) -> Result<Expr, Located<String>> {
+fn compile_blocks(
+    expr: Expr,
+    root_cells: &HashSet<Name>,
+    option: Option<&Rc<crate::ccl::nominal::NominalDecl>>,
+) -> Result<Expr, Located<String>> {
     // Strip whenever a `with begin():` block is present. A block need not mention a
     // root cell — one that mentions none (`out << r`) must still be
     // unwrapped off the loop spine — so we cannot short-circuit on `root_cells` alone;
@@ -493,8 +501,14 @@ fn compile_blocks(expr: Expr, root_cells: &HashSet<Name>) -> Result<Expr, Locate
         let store = store_of(&s);
         let parent = s.parent;
         let g = provenance::enter(parent, "transact.writer", provenance::Nature::Expansion);
-        let (writer, feeds, value) =
-            build_writer(s, &key_init, &mut feed_counter, &cross.acc_views, &declared);
+        let (writer, feeds, value) = build_writer(
+            s,
+            option,
+            &key_init,
+            &mut feed_counter,
+            &cross.acc_views,
+            &declared,
+        );
         drop(g);
         per_store[store].0.push((parent, writer));
         per_store[store].1.push(feeds);
@@ -3960,6 +3974,7 @@ fn is_site(
 /// fires each write and feed on the disjunction of the paths it is reached on.
 fn build_writer(
     mut site: RawSite,
+    option: Option<&Rc<crate::ccl::nominal::NominalDecl>>,
     key_init: &HashMap<Name, MutVarDecl>,
     feed_counter: &mut usize,
     acc_views: &HashMap<Name, CrossAcc>,
@@ -4099,14 +4114,17 @@ fn build_writer(
         .collect();
     let mut walk = WriterWalk::new(env, feed_counter, Some(&allowed_writes), writes, declared);
     let mut kept = Vec::new();
-    let entry_accesses = entry_accesses::plan(
-        &site.footprint.set(),
-        &site.additional_accesses.set(),
-        &mut site.block,
-        &site.read_keys,
-        &site.write_keys,
-        value_ty,
-    );
+    let entry_accesses = option.and_then(|option| {
+        entry_accesses::plan(
+            (option, &param),
+            &site.footprint.set(),
+            &site.additional_accesses.set(),
+            &mut site.block,
+            &site.read_keys,
+            &site.write_keys,
+            value_ty,
+        )
+    });
     crate::ccl::mut_elim::rewrite_projected_writes(&mut site.block, &|name| Some(value_ty(name)));
     walk.walk(site.block, &mut kept);
     if let Some(value) = &site.value
@@ -5522,7 +5540,7 @@ mod tests {
     fn phase_emits_guarded_get_prev_txn_letrec() {
         let (tree, pool) = direct_mirror_txn();
         let names = HashSet::from([pool]);
-        let out = run(tree, &names).expect("no await, so no store cycle to reject");
+        let out = run(tree, &names, None).expect("no await, so no store cycle to reject");
         let s = symbolic(&out);
         assert!(s.contains("letrec"), "should emit a letrec: {s}");
         assert!(

@@ -5953,6 +5953,39 @@ fn reply_ports_share_feedback_and_external_reads(#[values(1, 64)] rows: usize) {
 }
 
 #[test]
+fn a_transaction_with_map_entries_and_replies_has_one_writer_input() {
+    use crate::interpreter::operator_graph::GraphNode;
+    let graph = operator_graph(
+        indoc! {"
+        out = test_sink()
+        stock: Cell(Map(Int, Int)) := box(map([(0, 10)]))
+        for key in source1():
+            with begin():
+                stock[key] := 12
+                out << key
+    "},
+        true,
+    );
+    let writers: Vec<_> = graph
+        .nodes()
+        .iter()
+        .filter_map(|node| match node {
+            GraphNode::Operator {
+                kind: "TransactWriter",
+                inputs,
+                ..
+            } => Some(inputs.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        writers,
+        [1],
+        "the body alone supplies a map writer with replies"
+    );
+}
+
+#[test]
 fn reply_ports_keep_a_reply_only_stores_source_in_the_graph() {
     let source = indoc! {"
         out = test_sink()
