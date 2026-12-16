@@ -1379,25 +1379,25 @@ step order. An idle writer holds no other writer back. Commit ticks, allocated o
 proposals, define the serialization. Arbitration guarantees no particular winner among independent
 transactions ([8.5 Ordering and concurrency](../../docs/chl-spec.md#85-ordering-and-concurrency)).
 
-The store, its writers and their drives speak through tiles. Each body-input row carries its item's
-source position after the read slots and the item (`item_position_field`, `_{r+1}`). The body reads
-no position (`transaction_body_domain`, `src/ccl/infer/emit.rs`). Its writer copies the position
-into the proposal `{snap, writes, pos}` (`proposal_stream_tiling`). The source position identifies
-the item to retry. A writer with a map entry plan also sends `entry_accesses`. Its observations
-record the value or absence of each entry read and each candidate of a fired write. Its edits
-record the bindings to put or remove. A fired write can have no edits. An idle write carries no
-candidate, and contributes no edits.
+The drive, body and writer share one key per attempt. It holds the step, the source position
+and the snapshot tick the drive sampled. The position identifies the item to retry. The tick
+keeps the proposal tied to its original snapshot even if a sibling commits while the body runs.
+The body reads the captured values. Each writer input identifies a fixed read footprint from
+`WriterSite::read_keys`. Waiting for a cell at startup adds no read to this footprint.
 
-A drive outputs its attempt-row collection and a writer outputs its proposal-row collection.
-The attempt row carries `item_position` and `attempt_snapshot` beside the body's slots. The latter
-is the frontier the driver sampled, so a body that runs while a sibling commits still proposes
-against its original snapshot. The body receives the captured values. Each writer input identifies
-a fixed read footprint from `WriterSite::read_keys`. Waiting for a cell at startup adds no read
-to this footprint. Validation uses the fields and map entries the proposal reads. Source progress
-is the driver's release guard; no separate stream-level statement duplicates it. Acknowledging a
-product key releases that key alone; a later delivery may contain a smaller key. The drive caches
-source rows between notifications, removes acknowledged rows by key, and releases decided-absent
-positions when it reads source news. An induction drive retains its prefix ordering instead.
+The proposal carries `writes`. A writer with a map entry plan also sends `entry_accesses`.
+Its observations record the value or absence of each entry read and each candidate of a fired
+write. Its edits record the bindings to put or remove. A fired write can have no edits. An idle
+write carries no candidate and contributes no edits.
+
+At a decided position with no item, the drive completes every step and snapshot tick. The body
+passes that completion to the writer, which withholds any attempt still waiting for a decision.
+The store uses `finished_items` to find positions where no further proposal can arrive. A terminal
+source settles absent positions even while the drive retains items waiting for a seed.
+
+The drive caches source rows between notifications and releases decided gaps and acknowledged
+items by key. Acknowledging a product key releases that key alone. A later delivery may contain a
+smaller key. An induction drive retains its prefix ordering instead.
 
 Every decision is a proposal whose read set the engine validates, including a deny or grant
 that writes nothing. A successful validation takes one commit tick. The store releases every
@@ -1894,10 +1894,11 @@ its keys. The operator validates proposals and serializes commits on the store's
   [mutability.md](../ccl/design/mutability.md#reading-an-induction-accumulator-in-a-commit-decision),
   "Reading an induction accumulator in a commit decision".
 
-  The body alone wakes the writer. A writer with an entry plan also reads the original map
-  bindings from a retained driver slot. Validation releases the attempt through the body and
-  any retained slot. The
-  source item remains the driver's responsibility and advances on a committed outcome.
+  The body alone wakes the writer. For each planned map entry the body carries the key
+  and a checked lookup in the attempt's original snapshot. A missing entry is an observation.
+  When a map write fires, the writer validates all its candidate keys, even those on branches
+  that did not fire. Only changed bindings enter the edit. Validation releases the attempt
+  through the body. The driver advances the source item on a committed outcome.
 
 - **`StoreFinalRead` / `StoreFinalReadProducer`** — the **settled read** of a store key: the key's carried value at the position its own writers finish, or the store's seed if nothing wrote it, in the tiling of `V` (`Tiling::from_extent`), so a collection-valued key arrives as a level, as every store read hands it out. Two terms reduce to it, differing in what mints them rather than in what they sample: a surface `await_final` on a `Txn` key, and `final_read`, an induction accumulator's trailing read. It samples through `store_current` at the store's closure, so it is neither a reduction nor a projection of the history, and needs no seed operand. Empty (and so non-terminal) until the store reports the key settled — `closed_keys.contains(key) || terminal`, so it settles once every writer that can write the key has drained rather than waiting on a store-mate's. It reads the store whole and cuts the settled value and its completeness to the requested output keys. Without enclosing rows, a partial output release hides those keys while retaining the store slot. A universal release retires it and releases the store slot; other readers hold their own guards through the fan, which the fan intersects, so the store still reclaims a version only once all of them have released it.
 - **`TransactionReplies` / `ReplyRead`** (`commit_operator/replies.rs`)
@@ -1906,12 +1907,12 @@ its keys. The operator validates proposals and serializes commits on the store's
   Feedback identifies the enclosing store by its fan-out ID, avoiding an ownership cycle.
   External and feedback reads share one ordinary fan-out per tap.
 - Each writer has one completion predicate across its taps. A committed proposal decides its
-  exact item even if no tap fires. A stale proposal decides nothing. The driver's `Finished`
-  output is an empty collection over the source domain. Its statement includes positions
-  the source proves complete after subtracting every pending item, and items acknowledged by
-  the driver. This lets a filtered item complete while the source stays open and no proposal
-  arrives. A terminal source with pending items still leaves holes. Closing the writer decides
-  the remaining positions, even if a different writer keeps the store open.
+  exact item even if no tap fires. A stale proposal decides nothing. For a filtered position,
+  the driver states every step and snapshot tick at that position complete. The writer forwards
+  the body's statement on the proposal stream. It withholds the key of a visible attempt whose
+  decision is still pending. The store marks a position complete when the statement covers every
+  step and tick there. A trailing gap can therefore reach a reader before source closure, even
+  when no proposal follows it. Writer closure decides all remaining positions.
 - Only fired values occupy rows. The intersection of all readers' release guards reclaims
   whole rows without narrowing completion. Named slots remain protected through handover.
   When the last reader leaves outside a handover, the fan-out drops the subscription and

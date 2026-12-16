@@ -718,7 +718,7 @@ pub struct LoweringContext {
     /// `std`'s `Option`, once that module has lowered: the type a checked lookup
     /// `c[k]` answers, which [`exprs::lower_subscript`] stamps on the lookup it builds
     /// (`docs/chl-spec.md`, "9.16 The std root").
-    pub(super) std_option: Option<Rc<NominalDecl>>,
+    pub(in crate::ccl) std_option: Option<Rc<NominalDecl>>,
     /// The compiler-supplied `Ref`, which `Ref(V)` and `ref(x)` name.
     pub(super) ref_decl: RefDecl,
 
