@@ -184,7 +184,7 @@ impl LoweringContext {
             }
         }
         self.module = scope;
-        self.transactional_vars.clear();
+        self.root_cells.clear();
         self.unreadable.clear();
         self.unreadable_module = false;
         self.in_tx_body = false;
@@ -704,7 +704,7 @@ impl Qualifier {
         if interface.nominal.contains_key(member)
             && let Some(nominal) = self.reach_nominal(name, member, span)?
         {
-            if !nominal.decl.params.is_empty() {
+            if !nominal.decl.written_params().is_empty() {
                 return Err(LoweringError::unsupported(
                     span,
                     format!(
@@ -1308,7 +1308,7 @@ pub(super) fn module_scope(
         // `use` name spelled like one would never reach its member.
         let reserved = if SurfaceBuiltin::from_name(&bound.node).is_some() {
             Some("a builtin")
-        } else if ctx.sources.contains_key(bound.node.as_str()) {
+        } else if ctx.named_sources.contains(bound.node.as_str()) {
             Some("a registered source")
         } else {
             None

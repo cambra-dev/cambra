@@ -128,6 +128,8 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
     /// such borrow, since emission refuses it, so it answers `false`.
     fn binds_place(&self, name: &Name) -> bool;
 
+    fn root_cell(&self, name: &Name) -> Option<&crate::ccl::place::RootCell>;
+
     /// How many errors emission has recovered from so far ([`Self::recover`]), reported
     /// or not. A statement recovered from leaves its nodes untyped. Check returns the
     /// error rather than recovering, so it answers `0`.
@@ -218,6 +220,18 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
 
     /// The trait `std` declares as `named`, in the program being typed.
     fn std_trait(&self, named: StdTrait) -> Trait;
+
+    /// Require `std::txn::Realm(realm)` of a cell's or a block's realm, the default realm's
+    /// included. `at` names the cell or the block, the subject of a failed obligation's message.
+    /// Check reads the realm inference already established.
+    fn require_realm(
+        &mut self,
+        _realm: &Type,
+        _node: NodeId,
+        _at: &dyn Fn() -> String,
+    ) -> Result<(), LocatedInferError> {
+        Ok(())
+    }
 
     /// [`require_trait`](Self::require_trait) for an operator whose result is the associated
     /// type `assoc` refined by a predicate built from its operands: the type deposited there
@@ -446,8 +460,9 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
     fn function_body<R>(
         &mut self,
         recorded: &Type,
-        f: impl FnOnce(&mut Self) -> R,
-    ) -> (R, crate::ccl::capabilities::Capabilities)
+        _binder: &crate::ccl::FunBinder,
+        f: impl FnOnce(&mut Self) -> Result<R, LocatedInferError>,
+    ) -> Result<(R, crate::ccl::capabilities::Capabilities), LocatedInferError>
     where
         Self: Sized,
     {
@@ -455,7 +470,7 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
             Type::Fun { capabilities, .. } => capabilities.clone(),
             _ => crate::ccl::capabilities::Capabilities::none(),
         };
-        (f(self), capabilities)
+        Ok((f(self)?, capabilities))
     }
 
     /// The capabilities of the composition of `parts`, a chain whose own type is `recorded`.
@@ -482,7 +497,13 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
     /// anything naming a variable whose scope ends before `target`'s. The value's type, not the
     /// target's: a capability naming a variable stops at a capability variable minted outside
     /// its scope, which the target's are. Check notes nothing.
-    fn note_handed_out(&mut self, _target: &Name, _ty: &Type, _appends: bool) {}
+    fn note_handed_out(
+        &mut self,
+        _target: &crate::ccl::place::Footprint,
+        _ty: &Type,
+        _appends: bool,
+    ) {
+    }
 
     /// How many links of associated effect types wait on their obligations
     /// ([`InferCtx::settle_effect_links`](super::context::InferCtx::settle_effect_links)).
@@ -507,8 +528,9 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
     /// scope: a mutable variable for `Write` and `Read`, a feed for `Append`. Check has refused
     /// nothing by then.
     fn check_written(
-        &self,
+        &mut self,
         _effects: &crate::ccl::capabilities::Capabilities,
+        _binder: &crate::ccl::FunBinder,
     ) -> Result<(), LocatedInferError> {
         Ok(())
     }
@@ -518,19 +540,46 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
     /// nothing.
     fn record_capability(&mut self, _item: crate::ccl::capabilities::Capability) {}
 
-    /// Record that writing `name` requires `Transaction`, when it is a transactional
-    /// mutable variable. Check records nothing.
-    fn record_transactional_access(&mut self, _name: &Name) {}
+    /// Record that writing `name` requires `Transaction`, when it is a root
+    /// cell. Check records nothing.
+    fn record_cell_access(&mut self, _name: &Name) {}
 
     /// Record what reading the mutable variable `name` as a value requires, on the node under
-    /// emission, the variable's mention: a position in its history, `Read(name)`, and
-    /// `Transaction` too for a transactional one. Check records nothing.
+    /// emission, the variable's mention: `Transaction` for a transactional one, and the region
+    /// of `Read(name)` its uses select, once they are emitted ([`super::selection`]). Check
+    /// records nothing.
     fn record_read(&mut self, _name: &Name) {}
 
-    /// Record that the `Defer` whose rule is running binds a sink, when lowering marked it
-    /// one, which causes `AffectWorld` (`docs/chl-spec.md`, "Output outside the program"). Check
-    /// records nothing.
-    fn record_sink_binding(&mut self) {}
+    /// [`Self::record_read`] for a read through a reference of `realm`, of `region`'s cell.
+    fn record_reference_read(&mut self, _region: crate::ccl::place::Footprint, _realm: &Type) {}
+
+    /// Take the read selection the node with id `operand` yields as it leaves emission, until
+    /// [`Self::taken_selection`] ([`super::selection`]). Check follows no reads.
+    fn take_selection_from(&mut self, _operand: NodeId) {}
+
+    /// The selection taken since the matching [`Self::take_selection_from`].
+    fn taken_selection(&mut self) -> Option<super::selection::Selection> {
+        None
+    }
+
+    /// Run `f`, which emits the body of a `let` of `binding`, with `binding` a copy of
+    /// `selection`, the read selection its right-hand side yielded. Check follows no reads.
+    fn with_read_copy<R>(
+        &mut self,
+        _binding: &TypedBinding,
+        _selection: Option<super::selection::Selection>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R
+    where
+        Self: Sized,
+    {
+        f(self)
+    }
+
+    /// Record a contribution to the feed `name`: `Append(name)`, or `AffectWorld` when `name`
+    /// is bound to a sink (`docs/chl-spec.md`, "Output outside the program"). Check records
+    /// nothing.
+    fn record_append(&mut self, _name: &Name) {}
 
     /// Note that the `let` of `name` at `node` binds `ty`, for the check that no public
     /// function's type names a variable of its module's own. Check notes nothing.
@@ -538,7 +587,17 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
 
     /// Record that `name`, just bound at `ty`, is a mutable variable its scope declares
     /// rather than a parameter, whose history would be its argument's.
-    fn declare_mutable(&mut self, _name: &Name, _ty: &Type) {}
+    fn declare_mutable(
+        &mut self,
+        _name: &Name,
+        _ty: &Type,
+        _storage: Option<crate::ccl::StorageKind>,
+    ) {
+    }
+
+    /// Record that `name`, just bound at `ty` to the `Defer` `defer`, is a feed its scope
+    /// declares, and whether lowering marked it a sink binding.
+    fn declare_feed(&mut self, _name: &Name, _ty: &Type, _defer: NodeId) {}
 
     /// Run `f` as the expression of the statement `node`, whose value is discarded. Emit
     /// collects what the expression causes, the enclosing function's own variables included,
@@ -607,10 +666,19 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
         f(self)
     }
 
+    fn active_transaction_realm(&self) -> Option<&Type> {
+        None
+    }
+
     /// Run `f` as the body of a `with begin():` block, which supplies `Transaction` to
     /// what it calls. A block in value position (`valued`) is not inert when it causes nothing:
     /// its value is the snapshot it reads.
-    fn transaction_body<R>(&mut self, _valued: bool, f: impl FnOnce(&mut Self) -> R) -> R
+    fn transaction_body<R>(
+        &mut self,
+        _domain: &Type,
+        _valued: bool,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R
     where
         Self: Sized,
     {

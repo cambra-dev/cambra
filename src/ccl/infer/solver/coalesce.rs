@@ -741,7 +741,13 @@ fn coalesce_compact_go(
             "an index is only ever assigned pointing at a *named* function, so an \
              unnamed function's codomain cannot reference it",
         );
-        let kept_name = if crate::ccl::subst::binder_reads(&cf.binder, &c) {
+        let kept_name = if crate::ccl::subst::binder_reads(&cf.binder, &c)
+            || cf
+                .capabilities
+                .names()
+                .iter()
+                .any(|n| n.pi_bound_index() == Some(0))
+        {
             cf.binder.clone()
         } else {
             cf.binder.unread()
@@ -926,7 +932,7 @@ fn coalesce_compact_go(
     // into one argument (`nominal::split`).
     for (decl, args) in &ct.nominal {
         let mut sides = args.iter().zip(decl.sided_variances());
-        let mut slots = Vec::with_capacity(decl.params.len());
+        let mut slots = Vec::with_capacity(decl.params().len());
         for v in &decl.body().variances {
             let mut next = || {
                 let (arg, side) = sides.next().expect("one side per sided variance");

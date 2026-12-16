@@ -1,9 +1,8 @@
 //! Shared native breaker execution: worker threads that claim the packages of admitted pipelines
 //! from the run's dispatcher. See `src/interpreter/design-dispatcher.md`, "Shared native pipeline
 //! execution".
-use super::scope::{ScopePipeline, ScopeSteps};
-use super::transaction_scope::ReservedSeed;
 use super::*;
+use crate::interpreter::tile_operators::{StoreBorrow, StoreCell};
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
@@ -19,9 +18,27 @@ pub(super) struct WorkerTarget {
     pub(super) concurrent: bool,
 }
 
+/// A store claim owns the store through its breaker call. The borrow ends before the
+/// resulting pushes land, since a reader can reach the same store.
+pub(super) struct ReservedStore<'a> {
+    pub(super) store: StoreBorrow<'a>,
+    pub(super) input: InputId,
+}
+
+impl ReservedStore<'_> {
+    pub(super) fn reach(self, call: &mut Call<'_>) {
+        call(
+            self.store
+                .as_breaking()
+                .expect("a planned store is a breaker"),
+            self.input,
+        );
+    }
+}
+
 pub(super) enum WorkerPipeline {
+    Store(StoreCell, InputId),
     Breaker(WorkerTarget),
-    Scope(ScopePipeline),
 }
 
 /// What each pipeline's claims did on the pool, for the tests below ([`WorkerPool::report`]).
@@ -34,8 +51,7 @@ struct Stats {
     incremental: AtomicUsize,
 }
 
-/// Count execution until the worker has published and polled. A scope request
-/// may stay in the dispatcher's finishing phase after this claim returns.
+/// Count the claim as active until the worker has published its output.
 pub(super) struct ActiveClaim<'a> {
     busy: &'a AtomicUsize,
     dispatcher: &'a Dispatcher,
@@ -53,7 +69,6 @@ pub(super) struct WorkerPool {
     /// How many workers the run has; with one, the coordinator claims everything and no thread
     /// starts.
     count: usize,
-    scope_steps: ScopeSteps,
     /// Per pipeline, its breaker and whether its packages run beside each other, where the
     /// pipeline is admitted.
     pipelines: Vec<Option<WorkerPipeline>>,
@@ -67,20 +82,10 @@ pub(super) struct WorkerPool {
     busy: AtomicUsize,
     #[cfg(test)]
     stats: Vec<Stats>,
-    /// The test counters the worker threads counted: a transaction driver's reissued attempts
-    /// (`RETRIES`) and its stalled requests (`STALLS`). The coordinator adds them to its own
-    /// ([`hand_over_counters`](Self::hand_over_counters)), so a test that runs a program reads
-    /// every thread's counts on its own thread.
-    #[cfg(test)]
-    counters: Mutex<[usize; 2]>,
 }
 
 impl WorkerPool {
-    pub(super) fn new(
-        count: usize,
-        pipelines: Vec<Option<WorkerPipeline>>,
-        scope_steps: ScopeSteps,
-    ) -> Self {
+    pub(super) fn new(count: usize, pipelines: Vec<Option<WorkerPipeline>>) -> Self {
         assert!(count > 0, "a run has at least one worker");
         Self {
             count: if pipelines.iter().any(Option::is_some) {
@@ -88,11 +93,8 @@ impl WorkerPool {
             } else {
                 1
             },
-            scope_steps,
             #[cfg(test)]
             stats: (0..pipelines.len()).map(|_| Stats::default()).collect(),
-            #[cfg(test)]
-            counters: Mutex::new([0; 2]),
             pipelines,
             unstarted: AtomicBool::new(false),
             busy: AtomicUsize::new(0),
@@ -121,7 +123,7 @@ impl WorkerPool {
             .iter()
             .enumerate()
             .filter(|(_, p)| match p {
-                Some(WorkerPipeline::Scope(_)) => true,
+                Some(WorkerPipeline::Store(..)) => true,
                 Some(WorkerPipeline::Breaker(target)) => !target.concurrent,
                 None => false,
             })
@@ -157,14 +159,12 @@ impl WorkerPool {
 
     /// Reserve a seed's store only after its package or finish is ready. A busy
     /// store leaves the work available and the claimant continues scanning.
-    fn reserve_seed(&self, id: PipelineId) -> Result<Option<ReservedSeed<'_>>, ()> {
+    fn reserve_store(&self, id: PipelineId) -> Result<Option<ReservedStore<'_>>, ()> {
         match &self.pipelines[id.0] {
-            Some(WorkerPipeline::Scope(ScopePipeline::Seed(store, input))) => {
-                Ok(Some(ReservedSeed {
-                    store: store.try_write()?,
-                    input: *input,
-                }))
-            }
+            Some(WorkerPipeline::Store(store, input)) => Ok(Some(ReservedStore {
+                store: store.try_write()?,
+                input: *input,
+            })),
             _ => Ok(None),
         }
     }
@@ -174,21 +174,11 @@ impl WorkerPool {
         dispatcher: &'a Dispatcher,
         preferred: Option<PipelineId>,
         admits: &dyn Fn(PipelineId) -> bool,
-    ) -> (
-        Next<WorkerPackage>,
-        (Option<ReservedSeed<'a>>, Option<ActiveClaim<'a>>),
-    ) {
+    ) -> (Next, (Option<ReservedStore<'a>>, Option<ActiveClaim<'a>>)) {
         let activity = || self.threaded().then(|| self.active_claim(dispatcher));
-        dispatcher.try_claim_with(
-            preferred,
-            admits,
-            &|p| Some((self.reserve_seed(p).ok()?, activity())),
-            || {
-                self.scope_steps
-                    .claim_visit(dispatcher)
-                    .map(|visit| (WorkerPackage::Settle(visit), (None, activity())))
-            },
-        )
+        dispatcher.try_claim_with(preferred, admits, &|p| {
+            Some((self.reserve_store(p).ok()?, activity()))
+        })
     }
 
     fn active_claim<'a>(&'a self, dispatcher: &'a Dispatcher) -> ActiveClaim<'a> {
@@ -217,62 +207,24 @@ impl WorkerPool {
                         .reach(call);
                 };
                 match next {
-                    Next::Package(WorkerPackage::Settle(visit)) => {
-                        self.run_visit(dispatcher, visit)
-                    }
-                    Next::Package(WorkerPackage::Input(package)) => {
+                    Next::Package(package) => {
                         preferred = Some(package.pipeline);
                         #[cfg(test)]
                         self.count_claim(dispatcher, &package, worker);
-                        let pipeline = package.pipeline;
                         self.consume(dispatcher, package, &mut reach_seed);
-                        self.wake_scopes(dispatcher, pipeline);
-                        #[cfg(test)]
-                        self.collect_counters();
                     }
                     Next::Finish { pipeline } => {
                         self.finish(dispatcher, pipeline, &mut reach_seed);
-                        self.wake_scopes(dispatcher, pipeline);
                     }
                     Next::Done | Next::Failed => break,
                     Next::Wait(generation) => dispatcher.wait(generation),
                 }
             }
         });
-        #[cfg(test)]
-        self.collect_counters();
-    }
-
-    pub(super) fn start_scopes(&self, dispatcher: &Dispatcher) {
-        self.scope_steps.start(dispatcher);
-    }
-
-    pub(super) fn wake_scopes(&self, dispatcher: &Dispatcher, pipeline: PipelineId) {
-        self.scope_steps.wake(dispatcher, pipeline);
-    }
-
-    pub(super) fn run_visit(&self, dispatcher: &Dispatcher, visit: ScopeVisit) {
-        self.scope_steps.check(dispatcher, visit.group);
-    }
-
-    #[cfg(test)]
-    fn collect_counters(&self) {
-        let mut counters = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
-        counters[0] += crate::interpreter::commit_operator::RETRIES.with(|c| c.replace(0));
-        counters[1] += transaction_scope::STALLS.with(|c| c.replace(0));
     }
 
     pub(super) fn drained(&self, dispatcher: &Dispatcher, generation: &Generation) -> bool {
         !self.may_progress(dispatcher) && !dispatcher.changed_since(generation)
-    }
-
-    /// Add the counters the worker threads counted to this thread's, once they have joined.
-    #[cfg(test)]
-    pub(super) fn hand_over_counters(&self) {
-        let counters =
-            std::mem::take(&mut *self.counters.lock().unwrap_or_else(PoisonError::into_inner));
-        crate::interpreter::commit_operator::RETRIES.with(|c| c.set(c.get() + counters[0]));
-        transaction_scope::STALLS.with(|c| c.set(c.get() + counters[1]));
     }
 
     /// [`consume`](Self::consume) on the coordinator, which claims as worker 0. It wakes the
@@ -290,18 +242,6 @@ impl WorkerPool {
         self.consume(dispatcher, package, reach);
     }
 
-    /// Offers from the upstream breaker have landed. A scope with other reads
-    /// still running keeps its offers until those reads publish or settlement retries.
-    fn admit_readers(&self, dispatcher: &Dispatcher, pipeline: PipelineId) {
-        for &reader in &dispatcher.infos[pipeline.0].readers {
-            if let Some(WorkerPipeline::Scope(ScopePipeline::Request(scope))) =
-                &self.pipelines[reader]
-            {
-                scope.try_queue_requests(dispatcher);
-            }
-        }
-    }
-
     /// Consume the package, publish any incremental output, then acknowledge the claim.
     fn consume(&self, dispatcher: &Dispatcher, package: WorkPackage, reach: &mut Reach<'_>) {
         let pipeline = package.pipeline;
@@ -309,7 +249,14 @@ impl WorkerPool {
             .as_ref()
             .expect("an admitted pipeline")
         {
-            WorkerPipeline::Scope(action) => return action.consume(dispatcher, package, reach),
+            WorkerPipeline::Store(..) => {
+                #[cfg(test)]
+                if let Some(probe) = &dispatcher.store_consume_probe {
+                    probe(pipeline);
+                }
+                consume_with(dispatcher, reach, package);
+                return;
+            }
             WorkerPipeline::Breaker(target) => target,
         };
         let mut pushes = dispatcher.pushes(pipeline);
@@ -323,7 +270,6 @@ impl WorkerPool {
         }
         package.consume(&*target.handle, InputId::ONLY, &mut pushes);
         pushes.acknowledge(package);
-        self.admit_readers(dispatcher, pipeline);
     }
 
     /// Finish `pipeline`, whose finish this worker claimed: release a parallel input whole, then
@@ -336,10 +282,8 @@ impl WorkerPool {
     ) {
         let target = match &self.pipelines[pipeline.0] {
             Some(WorkerPipeline::Breaker(target)) => target,
-            Some(WorkerPipeline::Scope(scope)) => {
-                if let Some(published) = scope.finish(dispatcher, pipeline, reach) {
-                    self.admit_readers(dispatcher, published);
-                }
+            Some(WorkerPipeline::Store(..)) => {
+                finish_with(dispatcher, reach, pipeline);
                 return;
             }
             None => unreachable!("a worker finishes an admitted pipeline"),
@@ -357,7 +301,6 @@ impl WorkerPool {
         // No follower hold, unlike a consume: the finish lands everything the breaker completed,
         // and a hold taken once the scope's body is inactive is never released.
         finish_with(dispatcher, &mut reach, pipeline);
-        self.admit_readers(dispatcher, pipeline);
     }
 
     /// Join the workers, and resume a worker's panic on this thread.
@@ -374,15 +317,14 @@ impl WorkerPool {
     }
 
     /// Whether a worker holds or can claim a package: the coordinator waits for the workers rather
-    /// than deciding the run is stalled.
+    /// than deciding the run can make no progress.
     fn may_progress(&self, dispatcher: &Dispatcher) -> bool {
-        dispatcher.signal.scope_work.load(Ordering::SeqCst) != 0
-            || self.threaded()
-                && !self.unstarted.load(Ordering::SeqCst)
-                && (dispatcher.may_claim_where(&|pipeline| {
-                    matches!(self.pipelines[pipeline.0], Some(WorkerPipeline::Breaker(_)))
-                }) || dispatcher.may_finish_where(&|pipeline| self.admits(pipeline))
-                    || self.busy.load(Ordering::SeqCst) > 0)
+        self.threaded()
+            && !self.unstarted.load(Ordering::SeqCst)
+            && (dispatcher.may_claim_where(&|pipeline| {
+                matches!(self.pipelines[pipeline.0], Some(WorkerPipeline::Breaker(_)))
+            }) || dispatcher.may_finish_where(&|pipeline| self.admits(pipeline))
+                || self.busy.load(Ordering::SeqCst) > 0)
     }
 
     /// Before the coordinator finishes an admitted pipeline, release its input whole.
@@ -407,19 +349,13 @@ impl WorkerPool {
         }
     }
 
-    /// Report each pipeline's claims in `planned`, a pipeline of a scope's body under the
-    /// program's pipeline `owners` names for it.
+    /// Report each pipeline's claims in its plan entry.
     #[cfg(test)]
-    pub(super) fn report(&self, planned: &mut [Planned], owners: &[usize]) {
-        let mut used = vec![0u64; planned.len()];
-        for (p, stats) in self.stats.iter().enumerate() {
-            let planned = &mut planned[owners[p]];
-            planned.worker_claims += stats.claims.load(Ordering::Relaxed);
-            planned.incremental_claims += stats.incremental.load(Ordering::Relaxed);
-            used[owners[p]] |= stats.used.load(Ordering::Relaxed);
-        }
-        for (planned, used) in planned.iter_mut().zip(used) {
-            planned.workers_used = used.count_ones() as usize;
+    pub(super) fn report(&self, planned: &mut [Planned]) {
+        for (plan, stats) in planned.iter_mut().zip(&self.stats) {
+            plan.worker_claims = stats.claims.load(Ordering::Relaxed);
+            plan.incremental_claims = stats.incremental.load(Ordering::Relaxed);
+            plan.workers_used = stats.used.load(Ordering::Relaxed).count_ones() as usize;
         }
     }
 }
@@ -588,7 +524,7 @@ mod tests {
                 TestBreaker::RecordMemoReleasing | TestBreaker::RecordMemoDiscarded => {
                     let tile = Tile::record(
                         [
-                            ("left".into(), Tile::Scalar(ColumnValue::Ints(vec![11]))),
+                            ("left".into(), Tile::Scalar(ColumnValue::ints(vec![11]))),
                             ("right".into(), two_levels_of_ints().0),
                         ]
                         .into(),
@@ -715,7 +651,6 @@ mod tests {
                 })),
                 None,
             ],
-            ScopeSteps::default(),
         );
         let pipeline = PipelineId(0);
         for key in 0..2 {
@@ -742,7 +677,7 @@ mod tests {
                 };
                 assert_eq!(
                     fields[field(key)].deepest_values(),
-                    &Tile::Scalar(ColumnValue::Ints(vec![if key == 0 { 11 } else { 12 }])),
+                    &Tile::Scalar(ColumnValue::ints(vec![if key == 0 { 11 } else { 12 }])),
                 );
                 assert!(fields[field(1 - key)].is_empty());
             } else if nested {
@@ -768,7 +703,7 @@ mod tests {
                 };
                 assert_eq!(
                     tile.deepest_values(),
-                    &Tile::Scalar(ColumnValue::Ints(values))
+                    &Tile::Scalar(ColumnValue::ints(values))
                 );
             } else {
                 assert_eq!(package.guard, claim(key));
@@ -801,7 +736,7 @@ mod tests {
             assert_eq!(terminal, vec![true]);
             assert_eq!(
                 *accumulator,
-                Tile::Scalar(ColumnValue::Ints(vec![30 * key as i64 + 3]))
+                Tile::Scalar(ColumnValue::ints(vec![30 * key as i64 + 3]))
             );
         };
         let timeout = Duration::from_secs(5);
@@ -865,7 +800,7 @@ mod tests {
                 panic!("expected a sum");
             };
             assert_eq!(terminal, vec![true]);
-            assert_eq!(*accumulator, Tile::Scalar(ColumnValue::Ints(vec![10])));
+            assert_eq!(*accumulator, Tile::Scalar(ColumnValue::ints(vec![10])));
             dispatcher.acknowledge(package);
             assert_eq!(
                 dispatcher.outstanding(reader),
@@ -898,7 +833,7 @@ mod tests {
         }
     }
 
-    /// The second ordered consume stalls inside its input. The first publication remains
+    /// The second ordered consume blocks inside its input. The first publication remains
     /// readable through the subscription while the writer is inside that call.
     #[test]
     fn an_ordered_breaker_serves_published_output_during_its_next_pull() {
@@ -934,7 +869,6 @@ mod tests {
                 })),
                 None,
             ],
-            ScopeSteps::default(),
         );
         let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1);
         dispatcher.order(source_id);
@@ -983,8 +917,8 @@ mod tests {
         );
         let record = Tile::record(
             [
-                ("a".into(), Tile::Scalar(ColumnValue::Ints(vec![17]))),
-                ("b".into(), Tile::Scalar(ColumnValue::Ints(vec![29]))),
+                ("a".into(), Tile::Scalar(ColumnValue::ints(vec![17]))),
+                ("b".into(), Tile::Scalar(ColumnValue::ints(vec![29]))),
             ]
             .into(),
         );
@@ -1036,7 +970,7 @@ mod tests {
             );
             assert_eq!(
                 fields["history"].deepest_values(),
-                &Tile::Scalar(ColumnValue::Ints(vec![value]))
+                &Tile::Scalar(ColumnValue::ints(vec![value]))
             );
         }
         assert!(!remaining.contains_guarded(&field(2)));
@@ -1073,10 +1007,10 @@ mod tests {
         else {
             panic!("profile")
         };
-        assert_eq!(profile["rank"], Tile::Scalar(ColumnValue::Ints(vec![1])));
+        assert_eq!(profile["rank"], Tile::Scalar(ColumnValue::ints(vec![1])));
         assert_eq!(
             profile["visits"].deepest_values(),
-            &Tile::Scalar(ColumnValue::Ints(vec![1]))
+            &Tile::Scalar(ColumnValue::ints(vec![1]))
         );
         assert!(fields["history"].is_empty());
     }
@@ -1130,7 +1064,7 @@ mod tests {
             **seed = Tile::record(
                 [(
                     "balance".into(),
-                    Tile::Scalar(ColumnValue::Ints(vec![value])),
+                    Tile::Scalar(ColumnValue::ints(vec![value])),
                 )]
                 .into(),
             );
@@ -1166,11 +1100,11 @@ mod tests {
                         "total".into(),
                         Tile::Aggregation {
                             kind: AggregateKind::Sum,
-                            accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(totals.into()))),
+                            accumulator: Box::new(Tile::Scalar(ColumnValue::ints(totals.into()))),
                             terminal: finished.into(),
                         },
                     ),
-                    ("id".into(), Tile::Scalar(ColumnValue::Ints(vec![7, 8]))),
+                    ("id".into(), Tile::Scalar(ColumnValue::ints(vec![7, 8]))),
                 ]
                 .into(),
             )),
@@ -1213,14 +1147,14 @@ mod tests {
         let Tile::Record { fields, .. } = &**seed else {
             unreachable!()
         };
-        assert_eq!(fields["balance"], Tile::Scalar(ColumnValue::Ints(vec![13])));
+        assert_eq!(fields["balance"], Tile::Scalar(ColumnValue::ints(vec![13])));
         let Tile::Record { fields, .. } = second.deepest_values() else {
             unreachable!()
         };
         let Tile::Aggregation { accumulator, .. } = &fields["total"] else {
             unreachable!()
         };
-        assert_eq!(**accumulator, Tile::Scalar(ColumnValue::Ints(vec![3])));
+        assert_eq!(**accumulator, Tile::Scalar(ColumnValue::ints(vec![3])));
     }
 
     #[test]
@@ -1258,7 +1192,7 @@ mod tests {
         let Tile::Aggregation { accumulator, .. } = &fields["total"] else {
             unreachable!()
         };
-        assert_eq!(**accumulator, Tile::Scalar(ColumnValue::Ints(vec![11])));
+        assert_eq!(**accumulator, Tile::Scalar(ColumnValue::ints(vec![11])));
         let store = in_a_run(|| memo.get(account));
         let Tile::Record { fields, .. } = store.deepest_values() else {
             unreachable!()
@@ -1269,7 +1203,7 @@ mod tests {
         let Tile::Record { fields, .. } = &**seed else {
             unreachable!()
         };
-        assert_eq!(fields["balance"], Tile::Scalar(ColumnValue::Ints(vec![29])));
+        assert_eq!(fields["balance"], Tile::Scalar(ColumnValue::ints(vec![29])));
     }
 
     fn customers_with_history() -> Tile {
@@ -1290,7 +1224,7 @@ mod tests {
             group(
                 vec![0, 2, 3],
                 vec![2, 4, 4, 4],
-                Tile::Scalar(ColumnValue::Ints(vec![72, 74, 75, 84])),
+                Tile::Scalar(ColumnValue::ints(vec![72, 74, 75, 84])),
             ),
         );
         let mut customers = group(
@@ -1298,18 +1232,18 @@ mod tests {
             vec![7, 8],
             Tile::record(
                 [
-                    ("id".into(), Tile::Scalar(ColumnValue::Ints(vec![7, 8]))),
+                    ("id".into(), Tile::Scalar(ColumnValue::ints(vec![7, 8]))),
                     (
                         "profile".into(),
                         Tile::record(
                             [
-                                ("rank".into(), Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+                                ("rank".into(), Tile::Scalar(ColumnValue::ints(vec![1, 2]))),
                                 (
                                     "visits".into(),
                                     group(
                                         vec![0, 1],
                                         vec![0, 1],
-                                        Tile::Scalar(ColumnValue::Ints(vec![1, 3])),
+                                        Tile::Scalar(ColumnValue::ints(vec![1, 3])),
                                     ),
                                 ),
                             ]
@@ -1499,9 +1433,8 @@ mod tests {
             Arc::new(Output(sent)),
         ));
         let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], 16);
-        let execution = plan::Execution::new(&[None, None], &mut dispatcher);
-        let workers = execution.worker_pool(&mut dispatcher, 2, |id| {
-            Some(if id == source.0 {
+        let workers = plan::worker_pool(&mut dispatcher, 2, |id| {
+            plan::worker_breaker(if id == source.0 {
                 chain.clone()
             } else {
                 output.clone()
@@ -1593,36 +1526,39 @@ mod tests {
 
     /// The first handler holds its schedule and its store until a distinct worker enters the
     /// second one and advances it another round without waiting for the first.
-    #[rstest_log::rstest]
-    fn independent_scope_steps_overlap(#[values(false, true)] transactions: bool) {
-        use super::super::{PipelineId, STEP_PROBE};
+    #[test]
+    fn independent_transaction_stores_consume_concurrently() {
+        use super::super::{
+            Dispatcher, Ended, PipelineId, RunObserver, StoreConsumeProbe, Targets,
+        };
+        use std::ops::ControlFlow;
         use std::sync::{Arc, Condvar, Mutex};
         use std::time::Duration;
 
-        let source = if transactions {
-            indoc::indoc! {"
-                a: Mut(Int, Txn) := 0
-                b: Mut(Int, Txn) := 0
+        struct ObserveStoreConsumes(StoreConsumeProbe);
+
+        impl RunObserver for ObserveStoreConsumes {
+            fn configure_dispatcher(&mut self, dispatcher: &mut Dispatcher) {
+                dispatcher.set_store_consume_probe(self.0.clone());
+            }
+
+            fn drained(&mut self, _: bool) -> ControlFlow<()> {
+                ControlFlow::Continue(())
+            }
+        }
+
+        let source = indoc::indoc! {r#"
+                out = test_sink()
+                a: Cell(Int) := 0
+                b: Cell(Int) := 0
                 for x in [1, 2, 3]:
                     with begin():
                         a := a + x
                 for y in [4, 5]:
                     with begin():
                         b := b + y
-                await_final(a) + await_final(b)
-            "}
-        } else {
-            indoc::indoc! {"
-                a := 0
-                b := 0
-                for x in [1, 2, 3]:
-                    a += x
-                for y in [4, 5]:
-                    b += y
-                a + b
-            "}
-        };
-        let expected = evaluate(source, 1).main.expect("a serial result");
+                out << await_final(a) + await_final(b)
+            "#};
         let entered = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
         let observed = entered.clone();
         let probe = Arc::new(move |pipeline: PipelineId| {
@@ -1642,13 +1578,24 @@ mod tests {
             assert_eq!(
                 entries.len(),
                 3,
-                "an independent scope must step twice before this handler exits"
+                "an independent store must consume twice before this handler exits"
             );
         });
-        STEP_PROBE.set(Some(probe));
-        let run = evaluate(source, 2);
-        STEP_PROBE.set(None);
-        assert_eq!(run.main, Some(expected));
+        let mut context = GlobalContext::default();
+        let sink = context.register_test_sink("out");
+        let program =
+            compile_program(&mut context, &LoadedProgram::test(source), Box::new(|| {})).unwrap();
+        let mut targets = Targets::default();
+        targets.add_sinks(&program);
+        let run = targets
+            .run_with_workers(8, 2, &mut ObserveStoreConsumes(probe))
+            .unwrap();
+        assert!(matches!(run, Ended::Done(_)));
+        let written = sink.value().unwrap();
+        let [binding] = written.as_function().as_slice() else {
+            panic!("expected one result, got {written:?}");
+        };
+        assert_eq!(binding.output, crate::interpreter::Value::int(15));
         let entries = entered.0.lock().unwrap();
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[1].0, entries[2].0);
@@ -1738,9 +1685,7 @@ mod tests {
     }
 
     /// A `:=` loop whose body holds breakers the workers run, a materialized comprehension and a
-    /// `max` over it, answers at more than one worker what it answers at one: each round's work
-    /// is queued once the scope releases its store, and the step waits for what the round's
-    /// consumes left held.
+    /// `max` over it, produces the same value with one or several workers.
     #[test]
     fn a_loop_body_on_the_workers_answers_what_it_answers_at_one() {
         let values = (0..256)
@@ -1759,12 +1704,11 @@ mod tests {
             for _ in 0..4 {
                 let run = evaluate(&source, dop);
                 assert_eq!(run.main, expected, "DOP {dop}");
-                // Each of the 256 rounds gives the body's breakers a package each, counted under
-                // the loop's request pipeline.
+                // The store consumes a body decision for each of the 256 positions.
                 let body: usize = run
                     .planned
                     .iter()
-                    .filter(|planned| planned.name.starts_with("InductionRequest"))
+                    .filter(|planned| planned.name.starts_with("InductionStore"))
                     .map(|planned| planned.worker_claims)
                     .sum();
                 assert!(
@@ -1783,7 +1727,7 @@ mod tests {
             initial := 0
             for x in [1, 2, 3, 4]:
                 initial += x
-            total: Mut(Int, Txn) := initial
+            total: Cell(Int) := initial
             for r in [1, 2]:
                 with begin():
                     total := total - r
@@ -1791,19 +1735,18 @@ mod tests {
         "};
         for dop in [1, 2, 4] {
             let run = evaluate(source, dop);
-            assert_eq!(run.main, Some(Tile::Scalar(ColumnValue::Ints(vec![7]))));
+            assert_eq!(run.main, Some(Tile::Scalar(ColumnValue::ints(vec![7]))));
             let seed = run
                 .planned
                 .iter()
-                .find(|p| p.name.starts_with("Commit") && p.rounds.is_empty())
+                .find(|p| p.name.starts_with("Commit"))
                 .expect("the transaction seed has its own pipeline");
             assert_eq!(seed.worker_claims > 0, dop > 1);
         }
     }
 
     /// A transaction writer whose body holds breakers the workers run answers at more than one
-    /// worker what it answers at one: each attempt's work is queued once the writer releases its
-    /// store, and the commit waits for what the attempt's consumes left held.
+    /// worker what it answers at one.
     #[test]
     fn a_transaction_body_on_the_workers_answers_what_it_answers_at_one() {
         let values = (0..128)
@@ -1812,7 +1755,7 @@ mod tests {
             .join(",");
         let source = formatdoc! {"
             xs = [{values}]
-            t: Mut(Int, Txn) := 0
+            t: Cell(Int) := 0
             for x in xs:
                 with begin():
                     t := t + max([x * k for k in [1, 2, 3]])

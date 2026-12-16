@@ -316,7 +316,8 @@ impl TileOperator for Zip {
             .enclosing()
             .filter(|_| beneath_rows)
             .unwrap_or(CurryLevel::OUTERMOST);
-        let aligned = crate::interpreter::notifications::AlignedInputs::new(rows, &self.inputs);
+        let aligned =
+            crate::interpreter::notifications::AlignedInputs::new(rows, self.inputs.len());
         let keys = crate::interpreter::notifications::InputRows::Keys;
         let inputs = self
             .inputs
@@ -1326,16 +1327,6 @@ impl TileOperator for MakeRecord {
         }
     }
 
-    fn fields_arrive_by_push(&self) -> Option<Vec<(SmolStr, bool)>> {
-        Some(
-            self.names
-                .iter()
-                .zip(&self.inputs)
-                .map(|(name, input)| (name.clone(), input.keys_arrive_by_push()))
-                .collect(),
-        )
-    }
-
     fn subscribe(
         self: Arc<Self>,
         _intent_guard: TileGuard,
@@ -1357,12 +1348,13 @@ impl TileOperator for MakeRecord {
                 .iter()
                 .zip(&self.inputs)
                 .map(|(name, input)| {
+                    let reader = forwarding_consumer_keeping_keys(&shared);
                     input.clone().subscribe(
                         input.tiling().universal_guard(),
                         crate::interpreter::notifications::fielding(
                             name.clone(),
                             self.names.clone(),
-                            forwarding_consumer_keeping_keys(&shared),
+                            reader,
                         ),
                         cx,
                     )
@@ -1815,7 +1807,7 @@ mod tests {
                 Tile::grouped(
                     vec![0],
                     Tile::Scalar(ColumnValue::UInts(items.to_vec())),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(
+                    Box::new(Tile::Scalar(ColumnValue::ints(
                         items.iter().map(|x| *x as i64 * 10).collect(),
                     ))),
                     Predicate::False,
@@ -1826,12 +1818,10 @@ mod tests {
         };
         let name_ty = keyed(int.clone());
         let orders_ty = keyed(keyed(int));
-        let (mut name, name_push, name_value, name_reads) =
+        let (name, name_push, name_value, name_reads) =
             NotifyingOp::scripted(name_ty.empty_tile(), name_ty.clone());
-        let (mut history, history_push, history_value, history_reads) =
+        let (history, history_push, history_value, history_reads) =
             NotifyingOp::scripted(orders_ty.empty_tile(), orders_ty.clone());
-        name.pushed_keys = true;
-        history.pushed_keys = true;
         let zip = Arc::new(Zip::new_at(
             vec!["name".into(), "history".into()],
             vec![Arc::new(name), Arc::new(history)],
@@ -1858,7 +1848,7 @@ mod tests {
         };
         let deliver_name = || {
             *name_value.write().unwrap() =
-                by_customer(Tile::Scalar(ColumnValue::Ints(vec![42])), true);
+                by_customer(Tile::Scalar(ColumnValue::ints(vec![42])), true);
             notify_input(&name_push, &row);
         };
         if orders_first {
@@ -1876,10 +1866,10 @@ mod tests {
         let Tile::Record { fields, .. } = first.deepest_values() else {
             unreachable!()
         };
-        assert_eq!(fields["name"], Tile::Scalar(ColumnValue::Ints(vec![42])));
+        assert_eq!(fields["name"], Tile::Scalar(ColumnValue::ints(vec![42])));
         assert_eq!(
             fields["history"].deepest_values(),
-            &Tile::Scalar(ColumnValue::Ints(vec![10, 20]))
+            &Tile::Scalar(ColumnValue::ints(vec![10, 20]))
         );
         name_reads.write().unwrap().clear();
         history_reads.write().unwrap().clear();
@@ -1901,7 +1891,7 @@ mod tests {
         };
         assert_eq!(
             fields["history"].deepest_values(),
-            &Tile::Scalar(ColumnValue::Ints(vec![30]))
+            &Tile::Scalar(ColumnValue::ints(vec![30]))
         );
         // Either form of closure arrives without an order. The memo still learns that
         // customer 7 is complete, including the orders that arrived before the name.
@@ -1921,7 +1911,7 @@ mod tests {
         };
         assert_eq!(
             fields["history"].deepest_values(),
-            &Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30]))
+            &Tile::Scalar(ColumnValue::ints(vec![10, 20, 30]))
         );
     }
 
@@ -2214,7 +2204,7 @@ mod tests {
         let mut inputs: Vec<Box<dyn TileProducer>> = Vec::new();
         for _ in 0..2 {
             let (spy, log) =
-                ReleaseSpy::new(Tile::Scalar(ColumnValue::Ints(vec![1])), tiling.clone());
+                ReleaseSpy::new(Tile::Scalar(ColumnValue::ints(vec![1])), tiling.clone());
             logs.push(log);
             inputs.push(Box::new(spy));
         }
@@ -2238,7 +2228,7 @@ mod tests {
     #[test]
     fn make_record_does_not_forward_an_empty_release() {
         let tiling = Tiling::cells(Extent::Base(BaseType::Int));
-        let (spy, log) = ReleaseSpy::new(Tile::Scalar(ColumnValue::Ints(vec![1])), tiling.clone());
+        let (spy, log) = ReleaseSpy::new(Tile::Scalar(ColumnValue::ints(vec![1])), tiling.clone());
         let out_tiling = Tiling::Record([(tuple_field(0), tiling.clone())].into_iter().collect());
         let producer = MakeRecordProducer {
             base: ProducerBase::unowned(MakeRecordProducer::alloc_id(), &out_tiling),
@@ -2271,7 +2261,7 @@ mod tests {
         let mut inputs: Vec<Box<dyn TileProducer>> = Vec::new();
         for _ in 0..2 {
             let (spy, log) =
-                ReleaseSpy::new(Tile::Scalar(ColumnValue::Ints(vec![1])), tiling.clone());
+                ReleaseSpy::new(Tile::Scalar(ColumnValue::ints(vec![1])), tiling.clone());
             logs.push(log);
             inputs.push(Box::new(spy));
         }
@@ -2312,10 +2302,32 @@ mod tests {
     }
 
     #[test]
+    fn a_record_announces_one_field_while_its_sibling_is_pending() {
+        use crate::interpreter::tile_operators::test_helpers::{
+            NotifyingOp, RegionLog, notify_input,
+        };
+        let int = Tiling::cells(Extent::Base(BaseType::Int));
+        let (x, push) = NotifyingOp::new(Tile::from_ints(vec![1]), int.clone());
+        let (y, _) = NotifyingOp::new(int.empty_tile(), int);
+        let record = Arc::new(MakeRecord::new_named(vec![
+            ("x".into(), Arc::new(x)),
+            ("y".into(), Arc::new(y)),
+        ]));
+        let (log, seen) = RegionLog::new();
+        let guard = record.tiling().universal_guard();
+        let _reader = record.subscribe(guard, Box::new(log), &mut SubscribeContext::new());
+        notify_input(&push, &Projection::Everything);
+        assert_eq!(
+            *seen.read().unwrap(),
+            [Projection::of_field("x", Projection::Everything)]
+        );
+    }
+
+    #[test]
     fn make_record_reads_a_sibling_after_field_release_and_reports_its_inputs() {
         let int = Extent::Base(BaseType::Int);
         let field = |value| {
-            Arc::new(Constant::new(Value::Int(value), int.clone())) as Arc<dyn TileOperator>
+            Arc::new(Constant::new(Value::int(value), int.clone())) as Arc<dyn TileOperator>
         };
         let op = Arc::new(MakeRecord::new_named(vec![
             ("qty".into(), field(3)),
@@ -2424,7 +2436,7 @@ mod tests {
             ])),
         );
         let (spy, log) = ReleaseSpy::new(
-            Tile::Scalar(ColumnValue::Ints(vec![])),
+            Tile::Scalar(ColumnValue::ints(vec![])),
             input_tiling.clone(),
         );
         let output_tiling = select_field_tiling(&input_tiling, "a");
@@ -2509,7 +2521,7 @@ mod tests {
     fn rejected_collection() -> Tile {
         let mut tile = Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 11, 12]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 11, 12]))),
             Predicate::False,
             BitSet::new(),
         );
@@ -2569,13 +2581,13 @@ mod tests {
             Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
             Box::new(Tile::Record {
                 fields: HashMap::from([
-                    ("a".into(), Tile::Scalar(ColumnValue::Ints(vec![5]))),
+                    ("a".into(), Tile::Scalar(ColumnValue::ints(vec![5]))),
                     (
                         "b".into(),
                         Tile::grouped(
                             vec![0, 1],
                             Tile::Scalar(ColumnValue::UInts(vec![0, 0])),
-                            Box::new(Tile::Scalar(ColumnValue::Ints(vec![7, 8]))),
+                            Box::new(Tile::Scalar(ColumnValue::ints(vec![7, 8]))),
                             Predicate::False,
                             BitSet::new(),
                         ),
@@ -2599,7 +2611,7 @@ mod tests {
             panic!("the field is a collection: {out:?}")
         };
         assert_eq!(*domain, Box::new(Tile::Scalar(ColumnValue::UInts(vec![1]))));
-        assert_eq!(**codomain, Tile::Scalar(ColumnValue::Ints(vec![5])));
+        assert_eq!(**codomain, Tile::Scalar(ColumnValue::ints(vec![5])));
     }
 
     /// What `SelectField(a)` states complete over key `0` of rows `{a, b}`, where `b` is a
@@ -2622,7 +2634,7 @@ mod tests {
             let b = Tile::grouped(
                 vec![0],
                 Tile::Scalar(ColumnValue::UInts(vec![b_key])),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![7]))),
                 Predicate::False,
                 BitSet::new(),
             );
@@ -2665,8 +2677,8 @@ mod tests {
     #[test]
     fn select_field_leaves_a_row_open_until_its_scalar_arrives() {
         let (before, after) = stated_as_a_arrives(
-            Tile::Scalar(ColumnValue::Ints(vec![])),
-            Tile::Scalar(ColumnValue::Ints(vec![5])),
+            Tile::Scalar(ColumnValue::ints(vec![])),
+            Tile::Scalar(ColumnValue::ints(vec![5])),
             Tiling::cells(Extent::Base(BaseType::Int)),
         );
         assert!(before.is_false(), "{before:?}");
@@ -2682,8 +2694,8 @@ mod tests {
             Tiling::Record(HashMap::from([("x".into(), int()), ("y".into(), int())]));
         let record = |x: Vec<i64>, y: Vec<i64>| {
             Tile::record(HashMap::from([
-                ("x".into(), Tile::Scalar(ColumnValue::Ints(x))),
-                ("y".into(), Tile::Scalar(ColumnValue::Ints(y))),
+                ("x".into(), Tile::Scalar(ColumnValue::ints(x))),
+                ("y".into(), Tile::Scalar(ColumnValue::ints(y))),
             ]))
         };
         let (before, after) = stated_as_a_arrives(
@@ -2726,7 +2738,7 @@ mod tests {
     fn live_collection() -> Tile {
         Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 11, 12]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 11, 12]))),
             Predicate::False,
             BitSet::new(),
         )
@@ -2791,7 +2803,7 @@ mod tests {
                 Box::new(Tile::grouped(
                     starts,
                     Tile::Scalar(ColumnValue::UInts(vec![3, 4])),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(values))),
+                    Box::new(Tile::Scalar(ColumnValue::ints(values))),
                     Predicate::True,
                     BitSet::new(),
                 )),
@@ -2845,7 +2857,7 @@ mod tests {
         for (index, expected) in [(0, vec![13, 14]), (1, vec![23, 24])] {
             assert_eq!(
                 scalar_tile_to_column_value(fields[&tuple_field(index)].clone()),
-                Tile::Scalar(ColumnValue::Ints(expected))
+                Tile::Scalar(ColumnValue::ints(expected))
             );
         }
     }
@@ -2940,7 +2952,7 @@ mod tests {
             Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int())));
         let arm0 = Tile::data_function(
             Tile::from_uints(vec![0]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![5]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![5]))),
             Predicate::True,
             BitSet::new(),
         );
@@ -2949,7 +2961,7 @@ mod tests {
             Box::new(Tile::grouped(
                 vec![0],
                 Tile::from_uints(vec![3]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![30]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![30]))),
                 Predicate::True,
                 BitSet::new(),
             )),
@@ -3175,7 +3187,7 @@ mod tests {
             Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int())));
         let arm0 = Tile::data_function(
             Tile::from_uints(vec![0]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![5]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![5]))),
             Predicate::False,
             BitSet::new(),
         );
@@ -3184,7 +3196,7 @@ mod tests {
             Box::new(Tile::grouped(
                 vec![0],
                 Tile::from_uints(vec![3]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![30]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![30]))),
                 Predicate::False,
                 BitSet::new(),
             )),
@@ -3279,13 +3291,13 @@ mod tests {
         // Arm 0 holds rows 0, 1 and 2. Arm 1 holds only row 0, so that is the only emitted pair.
         let arm0 = Tile::data_function(
             Tile::from_uints(vec![0, 1, 2]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![5, 6, 8]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![5, 6, 8]))),
             Predicate::False,
             BitSet::new(),
         );
         let arm1 = Tile::data_function(
             Tile::from_uints(vec![0]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![7]))),
             Predicate::False,
             BitSet::new(),
         );
@@ -3444,7 +3456,7 @@ mod tests {
             let values = keys.iter().map(|k| *k as i64).collect();
             Tile::data_function(
                 Tile::from_uints(keys),
-                Box::new(Tile::Scalar(ColumnValue::Ints(values))),
+                Box::new(Tile::Scalar(ColumnValue::ints(values))),
                 Predicate::False,
                 deleted,
             )
@@ -3519,7 +3531,7 @@ mod tests {
         let rows = |stated: Predicate, deleted: BitSet| {
             Tile::data_function(
                 Tile::from_uints(vec![0, 1, 2]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 11, 12]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 11, 12]))),
                 stated,
                 deleted,
             )
@@ -3587,7 +3599,7 @@ mod tests {
     fn zip_rows(keys: &[u64], offset: i64) -> Tile {
         Tile::data_function(
             Tile::from_uints(keys.to_vec()),
-            Box::new(Tile::Scalar(ColumnValue::Ints(
+            Box::new(Tile::Scalar(ColumnValue::ints(
                 keys.iter().map(|k| *k as i64 + offset).collect(),
             ))),
             Predicate::False,
@@ -3663,7 +3675,7 @@ mod tests {
             assert_eq!(absent[&tuple_field(arm)], BitSet::from_iter([at]));
             assert_eq!(
                 fields[&tuple_field(arm)],
-                Tile::Scalar(ColumnValue::Ints(vec![value]))
+                Tile::Scalar(ColumnValue::ints(vec![value]))
             );
         }
         assert!(!zip.state.lock().unwrap().emitted.contains(&Value::UInt(11)));
@@ -3700,7 +3712,7 @@ mod tests {
             let expected = keys.iter().map(|key| *key as i64 + offset).collect();
             assert_eq!(
                 fields[&tuple_field(arm)],
-                Tile::Scalar(ColumnValue::Ints(expected))
+                Tile::Scalar(ColumnValue::ints(expected))
             );
         }
 
@@ -3726,7 +3738,7 @@ mod tests {
         assert_eq!(keys, vec![9, 7]);
         assert_eq!(
             fields[&tuple_field(0)],
-            Tile::Scalar(ColumnValue::Ints(if release_whole_field {
+            Tile::Scalar(ColumnValue::ints(if release_whole_field {
                 vec![]
             } else {
                 vec![109]
@@ -3734,7 +3746,7 @@ mod tests {
         );
         assert_eq!(
             fields[&tuple_field(1)],
-            Tile::Scalar(ColumnValue::Ints(vec![209, 207]))
+            Tile::Scalar(ColumnValue::ints(vec![209, 207]))
         );
         let missing: BitSet = if release_whole_field {
             [0, 1].as_slice()
@@ -3765,7 +3777,7 @@ mod tests {
             let values = keys.iter().map(|key| *key as i64).collect();
             Tile::data_function(
                 Tile::from_uints(keys),
-                Box::new(Tile::Scalar(ColumnValue::Ints(values))),
+                Box::new(Tile::Scalar(ColumnValue::ints(values))),
                 Predicate::False,
                 BitSet::new(),
             )
@@ -3829,7 +3841,7 @@ mod tests {
                 panic!("expected a pair");
             };
             for field in [tuple_field(0), tuple_field(1)] {
-                assert_eq!(fields[&field], Tile::Scalar(ColumnValue::Ints(vec![7])));
+                assert_eq!(fields[&field], Tile::Scalar(ColumnValue::ints(vec![7])));
             }
             let state = zip.state.lock().unwrap();
             assert!(state.held.iter().all(HashSet::is_empty));
@@ -3998,7 +4010,7 @@ mod tests {
                 Box::new(Tile::grouped(
                     vec![0, 1, 2],
                     Tile::from_uints(vec![3, 3, 3]),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![30, 31, 32]))),
+                    Box::new(Tile::Scalar(ColumnValue::ints(vec![30, 31, 32]))),
                     Predicate::False,
                     BitSet::new(),
                 )),
@@ -4084,7 +4096,7 @@ mod tests {
         };
         assert_eq!(
             **codomain,
-            Tile::Scalar(ColumnValue::Ints(vec![30, 31])),
+            Tile::Scalar(ColumnValue::ints(vec![30, 31])),
             "the other arm's values are paired at their rows"
         );
     }
@@ -4106,7 +4118,7 @@ mod tests {
             Box::new(Tile::grouped(
                 vec![0],
                 Tile::from_uints(vec![7]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![5]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![5]))),
                 Predicate::False,
                 BitSet::new(),
             )),
@@ -4121,7 +4133,7 @@ mod tests {
                 Box::new(Tile::grouped(
                     vec![0, 1],
                     Tile::from_uints(vec![3, 3]),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(vec![30, 31]))),
+                    Box::new(Tile::Scalar(ColumnValue::ints(vec![30, 31]))),
                     Predicate::False,
                     BitSet::new(),
                 )),
@@ -4244,13 +4256,13 @@ mod projection_tests {
             Box::new(Tile::record(HashMap::from([
                 (
                     SmolStr::new("amount"),
-                    Tile::Scalar(ColumnValue::Ints(
+                    Tile::Scalar(ColumnValue::ints(
                         (0..ROWS as i64).map(|i| 100 + i).collect(),
                     )),
                 ),
                 (
                     SmolStr::new("qty"),
-                    Tile::Scalar(ColumnValue::Ints((0..ROWS as i64).collect())),
+                    Tile::Scalar(ColumnValue::ints((0..ROWS as i64).collect())),
                 ),
             ]))),
             Predicate::True,
@@ -4454,7 +4466,7 @@ mod projection_tests {
     fn two_values() -> (MakeRecordProducer, GuardLog, GuardLog) {
         let scalar = Tiling::cells(Extent::Base(BaseType::Int));
         let spy = |value: i64| {
-            ProjectionSpy::new(Tile::Scalar(ColumnValue::Ints(vec![value])), scalar.clone())
+            ProjectionSpy::new(Tile::Scalar(ColumnValue::ints(vec![value])), scalar.clone())
         };
         let ((a, a_pulled, _), (b, b_pulled, _)) = (spy(1), spy(2));
         let out = Tiling::Record(

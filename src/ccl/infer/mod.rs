@@ -28,6 +28,7 @@ mod check;
 mod context;
 mod emit;
 mod schemes;
+mod selection;
 pub(crate) mod solve;
 pub mod solver;
 mod typing;
@@ -40,7 +41,9 @@ mod typing;
 #[cfg(debug_assertions)]
 pub use api::debug_assert_no_free_witness;
 pub use api::*;
-pub use check::{CheckMode, check};
+pub use check::CheckMode;
+#[cfg(test)]
+pub(crate) use check::check_against_std;
 pub use schemes::OperatorSchemes;
 
 /// A type parameter of a module checked on its own, and how the check holds it
@@ -79,7 +82,6 @@ use crate::ccl::{BaseType, BinOpKind, CompareKind, Lit, Refinement, Type, TypedE
 use context::InferCtx;
 use emit::emit_node;
 use solve::{coalesce_pass, push_barrier_failures, resolve_var_type};
-use solver::smt::SmtError;
 
 // `Name` is no longer debug-only: `lit_singleton` builds its predicate over the
 // refinement binder in every build.
@@ -164,7 +166,7 @@ fn blame_node_for_place(expr: &Expr, uids: &[crate::ccl::InferVarId]) -> Option<
             | Type::Undetermined(_)
             | Type::ChanDom(_, _)
             | Type::Param(_)
-            | Type::Txn => false,
+            | Type::Txn(_) => false,
             Type::Poly(poly) => poly.types().any(|t| mentions(t, uid)),
         }
     }
@@ -604,28 +606,11 @@ pub(super) fn map_constrain_err(
                 .join(" | "),
             origin: ctx_label.to_string(),
         },
-        // TODO(smt-undecided): every arm below aborts the compiler, which is a
-        // prototype tripwire rather than the policy. The policy this wants is the
-        // one `constrain`'s deficit rule already applies to a predicate the
-        // encoder cannot read — an undecided query is a structural mismatch —
-        // extended to `unknown`, which z3 answers for reasons outside this
-        // encoder's control, and to `SolverError`, which the variant's own doc
-        // calls a misencoding on this side and which
-        // `smt::tests::the_solver_will_error_on_type_errors` reaches from a
-        // well-formed query. A solver that will not start stays a hard failure
-        // under any policy: it is a fact about the machine, not about the program.
-        ConstrainError::SmtError { lhs, rhs, error } => match error.as_ref() {
-            // `constrain` decides an unreadable predicate as a mismatch, so the
-            // variant reaches no caller.
-            SmtError::Encoding { .. } => {
-                unreachable!("an Encoding failure is decided at the deficit rule: {error}")
-            }
-            // Names no types: which comparison raised the query says nothing about
-            // a solver that is not there.
-            SmtError::Process { .. } => panic!("{error}"),
-            SmtError::SolverReportedUnknown | SmtError::SolverError { .. } => {
-                panic!("could not compare {lhs} <: {rhs}: {error}")
-            }
+        ConstrainError::NotProven { lhs, rhs, why } => InferError::NotProven {
+            found: Box::new(coalesce_for_error(solver, &lhs)),
+            expected: Box::new(coalesce_for_error(solver, &rhs)),
+            why: *why,
+            ctx: ctx_label.to_string(),
         },
     }
 }
@@ -698,12 +683,7 @@ pub(super) fn map_coalesce_err(err: CoalesceError, ctx_label: &str) -> InferErro
 
 /// Map a literal to its base [`Type`].
 pub(super) fn lit_base(lit: &Lit) -> Type {
-    match lit {
-        Lit::Int(_) => prim(BaseType::Int),
-        Lit::String(_) => prim(BaseType::String),
-        Lit::Bool(_) => prim(BaseType::Bool),
-        Lit::Unit => prim(BaseType::Unit),
-    }
+    prim(lit.base_type())
 }
 
 /// The type of a literal: its base refined by the **singleton** predicate
@@ -762,7 +742,7 @@ pub(crate) fn singleton_predicate(lit: &Lit) -> Option<Rc<TypedExpr>> {
 /// on a literal carrying what it is.
 #[cfg(test)]
 pub(crate) fn int_lit_ty(n: i64) -> Type {
-    lit_singleton(&Lit::Int(n))
+    lit_singleton(&Lit::int(n))
 }
 
 /// Test shorthand for a string literal's type — see [`int_lit_ty`].
@@ -777,15 +757,14 @@ pub(crate) fn bool_lit_ty(b: bool) -> Type {
     lit_singleton(&Lit::Bool(b))
 }
 
-/// The type the `Case` rule gives a `Case` built after inference whose arms have the types
-/// `arms`: a fresh result variable with every arm's type as a lower bound, resolved
-/// (`emit_case`). Record width, variant tags, and refinements join as they do for a `Case`
-/// inference types.
+/// Join resolved types using the inference rule for a `Case` result: a fresh variable
+/// with each input as a lower bound. Record width, variant tags and refinements join
+/// as they do during inference.
 ///
 /// Each arm is closed over the bindings local to it, so an arm type reads only names bound
 /// around the `Case`. The variable's telescope is those names, which is the part of the
 /// enclosing scope the bounds can mention.
-pub(crate) fn case_result_ty<'a>(
+pub(crate) fn join_resolved_types<'a>(
     arms: impl IntoIterator<Item = &'a Type>,
 ) -> Result<Type, InferError> {
     // A run of its own: the join is decided by the arms' types alone.
@@ -845,6 +824,40 @@ pub(crate) fn run(
     }
 }
 
+/// `text` with each inference variable, `?N`, renumbered by its first occurrence, so two
+/// texts that differ only in which variables they hold are equal.
+fn up_to_variable_names(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut seen: Vec<&str> = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('?') {
+        out.push_str(&rest[..at]);
+        let digits = rest[at + 1..]
+            .find(|c: char| !c.is_ascii_digit())
+            .map_or(rest.len() - at - 1, |end| end);
+        if digits == 0 {
+            out.push('?');
+            rest = &rest[at + 1..];
+            continue;
+        }
+        let variable = &rest[at..at + 1 + digits];
+        let number = seen.iter().position(|v| *v == variable).unwrap_or_else(|| {
+            seen.push(variable);
+            seen.len() - 1
+        });
+        out.push_str(&format!("?{}", number + 1));
+        rest = &rest[at + 1 + digits..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether `text` holds an inference variable, `?N`.
+fn holds_a_variable(text: &str) -> bool {
+    text.match_indices('?')
+        .any(|(at, _)| text[at + 1..].starts_with(|c: char| c.is_ascii_digit()))
+}
+
 /// An error for each capability variable's upper bound that its capabilities exceed, at the node where
 /// the first capability beyond it entered, with the clause or the written type as the secondary
 /// label.
@@ -853,16 +866,31 @@ fn push_capability_failures(errors: &mut Vec<LocatedInferError>, expr: &Expr, ct
     use crate::ccl::capabilities::Blame;
     use crate::ccl::infer_var::Origin;
     // Each use of a polymorphic definition checks its own copy of the definition's bounds,
-    // and the copies name the definition's nodes, so one failure is reported once.
-    let mut reported = HashSet::new();
+    // and the copies name the definition's nodes, so one failure is reported once. The copies
+    // differ only in the variables they hold, so they compare by their text with each variable
+    // numbered by its first occurrence, and the copy that names its variables is the one shown.
+    let mut chosen: Vec<(crate::ccl::capabilities::Exceeded, String)> = Vec::new();
+    let mut index: HashMap<_, usize> = HashMap::new();
     for failure in crate::ccl::capabilities::exceeded_uppers(&mut ctx.solver) {
         let item = match failure.blame {
             Blame::Clause(at) => ctx.item_beyond_clause(&failure.capability.item, at),
             _ => failure.capability.item.rendered(&mut ctx.solver),
         };
-        if !reported.insert((failure.capability.at, item.clone(), failure.blame)) {
-            continue;
+        let copy = up_to_variable_names(&failure.capability.item.rendered(&mut ctx.solver));
+        match index.entry((failure.capability.at, copy, failure.blame)) {
+            std::collections::hash_map::Entry::Occupied(at) => {
+                let i = *at.get();
+                if holds_a_variable(&chosen[i].1) && !holds_a_variable(&item) {
+                    chosen[i] = (failure, item);
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(at) => {
+                at.insert(chosen.len());
+                chosen.push((failure, item));
+            }
         }
+    }
+    for (failure, item) in chosen {
         // A compiler trait's signature is written nowhere, so it labels nothing.
         let (error, written) = match failure.blame {
             Blame::Clause(at) => (InferError::CapabilityBeyondClause { item }, Some(at)),
@@ -916,12 +944,10 @@ fn push_capability_failures(errors: &mut Vec<LocatedInferError>, expr: &Expr, ct
             }
         };
         errors.push(
-            LocatedInferError {
+            LocatedInferError::new(
                 error,
-                node_id: failure.capability.at.unwrap_or_else(|| expr.node_id()),
-                also: Box::default(),
-                related: RelatedPositions::default(),
-            }
+                failure.capability.at.unwrap_or_else(|| expr.node_id()),
+            )
             .with_failure((None, written.map(Origin::Written))),
         );
     }
@@ -1599,11 +1625,11 @@ fn attempt_run(
             None,
             &mut solver::ConstrainCache::new(),
         )
-        .map_err(|e| LocatedInferError {
-            error: map_constrain_err(&mut sub_ctx.solver, e, "a requirement under `forall`"),
-            node_id: expr.node_id(),
-            also: Box::default(),
-            related: RelatedPositions::default(),
+        .map_err(|e| {
+            LocatedInferError::new(
+                map_constrain_err(&mut sub_ctx.solver, e, "a requirement under `forall`"),
+                expr.node_id(),
+            )
         })?;
         Ok(ty)
     });
@@ -1933,25 +1959,42 @@ fn attempt_run(
     }
     // A private feed a public function appends to is appended to by other modules, so it is
     // the run's, as a public feed is.
+    let realm_errors = sub_ctx.transaction_realm_errors();
+    if !realm_errors.is_empty() {
+        return Err(failed(realm_errors));
+    }
     let mut top_level = sub_ctx.top_level_capabilities();
     // Only a `with begin():` block's body supplies a transaction, so one a top level requires,
-    // itself or through `Context`, is supplied by nothing.
-    let transaction = crate::ccl::capabilities::Capability::Requires(
-        crate::ccl::capabilities::Requirement::transaction(),
-    );
+    // itself or through `Context`, is supplied by nothing. A program that lowers no `std::txn`
+    // has no realm, so nothing it does requires a transaction.
+    let transaction = sub_ctx.instances.default_realm().map(|realm| {
+        crate::ccl::capabilities::Capability::Requires(
+            crate::ccl::capabilities::Requirement::transaction_in(realm),
+        )
+    });
     let unsupplied: Vec<LocatedInferError> = top_level
         .iter()
-        .filter(|l| match &l.item {
-            crate::ccl::capabilities::Capability::Every(every) => {
-                every.holds(&mut sub_ctx.solver, &transaction)
-            }
-            item => *item == transaction,
-        })
-        .map(|l| {
+        .filter_map(|l| {
+            let required = match (&l.item, &transaction) {
+                (crate::ccl::capabilities::Capability::Every(every), Some(transaction))
+                    if every.holds(&mut sub_ctx.solver, transaction) =>
+                {
+                    transaction.to_string()
+                }
+                (crate::ccl::capabilities::Capability::Requires(requirement), _)
+                    if requirement.transaction_realm().is_some() =>
+                {
+                    requirement.resolved_types(&mut sub_ctx.solver).to_string()
+                }
+                _ => return None,
+            };
             let at = l
                 .at
                 .expect("a top-level requirement enters at the node that records or carries it");
-            LocatedInferError::new(InferError::TransactionOutsideBlock, at)
+            Some(LocatedInferError::new(
+                InferError::TransactionOutsideBlock { required },
+                at,
+            ))
         })
         .collect();
     if !unsupplied.is_empty() {
@@ -2047,7 +2090,7 @@ pub(crate) mod test_helpers {
     use crate::ccl::{Name, TypedExprNode};
 
     pub(crate) fn lit_int(n: i64) -> TypedExpr {
-        TypedExpr::new(TypedExprNode::Lit(Lit::Int(n)))
+        TypedExpr::new(TypedExprNode::Lit(Lit::int(n)))
     }
 
     pub(crate) fn lit_string(s: &str) -> TypedExpr {
@@ -2055,7 +2098,7 @@ pub(crate) mod test_helpers {
     }
 
     pub(crate) fn run_inference(expr: &mut Expr) -> Result<Type, Vec<InferError>> {
-        let mut ctx = TypeInferenceContext::new();
+        let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         // These tests assert on error payloads, not blame nodes.
         infer(expr, &mut ctx).map_err(LocatedInferError::bare)
     }
@@ -2165,6 +2208,73 @@ mod tests {
         assert!(
             matches!(&error, InferError::TypeMismatch { ctx, .. } if ctx.starts_with("collection domain")),
             "{error:?}"
+        );
+    }
+
+    /// A refinement edge past the solver's resource limit reaches the diagnostic as not
+    /// proven, naming the limit. Nine pigeons in eight holes, as fields of one record, takes
+    /// Z3 far more than the limit to refute.
+    #[test]
+    fn an_edge_past_the_resource_limit_is_refused_as_not_proven() {
+        use crate::ccl::ty::Refinement;
+        use crate::ccl::{BinOpKind, CompareKind, Lit, LogicKind, Name};
+        use std::rc::Rc;
+        let int = || Type::Base(BaseType::Int);
+        let bool_ = || Type::Base(BaseType::Bool);
+        let fields: Vec<String> = (0..9).map(|i| format!("p{i}")).collect();
+        let field = |key: &str| {
+            TypedExpr::apply(TypedExpr::var(Name::elem()), TypedExpr::proj_field(key))
+                .with_ty(int())
+        };
+        let compare = |l: TypedExpr, op, r: TypedExpr| {
+            TypedExpr::binop(l, BinOpKind::Compare(op), r).with_ty(bool_())
+        };
+        let lit = |n: i64| TypedExpr::lit(Lit::int(n)).with_ty(int());
+        let mut atoms = Vec::new();
+        for (i, a) in fields.iter().enumerate() {
+            atoms.push(compare(lit(1), CompareKind::LessOrEq, field(a)));
+            atoms.push(compare(field(a), CompareKind::LessOrEq, lit(8)));
+            for b in &fields[i + 1..] {
+                atoms.push(compare(field(a), CompareKind::NotEquals, field(b)));
+            }
+        }
+        let pigeons = atoms
+            .into_iter()
+            .reduce(|l, r| {
+                TypedExpr::binop(l, BinOpKind::BoolLogic(LogicKind::And), r).with_ty(bool_())
+            })
+            .expect("nine pigeons make atoms");
+        let holes = Type::Record(
+            fields
+                .iter()
+                .map(|f| (crate::ccl::Label::new(f.as_str()), int()))
+                .collect(),
+        );
+        let refined = |predicate: TypedExpr| {
+            Type::refined_one(holes.clone(), Refinement::born(Rc::new(predicate)))
+        };
+        let lhs = refined(pigeons);
+        let rhs = refined(TypedExpr::lit(Lit::Bool(false)).with_ty(bool_()));
+
+        let solver = &mut Solver::new();
+        let error = solver::constrain::constrain_subtype_in(
+            solver,
+            &lhs,
+            &rhs,
+            &mut solver::constrain::ConstrainCache::new(),
+            &solver::smt::NoScope,
+        )
+        .expect_err("the solver neither proves nor refutes the edge");
+        let error = map_constrain_err(solver, error, "this argument");
+        let InferError::NotProven { why, ctx, .. } = &error else {
+            panic!("expected a not-proven refusal, got {error:?}");
+        };
+        assert_eq!(*why, solver::smt::Undecided::ResourceLimit);
+        assert_eq!(ctx, "this argument");
+        let message = format!("{error:?}");
+        assert!(
+            message.contains(&solver::smt::RLIMIT.to_string()),
+            "the message names the resource limit: {message}"
         );
     }
 

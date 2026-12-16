@@ -260,7 +260,7 @@ simplifying it (`refuse_param_joined_with_outer_variable`).
 
 ## Obligations under assumptions
 
-An obligation's candidates are its trait's **instances**, the trait's **product rule** if it has
+An obligation's candidates are its trait's **instances**, the trait's **comparison rule** if it has
 one ([type-inference.md, "A product is answered off the table"](type-inference.md#a-product-is-answered-off-the-table)),
 and its **assumptions**: the requirements of the `requires` clauses in scope where it is minted
 (`TraitObligation::assumptions`). `emit_let` puts a `Poly`'s requirements in scope over its
@@ -277,7 +277,7 @@ assumption's component, and the product matches it
 
 A contribution arriving at a position narrows every kind of candidate:
 
-| Contribution | Instances | Product rule | Assumptions |
+| Contribution | Instances | Comparison rule | Assumptions |
 | --- | --- | --- | --- |
 | a base | keep the rows with that base there | ruled out | keep the rows stating that base there |
 | a type parameter an assumption names there (`narrow_param`) | all dropped | ruled out | keep the rows naming it there |
@@ -316,7 +316,7 @@ So a requirement covering an operator on a bounded parameter answers it before t
 obligation fails when no candidate is left. A failure that leaves only assumptions reports what
 they accept: `operand 2 is Int, but the only type accepted there is T`.
 
-The product rule waits while an assumption states the product (`ProductRule::Pending`), and
+The comparison rule waits while an assumption states the product (`ComparisonRule::Pending`), and
 applies once none does. Applied, it would bound every operand by a product, which an assumption
 relating the product to a type parameter does not state: under `requires Equatable({T, U}, V)`,
 `a == b` with `b: V` is answered by the assumption, and the rule's bound would demand that `V` be
@@ -352,7 +352,7 @@ parameters join its head's variables (`TraitInstance::params`), with their bound
 `TraitInstance::bounds`, which selection checks against the condition's settled associated types.
 `lower_requirements` lowers a clause that names none, an instance function's restated one.
 
-- **Products of one shape** are read through the product rule, the one instance a product
+- **Products of one shape** are read through the comparison rule, the one instance a product
   satisfies the trait by: the requirement states the trait of each field's components, paired by
   field name. `Equatable({T, U}, {V, W})` lowers to `Equatable(T, V)` and `Equatable(U, W)`.
 - **A product against a type parameter** is kept as written, since a use can instantiate the

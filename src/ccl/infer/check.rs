@@ -58,9 +58,7 @@ use std::rc::Rc;
 /// restriction-refinement subsetting (`unrefined ⊀ refined`) is enforced. Every edge it
 /// draws carries [`CheckCtx::scopes`], so a deficit between two predicates that state
 /// one restriction differently is decided by entailment rather than by structural
-/// matching. The explicit cast operator canonicalizes restriction *acquisition*, so the
-/// long-standing deep strip is gone, and the check runs both after inference *and*
-/// after join planning (`context.rs`).
+/// matching. The check runs both after inference and after join planning (`context.rs`).
 ///
 /// There is no cast escape in the adjacency rule: a producer must already
 /// carry the refinement its consumer demands. Join planning makes this hold by
@@ -71,8 +69,7 @@ use std::rc::Rc;
 /// `Rc` at every marker, the producer's `{D | r}` and the consumer's contract
 /// rarely share an `Rc`; [`crate::ccl::infer::solver`]'s subset check matches them
 /// by *structural predicate equality* (not just `Rc` identity) so the re-minted
-/// refinements still chain. (Previously this gap was papered over by a
-/// `contains_cast` peel in `emit_compose` and by leaving planning output un-checked.)
+/// refinements still chain.
 pub(super) struct CheckCtx {
     /// The check's solver: Check draws edges between the recorded types, which can mint
     /// variables of their own.
@@ -81,6 +78,7 @@ pub(super) struct CheckCtx {
     /// source's recorded type is verified against its registered one; without a registry the
     /// recorded type is trusted, as every other leaf's is.
     sources: Option<HashMap<String, Type>>,
+    root_cells: HashMap<Name, crate::ccl::place::RootCell>,
     schemes: OperatorSchemes,
     level: Level,
     /// Accumulated errors, each blamed on the node whose rule raised it. Check
@@ -216,6 +214,7 @@ impl CheckCtx {
         Self {
             solver,
             sources: None,
+            root_cells: HashMap::new(),
             schemes,
             level: 0,
             errors: Vec::new(),
@@ -272,10 +271,22 @@ impl CheckCtx {
             && let [one, other] = operand_types
             && let Type::Nominal(..) = strip_refinements_in(&mut self.solver, one)
         {
-            if strip_refinements_in(&mut self.solver, one)
-                == strip_refinements_in(&mut self.solver, other)
-                && compares_by_value(&mut self.solver, &trait_, one, &[], &self.instances)
+            let one_base = strip_refinements_in(&mut self.solver, one);
+            let other_base = strip_refinements_in(&mut self.solver, other);
+            // Inference compares at the common nominal instance. Covariant arguments
+            // can carry different subtypes at the two operands.
+            let common = if one_base == other_base {
+                Some(one_base)
+            } else if !crate::ccl::subst::type_contains_infer(&one_base)
+                && !crate::ccl::subst::type_contains_infer(&other_base)
             {
+                super::join_resolved_types([&one_base, &other_base]).ok()
+            } else {
+                None
+            };
+            if common.is_some_and(|ty| {
+                compares_by_value(&mut self.solver, &trait_, &ty, &[], &self.instances)
+            }) {
                 return Ok(None);
             }
             let located = self.raise(InferError::NoTraitInstance {
@@ -307,6 +318,15 @@ impl CheckCtx {
         let heads: Option<Vec<InstanceHead>> =
             operand_types.iter().map(|t| offered_head(t)).collect();
         let Some(heads) = heads else {
+            if trait_.admits_variant()
+                && let [a, b] = operand_types
+                && let Some(pairs) = crate::ccl::infer::solver::traits::variant_payload_pairs(a, b)
+            {
+                for pair in pairs {
+                    self.require_trait(trait_.clone(), _operator_node_id, &pair, None, at)?;
+                }
+                return Ok(assoc.map(|_| self.fresh()));
+            }
             // **A product is determined, so it is not residue.** A structural trait is
             // answered componentwise, so the operands' components pair and each pair has to
             // answer the trait in turn. Checked here rather than excused: this rule is what
@@ -464,6 +484,10 @@ impl Typing for CheckCtx {
 
     fn binds(&self, _: &Name) -> bool {
         false
+    }
+
+    fn root_cell(&self, name: &Name) -> Option<&crate::ccl::place::RootCell> {
+        self.root_cells.get(name)
     }
 
     fn binds_place(&self, _: &Name) -> bool {
@@ -643,7 +667,7 @@ impl Typing for CheckCtx {
             inner: &scope,
             facts: &facts,
         };
-        crate::ccl::infer::solver::smt::refuted(&mut self.solver, &scope).unwrap_or(false)
+        crate::ccl::infer::solver::smt::refuted(&mut self.solver, &scope).proven()
     }
 
     fn instantiate_generalized(&mut self, ty: &Type, incoming: &Type) -> Type {
@@ -1071,7 +1095,18 @@ fn check_node_rule(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedI
     // `emit_lambda`), taken before the walk borrows the node.
     let recorded_ty = expr.ty.clone();
     let ty = match &mut expr.node {
-        TypedExprNode::Borrow(place) => ctx.subexpr(place)?,
+        TypedExprNode::Borrow(place) => {
+            let root_ty = if let Some(name) = place.binding() {
+                let root_ty = place.root_ty.as_deref().unwrap_or(&recorded_ty).clone();
+                let mut root =
+                    Expr::preserve(place.occurrence.id(), TypedExprNode::Var(name.clone()))
+                        .with_ty(root_ty);
+                ctx.subexpr(&mut root)?
+            } else {
+                super::emit::emit_reference_place(place, ctx)?
+            };
+            super::emit::loan_type(place, &root_ty, ctx)?
+        }
         TypedExprNode::Comprehension { .. } => {
             unreachable!("a Comprehension reached inference; the comprehension phase eliminates it")
         }
@@ -1127,8 +1162,7 @@ fn check_node_rule(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedI
         }
 
         // Leaves whose type carries the full load and was resolved during
-        // inference — trust the recorded type (matching the old typecheck,
-        // which left these unchecked).
+        // inference — trust the recorded type.
         TypedExprNode::Var(_)
         | TypedExprNode::Builtin(_)
         | TypedExprNode::LoadFrom(_)
@@ -1198,10 +1232,11 @@ fn check_node_rule(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedI
         }
         TypedExprNode::Run { .. } => unreachable!("linking expands every `Run`"),
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
-        } => emit_mut_decl(binding, init, body, ctx)?,
+        } => emit_mut_decl(*storage, binding, init, body, ctx)?,
 
         TypedExprNode::Tuple(elts) => emit_tuple(elts, ctx)?,
 
@@ -1275,15 +1310,18 @@ fn check_node_rule(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedI
         }
         // A write checks its value subtree and, for a keyed write, its key: both are
         // ordinary value positions, and the key's type reaches no other slot.
-        TypedExprNode::MutWrite { key, value, .. } => {
-            if let Some(key) = key {
+        TypedExprNode::MutWrite { place, value } => {
+            if place.binding().is_none() {
+                super::emit::emit_reference_place(place, ctx)?;
+            }
+            for key in place.indices_mut() {
                 ctx.subexpr(key)?;
             }
             ctx.subexpr(value)?;
             prim(BaseType::Unit)
         }
 
-        TypedExprNode::Begin { body, .. } => emit_begin(body, ctx)?,
+        TypedExprNode::Begin { domain, body, .. } => emit_begin(domain, body, ctx)?,
 
         TypedExprNode::Error => crate::unexpected_error_node!(),
     };
@@ -1291,7 +1329,7 @@ fn check_node_rule(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedI
     // Reconcile: the rule-derived type must agree with the node's recorded
     // type. In Emit this is the writeback `expr.ty = ty`; here it is the
     // subtype check `ty <: expr.ty` (the recorded type may be a width-wider
-    // supertype — e.g. an annotation — exactly as the old typecheck allowed).
+    // supertype — e.g. an annotation).
     //
     // Fast path: when the rule reproduced the recorded type exactly (the common
     // case — eliminators that destructure return the function's own codomain,
@@ -1691,7 +1729,8 @@ fn check_unbox(ty: &Type, label: &str, ctx: &mut CheckCtx) {
     let _ = ctx.require_sub(&recorded, &expected, &at);
 }
 
-/// Run the post-inference structural type-check over `expr`, in [`CheckMode::Full`].
+/// Run the post-inference structural type-check over `expr`, a tree of a program declaring
+/// `instances`, in `mode`, keeping the node each error was raised at.
 ///
 /// Drives the shared per-node typing rules in Check mode over a throwaway
 /// clone — the rules need `&mut Expr` for inference's in-place type writes, but
@@ -1704,41 +1743,43 @@ fn check_unbox(ty: &Type, label: &str, ctx: &mut CheckCtx) {
 /// resolve.
 ///
 /// Cost note: the full-tree clone makes each call O(tree), the order of the walk it
-/// feeds, and every caller (`typecheck`, `check_pre_channelize`, post-planning
-/// validation in `context.rs`) runs once per pipeline stage. The clone exists because
+/// feeds, and every pipeline check (`typecheck`, `typecheck_planned`,
+/// `check_pre_channelize`) runs once per pipeline stage. The clone exists because
 /// the shared per-node rules take `&mut Expr` for inference's in-place type writes
 /// while Check needs nothing but reads; splitting the rules' slot access — a `&mut`
 /// writer in Infer mode, a reader in Check mode — removes it rather than making it
 /// cheaper.
-pub fn check(expr: &Expr) -> Result<(), Vec<InferError>> {
-    // Check-mode failures are compiler bugs (a pass produced an ill-typed tree), and
-    // every caller of this entry `.expect()`s them, so the blame nodes go unread.
-    check_located(expr, &InstanceTable::std(), CheckMode::Full)
-        .map_err(|errs| errs.into_iter().map(|e| e.error).collect())
-}
-
-/// [`check`] of a program declaring `instances`, in `mode`, keeping the node each error was
-/// raised at.
-pub(crate) fn check_located(
+pub(crate) fn check(
     expr: &Expr,
     instances: &Rc<InstanceTable>,
     mode: CheckMode,
 ) -> Result<(), Vec<LocatedInferError>> {
-    check_located_against(expr, None, instances, mode)
+    check_against(expr, None, instances, mode)
 }
 
-/// [`check_located`] against the types of the registered data sources, which verifies each
+/// [`check`] of a tree declaring no instance of its own, against `std`'s instances lowered afresh
+/// ([`crate::ccl::lower::std_instances`]), in [`CheckMode::Full`].
+#[cfg(test)]
+pub(crate) fn check_against_std(expr: &Expr) -> Result<(), Vec<LocatedInferError>> {
+    check(
+        expr,
+        &Rc::new(crate::ccl::lower::std_instances()),
+        CheckMode::Full,
+    )
+}
+
+/// [`check`] against the types of the registered data sources, which verifies each
 /// projected source's recorded type and raises `MissingField` where a path has no field.
-pub(crate) fn check_located_against(
+pub(crate) fn check_against(
     expr: &Expr,
     sources: Option<&HashMap<String, Type>>,
     instances: &Rc<InstanceTable>,
     mode: CheckMode,
 ) -> Result<(), Vec<LocatedInferError>> {
-    check_located_in(expr, sources, &BTreeSet::new(), instances, mode)
+    check_under(expr, sources, &BTreeSet::new(), instances, mode)
 }
 
-/// [`check_located`] of a term that stands under binders outside it: every name the term reads
+/// [`check`] of a term that stands under binders outside it: every name the term reads
 /// free, in a type slot or as a value, is in scope for the whole term.
 ///
 /// A variable a rule mints carries the scope's telescope, and a bound recorded on it may name
@@ -1750,17 +1791,17 @@ pub(crate) fn check_located_against(
 /// trips `enforce_bound_scope` (a panic in release builds too), and `assert_well_scoped` does in
 /// debug builds. The names extend only the telescope, not the refinement check's assumptions: the
 /// rule for a variable reads its recorded type.
-pub(crate) fn check_fragment_located(
+pub(crate) fn check_fragment(
     expr: &Expr,
     instances: &Rc<InstanceTable>,
     mode: CheckMode,
 ) -> Result<(), Vec<LocatedInferError>> {
     let outer = crate::ccl::free_names::names(expr, crate::ccl::free_names::EVERY_READ);
-    check_located_in(expr, None, &outer, instances, mode)
+    check_under(expr, None, &outer, instances, mode)
 }
 
-/// [`check_located_against`] with the binders `outer` in scope around `expr`.
-fn check_located_in(
+/// [`check_against`] with the binders `outer` in scope around `expr`.
+fn check_under(
     expr: &Expr,
     sources: Option<&HashMap<String, Type>>,
     outer: &BTreeSet<Name>,
@@ -1771,11 +1812,11 @@ fn check_located_in(
     // that carries the type, so one memo keeps each opened predicate one allocation and
     // `checked_predicates` checks it once.
     crate::ccl::subst::with_conversion_memo(|| {
-        check_located_memoized(expr, sources, outer, instances, mode)
+        check_memoized(expr, sources, outer, instances, mode)
     })
 }
 
-fn check_located_memoized(
+fn check_memoized(
     expr: &Expr,
     sources: Option<&HashMap<String, Type>>,
     outer: &BTreeSet<Name>,
@@ -1785,6 +1826,7 @@ fn check_located_memoized(
     let mut cloned = expr.clone_preserving_ids();
     let mut ctx = CheckCtx::new(Solver::new(), cloned.node_id(), Rc::clone(instances), mode);
     ctx.sources = sources.cloned();
+    ctx.root_cells = crate::ccl::place::root_cells(expr);
     for name in outer {
         ctx.telescope = ctx.telescope.extended(name.clone());
     }
@@ -1906,11 +1948,11 @@ mod tests {
     fn a_dependent_projection_opens_its_component_at_the_earlier_ones() {
         let solver = &mut Solver::new();
         assert_eq!(
-            check(&dependent_projection(solver, CompareKind::Equals)),
+            check_against_std(&dependent_projection(solver, CompareKind::Equals)),
             Ok(())
         );
         assert!(
-            check(&dependent_projection(solver, CompareKind::Greater)).is_err(),
+            check_against_std(&dependent_projection(solver, CompareKind::Greater)).is_err(),
             "`.1` equals `p.0`, so it is not greater than it"
         );
     }
@@ -1937,17 +1979,17 @@ mod tests {
             })
             .with_ty(sum.clone())
         };
-        assert_eq!(check(&join(vec![leg(2), leg(3)])), Ok(()));
+        assert_eq!(check_against_std(&join(vec![leg(2), leg(3)])), Ok(()));
         assert!(
-            check(&join(vec![leg(2), leg(4)])).is_err(),
+            check_against_std(&join(vec![leg(2), leg(4)])).is_err(),
             "`0..4` is not a candidate of the sum"
         );
         assert!(
-            check(&join(vec![])).is_err(),
+            check_against_std(&join(vec![])).is_err(),
             "a realized conditional has a leg"
         );
         assert!(
-            check(&join(vec![leg(2)])).is_err(),
+            check_against_std(&join(vec![leg(2)])).is_err(),
             "the candidate `0..3` has no leg, so its rows would be missing"
         );
         let plain = TypedExpr::new(TypedExprNode::Realized {
@@ -1956,7 +1998,7 @@ mod tests {
         })
         .with_ty(Type::data_fun(Type::UIntRange(2), int.clone()));
         assert!(
-            check(&plain).is_err(),
+            check_against_std(&plain).is_err(),
             "a realized conditional is typed as a sum"
         );
     }
@@ -1968,7 +2010,7 @@ mod tests {
         let solver = &mut Solver::new();
         let pair = reads_its_first_component(solver);
         let past = TypedExpr::proj_index(2).with_ty(Type::fun(pair, prim(BaseType::Int)));
-        assert!(check(&past).is_err());
+        assert!(check_against_std(&past).is_err());
     }
 
     /// A refinement deficit is decided in the Γ the walk builds from the tree.
@@ -1984,7 +2026,7 @@ mod tests {
         let a = Name::from("a");
         let non_negative = refined(
             CompareKind::GreaterOrEq,
-            TypedExpr::lit(Lit::Int(0)).with_ty(prim(BaseType::Int)),
+            TypedExpr::lit(Lit::int(0)).with_ty(prim(BaseType::Int)),
         );
         let equals_a = refined(
             CompareKind::Equals,
@@ -1996,14 +2038,18 @@ mod tests {
             .with_ty(prim(BaseType::Int));
         let tree = TypedExpr::lambda(a, Occurrence::mint(), non_negative, call);
 
-        assert_eq!(check(&tree), Ok(()), "`__elem == a` entails `__elem >= 0`");
+        assert_eq!(
+            check_against_std(&tree),
+            Ok(()),
+            "`__elem == a` entails `__elem >= 0`"
+        );
     }
 
     /// `xs ▷ g`, where `xs` is a function `over` `{Int | __elem > 0}` and `g` takes one `over`
     /// `{Int | __elem < 0}`: neither domain refinement entails the other.
     fn applied_across_unequal_domains(over: fn(Type, Type) -> Type) -> TypedExpr {
         let int = prim(BaseType::Int);
-        let zero = || TypedExpr::lit(Lit::Int(0)).with_ty(int.clone());
+        let zero = || TypedExpr::lit(Lit::int(0)).with_ty(int.clone());
         let xs = TypedExpr::var(Name::fresh("xs"))
             .with_ty(over(refined(CompareKind::Greater, zero()), int.clone()));
         let g = TypedExpr::var(Name::fresh("g")).with_ty(Type::fun(
@@ -2020,7 +2066,12 @@ mod tests {
     #[test]
     fn a_refinement_blind_check_rejects_unequal_data_function_domains() {
         let check_in = |tree: &TypedExpr, mode| {
-            check_located(tree, &InstanceTable::std(), mode).map_err(|errs| errs.len())
+            check(
+                tree,
+                &std::rc::Rc::new(crate::ccl::lower::std_instances()),
+                mode,
+            )
+            .map_err(|errs| errs.len())
         };
         let data = applied_across_unequal_domains(Type::data_fun);
         assert!(check_in(&data, CheckMode::Full).is_err());
@@ -2041,18 +2092,16 @@ mod tests {
     /// returning at the first, and each recorded error is blamed on the node
     /// whose rule raised it.
     ///
-    /// This is the property the shared rules give Check that emission does not
-    /// yet have (see `emit_node`'s `TODO(multi-error)`), so it is worth pinning:
-    /// two independently ill-typed applications must produce two errors on two
+    /// Two independently ill-typed applications must produce two errors on two
     /// distinct nodes, not one error and an early return.
     #[test]
     fn check_accumulates_one_error_per_failing_node() {
         // Applying a literal is an `ExpectedFunction` failure. Two of them,
         // siblings, so neither can mask the other.
-        let bad_a = TypedExpr::apply(TypedExpr::lit(Lit::Int(1)), TypedExpr::lit(Lit::Int(2)));
+        let bad_a = TypedExpr::apply(TypedExpr::lit(Lit::int(1)), TypedExpr::lit(Lit::int(2)));
         let bad_b = TypedExpr::apply(
             TypedExpr::lit(Lit::String("s".into())),
-            TypedExpr::lit(Lit::Int(3)),
+            TypedExpr::lit(Lit::int(3)),
         );
         let (a_id, b_id) = (bad_a.node_id(), bad_b.node_id());
         let mut tree = TypedExpr::tuple(vec![bad_a, bad_b]);
@@ -2060,7 +2109,7 @@ mod tests {
         let mut ctx = CheckCtx::new(
             Solver::new(),
             tree.node_id(),
-            InstanceTable::std(),
+            Rc::new(crate::ccl::lower::std_instances()),
             CheckMode::Full,
         );
         let _ = check_node(&mut tree, &mut ctx);
@@ -2107,7 +2156,7 @@ mod tests {
             let mut ctx = CheckCtx::new(
                 Solver::new(),
                 node.node_id(),
-                InstanceTable::std(),
+                Rc::new(crate::ccl::lower::std_instances()),
                 CheckMode::Full,
             );
             let _ = check_node(&mut node, &mut ctx);
@@ -2144,7 +2193,7 @@ mod tests {
             let mut ctx = CheckCtx::new(
                 Solver::new(),
                 node.node_id(),
-                InstanceTable::std(),
+                Rc::new(crate::ccl::lower::std_instances()),
                 CheckMode::Full,
             );
             let _ = check_node(&mut node, &mut ctx);

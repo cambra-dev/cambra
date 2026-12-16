@@ -40,7 +40,7 @@ use super::helpers::{check_compile_error, check_scalar};
 )]
 #[timeout(Duration::from_secs(10))]
 fn time_arithmetic_computes_on_nanosecond_counts(#[case] expr: &str, #[case] expected: i64) {
-    check_scalar(&format!("import std::time\n{expr}"), Value::Int(expected));
+    check_scalar(&format!("import std::time\n{expr}"), Value::int(expected));
 }
 
 /// `Instant` and `Duration` compare and order by their counts.
@@ -81,7 +81,7 @@ fn time_respects_the_module_and_nominal_type_boundaries(#[case] expr: &str, #[ca
     total
 "}, 0)]
 #[case::a_transaction(indoc! {"
-    delay: Mut(time::Duration, Txn) := time::seconds(0)
+    delay: Cell(time::Duration) := time::seconds(0)
     for n in [1, 2, 3]:
         with begin():
             started = time::now()
@@ -91,5 +91,5 @@ fn time_respects_the_module_and_nominal_type_boundaries(#[case] expr: &str, #[ca
 "}, 1800)]
 #[timeout(Duration::from_secs(10))]
 fn time_readings_work_in_writers(#[case] root: &str, #[case] expected: i64) {
-    check_scalar(&format!("import std::time\n{root}"), Value::Int(expected));
+    check_scalar(&format!("import std::time\n{root}"), Value::int(expected));
 }

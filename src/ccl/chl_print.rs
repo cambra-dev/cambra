@@ -131,8 +131,8 @@ pub fn chl_predicate(predicate: &Expr) -> String {
     .expr(predicate, Prec::Lowest, &Vec::new())
 }
 
-/// `ty` written in CHL as the module at `home` writes it: its own nominal types by their
-/// names alone.
+/// `ty` written in the interface of the module at `home`: its own nominal types by their names
+/// alone, and each nominal type's anonymous arguments after its written ones, past a `;`.
 pub fn chl_type_in(ty: &Type, home: &[SmolStr]) -> String {
     written_in(ty, Some(home))
 }
@@ -170,7 +170,10 @@ struct Printer<'c, 'r> {
     /// ([`Writer::inferred_poly`]).
     joins: Vec<(TypeParamId, String)>,
     /// The path of the module the text is written in, whose own nominal types are written
-    /// by their names alone ([`chl_type_in`]).
+    /// by their names alone ([`chl_type_in`]). A module's interface is written there, and it
+    /// writes each nominal type's anonymous arguments after its written ones, past a `;`
+    /// (`src/ccl/design/nominal-types.md`, "Anonymous parameters"). Elsewhere a nominal type's
+    /// anonymous arguments are left out.
     home: Option<Vec<SmolStr>>,
     /// The variables of the message the text is part of ([`Writer`]).
     variables: Rc<RefCell<Vec<String>>>,
@@ -403,7 +406,7 @@ impl Printer<'_, '_> {
                 domain,
                 codomain,
                 ..
-            } => self.fun(binder, fun_kind, domain, codomain, closed),
+            } => self.fun(binder, fun_kind, domain, codomain, &capabilities, closed),
             body => self.ty(body),
         };
         let mut requires = family_bounds;
@@ -441,7 +444,8 @@ impl Printer<'_, '_> {
             Type::DataSource(name) => name
                 .spelling()
                 .map_or_else(|| format!("Source({name})"), str::to_string),
-            Type::Txn => "Txn".to_string(),
+            Type::Txn(realm) if realm.is_default_realm() => "Txn".to_string(),
+            Type::Txn(realm) => format!("Txn({})", self.ty(realm)),
             Type::Hole => "_".to_string(),
             Type::SharedHole(_) | Type::BarrierHole(_) | Type::Infer(_) | Type::Undetermined(_) => {
                 self.variable(ty)
@@ -525,9 +529,16 @@ impl Printer<'_, '_> {
                 codomain,
                 capabilities,
             } => {
-                let capabilities = self.with_ctx(|ctx| ctx.clauses(Vec::new(), capabilities));
-                let fun = self.fun(binder, fun_kind, domain, codomain, !capabilities.is_empty());
-                format!("{fun}{capabilities}")
+                let clauses = self.with_ctx(|ctx| ctx.clauses(Vec::new(), capabilities));
+                let fun = self.fun(
+                    binder,
+                    fun_kind,
+                    domain,
+                    codomain,
+                    capabilities,
+                    !clauses.is_empty(),
+                );
+                format!("{fun}{clauses}")
             }
             Type::History {
                 function,
@@ -542,12 +553,8 @@ impl Printer<'_, '_> {
                 } if crate::ccl::subst::codomain_depends_on(key, codomain) => {
                     NOT_PRINTABLE.to_string()
                 }
-                Type::Fun {
-                    domain, codomain, ..
-                } => match history_kind {
-                    HistoryKind::Overwrite => {
-                        format!("Mut({}, {})", self.ty(codomain), self.ty(domain))
-                    }
+                Type::Fun { codomain, .. } => match history_kind {
+                    HistoryKind::Overwrite => format!("Mut({})", self.ty(codomain)),
                     _ => format!("Feed({})", self.ty(codomain)),
                 },
                 _ => NOT_PRINTABLE.to_string(),
@@ -559,11 +566,27 @@ impl Printer<'_, '_> {
                 } else {
                     decl.spelled()
                 };
-                if args.is_empty() {
+                let (written, anonymous) =
+                    args.split_at(args.len().min(decl.written_params().len()));
+                // `Ref(V)` names the default realm.
+                let written = if decl.is_reference()
+                    && matches!(written, [_, realm] if realm.is_default_realm())
+                {
+                    &written[..1]
+                } else {
+                    written
+                };
+                let written: Vec<String> = written.iter().map(|t| self.component(t)).collect();
+                let mut text = written.join(", ");
+                if self.home.is_some() && !anonymous.is_empty() {
+                    let anonymous: Vec<String> =
+                        anonymous.iter().map(|t| self.component(t)).collect();
+                    text = format!("{text}; {}", anonymous.join(", "));
+                }
+                if text.is_empty() {
                     return name;
                 }
-                let args: Vec<String> = args.iter().map(|t| self.component(t)).collect();
-                format!("{name}({})", args.join(", "))
+                format!("{name}({text})")
             }
             // No program writes one; this names both sides.
             Type::Split { input, output } => {
@@ -633,13 +656,15 @@ impl Printer<'_, '_> {
 
     /// A function: a collection over its domain when its kind is data, a `=>` otherwise.
     /// `clauses_follow` says whether clauses are written after it, which then parenthesize a
-    /// function codomain.
+    /// function codomain. `clauses` are the capabilities written after it, which name its
+    /// binder as its codomain may.
     fn fun(
         &mut self,
         binder: &FunBinder,
         fun_kind: &FunKind,
         domain: &Type,
         codomain: &Type,
+        clauses: &crate::ccl::capabilities::Capabilities,
         clauses_follow: bool,
     ) -> String {
         let witnesses = fun_kind.witnesses();
@@ -676,11 +701,19 @@ impl Printer<'_, '_> {
             };
             return format!("{dom} {arrow} {cod}");
         }
-        // A function whose codomain names its binder: CHL writes the binder only in a
-        // `def`'s signature, so a type spells it as the parameter of the arrow.
-        let dependent = binder
-            .whole()
-            .filter(|n| crate::ccl::subst::codomain_depends_on(n, codomain));
+        // A function whose codomain or clauses name its binder: CHL writes the binder only in
+        // a `def`'s signature, so a type spells it as the parameter of the arrow. Its clauses
+        // read the binder as the innermost one, closed or by name.
+        let dependent = binder.whole().filter(|n| {
+            crate::ccl::subst::codomain_depends_on(n, codomain)
+                || clauses.stated_set().is_some_and(|set| {
+                    set.key_names().into_iter().any(|key| {
+                        key == *n
+                            || (key.pi_bound_index() == Some(0)
+                                && key.pi_bound_component().is_none())
+                    })
+                })
+        });
         // The domain is written only where the form shows it: `Array` and `Source` name
         // theirs by a length and a source.
         let shown_domain = !(is_data
@@ -1013,6 +1046,15 @@ impl Printer<'_, '_> {
         env: &Env<'a>,
     ) -> (Prec, String) {
         match &function.node {
+            // A reference to a root cell, as written: `ref(x)`.
+            TypedExprNode::Builtin(Builtin::CellAddress(address)) => {
+                (Prec::Postfix, format!("ref({})", address.cell))
+            }
+            TypedExprNode::Builtin(Builtin::CellRef(_))
+                if let TypedExprNode::Var(cell) = &argument.node =>
+            {
+                (Prec::Postfix, format!("ref({})", cell.base()))
+            }
             TypedExprNode::Proj(key) => {
                 // A field of a literal product is that field.
                 if let Some(field) = project(resolve(argument, env), key) {
@@ -1617,7 +1659,7 @@ mod tests {
     }
 
     fn int_lit(n: i64) -> TypedExpr {
-        TypedExpr::lit(Lit::Int(n)).with_ty(int())
+        TypedExpr::lit(Lit::int(n)).with_ty(int())
     }
 
     /// A predicate `λ` elimination wrote point-free reads as the expression it came from.

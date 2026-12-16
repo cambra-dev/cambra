@@ -1,7 +1,7 @@
 use crate::interpreter::Tile;
 use std::sync::PoisonError;
 use std::{
-    io::BufRead,
+    io::{BufRead, Write},
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread,
 };
@@ -11,14 +11,14 @@ use smol_str::SmolStr;
 
 use crate::ccl::Type;
 use crate::interpreter::{
-    BaseType, ColumnValue, DataSourceDomainExtentImpl, Extent, stream_buffer::UIntStreamBuffer,
-    tiling::Predicate,
+    BaseType, ColumnValue, DataSink, DataSourceDomainExtentImpl, Extent,
+    stream_buffer::UIntStreamBuffer, tiling::Predicate,
 };
 
 /// Buffers and tracks lines available on stdin.
 ///
 /// One source per context holds the process's stdin, and every reader of
-/// `stdin()` in that context subscribes to it: two reads in one program, or two
+/// `stdin::lines()` in that context subscribes to it: two reads in one program, or two
 /// runs of a module that reads it, each receive every line as producers of the
 /// one buffer. The gallery programs `source_shared` and `source_two_runs` pin
 /// the two cases.
@@ -73,6 +73,8 @@ fn read_lines(mut reader: impl BufRead, sender: Sender<StdinMessage>) {
 }
 
 impl StdinDataSource {
+    pub(crate) const ID: &'static str = "stdin";
+
     /// A source reading `receiver`, with no reader thread on stdin.
     #[cfg(test)]
     pub(crate) fn reading(receiver: Receiver<StdinMessage>) -> Self {
@@ -110,7 +112,7 @@ impl Default for StdinDataSource {
 
 impl DataSourceDomainExtentImpl for StdinDataSource {
     fn get_id(&self) -> &str {
-        "stdin"
+        Self::ID
     }
 
     fn retained_window(&self) -> Option<std::ops::Range<u64>> {
@@ -202,6 +204,31 @@ impl DataSourceDomainExtentImpl for StdinDataSource {
 impl crate::ccl::SourceType for StdinDataSource {
     fn output_type(&self) -> Type {
         Type::Base(BaseType::String)
+    }
+}
+
+pub(crate) struct StdoutSink;
+
+impl DataSink for StdoutSink {
+    fn process(&self, tile: &Tile) {
+        let Tile::DataFunction { codomain, .. } = tile else {
+            unreachable!("stdout receives a collection of strings");
+        };
+        let Tile::Scalar(ColumnValue::Strings(chunks)) = &**codomain else {
+            unreachable!("stdout receives a collection of strings");
+        };
+        if chunks.is_empty() {
+            return;
+        }
+        let mut stdout = std::io::stdout().lock();
+        for chunk in chunks.iter() {
+            stdout
+                .write_all(chunk.as_bytes())
+                .unwrap_or_else(|error| panic!("Error writing to stdout: {error}"));
+        }
+        stdout
+            .flush()
+            .unwrap_or_else(|error| panic!("Error flushing stdout: {error}"));
     }
 }
 

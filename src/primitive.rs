@@ -11,8 +11,14 @@
 //! [`crate::scalar_ops`] does, because the layering forbids `ccl` from depending on the
 //! interpreter.
 
+use crate::constant_eval::{ConstEvalError, MAX_FOLDED_BYTES, MAX_FOLDED_INT_BITS};
+use crate::int::Int;
+
 /// Each row names the compiler primitive, its CHL declaration, and its typed row function.
 /// Both the column kernel and constant evaluator derive their dispatch from this inventory.
+///
+/// An integer parameter reads the exact value. The row function owns conversions to a
+/// bounded domain.
 macro_rules! primitives {
     ($consumer:ident) => {
         $consumer! {
@@ -58,7 +64,7 @@ macro_rules! primitives {
             HashHmacVerifyHex, "std::hash", "hmac_verify_hex", hmac_verify_hex(key: String, message: String, tag: String) -> Base(Bool);
             HashHmacVerifyBase64, "std::hash", "hmac_verify_base64", hmac_verify_base64(key: String, message: String, tag: String) -> Base(Bool);
             HashHmacTagToBase64, "std::hash", "hmac_tag_to_base64", hmac_tag_to_base64(tag: String) -> Base(String);
-            HashSha256Int64, "std::hash", "sha256_int64", sha256_int64(s: String) -> Base(Int);
+            HashSha256Int, "std::hash", "sha256_int", sha256_int(s: String) -> Base(Int);
             MathAbs, "std::math", "abs", abs(n: Int) -> Base(Int);
             MathMod, "std::math", "mod", modulo(a: Int, b: Int) -> Base(Int);
         }
@@ -94,12 +100,13 @@ pub struct Signature {
 /// A base value passed to a primitive during constant evaluation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ScalarValue {
-    Int(i64),
+    Int(Int),
     Bool(bool),
     String(smol_str::SmolStr),
 }
 
 /// The value a primitive answers during constant evaluation.
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ScalarResult {
     Base(ScalarValue),
     Option(Option<ScalarValue>),
@@ -108,19 +115,19 @@ pub(crate) enum ScalarResult {
 macro_rules! read_value {
     (String, $arg:ident) => {{
         let ScalarValue::String(s) = $arg else {
-            return None;
+            return Err(ConstEvalError::Undefined);
         };
         s.as_str()
     }};
     (Int, $arg:ident) => {{
         let ScalarValue::Int(n) = $arg else {
-            return None;
+            return Err(ConstEvalError::Undefined);
         };
-        *n
+        n
     }};
     (Bool, $arg:ident) => {{
         let ScalarValue::Bool(b) = $arg else {
-            return None;
+            return Err(ConstEvalError::Undefined);
         };
         *b
     }};
@@ -128,10 +135,10 @@ macro_rules! read_value {
 
 macro_rules! result_value {
     (Base, $ty:ident, $result:expr) => {
-        ScalarResult::Base(ScalarValue::$ty($result))
+        ScalarResult::Base(ScalarValue::$ty($result.into()))
     };
     (Option, $ty:ident, $result:expr) => {
-        ScalarResult::Option($result.map(|v| ScalarValue::$ty(v)))
+        ScalarResult::Option($result.map(|v| ScalarValue::$ty(v.into())))
     };
 }
 
@@ -163,16 +170,25 @@ macro_rules! define_primitives {
                 }
             }
 
-            /// Evaluate at link time, before the argument types are checked. A wrong argument
-            /// shape or an undefined result answers `None`.
-            pub(crate) fn evaluate(self, args: &[ScalarValue]) -> Option<ScalarResult> {
-                if !self.defined_at(args) { return None; }
-                Some(match self {
+            /// Evaluate at link time within the compile-time result cap.
+            pub(crate) fn evaluate(self, args: &[ScalarValue]) -> Result<ScalarResult, ConstEvalError> {
+                self.check_constant_args(args)?;
+                let result = match self {
                     $(Self::$variant => {
-                        let [$($arg),*] = args else { return None };
+                        let [$($arg),*] = args else { return Err(ConstEvalError::Undefined) };
                         result_value!($kind, $result, row::$func($(read_value!($ty, $arg)),*))
                     },)*
-                })
+                };
+                let value = match &result {
+                    ScalarResult::Base(value) => Some(value),
+                    ScalarResult::Option(value) => value.as_ref(),
+                };
+                ConstEvalError::check_size(match value {
+                    Some(ScalarValue::String(value)) => value.len() <= MAX_FOLDED_BYTES,
+                    Some(ScalarValue::Int(value)) => value.bits() <= MAX_FOLDED_INT_BITS,
+                    _ => true,
+                })?;
+                Ok(result)
             }
         }
     };
@@ -200,15 +216,24 @@ impl Primitive {
         self.signature().params.len()
     }
 
-    /// Exclude undefined computations before running a primitive at link time.
-    fn defined_at(self, args: &[ScalarValue]) -> bool {
+    /// Bound result growth before allocating when the output size can exceed the input sizes
+    /// by more than a constant factor.
+    fn check_constant_args(self, args: &[ScalarValue]) -> Result<(), ConstEvalError> {
+        use ScalarValue::{Int, String};
         match (self, args) {
-            (Self::StringRepeat, [ScalarValue::String(s), ScalarValue::Int(n)]) => {
-                row::repeat_fits(s, *n)
+            (Self::StringRepeat, [String(s), Int(n)]) => {
+                let count = row::repeat_count(s, n).ok_or(ConstEvalError::Undefined)?;
+                ConstEvalError::check_size(s.len() * count <= MAX_FOLDED_BYTES)
             }
-            (Self::MathAbs, [ScalarValue::Int(n)]) => *n != i64::MIN,
-            (Self::MathMod, [ScalarValue::Int(_), ScalarValue::Int(b)]) => *b != 0,
-            _ => true,
+            (Self::StringReplace, [String(s), String(part), String(by)]) => {
+                let matches = s.matches(part.as_str()).count();
+                let remaining = s.len() - matches * part.len();
+                ConstEvalError::check_size(
+                    remaining.saturating_add(matches.saturating_mul(by.len())) <= MAX_FOLDED_BYTES,
+                )
+            }
+            (Self::MathMod, [Int(_), Int(b)]) if b.is_zero() => Err(ConstEvalError::Undefined),
+            _ => Ok(()),
         }
     }
 }
@@ -216,6 +241,8 @@ impl Primitive {
 /// What each primitive computes on one row's values, one function per [`Primitive`].
 pub mod row {
     use smol_str::{SmolStr, format_smolstr};
+
+    use crate::int::Int;
 
     /// The number of characters in `s`, each a Unicode scalar value. A string's length never
     /// exceeds `isize::MAX` bytes, and each character takes at least one, so the count fits an
@@ -225,7 +252,7 @@ pub mod row {
     }
 
     /// `n` in decimal, with a leading `-` when it is negative.
-    pub fn from_int(n: i64) -> SmolStr {
+    pub fn from_int(n: &Int) -> SmolStr {
         format_smolstr!("{n}")
     }
 
@@ -383,28 +410,23 @@ pub mod row {
     ///
     /// Where the result would take more than `isize::MAX` bytes, the most a string holds. A
     /// smaller result that memory cannot hold fails as any other allocation does.
-    pub fn repeat(s: &str, n: i64) -> SmolStr {
-        if n <= 0 || s.is_empty() {
-            return SmolStr::default();
-        }
-        let fits = repeat_fits(s, n);
-        let n = usize::try_from(n).expect("a repeat count fits usize");
-        assert!(
-            fits,
-            "`string::repeat` of {} bytes {n} times exceeds the largest string, isize::MAX bytes",
-            s.len()
-        );
-        SmolStr::from(s.repeat(n))
+    pub fn repeat(s: &str, n: &Int) -> SmolStr {
+        let count = repeat_count(s, n).unwrap_or_else(|| {
+            panic!(
+                "`string::repeat` of {} bytes {n} times exceeds the largest string, isize::MAX bytes",
+                s.len()
+            )
+        });
+        SmolStr::from(s.repeat(count))
     }
 
-    /// Whether the repeated string fits the maximum string length.
-    pub(super) fn repeat_fits(s: &str, n: i64) -> bool {
-        n <= 0
-            || s.is_empty()
-            || usize::try_from(n)
-                .ok()
-                .and_then(|n| s.len().checked_mul(n))
-                .is_some_and(|bytes| isize::try_from(bytes).is_ok())
+    /// A repeat count checked against the length of its result.
+    pub(super) fn repeat_count(s: &str, n: &Int) -> Option<usize> {
+        if n.is_zero() || n.is_negative() || s.is_empty() {
+            return Some(0);
+        }
+        let count = usize::try_from(n.to_u64()?).ok()?;
+        (count <= isize::MAX as usize / s.len()).then_some(count)
     }
 
     /// The Unicode scalar value of `s`'s one character, as Python's `ord(s)` answers it; `None`
@@ -421,8 +443,8 @@ pub mod row {
     /// `None` where `n` is no Unicode scalar value: negative, above U+10FFFF, or a surrogate,
     /// U+D800 through U+DFFF. Python's `chr` answers a surrogate too, but a string here holds
     /// scalar values only.
-    pub fn from_code_point(n: i64) -> Option<SmolStr> {
-        let c = char::from_u32(u32::try_from(n).ok()?)?;
+    pub fn from_code_point(n: &Int) -> Option<SmolStr> {
+        let c = char::from_u32(u32::try_from(n.to_u64()?).ok()?)?;
         Some(SmolStr::new(c.encode_utf8(&mut [0; 4])))
     }
 
@@ -435,13 +457,12 @@ pub mod row {
 
     /// The `Int` that `s` spells in base 10, read as Python's `int(s)` reads one from ASCII
     /// digits. Inside whitespace at either end, `s` is an optional sign followed by runs of ASCII
-    /// digits, each two runs separated by a single `_`. `None` where `s` spells no `Int` or its
-    /// value is outside `i64`.
+    /// digits, each two runs separated by a single `_`. `None` where `s` spells no `Int`.
     ///
     /// One difference from Python: `int` rejects U+001C through U+001F around the digits,
     /// although `str.isspace` accepts them. This skips every character [`is_whitespace`] accepts,
     /// as [`trim`] removes them.
-    pub fn parse_int(s: &str) -> Option<i64> {
+    pub fn parse_int(s: &str) -> Option<Int> {
         let s = s.trim_matches(is_whitespace);
         let (sign, digits) = match s.strip_prefix('-') {
             Some(digits) => ("-", digits),
@@ -460,7 +481,7 @@ pub mod row {
     /// `s[start:end]` takes them. A negative position counts back from the end, so `-1` is the
     /// last character. Each position is then clamped to `0` through the number of characters,
     /// and the result is empty where `end` is at or before `start`.
-    pub fn slice(s: &str, start: i64, end: i64) -> SmolStr {
+    pub fn slice(s: &str, start: &Int, end: &Int) -> SmolStr {
         let len = len(s);
         // A negative `position` plus a non-negative `len` cannot overflow.
         let index = |position: i64| {
@@ -471,7 +492,7 @@ pub mod row {
             };
             usize::try_from(from_start.clamp(0, len)).expect("a clamped position is non-negative")
         };
-        let (start, end) = (index(start), index(end));
+        let (start, end) = (index(start.saturating_i64()), index(end.saturating_i64()));
         if end <= start {
             return SmolStr::default();
         }
@@ -688,19 +709,13 @@ pub mod row {
         SmolStr::from(base64::engine::general_purpose::STANDARD.encode(bytes))
     }
 
-    /// The first eight bytes of the SHA-256 digest of `s`'s UTF-8 bytes, read as a big-endian
-    /// unsigned integer with its highest bit cleared, so the result is from `0` through
-    /// `i64::MAX`. In Python, `int.from_bytes(hashlib.sha256(s.encode()).digest()[:8], "big")`
-    /// `& (2**63 - 1)`. The value is fixed by the algorithm, so it never changes between runs,
-    /// builds or versions.
-    pub fn sha256_int64(s: &str) -> i64 {
+    /// The SHA-256 digest of `s`'s UTF-8 bytes, read as one big-endian unsigned integer, so the
+    /// result is from `0` through `2**256 - 1`. In Python,
+    /// `int.from_bytes(hashlib.sha256(s.encode()).digest(), "big")`. The value is fixed by the
+    /// algorithm, so it never changes between runs, builds or versions.
+    pub fn sha256_int(s: &str) -> Int {
         use sha2::Digest as _;
-        let digest = sha2::Sha256::digest(s.as_bytes());
-        let first: [u8; 8] = digest[..8]
-            .try_into()
-            .expect("a SHA-256 digest holds 32 bytes");
-        i64::try_from(u64::from_be_bytes(first) & (u64::MAX >> 1))
-            .expect("a value below 2^63 fits an i64")
+        Int::from_unsigned_be_bytes(&sha2::Sha256::digest(s.as_bytes()))
     }
 
     /// `bytes` in lowercase hexadecimal, two digits per byte.
@@ -713,35 +728,14 @@ pub mod row {
         SmolStr::from(hex)
     }
 
-    /// `n` without its sign.
-    ///
-    /// # Panics
-    ///
-    /// Where `n` is `i64::MIN`, whose absolute value is not an `i64`.
-    pub fn abs(n: i64) -> i64 {
-        n.checked_abs()
-            .expect("abs requires a representable magnitude")
+    /// The absolute value, defined for every `Int`.
+    pub fn abs(n: &Int) -> Int {
+        n.abs()
     }
 
-    /// The remainder of floor division, as Python's `a % b`: `0` or of `b`'s sign.
-    ///
-    /// # Panics
-    ///
-    /// Where `b` is `0`.
-    pub fn modulo(a: i64, b: i64) -> i64 {
-        assert_ne!(b, 0, "mod requires a nonzero divisor");
-        // Every remainder by -1 is 0, and Rust's `i64::MIN % -1` panics with overflow.
-        if b == -1 {
-            return 0;
-        }
-        let remainder = a % b;
-        // A truncating remainder of opposite sign moves into `b`'s sign. The addends have
-        // opposite signs and magnitudes below `|b|`, so the sum cannot overflow.
-        if remainder != 0 && (remainder < 0) != (b < 0) {
-            remainder + b
-        } else {
-            remainder
-        }
+    /// The remainder of floor division, which takes the divisor's sign ([`Int::floor_mod`]).
+    pub fn modulo(a: &Int, b: &Int) -> Int {
+        a.floor_mod(b)
     }
 }
 
@@ -770,7 +764,7 @@ mod tests {
     }
 
     /// An `Int` is an optional sign and ASCII digits, a single `_` allowed between two digits,
-    /// inside whitespace at either end and within `Int`'s range.
+    /// inside whitespace at either end. `Int` is unbounded, so no run of digits is too long.
     #[test]
     fn an_int_is_an_optional_sign_and_digits() {
         for (s, value) in [
@@ -790,6 +784,15 @@ mod tests {
             ("9223372036854775807", i64::MAX),
             ("-9223372036854775808", i64::MIN),
         ] {
+            assert_eq!(parse_int(s), Some(Int::from(value)), "{s:?}");
+        }
+        let ten = Int::from(10);
+        for (s, value) in [
+            ("9223372036854775808", Int::from(i64::MAX) + Int::ONE),
+            ("-9223372036854775809", Int::from(i64::MIN) - Int::ONE),
+            ("1_000000000000000000000000000000", ten.pow(&Int::from(30))),
+            ("-1000000000000000000000000000000", -ten.pow(&Int::from(30))),
+        ] {
             assert_eq!(parse_int(s), Some(value), "{s:?}");
         }
         for s in [
@@ -807,7 +810,7 @@ mod tests {
             "1.0",
             "0x10",
             "١٢",
-            "9223372036854775808",
+            "9_223_372_036_854_775_808_",
         ] {
             assert_eq!(parse_int(s), None, "{s:?}");
         }
@@ -816,10 +819,14 @@ mod tests {
     /// `from_int` writes what `parse_int` reads back.
     #[test]
     fn a_decimal_reads_back() {
-        for n in [0, 1, -1, 1234, i64::MIN, i64::MAX] {
-            assert_eq!(parse_int(&from_int(n)), Some(n));
+        let beyond = Int::from(i64::MAX) * Int::from(i64::MAX);
+        for n in [0, 1, -1, 1234, i64::MIN, i64::MAX].map(Int::from) {
+            assert_eq!(parse_int(&from_int(&n)), Some(n));
         }
-        assert_eq!(from_int(-30), "-30");
+        for n in [beyond.clone(), -beyond] {
+            assert_eq!(parse_int(&from_int(&n)), Some(n));
+        }
+        assert_eq!(from_int(&Int::from(-30)), "-30");
     }
 
     /// Case maps each character, so a mapping may change the length; `trim` removes whitespace at
@@ -848,17 +855,20 @@ mod tests {
     /// positions into the string, as Python's `s[start:end]` does.
     #[test]
     fn a_slice_takes_positions_as_python_does() {
-        assert_eq!(slice("héllo", 1, 3), "él");
-        assert_eq!(slice("héllo", -2, 5), "lo");
-        assert_eq!(slice("héllo", 1, -1), "éll");
-        assert_eq!(slice("héllo", -4, -2), "él");
-        assert_eq!(slice("héllo", -1, 0), "");
-        assert_eq!(slice("héllo", -99, 2), "hé");
-        assert_eq!(slice("héllo", 3, 99), "lo");
-        assert_eq!(slice("héllo", 3, 3), "");
-        assert_eq!(slice("héllo", 4, 1), "");
-        assert_eq!(slice("héllo", i64::MIN, i64::MAX), "héllo");
-        assert_eq!(slice("", -1, 1), "");
+        assert_eq!(slice("héllo", &Int::from(1), &Int::from(3)), "él");
+        assert_eq!(slice("héllo", &Int::from(-2), &Int::from(5)), "lo");
+        assert_eq!(slice("héllo", &Int::from(1), &Int::from(-1)), "éll");
+        assert_eq!(slice("héllo", &Int::from(-4), &Int::from(-2)), "él");
+        assert_eq!(slice("héllo", &Int::from(-1), &Int::from(0)), "");
+        assert_eq!(slice("héllo", &Int::from(-99), &Int::from(2)), "hé");
+        assert_eq!(slice("héllo", &Int::from(3), &Int::from(99)), "lo");
+        assert_eq!(slice("héllo", &Int::from(3), &Int::from(3)), "");
+        assert_eq!(slice("héllo", &Int::from(4), &Int::from(1)), "");
+        assert_eq!(
+            slice("héllo", &Int::from(i64::MIN), &Int::from(i64::MAX)),
+            "héllo"
+        );
+        assert_eq!(slice("", &Int::from(-1), &Int::from(1)), "");
     }
 
     /// Occurrences are replaced left to right without overlap; the empty string occurs between
@@ -955,17 +965,17 @@ mod tests {
     /// A string repeats `n` times, and not at all for `n` at or below `0`.
     #[test]
     fn a_string_repeats() {
-        assert_eq!(repeat("ab", 3), "ababab");
-        assert_eq!(repeat("ab", 0), "");
-        assert_eq!(repeat("ab", -2), "");
-        assert_eq!(repeat("", i64::MAX), "");
+        assert_eq!(repeat("ab", &Int::from(3)), "ababab");
+        assert_eq!(repeat("ab", &Int::from(0)), "");
+        assert_eq!(repeat("ab", &Int::from(-2)), "");
+        assert_eq!(repeat("", &Int::from(i64::MAX)), "");
     }
 
     /// A result longer than any string refuses rather than wrapping its length.
     #[test]
     #[should_panic(expected = "exceeds the largest string")]
     fn a_repetition_longer_than_any_string_refuses() {
-        repeat("ab", i64::MAX);
+        repeat("ab", &Int::from(i64::MAX));
     }
 
     /// `code_point` reads one character's scalar value, and `from_code_point` writes it back.
@@ -977,11 +987,11 @@ mod tests {
         assert_eq!(code_point(""), None);
         assert_eq!(code_point("ab"), None);
         for n in [0, 65, 0xe9, 0xd7ff, 0xe000, 0x1f600, 0x10ffff] {
-            let s = from_code_point(n).expect("a scalar value");
+            let s = from_code_point(&Int::from(n)).expect("a scalar value");
             assert_eq!(code_point(&s), Some(n));
         }
         for n in [-1, 0xd800, 0xdfff, 0x110000, i64::MAX] {
-            assert_eq!(from_code_point(n), None, "{n:#x}");
+            assert_eq!(from_code_point(&Int::from(n)), None, "{n:#x}");
         }
     }
 
@@ -1126,9 +1136,58 @@ mod tests {
     /// The values Python computes from the same digests, so they never change.
     #[test]
     fn an_int_hash_is_fixed_by_the_digest() {
-        assert_eq!(sha256_int64(""), 7183457195969485844);
-        assert_eq!(sha256_int64("abc"), 4213142463398924266);
-        assert_eq!(sha256_int64("héllo"), 4343819824053979717);
+        let int = |digits: &str| digits.parse::<Int>().expect("decimal digits");
+        assert_eq!(
+            sha256_int(""),
+            int("102987336249554097029535212322581322789799900648198034993379397001115665086549")
+        );
+        assert_eq!(
+            sha256_int("abc"),
+            int("84342368487090800366523834928142263660104883695016514377462985829716817089965")
+        );
+        assert_eq!(
+            sha256_int("héllo"),
+            int("27266598955776302384162412470401681156362214092355812932576774604444209152377")
+        );
+    }
+
+    #[test]
+    fn repeat_checks_exact_bounds_before_converting() {
+        let max = Int::from(isize::MAX as usize);
+        let over = &max + &Int::ONE;
+        assert_eq!(repeat_count("x", &max), Some(isize::MAX as usize));
+        assert_eq!(repeat_count("x", &over), None);
+        assert_eq!(repeat_count("", &over), Some(0));
+        assert_eq!(repeat_count("x", &-&over), Some(0));
+        assert_eq!(
+            Primitive::StringRepeat
+                .evaluate(&[ScalarValue::String("x".into()), ScalarValue::Int(over),]),
+            Err(ConstEvalError::Undefined),
+        );
+    }
+
+    #[test]
+    fn constant_primitives_decline_results_over_the_size_limit() {
+        let exactly = MAX_FOLDED_BYTES;
+        let args = |n| {
+            [
+                ScalarValue::String("x".into()),
+                ScalarValue::Int(Int::from(n)),
+            ]
+        };
+        assert!(Primitive::StringRepeat.evaluate(&args(exactly)).is_ok());
+        assert_eq!(
+            Primitive::StringRepeat.evaluate(&args(exactly + 1)),
+            Err(ConstEvalError::Budget),
+        );
+        assert_eq!(
+            Primitive::StringReplace.evaluate(&[
+                ScalarValue::String("xx".into()),
+                ScalarValue::String("x".into()),
+                ScalarValue::String("a".repeat(exactly).into()),
+            ]),
+            Err(ConstEvalError::Budget),
+        );
     }
 
     #[test]
@@ -1154,7 +1213,10 @@ mod tests {
                 } else {
                     q
                 };
-                assert_eq!(i128::from(modulo(a, b)), wide_a - floor * wide_b);
+                assert_eq!(
+                    modulo(&Int::from(a), &Int::from(b)),
+                    Int::from(wide_a - floor * wide_b)
+                );
             }
         }
     }

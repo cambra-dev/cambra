@@ -256,7 +256,7 @@ fn match_pointful_site(head: &Expr) -> Option<PointfulSite> {
     let collection = &collection;
     // head.ty = (k: K) ⇒ ({I | pred} ⇒ V) — read the types name-agnostically. The
     // outer function's domain is the key domain `{K | k ▷ (𝑚 ▷ collection_contains)}` when the source
-    // came through `reify` (the `groupby` realization).
+    // came through `groupby` lowering (`lower_groupby`).
     // `Converse`'s key-extraction morphism `c ≫ key` produces plain keys, so strip
     // refinements here: the group key type is the bare `K`, the "present" identity
     // being emergent from `Converse` rather than carried on the extracted key. (The
@@ -436,7 +436,7 @@ mod tests {
     #[test]
     fn test_recognize_groupby_sites_on_var() {
         let mut expr = var("x");
-        recognize_groupby_sites(&mut expr, &mut PlanningCtx::default()).unwrap();
+        recognize_groupby_sites(&mut expr, &mut PlanningCtx::of(std_checker())).unwrap();
         // Should remain unchanged
         assert!(matches!(expr.node, TypedExprNode::Var(ref v) if v.base() == "x"));
     }
@@ -485,7 +485,7 @@ mod tests {
     fn groupby_recognition_lifts_the_key_without_aliasing() {
         let key = var("key").with_ty(fun_ty(int_ty(), int_ty()));
         let mut expr = groupby_source_sharing_its_key(&key);
-        recognize_groupby_sites(&mut expr, &mut PlanningCtx::default()).unwrap();
+        recognize_groupby_sites(&mut expr, &mut PlanningCtx::of(std_checker())).unwrap();
 
         assert!(
             !matches!(&expr.node, TypedExprNode::Compose(elts)
@@ -545,7 +545,7 @@ mod tests {
                 Expr::binop(
                     Expr::var(Name::elem()),
                     BinOpKind::Compare(CompareKind::Less),
-                    Expr::lit(Lit::Int(2)),
+                    Expr::lit(Lit::int(2)),
                 ),
             ),
             (
@@ -590,7 +590,7 @@ mod tests {
 
         let mut expr = Expr::compose(vec![head, var("agg")]);
         let before = symbolic(&expr);
-        recognize_groupby_sites(&mut expr, &mut PlanningCtx::default()).unwrap();
+        recognize_groupby_sites(&mut expr, &mut PlanningCtx::of(std_checker())).unwrap();
         assert_eq!(
             symbolic(&expr),
             before,

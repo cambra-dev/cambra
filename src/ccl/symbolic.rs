@@ -11,6 +11,7 @@
 //! The public entry point is [`symbolic`].
 
 use crate::ccl::module_type::AliasType;
+use crate::ccl::place::Place;
 use crate::ccl::ty::RenderCtx;
 use crate::ccl::{
     ArithmeticKind, BinOpKind, BindingTransparency, Branch, Builtin, Expr, Lit, LogicKind, Type,
@@ -297,18 +298,27 @@ fn statement_head<'e>(expr: &'e Expr, opts: &SymbolicOpts) -> Option<(String, &'
         // `x := init` — the mutable variable introduction, rendered with the operator
         // that produced it so it is distinguishable from a `let` at a glance.
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
-        } => (
-            format!(
-                "{}{} := {}",
-                binding.name,
-                binder_ty(&binding.ty),
-                fmt(init, Precedence::Lowest, opts)
-            ),
-            body,
-        ),
+        } => {
+            let annotation = if *storage == crate::ccl::StorageKind::Cell {
+                let content = binding.ty.mut_value_type().unwrap_or(&Type::Hole);
+                format!(" : Cell({})", ty_at(content, opts))
+            } else {
+                binder_ty(&binding.ty)
+            };
+            (
+                format!(
+                    "{}{} := {}",
+                    binding.name,
+                    annotation,
+                    fmt(init, Precedence::Lowest, opts)
+                ),
+                body,
+            )
+        }
         TypedExprNode::Run {
             name, module, body, ..
         } => (format!("run {name} = {module}"), body),
@@ -376,13 +386,25 @@ fn fmt(expr: &Expr, min_prec: Precedence, opts: &SymbolicOpts) -> String {
     })
 }
 
+/// The root followed by each projection, `.field` or `[index]`.
+fn fmt_place(place: &Place, opts: &SymbolicOpts) -> String {
+    use crate::ccl::place::Projection;
+    let mut target = place.root.to_string();
+    for step in &place.path {
+        match step {
+            Projection::Field { key, .. } => target.push_str(&format!(".{key}")),
+            Projection::Index(key) => {
+                target.push_str(&format!("[{}]", fmt(key, Precedence::Lowest, opts)))
+            }
+        }
+    }
+    target
+}
+
 /// Returns `(self_prec, rendered_text)` without outer parentheses.
 fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
     let res = match &expr.node {
-        TypedExprNode::Borrow(place) => (
-            Precedence::Unary,
-            format!("&{}", fmt(place, Precedence::Atom, opts)),
-        ),
+        TypedExprNode::Borrow(place) => (Precedence::Unary, format!("&{}", fmt_place(place, opts))),
         // Surface form: the element, then each generator followed by its
         // guards, which is CHL's own spelling. The comprehension phase turns
         // this into the `cast`/`λ`/`▷` encoding, so a tree that still carries
@@ -784,23 +806,13 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
 
         // Mutable-variable write: `x := e` — distinct from let-binding `=`
         // (the name references its introduction; it is not a fresh binder).
-        TypedExprNode::MutWrite {
-            name_occurrence: _,
-            name,
-            key,
-            value,
-        } => (
-            Precedence::Lowest,
-            match key {
-                Some(k) => format!(
-                    "{}[{}] := {}",
-                    name,
-                    fmt(k, Precedence::Lowest, opts),
-                    fmt(value, Precedence::Lowest, opts)
-                ),
-                None => format!("{} := {}", name, fmt(value, Precedence::Lowest, opts)),
-            },
-        ),
+        TypedExprNode::MutWrite { place, value } => {
+            let target = fmt_place(place, opts);
+            (
+                Precedence::Lowest,
+                format!("{target} := {}", fmt(value, Precedence::Lowest, opts)),
+            )
+        }
 
         TypedExprNode::Source(name, keys) if keys.is_empty() => {
             (Precedence::Atom, format!("source({name})"))
@@ -869,14 +881,23 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
         TypedExprNode::Abstract => (Precedence::Atom, "abstract".to_string()),
 
         TypedExprNode::Begin {
-            body, commits_on, ..
+            domain,
+            body,
+            commits_on,
         } => {
             let body_str = fmt(body, Precedence::Lowest, opts);
+            let realm = match domain.transaction_realm() {
+                Some(realm) if !realm.is_default_realm() => format!("({})", ty_at(realm, opts)),
+                _ => String::new(),
+            };
             let on = match commits_on {
                 Some(tag) => format!(" on `{tag}"),
                 None => String::new(),
             };
-            (Precedence::Atom, format!("begin{on} {{ {body_str} }}"))
+            (
+                Precedence::Atom,
+                format!("begin{realm}{on} {{ {body_str} }}"),
+            )
         }
 
         TypedExprNode::Error => (Precedence::Atom, "<error>".to_string()),
@@ -1031,7 +1052,7 @@ mod tests {
 
     #[rstest]
     // Literals
-    #[case(Expr::lit(Lit::Int(42)), "42")]
+    #[case(Expr::lit(Lit::int(42)), "42")]
     #[case(Expr::lit(Lit::String("hi".into())), r#""hi""#)]
     #[case(Expr::lit(Lit::Bool(true)), "true")]
     #[case(Expr::lit(Lit::Unit), "unit")]
@@ -1258,12 +1279,12 @@ mod tests {
     // `▷` does not re-associate across the `≫`.
     #[case(
         Expr::apply(
-            Expr::tuple(vec![Expr::lit(Lit::Int(3)), Expr::lit(Lit::Int(4))]),
+            Expr::tuple(vec![Expr::lit(Lit::int(3)), Expr::lit(Lit::int(4))]),
             Expr::compose(vec![
                 Expr::apply(
                     Expr::tuple(vec![
                         Expr::var("mul"),
-                        Expr::apply(Expr::lit(Lit::Int(1)), Expr::var("const")),
+                        Expr::apply(Expr::lit(Lit::int(1)), Expr::var("const")),
                     ]),
                     Expr::var("zip"),
                 ),
@@ -1318,7 +1339,7 @@ mod tests {
     )]
     // Let (unannotated — bound_expr.ty is Unknown so no annotation printed)
     #[case(
-        Expr::let_bind("x", Occurrence::mint(), Expr::lit(Lit::Int(1)), Expr::var("x")),
+        Expr::let_bind("x", Occurrence::mint(), Expr::lit(Lit::int(1)), Expr::var("x")),
         indoc::indoc! {r#"
             let x = 1
             in x"#}
@@ -1333,19 +1354,19 @@ mod tests {
     // List (empty and non-empty)
     #[case(Expr::list(vec![]), "[]")]
     #[case(
-        Expr::list(vec![Expr::lit(Lit::Int(1)), Expr::lit(Lit::Int(2))]),
+        Expr::list(vec![Expr::lit(Lit::int(1)), Expr::lit(Lit::int(2))]),
         "[1, 2]"
     )]
     // Tuple
     #[case(
-        Expr::tuple(vec![Expr::lit(Lit::Int(1)), Expr::lit(Lit::Int(2))]),
+        Expr::tuple(vec![Expr::lit(Lit::int(1)), Expr::lit(Lit::int(2))]),
         "(1, 2)"
     )]
     // Record
     #[case(
         TypedExpr::new(TypedExprNode::Record(vec![
-            RecordEntry::new("a", Occurrence::mint(), Expr::lit(Lit::Int(1))),
-            RecordEntry::new("b", Occurrence::mint(), Expr::lit(Lit::Int(2))),
+            RecordEntry::new("a", Occurrence::mint(), Expr::lit(Lit::int(1))),
+            RecordEntry::new("b", Occurrence::mint(), Expr::lit(Lit::int(2))),
         ])),
         "(a: 1, b: 2)"
     )]
@@ -1353,7 +1374,7 @@ mod tests {
     #[case(
         TypedExpr::new(TypedExprNode::Case {
             scrutinee: None,
-            branches: vec![Branch { pattern: None, guard: Expr::lit(Lit::Bool(true)), body: Expr::lit(Lit::Int(0)) }],
+            branches: vec![Branch { pattern: None, guard: Expr::lit(Lit::Bool(true)), body: Expr::lit(Lit::int(0)) }],
          refuted: Vec::new(), }),
         "{ true → 0 }"
     )]
@@ -1362,8 +1383,8 @@ mod tests {
         TypedExpr::new(TypedExprNode::Case {
             scrutinee: None,
             branches: vec![
-                Branch { pattern: None, guard: Expr::var("x"), body: Expr::lit(Lit::Int(1)) },
-                Branch { pattern: None, guard: Expr::lit(Lit::Bool(true)), body: Expr::lit(Lit::Int(0)) },
+                Branch { pattern: None, guard: Expr::var("x"), body: Expr::lit(Lit::int(1)) },
+                Branch { pattern: None, guard: Expr::lit(Lit::Bool(true)), body: Expr::lit(Lit::int(0)) },
             ],
          refuted: Vec::new(), }),
         "{ x → 1; true → 0 }"
@@ -1389,8 +1410,9 @@ mod tests {
         TypedExpr::new(TypedExprNode::Transact {
             keys: vec![TransactKey {
                 name: "i".into(),
-                init: Expr::lit(Lit::Int(0)), site: None, }],
+                init: Expr::lit(Lit::int(0)), site: None, }],
             writers: vec![WriterSite {
+                ordered: false,
                 read_keys: vec!["i".into()],
                 write_keys: vec!["i".into()],
                 source: Expr::var("xs"),
@@ -1408,12 +1430,13 @@ mod tests {
             keys: vec![
                 TransactKey {
                     name: "x".into(),
-                    init: Expr::lit(Lit::Int(0)), site: None, },
+                    init: Expr::lit(Lit::int(0)), site: None, },
                 TransactKey {
                     name: "y".into(),
-                    init: Expr::lit(Lit::Int(1)), site: None, },
+                    init: Expr::lit(Lit::int(1)), site: None, },
             ],
             writers: vec![WriterSite {
+                ordered: false,
                 read_keys: vec!["x".into(), "y".into()],
                 write_keys: vec!["x".into(), "y".into()],
                 source: Expr::var("xs"),
@@ -1433,6 +1456,7 @@ mod tests {
                 name: "i".into(),
                 init: Expr::proj_index(0), site: None, }],
             writers: vec![WriterSite {
+                ordered: false,
                 read_keys: vec!["i".into()],
                 write_keys: vec!["i".into()],
                 source: Expr::var("xs"),
@@ -1451,7 +1475,7 @@ mod tests {
     #[case(
         Expr::letrec(
             vec![
-                (TypedBinding::new_unannotated("x", Occurrence::mint()), Expr::lit(Lit::Int(0))),
+                (TypedBinding::new_unannotated("x", Occurrence::mint()), Expr::lit(Lit::int(0))),
                 (TypedBinding::new_unannotated("y", Occurrence::mint()), Expr::var("x")),
             ],
             Expr::var("y"),
@@ -1471,7 +1495,7 @@ mod tests {
                     user_annotation: None,
                     transparency: BindingTransparency::Transparent, site: None,
                 },
-                Expr::lit(Lit::Int(0)),
+                Expr::lit(Lit::int(0)),
             )],
             Expr::var("x"),
         ),
@@ -1542,9 +1566,9 @@ mod tests {
                         Expr::var("y"),
                         BinOpKind::Arithmetic(ArithmeticKind::Add),
                         Expr::binop(
-                            Expr::lit(Lit::Int(1)),
+                            Expr::lit(Lit::int(1)),
                             BinOpKind::Arithmetic(ArithmeticKind::Mul),
-                            Expr::lit(Lit::Int(2)),
+                            Expr::lit(Lit::int(2)),
                         ),
                     ),
                 ),

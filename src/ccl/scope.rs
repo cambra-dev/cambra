@@ -91,6 +91,7 @@
 
 use super::{Generator, Label, Name, Type, TypedBinding, TypedExpr, TypedExprNode};
 use crate::ccl::ccl_utils::PredMemo;
+use crate::ccl::place::Place;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -241,8 +242,9 @@ pub enum ScopedItem<'a> {
         binders: Binders<'a>,
     },
     /// A *variable* occurrence the node makes itself: a
-    /// [`Var`](TypedExprNode::Var), or the write target of a
-    /// `Feed`/`Define`/`MutWrite`. Free-variable analyses count these.
+    /// [`Var`](TypedExprNode::Var), the write target of a `Feed`/`Define`/`MutWrite`, or the
+    /// root of a [`Borrow`](TypedExprNode::Borrow). Free-variable analyses count these, except
+    /// that a reads-only analysis ([`free_names`](crate::ccl::free_names)) skips a borrow root.
     VarRef(&'a Name),
     /// A variable-key *label* occurrence — a [`Transact`](TypedExprNode::Transact)
     /// key or writer footprint entry. Not a variable use: it names a field of
@@ -359,7 +361,15 @@ where
                 open(f, left);
                 open(f, right);
             }
-            N::UnaryOp(_, inner, _) | N::Borrow(inner) => open(f, inner),
+            N::UnaryOp(_, inner, _) => open(f, inner),
+            N::Borrow(place) => {
+                if let Some(name) = place.binding() {
+                    f(ScopedItem::VarRef(name));
+                }
+                for operand in place.operands() {
+                    open(f, operand);
+                }
+            }
             N::Aggregate { input, .. } => open(f, input),
             N::VariantCtor { payload, .. } | N::NominalCtor { payload, .. } => open(f, payload),
             N::Method { candidates, .. } => {
@@ -424,15 +434,12 @@ where
 
             // As above, plus the key: a keyed write's key is an ordinary expression
             // evaluated in the enclosing scope, so its free variables are uses too.
-            N::MutWrite {
-                name_occurrence: _,
-                name,
-                key,
-                value,
-            } => {
-                f(ScopedItem::VarRef(name));
-                if let Some(k) = key {
-                    open(f, k);
+            N::MutWrite { place, value } => {
+                if let Some(name) = place.binding() {
+                    f(ScopedItem::VarRef(name));
+                }
+                for operand in place.operands() {
+                    open(f, operand);
                 }
                 open(f, value);
             }
@@ -463,6 +470,7 @@ where
                 binding,
                 init: e,
                 body,
+                ..
             } => {
                 open(f, e);
                 under(f, body, Binders::One(binding));
@@ -568,6 +576,8 @@ pub enum ScopedItemMut<'a> {
     /// Yielded before any `Scope`, since a node's own occurrences are resolved
     /// in the node's own scope, not under a binder it introduces.
     VarRef(&'a mut Name),
+    /// A place use, after its index children. A substitution may prefix its path.
+    PlaceRef(&'a mut Place),
     /// A variable-key label occurrence — see [`ScopedItem::KeyRef`]. Every
     /// occurrence of a key is yielded (the `keys` entry and each writer
     /// footprint mention), so a consumer that rewrites one can keep them in
@@ -577,7 +587,8 @@ pub enum ScopedItemMut<'a> {
 
 /// In-place counterpart of [`for_each_scoped_item`]: visit `e`'s own name
 /// occurrences and each of its direct children mutably, the children grouped
-/// into the scopes that cover them.
+/// into the scopes that cover them. A place use follows its index children so
+/// a substitution can prefix the already-transported path without traversing the prefix.
 ///
 /// Derived from [`for_each_scoped_item`], so the scoping rules stay stated once.
 /// A `&mut` walk cannot hold borrows into the node it is mutating, so the binder
@@ -609,6 +620,14 @@ where
             }
             f(ScopedItemMut::Child(c));
         });
+        match &mut e.node {
+            TypedExprNode::Borrow(place) | TypedExprNode::MutWrite { place, .. }
+                if place.binding().is_some() =>
+            {
+                f(ScopedItemMut::PlaceRef(place));
+            }
+            _ => {}
+        }
         return;
     }
 
@@ -988,6 +1007,11 @@ impl Renamer<'_> {
             ScopedItemMut::VarRef(n) | ScopedItemMut::KeyRef(n) => {
                 changed |= retarget(&self.scoped, n);
             }
+            ScopedItemMut::PlaceRef(place) => {
+                if let crate::ccl::place::PlaceRoot::Binding(n) = &mut place.root {
+                    changed |= retarget(&self.scoped, n);
+                }
+            }
             ScopedItemMut::Scope(names) => {
                 for (n, old) in restore.drain(..).rev() {
                     match old {
@@ -1184,8 +1208,10 @@ fn rename_capability_names(
     if !slots.renames_any(set.names().into_iter()) {
         return false;
     }
-    *capabilities =
-        capabilities.mapped(&|n: &Name| Some(slots.get(n).cloned().unwrap_or_else(|| n.clone())));
+    let renamed = |n: &Name| slots.get(n).cloned().unwrap_or_else(|| n.clone());
+    *capabilities = capabilities.mapped(&|n: &Name| Some(renamed(n).into()), &|n: &Name| {
+        Some(crate::ccl::place::EvaluatedKey::Value(renamed(n)))
+    });
     true
 }
 
@@ -1204,7 +1230,8 @@ where
     use TypedExprNode as N;
     match &mut e.node {
         N::Var(n) => f(ScopedItemMut::VarRef(n)),
-        N::Feed { name, .. } | N::Define { name, .. } | N::MutWrite { name, .. } => {
+        N::Borrow(_) | N::MutWrite { .. } => {}
+        N::Feed { name, .. } | N::Define { name, .. } => {
             f(ScopedItemMut::VarRef(name));
         }
         N::Begin { .. } => {
@@ -1242,7 +1269,6 @@ where
         | N::Cast { .. }
         | N::BinOp { .. }
         | N::UnaryOp(..)
-        | N::Borrow(_)
         | N::Aggregate { .. }
         | N::VariantCtor { .. }
         | N::NominalCtor { .. }
@@ -1301,7 +1327,7 @@ mod tests {
         TypedExpr::var(n)
     }
     fn int(n: i64) -> TypedExpr {
-        TypedExpr::lit(Lit::Int(n))
+        TypedExpr::lit(Lit::int(n))
     }
     fn bind(n: &str) -> TypedBinding {
         TypedBinding::new_unannotated(n, Occurrence::mint())
@@ -1335,7 +1361,7 @@ mod tests {
                 Box::new(var("u")),
                 Default::default(),
             )),
-            TypedExpr::borrow(var("borrowed")),
+            TypedExpr::borrow(Place::whole("borrowed", Occurrence::mint())),
             TypedExpr::lambda("p", Occurrence::mint(), Type::Hole, var("p")),
             node(N::Aggregate {
                 input: Box::new(var("agg")),
@@ -1378,7 +1404,7 @@ mod tests {
                 var("pl"),
             ),
             node(N::TraitFn {
-                trait_: crate::ccl::infer::solver::traits::InstanceTable::std()
+                trait_: Rc::new(crate::ccl::lower::std_instances())
                     .std_trait(crate::ccl::infer::solver::traits::StdTrait::Addable),
                 function: "add".into(),
                 operands: vec![Type::Hole],
@@ -1425,6 +1451,7 @@ mod tests {
             }),
             TypedExpr::expr_stmt(var("stmt"), var("rest")),
             node(N::Begin {
+                domain: Type::default_txn_for_tests(),
                 body: Box::new(var("bg")),
                 commits_on: None,
             }),
@@ -1435,9 +1462,7 @@ mod tests {
                 value: Box::new(var("dv")),
             }),
             node(N::MutWrite {
-                name_occurrence: Occurrence::mint(),
-                name: Name::raw("m"),
-                key: None,
+                place: Place::whole(Name::raw("m"), Occurrence::mint()),
                 value: Box::new(var("mv")),
             }),
             node(N::Proj(ProjKey::Index(0))),
@@ -1519,13 +1544,14 @@ mod tests {
                 site: None,
             }],
             writers: vec![WriterSite {
+                ordered: false,
                 read_keys: vec![Name::raw("k")],
                 write_keys: vec![Name::raw("k")],
                 source: var("src"),
                 body: var("wbody"),
                 fed_back: Vec::new(),
             }],
-            domain: Type::Txn,
+            domain: Type::default_txn_for_tests(),
             parameter: None,
         })
     }
@@ -1770,7 +1796,9 @@ mod tests {
             for_each_scoped_item_mut(&mut e, &mut |item| match item {
                 ScopedItemMut::Scope(names) => scope = names.to_vec(),
                 ScopedItemMut::Child(_) => actual.push(scope.clone()),
-                ScopedItemMut::VarRef(_) | ScopedItemMut::KeyRef(_) => {}
+                ScopedItemMut::VarRef(_)
+                | ScopedItemMut::KeyRef(_)
+                | ScopedItemMut::PlaceRef(_) => {}
             });
             assert_eq!(
                 expected,
@@ -1822,6 +1850,9 @@ mod tests {
             let mut e = e;
             for_each_scoped_item_mut(&mut e, &mut |item| match item {
                 ScopedItemMut::VarRef(n) => actual.push(("var", n.clone())),
+                ScopedItemMut::PlaceRef(place) => {
+                    actual.push(("var", place.binding_name().clone()))
+                }
                 ScopedItemMut::KeyRef(n) => actual.push(("key", n.clone())),
                 ScopedItemMut::Scope(_) | ScopedItemMut::Child(_) => {}
             });

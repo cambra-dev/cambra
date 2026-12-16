@@ -1,1 +1,3 @@
-["> " + line for line in stdin()]
+import std::io::stdin
+
+["> " + line for line in stdin::lines()]

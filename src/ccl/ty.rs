@@ -1614,6 +1614,18 @@ pub enum FunBinder {
 }
 
 impl FunBinder {
+    /// The binder of a lambda with these parameters, in order: one parameter is
+    /// [`Whole`](Self::Whole), any other count a [`Parameters`](Self::Parameters) list. Lowering
+    /// stamps a `def`'s clauses with it and inference types the lambda under it, so the keys
+    /// the clauses close resolve only while the two agree.
+    pub fn of_parameters<'a>(names: impl IntoIterator<Item = &'a crate::ccl::Name>) -> Self {
+        let mut names: Vec<&crate::ccl::Name> = names.into_iter().collect();
+        match names.as_slice() {
+            [name] => Self::Whole((*name).clone()),
+            _ => Self::Parameters(names.drain(..).map(|n| Some(n.clone())).collect()),
+        }
+    }
+
     /// The name of the whole input, for a [`FunBinder::Whole`].
     pub fn whole(&self) -> Option<&crate::ccl::Name> {
         match self {
@@ -1633,6 +1645,42 @@ impl FunBinder {
         match self {
             FunBinder::Parameters(ps) => Some(ps.len()),
             _ => None,
+        }
+    }
+
+    /// The canonical reference to a named parameter of this binder.
+    pub(crate) fn reference(
+        &self,
+        name: &crate::ccl::Name,
+        depth: u32,
+    ) -> Option<crate::ccl::Name> {
+        use crate::ccl::Name;
+        match self {
+            FunBinder::Whole(n) if n == name => Some(Name::pi_bound(depth, n)),
+            FunBinder::Parameters(names) => names
+                .iter()
+                .position(|n| n.as_ref() == Some(name))
+                .map(|i| Name::pi_component(depth, i as u32, name)),
+            _ => None,
+        }
+    }
+
+    /// The parameters' canonical references paired with their names, if named.
+    pub(crate) fn parameter_refs(&self) -> Vec<(Option<&crate::ccl::Name>, crate::ccl::Name)> {
+        use crate::ccl::Name;
+        match self {
+            FunBinder::None => vec![(None, Name::pi_bound_bare(0))],
+            FunBinder::Whole(n) => vec![(Some(n), Name::pi_bound(0, n))],
+            FunBinder::Parameters(names) => names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| {
+                    (
+                        n.as_ref(),
+                        Name::pi_component(0, i as u32, n.as_ref().unwrap_or(&Name::raw("_"))),
+                    )
+                })
+                .collect(),
         }
     }
 
@@ -1921,13 +1969,12 @@ pub enum Type {
     /// shared. Identity-transparent (see [`ChanLevel`]) and inference-only —
     /// dead weight after `channelize` erases the type.
     ChanDom(crate::ccl::Name, ChanLevel),
-    /// The transaction-commit domain: an anonymous total order of commit times
-    /// issued by the runtime (the prototype's `CommitTime`). It is the domain of
-    /// transactional histories (`Txn ⤇ V`), the codomain of the per-site
-    /// `begin_<site>` oracles, and the type of a transaction handle. Like
-    /// `DataSource`, it has no enumerable static domain — its positions exist only
-    /// in the tile. See src/ccl/design/mutability.md.
-    Txn,
+    /// The commit domain of the realm `R`, a concrete nominal type: an anonymous total order of
+    /// commit times issued by the runtime. It is the domain of the histories of `R`'s cells
+    /// (`Txn(R) ⤇ V`) and of the blocks `begin(R)` opens. Like `DataSource`, it has no
+    /// enumerable static domain: its positions exist only in the tile. The default realm's
+    /// renders `Txn`. See `src/ccl/design/mutability.md`, "Named realms".
+    Txn(Box<Type>),
     /// The **place type** of a history: a function `domain ⤇ value` that a
     /// `:=` mutable variable or a `defer`/`<<` channel writes incrementally. One variant
     /// for both — a mutable variable and a feed channel are the same object (an
@@ -2071,7 +2118,7 @@ pub enum Type {
     /// See `src/ccl/design/type-parameters.md`.
     Poly(Rc<PolyType>),
     /// A **nominal type** applied to its type arguments: `Shape`, `Option(Int)`
-    /// (`docs/chl-spec.md`, "6.8 Nominal types and methods \[Decided\]").
+    /// (`docs/chl-spec.md`, "6.8 Nominal types and methods").
     ///
     /// Related only to another application of the same declaration, argument by argument
     /// as each parameter's [`Variance`](crate::ccl::nominal::Variance) requires. The
@@ -2088,7 +2135,7 @@ pub enum Type {
     ///
     /// Stands only there. An argument that is any other type is both sides at once, which
     /// is every argument a program writes and every value a constructor builds; a join of
-    /// two values is what makes the sides differ, `Cell(Int@1)` and `Cell(Int@2)` joining
+    /// two values is what makes the sides differ, `Transform(Int@1)` and `Transform(Int@2)` joining
     /// to the input both accept and the output `Int`.
     Split { input: Box<Type>, output: Box<Type> },
     // Planned:
@@ -2134,7 +2181,10 @@ pub struct TypeParam {
     /// `E <: Effect except RunTransaction` (`docs/chl-spec.md`, "Kinds and bounds").
     pub clause_except: std::collections::BTreeSet<crate::ccl::capabilities::Capability>,
     /// Whether lowering made the parameter for a `_` in a written bound, so no source spells it
-    /// ([`TypeParam::anonymous`]).
+    /// ([`TypeParam::bound_hole`]).
+    pub bound_hole: bool,
+    /// Whether the parameter is an anonymous parameter of a nominal declaration, whose argument
+    /// an application outside the declaring module omits ([`TypeParam::anonymous`]).
     pub anonymous: bool,
 }
 
@@ -2146,6 +2196,17 @@ impl TypeParam {
 
     /// A declared parameter lowering makes for a `_` in a written bound: `spelling` names it in
     /// diagnostics, and no source writes it.
+    pub fn bound_hole(spelling: impl Into<SmolStr>) -> Rc<TypeParam> {
+        let mut param = TypeParam::declared(spelling);
+        Rc::get_mut(&mut param)
+            .expect("a parameter just made has one owner")
+            .bound_hole = true;
+        param
+    }
+
+    /// An anonymous parameter, which lowering introduces for an omitted nominal argument
+    /// (`src/ccl/design/nominal-types.md`, "Anonymous parameters"). `spelling` names it in
+    /// diagnostics.
     pub fn anonymous(spelling: impl Into<SmolStr>) -> Rc<TypeParam> {
         let mut param = TypeParam::declared(spelling);
         Rc::get_mut(&mut param)
@@ -2175,6 +2236,7 @@ impl TypeParam {
             generalized: false,
             arity: 0,
             clause_except: except,
+            bound_hole: false,
             anonymous: false,
         })
     }
@@ -2202,6 +2264,7 @@ impl TypeParam {
             generalized: true,
             arity,
             clause_except: Default::default(),
+            bound_hole: false,
             anonymous: false,
         })
     }
@@ -2218,6 +2281,7 @@ impl TypeParam {
             generalized: false,
             arity,
             clause_except: Default::default(),
+            bound_hole: false,
             anonymous: false,
         })
     }
@@ -2250,6 +2314,7 @@ impl TypeParam {
             generalized: false,
             arity,
             clause_except: Default::default(),
+            bound_hole: false,
             anonymous: false,
         })
     }
@@ -2273,6 +2338,7 @@ impl TypeParam {
             generalized: self.generalized,
             arity: self.arity,
             clause_except: except,
+            bound_hole: self.bound_hole,
             anonymous: self.anonymous,
         })
     }
@@ -3977,7 +4043,8 @@ fn fmt_type(
                 ctx.clauses(requires, &capabilities)
             )
         }
-        Type::Txn => write!(f, "Txn"),
+        Type::Txn(realm) if realm.is_default_realm() => write!(f, "Txn"),
+        Type::Txn(realm) => write!(f, "Txn({})", at(ctx, realm, binders)),
         Type::History {
             function,
             history_kind,
@@ -4141,6 +4208,22 @@ impl Type {
         match self {
             Type::Param(p) if p.generalized => Some(p),
             Type::FamilyApp(app) => Some(&app.param),
+            _ => None,
+        }
+    }
+
+    /// The position and type of a field of a non-dependent product.
+    pub(crate) fn product_field(&self, key: &ProjKey) -> Option<(usize, &Type)> {
+        match (self.peel_refinements(), key) {
+            (Type::Tuple(fields), key) => {
+                let i = key.tuple_index()?;
+                Some((i, fields.get(i)?))
+            }
+            (Type::Record(fields), ProjKey::Field(name)) => fields
+                .iter()
+                .enumerate()
+                .find(|(_, (n, _))| n == name)
+                .map(|(i, (_, ty))| (i, ty)),
             _ => None,
         }
     }
@@ -5005,6 +5088,17 @@ impl Type {
         }
     }
 
+    /// The content, realm and address type of a reference value.
+    pub(crate) fn reference_parts(&self) -> Option<(&Type, &Type, &Type)> {
+        let Self::Nominal(decl, args) = self.peel_refinements() else {
+            return None;
+        };
+        let [content, realm, addresses] = args.as_slice() else {
+            return None;
+        };
+        decl.is_reference().then_some((content, realm, addresses))
+    }
+
     /// The exact type of an ordinary value read. Mutable variables yield their
     /// value and Feeds yield their collection. Value refinements are retained.
     pub fn read_value_type(&self) -> &Type {
@@ -5024,8 +5118,8 @@ impl Type {
                     .history_parts()
                     .expect("an overwrite history holds a value");
                 Some(PlaceType {
-                    kind: if matches!(domain.peel_refinements(), Type::Txn) {
-                        PlaceKind::Transactional
+                    kind: if domain.is_txn() {
+                        PlaceKind::Cell
                     } else {
                         PlaceKind::Mutable
                     },
@@ -5472,7 +5566,7 @@ impl Type {
             | Type::WitnessProjection(_)
             | Type::Param(_)
             | Type::FamilyApp(_)
-            | Type::Txn => self.clone(),
+            | Type::Txn(_) => self.clone(),
         }
     }
 
@@ -5583,7 +5677,7 @@ impl Type {
             | Type::WitnessProjection(_)
             | Type::Param(_)
             | Type::FamilyApp(_)
-            | Type::Txn => {}
+            | Type::Txn(_) => {}
             // A `Poly`'s bounds are its children as its body is: a pass that rewrites
             // types (uniquify's α-renaming, `subst`) must reach a refinement in a bound.
             Type::Poly(poly) => poly.types().for_each(f),
@@ -5661,7 +5755,7 @@ impl Type {
             | Type::WitnessProjection(_)
             | Type::Param(_)
             | Type::FamilyApp(_)
-            | Type::Txn => {}
+            | Type::Txn(_) => {}
             Type::Poly(poly) => Rc::make_mut(poly).types_mut().for_each(f),
             Type::Nominal(_, args) => args.iter_mut().for_each(f),
             Type::Split { input, output } => {
@@ -5743,6 +5837,39 @@ impl Type {
             }
         });
         found
+    }
+
+    /// The commit domain of the realm `realm`.
+    pub fn txn(realm: Type) -> Self {
+        Type::Txn(Box::new(realm))
+    }
+
+    /// The default realm's commit domain, for a test that builds IR without lowering
+    /// `std::txn` ([`crate::ccl::nominal::default_realm_for_tests`]).
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn default_txn_for_tests() -> Self {
+        Type::txn(Type::Nominal(
+            crate::ccl::nominal::default_realm_for_tests(),
+            Vec::new(),
+        ))
+    }
+
+    /// The realm whose transactions sequence this domain, if it is a commit domain.
+    pub fn transaction_realm(&self) -> Option<&Type> {
+        match self.peel_refinements() {
+            Type::Txn(realm) => Some(realm),
+            _ => None,
+        }
+    }
+
+    /// Whether the domain sequences a transaction store.
+    pub fn is_txn(&self) -> bool {
+        self.transaction_realm().is_some()
+    }
+
+    /// Whether this is `std::txn`'s default realm.
+    pub fn is_default_realm(&self) -> bool {
+        matches!(self, Type::Nominal(decl, _) if decl.is_default_realm())
     }
 
     /// Whether this type, or a type in its own structure, satisfies `hit`: this type, then
@@ -6486,7 +6613,7 @@ pub(crate) fn cmp_type_for_term(a: &Type, b: &Type) -> std::cmp::Ordering {
             Undetermined(_) => 14,
             DataSource(_) => 15,
             ChanDom(..) => 16,
-            Txn => 17,
+            Txn(_) => 17,
             History { .. } => 18,
             WitnessRef(_) => 19,
             WitnessProjection(_) => 20,
@@ -6501,6 +6628,7 @@ pub(crate) fn cmp_type_for_term(a: &Type, b: &Type) -> std::cmp::Ordering {
     match (a, b) {
         (Base(a), Base(b)) => a.cmp(b),
         (UIntRange(a), UIntRange(b)) => a.cmp(b),
+        (Txn(a), Txn(b)) => cmp_type_for_term(a, b),
         (
             Fun {
                 binder: a,
@@ -6535,7 +6663,7 @@ pub(crate) fn cmp_type_for_term(a: &Type, b: &Type) -> std::cmp::Ordering {
             bp.sort();
             ap.cmp(&bp)
         }),
-        (Hole, Hole) | (Txn, Txn) => Equal,
+        (Hole, Hole) => Equal,
         (SharedHole(a), SharedHole(b)) => a.cmp(b),
         (BoundedHole(a), BoundedHole(b)) => cmp_type_for_term(a, b),
         (BarrierHole(a), BarrierHole(b)) => a.cmp(b),
@@ -6692,12 +6820,7 @@ fn cmp_capabilities_for_term(
         a.requires
             .len()
             .cmp(&b.requires.len())
-            .then_with(|| {
-                first_unequal(a.requires.iter().zip(&b.requires).map(|(x, y)| {
-                    cmp_trait_for_term(x.requirement(), y.requirement())
-                        .then_with(|| x.ordering().map(|r| r.id).cmp(&y.ordering().map(|r| r.id)))
-                }))
-            })
+            .then_with(|| a.requires.cmp(&b.requires))
             .then_with(|| a.causes.cmp(&b.causes))
             .then_with(|| a.params.cmp(&b.params))
             .then_with(|| {
@@ -7134,7 +7257,7 @@ fn cmp_builtins(a: &crate::ccl::Builtin, b: &crate::ccl::Builtin) -> std::cmp::O
             B::FinalOrDefault => 28,
             B::GetPrevSeq => 29,
             B::GetPrevTxn => 30,
-            B::BeginTxn => 31,
+            B::BeginTxn { .. } => 31,
             B::AwaitFinal => 32,
             B::Copair => 33,
             B::FinalRead => 34,
@@ -7150,15 +7273,21 @@ fn cmp_builtins(a: &crate::ccl::Builtin, b: &crate::ccl::Builtin) -> std::cmp::O
             B::CtorIs(_) => 44,
             B::CtorPayload(_) => 45,
             B::Primitive(_) => 46,
+            B::CellRef(_) => 47,
+            B::CellAddress(_) => 48,
+            B::CellDeref(_) => 49,
         }
     }
     match (a, b) {
+        (B::BeginTxn { ordered: x }, B::BeginTxn { ordered: y }) => x.cmp(y),
         (B::Uncurry(x), B::Uncurry(y)) => x.cmp(y),
         (B::BinOp(x), B::BinOp(y)) => x.cmp(y),
         (B::VariantProject(x), B::VariantProject(y))
         | (B::VariantWrap(x), B::VariantWrap(y))
         | (B::VariantIs(x), B::VariantIs(y)) => x.cmp(y),
         (B::Reading(x), B::Reading(y)) => x.cmp(y),
+        (B::CellRef(x), B::CellRef(y)) | (B::CellDeref(x), B::CellDeref(y)) => x.term_order(y),
+        (B::CellAddress(x), B::CellAddress(y)) => (&x.site, &x.cell).cmp(&(&y.site, &y.cell)),
         (B::Primitive(x), B::Primitive(y)) => x.cmp(y),
         (B::CtorIs(x), B::CtorIs(y)) | (B::CtorPayload(x), B::CtorPayload(y)) => x.cmp(y),
         _ => rank(a).cmp(&rank(b)),
@@ -7185,6 +7314,44 @@ fn cmp_pattern_heads(
     }
 }
 
+fn cmp_places_modulo_ty_slots(
+    a: &crate::ccl::place::Place,
+    b: &crate::ccl::place::Place,
+    pairs: &mut Vec<(crate::ccl::Name, crate::ccl::Name)>,
+) -> std::cmp::Ordering {
+    use crate::ccl::place::{
+        PlaceRoot,
+        Projection::{Field, Index},
+    };
+    use std::cmp::Ordering::{Greater, Less};
+    match (&a.root, &b.root) {
+        (PlaceRoot::Binding(a), PlaceRoot::Binding(b)) => cmp_paired_refs(pairs, a, b),
+        (
+            PlaceRoot::Reference {
+                operand: a,
+                decl: ad,
+            },
+            PlaceRoot::Reference {
+                operand: b,
+                decl: bd,
+            },
+        ) => ad
+            .term_order(bd)
+            .then_with(|| cmp_term_modulo_ty_slots_go(a, b, pairs)),
+        (PlaceRoot::Binding(_), _) => Less,
+        (_, PlaceRoot::Binding(_)) => Greater,
+    }
+    .then_with(|| a.path.len().cmp(&b.path.len()))
+    .then_with(|| {
+        first_unequal(a.path.iter().zip(&b.path).map(|(x, y)| match (x, y) {
+            (Field { key: x, .. }, Field { key: y, .. }) => x.cmp(y),
+            (Index(x), Index(y)) => cmp_term_modulo_ty_slots_go(x, y, pairs),
+            (Field { .. }, Index(_)) => Less,
+            (Index(_), Field { .. }) => Greater,
+        }))
+    })
+}
+
 /// Recursive worker for [`cmp_term_modulo_ty_slots`].
 fn cmp_term_modulo_ty_slots_go(
     a: &TypedExpr,
@@ -7196,7 +7363,7 @@ fn cmp_term_modulo_ty_slots_go(
     match (&a.node, &b.node) {
         (N::Lit(x), N::Lit(y)) => x.cmp(y),
         (N::Var(x), N::Var(y)) => cmp_paired_refs(pairs, x, y),
-        (N::Borrow(x), N::Borrow(y)) => cmp_term_modulo_ty_slots_go(x, y, pairs),
+        (N::Borrow(x), N::Borrow(y)) => cmp_places_modulo_ty_slots(x, y, pairs),
         (N::Builtin(x), N::Builtin(y)) => cmp_builtins(x, y),
         (
             N::TraitFn {
@@ -7310,19 +7477,24 @@ fn cmp_term_modulo_ty_slots_go(
                 bound_expr: e2,
                 body: b2,
             },
-        )
-        | (
+        ) => cmp_term_modulo_ty_slots_go(e1, e2, pairs)
+            .then_with(|| cmp_under_binder(pairs, &bd1.name, &bd2.name, &[(b1, b2)])),
+        (
             N::MutDecl {
+                storage: s1,
                 binding: bd1,
                 init: e1,
                 body: b1,
             },
             N::MutDecl {
+                storage: s2,
                 binding: bd2,
                 init: e2,
                 body: b2,
             },
-        ) => cmp_term_modulo_ty_slots_go(e1, e2, pairs)
+        ) => s1
+            .cmp(s2)
+            .then_with(|| cmp_term_modulo_ty_slots_go(e1, e2, pairs))
             .then_with(|| cmp_under_binder(pairs, &bd1.name, &bd2.name, &[(b1, b2)])),
         (
             N::For {
@@ -7347,33 +7519,28 @@ fn cmp_term_modulo_ty_slots_go(
         }),
         (
             N::MutWrite {
-                name_occurrence: _,
-                name: n1,
-                key: k1,
+                place: p1,
                 value: v1,
             },
             N::MutWrite {
-                name_occurrence: _,
-                name: n2,
-                key: k2,
+                place: p2,
                 value: v2,
             },
-            // The written name is a *use* of the binder the introduction made, so it
-            // resolves through the pairing exactly as a `Feed`/`Define` name does.
-        ) => cmp_paired_refs(pairs, n1, n2)
-            .then_with(|| cmp_optional_terms(k1.as_deref(), k2.as_deref(), pairs))
+        ) => cmp_places_modulo_ty_slots(p1, p2, pairs)
             .then_with(|| cmp_term_modulo_ty_slots_go(v1, v2, pairs)),
         (
             N::Begin {
                 body: b1,
                 commits_on: c1,
+                domain: d1,
             },
             N::Begin {
                 body: b2,
                 commits_on: c2,
+                domain: d2,
             },
-        ) => c1
-            .cmp(c2)
+        ) => cmp_type_for_term(d1, d2)
+            .then_with(|| c1.cmp(c2))
             .then_with(|| cmp_term_modulo_ty_slots_go(b1, b2, pairs)),
         (N::List(x), N::List(y))
         | (N::Tuple(x), N::Tuple(y))
@@ -7643,10 +7810,12 @@ fn hash_term_modulo_ty_slots<H: std::hash::Hasher>(
         // hashes by name where `eq` matched it by position, so two terms `eq` equates
         // hash apart — the direction that breaks the `Eq`/`Hash` contract.
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
         } => {
+            storage.hash(state);
             hash_term_modulo_ty_slots(init, state, scope);
             hash_under_binder(state, scope, &binding.name, &[body]);
         }
@@ -8259,8 +8428,8 @@ mod tests {
         let at = |solver: &mut Solver, x_at: i64, z_at: i64| {
             Subst::then(
                 solver,
-                &Subst::discharge(x.clone(), TypedExpr::lit(Lit::Int(x_at))),
-                &Subst::discharge(z.clone(), TypedExpr::lit(Lit::Int(z_at))),
+                &Subst::discharge(x.clone(), TypedExpr::lit(Lit::int(x_at))),
+                &Subst::discharge(z.clone(), TypedExpr::lit(Lit::int(z_at))),
             )
         };
         let reading_x = Type::refined_one(
@@ -8365,7 +8534,7 @@ mod tests {
             int.clone(),
             &[
                 TypedExpr::var(Name::elem()).with_ty(int.clone()),
-                TypedExpr::lit(Lit::Int(1)).with_ty(int.clone()),
+                TypedExpr::lit(Lit::int(1)).with_ty(int.clone()),
             ],
         );
         assert_eq!(refined.to_string(), "{Int | __elem == __elem^1 + 1}");
@@ -8447,14 +8616,14 @@ mod tests {
     /// a projection whose term was re-pointed compares by the new term rather than the cached one.
     #[test]
     fn a_witness_projection_re_pointed_to_another_term_compares_by_the_new_term() {
-        let one = || Rc::new(TypedExpr::lit(Lit::Int(1)));
+        let one = || Rc::new(TypedExpr::lit(Lit::int(1)));
         let mut projection = WitnessProjection::new(one(), 0);
         let other = WitnessProjection::new(one(), 0);
         assert_eq!(
             projection, other,
             "equal terms at distinct `Rc`s compare by normal form"
         );
-        projection.term = Rc::new(TypedExpr::lit(Lit::Int(2)));
+        projection.term = Rc::new(TypedExpr::lit(Lit::int(2)));
         assert_ne!(
             projection, other,
             "the cached normal form belongs to the term the projection no longer holds"
@@ -8568,11 +8737,11 @@ mod tests {
             let cmp = TypedExpr::binop(
                 TypedExpr::var(b.clone()),
                 BinOpKind::Compare(CompareKind::Greater),
-                TypedExpr::lit(Lit::Int(1)),
+                TypedExpr::lit(Lit::int(1)),
             );
             match form {
                 0 => TypedExpr::lambda(b, Occurrence::mint(), Type::Base(BaseType::Int), cmp),
-                1 => TypedExpr::let_bind(b, Occurrence::mint(), TypedExpr::lit(Lit::Int(1)), cmp),
+                1 => TypedExpr::let_bind(b, Occurrence::mint(), TypedExpr::lit(Lit::int(1)), cmp),
                 _ => TypedExpr::match_expr(
                     TypedExpr::lit(Lit::Unit),
                     vec![crate::ccl::Branch {
@@ -8611,7 +8780,7 @@ mod tests {
                 acc.clone(),
                 Occurrence::mint(),
                 Type::mutable(Type::Hole, Type::Base(BaseType::Int)),
-                TypedExpr::lit(Lit::Int(0)),
+                TypedExpr::lit(Lit::int(0)),
                 TypedExpr::for_loop(
                     item.clone(),
                     Occurrence::mint(),
@@ -8661,18 +8830,21 @@ mod tests {
                     Type::Base(BaseType::Int),
                     HistoryKind::Overwrite,
                 ),
-                TypedExpr::lit(Lit::Int(0)),
-                TypedExpr::begin(TypedExpr::for_loop(
-                    item.clone(),
-                    Occurrence::mint(),
-                    TypedExpr::var(Name::raw("xs")),
-                    TypedExpr::mut_write_keyed(
-                        acc,
+                TypedExpr::lit(Lit::int(0)),
+                TypedExpr::begin(
+                    Type::default_txn_for_tests(),
+                    TypedExpr::for_loop(
+                        item.clone(),
                         Occurrence::mint(),
-                        TypedExpr::lit(Lit::Int(key)),
-                        TypedExpr::var(item),
+                        TypedExpr::var(Name::raw("xs")),
+                        TypedExpr::mut_write_keyed(
+                            acc,
+                            Occurrence::mint(),
+                            TypedExpr::lit(Lit::int(key)),
+                            TypedExpr::var(item),
+                        ),
                     ),
-                )),
+                ),
             )
         };
         let (a, b) = (build("total", "x", 1), build("sum__2", "y", 1));
@@ -8705,7 +8877,7 @@ mod tests {
             TypedExpr::mut_write(
                 Name::raw("acc"),
                 Occurrence::mint(),
-                TypedExpr::lit(Lit::Int(1)),
+                TypedExpr::lit(Lit::int(1)),
             ),
         );
         let _ = Refinement::born(Rc::new(offending));
@@ -8726,7 +8898,7 @@ mod tests {
             TypedExpr::mut_write(
                 Name::raw("acc"),
                 Occurrence::mint(),
-                TypedExpr::lit(Lit::Int(1)),
+                TypedExpr::lit(Lit::int(1)),
             ),
         ));
         let target = Type::Fun {
@@ -8818,7 +8990,7 @@ mod tests {
             TypedExpr::binop(
                 TypedExpr::var(Name::raw(referenced)),
                 BinOpKind::Compare(CompareKind::Greater),
-                TypedExpr::lit(Lit::Int(1)),
+                TypedExpr::lit(Lit::int(1)),
             )
         };
         let binds_it = TypedExpr::lambda(
@@ -8862,7 +9034,7 @@ mod tests {
             Refinement::born(Rc::new(TypedExpr::binop(
                 TypedExpr::var(name),
                 BinOpKind::Compare(CompareKind::Equals),
-                TypedExpr::lit(Lit::Int(1)),
+                TypedExpr::lit(Lit::int(1)),
             )))
         };
         let (a, b) = (refinement("a"), refinement("b"));
@@ -8901,7 +9073,7 @@ mod tests {
         let inner = Refinement::born(Rc::new(TypedExpr::binop(
             TypedExpr::var(Name::elem()),
             BinOpKind::Compare(CompareKind::Equals),
-            TypedExpr::lit(Lit::Int(1)),
+            TypedExpr::lit(Lit::int(1)),
         )));
         // The outer predicate reads a value typed at the inner refinement's narrowing.
         let outer = Refinement::born(Rc::new(TypedExpr::binop(
@@ -8910,7 +9082,7 @@ mod tests {
                 RefinementSet::one(inner.clone()),
             )),
             BinOpKind::Compare(CompareKind::Equals),
-            TypedExpr::lit(Lit::Int(2)),
+            TypedExpr::lit(Lit::int(2)),
         )));
 
         // Stored outer-first, which is the order the dependency forbids.
@@ -8978,7 +9150,7 @@ mod tests {
             TypedExpr::binop(
                 TypedExpr::var("x"),
                 BinOpKind::Compare(op),
-                TypedExpr::lit(Lit::Int(0)),
+                TypedExpr::lit(Lit::int(0)),
             )
         };
         let cast_pred = |op: CompareKind| {
@@ -9127,12 +9299,12 @@ mod tests {
         let vintage = |marker: i64| {
             let target = ccl_utils::refined_data_fun(
                 Type::Base(BaseType::Int),
-                TypedExpr::lit(Lit::Int(marker)),
+                TypedExpr::lit(Lit::int(marker)),
                 Type::Base(BaseType::Int),
                 FunKind::fresh_data(),
             );
             Refinement::born(Rc::new(
-                ccl_utils::make_cast(TypedExpr::lit(Lit::Int(0)), target)
+                ccl_utils::make_cast(TypedExpr::lit(Lit::int(0)), target)
                     .with_ty(Type::Base(BaseType::Int)),
             ))
         };
@@ -9161,7 +9333,7 @@ mod tests {
         let refinement = Refinement::born(Rc::new(TypedExpr::lit(Lit::Bool(true))));
         let refine = |t: Type| Type::refined_one(t, refinement.clone());
         let int = Type::Base(BaseType::Int);
-        let mut_var = Type::mutable(Type::Txn, int.clone());
+        let mut_var = Type::mutable(Type::default_txn_for_tests(), int.clone());
         let channel = Type::feed(Type::UIntRange(3), int.clone());
 
         assert_eq!(refine(mut_var.clone()).mut_value_type(), Some(&int));
@@ -9174,7 +9346,10 @@ mod tests {
         // The two kinds are not interchangeable: a channel reads as its whole
         // collection, a mutable variable as one value, so neither accessor answers for the other.
         assert_eq!(channel.mut_value_type(), None);
-        assert_eq!(Type::mutable(Type::Txn, int.clone()).as_feed(), None);
+        assert_eq!(
+            Type::mutable(Type::default_txn_for_tests(), int.clone()).as_feed(),
+            None
+        );
 
         // A refined *non*-place type peels to a non-place type, which is the case every
         // caller of these accessors actually hits (`x = 0; x += 1`).
@@ -9196,14 +9371,25 @@ mod tests {
         assert_eq!(wrapped.peel_refinements(), &inner);
     }
 
-    /// The transaction-commit domain renders by its bare name (mirrors the
-    /// prototype's `CommitTime` Display), including as a function domain.
+    /// The default realm's commit domain renders by its bare name, including as a function
+    /// domain, and another realm's names the realm.
     #[test]
     fn txn_type_display() {
-        assert_eq!(Type::Txn.to_string(), "Txn");
+        let txn = Type::default_txn_for_tests();
+        assert_eq!(txn.to_string(), "Txn");
         assert_eq!(
-            Type::fun(Type::Txn, Type::Base(BaseType::Int)).to_string(),
+            Type::fun(txn, Type::Base(BaseType::Int)).to_string(),
             "(Txn ⇒ Int)"
+        );
+        let inventory = crate::ccl::nominal::NominalDecl::declared(
+            "Inventory".into(),
+            Vec::new(),
+            chl_parser::ast::Span::new(chl_parser::FileId::ROOT, 0, 0),
+            false,
+        );
+        assert_eq!(
+            Type::txn(Type::Nominal(inventory, Vec::new())).to_string(),
+            "Txn(Inventory)"
         );
     }
 

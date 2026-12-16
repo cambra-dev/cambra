@@ -763,16 +763,28 @@ impl FreshenCache {
     /// `item` with each of the copied definition's own binders it names under this copy's name
     /// for it ([`Self::instance_renames`]).
     fn renamed_capability(&mut self, item: &Capability) -> Capability {
-        let names: Vec<crate::ccl::Name> = match item {
-            Capability::Requires(r) => r.requirement().terms.clone(),
-            Capability::Causes(e) => e.variable().cloned().into_iter().collect(),
-            Capability::Param(_) | Capability::Every(_) => Vec::new(),
-        };
+        let names = item.mentioned_names();
         let renames = self.instance_renames(names);
         if renames.is_empty() {
             return item.clone();
         }
         item.renamed(&|n| renames.get(n).cloned().unwrap_or_else(|| n.clone()))
+    }
+
+    /// `key` with the copied definition's own binder it names under this copy's name for it
+    /// ([`Self::instance_renames`]).
+    fn renamed_key(
+        &mut self,
+        key: &crate::ccl::place::EvaluatedKey,
+    ) -> crate::ccl::place::EvaluatedKey {
+        use crate::ccl::place::EvaluatedKey;
+        match key {
+            EvaluatedKey::Value(name) => {
+                let renames = self.instance_renames([name.clone()]);
+                EvaluatedKey::Value(renames.get(name).cloned().unwrap_or_else(|| name.clone()))
+            }
+            other => other.clone(),
+        }
     }
 
     /// Name afresh each of `names` that is the copied definition's own binder
@@ -884,7 +896,7 @@ fn freshen_requirement(
     cache: &mut FreshenCache,
 ) -> crate::ccl::capabilities::Requirement {
     if r.ordering().is_none() {
-        return r.map_trait_types(|t| freshen_above(solver, lim, t, target, cache));
+        return r.map_types(|t| freshen_above(solver, lim, t, target, cache));
     }
     freshen_handle(solver, lim, r, target, cache)
 }
@@ -910,11 +922,7 @@ fn copy_ordering(
         Repr::Var(v) => Capabilities::var(freshen_handle(solver, lim, v, target, cache)),
         _ => order.capabilities.clone(),
     };
-    let assumptions = order
-        .assumptions(solver)
-        .iter()
-        .map(|r| Rc::new(r.map_types(|t| freshen_above(solver, lim, t, target, cache))))
-        .collect();
+    let assumptions = order.assumptions(solver).to_vec();
     let (node, source) = cache
         .use_at
         .map_or((order.node, order.source), |at| (at, at));
@@ -982,8 +990,8 @@ fn freshen_capabilities(
     }
 }
 
-/// A known capability set's copy: its requirements and raised types freshened, as a copied
-/// variable's own capabilities are ([`Copied`]).
+/// A known capability set's copy: every type it holds freshened, as a copied variable's own
+/// capabilities are ([`Copied`]).
 fn freshen_capability_set(
     solver: &mut Solver,
     lim: Level,
@@ -1005,7 +1013,31 @@ fn freshen_capability_set(
                 let ty = freshen_above(solver, lim, &raised.ty, target, cache);
                 crate::ccl::capabilities::Effect::Raise(raised.instantiated(ty, cache.use_at))
             }
-            e => e.clone(),
+            e => e.map_types(&mut |ty| freshen_above(solver, lim, ty, target, cache)),
+        })
+        .collect();
+    copy.tops = set
+        .tops
+        .iter()
+        .map(|top| crate::ccl::capabilities::Every {
+            except: top
+                .except
+                .iter()
+                .map(|item| item.map_types(&mut |ty| freshen_above(solver, lim, ty, target, cache)))
+                .collect(),
+            ..top.clone()
+        })
+        .collect();
+    copy.params = set
+        .params
+        .iter()
+        .map(|param| crate::ccl::capabilities::ClauseParam {
+            except: param
+                .except
+                .iter()
+                .map(|item| item.map_types(&mut |ty| freshen_above(solver, lim, ty, target, cache)))
+                .collect(),
+            ..param.clone()
         })
         .collect();
     copy.vars = set
@@ -1077,12 +1109,41 @@ fn freshen_filter(
         .discharges
         .into_iter()
         .map(|r| {
+            let r = freshen_requirement(solver, lim, &r, target, cache);
             let Capability::Requires(r) = cache.renamed_capability(&Capability::Requires(r)) else {
                 unreachable!("renaming a discharged requirement keeps it a requirement")
             };
             r
         })
         .collect();
+    // A function body's keys, restated at the function's parameters, name the binders of the
+    // body the copy renames: the copy's capabilities name the copy's.
+    if let Some(crate::ccl::capabilities::KeyTransport::Parameters(keys)) = filter.keys.as_deref() {
+        let keys = keys
+            .iter()
+            .map(|(from, to)| {
+                (
+                    cache.renamed_key(from),
+                    to.as_ref().map(|to| cache.renamed_key(to)),
+                )
+            })
+            .collect();
+        filter.keys = Some(Rc::new(crate::ccl::capabilities::KeyTransport::Parameters(
+            keys,
+        )));
+    }
+    // A constraint's substitutions name the copied definition's binders, in their keys and in
+    // the actual arguments they discharge to: the copy's edge names the copy's.
+    if let Some(crate::ccl::capabilities::KeyTransport::Edge { source, holder }) =
+        filter.keys.as_deref()
+    {
+        let source = freshen_subst_payloads(solver, lim, source, target, cache);
+        let holder = freshen_subst_payloads(solver, lim, holder, target, cache);
+        filter.keys = Some(Rc::new(crate::ccl::capabilities::KeyTransport::Edge {
+            source,
+            holder,
+        }));
+    }
     filter
 }
 
@@ -1120,7 +1181,10 @@ fn freshen_filter_item(
                 .collect();
             Capability::Param(param)
         }
-        item => cache.renamed_capability(&item),
+        item => {
+            let item = item.map_types(&mut |ty| freshen_above(solver, lim, ty, target, cache));
+            cache.renamed_capability(&item)
+        }
     }
 }
 
@@ -1170,8 +1234,8 @@ impl Copied for Capabilities {
                         },
                     );
                 }
-                Capability::Requires(r) if r.ordering().is_some() => {
-                    if cache.orderings_building.contains(&r.held_key()) {
+                Capability::Requires(r) => {
+                    if r.ordering().is_some() && cache.orderings_building.contains(&r.held_key()) {
                         cache.waiting_orderings.push(WaitingOrdering {
                             on: r.held_key(),
                             copy: Rc::clone(copy),
@@ -1180,16 +1244,17 @@ impl Copied for Capabilities {
                         continue;
                     }
                     let requirement = freshen_requirement(solver, lim, r, target, cache);
+                    let item = cache.renamed_capability(&Capability::Requires(requirement));
                     copy.record(
                         solver,
-                        crate::ccl::capabilities::LocatedCapability {
-                            item: Capability::Requires(requirement),
-                            ..capability
-                        },
+                        crate::ccl::capabilities::LocatedCapability { item, ..capability },
                     );
                 }
                 _ => {
-                    let item = cache.renamed_capability(&capability.item);
+                    let item = capability
+                        .item
+                        .map_types(&mut |ty| freshen_above(solver, lim, ty, target, cache));
+                    let item = cache.renamed_capability(&item);
                     copy.record(
                         solver,
                         crate::ccl::capabilities::LocatedCapability { item, ..capability },
@@ -1223,11 +1288,38 @@ impl Copied for Capabilities {
             {
                 *used_at = None;
             }
+            // The bound states the definition's own binders in its keys, which the copy names
+            // afresh.
+            upper.set = upper
+                .set
+                .map_types(&mut |ty| freshen_above(solver, lim, ty, target, cache));
             upper.set.requires = upper
                 .set
                 .requires
                 .into_iter()
-                .map(|r| freshen_requirement(solver, lim, &r, target, cache))
+                .map(|r| {
+                    let r = if r.ordering().is_some() {
+                        freshen_requirement(solver, lim, &r, target, cache)
+                    } else {
+                        r
+                    };
+                    match cache.renamed_capability(&Capability::Requires(r)) {
+                        Capability::Requires(r) => r,
+                        _ => unreachable!("renaming a requirement keeps it a requirement"),
+                    }
+                })
+                .collect();
+            upper.set.causes = std::mem::take(&mut upper.set.causes)
+                .into_iter()
+                .map(|e| match cache.renamed_capability(&Capability::Causes(e)) {
+                    Capability::Causes(e) => e,
+                    _ => unreachable!("renaming an effect keeps it an effect"),
+                })
+                .collect();
+            upper.forbidden = upper
+                .forbidden
+                .iter()
+                .map(|e| e.map_types(&mut |ty| freshen_above(solver, lim, ty, target, cache)))
                 .collect();
             for param in std::mem::take(&mut upper.set.params) {
                 if !param.except.is_empty() {
@@ -1767,7 +1859,7 @@ pub fn freshen_above(
         | Type::UIntRange(_)
         | Type::DataSource(_)
         | Type::Undetermined(_)
-        | Type::Txn
+        | Type::Txn(_)
         | Type::Hole
         | Type::SharedHole(_) => ty.clone(),
         Type::FamilyApp(app) if app.param.generalized => {
@@ -2884,6 +2976,74 @@ mod tests {
     use crate::ccl::{BaseType, InferVar};
 
     #[test]
+    fn freshening_reference_footprints_shares_the_address_type() {
+        use crate::ccl::capabilities::{Capability, Effect, LocatedCapability, Requirement};
+        use crate::ccl::place::Footprint;
+        let solver = &mut Solver::new();
+        let addresses = Type::Infer(InferVar::fresh(solver, 5));
+        let region = Footprint::reference(addresses.clone(), None);
+        let caps = CapabilityVar::fresh(solver, 5, &Telescope::empty());
+        for item in [
+            Capability::Requires(Requirement::read_cell_region(region.clone())),
+            Capability::Causes(Effect::WriteCell(region)),
+        ] {
+            caps.record(solver, LocatedCapability { item, at: None });
+        }
+        let mut cache = FreshenCache::new();
+        let fresh = freshen_above(solver, 0, &addresses, FreshenLevel::At(1), &mut cache);
+        assert_ne!(fresh, addresses);
+        let copy = freshen_handle(solver, 0, &caps, FreshenLevel::At(1), &mut cache);
+        let region = Footprint::reference(fresh.clone(), None);
+        let set = copy.resolved_set(solver);
+        assert_eq!(
+            set.requires,
+            [Requirement::read_cell_region(region.clone())].into()
+        );
+        assert_eq!(set.causes, [Effect::WriteCell(region)].into());
+        let concrete = crate::ccl::place::address_type(
+            &crate::ccl::Label::new("site"),
+            Type::Base(BaseType::Unit),
+        );
+        crate::ccl::infer::solver::constrain_subtype(
+            solver,
+            &concrete,
+            &fresh,
+            &mut crate::ccl::infer::solver::ConstrainCache::new(),
+        )
+        .unwrap();
+        let resolved = copy.resolved_set(solver).with_types_resolved(solver);
+        let expected = Footprint::reference(concrete, None);
+        assert_eq!(
+            resolved.requires,
+            [Requirement::read_cell_region(expected.clone())].into()
+        );
+        assert_eq!(resolved.causes, [Effect::WriteCell(expected)].into());
+    }
+
+    #[test]
+    fn freshening_a_transaction_requirement_shares_its_realm_with_the_type() {
+        use crate::ccl::capabilities::{Capability, LocatedCapability, Requirement};
+        let solver = &mut Solver::new();
+        let realm = Type::Infer(InferVar::fresh(solver, 5));
+        let caps = CapabilityVar::fresh(solver, 5, &Telescope::empty());
+        caps.record(
+            solver,
+            LocatedCapability {
+                item: Capability::Requires(Requirement::transaction_in(&realm)),
+                at: None,
+            },
+        );
+        let mut cache = FreshenCache::new();
+        let fresh = freshen_above(solver, 0, &realm, FreshenLevel::At(1), &mut cache);
+        let copy = freshen_handle(solver, 0, &caps, FreshenLevel::At(1), &mut cache);
+        assert_ne!(fresh, realm);
+        assert_eq!(
+            copy.resolved_set(solver).requires,
+            [Requirement::transaction_in(&fresh)].into()
+        );
+    }
+
+    #[test]
     fn freshening_mints_a_distinct_kind_var_per_instantiation() {
         let solver = &mut Solver::new();
         // A generalized function's kind must be decided per use. Freshening
@@ -3056,7 +3216,7 @@ mod tests {
                 .into_iter()
                 .collect(),
                 except: [Capability::Every(Every {
-                    except: [Capability::Causes(Effect::Write(place.clone()))]
+                    except: [Capability::Causes(Effect::Write(place.clone().into()))]
                         .into_iter()
                         .collect(),
                     ..Every::of_direction(true)
@@ -3082,7 +3242,7 @@ mod tests {
         };
         assert!(
             top.except
-                .contains(&Capability::Causes(Effect::Write(renamed.clone())))
+                .contains(&Capability::Causes(Effect::Write(renamed.clone().into())))
         );
         let Some(Capability::Causes(Effect::Raise(raised))) = copied.stated.first() else {
             panic!("a stated exception")

@@ -15,6 +15,7 @@ mod producer_releases;
 mod scalar_expr;
 pub mod sinks;
 mod stdio;
+mod store_change;
 mod stream_buffer;
 mod subscribe_context;
 // Test-only surface: `test_sink()` exists for tests to observe a program through, so it is
@@ -50,7 +51,7 @@ use std::sync::{Arc, Weak};
 // Consumer Protocol
 // ============================================================================
 
-/// Receives decided regions from a producer and passes each toward its dispatcher entries.
+/// Passes regions whose values or completion may have changed toward dispatcher entries.
 /// Regions carry no tile data. See `src/interpreter/design-operators.md`,
 /// "The notification contract".
 ///
@@ -60,6 +61,11 @@ use std::sync::{Arc, Weak};
 /// is not walked. A delivery that reaches a reader the walk of its pipeline did not reach fails
 /// the run (`src/interpreter/design-dispatcher.md`, "Running a compiled program").
 pub trait Consumer: Send + Sync {
+    /// The writer whose attempt decisions this direct store subscription reads, if any.
+    fn attempt_writer(&self) -> Option<usize> {
+        None
+    }
+
     /// The transaction store key whose closure completes this direct subscription of the store,
     /// if any.
     fn completion_key(&self) -> Option<&Value> {

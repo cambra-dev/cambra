@@ -128,6 +128,10 @@ impl Scripted {
 }
 
 impl TileProducer for Scripted {
+    fn morsels(&self, guard: &TileGuard, _rows: usize) -> Vec<TileGuard> {
+        self.cut.clone().unwrap_or_else(|| vec![guard.clone()])
+    }
+
     impl_producer_base!();
 
     fn get_impl(&self, _guard: TileGuard) -> Tile {
@@ -161,10 +165,6 @@ impl Breaker for Scripted {
 impl BreakingProducer for Scripted {
     fn complete(&self) -> TileGuard {
         self.held.clone()
-    }
-
-    fn morsels(&self, guard: &TileGuard, _rows: usize) -> Vec<TileGuard> {
-        self.cut.clone().unwrap_or_else(|| vec![guard.clone()])
     }
 }
 
@@ -228,14 +228,13 @@ fn an_aggregate_folds_what_the_memo_below_it_pushed() {
     let Tile::Aggregation { accumulator, .. } = sum.get(sum_tiling().universal_guard()) else {
         panic!("an aggregation")
     };
-    assert_eq!(*accumulator, Tile::Scalar(ColumnValue::Ints(vec![total])));
+    assert_eq!(*accumulator, Tile::Scalar(ColumnValue::ints(vec![total])));
 }
 
 /// A breaker whose consumer released part of its state pushes only what is left.
 #[test]
 fn a_partly_released_breaker_pushes_only_what_is_left() {
     let memo = memo_over_rows(0..6, &[1]);
-    memo.begin_run();
     memo.consume_impl(InputId::ONLY, ints().universal_guard());
     memo.release(keys_between(2, 3));
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
@@ -374,56 +373,6 @@ fn a_reader_takes_nothing_before_the_pipeline_it_follows_is_quiescent() {
     assert_eq!(consumed_by(&events, 2), vec![low]);
 }
 
-/// Two loops in one dispatcher hold and release their step pipelines independently while the
-/// bodies' pushes settle. Releasing one loop does not release the other's step.
-#[test]
-fn loop_steps_are_held_independently_in_one_dispatcher() {
-    let mut dispatcher = Dispatcher::new(vec![vec![], vec![], vec![0], vec![1]], 1);
-    let [first, second] = [2, 3].map(|step| dispatcher.add_hold_group([PipelineId(step)]));
-    for (step, body) in [(2, 0), (3, 1)] {
-        dispatcher.order(PipelineId(step));
-        dispatcher.follow(PipelineId(step), PipelineId(body));
-        dispatcher.notify(PipelineId(body), &keys_between(0, 0));
-        dispatcher.queue_for(PipelineId(step), &keys_between(0, 0));
-    }
-    for group in [first, second] {
-        dispatcher.hold_followers(group);
-    }
-    for body in [0, 1] {
-        let Next::Package(package) = dispatcher.try_claim(Some(PipelineId(body))) else {
-            panic!("each loop's body is claimable while its step is held");
-        };
-        assert_eq!(package.pipeline, PipelineId(body));
-        dispatcher.acknowledge(package);
-    }
-    assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
-
-    assert!(dispatcher.release_followers_if(second, dispatcher.followers_hold(second)));
-    let Next::Package(package) = dispatcher.try_claim(Some(PipelineId(2))) else {
-        panic!("the second loop's step is released");
-    };
-    assert_eq!(package.pipeline, PipelineId(3));
-    dispatcher.acknowledge(package);
-    assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
-
-    assert!(dispatcher.release_followers_if(first, dispatcher.followers_hold(first)));
-    let Next::Package(package) = dispatcher.try_claim(None) else {
-        panic!("the first loop's step is released");
-    };
-    assert_eq!(package.pipeline, PipelineId(2));
-    dispatcher.acknowledge(package);
-    for body in [0, 1] {
-        dispatcher.close(PipelineId(body));
-    }
-    loop {
-        match dispatcher.try_claim(None) {
-            Next::Finish { pipeline, .. } => dispatcher.finish(dispatcher.pushes(pipeline)),
-            Next::Done => break,
-            _ => panic!("both loops have consumed their bodies and steps"),
-        }
-    }
-}
-
 /// The driver consumes the lowest pipeline's package first and finishes only when nothing is
 /// queued, which pins the order across two chains: pipeline 0's push lands as it consumes, and
 /// pipeline 2 consumes it before any pipeline finishes.
@@ -476,7 +425,6 @@ fn finish_with_a_package_queued_panics() {
         Arc::new(Scripted::holding(ints().universal_guard())),
     ];
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
-    breakers[0].begin_run();
     breakers[0].consume_impl(InputId::ONLY, ints().universal_guard());
     dispatcher.close(PipelineId(0));
     finish_pipeline(&dispatcher, &breakers, PipelineId(0));
@@ -524,7 +472,6 @@ fn a_source_pipeline_finishes_after_its_input_released_what_was_queued() {
     let Next::Package(package) = dispatcher.try_claim(None) else {
         panic!("a started source hands out its package")
     };
-    memo.begin_run();
     memo.consume_impl(InputId::ONLY, keys_between(0, 3));
     dispatcher.acknowledge(package);
     finish_pipeline(&dispatcher, &[memo], PipelineId(0));
@@ -629,9 +576,9 @@ fn a_package_of_another_tiling_is_refused() {
 }
 
 #[test]
-#[should_panic(expected = "cycle")]
-fn pipelines_that_read_each_other_are_refused() {
-    Dispatcher::new(vec![vec![1], vec![0]], UNBOUNDED);
+fn a_feedback_edge_does_not_make_work_ready_on_its_own() {
+    let dispatcher = Dispatcher::new(vec![vec![1], vec![0]], UNBOUNDED);
+    assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -797,8 +744,8 @@ fn an_aggregate_over_a_memo_becomes_terminal_at_every_morsel_size() {
         else {
             panic!("an aggregation")
         };
-        let total = SPARSE.iter().copied().map(value).sum();
-        assert_eq!(*accumulator, Tile::Scalar(ColumnValue::Ints(vec![total])));
+        let total: i64 = SPARSE.iter().copied().map(value).sum();
+        assert_eq!(*accumulator, Tile::Scalar(ColumnValue::ints(vec![total])));
         assert_eq!(terminal, vec![true], "at morsels of {rows}");
     }
 }
@@ -810,7 +757,7 @@ fn an_extraction_over_a_memo_extracts_at_every_morsel_size() {
         let (_, _, extract, _) = run_chain(Top::Final, rows);
         assert_eq!(
             extract.get(int().universal_guard()),
-            Tile::Scalar(ColumnValue::Ints(vec![value(11)])),
+            Tile::Scalar(ColumnValue::ints(vec![value(11)])),
             "at morsels of {rows}"
         );
     }
@@ -862,7 +809,6 @@ fn a_source_over_a_range_starts_with_morsels_of_rows_positions() {
 #[test]
 fn a_memos_morsels_partition_its_final_guard_and_leave_out_released_keys() {
     let memo = MemoProducer::over(Box::new(Input::over(&source(SPARSE))), &ints());
-    memo.begin_run();
     memo.consume_impl(InputId::ONLY, ints().universal_guard());
     memo.release(keys_between(3, 3));
     memo.release(keys_between(8, 8));
@@ -892,7 +838,6 @@ fn a_memos_morsels_partition_its_final_guard_and_leave_out_released_keys() {
 #[test]
 fn a_partly_released_source_pushes_morsels_over_what_is_left() {
     let memo = memo_over_rows(0..6, &[1]);
-    memo.begin_run();
     memo.consume_impl(InputId::ONLY, ints().universal_guard());
     memo.release(keys_between(2, 3));
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 2);
@@ -909,7 +854,6 @@ fn a_partly_released_source_pushes_morsels_over_what_is_left() {
 #[test]
 fn a_breaker_of_one_value_pushes_one_morsel() {
     let sum = aggregate_over(Box::new(Input::over(&source(SPARSE))), &sum_tiling(), &[1]);
-    sum.begin_run();
     sum.consume_impl(InputId::ONLY, ints().universal_guard());
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| sum.finish(InputId::ONLY, pushes));
@@ -938,7 +882,6 @@ fn random_morsel_sizes_partition_and_answer_the_same() {
         let trace = format!("seed {seed}: keys {keys:?}, released {released:?}, rows {rows}");
 
         let memo = MemoProducer::over(Box::new(Input::over(&source_rows(&keys))), &ints());
-        memo.begin_run();
         memo.consume_impl(InputId::ONLY, ints().universal_guard());
         for key in &released {
             memo.release(keys_between(*key, *key));
@@ -996,24 +939,6 @@ fn a_region_consumed_twice_is_refused() {
     });
 }
 
-/// The pipelines of one breaker push into one record of what it pushed: a region one of them
-/// pushed, the other pushing again would consume twice, which a debug build refuses.
-#[test]
-#[cfg(debug_assertions)]
-#[should_panic(expected = "the reader of pipeline 1 consumes each region once")]
-fn the_pipelines_of_one_breaker_share_what_it_pushed() {
-    let all = ints().universal_guard();
-    let mut dispatcher = Dispatcher::new(vec![vec![], vec![], vec![0, 1]], UNBOUNDED);
-    dispatcher.share_pushes(&[PipelineId(0), PipelineId(1)]);
-    // Both sources closed, so each may finish.
-    dispatcher.close(PipelineId(1));
-    for pipeline in [PipelineId(0), PipelineId(1)] {
-        dispatcher.finish_by_hand(pipeline, |pushes| {
-            pushes.push(&all, |guard, _| vec![guard.clone()]);
-        });
-    }
-}
-
 /// A breaker's final guard pushed twice pushes it once: the second push is of what the breaker
 /// decided since, which is nothing.
 #[test]
@@ -1037,7 +962,6 @@ fn a_final_guard_pushed_twice_is_pushed_once() {
 #[test]
 fn a_guard_naming_part_of_what_is_held_is_cut_at_the_keys_it_names() {
     let memo = MemoProducer::over(Box::new(Input::over(&source(0..8))), &ints());
-    memo.begin_run();
     memo.consume_impl(InputId::ONLY, ints().universal_guard());
     let guard = keys_between(3, 6);
     let morsels = memo.morsels(&guard, 2);
@@ -1273,6 +1197,39 @@ fn a_notified_guard_of_no_positions_is_one_package() {
     assert_eq!(drain(&dispatcher, 0), vec![ints().universal_guard()]);
 }
 
+/// A complete source pipeline stays open until its feed closes.
+#[test]
+fn a_complete_source_waits_for_its_feed_to_close() {
+    let source = PipelineId(0);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![]], UNBOUNDED);
+    let breakers = [breaker_with_readers(
+        Scripted::holding(ints().universal_guard()),
+        &[],
+    )];
+    dispatcher.notify(source, &keys_between(0, 0));
+    let package = dispatcher
+        .claim_of(source)
+        .expect("the first delivery is queued");
+    hand_over(&dispatcher, &breakers, package);
+    assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
+    assert!(matches!(
+        dispatcher.try_notify(source, &keys_between(1, 1)),
+        Admission::Queued
+    ));
+    assert_eq!(drain(&dispatcher, source.0), vec![keys_between(1, 1)]);
+    assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
+    dispatcher.close(source);
+    let Next::Finish { pipeline } = dispatcher.try_claim(None) else {
+        panic!("the closed source can finish");
+    };
+    assert_eq!(pipeline, source);
+    dispatcher.finish(dispatcher.pushes(source));
+    assert!(
+        matches!(dispatcher.try_claim(None), Next::Wait(_)),
+        "only the other source remains open"
+    );
+}
+
 /// A closed source takes no more of its input.
 #[test]
 #[should_panic(expected = "pipeline 0 is queued nothing once it is closed")]
@@ -1401,7 +1358,7 @@ fn an_aggregate_pushes_its_value_once_it_is_final() {
     let total: i64 = (0..6).map(value).sum();
     assert_eq!(
         extract.get(scalar.universal_guard()),
-        Tile::Scalar(ColumnValue::Ints(vec![total]))
+        Tile::Scalar(ColumnValue::ints(vec![total]))
     );
 }
 
@@ -1650,129 +1607,6 @@ impl Consumer for Through {
     }
 }
 
-#[test]
-fn an_appended_graph_keeps_queued_work_and_follows_its_own_dependencies() {
-    let guard = keys_between(3, 3);
-    // The original source stays open, so it cannot finish before the appended graph does.
-    let mut dispatcher = Dispatcher::new(vec![vec![]], UNBOUNDED);
-
-    let mut body = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
-    body.order(PipelineId(0));
-    body.follow(PipelineId(1), PipelineId(0));
-    body.notify(PipelineId(0), &guard);
-    body.queue_for(PipelineId(1), &guard);
-    body.close(PipelineId(0));
-    assert_eq!(dispatcher.append_graph(body), 1);
-
-    let Next::Package(source) = dispatcher.try_claim(None) else {
-        panic!("the appended source retains its queued package")
-    };
-    assert_eq!(source.pipeline, PipelineId(1));
-    assert_eq!(source.guard, guard);
-    assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
-    dispatcher.acknowledge(source);
-    let Next::Finish { pipeline, .. } = dispatcher.try_claim(None) else {
-        panic!("the closed body owes its final publication before the follower runs")
-    };
-    assert_eq!(pipeline, PipelineId(1));
-    dispatcher.finish(dispatcher.pushes(pipeline));
-
-    let Next::Package(reader) = dispatcher.try_claim(None) else {
-        panic!("the appended reader follows the appended source")
-    };
-    assert_eq!(reader.pipeline, PipelineId(2));
-    assert_eq!(reader.guard, guard);
-    dispatcher.acknowledge(reader);
-
-    let Next::Finish { pipeline, .. } = dispatcher.try_claim(None) else {
-        panic!("the follower finishes after consuming its package")
-    };
-    assert_eq!(pipeline, PipelineId(2));
-    dispatcher.finish(dispatcher.pushes(pipeline));
-    assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
-    dispatcher.close(PipelineId(0));
-    let Next::Finish { pipeline, .. } = dispatcher.try_claim(None) else {
-        panic!("the original source finishes once it is closed")
-    };
-    assert_eq!(pipeline, PipelineId(0));
-    dispatcher.finish(dispatcher.pushes(pipeline));
-    assert!(matches!(dispatcher.try_claim(None), Next::Done));
-}
-
-#[test]
-fn appended_shared_pushes_are_deduplicated_without_reusing_the_original_graphs_record() {
-    let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
-    let mut body = Dispatcher::new(vec![vec![], vec![], vec![0, 1]], UNBOUNDED);
-    body.share_pushes(&[PipelineId(0), PipelineId(1)]);
-    assert_eq!(dispatcher.append_graph(body), 2);
-
-    for (pipeline, reader) in [(0, 1), (2, 4), (3, 4)] {
-        let mut breaker = Scripted::holding(ints().universal_guard());
-        push_to(&mut breaker, &[reader]);
-        let mut pushes = dispatcher.pushes(PipelineId(pipeline));
-        pushes.push_final(&breaker);
-        dispatcher.land(pushes);
-    }
-    for expected in [1, 4] {
-        let Next::Package(package) = dispatcher.try_claim(None) else {
-            panic!("each graph's reader receives one retained-output package")
-        };
-        assert_eq!(package.pipeline, PipelineId(expected));
-        assert_eq!(package.guard, ints().universal_guard());
-        dispatcher.acknowledge(package);
-    }
-    assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
-}
-
-#[test]
-fn an_added_step_pipeline_waits_for_its_body() {
-    // The original source stays open, so it cannot finish before the step does.
-    let mut dispatcher = Dispatcher::new(vec![vec![], vec![]], UNBOUNDED);
-    let step = dispatcher.add_pipeline(vec![PipelineId(1)]);
-    assert_eq!(step, PipelineId(2));
-    dispatcher.order(step);
-    dispatcher.follow(step, PipelineId(1));
-    let guard = keys_between(0, 0);
-    dispatcher.notify(PipelineId(1), &guard);
-    dispatcher.queue_for(step, &guard);
-    dispatcher.close(PipelineId(1));
-
-    let Next::Package(body) = dispatcher.try_claim(None) else {
-        panic!("the body runs before the step, which follows it")
-    };
-    assert_eq!(body.pipeline, PipelineId(1));
-    assert!(
-        dispatcher.claim_of(step).is_none(),
-        "the step waits while its body has a package in flight"
-    );
-    dispatcher.acknowledge(body);
-    let Next::Finish { pipeline, .. } = dispatcher.try_claim(None) else {
-        panic!("the closed body owes its final publication before the follower runs")
-    };
-    assert_eq!(pipeline, PipelineId(1));
-    dispatcher.finish(dispatcher.pushes(pipeline));
-
-    let Next::Package(package) = dispatcher.try_claim(None) else {
-        panic!("the step becomes claimable once its body is quiescent")
-    };
-    assert_eq!(package.pipeline, step);
-    assert_eq!(package.guard, guard);
-    dispatcher.acknowledge(package);
-    let Next::Finish { pipeline, .. } = dispatcher.try_claim(None) else {
-        panic!("the follower finishes after consuming its package")
-    };
-    assert_eq!(pipeline, PipelineId(2));
-    dispatcher.finish(dispatcher.pushes(pipeline));
-    assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
-    dispatcher.close(PipelineId(0));
-    let Next::Finish { pipeline, .. } = dispatcher.try_claim(None) else {
-        panic!("the original source remains in the shared finish count")
-    };
-    assert_eq!(pipeline, PipelineId(0));
-    dispatcher.finish(dispatcher.pushes(pipeline));
-    assert!(matches!(dispatcher.try_claim(None), Next::Done));
-}
-
 /// A consumer that passes a push on only for a delivery ([`Landing::is_delivery`]), so a route
 /// walk through it reaches nothing: deliberately inconsistent, as a consumer is whose `notify`
 /// takes a path for a delivery that it does not take for a walk.
@@ -1846,27 +1680,4 @@ fn a_push_along_a_route_its_planner_did_not_walk_fails_the_run() {
         Box::new(HiddenFromWalks(forwarding_consumer_keeping_keys(&shared))),
         keys_between(0, 1),
     );
-}
-
-/// The check reads a graph's walks at the ids the graph keeps once appended: a body planned with
-/// pipeline 1 not reached by the walk of pipeline 0, appended after one pipeline, fails a push of
-/// global pipeline 1 into global pipeline 2.
-#[test]
-#[should_panic(
-    expected = "a push of pipeline 1 reaches pipeline 2 along a path its planner's route walk did \
-                not take"
-)]
-fn an_appended_graph_checks_pushes_against_its_walks() {
-    let mut body = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
-    body.plan_route(PipelineId(1), PipelineId(0), false);
-    let mut dispatcher = Dispatcher::new(vec![vec![]], UNBOUNDED);
-    assert_eq!(dispatcher.append_graph(body), 1);
-    let entry = crate::interpreter::dispatcher::Entry::new(PipelineId(2), ints());
-    let mut scripted = Scripted::holding(keys_between(0, 1));
-    scripted
-        .base_mut()
-        .pushing_to(Arc::new(Boxed(Box::new(entry))));
-    dispatcher.finish_by_hand(PipelineId(1), |pushes| {
-        scripted.finish(InputId::ONLY, pushes)
-    });
 }

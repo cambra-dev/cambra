@@ -60,7 +60,7 @@ fn spell(qualifier: &[Spanned<SmolStr>], name: &str) -> String {
 
 /// Whether a `::` path names a method rather than a module member: a capitalized
 /// qualifier segment is the type the method belongs to (`docs/chl-spec.md`, "6.8
-/// Nominal types and methods \[Decided\]").
+/// Nominal types and methods").
 fn names_a_method(qualifier: &[Spanned<SmolStr>]) -> bool {
     qualifier.iter().any(|segment| is_type_name(&segment.node))
 }
@@ -448,10 +448,7 @@ impl Refusals {
                     self.target(target);
                 }
             }
-            AssignTarget::Subscript { target, index } => {
-                self.expr(target);
-                self.expr(index);
-            }
+            AssignTarget::Projected(path) => self.expr(path),
             AssignTarget::Qualified(q) => {
                 let spelled = spell(&q.qualifier, &q.name.node);
                 if names_a_method(&q.qualifier) {
@@ -640,13 +637,13 @@ impl Refusals {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{LoweringContext, lower_stmts, test_helpers::parse_module};
+    use super::super::test_helpers::{lower_stmts, parse_module, std_context};
     use indoc::indoc;
 
     /// Each refusal of `src`, as the source text its span covers and its
     /// message.
     fn refusals(src: &str) -> Vec<(String, String)> {
-        let result = lower_stmts(&parse_module(src), &mut LoweringContext::default());
+        let result = lower_stmts(&parse_module(src), &mut std_context());
         assert!(
             result.value.is_none(),
             "a module using module syntax lowers nothing"
@@ -710,7 +707,7 @@ mod tests {
             "pub events: Feed(Int)",
             "pub events: Feed(_)",
             "pub stock: Mut(Int) := 0",
-            "pub stock: Mut(Int, Txn) := 0",
+            "pub stock: Cell(Int) := 0",
         ] {
             let refused = refusals(source);
             assert_eq!(refused.len(), 1, "{source}: {refused:#?}");

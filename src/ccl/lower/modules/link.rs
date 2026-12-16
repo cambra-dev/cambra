@@ -322,7 +322,7 @@ fn fold(expr: &mut Expr) -> bool {
     }
     let negated = match &expr.node {
         TypedExprNode::UnaryOp(crate::ccl::UnaryOpKind::Neg, operand, _) => match operand.node {
-            TypedExprNode::Lit(Lit::Int(n)) => n.checked_neg().map(Lit::Int),
+            TypedExprNode::Lit(Lit::Int(ref n)) => Some(Lit::Int(-n)),
             _ => None,
         },
         TypedExprNode::UnaryOp(
@@ -459,7 +459,7 @@ fn copy_predicates(expr: &mut Expr, copies: &mut HashMap<PredicateId, (Rc<Expr>,
 }
 
 /// `chain`, a copy of the module that lowered in `scope` at `path`, with each top over a run's
-/// state, `WriteTxn(inv::*)`, holding the run its qualifier reaches in this copy: a run the
+/// state, `WriteCell(inv::*)`, holding the run its qualifier reaches in this copy: a run the
 /// module declares, at its path, or the run a Module-typed parameter takes, among `modules`. A
 /// parameter of the module being checked on its own takes none and stays abstract.
 pub(super) fn resolve_owners(
@@ -845,7 +845,7 @@ fn declared_option(
         .map(|ctor| (ctor.name.as_str(), ctor.params.len()))
         .collect();
     assert!(
-        option.params.len() == 1
+        option.params().len() == 1
             && ctors
                 == [
                     (crate::ccl::V_NONE.name(), 0),
@@ -1284,6 +1284,9 @@ impl<'a> ProgramLowering<'a> {
         }
         if module.segments() == [chl_parser::module_path::STD_ROOT] && lowered.errors.is_empty() {
             ctx.declare_std_traits();
+        }
+        if module.segments() == crate::ccl::nominal::REALM_MODULE && lowered.errors.is_empty() {
+            ctx.declare_std_realms();
         }
         let sinks = std::mem::take(&mut ctx.declared_sinks);
         let run_checks = std::mem::take(&mut ctx.run_type_checks);
@@ -1768,8 +1771,15 @@ impl<'a> ProgramLowering<'a> {
                 &lowered.interface.source_renames(&arguments.consts, &prefix),
             );
         }
-        let (sinks, refused) = match &place {
-            Some(place) if !self.checking => ctx.register_sinks(&declared, Some(place)),
+        // A run registers its own sinks, and every import of a module reaches its one shared
+        // import, which registers the module's sinks once for the program.
+        let owner = match (&place, &home) {
+            (Some(place), _) => Some(super::super::SinkOwner::Run(place)),
+            (None, Some(Home::Import(shared))) => Some(super::super::SinkOwner::Import(shared)),
+            (None, _) => None,
+        };
+        let (sinks, refused) = match owner {
+            Some(owner) if !self.checking => ctx.register_sinks(&declared, owner),
             _ => (Vec::new(), Vec::new()),
         };
         if let Some(home) = &home {
@@ -1847,6 +1857,9 @@ impl<'a> ProgramLowering<'a> {
                 });
             if let Some(subject) = sink.subject {
                 ctx.sink_subjects.insert(name.clone(), subject);
+            }
+            if sink.required {
+                ctx.required_definitions.insert(name.clone());
             }
             ctx.sink_reads.insert(sink.key, (name.clone(), sink.label));
         }

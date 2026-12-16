@@ -3,6 +3,8 @@
 //! enum, and projection keys.
 
 use smol_str::SmolStr;
+
+use crate::int::Int;
 use std::fmt;
 
 use crate::ccl::{AggregateKind, FieldKey, Label};
@@ -74,14 +76,31 @@ impl BaseType {
 /// an unrelated operator struct.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Lit {
-    /// An integer constant.
-    Int(i64),
+    /// An integer constant, of any size.
+    Int(Int),
     /// A string constant.
     String(SmolStr),
     /// A boolean constant.
     Bool(bool),
     /// The unit (null/None) constant.
     Unit,
+}
+
+impl Lit {
+    /// The integer constant `n`.
+    pub fn int(n: impl Into<Int>) -> Lit {
+        Lit::Int(n.into())
+    }
+
+    /// The base type every value of this literal's kind has.
+    pub fn base_type(&self) -> BaseType {
+        match self {
+            Lit::Int(_) => BaseType::Int,
+            Lit::String(_) => BaseType::String,
+            Lit::Bool(_) => BaseType::Bool,
+            Lit::Unit => BaseType::Unit,
+        }
+    }
 }
 
 /// Arithmetic sub-operations for [`BinOpKind::Arithmetic`].
@@ -708,13 +727,13 @@ pub enum Builtin {
     /// `LetRec`'s.
     GetPrevSeq,
 
-    /// `get_prev_txn : Tuple(Fun(Txn, {time: Txn, write: V}), Txn, V) → V` —
+    /// `get_prev_txn : ((I ⤇ {time: D, write: V}), D, V) → V` —
     /// the write carried by the latest commit in the history stream *strictly
     /// before* the given time, or the default if none.
     ///
     /// Applied as a tupled argument, same convention as [`Self::GetPrevSeq`]:
     /// `Apply(Tuple([history, time, default]), Builtin(GetPrevTxn))`. Its
-    /// polymorphic scheme `∀ν. ((Txn ⇒ {time: Txn, write: ν}), Txn, ν) ⇒ ν`
+    /// polymorphic scheme `∀ι τ ν. ((ι ⤇ {time: τ, write: ν}), τ, ν) ⇒ ν`
     /// lives in [`crate::ccl::infer::OperatorSchemes`].
     ///
     /// This is the **transaction-domain guard accessor** for a
@@ -730,15 +749,15 @@ pub enum Builtin {
     /// complex) consumes it, so its op-conversion arm is a deliberate error.
     GetPrevTxn,
 
-    /// `begin_<site> : 𝐼 ⇒ Txn` — the commit-time **oracle** for one `with
-    /// begin():` site: where the site's iteration `𝑟` lands in the global
-    /// commit order. Applied as `begin(r)` (`Apply(Var(r), Builtin(BeginTxn))`)
+    /// `begin_<site> : 𝐼 ⇒ 𝐷` — the commit-time **oracle** for one transaction site.
+    /// It places the site's iteration `𝑟` in its store's commit order, of domain `𝐷`.
+    /// Applied as `begin(r)` (`Apply(Var(r), Builtin(BeginTxn))`)
     /// inside a commit-record binding, it produces the transaction's commit time
     /// `t`, at which that writer's mutable variable snapshots are read (`balance(t)`).
     ///
     /// Minted by [`crate::ccl::transact_phase`] — one application per site,
     /// *after* inference, so it carries no scheme in
-    /// [`crate::ccl::infer::OperatorSchemes`]; its type `𝐼 ⇒ Txn` is
+    /// [`crate::ccl::infer::OperatorSchemes`]. Its type `𝐼 ⇒ 𝐷` is
     /// stamped on the node at emission and the post-phase CHECK-mode `typecheck`
     /// (which trusts a builtin's recorded type) validates it directly. Opaque
     /// and consumed by [`crate::ccl::planning::plan_loops`], which reads the
@@ -748,18 +767,20 @@ pub enum Builtin {
     /// arm is a deliberate error. A single shared builtin serves every site: the
     /// site identity recognition needs (the source stream + iteration domain)
     /// lives in the commit-record binding, not in the oracle.
-    BeginTxn,
+    BeginTxn {
+        /// The enclosing loop has a non-transactional accumulator.
+        ordered: bool,
+    },
 
-    /// `await_final : Mut(𝑉, Txn) ⇒ 𝑉` — the **terminal read** of a transactional
-    /// mutable variable: its final committed value, once the whole commit history is
+    /// `await_final : Mut(𝑉, 𝐷) ⇒ 𝑉` — the **terminal read** of a root
+    /// cell: its final committed value, once the whole commit history is
     /// complete. Applied to the mutable variable's *place* (`x ▷ await_final`), which is
     /// why its domain is a `Mut` and not a `𝑉`: `await_final` reduces the history rather than
     /// consuming one sampled value, so the operand is a place position like a
     /// borrowing argument or a write target (see
     /// `src/ccl/design/mutability.md`, "A mutable variable read is an explicit operation").
-    /// Its scheme `∀ν. Mut(ν, Txn) ⇒ ν` lives in
-    /// [`crate::ccl::infer::OperatorSchemes`] — the domain pins `Txn`, so awaiting
-    /// an induction accumulator is a type error and not a silent success.
+    /// Its scheme `∀τ ν. Mut(ν, τ) ⇒ ν` lives in
+    /// [`crate::ccl::infer::OperatorSchemes`]. Lowering requires a declared transactional place.
     ///
     /// This is the only surface term that waits for a `Txn` history's
     /// *completeness*, and the only read of one outside a `with begin():` block. It is a
@@ -769,6 +790,19 @@ pub enum Builtin {
     /// history binding. So it never reaches op-conversion, and its arm there is a
     /// deliberate error like [`Self::BeginTxn`]'s.
     AwaitFinal,
+
+    /// `ref(x)`: names a declared cell without reading its content. Inference types it from the
+    /// cell's place and leaves [`Self::CellAddress`] in its place.
+    CellRef(std::rc::Rc<crate::ccl::nominal::NominalDecl>),
+
+    /// The address of a root cell, applied to `()`: what inference makes of `ref(x)` once it
+    /// has typed it. It names the cell by its declaration site rather than by its binder, so a
+    /// type that holds it, as a filter's predicate does, stays well scoped outside the cell's
+    /// scope. Inlining materializes it as a value of the compiler's `Ref`
+    /// ([`crate::ccl::transact_phase::materialize_root_refs`]).
+    CellAddress(std::rc::Rc<CellAddress>),
+    /// Read the cell at an opaque reference's address in the supplied transaction.
+    CellDeref(std::rc::Rc<crate::ccl::nominal::NominalDecl>),
 
     /// `copair : (Fun(A, B), Fun(C, D)) → Fun(Variant({.0: A, .1: C}), dedup(B, D))`
     ///
@@ -900,7 +934,7 @@ pub enum Builtin {
     ///
     /// This is what a keyed write `m[k] := v` denotes; the mutable variable's history stays
     /// `Txn ⇒ Map(𝐾, 𝑉)` under the overwrite law and the value written is the whole
-    /// collection ([`crate::ccl::mut_elim::desugar_keyed_writes`]).
+    /// collection ([`crate::ccl::mut_elim::prepare_mutable_writes`]).
     ///
     /// The result's key domain is the argument's with `𝐾`'s key adjoined — the same domain
     /// where the key was already present, which is the read-modify-write shape. Both are
@@ -908,7 +942,7 @@ pub enum Builtin {
     /// type above names neither: an abstract map ranges over every key domain over `𝐾`
     /// (`src/ccl/design/collections.md`).
     ///
-    /// Minted by [`crate::ccl::mut_elim::desugar_keyed_writes`] *after* inference,
+    /// Minted by [`crate::ccl::mut_elim::prepare_mutable_writes`] *after* inference,
     /// so it carries no scheme in [`crate::ccl::infer::OperatorSchemes`]; its type is
     /// stamped on the node at emission and the post-phase CHECK-mode `typecheck`
     /// validates it directly, as [`Self::BeginTxn`]'s is.
@@ -940,10 +974,8 @@ pub enum Builtin {
     /// `Int`. The result's refinement relates it to the argument, so the solver knows
     /// `int_to_uint(1)` is the `UInt` `1`.
     ///
-    /// A negative argument has no `UInt` equal to it, so the codomain is empty there. The
-    /// runtime operator panics on one rather than producing a value its type does not admit,
-    /// and the refinement is sound only because of that panic: the solver assumes
-    /// `𝑥 == __elem ∧ __elem >= 0` of every result.
+    /// The codomain is empty when `𝑥` is outside `0..=u64::MAX`. The runtime operator faults
+    /// in that case. The solver assumes `𝑥 == __elem` and the bounds of `UInt` for every result.
     ///
     /// Monomorphic, so it carries no [`crate::ccl::infer::OperatorSchemes`] scheme: lowering
     /// stamps [`crate::ccl::ty::int_to_uint_type`] on the node.
@@ -1086,7 +1118,22 @@ impl fmt::Display for ReadingKind {
     }
 }
 
+/// A root cell's address ([`Builtin::CellAddress`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CellAddress {
+    /// The compiler-supplied `Ref` ([`crate::ccl::nominal::NominalDecl::reference`]).
+    pub decl: std::rc::Rc<crate::ccl::nominal::NominalDecl>,
+    /// The tag of the cell's declaration site, which the reference's address type carries.
+    pub site: Label,
+    /// The cell's name as written, for display: `ref(x)`.
+    pub cell: SmolStr,
+}
+
 impl Builtin {
+    pub(crate) fn takes_cell_name(&self) -> bool {
+        matches!(self, Self::AwaitFinal | Self::CellRef(_))
+    }
+
     /// Stable, source-style display name for this built-in, used by
     /// [`crate::ccl::symbolic`] and the pretty-printer when rendering
     /// applied primitives.
@@ -1123,8 +1170,10 @@ impl Builtin {
             Self::FinalOrDefault => "final_or_default",
             Self::GetPrevSeq => "get_prev_seq",
             Self::GetPrevTxn => "get_prev_txn",
-            Self::BeginTxn => "begin",
+            Self::BeginTxn { .. } => "begin",
             Self::AwaitFinal => "await_final",
+            Self::CellRef(_) | Self::CellAddress(_) => "ref",
+            Self::CellDeref(_) => "deref",
             Self::Copair => "copair",
             Self::FinalRead => "final_read",
             // The arm index is rendered by `symbolic` (a `&'static str` cannot
@@ -1261,6 +1310,25 @@ pub enum ProjKey {
     Index(usize),
     /// Named record-field projection: `.fieldname`.
     Field(Label),
+}
+
+impl ProjKey {
+    /// The field a value's runtime record holds this component under: a record field's
+    /// [`Label::runtime_key`], or `_i` for tuple position `i`.
+    pub fn runtime_key(&self) -> SmolStr {
+        match self {
+            ProjKey::Index(i) => smol_str::format_smolstr!("_{i}"),
+            ProjKey::Field(label) => label.runtime_key(),
+        }
+    }
+
+    /// The position in a tuple, including the tuple field spelling `_0`, `_1`, etc.
+    pub(crate) fn tuple_index(&self) -> Option<usize> {
+        match self {
+            ProjKey::Index(i) => Some(*i),
+            ProjKey::Field(name) => name.name().strip_prefix('_')?.parse().ok(),
+        }
+    }
 }
 
 /// Renders bare — `0`, `name` — with the leading dot supplied by the caller, the

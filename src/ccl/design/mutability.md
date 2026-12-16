@@ -104,7 +104,7 @@ kinds of variable:
 - An **induction variable** has exactly one writer (its loop), and its domain is that writer's
   domain. Its history binding is directly the recurrence:
   `cnt = λ 𝑟 → get_prev_seq(cnt, 𝑟, init) + 1`.
-- A **transactional variable**'s domain (`Txn`) is no writer's domain — writers iterate
+- A **root cell**'s domain (`Txn`) is no writer's domain — writers iterate
   request streams, and an oracle assigns each transaction a commit time. So its history is defined
   *indirectly*, through **commit records**: each writing site produces one `{time, write}` record
   per iteration, and the variable's history searches those records by time. The commit-time oracle
@@ -132,8 +132,13 @@ records whether a source parameter receives a value or a temporary borrow. Lower
 borrow from writes, contributions or forwarding with `&`; an explicit place annotation also
 asserts borrowing. A caller cannot change a value parameter's mode by passing `&x`.
 
-Write targets preserve their place identity without an expression read. `await_final` also names
-its place directly because it reduces a complete mutable history. Every source function result
+`Borrow` and `MutWrite` carry the same `Place` representation: a root and a path of fields
+and indices. A binding root names its storage without reading the content. A reference root
+evaluates a Ref value and projects that cell's content. A-normalization names the reference
+operand before the indices, and a compound assignment shares these operands with its read.
+The reference and index operands are value reads, not borrows of the parameters they name.
+`await_final` names its cell directly because it reduces a complete mutable history. Every
+source function result
 reads a value, including a bare final place name. No tail walk rejects that read as an escape.
 
 Inlining consumes each `Borrow` when substituting the argument into its named parameter.
@@ -163,6 +168,10 @@ position A-normalization leaves in place, a value-position `match`'s scrutinee. 
 segment references the segment's binder, which is opaque (`^=`), so a type lifted out of its scope
 keeps the binder rather than reading the mutable variable back in its place.
 
+The snapshot binding holds the root's value at its original evaluation position even when its
+read requirement names only a part
+([A read requires the parts its uses select](#a-read-requires-the-parts-its-uses-select)).
+
 A refinement is what demands the name. Inference refines a computed value by the term that computed
 it, so an operand reading `x` types as `{Int | __elem == x + 1}` — a type naming a mutable
 variable, which is [what no type may do](#a-mutable-variable-read-is-an-explicit-operation) and
@@ -184,9 +193,10 @@ spells it: a binding on a writer's spine is an operator in the graph, and the ph
 a read by its term. Every use of such a binder precedes the write that ended the segment, which is
 what makes the substitution sound; `inline` moves uses, so it runs after.
 
-Captured induction Mut writers are rejected after inference (`captured_induction_writes`), including
-writers capturing borrowed parameters: their writes would lack positions in the caller's history.
-Transactional state, currently spelled `Mut(V, Txn)`, supports captured writers because commit time
+Captured Mut writers are rejected after inference (`captured_mut_writes`), including writers
+capturing ordinary borrowed parameters even when the loan is made from a cell. Contributions
+through a Mut must be marked within its scope.
+Root cells, declared with `Cell(V)`, support captured writers because commit time
 orders its writes. Deferred writers may capture a Feed within its declaring scope because their
 contributions need no source ordering.
 
@@ -243,6 +253,36 @@ its projections where it is not a literal, and a list literal at each element.
 `[z for z in [1, 2, 3, 4] if z > acc]` after a loop writing `acc` is fed as a collection over some
 subset of `0..4`.
 
+### A read requires the parts its uses select
+
+A read takes the variable's whole value where it is performed, and a transaction depends only on
+the parts the program then looks at. A read's region is the union of what its uses select
+(`mut_read::selections`):
+
+- A product projection selects a component and an application at a key selects the entry there,
+  as in `x.a[k]`. A checked lookup selects the entry too, and nothing selects from its `Option`.
+  Applying a stored function selects its result at the key: a function is written only whole,
+  and a whole write overlaps every key. A key that is neither a literal nor the name of an
+  immutable value selects every entry.
+- A `let` copying a selection binds it, whether `mut_read` minted the binder or the source wrote
+  it (`s = x`), and each use of the binder selects from it as the same use of the read would. A
+  copy is never an alias: `s` keeps the value `x` held where the read was performed.
+- Any other use takes the value whole: an operand of a call, a constructor or an operator, a place
+  declared from it (`local: Mut(V) := x`), a type naming a copy, and a copy nothing uses.
+
+Inference applies these rules as it emits each node. The mention begins a selection, each node
+selecting from an operand extends the operand's selection by its step, and a use taking it whole
+records its region on the mention's own capability variable, because the mention performs the read
+([Capabilities on every expression](type-inference.md#capabilities-on-every-expression)). A region
+recorded after the mention left emission reaches every variable the mention's reaches, since a
+capability variable resolves through its edges when it is read. A key bound after the mention is
+outside the mention's scope, so the region names any key there. A read through a reference selects
+from its cell's region the same way.
+
+Transaction planning walks a block by the same rules to name the entry keys a decision evaluates
+([Map entry commits](#map-entry-commits)), including the terms of keys bound after the mention.
+Neither analysis changes the read segments, the bindings or the evaluation order.
+
 ## Surface language
 
 The surface syntax and the behaviour a programmer observes — `:=` mutation, `with begin():`
@@ -256,9 +296,9 @@ everything below is how that contract is met.
 
 Two surface facts are load-bearing for the realization and worth restating here:
 
-- **`:=` introduces and writes; `Txn` is never inferred.** A mutable variable is made by the `:=`
-  operator, not the annotation; a transactional mutable variable must be spelled `x: Mut(𝑉, Txn) := …`
-  (`Txn` never arises by inference). Type application is parenthesised at both the surface and the
+- **`:=` introduces and writes; sharing is never inferred.** A mutable variable is made by the `:=`
+  operator, not the annotation; a cell is declared as `x: Cell(𝑉) := …`
+  (sharing never arises by inference). Type application is parenthesised at both the surface and the
   CCL `Display` level, so `Mut(𝑉, 𝐷)` renders the same way throughout this document and in the
   language.
 - **A `Txn` mutable variable is read only inside a `with begin():` block.** Every block that
@@ -280,7 +320,92 @@ Two surface facts are load-bearing for the realization and worth restating here:
 > inter-transaction ordering to "fix" the early-read case; the unordering is the intended model, and
 > `await_final` is where determinism comes from when a program needs it.
 
+> **Direction [Decided].** Under
+> [chl-proposal-sequencing.md](../../../docs/chl-proposal-sequencing.md#transactions),
+> `with begin():` is spelled `with txn::begin():`. Two transactions juxtaposed in a sequential
+> context commit in written order, and two juxtaposed in a concurrent context stay unordered. A
+> transaction also requires `Temporal`, so a block at a module's top level, such as the trailing
+> block above, is an error.
+
+### Named realms
+
+Every realm `R` has commit domain `Type::Txn(R)`, where `R` is the concrete nominal type that
+`Cell(V, R)` and `begin(R)` name. Lowering refuses an instance of `Realm` for a type not declared
+as the unit type, `type R = {}` (`declare_instance`). The default realm is `std::txn::Default`, a nominal type that
+`stdlib/src/std/txn.cambra` declares with an instance of `Realm`. Lowering records it when
+`std::txn` lowers (`InstanceTable::declare_realms`), and the prelude imports `std::txn` so that it
+lowers before every module outside the std root. Lowering stamps it on `Cell(V)`, `begin()` and
+`Transaction`, so inference and the later passes read every realm off a type or a node. A default
+realm's domain renders `Txn`, and any other renders `Txn(R)`.
+
+Each block's domain travels on its `Begin` marker, and each cell's domain travels on its history
+type. Inference requires `std::txn::Realm(R)` of every cell's and block's realm through the trait
+solver, the default realm's included.
+
+The `Transaction` requirement carries the realm type `R`, not the commit domain, so a use of a
+function whose clause names a realm type parameter instantiates the realm with the use's other
+types. A block discharges a requirement whose resolved realm is its own (`Requirement::implied_by`),
+and reports one whose resolved realm is not by the same test (`InferCtx::transaction_realm_errors`).
+A realm instantiated at a use resolves as emission constrains the use's types, so a resolution
+computed before then may not yet discharge the requirement. Settlement invalidates cached
+capability resolutions (`capability_types_settled`), and the block's filter decides again by the
+resolved realm, as each `try` decides by resolved exception types (`settle_catches`).
+
+The transaction phase forms stores from connected cell footprints. A block's footprint keeps only
+the cells of its own realm: every read, write or loan of a cell requires the cell's
+`Transaction(R)`, which only a block of realm `R` discharges. A top such as a call's declared
+`WriteCell(*)` names every cell but reaches none of another realm's, so a store's cells share one
+realm. The cell's domain also types its split record-field histories, commit records and terminal
+reads. The interpreter runs the commit operator for each store, and each store has its
+own clock.
+
 ## CCL representation
+
+### Root cell references
+
+`ref(x)` takes the name of a root cell. Its operand retains its place type through inference, just
+as the operand of `await_final(x)` does. The reference's content type and realm come from that place
+type. The inferred third argument of the compiler's `Ref` is its address type: a variant whose tags
+name allocation sites. A root cell's tag has a `Unit` payload. Joining reference values joins their
+address variants. `Ref(V)` names the default realm, as `Cell(V)` does, and `Ref(V, _)` infers it.
+A nominal declaration whose constructor holds a reference abstracts over its omitted address
+argument. The anonymous parameters carry the site types
+through the enclosing nominal values, so their site sets join where the values join. Forming a
+reference requires no snapshot.
+
+The parser expands `r->f` to a dereference followed by a field projection, moving a borrow
+marker to the dereferenced place. Every dereference lowers to `CellDeref`, `*ref(x)` included,
+so a reference formed in place and one held in a variable take one path. Inference records
+`Transaction(R)` and a read requirement rooted at the reference's address type and evaluated
+key. A reference whose address type is one site reads that site's cell, which the read's region
+names after inlining. Its uses select from it as they do from a named cell read
+([A read requires the parts its uses select](#a-read-requires-the-parts-its-uses-select)).
+A write or borrow uses a reference-rooted `Place` with the same address type and key.
+The ordinary path checker types its projections against the content type; a loan has the
+same `Mut(V)` type as a loan of a named cell. The type of the Ref operand names the realm,
+which the place's transaction requirement records. Read and write capabilities use the
+transactional family for a reference root, including after substitution of a lent path.
+Overlap checks use reference site sets, keys and projected paths. The shared SMT encoder
+compares reference addresses as structural variants: a guard such as `r != s` establishes
+disjointness even when the references' site sets overlap.
+
+Before inlining, each reference becomes a value of the compiler's `Ref` whose payload is the
+variant of the linked cell's declaration site with a `Unit` key. The site includes its run path and
+survives recompilation. Nominal equality compares the tag and key. After inlining, each reference
+access with a closed address variant over root cells becomes a match on
+the nominal payload and its site tag. Each arm reads or writes the corresponding named cell.
+The branch writes retain the original projection path. Inlining substitutes a reference loan
+as a place before this dispatch, so it introduces no storage or separate loan mechanism.
+Capability regions at those sites restate to the corresponding binding and path before
+transaction planning. A positive
+region can widen to the union of the possible roots; an exclusion of a single unknown choice
+of root cannot widen to that union.
+
+The reference interpreter resolves the address to a root cell and evaluates projected paths from
+that cell. It can evaluate stored and runtime-selected references as an oracle for compiler
+support. Transaction reads and writes identify the actual root cell, including accesses through
+loans and references. The interpreter judges a transaction's reads against the writes named by
+its body and the cells its evaluated writes reach.
 
 ### Surface-marker nodes: `For`, `MutWrite`, `Begin`, `Feed`
 
@@ -294,37 +419,50 @@ eliminator, stated by content rather than by a "mirrors CHL" adjective.)
 - `For { position, target, iter, body }` — every statement `for` loop, generator / side-effecting /
   mutation alike (comprehensions keep their expression lowering). Lowering does not distinguish
   the loop kinds — that classification is the phase's, post-inference (see
-  [Mutability is the type](#mutability-is-the-type-no-lowering-registry)). Value `Unit`;
+  [Mutability is the type](#mutable-declarations-and-writes)). Value `Unit`;
   `iter : (𝑟 : 𝐼) ⤇ 𝑇(𝑟)`, with `position : 𝐼` and `target : 𝑇(position)` bound in `body`. The
   recurrence `mut_elim` builds binds the loop's position as its own.
-- `MutDecl { binding, init, body }` — one mutable variable **introduction** (`x := init`),
-  binding `x` as a mutable variable over `body`. The declaring half of `:=`, paired with
-  `MutWrite` for its writing half; before it existed the introduction was a `Let`
-  carrying a `Mut` annotation, and every pass that had to recognize one consulted
-  that annotation as a proxy for the declaration. It is the only node that binds
-  a mutable variable (a borrowed `Mut` parameter aside), which is what makes
-  "is this binder mutable?" a question about the node rather than about a type that
-  happened to survive inference.
-- `MutWrite { name, key, value }` — one write to a variable. Value `Unit`. Its target must be
-  `Mut`-typed: inference peels the target's `Mut(𝑉, 𝐷)` and requires `value ⊑ 𝑉`; a write whose
-  target is not `Mut` is a **type error**, never a shadowing rebind (`x += e` on a plain `x` is
-  rejected, not silently turned into `x = x + e`). `x += e` lowers to `MutWrite(x, x + e)`, the
-  embedded read being the in-context read.  `key` is `Some` for a **keyed write** `m[k] := v` — a
-  write to one key of a mutable collection — and `None` for a write of the whole variable. Its rule
-  is application on the left of the assignment: the key is checked against the collection's key type
-  and the value against the codomain that key names, a dependent codomain being discharged to the
-  key term.  So when writing, `m[k]` denotes the same type as proven lookup `m[k]!`, but without
-  requiring the presence proof.  Peeling takes the domain's whole refinement set, membership
-  predicate and any other alike, so a domain refinement that is not about presence is not enforced
-  at a write either.  `mut_elim::desugar_keyed_writes` then rewrites it to the whole-value write it
-  denotes, `m := insert(m, k, v)`, so every phase below sees one kind of `MutWrite` and none of them
-  needs a key.
-- `Begin { body, commits_on }` — one `with begin():` transaction block, made a *single* statement
+- `MutDecl { storage, binding, init, body }` — one mutable variable **introduction** (`x := init`),
+  binding `x` as a mutable variable over `body`. The declaring half of `:=`, paired with `MutWrite`
+  for its writing half; before it existed the introduction was a `Let` carrying a `Mut` annotation,
+  and every pass that had to recognize one consulted that annotation as a proxy for the declaration.
+  It is the only node that binds a mutable variable (a borrowed `Mut` parameter aside), which is
+  what makes "is this binder mutable?" a question about the node rather than about a type that
+  happened to survive inference. `storage` names the declared storage class, local induction or
+  run-owned cell, independently of the history domain. `Cell(V)` declares default-realm storage.
+  Inside a transaction, a cell is a `Mut(V, 𝐷)` seeded with its content at the transaction's read
+  version, and the commit writes only its final value. The domain `𝐷` is a fresh variable for each
+  loan: the loan is one version of the cell inside one commit, so it has no position in the cell's
+  history over `Txn`. A cell therefore lends its content by the ordinary `&place` construct, and
+  one helper can take a local or a cell. A loan requires `Transaction`. `Place::root_ty` retains the
+  root's storage type, `Mut(V, Txn)`, for substitution, and its footprint and `Transaction(R)`
+  requirement identify the access. When inlining retargets a borrowed
+  parameter to a root cell, the capabilities on the parameter move to the cell's family:
+  `Write(p)` becomes `WriteCell(c)` and a read of `p` becomes a read of `c`'s history
+  (`Capabilities::in_cell_family`). The transaction phase collects cells by their declaration
+  kind.
+- `MutWrite { place, value }` writes a place and yields `Unit`. The root must have type `Mut(𝑉, 𝐷)`
+  or be a reference to a cell with content type `𝑉` in the active realm. Inference walks the path in
+  `𝑉` and checks the contribution against the selected type. A product field uses the product's
+  field type. A terminal map index checks the declared key type; it may insert a missing entry. An
+  index into an exact-domain collection requires a key in that domain. The compiler refuses an
+  intermediate index in a partial map, dependent codomains, and projected writes through refined or
+  dependent containers that it cannot check. Product shape must be known where the write is emitted.
+
+  `mut_elim::prepare_mutable_writes` rebuilds the value from the root and the path. It binds each
+  containing value once, projects the unaffected fields, and reconstructs the product. An index
+  replacement uses `insert`; an intermediate index reads the existing entry first. The write
+  capability names the logical access region: its root and path, as a field or entry named by a
+  literal or immutable value, with a wildcard for an unnameable key. The history phases still
+  receive whole-value writes. The commit planner projects the footprint onto its roots and obtains a
+  snapshot for the reconstruction, so preserving untouched fields does not narrow the engine's
+  validation set.
+- `Begin { domain, body, commits_on }` — one transaction block, made a *single* statement
   (`ExprStmt(Begin{block}, rest)`), or bound by a `let` in value position
   ([A block in value position](#a-block-in-value-position)), so a loop body may freely mix a
   per-iteration transaction, sibling induction writes, and feeds. `body` is the per-transaction
-  statement chain. The transaction phase strips it: a block reading or writing a `Mut(_, Txn)`
-  mutable variable becomes a commit site (partitioned by mutable variable domain — induction writes
+  statement chain. The transaction phase strips it: a block reading or writing a root
+  cell becomes a commit site (partitioned by mutable variable domain — induction writes
   lifted onto the enclosing loop); a block that mentions none is unwrapped where it stands. A
   standalone block lowers to a `Begin` on its statement chain, and the phase runs its site over the
   singleton `[unit]`. `commits_on` is `` `__ok `` on a block an exception escapes
@@ -337,17 +475,13 @@ no pass executes, eliminated wholesale by mut_elim + channelize. The purity inva
 ([src/ccl/CLAUDE.md](../CLAUDE.md)) holds the same way it does for `Defer` — the phase asserts no
 residue, and planning/op-conversion never see them.
 
-### Mutability is the type (no lowering registry)
+### Mutable declarations and writes
 
-A mutable place has type `Type::History { history_kind: Overwrite }`, displayed `Mut(𝑉, 𝐷)`.
-Lowering keeps no mutable-variable registry. It records declarations, writes and borrowed parameters;
-inference checks these markers against their place types.
-
-Scope distinguishes a declaration from a write: `x := e` where `x` is out of scope is an
-introduction — a `MutDecl` binding `x` at `Mut(𝑉, 𝐷)` (`𝐷 = Txn` iff annotated `Mut(𝑉, Txn)`, else a
-`Hole` the phase resolves). `x := e` / `x += e` where `x` is in scope is a write — a bare
-`MutWrite(x, e)`. The choice is membership in the ambient scope set (which lowering already threads
-for other reasons); it consults no mutability record.
+A mutable place has an internal `Type::History { history_kind: Overwrite }`.
+A `MutDecl` for local storage has a domain inferred from the writing loop or statement spine.
+A cell declaration fixes its domain to the commit order of its realm. Lowering tracks root cell
+names to route writes and recognize `ref` and `await_final`. Inference checks the place types
+of reads, writes and borrowed parameters.
 
 Lowering decides nothing about the loop: every `for` becomes a `For` marker (above), generator
 and mutating alike, because the classification needs a type that does not exist yet.
@@ -383,14 +517,13 @@ wrapper variant carried on the introduction's binding and on every reference to 
   (`def bump(c: Mut(Int)): c += 1`) and write *the caller's* variable. Because mut_elim
   runs after inlining, this needs no new machinery: beta-reduction substitutes the argument
   variable for the parameter, so the callee's `MutWrite`s land at the call site naming the actual
-  mutable variable — the same route by which `Feed`-parameter UDFs work. The cross-function transactional
-  writer falls out:
+  mutable variable. A function can also take references and open the transaction that writes them.
 
   ```python
-  def transfer(src: Mut(Int, Txn), dst: Mut(Int, Txn), amt: Int):
+  def transfer(src: Ref(Int), dst: Ref(Int), amt: Int):
       with begin():
-          src -= amt
-          dst += amt
+          *src -= amt
+          *dst += amt
   ```
 
 - **Mutability survives α-renaming structurally** — a type rides the binding through every rename.
@@ -414,9 +547,9 @@ Typing:
   its seed's singleton, so a parameter left to inference acquires a refinement — one the
   argument does establish, but of the value it denotes rather than of the place.
 - A parameter `Mut(Int)` means `Mut(Int, _)`; the domain instantiates per call site through the
-  let-generalization of UDF bindings. Whether a write site requires `Txn` is the phase's structural
-  check, post-inline — so one `bump` can serve an induction accumulator and a transactional
-  mutable variable.
+  let-generalization of UDF bindings. A cell loan's domain is a fresh variable rather than
+  the cell's commit domain, so one `bump` can serve an induction accumulator and a cell. The
+  transaction requirement follows the cell access and not the borrowed parameter's type.
 
 #### A mutable collection's key set varies with the position
 
@@ -451,9 +584,10 @@ target. The discipline:
 
 1. A borrow operand must name a place: `bump(&x)` accepts a mutable declaration or a borrowed
    parameter. A call or an operation yields a value, so lowering refuses `&f(x)` and
-   `&(x if c else y)`, and emission refuses a value variable or a path from one. Lending a path
-   from a place, `&s.items`, is planned, and emission refuses it too
-   (`PlaceDefect::BorrowsPartOfAPlace`).
+   `&(x if c else y)`, and emission refuses a value variable or a path from one. `&s.items`
+   lends the selected content of a mutable place. The loan keeps the root history's domain.
+   Its index terms are named before inference and evaluated at the call. Unlike a terminal
+   map write, a loan requires the selected entry to be present.
 2. `Mut` may not appear **inside any composite type** — tuples, records, lists, function codomains
    (so it is never a return type), `Feed` payloads, or another `Mut`.
 3. A plain `=` off a mutable **reads** it: `b = a` binds `b` at `a`'s value — a
@@ -495,28 +629,43 @@ return types, other places or stored fields. Ordinary reads produce values at th
 One walk, `place::visit_places`, states these positions: lowering refuses a written type by it,
 and `check_places` an inferred one.
 
-A borrowed parameter is an ordinary binder of its function: what the function does to it is
-bound at its body, as a local variable's is, and the call records it for the place it lends
-(`emit::borrowed_arguments`). So a function capturing a borrowed or local place cannot outlive it:
-a returned one is refused by the escape check (`InferCtx::escaping_results`), and one handed to a
+A borrowed parameter is an ordinary binder of its function: what the function does to it is bound at
+its body, as a local variable's is, and the call records it for the place it lends
+(`emit::borrowed_arguments`). So a function capturing a borrowed or local place cannot outlive it: a
+returned one is refused by the escape check (`InferCtx::escaping_results`), and one handed to a
 longer-lived place by the same check or by the clauses the place's function type states. Capture
 reaches through tuples, records, nominal wrappers and collections, since the check reads every
-function a value holds. A `Mut(V)` or `Feed(V)` type is well-formed only if no function type in
-`V` causes `Append`, `Write` or `WriteTxn`, so no place is inside a place. `check_no_nested_place`
+function a value holds. A `Mut(V)` or `Feed(V)` type is well-formed only if no function type in `V`
+causes `Append`, `Write` or `WriteCell`, so no place is inside a place. `check_no_nested_place`
 checks it on resolved types beside the rule that a place type nests in no other type
 (`InferError::PlaceValueActsOnPlace`). A write or an append handing a place such a function is
 refused at inference (`InferCtx::escaping_results`, `InferError::HandsOutAWriter`), since the
 function's effect does not reach a target whose type was formed outside the written variable's
-scope. After
-inference, `check_places` classifies declaration and parameter binders with `Type::as_place`.
-It refuses a `&` reaching a value parameter, an exclusive loan overlapping another loan or captured
-access through the callee or argument functions (`exclusive_borrows`), and a function writing an
-induction place it captures (`captured_induction_writes`). A compute function's latent capabilities
-state its captured access; its own parameters and local places are bound in its body. A collection's
+scope. After inference, `check_places` classifies declarations by their storage kind and parameters
+by their place type, with regular mutable loans retaining their binding class even when lent a
+cell's content. It refuses a `&` reaching a value parameter, an exclusive loan overlapping another
+loan or captured access through the callee or argument functions (`exclusive_borrows`), and a
+function writing an Mut it captures (`captured_mut_writes`). Loan pairs and captured capabilities
+use `Footprint::overlaps_in` to compare regions. The existing SMT scope supplies the types and facts
+for their shared symbolic keys. Disjointness holds when the shared indices cannot all be equal. The
+call check retains each loan separately because a set of capabilities does not record repeated
+loans. `unordered_accesses` refuses two parts of one statement that no rule orders when one writes a
+region the other reads or writes (`docs/chl-spec.md`, "Ordering within a statement"). A statement's
+parts are the chain of A-normalization's bindings ahead of it, with a compound write's indices among
+them, and a part runs after the parts it names. A read binding is shared by the reads of a segment
+and may move ahead of a loop (`mut_read`), so the check counts a read at each use: beside the
+operands of the part it is an operand of, or within the part whose branch or body holds it. It
+compares regions in the same SMT scope as `exclusive_borrows`, with the statement's parts bound, so
+indices at keys the scope proves distinct do not conflict. A compute function's latent capabilities
+state its captured access. A captured region's key can name a value parameter of that function; its
+latent contract binds the parameter's reference, and the call restates it at the actual argument
+before checking overlap. Its own place parameters and local places do not enter the latent clause.
+`find_latent_capability` checks the functions in a value's type, including nominal payloads, both
+for overlapping access and for effects forbidden inside a place's content type. A collection's
 capabilities record its construction and do not represent a later access through that value.
 Deferred borrows are shared and unordered. A module-local function may capture its module's Feed and
-contribute when called from another module.
-It may also capture its module's transactional state and write it in a transaction.
+contribute when called from another module. It may also capture its module's transactional state and
+write it in a transaction.
 
 After inlining, `channelize::check_definition_scopes` rejects a `<<=` that crosses a loop,
 transaction, lambda or conditional branch relative to its Feed declaration. This check precedes
@@ -598,7 +747,7 @@ Symbolic rendering: `letrec 𝑏₁ = 𝑒₁; …; 𝑏ₙ = 𝑒ₙ in body`.
 | `begin_<site>` | `𝐼 ⇒ Txn` | the commit-time oracle for one `with begin():` site — where site `𝑠`'s iteration `𝑟` lands in the global commit order |
 | `final_or_default` | `(𝐷 ⤇ 𝑉, 𝑉) ⇒ 𝑉` | final value of a completed stream; the default if the domain is empty. Compiles to `ExtractFinal`. A mutable variable's final value is `final_read`, a different term |
 | `final_read` | `(𝐷 ⤇ 𝑉) ⇒ 𝑉` | a mutable variable's value where its writers finish, sampled from the settled store, and its seed where they wrote nothing. `mut_elim` mints it for a loop's trailing read and `transact_phase` for `await_final`; it compiles to `StoreFinalRead`, one per enclosing position for an inner loop's |
-| `await_final` | `Mut(𝑉, Txn) ⇒ 𝑉` | the terminal read of a transactional mutable variable — a surface marker `transact_phase` replaces with a `final_read` over the mutable variable's history binding, which compiles to `StoreFinalRead`. Its domain is the **handle**, not a value. See [`await_final`](#await_final) |
+| `await_final` | `Mut(𝑉, Txn) ⇒ 𝑉` | the terminal read of a root cell — a surface marker `transact_phase` replaces with a `final_read` over the mutable variable's history binding, which compiles to `StoreFinalRead`. Its domain is the **handle**, not a value. See [`await_final`](#await_final) |
 
 Lowering records each block's structure, and the transaction phase mints one `begin_<site>` per
 site. The opaque oracles have pairwise-disjoint ranges and preserve the program's causal
@@ -710,10 +859,10 @@ leaves nothing to lose — a generator body is `For` + `Feed` nodes against an i
 substituted wholesale.
 
 **A call in a `with begin():` block joins the block's transaction.** A function that reads or
-writes a transactional mutable variable outside a block of its own, the variable captured or a
-`Mut(_, Txn)` parameter, requires `Transaction`, which only a block's body supplies, so inference
+writes a cell outside a block of its own requires the transaction of that cell's realm. A block's
+body supplies that requirement, so inference
 refuses a call of it that no block encloses (`InferError::TransactionOutsideBlock`). Lowering
-does not decide it: a `:=` to a captured transactional variable in a function body is a
+does not decide it: a `:=` to a captured root cell in a function body is a
 `MutWrite`, and a block holds call statements. Inlined, the call leaves the callee's body where
 the call stood, in a statement, a binding's definition, an operand or a guard's first condition,
 as a chain of bindings and statements ending in its value; a function passed to another and
@@ -738,12 +887,13 @@ take(1) + stock` reads `stock` after the call writes it.
 
 `channelize` states a conditional feed's positions in its channel's type: the loop's source
 restricted by the condition (`refine_source_domain`), or outside a loop the unit refined by it. The
-channel's type stands where its deferred collection is declared, so a refinement can read only what
-is in scope there, or what a `let` after the declaration binds: a contribution reading such a
-binder takes a copy of the `let` along, with its type lifted past the binder. A value a recursive
-group computes has no such copy, and no spelling at the declaration. Such values include a mutable
-variable's value after the loop that writes it, a block's value, and the source of a loop over a
-block's values, all read out of a `letrec` the declaration encloses, and a `let` reading one
+channel's type stands where the channel is bound, on its declaration's spine above the first binding
+that reads it (`bind_cluster_at_scope`), so a refinement can read what is in scope there, or what a
+`let` after that point binds: a contribution reading such a binder takes a copy of the `let` along,
+with its type lifted past the binder. A value a recursive group computes has no such copy, so a
+refinement reads none, wherever the group stands. Such values include a mutable variable's value
+after the loop that writes it, a block's value, and the source of a loop over a block's values, all
+read out of a `letrec` the declaration encloses, and a `let` reading one
 (`channelize::recursive_values`).
 
 A feed under a condition reading such a value gates its values instead, as a tap of a recurrence or
@@ -766,6 +916,68 @@ and the `let`s ahead of the feed. A dependent payload keeps the refined-source p
 condition permits it. Under a condition reading a recursive value, `channelize` still refuses
 such a feed as not compiled yet (`DeferError::GatedValueReadsItsIteration`), for example
 `out << [y for y in ys if y < r]` in a loop over `r`.
+
+### Product cell keys
+
+A cell whose content is a nonempty record or tuple has one storage key for each immediate
+component: each field of a record, each position of a tuple. The components share the cell's
+commit clock. `product_cells::split` binds the initializer once and seeds each key from its
+projection. A projection read takes its component's value at the read's position. A whole read
+assembles the product from one snapshot. A copy of a read reads the components its uses select, as
+the read itself would
+([A read requires the parts its uses select](#a-read-requires-the-parts-its-uses-select)). A whole
+write evaluates its operand once and contributes all its components at one commit. A write within
+one component updates that component's value.
+
+`txn_keys` uses the inferred and written footprint regions to select storage keys. The store
+validates only the keys in the proposal's snapshot. Sibling updates therefore have independent
+validation and carry forward through each other's commits. Projections beneath the same component
+share its key. A cell whose content has an enclosing refinement, or is a dependent tuple, uses the
+whole value as its key: its components have no closed types of their own.
+
+Each key's binder records its cell and its component (`Name::for_cell_part`). The key reaches
+planning as a history binding of the transaction phase's `LetRec`, through every pass between, and
+its binder is what each of those passes carries, as a member's binder carries its home
+([modules.md](../../../docs/modules.md#names-carry-their-home)). The transaction phase, planning and
+the interpreter read the cell and the component there (`Name::cell_part`), never off the key's
+spelling, which only keeps the key's label distinct within its store.
+
+`await_final` observes completion of every writer of the cell. The keys share that completion even
+when a consumer selects only one result component. State takeover assembles the components under
+the cell's declaration identity and projects the carried value when seeding its keys. See
+[Inherit and load](program-evolution.md#inherit-and-load).
+
+### Map entry commits
+
+A transaction can validate and update an entry of a materialized map keyed by `Int`, `String` or
+`Bool`. Any other cell, an array included, validates and commits its whole value at each commit,
+whatever positions its writers name. `transact_phase::entry_accesses` takes each map's entry keys
+from the block capabilities that also select its storage keys. Projected cell writes retain their typed paths until the planner runs.
+A literal key becomes a constant in the decision. For a computed write on the block's statement
+spine, the planner binds the path's index operand once and uses that binding in the decision's entry
+keys. The subsequent expansion to a whole-map write uses the same binding. A computed read reuses
+its key binding when the block's selections ([A read requires the parts its uses
+select](#a-read-requires-the-parts-its-uses-select)) reach a lookup that the decision evaluates and
+the key is in scope at the decision. Inference recorded the same selections on the read's mention,
+and planning refuses to name an entry where inference recorded the whole value.
+
+The decision carries the evaluated keys in its `entry_accesses` field. Each retry evaluates
+the decision against its own snapshot and carries that attempt's keys into the proposal.
+Whole-map accesses and accesses whose keys cannot be captured at the decision use whole-map
+validation. A replacement that uses any part of a map snapshot validates the full snapshot
+when the planner cannot identify every written entry.
+
+Each writer still evaluates against a full snapshot of the map. When the map changes after
+that snapshot, the store compares the observed entries with the current entries. A lookup
+of a missing key observes absence, so an insertion at that key requires a retry. For an
+entry write, the store validates every possible written entry before it applies that part
+of the proposed map to the current map. The decision can carry an unchanged snapshot entry
+from a conditional branch. Validating that entry protects any intervening update to it.
+
+The map's changelog records the changed entries at the commit tick. A whole-map write records
+a replacement. Snapshot reads fold the entry edits over the seed or the latest replacement.
+Completion and reload still use the cell's whole value. See
+[One changelog per key](../../interpreter/design-operators.md#one-changelog-per-key).
 
 ### How many commit stores a program has
 
@@ -1039,7 +1251,7 @@ The walk inlines five kinds of binding rather than keeping them:
 
 ## Worked example
 
-A transactional mutable variable and an induction counter shared across two HTTP endpoints:
+A root cell and an induction counter shared across two HTTP endpoints:
 
 ```python
 import std::http
@@ -1051,7 +1263,7 @@ get_reqs = get::requests
 incr_replies: Feed(http::Response)
 get_replies: Feed(http::Response)
 
-balance: Mut(Int, Txn) := 0
+balance: Cell(Int) := 0
 cnt: Mut(Int) := 0
 
 for req in incr_reqs:
@@ -1163,7 +1375,7 @@ this section states how the letrec model *delivers* them.
   advances per request even though its write sits inside the block (a mix the current lowering
   rejects — see the caveat there); only `Txn`-domain variables participate in the atomic commit. A
   program that needs the counter transactionally consistent with the mutable variable declares it
-  `Mut(Int, Txn)`.
+  `Cell(Int)`.
 - **Liveness.** Induction domains are finite or stream-complete; a `Txn` history completes when the
   writers of its key do. Only [`await_final`](#await_final) waits for that completion; every other
   read is a transaction's snapshot read.
@@ -1215,22 +1427,32 @@ for one mutable variable.
 
 ## Loop planning (`plan_loops`): letrec patterns → `Transact`
 
-`plan_loops` (in `planning/loops.rs`) runs **after `lambda_elim`**, on the letrec's point-free normal
-form — anchored on the builtins (`get_prev_seq`, `get_prev_txn`, `begin_<site>`), which are opaque,
-like aggregates, so `lambda_elim` normalizes *around* them without destroying the scaffold. Because
-`mut_elim` emits decision-factored bindings, the writer body arrives already point-free and loop
-planning lifts it verbatim; the causal accessor's defaults carry the key inits and the snapshot's
-trailing slot the source. A constant decision, `⟨record⟩ ▷ const`, has neither snapshot nor
-source term, and `constant_decision_writer` recovers its writer from the site's domain alone: it
-reads no keys and iterates the extent, restricted when the extent is refined. The planned
-recurrence travels to op-conversion on the **`Transact` node**
-`Transact { keys, writers, domain, parameter }` — explicit key/writer header slots plus the opaque
-writer body, and for an inner loop the enclosing parameter every component is a morphism of
-([`ir.md`, "`Transact` — the domain-parameterized recurrence carrier"](ir.md#transact--the-domain-parameterized-recurrence-carrier))
-— which `planning` iterate-wraps the writer sources of and op-conversion builds the engine from. One node serves both domains — there is no separate loop node. It is the loop analog of the
-other planning-phase iteration recognizers (`plan_loop_join` for joins, group-by for aggregates), so
-it sits beside them in `planning/`. Causality is re-checked at loop planning's wall by the point-free
-causal matcher (`letrec::check_letrec_causal`).
+`plan_loops` (in `planning/loops.rs`) recognizes point-free `LetRec` groups after `lambda_elim`.
+The causal accessors `get_prev_seq` and `get_prev_txn` and the commit-time oracle `begin_<site>`
+identify the recurrence. The accessors' defaults carry the key initial values. An induction
+decision's snapshot tuple carries its source in its trailing slot.
+
+For transactions, `factor_txn_decision` recovers the writer inputs from the decision's
+compositions and zips. A read `__t ≫ hist_k` contributes one snapshot of key `k`. Further
+computation using that snapshot remains in the decision. An oracle-independent input morphism
+runs at the source position, and a constant capture outside the group remains in the decision.
+A read of another writer's tap runs in the source, where `fed_back` binds the tap. If there
+are several source morphisms, a zip combines them; if there are none, the identity over the
+site's declared extent supplies the positions. The same extent rule recovers an induction
+writer whose decision is constant. A refinement on the extent restricts the positions.
+
+The remaining transaction decision reads a `WriterParam` tuple of snapshots and source item.
+Substitution restates the recovered input names as projections of the tuple, and lambda
+elimination returns the point-free body. Neither the body nor the source reads the commit-time
+oracle. A collection-valued key initial value is an unfed value component and receives an
+iteration marker.
+
+Both recurrence kinds use the [`Transact`
+node](ir.md#transact--the-domain-parameterized-recurrence-carrier) `Transact { keys, writers,
+domain, parameter }`. For an inner induction loop, the enclosing parameter makes each component a
+morphism of that parameter. Planning inserts iteration markers in the writer sources, and operator
+conversion builds the engine selected by the domain. `letrec::check_letrec_causal` checks causality
+again at recognition.
 
 The engine does not evaluate a causal accessor's history argument: a store reads each key's latest
 write itself. Recognition checks that the argument is that history, so the letrec states the
@@ -1307,17 +1529,6 @@ affordable by that complete compile-time knowledge.
 - **Append-only mutable collections** — an `Appendable` collection as a letrec binding, its
   commit stream being the collection's history. A keyed write overwrites; an append needs the
   domain to grow with the history.
-- **Per-key store keys for a mutable collection** — `m[k] := v` commits today by writing the
-  mutable variable's whole collection to one store key, so two transactions touching one
-  map conflict whatever keys they touch. The write is recoverable per key: its decision slot is
-  `` (.i, key, value) ▷ zip ≫ insert ``, whose key and value legs each compile on their own.
-  Narrowing the read footprint alongside it needs `Proposal.reads` to record *absence*, since
-  a transaction that read a missing key must conflict with a concurrent insert. Correctness
-  does not depend on the narrowing — an unrecovered write keeps whole-collection footprints —
-  so it is an optimization whose failure mode is silent: a narrowed writer that reads too
-  little still commits, from a stale collection.
-  `keyed_writes_at_distinct_keys_compose_across_transactions` is what the whole-collection
-  footprint buys, and has to keep passing across the change.
 - **First-class `Mut`** (returning or storing references) — needs mutable variable identity in
   types, a sigma/index-types question; until then the second-class discipline is the aliasing
   firewall.
@@ -1340,8 +1551,7 @@ order, since `incr_commits` reads `𝑐𝑛𝑡` and `𝑐𝑛𝑡` is self-guar
 `Transact`s (`InductionStore` outer, commit engine inner) with **no** cross-domain group logic. The read itself
 rides the **writer source**: an accumulator the decision reads is zipped into the source,
 `source ↦ λ 𝑟 → (reqs(𝑟), 𝑐𝑛𝑡-view(𝑟)) : 𝐼 ⤇ (item, 𝑉)`, and the decision body reads it off the item
-tuple's slot. This keeps recognition's writer round-trip intact — `recover_writer` lifts the source
-verbatim (a `zip` is opaque to its shape parser), so no recognition change is needed.
+tuple's slot. Recognition retains the oracle-independent source, including the accumulator view.
 
 **Engine — co-iterating the accumulator with the loop source.** Two small changes carry it:
 
@@ -1379,6 +1589,24 @@ around it or in a binding of the body it copies, a variable of its own: `𝑛′
 read, `𝑛′` declared around the loop, and the read renamed to `𝑛′`. `𝑛′` is written there and
 nowhere else, so its view holds the value at the read, before the loop's later writes, between two
 of them, or after them all.
+
+A block that writes the accumulator itself takes the snapshot inside the block, just before the
+read. A read in a block sees the writes the block makes before it and none made after it, in the
+block or later in the iteration:
+
+```
+n := 0
+for r in [1, 2, 3]:
+    with begin():
+        n := n + r          # n is 1, 13, 26
+        pool := pool - n    # reads 1, 13, 26
+    n := n + 10             # n is 11, 23, 36 at the end of each iteration
+```
+
+Without the snapshot the read would see 11, 23, 36. A read that only feeds one of the block's
+writes of a loop variable, such as the `n` in `n := n + r`, needs no snapshot:
+`partition_txn_by_domain` moves that write out of the block, onto the loop just after it, and the
+read moves with it.
 
 The writer pipeline waits for the pipelines that produce the broadcast value. Dispatcher packages
 advance the sibling loop and publish its final value before the transaction body reads it. A live
@@ -1452,7 +1680,7 @@ An item's value is final at its commit
 ([design-operators.md](../../interpreter/design-operators.md#the-commit-operator-interpretercommit_operatorrs),
 `RekeySorted`).
 
-A block that mentions no transactional variable has nothing to commit: it is unwrapped to
+A block that mentions no root cell has nothing to commit: it is unwrapped to
 `let x = block in rest`.
 
 `strip` keys a block by the `For` around it, and a lambda's body runs once per application rather
@@ -1474,7 +1702,7 @@ state](#a-condition-the-channels-type-cannot-state)).
 
 ### A block in a branch
 
-A block that reads or writes a transactional variable, a site, in a branch of an `if` or a `match`
+A block that reads or writes a root cell, a site, in a branch of an `if` or a `match`
 runs at the positions of its loop where the branch's condition holds, or outside a loop at the
 singleton when it holds there. Exception elimination puts a block after a statement that may raise
 in the branch where nothing raised, so that block is one too. `transact_phase::strip` tracks the
@@ -1510,7 +1738,7 @@ gates the zipped source on it. A block in value position under such a condition 
 loop reads the values its store commits while the store reads the loop's accumulator
 (`refuse_valued_blocks_reading_their_loop`).
 
-A condition cannot read a transactional variable: a `Txn` variable is read only inside a `with
+A condition cannot read a root cell: a `Txn` variable is read only inside a `with
 begin():` block (the CHL spec, [reads](../../../docs/chl-spec.md#83-reads)). A check against a
 variable is written inside the block, where the snapshot it reads is the one the transaction commits
 on.
@@ -1518,7 +1746,7 @@ on.
 `refuse_conditional_sites` refuses, before the phase and at the block:
 
 - A block under a condition that reads an induction accumulator of another loop or the value of a
-  block that mentions no transactional variable. No source the site could carry holds either; a
+  block that mentions no root cell. No source the site could carry holds either; a
   site's value is carried, as [A block reading another block's
   value](#a-block-reading-another-blocks-value) describes. The accumulator exception elimination gives a loop an exception escapes is one, and
   the refusal names the escaping exception rather than the accumulator.
@@ -1579,7 +1807,7 @@ the loop (`Name::exception_loop`), refused at the block as [A block in a
 branch](#a-block-in-a-branch) describes.
 
 Two shapes are refused at the block before the phase. An induction write in such a block is
-lifted onto the enclosing loop, and a block that mentions no transactional variable is unwrapped
+lifted onto the enclosing loop, and a block that mentions no root cell is unwrapped
 onto it, so their writes and outputs would stand whatever the block decides
 (`refuse_uncompiled_aborting_blocks`). Such a block in a branch is refused as [A block in a
 branch](#a-block-in-a-branch) describes.
@@ -1594,7 +1822,7 @@ the tile's keys rather than the domain. Typing a reply at its image, `{𝐼 | __
 
 ## `await_final`
 
-The **terminal read of a transactional mutable variable**. Surface, semantics, and the
+The **terminal read of a root cell**. Surface, semantics, and the
 unreferenceable-after rule are specified in the
 [CHL spec, "`await_final`"](../../../docs/chl-spec.md#86-await_final); in the [ordering
 model](../../../docs/chl-spec.md#85-ordering-and-concurrency) it is the commit-domain analog of
@@ -1640,7 +1868,7 @@ lowering resolves 𝑥 by name, as it does a write target, rather than through t
 which would make it a read requiring `Transaction` outside a block.
 
 **Four rules, in three places.** Two are order-independent and belong at lowering: the operand must
-be a `Mut(_, Txn)` mutable variable named bare, and the await may not sit inside a `with begin():`
+be a root cell named directly, and the await may not sit inside a `with begin():`
 block. The other two need the inlined tree in source order — lowering folds its statement chain
 right-to-left, and a callee's mention becomes a read, a write, or a `Begin` only once inlined:
 

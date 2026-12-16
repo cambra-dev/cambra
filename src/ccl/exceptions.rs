@@ -307,6 +307,7 @@ fn at_terminal(e: Expr, f: impl FnOnce(Expr) -> Expr) -> Expr {
                 .with_own_capabilities(kept.own.clone())
         }
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
@@ -314,6 +315,7 @@ fn at_terminal(e: Expr, f: impl FnOnce(Expr) -> Expr) -> Expr {
             let body = at_terminal(*body, f);
             let ty = body.ty.clone();
             kept.rebuild(TypedExprNode::MutDecl {
+                storage,
                 binding,
                 init,
                 body: Box::new(body),
@@ -650,11 +652,13 @@ fn statement_form(e: Expr) -> Expr {
             })
             .with_ty(ty),
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
         } => kept
             .rebuild(TypedExprNode::MutDecl {
+                storage,
                 binding,
                 init,
                 body: Box::new(statement_form(*body)),
@@ -984,6 +988,7 @@ impl Cx {
                 refuted,
             } => self.elim_case(kept, scrutinee, branches, refuted, &ty, arms),
             TypedExprNode::MutDecl {
+                storage,
                 binding: b,
                 init,
                 body,
@@ -992,6 +997,7 @@ impl Cx {
                 let body = self.elim(*body, arms);
                 let rebuild = |init: Expr, body: Expr, ty: Type| {
                     kept.rebuild(TypedExprNode::MutDecl {
+                        storage,
                         binding: b.duplicate(),
                         init: Box::new(init),
                         body: Box::new(body),
@@ -1155,7 +1161,11 @@ impl Cx {
             }
             // A block an exception escapes is its body's outcome, and its transaction commits
             // only where that holds a value: an escaping exception aborts the transaction.
-            TypedExprNode::Begin { body, commits_on } => {
+            TypedExprNode::Begin {
+                domain,
+                body,
+                commits_on,
+            } => {
                 assert!(
                     commits_on.is_none(),
                     "exception elimination runs once, so no block's transaction commits on a tag \
@@ -1164,6 +1174,7 @@ impl Cx {
                 match self.elim(*body, arms) {
                     Elim::Pure(body) => Elim::Pure(
                         kept.rebuild(TypedExprNode::Begin {
+                            domain,
                             body: Box::new(body),
                             commits_on: None,
                         })
@@ -1173,6 +1184,7 @@ impl Cx {
                         let outcome = body.ty.clone();
                         Elim::Raising(
                             kept.rebuild(TypedExprNode::Begin {
+                                domain,
                                 body: Box::new(body),
                                 commits_on: Some(Self::ok()),
                             })
@@ -1495,8 +1507,10 @@ impl Cx {
                         .with_ty(unit_ty.clone())
                         .doing_of_its_own(&crate::ccl::capabilities::Capabilities::known(
                             crate::ccl::capabilities::CapabilitySet {
-                                causes: [crate::ccl::capabilities::Effect::Write(state.clone())]
-                                    .into(),
+                                causes: [crate::ccl::capabilities::Effect::Write(
+                                    state.clone().into(),
+                                )]
+                                .into(),
                                 ..Default::default()
                             },
                         ));

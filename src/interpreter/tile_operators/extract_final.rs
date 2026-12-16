@@ -78,11 +78,6 @@ impl ExtractFinal {
 }
 
 impl TileOperator for ExtractFinal {
-    /// A breaker: its pipeline pushes its output to the pipelines that read it.
-    fn keys_arrive_by_push(&self) -> bool {
-        true
-    }
-
     impl_operator_base!();
 
     fn visit_inputs(&self, visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {
@@ -574,7 +569,7 @@ mod tests {
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
             Tile::data_function(
                 Tile::from_uints(vec![0, 1, 2]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20, 30]))),
                 Predicate::False,
                 bit_set::BitSet::new(),
             )
@@ -684,7 +679,7 @@ mod tests {
         impl_producer_base!();
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
             if self.ready.get() {
-                Tile::Scalar(ColumnValue::Ints(vec![42]))
+                Tile::Scalar(ColumnValue::ints(vec![42]))
             } else {
                 self.tiling().empty_tile()
             }
@@ -699,7 +694,7 @@ mod tests {
                 Tiling::cells(Extent::Base(BaseType::Int)),
             ),
             domain: Tile::from_uints(keys),
-            codomain_tile: Tile::Scalar(ColumnValue::Ints(values)),
+            codomain_tile: Tile::Scalar(ColumnValue::ints(values)),
         }
     }
 
@@ -785,7 +780,7 @@ mod tests {
     impl TileProducer for RecordSourceProducer {
         impl_producer_base!();
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
-            let int = |v: i64| Tile::Scalar(ColumnValue::Ints(vec![v]));
+            let int = |v: i64| Tile::Scalar(ColumnValue::ints(vec![v]));
             Tile::data_function(
                 Tile::from_uints(vec![0]),
                 Box::new(Tile::record(
@@ -814,7 +809,7 @@ mod tests {
             };
             assert_eq!(
                 fields["a"],
-                Tile::Scalar(ColumnValue::Ints(vec![1])),
+                Tile::Scalar(ColumnValue::ints(vec![1])),
                 "{read}"
             );
             assert!(fields["b"].is_empty(), "{read} answers b: {answer:?}");
@@ -837,7 +832,7 @@ mod tests {
             } else {
                 int_source(vec![0], vec![42])
             };
-            let default = Constant::new(Value::Int(42), Extent::Base(BaseType::Int));
+            let default = Constant::new(Value::int(42), Extent::Base(BaseType::Int));
             let op = std::sync::Arc::new(ExtractFinal::new(
                 std::sync::Arc::new(source),
                 std::sync::Arc::new(default),
@@ -910,7 +905,7 @@ mod tests {
             let whole = output.universal_guard();
             assert_eq!(
                 extract.get(whole.clone()),
-                Tile::Scalar(ColumnValue::Ints(vec![0]))
+                Tile::Scalar(ColumnValue::ints(vec![0]))
             );
             extract.release(whole.clone());
             resume.send(()).unwrap();
@@ -933,7 +928,7 @@ mod tests {
         let result @ Tile::Scalar(_) = producer.read_in_pipeline(guard) else {
             panic!("expected a scalar final value");
         };
-        assert_eq!(result.as_single(), Some(Value::Int(20)));
+        assert_eq!(result.as_single(), Some(Value::int(20)));
     }
 
     fn union_value(tag: &str, inner: Value) -> Value {
@@ -970,11 +965,11 @@ mod tests {
                 Tiling::cells(merged.clone()),
             ),
             domain: Tile::from_uints(vec![0]),
-            codomain_tile: Tile::from_values(vec![union_value("pos", Value::Int(5))], &merged),
+            codomain_tile: Tile::from_values(vec![union_value("pos", Value::int(5))], &merged),
         };
         // The default is the *other* arm, so its own extent is width-narrower.
         let default = Constant::new(
-            union_value("neg", Value::Int(0)),
+            union_value("neg", Value::int(0)),
             named_variant(&[("neg", Extent::Base(BaseType::Int))]),
         );
         let op = std::sync::Arc::new(ExtractFinal::new(
@@ -992,7 +987,7 @@ mod tests {
             vec![("neg".to_string(), 0), ("pos".to_string(), 1)],
             "both tags present, only the one that occurred inhabited"
         );
-        assert_eq!(cv.as_single(), Some(union_value("pos", Value::Int(5))));
+        assert_eq!(cv.as_single(), Some(union_value("pos", Value::int(5))));
     }
 
     /// The same widening on the **default** path: a terminal-but-empty source
@@ -1012,7 +1007,7 @@ mod tests {
             codomain_tile: Tile::from_values(vec![], &merged),
         };
         let default = Constant::new(
-            union_value("neg", Value::Int(7)),
+            union_value("neg", Value::int(7)),
             named_variant(&[("neg", Extent::Base(BaseType::Int))]),
         );
         let op = std::sync::Arc::new(ExtractFinal::new(
@@ -1029,7 +1024,7 @@ mod tests {
             arm_occupancy(&cv),
             vec![("neg".to_string(), 1), ("pos".to_string(), 0)],
         );
-        assert_eq!(cv.as_single(), Some(union_value("neg", Value::Int(7))));
+        assert_eq!(cv.as_single(), Some(union_value("neg", Value::int(7))));
     }
 
     /// On a consume of a non-terminal source, `ExtractFinal` needs only the highest-domain value,
@@ -1044,7 +1039,7 @@ mod tests {
             tiling: Tiling::data_function(Extent::Base(BaseType::UInt), value_tiling.clone()),
             releases: releases.clone(),
         };
-        let default = Constant::new(Value::Int(0), Extent::Base(BaseType::Int));
+        let default = Constant::new(Value::int(0), Extent::Base(BaseType::Int));
         let op = std::sync::Arc::new(ExtractFinal::new(
             std::sync::Arc::new(source),
             std::sync::Arc::new(default),
@@ -1083,14 +1078,14 @@ mod projection_tests {
         let tiling = Tiling::data_function(Extent::uint_range(3), Tiling::cells(int()));
         let finished = Tile::data_function(
             Tile::from_uints(vec![0, 1, 2]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20, 30]))),
             Predicate::True,
             bit_set::BitSet::new(),
         );
         let (stream, pulled, _) = ProjectionSpyOp::new(finished, tiling);
         let op = Arc::new(ExtractFinal::new(
             Arc::new(stream),
-            Arc::new(Constant::new(Value::Int(0), int())),
+            Arc::new(Constant::new(Value::int(0), int())),
         ));
         (op.unplaced_producer(), pulled)
     }
@@ -1104,7 +1099,7 @@ mod projection_tests {
         let whole = last.source.tiling().universal_guard();
         last.consume_in_pipeline(InputId::ONLY, whole);
         let tile = last.read_in_pipeline(last.tiling().universal_guard());
-        assert_eq!(tile, Tile::Scalar(ColumnValue::Ints(vec![30])));
+        assert_eq!(tile, Tile::Scalar(ColumnValue::ints(vec![30])));
         assert_eq!(
             pulled.read().unwrap_or_else(PoisonError::into_inner).len(),
             1
@@ -1159,7 +1154,7 @@ mod consuming_tests {
 
     fn default_of(value: i64) -> Option<Box<dyn TileProducer>> {
         Some(Box::new(TestTileProducer::new(
-            Tile::Scalar(ColumnValue::Ints(vec![value])),
+            Tile::Scalar(ColumnValue::ints(vec![value])),
             int(),
         )))
     }
@@ -1174,7 +1169,7 @@ mod consuming_tests {
 
     fn scalar_of(tile: &Tile) -> Option<i64> {
         match tile {
-            Tile::Scalar(ColumnValue::Ints(values)) => values.first().copied(),
+            Tile::Scalar(ColumnValue::Ints(values)) => values.as_small().unwrap().first().copied(),
             other if other.is_empty() => None,
             other => panic!("an integer, got {other:?}"),
         }
@@ -1190,7 +1185,6 @@ mod consuming_tests {
     fn the_greatest_key_is_final_whatever_arrived_last() {
         let source = source(0..12);
         let mut extract = final_over(&source, None);
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, keys_between(8, 11));
         assert_eq!(
             offer(&mut extract),
@@ -1265,7 +1259,6 @@ mod consuming_tests {
     fn a_later_morsel_with_smaller_keys_does_not_replace_the_final_row() {
         let source = source([1, 2, 9, 10]);
         let mut extract = final_over(&source, None);
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, keys_between(9, 11));
         extract.consume_in_pipeline(InputId::ONLY, keys_between(0, 3));
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
@@ -1279,7 +1272,6 @@ mod consuming_tests {
     fn a_region_is_pulled_and_released_and_yields_no_value_yet() {
         let source = source(0..10);
         let mut extract = final_over(&source, None);
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, keys_between(2, 5));
         assert_eq!(
             source.read().unwrap_or_else(PoisonError::into_inner).pulled,
@@ -1315,7 +1307,6 @@ mod consuming_tests {
     fn nothing_consumed_pulls_nothing() {
         let source = source(0..10);
         let extract = final_over(&source, None);
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, ints().empty_guard());
         assert!(
             source
@@ -1331,7 +1322,6 @@ mod consuming_tests {
     fn an_empty_drained_source_yields_the_default() {
         let source = source([]);
         let mut extract = final_over(&source, default_of(7));
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         assert_eq!(offer(&mut extract), Some(7));
         assert_eq!(extract.final_guard(), int().universal_guard());
@@ -1342,9 +1332,8 @@ mod consuming_tests {
     #[test]
     fn an_unconverged_default_is_read_again_by_the_next_consume() {
         let source = source([]);
-        let (default, cell) = ScriptedProducer::new(Tile::Scalar(ColumnValue::Ints(vec![])), int());
+        let (default, cell) = ScriptedProducer::new(Tile::Scalar(ColumnValue::ints(vec![])), int());
         let mut extract = final_over(&source, Some(Box::new(default)));
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         assert_eq!(offer(&mut extract), None, "the default has not converged");
         assert_eq!(
@@ -1354,7 +1343,7 @@ mod consuming_tests {
         );
 
         *cell.write().unwrap_or_else(PoisonError::into_inner) =
-            Tile::Scalar(ColumnValue::Ints(vec![7]));
+            Tile::Scalar(ColumnValue::ints(vec![7]));
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         assert_eq!(offer(&mut extract), Some(7));
         assert_eq!(extract.final_guard(), int().universal_guard());
@@ -1366,9 +1355,8 @@ mod consuming_tests {
     #[should_panic(expected = "finishes after it extracted its value")]
     fn finish_with_an_unconverged_default_panics() {
         let source = source([]);
-        let (default, _) = ScriptedProducer::new(Tile::Scalar(ColumnValue::Ints(vec![])), int());
+        let (default, _) = ScriptedProducer::new(Tile::Scalar(ColumnValue::ints(vec![])), int());
         let extract = final_over(&source, Some(Box::new(default)));
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         extract.finish(
             InputId::ONLY,
@@ -1381,7 +1369,6 @@ mod consuming_tests {
     fn finish_after_the_output_was_released_pushes_nothing() {
         let source = growing_source(0..4);
         let mut extract = final_over(&source, None);
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, keys_between(0, 1));
         extract.release(int().universal_guard());
         assert_eq!(extract.complete(), int().empty_guard());
@@ -1399,7 +1386,6 @@ mod consuming_tests {
     fn an_empty_total_source_fails_loudly() {
         let source = source([]);
         let extract = final_over(&source, None);
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
     }
 
@@ -1407,7 +1393,6 @@ mod consuming_tests {
     fn final_guard_holds_the_value_until_it_is_released() {
         let source = source(0..4);
         let mut extract = final_over(&source, None);
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         assert_eq!(extract.final_guard(), int().universal_guard());
         extract.release(int().universal_guard());
@@ -1420,7 +1405,6 @@ mod consuming_tests {
     fn a_consuming_extraction_offers_without_pulling() {
         let source = source(0..10);
         let mut extract = final_over(&source, None);
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         let pulls = source
             .read()
@@ -1446,7 +1430,6 @@ mod consuming_tests {
     fn a_key_the_source_withheld_is_merged_by_a_later_consume() {
         let source = growing_source([0, 1, 2]);
         let mut extract = final_over(&source, None);
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, keys_between(0, 5));
         assert!(
             !predicate(
@@ -1475,7 +1458,6 @@ mod consuming_tests {
     fn a_consume_after_a_release_pulls_nothing() {
         let source = growing_source(0..4);
         let extract = final_over(&source, None);
-        extract.begin_run();
         extract.consume_in_pipeline(InputId::ONLY, keys_between(0, 1));
         extract.release(int().universal_guard());
         let pulls = source
@@ -1504,7 +1486,6 @@ mod consuming_tests {
     fn a_consuming_extraction_pulled_before_its_first_consume_pulls_nothing() {
         let source = growing_source(0..4);
         let extract = final_over(&source, None);
-        extract.begin_run();
         assert_eq!(scalar_of(&extract.get(int().universal_guard())), None);
         assert!(
             source
@@ -1533,11 +1514,7 @@ mod consuming_tests {
         fn new(initial: &[u64], trace: String) -> Self {
             let sut_source = growing_source(initial.iter().copied());
             Self {
-                sut: {
-                    let breaker = final_over(&sut_source, default_of(-1));
-                    breaker.begin_run();
-                    breaker
-                },
+                sut: final_over(&sut_source, default_of(-1)),
                 sut_source,
                 input: InputModel::new(initial),
                 answered: BTreeSet::new(),

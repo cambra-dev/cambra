@@ -488,11 +488,11 @@ fn statement_recovery_collects_multiple_errors_in_one_pass() {
 #[test]
 fn statement_recovery_reads_the_binders_of_the_head() {
     let cases: &[(&str, &[&str], bool)] = &[
-        ("x = 1 +* 2\n", &["x"], false),
-        ("x ^= 1 +* 2\n", &["x"], false),
-        ("a, b = 1 +* 2\n", &["a", "b"], false),
-        ("x: Int = 1 +* 2\n", &["x"], false),
-        ("x := 1 +* 2\n", &["x"], true),
+        ("x = 1 +// 2\n", &["x"], false),
+        ("x ^= 1 +// 2\n", &["x"], false),
+        ("a, b = 1 +// 2\n", &["a", "b"], false),
+        ("x: Int = 1 +// 2\n", &["x"], false),
+        ("x := 1 +// 2\n", &["x"], true),
         (
             indoc! {"
             x = if c d:
@@ -514,10 +514,10 @@ fn statement_recovery_reads_the_binders_of_the_head() {
             true,
         ),
         ("def f(a:\n    a\n", &["f"], false),
-        ("pub y = 1 +* 2\n", &["y"], false),
-        ("param p: Int = 1 +* 2\n", &["p"], false),
-        ("const param p: Int = 1 +* 2\n", &["p"], false),
-        ("1 +* 2\n", &[], false),
+        ("pub y = 1 +// 2\n", &["y"], false),
+        ("param p: Int = 1 +// 2\n", &["p"], false),
+        ("const param p: Int = 1 +// 2\n", &["p"], false),
+        ("1 +// 2\n", &[], false),
     ];
     for (src, binds, mut_assign) in cases {
         let result = parse_mod(src);
@@ -569,7 +569,12 @@ fn statement_recovery_reads_the_module_a_head_binds() {
     let cases: &[(&str, &[&str], &[&str], bool)] = &[
         ("import lib as l use f +\n", &["l"], &["f"], false),
         ("import lib as l use f as g +\n", &["l"], &["g"], false),
-        ("import lib(x=1 +* 2) as l use f +\n", &["l"], &["f"], false),
+        (
+            "import lib(x=1 +// 2) as l use f +\n",
+            &["l"],
+            &["f"],
+            false,
+        ),
         ("import shop::cart +\n", &["cart"], &[], false),
         ("run lib(x=1) as a +\n", &["a"], &[], false),
         ("run lib as\n", &[], &[], true),
@@ -906,25 +911,32 @@ fn with_begin_binds_handle() {
 }
 
 #[test]
-fn mut_txn_annotation_parses_as_type_application() {
-    // `Mut(V, Txn)` — the two-argument (value, domain) annotation form —
-    // parses as type application: a call with a `Mut` head and two arguments.
+fn cell_annotation_parses_as_type_application() {
+    // A named-realm cell annotation is a type application with two arguments.
     let m = parse_mod(indoc::indoc! {r#"
-        store: Mut(Int, Txn) = 0
+        store: Cell(Int, Inventory) := 0
         store
         "#})
     .value
     .expect("parses");
-    let Stmt::AnnAssign { annotation, .. } = &m.body[0].node else {
-        panic!("expected an AnnAssign, got {:?}", m.body[0].node);
+    let Stmt::MutAssign {
+        annotation: Some(annotation),
+        ..
+    } = &m.body[0].node
+    else {
+        panic!("expected a MutAssign, got {:?}", m.body[0].node);
     };
     let Expr::Call { func, args } = &annotation.ty.node else {
         panic!("expected a Call annotation, got {:?}", annotation.ty.node);
     };
     assert!(
-        matches!(&func.node, Expr::Name(n) if n == "Mut"),
-        "expected a `Mut` head, got {:?}",
+        matches!(&func.node, Expr::Name(n) if n == "Cell"),
+        "expected a `Cell` head, got {:?}",
         func.node
     );
-    assert_eq!(args.len(), 2, "Mut(Int, Txn) should have two arguments");
+    assert_eq!(
+        args.len(),
+        2,
+        "Cell(Int, Inventory) should have two arguments"
+    );
 }

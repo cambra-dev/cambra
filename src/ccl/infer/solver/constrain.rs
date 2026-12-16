@@ -14,7 +14,7 @@
 // hazard therefore doesn't apply here.
 #![allow(clippy::mutable_key_type)]
 
-use crate::ccl::capabilities::{Capabilities, Filter, LocatedCapability, Repr};
+use crate::ccl::capabilities::{Capabilities, Filter, KeyTransport, LocatedCapability, Repr};
 use crate::ccl::infer::solver::Solver;
 use crate::ccl::nominal::{Variance, sides};
 use std::collections::HashMap;
@@ -31,7 +31,7 @@ use crate::ccl::{
 };
 
 use super::barrier::EdgeReport;
-use super::smt::{ScopeEnv, SmtError};
+use super::smt::{Entailment, ScopeEnv, Undecided};
 use super::traits::{
     Trait, link_barrier_watches, link_watches, notify_barrier_lower, notify_lower, notify_upper,
 };
@@ -233,10 +233,9 @@ pub enum ConstrainError {
     /// nominal type reached a receiver the first had selected a method for. The error is
     /// the one the call would have raised had the types been known where the call stands.
     MethodCall(Box<crate::ccl::infer::InferError>),
-    /// An attempt to compare two refinement bodies using an SMT
-    /// solver failed, and the bodies could not be semantically
-    /// compared.
-    SmtError {
+    /// The SMT solver answered `unknown` for a refinement edge, so the entailment is
+    /// neither proven nor refuted ([`Entailment::NotProven`]).
+    NotProven {
         /// The supplied type, refinements included.
         lhs: Box<Type>,
         /// The type demanded at the position.
@@ -245,7 +244,7 @@ pub enum ConstrainError {
         /// threshold: `constrain` returns `Result<(), ConstrainError>` on every
         /// edge it walks, so the enum's size is on the hot path and the payload
         /// is not.
-        error: Box<SmtError>,
+        why: Box<Undecided>,
     },
 }
 
@@ -681,16 +680,10 @@ pub fn constrain_subtype_discharged_in(
     solver.write(|solver| constrain_go(solver, lhs, rhs, &Subst::id(), rhs_subst, cache, scope))
 }
 
-/// `domain`, the domain of a function binding the parameter list `from`, with its parameters
-/// named as `to` names them: each component's name and each reference to it, so it meets a
-/// domain under `to`'s names component by component. `None` unless both are parameter lists of
-/// one length over a dependent tuple.
-fn onto_parameter_names(
-    solver: &mut Solver,
-    domain: &Type,
-    from: &FunBinder,
-    to: &FunBinder,
-) -> Option<Type> {
+/// Relabel a parameter-list domain's binders to those of another list. Return the
+/// renames separately: the constraint edge must carry them to live variables as well as
+/// to the terms in a parameter's type.
+fn onto_parameter_names(domain: &Type, from: &FunBinder, to: &FunBinder) -> Option<(Type, Subst)> {
     let (FunBinder::Parameters(from), FunBinder::Parameters(to)) = (from, to) else {
         return None;
     };
@@ -709,17 +702,15 @@ fn onto_parameter_names(
             (Some(from), Some(to)) if from != to => s.extended_rename(from, to),
             _ => s,
         });
-    Some(Type::DepTuple(
-        components
-            .iter()
-            .zip(to)
-            .map(|((name, ty), to)| {
-                (
-                    to.clone().or_else(|| name.clone()),
-                    renames.apply_type_in(solver, ty),
-                )
-            })
-            .collect(),
+    Some((
+        Type::DepTuple(
+            components
+                .iter()
+                .zip(to)
+                .map(|((name, ty), to)| (to.clone().or_else(|| name.clone()), ty.clone()))
+                .collect(),
+        ),
+        renames,
     ))
 }
 
@@ -827,11 +818,9 @@ fn witness_instantiation(
     out
 }
 
-/// The substitution a kind edge is recorded under, at the end whose function is read under
-/// `own` across an edge to `far` read under `far_subst`: what the type bound recorded at that
-/// end renders, `Bound::edge(own, far, far_subst)`, so a sum's candidates read across the edge
-/// are read as the bound's content is ([`FunKindVar::record_under`]).
-fn kind_edge_subst(solver: &mut Solver, own: &Subst, far: &Type, far_subst: &Subst) -> Subst {
+/// The substitution from the far side of an edge to the holder's frame, as the type bound
+/// renders it. Function kinds and capability keys use the same correspondence.
+fn edge_subst(solver: &mut Solver, own: &Subst, far: &Type, far_subst: &Subst) -> Subst {
     if own.is_id() && far_subst.is_id() {
         return Subst::id();
     }
@@ -851,6 +840,8 @@ fn constrain_capabilities(
     solver: &mut Solver,
     e0: &Capabilities,
     e1: &Capabilities,
+    sl: &Subst,
+    sr: &Subst,
     cache: &ConstrainCache,
 ) {
     if !cache.relates_capabilities {
@@ -859,20 +850,30 @@ fn constrain_capabilities(
     match (e0.repr(), e1.repr()) {
         // Each label crossing the edge entered at the value's node: an argument passed where
         // a written function type bounds it is where a label beyond the bound is reported.
-        (Repr::Var(v0), Repr::Var(v1)) => v1.flows_from(
-            solver,
-            v0,
-            Filter {
-                at: match cache.origins.0 {
-                    Some(Origin::Node(node)) => Some(node),
-                    _ => None,
+        (Repr::Var(v0), Repr::Var(v1)) => {
+            let keys = KeyTransport::edge(sl, sr, |name| v1.binds_key(name));
+            v1.flows_from(
+                solver,
+                v0,
+                Filter {
+                    at: match cache.origins.0 {
+                        Some(Origin::Node(node)) => Some(node),
+                        _ => None,
+                    },
+                    keys,
+                    ..Filter::default()
                 },
-                ..Filter::default()
-            },
-        ),
+            );
+        }
         (Repr::Known(set), Repr::Var(v1)) => {
+            let filter = Filter {
+                keys: KeyTransport::edge(sl, sr, |name| v1.binds_key(name)),
+                ..Filter::default()
+            };
             for item in set.items() {
-                v1.record(solver, LocatedCapability { item, at: None });
+                if let Some(item) = filter.pass(solver, &LocatedCapability { item, at: None }) {
+                    v1.record(solver, item);
+                }
             }
         }
         // A known set is a type the compiler built or materialized, which bounds nothing: a
@@ -919,18 +920,18 @@ fn constrain_fun_kind(
         // kind"). Recording one side leaves the other reading nothing, so a pin that
         // reaches either end after the edge is drawn never crosses it.
         (FunKind::Var(v0), FunKind::Var(v1)) => {
-            let edge_subst = kind_edge_subst(solver, sl, rhs, sr);
-            v0.record_under(solver, k1.clone(), false, edge_subst);
-            let edge_subst = kind_edge_subst(solver, sr, lhs, sl);
-            v1.record_under(solver, k0.clone(), true, edge_subst);
+            let transport = edge_subst(solver, sl, rhs, sr);
+            v0.record_under(solver, k1.clone(), false, transport);
+            let transport = edge_subst(solver, sr, lhs, sl);
+            v1.record_under(solver, k0.clone(), true, transport);
         }
         (FunKind::Var(v), other) if matches!(k0, FunKind::Var(_)) => {
-            let edge_subst = kind_edge_subst(solver, sl, rhs, sr);
-            v.record_under(solver, other.clone(), false, edge_subst);
+            let transport = edge_subst(solver, sl, rhs, sr);
+            v.record_under(solver, other.clone(), false, transport);
         }
         (other, FunKind::Var(v)) => {
-            let edge_subst = kind_edge_subst(solver, sr, lhs, sl);
-            v.record_under(solver, other.clone(), true, edge_subst);
+            let transport = edge_subst(solver, sr, lhs, sl);
+            v.record_under(solver, other.clone(), true, transport);
         }
         // Both concrete: a compute function is not a collection, a plain collection is not a sum —
         // entering one is a term — and two sums of different width are two types. Nothing
@@ -1966,9 +1967,9 @@ fn constrain_go_impl(
                 Err(mismatch(solver, lhs, rhs, sl, sr))
             }
         }
-        // `Txn` is a nullary leaf: reflexively equal to itself, incomparable
-        // to every other type (the catch-all `Mismatch` below).
-        (Type::Txn, Type::Txn) => Ok(()),
+        // A commit domain is equal to its own realm's alone, and incomparable to every other
+        // type (the catch-all `Mismatch` below). Its realm is concrete, so equality decides.
+        (Type::Txn(a), Type::Txn(b)) if a == b => Ok(()),
 
         // Two applications of one nominal type relate argument by argument, as each
         // parameter's variance requires. A contravariant argument flips the way a
@@ -2043,7 +2044,7 @@ fn constrain_go_impl(
             if n0.parameter_count() != n1.parameter_count() {
                 return Err(mismatch(solver, lhs, rhs, sl, sr));
             }
-            constrain_capabilities(solver, e0, e1, cache);
+            constrain_capabilities(solver, e0, e1, sl, sr, cache);
             // **Binders correspond by position across this edge.** A sum's binders are its
             // kind's positions, so position `i` of one side is position `i` of the other,
             // and the edge carries that correspondence in its own substitution — the Σ
@@ -2236,7 +2237,7 @@ fn constrain_go_impl(
                     });
                     // Whichever edge found the two domains unequal, the report is the
                     // inequality and not the sub-comparison that exposed it — except for
-                    // an `SmtError`, which established nothing: relabelling it would claim
+                    // a `NotProven`, which established nothing: relabelling it would claim
                     // a conflict that no comparison decided. See [`super::smt`]. The
                     // sub-comparison rides along as the inequality's `cause`. A `NotOfKind`
                     // is not an inequality either: it says a domain is not of the kind a
@@ -2252,7 +2253,7 @@ fn constrain_go_impl(
                     // carried there by invariance, and that is the conflict a join reports.
                     if let Err(err) = decided {
                         return match err {
-                            ConstrainError::SmtError { .. }
+                            ConstrainError::NotProven { .. }
                             | ConstrainError::NotOfKind { .. }
                             | ConstrainError::ParamReadsBinder { .. }
                             | ConstrainError::NoTraitInstance { .. } => Err(err),
@@ -2278,9 +2279,15 @@ fn constrain_go_impl(
                     // Two parameter lists correspond parameter by parameter, as their results do:
                     // the left's domain is read under the right's names, so a later parameter
                     // reads an earlier one in the frame the right's arguments are discharged in.
-                    let d0_aligned = onto_parameter_names(solver, d0, n0, n1);
-                    let d0 = d0_aligned.as_ref().unwrap_or(&**d0);
-                    cache.swapped(|cache| constrain_go(solver, d1, d0, sr, sl, cache, scope))?;
+                    if let Some((d0_aligned, renames)) = onto_parameter_names(d0, n0, n1) {
+                        let domain_sl = Subst::then(solver, &renames, sl);
+                        cache.swapped(|cache| {
+                            constrain_go(solver, d1, &d0_aligned, sr, &domain_sl, cache, scope)
+                        })?;
+                    } else {
+                        cache
+                            .swapped(|cache| constrain_go(solver, d1, d0, sr, sl, cache, scope))?;
+                    }
                 }
                 let entered = cache.codomain_binders.len();
                 cache
@@ -2766,12 +2773,12 @@ fn constrain_go_impl(
                         k
                     };
                     if let FunKind::Var(other) = &k {
-                        let edge_subst = kind_edge_subst(solver, sr, lhs, sl);
-                        other.record_under(solver, mine.clone(), true, edge_subst);
+                        let transport = edge_subst(solver, sr, lhs, sl);
+                        other.record_under(solver, mine.clone(), true, transport);
                     }
                     if let FunKind::Var(v) = &mine {
-                        let edge_subst = kind_edge_subst(solver, sl, rhs, sr);
-                        v.record_under(solver, k, false, edge_subst);
+                        let transport = edge_subst(solver, sl, rhs, sr);
+                        v.record_under(solver, k, false, transport);
                     }
                 }
                 lows
@@ -2881,12 +2888,12 @@ fn constrain_go_impl(
                         k
                     };
                     if let FunKind::Var(other) = &k {
-                        let edge_subst = kind_edge_subst(solver, sl, rhs, sr);
-                        other.record_under(solver, mine.clone(), false, edge_subst);
+                        let transport = edge_subst(solver, sl, rhs, sr);
+                        other.record_under(solver, mine.clone(), false, transport);
                     }
                     if let FunKind::Var(v) = &mine {
-                        let edge_subst = kind_edge_subst(solver, sr, lhs, sl);
-                        v.record_under(solver, k, true, edge_subst);
+                        let transport = edge_subst(solver, sr, lhs, sl);
+                        v.record_under(solver, k, true, transport);
                     }
                 }
                 ups
@@ -3272,33 +3279,33 @@ fn constrain_refined(
         Err(mismatch(solver, lhs, rhs, sl, sr))
     } else if range_demand {
         // Both bases are leaves, so the entailment is the whole edge.
-        let proven = super::smt::smt_sub_at(
+        let answer = super::smt::smt_sub_at(
             solver,
             lbase,
             rbase,
             &lrefs_in_ambient,
             &rrefs_in_ambient,
             scope,
-        )
-        .or_else(|error| smt_undecided_is_mismatch(solver, error, lhs, rhs, sl, sr))?;
-        if proven {
+        );
+        if entailed(solver, answer, lhs, rhs, sl, sr)? {
             Ok(())
         } else {
             Err(mismatch(solver, lhs, rhs, sl, sr))
         }
-    } else if super::smt::smt_sub_guarded(
-        solver,
-        lbase,
-        &lrefs_in_ambient,
-        guard,
-        &rrefs_in_ambient,
-        scope,
-    )
-    .or_else(|error| smt_undecided_is_mismatch(solver, error, lhs, rhs, sl, sr))?
-    {
-        constrain_go(solver, lbase, rbase, sl, sr, cache, scope)
     } else {
-        Err(mismatch(solver, lhs, rhs, sl, sr))
+        let answer = super::smt::smt_sub_guarded(
+            solver,
+            lbase,
+            &lrefs_in_ambient,
+            guard,
+            &rrefs_in_ambient,
+            scope,
+        );
+        if entailed(solver, answer, lhs, rhs, sl, sr)? {
+            constrain_go(solver, lbase, rbase, sl, sr, cache, scope)
+        } else {
+            Err(mismatch(solver, lhs, rhs, sl, sr))
+        }
     }
 }
 
@@ -3449,26 +3456,28 @@ fn mismatch(solver: &mut Solver, lhs: &Type, rhs: &Type, sl: &Subst, sr: &Subst)
     }
 }
 
-/// The deficit rule's reading of a solver query that did not answer.
+/// The deficit rule's reading of an entailment query: `Ok(true)` when it is proven.
 ///
-/// A predicate the encoder cannot read leaves the deficit undecided, and undecided is the
-/// answer structural matching already gave: a mismatch. Reporting the encoder's limit instead
-/// would turn an ill-typed program's diagnostic into a note about the encoder. Every other
-/// error is the solver failing, which is reported.
-fn smt_undecided_is_mismatch(
+/// A refuted query is a mismatch. So is one outside the encoded fragment: undecided is the
+/// answer structural matching already gave, and reporting the encoder's limit instead would
+/// turn an ill-typed program's diagnostic into a note about the encoder. An `unknown` is
+/// reported as not proven, with the solver's reason, since only the solver's answer is
+/// missing.
+fn entailed(
     solver: &mut Solver,
-    error: SmtError,
+    answer: Entailment,
     lhs: &Type,
     rhs: &Type,
     sl: &Subst,
     sr: &Subst,
 ) -> Result<bool, ConstrainError> {
-    match error {
-        SmtError::Encoding { .. } => Ok(false),
-        error => Err(ConstrainError::SmtError {
+    match answer {
+        Entailment::Proven => Ok(true),
+        Entailment::Refuted | Entailment::Unreadable => Ok(false),
+        Entailment::NotProven(why) => Err(ConstrainError::NotProven {
             lhs: Box::new(sl.apply_type_in(solver, lhs)),
             rhs: Box::new(sr.apply_type_in(solver, rhs)),
-            error: Box::new(error),
+            why: Box::new(why),
         }),
     }
 }
@@ -3601,7 +3610,7 @@ pub fn extrude(
         | Type::DataSource(_)
         | Type::Undetermined(_)
         | Type::ChanDom(..)
-        | Type::Txn
+        | Type::Txn(_)
         | Type::Hole
         | Type::SharedHole(_) => ty.clone(),
         // A domain is an index type and extrudes as an invariant argument does; the body at
@@ -4113,7 +4122,7 @@ fn extrude_requirement(
     if requirement.ordering().is_some() {
         return requirement.clone();
     }
-    requirement.map_trait_types(|ty| extrude_invariant(solver, ty, level, cache))
+    requirement.map_types(|ty| extrude_invariant(solver, ty, level, cache))
 }
 
 fn extrude_effect(
@@ -4517,13 +4526,13 @@ mod tests {
         );
         let a = Bound::edge(
             solver,
-            Subst::discharge(x.clone(), TypedExpr::lit(Lit::Int(0))),
+            Subst::discharge(x.clone(), TypedExpr::lit(Lit::int(0))),
             left,
             Subst::id(),
         );
         let b = Bound::edge(
             solver,
-            Subst::discharge(x, TypedExpr::lit(Lit::Int(1))),
+            Subst::discharge(x, TypedExpr::lit(Lit::int(1))),
             right,
             Subst::id(),
         );
@@ -4541,7 +4550,7 @@ mod tests {
             0,
             &crate::ccl::infer_var::Telescope::empty().extended(x.clone()),
         );
-        let at_zero = || Subst::discharge(x.clone(), TypedExpr::lit(Lit::Int(0)));
+        let at_zero = || Subst::discharge(x.clone(), TypedExpr::lit(Lit::int(0)));
         let left = Type::data_fun(Type::UIntRange(2), Type::Base(BaseType::Int));
         let right = Type::data_fun(Type::UIntRange(3), Type::Base(BaseType::Int));
         let a = Bound::edge(solver, at_zero(), left, Subst::id());
@@ -4566,7 +4575,7 @@ mod tests {
         ));
         let on_instance = Bound::edge(
             solver,
-            Subst::discharge(x, TypedExpr::lit(Lit::Int(0))),
+            Subst::discharge(x, TypedExpr::lit(Lit::int(0))),
             Type::data_fun(Type::UIntRange(3), Type::Base(BaseType::Int)),
             Subst::id(),
         );
@@ -4820,8 +4829,8 @@ mod tests {
             TypeParam::declared_family("V", 1),
             vec![Rc::new(TypedExpr::var("n"))],
         ));
-        let sl = Subst::discharge("n", TypedExpr::lit(Lit::Int(1)));
-        let sr = Subst::discharge("n", TypedExpr::lit(Lit::Int(2)));
+        let sl = Subst::discharge("n", TypedExpr::lit(Lit::int(1)));
+        let sr = Subst::discharge("n", TypedExpr::lit(Lit::int(2)));
         for demand in [&family, &Type::Base(BaseType::Int)] {
             let error = constrain_go(
                 solver,
@@ -4843,20 +4852,20 @@ mod tests {
     }
 
     #[test]
-    fn solver_failures_report_the_substituted_sides() {
+    fn an_unproven_edge_reports_the_substituted_sides() {
         use crate::ccl::ty::{FamilyApp, TypeParam};
         let solver = &mut Solver::new();
         let ty = Type::FamilyApp(FamilyApp::new(
             TypeParam::declared_family("V", 1),
             vec![Rc::new(TypedExpr::var("n"))],
         ));
-        let sl = Subst::discharge("n", TypedExpr::lit(Lit::Int(1)));
-        let sr = Subst::discharge("n", TypedExpr::lit(Lit::Int(2)));
-        let error =
-            smt_undecided_is_mismatch(solver, SmtError::SolverReportedUnknown, &ty, &ty, &sl, &sr)
-                .expect_err("an unanswered query reports a solver failure");
-        let ConstrainError::SmtError { lhs, rhs, .. } = error else {
-            panic!("expected a solver failure, got {error:?}");
+        let sl = Subst::discharge("n", TypedExpr::lit(Lit::int(1)));
+        let sr = Subst::discharge("n", TypedExpr::lit(Lit::int(2)));
+        let answer = Entailment::NotProven(Undecided::ResourceLimit);
+        let error = entailed(solver, answer, &ty, &ty, &sl, &sr)
+            .expect_err("an unanswered query is not proven");
+        let ConstrainError::NotProven { lhs, rhs, .. } = error else {
+            panic!("expected a not-proven edge, got {error:?}");
         };
         assert_eq!(*lhs, sl.apply_type_in(solver, &ty));
         assert_eq!(*rhs, sr.apply_type_in(solver, &ty));
@@ -5072,7 +5081,7 @@ mod tests {
         let pred = TypedExpr::binop(
             TypedExpr::var(Name::elem()).with_ty(prim(BaseType::UInt)),
             BinOpKind::Compare(CompareKind::Equals),
-            TypedExpr::lit(Lit::Int(n)).with_ty(prim(BaseType::Int)),
+            TypedExpr::lit(Lit::int(n)).with_ty(prim(BaseType::Int)),
         )
         .with_ty(prim(BaseType::Bool));
         Type::Refinement(
@@ -5554,7 +5563,7 @@ mod tests {
         let int = prim(BaseType::Int);
         let mut cache = ConstrainCache::new();
         let paths = [
-            Subst::discharge("n", TypedExpr::lit(Lit::Int(1))),
+            Subst::discharge("n", TypedExpr::lit(Lit::int(1))),
             Subst::rename("x", "y"),
         ];
         for path in &paths {
@@ -6491,7 +6500,7 @@ mod tests {
         let bound = Bound::with_subst(
             solver,
             Type::Infer(Rc::clone(result_var)),
-            Subst::discharge("x", TypedExpr::lit(Lit::Int(0))),
+            Subst::discharge("x", TypedExpr::lit(Lit::int(0))),
         );
         gamma_var.bounds_mut(solver).lower_mut().push(bound);
 
@@ -6548,7 +6557,7 @@ mod tests {
         let bound = Bound::with_subst(
             solver,
             Type::Infer(Rc::clone(result_var)),
-            Subst::discharge("x", TypedExpr::lit(Lit::Int(0))),
+            Subst::discharge("x", TypedExpr::lit(Lit::int(0))),
         );
         gamma_var.bounds_mut(solver).lower_mut().push(bound);
 
@@ -6605,7 +6614,7 @@ mod tests {
             let bound = Bound::with_subst(
                 solver,
                 r.clone(),
-                Subst::discharge("k", TypedExpr::lit(Lit::Int(lit))),
+                Subst::discharge("k", TypedExpr::lit(Lit::int(lit))),
             );
             av.bounds_mut(solver).lower_mut().push(bound);
             constrain_subtype(solver, &app, &v, &mut cache).expect("app <: V");
@@ -6641,7 +6650,7 @@ mod tests {
             TypedExpr::binop(
                 y,
                 BinOpKind::Arithmetic(crate::ccl::ArithmeticKind::Add),
-                TypedExpr::lit(Lit::Int(1)),
+                TypedExpr::lit(Lit::int(1)),
             )
         };
         let lo = Subst::discharge("k", capture());
@@ -6671,7 +6680,7 @@ mod tests {
                 TypedExpr::binop(
                     v,
                     BinOpKind::Arithmetic(crate::ccl::ArithmeticKind::Add),
-                    TypedExpr::lit(Lit::Int(lit)),
+                    TypedExpr::lit(Lit::int(lit)),
                 ),
             )
         };

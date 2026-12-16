@@ -12,7 +12,7 @@ use std::{
 use super::*;
 use crate::ccl::ReadingKind;
 use crate::interpreter::operator_graph::value;
-use crate::interpreter::{BaseType, ColumnValue, Consumer, Extent, Value};
+use crate::interpreter::{BaseType, ColumnValue, Consumer, Extent, Value, fields_in_order};
 
 /// What the run has read at one site ([`Reading::site`](crate::ccl::Reading::site)):
 /// one value per position, taken the first time any reader asks for the position and returned
@@ -131,23 +131,12 @@ impl ReadingSource {
 /// loops around it, whatever records the levels group them in.
 fn components(value: &Value, out: &mut Vec<Value>) {
     match value {
-        Value::Record(fields) => record_fields(fields)
+        Value::Record(fields) => fields_in_order(fields.keys())
             .into_iter()
-            .for_each(|(_, field)| components(field, out)),
+            .for_each(|name| components(&fields[name], out)),
         Value::Union { inner, .. } => components(inner, out),
         other => out.push(other.clone()),
     }
-}
-
-/// A record's fields in order: a tuple's by index, any other record's by name.
-fn record_fields(fields: &HashMap<SmolStr, Value>) -> Vec<(&SmolStr, &Value)> {
-    let tuple = (0..fields.len()).all(|i| fields.contains_key(&crate::interpreter::tuple_field(i)));
-    let mut ordered: Vec<_> = fields.iter().collect();
-    match tuple {
-        true => ordered.sort_by_key(|(name, _)| name[1..].parse::<usize>().expect("a tuple field")),
-        false => ordered.sort_by_key(|(name, _)| *name),
-    }
-    ordered
 }
 
 /// The keys of a reader's rows whose components begin with one position's: the whole keys of the
@@ -194,7 +183,8 @@ impl Extensions {
                 let mut spelled = HashMap::new();
                 let mut parts = HashMap::new();
                 let mut partial = false;
-                for (name, field) in record_fields(fields) {
+                for name in fields_in_order(fields.keys()) {
+                    let field = &fields[name];
                     if rest.is_empty() {
                         partial = true;
                         parts.insert(name.clone(), Predicate::True);
@@ -370,18 +360,26 @@ impl TileOperator for Readings {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .join();
-        let input = self.input.as_ref().map(|input| {
-            input
-                .clone()
-                .subscribe(input.tiling().universal_guard(), consumer, cx)
-        });
-        Box::new(ReadingsProducer {
-            base: ProducerBase::new(
-                ReadingsProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
+        let mut base = ProducerBase::new(
+            ReadingsProducer::alloc_id(),
+            self.tiling(),
+            self.clone(),
+            cx,
+        );
+        let input = match &self.input {
+            Some(input) => Some(input.clone().subscribe(
+                input.tiling().universal_guard(),
+                consumer,
                 cx,
-            ),
+            )),
+            None => {
+                // A reading outside a loop has one position, available on subscription.
+                base = base.leaf(crate::interpreter::notifications::shared_consumer(consumer));
+                None
+            }
+        };
+        Box::new(ReadingsProducer {
+            base,
             input,
             source: Arc::clone(&self.source),
             reader,
@@ -427,7 +425,7 @@ impl TileProducer for ReadingsProducer {
                 .write()
                 .unwrap_or_else(PoisonError::into_inner)
                 .at(self.reader, Vec::new(), &[]);
-            let mut output = Tile::Scalar(ColumnValue::Ints(vec![reading]));
+            let mut output = Tile::Scalar(ColumnValue::ints(vec![reading]));
             output.remove_guarded(self.obsolete_guard().clone());
             return output;
         };
@@ -471,7 +469,7 @@ impl TileProducer for ReadingsProducer {
             readings.len(),
             "each value of the input stands at one position"
         );
-        *slot = Tile::Scalar(ColumnValue::Ints(readings));
+        *slot = Tile::Scalar(ColumnValue::ints(readings));
         output.remove_guarded(self.obsolete_guard().clone());
         output
     }

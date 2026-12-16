@@ -431,7 +431,7 @@ impl<'a> ProgramLowering<'a> {
 /// literal.
 pub(super) fn constant(expr: &ChlExpr) -> Option<Lit> {
     match expr {
-        ChlExpr::Lit(ChlLit::Int(n)) => Some(Lit::Int(*n)),
+        ChlExpr::Lit(ChlLit::Int(n)) => Some(Lit::Int(n.clone())),
         ChlExpr::Lit(ChlLit::String(s)) => Some(Lit::String(s.clone())),
         ChlExpr::Lit(ChlLit::Bool(b)) => Some(Lit::Bool(*b)),
         ChlExpr::UnaryOp {

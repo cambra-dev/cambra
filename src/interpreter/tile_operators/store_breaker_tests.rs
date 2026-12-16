@@ -1,7 +1,5 @@
-//! A store compiled from a program and consumed as a pipeline breaker with no notification
-//! delivered: an induction store outside its loop's scope, whose rounds are tested in
-//! `crate::interpreter::dispatcher::loop_scope`, and a transaction store of two writers, each
-//! writer's source an input of its own.
+//! An induction store and a transaction store with two writers, stepped directly through their
+//! pipeline breaker inputs.
 
 use indoc::indoc;
 
@@ -68,11 +66,6 @@ impl Compiled {
         let fan = stores.next().expect("a store's fan-out is cyclic");
         assert!(stores.next().is_none(), "one store");
         let store = fan.store().expect("the program subscribed its store");
-        store
-            .write()
-            .as_breaking()
-            .expect("a store breaks a pipeline")
-            .begin_run();
         Self {
             _ctx: ctx,
             _program: program,
@@ -93,7 +86,7 @@ impl Compiled {
         test_helpers::drive_of(&**self.store.read())
     }
 
-    /// Step an induction store to `position` as its loop's scope does: open the store with a
+    /// Step an induction store to `position`: open the store with a
     /// consume at no position, consume the drive at the position, which emits it into the body
     /// once the store has decided the position before, then consume the store at it.
     fn step_to(&self, position: u64) {
@@ -102,8 +95,28 @@ impl Compiled {
             store.consume_in_pipeline(InputId::ONLY, none);
         });
         let guard = keys_between(position, position);
-        self.drive()
-            .consume_in_pipeline(InputId::ONLY, guard.clone());
+        let drive = self.drive();
+        if position == 0 {
+            fn announce(producer: &dyn TileProducer) {
+                if let Some(consumer) = &producer.base().downstream {
+                    crate::interpreter::dispatcher::notify_for_test(
+                        &**consumer,
+                        &Projection::Everything,
+                    );
+                } else {
+                    producer.visit_chain_inputs(&mut |_, child| announce(child));
+                }
+            }
+            drive
+                .as_producer()
+                .unwrap()
+                .visit_chain_inputs(&mut |role, child| {
+                    if role == "source" {
+                        announce(child);
+                    }
+                });
+        }
+        drive.consume_in_pipeline(InputId::ONLY, guard.clone());
         self.breaker(|store| store.consume_in_pipeline(InputId::ONLY, guard));
     }
 
@@ -195,7 +208,7 @@ fn a_morsel_whose_positions_have_not_arrived_steps_nothing() {
 /// and then 20, writer 1 takes 5. Consuming writer 0 first commits 10 and 20 before 5.
 const TWO_WRITERS: &str = indoc! {"
     out = test_sink()
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     for r in [10, 20]:
         with begin():
             pool := pool - r

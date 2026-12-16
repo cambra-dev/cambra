@@ -856,6 +856,16 @@ fn pin_unobservable_ctor_args(solver: &mut Solver, value_ty: &Type, ctx: &mut Co
         }
         let chosen = match resolve_var_type(solver, arg) {
             Ok(Type::Infer(_)) => accepted_position_type(solver, v, ctx),
+            Ok(mut read) if has_open_variant(&read) => {
+                // A constructor with no occurrence of this argument may take any
+                // value type its demands admit. Prefer a closed type supplied by
+                // its position. With none, the arms named by the demand give a
+                // closed candidate, which the pin checks against every bound.
+                accepted_position_type(solver, v, ctx).or_else(|| {
+                    close_variant_demands(&mut read);
+                    Some(read)
+                })
+            }
             // A demand alone determines the argument, and the walk reads it from that demand.
             // The pin makes the reading a value, so a join the argument flows into covers it:
             // `y.unwrap_or(2)` with `y = Option::none` and the result demanded `Int` reads
@@ -901,6 +911,17 @@ fn accepted_position_type(
         .then_some(position)
 }
 
+fn has_open_variant(ty: &Type) -> bool {
+    ty.holds_type(&|t| matches!(t, Type::Variant(_, openness) if openness.permits_extra_tags()))
+}
+
+fn close_variant_demands(ty: &mut Type) {
+    if let Type::Variant(_, openness) = ty {
+        *openness = crate::ccl::ty::Openness::Closed;
+    }
+    ty.walk_children_mut(close_variant_demands);
+}
+
 /// Pin `var` to `chosen` in both directions, so every occurrence of the variable reads it.
 ///
 /// `var` is a position no value reaches, so `chosen` is checked against its bounds but not
@@ -910,6 +931,10 @@ fn pin_both_ways(
     chosen: &Type,
     var: &Type,
 ) -> Result<(), crate::ccl::infer::solver::ConstrainError> {
+    debug_assert!(
+        !has_open_variant(chosen),
+        "a pin must choose a value type, not an open variant demand"
+    );
     let mut cache = ConstrainCache::new().without_guarded_checks();
     constrain_subtype(solver, chosen, var, &mut cache)
         .and_then(|()| constrain_subtype(solver, var, chosen, &mut cache))
@@ -1027,7 +1052,7 @@ fn for_each_positioned_var(
         | Type::DataSource(_)
         | Type::Undetermined(_)
         | Type::ChanDom(..)
-        | Type::Txn
+        | Type::Txn(_)
         | Type::Hole
         | Type::BarrierHole(_)
         | Type::SharedHole(_)
@@ -1262,6 +1287,7 @@ fn position_answer(
     fn offer(t: &Type, partial: &mut Option<Type>) -> Option<Type> {
         match t {
             Type::Infer(_) => None,
+            t if has_open_variant(t) => None,
             t if !crate::ccl::subst::type_contains_infer(t) => Some(t.clone()),
             t => {
                 partial.get_or_insert_with(|| t.clone());
@@ -1743,14 +1769,14 @@ impl crate::ccl::infer::solver::held::HeldRewriter for Settler<'_> {
         &mut self,
         capabilities: &crate::ccl::capabilities::Capabilities,
     ) -> Option<crate::ccl::capabilities::Capabilities> {
-        use crate::ccl::capabilities::{Capabilities, Effect, Repr};
+        use crate::ccl::capabilities::{Capabilities, Repr};
         match capabilities.repr() {
             Repr::Written(_) => None,
-            Repr::Known(set) if !set.causes.iter().any(|e| matches!(e, Effect::Raise(_))) => None,
+            Repr::Known(set) if set.types().is_empty() => None,
             Repr::Known(_) | Repr::Var(_) | Repr::Children(_) => Some(Capabilities::known(
                 capabilities
                     .set_reading(self.solver, &mut self.read.read)
-                    .with_raises_resolved(self.solver),
+                    .with_types_resolved(self.solver),
             )),
         }
     }
@@ -2309,7 +2335,7 @@ fn settle_node_capabilities(solver: &mut Solver, expr: &mut Expr) {
     for slot in [&mut expr.capabilities, &mut expr.own_capabilities] {
         if slot.is_pending() {
             *slot = crate::ccl::capabilities::Capabilities::known(
-                slot.set_in(solver).with_raises_resolved(solver),
+                slot.set_in(solver).with_types_resolved(solver),
             );
         }
     }
@@ -2708,8 +2734,20 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
             coalesce_node(solver, left, level, ctx);
             coalesce_node(solver, right, level, ctx);
         }
-        TypedExprNode::UnaryOp(_, inner, _) | TypedExprNode::Borrow(inner) => {
-            coalesce_node(solver, inner, level, ctx)
+        TypedExprNode::UnaryOp(_, inner, _) => coalesce_node(solver, inner, level, ctx),
+        TypedExprNode::Borrow(place) => {
+            for key in place.operands_mut() {
+                coalesce_node(solver, key, level, ctx);
+            }
+            if let Some(root_ty) = &mut place.root_ty {
+                resolve_binder_slot(
+                    solver,
+                    root_ty,
+                    || format!("borrow of `{}`", place.root),
+                    level,
+                    ctx,
+                );
+            }
         }
         TypedExprNode::Lambda { params, body } => {
             // Before the body reads the parameters. In a walk whose types are dropped, an
@@ -2799,6 +2837,7 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
             binding,
             init,
             body,
+            ..
         } => {
             coalesce_node(solver, init, level + 1, ctx);
             let name = binding.name.clone();
@@ -3069,9 +3108,18 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
         // survives inference silently: the pre-desugar wall tolerates residual `Infer`
         // (`collect_type_errors`, [`Strictness`]), so it surfaces only once a later phase
         // reads the slot and puts the type somewhere reachable.
-        TypedExprNode::MutWrite { key, value, .. } => {
-            if let Some(key) = key {
+        TypedExprNode::MutWrite { place, value } => {
+            for key in place.operands_mut() {
                 coalesce_node(solver, key, level, ctx);
+            }
+            if let Some(root_ty) = &mut place.root_ty {
+                resolve_binder_slot(
+                    solver,
+                    root_ty,
+                    || format!("write to `{}`", place.root),
+                    level,
+                    ctx,
+                );
             }
             coalesce_node(solver, value, level, ctx);
         }
@@ -4047,7 +4095,7 @@ fn coalesce_type_predicates_go(
         | Type::DataSource(_)
         | Type::ChanDom(..)
         | Type::WitnessRef(_)
-        | Type::Txn
+        | Type::Txn(_)
         | Type::Hole
         | Type::SharedHole(_)
         | Type::Param(_)
@@ -6027,7 +6075,7 @@ mod tests {
     fn the_projection_monomorphization_reads_through_a_mut_var() {
         use super::specialize_projection_domain;
         use crate::ccl::Refinement;
-        let mut_var = |value: Type| Type::mutable(Type::Txn, value);
+        let mut_var = |value: Type| Type::mutable(Type::default_txn_for_tests(), value);
         // Refinements are built here rather than via `refined_int`, which is
         // `debug_assertions`-only: the rule under test is not.
         let refined = |inner: Type| {
@@ -6040,7 +6088,8 @@ mod tests {
         let place_ty = mut_var(int.clone());
         // The domain starts as a stand-in that no input below equals.
         let specialized_domain = |input: &Type| {
-            let mut proj = TypedExpr::proj_index(0).with_ty(Type::fun(Type::Txn, int.clone()));
+            let mut proj = TypedExpr::proj_index(0)
+                .with_ty(Type::fun(Type::default_txn_for_tests(), int.clone()));
             specialize_projection_domain(&mut proj, input);
             proj.ty
         };
@@ -6328,17 +6377,18 @@ mod tests {
     /// Clones `infer` makes of generalized definitions in `code`.
     fn inference_clones(code: &str) -> usize {
         let mut lctx = crate::ccl::lower::LoweringContext::default();
-        let module = chl_parser::parse_module(chl_parser::FileId::ROOT, code)
-            .into_result()
-            .expect("parse");
-        let lowered = crate::ccl::lower::lower_stmts(&module, &mut lctx)
-            .into_result()
-            .expect("lower");
+        let lowered = crate::ccl::lower::modules::lower_program(
+            &crate::ccl::load::LoadedProgram::test(code),
+            &mut lctx,
+        )
+        .into_result()
+        .expect("lower");
         let mut expr = crate::ccl::opaque_output::run(crate::ccl::comprehension::run(
             crate::ccl::uniquify::run(lowered),
             lctx.shared_holes(),
         ));
-        let mut ictx = crate::ccl::infer::TypeInferenceContext::new();
+        let mut ictx =
+            crate::ccl::infer::TypeInferenceContext::with_instances(lctx.take_instances());
         let mut typed = false;
         let clones = super::clone_probe::count(|| {
             typed = crate::ccl::infer::infer(&mut expr, &mut ictx).is_ok();
@@ -6469,7 +6519,13 @@ mod tests {
     /// `x : history := 10 in λ y → body`, inferred, as the type its lambda has.
     fn lambda_over_a_mutable_variable(history: Type, body: TypedExpr) -> Type {
         let lambda = TypedExpr::lambda("y", crate::ccl::Occurrence::mint(), Type::Hole, body);
-        let mut e = TypedExpr::mut_decl(
+        let storage = if matches!(history.history_parts(), Some((Type::Txn(_), _, _))) {
+            crate::ccl::StorageKind::Cell
+        } else {
+            crate::ccl::StorageKind::Induction
+        };
+        let mut e = TypedExpr::storage_decl(
+            storage,
             "x",
             crate::ccl::Occurrence::mint(),
             history,
@@ -6480,7 +6536,10 @@ mod tests {
     }
 
     fn lambda_over_a_transactional_variable(body: TypedExpr) -> Type {
-        lambda_over_a_mutable_variable(Type::mutable(Type::Txn, Type::Base(BaseType::Int)), body)
+        lambda_over_a_mutable_variable(
+            Type::mutable(Type::default_txn_for_tests(), Type::Base(BaseType::Int)),
+            body,
+        )
     }
 
     /// Reading an induction variable bound outside the function requires a position in its
@@ -6501,7 +6560,7 @@ mod tests {
         assert_eq!(capabilities.to_string(), " requires Read(x)");
     }
 
-    /// Reading a transactional variable requires a transaction and the variable's history, and
+    /// Reading a root cell requires a transaction and the variable's history, and
     /// a `with begin():` body supplies the transaction but not the history, which is the
     /// run's (`src/ccl/design/type-inference.md`, "Capability variables").
     #[test]
@@ -6514,19 +6573,18 @@ mod tests {
             )
         };
         let outside = lambda_over_a_transactional_variable(read());
-        let inside = lambda_over_a_transactional_variable(TypedExpr::begin(TypedExpr::mut_write(
-            "x",
-            crate::ccl::Occurrence::mint(),
-            read(),
-        )));
+        let inside = lambda_over_a_transactional_variable(TypedExpr::begin(
+            Type::default_txn_for_tests(),
+            TypedExpr::mut_write("x", crate::ccl::Occurrence::mint(), read()),
+        ));
         let clauses = |ty: &Type| match ty {
             Type::Fun { capabilities, .. } => capabilities.to_string(),
             other => panic!("a lambda has a function type, got {other}"),
         };
-        assert_eq!(clauses(&outside), " requires Transaction, ReadTxn(x)");
+        assert_eq!(clauses(&outside), " requires Transaction, ReadCell(x)");
         assert_eq!(
             clauses(&inside),
-            " requires ReadTxn(x) causes WriteTxn(x), RunTransaction"
+            " requires ReadCell(x) causes WriteCell(x), RunTransaction"
         );
     }
 
@@ -6573,7 +6631,7 @@ mod tests {
         );
         assert!(used_names.is_empty());
         assert!(
-            matches!(e.node, TypedExprNode::Lit(Lit::Int(1))),
+            matches!(e.node, TypedExprNode::Lit(Lit::Int(ref n)) if *n == 1),
             "both dead bindings are gone, leaving the body: {}",
             symbolic(&e)
         );
@@ -7372,7 +7430,7 @@ mod predicate_resolution_tests {
         let int = Type::Base(BaseType::Int);
         let mut ty = int.clone();
         for _ in 0..16 {
-            let literal = Expr::lit(Lit::Int(5)).with_ty(ty);
+            let literal = Expr::lit(Lit::int(5)).with_ty(ty);
             let element = Expr::var(Name::elem()).with_ty(int.clone());
             let predicate = Expr::binop(
                 element,
@@ -7385,14 +7443,14 @@ mod predicate_resolution_tests {
                 crate::ccl::Refinement::born(Rc::new(predicate)),
             );
         }
-        let mut expr = Expr::lit(Lit::Int(5)).with_ty(ty);
+        let mut expr = Expr::lit(Lit::int(5)).with_ty(ty);
         assert!(
             coalesce_pass(
                 solver,
                 &mut expr,
                 Default::default(),
                 Default::default(),
-                InstanceTable::std(),
+                Rc::new(crate::ccl::lower::std_instances()),
             )
             .0
             .is_empty()
@@ -7407,7 +7465,7 @@ mod predicate_resolution_tests {
         let predicate = Expr::binop(
             Expr::var(Name::elem()).with_ty(Type::Base(BaseType::Int)),
             BinOpKind::Compare(crate::ccl::CompareKind::Equals),
-            Expr::lit(Lit::Int(5)).with_ty(variable.clone()),
+            Expr::lit(Lit::int(5)).with_ty(variable.clone()),
         )
         .with_ty(Type::Base(BaseType::Bool));
         let refined = Type::refined_one(
@@ -7415,13 +7473,13 @@ mod predicate_resolution_tests {
             crate::ccl::Refinement::born(Rc::new(predicate)),
         );
         constrain_subtype(solver, &refined, &variable, &mut ConstrainCache::new()).unwrap();
-        let mut expr = Expr::lit(Lit::Int(5)).with_ty(variable);
+        let mut expr = Expr::lit(Lit::int(5)).with_ty(variable);
         coalesce_pass(
             solver,
             &mut expr,
             Default::default(),
             Default::default(),
-            InstanceTable::std(),
+            Rc::new(crate::ccl::lower::std_instances()),
         );
     }
 }

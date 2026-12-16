@@ -20,7 +20,7 @@ fn var(s: &str) -> TypedExpr {
     TypedExpr::var(s)
 }
 fn int(n: i64) -> TypedExpr {
-    TypedExpr::lit(Lit::Int(n))
+    TypedExpr::lit(Lit::int(n))
 }
 fn gt(l: TypedExpr, r: TypedExpr) -> TypedExpr {
     TypedExpr::binop(l, BinOpKind::Compare(CompareKind::Greater), r)
@@ -162,7 +162,7 @@ fn is_free_sees_a_predicate_on_a_let_binding_slot() {
     let mut e = Expr::let_bind(
         "y",
         Occurrence::mint(),
-        Expr::lit(Lit::Int(1)).with_ty(refined(&Rc::new(gt(var("k"), int(0))))),
+        Expr::lit(Lit::int(1)).with_ty(refined(&Rc::new(gt(var("k"), int(0))))),
         Expr::lit(Lit::Unit),
     );
     // `let_bind` copies `bound_expr.ty` into `binding.ty`; clear the former so

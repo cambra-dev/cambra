@@ -462,7 +462,7 @@ mod tests {
     fn constant_side_announces(rows: &[u64], region: &Projection) -> Projection {
         use crate::interpreter::{Predicate, Value};
         let at = CurryLevel::new(1);
-        let delivered = nothing_delivered(true, true);
+        let delivered = nothing_delivered();
         let (row_log, row_announced) = RegionLog::new();
         let row_side = pairing(
             PairingSide::Rows(Partners::ConstantKeys),
@@ -550,7 +550,7 @@ mod tests {
                 ),
             ),
         );
-        let delivered = nothing_delivered(true, true);
+        let delivered = nothing_delivered();
         let (log, received) = RegionLog::new();
         let log = shared_consumer(Box::new(log));
         let rows = pairing(
@@ -633,17 +633,11 @@ type RecordDelivery = Box<dyn FnOnce(&mut Delivered)>;
 // its inputs read and grow on each delivery; what crosses it is predicates, never a tile.
 pub(crate) type SharedDelivered = Arc<Mutex<Delivered>>;
 
-/// A [`Delivered`] with nothing delivered yet of a side whose keys arrive by a push, and
-/// everything of a side no push reaches, which holds all its keys from the start
-/// ([`TileOperator::keys_arrive_by_push`](crate::interpreter::tile_operators::TileOperator::keys_arrive_by_push)).
-pub(crate) fn nothing_delivered(rows_arrive: bool, partners_arrive: bool) -> SharedDelivered {
-    let held = |arrive: bool| match arrive {
-        true => crate::interpreter::Predicate::False,
-        false => crate::interpreter::Predicate::True,
-    };
+/// Both sides start empty. Even an operand ready in full announces its keys.
+pub(crate) fn nothing_delivered() -> SharedDelivered {
     Arc::new(Mutex::new(Delivered {
-        rows: held(rows_arrive),
-        partners: held(partners_arrive),
+        rows: crate::interpreter::Predicate::False,
+        partners: crate::interpreter::Predicate::False,
     }))
 }
 
@@ -697,9 +691,7 @@ struct Pairing {
 /// What each arm of a row-aligned operator has delivered of the keys its arms share, as paths of
 /// that level. A row of the output exists once every arm has delivered it, so a delivery on one
 /// arm announces the part of its region under the rows every other arm has delivered: Δ𝑅ᵢ ∩
-/// ⋂ⱼ≠ᵢ 𝑅ⱼ. The arm that delivers a row last announces it. An arm no push reaches holds every
-/// row from the start
-/// ([`TileOperator::keys_arrive_by_push`](crate::interpreter::tile_operators::TileOperator::keys_arrive_by_push)).
+/// ⋂ⱼ≠ᵢ 𝑅ⱼ. The arm that delivers a row last announces it.
 /// Each arm's record grows only on a delivery ([`Landing::is_delivery`]).
 pub(crate) struct AlignedDelivered {
     arms: Vec<crate::interpreter::Predicate>,
@@ -723,7 +715,7 @@ pub(crate) enum InputRows {
 }
 
 /// The consumers in front of the inputs of one operator whose row exists once every input has
-/// delivered it ([`AlignedDelivered`]), at level `at`: `Zip`, `Filter`, a flat `Union`,
+/// delivered it ([`AlignedDelivered`]), at level `at`: `Zip`, `Filter`,
 /// `MapResult`, `MapResultToConst` at the outermost level, and `CheckedLookup`. Each operator that
 /// joins inputs at shared rows builds one, so a row is announced once, by the delivery that
 /// completes it. A pairing operator restates deliveries as pairs instead ([`Delivered`]).
@@ -733,20 +725,9 @@ pub(crate) struct AlignedInputs {
 }
 
 impl AlignedInputs {
-    /// For `inputs` in arm order. An input whose keys arrive by no push holds every row from the
-    /// start
-    /// ([`TileOperator::keys_arrive_by_push`](crate::interpreter::tile_operators::TileOperator::keys_arrive_by_push)).
-    pub(crate) fn new<'a>(
-        at: CurryLevel,
-        inputs: impl IntoIterator<Item = &'a Arc<dyn crate::interpreter::tile_operators::TileOperator>>,
-    ) -> Self {
-        let arms = inputs
-            .into_iter()
-            .map(|input| match input.keys_arrive_by_push() {
-                true => crate::interpreter::Predicate::False,
-                false => crate::interpreter::Predicate::True,
-            })
-            .collect();
+    /// Each arm starts with no rows delivered.
+    pub(crate) fn new(at: CurryLevel, inputs: usize) -> Self {
+        let arms = vec![crate::interpreter::Predicate::False; inputs];
         Self {
             at,
             delivered: Arc::new(Mutex::new(AlignedDelivered { arms, zip: None })),
@@ -879,54 +860,6 @@ impl Consumer for Aligned {
             return;
         }
         self.consumer.notify(&restated, landing);
-    }
-}
-
-/// `consumer` behind a consumer that passes on a region of a record of values, whose fields arrive
-/// independently, only once every field has delivered: from the delivery that completes the
-/// record on. A reader that computes from the whole record has nothing to read before then, and a
-/// delivery of one field is otherwise passed on once per field. `fields` names each field and
-/// whether it arrives by a push; one that does not holds its value from the start. Each field's
-/// record grows only on a delivery ([`Landing::is_delivery`]).
-pub(crate) fn whole_once_complete(
-    fields: Vec<(smol_str::SmolStr, bool)>,
-    consumer: Box<dyn Consumer>,
-) -> Box<dyn Consumer> {
-    let delivered = fields.iter().map(|(_, arrives)| !arrives).collect();
-    Box::new(WholeOnceComplete {
-        names: fields.into_iter().map(|(name, _)| name).collect(),
-        delivered: Mutex::new(delivered),
-        consumer,
-    })
-}
-
-struct WholeOnceComplete {
-    names: Vec<smol_str::SmolStr>,
-    // shared-state-ok: which of the record's fields have delivered, set by each field's
-    // notification on any worker thread; what crosses it is one flag per field, never a tile.
-    delivered: Mutex<Vec<bool>>,
-    consumer: Box<dyn Consumer>,
-}
-
-impl Consumer for WholeOnceComplete {
-    fn notify(&self, region: &Projection, landing: &mut Landing<'_>) {
-        if !landing.is_delivery() {
-            self.consumer.notify(region, landing);
-            return;
-        }
-        let complete = {
-            let mut delivered = self
-                .delivered
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            for (name, field) in self.names.iter().zip(delivered.iter_mut()) {
-                *field |= region.field(name) != Projection::Nothing;
-            }
-            delivered.iter().all(|field| *field)
-        };
-        if complete {
-            self.consumer.notify(region, landing);
-        }
     }
 }
 

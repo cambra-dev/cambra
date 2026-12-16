@@ -52,6 +52,7 @@ use crate::ccl::Occurrence;
 use crate::ccl::RecordEntry;
 use crate::ccl::feed_nest::FeedValue;
 use crate::ccl::infer::solver::Closed;
+use crate::ccl::place::{Place, PlaceRoot};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -59,7 +60,7 @@ use crate::ccl::Duplicate;
 use crate::ccl::feed_nest::LoopFeed;
 use crate::ccl::opaque_output;
 use crate::ccl::{
-    BaseType, BindingTransparency, Branch, Builtin, Expr, HistoryKind, Lit, Name, Type,
+    BaseType, BindingTransparency, Branch, Builtin, Expr, HistoryKind, Lit, Name, ProjKey, Type,
     TypedBinding, TypedExprNode,
     ccl_utils::{refresh_let_binder, synthesize_arm_predicate, unit_expr},
     letrec::check_letrec_causal,
@@ -143,20 +144,7 @@ impl StmtSite {
 /// marker shapes — lowering guarantees them, so a violation is a compiler
 /// bug, not a user error.
 pub fn run(expr: Expr) -> Expr {
-    // Restore the flat-spine invariant first: inlining a `def`-bodied
-    // borrowing writer at a call site can bury a `MutWrite` under
-    // another `ExprStmt` or inside a `Let`/terminal bound-expression, where
-    // the main `rewrite`/`WriterWalk` would mistake it for a pure value
-    // and drop its mutable-variable advance. `flatten_spine` commutes those shapes back
-    // onto the spine so every mutable effect is a direct `ExprStmt` child.
-    // A write inside a `Case` branch is off the spine too, and its normalization
-    // needs to know whether it is inside a writer body — where the writer walk
-    // merges the `Case` — so it is its own walk rather than an arm of the one
-    // below, and `flatten_spine` carries the same distinction ([`Spine`]).
-    let expr = flatten_spine(
-        push_bindings_into_writing_cases(peel_effectful_outputs(expr)),
-        Spine::OutsideLoops,
-    );
+    let expr = put_writes_on_spines(expr);
     assert_writes_on_spines(&expr, Spine::OutsideLoops);
     let mut declared = Declared::of(&expr);
     let mut out = rewrite(expr, &mut declared);
@@ -193,13 +181,49 @@ pub fn run(expr: Expr) -> Expr {
         match item {
             Capability::Causes(e) => matches!(e, Effect::Write(_)),
             Capability::Requires(r) => {
-                r.requirement().trait_ == crate::ccl::infer::solver::traits::Trait::read()
+                *r.trait_() == crate::ccl::infer::solver::traits::Trait::read()
             }
             Capability::Every(top) => matches!(top.family, Some(Family::Write | Family::Read)),
             Capability::Param(_) => false,
         }
     });
     out
+}
+
+/// Put every write of a mutable variable, and every feed in a for-loop body, on a statement
+/// spine ([`Spine`]).
+///
+/// Inlining a call to a function that writes its argument leaves the write off the spine: under
+/// the function's output binding, under another statement, or in the value of the binding that
+/// holds the call's result.
+///
+/// ```text
+/// def bump(p: Mut(Int)):
+///     p := p + 1
+///     p * 10
+///
+/// y = bump(&c)     is inlined as     y = (c := c + 1; c * 10)
+///
+///                  and becomes       c := c + 1
+///                                    y = c * 10
+/// ```
+///
+/// `rewrite`, [`WriterWalk`] and `crate::ccl::transact_phase` read a loop's writes off its spine.
+/// A write left in a value is scoped to that value: the statements after the call read the
+/// variable as if the call never wrote it.
+///
+/// A write in one branch of a `Case` cannot move ahead of the `Case`. Its binding moves into the
+/// branches instead ([`push_bindings_into_writing_cases`]), except where a later walk merges the
+/// `Case` where it stands. That depends on whether the `Case` is inside a writer body, so it is a
+/// walk of its own, and [`flatten_spine`] carries the same distinction.
+///
+/// The transaction phase runs this before it compiles `with begin():` blocks, and the letrec
+/// phase runs it first in [`run`].
+pub(crate) fn put_writes_on_spines(expr: Expr) -> Expr {
+    flatten_spine(
+        push_bindings_into_writing_cases(peel_effectful_outputs(expr)),
+        Spine::OutsideLoops,
+    )
 }
 
 /// Replace each `let __output : 𝑇 = body in __output` by `body` where `body`
@@ -221,13 +245,27 @@ fn peel_effectful_outputs(mut expr: Expr) -> Expr {
 
 /// Whether evaluating `e` writes a mutable variable ([`Expr::capabilities`]).
 fn writes(e: &Expr) -> bool {
-    e.capabilities.set().causes.iter().any(|c| {
-        matches!(
-            c,
-            crate::ccl::capabilities::Effect::Write(_)
-                | crate::ccl::capabilities::Effect::WriteTxn(_)
-        )
-    })
+    writes_an_induction_variable(e) || writes_a_root_cell(e)
+}
+
+/// Whether evaluating `e` writes an induction variable ([`Expr::capabilities`]).
+fn writes_an_induction_variable(e: &Expr) -> bool {
+    use crate::ccl::capabilities::Effect;
+    e.capabilities
+        .set()
+        .causes
+        .iter()
+        .any(|c| matches!(c, Effect::Write(_)))
+}
+
+/// Whether evaluating `e` writes a root cell ([`Expr::capabilities`]).
+fn writes_a_root_cell(e: &Expr) -> bool {
+    use crate::ccl::capabilities::Effect;
+    e.capabilities
+        .set()
+        .causes
+        .iter()
+        .any(|c| matches!(c, Effect::WriteCell(_)))
 }
 
 /// Whether evaluating `e` causes an effect `target` picks out on a variable `e` does not bind
@@ -257,13 +295,27 @@ fn causes_past(
     targets.iter().any(|x| !own.contains(x))
 }
 
-/// Whether evaluating `e` feeds a feed ([`Expr::capabilities`]).
+/// Whether evaluating `e` feeds a feed ([`Expr::capabilities`]): one of the program's, or one
+/// bound to a sink, whose contributions cause `AffectWorld`
+/// ([`Effect::contributes_to_a_feed`](crate::ccl::capabilities::Effect::contributes_to_a_feed)
+/// states the invariant this reads `AffectWorld` by).
 fn feeds(e: &Expr) -> bool {
     e.capabilities
         .set()
         .causes
         .iter()
-        .any(|c| matches!(c, crate::ccl::capabilities::Effect::Append(_)))
+        .any(crate::ccl::capabilities::Effect::contributes_to_a_feed)
+}
+
+/// Whether evaluating `e` feeds a feed bound to a sink, which no scope binds: its contributions
+/// cause `AffectWorld` (`docs/chl-spec.md`, "Output outside the program";
+/// [`Effect::contributes_to_a_sink`](crate::ccl::capabilities::Effect::contributes_to_a_sink)).
+fn feeds_a_sink(e: &Expr) -> bool {
+    e.capabilities
+        .set()
+        .causes
+        .iter()
+        .any(crate::ccl::capabilities::Effect::contributes_to_a_sink)
 }
 
 /// Whether `e` holds a loop, which this phase compiles whatever the loop does.
@@ -375,12 +427,14 @@ impl Spine {
     /// ([`Expr::capabilities`]), so a write counts wherever inlining left it: past a leading
     /// binding, in a nested binding's definiens, under a mutable variable the writer body
     /// declares, in a statement `if` or `for`. Gates `flatten_spine`'s `Let`-hoist, so a pure
-    /// `Let` (a join subplan) is left undisturbed.
+    /// `Let` (a join subplan) is left undisturbed. A feed a sink binds is bound outside every loop,
+    /// so a contribution to it, `AffectWorld` ([`feeds_a_sink`]) or `Append` of it, always counts.
     fn performs(self, e: &Expr) -> bool {
         use crate::ccl::capabilities::Effect;
         self.statement(e)
+            || (self == Spine::LoopBody && feeds_a_sink(e))
             || causes_past(e, |c| match c {
-                Effect::Write(x) => Some(x),
+                Effect::Write(x) => x.binding(),
                 Effect::Append(f) if self == Spine::LoopBody => Some(f),
                 _ => None,
             })
@@ -779,7 +833,7 @@ pub(crate) fn sequence_bound_writes(mut expr: Expr) -> Expr {
 /// block itself, so a write inside a `Case` bound there has to be on a spine
 /// before that walk reaches it. The letrec phase normalizes again through
 /// [`flatten_spine`], because inlining between the two can bury a fresh one.
-pub(crate) fn push_bindings_into_writing_cases(expr: Expr) -> Expr {
+fn push_bindings_into_writing_cases(expr: Expr) -> Expr {
     push_writing_cases(expr, false)
 }
 
@@ -871,11 +925,12 @@ fn flatten_spine(mut e: Expr, spine: Spine) -> Expr {
         **body = flatten_spine(taken_body, Spine::OutsideLoops);
         return e;
     }
-    // Un-nest a nested sequence headed by one of the spine's statements (a spliced
-    // multi-statement writer body). Any other nested `ExprStmt` keeps its nesting.
+    // A nested sequence that performs an outer write must join the enclosing spine,
+    // even when its first effect is itself a computation or a nested writer call.
+    // Reassociate the sequence before descending so its writes reach the continuation.
     if let TypedExprNode::ExprStmt { expr: effect, .. } = &e.node
-        && let TypedExprNode::ExprStmt { expr: a, .. } = &effect.node
-        && spine.statement(a)
+        && let TypedExprNode::ExprStmt { expr: first, .. } = &effect.node
+        && (spine.statement(first) || spine.performs(effect))
     {
         // Re-association is a 1:1 reparent (two `ExprStmt` wrappers in, two out):
         // carry both ids so the statements survive as self-edges, not fresh mints.
@@ -935,9 +990,12 @@ fn flatten_spine(mut e: Expr, spine: Spine) -> Expr {
     // Hoist mutable writes out of a value-position writer body bound by a `Let`
     // (`y = f(c)`). `Spine::performs` fires for a genuine writer body only —
     // one that heads the write, sequences it after siblings, or computes an
-    // intermediate first — never for a pure `Let`.
+    // intermediate first — never for a pure `Let`. A `with begin():` block in value position
+    // stays bound: its writes commit together with its value, and `crate::ccl::transact_phase`
+    // compiles it where it stands.
     if let TypedExprNode::Let { bound_expr, .. } = &e.node
         && spine.performs(bound_expr)
+        && !matches!(bound_expr.node, TypedExprNode::Begin { .. })
         && !(matches!(bound_expr.node, TypedExprNode::Case { .. })
             && (spine == Spine::LoopBody || merges_in_place(bound_expr)))
     {
@@ -1205,13 +1263,17 @@ fn rewrite(mut expr: Expr, declared: &mut Declared) -> Expr {
         // top-level `cnt += 1`, or an inlined borrowing writer
         // (`bump(&cnt)`) spliced between statements. There is no recurrence to
         // build; normalize it to a shadowing `let` (see `normalize_bare_write`).
-        if let TypedExprNode::MutWrite {
-            name_occurrence,
-            name,
-            key: None,
-            value,
-        } = effect.node
+        if matches!(&effect.node, TypedExprNode::MutWrite { place, .. } if place.is_whole())
+            && let TypedExprNode::MutWrite { place, value } = effect.node
         {
+            let Place {
+                root: PlaceRoot::Binding(name),
+                occurrence: name_occurrence,
+                ..
+            } = place
+            else {
+                unreachable!("reference places are resolved before induction lowering")
+            };
             // The shadowing `let` this mints is captured against the statement
             // node it replaces, with the `MutWrite` blamed. Neither is claimed
             // dead: both are absent from the output tree, so the boundary
@@ -1240,6 +1302,7 @@ fn rewrite(mut expr: Expr, declared: &mut Declared) -> Expr {
         binding,
         init,
         body,
+        ..
     } = expr.node
     {
         expr.node = TypedExprNode::Let {
@@ -1284,8 +1347,8 @@ fn merges_in_place(case: &Expr) -> bool {
                 | TypedExprNode::Define { .. }
                 | TypedExprNode::For { .. }
                 | TypedExprNode::Begin { .. }
-                | TypedExprNode::MutWrite { key: Some(_), .. }
-        ) || e.any_child(holds_a_statement_of_its_own)
+        ) || matches!(&e.node, TypedExprNode::MutWrite { place, .. } if !place.is_whole())
+            || e.any_child(holds_a_statement_of_its_own)
     }
     !holds_a_statement_of_its_own(case)
 }
@@ -1359,11 +1422,13 @@ fn end_with(body: Expr, end: &dyn Fn(Expr) -> Expr, ty: &Type) -> Expr {
             body: rest,
         } => Expr::let_in_preserving(id, binding, *bound_expr, end_with(*rest, end, ty)),
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body: rest,
         } => Expr {
             node: TypedExprNode::MutDecl {
+                storage,
                 binding,
                 init,
                 body: Box::new(end_with(*rest, end, ty)),
@@ -1427,7 +1492,8 @@ fn normalize_bare_write(
 }
 
 /// View each value a mutable variable takes — its seed and every whole-variable write — at
-/// the value type its binder declares.
+/// the value type its binder declares, and rebuild induction writes as whole-value writes.
+/// Cell paths remain until transaction planning captures their evaluated entries.
 ///
 /// A concrete collection is a value of an abstract collection type only through an
 /// introduction: entering a sum is a term and not a subtyping edge
@@ -1435,7 +1501,8 @@ fn normalize_bare_write(
 /// `Mut(Map(𝐾, 𝑉), _)` holds the abstract map, whose key domain grows with every write,
 /// while its seed names one key domain — so the seed reaches the mutable variable's type through
 /// [`Builtin::Box`]. A write `m := box(…)` names one key domain the same way. A keyed write
-/// needs nothing here: [`desugar_keyed_writes`] builds its `insert` at the variable's type.
+/// needs no whole-value restatement: `rewrite_projected_writes` builds its `insert` at the
+/// variable's type. The history phases consume only whole-value writes.
 ///
 /// A seed built by a conditional still realizes — the fan-out acts on the inner,
 /// multi-candidate sum — while the introduction that states the mutable variable's type stands
@@ -1450,24 +1517,33 @@ fn normalize_bare_write(
 /// sum takes its seed field by field, so `(a=5, b=box(m))` against `{a: Int, b: Map(𝐾, 𝑉)}`
 /// restates `b`'s introduction at the field's sum. A value that is not a product literal is
 /// bound once and rebuilt from its projections.
-pub fn view_values_at_value_type(expr: &mut Expr) {
+pub fn prepare_mutable_writes(expr: &mut Expr, cells: &HashSet<Name>) {
     let mut value_tys: HashMap<Name, Type> = HashMap::new();
     collect_mut_value_types(expr, &mut value_tys);
     view_values_at(expr, &value_tys);
+    // The transaction planner consumes cell paths before expanding the writes.
+    rewrite_projected_writes(expr, &|name| {
+        (!cells.contains(name)).then(|| value_tys[name].clone())
+    });
 }
 
 fn view_values_at(expr: &mut Expr, value_tys: &HashMap<Name, Type>) {
     let (value, value_ty) = match &mut expr.node {
         TypedExprNode::MutDecl { binding, init, .. } => {
-            let value_ty = value_type_of(&binding.ty);
-            (Some(&mut **init), Some(value_ty))
+            let value_ty = value_tys
+                .get(&binding.name)
+                .expect("a mutable declaration has a value type");
+            (Some(&mut **init), Some(value_ty.clone()))
         }
         TypedExprNode::MutWrite {
-            name_occurrence: _,
-            name,
-            key: None,
+            place:
+                Place {
+                    root: PlaceRoot::Binding(name),
+                    path,
+                    ..
+                },
             value,
-        } => (Some(&mut **value), value_tys.get(name).cloned()),
+        } if path.is_empty() => (Some(&mut **value), value_tys.get(name).cloned()),
         _ => (None, None),
     };
     if let (Some(value), Some(value_ty)) = (value, value_ty)
@@ -1602,108 +1678,173 @@ pub(crate) fn view_at(e: &mut Expr, target: Type) {
     e.ty = target;
 }
 
-/// Rewrite every **keyed write** `m[k] := v` to the whole-value write it denotes:
-/// `m := insert(m, k, v)` ([`Builtin::Insert`]).
-///
-/// A keyed mutable variable's history is `Txn ⇒ Map(𝐾, 𝑉)` under the overwrite law, like any
-/// other mutable variable, so a write replaces the whole collection. Every phase below
-/// therefore sees one kind of `MutWrite` and needs no notion of a key.
-///
-/// **The whole collection is what commits.** The mutable variable's collection goes to one store
-/// key, and the rewritten value reads `m`, so the mutable variable is in its writer's read
-/// footprint as well as its write set even where the source only wrote one key. Two
-/// transactions touching one map therefore conflict whatever keys they touch. Narrowing
-/// either footprint to the key is unbuilt and is scoped in
-/// `src/ccl/design/mutability.md`, "Future work".
-///
-/// Runs after inference, so it stamps the types it builds and the CHECK-mode `typecheck`
-/// behind it validates them.
-pub fn desugar_keyed_writes(expr: &mut Expr) {
-    let mut value_tys: HashMap<Name, Type> = HashMap::new();
-    collect_mut_value_types(expr, &mut value_tys);
-    rewrite_keyed_writes(expr, &value_tys);
-}
-
-/// Record each mutable variable's value type, read off the binder that introduces it.
-///
-/// Two binders introduce one, and both are read here: [`TypedExprNode::MutDecl`], and a
-/// `Lambda` param that borrows a mutable variable — the case that genuinely
-/// crosses a function boundary (see [`TypedExprNode::MutDecl`]'s own docs). Reading only
-/// the declaration leaves a keyed write through a `Mut` parameter with no value type,
-/// which `def bump(m: Mut(Map(Int, Int)), k: Int): m[k] := 1` reaches whenever the writer
-/// is not inlined — a returned one is not.
+/// Collect the value type each mutable binder declares: a declaration's, and a parameter's
+/// that borrows a mutable variable, which a keyed write through a `Mut` parameter reaches
+/// whenever its writer is not inlined.
 fn collect_mut_value_types(expr: &Expr, out: &mut HashMap<Name, Type>) {
-    match &expr.node {
-        TypedExprNode::MutDecl { binding, .. } => {
-            out.insert(binding.name.clone(), value_type_of(&binding.ty));
+    expr.walk_binders(|binding| {
+        if let Some(value) = binding.ty.mut_value_type() {
+            out.insert(binding.name.clone(), value.clone());
         }
-        TypedExprNode::Lambda { params, .. } => {
-            for param in params.iter().filter(|p| p.ty.mut_value_type().is_some()) {
-                out.insert(param.name.clone(), value_type_of(&param.ty));
-            }
-        }
-        _ => {}
-    }
+    });
     expr.walk_children(&mut |c| collect_mut_value_types(c, out));
 }
 
-/// The value `𝑉` a `Mut(𝑉, 𝐷)` binder holds, peeling the refinements on the `Mut`. A
-/// refinement of `𝑉` stays: it holds of every value the variable takes, so the recurrence
-/// that carries the variable carries it too.
-fn value_type_of(ty: &Type) -> Type {
-    match ty {
-        history @ Type::History { .. } => history
-            .history_parts()
-            .expect("matched a history")
-            .1
-            .clone(),
-        Type::Refinement(inner, _) => value_type_of(inner),
-        other => other.clone(),
+/// Rebuild the value of each projected write from the current value of its root.
+pub(crate) fn rewrite_projected_writes(expr: &mut Expr, value_ty: &impl Fn(&Name) -> Option<Type>) {
+    expr.walk_children_mut(&mut |c| rewrite_projected_writes(c, value_ty));
+    let write_id = expr.node_id();
+    let TypedExprNode::MutWrite { place, value } = &mut expr.node else {
+        return;
+    };
+    if place.is_whole() {
+        return;
+    }
+    let Some(root_ty) = value_ty(place.binding_name()) else {
+        return;
+    };
+    let _g = provenance::enter(
+        write_id,
+        "transact.projected_write",
+        provenance::Nature::Expansion,
+    );
+    let root = tvar(place.binding_name(), root_ty);
+    // Inlining can expose a place reference where ANF had named a value read.
+    // Name such operands at their read types before building the value algebra:
+    // neither an insert argument nor a reconstructed product can contain a place.
+    let mut reads = Vec::new();
+    for index in place.indices_mut() {
+        name_projection_operand(index, &mut reads);
+    }
+    name_projection_operand(value, &mut reads);
+    let path = std::mem::take(&mut place.path);
+    place.root_ty = None;
+    let written = std::mem::take(value.as_mut());
+    let mut updated = update_at_path(root, path.into_iter(), written);
+    for (binding, init) in reads.into_iter().rev() {
+        let ty = updated.ty.clone();
+        updated = Expr::let_in(binding, init, updated).with_ty(ty);
+    }
+    **value = updated;
+}
+
+fn name_projection_operand(operand: &mut Expr, reads: &mut Vec<(TypedBinding, Expr)>) {
+    if operand.ty.as_place().is_none() {
+        return;
+    }
+    let ty = operand.ty.read_value_type().clone();
+    let name = Name::fresh("__place_value");
+    let read = std::mem::replace(operand, tvar(&name, ty.clone()));
+    reads.push((binding(name, ty), read));
+}
+
+/// Rebuild a product by replacing the selected component. Bind the containing
+/// value once before projecting its siblings.
+fn update_at_path(
+    root: Expr,
+    mut path: std::vec::IntoIter<crate::ccl::place::Projection>,
+    written: Expr,
+) -> Expr {
+    use crate::ccl::place::{Projection, select_entry, select_field};
+    let ty = root.ty.clone();
+    let step = path.next().expect("a projected update has a nonempty path");
+    match step {
+        Projection::Index(key) if path.as_slice().is_empty() => insert_at_key(root, *key, written),
+        Projection::Index(key) => {
+            let collection = Name::fresh("__place");
+            let index = Name::fresh("__place_key");
+            let key_ty = key.ty.clone();
+            let read = select_entry(tvar(&collection, ty.clone()), tvar(&index, key_ty.clone()));
+            let value = update_at_path(read, path, written);
+            let updated = insert_at_key(
+                tvar(&collection, ty.clone()),
+                tvar(&index, key_ty.clone()),
+                value,
+            );
+            let updated = Expr::let_in(binding(index, key_ty), *key, updated).with_ty(ty.clone());
+            Expr::let_in(binding(collection, ty.clone()), root, updated).with_ty(ty)
+        }
+        Projection::Field { key, occurrence } => {
+            let (selected, _) = ty
+                .product_field(&key)
+                .expect("inference checked the projected field");
+            let binder = Name::fresh("__place");
+            let project = |key: ProjKey| select_field(tvar(&binder, ty.clone()), key);
+            let mut replace = Some((path, written, occurrence));
+            let body = match ty.peel_refinements() {
+                Type::Record(fields) => {
+                    let entries = fields
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (label, field))| {
+                            if i == selected {
+                                let (rest, value, occurrence) = replace.take().unwrap();
+                                RecordEntry::new(
+                                    label.clone(),
+                                    occurrence,
+                                    update_component(field, rest, value, || {
+                                        project(ProjKey::Field(label.clone()))
+                                    }),
+                                )
+                            } else {
+                                RecordEntry::new(
+                                    label.clone(),
+                                    Occurrence::mint(),
+                                    project(ProjKey::Field(label.clone())),
+                                )
+                            }
+                        })
+                        .collect();
+                    Expr::new(TypedExprNode::Record(entries)).with_ty(ty.clone())
+                }
+                Type::Tuple(fields) => {
+                    let entries = fields
+                        .iter()
+                        .enumerate()
+                        .map(|(i, field)| {
+                            if i == selected {
+                                let (rest, value, _) = replace.take().unwrap();
+                                update_component(field, rest, value, || project(ProjKey::Index(i)))
+                            } else {
+                                project(ProjKey::Index(i))
+                            }
+                        })
+                        .collect();
+                    Expr::tuple(entries).with_ty(ty.clone())
+                }
+                _ => unreachable!("inference checked the product type"),
+            };
+            debug_assert!(
+                replace.is_none(),
+                "the selected projection belongs to the product"
+            );
+            Expr::let_in(binding(binder, ty.clone()), root, body).with_ty(ty)
+        }
     }
 }
 
-fn rewrite_keyed_writes(expr: &mut Expr, value_tys: &HashMap<Name, Type>) {
-    expr.walk_children_mut(&mut |c| rewrite_keyed_writes(c, value_tys));
-    let write_id = expr.node_id();
-    let TypedExprNode::MutWrite {
-        name_occurrence: _,
-        name,
-        key,
-        value,
-    } = &mut expr.node
-    else {
-        return;
-    };
-    let Some(key) = key.take() else {
-        return;
-    };
-    // `m := insert(m, k, v)` is what `m[k] := v` denotes, so the nodes below are that
-    // write's faithful expansion and the recording names the write. Opened after the
-    // recursion and after the two returns that abandon it.
-    let _g = provenance::enter(
-        write_id,
-        "transact.keyed_write",
-        provenance::Nature::Expansion,
-    );
-    let map_ty = value_tys.get(name).cloned().unwrap_or_else(|| {
-        panic!(
-            "desugar_keyed_writes: keyed write to `{name}`, which neither a `MutDecl` nor a \
-             `Mut` parameter binds — the two binders of a mutable variable, and an unbound \
-             target is rejected before this phase"
-        )
-    });
-    let arg_ty = Type::Tuple(vec![map_ty.clone(), key.ty.clone(), value.ty.clone()]);
-    let mut arg = Expr::tuple(vec![
-        tvar(name, map_ty.clone()),
-        *key,
-        (**value).duplicate(),
-    ]);
-    arg.ty = arg_ty.clone();
-    let mut insert = Expr::builtin(Builtin::Insert);
-    insert.ty = Type::fun(arg_ty, map_ty.clone());
-    let mut app = Expr::apply(arg, insert);
-    app.ty = map_ty;
-    **value = app;
+fn update_component(
+    field: &Type,
+    rest: std::vec::IntoIter<crate::ccl::place::Projection>,
+    mut value: Expr,
+    read: impl FnOnce() -> Expr,
+) -> Expr {
+    if rest.as_slice().is_empty() {
+        if holds_a_sum(field) {
+            view_at_value_type(&mut value, field);
+        }
+        value
+    } else {
+        update_at_path(read(), rest, value)
+    }
+}
+
+fn insert_at_key(collection: Expr, key: Expr, written: Expr) -> Expr {
+    let ty = collection.ty.clone();
+    let arg_ty = Type::tuple(vec![ty.clone(), key.ty.clone(), written.ty.clone()]);
+    let arg = Expr::tuple(vec![collection, key, written]).with_ty(arg_ty.clone());
+    let insert = Expr::builtin(Builtin::Insert).with_ty(Type::fun(arg_ty, ty.clone()));
+    Expr::apply(arg, insert).with_ty(ty)
 }
 
 /// A `Var` reference stamped with its concrete type.
@@ -1803,12 +1944,7 @@ fn feeds_into(expr: &Expr, channel: &Name, out: &mut Vec<NodeId>) {
     expr.walk_children(|child| feeds_into(child, channel, out));
 }
 
-/// Destructure a (possibly refinement- or `Mut`-wrapped) function type.
-///
-/// A `Mut`-typed collection used as a loop source (`xs := [..]; for i in
-/// xs`) is read (dereferenced) to its underlying `D ⤇ V` collection — the
-/// mutable variable's value type; `erase_mut` clears the residual `Mut` on the source node
-/// at the end of the phase.
+/// Destructure a loop source's collection read view.
 pub(crate) fn fun_parts(ty: &Type) -> (Type, Type) {
     match source_fun(ty) {
         Type::Fun {
@@ -1818,23 +1954,9 @@ pub(crate) fn fun_parts(ty: &Type) -> (Type, Type) {
     }
 }
 
-/// The function type a loop source denotes, under its refinements and a mutable collection's
-/// `Mut` ([`fun_parts`]).
+/// The collection a loop source denotes, including a read of a place.
 fn source_fun(ty: &Type) -> Type {
-    let mut t = ty;
-    loop {
-        match t {
-            Type::Refinement(inner, _) => t = inner,
-            // Only a mutable collection derefs to its `D ⤇ V` value here;
-            // a feed reads as its whole collection and never reaches this phase's
-            // loop-source destructuring.
-            Type::History {
-                history_kind: HistoryKind::Overwrite,
-                ..
-            } => return source_fun(t.history_parts().expect("matched a history").1),
-            _ => return t.clone(),
-        }
-    }
+    ty.read_view().into_owned()
 }
 
 /// `iter` as the collection a loop reads its items from: a sum unboxed, so its domain names the
@@ -1952,7 +2074,14 @@ fn names_scoped_by(e: &Expr, out: &mut HashSet<Name>) {
     e.walk_bound_names(|name| {
         out.insert(name.clone());
     });
-    if let TypedExprNode::MutWrite { name, .. } = &e.node {
+    if let TypedExprNode::MutWrite {
+        place: Place {
+            root: PlaceRoot::Binding(name),
+            ..
+        },
+        ..
+    } = &e.node
+    {
         out.insert(name.clone());
     }
     e.walk_children(|child| names_scoped_by(child, out));
@@ -2282,21 +2411,24 @@ fn transform_loop(
     collect_writes(&loop_body, declared, &mut accs);
     if accs.is_empty() {
         // A loop with no accumulator. If its body feeds — a stateless generator,
-        // or an unwrapped `with begin():` block that mentions no transactional variable
+        // or an unwrapped `with begin():` block that mentions no root cell
         // (`for r in iter: with begin(): out << r`) —
         // it's the design's "plain map" path: each feed in the block becomes an
         // ordinary map of the loop source. Otherwise the body inlined to neither
         // a write nor a feed (a `for x: pure_call()` whose call didn't mutate) —
         // observationally a no-op; drop the loop and keep the continuation.
         if feeds(&loop_body) {
-            // A **conditional** feed (`if p: out << e`, a statement-`Case`) is fanned
-            // out by `channelize` into one refined-source channel per feeding arm —
-            // the same path a non-transactional conditional feed takes. The
-            // plain-map hoist below (`transform_feed_only_loop`) only handles
-            // straight-line feeds, so re-emit a conditional-feed loop as the loop
-            // `λ 𝑟 → (𝑟 ▷ iter) ▷ (λ target → body)` at its position for `channelize` to fan out,
-            // rather than flattening it here.
-            if body_has_statement_case(&loop_body) {
+            let iter = unboxed_source(&iter);
+            // The plain-map hoist below (`transform_feed_only_loop`) takes straight-line
+            // feeds only. A body holding a **conditional** feed (`if p: out << e`, a
+            // statement-`Case`) or a loop of its own stays whole instead: it becomes the loop
+            // `λ 𝑟 → (𝑟 ▷ iter) ▷ (λ target → body)` at its position, the shape lowering gives
+            // a feeding loop whose body feeds directly. `channelize` fans a conditional feed
+            // out into one refined-source channel per feeding arm, and keys a feed under
+            // nested loops by their positions. A nested loop reaches this phase as a `For`
+            // where its body feeds through a call (`for b: say(b)`), which lowering cannot
+            // see, so the body is rewritten first.
+            if body_has_statement_case(&loop_body) || holds_loop(&loop_body) {
                 // Normalize away the block's trailing `; unit` terminals (a
                 // `with begin():` block lowers each arm as `Feed; unit` and the
                 // whole `Case` as `Case; unit`), so the `Case` matches the clean
@@ -2308,7 +2440,8 @@ fn transform_loop(
                 // paths that split per feed. One lambda carries the whole body
                 // here, however many arms feed, so there is no product to hand to
                 // any one feed statement.
-                let body = strip_trailing_unit(loop_body.duplicate());
+                let body = strip_trailing_unit(rewrite(loop_body, declared));
+                let body_ty = body.ty.clone();
                 // The lambda's binder stands for the loop's target.
                 let mut lambda = Expr::lambda(
                     target.name.clone(),
@@ -2316,7 +2449,7 @@ fn transform_loop(
                     target.ty.clone(),
                     body,
                 );
-                lambda.ty = Type::fun(target.ty.clone(), loop_body.ty.clone());
+                lambda.ty = Type::fun(target.ty.clone(), body_ty);
                 let map = crate::ccl::ccl_utils::indexed_loop(Some(position), iter, lambda);
                 let cont = rewrite(cont, declared);
                 return Expr::expr_stmt(map, cont);
@@ -2461,7 +2594,7 @@ impl AccumulatorVariable {
 /// *without* touching the continuation — the reusable core shared by the
 /// induction path ([`transform_loop`], which wraps it in a nested `LetRec`) and
 /// the transaction path ([`crate::ccl::transact_phase`], which merges the
-/// `binding` into a shared `Mut(_, Txn)` letrec so a commit decision can read an
+/// `binding` into a shared store letrec over the commit order, so a commit decision can read an
 /// induction accumulator at its request position — the `cnt(r)` cross-domain
 /// read). The caller applies `renames` to its continuation, recurses, prepends
 /// `reads`, and hoists `feed_views`. The `hist`/type/`accs` fields let the
@@ -2626,7 +2759,7 @@ pub(crate) fn fold_induction_loop(
     let mut kept = Vec::new();
     walk.walk(loop_body, &mut kept);
     // The opaque writer body: `λ __p → ⟨chain⟩ ending in the decision`.
-    let (body_lam, feeds) = walk.body(kept, param);
+    let (body_lam, feeds) = walk.body(kept, param, None);
 
     // The decision as the writer states it, over its parameter `__p`. The record is exactly
     // the one the walk built (its type propagates through the kept `let`s), so `hist_ty` and
@@ -2810,7 +2943,7 @@ pub(crate) fn fold_induction_loop(
 }
 
 /// Rewrite an accumulator-free loop — one whose `with begin():` block mentions no
-/// transactional variable and was unwrapped onto it (`for target in iter: out << value`) —
+/// root cell and was unwrapped onto it (`for target in iter: out << value`) —
 /// to the plain-map form. Each
 /// feed in the block becomes a loop of its own, `iter ≫ (λ target → Feed(defer, value))`,
 /// which `channelize` routes as an ordinary loop's feed: its channel is the loop
@@ -2837,7 +2970,7 @@ fn transform_feed_only_loop(
     // Emit in reverse so the first source feed ends up outermost — channelize
     // collects feeds outermost-first into the channel union, preserving source
     // order (mirrors the accumulator path's hoist ordering).
-    for (defer, defer_occurrence, value, site, fed_at) in feeds.into_iter().rev() {
+    for (defer, defer_occurrence, value, site, fed_at, in_scope) in feeds.into_iter().rev() {
         // The map is what this feed became: one per feed, so each is recorded
         // against its own statement rather than all of them against the loop.
         // The enclosing `letrec.loop` mints nothing of its own on this path —
@@ -2851,10 +2984,15 @@ fn transform_feed_only_loop(
         // `λ 𝑟 → (𝑟 ▷ iter) ▷ (λ target → Feed(defer, value))`, which `channelize` routes as
         // it does any loop's feed. Each binds a position of its own.
         //
-        // The feed is the source statement's, moved, and the lambda's binder stands for the
-        // loop's target.
+        // The feed is the source statement's, under the bindings before it that it reads, and
+        // the lambda's binder stands for the loop's target. The bindings close the statement
+        // rather than its value: a binding a type in the value reads stays a `let`, and around
+        // the value that `let` would discharge its definition into the value's type.
         let unit = Type::Base(BaseType::Unit);
-        let feed = value.into_feed(defer, defer_occurrence, fed_at);
+        let feed = close_over(
+            value.into_feed(defer, defer_occurrence, fed_at),
+            &prefix[..in_scope],
+        );
         let mut lambda = Expr::lambda(
             target.name.clone(),
             target.occurrence.duplicate(),
@@ -2871,16 +3009,18 @@ fn transform_feed_only_loop(
     body_out
 }
 
-/// A feed's target, payload closed over local bindings, statement attribution, and site.
+/// A feed's target, payload, statement attribution and site, and how many of the body's
+/// bindings ([`collect_feed_only`]'s `prefix`) are in scope at it.
 type FedAt = (
     Name,
     Occurrence,
     FeedValue,
     StmtSite,
     Option<Rc<crate::ccl::site::Site>>,
+    usize,
 );
 
-/// Collect an accumulator-free body's feeds, retaining the bindings each payload reads.
+/// Collect an accumulator-free body's feeds, and its bindings in `prefix`.
 /// Discarded pure results contain no feed or mutable-write markers.
 fn collect_feed_only(expr: Expr, prefix: &mut Vec<Kept>, out: &mut Vec<FedAt>) {
     let stmt_id = expr.node_id();
@@ -2903,9 +3043,8 @@ fn collect_feed_only(expr: Expr, prefix: &mut Vec<Kept>, out: &mut Vec<FedAt>) {
                     row,
                     site: fed_at,
                 } => {
-                    let mut value = FeedValue::new(*value, row);
-                    close_in_place(&mut value, prefix);
-                    out.push((name, name_occurrence, value, site, fed_at));
+                    let value = FeedValue::new(*value, row);
+                    out.push((name, name_occurrence, value, site, fed_at, prefix.len()));
                 }
                 other => {
                     let pure = Expr {
@@ -2996,6 +3135,7 @@ fn collect_writes_in(
         binding,
         init,
         body,
+        ..
     } = &expr.node
     {
         collect_writes_in(init, None, declared, introduced, out);
@@ -3005,8 +3145,12 @@ fn collect_writes_in(
         return;
     }
     if let TypedExprNode::MutWrite {
-        name,
-        name_occurrence,
+        place:
+            Place {
+                root: PlaceRoot::Binding(name),
+                occurrence: name_occurrence,
+                ..
+            },
         ..
     } = &expr.node
         && !introduced.contains(name)
@@ -3122,6 +3266,7 @@ fn splice_after_unit(chain: Expr, tail: Expr) -> Expr {
         // instead leaves the whole introduction in *effect* position, where a statement
         // walk meets a `MutDecl` as an `ExprStmt`'s effect and has no arm for it.
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
@@ -3134,6 +3279,7 @@ fn splice_after_unit(chain: Expr, tail: Expr) -> Expr {
                     binding,
                     init,
                     body: Box::new(spliced),
+                    storage,
                 },
             )
             .with_ty(ty)
@@ -3210,16 +3356,20 @@ impl Kept {
 }
 
 /// `e` closed under the entries of `kept` it reads, transitively, since an entry it reads may
-/// read another: what a value leaving the scope of `kept` takes with it. A `let` read once
-/// is substituted for its read, which shares nothing it would not; the others are
-/// α-renamed, because two copies in sibling positions of one writer body reach the same
-/// scope once `lambda_elim` lifts each `let` out of it, where two bindings of one name
-/// shadow.
+/// read another: what a value leaving the scope of `kept` takes with it. A `let` that the
+/// term reads at most once, and that no type in the term reads, is substituted for its read,
+/// which shares nothing it would not. The others are α-renamed, because two copies in sibling
+/// positions of one writer body reach the same scope once `lambda_elim` lifts each `let` out
+/// of it, where two bindings of one name shadow.
+///
+/// Where a type in the term reads the binder, the binder stays. Typing derives that type from
+/// the term, and it needs the variable there: a `match` over `𝑥` is refined by
+/// `𝑥 ▷ ctor_is(…)`, and a `match` over `𝑥`'s definition is not.
 fn close_in_place<T: Closable>(e: &mut T, kept: &[Kept]) {
     let needed = needed_by_reads(kept, |name| e.reads(name));
     for (entry, _) in kept.iter().zip(&needed).rev().filter(|(_, n)| **n) {
         match entry {
-            Kept::Let(_, b, value) if e.value_reads(&b.name) <= 1 => e.discharge(&b.name, value),
+            Kept::Let(_, b, value) if e.substitutable(&b.name) => e.discharge(&b.name, value),
             Kept::Let(_, b, value) => e.under_fresh_let(b.duplicate(), value.duplicate()),
             Kept::Group(bs) => e.under_group(bs.duplicate()),
         }
@@ -3236,9 +3386,9 @@ fn close_over(mut e: Expr, kept: &[Kept]) -> Expr {
 trait Closable {
     /// Whether the value or its types read `name`.
     fn reads(&self, name: &Name) -> bool;
-    /// How many times the value itself reads `name`, which decides whether a `let` is
-    /// substituted or kept.
-    fn value_reads(&self, name: &Name) -> usize;
+    /// Whether a `let` of `name` is substituted for its read rather than kept: the value reads
+    /// `name` at most once, and no type in the value reads it.
+    fn substitutable(&self, name: &Name) -> bool;
     fn discharge(&mut self, name: &Name, definition: &Expr);
     /// Under `binding` renamed to a fresh name.
     fn under_fresh_let(&mut self, binding: TypedBinding, definition: Expr);
@@ -3250,8 +3400,10 @@ impl Closable for Expr {
         reads(name, self)
     }
 
-    fn value_reads(&self, name: &Name) -> usize {
-        crate::ccl::ccl_utils::count_free_in_value(name, self)
+    fn substitutable(&self, name: &Name) -> bool {
+        use crate::ccl::free_names::{EVERY_READ, VALUE_READS, count};
+        let in_term = count(name, self, VALUE_READS);
+        in_term <= 1 && count(name, self, EVERY_READ) == in_term
     }
 
     fn discharge(&mut self, name: &Name, definition: &Expr) {
@@ -3277,8 +3429,8 @@ impl Closable for FeedValue {
         FeedValue::reads(self, name)
     }
 
-    fn value_reads(&self, name: &Name) -> usize {
-        self.value.value_reads(name)
+    fn substitutable(&self, name: &Name) -> bool {
+        self.value.substitutable(name)
     }
 
     fn discharge(&mut self, name: &Name, definition: &Expr) {
@@ -3368,7 +3520,7 @@ fn assert_statement_end(end: &Expr) {
 /// value, a sum `Σ (σ : 𝐾). 𝐶`, is inlined too: a binding read after a step that drops keys,
 /// a write under an `if` read by the commit arm, pairs with the reader's input in a `zip`
 /// (`operator_conversion`'s `Var` arm), and that zip never completes on a boxed binding.
-fn keeps(value: &Expr) -> bool {
+pub(crate) fn keeps(value: &Expr) -> bool {
     !matches!(
         value.node,
         TypedExprNode::Lambda { .. }
@@ -3555,6 +3707,7 @@ impl<'a> WriterWalk<'a> {
                 binding: b,
                 init,
                 body,
+                ..
             } => {
                 let seed = Subst::discharge_env_in_place(*init, &self.env, crate::ccl::Ids::Fresh);
                 self.named_at.insert(b.name.clone(), b.occurrence.id());
@@ -3588,7 +3741,11 @@ impl<'a> WriterWalk<'a> {
                 let site = StmtSite::new(stmt_id, effect_id);
                 let is_feed_loop = crate::ccl::ccl_utils::loop_parts(&effect).is_some()
                     || matches!(effect.node, TypedExprNode::Compose(_));
-                let discarded_value = effect.capabilities.set().causes.is_empty();
+                // A statement that is an atom makes no write whatever its stated capabilities
+                // claim: a clause (`causes only WriteCell(x)`) may name a write the body never
+                // makes, and the atom the spliced body ends in is then a discarded value too.
+                let discarded_value = effect.capabilities.set().causes.is_empty()
+                    || crate::ccl::anf::is_atomic_term(&effect);
                 match effect.node {
                     TypedExprNode::Case {
                         scrutinee: None,
@@ -3599,10 +3756,13 @@ impl<'a> WriterWalk<'a> {
                         self.walk_chain(*body, kept)
                     }
                     TypedExprNode::MutWrite {
-                        name_occurrence,
-                        name,
+                        place:
+                            Place {
+                                root: PlaceRoot::Binding(name),
+                                occurrence: name_occurrence,
+                                ..
+                            },
                         value,
-                        ..
                     } => {
                         // A block's writes target the variables its caller recorded, the
                         // only ones its write set holds: a write to any other name would
@@ -3776,7 +3936,7 @@ impl<'a> WriterWalk<'a> {
                     // The discarded terminal of a spliced writer body that ends in a value,
                     // where its call is a statement: `def add(c: Mut(Int), n): c += n; n`
                     // called as `add(t, x)` in a loop body leaves `n` before the call site's
-                    // continuation. Its capabilities cause nothing, so it is a no-op.
+                    // continuation. It is a no-op.
                     _ if discarded_value => self.walk_chain(*body, kept),
                     other => panic!(
                         "writer walk: unexpected statement: {}",
@@ -4364,7 +4524,12 @@ impl<'a> WriterWalk<'a> {
     /// builds, under `kept` as [`sink_prefix`] places it. Each variable the writer writes
     /// fires on the disjunction of the paths it is written on, with what it holds where the
     /// walk ends, and is `` `idle `` elsewhere.
-    pub(crate) fn body(mut self, kept: Vec<Kept>, param: WriterParam) -> (Expr, Vec<FeedSite>) {
+    pub(crate) fn body(
+        mut self,
+        kept: Vec<Kept>,
+        param: WriterParam,
+        entry_accesses: Option<Expr>,
+    ) -> (Expr, Vec<FeedSite>) {
         // A row fed here is stored outside the writer, where no name the block reads is bound,
         // so its type holds of every value the block's names take: a refinement of the value
         // that reads a name does not.
@@ -4410,7 +4575,9 @@ impl<'a> WriterWalk<'a> {
             .iter()
             .map(|f| (f.field.clone(), f.value.duplicate(), f.fire.duplicate()))
             .collect();
-        let mut decision = crate::ccl::ccl_utils::writer_decision(&writes, &taps);
+        let entry_accesses = entry_accesses
+            .map(|term| Subst::discharge_env_in_place(term, &self.env, crate::ccl::Ids::Fresh));
+        let mut decision = crate::ccl::ccl_utils::writer_decision(&writes, &taps, entry_accesses);
         for entry in kept.into_iter().rev() {
             decision = entry.wrap(decision);
         }
@@ -4498,11 +4665,11 @@ fn iteration_channel(channel: &TypedBinding, defer: Expr, own: Vec<FeedSite>) ->
 
 /// The type of a merge of `values`, the values a `Case` this pass builds leaves one variable
 /// holding, each closed over its arm's bindings: the type the `Case` rule gives that `Case`
-/// ([`crate::ccl::infer::case_result_ty`]). A refinement one value carries does not hold of
+/// ([`crate::ccl::infer::join_resolved_types`]). A refinement one value carries does not hold of
 /// the merge (`src/ccl/design/type-inference.md`, "An operator is refined by the operation it
 /// computes").
 fn joined_ty<'a>(values: impl IntoIterator<Item = &'a Type>) -> Type {
-    crate::ccl::infer::case_result_ty(values).unwrap_or_else(|e| {
+    crate::ccl::infer::join_resolved_types(values).unwrap_or_else(|e| {
         panic!("the values a merge joins are values of one mutable variable: {e:?}")
     })
 }
@@ -4727,7 +4894,14 @@ fn is_true_lit(e: &Expr) -> bool {
 fn rename_uses(e: &mut Expr, from: &Name, to: &Name) {
     match &mut e.node {
         TypedExprNode::Var(n) if n == from => *n = to.clone(),
-        TypedExprNode::MutWrite { name, .. } if name == from => *name = to.clone(),
+        TypedExprNode::MutWrite {
+            place:
+                Place {
+                    root: PlaceRoot::Binding(name),
+                    ..
+                },
+            ..
+        } if name == from => *name = to.clone(),
         _ => {}
     }
     e.walk_children_mut(|c| rename_uses(c, from, to));
@@ -4741,10 +4915,12 @@ mod tests {
 
     /// The integer literal `n`, typed by inference.
     fn typed_literal(n: i64) -> Expr {
-        let mut value = Expr::lit(Lit::Int(n));
+        let mut value = Expr::lit(Lit::int(n));
         crate::ccl::infer::infer(
             &mut value,
-            &mut crate::ccl::infer::TypeInferenceContext::new(),
+            &mut crate::ccl::infer::TypeInferenceContext::with_instances(
+                crate::ccl::lower::std_instances(),
+            ),
         )
         .expect("type a literal");
         value
@@ -4882,7 +5058,7 @@ mod tests {
             [1, 2, 3]
                 .iter()
                 .map(|n| {
-                    let mut l = Expr::new(TypedExprNode::Lit(Lit::Int(*n)));
+                    let mut l = Expr::new(TypedExprNode::Lit(Lit::int(*n)));
                     l.ty = int.clone();
                     l
                 })
@@ -4925,7 +5101,7 @@ mod tests {
 
         let mut stmt = Expr::expr_stmt(for_node, tvar(&x, int.clone()));
         stmt.ty = int.clone();
-        let mut init = Expr::new(TypedExprNode::Lit(Lit::Int(0)));
+        let mut init = Expr::new(TypedExprNode::Lit(Lit::int(0)));
         init.ty = int.clone();
         // The accumulator is a mutable variable *introduction*, so it is a `MutDecl` bound
         // at its history — the shape lowering produces. Building it as a plain
@@ -5005,7 +5181,7 @@ mod tests {
         let x = Name::fresh("x");
 
         // The bare write `c := 1`.
-        let mut one = Expr::new(TypedExprNode::Lit(Lit::Int(1)));
+        let mut one = Expr::new(TypedExprNode::Lit(Lit::int(1)));
         one.ty = int.clone();
         let mut write = Expr::mut_write(c, Occurrence::mint(), one);
         write.ty = Type::Base(BaseType::Unit);

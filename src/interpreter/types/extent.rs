@@ -93,19 +93,6 @@ pub struct NotifyOrSubscribeResult {
 }
 
 impl Extent {
-    /// `region`, a region of this extent's keys a source has yielded, cut into the morsels the
-    /// source queues it as (`DataSourceDomainExtentImpl::morsels`). An extent that is no source's
-    /// domain answers `region` whole.
-    pub(crate) fn morsels(&self, region: &Predicate, rows: usize) -> Vec<Predicate> {
-        match self {
-            Self::DataSourceDomain(source) => source
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .morsels(region, rows),
-            _ => vec![region.clone()],
-        }
-    }
-
     /// The iteration region whose presence or absence is decided by every source it reads.
     pub(crate) fn complete_region(&self) -> Predicate {
         match self {
@@ -479,7 +466,7 @@ pub trait DataSourceDomainExtentImpl: Send + Sync {
     /// A commit store asks nothing of this and starts at `0` whatever the source
     /// has done. Its drive attempts the lowest position the source still offers
     /// at or above its cursor, so a cursor below the frontier costs a comparison
-    /// rather than a stall
+    /// rather than a wait for an element that is not coming
     /// ([`TransactDriver`](crate::interpreter::commit_operator::TransactDriver)).
     ///
     /// There is no default, for the same reason

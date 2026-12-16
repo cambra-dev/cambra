@@ -3,9 +3,11 @@
 # printf 'inc\ninc\n\nreset\ninc\ndec\ninc\ninc\n' | cambra command_stream.cambra
 # Result: 2
 
-# `stdin()` is a live source: one element per line, without its newline. A comprehension over a
-# live source streams, producing each element as its line arrives.
-commands = [c for c in stdin() if c != ""]
+# `stdin::lines()` is a live source: one element per line, without its newline. A comprehension
+# over a live source streams, producing each element as its line arrives.
+import std::io::stdin
+
+commands = [c for c in stdin::lines() if c != ""]
 
 # Writing `total`, declared outside the loop, makes this an ordered loop: its iterations run one at
 # a time in the source's position order, which for a source is arrival order. That order is why

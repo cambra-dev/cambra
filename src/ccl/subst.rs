@@ -118,7 +118,8 @@ pub type Binder = Name;
 pub enum Mapping {
     /// `binder ↦ other binder` — a correspondence between frames. Invertible.
     Rename(Binder),
-    /// `binder ↦ term` — plug a term in for the binder. No inverse.
+    /// `binder ↦ argument` — discharge a binder to a value term or a lent place. No inverse.
+    /// A place argument reads as a value in `Var` positions and prefixes a path in place positions.
     ///
     /// The payload is shared: it is a template, never a tree node, and is cloned afresh at
     /// every read ([`Mapping::as_expr`] / [`as_expr_preserving`](Mapping::as_expr_preserving)),
@@ -278,7 +279,13 @@ impl Mapping {
         let out = match self {
             // A renamed occurrence retains its type, including inside predicates.
             Mapping::Rename(to) => TypedExpr::var(to.clone()).with_ty(occurrence_ty.clone()),
-            Mapping::Discharge(t) => placed_copy((**t).copied(ids), ids),
+            Mapping::Discharge(t) => placed_copy(
+                match &t.node {
+                    TypedExprNode::Borrow(place) => place.read_term(&t.ty, ids),
+                    _ => (**t).copied(ids),
+                },
+                ids,
+            ),
             Mapping::Join(..) => {
                 unreachable!("a joined binder has no term; its occurrence stays")
             }
@@ -295,7 +302,15 @@ impl Mapping {
             // See [`as_expr`]: the rename keeps the occurrence's type.
             Mapping::Rename(to) => TypedExpr::preserve(node_id, TypedExprNode::Var(to.clone()))
                 .with_ty(occurrence_ty.clone()),
-            Mapping::Discharge(t) => placed_copy(t.copied_at(node_id, ids), ids),
+            Mapping::Discharge(t) => placed_copy(
+                match &t.node {
+                    TypedExprNode::Borrow(place) => {
+                        place.read_term(&t.ty, ids).copied_at(node_id, Ids::Kept)
+                    }
+                    _ => t.copied_at(node_id, ids),
+                },
+                ids,
+            ),
             Mapping::Join(..) => {
                 unreachable!("a joined binder has no term; its occurrence stays")
             }
@@ -2068,6 +2083,7 @@ impl Subst {
         let mut out = self.clone();
         out.binders.retain(|k, m| {
             free.contains(k)
+                || named_by_a_capability_variable(ty, k)
                 || Subst::of_binders(BTreeMap::from([(k.clone(), m.clone())]))
                     .acts_on_a_var_in_type(vars, ty)
         });
@@ -2439,21 +2455,11 @@ impl Subst {
             // renamed exactly like a Feed target (a discharge to a
             // non-variable term keeps the stale name for the phase's own
             // residue checks to report).
-            MutWrite {
-                name_occurrence,
-                name,
-                key,
-                value,
-            } => {
-                let key = key.as_ref().map(|k| Box::new(self.apply_expr_in(vars, k)));
-                let (name, value) = self.apply_place_use(vars, name, value);
-                MutWrite {
-                    name_occurrence: name_occurrence.copied(self.ids),
-                    name,
-                    key,
-                    value,
-                }
-            }
+            MutWrite { place, value } => MutWrite {
+                place: self.apply_place_operands(vars, place),
+                value: Box::new(self.apply_expr_in(vars, value)),
+            },
+            Borrow(place) => Borrow(self.apply_place_operands(vars, place)),
 
             Lambda { params, body } => {
                 // Domain refinements ride each param's *type* (a
@@ -2552,6 +2558,10 @@ impl Subst {
                 let mut child = e.copied(self.ids);
                 child.map_children(|c| self.apply_expr_in(vars, &c));
                 self.apply_type_slots(vars, &mut child);
+                // The copy carries `e`'s own capabilities unsubstituted, and the wrapper adds
+                // their substituted form: a key this substitution restates would stay in the
+                // old form beside the new one.
+                child.own_capabilities = crate::ccl::capabilities::Capabilities::none();
                 return child;
             }
         };
@@ -2566,6 +2576,13 @@ impl Subst {
         .with_ty(e.ty.clone());
         out.user_annotation = e.user_annotation.clone();
         self.apply_type_slots(vars, &mut out);
+        match &mut out.node {
+            MutWrite { place, .. } | Borrow(place) => {
+                self.retarget_place(place);
+                out.absorb_children_capabilities_in(vars);
+            }
+            _ => {}
+        }
         out
     }
 
@@ -2585,6 +2602,58 @@ impl Subst {
             if let Some(annotation) = &mut target.user_annotation {
                 annotation.ty = self.under_binders_ty(vars, &binder, &annotation.ty);
             }
+        }
+    }
+
+    fn apply_place_operands(
+        &self,
+        vars: &mut dyn Vars,
+        place: &crate::ccl::place::Place,
+    ) -> crate::ccl::place::Place {
+        use crate::ccl::place::{Place, Projection};
+        Place {
+            root: match &place.root {
+                crate::ccl::place::PlaceRoot::Binding(name) => {
+                    crate::ccl::place::PlaceRoot::Binding(name.clone())
+                }
+                crate::ccl::place::PlaceRoot::Reference { operand, decl } => {
+                    crate::ccl::place::PlaceRoot::Reference {
+                        operand: Box::new(self.apply_expr_in(vars, operand)),
+                        decl: decl.clone(),
+                    }
+                }
+            },
+            occurrence: place.occurrence.copied(self.ids),
+            root_ty: place.root_ty.clone(),
+            path: place
+                .path
+                .iter()
+                .map(|step| match step {
+                    Projection::Field { key, occurrence } => Projection::Field {
+                        key: key.clone(),
+                        occurrence: occurrence.copied(self.ids),
+                    },
+                    Projection::Index(key) => {
+                        Projection::Index(Box::new(self.apply_expr_in(vars, key)))
+                    }
+                })
+                .collect(),
+            reads_entry: place.reads_entry,
+        }
+    }
+
+    /// Apply the root mapping after rewriting the original path's indices. The
+    /// substituted prefix is already spelled in the destination scope.
+    fn retarget_place(&self, place: &mut crate::ccl::place::Place) {
+        let Some(name) = place.binding() else {
+            return;
+        };
+        if let Some(Mapping::Discharge(term)) = self.binders.get(name)
+            && let TypedExprNode::Borrow(prefix) = &term.node
+        {
+            place.prefix_with(prefix, self.ids);
+        } else if let Some(to) = self.retarget(name) {
+            place.root = crate::ccl::place::PlaceRoot::Binding(to);
         }
     }
 
@@ -2622,22 +2691,126 @@ impl Subst {
         self.retarget(name).unwrap_or_else(|| name.clone())
     }
 
-    /// `capabilities` under this substitution. A capability names a mutable variable or a feed: one
-    /// mapped to a variable, as a parameter to its argument, is renamed to it, as a `Feed`
-    /// target is; one mapped to a term is replaced by its value, as `mut_elim` replaces an
-    /// induction variable by what it holds, so nothing remains for the capability to name and
-    /// the substitution discharges it.
+    /// `capabilities` under this substitution ([`Self::retarget_capabilities`]), restated in the
+    /// family of a root cell where a parameter is retargeted to one: `Write(p)` becomes
+    /// `WriteCell(c)` and a read of `p` a read of the cell's history.
     fn apply_capabilities(
+        &self,
+        capabilities: &crate::ccl::capabilities::Capabilities,
+    ) -> crate::ccl::capabilities::Capabilities {
+        let retargeted = self.retarget_capabilities(capabilities);
+        let cells: Vec<Name> = self
+            .binders
+            .values()
+            .filter_map(|m| match m {
+                Mapping::Discharge(term) => match &term.node {
+                    TypedExprNode::Var(x)
+                        if term
+                            .ty
+                            .history_parts()
+                            .is_some_and(|(domain, _, _)| domain.is_txn()) =>
+                    {
+                        Some(x.clone())
+                    }
+                    TypedExprNode::Borrow(place)
+                        if place.root_ty.as_deref().is_some_and(|ty| {
+                            ty.history_parts()
+                                .is_some_and(|(domain, _, _)| domain.is_txn())
+                        }) =>
+                    {
+                        place.binding().cloned()
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        if cells.is_empty() {
+            retargeted
+        } else {
+            retargeted.in_cell_family(&|x| cells.contains(x))
+        }
+    }
+
+    pub(crate) fn footprint_key(&self, name: &Name) -> Option<crate::ccl::place::EvaluatedKey> {
+        use crate::ccl::place::EvaluatedKey;
+        match self.binders.get(name) {
+            None => Some(EvaluatedKey::Value(name.clone())),
+            Some(Mapping::Rename(to)) => Some(EvaluatedKey::Value(to.clone())),
+            Some(Mapping::Discharge(term)) => EvaluatedKey::of(term),
+            Some(Mapping::Join(..)) => None,
+        }
+    }
+
+    /// `key`, stated in the common frame of an edge whose receiving end this substitution
+    /// reads, as that end states it: the formal whose actual `key` is, or `key` itself where this
+    /// substitution leaves its names alone, and otherwise `None`. A value read or a literal may
+    /// be a formal's actual. Two formals with one actual name no single formal, so the key is
+    /// read as itself. Reading an argument's key back as its parameter is sound for capabilities
+    /// only (`src/ccl/design/type-inference.md`, "Transaction footprints").
+    pub(crate) fn read_key_back(
+        &self,
+        key: &crate::ccl::place::EvaluatedKey,
+    ) -> Option<crate::ccl::place::EvaluatedKey> {
+        use crate::ccl::place::EvaluatedKey;
+        let mut formals = self.binders.keys().filter(|formal| {
+            self.footprint_key(formal).as_ref() == Some(key)
+                && *key != EvaluatedKey::Value((*formal).clone())
+        });
+        if let (Some(formal), None) = (formals.next(), formals.next()) {
+            return Some(EvaluatedKey::Value(formal.clone()));
+        }
+        // A name this side substitutes no longer denotes the common-frame value of that name.
+        key.mapped_names(&|name| {
+            let unchanged = EvaluatedKey::Value(name.clone());
+            (self.footprint_key(name).as_ref() == Some(&unchanged)).then_some(unchanged)
+        })
+    }
+
+    /// `capabilities` under this substitution. A capability names a mutable variable or a feed: one
+    /// mapped to a variable or lent path is retargeted to that root. A discharge to a value
+    /// eliminates the capability's place, as when `mut_elim` replaces an induction variable by
+    /// what it holds.
+    fn retarget_capabilities(
         &self,
         capabilities: &crate::ccl::capabilities::Capabilities,
     ) -> crate::ccl::capabilities::Capabilities {
         if !self.binders.keys().any(|k| capabilities.names(k)) {
             return capabilities.clone();
         }
-        capabilities.mapped(&|name: &Name| match self.binders.get(name) {
-            None => Some(name.clone()),
-            Some(mapping) => mapping.var_target(),
-        })
+        // A reference selector is dependent on the type of its evaluated value. A
+        // substitution of a specialized argument transports that type with its name.
+        let actual_address = |name: &Name| {
+            let Mapping::Discharge(term) = self.binders.get(name)? else {
+                return None;
+            };
+            let (_, _, address) = term.ty.reference_parts()?;
+            matches!(address, Type::Variant(_, crate::ccl::ty::Openness::Closed))
+                .then(|| address.clone())
+        };
+        let capabilities = if self
+            .binders
+            .keys()
+            .any(|name| actual_address(name).is_some())
+        {
+            capabilities
+                .map_regions(&|region, _| vec![region.with_reference_addresses(&actual_address)])
+        } else {
+            capabilities.clone()
+        };
+        capabilities.mapped(
+            &|name: &Name| match self.binders.get(name) {
+                None => Some(name.clone().into()),
+                Some(Mapping::Discharge(term)) if matches!(term.node, TypedExprNode::Borrow(_)) => {
+                    let TypedExprNode::Borrow(place) = &term.node else {
+                        unreachable!()
+                    };
+                    Some(place.footprint())
+                }
+                Some(mapping) => mapping.var_target().map(Into::into),
+            },
+            &|name| self.footprint_key(name),
+        )
     }
 
     /// Apply this substitution to a term **in place** — the pass-level mode
@@ -2794,7 +2967,7 @@ impl Subst {
         if let Some(component) = self.discharged_component(e) {
             *e = Mapping::Discharge(Rc::new(component))
                 .as_expr_preserving(e.node_id, &e.ty, self.ids);
-            e.absorb_children_capabilities();
+            e.absorb_children_capabilities_in(vars);
             return;
         }
         // A mapped `Var` is replaced wholesale (the replacement carries its
@@ -2883,6 +3056,7 @@ impl Subst {
                     *name = to;
                 }
             }
+            ScopedItemMut::PlaceRef(place) => self.retarget_place(place),
             // A mutable variable key is a field label, not a variable occurrence:
             // nothing a term substitution acts on.
             ScopedItemMut::KeyRef(_) => {}
@@ -2931,7 +3105,7 @@ impl Subst {
             | Type::UIntRange(_)
             | Type::DataSource(_)
             | Type::Undetermined(_)
-            | Type::Txn
+            | Type::Txn(_)
             | Type::Hole
             | Type::SharedHole(_)
             // A witness reference is a type-level binder occurrence, never a term
@@ -3393,7 +3567,7 @@ impl Subst {
             | Type::UIntRange(_)
             | Type::DataSource(_)
             | Type::Undetermined(_)
-            | Type::Txn
+            | Type::Txn(_)
             | Type::Hole
             | Type::SharedHole(_)
             | Type::Param(_)
@@ -4954,6 +5128,75 @@ impl<'a> PiWalk<'a> {
         self
     }
 
+    // A key is an atom, so opening a reference to a computation or an unnameable
+    // projection widens it. The reference coordinates are the same as a predicate's.
+    fn key(&self, name: &Name, depth: u32) -> Option<crate::ccl::place::EvaluatedKey> {
+        use crate::ccl::place::EvaluatedKey;
+        match &self.mode {
+            PiMode::Close(enclosing) if !self.shadowed.contains(name) => {
+                if let Some(reference) = enclosing
+                    .iter()
+                    .rev()
+                    .enumerate()
+                    .find_map(|(d, binder)| binder.reference(name, d as u32 + depth))
+                {
+                    return Some(EvaluatedKey::Value(reference));
+                }
+            }
+            PiMode::Shift(by) => {
+                if let Name::PiBound(r) = name
+                    && r.index >= depth
+                {
+                    let index = r
+                        .index
+                        .checked_add_signed(*by)
+                        .filter(|i| *i >= depth)
+                        .expect("shifting a key reference neither captures nor removes its binder");
+                    return Some(EvaluatedKey::Value(Name::PiBound(
+                        crate::ccl::names::PiRef {
+                            index,
+                            component: r.component,
+                            hint: r.hint.clone(),
+                        },
+                    )));
+                }
+            }
+            PiMode::OpenComponents(names) if name.pi_bound_index() == Some(depth) => {
+                return name
+                    .pi_bound_component()
+                    .and_then(|j| names.get(j as usize))
+                    .map(|n| EvaluatedKey::Value(n.clone()));
+            }
+            PiMode::Open(target) if name.pi_bound_index() == Some(depth) => {
+                return match (target, name.pi_bound_component()) {
+                    (Mapping::Rename(n), None) => Some(EvaluatedKey::Value(n.clone())),
+                    (Mapping::Discharge(term), None) => EvaluatedKey::of(term),
+                    (Mapping::Discharge(term), Some(j)) => match &term.node {
+                        TypedExprNode::Tuple(parts) => {
+                            parts.get(j as usize).and_then(EvaluatedKey::of)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+            }
+            _ => {}
+        }
+        Some(EvaluatedKey::Value(name.clone()))
+    }
+
+    fn capability_keys(
+        &mut self,
+        capabilities: &mut crate::ccl::capabilities::Capabilities,
+        depth: u32,
+    ) {
+        let mapped = capabilities.restate_keys(&|n| self.key(n, depth));
+        if mapped != *capabilities {
+            *capabilities = mapped;
+            self.changed += 1;
+        }
+    }
+
     // `ty` and `expr` recurse into each other through refinement predicates, one frame
     // per nesting level of the type and of every term inside it; grow on demand, as
     // the other pass-level walks do.
@@ -4971,7 +5214,7 @@ impl<'a> PiWalk<'a> {
             | Type::DataSource(_)
             | Type::Undetermined(_)
             | Type::ChanDom(..)
-            | Type::Txn
+            | Type::Txn(_)
             | Type::Hole
             | Type::SharedHole(_)
             | Type::Param(_)
@@ -4986,7 +5229,7 @@ impl<'a> PiWalk<'a> {
                 fun_kind,
                 domain,
                 codomain,
-                ..
+                capabilities,
             } => {
                 // A binder scopes over its codomain only: the domain stays at
                 // the enclosing depth, the codomain is one crossing deeper. A name
@@ -5001,6 +5244,7 @@ impl<'a> PiWalk<'a> {
                 self.ty(vars, domain, depth);
                 let base = self.shadowed.len();
                 self.shadowed.extend(binder.names().cloned());
+                self.capability_keys(capabilities, depth + 1);
                 self.ty(vars, codomain, depth + 1);
                 self.shadowed.truncate(base);
             }
@@ -5227,16 +5471,11 @@ impl<'a> PiWalk<'a> {
                     // hint: a diagnostic that blames this refinement detached from
                     // its function has none to read a name off.
                     let index = dist as u32 + depth;
-                    e.node = TypedExprNode::Var(match &enclosing[enclosing.len() - 1 - dist] {
-                        FunBinder::Parameters(names) => {
-                            let j = names
-                                .iter()
-                                .position(|c| c.as_ref() == Some(n))
-                                .expect("found as a component's name");
-                            Name::pi_component(index, j as u32, n)
-                        }
-                        _ => Name::pi_bound(index, n),
-                    });
+                    e.node = TypedExprNode::Var(
+                        enclosing[enclosing.len() - 1 - dist]
+                            .reference(n, index)
+                            .expect("the enclosing binder names this parameter"),
+                    );
                     self.changed += 1;
                     // Fall through: the occurrence's type slot may itself
                     // carry references to convert.
@@ -5360,7 +5599,7 @@ impl<'a> PiWalk<'a> {
             // place node's write target, which names a mutable variable. A
             // `KeyRef` names a record field. Neither of the latter two is a Pi
             // binder reference.
-            ScopedItemMut::VarRef(_) | ScopedItemMut::KeyRef(_) => {}
+            ScopedItemMut::VarRef(_) | ScopedItemMut::KeyRef(_) | ScopedItemMut::PlaceRef(_) => {}
         });
         self.shadowed.truncate(base);
     }
@@ -5445,7 +5684,7 @@ pub fn references_binder_within(ty: &Type, within: u32) -> bool {
             | Type::DataSource(_)
             | Type::Undetermined(_)
             | Type::ChanDom(..)
-            | Type::Txn
+            | Type::Txn(_)
             | Type::Hole
             | Type::BarrierHole(_)
             | Type::SharedHole(_)
@@ -5457,6 +5696,7 @@ pub fn references_binder_within(ty: &Type, within: u32) -> bool {
                 fun_kind,
                 domain,
                 codomain,
+                capabilities,
                 ..
             } => {
                 // A sum's candidates stand where its domain does ([`PiWalk`]).
@@ -5465,6 +5705,12 @@ pub fn references_binder_within(ty: &Type, within: u32) -> bool {
                     .iter()
                     .any(|w| w.types().iter().any(|t| ty_scan(t, depth, within, visited)))
                     || ty_scan(domain, depth, within, visited)
+                    || capabilities.stated_set().is_some_and(|set| {
+                        set.key_names().iter().any(|n| {
+                            n.pi_bound_index()
+                                .is_some_and(|i| i > depth && i - depth - 1 < within)
+                        })
+                    })
                     || ty_scan(codomain, depth + 1, within, visited)
             }
             // Keyed by depth as well as by predicate: the answer depends on
@@ -5670,6 +5916,13 @@ impl RefinementScope {
         out
     }
 
+    pub(crate) fn closed_capabilities(
+        &self,
+        capabilities: &mut crate::ccl::capabilities::Capabilities,
+    ) {
+        PiWalk::new(PiMode::Close(&self.enclosing), Ids::Fresh).capability_keys(capabilities, 1);
+    }
+
     /// `ty`, a type the walk puts at its position whole, closed against the functions entered so
     /// far.
     pub(crate) fn closed_type(&self, solver: &mut Solver, ty: &Type) -> Type {
@@ -5776,8 +6029,8 @@ mod tests {
         let (lo, y, a) = (Name::raw("lo"), Name::raw("y"), Name::raw("a"));
         let call = Subst::then(
             solver,
-            &Subst::discharge(lo.clone(), TypedExpr::lit(Lit::Int(0))),
-            &Subst::discharge(y.clone(), TypedExpr::lit(Lit::Int(1))),
+            &Subst::discharge(lo.clone(), TypedExpr::lit(Lit::int(0))),
+            &Subst::discharge(y.clone(), TypedExpr::lit(Lit::int(1))),
         );
         let body = Subst::discharge(a.clone(), TypedExpr::var(y.clone()));
         let (for_call, for_body) = call
@@ -5799,8 +6052,8 @@ mod tests {
         let one = Subst::discharge(x.clone(), TypedExpr::var(z.clone()));
         let other = Subst::discharge(z, TypedExpr::var(x.clone()));
         assert!(one.common_instance(solver, &other).is_none());
-        let at_zero = Subst::discharge(x.clone(), TypedExpr::lit(Lit::Int(0)));
-        let at_one = Subst::discharge(x, TypedExpr::lit(Lit::Int(1)));
+        let at_zero = Subst::discharge(x.clone(), TypedExpr::lit(Lit::int(0)));
+        let at_one = Subst::discharge(x, TypedExpr::lit(Lit::int(1)));
         assert!(at_zero.common_instance(solver, &at_one).is_none());
     }
 
@@ -5815,8 +6068,8 @@ mod tests {
         let (lo_copy, y_copy) = (Name::raw("lo_copy"), Name::raw("y_copy"));
         let call = Subst::then(
             solver,
-            &Subst::discharge(lo.clone(), TypedExpr::lit(Lit::Int(0))),
-            &Subst::discharge(y.clone(), TypedExpr::lit(Lit::Int(1))),
+            &Subst::discharge(lo.clone(), TypedExpr::lit(Lit::int(0))),
+            &Subst::discharge(y.clone(), TypedExpr::lit(Lit::int(1))),
         );
         // `[a ↦ y_copy, lo ↦ lo_copy, y ↦ y_copy]`.
         let copy = Subst::then(
@@ -5846,7 +6099,7 @@ mod tests {
             Rc::new(TypedExpr::var(y.clone())),
             0,
         ));
-        let subst = Subst::discharge(x.clone(), TypedExpr::lit(Lit::Int(1)))
+        let subst = Subst::discharge(x.clone(), TypedExpr::lit(Lit::int(1)))
             .extended_witness_discharge(&w, &projection);
         let telescope = subst.instance_telescope(&v);
         assert!(telescope.contains(&y));
@@ -5986,7 +6239,7 @@ mod tests {
         TypedExpr::var(s)
     }
     fn int(n: i64) -> TypedExpr {
-        TypedExpr::lit(Lit::Int(n))
+        TypedExpr::lit(Lit::int(n))
     }
     /// `l > r`
     fn gt(l: TypedExpr, r: TypedExpr) -> TypedExpr {
@@ -6385,7 +6638,7 @@ mod tests {
 
     #[test]
     fn transport_and_rewrite_visit_the_same_type_slots_once() {
-        use crate::ccl::infer::solver::traits::{Assoc, InstanceTable, StdTrait};
+        use crate::ccl::infer::solver::traits::{Assoc, StdTrait};
 
         let row = Type::refined_one(
             Type::Base(crate::ccl::BaseType::Int),
@@ -6408,7 +6661,7 @@ mod tests {
                 parameter: Some(row.clone()),
             }),
             TypedExpr::new(TypedExprNode::TraitFn {
-                trait_: InstanceTable::std().std_trait(StdTrait::Addable),
+                trait_: Rc::new(crate::ccl::lower::std_instances()).std_trait(StdTrait::Addable),
                 function: "add".into(),
                 operands: vec![row.clone()],
                 assoc: vec![(Assoc::output(), row.clone())],
@@ -6892,7 +7145,7 @@ mod rewrite_tests {
         TypedExpr::var(s)
     }
     fn int(n: i64) -> TypedExpr {
-        TypedExpr::lit(Lit::Int(n))
+        TypedExpr::lit(Lit::int(n))
     }
     fn gt(l: TypedExpr, r: TypedExpr) -> TypedExpr {
         TypedExpr::binop(l, BinOpKind::Compare(CompareKind::Greater), r)
@@ -6992,7 +7245,7 @@ mod rewrite_tests {
         let TypedExprNode::Apply { function, argument } = &e.node else {
             panic!("apply preserved");
         };
-        assert_eq!(argument.node, TypedExprNode::Lit(Lit::Int(3)));
+        assert_eq!(argument.node, TypedExprNode::Lit(Lit::int(3)));
         let TypedExprNode::Lambda { body, .. } = &function.node else {
             panic!("outer lambda preserved");
         };
@@ -7184,9 +7437,7 @@ mod rewrite_tests {
                 value: Box::new(int(1)),
             }),
             TypedExpr::new(TypedExprNode::MutWrite {
-                name_occurrence: Occurrence::mint(),
-                name: Name::raw("h"),
-                key: None,
+                place: crate::ccl::place::Place::whole(Name::raw("h"), Occurrence::mint()),
                 value: Box::new(int(1)),
             }),
             var("h"),
@@ -7463,7 +7714,7 @@ mod locally_nameless_tests {
             TypedExpr::var(Name::elem()),
             TypedExpr::var(Name::elem_at(1)),
         ));
-        let out = Subst::discharge(Name::elem(), TypedExpr::lit(Lit::Int(7))).apply_type(&ty);
+        let out = Subst::discharge(Name::elem(), TypedExpr::lit(Lit::int(7))).apply_type(&ty);
         assert_eq!(
             crate::ccl::symbolic::symbolic(predicate_of(&out)),
             "__elem == 7"
@@ -7495,14 +7746,14 @@ mod locally_nameless_tests {
         let subst = Subst::discharging(
             &HashMap::from([
                 (x, TypedExpr::var(&y)),
-                (y.clone(), TypedExpr::lit(Lit::Int(7))),
+                (y.clone(), TypedExpr::lit(Lit::int(7))),
             ]),
             Ids::Fresh,
         );
         let out = subst.apply_type(&ty);
         assert_eq!(
             *predicate_of(&out),
-            TypedExpr::tuple(vec![TypedExpr::var(y), TypedExpr::lit(Lit::Int(7))]),
+            TypedExpr::tuple(vec![TypedExpr::var(y), TypedExpr::lit(Lit::int(7))]),
         );
     }
 
@@ -7640,7 +7891,7 @@ mod locally_nameless_tests {
         ));
         let reads_own = refined(equals(
             TypedExpr::var(Name::elem()),
-            TypedExpr::lit(Lit::Int(0)),
+            TypedExpr::lit(Lit::int(0)),
         ));
         assert!(is_free_in_type(&Name::elem(), &reads_enclosing));
         assert!(!is_free_in_type(&Name::elem(), &reads_own));
@@ -7785,7 +8036,7 @@ mod locally_nameless_tests {
 
         let applied = open_pi_binder_in(
             solver,
-            &Mapping::Discharge(Rc::new(TypedExpr::lit(Lit::Int(5)))),
+            &Mapping::Discharge(Rc::new(TypedExpr::lit(Lit::int(5)))),
             &int(),
             &closed,
             Ids::Fresh,
@@ -7795,7 +8046,7 @@ mod locally_nameless_tests {
         };
         assert_eq!(
             predicate_of(domain).node,
-            TypedExprNode::Lit(Lit::Int(5)),
+            TypedExprNode::Lit(Lit::int(5)),
             "β replaces the reference with the argument term",
         );
     }
@@ -7847,7 +8098,7 @@ mod locally_nameless_tests {
             let shared = Rc::new(TypedExpr::var(k.clone()));
             // A predicate that reaches the binder only through a nested refinement in
             // one of its type slots, sharing the sibling's predicate term.
-            let nested = TypedExpr::lit(Lit::Int(1))
+            let nested = TypedExpr::lit(Lit::int(1))
                 .with_ty(Type::refined_one(int(), Refinement::sharing(&shared)));
             let members = [
                 Refinement::sharing(&shared),
@@ -7882,7 +8133,7 @@ mod locally_nameless_tests {
         let solver = &mut Solver::new();
         let k = Name::fresh("k");
         let shared = Rc::new(TypedExpr::var(k.clone()));
-        let untouched = Rc::new(TypedExpr::lit(Lit::Int(1)));
+        let untouched = Rc::new(TypedExpr::lit(Lit::int(1)));
         let slot = |r: &Rc<TypedExpr>| Type::refined_one(int(), Refinement::sharing(r));
         let ty = Type::Tuple(vec![slot(&shared), slot(&shared), slot(&untouched)]);
         let closed = close_pi_binder(solver, &k, &ty, Ids::Fresh);
@@ -7960,9 +8211,9 @@ mod locally_nameless_tests {
     #[test]
     fn a_kept_substitution_keeps_a_discharged_component_s_id() {
         let k = Name::fresh("k");
-        let seven = TypedExpr::lit(Lit::Int(7));
+        let seven = TypedExpr::lit(Lit::int(7));
         let seven_id = seven.node_id();
-        let pair = TypedExpr::tuple(vec![seven, TypedExpr::lit(Lit::Int(8))]);
+        let pair = TypedExpr::tuple(vec![seven, TypedExpr::lit(Lit::int(8))]);
         let pair_id = pair.node_id();
         let subst = Subst::discharge(k.clone(), pair).copying(Ids::Kept);
 
@@ -7985,7 +8236,7 @@ mod locally_nameless_tests {
             TypedExpr::var(k.clone()),
         );
         let lambda_id = lambda.node_id();
-        let seven = Rc::new(TypedExpr::lit(Lit::Int(7)));
+        let seven = Rc::new(TypedExpr::lit(Lit::int(7)));
         let kept = Subst::discharge(k.clone(), Rc::clone(&seven)).copying(Ids::Kept);
         let fresh = Subst::discharge(k, seven).copying(Ids::Fresh);
         assert_eq!(kept.apply_expr(&lambda).node_id(), lambda_id);
@@ -8025,4 +8276,19 @@ mod locally_nameless_tests {
         assert_eq!(predicate_of(&kept).node_id(), root);
         assert_ne!(predicate_of(&fresh).node_id(), root);
     }
+}
+
+/// Whether a function type in `ty` has a capability variable whose telescope binds `k`: its
+/// bounds name entry keys by it, which a substitution entry for `k` restates.
+fn named_by_a_capability_variable(ty: &Type, k: &Binder) -> bool {
+    use crate::ccl::capabilities::Repr;
+    if let Type::Fun { capabilities, .. } = ty
+        && let Repr::Var(v) = capabilities.repr()
+        && v.binds_key(k)
+    {
+        return true;
+    }
+    let mut found = false;
+    ty.walk_children(|c| found |= !found && named_by_a_capability_variable(c, k));
+    found
 }

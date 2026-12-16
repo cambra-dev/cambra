@@ -295,7 +295,7 @@ fn test_sink_outside_the_top_level_is_rejected() {
     0
 "#})]
 #[case::with_block(indoc! {r#"
-    pool: Mut(Int, Txn) := 0
+    pool: Cell(Int) := 0
     for x in [1, 2]:
         with begin():
             out = test_sink()
@@ -409,21 +409,22 @@ fn a_sink_fed_only_under_a_false_condition_is_empty() {
     assert_eq!(format!("{}", v.expect("a value")), "Function [  ]");
 }
 
-/// Declaring a sink and never writing to it is rejected by channelization, which should
-/// instead observe the empty channel it is. Pinned at the error it reaches.
+/// A feed nothing feeds is the empty collection at an element type the program determines
+/// (`docs/chl-spec.md`, "8.4 Deferred collections"). Only its writes determine a test sink's,
+/// so one never written is refused at its declaration.
 #[test]
-fn a_sink_that_is_never_fed_is_rejected_which_is_a_defect() {
+fn a_test_sink_that_is_never_fed_has_no_element_type() {
     let err = compile_error(
         indoc! {r#"
-        out = test_sink()
-        other = test_sink()
-        other << 1
-    "#},
+            out = test_sink()
+            other = test_sink()
+            other << 1
+        "#},
         &["out", "other"],
     );
     assert!(
-        err.contains("NoFeedOrDefine"),
-        "expected channelization to reject the unfed sink, got: {err}"
+        err.contains("UndeterminedElement"),
+        "expected the unwritten sink's element type to be refused, got: {err}"
     );
 }
 
@@ -480,7 +481,7 @@ fn a_sink_accumulates_across_two_deliveries() {
 
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add_data(&[(Value::UInt(0), Value::Int(1))]);
+        .add_data(&[(Value::UInt(0), Value::int(1))]);
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::UInt(0)));
@@ -505,7 +506,7 @@ fn a_sink_accumulates_across_two_deliveries() {
 
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add_data(&[(Value::UInt(1), Value::Int(2))]);
+        .add_data(&[(Value::UInt(1), Value::int(2))]);
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
@@ -545,8 +546,8 @@ fn a_sink_accumulates_across_a_reload() {
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .add_data(&[
-            (Value::UInt(0), Value::Int(1)),
-            (Value::UInt(1), Value::Int(2)),
+            (Value::UInt(0), Value::int(1)),
+            (Value::UInt(1), Value::int(2)),
         ]);
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
@@ -563,8 +564,8 @@ fn a_sink_accumulates_across_a_reload() {
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .add_data(&[
-            (Value::UInt(2), Value::Int(3)),
-            (Value::UInt(3), Value::Int(4)),
+            (Value::UInt(2), Value::int(3)),
+            (Value::UInt(3), Value::int(4)),
         ]);
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
@@ -633,7 +634,7 @@ fn a_correlated_loop_over_a_streaming_source_waits_for_both_deliveries() {
 
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add_data(&[(Value::UInt(0), Value::Int(1))]);
+        .add_data(&[(Value::UInt(0), Value::int(1))]);
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::UInt(0)));
@@ -661,7 +662,7 @@ fn a_correlated_loop_over_a_streaming_source_waits_for_both_deliveries() {
 
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
-        .add_data(&[(Value::UInt(1), Value::Int(2))]);
+        .add_data(&[(Value::UInt(1), Value::int(2))]);
     src.write()
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);

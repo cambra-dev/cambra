@@ -15,16 +15,16 @@ run std::http::serve(port="8080", method="POST", path="/reserve") as reserve_rou
 run std::http::serve(port="8080", method="POST", path="/restock") as restock_route
 run std::http::serve(port="8080", method="GET", path="/last") as last_route
 
-# State shared between loops is a transactional mutable variable. `Txn` is never inferred: sharing
-# is spelled out. A map annotation takes `box(map(…))`, since a literal is a positional collection
+# State shared between loops is a root cell, declared with `Cell(V)`: sharing is never inferred,
+# it is spelled out. A map annotation takes `box(map(…))`, since a literal is a positional collection
 # until it is boxed.
-stock: Mut(Map(String, Int), Txn) := box(map(["pen": 1, "ink": 0]))
-last_sold: Mut(String, Txn) := "(none)"
+stock: Cell(Map(String, Int)) := box(map(["pen": 1, "ink": 0]))
+last_sold: Cell(String) := "(none)"
 
 type OutOfStock = {sku: String}
 
 # A function may read and write `Txn` variables, and its type states it. The contract inferred for
-# `take` requires `Transaction` and `ReadTxn` of `stock`, and causes `WriteTxn` of `stock` and of
+# `take` requires `Transaction` and `ReadCell` of `stock`, and causes `WriteCell` of `stock` and of
 # `last_sold`, and `Raise(OutOfStock)`. Only a `with begin():` body supplies a `Transaction`, so
 # every call of `take` sits inside a block, and its writes join that block's transaction.
 def take(sku: String):

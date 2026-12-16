@@ -2011,7 +2011,7 @@ mod tests {
             let predicate = Expr::binop(
                 Expr::var(Name::elem()).with_ty(value.ty.domain().unwrap()),
                 BinOpKind::Compare(CompareKind::Greater),
-                Expr::lit(Lit::Int(limit as i64)).with_ty(int.clone()),
+                Expr::lit(Lit::int(limit as i64)).with_ty(int.clone()),
             )
             .with_ty(Type::Base(BaseType::Bool));
             let target = Type::data_fun(
@@ -2027,7 +2027,7 @@ mod tests {
             value = Expr::cast(value, target).with_ty(result);
         }
         let held = Expr::lambda("g", crate::ccl::Occurrence::mint(), source_ty, value);
-        crate::ccl::infer::check(&held).unwrap();
+        crate::ccl::infer::check_against_std(&held).unwrap();
         let mut ty = Type::FamilyApp(crate::ccl::ty::FamilyApp::new(
             crate::ccl::ty::TypeParam::generalized_family("F".to_owned(), None, 1),
             vec![Rc::new(held)],
@@ -2058,7 +2058,7 @@ mod tests {
         assert_eq!(param.ty.domain().unwrap(), d);
         assert_eq!(target.domain().unwrap().refinements().len(), 1);
         assert_eq!(body.ty.domain().unwrap().refinements().len(), filters);
-        crate::ccl::infer::check(held).unwrap();
+        crate::ccl::infer::check_against_std(held).unwrap();
     }
 
     #[test]
@@ -2104,7 +2104,7 @@ mod tests {
         };
         let below_four = compare(
             CompareKind::Less,
-            Expr::lit(Lit::Int(4)).with_ty(int.clone()),
+            Expr::lit(Lit::int(4)).with_ty(int.clone()),
         );
         let above_i = compare(CompareKind::Greater, Expr::var("i").with_ty(int.clone()));
         let both = Expr::binop(

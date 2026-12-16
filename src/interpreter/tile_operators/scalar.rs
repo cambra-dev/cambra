@@ -120,7 +120,7 @@ impl TileOperator for Constant {
     fn subscribe(
         self: Arc<Self>,
         _intent_guard: TileGuard,
-        _consumer: Box<dyn Consumer>,
+        consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
         Box::new(ConstantProducer {
@@ -129,7 +129,8 @@ impl TileOperator for Constant {
                 self.tiling(),
                 self.clone(),
                 cx,
-            ),
+            )
+            .leaf(crate::interpreter::notifications::shared_consumer(consumer)),
             operator: self.clone(),
         })
     }
@@ -149,15 +150,44 @@ struct ConstantProducer {
     operator: Arc<Constant>,
 }
 
+impl Source for Constant {
+    fn morsels(&self, fresh: &Projection, rows: usize) -> Vec<Projection> {
+        debug_assert_eq!(fresh, &Projection::Everything);
+        let Tile::DataFunction { domain, .. } = &self.tile else {
+            return vec![fresh.clone()];
+        };
+        let extent = self
+            .tiling()
+            .domain_extent()
+            .expect("a collection has a domain");
+        if domain.len() <= rows || !keys_have_order(&extent) {
+            return vec![fresh.clone()];
+        }
+        let keys = self.tile.live_keys().expect("a collection holds keys");
+        cut_region_at_keys(&Predicate::True, keys.map(|(_, key)| key), rows, &extent)
+            .into_iter()
+            .map(Projection::admitting)
+            .collect()
+    }
+}
+
 impl TileProducer for ConstantProducer {
+    fn source(&self) -> SourceSubscription {
+        SourceSubscription::ready(self.operator.clone())
+    }
+
     fn state_info(&self) -> ProducerStateInfo {
         ProducerStateInfo::holding(self.operator.tile.cell_count())
     }
 
     impl_producer_base!();
 
-    fn add_inspect_children(&self, node: InspectNode, _walk: &mut Inspection<'_>) -> InspectNode {
-        node.annotate(format!("{}", self.tiling()))
+    fn add_inspect_children(&self, node: InspectNode, walk: &mut Inspection<'_>) -> InspectNode {
+        if walk.diagnostic {
+            node
+        } else {
+            node.annotate(format!("{}", self.tiling()))
+        }
     }
 
     /// It holds its whole tile, so it cuts a projection at any level: an outermost `Uncurry`
@@ -551,9 +581,10 @@ fn onto_wrapped_arm(
                 .map(|arm| onto_wrapped_arm(arm, depth, level, tag, payload))
                 .collect(),
         ),
-        TileGuard::Union(arms) if depth == level => {
-            arms.get(tag).cloned().unwrap_or_else(|| at().empty_guard())
-        }
+        // The payload may be a width-subtype of the arm, which names tags it has none of.
+        TileGuard::Union(arms) if depth == level => arms
+            .get(tag)
+            .map_or_else(|| at().empty_guard(), |g| g.clone().narrowed_to(at())),
         TileGuard::Function(FunctionGuard::Codomain(inner)) if depth < level => {
             TileGuard::Function(FunctionGuard::Codomain(Box::new(onto_wrapped_arm(
                 *inner,
@@ -579,7 +610,9 @@ fn in_union_arm(guard: TileGuard, level: usize, tag: &FieldKey, union: &Tiling) 
     let mut embed = |payload: TileGuard| {
         TileGuard::Union(arms.map(|name, layout| {
             if name == tag {
-                payload.clone()
+                // The arm may be wider than the payload's type: it names tags the payload
+                // has none of.
+                payload.clone().widened_to(layout)
             } else {
                 layout.empty_guard()
             }
@@ -1306,7 +1339,7 @@ mod tests {
             Tile::positional_union(
                 &[0, 1, 0],
                 vec![
-                    Tile::Scalar(ColumnValue::Ints(vec![10, 30])),
+                    Tile::Scalar(ColumnValue::ints(vec![10, 30])),
                     Tile::Scalar(ColumnValue::Units(1)),
                 ],
             ),
@@ -1340,7 +1373,7 @@ mod tests {
             panic!("expected Function, got {tile:?}");
         };
         assert_eq!(domain, Box::new(Tile::from_uints(vec![0, 2])));
-        assert_eq!(*codomain, Tile::Scalar(ColumnValue::Ints(vec![10, 30])));
+        assert_eq!(*codomain, Tile::Scalar(ColumnValue::ints(vec![10, 30])));
     }
 
     /// ``VariantProject(`abort)`` narrows to the tag-1 sub-domain (position 1) and
@@ -1417,7 +1450,7 @@ mod tests {
         assert_eq!(domain, Box::new(Tile::from_uints(vec![])));
         assert_eq!(
             *codomain,
-            Tile::Scalar(ColumnValue::Ints(vec![])),
+            Tile::Scalar(ColumnValue::ints(vec![])),
             "the empty values are shaped by the declared arm extent (Int), not \
              by the tag that happened to be present"
         );
@@ -1437,8 +1470,8 @@ mod tests {
                 Tile::positional_union(
                     &[0, 1, 0, 1],
                     vec![
-                        Tile::Scalar(ColumnValue::Ints(vec![10, 30])),
-                        Tile::Scalar(ColumnValue::Ints(vec![20, 40])),
+                        Tile::Scalar(ColumnValue::ints(vec![10, 30])),
+                        Tile::Scalar(ColumnValue::ints(vec![20, 40])),
                     ],
                 ),
                 Extent::Union(TagMap::from_positional(vec![
@@ -1481,7 +1514,7 @@ mod tests {
         assert_eq!(domain, Box::new(Tile::from_uints(vec![0, 1, 2, 3])));
         assert_eq!(
             *codomain,
-            Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30, 40]))
+            Tile::Scalar(ColumnValue::ints(vec![10, 20, 30, 40]))
         );
     }
 
@@ -1501,7 +1534,7 @@ mod tests {
             Box::new(Tile::positional_union(
                 &[0, 1, 0],
                 vec![
-                    Tile::Scalar(ColumnValue::Ints(vec![100, 120])),
+                    Tile::Scalar(ColumnValue::ints(vec![100, 120])),
                     Tile::Scalar(ColumnValue::Units(1)),
                 ],
             )),
@@ -1536,7 +1569,7 @@ mod tests {
         // The outer element stream (e.g. `x.time`) over the *same* keys.
         let outer_tile = Tile::data_function(
             Tile::from_uints(vec![10, 11, 12]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 3]))),
             Predicate::True,
             BitSet::new(),
         );
@@ -1577,10 +1610,10 @@ mod tests {
         let Tile::Record { fields, .. } = *codomain else {
             panic!("expected Record values, got {codomain:?}");
         };
-        assert_eq!(fields["_0"], Tile::Scalar(ColumnValue::Ints(vec![1, 3])));
+        assert_eq!(fields["_0"], Tile::Scalar(ColumnValue::ints(vec![1, 3])));
         assert_eq!(
             fields["_1"],
-            Tile::Scalar(ColumnValue::Ints(vec![100, 120]))
+            Tile::Scalar(ColumnValue::ints(vec![100, 120]))
         );
     }
 
@@ -1609,7 +1642,7 @@ mod tests {
                 Tile::from_uints(vec![0, 1]),
                 Box::new(Tile::Union(TagMap::from_arms(vec![(
                     FieldKey::Index(0),
-                    UnionArm::new(vec![0, 1], Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
+                    UnionArm::new(vec![0, 1], Tile::Scalar(ColumnValue::ints(vec![10, 20]))),
                 )]))),
                 Predicate::False,
                 BitSet::new(),
@@ -1662,7 +1695,7 @@ mod tests {
     fn growing_collection() -> Tile {
         Tile::data_function(
             Tile::from_uints(vec![0]),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![10]))),
             Predicate::False,
             BitSet::new(),
         )
@@ -1718,8 +1751,8 @@ mod tests {
                 tag,
                 inner: Box::new(Value::Record(
                     [
-                        ("sku".into(), Value::Int(16)),
-                        ("qty".into(), Value::Int(3))
+                        ("sku".into(), Value::int(16)),
+                        ("qty".into(), Value::int(3))
                     ]
                     .into()
                 ))
@@ -1940,7 +1973,7 @@ mod tests {
         let (spy, released) = ReleaseSpy::new(
             Tile::data_function(
                 Tile::from_uints(vec![0, 1]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20]))),
                 Predicate::False,
                 BitSet::new(),
             ),
@@ -2055,11 +2088,11 @@ mod projection_tests {
         let tiling = Tiling::cells(Extent::Base(BaseType::Int));
         let mut seven = ConstantProducer {
             base: ProducerBase::unowned(ConstantProducer::alloc_id(), &tiling),
-            operator: Arc::new(Constant::new(Value::Int(7), Extent::Base(BaseType::Int))),
+            operator: Arc::new(Constant::new(Value::int(7), Extent::Base(BaseType::Int))),
         };
         assert_eq!(
             seven.read_in_pipeline(tiling.universal_guard()),
-            Tile::Scalar(ColumnValue::Ints(vec![7]))
+            Tile::Scalar(ColumnValue::ints(vec![7]))
         );
         seven.release(tiling.universal_guard());
         assert_eq!(
@@ -2230,7 +2263,7 @@ mod variant_projection_tests {
                 };
                 let mut payload = Tile::Aggregation {
                     kind: crate::ccl::AggregateKind::Sum,
-                    accumulator: Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))),
+                    accumulator: Box::new(Tile::Scalar(ColumnValue::ints(vec![7]))),
                     terminal: vec![complete],
                 };
                 if record {
@@ -2272,7 +2305,7 @@ mod variant_projection_tests {
         let payload = Tile::grouped(
             vec![0, 2],
             Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![1, 2, 3]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 3]))),
             Predicate::False,
             BitSet::new(),
         );
@@ -2326,8 +2359,8 @@ mod variant_projection_tests {
     fn a_record_payload_with_a_field_not_arrived_wraps_nothing() {
         let fields = |b: Vec<i64>| {
             Tile::record(HashMap::from([
-                (SmolStr::new("a"), Tile::Scalar(ColumnValue::Ints(vec![1]))),
-                (SmolStr::new("b"), Tile::Scalar(ColumnValue::Ints(b))),
+                (SmolStr::new("a"), Tile::Scalar(ColumnValue::ints(vec![1]))),
+                (SmolStr::new("b"), Tile::Scalar(ColumnValue::ints(b))),
             ]))
         };
         let record = Extent::Record(
@@ -2365,19 +2398,19 @@ mod variant_projection_tests {
     fn a_record_field_holding_an_empty_collection_has_arrived() {
         let with_b = |b: Tile| {
             Tile::record(HashMap::from([
-                (SmolStr::new("a"), Tile::Scalar(ColumnValue::Ints(vec![1]))),
+                (SmolStr::new("a"), Tile::Scalar(ColumnValue::ints(vec![1]))),
                 (SmolStr::new("b"), b),
             ]))
         };
         let empty_collection = Tile::grouped(
             vec![0],
             Tile::Scalar(ColumnValue::UInts(vec![])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![]))),
             Predicate::True,
             BitSet::new(),
         );
         assert!(fields_arrived(&with_b(empty_collection)));
-        assert!(!fields_arrived(&with_b(Tile::Scalar(ColumnValue::Ints(
+        assert!(!fields_arrived(&with_b(Tile::Scalar(ColumnValue::ints(
             vec![]
         )))));
     }
@@ -2414,7 +2447,7 @@ mod variant_projection_tests {
             Box::new(Tile::Union(TagMap::from_arms(vec![
                 (
                     commit(),
-                    UnionArm::new(commits, Tile::Scalar(ColumnValue::Ints(payloads))),
+                    UnionArm::new(commits, Tile::Scalar(ColumnValue::ints(payloads))),
                 ),
                 (
                     abort(),
@@ -2469,7 +2502,7 @@ mod variant_projection_tests {
             *domain,
             Box::new(Tile::Scalar(ColumnValue::UInts(vec![2, 4])))
         );
-        assert_eq!(**codomain, Tile::Scalar(ColumnValue::Ints(vec![20, 40])));
+        assert_eq!(**codomain, Tile::Scalar(ColumnValue::ints(vec![20, 40])));
         assert_eq!(
             *pulled.read().unwrap_or_else(PoisonError::into_inner),
             [keys_between(2, 5)]
@@ -2860,7 +2893,7 @@ mod variant_projection_tests {
                 Box::new(Tile::Union(TagMap::from_arms(vec![
                     (
                         commit(),
-                        UnionArm::new(vec![0, 3], Tile::Scalar(ColumnValue::Ints(vec![10, 11]))),
+                        UnionArm::new(vec![0, 3], Tile::Scalar(ColumnValue::ints(vec![10, 11]))),
                     ),
                     (
                         abort(),

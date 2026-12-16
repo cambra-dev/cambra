@@ -8,8 +8,8 @@ paths:
 # Writing CHL
 
 CHL looks like Python and is not Python. A program is a dataflow graph: the compiler turns every
-statement into operators over collections, and a live source such as `stdin()` or an HTTP route
-keeps the graph running. Most broken CHL is a Python habit, a construct the spec marks as not
+statement into operators over collections, and a live source such as `stdin::lines()` or an HTTP
+route keeps the graph running. Most broken CHL is a Python habit, a construct the spec marks as not
 implemented, or syntax copied from a program that does not compile.
 
 ## The model
@@ -43,14 +43,35 @@ implemented, or syntax copied from a program that does not compile.
 - **`=` binds once; `:=` declares and writes a mutable variable.** Declare it before the loop that
   writes it. After the loop, a bare reference is its final value
   ([8.1](../../../docs/chl-spec.md#81-mutation-is-explicit-the--operator)).
-- **State shared between loops is `x: Mut(V, Txn) := init`.** It is read and written only inside
+- **State shared between loops is `x: Cell(V) := init`.** It is read and written only inside
   `with begin():`, or in a function such a block calls. The transactions of a loop commit in an
   order the runtime picks, and each transaction reads one snapshot plus its own writes.
   `await_final(x)` is the only read of a final value ([8. Mutability, transactions, and
   feeds](../../../docs/chl-spec.md#8-mutability-transactions-and-feeds)).
+- **`ref(x)` is a value that names the root cell `x`.** It can be stored, passed and compared.
+  Inside a transaction in the cell's realm, `*r` is the whole cell `r` names and `r->field` is a
+  field: each is read, written (`*r := v`, `r->field += n`) or borrowed (`&*r`) like a variable.
+  A function that opens its own `with begin():` takes the caller's cell as a `Ref(V)` parameter
+  ([References to root cells](../../../docs/chl-spec.md#references-to-root-cells)).
+- **A cell's realm is the commit order its transactions share.** After `import std::txn`, a realm
+  is a marker type, declared as the unit type with an instance of `Realm`: `type R = {}` and
+  `instance txn::Realm(R)`. `Cell(V, R)` places a cell in it, and `with begin(R):` opens a block
+  that supplies `Transaction(R)`. A block touches only cells of its own realm. `Cell(V)`,
+  `begin()` and `Transaction` name the default realm
+  ([Named realms](../../../docs/chl-spec.md#named-realms)).
 - **Output is a feed.** `out: Feed(_)` then `out << v`. A bare `out` is the feed's final collection,
   so `saved = out` copies it and `saved << v` is refused. A `<<` inside a block is sent only if its
   transaction commits ([3.7 Feed operator](../../../docs/chl-spec.md#37-feed-operator-)).
+- **`std::io::stdin` reads standard input.** After `import std::io::stdin`,
+  `stdin::lines()` returns the data function `stdin::StdinPositions |=> String`, one string per
+  input line. The call requires `ObserveWorld`.
+- **`std::io::stdout` writes to standard output.** After `import std::io::stdout`,
+  `stdout::write(text)` writes a String verbatim, and `stdout::writeln(line)` writes it with a
+  newline appended. Both calls cause `AffectWorld`. Each call is one row, and rows from separate
+  calls are unordered, even two statements in sequence at the top level: `stdout::writeln("first")`
+  then `stdout::writeln("second")` may print `second` first. Build a line in one String,
+  `stdout::writeln("Hello, " + name)`, never from several `write` calls
+  ([10. Sinks](../../../docs/chl-spec.md#10-sinks)).
 - **A function writes a caller's variable or feed only through a borrow.** The call passes `&x`:
   `bump(&total, n)`, `emit(&out, v)`. An argument without `&` is a copy of the value
   ([Places and values](../../../docs/chl-spec.md#places-and-values)).
@@ -76,7 +97,7 @@ implemented, or syntax copied from a program that does not compile.
   `encoding::base64_decode(s)` and `encoding::url_decode(s)` are each an `Option(String)`
   ([7.8 Encoding](../../../docs/chl-spec.md#78-encoding)).
 - **Hashes are in `std::hash`.** After `import std::hash`: `hash::sha256_hex(s)`,
-  and `hash::sha256_int64(s)`, an `Int` from `0` through `9223372036854775807` that is the same in
+  and `hash::sha256_int(s)`, the digest as an `Int` from `0` through 2^256 - 1, the same in
   every run. No function answers a digest's bytes, so a program cannot compute a base64-encoded
   digest. An HMAC is typed: `hash::hmac_sha256(hash::hmac_key_utf8(secret), message)` answers an
   `HmacSha256`, which has no `==`. Check a received tag with
@@ -89,10 +110,12 @@ implemented, or syntax copied from a program that does not compile.
   ([7.10 Math](../../../docs/chl-spec.md#710-math)).
 - **A program's value is its last expression.** A program with any sink, an HTTP route included,
   produces only its sinks and discards its last expression without a diagnostic
-  ([10. Sinks](../../../docs/chl-spec.md#10-sinks)).
+  ([10. Sinks](../../../docs/chl-spec.md#10-sinks)). Importing `std::io::stdout` binds a sink,
+  whether the program imports it directly or through another module, even one whose functions
+  nobody calls: `import std::io::stdout` then `42` prints nothing.
 - **A function's type states its capabilities.** `requires` lists what a call takes from where it
-  is made, such as `Transaction` or `ReadTxn(x)`. `causes` lists what it does besides returning,
-  such as `WriteTxn(x)`, `Append(out)`, `Raise(T)` or `RunTransaction`. Inference derives both from
+  is made, such as `Transaction` or `ReadCell(x)`. `causes` lists what it does besides returning,
+  such as `WriteCell(x)`, `Append(out)`, `Raise(T)` or `RunTransaction`. Inference derives both from
   the body and passes them on to every caller, so a contract is written only to bound it. Touching a
   `Txn` variable requires `Transaction`, which only a `with begin():` body supplies; a block causes
   `RunTransaction`, so blocks do not nest. A function-typed parameter annotated without clauses,
@@ -112,7 +135,7 @@ each one, so they compile on main. Read the one closest to the task first:
 | --- | --- |
 | [sales_report.cambra](examples/sales_report.cambra) | records, tags, `map` and `Option` lookup, a nominal type with a method, a refinement, a join, `groupby`, a generator |
 | [inventory_service.cambra](examples/inventory_service.cambra) | HTTP routes sharing `Txn` state, a function writing in its caller's transaction and the contract inferred for it, `raise`/`try`, a block's value as the reply |
-| [command_stream.cambra](examples/command_stream.cambra) | `stdin()`, a streaming filter, an ordered accumulator loop, when an aggregate over a live source answers |
+| [command_stream.cambra](examples/command_stream.cambra) | `stdin::lines()`, a streaming filter, an ordered accumulator loop, when an aggregate over a live source answers |
 | [modules/shop.cambra](examples/modules/shop.cambra) | `import`, `run … as`, `param`, private state behind `pub` functions and the contract of one, `await_final` |
 
 [references/python-habits.md](references/python-habits.md) maps each Python habit to its CHL form
@@ -131,7 +154,7 @@ because a run that never finishes prints nothing useful. macOS ships no `timeout
   codomain: … }`, whose `codomain` lists the values in the order of `domain`'s keys. A feed prints
   only when it is the program's last expression: `out << v` with another last expression prints
   that expression alone.
-- **`stdin()` program:** `printf 'a\nb\n' | cambra prog.cambra`.
+- **`stdin::lines()` program:** `printf 'a\nb\n' | cambra prog.cambra`.
 - **HTTP program:** start it in the background, `curl` each route, then stop it.
 
 Test a program as in any language. Choose inputs that exercise each path: a literal list, a stdin
@@ -152,7 +175,7 @@ compiler. Rewriting the program until the symptom disappears hides the defect. F
 
 1. Minimize the program to the smallest one that still fails, and keep it.
 2. Find the nearest working neighbour, such as the same shape without the `try`, or over a literal
-   list instead of `stdin()`. The difference between the two is the report.
+   list instead of `stdin::lines()`. The difference between the two is the report.
 3. Report the repro and its neighbour to the user. A program may use the neighbour's shape as a
    workaround only with a comment naming the bug, and the report lists every workaround.
 

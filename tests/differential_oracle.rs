@@ -383,7 +383,8 @@ fn ty_json(t: &Type) -> Option<String> {
         Type::Base(b) => format!(r#"{{"k":"base","base":"{}"}}"#, base_json(b)),
         Type::UIntRange(n) => format!(r#"{{"k":"uintRange","n":{n}}}"#),
         Type::DataSource(s) => format!(r#"{{"k":"dataSource","name":"{s}"}}"#),
-        Type::Txn => r#"{"k":"txn"}"#.to_string(),
+        // The model's one commit domain is the default realm's.
+        Type::Txn(realm) if realm.is_default_realm() => r#"{"k":"txn"}"#.to_string(),
         Type::Fun {
             binder,
             fun_kind,
@@ -523,13 +524,22 @@ fn atom_json(a: &AtomKey) -> Option<String> {
         AtomKey::Prim(b) => format!(r#"{{"k":"prim","base":"{}"}}"#, base_json(b)),
         AtomKey::UIntRange(n) => format!(r#"{{"k":"uintRange","n":{n}}}"#),
         AtomKey::Source(s) => format!(r#"{{"k":"source","s":"{s}"}}"#),
-        AtomKey::Txn => r#"{"k":"txn"}"#.to_string(),
+        AtomKey::Txn(atom)
+            if atom
+                .ty()
+                .transaction_realm()
+                .is_some_and(Type::is_default_realm) =>
+        {
+            r#"{"k":"txn"}"#.to_string()
+        }
         // A witness reference is a name for whichever domain a Σ picked, and the model
         // has no witness — outside the fragment for the same reason `ChanDom` is. Nor
         // does it have type parameters, which exist only inside a polymorphic
         // definition's body. A witness projection and a family's application name a
         // type through a term, which the model has neither of.
+        // The model's one commit domain is the default realm's, so another realm's is outside.
         AtomKey::ChanDom(..)
+        | AtomKey::Txn(..)
         | AtomKey::Witness(..)
         | AtomKey::Param(..)
         | AtomKey::Projection(..)

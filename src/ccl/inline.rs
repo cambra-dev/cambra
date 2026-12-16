@@ -76,6 +76,7 @@
 
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::infer::solver::Solver;
+use crate::ccl::place::{Place, PlaceRoot};
 use crate::ccl::{
     BindingTransparency, Expr, FunKind, HistoryKind, Lit, Name, ProjKey, Refinement, Type,
     TypedBinding, TypedExprNode,
@@ -89,7 +90,7 @@ use crate::ccl::{
 };
 
 use crate::ccl::Duplicate;
-use crate::ccl::infer::solver::smt::{BinderScope, ScopeEnv, SmtError, smt_sub};
+use crate::ccl::infer::solver::smt::{BinderScope, ScopeEnv, smt_sub};
 use std::collections::HashSet;
 
 // ---------------------------------------------------------------------------
@@ -551,19 +552,26 @@ fn is_mut_written(name: &Name, expr: &Expr) -> bool {
     if expr.capabilities.set().items().any(|c| {
         c.may_include(
             &mut Closed::default(),
-            &Capability::Causes(Effect::Write(name.clone())),
+            &Capability::Causes(Effect::Write(name.clone().into())),
         ) || c.may_include(
             &mut Closed::default(),
-            &Capability::Causes(Effect::WriteTxn(name.clone())),
+            &Capability::Causes(Effect::WriteCell(name.clone().into())),
         )
     }) {
         return true;
     }
     match &expr.node {
-        TypedExprNode::MutWrite { name: target, .. } if target == name => true,
+        TypedExprNode::MutWrite {
+            place:
+                Place {
+                    root: PlaceRoot::Binding(target),
+                    ..
+                },
+            ..
+        } if target == name => true,
         TypedExprNode::Borrow(place) => {
-            matches!(&place.node, TypedExprNode::Var(target) if target == name)
-                && place.ty.as_place().is_some_and(|ty| ty.kind.is_exclusive())
+            place.binding() == Some(name)
+                && expr.ty.as_place().is_some_and(|ty| ty.kind.is_exclusive())
         }
         _ => expr.any_child(|e| is_mut_written(name, e)),
     }
@@ -581,7 +589,7 @@ fn writes_a_variable_bound_outside(definiens: &Expr) -> bool {
         .causes
         .iter()
         .filter_map(|e| match e {
-            crate::ccl::capabilities::Effect::Write(x) => Some(x),
+            crate::ccl::capabilities::Effect::Write(x) => x.binding(),
             _ => None,
         })
         .collect();
@@ -609,6 +617,16 @@ fn reads_a_variable_written_in(definiens: &Expr, body: &Expr) -> bool {
     free_names_in_value(definiens)
         .iter()
         .any(|name| is_mut_written(name, body))
+        || {
+            use crate::ccl::capabilities::{Capability, Effect};
+            let body = body.capabilities.set();
+            definiens.capabilities.set().requires.iter().any(|r| {
+                r.footprint().is_some_and(|region| {
+                    region.binding().is_none()
+                        && body.may_include(&Capability::Causes(Effect::WriteCell(region.clone())))
+                })
+            })
+        }
 }
 
 /// Whether `definiens` writes a variable `body` reads or writes, by their capabilities: moved
@@ -619,17 +637,17 @@ fn reads_a_variable_written_in(definiens: &Expr, body: &Expr) -> bool {
 fn writes_what_the_body_touches(definiens: &Expr, body: &Expr) -> bool {
     use crate::ccl::capabilities::{Capability, Effect, Family};
     let writes = definiens.capabilities.set();
-    let written: Vec<&Name> = writes
+    let written: Vec<&crate::ccl::place::Footprint> = writes
         .causes
         .iter()
         .filter_map(|e| match e {
-            Effect::Write(x) | Effect::WriteTxn(x) => Some(x),
+            Effect::Write(x) | Effect::WriteCell(x) => Some(x),
             _ => None,
         })
         .collect();
     let writes_any = writes.params.iter().any(|p| p.of_causes)
         || writes.tops.iter().any(|t| {
-            [Family::Write, Family::WriteTxn]
+            [Family::Write, Family::WriteCell]
                 .into_iter()
                 .any(|f| t.overlaps(&Capability::Every(f.top())))
         });
@@ -638,9 +656,13 @@ fn writes_what_the_body_touches(definiens: &Expr, body: &Expr) -> bool {
     }
     body.capabilities.set().items().any(|item| match &item {
         Capability::Every(_) | Capability::Param(_) => true,
-        item => item
-            .variable()
-            .is_some_and(|x| writes_any || written.contains(&x)),
+        item => {
+            item.footprint()
+                .is_some_and(|p| writes_any || written.iter().any(|w| w.root_overlaps(p)))
+                || item
+                    .variable()
+                    .is_some_and(|x| writes_any || written.iter().any(|w| w.binding() == Some(x)))
+        }
     })
 }
 
@@ -1904,6 +1926,54 @@ fn substitute_floating_lets(
         })
 }
 
+/// Rewrite `await_final(p)` where `p` stands for the projected loan `place`, which substitution
+/// has replaced by a read of the path from the root: the final value of the root, then the
+/// path (`await_final(r.a)` is `await_final(r).a`). A read of the path is a value, and
+/// `await_final` takes the place.
+fn await_final_of_the_root(expr: &mut Expr, place: &Place) {
+    expr.walk_children_mut(|child| await_final_of_the_root(child, place));
+    let TypedExprNode::Apply { argument, function } = &expr.node else {
+        return;
+    };
+    if !matches!(
+        function.node,
+        TypedExprNode::Builtin(crate::ccl::Builtin::AwaitFinal)
+    ) {
+        return;
+    }
+    // The argument is the path's read: one application per step, down to the root. Its index
+    // terms are the substituted copies, reused for the read after `await_final`.
+    let mut read = &**argument;
+    let mut keys: Vec<&Expr> = Vec::new();
+    for step in place.path.iter().rev() {
+        let TypedExprNode::Apply { argument, function } = &read.node else {
+            return;
+        };
+        read = match step {
+            crate::ccl::place::Projection::Index(_) => {
+                keys.push(argument);
+                function
+            }
+            crate::ccl::place::Projection::Field { .. } => argument,
+        };
+    }
+    let Some(root) = place.binding() else {
+        return;
+    };
+    if !matches!(&read.node, TypedExprNode::Var(name) if name == root) {
+        return;
+    }
+    let Some(root_ty) = place.root_ty.as_deref() else {
+        return;
+    };
+    let value_ty = root_ty.read_value_type().clone();
+    let awaited = Expr::builtin(crate::ccl::Builtin::AwaitFinal)
+        .with_ty(Type::fun(root_ty.clone(), value_ty.clone()));
+    let finished = Expr::apply(Expr::var(root).with_ty(root_ty.clone()), awaited).with_ty(value_ty);
+    let mut keys = keys.into_iter().rev().map(Expr::clone_preserving_ids);
+    *expr = place.read_path(finished, |_| keys.next().expect("one key per index"));
+}
+
 /// `body[param := value]`: bound to it where `value` is a computation `body` reads more than
 /// once, and substituted otherwise.
 ///
@@ -1915,7 +1985,17 @@ fn substitute_one(body: Expr, param: TypedBinding, value: Expr, scope: &mut Bind
     // A borrowed place is what the parameter names in the body: its writes and feeds land on
     // the place the caller lent. Inlining consumes the borrow.
     let value = match value.node {
-        TypedExprNode::Borrow(place) => *place,
+        TypedExprNode::Borrow(place) if place.is_whole() && place.binding().is_some() => {
+            place.read_term(&value.ty, crate::ccl::Ids::Kept)
+        }
+        TypedExprNode::Borrow(_) => {
+            let TypedExprNode::Borrow(place) = &value.node else {
+                unreachable!("matched a borrow")
+            };
+            let mut reduced = substitute(body, &param.name, &value);
+            await_final_of_the_root(&mut reduced, place);
+            return reduced;
+        }
         node => Expr { node, ..value },
     };
     if matches!(value.node, TypedExprNode::Lambda { .. }) {
@@ -2089,16 +2169,9 @@ fn refinement_discharged_by(argument: &Expr, param_ty: &Type, scope: &dyn ScopeE
     // The base the query runs over is the argument's value, so the `Mut` stamp comes
     // off here for the reason it does above.
     let base = arg_ty.mut_value_type().unwrap_or(arg_ty).peel_refinements();
-    match smt_sub(&mut Solver::new(), base, &supplied, &demanded, scope) {
-        Ok(entailed) => entailed,
-        // A predicate the encoder cannot read leaves the entailment undecided, which
-        // is the structural answer: the demand is not discharged, and the caller's
-        // assert reports it.
-        Err(SmtError::Encoding { .. }) => false,
-        // A solver that is absent or broken decided nothing about this program, so
-        // reporting an undischarged refinement would name the wrong cause.
-        Err(error) => panic!("{error}"),
-    }
+    // A predicate the encoder cannot read, or a query the solver leaves undecided, leaves
+    // the demand undischarged, and the caller's assert reports it.
+    smt_sub(&mut Solver::new(), base, &supplied, &demanded, scope).proven()
 }
 
 // ---------------------------------------------------------------------------
@@ -2312,11 +2385,11 @@ mod tests {
     /// Build a scalar `Let` binding: `let x: Int = 2 in BinOp(Var(x), Add, Lit(1))`.
     fn scalar_let() -> Expr {
         let int = Type::Base(BaseType::Int);
-        let bound = TypedExpr::lit(Lit::Int(2)).with_ty(int.clone());
+        let bound = TypedExpr::lit(Lit::int(2)).with_ty(int.clone());
         let body = TypedExpr::new(TypedExprNode::BinOp {
             left: Box::new(TypedExpr::var("x").with_ty(int.clone())),
             op: BinOpKind::Arithmetic(ArithmeticKind::Add),
-            right: Box::new(TypedExpr::lit(Lit::Int(1)).with_ty(int.clone())),
+            right: Box::new(TypedExpr::lit(Lit::int(1)).with_ty(int.clone())),
             obligation: Default::default(),
         })
         .with_ty(int.clone());
@@ -2368,7 +2441,7 @@ mod tests {
         let fun_ty = Type::fun(int.clone(), int.clone());
         let id_expr = TypedExpr::var("id").with_ty(fun_ty.clone());
         let apply = TypedExpr::new(TypedExprNode::Apply {
-            argument: Box::new(TypedExpr::lit(Lit::Int(3)).with_ty(int.clone())),
+            argument: Box::new(TypedExpr::lit(Lit::int(3)).with_ty(int.clone())),
             function: Box::new(TypedExpr::var("f").with_ty(fun_ty.clone())),
         })
         .with_ty(int.clone());
@@ -2380,7 +2453,7 @@ mod tests {
         // Note: id_expr is Var("id"), not a Lambda, so Apply(Lit(3), id_expr)
         // is not beta-reduced (no Lambda to reduce into).
         let expected = TypedExpr::new(TypedExprNode::Apply {
-            argument: Box::new(TypedExpr::lit(Lit::Int(3)).with_ty(int.clone())),
+            argument: Box::new(TypedExpr::lit(Lit::int(3)).with_ty(int.clone())),
             function: Box::new(id_expr),
         })
         .with_ty(int.clone());
@@ -2396,12 +2469,12 @@ mod tests {
         let id_expr = TypedExpr::var("id").with_ty(fun_ty.clone());
 
         let call3 = TypedExpr::new(TypedExprNode::Apply {
-            argument: Box::new(TypedExpr::lit(Lit::Int(3)).with_ty(int.clone())),
+            argument: Box::new(TypedExpr::lit(Lit::int(3)).with_ty(int.clone())),
             function: Box::new(TypedExpr::var("f").with_ty(fun_ty.clone())),
         })
         .with_ty(int.clone());
         let call4 = TypedExpr::new(TypedExprNode::Apply {
-            argument: Box::new(TypedExpr::lit(Lit::Int(4)).with_ty(int.clone())),
+            argument: Box::new(TypedExpr::lit(Lit::int(4)).with_ty(int.clone())),
             function: Box::new(TypedExpr::var("f").with_ty(fun_ty.clone())),
         })
         .with_ty(int.clone());
@@ -2412,12 +2485,12 @@ mod tests {
         let result = inline_compute_lambdas(expr);
 
         let expected_call3 = TypedExpr::new(TypedExprNode::Apply {
-            argument: Box::new(TypedExpr::lit(Lit::Int(3)).with_ty(int.clone())),
+            argument: Box::new(TypedExpr::lit(Lit::int(3)).with_ty(int.clone())),
             function: Box::new(id_expr.duplicate()),
         })
         .with_ty(int.clone());
         let expected_call4 = TypedExpr::new(TypedExprNode::Apply {
-            argument: Box::new(TypedExpr::lit(Lit::Int(4)).with_ty(int.clone())),
+            argument: Box::new(TypedExpr::lit(Lit::int(4)).with_ty(int.clone())),
             function: Box::new(id_expr),
         })
         .with_ty(int.clone());
@@ -2451,7 +2524,7 @@ mod tests {
             })
             .with_ty(int.clone())
         };
-        let computed = add(read("a"), TypedExpr::lit(Lit::Int(1)).with_ty(int.clone()));
+        let computed = add(read("a"), TypedExpr::lit(Lit::int(1)).with_ty(int.clone()));
         let body = TypedExpr::tuple(vec![call(computed.duplicate()), call(read("a"))])
             .with_ty(Type::Tuple(vec![int.clone(), int.clone()]));
 
@@ -2494,11 +2567,11 @@ mod tests {
         let int = Type::Base(BaseType::Int);
         let fun_ty = Type::fun(int.clone(), int.clone());
         let id_expr = TypedExpr::var("id").with_ty(fun_ty);
-        let body = TypedExpr::lit(Lit::Int(42)).with_ty(int.clone());
+        let body = TypedExpr::lit(Lit::int(42)).with_ty(int.clone());
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), id_expr, body);
 
         let result = inline_compute_lambdas(expr);
-        let expected = TypedExpr::lit(Lit::Int(42)).with_ty(int);
+        let expected = TypedExpr::lit(Lit::int(42)).with_ty(int);
         assert_eq!(result, expected);
     }
 
@@ -2512,7 +2585,7 @@ mod tests {
         let id_g = TypedExpr::var("id").with_ty(fun_ty.clone());
 
         let inner_apply = TypedExpr::new(TypedExprNode::Apply {
-            argument: Box::new(TypedExpr::lit(Lit::Int(3)).with_ty(int.clone())),
+            argument: Box::new(TypedExpr::lit(Lit::int(3)).with_ty(int.clone())),
             function: Box::new(TypedExpr::var("g").with_ty(fun_ty.clone())),
         })
         .with_ty(int.clone());
@@ -2529,7 +2602,7 @@ mod tests {
 
         // Both f and g should be substituted with id.
         let expected_inner = TypedExpr::new(TypedExprNode::Apply {
-            argument: Box::new(TypedExpr::lit(Lit::Int(3)).with_ty(int.clone())),
+            argument: Box::new(TypedExpr::lit(Lit::int(3)).with_ty(int.clone())),
             function: Box::new(id_g),
         })
         .with_ty(int.clone());
@@ -2571,10 +2644,10 @@ mod tests {
         // `Apply(arg2, Apply(arg1, Var("f")))` — curried call of `f`.
         let int = Type::Base(BaseType::Int);
         let inner = TypedExpr::apply(
-            TypedExpr::lit(Lit::Int(1)).with_ty(int.clone()),
+            TypedExpr::lit(Lit::int(1)).with_ty(int.clone()),
             TypedExpr::var("f"),
         );
-        let outer = TypedExpr::apply(TypedExpr::lit(Lit::Int(2)).with_ty(int), inner);
+        let outer = TypedExpr::apply(TypedExpr::lit(Lit::int(2)).with_ty(int), inner);
         assert!(is_name_in_function_position(&outer, &Name::raw("f")));
         assert!(!is_name_in_function_position(&outer, &Name::raw("g")));
     }
@@ -2592,7 +2665,7 @@ mod tests {
     fn name_in_function_position_non_apply_non_var() {
         // Lambda/Lit/etc. never put Var(name) in function position by themselves.
         assert!(!is_name_in_function_position(
-            &TypedExpr::lit(Lit::Int(1)),
+            &TypedExpr::lit(Lit::int(1)),
             &Name::raw("f")
         ));
     }
@@ -2634,7 +2707,7 @@ mod tests {
             TypedExpr::var("x").with_ty(int.clone()),
         )
         .with_ty(fn_ty(int.clone(), int.clone()));
-        let arg = TypedExpr::lit(Lit::Int(3)).with_ty(int.clone());
+        let arg = TypedExpr::lit(Lit::int(3)).with_ty(int.clone());
         let call = TypedExpr::apply(
             arg.duplicate(),
             TypedExpr::var("f").with_ty(lambda.ty.clone()),
@@ -2666,9 +2739,9 @@ mod tests {
         let lambda = TypedExpr::lambda("a", Occurrence::mint(), int.clone(), inner)
             .with_ty(fn_ty(int.clone(), fn_ty(int.clone(), int.clone())));
         let call = TypedExpr::apply(
-            TypedExpr::lit(Lit::Int(2)).with_ty(int.clone()),
+            TypedExpr::lit(Lit::int(2)).with_ty(int.clone()),
             TypedExpr::apply(
-                TypedExpr::lit(Lit::Int(1)).with_ty(int.clone()),
+                TypedExpr::lit(Lit::int(1)).with_ty(int.clone()),
                 TypedExpr::var("f").with_ty(lambda.ty.clone()),
             )
             .with_ty(fn_ty(int.clone(), int.clone())),
@@ -2681,7 +2754,7 @@ mod tests {
             &mut BinderScope::default(),
             &PredMemo::new(),
         );
-        assert_eq!(result, TypedExpr::lit(Lit::Int(1)).with_ty(int));
+        assert_eq!(result, TypedExpr::lit(Lit::int(1)).with_ty(int));
     }
 
     #[test]
@@ -2702,7 +2775,7 @@ mod tests {
             "x",
             Occurrence::mint(),
             int.clone(),
-            TypedExpr::lit(Lit::Int(42)).with_ty(int.clone()),
+            TypedExpr::lit(Lit::int(42)).with_ty(int.clone()),
         )
         .with_ty(fn_ty(int.clone(), int));
         let result = inline_and_beta_reduce(
@@ -2732,7 +2805,7 @@ mod tests {
     #[test]
     fn refined_outer_param_discharged_by_literal_argument() {
         let int = Type::Base(BaseType::Int);
-        let singleton = crate::ccl::infer::lit_singleton(&Lit::Int(5));
+        let singleton = crate::ccl::infer::lit_singleton(&Lit::int(5));
         let range = Type::UIntRange(3);
         let list = fn_ty(range.clone(), int.clone());
         let udf_ty = fn_ty(singleton.clone(), list.clone());
@@ -2749,7 +2822,7 @@ mod tests {
             .with_ty(udf_ty.clone());
 
         // 5 ▷ rep, with the argument carrying its singleton.
-        let arg = TypedExpr::lit(Lit::Int(5)).with_ty(singleton);
+        let arg = TypedExpr::lit(Lit::int(5)).with_ty(singleton);
         let call = TypedExpr::apply(arg.duplicate(), TypedExpr::var("rep").with_ty(udf_ty))
             .with_ty(list.clone());
         let expr = TypedExpr::let_bind("rep", Occurrence::mint(), outer, call);
@@ -2773,8 +2846,8 @@ mod tests {
     #[test]
     fn refined_outer_param_discharged_by_mut_var_argument() {
         let int = Type::Base(BaseType::Int);
-        let singleton = crate::ccl::infer::lit_singleton(&Lit::Int(5));
-        let place_ty = Type::mutable(Type::Txn, singleton.clone());
+        let singleton = crate::ccl::infer::lit_singleton(&Lit::int(5));
+        let place_ty = Type::mutable(Type::default_txn_for_tests(), singleton.clone());
         let udf_ty = fn_ty(singleton.clone(), int.clone());
 
         let lambda = TypedExpr::lambda(
@@ -2798,8 +2871,11 @@ mod tests {
     #[should_panic(expected = "does not entail")]
     fn mut_var_argument_with_other_refinement_still_asserts() {
         let int = Type::Base(BaseType::Int);
-        let demanded = crate::ccl::infer::lit_singleton(&Lit::Int(5));
-        let place_ty = Type::mutable(Type::Txn, crate::ccl::infer::lit_singleton(&Lit::Int(7)));
+        let demanded = crate::ccl::infer::lit_singleton(&Lit::int(5));
+        let place_ty = Type::mutable(
+            Type::default_txn_for_tests(),
+            crate::ccl::infer::lit_singleton(&Lit::int(7)),
+        );
         let udf_ty = fn_ty(demanded.clone(), int.clone());
 
         let lambda = TypedExpr::lambda(
@@ -2830,8 +2906,8 @@ mod tests {
     #[should_panic(expected = "does not entail")]
     fn refined_outer_param_not_entailed_by_argument_asserts() {
         let int = Type::Base(BaseType::Int);
-        let demanded = crate::ccl::infer::lit_singleton(&Lit::Int(5));
-        let supplied = crate::ccl::infer::lit_singleton(&Lit::Int(7));
+        let demanded = crate::ccl::infer::lit_singleton(&Lit::int(5));
+        let supplied = crate::ccl::infer::lit_singleton(&Lit::int(7));
         let udf_ty = fn_ty(demanded.clone(), int.clone());
 
         let lambda = TypedExpr::lambda(
@@ -2841,7 +2917,7 @@ mod tests {
             TypedExpr::var("k").with_ty(int.clone()),
         )
         .with_ty(udf_ty.clone());
-        let arg = TypedExpr::lit(Lit::Int(7)).with_ty(supplied);
+        let arg = TypedExpr::lit(Lit::int(7)).with_ty(supplied);
         let call = TypedExpr::apply(arg, TypedExpr::var("f").with_ty(udf_ty)).with_ty(int.clone());
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), lambda, call);
 
@@ -2917,9 +2993,9 @@ mod tests {
             .with_ty(udf_ty.clone());
 
         let list_literal = TypedExpr::new(TypedExprNode::List(vec![
-            TypedExpr::lit(Lit::Int(1)).with_ty(int.clone()),
-            TypedExpr::lit(Lit::Int(2)).with_ty(int.clone()),
-            TypedExpr::lit(Lit::Int(3)).with_ty(int.clone()),
+            TypedExpr::lit(Lit::int(1)).with_ty(int.clone()),
+            TypedExpr::lit(Lit::int(2)).with_ty(int.clone()),
+            TypedExpr::lit(Lit::int(3)).with_ty(int.clone()),
         ]))
         .with_ty(list.clone());
         let call = TypedExpr::apply(
@@ -3008,14 +3084,14 @@ mod tests {
         .with_ty(udf_ty.clone());
 
         let list_literal = TypedExpr::new(TypedExprNode::List(vec![
-            TypedExpr::lit(Lit::Int(1)).with_ty(int.clone()),
-            TypedExpr::lit(Lit::Int(2)).with_ty(int.clone()),
-            TypedExpr::lit(Lit::Int(3)).with_ty(int.clone()),
+            TypedExpr::lit(Lit::int(1)).with_ty(int.clone()),
+            TypedExpr::lit(Lit::int(2)).with_ty(int.clone()),
+            TypedExpr::lit(Lit::int(3)).with_ty(int.clone()),
         ]))
         .with_ty(list.clone());
         let arg = TypedExpr::tuple(vec![
             list_literal.duplicate(),
-            TypedExpr::lit(Lit::Int(10)).with_ty(int.clone()),
+            TypedExpr::lit(Lit::int(10)).with_ty(int.clone()),
         ])
         .with_ty(arg_pair_ty.clone());
         let call = TypedExpr::apply(arg.duplicate(), TypedExpr::var("f").with_ty(udf_ty))
@@ -3057,18 +3133,18 @@ mod tests {
             "x",
             Occurrence::mint(),
             int.clone(),
-            TypedExpr::lit(Lit::Int(42)).with_ty(int.clone()),
+            TypedExpr::lit(Lit::int(42)).with_ty(int.clone()),
         )
         .with_ty(fn_ty(int.clone(), int.clone()));
         let call = TypedExpr::apply(
-            TypedExpr::lit(Lit::Int(3)).with_ty(int.clone()),
+            TypedExpr::lit(Lit::int(3)).with_ty(int.clone()),
             TypedExpr::var("f").with_ty(fn_ty(int.clone(), int.clone())),
         )
         .with_ty(int.clone());
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), lambda, call);
 
         let result = inline_compute_lambdas(expr);
-        let expected = TypedExpr::lit(Lit::Int(42)).with_ty(int);
+        let expected = TypedExpr::lit(Lit::int(42)).with_ty(int);
         assert_eq!(result, expected);
     }
 
@@ -3118,8 +3194,8 @@ mod tests {
             .with_ty(udf_ty.clone());
 
         // arg: Tuple(Lit(1), Lit(2))
-        let lit1 = TypedExpr::lit(Lit::Int(1)).with_ty(int.clone());
-        let lit2 = TypedExpr::lit(Lit::Int(2)).with_ty(int.clone());
+        let lit1 = TypedExpr::lit(Lit::int(1)).with_ty(int.clone());
+        let lit2 = TypedExpr::lit(Lit::int(2)).with_ty(int.clone());
         let arg =
             TypedExpr::tuple(vec![lit1.duplicate(), lit2.duplicate()]).with_ty(pair_ty.clone());
 
@@ -3155,7 +3231,7 @@ mod tests {
         let int = Type::Base(BaseType::Int);
         let pair_ty = Type::Tuple(vec![int.clone(), int.clone()]);
         let udf_ty = fn_ty(pair_ty.clone(), int.clone());
-        let lit = |n| TypedExpr::lit(Lit::Int(n)).with_ty(int.clone());
+        let lit = |n: i64| TypedExpr::lit(Lit::int(n)).with_ty(int.clone());
         let first = |pair: TypedExpr| {
             TypedExpr::new(TypedExprNode::Apply {
                 argument: Box::new(pair),

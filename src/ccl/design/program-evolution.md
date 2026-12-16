@@ -826,7 +826,7 @@ without renumbering, because the body looks a decision up by position. A row ind
 a position. A filtered source delivers non-contiguous positions, and on the transaction side a
 retried item occupies several attempt positions.
 
-Indexing by row stalls a drive rather than misreading it: the decision lookup finds no row at the
+Indexing by row stops a drive rather than misreading it: the decision lookup finds no row at the
 absolute position and the drive stops without advancing. The resumed loop then answers nothing while
 the rest of the program keeps serving (`a_store_resumes_however_far_its_source_has_advanced`, which
 drives six positions before the reload, because at one or two the two indexings overlap enough to
@@ -874,7 +874,9 @@ same identity takes the value it held, whether or not anything names it. Identit
 the scope the variable's store stands in, read off the site that names the store
 ([sites.md](sites.md#stores)): the run, each call that reached it and the author-written bindings
 around it, outermost first. Then come the variable's own spelling and the store's position among the
-stores sharing both.
+stores sharing both. A [product cell](mutability.md#product-cell-keys) has one identity for its
+whole value. Its store hands over the record or tuple assembled from the component keys, and the
+successor seeds each component from that value.
 
 **Load** is `@LoadFrom(x)`, which decorates a declaration and binds it to the value the predecessor
 held for `x`, read once when the replacement takes over ([chl-spec, "8.8
@@ -882,12 +884,12 @@ held for `x`, read once when the replacement takes over ([chl-spec, "8.8
 
 ```python
 # v1
-qty: Mut(Map(String, Int), Txn) := Map::empty
+qty: Cell(Map(String, Int)) := Map::empty
 
 # v2
 @LoadFrom(qty)
 held <: Map(String, Int)
-qty_units: Mut(Map(String, Int), Txn) := map([k: q * 10000 for k, q in held])
+qty_units: Cell(Map(String, Int)) := map([k: q * 10000 for k, q in held])
 ```
 
 `x` is a name the predecessor declared, so the version being compiled need not declare it. Renaming
@@ -1093,7 +1095,7 @@ twice and none is skipped, while the value goes on.
 **Starting again is not starting at `0`.** A loop's iteration built fresh over a source starts at
 `first_position_for_a_new_producer`: `0` for a source nothing has read, and the released frontier
 otherwise, because another loop may have been reading and releasing it all along. Basing a drive
-below that makes it wait for an element that is not coming, which is a silent stall rather than a
+below that makes it wait for an element that is not coming, which is a silent hang rather than a
 wrong answer. A store the version adds is subject to the same rule
 (`a_stateless_loop_may_gain_an_accumulator_over_an_advanced_source`).
 
@@ -1108,7 +1110,7 @@ partway keeps what the retired version decided below the swap, and the new versi
 A transaction's drive counts in its writer's iteration input and takes a kept one's position
 (`a_transaction_over_a_fixed_collection_does_not_replay`). Over a rebuilt iteration it starts at `0`
 whatever its source has done, because it finds its next item by scanning up from its cursor: an
-advanced source costs it a comparison where an induction drive's window would stall
+advanced source costs it a comparison where an induction drive's window would wait
 (`a_stateless_route_may_gain_a_transactional_writer_over_an_advanced_source`). A store with more
 than one writer needs nothing extra, because each site's iteration is its own node and each drive
 reads its own input's position.

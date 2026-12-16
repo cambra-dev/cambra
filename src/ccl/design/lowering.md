@@ -25,8 +25,8 @@ binder it mints itself, so later passes read a lambda's result through one binde
 (`opaque_output::output_body`).
 
 A parameter the body writes, feeds or passes on with `&` borrows a place, which a `Mut(…)` or
-`Feed(…)` annotation states and the body's uses otherwise infer (`lower_params`); a transactional
-`Mut(…, Txn)` parameter fixes its domain to `Txn`. A mutable write and a feed keep the parameter
+`Feed(…)` annotation states and the body's uses otherwise infer (`lower_params`). A mutable write
+and a feed keep the parameter
 name as their target, and inlining substitutes the place the caller lent for it from the call's
 argument list. A call lowers each argument as a value, except one written `&x`, which lowers to a
 `Borrow` of the place and bypasses the gate on reads outside a transaction that a value read takes
@@ -59,16 +59,16 @@ The parser rejects variadic, keyword-only, and default parameters.
 before it consults scope. A `Function`-kind builtin lowers in its own arm, and a call of the wrong
 arity is refused. A call of the `Qualifier`-kind `summon` is refused: the parser reads
 `summon(T)::f` itself. Any other name, including a builtin of another kind, lowers as a call to a
-registered source when one has that name and as an ordinary application otherwise. An ordinary
-application with no arguments applies the callee to the unit, `f()` → `unit ▷ f`, and a function of
-no parameters binds nothing of the unit (`lower_params`). A `@Builtin` function of a std module's
+host-registered source when one has that call name and as an ordinary application otherwise. An
+ordinary application with no arguments applies the callee to the unit, `f()` → `unit ▷ f`, and a
+function of no parameters binds nothing of the unit (`lower_params`). A `@Builtin` function of a std module's
 top level takes the body the compiler supplies for its path (`builtin_body`): a `Reading` node for a
-function of no parameters ([ir.md, "Readings"](ir.md#readings)), and a primitive applied to the
-parameters for a function of one or more, typed by the declaration
+scalar reading ([ir.md, "Readings"](ir.md#readings)), a `Source` node for stdin acquisition, or
+a primitive applied to the parameters, typed by the declaration
 ([ir.md, "Primitives"](ir.md#primitives)). The `with`
 block recognizes `begin`, and `sink_declaration` recognizes `test_sink`, both through the same
-table. A `@Builtin` type or value of `std::http::serve` takes what the compiler supplies for its
-path (`HttpBuiltin::supplied_by`).
+table. The `@Builtin` type and value declarations of `std::http::serve` and the builtin key
+type of `std::io::stdin` receive the types and values supplied for their paths.
 
 ## Generator functions and feed-only loops
 
@@ -166,8 +166,10 @@ binder's guards, the generators after it and the element (`lower_clauses` in
 ## Feed declarations and operators — `x: Feed(V)` / `<<` / `<<=`
 
 Feed syntax initially produces `Defer`, `Feed`, and `Define` nodes. A feed is given its value by
-at least one `<<` or exactly one `<<=`; a feed with neither reports `NoFeedOrDefine`, and mixing
-the two is an error. Feed and define expressions have type `Unit`.
+its `<<` contributions or exactly one `<<=`, and mixing the two is an error. A feed with neither is
+the empty collection of its element type, and one whose element type nothing determines reports
+`UndeterminedElement`. An HTTP route's responses must be defined: with neither, they report
+`NoFeedOrDefine` (`channelize::run_requiring`). Feed and define expressions have type `Unit`.
 
 | CHL | Lowered role |
 |---|---|
@@ -196,6 +198,19 @@ The exported `Reqs` alias consequently names the same source domain as the run's
 Renaming a source for a run prefixes its type's spelling with the run's name, so a diagnostic
 prints `server::Reqs` (`SourceName`).
 
+`std::io::stdin` declares `StdinPositions` and the builtin `lines()` function.
+Lowering registers the process's source once. The function's body is a `Source` node, which
+requires `ObserveWorld` when called. All calls address the same source, including replacement
+versions.
+
+`std::io::stdout` declares `@Builtin _stdout: Feed(String)`, which lowers like `_responses`: a
+`Defer` that sink registration records, here as the process's stdout sink. Its `Defer` carries
+the `lower.sink_binding` mark, so inference types each contribution to the feed as causing
+`AffectWorld` rather than `Append` (`sink_feed_declaration` in `lower/sinks.rs`). `write` feeds
+its argument to `_stdout`. Every import of the module links to one shared import, so a program
+binds one stdout sink. A feed with no contribution is the empty collection, so a program that
+imports the module and writes nothing outputs nothing.
+
 `out = test_sink()` binds a response `Defer` to a `TestSink` registered by the test through
 `GlobalContext::register_test_sink`. This form exists only under `cfg(test)`. `sink_declaration`
 in `lower/sinks.rs` recognizes it; non-top-level blocks reject it, and a nested `@Builtin`, because
@@ -211,9 +226,12 @@ loops, so channelization handles them like feeds from other expressions. It elim
 For each cluster of consecutive defer bindings, channelization extracts its feeds or define from the
 cluster body and builds a channel expression for each feed place. Multiple feeds combine with
 `Copair` (`++`), each contribution under its feed's site's tag ([sites.md](sites.md#channel-tags)).
-Feeds inside iteration retain their iteration context. An extracted feed takes a copy of each
-binding it reads in the scope it leaves: a `let`, or a channel group, which is what a feed declared
-beneath the extracted one, as in a loop body, has become by then. A recurrence group is not copied.
+Feeds inside iteration retain their iteration context. The cluster is bound on its body's spine,
+the `let`s, groups and statements reached through their bodies, above the first binding whose
+definition reads one of its channels. An extracted feed takes a copy of each binding it reads whose
+scope its channel leaves: a `let`, or a channel group, which is what a feed declared beneath the
+extracted one, as in a loop body, has become by then. A binding on the spine above the cluster is
+not copied, since the channel reads it where it stands. A recurrence group is not copied.
 A multi-arm feeding `Case` inside a loop produces a refined-source channel for each feeding arm. A
 guarded feeding `Case` outside iteration uses a one-shot lift, and a feeding `match` arm there feeds
 through its tag's projection of the scrutinee. The cluster becomes a mutually scoped `Feed`-kind
@@ -376,9 +394,7 @@ declared"](ir.md#type-aliases-resolve-where-they-are-declared)).
 
 `with_block_type_aliases` snapshots and restores the alias map around nested blocks. Top-level
 recovery declares aliases directly and collects their errors so other statements can still be
-checked; nested block lowering stops at the first alias error. The declaration scan precedes any
-block-entry pass that lowers an annotation, including `pre_register_txn_decls`. This order lets a
-transactional `Mut(Cents, Txn)` declaration resolve `Cents` before transaction registration.
+checked. Nested block lowering stops at the first alias error.
 
 ## Names lowering resolves
 
@@ -482,7 +498,7 @@ module's member. `refuse_module_syntax` (`ccl/lower/module_syntax.rs`) walks the
 every block and every expression, and reports one `LoweringError::Unsupported` per construct, and
 the module lowers nothing when it reports. A path with a capitalized qualifier segment,
 `Price::discounted`, is refused as a method reference rather than as module syntax
-([chl-spec.md](../../../docs/chl-spec.md), "6.8 Nominal types and methods [Decided]"). A module that
+([chl-spec.md](../../../docs/chl-spec.md), "6.8 Nominal types and methods"). A module that
 uses refused syntax therefore reports only those refusals, and none of the lowering errors its
 other statements would raise.
 

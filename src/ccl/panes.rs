@@ -694,7 +694,7 @@ mod tests {
     /// binder and its guard — is the point being pinned, so the loop's empty
     /// descent is asserted rather than tolerated.
     ///
-    /// A `with begin():` block that mentions no transactional variable is what
+    /// A `with begin():` block that mentions no root cell is what
     /// reaches that path: it is unwrapped onto its loop, while a loop with no block,
     /// `for n in xs: out << n`, is already a `Compose` by `post-inference`, lowered
     /// without ever reaching `mut_elim`.
@@ -864,6 +864,8 @@ mod tests {
                         OccurrenceOf::Label(entry) => {
                             ("label", Some(entry.label.name().to_string()))
                         }
+                        OccurrenceOf::Projection(key) => ("projection", Some(key.to_string())),
+                        OccurrenceOf::Dereference => ("dereference", None),
                         OccurrenceOf::Tag { tag, .. } => ("tag", Some(tag.name().to_string())),
                         OccurrenceOf::Head(pattern) => {
                             if i == 0 && lowerings_own(occurrence) {
@@ -904,7 +906,7 @@ mod tests {
                     checked += 1;
                     let text = attr
                         .and_then(|a| a.spans.iter().min_by_key(|s| s.end - s.start))
-                        .map(|s| &code[s.start..s.end]);
+                        .map(|s| &program.sources().text(s.file)[s.start..s.end]);
                     if text != Some(expected.as_str()) {
                         wrong.push(format!(
                             "{program_name} / {pane}: {kind} `{expected}` resolves to {text:?} \
@@ -1137,14 +1139,14 @@ mod tests {
     /// module that declares it, through an import's `use` clause and a run's, for an alias
     /// and a nominal type alike, and under a name `as` gives it
     /// (`src/ccl/design/lowering.md`, "Names lowering resolves"). The module a run runs holds
-    /// a transactional variable, which makes it runnable.
+    /// a root cell, which makes it runnable.
     #[rstest::rstest]
     #[case::an_import("import shop use Item, Shape", "Item", "Shape", "")]
     #[case::a_run(
         "run shop as sh use Item, Shape",
         "Item",
         "Shape",
-        "visits: Mut(Int, Txn) := 0"
+        "visits: Cell(Int) := 0"
     )]
     #[case::renamed("import shop use Item as Entry, Shape as Form", "Entry", "Form", "")]
     fn a_type_a_use_item_brings_in_resolves_into_its_module(

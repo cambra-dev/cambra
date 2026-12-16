@@ -98,7 +98,10 @@ pub(super) fn node_label(node: &TypedExprNode) -> String {
         LetRec { .. } => "LetRec".to_string(),
         DefGroup { .. } => "DefGroup".to_string(),
         For { .. } => "For".to_string(),
-        MutWrite { name, .. } => format!("MutWrite({name})"),
+        MutWrite {
+            place: crate::ccl::place::Place { root: name, .. },
+            ..
+        } => format!("MutWrite({name})"),
         // The declaring half of `:=`, named after its binder as `MutWrite` is
         // after its target.
         MutDecl { binding, .. } => format!("MutDecl({})", binding.name),

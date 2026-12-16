@@ -1,5 +1,5 @@
 out: Feed(_)
-pool: Mut(Int, Txn) := 100
+pool: Cell(Int) := 100
 for r in [10, 20, 30]:
     with begin():
         if pool > r:

@@ -147,7 +147,7 @@ Place variables share these rules:
 - **A place type nests in nothing.** A place holds a value, which may be nested to any depth. No
   type places a `Mut` in a cell, a feed in a `Mut`, or a cell in a record. A function that writes
   or appends to a place carries that place, so no function type in a place's value type causes
-  `Write`, `WriteTxn` or `Append`.
+  `Write`, `WriteCell` or `Append`.
 - **Using a place variable as a value copies its value at the reader's position.** A `Mut` gives its
   value at that point in the program. A cell gives its content at the reading transaction's version.
   A deferred collection gives its final value wherever the read stands. Assignment, return, storing
@@ -269,7 +269,7 @@ This design adds:
 ```python
 def tally(counts: Mut(Map(Sku, Int)), order: Order):
     for line in order.lines:
-        counts[line.sku] += line.qty      # writes one entry, in place
+        counts[line.sku]! += line.qty      # writes one entry, in place
 
 def swap(a: Mut(Int), b: Mut(Int)):
     t = a                                 # a snapshot of a's value
@@ -319,9 +319,7 @@ either a structure of cells linked by `Ref`s, or a table whose rows hold keys.
 | `Ref(𝑉, 𝑅)` | An opaque reference to a cell | Yes | Keeps its cell alive |
 | `Pin(𝑉, 𝑅)` | A transparent key to an allocated cell, for references that leave the program | Yes, and serializable | Until `unpin`, or until its time-to-live passes |
 
-`Cell(𝑉, 𝑅)` replaces `Mut(𝑉, Txn)`. With `Txn` gone from `Mut`, the domain slot of `Mut` holds
-only induction domains, which inference always supplies, so the surface type is `Mut(𝑉)`. `Txn(𝑅)`
-remains as the internal domain of cell histories.
+`Mut(𝑉)` has an inferred sequencing domain. `Txn(𝑅)` is the internal domain of cell histories.
 
 The second argument is the cell's realm ([Realms](#realms)), fixed where the cell is created. A root
 cell's declaration names it; `x: Cell(𝑉) := init` places the cell in the default realm.
@@ -415,9 +413,9 @@ The `Ref` operations follow from it:
 | `r.f` | A type error: a `Ref` has no fields |
 | `r == s` | Whether `r` and `s` point at the same cell |
 
-`to_mut(𝑥)` holds the cell's content at the transaction's current version. A write to it, or to a
-path within it, produces the transaction's next version, and the cell receives the write when the
-transaction commits ([Transaction boundaries](#transaction-boundaries)).
+`to_mut(𝑥)` is a `Mut` seeded with the cell's content at the transaction's read version. A write to
+it, or to a path within it, changes that `Mut` and nothing else. The commit writes only its final
+value to the cell ([Transaction boundaries](#transaction-boundaries)).
 
 Nothing is inserted at an argument, so an argument's spelling says which place is lent.
 `tally(&counts, order)` with `counts: Cell(Map(Sku, Int))` lends the root cell's content, and
@@ -476,7 +474,7 @@ for req in adds:
     with begin():
         match resolve(parse_pin(req.token)):
             case Option::some(s):
-                s->cart->items[req.sku] += req.qty
+                s->cart->items[req.sku]! += req.qty
             case Option::none:
                 pass                                      # unknown session: no write
 ```
@@ -1181,6 +1179,15 @@ Ref::new(v) = insert v at a fresh Addr_ρ
 *r          = heap_ρ[r]            r->f := v  is  heap_ρ[r].f := v
 ```
 
+The site-indexed sum is represented by a finite variant type. Each tag names one allocation site,
+and its payload is the address in that site's map. A root cell has a singleton address type `Unit`;
+`Ref::new` uses an abstract address type that distinguishes allocations at the same site. The
+address variant is an inferred covariant argument of the compiler's `Ref` type. Joining references
+unions their possible sites without merging their address types across sites. Nominal constructor
+types that contain a reference abstract over the omitted address argument ([Anonymous
+parameters](nominal-types.md#anonymous-parameters)). Site sets therefore join along value flow, not
+across all constructions of a nominal type.
+
 A `Ref`'s deletion policy differs from a validated key's in which holders it counts. A validated
 key counts references in committed dependent cells, and the program deletes once the obligation is
 discharged (restrict). A `Ref` counts every holder, in cells, in locals and in values held outside
@@ -1376,17 +1383,17 @@ Places, and Variables](#values-places-and-variables)). A place with no steps nam
 An access's footprint names the place the access names, so `r->f := v` has the effect
 `WriteCell(r->f)`. A place the type checker rejects as an access is rejected in a footprint.
 
-`ReadCell` and `WriteCell` replace the per-variable `ReadTxn(x)` requirement and `WriteTxn(x)`
-effect of the effects stack, which cannot name an allocated cell or a key within a collection, and
-cannot decide whether `xs[i]` and `xs[j]` are disjoint. A written clause follows the effects
-stack's rules unchanged (its spec, "6.9 Capabilities"): in a `def` it is a lower bound that
-inference extends, `only` makes it an upper bound as well, and a written function type's clauses
-are exact.
+`ReadCell(𝑝)` and `WriteCell(𝑝)` extend the per-variable `ReadCell(x)` requirement and
+`WriteCell(x)` effect of the effects stack, which cannot name an allocated cell or a key within a
+collection, and cannot decide whether `xs[i]` and `xs[j]` are disjoint. A written clause follows the
+effects stack's rules unchanged (its spec, "6.9 Capabilities"): in a `def` it is a lower bound that
+inference extends, `only` makes it an upper bound as well, and a written function type's clauses are
+exact.
 
-A `Ref`'s type carries the allocation sites of the cells it can name, as the kind of its `Σ` binder
-([Ref as a key into an implicit map](#ref-as-a-key-into-an-implicit-map)), inferred from the flow of
-references. Every site in the kind allocates in the `Ref`'s realm, and a root cell `x` is its own
-site. The compiler resolves each path to the sites it can reach and to the path within each. A site
+A `Ref`'s address type carries the allocation sites of the cells it can name ([Ref as a key into an
+implicit map](#ref-as-a-key-into-an-implicit-map)). The flow of references determines the variant's
+tags. Every site in the kind allocates in the `Ref`'s realm, and a root cell `x` is its own site.
+The compiler resolves each path to the sites it can reach and to the path within each. A site
 variable `𝜌` appears only in the compiler's form of an effect, as `?N` does; a program never writes
 one.
 
@@ -1429,7 +1436,7 @@ those bounds keep other modules' plans ([Reloads that widen
 footprints](#reloads-that-widen-footprints)).
 
 A `Ref` that crosses a module boundary has an abstract site kind. Its effects name the run's cells
-as a whole. The effects stack writes this `WriteTxn(inv::*)`, a glob over the run's variables.
+as a whole. The clause `WriteCell(inv::*)` covers the run's cells.
 That is not a place expression, and in this design `*` is the dereference of a `Ref`.
 
 ## Garbage collection
@@ -1553,9 +1560,9 @@ that land with it. Work not listed here is in [Future work](#future-work).
    writing transaction, and `@index` ([In-transaction materialized
    views](#in-transaction-materialized-views)). Their footprint and latency fall on the writers.
 
-## Changes relative to the current implementation and the effects stack
+## Changes from the implementation before the mutability rework
 
-| Today | This design |
+| Earlier implementation | This design |
 |---|---|
 | `Mut(𝑉, Txn)` | `Cell(𝑉, 𝑅)`, with `𝑅` the default realm when omitted |
 | `Mut(𝑉, 𝐷)` with an inferred induction domain | `Mut(𝑉)` |
@@ -1564,7 +1571,7 @@ that land with it. Work not listed here is in [Future work](#future-work).
 | `to_mut` inserted wherever a `Mut` is expected and a cell or a `Ref` is given | Inserted for a root cell named directly; a `Ref` is dereferenced with `*` or `->`, never implicitly |
 | `->` separates a lambda's parameters from its body | `->` also accesses a field through a `Ref` |
 | `Mut(_, Txn)` parameters | `Ref(𝑉, 𝑅)` parameters, effects on captured cells, or a cell passed to a `Mut(𝑉)` parameter through `to_mut` |
-| `requires ReadTxn(x)`, `causes WriteTxn(x)` per variable | `requires ReadCell(𝑝)`, `causes WriteCell(𝑝)` per path, resolved to sites by the compiler |
+| `requires ReadCell(x)`, `causes WriteCell(x)` per variable | `requires ReadCell(𝑝)`, `causes WriteCell(𝑝)` per path, resolved to sites by the compiler |
 | `causes Append(x)` on a feed, from any module | `causes Append(x)` only from the feed's declaring scope ([Which contributions participate](#which-contributions-participate)) |
 | Footprints per variable | Footprints per site and path |
 | `Mut` writes to a whole variable | Writes to paths, with exclusivity checked per part |
@@ -1686,8 +1693,8 @@ choosing.
 ### Termination checking
 
 A read of the final value of a history or a deferred collection whose contributors never finish,
-and a cell write of a value that is never final (`c := stdin()`), never complete. A check that
-rejects them waits until the system is more mature.
+and a cell write of a value that is never final (`c := stdin::lines()`), never complete. A check
+that rejects them waits until the system is more mature.
 
 ### Other merge laws
 

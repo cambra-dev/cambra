@@ -29,13 +29,13 @@ fn a_concrete_run_can_settle_an_abstract_modules_public_member() {
     let module = indoc! {"
         param x: _
         pub y = x
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
     "};
     let root = indoc! {"
         run m(x=3) as a
         a::y
     "};
-    check_program_scalar(&program(root, &[("m", module)]), Value::Int(3));
+    check_program_scalar(&program(root, &[("m", module)]), Value::int(3));
 }
 
 #[rstest]
@@ -52,7 +52,7 @@ const ADDER: &str = indoc! {"
     param T
     param x: T
     pub y = x + 1
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 #[rstest]
@@ -425,7 +425,7 @@ fn an_argument_for_an_open_parameter_is_checked_through_its_uses() {
         param T
         param x: T
         pub y = [x, 1]
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
     "},
     indoc! {r#"
         run m(T=String, x="a") as a
@@ -440,7 +440,7 @@ fn an_argument_for_an_open_parameter_is_checked_through_its_uses() {
         param T
         param x: T
         pub y = x.name
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
     "},
     indoc! {"
         run m(T=Int, x=1) as a
@@ -515,8 +515,8 @@ fn a_checked_module_prints_its_interface() {
 /// modules").
 #[rstest]
 #[case::transactional(
-    "stock: Mut(Int, Txn) := 0\npub n = 1\n",
-    "module main\npub n: {Int where _ == 1}\nrun, since its top level causes `WriteTxn(stock)`\n"
+    "stock: Cell(Int) := 0\npub n = 1\n",
+    "module main\npub n: {Int where _ == 1}\nrun, since its top level causes `WriteCell(stock)`\n"
 )]
 #[case::a_sink(
     "out = test_sink()\nout << 1\n",
@@ -711,6 +711,110 @@ fn a_contract_qualifies_only_another_modules_types() {
     );
 }
 
+/// A reference's address that only a parameter bounds is a parameter of the contract: the
+/// function takes a reference to any cell. A reference in a predicate is written as the program
+/// wrote it.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_checked_module_writes_references() {
+    let program = program(
+        indoc! {"
+            stock: Cell(Int) := 0
+            a: Cell(Int) := 0
+            b: Cell(Int) := 0
+            pub def same(x: Ref(Int)) => Bool:
+                x == ref(stock)
+            pub def keep(xs: List(Int)):
+                [x for x in xs if ref(a) != ref(b)]
+        "},
+        &[],
+    );
+    let interface = check_program(&mut GlobalContext::default(), &program)
+        .unwrap_or_else(|errors| panic!("{errors:?}"));
+    assert!(
+        interface.contains("pub same: forall (A) Ref(Int; A) => Bool\n"),
+        "{interface}"
+    );
+    assert!(
+        interface.contains(
+            "pub keep: (xs: List(Int)) => {‹the keys of xs› where ref(a) != ref(b)} |=> Int\n"
+        ),
+        "{interface}"
+    );
+}
+
+/// A read or write through a reference is written over the parameter holding the reference,
+/// which the signature then names, and one through a reference to the module's own cells alone
+/// is its own state, `Module::*`, as a direct read is (`docs/chl-spec.md`, "9.14 Checking a
+/// module on its own").
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_checked_module_writes_access_through_references() {
+    let program = program(
+        indoc! {"
+            a: Cell(Int) := 0
+            b: Cell(Int) := 0
+            pub def total() => Int:
+                a + b
+            pub def pick(flag: Bool) => Int:
+                r = ref(a) if flag else ref(b)
+                *r
+            pub def summed() => Int:
+                t := 0
+                for r in [ref(a), ref(b)]:
+                    t += *r
+                t
+            pub def bump(flag: Bool):
+                r = ref(a) if flag else ref(b)
+                *r += 1
+            pub def read(r: Ref(Int, _)) => Int:
+                *r
+            pub def replace(r: Ref(Int, _), n: Int):
+                *r := n
+        "},
+        &[],
+    );
+    let interface = check_program(&mut GlobalContext::default(), &program)
+        .unwrap_or_else(|errors| panic!("{errors:?}"));
+    for line in [
+        "pub total: () => Int requires Transaction, ReadCell(Module::*)\n",
+        "pub pick: Bool => Int requires Transaction, ReadCell(Module::*)\n",
+        "pub summed: () => Int requires Transaction, ReadCell(Module::*)\n",
+        "pub bump: Bool => {} requires Transaction, ReadCell(Module::*) causes WriteCell(Module::*)\n",
+        "pub read: forall (A, B) (r: Ref(Int, A; B)) => Int requires Transaction(A), ReadCell(*r)\n",
+        "pub replace: forall (A, B) (r: Ref(Int, A; B), n: Int) => {} requires Transaction(A) \
+         causes WriteCell(*r)\n",
+    ] {
+        assert!(interface.contains(line), "{line}in\n{interface}");
+    }
+}
+
+/// The interface writes a nominal type's anonymous arguments after its written ones, past a
+/// `;`, and a declaration's head its anonymous parameters, so each parameter of a contract
+/// appears where the contract uses it.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_checked_module_writes_anonymous_arguments() {
+    let program = program(
+        indoc! {"
+            pub type Holder = Ref(Int)
+            pub def pick(flag: Bool, a: Holder, b: Holder) => Holder:
+                a if flag else b
+        "},
+        &[],
+    );
+    let interface = check_program(&mut GlobalContext::default(), &program)
+        .unwrap_or_else(|errors| panic!("{errors:?}"));
+    assert_eq!(
+        interface,
+        indoc! {"
+            module main
+            pub type Holder(; _1) = Ref(Int; _1)  # covariant in _1
+            pub pick: forall (A) (Bool, Holder(; A), Holder(; A)) => Holder(; A)
+        "}
+    );
+}
+
 /// A member declared after a statement that binds no member, a loop, a feed or an
 /// `impl` block, has its contract.
 #[rstest]
@@ -749,12 +853,10 @@ fn a_member_after_a_statement_has_its_contract(#[case] file: &str) {
 fn a_def_with_a_mut_parameter_is_written_uncurried() {
     let program = program(
         indoc! {"
-            pub def draw(p: Mut(Int, Txn), amt: Int):
-                with begin():
-                    p := p - amt
-            pub def reset(p: Mut(Int, Txn)):
-                with begin():
-                    p := 0
+            pub def draw(p: Mut(Int), amt: Int):
+                p := p - amt
+            pub def reset(p: Mut(Int)):
+                p := 0
         "},
         &[],
     );
@@ -764,8 +866,8 @@ fn a_def_with_a_mut_parameter_is_written_uncurried() {
         interface,
         indoc! {"
             module main
-            pub draw: (Mut(Int, Txn), Int) => {} causes RunTransaction
-            pub reset: Mut(Int, Txn) => {} causes RunTransaction
+            pub draw: forall (A) (Mut(Int), Int) => {}
+            pub reset: forall (A) Mut(Int) => {}
         "}
     );
 }
@@ -929,7 +1031,7 @@ fn an_error_at_a_node_a_module_check_minted_has_a_span() {
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case::a_lowering_error("pub x: Mut(Int) = 3", "introduces a mutable")]
-#[case::a_parse_error("pub a = 1 +* 2", "found '*'")]
+#[case::a_parse_error("pub a = 1 +// 2", "found '//'")]
 #[case::a_loading_error("import nothere", "no module `nothere`")]
 fn checking_a_file_reports_its_type_errors_past_another_error(
     #[case] first_line: &str,
@@ -987,7 +1089,7 @@ fn checking_a_file_reports_a_re_keying_constructor_s_error(
 
 #[rstest]
 #[case::missing(None)]
-#[case::partial(Some("pub broken = 1 +* 2"))]
+#[case::partial(Some("pub broken = 1 +// 2"))]
 #[timeout(Duration::from_secs(10))]
 fn checking_unavailable_use_members_preserves_only_established_contracts(
     #[case] library: Option<&str>,
@@ -1038,7 +1140,7 @@ const PRICING: &str = indoc! {"
 const LEDGER: &str = indoc! {"
     import pricing
     param fee: Int
-    _balance: Mut(Int, Txn) := 0
+    _balance: Cell(Int) := 0
     for amount in [100, 250]:
         with begin():
             _balance += pricing::with_fee(amount, fee)
@@ -1086,7 +1188,7 @@ fn a_check_reaches_the_imports_of_each_module_it_runs(#[case] root: &str) {
 "})]
 #[timeout(Duration::from_secs(10))]
 fn a_program_runs_a_module_that_imports_another(#[case] root: &str) {
-    check_program_scalar(&program(root, &RUN_MODULES), Value::Int(352));
+    check_program_scalar(&program(root, &RUN_MODULES), Value::int(352));
 }
 
 /// An import of a module that runs another is refused, and the refusal is the only error: the

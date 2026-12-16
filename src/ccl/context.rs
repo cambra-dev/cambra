@@ -26,7 +26,7 @@ use crate::{
         Expr, Home, Name, Type, TypedExprNode, anf, channelize, comprehension, erase_refinements,
         infer::{
             CheckMode, Contract, InferError, LocatedInferError, TypeInferenceContext, check_module,
-            check_pre_channelize_located, infer, solver::traits::InstanceTable, typecheck_in,
+            check_pre_channelize, infer, solver::traits::InstanceTable, typecheck,
             typecheck_planned,
         },
         inline, lambda_elim,
@@ -46,7 +46,7 @@ use crate::{
         transact_phase, uniquify,
     },
     interpreter::{
-        Consumer, DataSink, SourceRegistry, StdinDataSource, SubscribeContext,
+        Consumer, DataSink, SourceRegistry, SubscribeContext,
         http_server::SharedHttpServer,
         operator_conversion::{
             ConversionError, OpConversionContext, OperatorMap, convert_outputs_to_operators,
@@ -886,6 +886,8 @@ struct HttpRoute {
 pub struct SourceSinkRegistry {
     /// Every open source, by the name `Source(name)` resolves against.
     sources: HashMap<String, crate::ccl::SourceDefinition>,
+    /// The host-registered sources exposed as unqualified calls.
+    named_sources: HashSet<String>,
     /// Every open HTTP route, by the route's source name. Keyed by route
     /// rather than by response-binding name, which a new version may spell
     /// differently.
@@ -1019,6 +1021,7 @@ impl SourceSinkRegistry {
         let mut lowering = LoweringContext::default();
         lowering.adopt_sources_and_sinks(
             self.sources.iter().map(|(n, s)| (n.clone(), s.clone())),
+            self.named_sources.iter().cloned(),
             self.http_routes
                 .iter()
                 .map(|(n, r)| (n.clone(), r.route.clone())),
@@ -1102,22 +1105,15 @@ pub struct GlobalContext {
 }
 
 impl GlobalContext {
-    /// Create a new context with stdin pre-registered in the lowering phase.
-    ///
-    /// Inference and operator-conversion registration for stdin (and all other
-    /// sources) happens in [`compile_program`] after lowering completes via
-    /// [`LoweringContext::take_sources`].
+    /// Create a context with no open sources or sinks.
     pub fn new() -> Self {
-        let mut result = Self {
+        Self {
             lowering: LoweringContext::default(),
             inference: TypeInferenceContext::for_program(),
             conversion: OpConversionContext::new(),
             subscribe: SubscribeContext::new(),
             sources_and_sinks: SourceSinkRegistry::default(),
-        };
-        let stdin = Arc::new(std::sync::RwLock::new(StdinDataSource::new()));
-        result.register_source(stdin);
-        result
+        }
     }
 
     /// A context around an already-seeded lowering registry, with every other
@@ -1213,8 +1209,8 @@ impl GlobalContext {
     /// discarding the previous compilation's lowering state.
     ///
     /// A fresh context rather than a reused one because everything else
-    /// `LoweringContext` accumulates (synthetic-name counter, transactional
-    /// variables, mutable-parameter functions) is per-pass, and carrying it into
+    /// `LoweringContext` accumulates (synthetic-name counter, root
+    /// cells, mutable-parameter functions) is per-pass, and carrying it into
     /// a second pass would let one version's declarations leak into the next.
     fn seed_lowering(&mut self) {
         self.lowering = self.sources_and_sinks.seed_lowering_context();
@@ -1288,6 +1284,7 @@ impl GlobalContext {
             .get_id()
             .to_string();
         self.lowering.register_source(name.clone(), source.clone());
+        self.sources_and_sinks.named_sources.insert(name.clone());
         self.sources_and_sinks.sources.insert(name, source);
     }
 
@@ -1911,7 +1908,7 @@ fn pre_channelize_wall(
     instances: &Rc<InstanceTable>,
     mode: CheckMode,
 ) -> Result<(), Vec<CompileError>> {
-    check_pre_channelize_located(expr, instances, mode).map_err(|errs| {
+    check_pre_channelize(expr, instances, mode).map_err(|errs| {
         if errs.iter().all(|e| {
             matches!(
                 e.error,
@@ -1981,9 +1978,9 @@ fn settle(
         Check::PreChannelizeReportingAmbiguity(blame) => {
             return pre_channelize_wall(ir, boundary, blame, instances, mode);
         }
-        Check::PreChannelize => check_pre_channelize_located(ir, instances, mode)
+        Check::PreChannelize => check_pre_channelize(ir, instances, mode)
             .map_err(|errs| errs.into_iter().map(|e| e.error).collect()),
-        Check::Typed => typecheck_in(ir, instances, mode),
+        Check::Typed => typecheck(ir, instances, mode),
         Check::Planned(sources) => typecheck_planned(ir, sources, instances, mode),
     };
     outcome.unwrap_or_else(|errs| invalid_tree(ir, boundary, &errs));
@@ -2027,13 +2024,13 @@ fn invalid_tree(ir: &Expr, boundary: &str, errs: &impl std::fmt::Debug) -> ! {
 ///   a read, a write, or a `Begin` once inlined.
 fn check_transact_rejections(
     expr: &Expr,
-    txn_mut_vars: &HashSet<Name>,
+    root_cells: &HashSet<Name>,
     blame: &Blame<'_>,
 ) -> Result<(), Vec<CompileError>> {
     let reject = |error: Located<String>| blame.unsupported(error, Some(expr));
-    transact_phase::check_no_induction_only_transactions(expr, txn_mut_vars).map_err(reject)?;
-    transact_phase::check_no_guarded_induction_write_in_txn(expr, txn_mut_vars).map_err(reject)?;
-    transact_phase::check_no_induction_write_reading_past_a_write(expr, txn_mut_vars)
+    transact_phase::check_no_induction_only_transactions(expr, root_cells).map_err(reject)?;
+    transact_phase::check_no_guarded_induction_write_in_txn(expr, root_cells).map_err(reject)?;
+    transact_phase::check_no_induction_write_reading_past_a_write(expr, root_cells)
         .map_err(reject)?;
     transact_phase::check_await_final_linearity(expr).map_err(reject)
 }
@@ -2134,9 +2131,9 @@ fn run_frontend(
     };
 
     // Empty program: surface a properly-spanned error before lowering, so the
-    // user sees the whole file underlined rather than `lower_stmts`'s catch-all
-    // 0..0 fallback. (The catch-all stays in place to defend against direct
-    // callers of `lower_stmts` that don't go through this path.)
+    // user sees the whole file underlined rather than lowering's catch-all 0..0
+    // fallback. (The catch-all stays in place for a caller that lowers without
+    // this check.)
     if module.body.is_empty() {
         errors.push(CompileError::Lower(LoweringError::unsupported(
             Span::new(root, 0, code.len()),
@@ -2398,6 +2395,7 @@ fn recover_rejected_runs(tree: &mut Expr, runs: &RunSites, rejected: &HashSet<Sp
                     binding,
                     init,
                     body,
+                    ..
                 } => {
                     let mut binding = binding.duplicate();
                     binding.ty = Type::Hole;
@@ -2934,13 +2932,20 @@ fn normalized(error: &InferError) -> InferError {
     use std::cell::RefCell;
     fn rename(expr: &mut Expr) {
         for_each_scoped_item_mut(expr, &mut |item| match item {
-            ScopedItemMut::VarRef(name) => {
+            ScopedItemMut::VarRef(name)
+            | ScopedItemMut::PlaceRef(crate::ccl::place::Place {
+                root: crate::ccl::place::PlaceRoot::Binding(name),
+                ..
+            }) => {
                 if let Name::Unique { base, .. } = name {
                     *name = Name::raw(base.clone());
                 }
             }
             ScopedItemMut::Child(child) => rename(child),
             ScopedItemMut::KeyRef(_) | ScopedItemMut::Scope(_) => {}
+            ScopedItemMut::PlaceRef(_) => {
+                unreachable!("only binding-root places surface as name uses")
+            }
         });
     }
     fn number(ty: &mut Type, vars: &RefCell<Vec<InferVarId>>) {
@@ -3099,10 +3104,17 @@ pub fn check_program(
     // the linked program's inference's.
     ctx.inference_ctx().instances = Rc::new(ctx.lowering_ctx().take_instances());
     let root = program.sources().root();
-    let interface = checks
+    let (interface, cells) = checks
         .iter()
         .find(|check| check.file == root)
-        .map(|check| Rc::clone(&check.interface));
+        .map(|check| {
+            let cells: HashMap<_, _> = crate::ccl::place::root_cell_sites(&check.tree)
+                .into_iter()
+                .map(|(cell, site)| (site, cell))
+                .collect();
+            (Rc::clone(&check.interface), cells)
+        })
+        .unzip();
     let blame = Blame::new(&projection, program.sources());
     let mut contracts = HashMap::new();
     let mut run_because = None;
@@ -3119,11 +3131,12 @@ pub fn check_program(
     );
     let errors = merged_copies(errors);
     let interface = interface.expect("a program that checks has its root's file checked");
+    let cells = cells.unwrap_or_default();
     if errors.is_empty() {
-        Ok(interface.written(&contracts, run_because.as_deref()))
+        Ok(interface.written(&contracts, &cells, run_because.as_deref()))
     } else {
         Err(CheckErrors {
-            interface: Some(interface.written_established(&contracts)),
+            interface: Some(interface.written_established(&contracts, &cells)),
             errors,
         })
     }
@@ -3361,8 +3374,12 @@ fn run_passes(
     // Inference mints predicates (`lit_singleton`) and clones a definition per
     // instantiation (`specialize_use`), so its output is checked before the pane
     // below is taken off it.
+    // The feeds a sink binds, whose contributions the checks after each phase expect to cause
+    // `AffectWorld`.
     #[cfg(debug_assertions)]
-    crate::ccl::capabilities::assert_monotone(&expr, "inference");
+    let sink_feeds = crate::ccl::lower::sink_feeds(&expr, &ctx.inference_ctx().marks);
+    #[cfg(debug_assertions)]
+    crate::ccl::capabilities::assert_monotone(&expr, &sink_feeds, "inference");
     settle(
         &expr,
         "post-inference",
@@ -3394,8 +3411,8 @@ fn run_passes(
     // still-defer-bearing tree (Defer/Feed nodes and `Feed` types present) via
     // the defer-aware `Subst` engine (which renames a fed-to place on
     // beta-reduction) and preserves defer-returning generators, so the
-    // post-inline wall is the relaxed `check_pre_channelize`, not strict
-    // `typecheck`.
+    // post-inline wall is the relaxed `check_pre_channelize`, not
+    // strict `typecheck`.
     // Retain the post-inference IR for the inspector before `inline` consumes
     // `expr`. This is the source-shaped, fully-typed anchor (lambdas intact, not
     // yet point-free; inline/transact/letrec/channelize/lambda_elim/planning have
@@ -3423,7 +3440,9 @@ fn run_passes(
         Unsupported(Located<String>),
     }
     expr = recorded(capture_provenance, Phase::Inline, || {
+        let expr = transact_phase::materialize_root_refs(expr);
         let expr = inline::inline_compute_lambdas(expr);
+        let expr = transact_phase::materialize_ref_accesses(expr).map_err(Refused::Unsupported)?;
         inline::check_parameter_lists_eliminated(&expr).map_err(Refused::Unsupported)?;
         crate::ccl::observe_world::check_filters(&expr)
             .map_err(|m| Refused::Internal("observeWorld", m))?;
@@ -3441,7 +3460,7 @@ fn run_passes(
         &instances,
     )?;
     #[cfg(debug_assertions)]
-    crate::ccl::capabilities::assert_monotone(&expr, "inline");
+    crate::ccl::capabilities::assert_monotone(&expr, &sink_feeds, "inline");
     if at_phase_output(Phase::Inline, &expr, stop, capture, panes) {
         return Ok(expr);
     }
@@ -3450,7 +3469,7 @@ fn run_passes(
         .map_err(|error| blame.channelize(error, ctx.lowering_ctx()))?;
 
     // Transactional slice of the unified phase: rewrite every `with begin():`
-    // writer of a `Mut(_, Txn)` mutable variable into a `get_prev_txn`-guarded `LetRec`
+    // writer of a root cell into a `get_prev_txn`-guarded `LetRec`
     // (histories + commit records over the commit domain), which
     // `planning::plan_loops` destructures into the `Transact{…, Txn}` node
     // op-conversion compiles to the commit engine — unifying the transaction and
@@ -3458,44 +3477,42 @@ fn run_passes(
     // `mut_elim` so the induction phase never sees a transaction loop. See
     // src/ccl/design/mutability.md.
     //
-    // Being a transactional variable is the `Mut(_, Txn)` type; identity is the α-unique
+    // A root cell is a declaration whose storage is `Cell`; its identity is its α-unique
     // binder `Name`. Both are read off the *inlined, typed* tree — so a
     // cross-function writer's mutable variables (its `transfer(a, b)` writes already
     // beta-reduced to name `a`/`b`) are seen, and an unrelated local merely spelled
     // like a mutable variable is not (its binder is a distinct `Name`). This replaces the
     // lowering-time base-name registry.
-    let txn_mut_vars = transact_phase::collect_txn_mut_vars(&expr);
+    let root_cells: HashSet<Name> = crate::ccl::place::root_cells(&expr).into_keys().collect();
     // Before the user-facing checks: after exception elimination, a write following a
     // statement that may raise sits under the arm where it did not, which
     // `check_no_guarded_induction_write_in_txn` would report as a branch the user wrote.
-    transact_phase::refuse_uncompiled_aborting_blocks(&expr, &txn_mut_vars)
-        .and_then(|()| transact_phase::refuse_conditional_sites(&expr, &txn_mut_vars))
+    transact_phase::refuse_uncompiled_aborting_blocks(&expr, &root_cells)
+        .and_then(|()| transact_phase::refuse_conditional_sites(&expr, &root_cells))
         .map_err(|e| blame.unsupported(e, Some(&expr)))?;
     // A transactional writer reaching a `with begin():` block via a function call
     // is a nested transaction — the callee's inlined `For` would otherwise be
     // silently absorbed into the outer transaction's read-your-writes env, dropping its
     // commit. Reject it before the phase strips the sites.
-    check_transact_rejections(&expr, &txn_mut_vars, &blame)?;
+    check_transact_rejections(&expr, &root_cells, &blame)?;
     transact_phase::refuse_valued_blocks_under_lambdas(&expr)
         .map_err(|e| blame.unsupported(e, Some(&expr)))?;
-    transact_phase::refuse_valued_blocks_reading_their_loop(&expr, &txn_mut_vars)
+    transact_phase::refuse_valued_blocks_reading_their_loop(&expr, &root_cells)
         .map_err(|e| blame.unsupported(e, Some(&expr)))?;
     mut_elim::check_iteration_channel_feeds(&expr)
         .map_err(|e| blame.unsupported(e, Some(&expr)))?;
 
-    // The two rewrites the transactional slice runs before its own: both mint expression
-    // nodes, so both sit inside the phase's recording — outside it their nodes reach the
-    // audit span opened above as `Leak::Unrecorded`, and the span's floor stops being
-    // reachable.
+    // The rewrites the transactional slice runs before its own (binding sum loop sources,
+    // splitting product cells) mint expression nodes, so both sit inside the phase's recording:
+    // outside it their nodes reach the audit span opened above as `Leak::Unrecorded`, and the
+    // span's floor stops being reachable.
     expr = recorded(capture_provenance, Phase::Transact, || {
-        let mut expr = mut_elim::bind_sum_loop_sources(expr);
+        let expr = mut_elim::bind_sum_loop_sources(expr);
+        let (mut expr, storage_keys) = transact_phase::split_product_cells(expr, &root_cells);
         // A mutable variable's seed and writes enter the value type its binder declares — a
         // concrete collection reaches an abstract one only through an introduction.
-        mut_elim::view_values_at_value_type(&mut expr);
-        // `m[k] := v` becomes the whole-value write it denotes, `m := insert(m, k, v)`, so
-        // every phase below sees one kind of `MutWrite` and none of them needs a key.
-        mut_elim::desugar_keyed_writes(&mut expr);
-        transact_phase::run(expr, &txn_mut_vars)
+        mut_elim::prepare_mutable_writes(&mut expr, &storage_keys);
+        transact_phase::run(expr, &storage_keys)
     })
     .map_err(|error| blame.unsupported(error, None))?;
     settle(
@@ -3506,7 +3523,7 @@ fn run_passes(
         &instances,
     )?;
     #[cfg(debug_assertions)]
-    crate::ccl::capabilities::assert_monotone(&expr, "transact");
+    crate::ccl::capabilities::assert_monotone(&expr, &sink_feeds, "transact");
     if at_phase_output(Phase::Transact, &expr, stop, capture, panes) {
         return Ok(expr);
     }
@@ -3532,7 +3549,7 @@ fn run_passes(
     )?;
     audit_letrec.finish(&phase_out);
     #[cfg(debug_assertions)]
-    crate::ccl::capabilities::assert_monotone(&phase_out, "letrec");
+    crate::ccl::capabilities::assert_monotone(&phase_out, &sink_feeds, "letrec");
     if at_phase_output(Phase::Letrec, &phase_out, stop, capture, panes) {
         return Ok(phase_out);
     }
@@ -3565,8 +3582,9 @@ fn run_passes(
     // remain: channelization is type-preserving by construction and closes
     // channel domains by substitution; the strict `typecheck` below is the
     // release-visible enforcement.
+    let required = ctx.lowering_ctx().required_definitions().clone();
     let channelized = recorded(capture_provenance, Phase::Channelize, || {
-        channelize::run(phase_out)
+        channelize::run_requiring(phase_out, &required)
     })
     .map_err(|error| blame.channelize(error, ctx.lowering_ctx()))?;
     ctx.lowering_ctx()
@@ -3586,7 +3604,7 @@ fn run_passes(
     // comment on `post_channelize_ir`.
     // A pane snapshot; see `pre_inference_ir`.
     #[cfg(debug_assertions)]
-    crate::ccl::capabilities::assert_monotone(&channelized, "channelize");
+    crate::ccl::capabilities::assert_monotone(&channelized, &sink_feeds, "channelize");
     if at_phase_output(Phase::Channelize, &channelized, stop, capture, panes) {
         return Ok(channelized);
     }
@@ -3657,7 +3675,7 @@ fn run_passes(
         crate::ccl::generalize::close_free_params(&mut recognized);
         crate::ccl::generalize::generalize_out_of_scope(&mut recognized).map_err(|u| u.0)?;
         debug!("Letrec recognized CCL:\n{}", symbolic(&recognized));
-        if let Err(errs) = typecheck_in(&recognized, &instances, CheckMode::RefinementBlind) {
+        if let Err(errs) = typecheck(&recognized, &instances, CheckMode::RefinementBlind) {
             invalid_tree(&recognized, "letrec recognition", &errs);
         }
         // Planning reads generic types by their bodies and builds types of its own, some
@@ -4110,24 +4128,9 @@ mod tests {
         assert_eq!(contracts["declared"].written(&[]), "Int => String");
     }
 
-    /// The sources a default context registers are the sources `SURFACE_BUILTINS` lists.
     #[test]
-    fn default_sources_are_the_listed_sources() {
-        use crate::chl_parser::builtins::{SURFACE_BUILTINS, SurfaceBuiltinKind};
-        use std::collections::BTreeSet;
-        let ctx = GlobalContext::new();
-        let registered: BTreeSet<&str> = ctx
-            .sources_and_sinks
-            .sources
-            .keys()
-            .map(String::as_str)
-            .collect();
-        let listed: BTreeSet<&str> = SURFACE_BUILTINS
-            .iter()
-            .filter(|e| e.kind == SurfaceBuiltinKind::Source)
-            .map(|e| e.spelling)
-            .collect();
-        assert_eq!(registered, listed);
+    fn default_context_has_no_open_sources() {
+        assert!(GlobalContext::new().sources_and_sinks.sources.is_empty());
     }
 
     /// Driver that runs `compile_program` for an error-only test, returning
@@ -4205,7 +4208,7 @@ Error: parse error
    │      │ │
    │      ╰──── while parsing expression
    │        │
-   │        ╰── found 'newline', expected expression, '-', or '&'
+   │        ╰── found 'newline', expected expression, '**', '-', '*', or '&'
 ───╯
 Error: lowering error
    ╭─[<test>:2:5]
@@ -4457,7 +4460,7 @@ Error: lowering error
         "#}, "x", 1)]
     #[case::used_after_await_final(
         indoc::indoc! {"
-            a: Mut(Int, Txn) := 0
+            a: Cell(Int) := 0
             for x in [1, 2]:
                 with begin():
                     a := a + x
@@ -4468,7 +4471,7 @@ Error: lowering error
     )]
     #[case::used_after_await_final_with_caret_operators(
         indoc::indoc! {"
-            a: Mut(Int, Txn) := 0
+            a: Cell(Int) := 0
             for x in [1, 2]:
                 with begin():
                     a := a ^+ x
@@ -4882,8 +4885,8 @@ Error: lowering error
         }
 
         let (target, in_target) = refined();
-        let cast = Expr::cast(Expr::lit(Lit::Int(5)), target);
-        let root = Expr::let_bind("x", Occurrence::mint(), Expr::lit(Lit::Int(1)), cast);
+        let cast = Expr::cast(Expr::lit(Lit::int(5)), target);
+        let root = Expr::let_bind("x", Occurrence::mint(), Expr::lit(Lit::int(1)), cast);
         let TypedExprNode::Let { body, .. } = &root.node else {
             unreachable!()
         };

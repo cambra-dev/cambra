@@ -333,7 +333,7 @@ fn a_reload_keeps_the_state_of_logic_it_did_not_change() {
 /// appends to, so a decision is indexed by the row that produced it — the *n*th
 /// position *this store* drove. A store resuming a running program starts at the
 /// source's frontier rather than at `0`, so looking a decision up by absolute
-/// position found nothing and the drive stalled, silently: the reload was
+/// position found nothing and the drive stopped, silently: the reload was
 /// accepted, the program's other endpoints kept serving, and the resumed loop
 /// answered nothing.
 ///
@@ -529,7 +529,7 @@ fn moving_a_program_to_another_port_keeps_its_state() {
     assert_port_released(old_port);
 }
 
-/// A transactional variable survives an edit to the writer that commits it.
+/// A root cell survives an edit to the writer that commits it.
 ///
 /// The commit store is rebuilt, because the edit is inside its recurrence, and
 /// resumes `latest` from the value the retired version had committed. The read
@@ -674,8 +674,8 @@ fn reuse_does_not_depend_on_how_many_reloads_came_before() {
 /// between ticks.
 #[rstest::rstest]
 fn the_control_port_answers_a_diff_request() {
-    const V1: &str = "[\"> \" + line for line in stdin()]\n";
-    const V2: &str = "[\">> \" + line for line in stdin()]\n";
+    const V1: &str = "import std::io::stdin\n[\"> \" + line for line in stdin::lines()]\n";
+    const V2: &str = "import std::io::stdin\n[\">> \" + line for line in stdin::lines()]\n";
 
     let launched = launch_under_control(V1);
     let control = launched.control;
@@ -751,8 +751,8 @@ fn the_control_port_answers_a_diff_request() {
 /// without a preflight carries `Origin`, and the control port refuses it.
 #[test]
 fn the_control_port_refuses_a_request_from_a_web_page() {
-    const V1: &str = "[\"> \" + line for line in stdin()]\n";
-    const V2: &str = "[\">> \" + line for line in stdin()]\n";
+    const V1: &str = "import std::io::stdin\n[\"> \" + line for line in stdin::lines()]\n";
+    const V2: &str = "import std::io::stdin\n[\">> \" + line for line in stdin::lines()]\n";
 
     let launched = launch_under_control(V1);
     let control = launched.control;
@@ -806,8 +806,8 @@ fn a_finished_program_answers_a_control_request_with_409() {
 #[rstest::rstest]
 fn a_main_output_program_over_stdin_reloads() {
     let (reply, out) = stdin_across_reload(
-        "[\"> \" + line for line in stdin()]\n",
-        "[\">> \" + line for line in stdin()]\n",
+        "import std::io::stdin\n[\"> \" + line for line in stdin::lines()]\n",
+        "import std::io::stdin\n[\">> \" + line for line in stdin::lines()]\n",
         "one",
         "two",
     );
@@ -838,8 +838,8 @@ fn a_main_output_program_over_stdin_reloads() {
 #[rstest::rstest]
 fn an_element_wise_transformation_splits_exactly_at_the_swap() {
     let (reply, out) = stdin_across_reload(
-        "[\"A\" + line for line in stdin()]\n",
-        "[\"B\" + line for line in stdin()]\n",
+        "import std::io::stdin\n[\"A\" + line for line in stdin::lines()]\n",
+        "import std::io::stdin\n[\"B\" + line for line in stdin::lines()]\n",
         "L1\nL2\nL3\nL4",
         "L5\nL6\nL7\nL8",
     );
@@ -858,6 +858,41 @@ fn an_element_wise_transformation_splits_exactly_at_the_swap() {
     }
 }
 
+/// A reload leaves the rows already written to standard output as they are: the old version
+/// wrote each line that arrived before the swap, once, and the new version writes only the lines
+/// that arrive after it. A row on standard output has left the program, so no version rewrites,
+/// repeats or withdraws it.
+#[rstest::rstest]
+fn rows_written_to_stdout_stay_written_across_a_reload() {
+    let (reply, out) = stdin_across_reload(
+        indoc! {r#"
+            import std::io::stdin
+            import std::io::stdout
+            for line in stdin::lines():
+                stdout::writeln("A" + line)
+        "#},
+        indoc! {r#"
+            import std::io::stdin
+            import std::io::stdout
+            for line in stdin::lines():
+                stdout::writeln("B" + line)
+        "#},
+        "L1\nL2\nL3\nL4",
+        "L5\nL6\nL7\nL8",
+    );
+    assert!(
+        reply.contains("reloaded"),
+        "the reload should be accepted: {reply}"
+    );
+    let mut rows: Vec<&str> = out.lines().collect();
+    rows.sort_unstable();
+    assert_eq!(
+        rows,
+        ["AL1", "AL2", "AL3", "AL4", "BL5", "BL6", "BL7", "BL8"],
+        "each line is written once, by the version running when it arrived"
+    );
+}
+
 /// An accumulator in a `main`-output program carries across the swap, and each
 /// half of the stream is counted by the rule in force when it arrived.
 ///
@@ -870,14 +905,16 @@ fn an_element_wise_transformation_splits_exactly_at_the_swap() {
 fn a_main_output_accumulator_carries_across_the_swap() {
     let (reply, out) = stdin_across_reload(
         indoc! {r#"
+            import std::io::stdin
             n := 0
-            for line in stdin():
+            for line in stdin::lines():
                 n := n + 1
             n
         "#},
         indoc! {r#"
+            import std::io::stdin
             n := 0
-            for line in stdin():
+            for line in stdin::lines():
                 n := n + 2
             n
         "#},
@@ -905,14 +942,16 @@ fn a_main_output_accumulator_carries_across_the_swap() {
 fn an_accumulator_over_a_product_carries_across_the_swap() {
     let (reply, out) = stdin_across_reload(
         indoc! {r#"
+            import std::io::stdin
             n := 0
-            for pair in [(line, k) for line in stdin() for k in [1, 2]]:
+            for pair in [(line, k) for line in stdin::lines() for k in [1, 2]]:
                 n := n + 1
             n
         "#},
         indoc! {r#"
+            import std::io::stdin
             n := 0
-            for pair in [(line, k) for line in stdin() for k in [1, 2]]:
+            for pair in [(line, k) for line in stdin::lines() for k in [1, 2]]:
                 n := n + 2
             n
         "#},
@@ -940,17 +979,19 @@ fn an_accumulator_over_a_product_carries_across_the_swap() {
 fn a_fed_accumulator_is_observable_across_the_swap() {
     let (reply, out) = stdin_across_reload(
         indoc! {r#"
+            import std::io::stdin
             out: Feed(_)
             n := 0
-            for line in stdin():
+            for line in stdin::lines():
                 n := n + 1
                 out << n
             out
         "#},
         indoc! {r#"
+            import std::io::stdin
             out: Feed(_)
             n := 0
-            for line in stdin():
+            for line in stdin::lines():
                 n := n + 2
                 out << n
             out
@@ -995,20 +1036,22 @@ fn printed_ints(out: &str) -> Vec<i64> {
 fn a_site_added_elsewhere_keeps_a_channels_tags() {
     let (reply, out) = stdin_across_reload(
         indoc! {r#"
+            import std::io::stdin
             out: Feed(_)
             n := 0
-            for line in stdin():
+            for line in stdin::lines():
                 n := n + 1
                 out << n
                 out << n * 10
             out
         "#},
         indoc! {r#"
+            import std::io::stdin
             out: Feed(_)
             def note(x, out: Feed(_)):
                 out << x
             n := 0
-            for line in stdin():
+            for line in stdin::lines():
                 n := n + 1
                 out << n
                 out << n * 10
@@ -1078,14 +1121,16 @@ fn a_site_added_elsewhere_keeps_a_channels_tags() {
 fn the_state_guard_covers_a_stdin_sourced_loop() {
     let (reply, _) = stdin_across_reload(
         indoc! {r#"
+            import std::io::stdin
             n := ""
-            for line in stdin():
+            for line in stdin::lines():
                 n := n + line
             n
         "#},
         indoc! {r#"
+            import std::io::stdin
             n := 0
-            for line in stdin():
+            for line in stdin::lines():
                 n := n + 1
             n
         "#},
@@ -1105,18 +1150,20 @@ fn the_state_guard_covers_a_stdin_sourced_loop() {
 fn a_reload_refuses_a_variable_of_a_nominal_type() {
     let (reply, _) = stdin_across_reload(
         indoc! {r#"
+            import std::io::stdin
             type Price = Int
 
             n: Mut(Price) := Price::new(0)
-            for line in stdin():
+            for line in stdin::lines():
                 n := Price::new(1)
             n
         "#},
         indoc! {r#"
+            import std::io::stdin
             type Cost = Int
 
             n: Mut(Cost) := Cost::new(0)
-            for line in stdin():
+            for line in stdin::lines():
                 n := Cost::new(1)
             n
         "#},
@@ -1135,16 +1182,18 @@ fn a_reload_refuses_a_variable_of_a_nominal_type() {
 fn a_reload_refuses_a_nominal_value_retyped_to_its_representation() {
     let (reply, _) = stdin_across_reload(
         indoc! {r#"
+            import std::io::stdin
             type Price = Int
 
             n: Mut(Price) := Price::new(0)
-            for line in stdin():
+            for line in stdin::lines():
                 n := Price::new(1)
             n
         "#},
         indoc! {r#"
+            import std::io::stdin
             n: Mut({`new{Int}}) := `new(0)
-            for line in stdin():
+            for line in stdin::lines():
                 n := `new(1)
             n
         "#},
@@ -1773,7 +1822,7 @@ fn a_version_loading_state_is_not_a_cold_start() {
     );
 }
 
-/// An induction accumulator carries the same way a transactional variable does,
+/// An induction accumulator carries the same way a root cell does,
 /// and the value reaches the arithmetic that migrates it.
 ///
 /// Built here rather than named because it has no `{PORT}` to substitute: the
@@ -1822,7 +1871,7 @@ fn an_induction_accumulator_carries_into_its_replacement() {
 #[test]
 fn a_map_valued_variable_carries_whole() {
     let v1 = indoc! {r#"
-        qty: Mut(Map(String, Int), Txn) := box(map([("btc", 2), ("eth", 1)]))
+        qty: Cell(Map(String, Int)) := box(map([("btc", 2), ("eth", 1)]))
         for r in [1]:
             with begin():
                 qty["sol"] := 5
@@ -1831,7 +1880,7 @@ fn a_map_valued_variable_carries_whole() {
     let v2 = indoc! {r#"
         @LoadFrom(qty)
         held: Map(String, Int)
-        qty_units: Mut(Map(String, Int), Txn) := held
+        qty_units: Cell(Map(String, Int)) := held
         for r in [1]:
             with begin():
                 qty_units["sol"] := 9
@@ -1869,7 +1918,7 @@ fn a_map_valued_variable_carries_whole() {
 const SCALED_QTY: &str = indoc! {r#"
     @LoadFrom(qty)
     held <: Map(String, Int)
-    qty_units: Mut(Map(String, Int), Txn) := box([q * 10000 for q in held])
+    qty_units: Cell(Map(String, Int)) := box([q * 10000 for q in held])
     for c in [1]:
         with begin():
             qty_units["xrp"] := 70000
@@ -1919,7 +1968,7 @@ fn refused_reload_left_v1<T: PartialEq + std::fmt::Debug>(
 fn a_loaded_collection_is_transformed_into_its_replacement() {
     // Whole units.
     let v1 = indoc! {r#"
-        qty: Mut(Map(String, Int), Txn) := box(map([("btc", 2), ("eth", 1)]))
+        qty: Cell(Map(String, Int)) := box(map([("btc", 2), ("eth", 1)]))
         for c in [1]:
             with begin():
                 qty["sol"] := 3
@@ -1963,7 +2012,7 @@ fn a_loaded_collection_is_transformed_into_its_replacement() {
 #[test]
 fn a_rebuilt_collection_initializes_a_sum_only_boxed() {
     let v1 = indoc! {r#"
-        qty: Mut(Map(String, Int), Txn) := box(map([("btc", 2), ("eth", 1)]))
+        qty: Cell(Map(String, Int)) := box(map([("btc", 2), ("eth", 1)]))
         for c in [1]:
             with begin():
                 qty["sol"] := 3
@@ -1974,7 +2023,7 @@ fn a_rebuilt_collection_initializes_a_sum_only_boxed() {
     let v2 = indoc! {r#"
         @LoadFrom(qty)
         held: Map(String, Int)
-        qty_units: Mut(Map(String, Int), Txn) := [q for q in held]
+        qty_units: Cell(Map(String, Int)) := [q for q in held]
         await_final(qty_units)
     "#};
     let mut ctx = GlobalContext::default();
@@ -2009,7 +2058,7 @@ fn a_rebuilt_collection_initializes_a_sum_only_boxed() {
 fn a_loaded_record_valued_collection_is_transformed_into_its_replacement() {
     // A quantity and the lot it was booked under.
     let v1 = indoc! {r#"
-        qty: Mut(Map(String, {units: Int, lot: Int}), Txn) := box(map([("btc", (units=2, lot=7)), ("eth", (units=1, lot=8))]))
+        qty: Cell(Map(String, {units: Int, lot: Int})) := box(map([("btc", (units=2, lot=7)), ("eth", (units=1, lot=8))]))
         for c in [1]:
             with begin():
                 qty["sol"] := (units=3, lot=9)
@@ -2019,7 +2068,7 @@ fn a_loaded_record_valued_collection_is_transformed_into_its_replacement() {
     let v2 = indoc! {r#"
         @LoadFrom(qty)
         held <: Map(String, {units: Int, lot: Int})
-        qty_units: Mut(Map(String, {units: Int, lot: Int}), Txn) := box([(units=q.units * 10000, lot=q.lot) for q in held])
+        qty_units: Cell(Map(String, {units: Int, lot: Int})) := box([(units=q.units * 10000, lot=q.lot) for q in held])
         for c in [1]:
             with begin():
                 qty_units["xrp"] := (units=70000, lot=1)
@@ -2066,7 +2115,7 @@ fn a_loaded_record_valued_collection_is_transformed_into_its_replacement() {
 #[test]
 fn a_collection_load_naming_nothing_is_refused() {
     let v1 = indoc! {r#"
-        qty: Mut(Map(String, Int), Txn) := box(map([("btc", 2), ("eth", 1)]))
+        qty: Cell(Map(String, Int)) := box(map([("btc", 2), ("eth", 1)]))
         for c in [1]:
             with begin():
                 qty["sol"] := 3
@@ -2077,7 +2126,7 @@ fn a_collection_load_naming_nothing_is_refused() {
     let v2 = indoc! {r#"
         @LoadFrom(nonesuch)
         held <: Map(String, Int)
-        qty_units: Mut(Map(String, Int), Txn) := box([q * 10000 for q in held])
+        qty_units: Cell(Map(String, Int)) := box([q * 10000 for q in held])
         await_final(qty_units)
     "#};
     let mut ctx = GlobalContext::default();
@@ -2125,7 +2174,7 @@ fn a_collection_load_naming_nothing_is_refused() {
 #[test]
 fn a_bounded_annotation_does_not_weaken_a_collections_shape_check() {
     let v1 = indoc! {r#"
-        qty: Mut(Map(String, Int), Txn) := box(map([("btc", 2), ("eth", 1)]))
+        qty: Cell(Map(String, Int)) := box(map([("btc", 2), ("eth", 1)]))
         for c in [1]:
             with begin():
                 qty["sol"] := 3
@@ -2134,7 +2183,7 @@ fn a_bounded_annotation_does_not_weaken_a_collections_shape_check() {
     let v2 = indoc! {r#"
         @LoadFrom(qty)
         held <: Map(String, String)
-        labels: Mut(Map(String, String), Txn) := box([q + "!" for q in held])
+        labels: Cell(Map(String, String)) := box([q + "!" for q in held])
         await_final(labels)
     "#};
     let mut ctx = GlobalContext::default();
@@ -2220,19 +2269,19 @@ fn a_load_chains_across_successive_versions() {
             name = name,
         )
     };
-    let v1 = fold("a: Mut(Int, Txn) := 6", "a");
+    let v1 = fold("a: Cell(Int) := 6", "a");
     let v2 = fold(
         indoc::indoc! {r#"
             @LoadFrom(a)
             held: Int
-            b: Mut(Int, Txn) := held * 10"#},
+            b: Cell(Int) := held * 10"#},
         "b",
     );
     let v3 = fold(
         indoc::indoc! {r#"
             @LoadFrom(b)
             held: Int
-            c: Mut(Int, Txn) := held * 100"#},
+            c: Cell(Int) := held * 100"#},
         "c",
     );
 
@@ -2256,8 +2305,8 @@ fn a_load_chains_across_successive_versions() {
 #[test]
 fn a_version_may_load_more_than_one_variable() {
     let v1 = indoc! {r#"
-        p: Mut(Int, Txn) := 0
-        q: Mut(Int, Txn) := 0
+        p: Cell(Int) := 0
+        q: Cell(Int) := 0
         for c in [1]:
             with begin():
                 p := p + 3
@@ -2269,7 +2318,7 @@ fn a_version_may_load_more_than_one_variable() {
         hp: Int
         @LoadFrom(q)
         hq: Int
-        r: Mut(Int, Txn) := hp * 100 + hq
+        r: Cell(Int) := hp * 100 + hq
         for c in [1]:
             with begin():
                 r := r + 1
@@ -2291,7 +2340,7 @@ fn a_version_may_load_more_than_one_variable() {
 #[test]
 fn both_directions_of_refusal_are_reported_together() {
     let v1 = indoc! {r#"
-        a: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
         for c in [1]:
             with begin():
                 a := a + 7
@@ -2301,7 +2350,7 @@ fn both_directions_of_refusal_are_reported_together() {
     let v2 = indoc! {r#"
         @LoadFrom(nonesuch)
         held: Int
-        b: Mut(Int, Txn) := held
+        b: Cell(Int) := held
         for c in [1]:
             with begin():
                 b := b + 1
@@ -2337,8 +2386,8 @@ fn an_undriven_store_has_no_value_to_load() {
     let v1 = |read: &str| {
         format!(
             indoc! {r#"
-                x: Mut(Int, Txn) := 41
-                y: Mut(Int, Txn) := 0
+                x: Cell(Int) := 41
+                y: Cell(Int) := 0
                 for c in [1]:
                     with begin():
                         x := x + 1
@@ -2353,7 +2402,7 @@ fn an_undriven_store_has_no_value_to_load() {
     let v2 = indoc! {r#"
         @LoadFrom(x)
         held: Int
-        y: Mut(Int, Txn) := 0
+        y: Cell(Int) := 0
         for c in [1]:
             with begin():
                 y := y + held
@@ -2553,7 +2602,7 @@ fn a_load_does_not_refold_the_positions_its_value_summarizes() {
         m
     "#};
 
-    let values: Vec<Value> = (1..=4).map(Value::Int).collect();
+    let values: Vec<Value> = (1..=4).map(Value::int).collect();
     for cut in 1..=values.len() {
         for (replacement, expected) in [(same, 10), (other, (1..=cut as i64).sum::<i64>() + 30)] {
             let mut ctx = GlobalContext::default();
@@ -2824,13 +2873,14 @@ fn diffing_a_running_http_program_leaves_it_untouched() {
 #[rstest::rstest]
 fn two_instantiations_of_one_function_keep_their_accumulators_apart() {
     let v1 = indoc::indoc! {r#"
+        import std::io::stdin
         def count_by(src, step) => Int:
             total := 0
             for x in src:
                 total := total + step
             total
 
-        lines = stdin()
+        lines = stdin::lines()
         a = count_by(lines, 1)
         b = count_by(lines, 10)
         a * 1000 + b
@@ -3208,17 +3258,31 @@ fn a_second_reload_does_not_replay_what_the_first_committed() {
 ///
 /// A done drive releases its source whole. The variable carries the value the retired version left
 /// it holding, and the rebuilt drive commits no item a second time.
-#[test]
-fn a_finished_transaction_over_a_fixed_collection_does_not_replay() {
+#[rstest]
+#[case::default("", "Cell(String)", "")]
+#[case::named_realm(indoc! {"
+    import std::txn
+    type Inventory = {}
+    instance txn::Realm(Inventory)
+"}, "Cell(String, Inventory)", "Inventory")]
+fn a_finished_transaction_over_a_fixed_collection_does_not_replay(
+    #[case] preamble: &str,
+    #[case] cell: &str,
+    #[case] realm: &str,
+) {
     let program = |step: &str| {
         format!(
             indoc! {r#"
-                log: Mut(String, Txn) := ""
+                {preamble}
+                log: {cell} := ""
                 for m in ["a", "b", "c", "d"]:
-                    with begin():
+                    with begin({realm}):
                         {step}
                 await_final(log)
             "#},
+            preamble = preamble,
+            cell = cell,
+            realm = realm,
             step = step
         )
     };
@@ -3276,7 +3340,7 @@ fn transactions_across_reloads(
                 out = test_sink()
                 pools = test_sink()
                 total = test_sink()
-                pool: Mut(Int, Txn) := 100
+                pool: Cell(Int) := 100
                 for x in {source}:
                     with begin():
                         pool := pool - ({step}) + {mark}
@@ -3303,7 +3367,7 @@ fn transactions_across_reloads(
     let mut deliver = |batch: &[(usize, i64)]| {
         let rows: Vec<(Value, Value)> = batch
             .iter()
-            .map(|&(at, item)| (Value::uint_from_row(at), Value::Int(item)))
+            .map(|&(at, item)| (Value::uint_from_row(at), Value::int(item)))
             .collect();
         for (at, _) in &rows {
             delivered = delivered.union(&Predicate::point(at.clone()));
@@ -3317,7 +3381,7 @@ fn transactions_across_reloads(
             Ok(Value::Function(entries)) => entries
                 .into_iter()
                 .map(|binding| match binding.output {
-                    Value::Int(value) => value,
+                    Value::Int(value) => value.to_i64().unwrap(),
                     other => panic!("a reply is an integer, got {other:?}"),
                 })
                 .collect(),
@@ -3353,7 +3417,7 @@ fn transactions_across_reloads(
     cuts.push(held());
     let pool = match total.value() {
         Ok(Value::Function(bindings)) if bindings.len() == 1 => match bindings[0].output {
-            Value::Int(pool) => pool,
+            Value::Int(ref pool) => pool.to_i64().unwrap(),
             ref other => panic!("the pool is an integer, got {other:?}"),
         },
         other => panic!("`total` holds the settled pool once the source closes, got {other:?}"),
@@ -3824,7 +3888,7 @@ fn drive_main_int(ctx: &mut GlobalContext, live: &mut LiveProgram) -> i64 {
     let Value::Int(n) = drive_main_to_value(ctx, live) else {
         panic!("an integer fold's value is an integer");
     };
-    n
+    n.to_i64().unwrap()
 }
 
 /// [`drive_main_to_terminal`] for a program whose value is a `Map`, as its
@@ -3836,7 +3900,7 @@ fn drive_main_map(ctx: &mut GlobalContext, live: &mut LiveProgram) -> Vec<(Strin
     let mut out: Vec<(String, i64)> = bindings
         .iter()
         .map(|b| match (&b.input, &b.output) {
-            (Value::String(k), Value::Int(n)) => (k.to_string(), *n),
+            (Value::String(k), Value::Int(n)) => (k.to_string(), n.to_i64().unwrap()),
             other => panic!("expected String to Int, got {other:?}"),
         })
         .collect();
@@ -3860,7 +3924,7 @@ fn drive_main_record_map(
                 let mut fields: Vec<(String, i64)> = fields
                     .iter()
                     .map(|(name, value)| match value {
-                        Value::Int(n) => (name.to_string(), *n),
+                        Value::Int(n) => (name.to_string(), n.to_i64().unwrap()),
                         other => panic!("expected an Int field, got {other:?}"),
                     })
                     .collect();
@@ -4187,7 +4251,7 @@ fn a_filtered_fold_resumes_at_a_position_of_the_collection_it_filters() {
     assert_eq!(drive_main_to_terminal(&mut ctx, &mut live), "rs!t!");
 }
 
-/// Two writers to one transactional variable each keep their own place across a reload taken at a
+/// Two writers to one root cell each keep their own place across a reload taken at a
 /// drained boundary partway through their source.
 ///
 /// Each writer's site has its own iteration, so each rebuilt drive starts where its own
@@ -4203,7 +4267,7 @@ fn two_writers_to_one_variable_each_keep_their_place() {
     let program = |step: &str| {
         format!(
             indoc! {r#"
-                log: Mut(String, Txn) := ""
+                log: Cell(String) := ""
                 for m in source1():
                     with begin():
                         log := log + m
@@ -4575,7 +4639,7 @@ fn boundary_pair(transactional: bool, items: &str, mark: &str) -> String {
     if transactional {
         format!(
             indoc! {r#"
-                log: Mut(String, Txn) := ""
+                log: Cell(String) := ""
                 for m in {items}:
                     with begin():
                         log := log + m + "{mark}"
@@ -4715,11 +4779,11 @@ fn await_final_on_an_induction_accumulator_is_refused() {
         await_final(log)
     "#};
     let rendered = match LiveProgram::start_text(&mut ctx, program, &no_main) {
-        Ok(_) => panic!("`await_final` applies to a transactional variable"),
+        Ok(_) => panic!("`await_final` applies to a root cell"),
         Err(errors) => format!("{errors:?}"),
     };
     assert!(
-        rendered.contains("not a transactional mutable variable"),
+        rendered.contains("is not declared as a root cell"),
         "the error names what `await_final` applies to, got {rendered}",
     );
 }
@@ -5031,7 +5095,7 @@ fn reordering_two_identical_anonymous_call_sites_is_accepted() {
 /// `p` is new in the replacement, so its seed is compiled rather than taken from a
 /// carried value, and compiling it reaches `base`. Keeping `base` there hands the store a
 /// branch that answers empty, and a store opens only once its seed carries a value — so
-/// `p`'s store never opens and the loop stalls with the accumulator absent instead of
+/// `p`'s store never opens and the loop stops with the accumulator absent instead of
 /// folding.
 ///
 /// The iteration input at the same node is kept in the same reload, released in
@@ -5099,7 +5163,7 @@ fn a_reload_does_not_seed_an_accumulator_from_a_released_in_full_binding() {
 #[test]
 fn an_exact_annotation_on_a_loaded_collection_is_transformed() {
     let v1 = indoc! {r#"
-        qty: Mut(Map(String, Int), Txn) := box(map([("btc", 2), ("eth", 1)]))
+        qty: Cell(Map(String, Int)) := box(map([("btc", 2), ("eth", 1)]))
         for c in [1]:
             with begin():
                 qty["sol"] := 3
@@ -5110,7 +5174,7 @@ fn an_exact_annotation_on_a_loaded_collection_is_transformed() {
     let v2 = indoc! {r#"
         @LoadFrom(qty)
         held: Map(String, Int)
-        qty_units: Mut(Map(String, Int), Txn) := box([q * 10000 for q in held])
+        qty_units: Cell(Map(String, Int)) := box([q * 10000 for q in held])
         await_final(qty_units)
     "#};
     let mut ctx = GlobalContext::default();
@@ -5144,7 +5208,7 @@ fn an_exact_annotation_on_a_loaded_collection_is_transformed() {
     x
 "#}, 1000)]
 #[case::transaction(indoc! {r#"
-    pool: Mut(Int, Txn) := 0
+    pool: Cell(Int) := 0
     for r in [z for z in source1() if z > THRESHOLD]:
         with begin():
             pool := pool + r
@@ -5180,4 +5244,126 @@ fn a_filter_edit_over_a_live_source_folds_each_row_once() {
         &[1000],
     );
     assert_eq!(value, 1200);
+}
+
+#[test]
+fn record_cell_state_is_inherited_and_loaded_as_one_record() {
+    let original = indoc! {r#"
+        stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+        with begin():
+            stock.a := 7
+        with begin():
+            stock.b := 9
+        final = await_final(stock)
+        final.a * 10 + final.b
+    "#};
+    let fewer_writers = indoc! {r#"
+        stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+        with begin():
+            stock.a := 7
+        final = await_final(stock)
+        final.a * 10 + final.b
+    "#};
+    let load = indoc! {r#"
+        @LoadFrom(stock)
+        old: {a: Int, b: Int}
+        old.a * 10 + old.b
+    "#};
+    let mut ctx = GlobalContext::default();
+    let mut live =
+        LiveProgram::start_text(&mut ctx, original, &no_main).expect("start the record cell");
+    assert_eq!(drive_main_int(&mut ctx, &mut live), 79);
+    live.reload_text(&mut ctx, MAIN_BRANCH, fewer_writers, &no_main)
+        .expect("inherit both fields after removing a writer");
+    assert_eq!(drive_main_int(&mut ctx, &mut live), 79);
+    live.reload_text(&mut ctx, MAIN_BRANCH, load, &no_main)
+        .expect("load the retired cell at its declared record type");
+    assert_eq!(drive_main_int(&mut ctx, &mut live), 79);
+}
+
+#[test]
+fn tuple_cell_state_is_inherited_and_loaded_as_one_tuple() {
+    let original = indoc! {r#"
+        stock: Cell({Int, Int}) := (1, 2)
+        with begin():
+            stock.0 := 7
+        with begin():
+            stock.1 := 9
+        final = await_final(stock)
+        final.0 * 10 + final.1
+    "#};
+    let fewer_writers = indoc! {r#"
+        stock: Cell({Int, Int}) := (1, 2)
+        with begin():
+            stock.0 := 7
+        final = await_final(stock)
+        final.0 * 10 + final.1
+    "#};
+    let load = indoc! {r#"
+        @LoadFrom(stock)
+        old: {Int, Int}
+        old.0 * 10 + old.1
+    "#};
+    let mut ctx = GlobalContext::default();
+    let mut live =
+        LiveProgram::start_text(&mut ctx, original, &no_main).expect("start the tuple cell");
+    assert_eq!(drive_main_int(&mut ctx, &mut live), 79);
+    live.reload_text(&mut ctx, MAIN_BRANCH, fewer_writers, &no_main)
+        .expect("inherit both positions after removing a writer");
+    assert_eq!(drive_main_int(&mut ctx, &mut live), 79);
+    live.reload_text(&mut ctx, MAIN_BRANCH, load, &no_main)
+        .expect("load the retired cell at its declared tuple type");
+    assert_eq!(drive_main_int(&mut ctx, &mut live), 79);
+}
+
+/// A map cell whose commits are entry edits hands over the map its edits fold to.
+#[test]
+fn map_cell_entry_edits_are_inherited_and_loaded_as_one_map() {
+    let original = indoc! {r#"
+        stock: Cell(Map(Int, Int)) := box(map([(0, 10)]))
+        with begin():
+            stock[1] := 11
+        with begin():
+            stock[2] := 22
+        sum(await_final(stock))
+    "#};
+    let fewer_writers = indoc! {r#"
+        stock: Cell(Map(Int, Int)) := box(map([(0, 10)]))
+        with begin():
+            stock[1] := 11
+        sum(await_final(stock))
+    "#};
+    let load = indoc! {r#"
+        @LoadFrom(stock)
+        old: Map(Int, Int)
+        sum(old)
+    "#};
+    let mut ctx = GlobalContext::default();
+    let mut live =
+        LiveProgram::start_text(&mut ctx, original, &no_main).expect("start the map cell");
+    assert_eq!(drive_main_int(&mut ctx, &mut live), 43);
+    live.reload_text(&mut ctx, MAIN_BRANCH, fewer_writers, &no_main)
+        .expect("inherit the map after removing an entry writer");
+    assert_eq!(drive_main_int(&mut ctx, &mut live), 43);
+    live.reload_text(&mut ctx, MAIN_BRANCH, load, &no_main)
+        .expect("load the retired map cell");
+    assert_eq!(drive_main_int(&mut ctx, &mut live), 43);
+}
+
+#[test]
+fn a_transactional_reload_keeps_the_exact_sum_of_committed_values() {
+    let program = indoc! {r#"
+        pool: Cell(Int) := 9223372036854775807
+        for r in [z for z in source1() if z > THRESHOLD]:
+            with begin():
+                pool := pool + r
+        await_final(pool)
+    "#};
+    let value = int_value_across_a_reload_over_a_live_source(
+        &program.replace("THRESHOLD", "0"),
+        &program.replace("THRESHOLD", "1"),
+        &[1],
+        &[2],
+    );
+    assert_eq!(value, cambra::int::Int::from((1_u64 << 63) + 2));
 }

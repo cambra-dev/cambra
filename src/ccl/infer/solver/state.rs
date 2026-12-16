@@ -344,6 +344,9 @@ pub struct Solver {
     bounds_before: Option<HashMap<Slot, SavedBounds>>,
     #[cfg(debug_assertions)]
     reading_saved_slots: HashSet<Slot>,
+    /// The state the run's SMT queries share (`smt::with_smt`): `None` until the run's first
+    /// query. Boxed because its s-expression context is about 1KB.
+    pub(crate) smt: Option<Box<crate::ccl::infer::solver::smt::Smt>>,
 }
 
 /// The only code that makes a detached solver, so a rendering is the only reader of one: no
@@ -531,6 +534,7 @@ impl Solver {
             bounds_before: None,
             #[cfg(debug_assertions)]
             reading_saved_slots: HashSet::new(),
+            smt: None,
         }
     }
 
@@ -1078,7 +1082,7 @@ mod tests {
     fn a_write_to_the_run_record_moves_the_capability_revision() {
         let solver = &mut Solver::new();
         let before = solver.capability_revision();
-        crate::ccl::capabilities::exceptions_settled(solver);
+        crate::ccl::capabilities::capability_types_settled(solver);
         assert_ne!(solver.capability_revision(), before);
         let read = solver.capability_revision();
         let _ = solver.capability_run();

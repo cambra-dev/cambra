@@ -338,9 +338,10 @@ pub struct NominalMember {
 }
 
 impl NominalMember {
-    /// The declaration as `cambra check` prints it: written as its module writes it, with
-    /// the variance of each type parameter, which is part of the type's interface
-    /// (`docs/chl-spec.md`, "6.8 Nominal types and methods \[Decided\]"), and the type
+    /// The declaration as `cambra check` prints it: written as its module writes it, its
+    /// anonymous parameters after its written ones past a `;`, with the variance of each type
+    /// parameter, which is part of the type's interface
+    /// (`docs/chl-spec.md`, "6.8 Nominal types and methods"), and the type
     /// parameters of its module whose arguments tell its instances apart
     /// (`docs/chl-spec.md`, "Nominal type identity").
     fn written(&self) -> String {
@@ -351,7 +352,7 @@ impl NominalMember {
         // A family parameter is written with its kind, `V: K => Type`, and a family over
         // several values with a tuple domain, `V: {A, B} => Type`.
         let params: Vec<String> = decl
-            .params
+            .written_params()
             .iter()
             .enumerate()
             .map(|(i, p)| match decl.family_domains(i) {
@@ -363,12 +364,24 @@ impl NominalMember {
                 }
             })
             .collect();
-        let head = match params.as_slice() {
-            [] => decl.name.to_string(),
-            params => format!("{}({})", decl.name, params.join(", ")),
+        // The anonymous parameters follow the written ones past a `;`, as a nominal type's
+        // anonymous arguments do in the interface's types (`chl_print::chl_type_in`).
+        let anonymous: Vec<&str> = decl.params()[decl.written_params().len()..]
+            .iter()
+            .map(|p| p.spelling.as_str())
+            .collect();
+        let head = match (params.as_slice(), anonymous.as_slice()) {
+            ([], []) => decl.name.to_string(),
+            (params, []) => format!("{}({})", decl.name, params.join(", ")),
+            (params, anonymous) => format!(
+                "{}({}; {})",
+                decl.name,
+                params.join(", "),
+                anonymous.join(", ")
+            ),
         };
         let mut notes: Vec<String> = decl
-            .params
+            .params()
             .iter()
             .zip(&body.variances)
             .map(|(p, v)| {
@@ -530,8 +543,8 @@ pub struct Reference {
 }
 
 impl Interface {
-    /// The names the route sources of this module take where `consts` gives its constant
-    /// parameters, reached through the run or qualifier `run`.
+    /// The names and spellings the sources of this module take where `consts` gives its
+    /// constant parameters, reached through the run or qualifier `run`.
     pub(super) fn source_renames<'a>(
         &self,
         consts: &HashMap<TypeParamId, ConstTerm>,
@@ -555,9 +568,11 @@ impl Interface {
         for (alias, member) in aliases {
             if let AliasType::Type(Type::DataSource(source)) = &member.ty
                 && spelled.insert(source.as_str())
-                && let Some(to) = names.get_mut(source.as_str())
             {
-                to.set_spelling(format!("{run}::{alias}"));
+                names
+                    .entry(source.as_str().to_string())
+                    .or_insert_with(|| source.clone())
+                    .set_spelling(format!("{run}::{alias}"));
             }
         }
         crate::ccl::lower::http::SourceRenames {
@@ -661,12 +676,19 @@ impl Interface {
     /// `Module::*`: in the module's check tree that is a private member's, which has no home,
     /// or one of those runs', which has its own. A Module-typed parameter's entry, `p::stock`,
     /// is the state of the run the parameter takes, which the interface names through it.
-    fn written_contract(&self, contract: &Contract) -> String {
+    /// `cells` names the cell each allocation site of the check tree declares, so a reference
+    /// over those cells alone is written the same way.
+    fn written_contract(&self, contract: &Contract, cells: &HashMap<Label, Name>) -> String {
         contract
             .map_type(|ty| {
-                crate::ccl::capabilities::own_state_as_module(&mut Closed::default(), ty, &|x| {
-                    x.home().is_some() || !(self.is_public(x.base()) || x.base().contains("::"))
-                })
+                crate::ccl::capabilities::own_state_as_module(
+                    &mut Closed::default(),
+                    ty,
+                    &|x| {
+                        x.home().is_some() || !(self.is_public(x.base()) || x.base().contains("::"))
+                    },
+                    cells,
+                )
             })
             .written(self.module.segments())
     }
@@ -675,7 +697,8 @@ impl Interface {
     /// Checking a module on its own"): each parameter, then each public member
     /// in the order declared, a value with its contract from `contracts`, by
     /// spelling, and then, when the module is run, what makes it one, `run_because`
-    /// (`docs/chl-spec.md`, "Shareable modules").
+    /// (`docs/chl-spec.md`, "Shareable modules"). `cells` names the cell each allocation site
+    /// of the module's check tree declares.
     ///
     /// # Panics
     ///
@@ -684,9 +707,10 @@ impl Interface {
     pub fn written(
         &self,
         contracts: &HashMap<SmolStr, Contract>,
+        cells: &HashMap<Label, Name>,
         run_because: Option<&str>,
     ) -> String {
-        self.write_contracts(contracts, false, run_because)
+        self.write_contracts(contracts, cells, false, run_because)
     }
 
     /// The public `def`s whose bodies a constant may compute, which may be called in one when
@@ -699,13 +723,18 @@ impl Interface {
     }
 
     /// Write a failed check's interface, omitting values with no established contract.
-    pub(crate) fn written_established(&self, contracts: &HashMap<SmolStr, Contract>) -> String {
-        self.write_contracts(contracts, true, None)
+    pub(crate) fn written_established(
+        &self,
+        contracts: &HashMap<SmolStr, Contract>,
+        cells: &HashMap<Label, Name>,
+    ) -> String {
+        self.write_contracts(contracts, cells, true, None)
     }
 
     fn write_contracts(
         &self,
         contracts: &HashMap<SmolStr, Contract>,
+        cells: &HashMap<Label, Name>,
         partial: bool,
         run_because: Option<&str>,
     ) -> String {
@@ -745,7 +774,7 @@ impl Interface {
                     );
                     continue;
                 };
-                let written = self.written_contract(contract);
+                let written = self.written_contract(contract, cells);
                 members.push((member.declared, format!("pub {name}: {written}")));
             }
         }
@@ -776,7 +805,7 @@ impl Interface {
                         );
                         continue;
                     };
-                    let line = format!("pub {binding}: {}", self.written_contract(contract));
+                    let line = format!("pub {binding}: {}", self.written_contract(contract, cells));
                     members.push((function.declared, line));
                 }
             }
@@ -862,6 +891,7 @@ impl Interface {
         for sink in sinks {
             match sink {
                 DeclaredSink::Http { route, .. } => routes.push((**route).clone()),
+                DeclaredSink::Stdout { .. } => {}
                 #[cfg(test)]
                 DeclaredSink::Test { .. } => {}
             }
@@ -1053,7 +1083,7 @@ pub fn top_level_bindings(stmts: &[Spanned<ChlStmt>]) -> Vec<TopLevelBinding> {
                     .flatten()
                     .filter_map(|b| Some((b.node.clone()?, b.span))),
             ),
-            AssignTarget::Subscript { .. } | AssignTarget::Qualified(_) => {}
+            AssignTarget::Projected(_) | AssignTarget::Qualified(_) => {}
         }
     }
     let mut out = Vec::new();
@@ -1200,7 +1230,7 @@ impl Interface {
             if let Some(nominal) = self.nominal.get(name) {
                 if !nominal.public {
                     missing.push(format!("`{name}` is private to module `{module}`"));
-                } else if !nominal.decl.params.is_empty() {
+                } else if !nominal.decl.written_params().is_empty() {
                     missing.push(format!(
                         "`{name}` in module `{module}` takes type arguments, and the entry names \
                          a type"

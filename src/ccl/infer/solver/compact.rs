@@ -52,10 +52,10 @@ pub enum AtomKey {
     UIntRange(u64),
     /// Externally-registered data source.
     Source(crate::ccl::SourceName),
-    /// The transaction-commit domain (nullary, like a base type).
-    Txn,
+    /// A realm's commit domain, `Txn(R)`: one atom per realm, matching only itself.
+    Txn(ClosedAtom),
     /// A reference to the nearest enclosing sum's witness — [`Type::WitnessRef`],
-    /// which is nullary and anonymous exactly as [`Txn`](Self::Txn) is.
+    /// which is nullary and anonymous.
     ///
     /// It is an atom because it is a *bound* nullary type: it stands for one candidate
     /// without saying which, so it matches only itself, and the union-merge atoms get is
@@ -106,7 +106,7 @@ pub struct ClosedAtom {
 
 impl ClosedAtom {
     /// The type the atom holds.
-    pub(super) fn ty(&self) -> &Type {
+    pub fn ty(&self) -> &Type {
         &self.ty
     }
 
@@ -188,7 +188,7 @@ impl AtomKey {
             Type::Base(b) => Some(AtomKey::Prim(b.clone())),
             Type::UIntRange(n) => Some(AtomKey::UIntRange(*n)),
             Type::DataSource(n) => Some(AtomKey::Source(n.clone())),
-            Type::Txn => Some(AtomKey::Txn),
+            Type::Txn(_) => Some(AtomKey::Txn(ClosedAtom::new(solver, ty))),
             Type::WitnessRef(b) => Some(AtomKey::Witness(*b)),
             Type::ChanDom(n, l) => Some(AtomKey::ChanDom(n.clone(), *l)),
             Type::Param(p) => Some(AtomKey::Param(Rc::clone(p))),
@@ -203,11 +203,10 @@ impl AtomKey {
             AtomKey::Prim(b) => Type::Base(b.clone()),
             AtomKey::UIntRange(n) => Type::UIntRange(*n),
             AtomKey::Source(n) => Type::DataSource(n.clone()),
-            AtomKey::Txn => Type::Txn,
             AtomKey::Witness(b) => Type::WitnessRef(*b),
             AtomKey::ChanDom(n, l) => Type::ChanDom(n.clone(), *l),
             AtomKey::Param(p) => Type::Param(Rc::clone(p)),
-            AtomKey::Projection(a) | AtomKey::Family(a) => (*a.ty).clone(),
+            AtomKey::Projection(a) | AtomKey::Family(a) | AtomKey::Txn(a) => (*a.ty).clone(),
         }
     }
 }
@@ -1561,20 +1560,8 @@ impl CompactVariant {
     /// no requirement on the tag set, so a closed side meeting it contributes the
     /// requirement and the result is closed. Nothing else could be right at either
     /// polarity — a *producer* is always closed, so a positive merge is closed by
-    /// construction.
-    ///
-    /// The tag *map* still merges by the ordinary rule below. That is an
-    /// approximation when exactly one side is open: an exact meet would keep the
-    /// closed side's tag set whole rather than intersecting the two, so a value tag
-    /// the open demand does not name is dropped and the marker then claims the
-    /// remainder is exhaustive.
-    ///
-    /// The negative merge in [`compact_go`] reaches that case — an open `case _:`
-    /// demand meets the value side, which is a producer and so closed
-    /// (`a_settled_negative_position_closes_an_open_child_demand` pins the reading).
-    /// No program observes it: the narrowed reading is the domain's, and the default
-    /// arm is compiled from the `Case` rather than from that reading
-    /// (`test_default_arm_under_a_record_field`).
+    /// construction. When exactly one side is open, the negative merge keeps the
+    /// closed side's tags whole ([`CompactType::merge_variants`]).
     fn meet_openness(a: Openness, b: Openness) -> Openness {
         match (a, b) {
             (Openness::Open, Openness::Open) => Openness::Open,
@@ -2306,19 +2293,53 @@ impl CompactType {
     /// reliably handles `[B]`). Payload depth at matching tags is
     /// covariant — payloads recurse at the outer polarity `pol`, not
     /// flipped.
+    ///
+    /// At negative polarity an open side names no requirement on the tag set, so
+    /// where exactly one side is open the meet is the closed side's tags, each
+    /// payload met with the open side's payload where it names the tag too. An open
+    /// `case _:` demand meeting a closed value keeps every tag the value carries.
     fn merge_variants(
         solver: &mut Solver,
         pol: bool,
         lhs: CompactVariant,
         rhs: CompactVariant,
     ) -> CompactVariant {
-        // Variants invert the set-op vs records (so `!pol` selects
-        // intersect-vs-union) but keep payload polarity at the outer
-        // `pol` (covariant depth, same as records).
-        CompactVariant {
-            openness: CompactVariant::meet_openness(lhs.openness, rhs.openness),
-            tags: Self::merge_keyed(solver, !pol, pol, lhs.tags, rhs.tags),
-        }
+        let openness = CompactVariant::meet_openness(lhs.openness, rhs.openness);
+        let tags = match (pol, lhs.openness, rhs.openness) {
+            (false, Openness::Closed, Openness::Open) => {
+                Self::meet_into_closed(solver, lhs.tags, &rhs.tags, false)
+            }
+            (false, Openness::Open, Openness::Closed) => {
+                Self::meet_into_closed(solver, rhs.tags, &lhs.tags, true)
+            }
+            // Variants invert the set-op vs records (so `!pol` selects
+            // intersect-vs-union) but keep payload polarity at the outer
+            // `pol` (covariant depth, same as records).
+            _ => Self::merge_keyed(solver, !pol, pol, lhs.tags, rhs.tags),
+        };
+        CompactVariant { openness, tags }
+    }
+
+    /// The closed side's tags of a negative variant meet, each payload met with the
+    /// open side's where `open` names the tag too. `open_first` keeps the operands of
+    /// each payload merge in the order the variants were given.
+    fn meet_into_closed(
+        solver: &mut Solver,
+        closed: BTreeMap<FieldKey, CompactType>,
+        open: &BTreeMap<FieldKey, CompactType>,
+        open_first: bool,
+    ) -> BTreeMap<FieldKey, CompactType> {
+        closed
+            .into_iter()
+            .map(|(k, v)| {
+                let merged = match open.get(&k) {
+                    Some(o) if open_first => Self::merge(solver, false, o.clone(), v),
+                    Some(o) => Self::merge(solver, false, v, o.clone()),
+                    None => v,
+                };
+                (k, merged)
+            })
+            .collect()
     }
 
     /// Merge two record-field maps. At positive polarity fields are
@@ -2890,6 +2911,7 @@ fn consulted_in(
             fun_kind,
             domain,
             codomain,
+            capabilities,
             ..
         } => {
             if !fun_kind.binder_ids(solver).is_empty() {
@@ -2903,6 +2925,16 @@ fn consulted_in(
                 barriers,
             )?;
             out.extend(consulted_in(solver, codomain, pol, fresh, barriers)?);
+            // The capability graph is fixed for this compaction. Its captured key names
+            // consult the same substitution as the type's refinement predicates.
+            out.reads.names.extend(
+                capabilities
+                    .set_in(solver)
+                    .key_names()
+                    .iter()
+                    .filter(|n| n.pi_bound_index().is_none())
+                    .map(|n| (*n).clone()),
+            );
             out.reads.witnesses = true;
             Some(out)
         }
@@ -3390,11 +3422,18 @@ fn capabilities_at(
     solver: &mut Solver,
     capabilities: &crate::ccl::capabilities::Capabilities,
     pol: bool,
+    subst: &Subst,
     st: &CompactState,
 ) -> crate::ccl::capabilities::CapabilitySet {
     // Each exception stands at the type its bounds resolve to, whether or not the walk records
     // variables: a monomorphic function's contract states it too.
-    let mut set = capabilities.set_in(solver).with_raises_resolved(solver);
+    let mut set = capabilities.set_in(solver).with_types_resolved(solver);
+    if !set.key_names().is_empty() {
+        let mut known = crate::ccl::capabilities::Capabilities::known(set)
+            .restate_keys(&|n| subst.footprint_key(n));
+        st.scope.closed_capabilities(&mut known);
+        set = known.set_in(solver);
+    }
     if st.capability_vars
         && let crate::ccl::capabilities::Repr::Var(v) = capabilities.repr()
     {
@@ -3896,7 +3935,7 @@ fn compact_go_inner(
         | Type::DataSource(_)
         | Type::ChanDom(..)
         | Type::Param(_)
-        | Type::Txn => CompactType::from_atom(AtomKey::from_type(solver, ty).unwrap()),
+        | Type::Txn(_) => CompactType::from_atom(AtomKey::from_type(solver, ty).unwrap()),
         // No bound holds an undetermined type, since `constrain_go` records nothing for one, and
         // a run reads an imported one as a variable (`normalize_annotation`).
         Type::Undetermined(_) => unreachable!("an undetermined type reached compaction: {ty}"),
@@ -4204,7 +4243,7 @@ fn compact_go_inner(
                         KindPin::Sum(_) => KindPin::Data,
                         other => other,
                     },
-                    capabilities: Rc::new(capabilities_at(solver, capabilities, pol, st)),
+                    capabilities: Rc::new(capabilities_at(solver, capabilities, pol, &cod_acc, st)),
                     binder: binder.clone(),
                     binders,
                     domains_disagree: false,
@@ -4864,11 +4903,9 @@ fn expand_variable(
         // refinement set narrows a position exactly as a record's fields do,
         // and the negative merge unions both.
         //
-        // A variant in a child slot meets here too, and that is the one caller
-        // reaching [`CompactVariant::meet_openness`]'s one-side-open case: the
-        // value side of a `case _:` demand is a producer and so closed, and the
-        // meet both closes the marker and intersects away a tag the demand does
-        // not name (`a_settled_negative_position_closes_an_open_child_demand`).
+        // A variant in a child slot meets here too: the value side of a `case _:`
+        // demand is a producer and so closed, and the meet keeps the value's tags
+        // and closes the marker (`a_settled_negative_position_keeps_a_closed_side_s_tags`).
         (Some(recovered), false) => {
             bound = CompactType::merge(solver, pol, bound, recovered);
         }
@@ -5092,24 +5129,30 @@ mod tests {
     }
 
     /// `program` as inference receives it.
-    fn lowered(program: &str) -> crate::ccl::Expr {
+    fn lowered(
+        program: &str,
+    ) -> (
+        crate::ccl::Expr,
+        crate::ccl::infer::solver::traits::InstanceTable,
+    ) {
         let mut lctx = crate::ccl::lower::LoweringContext::default();
-        let module = chl_parser::parse_module(chl_parser::FileId::ROOT, program)
-            .into_result()
-            .expect("the program parses");
-        let lowered = crate::ccl::lower::lower_stmts(&module, &mut lctx)
-            .into_result()
-            .expect("the program lowers");
-        crate::ccl::opaque_output::run(crate::ccl::comprehension::run(
+        let lowered = crate::ccl::lower::modules::lower_program(
+            &crate::ccl::load::LoadedProgram::test(program),
+            &mut lctx,
+        )
+        .into_result()
+        .expect("the program lowers");
+        let expr = crate::ccl::opaque_output::run(crate::ccl::comprehension::run(
             crate::ccl::mut_read::run(crate::ccl::anf::run(crate::ccl::uniquify::run(lowered))),
             lctx.shared_holes(),
-        ))
+        ));
+        (expr, lctx.take_instances())
     }
 
     /// Variables compaction expands inferring `program`.
     fn expansions(program: &str) -> usize {
-        let mut expr = lowered(program);
-        let mut ictx = crate::ccl::infer::TypeInferenceContext::new();
+        let (mut expr, instances) = lowered(program);
+        let mut ictx = crate::ccl::infer::TypeInferenceContext::with_instances(instances);
         let mut typed = false;
         let expanded = expansions_probe::count(|| {
             typed = crate::ccl::infer::infer(&mut expr, &mut ictx).is_ok()
@@ -5136,8 +5179,8 @@ mod tests {
 
     /// Bounds recorded inferring `program`.
     fn bounds_recorded(program: &str) -> usize {
-        let mut expr = lowered(program);
-        let mut ictx = crate::ccl::infer::TypeInferenceContext::new();
+        let (mut expr, instances) = lowered(program);
+        let mut ictx = crate::ccl::infer::TypeInferenceContext::with_instances(instances);
         let mut typed = false;
         let recorded = crate::ccl::infer::solver::constrain::bounds_probe::count(|| {
             typed = crate::ccl::infer::infer(&mut expr, &mut ictx).is_ok()
@@ -5230,17 +5273,18 @@ mod tests {
         }
         program.push_str(&format!("c{DEPTH}{}\n", ".extract()".repeat(DEPTH)));
         let mut lctx = crate::ccl::lower::LoweringContext::default();
-        let module = chl_parser::parse_module(chl_parser::FileId::ROOT, &program)
-            .into_result()
-            .expect("the chain parses");
-        let lowered = crate::ccl::lower::lower_stmts(&module, &mut lctx)
-            .into_result()
-            .expect("the chain lowers");
+        let lowered = crate::ccl::lower::modules::lower_program(
+            &crate::ccl::load::LoadedProgram::test(&program),
+            &mut lctx,
+        )
+        .into_result()
+        .expect("the chain lowers");
         let mut expr = crate::ccl::opaque_output::run(crate::ccl::comprehension::run(
             crate::ccl::mut_read::run(crate::ccl::anf::run(crate::ccl::uniquify::run(lowered))),
             lctx.shared_holes(),
         ));
-        let mut ictx = crate::ccl::infer::TypeInferenceContext::new();
+        let mut ictx =
+            crate::ccl::infer::TypeInferenceContext::with_instances(lctx.take_instances());
         let mut typed = false;
         let (arrived, carried) =
             carried_probe::count(|| typed = crate::ccl::infer::infer(&mut expr, &mut ictx).is_ok());
@@ -5449,7 +5493,7 @@ mod tests {
         let edge = crate::ccl::Bound::edge(
             solver,
             Subst::discharge(x.clone(), TypedExpr::lit(Lit::Bool(true))),
-            crate::ccl::infer::lit_singleton(&Lit::Int(7)),
+            crate::ccl::infer::lit_singleton(&Lit::int(7)),
             Subst::id(),
         );
         variable.bounds_mut(solver).lower_mut().push(edge);
@@ -5763,7 +5807,7 @@ mod tests {
         let mut domain_of = |value: Type, demand: Type| read_at(value, demand, true);
 
         // Refinements: the demand settles the shape and carries none of its own.
-        let refined = domain_of(crate::ccl::infer::lit_singleton(&Lit::Int(1)), int());
+        let refined = domain_of(crate::ccl::infer::lit_singleton(&Lit::int(1)), int());
         assert!(
             refined.atoms.contains(&AtomKey::Prim(BaseType::Int)),
             "the demand still settles the shape"
@@ -5792,7 +5836,7 @@ mod tests {
         // the value's own facts, and a demand is not one. Both slots say so by what a
         // positive merge would have done instead — intersect, erasing the singleton the
         // value establishes and the field the body never reads.
-        let produced = read_at(crate::ccl::infer::lit_singleton(&Lit::Int(1)), int(), false);
+        let produced = read_at(crate::ccl::infer::lit_singleton(&Lit::int(1)), int(), false);
         assert_eq!(
             produced.refinements.as_ref().map(RefinementSet::len),
             Some(1),
@@ -5810,21 +5854,16 @@ mod tests {
         );
     }
 
-    /// `CompactVariant::meet_openness`'s one-side-open case, which the negative merge
-    /// reaches: a `case _:` demand is open and the value side is a producer and so
-    /// closed, so the reading closes the marker and intersects the tags.
-    ///
-    /// Both halves are approximations of the exact meet, which would keep the closed
-    /// side's tag set whole — `` `other `` is a tag the position genuinely carries.
-    /// Pinned rather than fixed: no program observes the narrowed reading
-    /// (`test_default_arm_under_a_record_field`), and the exact rule is a change to the
-    /// variant meet itself.
+    /// The negative merge's one-side-open case: a `case _:` demand is open and the
+    /// value side is a producer and so closed, so the reading is the value's tags,
+    /// closed. `` `other `` is a tag the position carries, though the demand does not
+    /// name it.
     ///
     /// The variant sits **under** a record field because that is what makes the outer
     /// position settled. A bare variant demand leaves the position undetermined, which
     /// takes the replacement instead and drops the demand whole.
     #[test]
-    fn a_settled_negative_position_closes_an_open_child_demand() {
+    fn a_settled_negative_position_keeps_a_closed_side_s_tags() {
         let solver = &mut Solver::new();
         let int = || Type::Base(BaseType::Int);
         let arm = |n: &str, t: Type| (FieldKey::Name(n.into()), t);
@@ -5858,8 +5897,11 @@ mod tests {
         );
         assert_eq!(
             variant.tags.keys().collect::<Vec<_>>(),
-            vec![&FieldKey::Name("some".into())],
-            "and the tag the demand does not name is intersected away: {:?}",
+            vec![
+                &FieldKey::Name("other".into()),
+                &FieldKey::Name("some".into())
+            ],
+            "and the value's tag the demand does not name is kept: {:?}",
             variant.tags
         );
     }
@@ -5974,7 +6016,11 @@ mod tests {
     #[test]
     fn a_data_domain_denoting_two_atoms_disagrees_after_merge() {
         let solver = &mut Solver::new();
-        let mut f = compact_type(solver, &Type::data_fun(Type::UIntRange(2), Type::Txn)).term;
+        let mut f = compact_type(
+            solver,
+            &Type::data_fun(Type::UIntRange(2), Type::default_txn_for_tests()),
+        )
+        .term;
         let slot = f.fun.as_mut().expect("a function slot");
         slot.domain.atoms.insert(AtomKey::UIntRange(3));
         let merged = CompactType::merge(solver, true, f.clone(), f);
@@ -6829,7 +6875,7 @@ mod instance_bound_tests {
         let holder_side = Subst::then(
             solver,
             &Subst::rename(j, k),
-            &Subst::discharge(x, TypedExpr::lit(Lit::Int(0))),
+            &Subst::discharge(x, TypedExpr::lit(Lit::int(0))),
         );
         let bound = Bound::edge(
             solver,
@@ -6861,7 +6907,7 @@ mod instance_bound_tests {
         let f = Type::pi(k, Type::Base(BaseType::Int), Type::Infer(codomain));
         let bound = Bound::edge(
             solver,
-            Subst::discharge(x, TypedExpr::lit(Lit::Int(0))),
+            Subst::discharge(x, TypedExpr::lit(Lit::int(0))),
             f,
             Subst::id(),
         );

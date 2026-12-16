@@ -49,7 +49,7 @@ const DASHED_LOG: &str = indoc! {r#"
     http_get_resps_replies: Feed(http_api::Response)
     get_reqs = [request.body() for request in http_get_resps::requests]
 
-    log: Mut(String, Txn) := ""
+    log: Cell(String) := ""
 
     for msg in set_reqs:
         with begin():
@@ -73,7 +73,7 @@ const PLUSSED_LOG: &str = indoc! {r#"
     http_get_resps_replies: Feed(http_api::Response)
     get_reqs = [request.body() for request in http_get_resps::requests]
 
-    log: Mut(String, Txn) := ""
+    log: Cell(String) := ""
 
     for msg in set_reqs:
         with begin():
@@ -836,7 +836,7 @@ fn with_src() -> (GlobalContext, cambra::ccl::SourceDefinition<TestDataSource>) 
 fn add(src: &cambra::ccl::SourceDefinition<TestDataSource>, from: u64, values: &[i64]) {
     let rows: Vec<(Value, Value)> = (from..)
         .zip(values)
-        .map(|(i, v)| (Value::UInt(i), Value::Int(*v)))
+        .map(|(i, v)| (Value::UInt(i), Value::int(*v)))
         .collect();
     let last = from + u64::try_from(values.len()).expect("fits in u64") - 1;
     let mut src = src.write().unwrap_or_else(PoisonError::into_inner);
@@ -854,7 +854,7 @@ fn pull(_ctx: &mut GlobalContext, live: &mut LiveProgram, name: &str) {
 fn x_of(live: &LiveProgram, name: &str) -> i64 {
     let state = live.held_state(name).expect("the branch exists");
     match state.iter().find(|(p, _)| p.to_string() == "`x`") {
-        Some((_, Value::Int(n))) => *n,
+        Some((_, Value::Int(n))) => n.to_i64().unwrap(),
         other => panic!("{name}'s `x` is an int, got {other:?}"),
     }
 }
@@ -1180,7 +1180,8 @@ fn the_driver_pulls_every_branch_and_exits_when_all_have_finished() {
     use std::io::Write;
     use std::time::Duration;
 
-    let mut launched = launch_under_control("[\"A\" + line for line in stdin()]\n");
+    let mut launched =
+        launch_under_control("import std::io::stdin\n[\"A\" + line for line in stdin::lines()]\n");
     let control = launched.control;
     let mut input = launched.spawned.input.take().expect("piped stdin");
     let reader = launched.spawned.reader.take().expect("reader thread");
@@ -1191,7 +1192,7 @@ fn the_driver_pulls_every_branch_and_exits_when_all_have_finished() {
         .spawned
         .wait_for_output(&["AL1"], Duration::from_secs(10));
 
-    let body = "[\"B\" + line for line in stdin()]\n";
+    let body = "import std::io::stdin\n[\"B\" + line for line in stdin::lines()]\n";
     let reply = raw_http(
         control,
         &format!(

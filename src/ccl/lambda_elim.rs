@@ -670,6 +670,51 @@ pub(crate) fn zip_pair(f: Expr, g: Expr, fun_kind: &FunKind) -> Expr {
     Expr::apply(inner_tuple, zip_var).with_ty(result_ty)
 }
 
+/// `(𝑓₀, …, 𝑓ₙ) ▷ zip` at `fun_kind`: [`zip_pair`] for two arms, which also types a dependent
+/// pair; otherwise over the arms' shared domain, to the tuple of their codomains, under the
+/// first binder an arm names.
+pub(crate) fn zip_of(arms: Vec<Expr>, fun_kind: &FunKind) -> Expr {
+    if arms.len() == 2 {
+        let [f, g] = <[Expr; 2]>::try_from(arms).expect("two zip arms");
+        return zip_pair(f, g, fun_kind);
+    }
+    let ty = arms
+        .iter()
+        .map(|a| match a.ty.peel_refinements() {
+            Type::Fun {
+                binder,
+                domain,
+                codomain,
+                ..
+            } => Some((
+                binder.whole().cloned(),
+                (**domain).clone(),
+                (**codomain).clone(),
+            )),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .and_then(|typed| {
+            let domain = typed.first()?.1.clone();
+            let name = typed.iter().find_map(|(n, _, _)| n.clone());
+            let codomain = Type::Tuple(typed.into_iter().map(|(_, _, c)| c).collect());
+            Some(match name {
+                Some(n) => Type::pi_kinded(n, domain, codomain, fun_kind.clone()),
+                None => Type::Fun {
+                    binder: crate::ccl::FunBinder::None,
+                    fun_kind: fun_kind.clone(),
+                    domain: Box::new(domain),
+                    codomain: Box::new(codomain),
+                    capabilities: crate::ccl::capabilities::Capabilities::none(),
+                },
+            })
+        })
+        .unwrap_or(Type::Hole);
+    let tuple = typed_tuple(arms);
+    let zip = Expr::builtin(Builtin::Zip).with_ty(Type::compute_fun_or_hole(&tuple.ty, &ty));
+    Expr::apply(tuple, zip).with_ty(ty)
+}
+
 /// Build `f ▷ strength_over`: each input beside each value of the collection `f` gives for it,
 /// under that value's key ([`Builtin::StrengthOver`]).
 ///
@@ -1445,7 +1490,7 @@ fn reads_in_collection_domain(param: &Name, ty: &Type) -> bool {
         | Type::DataSource(_)
         | Type::Undetermined(_)
         | Type::ChanDom(..)
-        | Type::Txn
+        | Type::Txn(_)
         | Type::WitnessRef(_)
         // A key type, not a collection: a domain it stands in is read through
         // `type_free_vars` in the `Fun` arm above.
@@ -3578,7 +3623,7 @@ mod tests {
     }
 
     fn lit(n: i64) -> Expr {
-        Expr::lit(Lit::Int(n))
+        Expr::lit(Lit::int(n))
     }
 
     /// `Int` base type, used to give test expressions concrete types for the
@@ -3651,7 +3696,8 @@ mod tests {
         let input = Type::tuple(vec![pair_ty, projection.ty.clone()]);
         let ty = operation_type(&[&pair, &projection], &input, &result);
         assert!(crate::ccl::subst::type_free_vars(&ty).is_empty());
-        crate::ccl::infer::typecheck(&Expr::builtin(Builtin::Apply).with_ty(ty)).unwrap();
+        crate::ccl::infer::typecheck_against_std(&Expr::builtin(Builtin::Apply).with_ty(ty))
+            .unwrap();
     }
 
     #[test]
@@ -3892,7 +3938,7 @@ mod tests {
         .with_ty(fun_ty(refined_param, int_ty()));
 
         // Substitute "y" with a literal value in the expression
-        let replacement = Expr::lit(Lit::Int(42)).with_ty(int_ty());
+        let replacement = Expr::lit(Lit::int(42)).with_ty(int_ty());
         let result = substitute(expr, &Name::raw("y"), &replacement);
 
         // Extract the refinement predicate from the result's domain type to
@@ -4079,7 +4125,7 @@ mod tests {
 
         // Lit(42) typed with the tuple above — the expression node itself has no
         // free vars, so both answers come entirely from `is_free_in_type`.
-        let expr = Expr::lit(Lit::Int(42)).with_ty(tuple_ty);
+        let expr = Expr::lit(Lit::int(42)).with_ty(tuple_ty);
 
         assert!(
             is_free(&Name::raw("x"), &expr),
@@ -4146,7 +4192,11 @@ mod tests {
         let result = run(Expr::lambda(binder, Occurrence::mint(), binder_ty, body))
             .expect("lambda elimination");
         assert_eq!(
-            crate::ccl::infer::check_pre_channelize(&result),
+            crate::ccl::infer::check_pre_channelize(
+                &result,
+                &Rc::new(crate::ccl::lower::std_instances()),
+                crate::ccl::infer::CheckMode::Full
+            ),
             Ok(()),
             "the eliminated form must typecheck: {}",
             crate::ccl::symbolic::symbolic_typed(&result)
@@ -4220,7 +4270,11 @@ mod tests {
         .with_ty(int_ty());
         let result = run(case).expect("lambda elimination");
         assert_eq!(
-            crate::ccl::infer::check_pre_channelize(&result),
+            crate::ccl::infer::check_pre_channelize(
+                &result,
+                &Rc::new(crate::ccl::lower::std_instances()),
+                crate::ccl::infer::CheckMode::Full
+            ),
             Ok(()),
             "the eliminated form must typecheck: {}",
             crate::ccl::symbolic::symbolic_typed(&result)

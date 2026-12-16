@@ -262,8 +262,8 @@ pub fn convert(v: TileValue, ty: &Type) -> Value {
 /// [`convert`] where the type says nothing more than the value does.
 fn convert_untyped(v: TileValue) -> Value {
     match v {
-        TileValue::Int(i) => Value::Int(i),
-        TileValue::UInt(u) => Value::Int(u as i64),
+        TileValue::Int(i) => Value::Int((&i).into()),
+        TileValue::UInt(u) => Value::Int(u.into()),
         TileValue::String(s) => Value::Str(s.to_string()),
         TileValue::Bool(b) => Value::Bool(b),
         TileValue::Unit => Value::Unit,

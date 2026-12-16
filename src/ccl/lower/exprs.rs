@@ -24,7 +24,7 @@ use crate::{
 
 pub(super) fn lower_constant(constant: &ChlLit) -> Result<Expr, LoweringError> {
     let lit = match constant {
-        ChlLit::Int(n) => Lit::Int(*n),
+        ChlLit::Int(n) => Lit::Int(n.clone()),
         ChlLit::String(s) => Lit::String(s.clone()),
         ChlLit::Bool(b) => Lit::Bool(*b),
     };
@@ -219,7 +219,7 @@ pub(super) fn lower_call(
             let input = lower_expr(&args[0], ctx)?;
             Ok(Expr::aggregate(input, kind))
         }
-        // `await_final(x)` — the terminal read of a transactional mutable variable: `x`'s
+        // `await_final(x)` — the terminal read of a root cell: `x`'s
         // final committed value once its whole commit history completes (CHL spec,
         // "`await_final`"). Lowers to `x ▷ await_final` — the place applied to the
         // reducing builtin; `transact_phase` replaces it with `final_or_default`
@@ -246,7 +246,7 @@ pub(super) fn lower_call(
                 ));
             };
             // Another module's public mutable variable is named through its qualifier, and its
-            // type, `Mut(V, Txn)`, is checked where the await's scheme is instantiated.
+            // history type is checked where the await's scheme is instantiated.
             if let ChlExpr::Qualified(q) = &arg.node {
                 if ctx.in_tx_body {
                     return Err(LoweringError::unsupported(
@@ -266,19 +266,19 @@ pub(super) fn lower_call(
             let ChlExpr::Name(id) = &arg.node else {
                 return Err(LoweringError::unsupported(
                     arg.span,
-                    "await_final takes a transactional mutable variable by name",
+                    "await_final takes a root cell by name",
                 ));
             };
             let name = id.as_str();
-            if ctx.unreadable.contains(name) && !ctx.is_transactional_mut_var(name) {
+            if ctx.unreadable.contains(name) && !ctx.root_cells.contains(name) {
                 return Err(LoweringError::parse_hole(arg.span));
             }
-            if !ctx.is_transactional_mut_var(name) || ctx.is_shadowed(name) {
+            if !ctx.is_root_cell(name) {
                 return Err(LoweringError::unsupported(
                     arg.span,
                     format!(
-                        "`{name}` is not a transactional mutable variable, so it has no commit history to \
-                         await. `await_final` applies to a `{name}: Mut(V, Txn) := …` mutable variable; an \
+                        "`{name}` is not declared as a root cell, so it has no commit history to \
+                         await. `await_final` applies to a `{name}: Cell(V) := …` declaration; an \
                          induction accumulator's final value is read by naming it after its loop"
                     ),
                 ));
@@ -309,6 +309,25 @@ pub(super) fn lower_call(
             let mut_var = ctx.tag_image(Expr::var(name.to_string()), arg.span);
             let await_fn = ctx.tag_image(Expr::builtin(Builtin::AwaitFinal), func.span);
             Ok(Expr::apply(mut_var, await_fn))
+        }
+        Some(SurfaceBuiltin::Ref) => {
+            let [arg] = args else {
+                return Err(LoweringError::unsupported(
+                    func.span,
+                    "`ref` takes one root cell",
+                ));
+            };
+            let ChlExpr::Name(name) = &arg.node else {
+                return Err(LoweringError::unsupported(
+                    arg.span,
+                    "`ref` takes a root cell by name",
+                ));
+            };
+            require_root_cell(name, arg.span, ctx)?;
+            let decl = Rc::clone(&ctx.ref_decl.0);
+            let cell = ctx.tag_image(Expr::var(name.to_string()), arg.span);
+            let make_ref = ctx.tag_image(Expr::builtin(Builtin::CellRef(decl)), func.span);
+            Ok(Expr::apply(cell, make_ref))
         }
         // `box(x)` — the only way into a dependent sum
         // (`src/ccl/design/type-inference.md`, "Only a term builds a sum"). Subtyping has
@@ -379,8 +398,8 @@ pub(super) fn lower_call(
         // A transaction marker or a sink declaration is recognized by the statement that
         // holds it, and a source by its registration rather than by this table. Called
         // anywhere else, each of these lowers as an ordinary call.
-        Some(SurfaceBuiltin::Begin | SurfaceBuiltin::TestSink | SurfaceBuiltin::Stdin) | None => {
-            if ctx.sources.contains_key(name) {
+        Some(SurfaceBuiltin::Begin | SurfaceBuiltin::TestSink) | None => {
+            if ctx.named_sources.contains(name) {
                 return Ok(Expr::new(TypedExprNode::Source(
                     name.to_string(),
                     Vec::new(),
@@ -783,62 +802,91 @@ pub(super) fn lower_call_arg(
     arg: &Spanned<ChlExpr>,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
-    let Some(place) = borrowed_place(arg) else {
+    if !arg.node.is_borrowed_path() {
         return lower_expr(arg, ctx);
-    };
-    // A place is a place variable or a path from one; a call or an operation yields a value,
-    // never a place (`docs/chl-spec.md`, "Places and values").
-    if !is_path(&place.node) {
-        return Err(LoweringError::unsupported(
-            place.span,
-            "`&` lends a place, a place variable or a path from one such as `s.items` or `xs[i]`, \
-             and a call or an operation yields a value",
-        ));
     }
-    let place_expr = match &place.node {
-        ChlExpr::Name(id) => ctx.tag_image(Expr::var(id.as_str().to_string()), place.span),
-        _ => lower_expr(&place, ctx)?,
-    };
-    Ok(ctx.tag_image(Expr::borrow(place_expr), arg.span))
+    let place = lower_place(
+        arg,
+        ctx,
+        true,
+        "`&` lends a place, a place variable or a path from one such as `s.items` or `xs[i]`, and a call or an operation yields a value",
+        lower_expr,
+    )?;
+    Ok(ctx.tag_image(Expr::borrow(place), arg.span))
 }
 
-/// Whether `expr` is a name or a path from one, `s.items` or `xs[i]`.
-fn is_path(expr: &ChlExpr) -> bool {
-    match expr {
-        ChlExpr::Name(_) => true,
-        ChlExpr::Attribute { target, .. } | ChlExpr::Subscript { target, .. } => {
-            is_path(&target.node)
+fn require_root_cell(name: &str, span: Span, ctx: &LoweringContext) -> Result<(), LoweringError> {
+    if ctx.is_root_cell(name) {
+        Ok(())
+    } else {
+        Err(LoweringError::unsupported(
+            span,
+            format!("`{name}` must name a root cell to take its reference"),
+        ))
+    }
+}
+
+/// Lower a name and its syntactic projections as a place, without lowering the
+/// projections as applications of value functions.
+pub(super) fn lower_place(
+    expr: &Spanned<ChlExpr>,
+    ctx: &mut LoweringContext,
+    allow_borrow: bool,
+    invalid_root: &str,
+    lower_key: fn(&Spanned<ChlExpr>, &mut LoweringContext) -> Result<Expr, LoweringError>,
+) -> Result<crate::ccl::place::Place, LoweringError> {
+    use crate::ccl::place::{Place, Projection};
+    match &expr.node {
+        ChlExpr::Name(id) => Ok(Place::whole(id.as_str(), ctx.occurrence_at(expr.span))),
+        ChlExpr::UnaryOp {
+            op: UnaryOp::Deref,
+            operand,
+        } => Ok(Place::reference(
+            lower_key(operand, ctx)?,
+            Rc::clone(&ctx.ref_decl.0),
+            ctx.occurrence_at(expr.span),
+        )),
+        ChlExpr::Borrow(place) if allow_borrow => {
+            lower_place(place, ctx, false, invalid_root, lower_key)
         }
-        _ => false,
-    }
-}
-
-pub(super) fn borrowed_place(expr: &Spanned<ChlExpr>) -> Option<Spanned<ChlExpr>> {
-    let node = match &expr.node {
-        ChlExpr::Borrow(place) => return Some((**place).clone()),
         ChlExpr::Attribute {
             target,
             attr,
             attr_span,
             attr_qualifier,
-        } => ChlExpr::Attribute {
-            target: Box::new(borrowed_place(target)?),
-            attr: attr.clone(),
-            attr_span: *attr_span,
-            attr_qualifier: attr_qualifier.clone(),
-        },
-        ChlExpr::Subscript {
-            target,
-            index,
-            checked,
-        } => ChlExpr::Subscript {
-            target: Box::new(borrowed_place(target)?),
-            index: index.clone(),
-            checked: *checked,
-        },
-        _ => return None,
-    };
-    Some(Spanned::new(expr.span, node))
+        } => {
+            let mut place = lower_place(target, ctx, allow_borrow, invalid_root, lower_key)?;
+            place.path.push(Projection::Field {
+                key: ctx.projection_key(attr_qualifier, attr, *attr_span)?,
+                occurrence: ctx.occurrence_at(*attr_span),
+            });
+            Ok(place)
+        }
+        ChlExpr::Subscript { target, index, .. } => {
+            let mut place = lower_place(target, ctx, allow_borrow, invalid_root, lower_key)?;
+            place
+                .path
+                .push(Projection::Index(Box::new(lower_key(index, ctx)?)));
+            Ok(place)
+        }
+        _ => Err(LoweringError::unsupported(expr.span, invalid_root)),
+    }
+}
+
+pub(super) fn lower_write_place(
+    path: &Spanned<ChlExpr>,
+    form: chl_parser::ast::WriteForm,
+    ctx: &mut LoweringContext,
+) -> Result<crate::ccl::place::Place, LoweringError> {
+    chl_parser::ast::check_write_spelling(path, form)
+        .map_err(|(span, message)| LoweringError::unsupported(span, message))?;
+    lower_place(
+        path,
+        ctx,
+        false,
+        "a projected write must name a place variable or a path from one, not a computed value",
+        lower_expr,
+    )
 }
 
 pub(super) fn lower_binop(
@@ -881,7 +929,7 @@ fn pow_with_checked_exponent(
     let predicate = Expr::binop(
         Expr::var(Name::elem()),
         BinOpKind::Compare(CompareKind::GreaterOrEq),
-        Expr::lit(Lit::Int(0)),
+        Expr::lit(Lit::int(0)),
     );
     // Every node of the predicate, before it is sealed into a type slot where the tree walk
     // no longer reaches it.
@@ -954,17 +1002,81 @@ pub(super) fn lower_aug_binop(
         stmt_span,
         "lower.aug_binop",
     );
+    Ok(aug_binop(left_expr, op, right_expr, stmt_span, ctx))
+}
+
+fn aug_binop(
+    left_expr: Expr,
+    op: AugOp,
+    right_expr: Expr,
+    stmt_span: Span,
+    ctx: &mut LoweringContext,
+) -> Expr {
     let kind = match op {
         AugOp::Add => BinOpKind::Arithmetic(ArithmeticKind::Add),
         AugOp::Sub => BinOpKind::Arithmetic(ArithmeticKind::Sub),
         AugOp::Mul => BinOpKind::Arithmetic(ArithmeticKind::Mul),
         AugOp::FloorDiv => BinOpKind::Arithmetic(ArithmeticKind::FloorDiv),
     };
-    Ok(ctx.tag_machinery(
+    ctx.tag_machinery(
         Expr::binop(left_expr, kind, right_expr),
         stmt_span,
         "lower.aug_binop",
-    ))
+    )
+}
+
+/// A compound write reads the same place it writes. Bind the reference operand and each
+/// computed index once, for the value read and the write. The bindings are A-normalization's
+/// own, so they stay operands of the write beside its right-hand side
+/// ([`crate::ccl::infer::check_places`]).
+pub(super) fn lower_projected_aug_write(
+    path: &Spanned<ChlExpr>,
+    op: AugOp,
+    rhs: Expr,
+    span: Span,
+    ctx: &mut LoweringContext,
+) -> Result<Expr, LoweringError> {
+    let mut place = lower_write_place(path, chl_parser::ast::WriteForm::Compound, ctx)?;
+    place.reads_entry = true;
+    let mut bindings = Vec::new();
+    for key in place.operands_mut() {
+        let name = Name::anf_temp();
+        let init = std::mem::replace(
+            key,
+            ctx.tag_machinery(Expr::var(&name), span, "lower.place_key"),
+        );
+        bindings.push((name, init));
+    }
+    let root = match &place.root {
+        crate::ccl::place::PlaceRoot::Binding(name) => Expr::var(name),
+        crate::ccl::place::PlaceRoot::Reference { operand, decl } => {
+            let TypedExprNode::Var(name) = &operand.node else {
+                unreachable!("compound write names its reference operand")
+            };
+            Expr::apply(
+                Expr::var(name),
+                Expr::builtin(Builtin::CellDeref(decl.clone())),
+            )
+        }
+    };
+    let read = place.read_path(root, |key| {
+        let TypedExprNode::Var(name) = &key.node else {
+            unreachable!("all compound-write indices have a binding");
+        };
+        Expr::var(name)
+    });
+    let read = ctx.tag_machinery_tree(read, span, "lower.place_read");
+    let value = aug_binop(read, op, rhs, span, ctx);
+    let mut write = ctx.tag_image(Expr::mut_write_place(place, value), span);
+    for (name, init) in bindings.into_iter().rev() {
+        let occurrence = ctx.occurrence_at(span);
+        write = ctx.tag_machinery(
+            Expr::let_bind(name, occurrence, init, write),
+            span,
+            "lower.place_key",
+        );
+    }
+    Ok(write)
 }
 
 pub(super) fn lower_feed(
@@ -1037,12 +1149,18 @@ pub(super) fn lower_unaryop(
     operand: &Spanned<ChlExpr>,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
-    let inner = lower_expr(operand, ctx)?;
     let kind = match op {
         UnaryOp::Neg => UnaryOpKind::Neg,
         UnaryOp::Not => UnaryOpKind::Not,
         UnaryOp::NotRefined => UnaryOpKind::NotRefined,
+        UnaryOp::Deref => {
+            let decl = Rc::clone(&ctx.ref_decl.0);
+            let value = lower_expr(operand, ctx)?;
+            let deref = ctx.tag_image(Expr::builtin(Builtin::CellDeref(decl)), operand.span);
+            return Ok(Expr::apply(value, deref));
+        }
     };
+    let inner = lower_expr(operand, ctx)?;
     // Constant-fold `-Int(n)` to `Lit(Int(-n))`. Downstream stages
     // (`operator_conversion`'s list-literal path in particular) only accept
     // concrete literals as list elements; without this fold, programs like
@@ -1050,7 +1168,7 @@ pub(super) fn lower_unaryop(
     if let UnaryOpKind::Neg = kind
         && let TypedExprNode::Lit(Lit::Int(n)) = &inner.node
     {
-        return Ok(Expr::lit(Lit::Int(-*n)));
+        return Ok(Expr::lit(Lit::Int(-n)));
     }
     Ok(Expr::unary(kind, inner))
 }

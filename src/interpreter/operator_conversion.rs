@@ -1,6 +1,6 @@
-use crate::ccl::Label;
 use crate::ccl::RecordEntry;
 use crate::ccl::infer::solver::Closed;
+use crate::ccl::{F_ENTRY_ACCESSES, Label};
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
 use bit_set::BitSet;
@@ -10,8 +10,8 @@ use std::sync::PoisonError;
 
 use crate::{
     ccl::{
-        AggregateKind, Builtin, Expr, F_WRITES, FieldKey, Lit, Name, ProjKey, Reading, TagMap,
-        TransactKey, Type, TypedExprNode, WriterSite,
+        AggregateKind, Builtin, Expr, FieldKey, Lit, Name, ProjKey, Reading, TagMap, TransactKey,
+        Type, TypedExprNode, WriterSite,
         ccl_utils::strip_refinements,
         ccl_utils::{free_names, is_trivially_true_predicate},
         content_hash::{ContentHash, content_hash},
@@ -374,6 +374,8 @@ struct KeyReadInfo {
     /// record, and an identity has to be unique per program. Assigned by the walk
     /// the guard also reads ([`state_identities`]).
     carried: Option<VarPath>,
+    /// The component this key supplies where the carried variable is a product cell.
+    cell_part: Option<ProjKey>,
     /// The runtime key the variable's value lives under in the commit store map
     /// (`commit` stores only; `Value::Unit` for induction stores).
     runtime_key: Value,
@@ -396,6 +398,46 @@ impl KeyReadInfo {
     }
 }
 
+fn carried_extent(keys: &[&KeyReadInfo]) -> Extent {
+    match keys {
+        [key] if key.cell_part.is_none() => key.value_extent.clone(),
+        parts => Extent::Record(
+            parts
+                .iter()
+                .map(|key| {
+                    (
+                        key.cell_part
+                            .as_ref()
+                            .expect("a split cell has component keys")
+                            .runtime_key(),
+                        key.value_extent.clone(),
+                    )
+                })
+                .collect(),
+        ),
+    }
+}
+
+fn carried_value(tile: &Tile, keys: &[&KeyReadInfo]) -> Option<Value> {
+    match keys {
+        [key] if key.cell_part.is_none() => store_value_now(tile, &key.runtime_key),
+        parts => parts
+            .iter()
+            .map(|key| {
+                let component = key
+                    .cell_part
+                    .as_ref()
+                    .expect("a split cell has component keys");
+                Some((
+                    component.runtime_key(),
+                    store_value_now(tile, &key.runtime_key)?,
+                ))
+            })
+            .collect::<Option<_>>()
+            .map(Value::Record),
+    }
+}
+
 impl StoreReadInfo {
     /// This store's keys that carry state, each with the identity it carries it
     /// under.
@@ -403,6 +445,14 @@ impl StoreReadInfo {
         self.keys
             .values()
             .filter_map(|k| k.carried.as_ref().map(|path| (path, k)))
+    }
+
+    fn carried_variables(&self) -> HashMap<&VarPath, Vec<&KeyReadInfo>> {
+        let mut variables: HashMap<_, Vec<_>> = HashMap::new();
+        for (path, key) in self.carried_keys() {
+            variables.entry(path).or_default().push(key);
+        }
+        variables
     }
 }
 
@@ -679,8 +729,8 @@ impl OperatorMap {
             // its seed where the store has decided nothing. A store that has run no
             // position still holds a value to hand on: its own init, or — for one
             // this version already resumed — the value the version before it left.
-            for (path, key) in info.carried_keys() {
-                if let Some(value) = store_value_now(&tile, &key.runtime_key) {
+            for (path, keys) in info.carried_variables() {
+                if let Some(value) = carried_value(&tile, &keys) {
                     let prior = out.insert(path.clone(), value);
                     debug_assert!(
                         prior.is_none(),
@@ -696,10 +746,10 @@ identities is not distinguishing them",
     /// The extent the graph's store declares for `path`, which is what a value
     /// read off it is.
     fn declared_extent(&self, path: &VarPath) -> Option<Extent> {
-        self.stores()
-            .flat_map(StoreReadInfo::carried_keys)
-            .find(|(p, _)| *p == path)
-            .map(|(_, key)| key.value_extent.clone())
+        self.stores().find_map(|store| {
+            let keys = store.carried_variables();
+            keys.get(path).map(|keys| carried_extent(keys))
+        })
     }
 
     /// Whether the variable at `path` is declared at a type that mentions a nominal type.
@@ -1594,7 +1644,7 @@ in it has a correspondent",
         }
 
         for info in predecessor.stores() {
-            for (path, key) in info.carried_keys() {
+            for (path, keys) in info.carried_variables() {
                 let Some(decl) = declared.get(path) else {
                     // Declared by the new version or read by a `@LoadFrom`: an *or*,
                     // and doing both is ordinary — that is how a program keeps
@@ -1607,16 +1657,17 @@ in it has a correspondent",
                 // A declared type the conversion context cannot resolve to an
                 // extent is a compile error the real compile will raise with its
                 // own diagnostic; the extent comparison has nothing to add.
-                if key.holds_nominal || decl.ty.mentions_nominal() {
+                if keys.iter().any(|key| key.holds_nominal) || decl.ty.mentions_nominal() {
                     out.push(StateConflict::NominalState { path: path.clone() });
-                } else if let Ok(extent) = self.extent_of(&decl.ty)
-                    && extent != key.value_extent
-                {
-                    out.push(StateConflict::Retyped {
-                        path: path.clone(),
-                        held: key.value_extent.clone(),
-                        declared: extent,
-                    });
+                } else if let Ok(extent) = self.extent_of(&decl.ty) {
+                    let held = carried_extent(&keys);
+                    if extent != held {
+                        out.push(StateConflict::Retyped {
+                            path: path.clone(),
+                            held,
+                            declared: extent,
+                        });
+                    }
                 }
                 if let Some(now) = site_moved(path, info.site, &declared) {
                     out.push(StateConflict::Moved {
@@ -1689,18 +1740,22 @@ in it has a correspondent",
             // into. Only a variable with neither begins empty, so only those can be
             // missing a prefix — counting a loaded one as fresh reported a position that
             // was never lost, and taking it as proof the store restarts hid one that was.
+            let loaded: HashSet<_> = vars
+                .iter()
+                .filter(|v| load_from_derived.contains(&v.key.init.node_id()))
+                .map(|v| &v.path)
+                .collect();
+            let resumes = |path: &VarPath| carried.contains_key(path) || loaded.contains(path);
+            let mut fresh_paths = HashSet::new();
             let fresh: Vec<&VarPath> = vars
                 .iter()
-                .filter(|v| {
-                    !carried.contains_key(&v.path)
-                        && !load_from_derived.contains(&v.key.init.node_id())
-                })
                 .map(|v| &v.path)
+                .filter(|path| !resumes(path) && fresh_paths.insert(*path))
                 .collect();
             if fresh.is_empty() {
                 continue;
             }
-            let continues = fresh.len() < vars.len();
+            let continues = vars.iter().any(|v| resumes(&v.path));
             let Some(writer_sources) = sources.get(&node) else {
                 continue;
             };
@@ -2089,7 +2144,7 @@ the compilation declined outlives it here"
             // `CommitTime`); its positions are minted at runtime, like a data
             // source's. `transact_phase` emits `Mut(V, Txn)` stores, so this is a
             // live path — a transactional store's history domain converts here.
-            Type::Txn => Ok(Extent::Base(BaseType::UInt)),
+            Type::Txn(_) => Ok(Extent::Base(BaseType::UInt)),
             // A **bare witness reference**, rejected by name rather than through the catch-all
             // below. A sum converts through [`Self::witness_domain_extent`], which reads the
             // bound off the binder; reaching here instead means the reference stands at a
@@ -2739,7 +2794,7 @@ fn convert_impl_inner(
         // binding and discards the `begin`/`store(t)` plumbing). Reaching this arm
         // means a transactional `LetRec` group escaped recognition — a compiler bug.
         TypedExprNode::Apply { function, .. }
-            if as_builtin(function) == Some(Builtin::BeginTxn) =>
+            if matches!(as_builtin(function), Some(Builtin::BeginTxn { .. })) =>
         {
             Err(ConversionError::Unsupported(
                 "begin (the transaction commit-time oracle) reached operator \
@@ -3845,7 +3900,7 @@ fn curried_levels(ty: &Type) -> usize {
 pub(super) fn expr_to_value(expr: &Expr) -> Result<Value, ConversionError> {
     match &expr.node {
         TypedExprNode::Lit(lit) => Ok(match lit {
-            Lit::Int(n) => Value::Int(*n),
+            Lit::Int(n) => Value::Int(n.clone()),
             Lit::String(s) => Value::String(s.clone()),
             Lit::Bool(b) => Value::Bool(*b),
             Lit::Unit => Value::Unit,
@@ -3928,7 +3983,7 @@ pub(super) fn expr_to_value(expr: &Expr) -> Result<Value, ConversionError> {
 /// Compile a CCL literal to a [`Constant`] scalar operator.
 fn compile_lit(lit: &Lit) -> Result<Arc<dyn TileOperator>, ConversionError> {
     let (value, extent) = match lit {
-        Lit::Int(n) => (Value::Int(*n), Extent::Base(BaseType::Int)),
+        Lit::Int(n) => (Value::Int(n.clone()), Extent::Base(BaseType::Int)),
         Lit::String(s) => (Value::String(s.clone()), Extent::Base(BaseType::String)),
         Lit::Bool(b) => (Value::Bool(*b), Extent::Base(BaseType::Bool)),
         Lit::Unit => (Value::Unit, Extent::Base(BaseType::Unit)),
@@ -3955,7 +4010,7 @@ fn build_transact_store(
     paths: &[VarPath],
     ctx: &mut OpConversionContext,
 ) -> Result<StoreReadInfo, ConversionError> {
-    if !matches!(domain, Type::Txn) {
+    if !domain.is_txn() {
         return build_induction_store(keys, writers, domain, value_tys, paths, ctx);
     }
     build_commit_store(keys, writers, value_tys, paths, ctx)
@@ -3982,8 +4037,7 @@ fn body_tap_fields(body_ty: &Type) -> Vec<(Label, Type)> {
     };
     fields
         .iter()
-        // `writes` is the decision core; every other field is a tap.
-        .filter(|(f, _)| f != F_WRITES)
+        .filter(|(f, _)| crate::ccl::ccl_utils::is_decision_tap(f))
         .cloned()
         .collect()
 }
@@ -4136,7 +4190,7 @@ fn build_commit_store(
     // The store-wide per-commit value extent types a *proposal's* read and write set
     // cells (`proposal_stream_tiling`). One cell holds every key the writer touches, so
     // the extent must describe them all: for a heterogeneous multi-key store
-    // (`Mut(String, Txn)` + `Mut(Int, Txn)`) it is the union of the distinct per-key
+    // (`Cell(String)` + `Cell(Int)`) it is the union of the distinct per-key
     // extents, not whichever key was iterated last. A homogeneous store collapses the
     // union to its single extent. The store's own state carries each key's tiling
     // instead (`store_values` below), which is what makes the union unnecessary there.
@@ -4155,7 +4209,15 @@ fn build_commit_store(
         // a transaction decides without discarding what it has committed — the
         // same rule the induction path follows, and the reason state is keyed by
         // variable rather than by store.
-        let carried = ctx.offer.mutable_state.get(&paths[i]);
+        let carried = ctx.offer.mutable_state.get(&paths[i]).map(|value| {
+            let Some((_, component)) = k.name.cell_part() else {
+                return value;
+            };
+            let Value::Record(fields) = value else {
+                unreachable!("state takeover checks the cell's product extent");
+            };
+            &fields[&component.runtime_key()]
+        });
         let seed_op: Arc<dyn TileOperator> = match carried {
             Some(carried) => {
                 trace!("resuming transactional {field} from the retired version's value");
@@ -4170,6 +4232,7 @@ fn build_commit_store(
                 by_item: None,
                 carry_forward: true,
                 carried: Some(paths[i].clone()),
+                cell_part: k.name.cell_part().map(|(_, component)| component.clone()),
                 runtime_key,
                 value_extent: key_value_extent,
                 holds_nominal: value_ty.mentions_nominal(),
@@ -4208,10 +4271,10 @@ fn build_commit_store(
         })
         .collect();
 
-    // The store's state, one field per key, each a scalar of that key's own value extent
-    // (`TODO(store-key-levels)` on `Tile::Store`). The taps are read from the writers'
-    // bodies rather than from `keys_map`, which does not hold them until each writer is
-    // converted below — after the store they read back.
+    // Each field gives the corresponding key's folded value extent. The changelog tiling is
+    // derived from these value extents (`TODO(store-key-levels)` covers the writers, which
+    // still carry a collection whole). The writers' bodies give the tap extents because
+    // conversion adds the taps to `keys_map` after creating the store.
     let mut store_values: HashMap<SmolStr, Tiling> = keys_map
         .iter()
         .map(|(field, info)| {
@@ -4230,13 +4293,44 @@ fn build_commit_store(
         }
     }
 
-    let commit = CommitOperator::with_seed_ops(seed_ops, store_values, writer_write_keys);
+    let mut cells: HashMap<&Name, Vec<Value>> = HashMap::new();
+    let mut roots = HashMap::new();
+    for key in keys {
+        if let Some((root, _)) = key.name.cell_part() {
+            let key = runtime_key(&key.name);
+            cells.entry(root).or_default().push(key.clone());
+            roots.insert(key, root);
+        }
+    }
+    let completion = (!cells.is_empty()).then(|| {
+        writer_write_keys
+            .iter()
+            .map(|writes| {
+                let mut keys = Vec::new();
+                let mut seen = HashSet::new();
+                for k in writes {
+                    let group = roots
+                        .get(k)
+                        .map_or(std::slice::from_ref(k), |root| cells[root].as_slice());
+                    keys.extend(group.iter().filter(|k| seen.insert(*k)).cloned());
+                }
+                keys
+            })
+            .collect()
+    });
+    let commit = CommitOperator::with_seed_ops(seed_ops, store_values, writer_write_keys)
+        .with_completion_keys(completion);
     let setters: Vec<_> = (0..writers.len())
         .map(|k| commit.writer_input_setter(k))
         .collect();
     let store_fan = Arc::new(FanOut::new_cyclic(Arc::new(commit)));
 
-    for ((set_writer, w), taps) in setters.into_iter().zip(writers.iter()).zip(per_writer_taps) {
+    for (writer, ((set_writer, w), taps)) in setters
+        .into_iter()
+        .zip(writers.iter())
+        .zip(per_writer_taps)
+        .enumerate()
+    {
         // Attribute this writer's operators to the writer, not to the binding
         // the whole store hangs off. Without this every operator of a
         // transaction resolves to one span, since each is minted after its
@@ -4316,27 +4410,24 @@ fn build_commit_store(
                 source_op.tiling()
             )));
         };
-        let driver = TransactDriver::new(
+        let mut driver = TransactDriver::new(
             // The driver is placed inside this store by `set_writer` below, so
             // its read of the store is a recurrence rather than a reader.
             store_fan.recurrence_slot(),
+            writer,
             source_op,
             w.read_keys.iter().map(runtime_key).collect(),
             read_extents,
             item_extent,
             drive_resume,
         );
-        // Two slots of the driver: the body consumes rows, and the writer acks
-        // finished attempts. The driver removes its source item on the release
-        // *intersection*, so a body that fans its input, and releases a row as it
-        // consumes it, cannot acknowledge an attempt still in flight. This is the one
-        // fan whose input is **not** memoized. A `Memo` releases its input as soon as it caches, which reaches the
-        // driver as an ack for an attempt no slot has finished.
+        // RekeySorted can close a prefix only if this writer commits its keys in order.
+        driver.ordered = w.ordered
+            || (!taps.is_empty()
+                && matches!(KeyOrder::of_items(&item_positions), KeyOrder::Rising));
+        // A driver window row is reclaimed when the writer and body slots both release it.
+        // The writer holds its slot until the store validates the proposal.
         let driver_fan = Arc::new(FanOut::new(Arc::new(driver)));
-        // The body's half of that intersection is the writer's: it releases the body's
-        // decisions for the attempts it supersedes and for the item it finishes
-        // (`TransactWriterProducer`), and the body passes the release down to this slot. The
-        // body runs over the store's own domain, whatever the `Transact` sits in.
         let body_op = convert_at(&w.body, Some(driver_fan.slot()), CurryLevel::new(1), ctx)?;
         // A reply (`out << e`) rides this writer body as `__to_<defer>` decision
         // taps. Each commits as a write-only key (appended after the mutable variable write
@@ -4364,6 +4455,7 @@ fn build_commit_store(
                     // versions.
                     carry_forward: false,
                     carried: None,
+                    cell_part: None,
                     runtime_key: store_key(&field),
                     value_extent: tap_value_extent,
                     holds_nominal: false,
@@ -4391,6 +4483,14 @@ fn build_commit_store(
             value_extent.clone(),
             item_positions,
         );
+        let entries = match w.body.ty.codomain() {
+            Some(ty) => ty
+                .product_field(&ProjKey::Field(F_ENTRY_ACCESSES))
+                .map(|(_, ty)| ctx.extent_of(ty))
+                .transpose()?,
+            None => None,
+        };
+        let writer = writer.with_entry_accesses(entries);
         set_writer(Arc::new(writer));
     }
 
@@ -4821,6 +4921,7 @@ fn state_identities(expr: &Expr) -> StateIdentities<'_> {
             // is the node, not the key.
             let site = content_hash(e);
             let value_tys = key_value_types(e);
+            let mut cell_paths = HashMap::<&Name, VarPath>::new();
             for k in keys {
                 // A store the source writes is named by its loop's or its declaration's
                 // site. One the compiler introduced, an exception scan's, has no place in the
@@ -4829,20 +4930,31 @@ fn state_identities(expr: &Expr) -> StateIdentities<'_> {
                     Some(store) => scope_segments(store),
                     None => w.chain.clone(),
                 };
-                let name = k.name.field_key().to_string();
-                let index = w.counts.entry((scope.clone(), name.clone())).or_insert(0);
-                w.out.variables.push(MutableVariable {
-                    path: VarPath {
+                let path_for = |name: &Name| {
+                    let name = name.field_key().to_string();
+                    let index = w.counts.entry((scope.clone(), name.clone())).or_insert(0);
+                    let path = VarPath {
                         scope,
                         name,
                         index: *index,
-                    },
+                    };
+                    *index += 1;
+                    path
+                };
+                let path = match k.name.cell_part() {
+                    Some((root, _)) => cell_paths
+                        .entry(root)
+                        .or_insert_with(|| path_for(root))
+                        .clone(),
+                    None => path_for(&k.name),
+                };
+                w.out.variables.push(MutableVariable {
+                    path,
                     key: k,
                     value_ty: value_tys[&k.name.field_key()].clone(),
                     declared_by: e.node_id(),
                     site,
                 });
-                *index += 1;
             }
         }
         if let TypedExprNode::LoadFrom(name) = &e.node {
@@ -4867,6 +4979,7 @@ fn state_identities(expr: &Expr) -> StateIdentities<'_> {
                 binding,
                 init,
                 body,
+                ..
             } => Some((binding, init.as_ref(), body.as_ref())),
             _ => None,
         };
@@ -4934,18 +5047,49 @@ impl<'e> StateIdentities<'e> {
     /// disagreement reads as a variable that is still declared having been
     /// dropped.
     fn declared(&self) -> HashMap<VarPath, DeclaredVariable> {
-        self.variables
-            .iter()
-            .map(|v| {
-                (
+        let mut declared = HashMap::new();
+        let mut products: HashMap<&VarPath, (_, Vec<(&ProjKey, &Type)>)> = HashMap::new();
+        for v in &self.variables {
+            if let Some((_, component)) = v.key.name.cell_part() {
+                products
+                    .entry(&v.path)
+                    .or_insert_with(|| (v.site, Vec::new()))
+                    .1
+                    .push((component, &v.value_ty));
+            } else {
+                declared.insert(
                     v.path.clone(),
                     DeclaredVariable {
                         ty: v.value_ty.clone(),
                         site: v.site,
                     },
-                )
-            })
-            .collect()
+                );
+            }
+        }
+        // A product cell's state is its record or tuple, assembled from its component keys.
+        for (path, (site, mut parts)) in products {
+            let ty = match parts.first().map(|(component, _)| component) {
+                Some(ProjKey::Index(_)) => {
+                    parts.sort_by_key(|(component, _)| *component);
+                    Type::Tuple(parts.into_iter().map(|(_, ty)| ty.clone()).collect())
+                }
+                _ => Type::Record(
+                    parts
+                        .into_iter()
+                        .map(|(component, ty)| {
+                            let ProjKey::Field(label) = component else {
+                                unreachable!(
+                                    "a product cell's components are all fields or all positions"
+                                )
+                            };
+                            (label.clone(), ty.clone())
+                        })
+                        .collect(),
+                ),
+            };
+            declared.insert(path.clone(), DeclaredVariable { ty, site });
+        }
+        declared
     }
 
     /// The value each `@LoadFrom(x)` site this version reads resolves to, given
@@ -5276,6 +5420,7 @@ fn store_parts(
                 by_item: None,
                 carry_forward: false, // a tap fires only at its own position
                 carried: None,
+                cell_part: None,
                 runtime_key,
                 value_extent,
                 holds_nominal: false,
@@ -5463,6 +5608,7 @@ fn build_nested_induction_store(
                 // against.
                 carry_forward: true,
                 carried: None,
+                cell_part: None,
                 runtime_key: rk,
                 value_extent,
                 holds_nominal: false,
@@ -5511,11 +5657,15 @@ fn build_nested_induction_store(
     // where each accumulator restarts at an enclosing position boundary. The positions it
     // sequences are the inner half of the pair domain.
     let (nested, positions) =
-        InductionDriver::nested_parts(pairs_fan.slot(), seed_ops, standing, &pair_domain);
+        InductionDriver::nested_parts(pairs_fan.slot(), standing, &pair_domain);
     let driver = InductionDriver::new(
         fan.recurrence_slot(),
         nested_source,
         Some(nested),
+        seed_ops
+            .into_iter()
+            .map(|op| Arc::new(Memo::new(op)) as Arc<dyn TileOperator>)
+            .collect(),
         w.read_keys.iter().map(runtime_key).collect(),
         parts.read_extents,
         item_extent,
@@ -5602,6 +5752,7 @@ fn build_induction_store_single(
                 // computed-init empty fold.
                 carry_forward: true,
                 carried: Some(paths[i].clone()),
+                cell_part: None,
                 runtime_key: rk,
                 value_extent,
                 holds_nominal: value_ty.mentions_nominal(),
@@ -5658,6 +5809,19 @@ resolves to the other's value",
     // all minted after the writer's own subexpressions have been converted, so
     // they attribute to the writer rather than to the enclosing binding.
     let _writer_scope = crate::ccl::provenance::converting(w.body.node_id());
+    let read_keys: Vec<_> = w.read_keys.iter().map(runtime_key).collect();
+    let mut driver_seeds = HashMap::new();
+    for (key, seed) in &mut seed_ops {
+        if read_keys.contains(key) {
+            let shared = Arc::new(FanOut::new(seed.clone()));
+            *seed = shared.slot();
+            driver_seeds.insert(key.clone(), shared);
+        }
+    }
+    let driver_seeds = read_keys
+        .iter()
+        .map(|key| driver_seeds[key].slot())
+        .collect();
     let store = InductionStore::new(
         seed_ops,
         parts.write_keys,
@@ -5678,7 +5842,8 @@ resolves to the other's value",
         // No rows above it: the body takes the position alone and the accumulator carries
         // from the store's own seed at the first one.
         None,
-        w.read_keys.iter().map(runtime_key).collect(),
+        driver_seeds,
+        read_keys,
         parts.read_extents,
         item_extent,
         induction_extent.clone(),
@@ -5998,7 +6163,7 @@ fn apply_binop(
     level: CurryLevel,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
     let record_extent = value_extent_at(input.tiling(), level);
-    let out_extent = binop_output_extent(&op);
+    let out_extent = binop_output_extent(op, &field_extent_of(&record_extent, &tuple_field(0))?);
     let fn_value = Value::ComputableFunction(FunctionDef::BinOp(op));
     let fn_extent = Extent::Function {
         domain: Box::new(record_extent),
@@ -6607,7 +6772,11 @@ fn extract_usize_list(expr: &Expr) -> Result<Vec<usize>, ConversionError> {
                     "permute_domain requires literal list arg".into(),
                 ));
             };
-            Ok(*n as usize)
+            n.to_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    ConversionError::Unsupported("permute_domain position is not a `usize`".into())
+                })
         })
         .collect::<Result<Vec<_>, _>>()
 }
@@ -6685,7 +6854,7 @@ mod recomputability_tests {
         let e = TypedExpr::let_bind(
             "a",
             Occurrence::mint(),
-            TypedExpr::lit(Lit::Int(1)),
+            TypedExpr::lit(Lit::int(1)),
             TypedExpr::let_bind(
                 "b",
                 Occurrence::mint(),
@@ -6728,7 +6897,7 @@ mod recomputability_tests {
         let e = TypedExpr::let_bind(
             "a",
             Occurrence::mint(),
-            TypedExpr::lit(Lit::Int(1)),
+            TypedExpr::lit(Lit::int(1)),
             TypedExpr::tuple(vec![inner, outer_use]),
         );
 
@@ -6792,7 +6961,7 @@ mod variant_ctor_tests {
     /// the net-new `VariantCtor` op-conversion arm end-to-end (construct → read).
     #[test]
     fn variant_ctor_op_conversion_reads_back_union() {
-        let payload = typed(TypedExprNode::Lit(Lit::Int(7)), Type::Base(CclBase::Int));
+        let payload = typed(TypedExprNode::Lit(Lit::int(7)), Type::Base(CclBase::Int));
         let vc = typed(
             TypedExprNode::VariantCtor {
                 tag_occurrence: Occurrence::mint(),
@@ -6814,7 +6983,7 @@ mod variant_ctor_tests {
             cv.index_at(0),
             Value::Union {
                 tag: FieldKey::Name("commit".into()),
-                inner: Box::new(Value::Int(7)),
+                inner: Box::new(Value::int(7)),
             }
         );
     }
@@ -6854,7 +7023,7 @@ mod variant_ctor_tests {
     /// that lets a later branch emit a variant-shaped decision through the pipeline.
     #[test]
     fn variant_ctor_survives_channelize_and_lambda_elim() {
-        let payload = typed(TypedExprNode::Lit(Lit::Int(3)), Type::Base(CclBase::Int));
+        let payload = typed(TypedExprNode::Lit(Lit::int(3)), Type::Base(CclBase::Int));
         let vc = typed(
             TypedExprNode::VariantCtor {
                 tag_occurrence: Occurrence::mint(),
@@ -6878,7 +7047,7 @@ mod variant_ctor_tests {
             cv.index_at(0),
             Value::Union {
                 tag: FieldKey::Name("commit".into()),
-                inner: Box::new(Value::Int(3)),
+                inner: Box::new(Value::int(3)),
             }
         );
     }
@@ -7077,13 +7246,13 @@ mod variant_ctor_tests {
         let stream_tile = Tile::data_function(
             Tile::from_uints(vec![0, 1]),
             Box::new(Tile::record(HashMap::from([
-                ("time".into(), Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
+                ("time".into(), Tile::Scalar(ColumnValue::ints(vec![10, 20]))),
                 (
                     "decision".into(),
                     // Both rows carry `commit`, so the arm owns rows 0 and 1.
                     Tile::Union(TagMap::from_arms(vec![(
                         FieldKey::Name("commit".into()),
-                        UnionArm::new(vec![0, 1], Tile::Scalar(ColumnValue::Ints(vec![1, 2]))),
+                        UnionArm::new(vec![0, 1], Tile::Scalar(ColumnValue::ints(vec![1, 2]))),
                     )])),
                 ),
             ]))),
@@ -7118,9 +7287,9 @@ mod variant_ctor_tests {
         // payload (1, 2), so the outer element and the payload co-iterate by key.
         assert_eq!(
             fields["out_t"],
-            Tile::Scalar(ColumnValue::Ints(vec![10, 20]))
+            Tile::Scalar(ColumnValue::ints(vec![10, 20]))
         );
-        assert_eq!(fields["out_w"], Tile::Scalar(ColumnValue::Ints(vec![1, 2])));
+        assert_eq!(fields["out_w"], Tile::Scalar(ColumnValue::ints(vec![1, 2])));
     }
 
     /// **In-lambda `VariantCtor` composes** — the writer-decision shape. A
@@ -7144,7 +7313,7 @@ mod variant_ctor_tests {
             TypedExprNode::BinOp {
                 left: Box::new(typed(TypedExprNode::Var("p".into()), int_ty.clone())),
                 op: BinOpKind::Compare(CompareKind::Equals),
-                right: Box::new(typed(TypedExprNode::Lit(Lit::Int(0)), int_ty.clone())),
+                right: Box::new(typed(TypedExprNode::Lit(Lit::int(0)), int_ty.clone())),
                 obligation: Default::default(),
             },
             Type::Base(CclBase::Bool),
@@ -7153,7 +7322,7 @@ mod variant_ctor_tests {
             TypedExprNode::BinOp {
                 left: Box::new(typed(TypedExprNode::Var("p".into()), int_ty.clone())),
                 op: BinOpKind::Arithmetic(ArithmeticKind::Add),
-                right: Box::new(typed(TypedExprNode::Lit(Lit::Int(1)), int_ty.clone())),
+                right: Box::new(typed(TypedExprNode::Lit(Lit::int(1)), int_ty.clone())),
                 obligation: Default::default(),
             },
             int_ty.clone(),
@@ -7213,7 +7382,7 @@ mod variant_ctor_tests {
         let stream_op: Arc<dyn TileOperator> = Arc::new(FixedStreamOp {
             tile: Tile::data_function(
                 Tile::from_uints(vec![0, 1]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 1]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![0, 1]))),
                 Predicate::True,
                 BitSet::new(),
             ),
@@ -7243,7 +7412,7 @@ mod variant_ctor_tests {
             cv.index_at(0),
             Value::Union {
                 tag: FieldKey::Name("commit".into()),
-                inner: Box::new(Value::Int(1)),
+                inner: Box::new(Value::int(1)),
             }
         );
         assert_eq!(

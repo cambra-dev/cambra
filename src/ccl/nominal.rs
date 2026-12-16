@@ -1,6 +1,6 @@
 //! Nominal types: the declaration a [`Type::Nominal`] names.
 //!
-//! A `type` declaration (`docs/chl-spec.md`, "6.8 Nominal types and methods \[Decided\]")
+//! A `type` declaration (`docs/chl-spec.md`, "6.8 Nominal types and methods")
 //! lowers to one [`NominalDecl`]. Inference relates two applications of it by the variance
 //! of each parameter, and relates it to no other type. A nominal type keeps its name to
 //! operator conversion, and a pass that reads a value's shape reads it as the
@@ -34,6 +34,18 @@ pub const OPTION: &str = "Option";
 /// recognizes `Option` by this path and its name (`docs/chl-spec.md`, "9.16 The std root").
 pub const OPTION_MODULE: [&str; 1] = ["std"];
 
+/// The path of the module that declares [`DEFAULT_REALM`] and the `Realm` trait
+/// (`stdlib/src/std/txn.cambra`).
+pub const REALM_MODULE: [&str; 2] = ["std", "txn"];
+
+/// The name of the compiler-supplied type of a reference to a cell ([`NominalDecl::reference`]).
+pub const REF: &str = "Ref";
+
+/// The name `std::txn` gives the realm that a cell, a `with begin():` block and a `Transaction`
+/// requirement are in when they name none (`docs/chl-spec.md`, "Named realms"). The compiler
+/// recognizes it by [`REALM_MODULE`] and this name, as it recognizes [`OPTION`].
+pub const DEFAULT_REALM: &str = "Default";
+
 /// The names of the two types bounding the variables that stand for clauses: every effect is
 /// below `Effect`, and every requirement below `Context` (`docs/chl-spec.md`, "6.9 Capabilities").
 pub const EFFECT: &str = "Effect";
@@ -54,6 +66,27 @@ fn clause_bound_declaration(vars: &mut dyn Vars, name: &str) -> Rc<NominalDecl> 
         false,
     );
     decl.define_in(vars, Vec::new())
+        .expect("a declaration with no constructor names no parameter");
+    decl
+}
+
+/// A declaration with the identity of `std::txn`'s default realm, for a test that builds IR
+/// without lowering `std::txn`. Declarations are equal by identity, so it equals the one
+/// `std::txn` declares.
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn default_realm_for_tests() -> Rc<NominalDecl> {
+    let decl = NominalDecl::declared_in(
+        REALM_MODULE
+            .iter()
+            .copied()
+            .map(SmolStr::new_static)
+            .collect(),
+        DEFAULT_REALM.into(),
+        Vec::new(),
+        Span::new(chl_parser::FileId::ROOT, 0, 0),
+        false,
+    );
+    decl.define_in(&mut Closed::default(), Vec::new())
         .expect("a declaration with no constructor names no parameter");
     decl
 }
@@ -356,7 +389,11 @@ pub struct NominalDecl {
     /// for a family parameter. A constructor's parameter types name them;
     /// [`NominalDecl::instantiate`] replaces them with an application's arguments, a family
     /// parameter's argument a [`Type::Family`].
-    pub params: Vec<Rc<TypeParam>>,
+    declared_params: Vec<Rc<TypeParam>>,
+    /// The complete parameter list, including anonymous parameters introduced by
+    /// omitted arguments in constructor types. Settled in dependency order before
+    /// defining the constructors. Until then the declared prefix is available.
+    params: Rc<OnceCell<Vec<Rc<TypeParam>>>>,
     /// The declaration's name, for diagnostics naming it.
     pub span: Span,
     /// Whether the declaration is the single-constructor form `type N = R`, the one form
@@ -364,12 +401,13 @@ pub struct NominalDecl {
     pub declares_extract: bool,
     /// Shared with every instance of the declaration ([`NominalDecl::substituted`]).
     body: Rc<OnceCell<NominalBody>>,
-    /// One per type parameter: the index types of a family parameter, `K` in `V: K => Type`,
+    /// One per declared type parameter: the index types of a family parameter, `K` in `V: K => Type`,
     /// one per term it is applied to, and none for any other (`src/ccl/design/
     /// nominal-types.md`, "Family parameters"). They name the parameters that are not
     /// families. Set once the module's aliases are declared, before any constructor lowers,
     /// since a constructor's type may apply another declaration of the module. Shared with
-    /// every instance.
+    /// every instance. Anonymous parameters introduced by constructor types are
+    /// ordinary parameters with no family indices.
     family_domains: Rc<OnceCell<Vec<Vec<Type>>>>,
     /// The type parameters of the declaring module that the type reaches, through its
     /// constructors and its associated functions, set once that module has lowered. With
@@ -398,6 +436,8 @@ pub struct NominalDecl {
     /// its values, and reaches neither `new` nor `extract` (`docs/chl-spec.md`, "9.5
     /// Visibility").
     pub is_abstract: bool,
+    /// Whether the compiler supplies the declaration as `Ref` ([`NominalDecl::reference`]).
+    is_reference: bool,
 }
 
 /// A declaration's `requires` clause (`docs/chl-spec.md`, "Declaring a nominal type"): its type
@@ -430,6 +470,18 @@ pub struct NominalBody {
     runtime_orders: HashMap<SmolStr, std::sync::Arc<crate::interpreter::ValueOrder>>,
 }
 
+/// Each constructor's payload order as run time compares it ([`runtime_order`]), by name.
+fn runtime_orders(
+    ctors: &[NominalCtor],
+) -> HashMap<SmolStr, std::sync::Arc<crate::interpreter::ValueOrder>> {
+    ctors
+        .iter()
+        .map(|c| {
+            let order = runtime_order(&c.payload_order());
+            (c.name.clone(), std::sync::Arc::new(order))
+        })
+        .collect()
+}
 /// One constructor of a [`NominalDecl`].
 #[derive(Debug)]
 pub struct NominalCtor {
@@ -658,7 +710,8 @@ impl NominalDecl {
         Rc::new(NominalDecl {
             module,
             name,
-            params,
+            declared_params: params,
+            params: Rc::new(OnceCell::new()),
             span,
             declares_extract,
             body: Rc::new(OnceCell::new()),
@@ -670,7 +723,97 @@ impl NominalDecl {
             requirements: Rc::new(OnceCell::new()),
             prelude_shadowed: false,
             is_abstract: false,
+            is_reference: false,
         })
+    }
+
+    /// The compiler-supplied `Ref(V, R)`, the type of a reference to a cell holding a `V` in the
+    /// realm `R` (`docs/chl-spec.md`, "References to root cells"). An anonymous third parameter
+    /// is its address type: a variant with one tag per allocation site the reference may name.
+    /// Its one constructor, `address`, holds the address, and only the compiler builds it.
+    ///
+    /// No module declares it, so no constructor's parameter type reads its content and realm,
+    /// and its variances are stated, as a builtin's are (`docs/chl-spec.md`, "Collection
+    /// operations"): invariant in `V` and `R`, and covariant in the address, so that a join of
+    /// two references unions their sites.
+    pub fn reference() -> Rc<NominalDecl> {
+        let content = TypeParam::declared("V");
+        let realm = TypeParam::declared("R");
+        let address = TypeParam::anonymous("A");
+        let span = Span::new(chl_parser::FileId::ROOT, 0, 0);
+        let params = vec![content, realm, Rc::clone(&address)];
+        let ctor =
+            NominalCtor::unwritten("address".into(), span, vec![(None, Type::Param(address))]);
+        Rc::new(NominalDecl {
+            module: Vec::new(),
+            name: REF.into(),
+            declared_params: params.clone(),
+            params: Rc::new(OnceCell::from(params)),
+            span,
+            declares_extract: false,
+            body: Rc::new(OnceCell::from(NominalBody {
+                runtime_orders: runtime_orders(std::slice::from_ref(&ctor)),
+                ctors: vec![ctor],
+                variances: vec![
+                    Variance::Invariant,
+                    Variance::Invariant,
+                    Variance::Covariant,
+                ],
+            })),
+            family_domains: Rc::new(OnceCell::from(vec![Vec::new(); 3])),
+            implicit: Rc::new(OnceCell::from(Vec::new())),
+            implicit_args: None,
+            implicit_consts: Rc::new(OnceCell::from(Vec::new())),
+            const_args: None,
+            requirements: Rc::new(OnceCell::from(DeclRequirements::default())),
+            prelude_shadowed: false,
+            is_abstract: true,
+            is_reference: true,
+        })
+    }
+
+    /// Parameters written by the declaration, before elaborating its constructors.
+    pub fn declared_params(&self) -> &[Rc<TypeParam>] {
+        &self.declared_params
+    }
+
+    /// The written parameters: the declared parameters before the first anonymous one, which
+    /// every application writes. They are all declared, so this is ready before the
+    /// declaration's parameters settle.
+    pub fn written_params(&self) -> &[Rc<TypeParam>] {
+        let count = self
+            .declared_params
+            .iter()
+            .take_while(|p| !p.anonymous)
+            .count();
+        &self.declared_params[..count]
+    }
+
+    /// All parameters of the declaration, including the anonymous ones its constructors'
+    /// omitted arguments introduce ([`Self::set_anonymous_params`]).
+    ///
+    /// # Panics
+    ///
+    /// Before the parameters settle, which is no later than the declaration's definition
+    /// ([`Self::define_in`]). A reader that runs earlier reads [`Self::declared_params`].
+    pub fn params(&self) -> &[Rc<TypeParam>] {
+        self.params.get().unwrap_or_else(|| {
+            panic!(
+                "the parameters of `{}` are read before they settle; an early reader takes \
+                 its declared parameters",
+                self.name
+            )
+        })
+    }
+
+    pub(crate) fn set_anonymous_params(&self, anonymous: Vec<Rc<TypeParam>>) {
+        assert!(anonymous.iter().all(|p| p.anonymous && p.arity == 0));
+        let mut params = self.declared_params.clone();
+        params.extend(anonymous);
+        assert!(
+            self.params.set(params).is_ok(),
+            "type parameters settled twice"
+        );
     }
 
     /// Record the declaring module's type parameters the type reaches ([`Self::implicit`]).
@@ -821,7 +964,8 @@ impl NominalDecl {
         NominalDecl {
             module: self.module.clone(),
             name: self.name.clone(),
-            params: self.params.clone(),
+            declared_params: self.declared_params.clone(),
+            params: Rc::clone(&self.params),
             span: self.span,
             declares_extract: self.declares_extract,
             body: Rc::clone(&self.body),
@@ -833,6 +977,7 @@ impl NominalDecl {
             requirements: Rc::clone(&self.requirements),
             prelude_shadowed: self.prelude_shadowed,
             is_abstract: self.is_abstract,
+            is_reference: self.is_reference,
         }
     }
 
@@ -865,7 +1010,7 @@ impl NominalDecl {
         mint: &mut dyn FnMut(Name, Type) -> crate::ccl::Expr,
     ) -> Type {
         let args = self
-            .params
+            .params()
             .iter()
             .enumerate()
             .map(|(i, p)| {
@@ -891,9 +1036,10 @@ impl NominalDecl {
         Type::Nominal(Rc::clone(self), args)
     }
 
-    /// Whether any parameter is a family parameter.
+    /// Whether any parameter is a family parameter. Only a declared parameter is one: an
+    /// anonymous parameter takes no index.
     pub fn has_family_params(&self) -> bool {
-        self.params.iter().any(|p| p.arity > 0)
+        self.declared_params.iter().any(|p| p.arity > 0)
     }
 
     /// Set the index types of each family parameter ([`Self::family_domains`]).
@@ -904,9 +1050,9 @@ impl NominalDecl {
     /// parameter one index type per term it is applied to.
     pub fn set_family_domains(&self, domains: Vec<Vec<Type>>) {
         assert!(
-            self.params.len() == domains.len()
+            self.declared_params.len() == domains.len()
                 && self
-                    .params
+                    .declared_params
                     .iter()
                     .zip(&domains)
                     .all(|(p, d)| p.arity == d.len()),
@@ -924,9 +1070,10 @@ impl NominalDecl {
     /// they read at the parameters that are not families. An argument at a family position is
     /// not read.
     pub fn family_domains_at(&self, i: usize, args: &[Type]) -> Vec<Type> {
+        // An index type names declared parameters only.
         fn go(ty: &Type, decl: &NominalDecl, args: &[Type]) -> Type {
             if let Type::Param(p) = ty
-                && let Some(j) = decl.params.iter().position(|q| q.id == p.id)
+                && let Some(j) = decl.declared_params.iter().position(|q| q.id == p.id)
             {
                 return args[j].clone();
             }
@@ -947,13 +1094,22 @@ impl NominalDecl {
     /// On a family parameter read before [`Self::set_family_domains`]: lowering sets them
     /// before it lowers any type.
     pub fn family_domains(&self, i: usize) -> &[Type] {
-        if self.params[i].arity == 0 {
+        let Some(param) = self.declared_params.get(i) else {
+            // A parameter past the declared ones is anonymous, and no family.
+            assert!(
+                i < self.params().len(),
+                "`{}` has no parameter {i}",
+                self.name
+            );
+            return &[];
+        };
+        if param.arity == 0 {
             return &[];
         }
         &self.family_domains.get().unwrap_or_else(|| {
             panic!(
                 "`{}`'s family parameter `{}` read before its domains were set",
-                self.name, self.params[i].spelling
+                self.name, param.spelling
             )
         })[i]
     }
@@ -975,6 +1131,8 @@ impl NominalDecl {
         vars: &mut dyn Vars,
         ctors: Vec<NominalCtor>,
     ) -> Result<(), Rc<TypeParam>> {
+        // A definer that introduced no anonymous parameter settles the declared ones.
+        self.params.get_or_init(|| self.declared_params.clone());
         let mut seen: HashMap<TypeParamId, Variance> = HashMap::new();
         for ctor in &ctors {
             for (_, ty) in &ctor.params {
@@ -984,17 +1142,11 @@ impl NominalDecl {
             }
         }
         let variances = self
-            .params
+            .params()
             .iter()
             .map(|p| seen.get(&p.id).copied().ok_or_else(|| p.clone()))
             .collect::<Result<Vec<_>, _>>()?;
-        let runtime_orders = ctors
-            .iter()
-            .map(|c| {
-                let order = runtime_order(&c.payload_order());
-                (c.name.clone(), std::sync::Arc::new(order))
-            })
-            .collect();
+        let runtime_orders = runtime_orders(&ctors);
         let defined = self.body.set(NominalBody {
             ctors,
             variances,
@@ -1081,6 +1233,16 @@ impl NominalDecl {
         self.name == OPTION && self.module.iter().map(SmolStr::as_str).eq(OPTION_MODULE)
     }
 
+    /// Whether the declaration is `std::txn`'s default realm ([`DEFAULT_REALM`]).
+    pub fn is_default_realm(&self) -> bool {
+        self.name == DEFAULT_REALM && self.module.iter().map(SmolStr::as_str).eq(REALM_MODULE)
+    }
+
+    /// Whether the declaration is the compiler-supplied `Ref` ([`Self::reference`]).
+    pub(crate) fn is_reference(&self) -> bool {
+        self.is_reference
+    }
+
     /// The tag a value built by the constructor `ctor` carries once nominal types erase.
     /// Construction, patterns and erasure all build it here, so they agree. A declared
     /// type's tag carries the order its constructor's payload compares in ([`Label::ctor_tag`]);
@@ -1130,13 +1292,13 @@ impl NominalDecl {
     pub fn instantiate(&self, vars: &mut dyn Vars, ty: &Type, args: &[Type]) -> Type {
         assert_eq!(
             args.len(),
-            self.params.len(),
+            self.params().len(),
             "`{}` applied to the wrong number of arguments",
             self.name
         );
         let implicit_args = self.implicit_args();
         let map: HashMap<TypeParamId, (&Type, &Type)> = self
-            .params
+            .params()
             .iter()
             .map(|p| p.id)
             .zip(args.iter().map(sides))
@@ -1620,7 +1782,7 @@ mod tests {
             let record = Expr::new(TypedExprNode::Record(vec![RecordEntry::new(
                 label,
                 Occurrence::mint(),
-                Expr::lit(Lit::Int(1)),
+                Expr::lit(Lit::int(1)),
             )]));
             let predicate = Expr::binop(
                 Expr::var(Name::elem()),
@@ -1662,7 +1824,7 @@ mod tests {
             let predicate = Expr::binop(
                 Expr::var(Name::elem()),
                 BinOpKind::Compare(CompareKind::Greater),
-                Expr::lit(Lit::Int(0)),
+                Expr::lit(Lit::int(0)),
             );
             Type::refined_one(int(), Refinement::born(Rc::new(predicate)))
         };

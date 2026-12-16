@@ -24,22 +24,22 @@ const COUNTER: &str = indoc! {"
     pub def item(p):
         (price=p, cost=1)
     pub Small = {Int where _ < limit}
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// A module whose run folds a loop into an induction variable and publishes the
-/// result. Its transactional variable makes it a run.
+/// result. Its root cell makes it a run.
 const SUMMER: &str = indoc! {"
     total := 0
     for x in [1, 2, 3]:
         total += x
     pub sum = total
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// A module whose run commits a transaction on its own variable.
 const BANK: &str = indoc! {"
-    pool: Mut(Int, Txn) := 100
+    pool: Cell(Int) := 100
     with begin():
         pool := pool - 10
     pub left = await_final(pool)
@@ -110,7 +110,7 @@ fn observe(program: &LoadedProgram, sinks: &[&str]) -> Vec<String> {
 fn a_run_reaches_its_modules_public_members(#[case] root: &str, #[case] expected: i64) {
     check_program_scalar(
         &program(root, &[("counter", COUNTER)]),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -132,7 +132,7 @@ fn two_runs_of_a_module_have_their_own_state(
         run {module} as b
         {read}
     "};
-    check_program_scalar(&program(&root, &[(module, text)]), Value::Int(expected));
+    check_program_scalar(&program(&root, &[(module, text)]), Value::int(expected));
 }
 
 /// Two runs of a module whose code holds refinements each hold their own copy of them: a
@@ -143,14 +143,14 @@ fn two_runs_of_a_module_have_their_own_state(
     indoc! {"
         pub def f(x: {Int where _ > 0}) => Int:
             x
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
     "},
     "a::f(1) + b::f(2)"
 )]
 #[case::constructor(
     indoc! {"
         pub type P = {Int where _ > 0}
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
     "},
     "a::P::new(1).extract() + b::P::new(2).extract()"
 )]
@@ -161,7 +161,7 @@ fn two_runs_of_a_module_hold_their_own_refinements(#[case] text: &str, #[case] r
         run refined as b
         {read}
     "};
-    check_program_scalar(&program(&root, &[("refined", text)]), Value::Int(3));
+    check_program_scalar(&program(&root, &[("refined", text)]), Value::int(3));
 }
 
 /// Each run's sinks are its own, named by its run path.
@@ -199,9 +199,9 @@ fn two_runs_of_a_module_each_read_all_of_its_source() {
         .write()
         .unwrap_or_else(PoisonError::into_inner)
         .add_data(&[
-            (Value::UInt(0), Value::Int(1)),
-            (Value::UInt(1), Value::Int(2)),
-            (Value::UInt(2), Value::Int(3)),
+            (Value::UInt(0), Value::int(1)),
+            (Value::UInt(1), Value::int(2)),
+            (Value::UInt(2), Value::int(3)),
         ]);
     source
         .write()
@@ -219,7 +219,7 @@ fn two_runs_of_a_module_each_read_all_of_its_source() {
     let (_, result) = run_program_with_ctx(&mut ctx, &program);
     assert_eq!(
         scalar_tile_to_column_value(result).as_single().unwrap(),
-        Value::Int(66)
+        Value::int(66)
     );
 }
 
@@ -244,7 +244,7 @@ fn a_run_runs_its_own_runs() {
                 ),
             ],
         ),
-        Value::Int(7),
+        Value::int(7),
     );
     let program = program(
         "run twice as t\n",
@@ -584,7 +584,7 @@ const STEPPER: &str = indoc! {"
     param base: Int
     param step: Int = 1
     pub total = base + step
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
 "};
 
 /// A run's parameters take its arguments, and a parameter without one takes
@@ -634,7 +634,7 @@ fn a_runs_parameters_take_its_arguments(#[case] root: &str, #[case] expected: i6
     "};
     check_program_scalar(
         &program(root, &[("stepper", STEPPER), ("relay", relay)]),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -665,7 +665,7 @@ fn a_runs_parameters_take_its_arguments(#[case] root: &str, #[case] expected: i6
     &[("bump", indoc! {"
         param k: _
         pub v = k + 1
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
     "})],
     4
 )]
@@ -675,7 +675,7 @@ fn a_parameter_without_an_argument_takes_its_default(
     #[case] modules: &[(&str, &str)],
     #[case] expected: i64,
 ) {
-    check_program_scalar(&program(root, modules), Value::Int(expected));
+    check_program_scalar(&program(root, modules), Value::int(expected));
 }
 
 #[rstest]
@@ -830,7 +830,7 @@ fn a_parameter_takes_a_polymorphic_function() {
             "},
             &[("poly", POLY)],
         ),
-        Value::Int(1),
+        Value::int(1),
     );
 }
 
@@ -857,7 +857,7 @@ fn a_module_feeds_a_runs_feed(#[case] root: &str, #[case] expected: i64) {
             _events << value
         pub total = sum([e for e in events])
     "};
-    check_program_scalar(&program(root, &[("audit", audit)]), Value::Int(expected));
+    check_program_scalar(&program(root, &[("audit", audit)]), Value::int(expected));
 }
 
 /// A module whose top level requires and causes nothing is imported, so running it with
@@ -916,7 +916,7 @@ fn a_run_given_a_run_is_run() {
                     "store",
                     indoc! {"
                         pub v = 3
-                        visits: Mut(Int, Txn) := 0
+                        visits: Cell(Int) := 0
                     "},
                 ),
                 (
@@ -928,7 +928,7 @@ fn a_run_given_a_run_is_run() {
                 ),
             ],
         ),
-        Value::Int(4),
+        Value::int(4),
     );
 }
 
@@ -953,7 +953,7 @@ fn module_parameters_borrow_feeds_explicitly() {
     "#},
             )],
         ),
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -976,8 +976,31 @@ fn a_module_borrow_keeps_mutable_reads_at_their_source_positions() {
     "#},
             )],
         ),
-        Value::Int(12),
+        Value::int(12),
     );
+}
+
+#[test]
+fn a_run_cannot_borrow_a_cells_content() {
+    let errors = compile_errors(&program(
+        indoc! {r#"
+            counter: Cell(Int) := 0
+            run accumulator(counter=&counter)
+            await_final(counter)
+        "#},
+        &[(
+            "accumulator",
+            indoc! {r#"
+                param counter: Mut(Int)
+                counter += 1
+            "#},
+        )],
+    ));
+    assert!(
+        errors.contains("a cell's content is lent only to a call inside a transaction"),
+        "{errors}"
+    );
+    assert_eq!(report_count(&errors), 1, "{errors}");
 }
 
 #[rstest]
@@ -1023,43 +1046,43 @@ fn a_module_borrow_cannot_escape_in_an_exported_mutable_writer() {
     assert_refused(
         &program(
             indoc! {r#"
-        counter: Mut(Int, Txn) := 0
+        counter: Mut(Int) := 0
         run holder(state=&counter) as h
         0
     "#},
             &[(
                 "holder",
                 indoc! {r#"
-        param state: Mut(Int, Txn)
+        param state: Mut(Int)
         pub def deposit(value):
             state += value
     "#},
             )],
         ),
-        "`deposit` is public and its type has `WriteTxn(state)`",
+        "a function writes the mutable variable `state` it captures",
     );
 }
 
 #[test]
-fn a_module_borrows_transactional_state_for_its_run() {
+fn a_module_receives_a_cell_reference() {
     check_program_scalar(
         &program(
             indoc! {r#"
-        counter: Mut(Int, Txn) := 0
-        run accumulator(counter=&counter)
+        counter: Cell(Int) := 0
+        run accumulator(counter=ref(counter))
         await_final(counter)
     "#},
             &[(
                 "accumulator",
                 indoc! {r#"
-        param counter: Mut(Int, Txn)
+        param counter: Ref(Int)
         for value in [1, 2, 3]:
             with begin():
-                counter += value
+                *counter += value
     "#},
             )],
         ),
-        Value::Int(6),
+        Value::int(6),
     );
 }
 

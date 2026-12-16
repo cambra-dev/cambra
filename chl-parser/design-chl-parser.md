@@ -61,6 +61,10 @@ nest. Tests include `block_right_hand_side_opens_a_level_of_its_own`,
 `the_chain_column_is_fixed_by_its_first_line` and
 `a_match_right_hand_side_closes_its_level_unpinned`.
 
+An integer token holds the exact value in the same `Int` type used by CCL and the runtime
+(`chl-int/src/lib.rs`). A value that fits in `i64` is stored inline. Tokenization, the AST
+and lowering share the heap value for a larger literal.
+
 A string literal ends at its closing quote on the same line. A backtick is immediately followed
 by an identifier. `raw_tokens` runs Logos and these two checks once for both `tokenize` and
 `highlight`.
@@ -100,6 +104,13 @@ Binary-operator productions follow
 Most levels build from the next tighter level. Exponentiation and unary minus share a recursive
 production because `**` binds more tightly than unary minus on its left and less tightly on
 its right.
+A dereference is the base of that production. Its operand is a postfix expression or another
+dereference, and a `**` token that opens one is read as two dereferences, since no base precedes it.
+
+The postfix grammar expands `r->f` into a dereference of `r` followed by a field projection.
+A borrow marker on the receiver follows the dereference, so `&r->f` lends the field of the
+referenced cell. The lambda parameter annotation uses the same precedence levels with the
+outer arrow projection excluded. Bracket-enclosed expressions still accept arrow projections.
 
 Bracket-enclosed expression positions use `bracketed_expr`, the choice between a one-line
 `match` and an ordinary expression. The closing delimiter bounds the arm list; ordinary
@@ -243,13 +254,10 @@ The kind says which construct recognizes the call:
 | `Function` | a call in expression position | `lower_call` |
 | `TransactionMarker` | the context of `with begin():` | `validate_begin_context` |
 | `SinkDeclaration` | the right-hand side of an assignment that declares a sink | `sink_declaration` |
-| `Source` | a call to a registered data source | `LoweringContext::sources` |
 | `Qualifier` | the instance before `::`, `summon(T)::f` | the parser; `lower_call` refuses a call alone |
 
-A source resolves by its registration, not by the table, so a host can register a source the table
-does not list. The table lists the sources every `GlobalContext` registers, and
-`default_sources_are_the_listed_sources` in `src/ccl/context.rs` holds the two sets equal. Lowering
-does not check a source call's argument count against the table.
+A host-registered source resolves by its registered call name, not by the table. Std sources
+are supplied for `@Builtin` data declarations in their modules.
 
 `test_sink` is listed unconditionally. Lowering recognizes it only under `cfg(test)`, and the
 interpreter recognizes it always. Gating the row would need a
@@ -258,12 +266,13 @@ feature on this crate that only one of its consumers enables.
 ### Rows that differ from the spec
 
 [chl-spec.md, "7. Built-in functions and sources"](../docs/chl-spec.md#7-built-in-functions-and-sources)
-is the specification for most rows. Six rows are specified in other sections:
+is the specification for most rows. These rows are specified in other sections.
 
 - `set`, `map`, and `empty_map` in
   [chl-spec.md, "3.11 List, tuple, record literals"](../docs/chl-spec.md#311-list-tuple-record-literals).
 - `begin` and `await_final` in
   [chl-spec.md, "8. Mutability, transactions, and feeds"](../docs/chl-spec.md#8-mutability-transactions-and-feeds).
+- `ref` in [chl-spec.md, "References to root cells"](../docs/chl-spec.md#references-to-root-cells).
 - `summon` in [chl-spec.md, "Summoning an instance"](../docs/chl-spec.md#summoning-an-instance).
 
 These rows and the spec disagree:
@@ -536,7 +545,7 @@ as `def f(x:)`, so the parser meets the line's end where a `:` or `=>` belongs. 
 inside a bracket a zero-width closer closes, on a line after the bracket's: the lexer kept that
 line inside the bracket by indentation alone ([Later: parser-driven recovery for unclosed
 brackets](#later-parser-driven-recovery-for-unclosed-brackets)). An error inside the bracket on its
-own line is kept, since the line the bracket opens on is the source's, `f(1 +* 2` included.
+own line is kept, since the line the bracket opens on is the source's, `f(1 +// 2` included.
 
 The dropped error can be a second mistake at the same place. In `x = f(a if`, the parser expects
 an expression at the zero-width `)`, and only the `UnclosedBracket` is reported.
@@ -608,7 +617,7 @@ if both outputs are empty, it synthesizes a parse error at `0..0`.
 
 `run_frontend` in `src/ccl/context.rs` accumulates parse errors before examining the AST.
 If no module is available, it returns those errors. An empty module gets an empty-program
-diagnostic. Otherwise it invokes `lower_stmts` even when parsing reported errors, lexical errors
+diagnostic. Otherwise it invokes `lower_program` even when parsing reported errors, lexical errors
 included, allowing independent lowering errors to appear in the same response. Lowering sees the
 token stream [Lexer recovery](#lexer-recovery) leaves, so a call the lexer closed with a
 zero-width closer lowers as an ordinary call.
@@ -656,8 +665,13 @@ Five mechanisms construct that information:
    found/expected text in both single-line and source-context rendering.
 5. `rich_to_info` gives a failure at a `->` that the expected set lacks the custom message
    `STRAY_ARROW`. That message names `=>` for function and return types, and `(k, v)` or `k: v`
-   for pairs. `->` ends a lambda's binders and has no other use. The grammar has no production
-   for a misplaced arrow, so expected sets never list `->` outside a lambda.
+   for pairs. `->` ends a lambda's binders and reads a field through a reference, `r->f`. The
+   grammar has no production for a misplaced arrow, so expected sets list `->` only where one of
+   those two fits. Two arrows parse as field reads and still take the message. One follows a
+   literal, `[1 -> 10]`, which is no reference; a `validate` on the postfix level emits it. The
+   other sits in a `for` statement's or a comprehension's target, which binds names;
+   `loop_target` returns it in place of "invalid … target". A dereference built for `r->f` spans
+   the arrow, so it ends after its operand, and `arrow_after` finds the arrow that way.
 
 The labeled productions include atoms and the outer expression choice (`expression`),
 attribute/lambda names (`identifier`), function and parameter names, the block opener

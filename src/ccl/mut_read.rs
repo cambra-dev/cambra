@@ -90,8 +90,8 @@
 //!
 //! # Positions this pass does not rewrite
 //!
-//! A borrow's operand and `await_final`'s operand retain their place identity. Ordinary call
-//! arguments read values, including a mutable collection used as a function.
+//! A borrow's root and `await_final`'s operand retain their place identity. Place indices and
+//! ordinary arguments read values, including a mutable collection used as a function.
 //!
 //! **A refined cast's value.** A cast target that refines its domain holds a
 //! copy of the term being cast, and inference dedups the two by structural
@@ -136,7 +136,10 @@
 //! starts fresh, so a read in a `with begin():` body stays inside the
 //! transaction that performs it.
 
+pub(crate) mod selections;
+
 use crate::ccl::Occurrence;
+use crate::ccl::place::{Place, PlaceRoot};
 use std::collections::{HashMap, HashSet};
 
 use crate::ccl::Duplicate;
@@ -144,7 +147,7 @@ use crate::ccl::{
     BindingTransparency, Branch, Expr, Name, Type, TypedBinding, TypedExprNode,
     ccl_utils::{free_names_in_value, spelled_in_a_type},
     lambda_elim::substitute,
-    mut_scope::{Muts, is_mut_var, under_params, with},
+    mut_scope::{Muts, is_mut_var, under_params, with_storage},
     provenance::{self, Nature},
     subst::Subst,
     symbolic::symbolic,
@@ -288,6 +291,7 @@ fn spine(expr: Expr, muts: &Muts, open: &mut Open) -> Expr {
             // The introduction is a spine statement like any other, and its body
             // continues the same block — with one more mutable variable in scope.
             TypedExprNode::MutDecl {
+                storage,
                 binding,
                 init,
                 body,
@@ -295,11 +299,12 @@ fn spine(expr: Expr, muts: &Muts, open: &mut Open) -> Expr {
                 let mut minted = Minted::new();
                 let init = operand(*init, muts, open, &mut minted);
                 close_written(&init, muts, open);
-                let inner = with(muts, &binding);
+                let inner = with_storage(muts, &binding, storage);
                 let body = spine(*body, &inner, open);
                 wrap(
                     minted,
                     rebuild(TypedExprNode::MutDecl {
+                        storage,
                         binding,
                         init: Box::new(init),
                         body: Box::new(body),
@@ -347,7 +352,6 @@ fn place_operand(expr: Expr, muts: &Muts, open: &mut Open, minted: &mut Minted) 
 fn operand(mut expr: Expr, muts: &Muts, open: &mut Open, minted: &mut Minted) -> Expr {
     crate::util::ensure_sufficient_stack(|| {
         match &mut expr.node {
-            TypedExprNode::Borrow(_) => expr,
             // The read. The node keeps its identity: it is the same reference,
             // resolved to a name that denotes the value rather than the variable.
             TypedExprNode::Var(name) if muts.contains(name) => {
@@ -361,8 +365,8 @@ fn operand(mut expr: Expr, muts: &Muts, open: &mut Open, minted: &mut Minted) ->
             TypedExprNode::Apply { function, argument } => {
                 **function = place_operand(std::mem::take(function), muts, open, minted);
                 if !matches!(
-                    function.node,
-                    TypedExprNode::Builtin(crate::ccl::Builtin::AwaitFinal)
+                    &function.node,
+                    TypedExprNode::Builtin(op) if op.takes_cell_name()
                 ) {
                     **argument = operand(std::mem::take(argument), muts, open, minted);
                 }
@@ -528,19 +532,22 @@ fn loop_body(body: Expr, muts: &Muts, open: &mut Open, minted: &mut Minted) -> E
 /// target, and a place a call borrows (module docs, "What ends a segment"). The walk reaches
 /// every child, nested blocks included.
 fn writes(expr: &Expr, muts: &Muts, out: &mut HashSet<Name>) {
-    if crate::ccl::mut_scope::may_call_writer(expr) {
+    if crate::ccl::mut_scope::may_write_captured(expr) {
         out.extend(muts.captured_writers().cloned());
     }
     match &expr.node {
-        TypedExprNode::MutWrite { name, .. } => {
+        TypedExprNode::MutWrite {
+            place:
+                Place {
+                    root: PlaceRoot::Binding(name),
+                    ..
+                },
+            ..
+        } => {
             out.insert(name.clone());
         }
-        TypedExprNode::Borrow(place) => {
-            if let TypedExprNode::Var(name) = &place.node
-                && muts.contains(name)
-            {
-                out.insert(name.clone());
-            }
+        TypedExprNode::Borrow(place) if place.binding().is_some_and(|name| muts.contains(name)) => {
+            out.insert(place.binding_name().clone());
         }
         _ => {}
     }
@@ -562,11 +569,23 @@ fn writes(expr: &Expr, muts: &Muts, out: &mut HashSet<Name>) {
 /// = x ^+ 0` gets two binders, and `a == b` is not provable. Conservative, not
 /// wrong: the sub-block's own statements may write.
 fn close_written(stmt: &Expr, muts: &Muts, open: &mut Open) {
-    if crate::ccl::mut_scope::may_call_writer(stmt) {
+    if crate::ccl::mut_scope::may_write_captured(stmt) {
         open.retain(|name, _| !muts.can_be_written_by_capture(name));
     }
     match &stmt.node {
-        TypedExprNode::Var(name) | TypedExprNode::MutWrite { name, .. } => {
+        TypedExprNode::Var(name)
+        | TypedExprNode::Borrow(Place {
+            root: PlaceRoot::Binding(name),
+            ..
+        })
+        | TypedExprNode::MutWrite {
+            place:
+                Place {
+                    root: PlaceRoot::Binding(name),
+                    ..
+                },
+            ..
+        } => {
             open.remove(name);
         }
         _ => {}
@@ -632,12 +651,13 @@ fn respell(expr: &Expr, muts: &Muts, out: &mut Subst) {
             // own sub-tree: a declaration over its body, a borrowed
             // parameter over the lambda's.
             TypedExprNode::MutDecl {
+                storage,
                 binding,
                 init,
                 body,
             } => {
                 respell(init, muts, out);
-                respell(body, &with(muts, binding), out);
+                respell(body, &with_storage(muts, binding, *storage), out);
                 return;
             }
             TypedExprNode::Lambda { params, body } => {
@@ -1131,13 +1151,13 @@ mod tests {
             name.clone(),
             Occurrence::mint(),
             Type::mutable(Type::Hole, Type::Base(BaseType::Int)),
-            Expr::lit(Lit::Int(0)),
+            Expr::lit(Lit::int(0)),
             body,
         )
     }
 
     fn lit(n: i64) -> Expr {
-        Expr::lit(Lit::Int(n))
+        Expr::lit(Lit::int(n))
     }
 
     /// `x := x + 1; x := x + 2; unit` — a write between two reads.

@@ -12,9 +12,9 @@ use std::rc::Rc;
 use crate::ccl::feed_nest::FeedValue;
 use crate::ccl::subst::Subst;
 use crate::ccl::{
-    BaseType, BinOpKind, BindingTransparency, Branch, Builtin, Expr, F_WRITES, FieldKey, HeldTerm,
-    Lit, LogicKind, Name, PredicateId, ProjKey, Refinement, RefinementSet, Type, TypedBinding,
-    TypedExprNode, UnaryOpKind, V_FIRED, V_IDLE,
+    BaseType, BinOpKind, BindingTransparency, Branch, Builtin, Expr, F_ENTRY_ACCESSES, F_WRITES,
+    FieldKey, HeldTerm, Lit, LogicKind, Name, PredicateId, ProjKey, Refinement, RefinementSet,
+    Type, TypedBinding, TypedExprNode, UnaryOpKind, V_FIRED, V_IDLE,
 };
 use crate::ccl::{Duplicate, Ids};
 
@@ -207,6 +207,7 @@ pub(crate) fn tag_test(scrut: &Expr, tag: Label) -> Expr {
 pub(crate) fn writer_decision(
     writes: &[(Label, Expr, Expr, Type)],
     feeds: &[(Label, FeedValue, Expr)],
+    entry_accesses: Option<Expr>,
 ) -> Expr {
     let written: Vec<(Label, Expr)> = writes
         .iter()
@@ -239,8 +240,17 @@ pub(crate) fn writer_decision(
         Expr::new(TypedExprNode::Record(RecordEntry::minted(fields))).with_ty(ty)
     };
     let mut fields = vec![(F_WRITES, record(written))];
+    if let Some(entries) = entry_accesses {
+        fields.push((F_ENTRY_ACCESSES, entries));
+    }
     fields.extend(fed);
     record(fields)
+}
+
+/// Whether `label` names a tap of a [`writer_decision`]: any field but the two it builds from
+/// the writer's own operands, `writes` and `entry_accesses`.
+pub(crate) fn is_decision_tap(label: &Label) -> bool {
+    label != F_WRITES && label != F_ENTRY_ACCESSES
 }
 
 /// The type of field `field` of a writer decision's record type `decision_ty`, peeling its
@@ -3146,7 +3156,7 @@ pub(crate) fn strip_refinements_in(vars: &mut dyn Vars, ty: &Type) -> Type {
         | Type::WitnessProjection(_)
         | Type::Param(_)
         | Type::FamilyApp(_)
-        | Type::Txn => ty.clone(),
+        | Type::Txn(_) => ty.clone(),
         Type::Poly(poly) => Type::Poly(Rc::new(poly.map_types(|x| strip_refinements_in(vars, x)))),
         Type::Nominal(decl, args) => Type::Nominal(
             decl.clone(),
@@ -3598,8 +3608,8 @@ pub fn free_names(expr: &Expr) -> BTreeSet<Name> {
 }
 
 /// [`free_names`] without the names a `Feed`, `Define` or `MutWrite` writes: the variables
-/// `expr` reads. A write's target is a place bound elsewhere, which a caller copying the
-/// bindings a term reads must not copy.
+/// `expr` reads. A projected write reads its root to retain the parts it does not replace;
+/// a whole write names its target without reading it.
 pub fn free_reads(expr: &Expr) -> BTreeSet<Name> {
     crate::ccl::free_names::names(
         expr,
@@ -4178,7 +4188,7 @@ mod tests {
             let filtered = Expr::let_bind(
                 t,
                 Occurrence::mint(),
-                Expr::lit(Lit::Int(bound)).with_ty(int()),
+                Expr::lit(Lit::int(bound)).with_ty(int()),
                 make_cast(xs, target),
             );
             let sum = Expr::aggregate(filtered, AggregateKind::Sum).with_ty(int());
@@ -4335,7 +4345,7 @@ mod tests {
     /// fan-out lambda elimination writes for `{ x > 1 → 10; true → 20 }` over `x`, with
     /// `second_gate` in place of the second leg's first-match predicate.
     fn fan_out(second_gate: Expr) -> Expr {
-        let int = |n| Expr::lit(Lit::Int(n));
+        let int = |n: i64| Expr::lit(Lit::int(n));
         let constant = |e: Expr| Expr::apply(e, Expr::builtin(Builtin::Const));
         let greater = Expr::builtin(Builtin::BinOp(BinOpKind::Compare(CompareKind::Greater)));
         let first_gate = Expr::compose(vec![
@@ -4375,12 +4385,12 @@ mod tests {
         let branch = |guard: Expr, value: i64| Branch {
             pattern: None,
             guard,
-            body: Expr::lit(Lit::Int(value)),
+            body: Expr::lit(Lit::int(value)),
         };
         let greater = Expr::binop(
             Expr::var("x"),
             BinOpKind::Compare(CompareKind::Greater),
-            Expr::lit(Lit::Int(1)),
+            Expr::lit(Lit::int(1)),
         );
         Expr::new(TypedExprNode::Case {
             scrutinee: None,

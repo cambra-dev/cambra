@@ -229,7 +229,7 @@ binders. Everywhere else it relates a refined type by its base, and a `UInt` or 
 `FragmentChecker` checks every term a rewrite builds in it. A rewrite's term stands inside the
 program and can read binders around it, as a group-by key reads a collection bound before it. The
 fragment check puts every name read free in its term or type slots in the telescope
-(`check_fragment_located`). This checks the fragment's typing under its outer binders; it does
+(`check_fragment`). This checks the fragment's typing under its outer binders; it does
 not supply facts about their values or verify the fragment's placement in the program. The closed
 post-planning check verifies placement: a name that escaped its binder into a type trips
 `enforce_bound_scope`, and `assert_well_scoped` audits it in debug builds.
@@ -486,8 +486,12 @@ engine during operator conversion. `planning::run` then performs these rewrites 
 9. Prune projections: push the leaves each source's chain reads into the source.
 
 Constant folding evaluates supported operations through the runtime's `src/scalar_ops.rs` kernel
-on one-element columns. `src/ccl/planning/const_fold.rs` defines which expressions are excluded;
-the pass leaves their runtime evaluation unchanged.
+on one-element columns. Compile-time scalar evaluation limits new strings and integer magnitudes
+to 64 KiB (`src/constant_eval.rs`). Multiplication and exponentiation check a lower bound on the
+result before computing it and check its actual size afterward. Primitive evaluation checks repeat
+and replacement lengths before allocating. Planning leaves a declined computation in place.
+A link-time constant requires a value and reports whether the operation is undefined or exceeds
+the result limit.
 
 The second simplification removes identities and nested composition introduced by join
 planning. Structural rules that could discard an iteration source guard themselves against
@@ -513,9 +517,16 @@ would name the witness outside its binder. See
 `plan_loops` recognizes the point-free causal form emitted by mutation and transaction
 rewriting. It turns each supported `LetRec` group into a `let __hist = Transact { keys, writers,
 domain } in body`, then rewrites history reads to that binding. Each writer has an iteration
-source, a decision body, and read and write key sets. Operator conversion compiles a concrete
-iteration domain to the induction store and `Txn` to the commit engine. The transaction
-recognizer also retains feed taps alongside writes in the history record. Guard-free, acyclic
+source, a decision body, and read and write key sets. For transactions, the recognizer factors
+the normalized decision at its snapshot reads and independent source inputs rather than requiring
+the source to occupy a particular zip slot. See
+[Loop planning](mutability.md#loop-planning-plan_loops-letrec-patterns--transact).
+The recognized transaction writer's decision carries the entry keys its proposal validates
+and updates. See [Map entry commits](mutability.md#map-entry-commits).
+The transaction recognizer takes the commit domain from the guarded history bindings. Operator
+conversion sends a commit domain `Txn(R)` to the commit engine and an induction domain to the
+induction store. The transaction recognizer retains feed taps alongside writes in the history
+record. Guard-free, acyclic
 channel groups emitted by `channelize` instead flatten to dependency-ordered `Let` bindings.
 An unrecognized causal group panics at compile time; there is no fallback recognition strategy.
 

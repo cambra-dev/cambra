@@ -430,8 +430,9 @@ fn restated_in(tile: Tile, tiling: &Tiling) -> Tile {
 }
 
 /// Merge disjoint data-function arms in domain-key order. Duplicate keys fail the merge.
-/// Keys use `Value`'s total order, including coproduct domains. A key is complete when every
-/// arm calls it complete. Levels beneath a key retain the predicates of the arm holding it.
+/// Keys use `Value`'s total order, including coproduct domains. The arm holding a row can
+/// complete it alone. Absence needs every arm. Levels beneath a key retain the predicates
+/// of the arm holding it.
 ///
 /// Writer-body and match fan-outs reconstruct sibling decision fields in their source order.
 /// Realized sum arms use the same merge after first-match predicates select their rows.
@@ -442,22 +443,22 @@ fn flat_merge(tiles: Vec<Tile>, domain_extent: &Extent, codomain_tiling: &Tiling
     // any other; materializing each row into a value could not carry one.
     let mut pairs: Vec<(Value, usize)> = Vec::new();
     let mut codomains: Option<Tile> = None;
-    // A key comes from whichever arm holds it, so it is complete once every arm calls it
-    // complete: an arm finished with a key it never held says nothing about its siblings.
-    let mut domain_predicate = Predicate::True;
+    // Only the arm holding a row can add to it. Absence needs every arm.
+    let mut domain_predicate = tiles.iter().fold(Predicate::True, |all, arm| {
+        all.intersect(&arm.level_statement())
+    });
     let mut offset = 0usize;
     for tile in tiles {
+        let complete = (!domain_predicate.is_true()).then(|| tile.complete_keys());
         let Tile::DataFunction {
             domain,
             codomain,
-            domain_predicate: dp,
             deleted,
             ..
         } = tile
         else {
             panic!("flat_merge: expected a collection arm, got {tile:?}");
         };
-        domain_predicate = domain_predicate.intersect(&dp);
         let pairs_before = pairs.len();
         let live: Vec<usize> = live_keys(&domain, &deleted).map(|(row, _)| row).collect();
         for &row in &live {
@@ -476,13 +477,16 @@ fn flat_merge(tiles: Vec<Tile>, domain_extent: &Extent, codomain_tiling: &Tiling
         // only the value-shaped parts around and beneath it restated: materializing a level
         // is what has no column to go in.
         let mut codomain = restated_in(*codomain, codomain_tiling);
+        let held = std::cell::LazyCell::new(|| {
+            Predicate::from_column_value(&domain.select_indices(live.iter().copied(), live.len()))
+        });
+        if let Some(complete) = complete {
+            domain_predicate = domain_predicate.union(&held.intersect(&complete));
+        }
         if codomain.holds_a_level() {
             // What an arm states beneath a key is the arm's to say only for the keys it holds
             // live: a key it deleted or never held is a sibling's, whose own statement is the
             // one that counts there.
-            let held = Predicate::from_column_value(
-                &domain.select_indices(live.iter().copied(), live.len()),
-            );
             codomain.map_level_predicates(&mut |depth, stated| {
                 stated.intersect(&Predicate::True.qualified_by(&held, depth))
             });
@@ -562,35 +566,18 @@ impl TileOperator for UnionOperator {
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
         let shared = shared_consumer(consumer);
-        // The arms of a flat union are disjoint slices of one collection, pulled at the
-        // projection. A tagged union keys an arm's rows by the arm's keys under its tag.
-        let flat = self.flat;
-        // The arms of a flat union share the merged keys, and which arm holds a key is decided
-        // once every arm has delivered it (`AlignedInputs`).
-        let aligned =
-            crate::interpreter::notifications::AlignedInputs::new(self.level, &self.inputs);
-        let input_producers: Vec<Box<dyn TileProducer>> = self
+        let input_producers = self
             .inputs
             .iter()
             .zip(&self.tags)
-            .enumerate()
-            .map(|(arm, (op, tag))| match flat {
-                true => op.clone().subscribe(
-                    op.tiling().universal_guard(),
-                    aligned.consumer(
-                        arm,
-                        crate::interpreter::notifications::InputRows::Keys,
-                        forwarding_consumer_keeping_keys(&shared),
-                    ),
-                    cx,
-                ),
-                false => {
-                    let consumer =
-                        crate::interpreter::forwarding_consumer_tagging(&shared, tag.clone());
-                    op.clone()
-                        .clone()
-                        .subscribe(op.tiling().universal_guard(), consumer, cx)
-                }
+            .map(|(op, tag)| {
+                let consumer = if self.flat {
+                    forwarding_consumer_keeping_keys(&shared)
+                } else {
+                    crate::interpreter::forwarding_consumer_tagging(&shared, tag.clone())
+                };
+                let guard = op.tiling().universal_guard();
+                op.clone().subscribe(guard, consumer, cx)
             })
             .collect();
         forwarding_subscription(UnionProducer {
@@ -1174,7 +1161,7 @@ mod tests {
                 Box::new(Tile::grouped(
                     vec![0],
                     Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
-                    Box::new(Tile::Scalar(ColumnValue::Ints(values))),
+                    Box::new(Tile::Scalar(ColumnValue::ints(values))),
                     Predicate::True,
                     BitSet::new(),
                 )),
@@ -1362,8 +1349,8 @@ mod tests {
 
     fn int_function_tile() -> Tile {
         Tile::data_function(
-            Tile::Scalar(ColumnValue::Ints(vec![1, 2])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 20]))),
+            Tile::Scalar(ColumnValue::ints(vec![1, 2])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20]))),
             Predicate::True,
             BitSet::new(),
         )
@@ -1401,13 +1388,13 @@ mod tests {
     fn a_join_appends_row_oriented_and_columnar_records_at_its_declared_width() {
         let extent = Extent::Record([("a".into(), Extent::Base(BaseType::Int))].into());
         let tiling = Tiling::cells(extent);
-        let wide = Value::Record([("a".into(), Value::Int(7)), ("w".into(), Value::Int(8))].into());
+        let wide = Value::Record([("a".into(), Value::int(7)), ("w".into(), Value::int(8))].into());
         let mut result = restated_in(Tile::Scalar(ColumnValue::Variants(vec![wide])), &tiling);
-        let narrow = Tile::record([("a".into(), Tile::Scalar(ColumnValue::Ints(vec![9])))].into());
+        let narrow = Tile::record([("a".into(), Tile::Scalar(ColumnValue::ints(vec![9])))].into());
         result.merge_rows(restated_in(narrow, &tiling));
         assert_eq!(
             result,
-            Tile::record([("a".into(), Tile::Scalar(ColumnValue::Ints(vec![7, 9])))].into())
+            Tile::record([("a".into(), Tile::Scalar(ColumnValue::ints(vec![7, 9])))].into())
         );
     }
 
@@ -1589,7 +1576,7 @@ mod tests {
     /// The values of the two layouts merge into one column of records, in key order.
     #[test]
     fn flat_merge_restates_a_nested_record_of_tiles_as_a_column() {
-        let ints = |v: &[i64]| Tile::Scalar(ColumnValue::Ints(v.to_vec()));
+        let ints = |v: &[i64]| Tile::Scalar(ColumnValue::ints(v.to_vec()));
         let column = Tile::data_function(
             Tile::from_uints(vec![0]),
             Box::new(Tile::record(HashMap::from([
@@ -1648,7 +1635,7 @@ mod tests {
     fn flat_arm(pairs: &[(u64, i64)]) -> Tile {
         Tile::data_function(
             Tile::from_uints(pairs.iter().map(|(k, _)| *k).collect()),
-            Box::new(Tile::Scalar(ColumnValue::Ints(
+            Box::new(Tile::Scalar(ColumnValue::ints(
                 pairs.iter().map(|(_, v)| *v).collect(),
             ))),
             Predicate::True,
@@ -1713,7 +1700,7 @@ mod tests {
         assert_eq!(domain, Box::new(Tile::from_uints(vec![0, 1, 2, 3])));
         assert_eq!(
             *codomain,
-            Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30, 40]))
+            Tile::Scalar(ColumnValue::ints(vec![10, 20, 30, 40]))
         );
     }
 
@@ -1734,7 +1721,7 @@ mod tests {
                     pairs.iter().map(|(k, _)| k.clone()).collect(),
                     &coproduct_extent(),
                 ),
-                Box::new(Tile::Scalar(ColumnValue::Ints(
+                Box::new(Tile::Scalar(ColumnValue::ints(
                     pairs.iter().map(|(_, v)| *v).collect(),
                 ))),
                 Predicate::True,
@@ -1765,7 +1752,7 @@ mod tests {
         );
         assert_eq!(
             *codomain,
-            Tile::Scalar(ColumnValue::Ints(vec![10, 20, 30, 40]))
+            Tile::Scalar(ColumnValue::ints(vec![10, 20, 30, 40]))
         );
     }
 
@@ -1971,8 +1958,8 @@ mod tests {
     fn union_producer_release_union_pred_routes_to_correct_inputs() {
         let (producer, log0, log1) = make_union_producer_with_spies();
 
-        let pred0 = Predicate::from_column_value(&Tile::Scalar(ColumnValue::Ints(vec![1, 2])));
-        let pred1 = Predicate::from_column_value(&Tile::Scalar(ColumnValue::Ints(vec![3, 4])));
+        let pred0 = Predicate::from_column_value(&Tile::Scalar(ColumnValue::ints(vec![1, 2])));
+        let pred1 = Predicate::from_column_value(&Tile::Scalar(ColumnValue::ints(vec![3, 4])));
         let guard = TileGuard::Function(FunctionGuard::Domain(Predicate::tagged(
             TagMap::from_positional(vec![pred0.clone(), pred1.clone()]),
             false,
@@ -2050,7 +2037,7 @@ mod tests {
     fn tagged_int(arm: usize, key: i64) -> Value {
         Value::Union {
             tag: FieldKey::Index(arm),
-            inner: Box::new(Value::Int(key)),
+            inner: Box::new(Value::int(key)),
         }
     }
 
@@ -2058,7 +2045,7 @@ mod tests {
     #[test]
     fn a_tagged_pull_reaches_only_the_arm_it_names() {
         let (producer, logs, _) = union_logging_pulls();
-        let only_two = Predicate::from_column_value(&Tile::Scalar(ColumnValue::Ints(vec![2])));
+        let only_two = Predicate::from_column_value(&Tile::Scalar(ColumnValue::ints(vec![2])));
         let tile = producer.get(tagged_guard(vec![Predicate::False, only_two.clone()]));
         assert!(
             logs[0]
@@ -2086,8 +2073,8 @@ mod tests {
     #[test]
     fn a_tagged_pull_reaches_each_arm_at_its_own_keys() {
         let (producer, logs, _) = union_logging_pulls();
-        let one = Predicate::from_column_value(&Tile::Scalar(ColumnValue::Ints(vec![1])));
-        let two = Predicate::from_column_value(&Tile::Scalar(ColumnValue::Ints(vec![2])));
+        let one = Predicate::from_column_value(&Tile::Scalar(ColumnValue::ints(vec![1])));
+        let two = Predicate::from_column_value(&Tile::Scalar(ColumnValue::ints(vec![2])));
         let tile = producer.get(tagged_guard(vec![one.clone(), two.clone()]));
         assert_eq!(
             *logs[0].read().unwrap_or_else(PoisonError::into_inner),
@@ -2213,7 +2200,7 @@ mod tests {
     fn a_pull_at_keys_no_tag_names_is_refused() {
         let (mut producer, _, _) = union_logging_pulls();
         producer.read_in_pipeline(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::from_column_value(&Tile::Scalar(ColumnValue::Ints(vec![1]))),
+            Predicate::from_column_value(&Tile::Scalar(ColumnValue::ints(vec![1]))),
         )));
     }
 
@@ -2244,6 +2231,8 @@ mod tests {
             &uint(),
             &Tiling::data_function(uint(), Tiling::cells(uint())),
         );
+        assert!(merged.level_statement().contains(&Value::UInt(0)));
+        assert!(!merged.level_statement().contains(&Value::UInt(1)));
         let Tile::DataFunction { codomain, .. } = &merged else {
             panic!("expected a collection")
         };
@@ -2335,7 +2324,7 @@ mod tests {
         let payload = Tile::grouped(
             vec![0],
             Tile::Scalar(ColumnValue::UInts(vec![0])),
-            Box::new(Tile::Scalar(ColumnValue::Ints(vec![7]))),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![7]))),
             Predicate::True,
             BitSet::new(),
         );
@@ -2372,7 +2361,7 @@ mod tests {
             Box::new(Tile::grouped(
                 vec![0, 1],
                 Tile::from_uints(vec![0, 0]),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![10, 11]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 11]))),
                 Predicate::True,
                 BitSet::new(),
             )),
@@ -2462,7 +2451,7 @@ mod projection_tests {
         let values = keys.iter().map(|&key| value(key)).collect();
         let tile = Tile::data_function(
             Tile::from_uints(keys),
-            Box::new(Tile::Scalar(ColumnValue::Ints(values))),
+            Box::new(Tile::Scalar(ColumnValue::ints(values))),
             Predicate::True,
             BitSet::new(),
         );
@@ -2555,10 +2544,8 @@ mod projection_tests {
         assert_eq!(*domain_predicate, asked);
     }
 
-    /// One pull of `0..=7` while the odd arm has decided only `0..=3`. The merge answers what
-    /// both arms hold and states completeness for `0..=3` alone, so the consumer can tell that
-    /// `4..=7` is still open. The odd arm then grows over the rest, and the same ask answers the
-    /// whole range: the rows the arm held back appear in the second answer.
+    /// The odd arm has decided only `0..=3`. The even arm already holds complete rows at 4 and 6.
+    /// Only 5 and 7 remain open until the odd arm supplies them on the next pull.
     #[test]
     fn an_arm_that_grows_after_the_ask_is_merged_on_the_next_pull() {
         let TileGuard::Function(FunctionGuard::Domain(through_3)) = keys_between(0, 3) else {
@@ -2590,8 +2577,11 @@ mod projection_tests {
             panic!("a collection, got {first:?}")
         };
         assert_eq!(
-            *domain_predicate, through_3,
-            "only the odd arm's decided prefix is complete"
+            *domain_predicate,
+            through_3
+                .union(&Predicate::point(Value::UInt(4)))
+                .union(&Predicate::point(Value::UInt(6))),
+            "the even arm settles its complete rows while the odd arm can still supply 5 and 7"
         );
 
         *odd_cell.write().unwrap_or_else(PoisonError::into_inner) =
@@ -2657,6 +2647,77 @@ mod projection_tests {
         assert_eq!(stated(&last), asked, "both arms have decided the whole ask");
     }
 
+    #[test]
+    fn a_flat_union_wakes_a_filter_without_releasing_an_undecided_key() {
+        use crate::interpreter::tile_operators::combinators::Filter;
+        use crate::interpreter::tile_operators::test_helpers::{
+            NotifyingOp, RegionLog, notify_input,
+        };
+        for (first_present, second_present) in [(true, false), (false, true), (false, false)] {
+            let key = Predicate::point(Value::UInt(5));
+            let region = Projection::keys_at(CurryLevel::OUTERMOST, key.clone());
+            let first_keys = if first_present { vec![5] } else { vec![] };
+            let (left, a) = NotifyingOp::new(int_column(first_keys, key.clone()), stream_tiling());
+            let (right, b, cell, _) =
+                NotifyingOp::scripted(int_column(vec![], Predicate::False), stream_tiling());
+            let union = Arc::new(UnionOperator::new_flat(
+                vec![Arc::new(left), Arc::new(right)],
+                Extent::Base(BaseType::Int),
+            ));
+            let mask_keys = if first_present || second_present {
+                vec![5]
+            } else {
+                vec![]
+            };
+            let (mask, m) = NotifyingOp::new(
+                Tile::data_function(
+                    Tile::from_uints(mask_keys.clone()),
+                    Box::new(Tile::Scalar(ColumnValue::Bools(vec![
+                        true;
+                        mask_keys.len()
+                    ]))),
+                    key.clone(),
+                    BitSet::new(),
+                ),
+                Tiling::data_function(
+                    Extent::uint_range(ROWS),
+                    Tiling::cells(Extent::Base(BaseType::Bool)),
+                ),
+            );
+            let filter = Arc::new(Filter::new_at(union, Arc::new(mask), CurryLevel::OUTERMOST));
+            let (log, arrivals) = RegionLog::new();
+            let mut reader = filter.clone().subscribe(
+                filter.tiling().universal_guard(),
+                Box::new(log),
+                &mut SubscribeContext::new(),
+            );
+            notify_input(&m, &region);
+            notify_input(&a, &region);
+            assert_eq!(*arrivals.read().unwrap(), vec![region.clone()]);
+            let first = reader.read_in_pipeline(keys_between(5, 5));
+            assert_eq!(
+                int_entries(&first),
+                if first_present { vec![(5, 5)] } else { vec![] }
+            );
+            assert_eq!(
+                first.level_statement().contains(&Value::UInt(5)),
+                first_present
+            );
+            let release = first.to_guard();
+            assert_eq!(release.subsumes(&keys_between(5, 5)), first_present);
+            reader.release(release);
+            *cell.write().unwrap() = int_column(if second_present { vec![5] } else { vec![] }, key);
+            notify_input(&b, &region);
+            assert_eq!(*arrivals.read().unwrap(), vec![region.clone(), region]);
+            let second = reader.read_in_pipeline(keys_between(5, 5));
+            assert_eq!(
+                int_entries(&second),
+                if second_present { vec![(5, 5)] } else { vec![] }
+            );
+            assert!(second.to_guard().subsumes(&keys_between(5, 5)));
+        }
+    }
+
     /// A flat union over two scripted arms, subscribed at the universal guard. The even arm
     /// holds `[0, 2, 4, 6]` and the odd arm `odd`, each with its own statement.
     fn scripted_union(odd: Tile) -> (Box<dyn TileProducer>, Arc<RwLock<Tile>>) {
@@ -2709,7 +2770,7 @@ mod projection_tests {
         // as 6 in the first pull.
         let mut tile = int_column(vec![1, 3, 6], Predicate::True);
         if let Tile::DataFunction { codomain, .. } = &mut tile {
-            **codomain = Tile::Scalar(ColumnValue::Ints(vec![1, 3, 600]));
+            **codomain = Tile::Scalar(ColumnValue::ints(vec![1, 3, 600]));
         }
         *odd_cell.write().unwrap_or_else(PoisonError::into_inner) = tile;
         let second = union.read_in_pipeline(keys_between(0, ROWS - 1));

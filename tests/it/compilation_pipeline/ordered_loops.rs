@@ -71,7 +71,7 @@ use rstest_log::rstest;
     sum(o)
 "}, 30)]
 fn runs_in_position_order(#[case] code: &str, #[case] expected: i64) {
-    check_scalar(code, Value::Int(expected));
+    check_scalar(code, Value::int(expected));
 }
 
 /// `max`, `min` and `<` read the order an ordered loop runs in.
@@ -100,7 +100,7 @@ fn comparisons_agree(#[case] code: &str, #[case] expected: i64) {
         instance Equatable(Q, Q)
         instance Orderable(Q, Q)
     "};
-    check_scalar(&format!("{q}{code}"), Value::Int(expected));
+    check_scalar(&format!("{q}{code}"), Value::int(expected));
 }
 
 /// A loop that must run in order is refused over positions with no order: record keys, a map's
@@ -143,7 +143,7 @@ fn comparisons_agree(#[case] code: &str, #[case] expected: i64) {
     total
 "}, "the positions of a concatenation, which puts neither part first")]
 #[case::a_counter_beside_a_block(indoc! {"
-    hits: Mut(Int, Txn) := 0
+    hits: Cell(Int) := 0
     def f(a, b):
         n := 0
         for x in a ++ b:
@@ -162,12 +162,12 @@ fn positions_without_an_order_are_refused(#[case] code: &str, #[case] positions:
 }
 
 /// A transactional write orders no loop: a transaction's writes commit in commit order, not in
-/// the source's position order, so a loop whose iterations only run transactions over
-/// transactional variables needs no order of its positions, whether the block writes directly or
-/// through a call (`docs/chl-spec.md`, "Ordered loops").
+/// the source's position order, so a loop whose iterations only run transactions over root cells
+/// needs no order of its positions, whether the block writes directly or through a call
+/// (`docs/chl-spec.md`, "Ordered loops").
 #[rstest]
 #[case::over_a_concatenation(indoc! {"
-    hits: Mut(Int, Txn) := 0
+    hits: Cell(Int) := 0
     pub def f(a: List(Int), b: List(Int)):
         for x in a ++ b:
             with begin():
@@ -175,7 +175,7 @@ fn positions_without_an_order_are_refused(#[case] code: &str, #[case] positions:
         0
 "})]
 #[case::over_a_set_of_records(indoc! {"
-    hits: Mut(Int, Txn) := 0
+    hits: Cell(Int) := 0
     pub def f(s: Set({a: Int})):
         for r in s:
             with begin():
@@ -183,7 +183,7 @@ fn positions_without_an_order_are_refused(#[case] code: &str, #[case] positions:
         0
 "})]
 #[case::through_a_call(indoc! {"
-    hits: Mut(Int, Txn) := 0
+    hits: Cell(Int) := 0
     def bump(x):
         hits := hits + x
         x
@@ -203,13 +203,13 @@ fn transactional_writes_order_no_loop(#[case] code: &str) {
 fn a_loop_of_blocks_over_a_concatenation_runs() {
     check_scalar(
         indoc! {"
-            t: Mut(Int, Txn) := 0
+            t: Cell(Int) := 0
             for y in [10] ++ [20]:
                 with begin():
                     t := t + y
             await_final(t)
         "},
-        Value::Int(30),
+        Value::int(30),
     );
 }
 
@@ -218,7 +218,7 @@ fn a_loop_of_blocks_over_a_concatenation_runs() {
 fn an_escaping_raise_orders_a_loop_of_blocks() {
     check_compile_error(
         indoc! {"
-            hits: Mut(Int, Txn) := 0
+            hits: Cell(Int) := 0
             def f(a, b):
                 for x in a ++ b:
                     with begin():
@@ -261,8 +261,31 @@ fn a_raising_callback_requires_ordered_positions(#[case] source: &str, #[case] r
             "this call runs a loop in its source's position order",
         );
     } else {
-        check_scalar(&code, Value::Int(1));
+        check_scalar(&code, Value::int(1));
     }
+}
+
+/// A parameter whose clause states a requirement beside its `_` leaves the rest of its effects to
+/// each use, so a raising callback passed through it needs ordered positions as one passed through
+/// an unannotated parameter does.
+#[test]
+fn a_raising_callback_through_an_open_clause_requires_ordered_positions() {
+    check_compile_error(
+        indoc! {"
+            stock: Cell(Int) := 0
+            def each(f: (Int => Int requires ReadCell(stock) causes _), xs):
+                for x in xs:
+                    f(x)
+                0
+            def fail(x: Int) => Int:
+                raise x
+            try:
+                each(fail, [1, 2] ++ [3])
+            except Int as e:
+                e
+        "},
+        "this call runs a loop in its source's position order",
+    );
 }
 
 #[test]
@@ -279,7 +302,7 @@ fn an_appending_callback_needs_no_ordered_positions() {
         each(push, [1, 2] ++ [3])
         sum(out)
     "},
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -305,7 +328,7 @@ fn callback_ordering_is_checked_through_forwarding_and_per_use() {
         forward(push, [1, 2] ++ [3])
         sum(out) + first
     "},
-        Value::Int(9),
+        Value::int(9),
     );
 }
 
@@ -497,7 +520,7 @@ fn a_callback_requirement_accepts_orderable_map_keys(#[case] source: &str) {
             e
     "}
     .replace("SOURCE", source);
-    check_scalar(&code, Value::Int(10));
+    check_scalar(&code, Value::int(10));
 }
 
 #[test]

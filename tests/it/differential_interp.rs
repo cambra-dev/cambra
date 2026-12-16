@@ -58,6 +58,17 @@ fn arithmetic() {
 }
 
 #[test]
+fn exact_integers_agree_in_join_keys_and_grouped_sums() {
+    agree(indoc! {r#"
+        xs = [9223372036854775807, 7, -9223372036854775808]
+        ys = [9223372036854775808, 8, -9223372036854775807]
+        out = test_sink()
+        out << sum([y for x in xs for y in ys if x + 1 == y])
+        out << sum([sum(g) for g in groupby(ys, \x -> x)])
+    "#});
+}
+
+#[test]
 fn a_let_binding() {
     agree(indoc! {r#"
         x = 7
@@ -327,6 +338,39 @@ fn methods_of_nominal_values() {
         out = test_sink()
         for n in [1, 2, 3]:
             out << (Shape::rect(n, 2).size(), Price::of_cents(n).plus(10).cents())
+    "#});
+}
+
+#[test]
+fn borrowed_methods_preserve_projected_receivers_and_arguments() {
+    agree(indoc! {r#"
+        type Counter = Int
+        impl Counter:
+            def inc(self: Mut(Counter), n: Int):
+                self := Counter::new(self.extract() + n)
+            def transfer(self, total: Mut(Int)):
+                total += self.extract()
+                self := Counter::new(0)
+        r: Mut({c: Counter, total: Int, tag: Int}) := (c=Counter::new(2), total=5, tag=8)
+        &r.c.inc(3)
+        &r.c.transfer(&r.total)
+        out = test_sink()
+        out << (r.c.extract(), r.total, r.tag)
+    "#});
+}
+
+#[test]
+fn borrowed_methods_contributing_to_a_feed_at_two_sites() {
+    agree(indoc! {r#"
+        type Counter = Int
+        impl Counter:
+            def emit(self, dst: Feed(Int)):
+                dst << self.extract()
+        dst: Feed(Int)
+        Counter::new(2).emit(&dst)
+        Counter::new(5).emit(&dst)
+        out = test_sink()
+        out << sum(dst)
     "#});
 }
 
@@ -973,7 +1017,7 @@ fn a_filter_keeps_its_survivors_positions() {
 fn a_reply_inside_a_transaction_per_commit() {
     agree(indoc! {r#"
         out = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [10, 20, 30]:
             with begin():
                 pool := pool - r
@@ -986,7 +1030,7 @@ fn a_reply_inside_a_transaction_per_commit() {
 fn a_denied_transaction_replies_nothing() {
     let source = indoc! {r#"
         out = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [70, 50]:
             with begin():
                 if pool >= r:
@@ -1001,7 +1045,7 @@ fn a_denied_transaction_replies_nothing() {
 fn a_reply_is_keyed_by_its_iteration_across_a_denial() {
     let source = indoc! {r#"
         out = test_sink()
-        q: Mut(Int, Txn) := 0
+        q: Cell(Int) := 0
         for r in [0, 1, 2]:
             with begin():
                 if r != 0:
@@ -1015,12 +1059,103 @@ fn a_reply_is_keyed_by_its_iteration_across_a_denial() {
 #[test]
 fn a_terminal_read_of_a_transactional_store() {
     agree(indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [10, 20, 30]:
             with begin():
                 pool := pool - r
         out = test_sink()
         out << await_final(pool)
+    "#});
+}
+
+#[test]
+fn a_cell_ref_is_a_value_in_a_commit_history() {
+    agree(indoc! {"
+        destination: Cell(Int) := 0
+        fallback: Cell(Int) := 0
+        saved: Cell(Ref(Int)) := ref(fallback)
+        with begin():
+            saved := ref(destination)
+        out = test_sink()
+        out << (await_final(saved) == ref(destination))
+    "});
+}
+
+#[test]
+fn a_reference_formed_in_place_is_a_place() {
+    agree(indoc! {"
+        stock: Cell(Int) := 0
+        def add(p: Mut(Int)):
+            p += 1
+        with begin():
+            *ref(stock) := 1
+            add(&*ref(stock))
+            stock := *ref(stock) + 1
+        out = test_sink()
+        out << await_final(stock)
+    "});
+}
+
+#[test]
+fn reference_arrow_is_a_place() {
+    agree(indoc! {"
+        stock: Cell({qty: Int, other: Int}) := (qty=0, other=10)
+        def add(p: Mut(Int)):
+            p += 1
+        with begin():
+            ref(stock)->qty += 2
+            add(&ref(stock)->qty)
+            ref(stock)->other += ref(stock)->qty
+        out = test_sink()
+        final = await_final(stock)
+        out << final.qty + final.other
+    "});
+}
+
+/// The block writes the cell before reading it, since the interpreter refuses a read whose
+/// place in the commit order it cannot judge.
+#[test]
+fn a_stored_reference_reads_its_cell_whole_and_projected() {
+    agree(indoc! {"
+        stock: Cell({qty: Int, other: Int}) := (qty=3, other=10)
+        saved = ref(stock)
+        with begin():
+            stock.qty += 1
+            stock.other := saved->qty + (*saved).other + ref(stock)->qty
+        out = test_sink()
+        out << await_final(stock).other
+    "});
+}
+
+/// The block writes both cells, then reads one through a reference it selects from their new
+/// values, so the read sees the block's own pending write.
+#[test]
+fn a_reference_selected_at_run_time_reads_the_blocks_writes() {
+    agree(indoc! {"
+        a: Cell(Int) := 1
+        b: Cell(Int) := 2
+        seen: Cell(Int) := 0
+        with begin():
+            a += 10
+            b += 20
+            r = ref(a) if b > a else ref(b)
+            seen := *r + 100
+        out = test_sink()
+        out << await_final(seen)
+    "});
+}
+
+#[test]
+fn a_terminal_read_of_a_root_cell() {
+    agree(indoc! {r#"
+        pool: Cell({a: Int, b: Int}) := (a=100, b=2)
+        for r in [10, 20, 30]:
+            with begin():
+                pool.a -= r
+                pool.b += 1
+        out = test_sink()
+        final = await_final(pool)
+        out << final.a + final.b
     "#});
 }
 
@@ -1130,7 +1265,7 @@ fn a_constant_overwrite_over_a_filtered_source_runs_once_per_survivor() {
 #[test]
 fn a_constant_transactional_write_over_an_empty_filtered_source() {
     agree(indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [z for z in [1, 2] if z > 9]:
             with begin():
                 pool := 7
@@ -1144,7 +1279,7 @@ fn a_constant_transactional_write_over_an_empty_filtered_source() {
 #[test]
 fn a_constant_transactional_write_runs_once_per_survivor() {
     agree(indoc! {r#"
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         out = test_sink()
         for r in [z for z in [1, 2, 3] if z != 2]:
             with begin():
@@ -1160,7 +1295,7 @@ fn a_constant_transactional_write_runs_once_per_survivor() {
 fn a_terminal_read_in_a_conditional_test() {
     agree(indoc! {r#"
         out = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [1, 2]:
             with begin():
                 pool := pool - r
@@ -1175,7 +1310,7 @@ fn a_terminal_read_in_a_conditional_test() {
 fn a_terminal_read_in_a_conditional_test_not_taken() {
     agree(indoc! {r#"
         out = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [1, 2]:
             with begin():
                 pool := pool - r
@@ -1188,7 +1323,7 @@ fn a_terminal_read_in_a_conditional_test_not_taken() {
 fn read_your_writes_within_a_transaction() {
     agree(indoc! {r#"
         out = test_sink()
-        n: Mut(Int, Txn) := 1
+        n: Cell(Int) := 1
         for i in [1, 2]:
             with begin():
                 n := n * 10
@@ -1200,8 +1335,8 @@ fn read_your_writes_within_a_transaction() {
 fn two_stores_written_in_one_transaction() {
     agree(indoc! {r#"
         out = test_sink()
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 100
+        a: Cell(Int) := 0
+        b: Cell(Int) := 100
         for x in [1, 2]:
             with begin():
                 a := a + x
@@ -1217,7 +1352,7 @@ fn two_stores_written_in_one_transaction() {
 fn two_writer_sites_on_one_store_are_not_judged() {
     let source = indoc! {r#"
         out = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [10]:
             with begin():
                 pool := pool - r
@@ -1244,8 +1379,8 @@ fn two_writer_sites_on_one_store_are_not_judged() {
 fn two_writer_sites_on_two_stores() {
     agree(indoc! {r#"
         out = test_sink()
-        a: Mut(Int, Txn) := 0
-        b: Mut(Int, Txn) := 0
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
         for r in [1, 2]:
             with begin():
                 a := a + r
@@ -1267,6 +1402,50 @@ fn a_function_writing_through_a_mut_parameter() {
         bump(&n)
         out = test_sink()
         out << n
+    "#});
+}
+
+#[test]
+fn projected_loans_preserve_identity_and_siblings() {
+    agree(indoc! {r#"
+        def swap(a: Mut(Int), b: Mut(Int)):
+            saved = a
+            a := b
+            b := saved
+        def edit(p: Mut({a: Int, b: Int})):
+            swap(&p.a, &p.b)
+            p.a += 2
+        r: Mut({p: {a: Int, b: Int}, q: Int}) := (p=(a=2,b=5),q=9)
+        edit(&r.p)
+        out = test_sink()
+        out << r
+    "#});
+}
+
+#[test]
+fn projected_writes_preserve_siblings_and_snapshots() {
+    agree(indoc! {r#"
+        r: Mut({a: {x: Int, y: Int}, b: Int}) := (a=(x=1, y=2), b=3)
+        saved = r
+        r.a.x := 5
+        r.a.x += 2
+        r.b := 4
+        out = test_sink()
+        out << (saved, r)
+    "#});
+}
+
+#[test]
+fn projected_writes_evaluate_the_key_once() {
+    agree(indoc! {r#"
+        def pick(c: Mut(Int)):
+            c += 1
+            0
+        calls: Mut(Int) := 0
+        r: Mut(Map(Int, Int)) := box(map([(0, 4), (1, 5)]))
+        r[pick(&calls)] := 7
+        out = test_sink()
+        out << (calls, sum(r))
     "#});
 }
 
@@ -1365,7 +1544,7 @@ fn signed_floor_division_agrees(
     );
     let expected = Value::Collection(Collection::from_entries(vec![(
         Value::Unit,
-        Value::Int(expected),
+        Value::Int(expected.into()),
     )]));
     assert_eq!(compiled(&source), expected);
     assert_eq!(interpreted(&source), expected);
@@ -1501,12 +1680,12 @@ fn a_filter_reads_a_mutable_argument() {
     "#});
 }
 
-/// A filter reading a transactional mutable variable the same transaction then writes.
+/// A filter reading a root cell the same transaction then writes.
 #[test]
 fn a_filter_reads_a_mutable_variable_its_transaction_writes() {
     agree(indoc! {r#"
         out = test_sink()
-        pool: Mut(Int, Txn) := 100
+        pool: Cell(Int) := 100
         for r in [1, 2]:
             with begin():
                 pool := sum([z2 for z2 in [1, 2, 3] if z2 > pool])

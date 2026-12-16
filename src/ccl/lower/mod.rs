@@ -118,6 +118,7 @@ mod module_syntax;
 pub mod modules;
 mod nominal;
 mod sinks;
+mod stdio;
 mod stmts;
 #[cfg(test)]
 mod test_sink;
@@ -129,12 +130,13 @@ pub(crate) use stmts::TUPLE_ASSIGNMENT_LABEL;
 /// The names a type alias may not rebind, re-exported so the test that pins the
 /// refusal iterates the same source [`is_builtin_type_name`] reads.
 pub use stmts::{RESERVED_TYPE_NAMES, is_builtin_type_name};
+#[cfg(test)]
 pub use traits::std_instances;
 
 // Pull every submodule's `pub(super)` helpers into the `lower` namespace so
 // that sibling submodules can reach them via `use super::*`. The external
 // `crate::ccl::lower::…` surface (`LoweringContext`, `LoweringError`,
-// `LoweringResult`, `lower_expr`, `lower_stmts`, `http_requests_source_name`)
+// `LoweringResult`, `lower_expr`, `http_requests_source_name`)
 // is defined directly in this module as `pub`, so these imports stay private
 // — there is nothing public left to re-export onward.
 use comprehension::*;
@@ -142,8 +144,8 @@ use exprs::*;
 use functions::*;
 use http::*;
 use loops::*;
-#[cfg(test)]
 use sinks::*;
+use stdio::*;
 use stmts::*;
 #[cfg(test)]
 use test_sink::*;
@@ -364,9 +366,9 @@ impl LoweringError {
     }
 }
 
-/// Output of [`lower_stmts`]: a partial tree beside its errors. Inference can read it when
-/// every error has a recovery placeholder ([`LoweringError::has_stand_in`]); other errors
-/// can leave the tree inconsistent outside a placeholder. No later pass reads a tree with
+/// Output of lowering ([`modules::lower_program`]): a partial tree beside its errors. Inference can
+/// read it when every error has a recovery placeholder ([`LoweringError::has_stand_in`]); other
+/// errors can leave the tree inconsistent outside a placeholder. No later pass reads a tree with
 /// lowering errors.
 #[derive(Debug, PartialEq)]
 pub struct LoweringResult {
@@ -389,7 +391,7 @@ impl LoweringResult {
     /// for call sites that don't care about partial output (e.g. tests).
     ///
     /// Panics if the invariant `value.is_some() || !errors.is_empty()` is
-    /// violated. [`lower_stmts`] guarantees that invariant — either it
+    /// violated. Lowering guarantees that invariant — either it
     /// produces an `Expr` (possibly with `Error` placeholders) or it records
     /// at least one error. The panic only fires on manually-constructed
     /// `LoweringResult { value: None, errors: vec![] }`.
@@ -472,11 +474,20 @@ pub(super) struct TypeParamScope {
     families: usize,
 }
 
+/// The compiler-supplied `Ref` declaration, one per compilation ([`NominalDecl::reference`]).
+pub(super) struct RefDecl(pub(super) Rc<NominalDecl>);
+
+impl Default for RefDecl {
+    fn default() -> Self {
+        Self(NominalDecl::reference())
+    }
+}
+
 /// Context for CHL → CCL lowering that carries registered data sources and sinks.
 ///
 /// Zero-argument function calls whose name appears in `sources` are lowered to
 /// [`TypedExprNode::Source`] nodes instead of failing with an
-/// [`LoweringError::Unsupported`] error.  After `lower_stmts` returns, the
+/// [`LoweringError::Unsupported`] error.  After `lower_program` returns, the
 /// caller should call [`take_sources`](Self::take_sources) and
 /// [`take_sink_bindings`](Self::take_sink_bindings) to drain both maps and
 /// register each entry with the appropriate downstream contexts.
@@ -489,9 +500,9 @@ pub struct LoweringContext {
     pub(crate) prelude_names_declared: std::collections::BTreeSet<SmolStr>,
     /// Names each feed's and each call's place ([`crate::ccl::site`]).
     pub(crate) places: crate::ccl::site::Naming,
-    /// All sources for this compilation: pre-registered (e.g. stdin, test sources)
-    /// plus any discovered during lowering (e.g. an HTTP route's).  Drained by
-    /// [`take_sources`](Self::take_sources) after `lower_stmts` returns so every
+    /// All sources for this compilation: host-registered sources plus those
+    /// discovered during lowering (standard input and HTTP routes).  Drained by
+    /// [`take_sources`](Self::take_sources) after `lower_program` returns so every
     /// source is registered with inference and operator-conversion in one pass.
     ///
     /// `pub(super)` so the statement (HTTP route wiring) and expression
@@ -499,6 +510,8 @@ pub struct LoweringContext {
     /// directly; external callers go through the `register_source` /
     /// `take_sources` methods.
     pub(super) sources: HashMap<String, crate::ccl::SourceDefinition>,
+    /// Sources explicitly registered by the host as unqualified calls.
+    pub(super) named_sources: HashSet<String>,
     /// Route templates supply types while checking modules but have no runtime source.
     pub(super) module_route_sources: HashSet<String>,
 
@@ -506,7 +519,7 @@ pub struct LoweringContext {
     /// that holds the deferred responses computation (e.g. `"responses"`).  Each entry
     /// pairs the binding name with the [`DataSink`] that should receive the computed
     /// tiles (e.g. [`HttpServerSharedState`]).  Drained by
-    /// [`take_sink_bindings`](Self::take_sink_bindings) after `lower_stmts` returns.
+    /// [`take_sink_bindings`](Self::take_sink_bindings) after `lower_program` returns.
     ///
     /// `pub(super)` so the statement submodule can inspect it when deciding
     /// whether to wrap the program tail in the sink-binding `Record`.
@@ -578,17 +591,8 @@ pub struct LoweringContext {
     /// a reference inserted by an outer substitution.
     next_synthetic_id: usize,
 
-    /// Names declared **transactional** via a `Mut(V, Txn)` annotation. Reading or writing
-    /// one requires `Transaction`, which only a `with begin():` block's body supplies;
-    /// inference refuses an access, direct or through a call, that no block encloses.
-    ///
-    /// Base-name keyed, and used *only* at lowering time: it decides that a `:=` to one
-    /// is a write (a `MutWrite` marker), in a block or in a function body that captures it,
-    /// and which names `await_final` takes. Downstream mutable variable *identity* — which mutable variables
-    /// `transact_phase` folds — is instead the `Mut(_, Txn)` type on the
-    /// α-unique binding (see [`crate::ccl::transact_phase::collect_txn_mut_vars`]),
-    /// so this set is no longer handed to the phase.
-    pub(super) transactional_vars: HashSet<String>,
+    /// Root cell names before alpha-renaming. Nested bindings shadow these names.
+    pub(super) root_cells: HashSet<String>,
     /// The names a statement the parser could not read binds ([`ChlStmt::Error`]), values and
     /// modules alike, whose declarations lowering cannot see: a check that asks what one was
     /// declared as fails as a [`LoweringError::ParseHole`] rather than refusing it.
@@ -613,7 +617,7 @@ pub struct LoweringContext {
     /// phase knows the name.
     ///
     /// **Block-scoped**, snapshotted and restored around each block the way
-    /// [`transactional_vars`](Self::transactional_vars) is, and keyed by surface
+    /// [`root_cells`](Self::root_cells) is, and keyed by surface
     /// spelling because lowering precedes uniquify. A block declares its aliases
     /// before it lowers, so each entry records its statement, and a use sees the
     /// innermost declaration whose statement ends before it.
@@ -657,6 +661,10 @@ pub struct LoweringContext {
     /// [`Type::Nominal`] naming its declaration. Declared only at the top level, so never
     /// snapshotted.
     pub(super) nominal_types: Vec<Rc<NominalDecl>>,
+    /// Applications may omit trailing arguments while nominal declarations are
+    /// elaborated. Their anonymous parameters are not settled until their
+    /// constructor dependency graph is known.
+    pub(super) declaring_nominal_types: bool,
     /// The name of each public method of each public type of the modules lowered so far.
     /// Linking lowers a module after every module it reaches, so a method call naming none
     /// of these, and none the module declares or its qualifiers reach, names no method a
@@ -711,15 +719,14 @@ pub struct LoweringContext {
     /// `c[k]` answers, which [`exprs::lower_subscript`] stamps on the lookup it builds
     /// (`docs/chl-spec.md`, "9.16 The std root").
     pub(super) std_option: Option<Rc<NominalDecl>>,
+    /// The compiler-supplied `Ref`, which `Ref(V)` and `ref(x)` name.
+    pub(super) ref_decl: RefDecl,
 
     /// Shadow-depth counter keyed by surface spelling: how many enclosing local
     /// binders — loop targets, comprehension generators, lambda/`def` params —
-    /// currently bind each name. The `transactional_vars` set is keyed by base
-    /// name, so a local variable merely *spelled* like a mutable variable would wrongly
-    /// trip the gate on reads outside a transaction (`for x in xs: … x …`); a name
-    /// with a positive shadow depth is a genuine local, not the mutable variable, so the
-    /// gate skips it. Mirrors `uniquify`'s env stack — push a binder's spelling
-    /// on entering its body scope, pop on exit (see [`LoweringContext::with_shadowed`]).
+    /// currently bind each name. A name with positive shadow depth denotes a local binding where
+    /// it would otherwise name a root cell. The depth changes on entry to and exit from
+    /// each binder's body (see [`LoweringContext::with_shadowed`]).
     pub(super) shadow_depth: HashMap<String, usize>,
 
     /// Unannotated function parameters at the shadow depth of their own binder. A write may
@@ -763,6 +770,11 @@ pub struct LoweringContext {
     pub(super) sink_reads: HashMap<String, (Name, Label)>,
     /// User-facing subjects for compiler-owned deferred outputs, by declaration identity.
     pub(super) sink_subjects: HashMap<Name, String>,
+    /// The compiler-owned deferred outputs the program must define, by declaration identity:
+    /// each HTTP route's response collection, whose connection is defined exactly once per run
+    /// (`docs/chl-spec.md`, "7.3 Sources"). Any other feed with no contribution is the empty
+    /// collection ([`crate::ccl::channelize::run_requiring`]).
+    pub(super) required_definitions: HashSet<Name>,
 
     /// The sinks the module being lowered declares, in the order lowered, which
     /// each run of it registers ([`Self::register_sinks`]).
@@ -817,7 +829,7 @@ pub struct LoweringContext {
 }
 
 /// A sink a module declares: lowering binds its name, and each run of the
-/// module registers it ([`LoweringContext::register_sinks`]).
+/// module, or its shared import, registers it ([`LoweringContext::register_sinks`]).
 #[derive(Debug, Clone)]
 enum DeclaredSink {
     /// `std::http::serve`'s `@Builtin` response Feed declared at `span`: its route, and the
@@ -827,6 +839,9 @@ enum DeclaredSink {
         responses: String,
         span: Span,
     },
+    /// `std::io::stdout`'s `@Builtin` Feed `feed`, declared at `span`, whose rows the process
+    /// writes to standard output.
+    Stdout { feed: String, span: Span },
     /// `name = test_sink()` at `span`.
     #[cfg(test)]
     Test {
@@ -836,8 +851,48 @@ enum DeclaredSink {
     },
 }
 
+/// What registers a module's sinks ([`LoweringContext::register_sinks`]): the root, a run at its
+/// path, declared by its `run` statement, or a shared import.
+#[derive(Clone, Copy)]
+enum SinkOwner<'a> {
+    Root,
+    Run(&'a (RunPath, Span)),
+    Import(&'a crate::ccl::SharedImport),
+}
+
+impl<'a> SinkOwner<'a> {
+    /// The key the sink `name` registers under: one per run, and one per shared import.
+    fn key(self, name: &str) -> String {
+        match self {
+            SinkOwner::Root => name.to_string(),
+            SinkOwner::Run((path, _)) => format!("{path}::{name}"),
+            SinkOwner::Import(shared) => format!("{shared}::{name}"),
+        }
+    }
+
+    /// The label of the sink `name`'s field in the program's sink record.
+    fn label(self, name: &str) -> Label {
+        match self {
+            SinkOwner::Root => Label::new(name),
+            SinkOwner::Run((path, _)) => Label::in_run(path.clone(), name),
+            SinkOwner::Import(shared) => Label::in_import(shared.clone(), name),
+        }
+    }
+
+    /// The run the owner is, `None` for the root and a shared import, which serve a route
+    /// once.
+    fn run(self) -> Option<&'a (RunPath, Span)> {
+        match self {
+            SinkOwner::Run(run) => Some(run),
+            SinkOwner::Root | SinkOwner::Import(_) => None,
+        }
+    }
+}
+
 struct SinkOutput {
     subject: Option<String>,
+    /// Whether the program must define the output ([`LoweringContext::required_definitions`]).
+    required: bool,
     key: String,
     binding: String,
     label: Label,
@@ -849,6 +904,7 @@ impl DeclaredSink {
     fn binding(&self) -> &str {
         match self {
             DeclaredSink::Http { responses, .. } => responses,
+            DeclaredSink::Stdout { feed, .. } => feed,
             #[cfg(test)]
             DeclaredSink::Test { name, .. } => name,
         }
@@ -900,6 +956,7 @@ fn sinks_at(
                     format!("the route declared here has no address in this run: {why}"),
                 )),
             },
+            DeclaredSink::Stdout { .. } => out.push(sink.clone()),
             #[cfg(test)]
             DeclaredSink::Test { .. } => out.push(sink.clone()),
         }
@@ -962,7 +1019,9 @@ impl LoweringContext {
         source: impl Into<crate::ccl::SourceDefinition>,
     ) {
         let source = source.into();
-        self.sources.insert(name.into(), source);
+        let name = name.into();
+        self.named_sources.insert(name.clone());
+        self.sources.insert(name, source);
     }
 
     /// Lower with `f` a term a later pass copies into a type ([`Self::in_copied_term`]).
@@ -1045,10 +1104,12 @@ impl LoweringContext {
     pub fn adopt_sources_and_sinks(
         &mut self,
         sources: impl IntoIterator<Item = (String, crate::ccl::SourceDefinition)>,
+        named_sources: impl IntoIterator<Item = String>,
         routes: impl IntoIterator<Item = (String, LoweredRoute)>,
         servers: impl IntoIterator<Item = (u16, Arc<SharedHttpServer>)>,
     ) {
         self.sources.extend(sources);
+        self.named_sources.extend(named_sources);
         self.http_routes.extend(routes);
         self.shared_servers.extend(servers);
     }
@@ -1064,9 +1125,9 @@ impl LoweringContext {
 
     /// Drain all sources accumulated for this compilation.
     ///
-    /// Returns every source that was either pre-registered (e.g. stdin, test
+    /// Returns every source that was either pre-registered (e.g. test
     /// stubs) or discovered during lowering (e.g. an HTTP route's).  Call
-    /// after `lower_stmts` returns and pass each entry to
+    /// after `lower_program` returns and pass each entry to
     /// [`GlobalContext`](crate::ccl::context::GlobalContext) for uniform
     /// registration with inference and operator-conversion.
     pub fn take_sources(&mut self) -> HashMap<String, crate::ccl::SourceDefinition> {
@@ -1100,24 +1161,20 @@ impl LoweringContext {
         }
     }
 
-    /// Register each sink in `sinks` for the run at `run`, declared by its
-    /// `run` statement, or for the root when `run` is `None`, and return each
-    /// one's key with the spelling of the binding it is read through.
+    /// Register each sink in `sinks` for `owner`, and return each one's key with the spelling
+    /// of the binding it is read through.
     ///
-    /// A test sink is keyed by its source binder, and an HTTP sink by its response channel.
-    /// A run prefixes the key with its path, so two runs bind two sinks (`docs/modules.md`,
-    /// "Registries keyed by spelling"). A test sink binds the sink registered
-    /// under its key, and a sink nothing registered is an error: writing to it
-    /// would drop the program's output without a trace.
+    /// A test sink is keyed by its source binder, an HTTP sink by its response channel, and
+    /// standard output by its Feed. A run prefixes the key with its path, so two runs bind two
+    /// sinks (`docs/modules.md`, "Registries keyed by spelling"), and a shared import with its
+    /// spelling. A test sink binds the sink registered under its key, and a sink nothing
+    /// registered is an error: writing to it would drop the program's output without a trace.
     fn register_sinks(
         &mut self,
         sinks: &[DeclaredSink],
-        run: Option<&(RunPath, Span)>,
+        owner: SinkOwner<'_>,
     ) -> (Vec<SinkOutput>, Vec<LoweringError>) {
-        let key = |name: &str| match run {
-            Some((path, _)) => format!("{path}::{name}"),
-            None => name.to_string(),
-        };
+        let key = |name: &str| owner.key(name);
         let mut registered = Vec::new();
         let mut errors = Vec::new();
         for sink in sinks {
@@ -1130,7 +1187,13 @@ impl LoweringContext {
                     responses,
                     responses,
                     *span,
-                    self.register_route(route, *span, run),
+                    self.register_route(route, *span, owner.run()),
+                ),
+                DeclaredSink::Stdout { feed, span } => (
+                    feed,
+                    feed,
+                    *span,
+                    Ok(Arc::new(crate::interpreter::StdoutSink) as Arc<dyn DataSink>),
                 ),
                 #[cfg(test)]
                 DeclaredSink::Test {
@@ -1160,15 +1223,14 @@ impl LoweringContext {
                                 "the response collection for HTTP route `{}` (call `respond`)",
                                 route.describe()
                             )),
+                            DeclaredSink::Stdout { .. } => None,
                             #[cfg(test)]
                             DeclaredSink::Test { .. } => None,
                         },
+                        required: matches!(sink, DeclaredSink::Http { .. }),
                         key: key(name),
                         binding: binding.clone(),
-                        label: match run {
-                            Some((path, _)) => Label::in_run(path.clone(), name.as_str()),
-                            None => Label::new(name.as_str()),
-                        },
+                        label: owner.label(name),
                     };
                     match sink {
                         DeclaredSink::Http { route, .. } => {
@@ -1180,6 +1242,7 @@ impl LoweringContext {
                                 ),
                             );
                         }
+                        DeclaredSink::Stdout { .. } => {}
                         #[cfg(test)]
                         DeclaredSink::Test { .. } => {}
                     }
@@ -1194,7 +1257,7 @@ impl LoweringContext {
     /// Drain all sink bindings accumulated for this compilation.
     ///
     /// Returns every `(binding_name, DataSink)` pair discovered during lowering
-    /// (e.g. an HTTP route's).  Call after `lower_stmts` returns and pass
+    /// (e.g. an HTTP route's).  Call after `lower_program` returns and pass
     /// each entry to [`GlobalContext`](crate::ccl::context::GlobalContext) so
     /// it can extract the corresponding expressions and subscribe them.
     pub fn take_sink_bindings(&mut self) -> HashMap<String, Arc<dyn DataSink>> {
@@ -1235,6 +1298,22 @@ impl LoweringContext {
     pub(super) fn tag_machinery(&mut self, expr: Expr, span: Span, label: RewriteLabel) -> Expr {
         crate::ccl::provenance::lowering_leaf(expr.node_id(), span, Nature::Machinery, label);
         tag_held_occurrences(&expr, span, label);
+        expr
+    }
+
+    /// [`Self::tag_machinery`] for every node of a generated term.
+    pub(super) fn tag_machinery_tree(
+        &mut self,
+        expr: Expr,
+        span: Span,
+        label: RewriteLabel,
+    ) -> Expr {
+        fn go(e: &Expr, span: Span, label: RewriteLabel) {
+            crate::ccl::provenance::lowering_leaf(e.node_id(), span, Nature::Machinery, label);
+            tag_held_occurrences(e, span, label);
+            e.walk_children(|c| go(c, span, label));
+        }
+        go(&expr, span, label);
         expr
     }
 
@@ -1282,41 +1361,20 @@ impl LoweringContext {
         format!("{prefix}_{id}")
     }
 
-    /// Snapshot the transactional registry on entering a nested binding scope
-    /// (a function/lambda body or a nested statement block).
-    ///
-    /// Within the scope a `Mut(V, Txn)` introduction adds to the set;
-    /// [`restore_transactional`] reverts it on exit, giving the name-keyed set
-    /// the lexical-scope discipline it otherwise lacks — mirroring how `uniquify`
-    /// threads its env stack so a shadowed name reverts to its outer meaning. A
-    /// `Mut(V, Txn)` local declared inside a `def` body would otherwise leak into
-    /// the transactional set and falsely gate a like-spelled outer local. Needed
-    /// because the set is keyed by pre-uniquify base name (a pre-inference
-    /// tracker: the `with begin():` block structure it gates is erased by
-    /// lowering, so unlike induction mutability it cannot be deferred to the
-    /// post-inference `Type::History` check).
-    ///
-    /// [`restore_transactional`]: Self::restore_transactional
-    pub(super) fn snapshot_transactional(&self) -> HashSet<String> {
-        self.transactional_vars.clone()
+    pub(super) fn snapshot_cells(&self) -> HashSet<String> {
+        self.root_cells.clone()
     }
 
-    /// Restore the transactional registry to a [`snapshot_transactional`]
-    /// checkpoint, discarding any introductions made in the scope.
-    ///
-    /// [`snapshot_transactional`]: Self::snapshot_transactional
-    pub(super) fn restore_transactional(&mut self, snapshot: HashSet<String>) {
-        self.transactional_vars = snapshot;
+    pub(super) fn restore_cells(&mut self, snapshot: HashSet<String>) {
+        self.root_cells = snapshot;
     }
 
-    /// Declare `name` transactional (introduced by a `Mut(V, Txn)` annotation).
-    pub(super) fn register_transactional(&mut self, name: impl Into<String>) {
-        self.transactional_vars.insert(name.into());
+    pub(super) fn register_cell(&mut self, name: impl Into<String>) {
+        self.root_cells.insert(name.into());
     }
 
-    /// Whether `name` was declared transactional via a `Mut(V, Txn)` annotation.
-    pub(super) fn is_transactional_mut_var(&self, name: &str) -> bool {
-        self.transactional_vars.contains(name)
+    pub(super) fn is_root_cell(&self, name: &str) -> bool {
+        self.root_cells.contains(name) && !self.is_shadowed(name)
     }
 
     /// Snapshot the type-alias table so a block's declarations can be undone on
@@ -1485,7 +1543,7 @@ impl LoweringContext {
     /// name is popped before returning, including when `f` short-circuits with an
     /// error, so the map stays scope-accurate. Used at every binder-introduction
     /// site (loop targets, comprehension generators, lambda/`def` params) so a
-    /// local spelled like a transactional mutable variable shadows it inside its body.
+    /// local spelled like a root cell shadows it inside its body.
     pub(super) fn with_shadowed<T>(
         &mut self,
         binders: impl IntoIterator<Item = String>,
@@ -1508,7 +1566,7 @@ impl LoweringContext {
     }
 
     /// Whether `name` is currently shadowed by an enclosing local binder — so a
-    /// reference to it denotes that local, not a like-named transactional mutable variable.
+    /// reference to it denotes that local, not a like-named root cell.
     pub(super) fn is_shadowed(&self, name: &str) -> bool {
         self.shadow_depth.get(name).is_some_and(|&depth| depth > 0)
     }
@@ -1559,10 +1617,11 @@ impl LoweringContext {
 /// ([`marked_nodes`]).
 pub(crate) const EXPRESSION_STATEMENT: RewriteLabel = "lower.expression_statement";
 
-/// The rewrite label of the `Defer` a sink binding lowers to, `out = test_sink()` or the
-/// response Feed `std::http::serve` declares, which causes `AffectWorld` (`docs/chl-spec.md`, "Output outside
-/// the program"). Lowering registers the sink by name beside the tree, and every copy of the
-/// binding keeps its label, so inference finds each run's sinks by it ([`marked_nodes`]).
+/// The rewrite label of the `Defer` a sink binding lowers to: `out = test_sink()`, the response
+/// Feed `std::http::serve` declares, or standard output's Feed in `std::io::stdout`. A
+/// contribution to the feed causes `AffectWorld` (`docs/chl-spec.md`, "Output outside the
+/// program"). Lowering registers the sink by name beside the tree, and every copy of the binding
+/// keeps its label, so inference finds each run's sinks by it ([`marked_nodes`]).
 pub(crate) const SINK_BINDING: RewriteLabel = "lower.sink_binding";
 
 /// What lowering marks a node as, for inference, which reads the node by the mark.
@@ -1588,7 +1647,43 @@ pub(crate) fn marked_nodes(
         .collect()
 }
 
+/// The feeds a sink binds in `expr`: each name a `let` binds to a `Defer` that `marks` marks a
+/// sink binding ([`SINK_BINDING`]), for the check that a contribution to one causes
+/// `AffectWorld` ([`crate::ccl::capabilities::assert_monotone`]).
+#[cfg(debug_assertions)]
+pub(crate) fn sink_feeds(
+    expr: &Expr,
+    marks: &HashMap<crate::ccl::provenance::NodeId, Mark>,
+) -> HashSet<Name> {
+    fn go(
+        e: &Expr,
+        marks: &HashMap<crate::ccl::provenance::NodeId, Mark>,
+        out: &mut HashSet<Name>,
+    ) {
+        if let TypedExprNode::Let {
+            binding,
+            bound_expr,
+            ..
+        } = &e.node
+            && matches!(bound_expr.node, TypedExprNode::Defer)
+            && marks.get(&bound_expr.node_id()) == Some(&Mark::Sink)
+        {
+            out.insert(binding.name.clone());
+        }
+        e.walk_children(|child| go(child, marks, out));
+    }
+    let mut out = HashSet::new();
+    go(expr, marks, &mut out);
+    out
+}
+
 impl LoweringContext {
+    /// The compiler-owned deferred outputs the program must define: each HTTP route's response
+    /// collection.
+    pub(crate) fn required_definitions(&self) -> &HashSet<Name> {
+        &self.required_definitions
+    }
+
     /// How a diagnostic names the deferred binding `name`: the call a minted channel stands
     /// for, or the binding the program wrote, `deferred binding 'out'`.
     pub fn deferred_subject(&self, name: &Name) -> String {
@@ -1955,49 +2050,9 @@ fn lower_expr_inner(
     }
 }
 
-/// Lower a CHL module's top-level statements to a nested CCL expression.
-///
-/// All statements except the last must be simple name assignments
-/// (`x = expr`), annotated assignments (`x: T = expr`), augmented
-/// assignments (`x op= expr`), or function definitions (`def f(...): ...`);
-/// each becomes an [`TypedExprNode::Let`] binding wrapping the rest. Function
-/// definitions are lowered via [`lower_function_body`], which detects
-/// generator functions (single `for`/`yield` body) and regular functions.
-///
-/// The last statement must be a bare expression ([`ChlStmt::Expr`])
-/// or an `if`/`else` block.
-///
-/// When sink bindings are registered during lowering (e.g. an HTTP route's),
-/// the final expression is wrapped so the program ends in
-/// `ExprStmt(<body>, Record{sink: Var(sink), …})`.  The record is the
-/// sink-binding contract; each field is the name that
-/// [`crate::ccl::channelize`] resolves to the computed response morphism.
-/// `channelize` removes all `Feed` nodes and then collapses the `ExprStmt` to
-/// its body, leaving a clean `Let* Record{…}` shape for `compile_program`.
-pub fn lower_stmts(module: &ChlModule, ctx: &mut LoweringContext) -> LoweringResult {
-    // A module lowered alone reaches `std`'s traits, as the prelude gives a program's modules.
-    if !ctx.instances.has_std() {
-        ctx.instances = (*crate::ccl::infer::solver::traits::InstanceTable::std()).clone();
-    }
-    let lowered = lower_root(module, ctx);
-    let sinks = std::mem::take(&mut ctx.declared_sinks);
-    let mut errors = lowered.errors;
-    let value = lowered.value.map(|body| {
-        let (body, refused) = finish_program(&module.body, body, &sinks, ctx);
-        errors.extend(refused);
-        body
-    });
-    errors.sort_by_key(|e| {
-        let span = e.span();
-        (span.file, span.start, span.end)
-    });
-    LoweringResult { value, errors }
-}
-
 /// Lower the root module `module`, whose last statement is the program's value,
 /// leaving its sinks declared ([`LoweringContext::declared_sinks`]) and its tail
-/// unread. [`lower_stmts`] finishes a program of one module; a program of
-/// several finishes once its runs are in place (`modules`).
+/// unread. [`modules::lower_program`] finishes the program once its runs are in place.
 pub(super) fn lower_root(module: &ChlModule, ctx: &mut LoweringContext) -> LoweringResult {
     ctx.places.add_module(&[], &module.body);
     lower_module(module, ctx, Lowered::Root)
@@ -2253,7 +2308,7 @@ pub(crate) mod test_helpers {
     use crate::{
         ccl::{
             Type,
-            lower::{LoweringContext, LoweringError, lower_stmts},
+            lower::{LoweringContext, LoweringError},
         },
         chl_parser::{
             FileId,
@@ -2280,11 +2335,39 @@ pub(crate) mod test_helpers {
         .into()
     }
 
-    /// A context outside any program, which reaches `std`'s traits and instances as a module
-    /// the prelude reaches does, so a comprehension's `for` clause lowers.
+    /// Lower `module` alone, as the root of a program of one module, under `ctx`, which holds
+    /// `std`'s instances ([`std_context`]). A test of lowering reads the tree this gives: the
+    /// names lowering mints count from the context's start, which lowering `std` into the same
+    /// context, as [`crate::ccl::lower::modules::lower_program`] does, would advance.
+    pub(crate) fn lower_stmts(
+        module: &ChlModule,
+        ctx: &mut LoweringContext,
+    ) -> crate::ccl::lower::LoweringResult {
+        assert!(
+            ctx.instances.has_std(),
+            "a module lowered alone reads `std`'s instances from its context (`std_context`)"
+        );
+        let lowered = super::lower_root(module, ctx);
+        let sinks = std::mem::take(&mut ctx.declared_sinks);
+        let mut errors = lowered.errors;
+        let value = lowered.value.map(|body| {
+            let (body, refused) = super::stmts::finish_program(&module.body, body, &sinks, ctx);
+            errors.extend(refused);
+            body
+        });
+        errors.sort_by_key(|e| {
+            let span = e.span();
+            (span.file, span.start, span.end)
+        });
+        crate::ccl::lower::LoweringResult { value, errors }
+    }
+
+    /// A context outside any program, holding `std`'s traits and instances as a module the
+    /// prelude reaches does ([`crate::ccl::lower::std_instances`]), so a comprehension's `for`
+    /// clause lowers.
     pub(crate) fn std_context() -> LoweringContext {
         LoweringContext {
-            instances: (*crate::ccl::infer::solver::traits::InstanceTable::std()).clone(),
+            instances: crate::ccl::lower::std_instances(),
             ..LoweringContext::default()
         }
     }
@@ -2297,7 +2380,15 @@ pub(crate) mod test_helpers {
         super::modules::lower_program(&program, &mut ctx)
             .into_result()
             .expect("a program of one literal lowers");
-        super::stmts::lower_type_expr_or_poly(&parse_expr(code), &mut ctx)
+        let expr = parse_expr(code);
+        ctx.places.add_module(
+            &[],
+            &[Spanned::new(
+                expr.span,
+                chl_parser::ast::Stmt::Expr(expr.clone()),
+            )],
+        );
+        super::stmts::lower_type_expr_or_poly(&expr, &mut ctx)
             .unwrap_or_else(|e| panic!("`{code}` lowers as a type: {e:?}"))
     }
 
@@ -2313,13 +2404,13 @@ pub(crate) mod test_helpers {
             .expect("Failed to parse module")
     }
 
-    /// Lower `stmts`, expect exactly one lowering error, and return it.
+    /// Lower `code` as a program, expect exactly one lowering error, and return it.
     ///
     /// Test-only convenience: most negative-path tests want to check the
     /// single error they expect against a pattern, so we unpack the `Vec`
     /// here once instead of at every call site.
-    pub(crate) fn expect_one_lowering_error(module: &ChlModule) -> LoweringError {
-        let errs = lower_stmts(module, &mut LoweringContext::default())
+    pub(crate) fn expect_one_lowering_error(code: &str) -> LoweringError {
+        let errs = lower_stmts(&parse_module(code), &mut std_context())
             .into_result()
             .expect_err("expected lowering error");
         assert_eq!(
@@ -2359,9 +2450,7 @@ mod tests {
     }
 
     /// Constructs that CHL deliberately doesn't support, rejected at parse time
-    /// because they aren't in the grammar: bare `yield`, decorators, `for/else`,
-    /// and an attribute assignment target (`AssignTarget` admits names, tuple
-    /// patterns, and a subscript, but no attribute).
+    /// Bare `yield`, decorators and `for/else` are not in the grammar.
     #[test]
     fn parser_rejects_constructs_outside_chl_grammar() {
         let cases: &[&str] = &[
@@ -2385,11 +2474,6 @@ mod tests {
                     else:
                         pass
                 bad"#},
-            // Attribute augmented-assignment target.
-            indoc::indoc! {r#"
-                x = 0
-                x.field += 1
-                x"#},
         ];
         for code in cases {
             let result = super::test_helpers::parse_module_result(code);
@@ -2400,30 +2484,28 @@ mod tests {
         }
     }
 
-    /// A subscript target parses, so the statement forms that cannot perform a keyed
-    /// write reject it at **lowering** rather than at parse time. `:=` is the only
-    /// one that can: `=` binds, and `+=` would need to read `m[k]!` first, and lowering
-    /// has no keyed read-modify-write.
+    /// Projected targets write places and do not bind values.
     #[test]
-    fn a_subscript_target_is_rejected_by_every_form_but_mut_assign() {
+    fn a_projected_target_is_not_a_binding() {
         for code in [
             indoc::indoc! {r#"
-            x = [1]
-            x[0] += 1
+            x = (a=0)
+            x.a = 1
             x"#},
             indoc::indoc! {r#"
             x = [1]
             x[0] = 1
             x"#},
         ] {
-            let module = super::test_helpers::parse_module(code);
-            let mut ctx = super::LoweringContext::default();
-            let errs = super::lower_stmts(&module, &mut ctx)
-                .into_result()
-                .expect_err("expected a lowering error");
+            let errs = super::test_helpers::lower_stmts(
+                &super::test_helpers::parse_module(code),
+                &mut super::test_helpers::std_context(),
+            )
+            .into_result()
+            .expect_err("expected a lowering error");
             assert!(
-                format!("{errs:?}").contains("keyed write"),
-                "expected the keyed-write diagnostic for:\n{code}\ngot {errs:?}"
+                format!("{errs:?}").contains("a projected target writes a place"),
+                "expected the projected-target diagnostic for:\n{code}\ngot {errs:?}"
             );
         }
     }

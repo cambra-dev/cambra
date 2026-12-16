@@ -106,32 +106,6 @@ pub trait TileOperator: Send + Sync {
         self.tiling().extent()
     }
 
-    /// Whether keys of this operator's output reach its readers by a push during a run: an
-    /// iteration over an extent that reads a source, a breaker, whose output its pipeline pushes
-    /// to the pipelines that read it, or an operator with such an input. An output reached by no
-    /// push holds all its keys from the start, which a pairing reads as delivered
-    /// (`notifications::Delivered`). A deferred input closes a recurrence and is not read.
-    fn keys_arrive_by_push(&self) -> bool {
-        let mut arrives = false;
-        self.visit_inputs(&mut |edge| {
-            if !matches!(edge.kind, EdgeKind::Value { deferred: true }) {
-                arrives |= edge.target.keys_arrive_by_push();
-            }
-        });
-        arrives
-    }
-
-    /// Per field of the record this operator builds from operands of its own, the field's name
-    /// and whether its value reaches readers by a push ([`keys_arrive_by_push`]); `None` for an
-    /// operator that builds no record from operands. Such a record's fields arrive
-    /// independently, so a reader of the whole record waits for all of them
-    /// (`notifications::whole_once_complete`).
-    ///
-    /// [`keys_arrive_by_push`]: Self::keys_arrive_by_push
-    fn fields_arrive_by_push(&self) -> Option<Vec<(SmolStr, bool)>> {
-        None
-    }
-
     /// Return the [`Tiling`] that describes this operator's output shape.
     /// If the operator has unbound arguments, the tiling will be a curried function
     /// from inputs to the output.
@@ -249,21 +223,6 @@ fn forwarding_subscription<P: TileProducer + 'static>(p: P) -> Box<dyn TileProdu
     Box::new(p)
 }
 
-/// Subscribe `op` at its universal guard with a consumer that forwards to `shared`, the
-/// consumer every input of one operator wakes
-/// ([`shared_consumer`](crate::interpreter::shared_consumer)).
-pub(crate) fn subscribe_forwarding(
-    op: &Arc<dyn TileOperator>,
-    shared: &SharedConsumer,
-    cx: &mut SubscribeContext,
-) -> Box<dyn TileProducer> {
-    op.clone().subscribe(
-        op.tiling().universal_guard(),
-        forwarding_consumer(shared),
-        cx,
-    )
-}
-
 /// The consumer an operator passes an input: `consumer` itself where the operator's outermost keys
 /// are the input's, so that the input's region reaches the operator's consumer as it is, and a
 /// widening consumer where the operator re-keys or reads the input whole. The rule is the
@@ -279,7 +238,7 @@ pub(crate) fn consumer_keeping_keys_if(
     }
 }
 
-/// [`subscribe_forwarding`] for an input whose outermost keys are the operator's: the input's
+/// Subscribe an input whose outermost keys are the operator's. The input's
 /// region reaches the operator's consumer as it is.
 pub(crate) fn subscribe_forwarding_keeping_keys(
     op: &Arc<dyn TileOperator>,
@@ -501,6 +460,8 @@ enum EntryValue {
 /// into the arm of a union under its tag.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum LabelStep {
+    StoreFrontier,
+    StoreWatermark,
     Field(SmolStr),
     Arm(crate::ccl::FieldKey),
 }
@@ -632,7 +593,8 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                 ..
             } => {
                 use crate::interpreter::commit_operator::{
-                    store_decided_positions, store_frontier, store_seed_value, store_value_at,
+                    fold_changelog_key_ascending, store_decided_positions, store_frontier,
+                    store_seed_value,
                 };
                 use crate::interpreter::operator_conversion::store_key;
                 let part = |name: &str| {
@@ -640,6 +602,8 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                     l.push(LabelStep::Field(SmolStr::new(name)));
                     l
                 };
+                let mut frontier_label = label.to_vec();
+                frontier_label.push(LabelStep::StoreFrontier);
                 for (row, path) in rows.iter().enumerate() {
                     let Some(path) = path else { continue };
                     let one = tile.select_rows(&[row]);
@@ -650,7 +614,7 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                     let complete = true;
                     let entry = |value: EntryValue| Entry { value, complete };
                     entries.insert(
-                        (part("frontier"), path.clone()),
+                        (frontier_label.clone(), path.clone()),
                         Entry {
                             value: EntryValue::Frontier(store_frontier(&one)),
                             complete: false,
@@ -677,13 +641,16 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                                 value: EntryValue::Value(seed),
                             },
                         );
-                        for position in &positions {
+                        let values = fold_changelog_key_ascending(
+                            &one,
+                            positions.iter().cloned(),
+                            &key,
+                            true,
+                        );
+                        for (position, value) in positions.iter().zip(values) {
                             let mut at = path.clone();
                             at.push(position.value().clone());
-                            entries.insert(
-                                (part(&name), at),
-                                entry(EntryValue::Value(store_value_at(&one, position, &key))),
-                            );
+                            entries.insert((part(&name), at), entry(EntryValue::Value(value)));
                         }
                     }
                 }
@@ -696,7 +663,31 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                 };
                 for (name, log) in logs {
                     let label = part(&format!("#changelog.{name}"));
-                    walk(log, &label, level, rows, above, nodes, entries);
+                    let Tile::DataFunction {
+                        row_starts,
+                        domain,
+                        domain_predicate,
+                        deleted,
+                        keys_follow_beneath,
+                        ..
+                    } = log
+                    else {
+                        unreachable!("a changelog is a collection of changes");
+                    };
+                    // The value check uses the fold above. A released entry edit
+                    // can become a replacement that carries the same value.
+                    // Check the changelog's stated positions here.
+                    let positions = Tile::DataFunction {
+                        row_starts: row_starts.clone(),
+                        domain: domain.clone(),
+                        codomain: Box::new(Tile::Scalar(crate::interpreter::ColumnValue::Units(
+                            domain.len(),
+                        ))),
+                        domain_predicate: domain_predicate.clone(),
+                        deleted: deleted.clone(),
+                        keys_follow_beneath: *keys_follow_beneath,
+                    };
+                    walk(&positions, &label, level, rows, above, nodes, entries);
                 }
                 walk(
                     decided,
@@ -707,15 +698,9 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                     nodes,
                     entries,
                 );
-                walk(
-                    frontier,
-                    &part("#frontier"),
-                    level,
-                    rows,
-                    above,
-                    nodes,
-                    entries,
-                );
+                let mut watermark = label.to_vec();
+                watermark.push(LabelStep::StoreWatermark);
+                walk(frontier, &watermark, level, rows, above, nodes, entries);
             }
             // An aggregation is one accumulator per row, compared row by row. Beneath no
             // level nothing is complete, and a row it has not reached holds nothing yet.
@@ -771,7 +756,7 @@ fn union_arm<'g>(
 ) -> Option<&'g TileGuard> {
     match step {
         LabelStep::Arm(tag) => arms.get(tag),
-        LabelStep::Field(_) => None,
+        LabelStep::Field(_) | LabelStep::StoreWatermark | LabelStep::StoreFrontier => None,
     }
 }
 
@@ -782,7 +767,7 @@ fn record_field<'g>(
 ) -> Option<&'g TileGuard> {
     match step {
         LabelStep::Field(field) => fields.get(field),
-        LabelStep::Arm(_) => None,
+        LabelStep::Arm(_) | LabelStep::StoreWatermark | LabelStep::StoreFrontier => None,
     }
 }
 
@@ -980,7 +965,7 @@ fn overlapping_violation(
         (&a_nodes, &a_entries, a_released, &b_entries),
         (&b_nodes, &b_entries, b_released, &a_entries),
     ] {
-        for key @ (label, path) in other.keys() {
+        for (key @ (label, path), entry) in other {
             if path.is_empty() || held.contains_key(key) {
                 continue;
             }
@@ -988,6 +973,23 @@ fn overlapping_violation(
                 && node.complete.contains_path(path)
                 && !released_at(released, label, path.len() - 1).contains_path(path)
             {
+                // Each store row holds its latest watermark. A running watermark can be
+                // replaced by a greater one before the overlapping read sees the row close.
+                if let Some((LabelStep::StoreWatermark, parent)) = label.split_last()
+                    && !entry.complete
+                    && let Some((tick, row)) = path.split_last()
+                {
+                    let mut frontier_label = parent.to_vec();
+                    frontier_label.push(LabelStep::StoreFrontier);
+                    if let Some(Entry {
+                        value: EntryValue::Frontier(Some(final_tick)),
+                        ..
+                    }) = held.get(&(frontier_label, row.to_vec()))
+                        && final_tick.value() > tick
+                    {
+                        continue;
+                    }
+                }
                 return Some(format!(
                     "{name} returned both absence and a held value at {label:?} {path:?}"
                 ));
@@ -1050,9 +1052,8 @@ pub struct ProducerBase {
     // shared-state-ok: part of this producer's debug record of its last output; no other operator
     // holds it.
     pub(crate) answers_recorded: std::sync::atomic::AtomicU64,
-    /// For a pipeline breaker, the consumer its pushes climb (`dispatcher::Pushes`), which is
-    /// its reader's chain; for a range (`IterateExtent`), the consumer a planner pushes its region
-    /// through once. `None` for every other producer.
+    /// The subscription through which a breaker, constant or range announces its output.
+    /// Other producers forward notifications from their inputs.
     pub(crate) downstream: Option<SharedConsumer>,
     /// For a pipeline breaker, the pipeline the [`Entry`](crate::interpreter::dispatcher::Entry)
     /// at its input queues for, which a planner sets. `None` for every other producer.
@@ -1141,8 +1142,7 @@ impl ProducerBase {
         self
     }
 
-    /// This producer has no input, and a planner pushes its region through `consumer`, the one it
-    /// was subscribed with.
+    /// Retain the consumer for the coordinator to notify after placement.
     pub(crate) fn leaf(mut self, consumer: SharedConsumer) -> Self {
         self.downstream = Some(consumer);
         self
@@ -1370,61 +1370,6 @@ mod pull_levels {
             );
         }
     }
-}
-
-/// Walk the chain under `producer` toward the producers `target` picks, have every producer on a
-/// path to one read again the input that leads there ([`TileProducer::read_again`]), and answer
-/// whether `producer` is on such a path. `target` answers `Some(true)` at a producer to walk
-/// toward, `Some(false)` at one the walk does not descend beneath, and `None` to descend.
-///
-/// It reaches the producers in `producer`'s chain that a notification of `Everything` climbing the
-/// consumers from a picked producer passes. A notification also reaches consumers outside the
-/// chain. The fan-out's `visit_chain_inputs` skips a busy store. A producer two paths reach is
-/// walked once.
-///
-/// # Panics
-///
-/// Where the chain reaches a producer from inside itself: a recurrence slot, the one edge that
-/// closes a cycle, visits nothing.
-pub(crate) fn read_again_toward(
-    producer: &dyn TileProducer,
-    target: &dyn Fn(&dyn TileProducer) -> Option<bool>,
-) -> bool {
-    fn walk(
-        producer: &dyn TileProducer,
-        target: &dyn Fn(&dyn TileProducer) -> Option<bool>,
-        walked: &mut HashMap<usize, Option<bool>>,
-    ) -> bool {
-        let address = std::ptr::from_ref::<dyn TileProducer>(producer).cast::<()>() as usize;
-        match walked.get(&address) {
-            Some(Some(reads)) => return *reads,
-            Some(None) => panic!(
-                "the walk toward a producer reached {} from inside itself: a chain closes a cycle \
-                 only through a recurrence slot, which visits nothing",
-                producer.name()
-            ),
-            None => {}
-        }
-        walked.insert(address, None);
-        let reads = match target(producer) {
-            Some(reads) => reads,
-            None => {
-                let mut inputs = Vec::new();
-                producer.visit_chain_inputs(&mut |input, under| {
-                    if walk(under, target, walked) {
-                        inputs.push(input.to_owned());
-                    }
-                });
-                for input in &inputs {
-                    producer.read_again(input);
-                }
-                !inputs.is_empty()
-            }
-        };
-        walked.insert(address, Some(reads));
-        reads
-    }
-    walk(producer, target, &mut HashMap::new())
 }
 
 /// `held` less `released`, exactly. A guard of a collection's outermost keys, of a scalar and of an
@@ -1803,14 +1748,14 @@ pub(crate) fn cut_region_at_keys(
             .unwrap_or_else(|| panic!("the keys of one collection compare: {a:?} and {b:?}"))
     });
     keys.dedup();
-    let cuts: Vec<Value> = keys.into_iter().skip(rows).step_by(rows).collect();
-    cut_before(region, &cuts, domain)
-        .into_iter()
-        .map(|morsel| match morsel {
-            TileGuard::Function(FunctionGuard::Domain(keys)) => keys,
-            _ => unreachable!("a cut of keys is a region of keys"),
-        })
-        .collect()
+    cut_runs(
+        region,
+        domain,
+        [(0, keys.len() as u128 - 1)],
+        rows as u128,
+        // Each cut takes its key once, in increasing index order.
+        |i| std::mem::replace(&mut keys[i as usize], Value::Unit),
+    )
 }
 
 /// Whether `key` has an order among the keys of its type: every value but a function, as
@@ -1828,7 +1773,7 @@ fn has_order(key: &Value) -> bool {
 /// which ascend: the keys below the first cut, then from each cut up to the next, then from the
 /// last cut up. Every cut lies in `region`, so each morsel is non-empty but the first, which is
 /// non-empty when `region` names a key below the first cut.
-pub(crate) fn cut_before(region: &Predicate, cuts: &[Value], domain: &Extent) -> Vec<TileGuard> {
+pub(crate) fn split_before(region: &Predicate, cuts: &[Value], domain: &Extent) -> Vec<Predicate> {
     let mut morsels = Vec::with_capacity(cuts.len() + 1);
     let mut below_last = Predicate::False;
     for cut in cuts {
@@ -1838,9 +1783,34 @@ pub(crate) fn cut_before(region: &Predicate, cuts: &[Value], domain: &Extent) ->
     }
     morsels.push(region.minus(&below_last));
     morsels
-        .into_iter()
-        .map(|morsel| TileGuard::Function(FunctionGuard::Domain(morsel)))
-        .collect()
+}
+
+/// Count positions across ordered, disjoint, closed runs. A range uses its positions
+/// directly. A collection uses indices into its sorted keys. Only cuts need a key.
+/// The count can reach 2^64 for a range containing every unsigned integer.
+pub(crate) fn cut_runs(
+    region: &Predicate,
+    domain: &Extent,
+    runs: impl IntoIterator<Item = (u128, u128)>,
+    rows: u128,
+    mut key_at: impl FnMut(u128) -> Value,
+) -> Vec<Predicate> {
+    assert!(rows > 0, "a morsel holds at least one row");
+    let mut cuts = Vec::new();
+    let mut seen = 0;
+    let mut next = rows;
+    for (first, last) in runs {
+        if first > last {
+            continue;
+        }
+        let end = seen + (last - first + 1);
+        while next < end {
+            cuts.push(key_at(first + (next - seen)));
+            next += rows;
+        }
+        seen = end;
+    }
+    split_before(region, &cuts, domain)
 }
 
 /// Why `morsels` do not partition `guard`, or `None` when they do: each morsel is non-empty, no
@@ -1927,7 +1897,7 @@ pub trait Breaker {
     fn consume_for_dispatch(&self, input: InputId, guard: TileGuard, pushes: &mut Pushes<'_>) {
         self.consume_impl(input, guard);
         if let Some(producer) = self.as_producer().filter(|p| p.pushes_while_consuming()) {
-            pushes.push_final(producer);
+            producer.push_output(pushes);
         }
     }
 
@@ -1936,9 +1906,6 @@ pub trait Breaker {
     fn requires_ordered_input(&self) -> bool {
         false
     }
-
-    /// Initialize per-run publication and loop control before the first package executes.
-    fn begin_run(&self) {}
 
     /// The tiling of input `input`, which `consume_impl` pulls: what a package's guard is a guard of, and
     /// what a source pipeline's first packages cut.
@@ -1952,33 +1919,15 @@ pub trait Breaker {
     /// and a finish would push what rests on them.
     fn input_released(&self, input: InputId) -> TileGuard;
 
-    /// The part of a request its input still owes. Both kinds of scope keep this region
-    /// when parking and use its emptiness to decide whether the request can end.
-    fn unreleased_input(&self, input: InputId, request: &TileGuard) -> TileGuard {
-        guard_minus(request, &self.input_released(input))
-    }
-
     /// The breaker as a producer that other pipelines read: a [`BreakingProducer`] answers
     /// itself, and a breaker that is no producer, such as a sink's, answers `None`. A breaker
     /// that answers `None` pushes nothing, after a consume or at a finish.
     fn as_producer(&self) -> Option<&dyn BreakingProducer>;
 
-    /// How many inputs the breaker consumes, each the input of a pipeline of its own: one, but for
-    /// a transaction store, which consumes one per writer.
-    fn inputs(&self) -> usize {
-        1
-    }
-
-    /// Have every producer in this breaker's chain that reads the live source `source` read it
-    /// again at its next pull: a dispatched run calls it once the source yields more, where the
-    /// breaker is a transaction store, whose writer's drive caches what it read of its source. A
-    /// no-op for every other breaker.
-    fn read_source_again(&self, _source: &Arc<RwLock<dyn DataSourceDomainExtentImpl>>) {}
-
     /// Finish once the pipeline has consumed every package and nothing more can be queued for it,
     /// the breaker's last call. The default pushes what a
     /// producer's [`final_guard`](BreakingProducer::final_guard) names and no push named before,
-    /// as one morsel per work package ([`morsels`](BreakingProducer::morsels)); an empty guard
+    /// as one morsel per work package ([`morsels`](TileProducer::morsels)); an empty guard
     /// pushes nothing. It wakes no one.
     ///
     /// # Panics
@@ -1986,7 +1935,7 @@ pub trait Breaker {
     /// As [`BreakingProducer::final_guard`].
     fn finish(&self, _input: InputId, pushes: &mut Pushes<'_>) {
         if let Some(producer) = self.as_producer() {
-            pushes.push_final(producer);
+            producer.push_output(pushes);
         }
     }
 }
@@ -1994,14 +1943,24 @@ pub trait Breaker {
 /// A pipeline breaker that consumes its input into state and answers reads from that state.
 /// `complete` states which output is immutable. After each consume, the driver publishes
 /// progress where [`pushes_while_consuming`](Self::pushes_while_consuming) permits it; otherwise
-/// it publishes in a later pass. Once the input feeds close and every package is acknowledged,
-/// the dispatcher calls [`Breaker::finish`].
+/// it publishes in a later pass. The dispatcher calls [`Breaker::finish`] after the queue closes
+/// and every package is acknowledged.
 /// A placed producer's [`get_impl`](TileProducer::get_impl) reads state without pulling its input.
 pub trait BreakingProducer: TileProducer + Breaker {
+    /// Announce readable output to the current plan, on subscription and as the output advances.
+    fn push_output(&self, pushes: &mut Pushes<'_>) {
+        pushes.push_final(self);
+    }
+
     /// The complete output region, including keys known absent and output already released.
     /// This statement comes from the breaker's state. Publication and downstream readiness
     /// derive from it; reclaiming payloads must preserve the statement.
     fn complete(&self) -> TileGuard;
+
+    /// Whether complete output lets this breaker close its queue while its inputs are open.
+    fn retires_on_complete(&self) -> bool {
+        false
+    }
 
     /// The keys under which the producer holds a cell, and the ends of the rows it completed:
     /// [`complete`](Self::complete) less the keys its readers have released whole
@@ -2021,18 +1980,9 @@ pub trait BreakingProducer: TileProducer + Breaker {
         held_final_guard(self)
     }
 
-    /// `guard`, a guard of this producer's tiling it pushes, cut into morsels that target `rows`
-    /// held rows each where the shape supports cutting, and that partition `guard` exactly. The
-    /// default answers `guard` whole, as a producer whose output is one value does; a producer
-    /// that holds a collection cuts at its held outermost keys ([`cut_at_keys`]).
-    fn morsels(&self, guard: &TileGuard, _rows: usize) -> Vec<TileGuard> {
-        vec![guard.clone()]
-    }
-
     /// Whether a driver publishes this producer's output after each consume. The default
     /// answers `true`. A producer whose publication waits for pipeline completion returns
     /// `false`; its output is published through [`finish`](Breaker::finish).
-    /// Loop rounds may publish completed round output through their scope-local pass.
     fn pushes_while_consuming(&self) -> bool {
         true
     }
@@ -2050,9 +2000,7 @@ pub trait BreakingProducer: TileProducer + Breaker {
         self.base().placement.clone()
     }
 
-    /// The placements of the entries the producer's seeds are subscribed behind, which a planner
-    /// sets to the pipeline of the loop's scope that runs it: an induction store's. Empty for
-    /// every other producer.
+    /// Extra entries that wake an induction store when a seed changes.
     fn seed_placements(&self) -> Vec<crate::interpreter::dispatcher::Placement> {
         Vec::new()
     }
@@ -2166,15 +2114,73 @@ pub(crate) fn compact_answer(
     dropped
 }
 
+/// An external handle the run coordinator polls once per pass.
+pub type ExternalSource = Arc<RwLock<dyn DataSourceDomainExtentImpl>>;
+
+/// A leaf's side of a subscription. The coordinator keeps this handle after it
+/// releases the producer chain. A leaf without external inputs is ready in full.
+pub trait Source: Send + Sync {
+    fn available(&self) -> Projection {
+        Projection::Everything
+    }
+
+    /// Partition the newly decided region, including keys known to be absent.
+    fn morsels(&self, fresh: &Projection, _rows: usize) -> Vec<Projection> {
+        vec![fresh.clone()]
+    }
+}
+
+/// A leaf supplies its delivery methods and, for a live input, the handles to poll.
+pub struct SourceSubscription {
+    pub source: Arc<dyn Source>,
+    pub(crate) external: Option<Box<ExternalInputs>>,
+}
+
+pub(crate) struct ExternalInputs {
+    pub(crate) probe: Projection,
+    pub(crate) handles: Vec<ExternalSource>,
+}
+
+impl SourceSubscription {
+    /// A source that needs no external polling.
+    pub fn ready(source: Arc<dyn Source>) -> Self {
+        Self {
+            source,
+            external: None,
+        }
+    }
+
+    /// Register the handles to poll and a representative delivery for tracing this source.
+    ///
+    /// # Panics
+    ///
+    /// When `handles` is empty.
+    pub fn live(source: Arc<dyn Source>, probe: Projection, handles: Vec<ExternalSource>) -> Self {
+        assert!(
+            !handles.is_empty(),
+            "a live subscription has at least one external handle"
+        );
+        Self {
+            source,
+            external: Some(Box::new(ExternalInputs { probe, handles })),
+        }
+    }
+}
+
+struct Whole;
+impl Source for Whole {}
+
 /// Live runtime counterpart of a [`TileOperator`].
 ///
 /// Created by [`TileOperator::subscribe`], a producer services `get` queries
 /// and accepts `release` notifications from its consumer.
 pub trait TileProducer: Send + Sync {
-    /// The entry before `input`, where an enclosing breaker's planner can receive that input's
-    /// pushes in its own keys. Unplaced inputs remain read by pull.
-    fn input_entry(&self, _input: &str) -> Option<crate::interpreter::dispatcher::Placement> {
-        None
+    /// `guard`, a guard of this producer's tiling it pushes, cut into morsels that target `rows`
+    /// held rows each where the shape supports cutting, and that partition `guard` exactly. The
+    /// default answers `guard` whole, as a producer whose output is one value does; a producer
+    /// that holds a collection cuts at its held outermost keys ([`cut_at_keys`]).
+    fn morsels(&self, guard: &TileGuard, _rows: usize) -> Vec<TileGuard> {
+        vec![guard.clone()]
     }
 
     /// Whether a bare union subscription can retire this region inside one payload.
@@ -2409,10 +2415,13 @@ pub trait TileProducer: Send + Sync {
                     completeness_violation(&self.name(), &last, &now, &withheld)
                 };
                 if let Some(violation) = violation {
+                    drop(history);
+                    let options = VizOptions::default();
+                    let mut walk = Inspection::diagnostic(&options);
                     panic!(
                         "{violation}\nin the producer tree:\n{}",
                         crate::pretty_tree::render_with_max_depth(
-                            &self.inspect(&VizOptions::default()),
+                            &self.inspect_in(&mut walk),
                             Some(6)
                         )
                     );
@@ -2548,8 +2557,12 @@ pub trait TileProducer: Send + Sync {
 
     /// Build this subtree using the current inspection's shared-input history.
     fn inspect_in(&self, walk: &mut Inspection<'_>) -> InspectNode {
-        let node = InspectNode::new(self.name()).with_tiling(self.tiling().to_string());
-        let node = match self.state_info().values {
+        let node = walk.producer_node(self);
+        let node = match if walk.diagnostic {
+            0
+        } else {
+            self.state_info().values
+        } {
             0 => node,
             held => node.with_held_values(held),
         };
@@ -2561,17 +2574,22 @@ pub trait TileProducer: Send + Sync {
     /// no input visits nothing.
     fn visit_input_producers(&self, _visit: &mut dyn FnMut(&str, &dyn TileProducer)) {}
 
+    /// Visit inputs without waiting for producer state. Return false if that state is busy.
+    /// The default visits the normal inputs. Override it when that visit can wait for a lock.
+    fn visit_diagnostic_inputs(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) -> bool {
+        self.visit_input_producers(visit);
+        true
+    }
+
     /// Walk subscribed inputs for execution. A cyclic fan-out stops at its recurrence
     /// edge and waits for access to an ordinary input.
     fn visit_chain_inputs(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         self.visit_input_producers(visit);
     }
 
-    /// The data sources this producer reads its keys from, where it is a range over a source's
-    /// domain: a dispatched run notifies the pipeline above it of what each source yields.
-    /// Empty for every other producer.
-    fn data_sources(&self) -> Vec<Arc<RwLock<dyn DataSourceDomainExtentImpl>>> {
-        Vec::new()
+    /// The source to poll when this producer is a leaf of the chain.
+    fn source(&self) -> SourceSubscription {
+        SourceSubscription::ready(Arc::new(Whole))
     }
 
     /// The canonical subscription this forwarding reader exposes to the execution plan.
@@ -2599,51 +2617,10 @@ pub trait TileProducer: Send + Sync {
     fn as_transaction_store(&self) -> Option<&crate::interpreter::commit_operator::CommitProducer> {
         None
     }
-    /// The transaction state behind a cyclic store cell, for dispatcher control.
-    fn as_transaction_store_mut(
-        &mut self,
-    ) -> Option<&mut crate::interpreter::commit_operator::CommitProducer> {
-        None
-    }
-
     /// The concrete induction store behind a cyclic store cell, where this is one.
     fn as_induction_store(
         &self,
     ) -> Option<&crate::interpreter::commit_operator::InductionStoreProducer> {
-        None
-    }
-
-    /// The mutable induction state behind a cyclic store cell, where this is one.
-    fn as_induction_store_mut(
-        &mut self,
-    ) -> Option<&mut crate::interpreter::commit_operator::InductionStoreProducer> {
-        None
-    }
-
-    /// Have every operator inside this producer's cycle read again at its next pull
-    /// ([`read_again_toward`]), where it is a store that holds its cycle. A loop's scope has them
-    /// read again at the start of each round: the store's last step pulled the operators in pull
-    /// mode there, before the round's pipelines took its position.
-    fn read_cycle_again(&mut self) {}
-
-    /// Read the input `input` (a role [`visit_input_producers`](Self::visit_input_producers)
-    /// names) again at the next pull, where this producer caches what it read of it: a store's
-    /// step, or a live source's arrivals, changed what that input answers. A no-op for a producer
-    /// that caches nothing.
-    fn read_again(&self, _input: &str) {}
-
-    /// Where this producer is the drive of a loop run in rounds, the path of the position it emits
-    /// next, the next its source delivers, from the outermost level down, and `None` once the
-    /// source delivers no more; `None` for any other producer. A loop's scope runs a round per
-    /// position the drive emits.
-    fn next_position(&self) -> Option<Option<Vec<Value>>> {
-        None
-    }
-
-    /// Where this producer is a loop's drive, the target the entry in front of its source records
-    /// a decided push at while the drive reads the source by pull, and `None` for any other
-    /// producer ([`CompletionTarget`](crate::interpreter::dispatcher::CompletionTarget)).
-    fn completes_through(&self) -> Option<crate::interpreter::dispatcher::CompletionTarget> {
         None
     }
 
@@ -2657,12 +2634,39 @@ pub trait TileProducer: Send + Sync {
     /// [`visit_input_producers`](Self::visit_input_producers) visits, under its role.
     fn add_inspect_children(&self, node: InspectNode, walk: &mut Inspection<'_>) -> InspectNode {
         let mut children = Vec::new();
-        self.visit_input_producers(&mut |role, input| {
+        let diagnostic = walk.diagnostic;
+        let mut visit = |role: &str, input: &dyn TileProducer| {
             children.push((role.to_string(), input.inspect_in(walk)));
-        });
+        };
+        if diagnostic {
+            if !self.visit_diagnostic_inputs(&mut visit) {
+                return node.annotate("busy");
+            }
+        } else {
+            self.visit_input_producers(&mut visit);
+        }
         children
             .into_iter()
             .fold(node, |node, (role, child)| node.child(role, child))
+    }
+}
+
+fn inspection_read<'a, T: ?Sized>(
+    lock: &'a RwLock<T>,
+    walk: &Inspection<'_>,
+) -> Result<std::sync::RwLockReadGuard<'a, T>, ()> {
+    if walk.diagnostic {
+        try_unpoison(lock.try_read())
+    } else {
+        Ok(lock.read().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+pub(crate) fn try_unpoison<T>(result: std::sync::TryLockResult<T>) -> Result<T, ()> {
+    match result {
+        Ok(guard) => Ok(guard),
+        Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => Err(()),
     }
 }
 
@@ -2854,7 +2858,7 @@ pub(crate) mod test_helpers {
         };
         Tile::data_function(
             Tile::Scalar(ColumnValue::UInts((0..values.len() as u64).collect())),
-            Box::new(Tile::Scalar(ColumnValue::Ints(values.to_vec()))),
+            Box::new(Tile::Scalar(ColumnValue::ints(values.to_vec()))),
             domain_predicate,
             BitSet::new(),
         )
@@ -2881,7 +2885,7 @@ pub(crate) mod test_helpers {
         let mut entries: Vec<(u64, i64)> = keys
             .iter()
             .copied()
-            .zip(values.iter().copied())
+            .zip(values.as_small().unwrap().iter().copied())
             .enumerate()
             .filter(|(row, _)| !deleted.contains(*row))
             .map(|(_, entry)| entry)
@@ -2907,7 +2911,7 @@ pub(crate) mod test_helpers {
             Box::new(Tile::grouped(
                 vec![0, 3],
                 Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2, 0, 1, 2])),
-                Box::new(Tile::Scalar(ColumnValue::Ints(vec![0, 1, 2, 10, 11, 12]))),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![0, 1, 2, 10, 11, 12]))),
                 Predicate::True,
                 BitSet::new(),
             )),
@@ -2992,6 +2996,7 @@ pub(crate) mod test_helpers {
     pub(crate) struct ProjectionSpy {
         pub(crate) base: ProducerBase,
         pub(crate) tile: Tile,
+        after_snapshot: Option<SnapshotHook>,
         /// The tile it answers from instead of `tile`, which a test rewrites between pulls to
         /// grow its input.
         script: Option<std::sync::Arc<std::sync::RwLock<Tile>>>,
@@ -3014,6 +3019,7 @@ pub(crate) mod test_helpers {
                     base: ProducerBase::unowned(Self::alloc_id(), &tiling),
                     tile,
                     script: None,
+                    after_snapshot: None,
                     pulled: pulled.clone(),
                     released: released.clone(),
                     restates: crate::interpreter::Restates::Every,
@@ -3068,6 +3074,12 @@ pub(crate) mod test_helpers {
                     .clone(),
                 None => self.tile.clone(),
             };
+            if let Some(hook) = &self.after_snapshot {
+                let action = hook.lock().unwrap().take();
+                if let Some(action) = action {
+                    action();
+                }
+            }
             tile.remove_guarded(self.obsolete_guard().clone());
             tile.compact();
             let projection = projection_guard.projection_for(self);
@@ -3151,7 +3163,7 @@ pub(crate) mod test_helpers {
         let values = keys.iter().map(|&key| key as i64).collect();
         Tile::data_function(
             Tile::from_uints(keys),
-            Box::new(Tile::Scalar(ColumnValue::Ints(values))),
+            Box::new(Tile::Scalar(ColumnValue::ints(values))),
             decided,
             BitSet::new(),
         )
@@ -3293,10 +3305,14 @@ pub(crate) mod test_helpers {
             .expect("the operator was subscribed")
     }
 
+    /// A one-shot action after a scripted input captures the tile its current pull will return.
+    pub(crate) type SnapshotHook =
+        std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
     /// An operator over a fixed tile that keeps the consumer it is subscribed with, so a test
     /// notifies an operator above it from where the operator's input would.
     pub(crate) struct NotifyingOp {
-        pub(crate) pushed_keys: bool,
+        pub(crate) after_snapshot: Option<SnapshotHook>,
         tile: Tile,
         tiling: Tiling,
         consumer: InputConsumer,
@@ -3309,7 +3325,7 @@ pub(crate) mod test_helpers {
             let consumer = InputConsumer::default();
             (
                 Self {
-                    pushed_keys: false,
+                    after_snapshot: None,
                     tile,
                     tiling,
                     consumer: consumer.clone(),
@@ -3348,10 +3364,6 @@ pub(crate) mod test_helpers {
             &self.tiling
         }
 
-        fn keys_arrive_by_push(&self) -> bool {
-            self.pushed_keys
-        }
-
         fn subscribe(
             self: std::sync::Arc<Self>,
             _intent_guard: TileGuard,
@@ -3364,6 +3376,7 @@ pub(crate) mod test_helpers {
                 .unwrap_or_else(PoisonError::into_inner) = Some(consumer.into());
             let (mut spy, _, _) = ProjectionSpy::new(self.tile.clone(), self.tiling.clone());
             spy.script = self.script.clone();
+            spy.after_snapshot = self.after_snapshot.clone();
             spy.pulled = self.pulled.clone();
             Box::new(spy)
         }
@@ -3391,7 +3404,7 @@ pub(crate) mod test_helpers {
         let step = |engine: &mut CommitEngine, p: u64| {
             let writes = HashMap::from([(
                 store_key(&crate::ccl::Label::new("acc")),
-                Value::Int(p as i64),
+                Value::int(p as i64),
             )]);
             engine.step(Position::new(Value::UInt(p)), Some(writes));
             engine.render_full_store_tile(&tiling)
@@ -3428,6 +3441,66 @@ pub(crate) mod test_helpers {
         );
     }
 
+    #[test]
+    fn overlapping_store_pulls_can_straddle_the_final_watermark() {
+        use crate::interpreter::commit_operator::{CommitEngine, full_store_tiling};
+        use crate::interpreter::{BaseType, Extent, Position, Predicate, Value};
+        let tiling = full_store_tiling(
+            Extent::Base(BaseType::UInt),
+            std::collections::HashMap::new(),
+        );
+        let mut engine = CommitEngine::unopened();
+        let mut step = |at| {
+            engine.step(Position::new(Value::UInt(at)), None);
+            engine.render_full_store_tile(&tiling)
+        };
+        let earlier = step(0);
+        let later = step(1);
+        let close = |mut tile: Tile| {
+            let Tile::Store { frontier, .. } = &mut tile else {
+                unreachable!()
+            };
+            let Tile::DataFunction {
+                domain_predicate, ..
+            } = &mut **frontier
+            else {
+                unreachable!()
+            };
+            *domain_predicate = Predicate::True;
+            tile
+        };
+        let final_tile = close(later.clone());
+        let release = tiling.empty_guard();
+        assert_eq!(
+            super::completeness_violation("ordered", &earlier, &final_tile, &release),
+            None
+        );
+        let low_final = close(earlier.clone());
+        assert!(
+            super::overlapping_violation(
+                "lower terminal",
+                (&low_final, &release),
+                (&later, &release)
+            )
+            .is_some()
+        );
+        assert!(
+            super::overlapping_violation(
+                "different terminals",
+                (&low_final, &release),
+                (&final_tile, &release)
+            )
+            .is_some()
+        );
+        for (one, other) in [(&earlier, &final_tile), (&final_tile, &earlier)] {
+            assert_eq!(
+                super::overlapping_violation("overlap", (one, &release), (other, &release)),
+                None,
+                "overlapping reads can see a running watermark and its later terminal value"
+            );
+        }
+    }
+
     /// A value in a record's field filled in beneath a key already called complete is an
     /// addition beneath a complete path, which the completeness contract forbids.
     #[test]
@@ -3459,8 +3532,8 @@ pub(crate) mod test_helpers {
                 keys_follow_beneath: crate::interpreter::tiling::KeysFollow::Unstated,
             }
         };
-        let last = with_n(Tile::Scalar(ColumnValue::Ints(vec![])));
-        let result = with_n(Tile::Scalar(ColumnValue::Ints(vec![5])));
+        let last = with_n(Tile::Scalar(ColumnValue::ints(vec![])));
+        let result = with_n(Tile::Scalar(ColumnValue::ints(vec![5])));
         let violation = super::completeness_violation(
             "a_record_field",
             &last,
@@ -3486,7 +3559,7 @@ pub(crate) mod test_helpers {
         };
         let tile = Tile::data_function(
             Tile::from_uints((from..=to).collect()),
-            Box::new(Tile::Scalar(ColumnValue::Ints(
+            Box::new(Tile::Scalar(ColumnValue::ints(
                 (from..=to).map(|key| key as i64).collect(),
             ))),
             region(stated.0, stated.1),
@@ -3512,7 +3585,7 @@ pub(crate) mod test_helpers {
             codomain: Box::new(Tile::DataFunction {
                 row_starts: (0..outer.len()).collect(),
                 domain: Box::new(Tile::Scalar(ColumnValue::UInts(outer.clone()))),
-                codomain: Box::new(Tile::Scalar(ColumnValue::Ints(
+                codomain: Box::new(Tile::Scalar(ColumnValue::ints(
                     outer.iter().map(|&v| v as i64).collect(),
                 ))),
                 domain_predicate: Predicate::True,
@@ -3926,7 +3999,7 @@ mod tests {
             fn get_impl(&self, _: TileGuard) -> Tile {
                 let call = self.entered.fetch_add(1, Ordering::SeqCst);
                 self.both.wait();
-                let value = Tile::Scalar(ColumnValue::Ints(vec![if self.disagree {
+                let value = Tile::Scalar(ColumnValue::ints(vec![if self.disagree {
                     call as i64
                 } else {
                     1
@@ -3936,7 +4009,7 @@ mod tests {
                         7,
                         Tile::record(
                             [
-                                ("id".into(), Tile::Scalar(ColumnValue::Ints(vec![7]))),
+                                ("id".into(), Tile::Scalar(ColumnValue::ints(vec![7]))),
                                 ("history".into(), row(3, value)),
                             ]
                             .into(),
@@ -4027,7 +4100,7 @@ mod tests {
                             let present = i == tag;
                             crate::interpreter::UnionArm {
                                 rows: if present { vec![0] } else { vec![] },
-                                tile: Tile::Scalar(ColumnValue::Ints(if present {
+                                tile: Tile::Scalar(ColumnValue::ints(if present {
                                     vec![42]
                                 } else {
                                     vec![]
@@ -4399,7 +4472,7 @@ mod tests {
         impl_producer_base!();
 
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
-            Tile::Scalar(ColumnValue::Ints(vec![7]))
+            Tile::Scalar(ColumnValue::ints(vec![7]))
         }
 
         fn release_impl(&self, _obsolete_guard: TileGuard) {}

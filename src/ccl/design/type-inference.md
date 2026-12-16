@@ -733,13 +733,10 @@ the invariant data domain. Tests include `a_negative_position_meets_both_sides` 
 This resolves one position. Relating two spellings of an invariant domain is a separate constraint;
 see [A shared hole naming a domain states an equation](#a-shared-hole-naming-a-domain-states-an-equation).
 
-For an open variant demand nested under a structural child, the negative merge intersects tags and
-combines openness through `CompactVariant::meet_openness`. A closed producer can therefore close
-the demand's marker while unnamed producer tags are removed from this materialized view. This is
-the documented approximation, not an exact representation of open-variant intersection.
-`a_settled_negative_position_closes_an_open_child_demand` checks the reading.
-`test_default_arm_under_a_record_field` checks the default-arm execution, which is compiled from
-the `Case` rather than inferred from that narrowed view.
+For an open variant demand nested under a structural child, the negative merge keeps the closed
+producer's tags, meets each payload with the demand's where the demand names the tag, and closes
+the marker (`CompactType::merge_variants`). An open arm set requires nothing of the tag set, so this
+is the exact meet. `a_settled_negative_position_keeps_a_closed_side_s_tags` checks the reading.
 
 `compact_type_polarity_only` disables both opposite-side rules. It answers which information
 arrived along the selected bound direction, without resolving an uninhabited position from its
@@ -956,16 +953,19 @@ A bound's substitution can suspend the variable it reaches, so the bound read th
 suspension where the bound holds the variable. Both stand at that position: an upper bound is read
 as the variable's position as well as the suspension's, and an occurrence is recorded for both.
 
-A bare variable is not an answer. The first answer that resolves fully wins; with none, the first
-answer with an unresolved position inside it does, which is what an upper bound to a partly known
-shape gives. Where the variable's trait obligations watch it, an answer that is not a base they
-accept, a product or a function among them, is not used (`accepted_position_type`): the site's
-fallback applies, and the conflict between the variable's reads and its context is reported where
-the two meet. A variable met again while its own answer is being computed contributes nothing,
-which ends the recursion at a cycle. Each variable's answer is computed once per question, and a
-variable met again, through another holder or at another position of the same one, reuses it,
-unless the answer was computed while a cycle through a variable still being asked about was cut
-short: that answer is computed again on each path that meets it. Each upper bound is resolved as its own position, for the reason
+A bare variable and an open variant demand are not answers. The first answer that resolves fully
+wins; with none, the first answer with an unresolved position inside it does, which is what an upper
+bound to a partly known shape gives. Where the variable's trait obligations watch it, an answer that
+is not a base they accept, a product or a function among them, is not used
+(`accepted_position_type`): the site's fallback applies, and the conflict between the variable's
+reads and its context is reported where the two meet. An unobservable constructor argument
+constrained only by an open variant demand first looks for a closed type at its position. With none,
+the arms in the demand give a closed candidate, which the pin checks against its bounds. A variable
+met again while its own answer is being computed contributes nothing, which ends the recursion at a
+cycle. Each variable's answer is computed once per question, and a variable met again, through
+another holder or at another position of the same one, reuses it, unless the answer was computed
+while a cycle through a variable still being asked about was cut short: that answer is computed
+again on each path that meets it. Each upper bound is resolved as its own position, for the reason
 [The collapse happens at the position](#the-collapse-happens-at-the-position) gives.
 
 The second kind covers every join. A conditional's branches, a list literal's elements and a
@@ -1823,7 +1823,7 @@ flag with revision changes during that callback.
 
 Each inference run owns a `Solver` (`infer/solver/state.rs`), which holds what the run records on
 its variables. `run_once` creates the run's solver. A typing run of its own creates another:
-`case_result_ty`, and each check in `infer/check.rs`.
+`join_resolved_types`, and each check in `infer/check.rs`.
 
 An inference, funkind or capability variable is a handle: `InferVar`, `FunKindVar`,
 `CapabilityVar`, each a solver variable of its sort ([One solver variable](#one-solver-variable)).
@@ -1901,7 +1901,7 @@ ambiguous-type error, `UnresolvedInfer`. A later run that reads an undetermined 
 imposing nothing: a check of the typed tree or planning relates it to anything
 (`constrain_go`), and a run that imports one through a module's interface reads it as "infer this",
 one variable for each id (`normalize_annotation`). A small run after inference, the join of a
-`Case` built after it (`case_result_ty`) or a check of the typed tree (`check_located`), closes
+`Case` built after it (`join_resolved_types`) or a check of the typed tree (`infer::check`), closes
 what it hands back as every run does.
 
 A comparison of two predicates during a run reduces each as its run would close it
@@ -2156,18 +2156,28 @@ For a concrete base with a structural deficit, `smt_sub` in `infer/solver/smt.rs
 the producer's predicates entail the consumer's. For example,
 `{Int | __elem == 1 + 3 + 2} <: {Int | __elem == 1 + 5}` can succeed without structural equality.
 
-The query asks Z3 whether `Γ ∧ ⋀S₁ ∧ ¬⋀S₂` is unsatisfiable. `Γ` contains supported assumptions
+The query asks whether `Γ ∧ ⋀S₁ ∧ ¬⋀S₂` is unsatisfiable. `Γ` contains supported assumptions
 from the caller's scope. The predicates have already been transported by
 `Subst::force_refinement`; both sides refer to the same subject and ambient free names.
-An unsatisfiable result proves entailment; a satisfying model refutes it under the encoded
-assumptions. `unknown`, process failures, and solver errors return `SmtError`, not `false`.
+Each query answers an `Entailment`, and `smt.rs` alone reads the solver's outcome. An
+unsatisfiable result is `Proven`; a satisfying model is `Refuted` under the encoded assumptions. A
+query outside the encoded fragment is `Unreadable`, and an `unknown` is `NotProven`, with the
+solver's reason: its resource limit, or another reason Z3 names. A script the solver rejects is a
+misencoding in this compiler, and the query panics.
+
+Z3, built from source by the `z3-sys` crate and linked into the compiler, decides each query in
+process as one self-contained SMT-LIB script. Each typing run's solver holds one Z3 context, created
+at the run's first query, and runs each script between a `push` and a `pop`, so no query sees
+another's declarations. A query has a fixed Z3 resource limit (`:rlimit`) and answers `unknown` past
+it. Running the compiler needs no external solver.
 
 The expression encoder accepts integer and boolean literals, scalar variables and projected
 fields, unary negation and boolean negation, addition and subtraction, multiplication with a
 literal factor, comparisons, boolean connectives, and `(𝑎, 𝑏) ▷ int_eq_uint`, which encodes as
 `𝑎 = 𝑏`. Supported sorts include `Int`, `UInt`, `UIntRange`, and `Bool`; every one of the three
-integer types encodes as SMT `Int`, and unsigned sorts add range constraints. A named string sort
-does not provide string-literal or concatenation encoding. Other function applications, nonlinear
+integer types encodes as SMT `Int`. The unsigned sorts assert `0 ≤ x ≤ 2⁶⁴ − 1` for `UInt` and
+`0 ≤ x < n` for `UIntRange(n)`. A named string sort does not provide string-literal or
+concatenation encoding. Other function applications, nonlinear
 multiplication, floor division, and exponentiation are outside this fragment.
 
 A refined `UInt`, or a refined range `0..𝑚` with `𝑚 > 𝑛`, against a `0..𝑛` base asks
@@ -2177,14 +2187,20 @@ holds and the same type at `3` does not. When the entailment holds the edge hold
 are leaves, and `0..𝑚 <: 0..𝑛` for `𝑚 ≤ 𝑛` and `0..𝑛 <: UInt` are structural rules of
 `constrain_go`.
 
-An unsupported predicate produces `SmtError::Encoding`. The subtype deficit rule treats that
+An unsupported predicate makes the query `Unreadable`. The subtype deficit rule treats that
 outcome as a mismatch: failure to encode is not evidence of entailment. A guarded bound's guard is
 the exception (`smt_sub_guarded`): an unsupported guard predicate is left out of the antecedent, as
 an unsupported scope assumption is, since leaving it out only weakens the antecedent. Under the
 guard `__elem in kvs`, `{Int | __elem == 1} <: {Int | __elem > 0}` holds by its own predicate, and
-the membership has no encoding. Other SMT errors reach
-`map_constrain_err`, which currently panics. `TODO(smt-undecided)` records a proposed change to
-some of that policy; it is not implemented error recovery.
+the membership has no encoding. A `NotProven` query is `ConstrainError::NotProven`, which
+`map_constrain_err` reports as `InferError::NotProven`: the edge is neither proven nor refuted, so
+the program is refused, and the message names the solver's reason. Z3 is deterministic and
+`:rlimit` counts its own work rather than time, so the refusal is the same on every machine.
+
+Two other callers ask entailment queries after inference: the capability check's
+`refinements_exclude` and the inliner's `refinement_discharged_by`. Both read `Unreadable` and
+`NotProven` as not entailed. In the inliner, a demand left undischarged that way trips its assert
+as a plain mismatch, without the solver's reason.
 
 ##### A product is reached through its fields
 
@@ -2220,9 +2236,19 @@ path through `𝑜.c`, and the sort constraint of a constant on such a path, is 
 `𝑜.#tag == 𝑖`. An unguarded assumption would make `Option::none` contradictory at
 `Option({Int where False})`.
 
-`𝑙 == 𝑟` for two paths to a product or a nominal value encodes structurally: a product's
-components pairwise, and a nominal value's tags and, under each tag, that constructor's payloads.
-Lowering refuses a declaration that reaches itself through its constructors, so the expansion ends.
+A value of a closed structural variant is reached the same way. `𝑜.#tag` is an integer constant
+holding a tag's identity. Each tag has one identity across the query, whatever its position in any
+variant type, so a tag two variant types share reads as one value in both
+(`Encode::variant_tag_id`). The constant belongs to the identities its type admits
+(`Sort::TagSet`). `𝑜.𝑡` is the payload under the tag `𝑡`, and what its type states is assumed under
+`𝑜.#tag == 𝑖` for `𝑡`'s identity `𝑖`, as a constructor's payload is. No term reads a variant
+payload yet, so only an equality builds such a path. An open variant has no encoding.
+
+`𝑙 == 𝑟` for two paths to a product, a nominal value or a closed variant encodes structurally: a
+product's components pairwise, a nominal value's tags and, under each tag, that constructor's
+payloads, and two variants' tags and, under each tag both admit, the payloads at it. Two `Unit`
+components are equal and take no constant. Lowering refuses a declaration that reaches itself
+through its constructors, so the expansion ends.
 
 A path reads through a tuple or record literal: `(𝑎, 𝑏).0` is the path `𝑎`. Inlining writes an
 argument tuple where a function read its parameter, so a path in a type stays a path after the
@@ -2525,7 +2551,7 @@ Incompatible annotations are reported as `AnnotationMismatch`; filling does not 
 
 An annotation on `:=` must be an exact history annotation. `check_mut_decl_annotation` rejects a
 plain value annotation `𝑥 : 𝑉 := 𝑒` and a bounded history annotation `𝑥 <: Mut(𝑉) := 𝑒`.
-`mut_param_history_type` also rejects a bounded borrowed parameter.
+`mut_parameter_type` also rejects a bounded borrowed parameter.
 
 The binder denotes the read/write place, whose value and domain are invariant. A bound on that
 place is not a bound only on future stored values. Distributing the marker into
@@ -3701,7 +3727,7 @@ invariant-domain path:
 
 1. Draw the reversed domain edge and the forward one, whatever the two domains are: invariance is
    two inequalities, and a variable on either side receives both bounds.
-2. Preserve `SmtError` as an undecided comparison. Where both domains are inference variables,
+2. Preserve `NotProven` as an undecided comparison. Where both domains are inference variables,
    report a failure as `DomainJoinConflict` over the two domains that disagreed: neither side is
    a stated demand, so the two reached one variable as contributions. Wrap any other domain
    failure in `DataDomainMismatch`, retaining its cause.
@@ -4836,9 +4862,9 @@ every other instance's functions are its `def`s' bindings (`TraitInstance::binds
 inference reads that, not where an instance is declared.
 A program's `InstanceTable` holds every instance lowering adds, `std`'s among them, and the traits
 the compiler names (`InstanceTable::std_trait`), which an operator, a loop and `max` require. A
-tree no program lowered, as a test builds, reads `InstanceTable::std`, the table of `std` alone.
-Inference reads every obligation's candidates from the table, so a declared trait or instance is
-a table extension rather than a new mechanism.
+test over a tree no program lowered passes the table of `std` alone (`lower::std_instances`).
+Inference reads every obligation's candidates from the table it is given, so a declared trait or
+instance is a table extension rather than a new mechanism.
 
 #### What the tables hold
 
@@ -4960,9 +4986,9 @@ termination proofs for logic programs (Bezem's recurrent programs; De Schreye an
 
 `Equatable` holds of two tuples or records of the same shape when each field's components are
 `Equatable` in turn: `{𝑎₁ … 𝑎ₙ}` and `{𝑏₁ … 𝑏ₙ}` when each pair `𝑎ᵢ`, `𝑏ᵢ` is. No row states it,
-since a row accepts bases, so it is a **product rule**: a candidate beside the rows, whose state
-an obligation records (`ProductRule`). A base contribution rules the rule out; the first product
-contribution leaves it the one candidate and applies it (`apply_product_rule`), and a product
+since a row accepts bases, so it is a **comparison rule**: a candidate beside the rows, whose state
+an obligation records (`ComparisonRule`). A base contribution rules the rule out; the first product
+contribution leaves it the one candidate and applies it (`apply_comparison_rule`), and a product
 arriving afterwards has to have the same shape. Applying it records:
 
 - One condition per field: an obligation of the same trait over a fresh variable per operand
@@ -4985,10 +5011,22 @@ arriving afterwards has to have the same shape. Applying it records:
 - **Once applied, the rows have no part.** The requirement sweep skips the obligation, and a
   base arriving afterwards contradicts the product rather than narrowing the rows.
 
-The comparisons have a product rule (`Trait::is_structural`): `Equatable` on any product, and
+Only the comparisons have the rule (`Trait::is_structural`): `Equatable` on any product, and
 `Orderable` on a tuple only, lexicographically (`Trait::admits_product`). A record's fields carry
 no order, so a record reaching an `Orderable` position is rejected; arithmetic has no product
 reading at all.
+
+Variants use the comparison rule for equality only. A tag arriving on either operand adds
+one payload condition. Each operand is bounded above by an open variant naming that tag over a
+fresh payload variable. An operand that does not have the tag contributes nothing at that payload;
+an operand that acquires it later contributes its type to the condition. The rule compares the
+union of the operands' tags, not the intersection. Every payload must be equatable. The same tag
+on both operands must have a common equatable payload type.
+
+For a nominal comparison, a parameter can have different subtypes in covariant argument
+positions. The instance applies at their common nominal supertype. Inference's check of a repeated
+head parameter (`check_repeated_parameters`) and the post-inference check both recover that type
+from concrete operands with the join a `case`'s arms take (`join_resolved_types`).
 
 ### A collection is answered off the table
 
@@ -5004,7 +5042,7 @@ one.
   contributions reach `Elements` along that edge. A contribution is delivered without the edge
   substitutions it was recorded under, so a copy of it would name a dependent source's discharged
   binder free: a group-by's group names its key binder.
-- **A base or a nominal type rules it out**, as it rules out the product rule. A collection
+- **A base or a nominal type rules it out**, as it rules out the comparison rule. A collection
   arriving after either is rejected, and a base or a nominal type arriving after a collection is
   rejected.
 - **An upper bound decides it as a lower bound does.** Only a collection is below a collection. A
@@ -5016,7 +5054,7 @@ one.
   program with one `Iterable` instance would deposit that instance's `Elements` on every loop
   before the loop's source arrives.
 - **The requirement sweep skips the obligation** while the rule may answer, as it skips one the
-  product rule answered: the rule accepts every collection, which an intersection of bases cannot
+  comparison rule answered: the rule accepts every collection, which an intersection of bases cannot
   state.
 - **Coalescing removes the call.** `𝑐 ▷ Iterable::elements` whose obligation the rule answers is
   replaced by `𝑐` before any other rule reads it, in the tree and in each predicate copy
@@ -5252,7 +5290,7 @@ The answer is one of these:
   answers the obligation. A compiler row over bases states everything at its operands and is never
   selected. An assumption at types naming neither, which a specialization settles, is answered by
   the row its types match;
-- **the product rule** or **the collection rule**
+- **the comparison rule** or **the collection rule**
   ([A product is answered off the table](#a-product-is-answered-off-the-table),
   [A collection is answered off the table](#a-collection-is-answered-off-the-table));
 - **an assumption** in scope, which each use of the definition stating it answers in turn;
@@ -5402,7 +5440,7 @@ types the result by the operator's `OperatorResult`. Coalescing carries out the 
   keys, take the primitive extreme of the tuples, and read the element back.
 
 Every check after inference judges a comparison on a nominal type against the program's
-`InstanceTable`: the check at each phase boundary (`typecheck_in`), and planning's checks of the
+`InstanceTable`: the check at each phase boundary (`typecheck`), and planning's checks of the
 terms it builds, which read it from the `PlanningCtx`, since a term such as `converse` states
 `Equatable` of its keys.
 
@@ -5417,20 +5455,20 @@ Capabilities"](../../../docs/chl-spec.md#69-capabilities)). The `capabilities` s
 inference is still collecting. A data function's is always the empty set.
 
 A requirement in a capability set is a `TraitRequirement` of one of the compiler's context traits
-(`Requirement` in `capabilities.rs`): `Transaction`, `ObserveWorld`, `ReadTxn` or `Read`.
+(`Requirement` in `capabilities.rs`): `Transaction`, `ObserveWorld`, `ReadCell` or `Read`.
 `TraitDecl::supplied_by` names where a trait's instance comes from: a `with begin():` block for
-`Transaction`, the run for `ObserveWorld` and `ReadTxn`, the scope binding the variable for
-`Read`, and instance search for every other trait. `Read` and `ReadTxn` take a term parameter, the
+`Transaction`, the run for `ObserveWorld` and `ReadCell`, the scope binding the variable for
+`Read`, and instance search for every other trait. `Read` and `ReadCell` take a term parameter, the
 variable whose history the read stands in (`TraitDecl::term_params`, `TraitRequirement::terms`). A
 context trait is over no types.
 
-A top over one run's state, `WriteTxn(inv::*)`, is an `Every` whose `owner` is that run. Lowering
+A top over one run's state, `WriteCell(inv::*)`, is an `Every` whose `owner` is that run. Lowering
 writes the owner as the qualifier it is spelled through, or `Owner::Module` for `Module::*` in a
 Module type's entry, which instantiating the type for a parameter turns into the parameter's
 qualifier. Creating a run of the module (`resolve_owners` in `lower/modules/link.rs`) replaces each
 qualifier by the home of the run it reaches, a run the module declares or the argument a
 Module-typed parameter takes; one with no argument, a parameter of the module being checked on its
-own, stays a qualifier and holds only itself. A run's top holds `ReadTxn(𝑥)` and `WriteTxn(𝑥)` for
+own, stays a qualifier and holds only itself. A run's top holds `ReadCell(𝑥)` and `WriteCell(𝑥)` for
 each 𝑥 whose home is the run or a run below it (`RunPath::is_within`). A module's interface writes
 its own state, a private variable or one of a run it declares, as `Module::*`
 (`own_state_as_module`).
@@ -5460,18 +5498,17 @@ them:
 
 | Node | Capability |
 | --- | --- |
-| `MutWrite` of 𝑥 | `Write(𝑥)`, or `WriteTxn(𝑥)` and `Transaction` when 𝑥 is transactional |
-| `Feed` or `Define` into 𝑓 | `Append(𝑓)` |
-| `Begin` | `RunTransaction`; its body's frame discharges `Transaction` |
+| `MutWrite` of 𝑥 | `Write(𝑥)`, or `WriteCell(𝑥)` and the transaction of 𝑥's realm when 𝑥 is transactional |
+| `Feed` or `Define` into 𝑓 | `Append(𝑓)`, or `AffectWorld` when a sink binds 𝑓: lowering marks its `Defer` (`lower::SINK_BINDING`), and `InferCtx::declare_feed` records the mark with the binding |
+| `Begin` | `RunTransaction`. Its body's frame discharges the transaction of the block's realm |
 | `Source` | `ObserveWorld` |
 | `Reading` | `ObserveWorld` |
-| a sink binding's `Defer` (`lower::SINK_BINDING`) | `AffectWorld` |
-| the declaration of a transactional variable 𝑥, which a module's top level holds (`InferCtx::bind_capability_name`) | `WriteTxn(𝑥)` |
-| an exported function appending to the private feed 𝑓 | `Append(𝑓)` |
-| a value read of a transactional variable 𝑥 | `ReadTxn(𝑥)` and `Transaction` |
+| the declaration of a root cell 𝑥, which a module's top level holds (`InferCtx::bind_capability_name`) | `WriteCell(𝑥)` |
+| an exported function appending to the private feed 𝑓 no sink binds | `Append(𝑓)` |
+| a value read of a root cell 𝑥 | `ReadCell(𝑥)` and the transaction of 𝑥's realm |
 | a value read of an induction variable 𝑥 | `Read(𝑥)` |
-| a call borrowing `&𝑎` of a `Mut` 𝑎 | `Read(𝑎)` and `Write(𝑎)`, or `ReadTxn(𝑎)` and `WriteTxn(𝑎)` when 𝑎 is transactional |
-| a call borrowing `&𝑎` of a feed 𝑎 | `Append(𝑎)` |
+| a call borrowing `&𝑎` of a `Mut` 𝑎 | `Read(𝑎)` and `Write(𝑎)`, or `ReadCell(𝑎)` and `WriteCell(𝑎)` when 𝑎 is transactional |
+| a call borrowing `&𝑎` of a feed 𝑎 | `Append(𝑎)`, or `AffectWorld` when a sink binds 𝑎 |
 | `Raise` of a value of type 𝐸 | `Raise(𝐸)`, identified by the `Raise` node and an instance each use's copy renews (`Raised`) |
 
 A value read is a mention whose place becomes its value, in a position that reads it
@@ -5485,7 +5522,7 @@ names (`CapabilityVar::in_scope`). A function type's variable is minted outside 
 body's variables inside it, so what names a variable the body binds, its parameters included, stays
 out of the function's type. A node's variable is minted at the node, so a `MutDecl` or `let` node's
 variable does not hold what names its own binder. The root scope binds each run-owned variable, a
-public feed or a declared transactional variable, before emission mints anything
+public feed or a declared root cell, before emission mints anything
 (`InferCtx::enter_run_owned`): it is in every telescope, and no scope ends its history. A copy of a
 capability variable stands where a copy of an `InferVar` minted beside it does
 (`FreshenCache::copied_telescope`). A borrowed parameter is an ordinary binder of its function: its
@@ -5493,12 +5530,12 @@ function's type does not name it, a function nested in the body does, and the ca
 capability for the place it lends (`emit::borrowed_arguments`). A `MutDecl` binder is declared, not
 a parameter (`Typing::declare_mutable`). What a read, a write or a written clause records of a
 variable is read off its binding while its binder's code is emitted (`InferCtx::places`).
-`InferCtx::record_capability` records a read or a write of a transactional variable, a declared one
-or a `Mut(V, Txn)` parameter, as `ReadTxn(𝑥)` or `WriteTxn(𝑥)` (`InferCtx::of_family`), which belong
-to the run, so no scope discharges them; a `Mut(V)` parameter's is `Read(𝑥)` or `Write(𝑥)`. Lowering
-refuses a transactional variable declared in a function body, so every declared transactional binder
-is bound at the module's top level. A written `Read(𝑥)` or `Write(𝑥)` naming a transactional
-variable is refused (`InferError::ClauseNamesNoVariable`).
+`InferCtx::record_capability` records `ReadCell(𝑥)` or `WriteCell(𝑥)` for a cell
+(`InferCtx::of_family`). A cell belongs to its run, so the capabilities outlive their lexical
+scope. A `Mut(V)` parameter records `Read(𝑥)` or `Write(𝑥)`. Lowering
+refuses a cell declared in a function body, so every declared transactional binder
+is bound at the module's top level. A written `Read(𝑥)` or `Write(𝑥)` naming a root
+cell is refused (`InferError::ClauseNamesNoVariable`).
 
 **A capability names the place variable it acts on.** A place never travels: a binding, a
 product or a projection of one reads its value, and a function reaches a caller's place only
@@ -5506,7 +5543,8 @@ through a parameter that borrows it. So a capability naming a `Mut` or a feed na
 declaration or a borrowed parameter, and a call lending `&out` to a parameter that appends records
 `Append(out)` for the place it lends (`emit::borrowed_arguments`).
 
-A `Begin` node drops `Transaction` from what its body does. A capability naming no variable passes
+A `Begin` node drops the transaction requirement matching its realm from what its body does.
+A capability naming no variable passes
 every edge's scope. `Read(𝑥)` is scoped as `Write(𝑥)` is: inside the scope binding 𝑥, every call
 has a position in its history.
 
@@ -5613,7 +5651,10 @@ variable flowing into the body's bounded variable is bounded by its bounds, blam
 type, and holds what they admit, together with the requirements every path from it discharges
 (`CapabilityVar::bound_holes_reaching`). In `def p(f: (Int => Int causes _), x: Int) causes
 nothing`, `f`'s clause is then `causes nothing`: the contract prints `{Int => Int, Int} => Int`, and
-a use passing a function that appends is refused at the call.
+a use passing a function that appends is refused at the call. Each edge restates the bound
+in its source scope. A projected bound follows a named call argument back to its formal key
+when the edge supplies that correspondence. An exact callback clause can state a projected
+contract that the reverse correspondence cannot recover.
 
 ### Trait calls
 
@@ -5661,7 +5702,7 @@ type, since the target's capability variables are minted outside the scopes the 
 so hold nothing naming their variables. That telescope is the root's
 for the run's state, which binds only run-owned variables, and the one the function stands in for a
 `Mut` or `Feed` parameter. A `Transaction` the top level requires is supplied by nothing, since only a block's
-body supplies one, so each read or write of a transactional variable that no block encloses,
+body supplies one, so each read or write of a root cell that no block encloses,
 directly or through a call, is refused at the node it entered the top level at
 (`InferError::TransactionOutsideBlock`). A block whose body causes nothing does nothing, and is
 refused as an inert statement is (`InferCtx::does_nothing`, `InferError::EmptyTransaction`); a
@@ -5671,20 +5712,21 @@ statement inside such a block is not reported again.
 capability variable of its own around its expression's, which keeps every capability, the enclosing
 function's own variables' included, as every node's does (`Typing::statement`; lowering labels each
 one `lower::EXPRESSION_STATEMENT`, which `lower::marked_nodes` reads). A parameter's capability is
-bound by its function: it reaches the statement's variable and no type of that function. A
-statement whose variable causes nothing is inert (`InferError::InertStatement`), unless it reaches
-an open input that only each use supplies (`CapabilityVar::supplied_only_by_uses`,
-`InferCtx::does_nothing`). An open input (`CapabilityVar::open_input`) is what calling a function
-no value of the definition flows into causes, such as a parameter's (`Typing::apply`), and what a
-written clause ending in `_` leaves to each use (`InferCtx::normalize_capabilities`). Each use
-supplies it only while nothing flows into it, nothing is recorded on it, and no upper bound closes
-its effects: a clause bounding a `_` has the hole hold what the bound admits. In
-`def p(f: (Int => Int causes _), x: Int)`, a statement `f(x)` is kept, and under `causes nothing`
-it is inert. Inference returns the inert statements, and the compile reports them only where
-inference reports no error: an argument lent wrongly, which inference refuses, is the more precise
-diagnosis. The last statement of a block ending a function body is the function's value, which
-lowering builds as a statement: where its type is not `unit`, inference refuses it as not compiled
-rather than inert (`values_ending_function_blocks`).
+bound by its function: it reaches the statement's variable and no type of that function. A statement
+whose variable causes nothing is inert (`InferError::InertStatement`), unless it reaches an open
+input each use adds to (`CapabilityVar::open_to_each_use`, `InferCtx::does_nothing`). An open input
+(`CapabilityVar::open_input`) is what calling a function no value of the definition flows into
+causes, such as a parameter's (`Typing::apply`), and what a written clause ending in `_` leaves to
+each use (`InferCtx::normalize_capabilities`). Each use adds to it while nothing flows into it and
+no upper bound closes its effects: a clause bounding a `_` has the hole hold what the bound admits.
+The items a written clause states beside its `_` are recorded on the variable, and each use adds the
+rest. In `def p(f: (Int => Int causes _), x: Int)` and in
+`def p(f: (Int => Int requires ReadCell(stock) causes _), x: Int)`, a statement `f(x)` is kept, and
+under `causes nothing` it is inert. Inference returns the inert statements, and the compile reports
+them only where inference reports no error: an argument lent wrongly, which inference refuses, is
+the more precise diagnosis. The last statement of a block ending a function body is the function's
+value, which lowering builds as a statement: where its type is not `unit`, inference refuses it as
+not compiled rather than inert (`values_ending_function_blocks`).
 
 **Public members.** Every function nested in a public member's type is checked, including functions
 in products and returned functions. Its capabilities naming an induction variable the top level
@@ -5741,7 +5783,7 @@ it (`Raised::decided_type`, `covers`). A `try` whose body reaches a call of a fu
 the definition flows into, such as an unannotated parameter's, raises what each use passes, so none
 of its clauses is refused at the definition: `Typing::apply` marks the variable of a call whose
 callee receives no value an open input (`CapabilityVar::open_input`), and the check skips a `try`
-reaching an open input that only each use supplies (`CapabilityVar::supplied_only_by_uses`). Each
+reaching an open input each use adds to (`CapabilityVar::open_to_each_use`). Each
 use of a polymorphic definition copies its `Raise` capabilities at its own instance of the types
 (`Raised::instantiated`). The instance is the use's: every copy made for one use, its
 instantiation's and its specialization clone's, is one exception, and two uses are two. An
@@ -5770,7 +5812,10 @@ holds ([Solver state a value holds](#solver-state-a-value-holds)): a bound's lev
 type slots of the terms a type holds, channel levels and ordering requirements, and a copy's level
 counts them, since each use copies them (`levels::bound_level`, `levels::copy_level`). A raised
 type extrudes with the polarity of its position. A requirement's arguments, an exclusion's types
-and a catch's types are invariant.
+and a catch's types are invariant. The types on transaction requirements are instantiated through
+the same freshening cache as the function type. Settlement resolves these types and invalidates
+cached capability resolutions, including the result of filtering a requirement against the block
+that supplies it.
 
 **A clone takes its use's capabilities.** A clone's capability variables are its use's copies, and
 uses whose functions resolve to different capabilities get separate clones ([Capabilities on every
@@ -5817,8 +5862,8 @@ type can be a parameter's, a result's, a `let`'s or a mutable variable's declara
 predicate requires is required where the type is written, and a bound on its root's variable
 refuses anything it causes (`Blame::Predicate`). A parameter's predicate is a child of its lambda,
 and its variable reaches the function's type beside the body's, since each call supplies what the
-parameter types read (`Typing::function_body`). A predicate's read of a transactional variable
-records `Transaction` and no `ReadTxn`: the type is one per version, a transaction supplies the
+parameter types read (`Typing::function_body`). A predicate's read of a root cell
+records `Transaction` and no `ReadCell`: the type is one per version, a transaction supplies the
 version, and the type grants no access to the variable (`src/ccl/design/mutability-model.md`,
 "Types that require a transaction"). A read of an induction variable records `Read(x)`, so the type
 stands at a position of the variable's history, as a read in the body does. A comprehension's
@@ -5876,8 +5921,8 @@ a call's place what the call did of its own beyond what the body does, which a c
 than the body does (`Expr::doing_of_its_own`). The passes that compile a capability away discharge
 it from every node and function type at their end (`capabilities::discharge`): exception elimination
 every `Raise`, rebuilding each node it keeps with that node's own capabilities
-(`Expr::with_own_capabilities`), `transact_phase` every `RunTransaction`, `WriteTxn`, `ReadTxn` and
-`Transaction`, `mut_elim` every `Write` and `Read`, and `channelize` every `Append`. The program
+(`Expr::with_own_capabilities`), `transact_phase` every `RunTransaction`, `WriteCell`, `ReadCell`
+and `Transaction`, `mut_elim` every `Write` and `Read`, and `channelize` every `Append`. The program
 `lambda_elim` receives is pure-functional, requiring at most the input a source opens
 (`capabilities::assert_discharged`), and in debug builds each pass's output is checked to state, at
 every node, what it does of its own and what its children do, less what a block supplies or a `try`
@@ -5886,18 +5931,107 @@ below it.
 
 ### Transaction footprints
 
-A transaction's footprint is what its `with begin():` block's capabilities state it reads and writes
-of the run's transactional state: the block's `ReadTxn` and `WriteTxn` capabilities, and the tops
-holding some. A writer's footprint is the footprint of the transactions it runs. Inlining gives a
-call's body what the call's clause states beyond it, and flattening a block's body onto one spine
-gives the block what it drops (`transact_phase::flatten_begin_bodies`), so a block's capabilities
-still hold a write a function's clause declares and its body does not perform. `transact_phase`
-takes the keys, store and read set of each block's transactions from them
-(`transact_phase::txn_keys`), so the stores follow the capabilities `docs/chl-spec.md`,
-"Discharging requirements and effects", states, a top included. A block in a polymorphic definition
-has in each clone what that clone's use brings ([Capabilities on every
-expression](#capabilities-on-every-expression)), which holds no clause variable, and inlining
-renames a `Mut` parameter in it to the argument (`Subst::apply_capabilities`).
+A transaction's footprint is the union of the regions named by its read requirements and write
+effects, including capabilities held by tops. A writer's footprint is the footprint of the
+transactions it runs. `place::Footprint` is the operand of both access families. Its root is a
+storage binding or a reference address type and an optional key. Its path selects fields and
+collection entries. `EvaluatedKey` names a literal or an immutable
+evaluated value, including a parameter in a function's capability type. An unknown key ranges
+over all entries or, on a reference root, all addresses in its type.
+
+The address type is an ordinary inferred type operand. Freshening and materialization of
+capabilities instantiate and resolve it with the other capability types. Two closed address
+variants with disjoint tags name disjoint storage. An unresolved address type supplies no such
+proof. Within a common site, reference keys participate in the same equality checks as entry
+keys. Until a site is mapped to its storage declaration, a direct root and a reference root
+may name the same cell.
+
+A capability edge retains a storage binding according to the place's scope rule. Each key value
+has its own lexical scope. A positive access whose key leaves that scope widens to a wildcard,
+retaining the address type of a reference root and every subsequent path step. An exclusion
+mentioning an unavailable key is dropped instead. An opaque retained type fact does not
+establish the identity of a value across calls or iterations.
+
+A function's capability variable has its own parameter references in its telescope, so its
+keys can name them; its place parameters stay unbound. The body's edge replaces a formal's name
+by the reference to that parameter at Pi depth zero. A call edge replaces that reference by the
+actual argument, using the same parameter positions as the result type. These two edges carry
+the binder's own correspondence (`capabilities::KeyTransport::Parameters`): the binder walk opens
+and closes parameter references, which no `Subst` binds. An actual not representable by a
+literal or immutable name widens the key. A local computed key that cannot be named outside
+its binding also widens. Emission follows transparent atom aliases, including a compound
+assignment's generated key alias.
+
+A nested function type may capture an enclosing parameter. At compaction the key closes under
+the existing Pi scope, one crossing deeper than its own parameter references. Type
+correspondences restate captured key names on capability edges, and opening, discharge and
+shifting traverse known capability keys with the other dependent type references. A live
+capability variable can acquire keys from its telescope, so a later parameter type containing
+such a variable is dependent if the telescope includes an earlier parameter. Parameter-list
+renames accompany the domain constraint; they apply to its capability edges as to its types.
+A constraint's capability edge carries the two substitutions its sides are read under, as a type
+edge's bound does (`KeyTransport::Edge`). A key crossing it is first expressed in the two sides'
+common frame, then restated at a formal of the receiving variable whose actual is that same key
+(a value name or literal) (`Subst::read_key_back`). If no such formal exists, the key must denote
+the same value in the receiving scope.
+The compaction substitution summary includes the key names the capability graph reads, so it
+retains discharges on a returning function's type even when no refinement predicate reads
+the parameter. A composition that cannot express its component's parameter-relative key
+widens that access. The place root's lifetime is unchanged.
+
+Restating a key at a formal reads an edge through a discharge back as a fact about the receiving
+variable. For type bounds, "Native bound edges and closure" keeps such a bound a fact about the
+instance `𝑉[σ]`, never `𝑉`'s own content. It is sound for capabilities, because a capability
+variable holds lower bounds only and a contribution acts only during the call that supplied it.
+At that call the restated key reads back as the actual it came from: `stock[k]` at `k = a` is
+`stock[a]`. At another call it names an access that does not happen there, which
+over-approximates: it can refuse a program but never misses an access. An exclusion restated this
+way is one more contribution at another call, so it does not narrow what that call's own
+contributions state. When two formals share one actual, the key has no single formal and is read
+as itself. A written bound checks the forward image of what reaches it, so a restated key never
+decides what a variable admits.
+
+Inference records the written or lent region of a projected write or explicit loan. A value read
+records, on its mention, the regions its uses select as emission reaches them: product
+projections, lookups and applications at a key, through any `let` copying the value
+(`src/ccl/design/mutability.md`, "A read requires the parts its uses select"). Several uses
+contribute the union of their regions. An ordinary value operand, a place declared from the value,
+a type naming a copy and an unused copy take the region reached there whole. An unknown index
+retains a wildcard.
+
+A whole-place clause covers its subregions; two regions overlap if their roots agree and
+their paths may reach the same part. `CapabilitySet::states` checks coverage, and
+`CapabilitySet::normalized` removes covered read and write regions through the same pruning
+operation used for other capabilities. `CapabilitySet::may_include` checks possible overlap,
+including tops and clause parameters. `Footprint::overlaps_in` checks direct loans and captured
+accesses under the call's `BinderScope`: overlap requires all common exact keys to be equal.
+A solver proof that these equalities contradict the facts in scope establishes disjointness.
+An unavailable or unsupported key supplies no equality. Coverage without a scope remains
+structural; distinct symbolic keys that might coincide have no expressible exact intersection.
+A path through a borrowed parameter is prefixed by the argument's path when
+`Subst::apply_capabilities` discharges the parameter. Renaming a binder renames its key
+references. A function's own key parameters use the same `FunBinder` coordinates as its
+dependent result. The body closes them at the edge to its function type, and the call edge
+discharges them at the actual arguments.
+
+Written `ReadCell` and `WriteCell` clauses lower to these same capability families.
+They accept field paths and literal or immutable named keys. Closing a written clause
+uses the function binder, and checking the clause uses the same type checks as a projected
+place access in the scope of the signature. The bound checker operates on the resulting
+regions, including the regions named by exclusions.
+
+Inlining gives a call's body what the call's clause states beyond it. Flattening a block's body
+onto one spine gives the block what it drops (`transact_phase::flatten_begin_bodies`), including
+a write a function's clause declares and its body does not perform. A block in a polymorphic
+definition has in each clone what that clone's use brings
+([Capabilities on every expression](#capabilities-on-every-expression)).
+
+`transact_phase::txn_keys` selects the storage keys whose regions overlap the block's
+capabilities. The planner splits a record or tuple cell into its immediate components before
+reconstructing projected writes. A deeper projection uses its enclosing component's key.
+The same regions identify map entry accesses for commit validation and updates within a storage
+key. See [Product cell keys](mutability.md#product-cell-keys) and
+[Map entry commits](mutability.md#map-entry-commits).
 
 ## 5. CCL-specific inference rules
 

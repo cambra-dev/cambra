@@ -32,7 +32,7 @@ fn binding(name: &str, user_annotation: Option<Type>) -> TypedBinding {
 /// `Let`, `MutDecl` and `For`, each binding `x` with `annotation` over the body `x`, with the
 /// literal `value` as its `bound_expr`, `init` or `iter`.
 fn single_binder_nodes(value: i64, annotation: Option<Type>) -> [TypedExpr; 3] {
-    let e = || Box::new(TypedExpr::lit(Lit::Int(value)));
+    let e = || Box::new(TypedExpr::lit(Lit::int(value)));
     let body = || Box::new(TypedExpr::var("x"));
     let b = || binding("x", annotation.clone());
     [
@@ -42,6 +42,7 @@ fn single_binder_nodes(value: i64, annotation: Option<Type>) -> [TypedExpr; 3] {
             body: body(),
         }),
         TypedExpr::new(TypedExprNode::MutDecl {
+            storage: cambra::ccl::StorageKind::Induction,
             binding: b(),
             init: e(),
             body: body(),
@@ -95,7 +96,7 @@ fn a_top_level_mut_decl_is_minted_with_its_home() {
             Expr::let_bind(
                 "b",
                 Occurrence::mint(),
-                Expr::lit(Lit::Int(1)),
+                Expr::lit(Lit::int(1)),
                 Expr::var("b"),
             ),
             Expr::let_bind("f", Occurrence::mint(), Expr::var("m"), Expr::var("f")),
@@ -118,7 +119,7 @@ fn a_top_level_mut_decl_is_minted_with_its_home() {
 /// Both child walkers visit each node's `bound_expr`, `init` or `iter` before its `body`.
 #[test]
 fn child_walkers_visit_the_expression_outside_the_binder_first() {
-    let is_value = |e: &TypedExpr| matches!(e.node, TypedExprNode::Lit(Lit::Int(1)));
+    let is_value = |e: &TypedExpr| matches!(e.node, TypedExprNode::Lit(Lit::Int(ref n)) if *n == 1);
     let is_body = |e: &TypedExpr| matches!(&e.node, TypedExprNode::Var(v) if v.base() == "x");
     for (kind, mut node) in ["Let", "MutDecl", "For"]
         .into_iter()
@@ -131,4 +132,23 @@ fn child_walkers_visit_the_expression_outside_the_binder_first() {
         assert_eq!(children, [(true, false), (false, true)], "{kind}");
         assert_eq!(children_mut, children, "{kind}");
     }
+}
+
+#[test]
+fn storage_kind_is_part_of_declaration_identity() {
+    use cambra::ccl::{StorageKind, place::root_cells};
+    let [_, mut local, _] = single_binder_nodes(1, None);
+    let TypedExprNode::MutDecl { binding, .. } = &mut local.node else {
+        unreachable!()
+    };
+    binding.ty = Type::mutable(Type::default_txn_for_tests(), Type::Hole);
+    let mut cell = local.clone_preserving_ids();
+    let TypedExprNode::MutDecl { storage, .. } = &mut cell.node else {
+        unreachable!()
+    };
+    *storage = StorageKind::Cell;
+    assert!(!eq_term_modulo_ty_slots(&local, &cell));
+    assert_ne!(content_hash(&local), content_hash(&cell));
+    assert!(root_cells(&local).is_empty());
+    assert_eq!(root_cells(&cell).len(), 1);
 }

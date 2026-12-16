@@ -172,6 +172,7 @@
 
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::infer::solver::Vars;
+use crate::ccl::place::Place;
 use std::collections::HashMap;
 
 use crate::ccl::Duplicate;
@@ -180,7 +181,7 @@ use crate::ccl::RecordEntry;
 use crate::ccl::{
     BindingTransparency, Branch, Expr, Name, Type, TypedBinding, TypedExprNode,
     ccl_utils::is_free,
-    mut_scope::{self, Muts, is_mut_var, under_params, with},
+    mut_scope::{self, Muts, is_mut_var, under_params, with_storage},
     opaque_output::is_annotated_result,
     provenance::{self, Nature},
     subst::Subst,
@@ -610,8 +611,11 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
                 }),
             )
         }
+        TypedExprNode::Borrow(place) => {
+            let (binds, place) = atomize_place_operands(place, muts);
+            let_chain(binds, rebuild(TypedExprNode::Borrow(place)))
+        }
         TypedExprNode::Lit(_)
-        | TypedExprNode::Borrow(_)
         | TypedExprNode::Var(_)
         | TypedExprNode::Source(..)
         | TypedExprNode::LoadFrom(_)
@@ -846,29 +850,14 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
             )
         }
 
-        TypedExprNode::MutWrite {
-            name_occurrence,
-            name,
-            key,
-            value,
-        } => {
-            let mut binds = Vec::new();
-            let key = match key {
-                Some(key) => {
-                    let (key_binds, key) = atomize(*key, muts);
-                    binds.extend(key_binds);
-                    Some(Box::new(key))
-                }
-                None => None,
-            };
+        TypedExprNode::MutWrite { place, value } => {
+            let (mut binds, place) = atomize_place_operands(place, muts);
             let (value_binds, value) = atomize(*value, muts);
             binds.extend(value_binds);
             let_chain(
                 binds,
                 rebuild(TypedExprNode::MutWrite {
-                    name_occurrence,
-                    name,
-                    key,
+                    place,
                     value: Box::new(value),
                 }),
             )
@@ -892,12 +881,14 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
         }
         TypedExprNode::Run { .. } => unreachable!("linking expands every `Run`"),
         TypedExprNode::MutDecl {
+            storage,
             binding,
             init,
             body,
         } => {
-            let inner = with(muts, &binding);
+            let inner = with_storage(muts, &binding, storage);
             rebuild(TypedExprNode::MutDecl {
+                storage,
                 init: Box::new(normalize(*init, muts)),
                 body: Box::new(normalize(*body, &inner)),
                 binding,
@@ -927,7 +918,12 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
             )
         }
 
-        TypedExprNode::Begin { body, commits_on } => rebuild(TypedExprNode::Begin {
+        TypedExprNode::Begin {
+            domain,
+            body,
+            commits_on,
+        } => rebuild(TypedExprNode::Begin {
+            domain,
             body: Box::new(normalize(*body, muts)),
             commits_on,
         }),
@@ -1047,9 +1043,8 @@ fn bind_sources_ahead(
 /// Ordinary variable occurrences and quoted value terms become named reads.
 fn name_reads(e: &mut Expr, muts: &Muts, reads: &mut Vec<(Name, Name)>) {
     let retains_place = |e: &Expr| {
-        matches!(e.node, TypedExprNode::Borrow(_))
-            || matches!(&e.node, TypedExprNode::Apply { function, .. }
-                if matches!(function.node, TypedExprNode::Builtin(crate::ccl::Builtin::AwaitFinal)))
+        matches!(&e.node, TypedExprNode::Apply { function, .. }
+                if matches!(&function.node, TypedExprNode::Builtin(op) if op.takes_cell_name()))
     };
     let memo = crate::ccl::ccl_utils::PredMemo::new();
     crate::ccl::ccl_utils::walk_nodes_mut(e, &memo, &|e| !retains_place(e), &mut |e| {
@@ -1109,6 +1104,17 @@ fn read_bindings(reads: Vec<(Name, Name)>) -> Vec<(TypedBinding, Expr)> {
             )
         })
         .collect()
+}
+
+/// The root is a declaration reference. Only the index terms are value operands.
+fn atomize_place_operands(mut place: Place, muts: &Muts) -> (Vec<(TypedBinding, Expr)>, Place) {
+    let mut binds = Vec::new();
+    for key in place.operands_mut() {
+        let (key_binds, atom) = atomize(std::mem::take(key), muts);
+        binds.extend(key_binds);
+        *key = atom;
+    }
+    (binds, place)
 }
 
 /// Normalize `e` and, if the result is not atomic, hoist it into one fresh
@@ -1237,29 +1243,14 @@ fn atomize_stmt_effect(expr: Expr, muts: &Muts) -> (Vec<(TypedBinding, Expr)>, E
         out
     };
     match expr.node {
-        TypedExprNode::MutWrite {
-            name_occurrence,
-            name,
-            key,
-            value,
-        } => {
-            let mut binds = Vec::new();
-            let key = match key {
-                Some(key) => {
-                    let (key_binds, key) = atomize(*key, muts);
-                    binds.extend(key_binds);
-                    Some(Box::new(key))
-                }
-                None => None,
-            };
+        TypedExprNode::MutWrite { place, value } => {
+            let (mut binds, place) = atomize_place_operands(place, muts);
             let (value_binds, value) = atomize(*value, muts);
             binds.extend(value_binds);
             (
                 binds,
                 rebuild(TypedExprNode::MutWrite {
-                    name_occurrence,
-                    name,
-                    key,
+                    place,
                     value: Box::new(value),
                 }),
             )
@@ -1449,8 +1440,8 @@ fn normalize_apply_spine(e: Expr, muts: &Muts) -> (Vec<(TypedBinding, Expr)>, Ex
     } else if matches!(argument.node, TypedExprNode::Arguments(_)) {
         atomize_arguments(*argument, muts)
     } else if matches!(
-        function.node,
-        TypedExprNode::Builtin(crate::ccl::Builtin::AwaitFinal)
+        &function.node,
+        TypedExprNode::Builtin(op) if op.takes_cell_name()
     ) {
         atomize_place(*argument, muts)
     } else {
@@ -1520,7 +1511,7 @@ mod tests {
     }
 
     fn lit(n: i64) -> Expr {
-        Expr::lit(Lit::Int(n))
+        Expr::lit(Lit::int(n))
     }
 
     #[test]
@@ -1693,7 +1684,10 @@ mod tests {
         let x = Name::fresh("x");
         let out = run(accumulator(
             &x,
-            Expr::apply(Expr::borrow(Expr::var(x.clone())), var("g")),
+            Expr::apply(
+                Expr::borrow(Place::whole(x.clone(), Occurrence::mint())),
+                var("g"),
+            ),
         ));
         let s = symbolic(&out);
         assert!(!s.contains("__anf"), "nothing is named: {s}");

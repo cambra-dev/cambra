@@ -301,7 +301,7 @@ fn a_module_whose_functions_take_readings_is_imported(#[case] stamps: &str, #[ca
 "})]
 #[case::a_transaction(indoc! {"
     import std::random
-    stock: Mut(Int, Txn) := 0
+    stock: Cell(Int) := 0
     for n in [1, 2, 3]:
         with begin():
             stock := random::next()
@@ -352,7 +352,7 @@ fn a_reading_in_a_writer(#[case] root: &str) {
 "})]
 #[case::a_block_that_writes_then_feeds(indoc! {"
     import std::random
-    t: Mut(Int, Txn) := 0
+    t: Cell(Int) := 0
     ys: Feed(_)
     for x in [1, 2]:
         with begin():

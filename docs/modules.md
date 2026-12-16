@@ -484,7 +484,10 @@ type parameter and `const` parameter it reaches joins the type's identity.
 `cambra check` prints each public type as its module declares it, with each type parameter's
 variance and the module's type parameters whose arguments tell its instances apart, and each
 public associated function with its contract (`NominalMember::written`). A contract writes the
-module's own nominal types by name and another module's qualified by it (`chl_type_in`).
+module's own nominal types by name and another module's qualified by it (`chl_type_in`). A nominal
+type's anonymous arguments follow its written ones past a `;`, and a type's head writes its
+anonymous parameters the same way
+([Anonymous parameters](../src/ccl/design/nominal-types.md#anonymous-parameters)).
 
 ### Traits and instances across modules
 
@@ -945,7 +948,7 @@ and a node's spans in a std module's file do not ship.
 ## Worked example: two storefronts and an audit log
 
 The example uses private Feed declarations, exported collection reads, an input function that
-writes a transactional variable, and complete HTTP response comprehensions. The deployment supplies
+writes a root cell, and complete HTTP response comprehensions. The deployment supplies
 its order-body decoder as a function parameter; HTTP transport supplies UTF-8 Strings
 ([chl-spec.md, "7.3 Sources"](chl-spec.md#73-sources)).
 
@@ -971,7 +974,7 @@ pub Event = {app: String, event: String}
 import std::http
 import audit_api use Event
 
-log: Mut(List(Event), Txn) := []
+log: Cell(List(Event)) := []
 
 pub def receive(events):
     for e in events:
@@ -1003,7 +1006,7 @@ items: Map(String, catalog::Item) = [
     "tee": (catalog::price=25, catalog::cost=11),
     "mug": (catalog::price=12, catalog::cost=5),
 ]
-stock: Mut(Map(String, Int), Txn) := ["tee": 500, "mug": 200]
+stock: Cell(Map(String, Int)) := ["tee": 500, "mug": 200]
 _events: Feed(Event)
 pub events = _events
 
@@ -1093,15 +1096,15 @@ program too, and each is a change of its own. What the design needs that only mo
 the [Implementation stack](#implementation-stack).
 
 - **A function that opens a transaction, called from a loop.** Over a list literal it panics in
-  `transact_phase` (`splice_stores: x escaped its binder`). Over `stdin()` it commits once whatever
-  the iteration count. The capture and `Mut`-parameter forms fail the same way. Needed by any module
-  function that owns a transaction and serves a request loop.
+  `transact_phase` (`splice_stores: x escaped its binder`). Over `stdin::lines()` it commits once
+  whatever the iteration count. The capture and `Mut`-parameter forms fail the same way. Needed by
+  any module function that owns a transaction and serves a request loop.
 - **Mutable writes inside a comprehension.** A function writing a mutable variable, called in a
   comprehension's element, has its writes dropped rather than applied or refused.
 - **Trait requirements in generalized types.** A requirement a body places on a generic parameter is
   part of the inferred type, so a use that fails it is rejected at the use.
 - **Refinements over mutable state.** A refinement whose predicate reads a mutable variable,
-  `{String where _ in stock.keys()}` over `stock: Mut(Map(String, Int), Txn)`, names a key set that
+  `{String where _ in stock.keys()}` over `stock: Cell(Map(String, Int))`, names a key set that
   changes with each commit. The compiler cannot name a mutable map's key set in a type today, in one
   file or several. Needed for a per-run type such as `InStock` ([chl-spec.md, "9.7 Importing
   asserts a shareable module"](chl-spec.md#97-importing-asserts-a-shareable-module)).
@@ -1113,8 +1116,6 @@ the [Implementation stack](#implementation-stack).
   value. Comparing an omitted argument with one equal to its default needs the default evaluated
   at link time too: until then they reach two shared imports, where chl-spec.md's
   "9.2 Imports" has them reach one ([Imports](#imports)).
-- **A user-facing output sink**, since trailing expressions are removed. The spec defines no sink a
-  script can write to ([chl-spec.md, "10. Sinks"](chl-spec.md#10-sinks)).
 - **`rec` bindings**, for cycles in the module graph ([chl-spec.md, "13. Reserved for future
   work"](chl-spec.md#13-reserved-for-future-work)).
 

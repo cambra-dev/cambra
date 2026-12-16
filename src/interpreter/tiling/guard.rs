@@ -946,8 +946,8 @@ impl TileGuard {
     /// names every tag of the domain whole or names none of it ([`Predicate::over_every_tag`]).
     /// `Predicate::as_bool` answers `None` for `rest: false` with every named tag `True`, because
     /// the predicate does not know the domain's tags; the tiling supplies them, so one guard per
-    /// arm adds up to the universal guard. An arm whose payload is itself union-keyed is whole
-    /// only where its payload predicate is `True`.
+    /// arm adds up to the universal guard. Nested unions close from the inside out, so an
+    /// arm can become whole while another is still partial.
     ///
     /// An arm naming keys beneath the outermost collection is dropped where it names no key of
     /// its level's extent. Over a finite range of positions those are the paths of a row past its
@@ -994,28 +994,21 @@ impl TileGuard {
         }
     }
 
-    pub(crate) fn closed_over_tags(self, tiling: &Tiling) -> TileGuard {
-        let TileGuard::Function(FunctionGuard::Domain(keys @ Predicate::Union { .. })) = &self
-        else {
-            return self;
-        };
-        let Some(Extent::Union(arms)) = tiling.domain_extent() else {
-            return self;
-        };
-        let tags = arms
-            .keys()
-            .map(|tag| {
-                let under = keys
-                    .under_tag(tag)
-                    .unwrap_or_else(|| unreachable!("matched as a union predicate"));
-                (tag.clone(), under)
-            })
-            .collect();
-        match Predicate::over_every_tag(tags) {
-            closed @ (Predicate::True | Predicate::False) => {
-                TileGuard::Function(FunctionGuard::Domain(closed))
+    pub(crate) fn closed_over_tags(mut self, tiling: &Tiling) -> TileGuard {
+        self.close_tags(tiling);
+        self
+    }
+
+    fn close_tags(&mut self, tiling: &Tiling) {
+        // A record's fields forward releases to independent producers. Close
+        // each field over the same tags its producer sees.
+        if let (TileGuard::Record(fields), Tiling::Record(types)) = (&mut *self, tiling) {
+            for (name, field) in fields {
+                field.close_tags(&types[name]);
             }
-            _ => self,
+        }
+        if let TileGuard::Function(FunctionGuard::Domain(keys)) = self {
+            keys.close_over_tags(tiling);
         }
     }
 
@@ -1057,6 +1050,85 @@ impl TileGuard {
             true
         } else {
             panic!("{context} cannot honor the partial release guard {self:?}")
+        }
+    }
+
+    /// This guard, over the tiling of a value whose type is a width-subtype of `tiling`'s,
+    /// restated over `tiling`, which a consumer reads that value as. A union arm the
+    /// narrower value has no tag for holds nothing of it, so the guard names it empty, as a
+    /// [`VariantWrap`](crate::interpreter::tile_operators::VariantWrap) names its
+    /// other arms. [`Self::narrowed_to`] is the inverse.
+    pub fn widened_to(self, tiling: &Tiling) -> TileGuard {
+        match (self, tiling) {
+            (TileGuard::Or(arms), _) => {
+                TileGuard::flatten_or(arms.into_iter().map(|g| g.widened_to(tiling)).collect())
+            }
+            (TileGuard::Union(arms), Tiling::Union(layouts)) => {
+                assert!(
+                    arms.iter().all(|(tag, _)| layouts.get(tag).is_some()),
+                    "a width-subtype's tags are a subset of the wider union's: {arms:?} vs \
+                     {layouts:?}"
+                );
+                TileGuard::Union(layouts.map(|tag, layout| match arms.get(tag) {
+                    Some(g) => g.clone().widened_to(layout),
+                    None => layout.empty_guard(),
+                }))
+            }
+            (TileGuard::Record(fields), Tiling::Record(layouts)) => TileGuard::Record(
+                fields
+                    .into_iter()
+                    .map(|(name, g)| {
+                        let layout = layouts
+                            .get(&name)
+                            .unwrap_or_else(|| panic!("no field `{name}` in {layouts:?}"));
+                        (name, g.widened_to(layout))
+                    })
+                    .collect(),
+            ),
+            (
+                TileGuard::Function(FunctionGuard::Codomain(g)),
+                Tiling::DataFunction { codomain, .. },
+            ) => TileGuard::Function(FunctionGuard::Codomain(Box::new(g.widened_to(codomain)))),
+            (g, _) => g,
+        }
+    }
+
+    /// This guard, over `tiling`'s width-supertype, restated over `tiling`: the inverse of
+    /// [`Self::widened_to`]. A union arm `tiling` has no tag for holds nothing of a value of
+    /// `tiling`, so dropping it loses nothing.
+    pub fn narrowed_to(self, tiling: &Tiling) -> TileGuard {
+        match (self, tiling) {
+            (TileGuard::Or(arms), _) => {
+                TileGuard::flatten_or(arms.into_iter().map(|g| g.narrowed_to(tiling)).collect())
+            }
+            (TileGuard::Union(arms), Tiling::Union(layouts)) => {
+                TileGuard::Union(layouts.map(|tag, layout| {
+                    arms.get(tag)
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "a union guard names every tag of its tiling's subtype: {arms:?}"
+                            )
+                        })
+                        .clone()
+                        .narrowed_to(layout)
+                }))
+            }
+            (TileGuard::Record(fields), Tiling::Record(layouts)) => TileGuard::Record(
+                fields
+                    .into_iter()
+                    .map(|(name, g)| {
+                        let layout = layouts
+                            .get(&name)
+                            .unwrap_or_else(|| panic!("no field `{name}` in {layouts:?}"));
+                        (name, g.narrowed_to(layout))
+                    })
+                    .collect(),
+            ),
+            (
+                TileGuard::Function(FunctionGuard::Codomain(g)),
+                Tiling::DataFunction { codomain, .. },
+            ) => TileGuard::Function(FunctionGuard::Codomain(Box::new(g.narrowed_to(codomain)))),
+            (g, _) => g,
         }
     }
 
@@ -1625,6 +1697,53 @@ mod tests {
         assert_eq!(beneath(Predicate::False).touched_keys(), Predicate::False);
     }
 
+    #[test]
+    fn consumed_prefixes_close_only_after_the_last_unit_tag() {
+        let unit = Extent::Base(BaseType::Unit);
+        let tiling = keyed_by(TagMap::from_arms(vec![
+            (name("a"), unit.clone()),
+            (name("b"), unit),
+        ]));
+        let domain = tiling.domain_extent().unwrap();
+        let mut complete = Predicate::False;
+        for (tag, last) in [("a", false), ("b", true)] {
+            let key = Value::Union {
+                tag: name(tag),
+                inner: Box::new(Value::Unit),
+            };
+            complete = complete.union(&Predicate::at_or_below_in(key.clone(), &domain));
+            complete.close_over_tags(&tiling);
+            assert_eq!(complete.is_true(), last);
+            let released = domain_prefix_over(vec![key], std::slice::from_ref(&domain));
+            assert_eq!(released.closed_over(&tiling).whole_keys(), complete);
+        }
+    }
+
+    #[test]
+    fn a_consumed_prefix_can_stop_inside_the_last_tag() {
+        let tiling = keyed_by(TagMap::from_arms(vec![
+            (name("a"), Extent::Base(BaseType::Unit)),
+            (name("b"), Extent::Base(BaseType::Int)),
+        ]));
+        let domain = tiling.domain_extent().unwrap();
+        let key = |n| Value::Union {
+            tag: name("b"),
+            inner: Box::new(Value::int(n)),
+        };
+        let mut complete = Predicate::at_or_below_in(key(5), &domain);
+        complete.close_over_tags(&tiling);
+        let expected = Predicate::over_every_tag(TagMap::from_arms(vec![
+            (name("a"), Predicate::True),
+            (name("b"), Predicate::at_or_below(Value::int(5))),
+        ]));
+        assert_eq!(complete, expected);
+        let payload = complete.under_tag(&name("b")).unwrap();
+        assert!(payload.contains(&Value::int(5)));
+        assert!(!payload.contains(&Value::int(6)));
+        let released = domain_prefix_over(vec![key(5)], &[domain]);
+        assert_eq!(released.closed_over(&tiling).whole_keys(), expected);
+    }
+
     /// A guard naming every named tag of the domain whole closes to the universal guard, and one
     /// naming every tag nothing closes to the empty guard.
     #[test]
@@ -1639,7 +1758,10 @@ mod tests {
             false,
         );
         assert!(!whole.is_universal(), "{whole:?}");
-        assert!(whole.closed_over(&tiling).is_universal());
+        assert!(whole.clone().closed_over(&tiling).is_universal());
+        let record = Tiling::Record(HashMap::from([("xs".into(), tiling.clone())]));
+        let guard = TileGuard::Record(HashMap::from([("xs".into(), whole)]));
+        assert!(guard.closed_over(&record).is_universal());
         let nothing = keys(
             vec![(name("a"), Predicate::False), (name("b"), Predicate::False)],
             true,
@@ -1648,12 +1770,69 @@ mod tests {
         assert!(nothing.closed_over(&tiling).is_empty());
     }
 
+    /// A guard over a width-subtype names the wider union's other tags empty, nested unions
+    /// included, and narrowing it back recovers it.
+    #[test]
+    fn a_widened_guard_names_the_tags_it_lacks_empty() {
+        let unit = || Tiling::cells(Extent::Base(BaseType::Unit));
+        let site = |tags: &[&str]| {
+            Tiling::Union(TagMap::from_arms(
+                tags.iter().map(|tag| (name(tag), unit())).collect(),
+            ))
+        };
+        let reference =
+            |address: Tiling| Tiling::Union(TagMap::from_arms(vec![(name("address"), address)]));
+        let narrow = reference(site(&["reserve"]));
+        let wide = reference(site(&["reserve", "stock"]));
+        let released = narrow.universal_guard();
+        let widened = released.clone().widened_to(&wide);
+        assert!(widened.check_from(&wide), "{widened:?}");
+        let expected = TileGuard::Union(TagMap::from_arms(vec![(
+            name("address"),
+            TileGuard::Union(TagMap::from_arms(vec![
+                (name("reserve"), TileGuard::Scalar(Predicate::True)),
+                (name("stock"), TileGuard::Scalar(Predicate::False)),
+            ])),
+        )]));
+        assert_eq!(widened, expected);
+        assert_eq!(widened.narrowed_to(&narrow), released);
+        // Over equal tilings both are the identity.
+        assert_eq!(released.clone().widened_to(&narrow), released);
+        assert_eq!(
+            wide.universal_guard().narrowed_to(&wide),
+            wide.universal_guard()
+        );
+    }
+
+    #[test]
+    fn a_complete_inner_union_closes_before_its_sibling() {
+        let int = Extent::Base(BaseType::Int);
+        let inner = TagMap::from_arms(vec![(name("x"), int.clone()), (name("y"), int.clone())]);
+        let tiling = keyed_by(TagMap::from_arms(vec![
+            (name("a"), Extent::Union(inner)),
+            (name("b"), int),
+        ]));
+        let arm = |tag| {
+            keys(
+                vec![(
+                    name("a"),
+                    Predicate::tagged(TagMap::from_arms(vec![(name(tag), Predicate::True)]), false),
+                )],
+                false,
+            )
+        };
+        assert_eq!(
+            arm("x").union(&arm("y")).closed_over(&tiling),
+            keys(vec![(name("a"), Predicate::True)], false)
+        );
+    }
+
     /// A guard with one tag named in part is answered as it is.
     #[test]
     fn a_guard_of_one_tag_in_part_stays_partial() {
         let int = || Extent::Base(BaseType::Int);
         let tiling = keyed_by(TagMap::from_positional(vec![int(), int()]));
-        let partial = Predicate::from_column_value(&Tile::Scalar(ColumnValue::Ints(vec![1])));
+        let partial = Predicate::from_column_value(&Tile::Scalar(ColumnValue::ints(vec![1])));
         let guard = keys(vec![(FieldKey::Index(0), partial.clone())], true);
         assert_eq!(guard.clone().closed_over(&tiling), guard);
     }
@@ -1666,7 +1845,7 @@ mod tests {
             Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let guard = TileGuard::Function(FunctionGuard::Domain(Predicate::from_column_value(
-            &Tile::Scalar(ColumnValue::Ints(vec![1])),
+            &Tile::Scalar(ColumnValue::ints(vec![1])),
         )));
         assert_eq!(guard.clone().closed_over(&tiling), guard);
     }

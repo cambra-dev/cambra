@@ -166,11 +166,11 @@ reserved for future use.
 `match` and `case` introduce tag dispatch over a variant (§4.10).
 
 `type` declares a nominal type, `impl` its associated functions, `instance` an instance of a
-trait, and `trait` a trait ([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided),
+trait, and `trait` a trait ([6.8 Nominal types and methods](#68-nominal-types-and-methods),
 [Declaring a trait](#declaring-a-trait), [Declaring an instance](#declaring-an-instance)).
 
-`forall` begins a polymorphic type (**[Planned]**,
-[Polymorphic type annotations](#polymorphic-type-annotations)), and in a `requires` clause a
+`forall` begins a polymorphic type
+([Polymorphic type annotations](#polymorphic-type-annotations)), and in a `requires` clause a
 requirement at every value of a type ([Family parameters](#family-parameters)).
 `requires` begins a `requires` clause and `causes` a `causes` clause, which end a `def` signature
 or a function type. A nominal type declaration also takes a `requires` clause.
@@ -194,7 +194,7 @@ or a function type. A nominal type declaration also takes a `requires` clause.
 
 | Form | Token | Notes |
 |---|---|---|
-| `0`, `42`, `1_000_000` | `Int(i64)` | Decimal only; no hex/bin/oct, no negation in the token (`-3` is `UnaryOp(Neg, 3)`). A `_` digit separator stands between two digits and does not change the value, as in Python and Go: `1_000` is `1000`. A misplaced separator (`1_`, `1__0`) makes the run of digits and separators one invalid token ([11.1 Lex errors](#111-lex-errors)). |
+| `0`, `42`, `1_000_000` | `Int` | An integer of any size, as an `Int` holds ([6. Types](#6-types-informal-sketch)): `18446744073709551616` is `2 ** 64`. Decimal only; no hex/bin/oct, no negation in the token (`-3` is `UnaryOp(Neg, 3)`). A `_` digit separator stands between two digits and does not change the value, as in Python and Go: `1_000` is `1000`. A misplaced separator (`1_`, `1__0`) makes the run of digits and separators one invalid token ([11.1 Lex errors](#111-lex-errors)). |
 | `"hello\n"`, `'world'` | `String` | Double- or single-quoted. Escapes: `\n \t \r \\ \" \' \0`. Unknown escapes are preserved verbatim (the `\` is kept). A literal closes on the line it opens on: a raw newline before the closing quote is the lex error `UnterminatedString` ([11.1 Lex errors](#111-lex-errors)), so there are no multi-line strings. No triple-quoted `"""..."""`, no f-strings, no raw `r"..."`. |
 | `True`, `False` | `Bool` | |
 
@@ -217,10 +217,9 @@ surface level.
 (`cart::total`, [9.6 Qualified references](#96-qualified-references)), a module from its label or
 tag (`r.mod2::f1`, `` mod2::`some ``, [9.12 Field labels and tags belong to a
 module](#912-field-labels-and-tags-belong-to-a-module)), a nominal type from its method
-(`Price::discounted`, [6.8 Nominal types and methods
-[Decided]](#68-nominal-types-and-methods-decided)), and an instance of a trait from its function
-(`a::area`, `summon(Area(_))::area`, [Summoning an instance](#summoning-an-instance)). A qualified
-name parses wherever a name does.
+(`Price::discounted`, [6.8 Nominal types and methods](#68-nominal-types-and-methods)), and an
+instance of a trait from its function (`a::area`, `summon(Area(_))::area`,
+[Summoning an instance](#summoning-an-instance)). A qualified name parses wherever a name does.
 
 Postfix `!` unwraps an `Option` proven not to be `Option::none`
 ([Subscript and unwrap syntax [Decided]](#subscript-and-unwrap-syntax-decided)). `!=` is one token,
@@ -345,8 +344,8 @@ pass_stmt       ::= "pass"
 assign_stmt     ::= assign_target "=" expression
 ann_assign_stmt ::= assign_target ":" expression "=" expression
 decl_stmt       ::= assign_target ":" expression
-mut_assign_stmt ::= assign_target [ ":" expression ] ":=" expression
-aug_assign_stmt ::= assign_target aug_op expression
+mut_assign_stmt ::= mut_target [ ":" expression ] ":=" expression
+aug_assign_stmt ::= mut_target aug_op expression      -- a path's last index is proven: `[ e ] "!"`
 define_stmt     ::= assign_target "<<=" expression
 expr_stmt       ::= expression
 
@@ -354,13 +353,17 @@ expr_stmt       ::= expression
 -- The block's DEDENT ends the statement, so no NEWLINE follows it.
 block_assign_stmt ::= assign_target "=" block_value
                    |  assign_target ":" expression "=" block_value
-                   |  assign_target [ ":" expression ] ":=" block_value
-                   |  assign_target aug_op block_value
+                   |  mut_target [ ":" expression ] ":=" block_value
+                   |  mut_target aug_op block_value
                    |  assign_target "<<=" block_value
 
 block_value     ::= if_stmt | match_stmt | try_stmt | with_stmt
 
 aug_op          ::= "+=" | "-=" | "*=" | "//="
+mut_target      ::= assign_target | place_path
+place_path      ::= ident ( "." ( ident | integer ) | "[" expression "]" "!" )+ [ last_index ]
+last_index      ::= "[" expression "]"     -- the last index of a `:=` target, and no other
+                 |  "[" expression "]" "!" -- the last index of a compound target
 
 assign_target   ::= target_atom
                  |  target_atom ( "," target_atom )+ [ "," ]
@@ -368,7 +371,7 @@ target_atom     ::= ident                          -- `_` binds nothing
                  |  "(" assign_target ( "," assign_target )* [ "," ] ")"
                  |  type_path "::" ident [ "(" ident ( "," ident )* [ "," ] ")" ]  -- constructor
 
-compound_stmt   ::= if_stmt | match_stmt | for_stmt | with_stmt | def_stmt
+compound_stmt   ::= if_stmt | match_stmt | for_stmt | with_stmt | def_stmt | type_stmt
                  |  load_from_stmt | renamed_from_stmt | discard_stmt | pub_stmt
 
 if_stmt         ::= "if" expression ":" block
@@ -384,7 +387,8 @@ for_stmt        ::= "for" assign_target "in" expression ":" block
 
 with_stmt       ::= "with" [ ident "=" ] expression ":" block
 
-def_stmt        ::= "def" ident "(" [ params ] ")" [ "=>" expression ] [ requires_clause ] ":" block
+def_stmt        ::= "def" ( ident | Ident "::" ident ) "(" [ params ] ")"
+                    [ "=>" expression ] [ requires_clause ] ":" block
 params          ::= ( type_param "," )* value_param ( "," value_param )* [ "," ]
 value_param     ::= ident [ ( ":" | "<:" ) expression ]
 -- `type_param` and `requires_clause` are in §6.10.
@@ -416,13 +420,10 @@ valid). Every binding LHS is therefore a static pattern: which names a
 statement introduces is decidable from the syntax alone, without any
 runtime evaluation.
 
-`mut_assign_stmt` is the `:=` **mutation** statement (§4.3, §8.1),
-introducing or writing a mutable variable, in bare (`x := e`) or annotated
-(`x: T := e`) form; the annotation is the same position as
-`ann_assign_stmt`, with `:=` in place of `=` selecting mutation. `+=` and
-friends (`aug_assign_stmt`) are compound mutations and require a mutable
-target — the mutability check is semantic (§8.1), not grammatical, so the
-production is shared with pre-`:=` code shapes.
+`mut_assign_stmt` introduces or writes a mutable variable. A name target may carry an annotation
+(`x: T := e`). A projected target names an existing place and takes no annotation.
+`aug_assign_stmt` reads and writes the selected place without introducing a variable.
+[Mutation is explicit](#81-mutation-is-explicit-the--operator) states the path rules.
 
 `with_stmt` is a transaction block (§8.2). Its context expression is any
 `expression` in the grammar, but lowering accepts only `begin()`. The optional `ident "="`
@@ -433,12 +434,16 @@ prefix names the block's transaction, which a program uses only before `::` (§8
 `decl_stmt` declares a feed with no value, `h: Feed(V)`
 ([Declaring a feed](#declaring-a-feed)); every other binding takes a value.
 
+`type_stmt` declares a nominal type, with its production in
+[Declaring a nominal type](#declaring-a-nominal-type). A `def` whose name is qualified by a type
+declares an associated function of that type, as in `def Price::of_cents(…)`
+([Associated functions and methods](#associated-functions-and-methods)).
+
 > **Direction.** Planned statement forms, not in today's grammar: `rec x = e` recursive bindings
 > (**[Decided]**, §4.3), and out-of-line collection definition through a subscript target,
-> `c[i] = v` (**[Tentative]**, §6.3 — this would relax the no-subscript-target rule above). A
-> `type` declaration, a `def` whose name is qualified by a type (`def Price::discounted(…)`), and
-> `@RenamedFrom` on either a `type` or one of its constructors are **[Decided]**, with their grammar
-> in [6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided).
+> `c[i] = v` (**[Tentative]**, §6.3 — this would extend the binding-target forms above).
+> `@RenamedFrom` on a `type` or on one of its constructors is **[Decided]**, with its grammar in
+> [Declaring a nominal type](#declaring-a-nominal-type).
 > (`mut_assign_stmt` and `with_stmt` above are already implemented — §4.3, §8; they are in the
 > grammar, not this list.)
 
@@ -469,8 +474,9 @@ noted:
 | 14 | `*` `//` | multiplicative |
 | 15 | unary `-` | prefix |
 | 16 | `**` | exponentiation; *right*-associative. It **straddles** the unary `-` at 15 rather than sitting under it — see below |
-| 17 | postfix: `f(args)`, `x[i]`, `x.attr`, `x.0`, `summon(T)::f` | left-fold. The method call `x.m(args)` ([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)) and the unwrap `e!` ([3.9 Subscript and attribute access](#39-subscript-and-attribute-access)) join this level (**[Decided]**) |
-| 18 | atom | literal, name, `(...)`, `[...]`, `{...}`, comprehension |
+| 17 | unary `*`, `&*` | dereference and borrow of a dereference ([References to root cells](#references-to-root-cells)); a dereference may dereference another, and a prefix `**` is two |
+| 18 | postfix: `f(args)`, `x[i]`, `x.attr`, `x.0`, `r->attr`, `x.m(args)`, `e!`, `summon(T)::f` | left-fold. `x.m(args)` is the method call ([6.8 Nominal types and methods](#68-nominal-types-and-methods)), and `e!` is the unwrap ([3.9 Subscript and attribute access](#39-subscript-and-attribute-access)). Refining the `Option` of `x[i]` by whether `i` is present is **[Decided]** ([Subscript and unwrap syntax [Decided]](#subscript-and-unwrap-syntax-decided)) |
+| 19 | atom | literal, name, `(...)`, `[...]`, `{...}`, comprehension |
 
 `**` binds tighter than the unary `-` on its left and looser than the one on
 its right, which is why one level cannot place it: `-2 ** 2` is `-(2 ** 2)`,
@@ -483,11 +489,18 @@ about its sign, so no `**` result is another one's exponent. Parenthesising
 the other way — `(2 ** 3) ** 2` — compiles, the grouping being what the
 rejection is about rather than the associativity.
 
+A dereference's operand is a postfix expression or another dereference, so `* *r` reads through
+two references. A `**` that begins a dereference is two dereferences: no operand precedes it to
+raise to a power, so `**r` is `*(*r)`, while `x ** 2` is a power.
+
 ```ebnf
 expression ::= lambda_expr | yield_expr | fun_type | feed_expr
              | ternary | bool_or | bool_and | bool_not
              | comparison | log_or | log_xor | log_and | collection_union
-             | sum_expr | product | unary | power | postfix | atom
+             | sum_expr | product | unary | power | dereference | postfix | atom
+
+dereference ::= ["&"] deref_chain
+deref_chain ::= ( "*" | "**" ) ( deref_chain | postfix )   -- "**" is two dereferences
 
 -- Every position a bracket encloses: a list or tuple element, a call argument,
 -- a subscript index, a record field, a brace item, a refinement predicate, a
@@ -635,7 +648,7 @@ The effecting forms:
 
 - **Feed `<<`** (§3.7) appends its right-hand side to a feed.
 - **A call to an effecting function** — one that writes a `Mut(…)` parameter (a borrowed parameter,
-  §6.2) or writes a transactional mutable variable in a `with begin():` block of its own or in the
+  §6.2) or writes a root cell in a `with begin():` block of its own or in the
   block that calls it (§8, §8.7) — performs that function's writes. A function's effects are always
   visible in its type: its `causes` clause states them, written or inferred. There are **no
   implicit-effect functions**, so an inert expression statement (§4.9) stays detectable and
@@ -656,7 +669,7 @@ is carried by the `:=` write and the effecting call, never by the read.
 
 Every other expression form is *pure*: it causes nothing, and its value depends only on its inputs.
 What it requires does not make it impure: a read of an induction variable requires `Read(x)`, a read
-of a transactional one `ReadTxn(x)` and `Transaction`, and a reading requires `ObserveWorld`,
+of a transactional one `ReadCell(x)` and `Transaction`, and a reading requires `ObserveWorld`,
 but each has one value at each position ([6.9 Capabilities](#69-capabilities)). A
 pure expression is safe to evaluate zero, one, or many times, and it is only over pure
 sub-expressions that the freedoms below (unordered collections, unspecified evaluation order) apply.
@@ -697,28 +710,35 @@ a finite function from `0..n` to values, so `xs[i]` is well-defined
 **[Decided]** — refusing an ordered loop over a feed fed from more than one `<<`. The rest of this
 section is implemented.
 
+> **Direction [Decided] — loops are ordered only in a sequential context.** Under
+> [chl-proposal-sequencing.md](chl-proposal-sequencing.md#loops), a loop's iterations are juxtaposed
+> under the context in which the loop is written. They run in order in a sequential context, and
+> concurrently in a concurrent one. A body that writes a `Mut` declared outside the loop, or that
+> lets an exception escape, is an error in a concurrent context rather than an ordered loop. No loop
+> has a header that sets its order.
+
 A loop is **ordered** when its iterations interact: its body causes `Write(x)` for an induction
 variable `x` bound outside the loop, an accumulator update made directly or by a call (§4.6), or a
 `Raise(E)` that escapes the body ([Exceptions](#exceptions)). A body that may cause a top holding
 either, `Effect`, `Write(*)` or `Raise(*)`, is ordered. A comprehension whose element, generator or
-guard may raise is ordered the same way. Appends, reads, commits and `WriteTxn(x)` order
+guard may raise is ordered the same way. Appends, reads, commits and `WriteCell(x)` order
 nothing: appends commute, and a read of an accumulator is sequenced by the writes it reads. A
 transaction in the body commits by the event that triggers it, and its writes to
-transactional variables take effect in commit order, which the transaction engine decides at run
+root cells take effect in commit order, which the transaction engine decides at run
 time, not in the source's position order
-([8.5 Ordering and concurrency](#85-ordering-and-concurrency)). A read of a transactional variable
+([8.5 Ordering and concurrency](#85-ordering-and-concurrency)). A read of a root cell
 sees whichever commits come before its own transaction in that order ([8.3 Reads](#83-reads)).
-So a loop whose iterations only run transactions over transactional variables is unordered, and its
+So a loop whose iterations only run transactions over root cells is unordered, and its
 source's positions need no order:
 
 ```python
-hits: Mut(Int, Txn) := 0
+hits: Cell(Int) := 0
 for x in a ++ b:
     with begin():
         hits := hits + x
 ```
 
-A write to a non-transactional variable bound outside the loop orders it wherever the write
+A write to a local mutable variable bound outside the loop orders it wherever the write
 stands, beside a block or inside one. The iterations of every other loop are unordered.
 
 An ordered loop runs its iterations one after another, in its source's **position order**:
@@ -784,11 +804,13 @@ Most CHL expressions are *pure* (see the effect inventory above): a pure express
 observable effect, so the order in which the sub-expressions of a compound expression evaluate is
 **not specified** by this document. Argument evaluation order in a call, operand order in a binary
 operator, the relative order of two independent feeds in the same loop body — none of these are
-sequenced unless they interact through effects (below). The append effects (`<<`, `yield`)
-contribute to bag-valued feeds and generator results and commute, so they too impose no order among
-themselves beyond data dependencies. The one place order *is* observable — effecting calls and
-transactional writes — is governed by the dependency-edge model of §8.5, in which source position
-decides only which way an edge points between two pieces of one evaluation that interact.
+sequenced beyond what [Ordering within a statement](#ordering-within-a-statement) lists, and two
+parts it leaves unsequenced may not share a place one of them writes. The append effects (`<<`,
+`yield`) contribute to bag-valued feeds and generator results and commute, so they too impose no
+order among themselves beyond data dependencies. The one place order *is* observable — effecting
+calls and transactional writes — is governed by the dependency-edge model of §8.5, in which source
+position decides only which way an edge points between two statements of one evaluation that
+interact.
 
 The only constraints on execution order are **data dependencies**:
 if expression `A` produces a value that expression `B` consumes,
@@ -801,9 +823,9 @@ introduce such dependencies are:
   `for` loop along the accumulator's update chain,
 - short-circuit `and` / `or` (§3.5) and ternary `if`/`else` (§3.6),
   which select which sub-expressions contribute to the result,
-- written order within one evaluation, between statements, arguments or operands that
-  interact through effects ([8.5 Ordering and concurrency](#85-ordering-and-concurrency)): one
-  writes a variable the other reads or writes, or one may raise and the other causes something,
+- written order between the statements of one evaluation that interact through effects
+  ([8.5 Ordering and concurrency](#85-ordering-and-concurrency)): one writes a variable the other
+  reads or writes, or one may raise and the other causes something,
 - sink contracts (e.g. an HTTP route's response-paired-with-request
   rule — §7.3), which fix ordering at the boundary between the
   program and the outside world.
@@ -812,12 +834,65 @@ A consequence worth highlighting: a program may not rely on the
 order in which two independent feed expressions execute, even if
 they appear on consecutive source lines.
 
+### Ordering within a statement
+
+The parts of one statement, the arguments and operands of its expressions and a write's indices
+and value, have no order of their own. Only these rules order them:
+
+- **A part runs after every part whose value it uses.** A call runs after its function and its
+  arguments, an operator after its operands, an index read `c[k]` after `k`, and a write
+  `p := e` after `e` and the indices of `p`. A part also runs after whatever its operands use, so
+  in `f(x + 1, &x)` the read of `x` runs before the call.
+- **The right operand of `and` or `or` runs after the left one** ([3.5 Short-circuit `not`,
+  `and`, `or`](#35-short-circuit-not-and-or)).
+- **A condition runs before what it selects.** A ternary's condition runs before its branches,
+  an `if` or `elif` condition before its block and the conditions after it, a `match` subject
+  before its arms, a `for` source before the loop body, and a comprehension's source before its
+  guard and its element, with the guard before the element. A `try` block runs before its
+  handlers.
+- **Statements take effect in the order they are written** wherever two of them interact
+  ([8.5 Ordering and concurrency](#85-ordering-and-concurrency)).
+
+Two parts of one statement that these rules leave unordered must not access overlapping places
+([Places and values](#places-and-values)) where either one writes. A part's accesses are its
+capabilities: a read of a mutable variable or through a reference, a write, and what a call does
+through a borrow or a captured cell. Two reads never conflict, and neither do two appends to a
+feed. A function's body runs where it is called, so writing a lambda
+accesses nothing. The iterations of a loop are ordered by [Ordered loops](#ordered-loops), not by
+these rules.
+
+A compound write `p op= e` is `p := p op e`, which reads `p` beside `e` (a path's last index takes
+`!` there, as [Projected writes](#projected-writes) says):
+
+```python
+def bump(c: Mut(Int)) => Int:
+    c += 10
+    1
+
+def keep(v: Int, c: Mut(Int)) => Int:
+    c += 10
+    v
+
+x: Mut(Int) := 1
+x := bump(&x)       # the write uses bump's result, so it runs after bump
+y = keep(x, &x)     # x is read before the call writes it
+x += bump(&x)       # error: the read of x and the call are unordered
+x := x + bump(&x)   # error, for the same reason
+```
+
+A statement of its own orders a part: `b = bump(&x)` followed by `x += b`.
+
+Exceptions are the one place written order reaches inside a statement. A part that causes anything
+runs only where no part written before it raised, so the first exception in written order escapes
+([Exceptions](#exceptions)). That order does not let two parts share a place one of them writes.
+
 ### Partiality is not yet defined [Open]
 
 CHL has not defined the result of partial operations such as out-of-range indexing, missing-key
-lookup, division by zero, or integer overflow. A runtime trap, divergence, or static rejection by
-refinement types remain possible decisions. None permits C-style undefined behaviour: an
-implementation cannot assign arbitrary behaviour to an accepted program.
+lookup, division by zero, or `UInt` overflow. `Int` arithmetic has no overflow: an `Int` holds
+every integer ([6. Types](#6-types-informal-sketch)). A runtime trap, divergence, or static
+rejection by refinement types remain possible decisions. None permits C-style undefined
+behaviour: an implementation cannot assign arbitrary behaviour to an accepted program.
 
 This gap differs from unordered collections and unspecified evaluation order, which are defined
 parts of the language. The planned result of an aggregate over an empty collection is covered in
@@ -864,8 +939,8 @@ not supported. Mutual recursion between top-level functions is **[Planned]**.
 
 | Operator | Meaning |
 |---|---|
-| `a + b`, `a - b`, `a * b` | Integer addition, subtraction, and multiplication. `+` also joins two strings. |
-| `a // b` | Integer division rounded toward negative infinity: `-7 // 3` is `-3`, not `-2`. This matches [Python's floor division](https://docs.python.org/3/reference/expressions.html#binary-arithmetic-operations), so the shared syntax retains its meaning. Division by zero and overflow are not defined (see [Partiality](#3-expression-semantics)). |
+| `a + b`, `a - b`, `a * b` | Integer addition, subtraction, and multiplication, exact at every size on `Int`s. The difference of two `UInt`s is an `Int`, negative where the right is larger. A `UInt` sum or product above the largest `UInt` is not defined (see [Partiality](#3-expression-semantics)). `+` also joins two strings. |
+| `a // b` | Integer division rounded toward negative infinity: `-7 // 3` is `-3`, not `-2`. This matches [Python's floor division](https://docs.python.org/3/reference/expressions.html#binary-arithmetic-operations), so the shared syntax retains its meaning. Division by zero is not defined (see [Partiality](#3-expression-semantics)). |
 | `a ** b` | Integer exponentiation. The exponent must be provably non-negative. |
 | `-a` | Signed integer negation. |
 | `a & b`, `a \| b`, `a ^ b` | Boolean conjunction, disjunction, and exclusive-or. Both operands must be `Bool`; these are not integer bitwise operators. |
@@ -885,6 +960,11 @@ def scaled(e: {Int where _ >= 0}) => Int:
 A negative exponent or an exponent of unrefined type `Int` is rejected. Exponentiation is
 right-associative, so `2 ** 3 ** 2` is rejected: the inner `3 ** 2` has type `Int`, which does
 not establish the outer exponent's bound. `(2 ** 3) ** 2` is accepted.
+
+> **Direction [Decided] — a nonzero divisor.** The divisor of `//` will be refined to be nonzero,
+> `{Int where _ != 0}`, as the exponent of `**` is refined to be non-negative. The checker
+> discharges the refinement from an `if` guard or a ternary's condition, so
+> `x // y if y != 0 else 0` is accepted. Division by zero then has no result to define.
 
 The expression operators `/`, `%`, `>>`, `~`, and `@` are not supported; see
 [Operators and punctuation](#18-operators-and-punctuation).
@@ -976,7 +1056,8 @@ at least one operand is true. All operands must have type `Bool`, and the result
 There is no truthiness conversion or Python-style return of an operand.
 
 Once a prefix of the operands determines the result, the remaining operands need not be defined.
-This is a definedness rule, not a requirement to evaluate operands in source order:
+The right operand runs after the left one
+([Ordering within a statement](#ordering-within-a-statement)):
 
 ```python
 b: Int = 0
@@ -984,6 +1065,10 @@ False and (10 // b > 0)
 ```
 
 is `False`, though `10 // b` is not defined.
+
+**[Decided]** `and` and `or` short-circuit. The right operand runs only where the left one does
+not decide the result, as in `b if a else False` and `True if a else b`, so a right operand that
+does not run causes nothing.
 
 ### 3.6 Ternary
 
@@ -1208,9 +1293,8 @@ read as `m[i, j]` (§3.9).
 
 A function may declare no parameters, and a call of it passes no arguments: `f()` passes the empty
 list. `def zero() => Int:`, `\ -> 3`, an associated function `def Price::zero() => Price:` and
-a trait's `def one() => S` each take it. A call with no
-arguments also opens a registered **data source**, `stdin()` (§7.3), and builds the empty map,
-`empty_map()` (§3.11), and `begin()` is the context of `with begin():` (§8.2).
+a trait's `def one() => S` each take it. `empty_map()` (§3.11) builds an empty map,
+and `begin()` is the context of `with begin():` (§8.2).
 
 A pure function of no parameters returns one value at every call. One that requires or causes
 something returns what its effects give at each call
@@ -1258,7 +1342,7 @@ _!   : (o: {Option(T) where not _.is_none()}) => {T where _ == o.value()}
 
 `x!` calls the method `Option::value`.
 
-`Option` is a nominal type ([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)),
+`Option` is a nominal type ([6.8 Nominal types and methods](#68-nominal-types-and-methods)),
 so presence is stated by a term predicate over it rather than by a subtype naming one constructor.
 `is_none` is a method of `Option` declared with it, and the predicate calls it because a nominal
 type has no `==`. A lookup into a `Set` has the same type at `Option(unit)`. A lookup into an
@@ -1303,11 +1387,11 @@ is a type error at `!`, not a runtime unwrap failure. `!` has postfix precedence
 
 A direct call `c(k)` remains function application, not an optional membership test.
 
-#### Method calls [Decided]
+#### Method calls
 
 `x.m(args)` calls a method of `x`'s type. Calling a function stored in a field takes parentheses
 around the projection: `(r.f)(args)`. See
-[Nominal types and methods](#68-nominal-types-and-methods-decided).
+[Nominal types and methods](#68-nominal-types-and-methods).
 
 #### Absence at a cut [Open]
 
@@ -1342,15 +1426,16 @@ n-arg call.
 
 A parameter may state its type, `\x: T -> body` or `\x <: T -> body`, as a `def`'s parameter
 does (§4.1), refinements included: an argument outside it is refused at the call. The annotation
-ends at the `->` that ends the binder list, so a function type in it is parenthesised,
+ends at the first unparenthesized `->`, so a function type in it is parenthesized,
 `\f: (Int => Int) -> f(1)`. In a type, a lambda is a family
 ([Family parameters](#family-parameters)). A lambda returning a pair writes an ordinary tuple,
-`\x -> (x, 1)`.
+`\x -> (x, 1)`. A nested reference field access, such as one in a refinement predicate, uses
+the ordinary expression grammar.
 
 A capitalized lambda binder is an error. A capitalized name is a type, bound only by an alias
 ([6.7 Type-alias statements](#67-type-alias-statements)), a `def`'s type parameter, or a
-polymorphic type `forall (T) V` (**[Planned]**,
-[Polymorphic type annotations](#polymorphic-type-annotations)).
+polymorphic type `forall (T) V`
+([Polymorphic type annotations](#polymorphic-type-annotations)).
 
 ### 3.11 List, tuple, record literals
 
@@ -1398,8 +1483,13 @@ Both return concrete data functions over the present keys. A sum annotation requ
 for example `m: Map(Int, Int) = box(map([1: 10, 2: 20]))`.
 `list(...)` is not a builtin; `box([1, 2])` can satisfy a `List(Int)` annotation.
 
-Repeated set elements produce one key. Duplicate keys in a constant map are a compile-time error;
-see [Re-keying is explicit](#re-keying-is-explicit-decided).
+Repeated set elements produce one key. A map with a duplicate key compiles, and the program panics
+when it builds that key's entry (`sole: 2 elements under one key`). The panic is a defect:
+[A duplicate key is a process fault today](../src/ccl/design/collections.md#a-duplicate-key-is-a-process-fault-today).
+
+> **Direction [Decided] — map keys are unique.** `map(entries)` will require the first components
+> of its entries to be distinct, so a map with a duplicate key is not an accepted program. How the
+> requirement is stated and checked is **[Open]**.
 
 #### Empty forms
 
@@ -1415,7 +1505,7 @@ joined `box(map([("a", 1)]))` do, and `set([])` with no use is a set of `unit`.
 and value types:
 
 ```python
-cart: Mut(Map(String, Int), Txn) := empty_map()
+cart: Cell(Map(String, Int)) := empty_map()
 prices: Map(String, Int) = empty_map()
 seen: Set(String) = empty_map()
 ```
@@ -1435,8 +1525,9 @@ error pointing at `map([…])`, and a keyed lookup on a list of pairs does not m
 ([6.3 Direction: collection types [Decided]](#63-direction-collection-types-decided)), so a literal
 reaches one of their types only as the argument of a function that answers it.
 
-The constant-map rule rejects duplicate keys at compile time, applying the immutable
-non-overlap rule described under [Collection types](#63-direction-collection-types-decided).
+Rejecting the duplicate keys of a constant map at compile time, by the immutable non-overlap rule
+of [Collection types](#63-direction-collection-types-decided), is the decided rule. Today such a
+map compiles and panics at run time ([Keyed constructors](#keyed-constructors)).
 Mutable or fed collections instead use their declared merge law. The key type must support
 equality; general discharge through contextual parameters remains planned.
 
@@ -1483,7 +1574,7 @@ just an optimisation — the compiler is required to skip the inner
 product, not merely allowed to.
 
 Comprehensions are **finite** when each source is finite; over an
-infinite source (e.g. `stdin()`) they remain streaming and produce
+infinite source (e.g. `stdin::lines()`) they remain streaming and produce
 elements as inputs arrive.
 
 > **Implementation note.** The compiler recognises several
@@ -1588,7 +1679,7 @@ outright:
 > ([9.12 Field labels and tags belong to a module](#912-field-labels-and-tags-belong-to-a-module)).
 > Within one file this changes nothing. A sum shared across modules is declared as a nominal type,
 > whose constructors belong to the type rather than to a module
-> ([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)).
+> ([6.8 Nominal types and methods](#68-nominal-types-and-methods)).
 
 This is the polymorphic-variant model, and the **backtick** plays the role
 capitalization plays in languages that capitalize constructors. Tags are
@@ -1617,7 +1708,7 @@ expected type, a join — rather than at the constructor.
 
 **`Option` is a nominal type, not a variant.** `Option(T)` is a `type` declared in a std module,
 with constructors `Option::some(T)` and `Option::none`
-([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)), the method
+([6.8 Nominal types and methods](#68-nominal-types-and-methods)), the method
 `Option::is_none` that a lookup's refinement tests, and the methods `Option::value` and
 `Option::unwrap_or`
 ([Subscript and unwrap syntax [Decided]](#subscript-and-unwrap-syntax-decided)). A structural
@@ -1660,7 +1751,7 @@ type annotation:
 
 ```python
 def f(x: Int, y):
-    return x + y
+    x + y
 ```
 
 Annotation types are arbitrary expressions evaluated in the
@@ -1679,7 +1770,7 @@ the annotated output type.
 
 ```python
 def f(x: Int, y: Int) => Int:
-    return x + y
+    x + y
 ```
 
 A function whose body contains a `yield` expression anywhere is a
@@ -1688,7 +1779,8 @@ rest of this section apply to **non-generator** functions, whose body
 must produce a value explicitly.
 
 A non-generator function's body is a non-empty block whose last contributing statement supplies its
-result. That statement may be an expression, `return`, a terminal `if`, `match` or `try`, or a
+result. That statement may be an expression, `return` (**[Planned]**,
+[4.8 `return`](#48-return)), a terminal `if`, `match` or `try`, or a
 value-producing `with begin():` block (**[Decided]**). Each follows the
 [block-value rule](#a-block-is-also-the-value-it-computes).
 
@@ -1699,8 +1791,8 @@ Recursion through self-reference is **[Planned]**; for now each
 function must be definable without referring to its own name.
 
 A function writes a caller's place through a borrowed parameter, supplied with `&`. Its body
-infers borrowing, and a place annotation asserts it. It cannot write a captured induction Mut.
-A function may capture its module's transactional state, currently spelled `Mut(V, Txn)`, and
+infers borrowing, and a place annotation asserts it. It cannot write a captured Mut.
+A function may capture its module's root cells, declared with `Cell(V)`, and
 write it in a transaction. It may also capture and contribute to a Feed in its declaring scope.
 Borrowed parameters retain their call lifetime in both cases.
 
@@ -1733,14 +1825,15 @@ The body is otherwise an ordinary statement block: assignments
 introduce bindings, `for` loops iterate, `if`/`elif`/`else` selects a
 branch, and so on. The function has no explicit return value — its
 result is the bag of yields. (A bare `return` with no operand
-is permitted as an early exit; `return e` with a value is rejected
-inside a generator.)
+is to be permitted as an early exit, and `return e` with a value
+rejected inside a generator; lowering refuses every `return` today,
+[4.8 `return`](#48-return).)
 
 The returned collection participates in any downstream comprehension,
 aggregate, or feed just like a list literal would. The key difference
 is that a generator's elements are produced lazily as the body
 executes, so it can be the source of an unbounded stream (e.g. when
-`xs` itself is `stdin()`).
+`xs` itself is `stdin::lines()`).
 
 > **Currently supported shape.** Today the compiler only handles a
 > generator body that is exactly one top-level `for` loop (with
@@ -1764,8 +1857,8 @@ executes, so it can be the source of an unbounded stream (e.g. when
 |---|---|
 | `target = value` | Evaluate `value`, bind it to `target` as an **immutable** binding for the rest of the enclosing scope. Never mutates. |
 | `target: T = value` | Same, additionally checking that `value` has type `T`. |
-| `target := value` | **Mutation** (§8.1): introduce (the first `:=`) or write a mutable variable. It is `:=`, not any annotation, that makes a variable mutable; transactional mutable variables are always introduced this way (`x: Mut(V, Txn) := …`). |
-| `target op= value` | Compound mutation — `target := target op value`, for `op` ∈ `+ - * //`. The target **must** be a mutable variable (one introduced with `:=`); a `+=` to an immutable binding is a type error, not a silent rebind. |
+| `target := value` | **Mutation** (§8.1): introduce (the first `:=`) or write a mutable place. It is `:=`, not any annotation, that makes a variable mutable; root cells are always introduced this way (`x: Cell(V) := …`). |
+| `target op= value` | Compound mutation — `target := target op value`, for `op` ∈ `+ - * //`. The target names an existing mutable place; a `+=` to an immutable binding is a type error. |
 | `target <<= value` | Gives the feed `target` the value `value` (§4.4). |
 
 `target` is an `AssignTarget` (§2.2). Tuple destructuring:
@@ -1902,7 +1995,7 @@ the pattern it is matched against. `(x=x2)` therefore binds field `x` to
 the name `x2`; `(x=x)` is the same-name case and has no shorthand.
 
 A **constructor** pattern mirrors a call of a nominal type's constructor
-([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)): one pattern
+([6.8 Nominal types and methods](#68-nominal-types-and-methods)): one pattern
 per declared parameter, in order, so `Shape::rect(w, h)` binds `rect`'s two parameters. `type_path`
 is the type's name, qualified as anywhere else (`shop::Shape`). A constructor that declares no
 parameters takes no parentheses, `Option::none`.
@@ -2045,7 +2138,7 @@ generator's implicit result collection.
 
 **Loop-carried accumulators.** A `:=` write (§4.3, §8.1) to a non-transactional name introduced
 *before* the loop — a pre-loop `:=`, a function argument, or any binding from an enclosing frame —
-is an **accumulator update**, not a per-iteration shadow. A write to a transactional variable inside
+is an **accumulator update**, not a per-iteration shadow. A write to a root cell inside
 a `with begin():` block is not one: it commits in commit order (§8.5), so it orders no loop
 ([Ordered loops](#ordered-loops)). It introduces an inter-iteration data dependency that **forces
 the loop to run sequentially**, in its source's position order ([Ordered loops](#ordered-loops)):
@@ -2141,11 +2234,10 @@ for x in [1, 2]:
 total                     # 60
 ```
 
-Two introductions are lowering errors. A **transactional** one, `y: Mut(Int,
-Txn) := 0` inside a loop body, names commit time, a sequencing domain the loop
-around it does not supply. One inside a loop that writes no mutable variable
-declared before it (a generator, or a loop that only feeds) has no recurrence of
-that loop to live in.
+Two introductions are lowering errors. A cell, `y: Cell(Int) := 0` inside a loop body, belongs to
+the run, so it is declared at a module's top level. One inside a loop that writes no mutable
+variable declared before it (a generator, or a loop that only feeds) has no recurrence of that loop
+to live in.
 
 > `Y is a mutable variable introduced inside a for-loop body, which is not
 > supported: declare it before the loop (`Y := …`) so its updates carry
@@ -2202,6 +2294,11 @@ return                # equivalent to `return ()`
 return expression
 ```
 
+**[Planned]** — `return` parses, and lowering refuses it in every position (``last statement must
+be a bare expression, if/else, or for/yield generator loop``). Without `return`, a function body's
+last contributing statement supplies its result, by the rule of
+[4.1 `def` — function definition](#41-def--function-definition).
+
 `return e` supplies a function result; bare `return` supplies unit. It does not perform an
 early exit. It must be the final contributing statement of the function body or of each branch
 of a terminal `if`/`else`. Further contributing statements after `return` are rejected.
@@ -2226,9 +2323,10 @@ evaluated only for what it causes
 ([6.9 Capabilities](#69-capabilities)), so one that causes
 nothing is inert and is rejected. A statement that writes a variable, appends to a feed, commits a
 transaction, causes `AffectWorld` or may raise an exception is not inert. What it requires does not
-count: a call that only reads the clock is inert. In a polymorphic `def`, a statement calling a
-function parameter causes whatever that function does, which each use decides, so the definition
-does not reject it. See [Mutability, transactions, and feeds](#8-mutability-transactions-and-feeds).
+count: a call that only reads the clock is inert. In a polymorphic `def`, a statement that calls a
+function parameter, directly or through a call it passes the parameter to, causes whatever that
+function does. Each use decides that, so the definition does not reject the statement. See
+[Mutability, transactions, and feeds](#8-mutability-transactions-and-feeds).
 
 ---
 
@@ -2271,7 +2369,7 @@ scrutinee; the scrutinee is still checked for name resolution and type correctne
 > **Direction [Decided] — matching a nominal type.** An arm may name a constructor of a nominal
 > type, `case Shape::rect(w, h):`, with one binder per declared parameter
 > ([4.3.1 Destructuring patterns](#431-destructuring-patterns),
-> [6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)). The
+> [6.8 Nominal types and methods](#68-nominal-types-and-methods)). The
 > constructors are the tags the arms partition, so every rule above holds with "constructor" for
 > "tag": each constructor is handled by one arm, and `case _:` covers the rest. The arms of one
 > `match` name constructors of one type, and that type is the scrutinee's type, so a constructor
@@ -2402,7 +2500,7 @@ parameters and `x: T = e` bindings. As everywhere in this document,
 an **unmarked** entry is accepted in annotation position today; a
 marked one carries its status per "How to read this document".)
 
-- `Int` — signed 64-bit integer.
+- `Int` — an integer, of any size: no arithmetic on `Int`s overflows.
 - `UInt` — unsigned 64-bit integer.
 - `Real` — a fractional number (**[Tentative]**, §3.3). The checker has no
   fractional type, there is no fractional literal (§1.7), and `/` is not
@@ -2428,8 +2526,8 @@ marked one carries its status per "How to read this document".)
   same type iff they have the same tags with the same payload types; the arms
   are a set, so their written order does not matter.
 - `{T where p(_)}` — refinement type (§6.4), where `_` refers to the value being refined.
-- `Mut(V)` / `Mut(V, Txn)` — mutable-variable / transactional-variable
-  type (§6.2, §8).
+- `Mut(V)` — local mutable variable or borrowed content; `Cell(V)` — run-owned
+  transactional storage (§6.2, §8).
 - `Map(K, V)` — finite-map type. The entry list `[k: v, …]`
   ([3.11 List, tuple, record literals](#311-list-tuple-record-literals)) parses as the list of
   entry pairs that `map([…])` re-keys.
@@ -2440,7 +2538,7 @@ marked one carries its status per "How to read this document".)
   lookup `m[k]` answers `{Option(V) where not _.is_none()}`, which `!` unwraps without a proof at
   the call.
 - `Time` — a position in the commit order (**[Tentative]**). A transaction's time is one, which
-  `txn::now()` answers for a transaction named `txn` (**[Decided]**, §8.7).
+  `t::now()` answers for a transaction named `t` (**[Decided]**, §8.7).
 - `{(i: T₀), (j: T₁(i)), …}` — a tuple whose later components read the earlier ones by name
   ([Named components](#named-components)).
 - `(T₀, T₁, …) => U` — function type over a parameter list ([Parameter lists](#parameter-lists)):
@@ -2518,7 +2616,7 @@ form `{T where p(_)}` (§6.4) is writable in annotation position.
 > draws its cut points) need elaboration. A recurring contract is factored into a nominal type
 > whose constructor's parameter type carries the refinement, `type Price = {Int where _ >= 0}`,
 > so every construction discharges it and no function repeats it
-> ([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)).
+> ([6.8 Nominal types and methods](#68-nominal-types-and-methods)).
 > Pinned by `discount_contract` (the mechanism in
 > isolation), `nonneg_inventory` (data refinement plus guarded
 > discharge), and `storefront` (both combined, plus the codomain lift
@@ -2543,7 +2641,7 @@ prefix in every position (§6.5); the capitalization rule is
 what fixes their case, and the backtick is what marks them as tags rather
 than ordinary names. A nominal type's constructors are lowercase for the same reason, and take no
 backtick: they are declared names, reached through their type as `Option::some`
-([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)).
+([6.8 Nominal types and methods](#68-nominal-types-and-methods)).
 
 **Application is shared across levels.** `f(args)` is application
 whether `f` is a value or a type constructor: `split(line)` and `ok(v)`
@@ -2562,7 +2660,7 @@ name is a structural **alias** — `Item = {price: Int, cost: Int}` —
 interchangeable with the type it names, and specified in §6.7.
 
 A `type` declaration is **nominal**, `type Price = {amount: Int}`, and is
-specified in [6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided).
+specified in [6.8 Nominal types and methods](#68-nominal-types-and-methods).
 
 ### Two annotation forms: exact and bounded
 
@@ -2623,9 +2721,9 @@ a strict subtype of `Int`, so there is something to discard. What makes
 the forms coincide is the *value* knowing nothing beyond what the
 annotation says.
 
-A mutable introduction takes only the **exact** form, and only a
-`Mut(…)`: `x: Mut(V) := e` and `x: Mut(V, Txn) := e`. A `:=` binder's
-type *is* a `Mut(V, D)`, and both of the other spellings would have to
+A mutable introduction takes only the **exact** form: `x: Mut(V) := e`
+for local storage and `x: Cell(V) := e` for transactional storage. A local
+`:=` binder's type *is* a `Mut(V)`, and both of the other spellings would have to
 be reinterpreted to mean anything:
 
 - `x: V := e` names the value type, not the binder's. The binder is at
@@ -2665,25 +2763,24 @@ written, so a `def` parameter takes `c: Mut(V)` and not `c <: Mut(V)`.
 
 (2026-06-29 §4.)
 
-Whether a value is mutable / feedable / transactional is a property of its
-**type**, expressed as a wrapper: `Mut(V)`, `Feed(V)`, `Mut(V, Txn)`.
-Wrappers appear in function and module parameter signatures. Writable references cannot be
-stored inside data structures; their value reads can.
+A place has a type distinct from its content value. `Mut(V)` and `Feed(V)` appear
+at declarations and parameters that borrow. `Cell(V)` declares run-owned
+transactional storage; a cell is not a parameter type or a value that can be
+stored in another value. Its content is lent as a `Mut(V)` inside a transaction.
 
-`Mut(V)`, `Mut(V, Txn)` and `Feed(V)` are **implemented**. Mutation and
-transactions are specified in §8, feeds in §3.7, and the two supporting
-rules below hold. `Feed(V)` is written at a binder: a declaration, a
-or an explicitly annotated parameter
-([Declaring a feed](#declaring-a-feed)).
+A function can open a transaction in which it accesses a captured cell.
+A function can take a `Ref(V)` value and open the transaction in which it accesses the cell.
+A dereference in the block can infer the reference’s realm from the block.
+A `Mut(V)` loan of cell content lasts for the borrowing call within the transaction.
 
 Two supporting rules (implemented):
 
-- **Impure types are annotated at binders.** The wrapper must be written
-  at the binding that introduces it — a bare `def add_one(x): x += 1` is
-  rejected without `x: Mut(_)`.
+- **The storage kind is declared, not inferred from its uses.** A plain
+  `:=` introduces a local Mut; run-owned storage is explicitly `Cell(V)`.
+  A borrowed parameter introduces no storage.
 - **`_` means "infer the rest."** A partial-inference type hole:
-  `def add_one(x: Mut(_)): …` infers `Mut(Int)`; likewise `Mut(_, Txn)`,
-  `List(_)`.
+  `def add_one(x: Mut(_)): …` infers `Mut(Int)`; likewise `Cell(_)`
+  and `List(_)`.
 
 For ergonomics, an initialising `:=` alone marks a variable mutable
 (`total := 0`). Parameter borrowing infers from writes and explicit forwarding; a
@@ -2787,7 +2884,7 @@ of a constructor into an unboxed term.
   belong to [Mutability, transactions, and feeds](#8-mutability-transactions-and-feeds).
 
 **`Set`, `Map` and `FullMap` are nominal builtins [Decided].** Each is a nominal type
-([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)) that the
+([6.8 Nominal types and methods](#68-nominal-types-and-methods)) that the
 compiler provides, so `Set(K)` and `Map(K, unit)` are distinct types. Nothing relates one of the
 three to a structural collection type: none widens to `Collection`, and the methods `keys`,
 `values` and `items` are the written route. `FullMap` has every operation `Map` has, and differs
@@ -2805,7 +2902,7 @@ A builtin differs from a declared nominal type in four ways:
 - **Associated values.** `Set::empty` and `Map::empty` are values of the builtin, whose type
   parameters are determined by their use ([Type parameters](#type-parameters)). A declared type
   has no spelling for an associated value
-  ([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)).
+  ([6.8 Nominal types and methods](#68-nominal-types-and-methods)).
 - **Trait instances.** All three satisfy `Iterable` through instances the compiler provides
   ([Trait requirements](#trait-requirements)). A declared type satisfies the traits its module
   declares instances of ([Declaring an instance](#declaring-an-instance)).
@@ -2889,8 +2986,8 @@ they live ([Nominal type identity](#nominal-type-identity)). **[Planned]** — i
 function that may be called in a constant.
 
 A predicate is part of its type, so it causes nothing, and what it requires is required wherever
-the type is written ([6.9 Capabilities](#69-capabilities)). A predicate that reads a transactional
-variable makes its type one per version of the variable's content: a function whose parameter,
+the type is written ([6.9 Capabilities](#69-capabilities)). A predicate that reads a root
+cell makes its type one per version of the variable's content: a function whose parameter,
 result or local binding is annotated with such a type requires `Transaction`, and does not read
 the variable. A `with begin():` block supplies the version to each call inside it. A predicate
 that reads a mutable variable reads the variable where the type is written, as the function's body
@@ -2963,7 +3060,7 @@ a nominal type and not a variant
 ([3.15 Variant constructors](#315-variant-constructors)): the variant language privileges no tag,
 so ``{ `some{T} | `none }`` is an ordinary variant type and a different type from `Option(T)`. A
 sum that several modules share, such as a `Result`, is declared as a nominal type the same way
-([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)). Within one
+([6.8 Nominal types and methods](#68-nominal-types-and-methods)). Within one
 module a sum such as ``{ `ok{T} | `err{E} }`` may be written as its arms, or named by a type alias
 (§6.7) at a fixed payload type.
 
@@ -3107,7 +3204,7 @@ The rules, and what each one is doing:
   (§2.2) and not a new statement form. What separates it from a value binding is
   the **case of the name**: `Caps` means type, without exception (§6.1). A
   `type` keyword is not involved; that spelling belongs to the nominal
-  declaration ([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)),
+  declaration ([6.8 Nominal types and methods](#68-nominal-types-and-methods)),
   which an alias is not.
 - **An alias names an existing type; it does not make a new one.** The alias and
   its right-hand side are the same type, interchangeable in every position, with
@@ -3126,11 +3223,8 @@ The rules, and what each one is doing:
   capitalized one binds a value the type language cannot see. A capitalized
   parameter is a type parameter ([Type parameters](#type-parameters)).
 - **The type language's own names are reserved.** `Int`, `UInt`, `String`,
-  `Bool`, `Unit` and `Txn`, and the constructors `Array`, `Collection`, `Feed`,
-  `FullMap`, `List`, `Map`, `Mut`, `Option` and `Set`, are refused as alias
-  targets. The four writable primitives keep their meaning; `Unit` and `Txn` are
-  reserved without being writable as annotations at all — the unit type is
-  written `{}` (§6.6) and `Txn` is read only in a `Mut(V, Txn)` second slot.
+  `Bool` and `Unit`, and the constructors `Array`, `Cell`, `Collection`, `Feed`, `FullMap`, `List`,
+  `Map`, `Mut` and `Set`, are refused as alias targets. The unit type is written `{}` (§6.6).
 - **An alias is block-scoped** (§5), and each block declares a given name once.
   An alias in an inner block shadows a same-named outer one from its statement
   to the end of that block, and the outer one is back after it.
@@ -3155,10 +3249,13 @@ polymorphic type, not a type constructor
 
 The north-star `storefront` exercises four aliases, two of them refined.
 
-### 6.8 Nominal types and methods [Decided]
+### 6.8 Nominal types and methods
 
 A `type` declaration binds a capitalized name to a new **nominal** type by listing its
-**constructors**:
+**constructors**. Declarations, constructors, type parameters and their variance, associated
+functions, methods and `impl` blocks compile (`tests/it/compilation_pipeline/nominal_types.rs`).
+A recursive type, `@RenamedFrom`, and a nominal value carried over a reload are **[Decided]**, as
+are the parts the section marks.
 
 ```python
 type Option(T):
@@ -3193,7 +3290,8 @@ renamed_type_stmt ::= "@" "RenamedFrom" "(" type_path ")" NEWLINE type_stmt
 
 `type_path` is in [Associated functions and methods](#associated-functions-and-methods), and
 `@RenamedFrom` on a type and on a constructor is
-[Reloading a nominal type](#reloading-a-nominal-type).
+[Reloading a nominal type](#reloading-a-nominal-type). `@RenamedFrom` is **[Decided]**: the
+parser rejects it on a type and on a constructor line.
 
 - **A `type` is declared at a module's top level, once.** A `type` inside a `def`, a loop or any
   other block is an error, and so is a second binding of its name in the module, public or private,
@@ -3211,8 +3309,10 @@ renamed_type_stmt ::= "@" "RenamedFrom" "(" type_path ")" NEWLINE type_stmt
   ([9.5 Visibility](#95-visibility)).
 - **Constructors are lowercase and take no backtick.** They are declared names that belong to their
   type, reached as `Shape::circle`, or `shop::Shape::circle` from a module that imports `shop`.
-- **A parameter type may name the type being declared and the module's other types**, so recursive
-  and mutually recursive types are written directly:
+- **A parameter type may name the module's other types**, declared before or after it. Naming the
+  type being declared, directly or through another type, writes a recursive or mutually recursive
+  type, which is **[Decided]**. Lowering rejects one today (``a recursive nominal type is not
+  supported yet``):
 
   ```python
   type Tree:
@@ -3227,6 +3327,16 @@ renamed_type_stmt ::= "@" "RenamedFrom" "(" type_path ")" NEWLINE type_stmt
   `type Capped = {Int where _ <= limit}` under `limit = 10`
   ([9.19 Constants](#919-constants)). **[Planned]** — a constant whose value is a tuple, a record
   or a list, and a call to a function that may be called in a constant.
+- **An omitted nominal argument in a constructor type introduces an anonymous type parameter.**
+  For example, `type Holder = Ref(Int)` introduces a parameter for the address type that
+  `Ref(Int)` infers. A use of `Holder` infers that argument; a construction takes it from its
+  argument. Each omission introduces a separate parameter, including omissions in an alias or
+  another nominal type's application. Variance is computed from the constructor types as for
+  written parameters. An explicit `_` in a constructor's type remains an error. A family
+  parameter's index type must name its types in full, through a named index parameter if needed.
+  The interface `cambra check` prints writes anonymous parameters and arguments after the written
+  ones, past a `;`: `pub type Holder(; _1) = Ref(Int; _1)`
+  ([9.14 Checking a module on its own](#914-checking-a-module-on-its-own)).
 - **Each type parameter's variance is computed from the parameter types of the constructors.** A
   parameter that appears only in covariant positions, such as `some(T)` or a field of a product, is
   covariant. One that appears only in contravariant positions, such as the domain of
@@ -3242,19 +3352,20 @@ renamed_type_stmt ::= "@" "RenamedFrom" "(" type_path ")" NEWLINE type_stmt
   - **A parameter inside another nominal type takes that type's parameter variance**, composed by
     the same rule. `T` in `wrap(Option(T))` is covariant, and the builtins' variances are listed in
     [6.3 Direction: collection types [Decided]](#63-direction-collection-types-decided).
-  - **A recursive declaration's variance is the least fixpoint.** Every parameter starts with no
-    variance. Each round computes the variance of every occurrence, reading a recursive occurrence
-    at the previous round's answer, and the rounds repeat until no answer changes.
+  - **A recursive declaration's variance is the least fixpoint** (**[Decided]**, with recursive
+    types). Every parameter starts with no variance. Each round computes the variance of every
+    occurrence, reading a recursive occurrence at the previous round's answer, and the rounds
+    repeat until no answer changes.
     `type Stream(T): cons(T, Stream(T))` settles at covariant. In
     `type Ping(T): p(T, Ping(T) => Int)`, the direct `T` gives covariant and the next round adds
     contravariant through the domain, so `T` settles at invariant.
-  - **A join of two values of one type joins argument by argument.** A covariant argument joins
-    and a contravariant one meets. An argument invariant because its parameter appears at both
+  - **A join of two values of one type joins argument by argument.** A covariant argument joins and
+    a contravariant one meets. An argument invariant because its parameter appears at both
     polarities joins where the parameter is read and meets where it is written, so
-    `Cell::cell(1, f) if c else Cell::cell(2, g)`, for `type Cell(T): cell(T, T => T)`, has a type
-    both arms have: what it holds reads as `Int`. An argument invariant because its parameter
-    appears at an equality position, as `K` in `index(FullMap(K, Int))`, has no join unless the
-    two arguments agree, as two collections over different domains have none.
+    `Transform::cell(1, f) if c else Transform::cell(2, g)`, for `type Transform(T): cell(T, T =>
+    T)`, has a type both arms have: what it holds reads as `Int`. An argument invariant because its
+    parameter appears at an equality position, as `K` in `index(FullMap(K, Int))`, has no join
+    unless the two arguments agree, as two collections over different domains have none.
   - **The variance is part of the type's interface.** Adding `on(T => Int)` to a covariant type
     makes it invariant, which changes subtyping at every use, so the interface a module check
     prints states each parameter's variance
@@ -3513,9 +3624,9 @@ def Price::of_cents(c: Int) => Price:
 Price::of_cents(250)
 ```
 
-**A method is an associated function whose first value parameter is `self`.** For a type without
-parameters `self` is the type, and an annotation may only refine it. For a parameterised type,
-`self` is annotated with the type applied to the function's own type parameters
+**A method is an associated function whose first value parameter is `self`.** The receiver's
+value type is the declaring type. For a parameterised type outside an `impl` block, the
+annotation on `self` applies that type to the function's own type parameters
 ([Type parameters](#type-parameters)):
 
 ```python
@@ -3535,7 +3646,7 @@ def Option::or_else(T, self: Option(T), d: T) => T:
 parameterised type outside an `impl` block, at the function's own type parameters as above, and
 `self: {Option(T) where p}` in `impl Option(T):`, at the block's. The refinement's base is that
 type, so a refinement narrows the receivers a method takes and changes nothing else about
-`self`. Without a refinement, `self` in a block or of a type without parameters takes no
+`self`. A value receiver without a refinement in a block or of a type without parameters takes no
 annotation. The body assumes the refinement, and every call proves it of its receiver, as for any
 refined parameter:
 
@@ -3549,6 +3660,27 @@ impl Option(T):
 
 `Option::some(1).value()` is accepted, and `Option::none.value()` is a type error at the call.
 The `match` needs no arm for `none`, which the refinement rules out.
+
+**A method may borrow its receiver.** A `self: Mut(Price)` parameter borrows a place holding
+`Price`. An unannotated `self` that the body writes or lends infers a mutable borrow of the
+declaring type. The annotation `self: Mut({Price where p})` refines the content type.
+A borrowed receiver obeys the same invariant content type and exclusivity rules as any
+other `Mut` parameter. The marker precedes the receiver, including for a
+projected receiver. Other parameters of associated functions may borrow in the same way.
+
+```python
+type Counter = Int
+
+impl Counter:
+    def add(self: Mut(Counter), n: Int):
+        self := Counter::new(self.extract() + n)
+
+r: Mut({counter: Counter, tag: Int}) := (counter=Counter::new(2), tag=7)
+&r.counter.add(3)
+```
+
+The call writes `r.counter` and preserves `r.tag`. Its qualified form is
+`Counter::add(&r.counter, 3)`.
 
 A method is reached two ways:
 
@@ -3668,18 +3800,18 @@ the context supplies. An effect is an output.
 
 | Context requirement | Supplied by | Required by |
 | --- | --- | --- |
-| `Transaction` | a `with begin():` block, for its body ([8.7 Transactions as contextual parameters](#87-transactions-as-contextual-parameters)) | a read or a write of a transactional mutable variable |
+| `Transaction` | a `with begin():` block, for its body ([8.7 Transactions as contextual parameters](#87-transactions-as-contextual-parameters)) | a read or a write of a root cell |
 | `ObserveWorld` | the run, at every position ([Inputs from outside the program](#inputs-from-outside-the-program)) | opening a source, a reading |
-| `ReadTxn(x)` | the run, at every position | a read of the transactional mutable variable `x` |
+| `ReadCell(x)` | the run, at every position | a read of the root cell `x` |
 | `Read(x)` | the scope binding `x`, to every call inside it | a read of the induction variable `x` |
 
 | Effect | Caused by |
 | --- | --- |
-| `WriteTxn(x)` | a write to the transactional mutable variable `x`: `x := e` or a compound assignment, passing `&x` to a `Mut` parameter, or a call to a function that writes `x` |
+| `WriteCell(x)` | a write to the root cell `x`: `x := e` or a compound assignment, passing `&x` to a `Mut` parameter, or a call to a function that writes `x` |
 | `Write(x)` | a write to the induction variable `x`: `x := e`, a compound assignment, passing `&x` to a `Mut` parameter, or a call to a function that writes `x` |
-| `Append(f)` | a contribution to the feed `f`: `f << e`, `f <<= e`, passing `&f` to a `Feed` parameter, or a call to a function that appends to `f` |
+| `Append(f)` | a contribution to the feed `f`, unless a sink binds `f`: `f << e`, `f <<= e`, passing `&f` to a `Feed` parameter, or a call to a function that appends to `f` |
 | `RunTransaction` | a `with begin():` block ([8.2 Transactions: `with begin():`](#82-transactions-with-begin)) |
-| `AffectWorld` | an output outside the program ([Output outside the program](#output-outside-the-program)) |
+| `AffectWorld` | an output outside the program, a contribution to a feed a sink binds among them ([Output outside the program](#output-outside-the-program)) |
 | `Raise(E)` | `raise e` with `e` of type `E` ([Exceptions](#exceptions)) |
 
 `yield` is not an effect: what a generator function yields is its result
@@ -3688,7 +3820,7 @@ the context supplies. An effect is an output.
 **A context requirement and an effect are capabilities.** Each states what a call does
 besides computing its result, and they differ only in direction: a requirement is an input the call
 takes from its context, and an effect an output it gives its context. `Read(x)` and `Write(x)` are
-the two directions of an induction variable, `ReadTxn(x)` and `WriteTxn(x)` the two directions of
+the two directions of an induction variable, `ReadCell(x)` and `WriteCell(x)` the two directions of
 a transactional one, `ObserveWorld` and `AffectWorld` the two directions of
 the world outside the program, and `Transaction` and `RunTransaction` the two directions of a
 transaction. A capability passes from a callee to each of its calls, whichever direction it has,
@@ -3700,13 +3832,13 @@ direction decides, not the clause that lists it.
 
 The capabilities in the tables are every capability there is, and a program declares none of its
 own: `Raise` takes a type, so each type a program raises gives one more effect, such as
-`Raise(Negative)`. `Read`, `Write`, `ReadTxn`, `WriteTxn` and `Append` take a variable.
+`Raise(Negative)`. `Read`, `Write`, `ReadCell`, `WriteCell` and `Append` take a variable.
 
 A trait requirement stands in the same `requires` clause and is not a capability. It is a parameter
 of a polymorphic definition, and each use passes the instance its types pick ([Trait
 requirements](#trait-requirements)), so it is resolved where a function value is made, and no
 construct discharges it. Elsewhere in this section a requirement is a capability: `Transaction`,
-`ObserveWorld`, `ReadTxn(x)` or `Read(x)`.
+`ObserveWorld`, `ReadCell(x)` or `Read(x)`.
 
 **Capabilities form sets.** A `causes` clause states a set of effects. The context requirements of a
 `requires` clause form a set too; its trait requirements state instance obligations separately.
@@ -3720,10 +3852,10 @@ the clause of every effect and `Context` the clause of every requirement, and ea
 is bounded by one of them ([Kinds and bounds](#kinds-and-bounds)). Written in a clause, each stands
 for that clause, so a function of type `Int => Int requires Context causes Effect` may require and
 cause anything. A family's **top** is the clause of every capability of the family: `Write(*)` of
-every write to an induction variable, `WriteTxn(*)` of every write to a transactional one,
-`Append(*)` of every append, `Read(*)` and `ReadTxn(*)` of every read of an induction and a
-transactional variable, and `Raise(*)` of every exception. A **run's top** is the clause of every
-read, `ReadTxn(inv::*)`, or every write, `WriteTxn(inv::*)`, of a transactional variable of the run
+every write to an induction variable, `WriteCell(*)` of every write to a transactional one,
+`Append(*)` of every append, `Read(*)` and `ReadCell(*)` of every read of an induction and a
+root cell, and `Raise(*)` of every exception. A **run's top** is the clause of every
+read, `ReadCell(inv::*)`, or every write, `WriteCell(inv::*)`, of a root cell of the run
 `inv` or of a run it declares ([Transactional state belongs to the
 run](#discharging-requirements-and-effects)). `Effect` and `Context` are tops too, and a top stands
 in a clause as a capability does. A top is written with `*`, since `_` in a clause is a hole that
@@ -3748,9 +3880,9 @@ requires_item   ::= requirement | "(" requirement except_requires ")"
 causes_item     ::= effect | "(" effect except_causes ")"
 except_requires ::= "except" ( requirement | "(" requirement ( "," requirement )* ")" )
 except_causes   ::= "except" ( effect | "(" effect ( "," effect )* ")" )
-requirement     ::= … | [ ident ":" ] "Transaction" | "ObserveWorld" | "ReadTxn" "(" states ")"
+requirement     ::= … | [ ident ":" ] "Transaction" | "ObserveWorld" | "ReadCell" "(" states ")"
                  |  "Read" "(" variables ")" | "Context" | Ident | "_"
-effect          ::= "Write" "(" variables ")" | "WriteTxn" "(" states ")"
+effect          ::= "Write" "(" variables ")" | "WriteCell" "(" states ")"
                  |  "Append" "(" variables ")" | "RunTransaction" | "AffectWorld"
                  |  "Raise" "(" raised ( "," raised )* ")" | "Effect" | Ident | "_"
 variables       ::= ( variable | "*" ) ( "," ( variable | "*" ) )*
@@ -3761,8 +3893,8 @@ variable        ::= ( ident "::" )* ident
 ```
 
 `requirement`'s other alternatives are those of [Trait requirements](#trait-requirements).
-`txn: Transaction` names the transaction a call's block supplies `txn`, which the body uses only
-before `::`, as in `txn::now()` ([8.7 Transactions as contextual
+`t: Transaction` names the transaction a call's block supplies `t`, which the body uses only
+before `::`, as in `t::now()` ([8.7 Transactions as contextual
 parameters](#87-transactions-as-contextual-parameters)). A
 capitalized name standing alone in a clause, other than the built-in `Transaction`, `ObserveWorld`,
 `RunTransaction`, `AffectWorld`, `Context` and `Effect`, is a clause variable or an associated type
@@ -3771,9 +3903,9 @@ clause by `Context` ([Kinds and bounds](#kinds-and-bounds),
 [Effects in traits](#effects-in-traits)). Any other is an error, so a raised type is written
 `Raise(NotFound)`, never `NotFound` alone.
 
-A capability that takes an argument takes a list: `WriteTxn(stock, orders)` is
-`WriteTxn(stock), WriteTxn(orders)`, and `causes Effect except WriteTxn(inv::*, stock)` takes both
-away. A list that names a top beside a capability the top holds, as `WriteTxn(*, stock)` does,
+A capability that takes an argument takes a list: `WriteCell(stock, orders)` is
+`WriteCell(stock), WriteCell(orders)`, and `causes Effect except WriteCell(inv::*, stock)` takes
+both away. A list that names a top beside a capability the top holds, as `WriteCell(*, stock)` does,
 is an error, as an `except` item that takes nothing away is.
 
 - **An omitted clause in a `def` is inferred.** `def total(xs): …` requires and causes what its
@@ -3785,7 +3917,7 @@ is an error, as an `except` item that takes nothing away is.
   they are exact ([9.16 The std root](#916-the-std-root)).
 - **`only` also bounds what the body may add.** The listed capabilities remain in the contract,
   even where the body does not require or cause them. Under
-  `causes only WriteTxn(stock), Raise(NotFound)`,
+  `causes only WriteCell(stock), Raise(NotFound)`,
   an effect the body causes beyond those listed is an error at the line that causes it, with a
   secondary label at the clause. `nothing` is the empty upper bound:
   `def norm(v) requires nothing causes nothing:`.
@@ -3822,8 +3954,8 @@ is an error, as an `except` item that takes nothing away is.
   ([Exceptions](#exceptions)). A clause variable is an item like any other. A top in `E₂` or `R₂`
   holds every capability of its direction or family that its `except` list does not take away, so
   `Write(x)` is below `Write(*)` and `Write(*)` below `Effect`. A run's top holds the family's
-  capabilities for the run's variables and its runs': `WriteTxn(inv::stock)` is below
-  `WriteTxn(inv::*)`, which is below `WriteTxn(*)`. A top in `E₁` or `R₁` is below only
+  capabilities for the run's variables and its runs': `WriteCell(inv::stock)` is below
+  `WriteCell(inv::*)`, which is below `WriteCell(*)`. A top in `E₁` or `R₁` is below only
   a top holding all it holds, and a clause variable is below a top only where its bound takes away
   all the top does: `E <: Effect except RunTransaction` is below `Effect except RunTransaction`,
   and `E <: Effect` is not.
@@ -3842,10 +3974,10 @@ is an error, as an `except` item that takes nothing away is.
   if `E` does, and `causes (E except Raise(Int)), F` raises `Int` only if `F` does.
 - **A monomorphic function type requires only context requirements.** A function value's trait
   requirements are resolved where it is made, so its type's `requires` names only `Transaction`,
-  `ObserveWorld`, `ReadTxn(x)`, `Read(x)`, the tops `Context`, `ReadTxn(*)`, `ReadTxn(inv::*)` and
-  `Read(*)`, and clause variables bounded by `Context`. A polymorphic type has one
-  clause after its function type's codomain, holding its trait requirements and its context
-  requirements together ([Polymorphic type annotations](#polymorphic-type-annotations)).
+  `ObserveWorld`, `ReadCell(x)`, `Read(x)`, the tops `Context`, `ReadCell(*)`, `ReadCell(inv::*)`
+  and `Read(*)`, and clause variables bounded by `Context`. A polymorphic type has one clause after
+  its function type's codomain, holding its trait requirements and its context requirements together
+  ([Polymorphic type annotations](#polymorphic-type-annotations)).
 - **An arrow takes the clauses written after its codomain.** `=>` groups to the right, so in
   `A => B => C causes E` the clause is `B => C`'s, and `A => (B => C) causes E` gives it to the
   outer arrow.
@@ -3860,7 +3992,7 @@ The three forms relate the body's inferred effects `E` to the stated set `X` as 
 | `causes X` | State `X` and add `E`. |
 | `causes only X` | State `X` and require every effect in `E` to be held by `X`. |
 
-A stated `WriteTxn(stock)` executes no assignment of its own. It counts as a write for transaction
+A stated `WriteCell(stock)` executes no assignment of its own. It counts as a write for transaction
 footprints and `await_final` dependencies even when the body makes no assignment
 ([Discharging requirements and effects](#discharging-requirements-and-effects)).
 
@@ -3876,58 +4008,85 @@ footprints and `await_final` dependencies even when the body makes no assignment
   block, or a module's top level. At its end, `Write(x)`, `Append(x)` and `Read(x)` for each `x`
   the scope binds are dropped: every write to `x` stands inside the scope, so nothing outside it
   observes one, and every call inside the scope has a position in `x`'s history to read at.
-- **Transactional state belongs to the run.** A transactional mutable variable is declared at a
+- **Transactional state belongs to the run.** A root cell is declared at a
   module's top level, and declaring one in a `def` body, a loop or a block is an error. Its history
   grows as transactions commit after the top level has run, so no scope ends it: a read of `x`
-  requires `Transaction` and `ReadTxn(x)`, a write requires `Transaction` and causes `WriteTxn(x)`,
-  and no construct discharges `ReadTxn(x)` or `WriteTxn(x)`.
-- **A block's transactional capabilities are its transaction's footprint.** The `ReadTxn(x)` and
-  `WriteTxn(x)` of a `with begin():` block's body name the variables its transaction reads and
+  requires `Transaction` and `ReadCell(x)`, a write requires `Transaction` and causes `WriteCell(x)`,
+  and no construct discharges `ReadCell(x)` or `WriteCell(x)`.
+- **A block's transactional capabilities are its transaction's footprint.** The `ReadCell(x)` and
+  `WriteCell(x)` of a `with begin():` block's body name the variables its transaction reads and
   writes, which decide the transactions it commits in an order with ([8.5 Ordering and
   concurrency](#85-ordering-and-concurrency)) and the writers an `await_final` waits for ([8.6
   `await_final`](#86-await_final)). A body holds no `RunTransaction`, so its capabilities are one
   transaction's, while a function's clause holds those of every transaction it runs. A written
-  clause counts as the body does: a call of a function whose clause states `WriteTxn(x)` writes `x`
+  clause counts as the body does: a call of a function whose clause states `WriteCell(x)` writes `x`
   for these rules whether or not its body does, and one whose clause holds a top writes every
-  variable the top holds.
+  variable the top holds. Inferred capabilities for projected reads, writes and loans retain their
+  field and entry paths. A key can name a literal, an immutable value in scope, or a function
+  parameter. A call restates a parameter key at its argument. An unavailable key ranges over all
+  entries. A loan of `&x.a` does not overlap a captured read or write of `x.b`, and distinct keys
+  are disjoint when the facts at the call prove them unequal.
+  A read requires the parts its uses select: a copy selects through its uses, and a copy used
+  whole, an unused copy and any other operand require the whole region. Applying a stored function
+  requires the entry it is applied at. A whole-root clause
+  covers its subregions. A written `ReadCell(x.a)` or `WriteCell(x[k])` names the same
+  region as an inferred access. A read through a reference `r` requires the cell `r` names,
+  `ReadCell(*r)`, or the part of it a projection selects, as `ReadCell(r->a)`. Writing a path
+  through a reference in a clause is **[Planned]**; until then only a top such as `ReadCell(*)`
+  states one. Paths in a clause
+  must start at a cell and select fields and entries of its value type. An entry key must
+  be a literal or the name of an immutable value, including a named function parameter.
+  Each path is checked in the scope of the signature. These regions can occur in clauses
+  on definitions, in exact function types, and in exclusions from a capability top.
+  The commit planner uses separate keys for the fields of a record cell and the positions of a
+  tuple cell. A whole-cell read or write uses a single transaction snapshot or commit across them.
+- **A top reaches the variables in scope where it stands.** The direction, not yet implemented, is
+  that effect tops are capture-avoiding. When a type moves under a binder that declares a place,
+  by weakening or by substitution, that place's effects leave the top as an explicit `except`
+  item, so a top never reaches a variable its function declares. This holds for every kind of
+  effect, for example `Effect except Effect(acc)`, where `Effect(acc)` is every effect indexed by
+  `acc`; the spelling is open. A generic function's place checks then no longer depend on the
+  tops its callers substitute. Until it is implemented, a top substituted into a generic function
+  reaches that function's own variables.
 - **A feed with an exported writer belongs to the run.** A public function may append to a
   private feed. No scope's end drops `Append` of that feed. The declaration itself stays private.
 - **A `Mut` or `Feed` parameter's reads and writes are the caller's.** A call passing `&a` to a
-  `Mut` parameter requires `Read(a)` and causes `Write(a)`, or `ReadTxn(a)` and `WriteTxn(a)` for a
-  transactional `a`, and one passing `&a` to a `Feed` parameter causes `Append(a)`, whether or not
-  the callee reads or writes it. The callee's reads and writes of its own `Mut` or `Feed` parameter
-  are not in its type, since the parameter's type states them.
+  `Mut` parameter requires `Read(a)` and causes `Write(a)`, or `ReadCell(a)` and `WriteCell(a)` for
+  a transactional `a`. A projected loan names its lent region in those capabilities. One passing
+  `&a` to a `Feed` parameter causes `Append(a)`, whether or not the callee reads or writes it. The
+  callee's reads and writes of its own `Mut` or `Feed` parameter are not in its type, since the
+  parameter's type states them.
 - **Nothing that leaves a scope names a variable whose history the scope ends.** A scope drops the
   capabilities of a variable `x` it binds only where nothing it hands outward names `x`: no function
   in the type of its result, of an exception it raises out of the scope, or of a value it writes or
-  appends to a variable bound outside it, requires `Read(x)` or causes `Write(x)` or `Append(x)`. No scope ends a transactional variable's
-  history, so `ReadTxn(x)` and `WriteTxn(x)` leave any scope. A top holding writes or reads of
-  induction variables, such as `Effect`, `Context` or `Write(*)`, names every one, and one holding
-  appends every feed, since it holds their capabilities, so a function whose type holds one leaves
-  no scope that binds what it names; one of type
+  appends to a variable bound outside it, requires `Read(x)` or causes `Write(x)` or `Append(x)`. No
+  scope ends a root cell's history, so `ReadCell(x)` and `WriteCell(x)` leave any scope. A top
+  holding writes or reads of induction variables, such as `Effect`, `Context` or `Write(*)`, names
+  every one, and one holding appends every feed, since it holds their capabilities, so a function
+  whose type holds one leaves no scope that binds what it names; one of type
   `Int => Int causes Effect except (Write(*), Append(*))` names none. A result, an exception, a
-  write or an append that hands out such a function is an error there. At a module's top level a public
-  member is what leaves, and this rule is
-  [9.10 Induction variables stay in their module](#910-induction-variables-stay-in-their-module).
+  write or an append that hands out such a function is an error there. At a module's top level a
+  public member is what leaves, and this rule is [9.10 Induction variables stay in their
+  module](#910-induction-variables-stay-in-their-module).
 - **Nothing that leaves a block or a function names its transaction.** A function value whose
-  body names `txn`, a block's transaction named by `with txn = begin():` or a caller's named by
-  `requires txn: Transaction`, needs that transaction, which only that block or that call
+  body names `t`, a block's transaction named by `with t = begin():` or a caller's named by
+  `requires t: Transaction`, needs that transaction, which only that block or that call
   supplies. A result, an exception, a write or an append that hands such a function out of the
-  block, or out of the function whose requirement names `txn`, is an error there, as one that hands
+  block, or out of the function whose requirement names `t`, is an error there, as one that hands
   out a function naming a variable whose history the scope ends is. **[Decided]**
 - **Another module writes a run's state through the run.** A module calling `inv::reserve`, which
-  writes `inv`'s private `stock`, cannot write `WriteTxn(inv::stock)`, though its diagnostics print
-  it. It writes `WriteTxn(inv::*)`, `inv`'s top, which loses only what it cannot name. Place
+  writes `inv`'s private `stock`, cannot write `WriteCell(inv::stock)`, though its diagnostics print
+  it. It writes `WriteCell(inv::*)`, `inv`'s top, which loses only what it cannot name. Place
   declarations stay private ([9.5 Visibility](#95-visibility)). A Module type's entry writes the
   private state of the module it describes as `Module::*`, so
-  `Module{reserve: Int => {} causes WriteTxn(Module::*), RunTransaction}` is met by a run whose
+  `Module{reserve: Int => {} causes WriteCell(Module::*), RunTransaction}` is met by a run whose
   `reserve` commits a write to its own state, and a call through a parameter `counter` of that type
-  causes `WriteTxn(counter::*)`: the state of the run the parameter takes, which stays abstract
+  causes `WriteCell(counter::*)`: the state of the run the parameter takes, which stays abstract
   where the module is checked on its own. The interface `cambra check` prints writes a module's own
   private state as `Module::*` too
   ([9.14 Checking a module on its own](#914-checking-a-module-on-its-own)). `Module::*` stands only
   in a Module type and in that interface, and `inv::*` names a run or a Module-typed parameter.
-- **The run supplies `ObserveWorld` and `ReadTxn(x)`,** at every position. No construct in a module
+- **The run supplies `ObserveWorld` and `ReadCell(x)`,** at every position. No construct in a module
   discharges either, so a top level that requires one is run
   ([9.7 Importing asserts a shareable module](#97-importing-asserts-a-shareable-module)).
 - **`RunTransaction` and `AffectWorld` are never discharged.** A `with begin():` block whose body
@@ -3939,6 +4098,14 @@ footprints and `await_final` dependencies even when the body makes no assignment
   `Transaction` reads the transaction of the block it is called in, not the block it was made in.
 
 #### Inputs from outside the program
+
+> **Direction [Decided] — the top level is not temporal.** Under
+> [chl-proposal-sequencing.md](chl-proposal-sequencing.md#anchors), a reading, an external call and
+> a transaction require `Temporal`, which holds only where an event anchors the computation. Using
+> an anchored element, such as an element of a source's stream, discharges it, because the element's
+> temporality propagates to the computation that uses it. No event anchors a module's top level, so
+> `t = time::now()` there is an error. A program that acts at startup iterates a source of startup
+> events.
 
 `ObserveWorld` is the requirement of every input from outside the program:
 
@@ -3981,16 +4148,25 @@ is resolved when the program is compiled, so each call path is fixed.
 
 #### Output outside the program
 
-`AffectWorld` is the effect of every output outside the program. A **sink** is an operation that
-hands data out: binding a feed to a sink, as `std::http::serve` binds its responses ([7.3
-Sources](#73-sources)), or calling a sink function, which takes a collection and writes it out. Each
-causes `AffectWorld`. A call that sends a request out and returns the reply causes `AffectWorld` and
-requires `ObserveWorld`.
+`AffectWorld` is the effect of every output outside the program. A **sink** hands data out. A
+feed a sink binds, as `std::http::serve` binds its responses ([7.3 Sources](#73-sources)) and
+`std::io::stdout` binds standard output ([10. Sinks](#10-sinks)), hands out what it is fed: a
+contribution to it causes `AffectWorld` in place of `Append`. The binding causes nothing, so
+`stdout::write`, which feeds standard output, causes `AffectWorld` at each call, and a module that
+only binds the sink causes nothing. Calling a sink function, which takes a collection and writes it
+out, causes `AffectWorld`. A call that sends a request out and returns the reply causes
+`AffectWorld` and requires `ObserveWorld`.
 
 No construct discharges `AffectWorld`. An output inside a `with begin():` block is sent only if its
 transaction commits ([8.4 Deferred collections](#84-deferred-collections)).
 
 #### Exceptions
+
+> **Direction [Decided] — `try` at a call.** A call to a function that can raise is written
+> `try f(x)`, as in Swift
+> ([chl-proposal-sequencing.md](chl-proposal-sequencing.md#marking-a-call-that-can-raise)).
+> **[Tentative]** The marker coexists with the `try:` block below, since a `:` after `try` opens
+> the block.
 
 ```ebnf
 raise_stmt  ::= "raise" expression
@@ -4031,9 +4207,9 @@ def checked_or_zero(qty):
 - **Within an expression, the first exception in written order escapes.** An argument or operand
   that causes anything is evaluated only where none of the arguments or operands written before it
   raised, so in `f(a) + g(b)`, where both calls may raise, `g(b)` runs only if `f(a)` did not raise.
-  This is the written order of one evaluation ([8.5 Ordering and
-  concurrency](#85-ordering-and-concurrency)), which leaves an operand that causes nothing
-  unordered.
+  This is the one way written order reaches inside a statement
+  ([Ordering within a statement](#ordering-within-a-statement)), and it leaves an operand that
+  causes nothing unordered.
 - **A call causes each `Raise(E)` its callee causes** and does not catch.
 - **An exception is an output.** An expression that may raise raises whether its value is used or
   not, and a statement whose only effect is an exception is not inert
@@ -4095,8 +4271,17 @@ def checked_or_zero(qty):
 raises an exception is part of
 [Partiality is not yet defined [Open]](#partiality-is-not-yet-defined-open).
 
-**[Open] — crash handling.** What a program does when an operation outside it fails at run time,
-and in particular whether the dataflow downstream of the failure pauses, is undecided.
+> **Direction [Decided] — a failure at run time is a wait.** A failure at run time that the
+> program's text gives no answer to, such as running out of a resource or a defect in the
+> implementation, leaves the position where it happens with no value in the running version. An
+> expression that reads that position waits for it as for input that has not arrived, and an
+> expression that does not read it proceeds. A selection (`and`, `or`, a ternary, `if`) that does
+> not select an operand does not wait for it. No program can observe or handle the failure, so no
+> output depends on it. A reload computes the position again under the new version, and a new
+> implementation computes it again under its own code. Two consequences follow. An HTTP request
+> whose response reads the position gets no response until its client stops waiting. An aggregate
+> over a collection that holds the position has no value until a reload computes the position
+> again. [Faults](faults.md) describes the mechanism.
 
 #### Effects in traits
 
@@ -4106,8 +4291,8 @@ and in particular whether the dataflow downstream of the failure pauses, is unde
   own, its body causes nothing beyond what the signature states, and every call of it, through a
   summon or a requirement, sees the signature ([Declaring an instance](#declaring-an-instance)).
 - **A trait's signature names no variable.** An instance may be declared in another module than the
-  trait, so `Write(x)`, `WriteTxn(x)`, `Append(f)`, `Read(x)` and `ReadTxn(x)` in a signature are
-  errors, while the tops, such as `WriteTxn(*)`, which name none, may be stated; what an instance's
+  trait, so `Write(x)`, `WriteCell(x)`, `Append(f)`, `Read(x)` and `ReadCell(x)` in a signature are
+  errors, while the tops, such as `WriteCell(*)`, which name none, may be stated; what an instance's
   functions cause beyond the signature is an associated type's. An instance's function reaches no
   variable of its module
   ([Traits and instances across modules [Decided]](#traits-and-instances-across-modules-decided)),
@@ -4204,7 +4389,7 @@ first("a", "b")   # T = String
   > the result, and each use determines it from the type the use requires. `Map::empty` has type
   > `forall (K, V) Map(K, V)`, so `m: Map(String, Int) = Map::empty` determines `K` and `V`, and
   > `Option::none` is the same case
-  > ([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)). A use that
+  > ([6.8 Nominal types and methods](#68-nominal-types-and-methods)). A use that
   > determines none is an unresolved-type error at the use, as an unannotated `empty_map()` is
   > today ([3.11 List, tuple, record literals](#311-list-tuple-record-literals)).
 - **A type parameter is opaque in the body.** A value of type `T` supports what `T`'s bound and the
@@ -4321,7 +4506,8 @@ trait requirement names one as it names these, which `std` declares and the prel
 two operands of one listed type. A tuple or record satisfies `Equatable` only against the same
 product, and a tuple satisfies `Orderable` only against a tuple of the same length
 ([3.4 Comparisons](#34-comparisons)). A listed instance's `Output` is its operand type, so the sum
-of two `Int`s is an `Int`. A nominal type satisfies these traits where its module declares an
+of two `Int`s is an `Int`, except `Subtractable(UInt, UInt)`, whose `Output` is `Int`. A nominal
+type satisfies these traits where its module declares an
 instance ([Equality and order](#equality-and-order)).
 
 - **An operator calls its trait's function.** `a + b` is `summon(Addable(_, _))::add(a, b)`, and
@@ -4386,7 +4572,7 @@ instance ([Equality and order](#equality-and-order)).
   requirement decides: `x + y` under `T <: Int` and `requires a: Addable(T, T), a::Output <: T` is
   an `a::Output`, which is a `T`.
 - **Context requirements stand in the clause too.** `Transaction`, `ObserveWorld`,
-  `ReadTxn(x)` and `Read(x)`, a written clause as a lower bound, and `only` and `nothing`, are
+  `ReadCell(x)` and `Read(x)`, a written clause as a lower bound, and `only` and `nothing`, are
   specified in [Writing requirements and effects](#writing-requirements-and-effects).
 - **Each call satisfies each requirement at its own instantiation,** and passes the instance that
   satisfies it. A call that does not is rejected at the call. A secondary label at the requirement
@@ -4526,7 +4712,7 @@ trait Scales(V, F):
 - **A signature may refine its parameter and result types.** Each call satisfies the parameter
   refinements. Each instance's function satisfies the result refinement. Refinements are
   instantiated at each use of the signature's type parameters.
-- **A parameter may borrow.** `Mut(V)`, `Mut(V, Txn)` and `Feed(V)` state a
+- **A parameter may borrow.** `Mut(V)` and `Feed(V)` state a
   parameter as they do on a `def` ([6.2 Non-purity as type
   wrappers](#62-non-purity-as-type-wrappers)): the caller's variable or feed is the argument, and an
   instance's function writes it. A signature states them nowhere else, neither nested in a type nor
@@ -4535,12 +4721,11 @@ trait Scales(V, F):
 
   ```python
   trait Take(T):
-      def take(t: T, s: Mut(Int, Txn), n: Int) => Int
+      def take(t: T, s: Mut(Int), n: Int) => Int
 
   instance Take(Box):
       def take(t, s, n):
-          with begin():
-              s := s - n
+          s := s - n
           n
   ```
 
@@ -4713,15 +4898,23 @@ instance forall (T) Orderable(Two(T), Two(T)) requires Orderable(T, T), Equatabl
 
 - **Two values are equal when they are the same value.** `Equatable` and `Orderable` declare no
   function, and an instance defines none: `==` compares a nominal value's constructor and its
-  constructor's argument, as it compares a product's components. No instance redefines equality,
-  so a key of a `Set`, a `Map` or a `groupby` and the equality a join or a refinement states mean
-  one thing everywhere. A grouping or a comparison by something coarser names it at the use, as
-  `groupby(names, lower)` does.
+  constructor's argument, a variant's tag and payload, or a product's components. No instance
+  redefines equality, so a key of a `Set`, a `Map` or a `groupby` and the equality a join or a
+  refinement states mean one thing everywhere. A grouping or a comparison by something coarser names
+  it at the use, as `groupby(names, lower)` does.
 - **A nominal type opts in.** An instance names one nominal type twice, and every constructor's
   argument must compare by value where the instance's `requires` clause holds: a base type the
-  compiler compares, a product of such types, or a nominal type with its own instance, declared
-  above. A constructor with no parameters compares by its name alone. `instance Equatable(F, F)`
-  for `type F = Int => Int` is an error at the `instance`, since no function is `Equatable`.
+  compiler compares, a product or equatable variant of such types, or a nominal type with its own
+  instance, declared above. A constructor with no parameters compares by its name alone.
+  `instance Equatable(F, F)` for `type F = Int => Int` is an error at the `instance`, since no
+  function is `Equatable`.
+- **An instance head omits the anonymous arguments of a nominal type.** Each omission binds an
+  anonymous type variable of the instance. A comparison names one type twice, so the two
+  operands share those variables. The comparison's conditions on anonymous variables are inferred
+  from the constructor arguments. Conditions on named variables remain written in `requires`.
+- **A structural variant compares by tag and payload.** Every possible tag must have an equatable
+  payload, and a tag shared by both operand types must have a common equatable payload type.
+  Values with different tags compare unequal. Tags have no order.
 - **What orders by value is equal by value.** `Orderable(A, B)` requires `Equatable(A, B)`
   ([Declaring a trait](#declaring-a-trait)), so an instance of `Orderable` needs one of `Equatable`
   at its types. A requirement is not transitive: a definition that compares `T`'s values with `==`
@@ -4748,7 +4941,7 @@ instance forall (T) Orderable(Two(T), Two(T)) requires Orderable(T, T), Equatabl
 
 #### Traits and instances across modules [Decided]
 
-A trait is a member of its module ([9. Modules [Decided]](#9-modules-decided)), and an instance
+A trait is a member of its module ([9. Modules](#9-modules)), and an instance
 belongs to the whole program.
 
 - **`pub trait` exports a trait** with its functions and associated types, and `pub` is refused on a
@@ -4881,7 +5074,7 @@ an empty collection is not defined, and neither is `min` of one
 ([Partiality is not yet defined](#partiality-is-not-yet-defined-open)).
 
 The north-star programs additionally assume non-aggregate built-ins —
-`str`, `open`, `stdout`, and a stream-restriction combinator
+`str`, `open`, and a stream-restriction combinator
 `restrict` — all **[Tentative]**: they exist only as usage sketches in
 [`tests/programs/`](../tests/programs/), with no design writeup.
 
@@ -4892,8 +5085,7 @@ The north-star programs additionally assume non-aggregate built-ins —
 > nothing decides between them — one of the two names has to go. Both
 > are written in **method** position, as is `catalog.keys()`. A method
 > call resolves among the methods of a
-> nominal type ([6.8 Nominal types and methods
-> [Decided]](#68-nominal-types-and-methods-decided)). `Set`, `Map` and
+> nominal type ([6.8 Nominal types and methods](#68-nominal-types-and-methods)). `Set`, `Map` and
 > `FullMap` are nominal, so `catalog.keys()` resolves; `List` and
 > `Collection` are structural, so `orders.filter(…)` on one names no
 > method, and a trait's function is read from an instance
@@ -4912,7 +5104,7 @@ distinct key, where each element is itself the group of `c`-elements
 sharing that key.
 
 ```python
-[ sum([s.amount for s in g]) for g in groupby(sales, lambda r: r.region) ]
+[ sum([s.amount for s in g]) for g in groupby(sales, \r -> r.region) ]
 ```
 
 The standard pattern (above) — group, then aggregate per group — is
@@ -4936,11 +5128,25 @@ what `groupby` is primarily designed to support.
 
 ### 7.3 Sources
 
-A source denotes the collection of data arriving from outside the program. `stdin()` supplies
-one element per line of UTF-8 input. HTTP routes expose a request collection and accept a response
-collection ([10. Sinks](#10-sinks)).
+A source denotes the collection of data arriving from outside the program.
+After `import std::io::stdin`, `stdin::lines()` returns a data function of type
+`stdin::StdinPositions |=> String`. The call requires `ObserveWorld`. Each position holds one
+line of UTF-8 input without its line terminator, and every call reaches the same process-owned
+source. HTTP routes expose a request collection and accept a response collection
+([10. Sinks](#10-sinks)).
 
-Opening a source requires `ObserveWorld`, and binding a sink causes `AffectWorld`
+> **Direction [Tentative] — standard input as bytes.** A line of standard input that is not UTF-8
+> has no `String` value. `std::io::stdin` will be able to yield its input as bytes, so every line is
+> a value whatever its bytes. The bytes type is not designed.
+
+```python
+import std::io::stdin
+import std::io::stdout
+for line in stdin::lines():
+    stdout::writeln(line)
+```
+
+Opening a source requires `ObserveWorld`, and feeding a sink causes `AffectWorld`
 ([Inputs from outside the program](#inputs-from-outside-the-program),
 [Output outside the program](#output-outside-the-program)). A reading, such as the clock, is a call
 of a `@Builtin` function a std module declares ([9.16 The std root](#916-the-std-root)).
@@ -5207,7 +5413,13 @@ is written as `int_to_uint` of an `Int` literal.
 
 `int_eq_uint` appears only in this type; a program cannot write it in a refinement.
 
-A negative `x` has no `UInt` equal to it. Applying `int_to_uint` to one is a runtime error.
+The argument must be between 0 and 2⁶⁴ − 1, inclusive. An argument outside this range causes a
+runtime error.
+
+> **Direction [Decided] — `UInt` goes with `int_to_uint`.** Once list lookups take `Int` keys and
+> `int_to_uint` is removed, a program no longer writes or builds a `UInt`. Its partial operations go
+> with it: a sum or product above 2⁶⁴ − 1, division by zero, and `int_to_uint` of an argument out of
+> range.
 
 ### 7.7 Strings
 
@@ -5219,7 +5431,11 @@ module imports it, `import std::string`, and calls each function qualified: `str
 - **Every function is total.** It answers every argument of its parameter types, except
   `string::repeat`, and `string::pad_start` and `string::pad_end` through it, where the result
   would be longer than the largest string an implementation holds. That result is not defined, as
-  integer overflow is not ([Partiality is not yet defined](#partiality-is-not-yet-defined-open)).
+  division by zero is not ([Partiality is not yet defined](#partiality-is-not-yet-defined-open)).
+- **A position or count of any size is accepted.** `string::slice` clamps each position to the
+  string, so one beyond the largest `i64` answers as the largest does. `string::from_code_point`
+  answers `Option::none` above the last code point, and `string::repeat` of a count beyond what
+  any string holds is not defined, as above.
 - **No function normalizes.** Two strings are equal when they hold the same characters in the same
   order ([3.4 Comparisons](#34-comparisons)).
 
@@ -5371,7 +5587,7 @@ function qualified: `hash::sha256_hex(s)`.
 - **A hash is fixed by its algorithm.** It is the same in every run of every program, so a value
   computed from one can be stored and compared later.
 - **Every function is total.**
-- **No function answers a digest's bytes.** `hash::sha256_hex` and `hash::sha256_int64` answer text
+- **No function answers a digest's bytes.** `hash::sha256_hex` and `hash::sha256_int` answer text
   and an `Int`, so a program cannot compute a base64-encoded digest. An HMAC tag is the exception:
   an `HmacSha256` holds 32 bytes, and `hash::hmac_tag_to_base64` writes them as base64.
 - **An HMAC key and tag are nominal types, not strings.** `hash::HmacKey` and `hash::HmacSha256`
@@ -5392,12 +5608,12 @@ function qualified: `hash::sha256_hex(s)`.
 | `hash::hmac_tag_from_base64(s: String) => Option(HmacSha256)` | `Option::some` of the tag that `s` writes as the base64 of its 32 bytes, and `Option::none` where `s` is not that encoding of 32 bytes. |
 | `hash::hmac_tag_to_hex(tag: HmacSha256) => String` | `tag` in lowercase hexadecimal, 64 digits. |
 | `hash::hmac_tag_to_base64(tag: HmacSha256) => String` | `tag` as the base64 of its 32 bytes, with the standard alphabet and `=` padding. |
-| `hash::sha256_int64(s: String) => {Int where _ >= 0 and _ <= 9223372036854775807}` | The first eight bytes of the SHA-256 digest of `s`, read as a big-endian integer with its highest bit cleared. |
+| `hash::sha256_int(s: String) => {Int where _ >= 0 and _ <= 115792089237316195423570985008687907853269984665640564039457584007913129639935}` | The SHA-256 digest of `s`, read as one big-endian integer: `hash::sha256_hex(s)` read as a number. |
 
 Each hexadecimal result holds 64 digits: `hash::sha256_hex("abc")` is
-`"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"`. `hash::sha256_int64(s)` is
-from `0` through `9223372036854775807`. Distinct strings can share a `hash::sha256_int64`: among
-_n_ strings, the probability that two share one is at most _n_²/2⁶⁴.
+`"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"`. `hash::sha256_int(s)` is
+that text read as a hexadecimal number, from `0` through 2²⁵⁶ − 1. Two strings share a
+`hash::sha256_int` only where SHA-256 collides.
 
 A webhook body signed with a base64 tag is checked by reading the tag and the key, each by its
 encoding:
@@ -5411,22 +5627,21 @@ def authentic(secret: String, body: String, header: String) => Bool:
         case _: false
 ```
 
-Dividing by 2⁶⁰ keeps the top three bits of a `hash::sha256_int64`, so `partition` answers `0`
-through `7`:
+Dividing by 2²⁵² keeps the top four bits of a `hash::sha256_int`, so `partition` answers `0`
+through `15`:
 
 ```python
 import std::hash
 
 def partition(key: String) => Int:
-    hash::sha256_int64(key) // 2 ** 60
+    hash::sha256_int(key) // 2 ** 252
 ```
 
 ### 7.10 Math
 
 `std::math` holds functions of `Int`s beyond the operators. A module imports it,
 `import std::math`, and calls each function qualified: `math::abs(n)`. Each function answers every
-argument of its parameter types except `math::abs` of the least `Int`, whose absolute value is
-not representable ([Partiality is not yet defined](#partiality-is-not-yet-defined-open)).
+argument of its parameter types.
 
 | Function | Result |
 |---|---|
@@ -5435,7 +5650,7 @@ not representable ([Partiality is not yet defined](#partiality-is-not-yet-define
 | `math::max_of(a: Int, b: Int) => Int` | The larger of `a` and `b`. |
 | `math::min_of(a: Int, b: Int) => Int` | The smaller of `a` and `b`. |
 | `math::clamp(n: Int, low: Int, high: Int) => Int` | `math::max_of(low, math::min_of(n, high))`: `n` where it is from `low` through `high`, `low` where it is below, and `high` where it is above. Where `low > high`, the result is `low`. |
-| `math::mod(a: Int, b: {Int where _ != 0}) => Int` | The remainder of floor division: `0` or of `b`'s sign, smaller in magnitude than `b`. |
+| `math::mod(a: Int, b: {Int where _ != 0}) => Int` | The remainder of floor division, `a - (a // b) * b`: `0` or of `b`'s sign, and smaller in magnitude than `b`. |
 
 `max` and `min` are the aggregates over a collection's elements ([7.1 Aggregates](#71-aggregates)),
 so the functions of two `Int`s are `math::max_of` and `math::min_of`. `math::mod(a, b)` is Python's
@@ -5480,12 +5695,12 @@ A variable is mutable **by the operator that introduces it**. `:=` both
 introduces and writes a mutable variable; plain `=` is an immutable
 binding and *never* mutates (§4.3). The annotation is optional — it is
 `:=`, not the annotation, that makes a variable mutable — but a written
-one is a `Mut(…)`, exactly, because that is the binder's type (§6.1).
+one is a `Mut(…)` or `Cell(…)`, exactly, because that is the binder's type (§6.1).
 
 ```python
 cnt := 0                       # loop accumulator; value type and domain inferred
 cnt: Mut(Int) := 0             # value type spelled exactly, so `cnt` is `Int`, not `Int@0`
-balance: Mut(Int, Txn) := 0    # transactional mutable variable over the commit order
+balance: Cell(Int) := 0        # run-owned cell over the default realm's commit order
 ```
 
 - `:=` — the write operator, for the first introduction (`cnt := 0`) and
@@ -5494,14 +5709,13 @@ balance: Mut(Int, Txn) := 0    # transactional mutable variable over the commit 
   or `+=` applied to a name that is *not* mutable is a **type error**, not
   a silent rebind — this is the rule that makes "declare it with `:=`" a
   real discipline.
-- `Mut(V)` / `Mut(V, D)` — the optional mutability annotation (§6.2), and
-  the only shape one can take: a bare `cnt: Int := 0` is rejected, since
-  the binder's type is `Mut(Int, D)` (§6.1). `V`
-  is the value type; `D` is the sequencing domain, inferred as the writing
-  loop's domain when omitted or written `_`. **`Txn` is never inferred** —
-  sharing a variable across concurrent writers or endpoints is a semantic
-  commitment the program must spell, so a transactional mutable variable is always
-  introduced `balance: Mut(V, Txn) := …`.
+- `Mut(V)` — the optional local mutability annotation (§6.2). A bare
+  `cnt: Int := 0` is rejected, since the binder is mutable, not an Int value.
+  The local sequencing domain is inferred.
+- `Cell(V)` or `Cell(V, R)` — run-owned shared storage, declared explicitly at a module's
+  top level. Reads, writes and borrows of its content require a transaction in the cell's realm.
+  Omitting `R` selects the default realm.
+  A `Mut(V)` parameter takes a local accumulator or, in a transaction, a cell's content.
 - `Mut(…)` is also legal as a function **parameter** annotation —
   a borrowed parameter, so a callee can write the caller's variable
   (§6.2). It carries a **downward-only, no-aliasing** discipline: a `Mut`
@@ -5515,6 +5729,83 @@ balance: Mut(Int, Txn) := 0    # transactional mutable variable over the commit 
   immutable binding and writing through it (`b += 1`) is the type error
   §8.1 already gives. To seed a *new* mutable from one, use `:=`
   (`b := a`); no annotation is required.
+
+#### References to root cells
+
+`ref(x)` returns a reference to the root cell named by `x`. It can be called outside a transaction
+and leaves the cell's contents untouched. A reference is an opaque value. It can be passed to
+a function, returned, or stored in data.
+
+```python
+balance: Cell(Int) := 0
+reserve: Cell(Int) := 0
+saved: Ref(Int) = ref(balance)
+saved == ref(balance) and saved != ref(reserve)
+```
+
+`Ref(V, R)` states the content type and named realm. `Ref(V)` names the default realm, as
+`Cell(V)` does, and `Ref(V, _)` infers the realm. Every form infers the possible allocation sites.
+Two references of the same content type and realm compare equal when they name the same cell, by
+`std`'s instance of `Equatable`. Each run has its own root cells.
+
+A reference names its cell by the cell's declaration site. No reload carries a stored reference
+yet: a reload refuses a variable whose type mentions a nominal type
+([Reloading a nominal type](#reloading-a-nominal-type)). **[Open]** — what a stored reference names
+after a reload that renames its cell with `@RenamedFrom` or removes it with `@Discard`.
+
+`Ref` is a nominal type the compiler supplies, as it supplies `Cell`. No module declares it, and no
+program declares or aliases its name. A program makes a reference only with `ref`, and no pattern
+matches one. Its variances are stated, as a builtin's are
+([Collection operations](#collection-operations)): it is invariant in its content type and its
+realm, and covariant in its allocation sites. A reference that may name either of two cells is a
+supertype of a reference to each.
+
+`*r` names the place of the cell the reference `r` names, inside a transaction in the cell's
+realm. It can be read, written to, or borrowed. `r->quantity` spells `(*r).quantity`. It is a
+postfix projection, so `r->items[k]` and `&r->quantity` denote the projected place. A reference
+formed in place dereferences as one held in a variable does: `*ref(stock)` and `*saved`, with
+`saved = ref(stock)`, denote the same cell.
+
+```python
+balance: Cell(Int) := 5
+reserve: Cell(Int) := 7
+with begin():
+    larger = ref(balance) if balance > reserve else ref(reserve)
+    *larger += 1
+await_final(reserve)
+```
+
+#### Projected writes
+
+A write to a path from a mutable variable replaces that part of the value and preserves its
+siblings. A field projection names a record field or a tuple component. An index projection
+names a collection entry. A projected target never introduces a variable.
+
+```python
+cart: Cell({items: Map(String, Int), count: Int}) := (items=box(map([("tea", 1)])), count=0)
+with begin():
+    cart.items["tea"] := 2
+    cart.count += 1
+```
+
+- A terminal index of a partial map may introduce an entry. Its key must inhabit the declared
+  key type, including refinements. An exact-domain collection accepts only keys in its domain.
+- A projection through an existing entry, and a compound write to an entry, require presence. An
+  index returns an `Option` ([3.9](#39-subscript-and-attribute-access)), so a write that reads the
+  entry takes `!` as a read does: an index the path continues past (`r[i]!.x := 7`) and the last
+  index of a compound write (`counts[k]! += 1`). The last index of `:=` takes no `!`, because
+  `m[k] := v` makes `k` present rather than reading it. Lowering refuses the other spellings, naming
+  the one the statement needs.
+- A compound write `c[k]! op= e` is `c[k] := c[k]! op e`, which reads `p` beside `e`
+  ([Ordering within a statement](#ordering-within-a-statement)).
+- Index expressions are evaluated once, beside the right-hand side, and a compound write uses
+  each for both its read and its write. The replacement preserves the containing value's other
+  parts.
+- **[Interim]** The compiler accepts field paths through non-dependent products and index
+  paths through exact-domain collections. A terminal index may write a partial map. It cannot
+  yet prove the presence of an intermediate index in a partial map, reestablish a refinement
+  of a containing value, or write a key-dependent codomain. The product's shape must be known
+  at the write; an annotation may leave the field types to inference.
 
 A name needs `:=` exactly when its history spans iterations or
 transactions; a value computed once and never rewritten stays a plain `=`.
@@ -5534,7 +5825,7 @@ for req in incr_reqs:
 - `begin()` is the transaction marker. **All writes in one transaction commit
   atomically** — the whole transaction's writes become visible together or not
   at all. There is no partially-visible commit.
-- Writes to a `Txn`-domain mutable variable are legal **only** inside a `with
+- Writes to and content loans of a cell are legal **only** inside a `with
   begin():` block, or in a function the block calls, which requires
   `Transaction` for them and gets it from the block (§8.7); a write that no
   block encloses is rejected (§8.3). A call inside a block of a function
@@ -5556,7 +5847,7 @@ for req in incr_reqs:
   snapshot there as any transaction does.
 - **An induction accumulator may not be written under a branch inside a
   block** (rejected with a diagnostic). Write it after the block, or, if
-  it should be shared across the transaction, declare it `Mut(…, Txn)`
+  it should be shared across the transaction, declare it `Cell(…)`
   and write it on the spine.
 
 **Scope transactions minimally.** Only the operations that must be atomic
@@ -5564,6 +5855,48 @@ go inside `with begin():` — input validation before it, response
 assignment after it. The north-star handlers observe this throughout (e.g.
 `storefront`'s `/order` matches the catalog before opening the transaction
 around `reserve` + `quote` + the feed).
+
+#### Named realms
+
+A realm is a nominal type declared as the unit type, `type R = {}`, with an instance of
+`std::txn::Realm`. A realm only marks a commit order, so it has no values to tell apart, and an
+instance of `Realm` for any other type is an error. The annotation `Cell(V, R)` places a cell in
+realm `R`. The body of `with begin(R):` supplies
+`Transaction(R)`. A function that reads, writes or borrows a cell in that realm
+requires `Transaction(R)`, which its definition may state explicitly. A function may
+name a type parameter constrained by `std::txn::Realm` in `Transaction(R)`. `Transaction`
+without an argument always names the default realm.
+
+```python
+import std::txn
+type Inventory = {}
+instance txn::Realm(Inventory)
+
+stock: Cell(Int, Inventory) := 0
+def add(n: Int) requires Transaction(Inventory):
+    stock += n
+
+with begin(Inventory):
+    add(5)
+await_final(stock)
+```
+
+A block reaches only the cells of its own realm: every read, write or borrow of a cell requires
+the cell's `Transaction(R)`, and a block supplies only its own. A call whose declared effects name
+more cells, such as `causes WriteCell(*)`, therefore writes only its block's realm's. The bare
+forms `Cell(V)`, `begin()` and `Transaction` select the default realm, `std::txn::Default`, which
+`std::txn` declares with its instance of `Realm`. `Cell(V)` and `Cell(V, txn::Default)` are one
+type. Each realm has its own commit order where cells interact. `await_final` uses the realm of
+its cell.
+
+#### Inferred realms
+
+**[Decided]** — the rules of this section.
+
+A sole written `Transaction(_)` infers the realm from the transaction requirements of the
+definition or of the function supplied at a written function type. The accesses must agree on one
+realm. A type parameter that appears only in a `Transaction(R)` clause of a parameter's function
+type is fixed by the function supplied there.
 
 #### A block is also the value it computes
 
@@ -5604,7 +5937,7 @@ for req in withdraw_reqs:
 - **The value is available once the transaction commits.** Inside a loop, each iteration binds its
   own block's value, so a reply after the block is indexed by the iteration, as any reply outside a
   block is ([8.4 Deferred collections](#84-deferred-collections)).
-- **A block that only reads transactional variables is a snapshot read.** It is a transaction like
+- **A block that only reads root cells is a snapshot read.** It is a transaction like
   any other: it takes its place in the commit order and reads the snapshot there
   ([8.3 Reads](#83-reads)). It reads several variables at one snapshot:
   `(a, b) = with begin(): (a, b)`.
@@ -5623,8 +5956,8 @@ for req in withdraw_reqs:
   never the variable, which no function returns (§8.1).
   `def total(xs): s := 0; for x in xs: s += x; s` returns the sum, and
   `def available(): stock` reads `stock`, transactional, so it requires
-  `Transaction` and `ReadTxn(stock)`.
-- **A `Txn` mutable variable is read only inside a `with begin():` block,** or in a function
+  `Transaction` and `ReadCell(stock)`.
+- **A cell's content is read only inside a `with begin():` block,** or in a function
   the block calls, which requires `Transaction` for it
   ([8.7 Transactions as contextual parameters](#87-transactions-as-contextual-parameters)).
   A bare read that no block encloses is an error, and stays one: the transaction is what pins a
@@ -5653,6 +5986,11 @@ The contributions that define a feed are those in its declaring scope, those in 
 scope lends it to with `&`, for the duration of that call, those in a module that receives it
 through a run’s `&` argument, for the duration of that run, and those in a `def` of the declaring
 module that captures it. Nothing else contributes to a feed.
+
+A feed nothing contributes to is the empty collection. Its element type is the one its declaration
+writes, since no contribution infers one: `out: Feed(_)` with no contribution is a type error. An
+HTTP route's response collection is not empty this way: the program defines it once per run
+([7.3 Sources](#73-sources)).
 
 #### Places and values
 
@@ -5700,18 +6038,42 @@ callbacks: Feed(Int => {})
 callbacks << emit           # error: `callbacks` would hold a function causing `Append(out)`
 ```
 
-Mutable borrows are exclusive during one call. Deferred borrows are shared and unordered: a function
-may receive `&out` twice and contribute through both parameters. A borrowed place cannot escape
-through a returned or stored callback. A function in a Feed's declaring module may
-capture it and contribute. Captured induction Mut writers are rejected; captured transactional
-state, currently spelled `Mut(V, Txn)`, supports writes in transactions. Place declarations cannot
-be public. A module exports a Feed read explicitly, `pub values = out`, and other modules contribute
-through functions that capture the private place.
+Mutable borrows are exclusive during one call, and a statement's parts that are not ordered with the
+call may not touch a lent place ([Ordering within a statement](#ordering-within-a-statement)).
+Deferred borrows are shared and unordered: a function may receive `&out` twice and contribute
+through both parameters. A borrowed place cannot escape through a returned or stored callback. A
+function in a Feed's declaring module may capture it and contribute. Captured Mut writers are
+rejected; captured transactional state, declared with `Cell(V)`, supports writes in transactions.
+Place declarations cannot be public. A module exports a Feed read explicitly, `pub values = out`,
+and other modules contribute through functions that capture the private place.
 
-Prefix `&` binds tighter than postfix access: `&xs.push(v)` has receiver `&xs`. A borrow is
-written only as a call argument or a method receiver. A borrowed method receiver and a borrow of a
-projected part of a place, `&r.f`, are **[Planned]**; a function takes a named place through an
-explicit argument.
+Prefix `&` binds tighter than postfix access: `&counter.add(v)` has receiver `&counter`.
+A borrow is written only as a call argument or a method receiver. A path such as `&r.f` lends the
+selected mutable part, with the same history domain as its root. A loan's indices are evaluated
+once at the call. All the lent entry keys must be present.
+
+Two explicit mutable loans in a call must be disjoint. Different fields of a product are disjoint;
+one path is also disjoint from another when their corresponding indices cannot all be equal.
+A whole place overlaps every part of it. A place through a reference lies in the cell the reference
+names: it is disjoint from a place in a cell outside the reference's possible allocation sites,
+and from a place through another reference when the two references cannot be equal. Reborrowing
+composes the paths.
+
+```python
+def swap(a: Mut(Int), b: Mut(Int)):
+    saved = a
+    a := b
+    b := saved
+
+r: Mut({left: Int, right: Int}) := (left=1, right=2)
+swap(&r.left, &r.right)
+```
+
+**[Interim]** Projected loans have the same shape and invariant restrictions as projected writes,
+and an index loan needs an exact-domain collection. Explicit loans, captured capabilities and the
+accesses of a statement's parts use path overlap, with a solver proof for symbolic keys in scope at
+the call or the statement. A callee's parameter-relative key is restated at its argument before
+this check. A captured access whose key cannot be named there ranges over all entries.
 
 Two feed shapes interact with transactions, and the difference is
 observable:
@@ -5727,6 +6089,21 @@ observable:
   commit-order a reply, put it inside the transaction.**
 
 ### 8.5 Ordering and concurrency
+
+> **Direction [Decided] — sequential and concurrent contexts.**
+> [chl-proposal-sequencing.md](chl-proposal-sequencing.md) revises the dependency-edge model in this
+> section. Every context holds a `Concurrency` capability, which is `sequential` or `concurrent`.
+> Statements written one after another run as if in written order where it is `sequential`, with
+> every call to the world in written order, and concurrently where it is `concurrent`. A module's
+> top level is `concurrent`. A function body is `sequential`. A function that requires
+> `Concurrency` takes its caller's value only inside a `with 𝑐:` block.
+> `with concurrency::sequential():` and `with concurrency::unlimited():` set it for their bodies.
+> Data dependencies still order effects, and a sequential context also orders effects that share no
+> data. `with begin():` is spelled `with txn::begin():` and sets `sequential`, so two transactions
+> juxtaposed in a sequential context commit in written order. Program start is not an event, but a
+> source can give an event at each start. An external call, a reading or a transaction requires
+> `Temporal`, which holds only where an event, such as a request reaching a source, anchors the
+> computation.
 
 A mutable program's meaning is an *ordering story* — which effect happens
 before which. CHL states that story as a single principle:
@@ -5754,16 +6131,17 @@ interleaved (or parallel) otherwise. The events:
   commit record.
 
   Within one evaluation — the top level's, a block's, an iteration's or a call's — written order
-  decides which way such an edge points. Its statements, and the arguments and operands of each
-  expression in it, take effect in the order they are written wherever two of them interact: a
-  read sees the writes written before it and none written after it, a later write leaves what an
-  earlier read saw unchanged, and whatever is written after a piece that raised runs only where it
-  did not raise ([Exceptions](#exceptions)). Two pieces that cannot change each other's values or
-  outputs, in either order, are unordered: appends to a feed commute, two reads commute, and a
-  reading is keyed by its call path rather than by when it is taken
-  ([Inputs from outside the program](#inputs-from-outside-the-program)). Commits are ordered by
-  the consequences below, not by where a block is written.
-- **`await_final`.** The **completion event** of a transactional mutable variable
+  decides which way such an edge points between statements. Its statements take effect in the order
+  they are written wherever two of them interact: a read sees the writes written before it and none
+  written after it, a later write leaves what an earlier read saw unchanged, and a statement after
+  one that raised runs only where it did not raise ([Exceptions](#exceptions)). The parts of one
+  statement are ordered only as [Ordering within a statement](#ordering-within-a-statement) states,
+  and two of them that it leaves unordered may not share a place one of them writes. Two pieces that
+  cannot change each other's values or outputs, in either order, are unordered: appends to a feed
+  commute, two reads commute, and a reading is keyed by its call path rather than by when it is
+  taken ([Inputs from outside the program](#inputs-from-outside-the-program)). Commits are ordered
+  by the consequences below, not by where a block is written.
+- **`await_final`.** The **completion event** of a root cell
   (§8.6): it is available only once every writer of the mutable variable has
   drained, and everything downstream depends on that completion.
 
@@ -5772,7 +6150,7 @@ Consequences a program may rely on:
 - **Commit order is not global.** Two transactions are ordered
   relative to each other only if they mention a mutable variable in common —
   a shared variable is what makes one transaction's commit visible to the other. A
-  transaction mentions what its block's body's `ReadTxn(x)` and `WriteTxn(x)` name, its
+  transaction mentions what its block's body's `ReadCell(x)` and `WriteCell(x)` name, its
   footprint ([Discharging requirements and
   effects](#discharging-requirements-and-effects)).
   Transactions with no variable in common are **unordered**: nothing in the
@@ -5808,8 +6186,9 @@ Consequences a program may rely on:
 
 ### 8.6 `await_final`
 
-`await_final(x)` is a builtin call on a transactional mutable variable
-`x: Mut(V, Txn)`, an expression of type `V`: the mutable variable's **final
+`await_final(x)` is a builtin call on a directly named root cell
+`x: Cell(V)`. It is an
+expression of type `V`: the cell's **final
 committed value**, once every writer of `x` has finished, or the
 initializer if it was never committed. It is the commit-domain counterpart of
 the trailing induction read (§8.3) and the completion event of the ordering
@@ -5817,7 +6196,7 @@ model (§8.5) — the one read that waits for a `Txn` mutable variable's
 completeness rather than sampling its frontier.
 
 ```python
-pool: Mut(Int, Txn) := 100
+pool: Cell(Int) := 100
 for r in reqs:
     with begin():
         pool -= r
@@ -5836,17 +6215,17 @@ ordinary transaction.
 **Nothing a writer of `x` needs may depend on `await_final(x)`**: the await
 completes only once every writer of `x` has finished, so such a dependency
 is a cycle. Three positions are rejected — a writer's iteration source, a
-writer's decision body, and a transactional mutable variable's seed. Awaiting a
+writer's decision body, and a root cell's seed. Awaiting a
 mutable variable written *elsewhere* is an ordinary dependency between two
 computations, which is what makes **phase separation** — drain one transaction,
 then seed the next from its final value — compile:
 
 ```python
-a: Mut(Int, Txn) := 100
+a: Cell(Int) := 100
 for r in reqs1:
     with begin():
         a := a - r
-b: Mut(Int, Txn) := await_final(a)   # `b`'s seed is `a`'s final value
+b: Cell(Int) := await_final(a)   # `b`'s seed is `a`'s final value
 for r in reqs2:
     with begin():
         b := b - r
@@ -5857,7 +6236,7 @@ An **induction** accumulator may likewise be seeded from an await
 
 **The rules hold across modules.** `await_final(x)` requires nothing: its value is one value for the
 whole run, the same wherever it is evaluated ([6.9 Capabilities](#69-capabilities)). A writer of `x`
-is any statement that causes `WriteTxn(x)`, or a top holding it, directly or through a call, a call
+is any statement that causes `WriteCell(x)`, or a top holding it, directly or through a call, a call
 of another module's function included, so the await waits for every writer of `x` in the program.
 A writer that depends on `await_final(x)` through another module's public value is the cycle
 above, and an error at the write.
@@ -5884,22 +6263,22 @@ or every transaction its writers run denies, the await is `x`'s initializer.
 (2026-06-29 §6; the north-star `txn_kv` program is the worked example.)
 
 A transaction is passed *implicitly by block scope*: `with begin():` establishes it, and
-`Mut(…, Txn)` mutable variables are the shared state. It is a contextual requirement, so a
+`Cell(…)` declarations are the shared state. It is a contextual requirement, so a
 transaction reaches a called function without a `Mut` parameter:
 
 - `def put(…) requires Transaction:` — the function declares it needs a
-  transaction from context. A function reading or writing a transactional
-  mutable variable outside a block of its own requires one whether or not it
+  transaction from context. A function reading or writing a root
+  cell outside a block of its own requires one whether or not it
   says so, and a call of it that no block encloses is an error.
-- **A transaction is never a value, but it may be named.** `with txn = begin():` names the
-  block's transaction `txn`, and a requirement names the caller's, `requires txn: Transaction`.
+- **A transaction is never a value, but it may be named.** `with t = begin():` names the
+  block's transaction `t`, and a requirement names the caller's, `requires t: Transaction`.
   The name stands only before `::`, as a requirement's instance does
   ([Summoning an instance](#summoning-an-instance)): nothing passes, stores or returns a
   transaction, and a function value naming one does not leave the block or the function that names
-  it ([Discharging requirements and effects](#discharging-requirements-and-effects)). `txn::now()`
+  it ([Discharging requirements and effects](#discharging-requirements-and-effects)). `t::now()`
   is the function on a transaction that answers its time, so a called function reads it through
   its requirement rather than a parameter threading it there.
-  **[Decided]** — naming a transaction, and `txn::now()`.
+  **[Decided]** — naming a transaction, and `t::now()`.
 
 Supporting decisions (same source):
 
@@ -5911,17 +6290,16 @@ Supporting decisions (same source):
   enclosing block supplies ([6.9 Capabilities](#69-capabilities)).
 - **Locally-scoped transactions, not global coherence.** A fresh transaction is
   minted per `with begin():` block; many exist over a program's life.
-- **[Open] — domains.** Every transaction is the one global domain's. A domain index,
-  `Transaction(dom)` created with `with dom.begin()`, would partition the state into domains each
-  serializable on its own, for scale; nothing needs one yet.
+- **Named realms.** A block selects its realm with `begin(R)` and supplies `Transaction(R)`
+  to its body. The default realm uses `begin()` and `Transaction`
+  ([Named realms](#named-realms)).
 - **A commit is a data operation on a time-region**, not a control effect:
   block exit merges the region forward. A transaction that should not commit
   is written with a guard, the deny idiom of
   [8.2 Transactions: `with begin():`](#82-transactions-with-begin), or ends
   with an exception that escapes the block, which drops the region
   ([Exceptions](#exceptions)). There is no `abort()`.
-- **Terminology:** type `Transaction`; variable abbreviation `txn` (never
-  `tx`, which collides with "transmit"); operation `begin()`.
+- **Terminology:** type `Transaction`; operation `begin()`.
 - **Implicit *parameters* only — never implicit conversions**; where a requirement is
   discharged stays inspectable.
 - **One `requires` clause.** `Transaction` and trait requirements share it:
@@ -5936,7 +6314,7 @@ replacement takes over:
 
 ```python
 # v1
-qty: Mut(Int, Txn) := 0
+qty: Cell(Int) := 0
 
 # v2
 @LoadFrom(qty)
@@ -5973,12 +6351,12 @@ initialiser of the variable that replaces it:
 ```python
 @LoadFrom(qty)
 held: Int
-qty_units: Mut(Int, Txn) := held * 10000
+qty_units: Cell(Int) := held * 10000
 ```
 
 **It is a snapshot, not a read.** The value is what the predecessor held at the
 swap, and is a constant from then on — not a dependency on `x` going forward. It
-is therefore not a read of a transactional variable and needs no `with begin():`
+is therefore not a read of a root cell and needs no `with begin():`
 block ([8.3 Reads](#83-reads)).
 
 **A variable may be declared, loaded, or both.** A variable the new version
@@ -5998,7 +6376,7 @@ with `T` as an upper bound.
 ```python
 @LoadFrom(qty)
 held <: Map(String, Int)
-qty_units: Mut(Map(String, Int), Txn) := map([k: q * 10000 for k, q in held])
+qty_units: Cell(Map(String, Int)) := map([k: q * 10000 for k, q in held])
 ```
 
 Iterating a map binds each entry, and `map` re-keys the scaled pairs by their keys
@@ -6191,7 +6569,7 @@ run inventory as inv use stock                        # binds `inv`, and `stock`
 
 ### 9.4 Parameters
 
-A parameter annotated `Mut(V)`, `Mut(V, Txn)` or `Feed(V)` borrows a place. Its run argument
+A parameter annotated `Mut(V)` or `Feed(V)` borrows a place. Its run argument
 uses `&`, as in `run sinker(sink=&out)`. An unmarked argument is a value read and cannot satisfy
 a borrowing parameter. A value parameter accepts no `&` argument. The borrowed place remains
 in its declaring scope. Direct writes during the run act on that declaration. An exported function
@@ -6311,7 +6689,7 @@ function may contribute to a private Feed.
   ```
 - `pub` on an associated function's `def`, including one in an `impl` block, exports it, and one
   without `pub` is reached only from its own module, in either spelling
-  ([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)). An associated
+  ([6.8 Nominal types and methods](#68-nominal-types-and-methods)). An associated
   function binds no module-level name, so the bound-once rule above does not apply to it.
 - Types need not be annotated on public members. An unannotated member's contract is its inferred
   type ([9.14 Checking a module on its own](#914-checking-a-module-on-its-own)).
@@ -6357,7 +6735,7 @@ Importing a module asserts that it is **shareable**: its top level reads nothing
 the program, and leaves behind no output and no state another module could reach
 ([Shareable modules](#shareable-modules)).
 
-State that outlives a top level therefore belongs to runs. Every transactional mutable variable,
+State that outlives a top level therefore belongs to runs. Every root cell,
 and every feed other modules append to, has a run that a `run` statement names, so the source says
 which modules reach it: the module that runs it, and the modules that run is handed to. An imported
 module declares no run, since the import would reach the run's state. A module that runs another is
@@ -6371,8 +6749,8 @@ members. Its run path is the module path with its arguments, so it never collide
 with its top level, so no other module reaches them.
 
 ```python
-# inventory.cambra: declares a transactional variable, so it is run and not imported
-stock: Mut(Map(String, Int), Txn) := Map::empty
+# inventory.cambra: declares a root cell, so it is run and not imported
+stock: Cell(Map(String, Int)) := Map::empty
 pub def reserve(sku, qty) requires Transaction:
     …
 pub InStock = {String where _ in stock.keys()}   # intended; not supported today
@@ -6398,12 +6776,14 @@ argument carries its state into the module it is passed to, which an import cann
 `run shop(counter=c)` with a run `c` is legal whatever `shop`'s top level does. The check is per
 module: a module that serves a route or holds a run's state is run, whatever else it exports.
 
-- **A top level that opens a source or takes a reading requires `ObserveWorld`,** and one that binds
-  a sink causes `AffectWorld`. Its module is run.
-- **A transactional mutable variable makes its module a run.** Its declaration writes it, which
-  causes `WriteTxn(x)`, and no construct discharges that.
+- **A top level that opens a source or takes a reading requires `ObserveWorld`,** and one that feeds
+  a sink causes `AffectWorld`. Its module is run. Binding a sink causes nothing.
+- **A root cell makes its module a run.** Its declaration writes it, which
+  causes `WriteCell(x)`, and no construct discharges that.
 - **A feed with an exported writer makes its module a run.** A public function appends to the
-  private feed, so its `Append` remains beyond the top level's scope.
+  private feed, so its `Append` remains beyond the top level's scope. A feed a sink binds does not:
+  a contribution to it causes `AffectWorld`, which its writer's callers cause, so
+  `std::io::stdout`, whose `write` feeds standard output, is imported.
 - **An induction variable and a private feed do not.** Each one's history ends with the top level,
   so its writes are discharged there, and a module whose only state is induction variables and
   private feeds is shareable when nothing else makes it a run. A public function that reads or
@@ -6449,7 +6829,7 @@ which is how `charge` above returns a `Receipt`.
 whose `Receipt` has an instance of `Identified`.
 An entry's clauses write the private transactional state of the module the type describes as
 `Module::*`, and a run's state is the parameter's through it: `counter::*` for a parameter
-`counter`, and `counter::stock` for its entry `stock: Mut(V, Txn)`
+`counter`, and `counter::stock` for its entry `stock: Cell(V)`
 ([Discharging requirements and effects](#discharging-requirements-and-effects)).
 
 `Module{…}` 𝐴 is a subtype of `Module{…}` 𝐵 when 𝐴 has every member 𝐵 names. A value member's type
@@ -6568,7 +6948,7 @@ nothing.
   unqualified.
 - A sum or product that several modules share is declared as a nominal type. The constructors of a
   constructor list belong to the type and their parameter names are not labels
-  ([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)), so another
+  ([6.8 Nominal types and methods](#68-nominal-types-and-methods)), so another
   module writes `Shape::circle(1)` with no qualified tag or label. `Option` is such a type, in a
   std module ([9.16 The std root](#916-the-std-root)). A record in the single-constructor form
   `type N = R` keeps its labels, which belong to the declaring module like any other:
@@ -6577,7 +6957,7 @@ nothing.
   of an HTTP request body.
 
 A module's type members are its type aliases and its nominal types
-([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)). Exporting an
+([6.8 Nominal types and methods](#68-nominal-types-and-methods)). Exporting an
 alias exports a spelling for a structural type, and the user's type is the same type. Exporting a
 nominal type exports the type itself: `mod::Price` is one type in every module that names it, and
 distinct from every other type of its shape.
@@ -6686,12 +7066,11 @@ restrict what a type may mention.
 ### 9.14 Checking a module on its own
 
 A module is checked once, alone, with no root and nothing that uses it. `cambra check lib.cambra`
-runs that check and prints the module's interface. No other module names the module's private
-transactional variables or the state of the runs it declares, so the interface writes their reads
-and writes `ReadTxn(Module::*)` and `WriteTxn(Module::*)`, as a Module type of the module would, and
-a public variable by its name. **[Planned]** — the interface writes each type with the alias names
-its module wrote: a member annotated `base: Count` is printed `base: Count`, not with the type
-`Count` names.
+runs that check and prints the module's interface. No other module names the module's private root
+cells or the state of the runs it declares, so the interface writes their reads and writes
+`ReadCell(Module::*)` and `WriteCell(Module::*)`, as a Module type of the module would, and a public
+variable by its name. **[Planned]** — the interface writes each type with the alias names its module
+wrote: a member annotated `base: Count` is printed `base: Count`, not with the type `Count` names.
 
 - **Parameters are typed binders.** A value parameter has its annotated type, with each `_` in it
   the type its uses infer. A type parameter is opaque apart from its bound. One with no bound is
@@ -6774,7 +7153,9 @@ modules are CHL source the compiler embeds (`stdlib/src/`). A diagnostic in one 
 
 | Module | Holds |
 | -- | -- |
-| `std` | `Option`, its methods `is_none`, `value` and `unwrap_or`, and the traits operators, loops and aggregates require ([Trait requirements](#trait-requirements)), with their instances for base types |
+| `std` | `Option`, its methods `is_none`, `value` and `unwrap_or`, and the traits operators, loops and aggregates require ([Trait requirements](#trait-requirements)), with their instances for base types and `Ref` |
+| `std::io::stdin` | `StdinPositions` and `lines()`, the process's standard input ([7.3 Sources](#73-sources)) |
+| `std::io::stdout` | `write(text)` and `writeln(line)` write to standard output ([10. Sinks](#10-sinks)) |
 | `std::random` | `next()`, a random `Int` read once per position and call path ([Inputs from outside the program](#inputs-from-outside-the-program)) |
 | `std::time` | `Instant`, `Duration`, `now()`, durations, and conversions to integer counts and Unix time ([7.5 Time [Decided]](#75-time-decided)) |
 
@@ -6792,8 +7173,8 @@ names nothing until a module imports it.
 - **The prelude holds `Option`** and every trait of [Trait requirements](#trait-requirements).
 
 **`@Builtin` marks a declaration whose behaviour the compiler supplies.** Only a std module
-declares one, and its declaration states its type. A `@Builtin def` stands in any std module,
-and every other `@Builtin` declaration only in `std`:
+declares one, and its declaration states its type. A std module can declare functions, types
+and values that the compiler supplies by path. Only `std` declares builtin traits and instances.
 
 - **A `@Builtin` trait** holds of types beyond its instances: `Equatable` of a product whose
   components are `Equatable`, `Orderable` of a tuple whose components are `Orderable`, and
@@ -6817,7 +7198,7 @@ instance Addable(Int, Int):
 ```
 
 `Option` is a `type` that `std` declares
-([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)). The operations
+([6.8 Nominal types and methods](#68-nominal-types-and-methods)). The operations
 that answer an `Option`, the lookup `c[k]` and the unwrap `e!`
 ([3.9 Subscript and attribute access](#39-subscript-and-attribute-access)), answer that declaration
 in every module, a module that declares its own `Option` included.
@@ -6837,7 +7218,7 @@ own address.
 `time::now()` ([7.5 Time [Decided]](#75-time-decided)), and `import std::random` binds `random`,
 then `random::next()` ([Inputs from outside the program](#inputs-from-outside-the-program)).
 
-**[Planned]** — the builtins in the prelude: `sum`, `max`, `groupby`, `stdin`, `box`, `begin`, and
+**[Planned]** — the builtins in the prelude: `sum`, `max`, `groupby`, `box`, `begin`, and
 the rest stay unqualified in every module as prelude names of std modules.
 
 **A `@Builtin def`** is a signature with no `:` and no block, and its clauses are exact, as a
@@ -6901,7 +7282,17 @@ _responses: Feed(http::Response)
 `Reqs` is the type of a request's key, and a diagnostic prints it as the run reaches it, as
 `server::Reqs` for `run std::http::serve(…) as server`. `_requests` holds each request's method,
 target, headers and body, and `_responses` is the Feed whose definition answers them
-([7.3 Sources](#73-sources)).
+([7.3 Sources](#73-sources)). A `@Builtin` Feed is one a sink binds
+([Output outside the program](#output-outside-the-program)).
+
+`std::io::stdin` is importable. It declares the builtin key type `StdinPositions` and
+`@Builtin def lines() => (StdinPositions |=> String) requires ObserveWorld`. A call acquires the
+process's standard input source. An import alone requires no observation.
+
+`std::io::stdout` is importable. It declares `@Builtin _stdout: Feed(String)`, which the compiler
+binds to the process's standard output, and `write(text)`, which feeds `text` to it and so causes
+`AffectWorld`. Every import shares the module's one evaluation, so a program has one standard
+output. `writeln` calls `write` with a newline appended to its argument ([10. Sinks](#10-sinks)).
 
 **[Decided]** — `Set`, `Map` and `FullMap` stay compiler builtins, as nominal types with no
 constructors
@@ -6912,7 +7303,8 @@ constructors
 **[Planned]** — the rules of this section.
 
 A trailing value expression is an error in every module, since what a module does is its sinks. A
-script-shaped root therefore needs an output sink, which [10. Sinks](#10-sinks) does not yet define.
+script-shaped root therefore writes its result with a sink such as `std::io::stdout::writeln`
+([10. Sinks](#10-sinks)).
 
 ### 9.18 Reloading a program of modules
 
@@ -6937,7 +7329,7 @@ its state across ([8.8 `@LoadFrom`](#88-loadfrom)):
   ```
 
 - **A module that becomes shareable is imported.** A version that removes the last of what made a
-  module a run, such as its last transactional variable, must import it where the version before
+  module a run, such as its last root cell, must import it where the version before
   ran it, since running a shareable module is an error
   ([Shareable modules](#shareable-modules)). Each run that change drops is a removed run: one that
   held state is marked `@Discard`, as above.
@@ -7081,10 +7473,29 @@ is discarded.
 
 Sinks may observe the indices of collections passed to them if needed.
 
-A sink is any operation that hands data out of the program, and each causes `AffectWorld`
-([Output outside the program](#output-outside-the-program)). Binding a feed to a sink is one.
+A sink is any operation that hands data out of the program
+([Output outside the program](#output-outside-the-program)). A feed a sink binds is one, and each
+contribution to it causes `AffectWorld`.
 **[Decided]** — so is calling a sink function that takes a collection and writes it out: feeds are
 one way to build the collection, not the only one.
+
+`import std::io::stdout` binds `stdout`. `stdout::write(text)` writes a `String` verbatim.
+`stdout::writeln(line)` writes a `String` followed by a newline in the same row. Both return
+unit and cause `AffectWorld`. Each call is one row, and stdout writes each row's complete UTF-8
+string as the runtime delivers it. Rows from separate calls are unordered, even when the calls are
+statements in sequence at a module's top level: only a dependency orders two statements
+([8.5 Ordering and concurrency](#85-ordering-and-concurrency)). The two rows below may print in
+either order, so a line is built in one `String` and written by one call:
+
+```python
+import std::io::stdout
+
+stdout::writeln("first")
+stdout::writeln("second")
+
+name = "world"
+stdout::writeln("Hello, " + name + "!")
+```
 
 ## 11. Errors and recovery
 
@@ -7195,22 +7606,16 @@ with parser-level support that lowering rejects:
 - **Recursion** — self-reference in `def` is not yet wired through;
   self-referential *value* bindings get the explicit `rec` form
   (**[Decided]**, §4.3).
-- **Imports / multiple files** — modules, imports, runs, and parameters
-  are specified in [9. Modules](#9-modules).
-- **Classes / `try`** — not in the language. `with` **is** a keyword
+- **Classes** — not in the language; a `type` declares a nominal type
+  ([6.8 Nominal types and methods](#68-nominal-types-and-methods)). `with` **is** a keyword
   (§1.6), but only for transaction blocks `with begin():` (§8.2); it does
   not carry Python's general context-manager meaning.
 - **Float arithmetic** — no `f64` type at the surface.
 - **String operations** beyond `+` concatenation and the functions of
   [7.7 Strings](#77-strings): subscripting a string, splitting, joining and formatting.
-- **Surface refinement type syntax** — refinement types (§6) are
-  inferred today only via built-ins like `groupby`; the decided
-  surface form is `{T where p(_)}` (**[Decided]**, §6.4), not yet in
-  the grammar. `where` is already **lexed** and reserved (§1.6); what is
-  missing is the brace-form production and `_` in term position inside the
-  predicate. Function contracts are written either as those annotations or as
-  `assert`s lifted to refinements (**[Decided]**, §6) — `assert` is likewise not
-  yet a statement.
+- **`assert` contracts** — a function contract is written as refinement annotations
+  ([6.4 Refinement syntax](#64-refinement-syntax), implemented) or as `assert`s lifted to
+  refinements (**[Decided]**, §6). `assert` is not a statement yet.
 - **Pattern matching** beyond a `match` arm's single tag — `match` / `case`
   tag dispatch over a variant is implemented (§4.10), in both the indented and
   the one-line form, but patterns are shallow: no nesting, no literal patterns,
@@ -7219,31 +7624,26 @@ with parser-level support that lowering rejects:
   patterns in assignment targets and binders (a `match` arm's tag or constructor pattern is §4.10),
   a pattern in a constructor pattern's parameter, and per-component annotations with `:` binding
   tighter than `,` (**[Decided]**, §4.3.1).
-- **Unit values do not run** — the type surface is settled (`{}` for the type,
-  `()` for the value, §6.6) and both typecheck, but a unit-valued program
-  output cannot be materialized by the interpreter: it has no column
-  representation, so `x = ()` compiles and then fails at runtime. This is a
-  runtime gap, not a surface one.
 - **The term-level delimiter migration** — record values are `(f=1, …)`, and `{…}` no longer
   denotes a term-level value (it is record-type / tuple-type / unit syntax,
   [2.4 Atoms](#24-atoms)). The entry list `[k: v, …]` parses, and `map([…])` is the only reading
   of it as a `Map` (**[Decided]**, [3.11 List, tuple, record literals](#311-list-tuple-record-literals)).
 - **Entry comprehensions** — `[k: v for …]` is a comprehension of pairs, and reading one as a
   `Map` is `map([k: v for …])` ([3.12 Comprehensions](#312-comprehensions)).
-- **Nominal types** — a recursive `type` declaration, `@RenamedFrom` on a type, and carrying a
-  value of a nominal type over a reload are **[Decided]** and unimplemented
-  ([6.8 Nominal types and methods [Decided]](#68-nominal-types-and-methods-decided)).
+- **Nominal types** — a recursive `type` declaration, `@RenamedFrom` on a type or a constructor,
+  and carrying a value of a nominal type over a reload are **[Decided]** and unimplemented
+  ([6.8 Nominal types and methods](#68-nominal-types-and-methods)).
 - **The target syntax at large** — the mutation and transaction **core is implemented** (`:=`,
-  `with begin():`, `Mut(…, Txn)` mutable variables, feeds — §8), now spelled in the canonical target
-  syntax: parenthesised type application (`Mut(V, Txn)`, `List(T)`) and capitalized primitive names
+  `with begin():`, `Cell(V)` declarations and feeds, §8). Type applications use parentheses
+  (`Cell(V)`, `List(T)`). Primitive types use capitalized names
   (`Int`, `Bool`, `String`), with record types `{name: T, …}` and tuple types `{T, U}` writable in
   annotation position (§6.1), and variants writable in all three positions — type, term and pattern
   (§6.5, §3.15, §4.10). The remaining **Direction** notes are unimplemented: `rec` bindings (§4.3),
-  destructuring patterns ([4.3.1 Destructuring patterns](#431-destructuring-patterns)), membership
-  `in` ([3.4 Comparisons](#34-comparisons)), refinements
-  ([6.4 Refinement syntax](#64-refinement-syntax)), the `Feed(_)` forward-declaration surface (§3.7,
-  §6.2), and transactions-as-contextual-parameters (§8.7). The north-star programs pin the target;
-  the sequencing is tracked
+  record and variant patterns ([4.3.1 Destructuring patterns](#431-destructuring-patterns)),
+  membership `in` ([3.4 Comparisons](#34-comparisons)), and naming a transaction,
+  `with txn = begin():`
+  ([8.7 Transactions as contextual parameters](#87-transactions-as-contextual-parameters)). The
+  north-star programs pin the target.
 
 When each lands, this spec will be updated alongside the lowering and
 the demo programs.

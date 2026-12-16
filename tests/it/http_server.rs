@@ -661,7 +661,7 @@ fn a_reply_after_a_writing_transaction_answers_the_request() {
         run std::http::serve(port="{port}", method="POST", path="/hit") as http_resps
         http_resps_replies: Feed(http_api::Response)
         reqs = [request.body() for request in http_resps::requests]
-        hits: Mut(Int, Txn) := 0
+        hits: Cell(Int) := 0
         for req in reqs:
             with begin():
                 hits := hits + 1
@@ -685,7 +685,7 @@ fn a_reply_inside_a_writing_transaction_answers_the_request() {
         run std::http::serve(port="{port}", method="POST", path="/hit") as http_resps
         http_resps_replies: Feed(http_api::Response)
         reqs = [request.body() for request in http_resps::requests]
-        hits: Mut(Int, Txn) := 0
+        hits: Cell(Int) := 0
         for req in reqs:
             with begin():
                 hits := hits + 1
@@ -708,7 +708,7 @@ fn a_reply_inside_a_writing_transaction_answers_each_request_with_its_own_value(
         run std::http::serve(port="{port}", method="POST", path="/hit") as server
         reqs = [request.body() for request in server::requests]
         resps: Feed(http_api::Response)
-        seen: Mut(String, Txn) := ""
+        seen: Cell(String) := ""
         for req in reqs:
             with begin():
                 seen := seen + req
@@ -1029,8 +1029,9 @@ fn an_oversized_http_body_is_rejected_before_the_upload_finishes(
     run std::http::serve(port="{PORT}", method="POST", path="/typed") as server
 "#}, "no feed or define")]
 #[case::conditional_connection(indoc! {r#"
+    import std::io::stdin
     import std::http
-    enabled = sum([1 for line in stdin()]) > 0
+    enabled = sum([1 for line in stdin::lines()]) > 0
     run std::http::serve(port="{PORT}", method="POST", path="/typed") as server
     if enabled:
         server::respond([http::ok_text(r.body()) for r in server::requests])
@@ -1158,7 +1159,7 @@ fn a_response_waits_for_its_complete_header_list() {
     control
         .write()
         .unwrap()
-        .add_data(&[(Value::UInt(0), Value::Int(7))]);
+        .add_data(&[(Value::UInt(0), Value::int(7))]);
     control
         .write()
         .unwrap()

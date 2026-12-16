@@ -139,10 +139,10 @@ Every name is a placeholder ([Open questions](#open-questions)).
 | `read_or(k, d)` | `{Ref(Option(T), Config), T} => T` | `read(k)`'s value, or `d` when it is `none` |
 | `Secret(T)` | nominal builtin, covariant in `T` | Holds a value that only `reveal` unwraps |
 | `secret(v)` | `@Builtin`, `T => Secret(T)` | Wraps `v` as a `Secret` |
-| `s.flat_map(f)` | `@Builtin`, `{Secret(T), (T => Secret(U) requires Context except ReadTxn(*))} => Secret(U)` | Applies `f` to the value `s` holds |
+| `s.flat_map(f)` | `@Builtin`, `{Secret(T), (T => Secret(U) requires Context except ReadCell(*))} => Secret(U)` | Applies `f` to the value `s` holds |
 | `reveal(s)` | `@Builtin`, `Secret(T) => T` | The value `s` holds |
-| `s.map(f)` | `{Secret(T), (T => U requires Context except ReadTxn(*))} => Secret(U)` | `s.flat_map(\x -> secret(f(x)))` |
-| `s.map2(t, f)` | `{Secret(T), Secret(U), ({T, U} => V requires Context except ReadTxn(*))} => Secret(V)` | `s.flat_map(\x -> t.map(\y -> f(x, y)))` |
+| `s.map(f)` | `{Secret(T), (T => U requires Context except ReadCell(*))} => Secret(U)` | `s.flat_map(\x -> secret(f(x)))` |
+| `s.map2(t, f)` | `{Secret(T), Secret(U), ({T, U} => V requires Context except ReadCell(*))} => Secret(V)` | `s.flat_map(\x -> t.map(\y -> f(x, y)))` |
 | `sequence(xs)` | `List(Secret(T)) => Secret(List(T))` | A fold of `xs` over `map2` |
 | `secret_eq(s, guess)` | `{Secret(T), T} => Bool requires Equatable(T, T)` | `reveal(s.map(\v -> constant_time_eq(v, guess)))` |
 | `hmac_verify(key, msg, sig)` | `{Secret(String), String, String} => Bool` | `reveal(key.map(\k -> constant_time_eq(hmac_sha256(k, msg), sig)))` |
@@ -294,11 +294,11 @@ this, and none of them is particular to secrets:
   `Secret`. `map`, `map2` and `sequence` call their functions inside a function they pass to
   `flat_map`, and their written parameter types state the same bound.
 - **The function a combinator applies reads no cell.** Its requirements are `Context except
-  ReadTxn(*)`, which becomes `Context except ReadCell(*)` under [mutability-model.md, "Footprints
-  and elision"](../src/ccl/design/mutability-model.md#footprints-and-elision). A transaction's
-  footprint names each place it reads, per path. A read of `limits[k]` inside `key.map(\k ->
-  limits[k])` would put the key into the footprint, `limits["sk_live_…"]`, and no redaction covers
-  footprints. A program reads a cell before the combinator and captures the value.
+  ReadCell(*)`. A transaction's footprint names each place it reads, per path ([mutability-model.md,
+  "Footprints and elision"](../src/ccl/design/mutability-model.md#footprints-and-elision)). A read
+  of `limits[k]` inside `key.map(\k -> limits[k])` would put the key into the footprint,
+  `limits["sk_live_…"]`, and no redaction covers footprints. A program reads a cell before the
+  combinator and captures the value.
 - **`Secret` has no `Equatable` or `Orderable` instance.** `==` on a `Secret`, and a `Secret` as the
   key of a `Set`, a `Map` or a `groupby`, are type errors ([chl-spec.md, "Equality and
   order"](chl-spec.md#equality-and-order)).
@@ -565,7 +565,7 @@ expired key, is the application's to detect.
   …))`, `x` and `y` are plain values, as `unwrap(a)` and `unwrap(b)` are. It removes the nesting and
   nothing else. The unwrapping function exists only as `f`'s argument. `f` causes nothing, so it
   cannot store the function, and the function leaves `f` only inside the `Secret` that `using`
-  returns. `using`'s type is `((forall (T) Secret(T) => T) => U requires Context except ReadTxn(*))
+  returns. `using`'s type is `((forall (T) Secret(T) => T) => U requires Context except ReadCell(*))
   => Secret(U)`: its argument is a function that takes a polymorphic argument, which is **[Open]**
   and an error ([chl-spec.md, "Polymorphic type
   annotations"](chl-spec.md#polymorphic-type-annotations)). `using` waits on that rule.

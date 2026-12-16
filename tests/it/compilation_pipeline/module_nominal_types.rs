@@ -49,9 +49,9 @@ const SHOP: &str = indoc! {"
         self.extract()
 "};
 
-/// [`SHOP`] with a transactional variable, so it is run and not imported.
+/// [`SHOP`] with a root cell, so it is run and not imported.
 fn store() -> String {
-    format!("{SHOP}\nvisits: Mut(Int, Txn) := 0\n")
+    format!("{SHOP}\nvisits: Cell(Int) := 0\n")
 }
 
 /// A module with a public type, its public method, and a private one.
@@ -63,9 +63,9 @@ const SHOP_PRICE: &str = indoc! {"
         1
 "};
 
-/// [`SHOP_PRICE`] with a transactional variable, so it is run and not imported.
+/// [`SHOP_PRICE`] with a root cell, so it is run and not imported.
 const STATEFUL_SHOP_PRICE: &str = indoc! {"
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
     pub type Price = Int
     pub def Price::doubled(self) => Int:
         self.extract() * 2
@@ -85,7 +85,7 @@ const STATEFUL_SHOP_PRICE: &str = indoc! {"
         run shop as s
         s::p
     "},
-    "visits: Mut(Int, Txn) := 0\n"
+    "visits: Cell(Int) := 0\n"
 )]
 #[timeout(Duration::from_secs(10))]
 fn a_module_uses_the_types_it_declares(#[case] root: &str, #[case] state: &str) {
@@ -106,7 +106,7 @@ fn a_module_uses_the_types_it_declares(#[case] root: &str, #[case] state: &str) 
         "};
     check_program_scalar(
         &program(root, &[("shop", &format!("{shop}{state}"))]),
-        Value::Int(18),
+        Value::int(18),
     );
 }
 
@@ -156,7 +156,7 @@ fn another_module_names_a_public_type(#[case] root: &str, #[case] expected: i64)
     let store = store();
     check_program_scalar(
         &program(root, &[("shop", SHOP), ("store", &store)]),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -192,8 +192,34 @@ fn a_public_associated_function_is_called_through_its_module(
     let store = store();
     check_program_scalar(
         &program(root, &[("shop", SHOP), ("store", &store)]),
-        Value::Int(expected),
+        Value::int(expected),
     );
+}
+
+#[rstest]
+#[case::imported(indoc! {r#"
+    import shop
+    c: Mut(shop::Counter) := shop::Counter::new(1)
+    &c.inc(2)
+    c.extract()
+"#}, "")]
+#[case::run(indoc! {r#"
+    run shop as s
+    c: Mut(s::Counter) := s::Counter::new(1)
+    &c.inc(2)
+    c.extract()
+"#}, "visits: Cell(Int) := 0
+")]
+fn borrowed_methods_through_a_module(#[case] root: &str, #[case] state: &str) {
+    let shop = format!(
+        "{}{state}",
+        indoc! {r#"
+        pub type Counter = Int
+        pub def Counter::inc(self: Mut(Counter), n: Int):
+            self := Counter::new(self.extract() + n)
+    "#}
+    );
+    check_program_scalar(&program(root, &[("shop", &shop)]), Value::int(3));
 }
 
 /// A `use` name names another module's type, its constructors and its methods, under the
@@ -230,7 +256,7 @@ fn a_use_name_names_another_modules_type(#[case] root: &str, #[case] expected: i
     let store = store();
     check_program_scalar(
         &program(root, &[("shop", SHOP), ("store", &store)]),
-        Value::Int(expected),
+        Value::int(expected),
     );
 }
 
@@ -273,7 +299,7 @@ fn a_method_call_reaches_a_type_through_another_module(
 ) {
     check_program_scalar(
         &program(root, &[("mid", &holder(reach, qualifier)), ("lib", lib)]),
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -301,10 +327,10 @@ fn a_method_call_through_another_module_takes_the_values_instance(
     #[case] root: &str,
     #[case] mid: &str,
 ) {
-    // `lib` declares a transactional variable, so it is run.
+    // `lib` declares a root cell, so it is run.
     let lib = indoc! {"
         param T
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
         pub type Box = Int
         pub def Box::wrap(self, x: T) => T:
             x
@@ -314,7 +340,7 @@ fn a_method_call_through_another_module_takes_the_values_instance(
             &format!("{root}m::p.wrap(5)\n"),
             &[("mid", mid), ("lib", lib)],
         ),
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -336,7 +362,7 @@ fn a_method_call_above_a_run_takes_a_copy_in_scope() {
                 ("lib", STATEFUL_SHOP_PRICE),
             ],
         ),
-        Value::Int(6),
+        Value::int(6),
     );
 }
 
@@ -371,7 +397,7 @@ fn an_abstract_type_s_values_are_reached_through_its_functions() {
             "},
             &[("shop", SHOP)],
         ),
-        Value::Int(8),
+        Value::int(8),
     );
 }
 
@@ -499,7 +525,7 @@ fn a_record_payload_is_built_with_qualified_keyword_arguments() {
             "},
             &[("shop", SHOP)],
         ),
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -537,7 +563,7 @@ const ORDERS: &str = indoc! {"
 )]
 #[timeout(Duration::from_secs(10))]
 fn imports_given_one_argument_share_a_type(#[case] root: &str, #[case] expected: i64) {
-    check_program_scalar(&program(root, &[("orders", ORDERS)]), Value::Int(expected));
+    check_program_scalar(&program(root, &[("orders", ORDERS)]), Value::int(expected));
 }
 
 #[rstest]
@@ -626,9 +652,54 @@ fn a_method_call_takes_its_receivers_copy() {
     );
 }
 
-/// A module with a transactional variable, so it is run and not imported.
+/// An associated function that lends module state with `&` reaches it, as one that reads or
+/// writes it does.
+#[rstest]
+#[case::state(
+    indoc! {"
+        stock := 0
+        def bump(c: Mut(Int)):
+            c += 1
+        pub type Price = Int
+        pub def Price::get(self) => Int:
+            bump(&stock)
+            1
+    "},
+    indoc! {"
+        run shop as s
+        s::Price::new(5).get()
+    "},
+    "reads `stock`, a mutable variable of its module;"
+)]
+#[case::feed(
+    indoc! {"
+        events: Feed(_)
+        def emit(out: Feed(Int)):
+            out << 1
+        pub type Price = Int
+        pub def Price::log(self) => Int:
+            emit(&events)
+            1
+    "},
+    indoc! {"
+        run shop as s
+        s::Price::new(5).log()
+    "},
+    "reads `events`, a feed of its module;"
+)]
+#[timeout(Duration::from_secs(10))]
+fn an_associated_function_reaches_what_it_borrows(
+    #[case] shop: &str,
+    #[case] root: &str,
+    #[case] needle: &str,
+) {
+    let errors = compile_errors(&program(root, &[("shop", shop)]));
+    assert!(errors.contains(needle), "{errors}");
+}
+
+/// A module with a root cell, so it is run and not imported.
 const INNER: &str = indoc! {"
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
     pub n = 2
 "};
 
@@ -702,7 +773,7 @@ fn an_associated_function_reaches_nothing_an_import_or_a_run_gives_its_module(
 
 /// A run's module with a public type, so a module runs it and names the type through it.
 const COUNTED: &str = indoc! {"
-    visits: Mut(Int, Txn) := 0
+    visits: Cell(Int) := 0
     pub type Tally = Int
 "};
 
@@ -729,7 +800,7 @@ fn an_associated_function_calls_a_run_s_type(#[case] body: &str) {
                 "#},
             &[("shop", &shop), ("counted", COUNTED)],
         ),
-        Value::Int(5),
+        Value::int(5),
     );
 }
 
@@ -761,7 +832,7 @@ fn a_run_s_type_joins_the_identity_of_a_type_calling_it() {
     "};
     check_program_scalar(
         &program(root, &[("shop", shop), ("lib", lib)]),
-        Value::Int(12),
+        Value::int(12),
     );
 }
 
@@ -773,11 +844,12 @@ fn a_run_s_type_joins_the_identity_of_a_type_calling_it() {
         1
     "},
     indoc! {"
+        run std::http::serve(port=\"8080\", method=\"GET\", path=\"/input\") as server
         pub type Price = Int
         pub def Price::lines(self) => Int:
-            len(stdin())
+            len(server::requests)
     "},
-    "reads the source `stdin`;"
+    "reads `server::requests`, a member of the run `server`;"
 )]
 #[case::module_parameter(
     indoc! {"
@@ -840,7 +912,7 @@ fn an_associated_function_reads_its_modules_constants() {
                 "},
             )],
         ),
-        Value::Int(16),
+        Value::int(16),
     );
 }
 
@@ -870,7 +942,7 @@ fn a_run_below_an_impl_block_is_created() {
                 ("inner", INNER),
             ],
         ),
-        Value::Int(4),
+        Value::int(4),
     );
 }
 
@@ -901,7 +973,7 @@ fn a_nominal_type_fills_a_module_types_type_member() {
     "};
     check_program_scalar(
         &program(root, &[("stripe", STRIPE), ("checkout", CHECKOUT)]),
-        Value::Int(3),
+        Value::int(3),
     );
 }
 
@@ -947,7 +1019,7 @@ const RECEIPT_WITH_TYPE_ARGUMENTS: &str = indoc! {"
             Receipt::new(x)
         pub def amount(r: Receipt(Int)) => Int:
             r.extract()
-        visits: Mut(Int, Txn) := 0
+        visits: Cell(Int) := 0
     "},
     indoc! {"
         run stripe as st
