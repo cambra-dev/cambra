@@ -3149,14 +3149,15 @@ impl TypedExpr {
 
     /// Invoke `f` on each [`TypedBinding`] this node introduces directly, which
     /// [`walk_children_mut`](Self::walk_children_mut) does not visit: each `Comprehension`
-    /// generator target and `Lambda` parameter, the `Let`, `MutDecl` or `For` binding, each `LetRec`
-    /// or `DefGroup` group binder, each `Case` pattern binder, each `Try` handler binder, and each
-    /// `Transact` writer's fed-back binder. Does not recurse into child expressions.
+    /// generator target and `Lambda` parameter, the `Let`, `MutDecl` or `For` binding, each
+    /// `LetRec` or `DefGroup` group binder, each `Case` pattern binder, each `Try` handler binder,
+    /// and each `Transact` writer's fed-back binder. Does not recurse into child expressions.
     ///
     /// Passes that must reach every binder's slot enumerate them here. The match has no wildcard
-    /// arm, like [`crate::ccl::scope::for_each_scoped_item`], so a new binding form must be listed
-    /// before it compiles. `crate::ccl::scope`'s `declared_binders_match_walk_bound_names` test
-    /// checks this set against the scoped walk.
+    /// arm, like [`crate::ccl::scope::for_each_scoped_item`], so a new variant does not compile
+    /// until it is listed, either under the binders it declares or with the nodes that declare
+    /// none. `crate::ccl::scope`'s `declared_binders_match_walk_bound_names` test checks
+    /// `walk_bound_names`, which is built on this walk, against the scoped walk.
     ///
     /// [`walk_binders_mut`](Self::walk_binders_mut) is the mutable analog with the same arms.
     pub fn walk_binders<'a>(&'a self, mut f: impl FnMut(&'a TypedBinding)) {
