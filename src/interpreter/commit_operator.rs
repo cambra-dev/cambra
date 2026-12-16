@@ -375,7 +375,84 @@ pub enum CommitOutcome {
 #[derive(Default)]
 struct DirtyStore {
     positions: std::collections::HashSet<Position>,
-    seed: bool,
+}
+
+/// A transaction map owns one binding per input. The ordered vector exists only
+/// when a reader asks for a complete value. Induction keeps its original seed.
+enum CellValue {
+    Whole(Value),
+    Map(HashMap<Value, Value>),
+}
+
+impl CellValue {
+    fn transaction(value: Value) -> Self {
+        match value {
+            Value::Function(rows) => {
+                let count = rows.len();
+                let map: HashMap<_, _> = rows.into_iter().map(|b| (b.input, b.output)).collect();
+                assert_eq!(
+                    map.len(),
+                    count,
+                    "a transaction map has one binding per input"
+                );
+                Self::Map(map)
+            }
+            value => Self::Whole(value),
+        }
+    }
+
+    fn binding(&self, key: &Value) -> Option<&Value> {
+        match self {
+            Self::Map(map) => map.get(key),
+            Self::Whole(_) => None,
+        }
+    }
+
+    fn value(&self) -> Value {
+        match self {
+            Self::Whole(value) => value.clone(),
+            Self::Map(map) => Value::Function(
+                map.iter()
+                    .map(|(input, output)| crate::interpreter::FuncBinding {
+                        input: input.clone(),
+                        output: output.clone(),
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    fn materialize(&self) -> Value {
+        match self {
+            Self::Whole(v) => v.clone(),
+            Self::Map(_) => ordered_map(self.value()),
+        }
+    }
+}
+
+/// Binding vectors compare and hash in sequence. Both live and reclaimed
+/// versions use a deterministic order, including when keys lack a CHL order.
+fn ordered_map(mut value: Value) -> Value {
+    if let Value::Function(rows) = &mut value {
+        if rows.iter().all(|b| matches!(b.input, Value::UInt(_))) {
+            rows.sort_unstable_by_key(|b| match b.input {
+                Value::UInt(k) => k,
+                _ => unreachable!(),
+            });
+        } else {
+            rows.sort_by_cached_key(|b| checkpoint::parts::path(vec![b.input.clone()]));
+        }
+    }
+    value
+}
+
+/// Only transaction stores maintain a moving base. Induction rows pay no allocation
+/// for the last write ticks or the set of cells changed since capture.
+#[derive(Default)]
+struct BaseWrites {
+    edits: HashMap<Value, std::collections::HashSet<Value>>,
+    ticks: HashMap<Value, Position>,
+    dirty: std::collections::HashSet<Value>,
 }
 
 /// The pure serialization engine: no tiles, directly unit-testable.
@@ -386,14 +463,15 @@ struct DirtyStore {
 pub struct CommitEngine {
     // Track mutations only after the first durable capture.
     dirty: Option<Box<DirtyStore>>,
-    /// The store's value before any change: every key's initial value. Held beside
-    /// the changelog rather than at a position of it, because a position-keyed
-    /// changelog has no position below its first — see [`Tile::Store`]'s `seed`.
-    /// Each transaction cell becomes available when its initializer completes.
-    seed: HashMap<Value, Value>,
+    /// Each fold starts from this value. An induction row keeps its initializer.
+    /// A transaction cell advances through the ticks all readers have released.
+    base: HashMap<Value, CellValue>,
+    /// Only transaction stores validate proposals. A reclaimed write still invalidates
+    /// a whole-cell read at an earlier snapshot, even if the value has changed back.
+    base_writes: Option<Box<BaseWrites>>,
     /// Per key, the changelog records each replacement or entry edit at its position.
     /// A position a key's changelog omits is decided-absent for that key, its value holding
-    /// from the key's latest earlier change or from [`seed`](Self::seed). A key absent here
+    /// from the key's latest earlier change or from [`base`](Self::base). A key absent here
     /// has never been written, or has had its changelog reclaimed.
     ///
     /// Held per key because every question asked of it is about one key — a fold, a
@@ -423,12 +501,33 @@ pub struct CommitEngine {
 }
 
 impl CommitEngine {
-    /// The values this engine holds: each key's seed, every change it keeps, and the
+    /// The values this engine holds: each key's base, every change it keeps, and the
     /// positions it decided.
     pub fn held_values(&self) -> usize {
-        self.seed.len()
+        self.base.len()
             + self.changes.values().map(BTreeMap::len).sum::<usize>()
             + self.decided_positions.len()
+    }
+
+    fn install_seed(&mut self, key: Value, value: Value) {
+        let cell = CellValue::transaction(value);
+        if self.dirty.is_some() {
+            let writes = self
+                .base_writes
+                .as_mut()
+                .expect("a transaction store tracks initialized bases");
+            writes.dirty.insert(key.clone());
+            if let CellValue::Map(map) = &cell {
+                writes
+                    .edits
+                    .insert(key.clone(), map.keys().cloned().collect());
+            }
+        }
+        let prior = self.base.insert(key, cell);
+        assert!(
+            prior.is_none(),
+            "each transaction cell installs its seed once"
+        );
     }
 
     /// Create a **transactional** engine holding `init` before any commit.
@@ -439,7 +538,11 @@ impl CommitEngine {
     pub fn new(init: HashMap<Value, Value>) -> Self {
         Self {
             dirty: None,
-            seed: init,
+            base: init
+                .into_iter()
+                .map(|(k, v)| (k, CellValue::transaction(v)))
+                .collect(),
+            base_writes: Some(Box::default()),
             changes: HashMap::new(),
             decided: Some(commit_clock_start()),
             decided_positions: vec![commit_clock_start()],
@@ -458,11 +561,15 @@ impl CommitEngine {
     pub fn seeded_at(resumed_after: Option<Position>, init: HashMap<Value, Value>) -> Self {
         Self {
             decided: resumed_after,
+            base: init
+                .into_iter()
+                .map(|(k, v)| (k, CellValue::Whole(v)))
+                .collect(),
             // The predecessor's positions are decided but this store holds no record of
             // them, so they are not its domain: a reader is offered what this store ran,
             // and the positions it inherited are ones its consumers have already taken.
             decided_positions: Vec::new(),
-            ..Self::new(init)
+            ..Self::unopened()
         }
     }
 
@@ -474,7 +581,8 @@ impl CommitEngine {
     pub fn unopened() -> Self {
         Self {
             dirty: None,
-            seed: HashMap::new(),
+            base: HashMap::new(),
+            base_writes: None,
             changes: HashMap::new(),
             decided: None,
             decided_positions: Vec::new(),
@@ -548,6 +656,7 @@ impl CommitEngine {
             .get(key)
             .and_then(|log| log.last_key_value())
             .map(|(position, _)| position)
+            .or_else(|| self.base_writes.as_ref()?.ticks.get(key))
     }
 
     /// The invariants no type holds: the domain ascends, it lies within the frontier, and
@@ -693,7 +802,7 @@ impl CommitEngine {
                         .get(key)
                         .into_iter()
                         .flat_map(|log| log.values().rev()),
-                    self.seed.get(key),
+                    self.base.get(key).and_then(|cell| cell.binding(entry)),
                     entry,
                 );
                 if expected != &latest {
@@ -732,27 +841,23 @@ impl CommitEngine {
                 .rev()
                 .map(|(_, change)| Cow::Borrowed(change))
         });
-        Change::fold(changes, || self.seed.get(key).cloned())
+        let value = Change::fold(changes, || self.base.get(key).map(CellValue::value))?;
+        Some(if self.base_writes.is_some() {
+            ordered_map(value)
+        } else {
+            value
+        })
     }
 
-    /// Read-side commit-log GC: reclaim the committed versions at positions `≤ through`,
-    /// keeping each key's **carry source** where a position can still fold back to it.
-    ///
-    /// When a live fold needs data from the prefix, its last change becomes a full
-    /// replacement holding the value at that position. Later entry edits use it as
-    /// their base. A replacement at the earliest live position supersedes the prefix.
-    /// At most one entry per key survives from the released positions.
-    ///
-    /// The decided domain loses the released positions and the frontier stays: see
-    /// `src/interpreter/design-operators.md`, "Reclaiming the changelog". Soundness rests
-    /// on the caller passing only a region every consumer has released (the `FanOut`'s
-    /// meet), so nothing dropped here is read again.
+    /// Reclaims a prefix released by every reader. Transaction stores fold the prefix
+    /// into each changed cell's base. Induction stores retain a replacement at the last
+    /// write that can supply a live position or the frontier.
     pub fn gc_released_prefix(&mut self, through: &Position) {
         #[cfg(debug_assertions)]
         let (keys, live) = (
             self.changes
                 .keys()
-                .chain(self.seed.keys())
+                .chain(self.base.keys())
                 .cloned()
                 .collect::<Vec<_>>(),
             self.decided_positions
@@ -784,6 +889,71 @@ impl CommitEngine {
         }
         self.decided_positions.retain(|p| p > through);
         for (key, log) in &mut self.changes {
+            if let Some(base_writes) = &mut self.base_writes {
+                let mut prefix = log.range(..=through).rev().peekable();
+                let Some((tick, _)) = prefix.peek() else {
+                    continue;
+                };
+                base_writes.ticks.insert(key.clone(), (*tick).clone());
+                let mut cell = self.base.remove(key);
+                let mut touched = self
+                    .dirty
+                    .as_ref()
+                    .map(|_| base_writes.edits.entry(key.clone()).or_default());
+                for (_, change) in log.range(..=through) {
+                    match change {
+                        Change::Entries(edits) => {
+                            let Some(CellValue::Map(map)) = &mut cell else {
+                                panic!("an entry edit has a map base")
+                            };
+                            for (input, edit) in edits {
+                                if let Some(keys) = touched.as_deref_mut() {
+                                    keys.insert(input.clone());
+                                }
+                                let old = map.remove(input);
+                                if !matches!(edit, Change::Remove) {
+                                    map.insert(
+                                        input.clone(),
+                                        edit.clone()
+                                            .apply(old)
+                                            .expect("a committed edit applies to its binding"),
+                                    );
+                                }
+                            }
+                        }
+                        Change::Replace(value) => {
+                            let next = CellValue::transaction(value.clone());
+                            if let Some(keys) = touched.as_deref_mut() {
+                                if let Some(CellValue::Map(old)) = &cell {
+                                    keys.extend(old.keys().cloned());
+                                }
+                                if let CellValue::Map(new) = &next {
+                                    keys.extend(new.keys().cloned());
+                                }
+                            }
+                            cell = Some(next);
+                        }
+                        other => {
+                            let old = cell.take().map(|c| c.value());
+                            cell = Some(CellValue::Whole(
+                                other
+                                    .clone()
+                                    .apply(old)
+                                    .expect("a committed field edit applies to its base"),
+                            ));
+                        }
+                    }
+                }
+                self.base.insert(
+                    key.clone(),
+                    cell.expect("a committed prefix supplies a value"),
+                );
+                if self.dirty.is_some() {
+                    base_writes.dirty.insert(key.clone());
+                }
+                log.retain(|p, _| p > through);
+                continue;
+            }
             let reachable = match log.range((Excluded(through), Unbounded)).next() {
                 Some((next, Change::Replace(_))) => {
                     earliest_live.as_ref().is_some_and(|live| live < next)
@@ -796,7 +966,7 @@ impl CommitEngine {
                     let position = prefix.peek()?.0.clone();
                     let value =
                         Change::fold(prefix.map(|(_, change)| Cow::Borrowed(change)), || {
-                            self.seed.get(key).cloned()
+                            self.base.get(key).map(CellValue::materialize)
                         })
                         .expect("a committed change has a value");
                     Some((position, Change::Replace(value)))
@@ -1035,7 +1205,7 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
     debug_assert!(
         engines
             .iter()
-            .flat_map(|(_, e)| e.changes.keys().chain(e.seed.keys()))
+            .flat_map(|(_, e)| e.changes.keys().chain(e.base.keys()))
             .all(|key| { store_key_name(key).is_some_and(|name| logs.contains_key(&name)) }),
         "a write or seed names a key outside the store's declared key space, so \
          rendering would drop it: declared {:?}",
@@ -1081,7 +1251,7 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
             // column carries no keys of its own to disagree with.
             let seeds: Vec<Value> = engines
                 .iter()
-                .filter_map(|(_, engine)| engine.seed.get(&runtime).cloned())
+                .filter_map(|(_, engine)| engine.base.get(&runtime).map(CellValue::materialize))
                 .collect();
             assert!(
                 seeds.is_empty() || seeds.len() == engines.len(),
@@ -1110,6 +1280,17 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
     Tile::Store {
         state: Box::new(Tile::record(state)),
         seed: Box::new(Tile::record(seed_fields)),
+        base_tick: engines
+            .first()
+            .and_then(|(_, e)| e.base_writes.as_ref())
+            .map(|writes| {
+                writes
+                    .ticks
+                    .values()
+                    .max()
+                    .cloned()
+                    .unwrap_or_else(commit_clock_start)
+            }),
         decided: Box::new(decided_positions_tile(&decided, &domain, decided_through)),
         frontier: Box::new(store_frontier_rows(
             engines
@@ -1609,6 +1790,7 @@ impl Checkpointed for CommitProducer {
                                 .map(|tap| (writer, tap.progress.staged()))
                         })
                         .collect(),
+                    base_count: state.engine.base.len(),
                     engine: changes.engine(&[], &mut state.engine),
 
                     #[cfg(debug_assertions)]
@@ -1620,7 +1802,7 @@ impl Checkpointed for CommitProducer {
         }))
     }
 
-    /// Publish the recovered store through its cyclic fan-out with exactly the saved seeds.
+    /// Publish the recovered store through its cyclic fan-out with its saved bases and live changes.
     fn restore(&self, state: &[u8], guards: &[TileGuard]) {
         self.restore_parts(state, Vec::new(), guards)
             .expect("a store restores all its keyed state");
@@ -1634,6 +1816,9 @@ impl Checkpointed for CommitProducer {
         let saved = checkpoint::try_decode::<CommitCheckpoint>(&self.name(), state)?;
         let mut restored = store_parts::Restored::read(parts, self.taps.len())?;
         let engine = restored.transaction(saved.engine)?;
+        if engine.base.len() != saved.base_count {
+            return Err("transaction base count disagrees with the checkpoint".into());
+        }
         log::debug!(
             "restored transaction store at commit tick {}",
             engine.watermark()
@@ -1720,9 +1905,9 @@ impl CommitProducer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut changed = state.breaker.snapshot.is_none() && state.unpublished.is_empty();
-        let before = state.engine.seed.len();
+        let before = state.engine.base.len();
         state.install_seeds();
-        changed |= state.engine.seed.len() != before;
+        changed |= state.engine.base.len() != before;
         {
             let TileGuard::Function(FunctionGuard::Domain(keys)) = guard else {
                 unreachable!("the store's input guard names writer indices")
@@ -2117,6 +2302,22 @@ pub(crate) fn current_values_release(store: &Tile, tiling: &Tiling) -> Option<Ti
     })
 }
 
+// An insertion appends to the live binding vector. Return the same order a
+// reader will see once that insertion moves into the transaction base.
+fn rendered_value(tile: &Tile, value: Value) -> Value {
+    if matches!(
+        tile,
+        Tile::Store {
+            base_tick: Some(_),
+            ..
+        }
+    ) {
+        ordered_map(value)
+    } else {
+        value
+    }
+}
+
 /// `key`'s value as of position `t`, folding its changelog through `t` over the seed.
 /// `None` if `tile` is not a store or the key has no value at that position. The
 /// tile-level analog of [`CommitEngine::read_as_of`] (which folds the engine's
@@ -2127,7 +2328,7 @@ pub fn store_value_at(tile: &Tile, t: &Position, key: &Value) -> Option<Value> {
         .rev()
         .skip_while(|i| Position::new(written.index_at(*i)) > *t)
         .map(|i| Cow::Owned(changelog_change(values, i)));
-    Change::fold(changes, || store_seed_value(tile, key))
+    Change::fold(changes, || store_seed_value(tile, key)).map(|v| rendered_value(tile, v))
 }
 
 /// `key`'s value before any change — the store's seed. `None` if `tile` is not a
@@ -2146,7 +2347,7 @@ pub fn store_delta_at(tile: &Tile, t: &Position, key: &Value) -> Option<Value> {
     let (written, values) = changelog(tile, key)?;
     let index = (0..written.len()).find(|i| &written.index_at(*i) == t.value())?;
     match changelog_change(values, index) {
-        Change::Replace(value) => Some(value),
+        Change::Replace(value) => Some(rendered_value(tile, value)),
         _ => store_value_at(tile, t, key),
     }
 }
@@ -2227,7 +2428,8 @@ pub fn fold_changelog_key_ascending(
             }
             idx += 1;
         }
-        out.push(if carry_forward { carry.clone() } else { exact });
+        let value = if carry_forward { carry.clone() } else { exact };
+        out.push(value.map(|v| rendered_value(tile, v)));
     }
     out
 }
@@ -2874,6 +3076,7 @@ struct CommitCheckpoint {
     // The writer can have completed more items than the store has pulled.
     // All reply taps of a writer share the same published positions.
     reply_progress: Vec<(usize, Predicate)>,
+    base_count: usize,
     engine: store_parts::Frontier,
     #[cfg(debug_assertions)]
     reported_closed: std::collections::HashSet<Value>,
@@ -2947,7 +3150,7 @@ impl CommitState {
         for cell in &mut self.seed_producers {
             if cell
                 .iter()
-                .all(|(key, _)| self.engine.seed.contains_key(key))
+                .all(|(key, _)| self.engine.base.contains_key(key))
             {
                 continue;
             }
@@ -2957,11 +3160,8 @@ impl CommitState {
                 .map(|(_, producer)| seed_value(&producer.get(producer.tiling().universal_guard())))
                 .collect::<Option<Vec<_>>>();
             if let Some(values) = values {
-                if let Some(dirty) = &mut self.engine.dirty {
-                    dirty.seed = true;
-                }
                 for ((key, producer), value) in cell.iter_mut().zip(values) {
-                    self.engine.seed.insert(key.clone(), value);
+                    self.engine.install_seed(key.clone(), value);
                     producer.release(producer.tiling().universal_guard());
                 }
             }
@@ -2972,7 +3172,7 @@ impl CommitState {
         self.seed_producers
             .iter()
             .flatten()
-            .all(|(key, _)| self.engine.seed.contains_key(key))
+            .all(|(key, _)| self.engine.base.contains_key(key))
     }
 }
 
@@ -3231,7 +3431,7 @@ impl CommitProducer {
                     .zip(&state.writer_terminal)
                     .all(|(keys, &t)| t || !keys.contains(k));
                 if done
-                    && (state.engine.seed.contains_key(k)
+                    && (state.engine.base.contains_key(k)
                         || self.taps.iter().any(|tap| &tap.key == k))
                     && !closed.contains(k)
                 {
@@ -3277,7 +3477,7 @@ impl CommitProducer {
     /// Record every validation outcome and release its proposal step.
     fn commit_ready(&self, state: &mut CommitState, k: usize, decisions: Vec<ReadyProposal>) {
         debug_assert!(
-            self.ready(k, |key| state.engine.seed.contains_key(key)),
+            self.ready(k, |key| state.engine.base.contains_key(key)),
             "a proposal requires every cell its writer reads or writes to be initialized"
         );
         #[cfg(debug_assertions)]
@@ -9074,10 +9274,11 @@ mod tests {
             ],
         );
         engine.gc_released_prefix(&pos(1));
-        assert!(matches!(
-            engine.changes[&key].get(&pos(1)),
-            Some(Change::Replace(_))
-        ));
+        assert!(!engine.changes[&key].contains_key(&pos(1)));
+        assert_eq!(
+            engine.base[&key].materialize(),
+            int_map(&[(0, 10), (1, 20), (2, 30)])
+        );
         let tile = engine.render_full_store_tile(&tiling);
         assert_eq!(
             store_value_at(&tile, &pos(2), &key),
@@ -9095,7 +9296,7 @@ mod tests {
         let tile = engine.render_full_store_tile(&tiling);
         assert_eq!(
             store_delta_at(&tile, &pos(4), &key),
-            Some(int_map(&[(3, 40), (2, 50)]))
+            Some(ordered_map(int_map(&[(3, 40), (2, 50)])))
         );
         for (index, outcome) in [
             (0, CommitOutcome::Committed { ts: pos(5) }),
@@ -9148,7 +9349,7 @@ mod tests {
             store_value_at(&tile, &pos(6), &key),
             Some(int_map(&[(2, 50)])),
         );
-        // A reclaim folds the removal into the replacement it keeps.
+        // Reclamation removes the binding from the base.
         engine.gc_released_prefix(&pos(6));
         let tile = engine.render_full_store_tile(&tiling);
         assert!(tile.check_from(&tiling));
@@ -10598,10 +10799,6 @@ mod tests {
         assert_eq!(store_current(&tile, &acct("bob")), Some((pos(2), int(20))));
     }
 
-    /// Read-side commit-log GC: `gc_released_prefix(through)` reclaims released
-    /// versions at ticks `≤ through`, keeping the carry source a live position reads.
-    /// This is the engine half of the long-lived-store bound — the same rule for a
-    /// superseded scalar and a merged collection prefix.
     #[test]
     fn gc_released_prefix_keeps_latest_drops_released_history() {
         let mut e = CommitEngine::new(balances(&[("n", 0)]));
@@ -10620,16 +10817,11 @@ mod tests {
                 CommitOutcome::Committed { ts: pos(i as u64) }
             );
         }
-        // Consumers released through tick 2. Tick 3 is above the release and stands, and
-        // it is the only live position's own write, so the whole prefix goes — there is
-        // no live position left that folds back into it.
+        // Tick 2 becomes the base even though the next write replaces it.
         e.gc_released_prefix(&pos(2));
         assert_eq!(e.read_as_of(&pos(3), &acct("n")), Some(int(3)));
-        // The released versions are gone from the changelog, so a read there folds back
-        // to the seed. Reads at released ticks are out of contract — every consumer
-        // promised never to ask again — and the seed is not reclaimable in any case,
-        // being the base of the fold rather than a version of it.
-        assert_eq!(e.read_as_of(&pos(2), &acct("n")), Some(int(0)));
+        assert_eq!(e.base[&acct("n")].materialize(), int(2));
+        assert_eq!(e.changes[&acct("n")].len(), 1);
         // Re-running with the same prefix is a no-op (idempotent).
         e.gc_released_prefix(&pos(2));
         assert_eq!(e.read_as_of(&pos(3), &acct("n")), Some(int(3)));
@@ -10641,7 +10833,7 @@ mod tests {
     /// released prefix, and not `n`'s latest.
     #[test]
     fn gc_released_prefix_keeps_a_live_positions_carry_source() {
-        let mut e = CommitEngine::new(balances(&[("n", 0)]));
+        let mut e = CommitEngine::seeded_at(None, balances(&[("n", 0)]));
         for tick in 1..=5 {
             let write = match tick {
                 1 => Some(balances(&[("n", 10)])),
@@ -10660,7 +10852,7 @@ mod tests {
     /// caught up rather than off one that never will.
     #[test]
     fn gc_released_prefix_keeps_a_carry_source_a_later_position_will_read() {
-        let mut e = CommitEngine::new(balances(&[("n", 0)]));
+        let mut e = CommitEngine::seeded_at(None, balances(&[("n", 0)]));
         for tick in 1..=3 {
             e.step(pos(tick), Some(balances(&[("n", tick as i64 * 10)])));
         }
@@ -10674,7 +10866,7 @@ mod tests {
     /// the boundary is reachable from nowhere. It goes with the rest of the prefix.
     #[test]
     fn gc_released_prefix_drops_a_carry_source_no_live_position_reaches() {
-        let mut e = CommitEngine::new(balances(&[("n", 0)]));
+        let mut e = CommitEngine::seeded_at(None, balances(&[("n", 0)]));
         for tick in 1..=5 {
             e.step(pos(tick), Some(balances(&[("n", tick as i64 * 10)])));
         }
@@ -11517,7 +11709,10 @@ mod tests {
         state.published_terminal.fill(false);
         state.attempts.fill(None);
         state.breaker.snapshot = Some(producer.render_store(&mut state));
-        state.engine.seed.insert(key, Value::int(10));
+        state
+            .engine
+            .base
+            .insert(key, CellValue::Whole(Value::int(10)));
         assert!(
             decisions.complete(producer, &state).is_empty(),
             "an installed seed must wait for checkpoint coverage"
@@ -13502,6 +13697,7 @@ mod tests {
             })
             .collect();
         let tile = Tile::Store {
+            base_tick: None,
             state: Box::new(Tile::record(state)),
             seed: Box::new(Tile::record(seed_record)),
             // The domain a hand-built store stands over: its change positions, since
@@ -13679,6 +13875,21 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "merged store fragments share a base tick")]
+    fn store_merge_rejects_replaying_a_write_against_its_own_base() {
+        let mut engine = CommitEngine::new(balances(&[("alice", 100)]));
+        engine.attempt(Proposal {
+            snapshot: pos(0),
+            reads: HashMap::new(),
+            writes: balances(&[("alice", 100)]),
+        });
+        let tiling = store_tiling(&["alice"]);
+        let mut held = engine.render_full_store_tile(&tiling);
+        engine.gc_released_prefix(&pos(1));
+        held.merge(engine.render_full_store_tile(&tiling));
+    }
+
+    #[test]
     fn store_merge_accepts_seeds_in_either_order() {
         let keys = &["alice", "bob"];
         let part = |name, value| {
@@ -13747,6 +13958,7 @@ mod tests {
             keys_follow_beneath: crate::interpreter::tiling::KeysFollow::Unstated,
         };
         let store = |state: Tile| Tile::Store {
+            base_tick: None,
             state: Box::new(state),
             seed: Box::new(Tile::record(HashMap::new())),
             decided: Box::new(one_row_decided(Tile::from_uints(vec![]))),
@@ -13763,6 +13975,7 @@ mod tests {
         assert!(!validate_tile(&store(Tile::from_ints(vec![1]))));
         // A position decided above the frontier, and one decided with no frontier at all.
         let decided_through = |decided: Vec<u64>, frontier: Vec<u64>| Tile::Store {
+            base_tick: None,
             state: Box::new(Tile::record(HashMap::new())),
             seed: Box::new(Tile::record(HashMap::new())),
             decided: Box::new(one_row_decided(Tile::from_uints(decided))),

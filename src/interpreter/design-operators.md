@@ -1944,14 +1944,15 @@ changelogs hold a tick rather than an encoding of its own.
 The key space comes from the tiling, which names every key statically, so a key nothing has written
 is present with an empty changelog. Two consequences follow. A key carries its own value extent,
 where one shared codomain could only name the union of what the keys hold. And two renders of one
-store carry the same fields, which is what lets `merge` append them field by field.
+store carry the same fields. Fragments of one base can append their changes field by field.
+Merging fragments from different base ticks could apply a released edit twice.
 
 A key's changelog holds one cell per write. A record or collection uses a tagged cell for a
 replacement or a set of field or entry changes. A change can update a nested value. Removing a
 binding differs from replacing it with an empty collection.
 Replacements and edits use the key's existing changelog and commit positions. A snapshot folds
-the edits over the latest replacement or the seed. Entry validation searches backward for the
-requested key. It folds nested changes since the last replacement, removal or seed.
+the edits over the latest replacement or the base. Entry validation searches backward for the
+requested key. It folds nested changes since the last replacement, removal or base.
 
 A proposal encodes whole writes and fired taps in one `map_to_value` cell. Each map with
 planned entry edits has its own field in `entry_accesses`. The store appends the edits and
@@ -2697,7 +2698,14 @@ serves either depth. `StoreFinalRead` under rows holds one value where the induc
 store, so it passes on a row's release only once that row's value is released whole
 (`through_shared_levels`).
 
-**A reclaim keeps the carry source a live position reads.** For each key the entry kept from the
+**A transaction store advances its base.** Each initialized cell starts at its seed. Once all
+readers release ticks through 3, a cell written at ticks 1 and 5 takes its value at 1 as its
+base and keeps the write at 5. A read at tick 4 returns the base. The cell retains tick 1 for
+validation even if no later write remains. The store tile names the greatest write tick folded
+into any base. A cell can become initialized at the same tick, and a cell already present keeps
+its value at that base tick.
+
+**An induction store keeps the carry source a live position reads.** For each key the entry from the
 released prefix is the prefix folded to one replacement (`CommitEngine::gc_released_prefix`), and
 it is kept only where some position can still fold back to it:
 

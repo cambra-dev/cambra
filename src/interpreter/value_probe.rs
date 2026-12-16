@@ -885,6 +885,7 @@ pub(crate) fn one_key_store(
 
     let decided = positions.clone();
     Tile::Store {
+        base_tick: None,
         state: Box::new(Tile::record(HashMap::from([(
             SmolStr::from(key),
             Tile::data_function(

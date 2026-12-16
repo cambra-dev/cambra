@@ -1748,28 +1748,39 @@ identify affected outermost keys before compaction.
 
 ### Transaction and induction stores
 
-The store reserves its group before detaching changes. The first capture
-takes each engine's seed and held positions. Later captures refresh the
-seed when another initializer completes and take only positions affected
-by decisions or reclamation. A position holds the
-writes that survive there. A live position with no writes still has a
-record. Removing an enclosing row also removes the seeds, positions and
-pending deletions of its descendants.
+The store reserves its group before detaching changes. The header records the decided frontier
+and first live position of each engine. A live position has a record even when it wrote nothing.
+Recovery orders positions by their Cambra values. Live transaction ticks are consecutive.
+Induction positions can have gaps.
 
-The header retains the decided frontier and the first live position of
-each engine, plus the shape of the induction tree and its completion.
-Reclamation removes a prefix. A write below the first live position can
-still supply a value carried into a later read. When the domain is empty,
-only such writes survive. The frontier still includes the final decision,
-even if it wrote nothing. Recovery orders positions by their Cambra values.
-Live transaction ticks are consecutive. Induction positions can have gaps.
+Each initialized transaction variable has one base record keyed by the variable. Its first value
+comes from the initializer. Once every reader releases a prefix of ticks, the store applies the
+writes in that prefix to the affected bases. Each base records its own last write tick so a
+proposal that read an older version can still fail validation. A late initializer adds a base
+without advancing the clock. The header counts the initialized variables.
 
-A map tick records the changes to each affected entry. A nested assignment
-retains its path and replacement value. When reclamation drops a prefix,
-the last reachable write in that prefix carries the map folded through that
-write. The checkpoint replaces that position and deletes the earlier edits.
-After restart each live tick still holds its own changes. Reading a version
-applies them in tick order to the carry or seed, preserving insertion order.
+The same checkpoint updates the changed bases and deletes the released ticks. Each live tick
+retains only its writes, including the path and replacement of a nested assignment. Recovery
+reads a snapshot by applying the retained changes through its tick to the base. The last
+decision remains the frontier even when no ticks remain.
+
+A map's base record holds its entry count. An initialized empty map has a record with count
+zero. A map awaiting its initializer has no record. Each entry has a separate record keyed by
+variable and input. Its value is the entry's output. Recovery builds a hash map from these
+records and checks the count and uniqueness of the inputs.
+
+Reclamation applies changes in commit order. A checkpoint writes each affected entry once.
+Changing a field in one entry writes that entry's entire output. Deletion removes its record.
+Reinsertion writes to the same address. A whole-map replacement removes omitted keys.
+
+The store materializes the base in deterministic order for a whole-map read or a rendered
+seed. A binding vector compares and hashes in sequence, so the hash table's iteration order
+must not affect the recovered value. An ordered CHL loop follows the order of its keys.
+
+An induction row keeps its initializer. A write below its first live position can still supply
+a value carried into a later read. The header includes the induction tree and its completion.
+Removing an enclosing row removes its descendants' seeds and positions, including any positions
+already pending deletion.
 
 Each outstanding reply uses a separate key containing the tap index and
 the original source item. The store captures these records together with

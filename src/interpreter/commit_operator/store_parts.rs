@@ -1,9 +1,23 @@
-//! A store detaches only changed positions while its group is reserved.
+//! A store detaches changed positions and base entries while its group is reserved.
 //! Each capture still walks the nested shape to preserve row order and empty enclosing rows.
 use super::*;
+#[cfg(test)]
+use crate::interpreter::FuncBinding;
 use checkpoint::parts::{path, read};
 
 type Writes = HashMap<Value, Change>;
+type CellBase = (Option<Position>, Base);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum Base {
+    Whole(Value),
+    Map { count: usize },
+}
+
+struct MapDelta {
+    key: Value,
+    entries: Vec<(Value, Option<Value>)>,
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Frontier {
@@ -19,6 +33,8 @@ pub(super) enum Shape {
 
 #[derive(Default)]
 pub(super) struct Changes {
+    bases: Vec<(Value, CellBase)>,
+    maps: Vec<MapDelta>,
     seeds: Vec<(Vec<Value>, HashMap<Value, Value>)>,
     // A seed has no position. A live carry has an empty write set.
     stores: Vec<(Vec<Value>, Option<Position>, Option<Writes>)>,
@@ -29,6 +45,20 @@ impl Changes {
     pub(super) fn finish(self, header: checkpoint::Detached) -> checkpoint::Detached {
         Box::new(move || {
             let mut snapshot = header();
+            for (key, base) in self.bases {
+                snapshot.parts.push((
+                    path(vec![Value::UInt(3), key]),
+                    Some(checkpoint::encode("transaction base", &base)),
+                ));
+            }
+            for map in self.maps {
+                for (input, entry) in map.entries {
+                    snapshot.parts.push((
+                        path(vec![Value::UInt(4), map.key.clone(), input]),
+                        entry.map(|e| checkpoint::encode("map entry", &e)),
+                    ));
+                }
+            }
             for (row, seed) in self.seeds {
                 let mut key = vec![Value::UInt(0)];
                 key.extend(row);
@@ -62,12 +92,52 @@ impl Changes {
             decided: engine.decided.clone(),
             first: engine.decided_positions.first().cloned(),
         };
-        if engine
-            .dirty
-            .as_mut()
-            .is_none_or(|dirty| std::mem::take(&mut dirty.seed))
-        {
-            self.seeds.push((row.to_vec(), engine.seed.clone()));
+        if let Some(writes) = &mut engine.base_writes {
+            let mut capture = |key: &Value| {
+                let base = match &engine.base[key] {
+                    CellValue::Whole(v) => Base::Whole(v.clone()),
+                    CellValue::Map(map) => {
+                        let entries = match writes.edits.remove(key) {
+                            None => map
+                                .iter()
+                                .map(|(k, v)| (k.clone(), Some(v.clone())))
+                                .collect(),
+                            Some(keys) => keys
+                                .into_iter()
+                                .map(|k| {
+                                    let v = map.get(&k).cloned();
+                                    (k, v)
+                                })
+                                .collect(),
+                        };
+                        self.maps.push(MapDelta {
+                            key: key.clone(),
+                            entries,
+                        });
+                        Base::Map { count: map.len() }
+                    }
+                };
+                self.bases
+                    .push((key.clone(), (writes.ticks.get(key).cloned(), base)));
+            };
+            if engine.dirty.is_some() {
+                for key in writes.dirty.drain() {
+                    capture(&key);
+                }
+            } else {
+                for key in engine.base.keys() {
+                    capture(key);
+                }
+            }
+        } else if engine.dirty.is_none() {
+            self.seeds.push((
+                row.to_vec(),
+                engine
+                    .base
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.materialize()))
+                    .collect(),
+            ));
         }
         if let Some(dirty) = &mut engine.dirty {
             for pos in dirty.positions.drain() {
@@ -144,12 +214,16 @@ struct Row {
     positions: Vec<(Position, Writes)>,
 }
 pub(super) struct Restored {
+    entries: HashMap<Value, HashMap<Value, Value>>,
+    bases: HashMap<Value, CellBase>,
     rows: HashMap<Vec<Value>, Row>,
     pub(super) replies: Vec<replies::Saved>,
 }
 impl Restored {
     pub(super) fn read(parts: Vec<(Vec<u8>, Vec<u8>)>, taps: usize) -> Result<Self, String> {
         let mut data = Self {
+            bases: HashMap::new(),
+            entries: HashMap::new(),
             rows: HashMap::new(),
             replies: vec![HashMap::new(); taps],
         };
@@ -189,6 +263,24 @@ impl Restored {
                         return Err("duplicate reply key".into());
                     }
                 }
+                [Value::UInt(3), key] => {
+                    let base = checkpoint::try_decode("transaction base", &bytes)?;
+                    if data.bases.insert(key.clone(), base).is_some() {
+                        return Err("duplicate transaction base".into());
+                    }
+                }
+                [Value::UInt(4), key, input] => {
+                    let output = checkpoint::try_decode("map entry", &bytes)?;
+                    if data
+                        .entries
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(input.clone(), output)
+                        .is_some()
+                    {
+                        return Err("duplicate map entry".into());
+                    }
+                }
                 _ => return Err("invalid store checkpoint key".into()),
             }
         }
@@ -202,7 +294,45 @@ impl Restored {
         ) {
             return Err("a transaction store has a UInt frontier".into());
         }
-        let e = self.engine(&[], f)?;
+        let mut row = self.rows.remove(&[][..]).unwrap_or_default();
+        if row.seed.is_some() {
+            return Err("unexpected induction seed in transaction store".into());
+        }
+        let mut writes = Box::<BaseWrites>::default();
+        let mut base = HashMap::new();
+        for (key, (tick, value)) in self.bases.drain() {
+            if let Some(tick) = tick {
+                if !matches!(tick.value(), Value::UInt(1..))
+                    || Some(&tick) > f.decided.as_ref()
+                    || f.first.as_ref().is_some_and(|first| {
+                        !matches!(first.value(), Value::UInt(_)) || tick >= *first
+                    })
+                {
+                    return Err("transaction base write outside the reclaimed prefix".into());
+                }
+                writes.ticks.insert(key.clone(), tick);
+            }
+            let value = match value {
+                Base::Whole(Value::Function(_)) => {
+                    return Err("a transaction map requires an entry header".into());
+                }
+                Base::Whole(value) => CellValue::Whole(value),
+                Base::Map { count } => {
+                    let entries = self.entries.remove(&key).unwrap_or_default();
+                    if entries.len() != count {
+                        return Err("map base count disagrees with its entries".into());
+                    }
+                    CellValue::Map(entries)
+                }
+            };
+            base.insert(key, value);
+        }
+        if !self.entries.is_empty() {
+            return Err("map entries without a map header".into());
+        }
+        row.seed = Some(HashMap::new());
+        let mut e = Self::restore_row(row, f, Some(writes))?;
+        e.base = base;
         for pair in e.decided_positions.windows(2) {
             if next_commit_tick(&pair[0]) != pair[1] {
                 return Err("missing live transaction tick".into());
@@ -212,7 +342,15 @@ impl Restored {
     }
 
     fn engine(&mut self, row: &[Value], f: Frontier) -> Result<CommitEngine, String> {
-        let mut data = self.rows.remove(row).ok_or("missing engine row")?;
+        let data = self.rows.remove(row).ok_or("missing engine row")?;
+        Self::restore_row(data, f, None)
+    }
+
+    fn restore_row(
+        mut data: Row,
+        f: Frontier,
+        base_writes: Option<Box<BaseWrites>>,
+    ) -> Result<CommitEngine, String> {
         // Compare decoded values fallibly before inserting any into an ordered
         // engine log. Postcard bytes do not give the logical position order.
         let mut incomparable = false;
@@ -226,6 +364,7 @@ impl Restored {
             return Err("mixed or duplicate store positions".into());
         }
         let mut e = CommitEngine::seeded_at(f.decided, data.seed.ok_or("missing engine seed")?);
+        e.base_writes = base_writes;
         for (pos, writes) in data.positions {
             if e.decided.as_ref().is_none_or(|last| {
                 !matches!(
@@ -242,6 +381,8 @@ impl Restored {
                     .is_some_and(|ord| ord.is_le())
             }) {
                 e.decided_positions.push(pos.clone());
+            } else if e.base_writes.is_some() {
+                return Err("transaction changes overlap the reclaimed prefix".into());
             } else if writes.is_empty() {
                 return Err("a reclaimed position must supply a carry".into());
             }
@@ -273,7 +414,7 @@ impl Restored {
         }
     }
     pub(super) fn check(&self) -> Result<(), String> {
-        if self.rows.is_empty() {
+        if self.rows.is_empty() && self.bases.is_empty() && self.entries.is_empty() {
             Ok(())
         } else {
             Err("unexpected store checkpoint row".into())
@@ -284,6 +425,80 @@ impl Restored {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_recovered_base_supplies_live_reads_and_conflict_detection() {
+        let x = Value::UInt(1);
+        let y = Value::UInt(2);
+        let mut engine = CommitEngine::new(HashMap::from([
+            (x.clone(), Value::UInt(10)),
+            (y.clone(), Value::UInt(7)),
+        ]));
+        let mut rows = BTreeMap::new();
+        let checkpoint = |rows: &mut BTreeMap<Vec<u8>, Vec<u8>>, engine: &mut CommitEngine| {
+            let mut delta = Changes::default();
+            let frontier = delta.engine(&[], engine);
+            apply(rows, delta);
+            let frontier =
+                checkpoint::decode("frontier", &checkpoint::encode("frontier", &frontier));
+            Restored::read(rows.clone().into_iter().collect(), 0)
+                .unwrap()
+                .transaction(frontier)
+                .unwrap()
+        };
+        commit(&mut engine, HashMap::from([(x.clone(), Value::UInt(20))]));
+        commit(&mut engine, HashMap::from([(y.clone(), Value::UInt(8))]));
+        engine = checkpoint(&mut rows, &mut engine);
+        engine.gc_released_prefix(&at(1));
+        engine = checkpoint(&mut rows, &mut engine);
+        assert_eq!(engine.base[&x].materialize(), Value::UInt(20));
+        assert_eq!(engine.base[&y].materialize(), Value::UInt(7));
+        assert_eq!(engine.read_as_of(&at(2), &x), Some(Value::UInt(20)));
+        assert_eq!(engine.read_as_of(&at(2), &y), Some(Value::UInt(8)));
+        engine.gc_released_prefix(&at(2));
+        engine = checkpoint(&mut rows, &mut engine);
+        assert!(engine.changes.is_empty());
+        assert_eq!(rows.len(), 2);
+        let read = |key, snapshot, observed| Proposal {
+            snapshot: at(snapshot),
+            reads: HashMap::from([(key, Value::UInt(observed))]),
+            writes: HashMap::new(),
+        };
+        assert_eq!(engine.attempt(read(x.clone(), 0, 10)), CommitOutcome::Stale);
+        assert_eq!(engine.attempt(read(y, 1, 7)), CommitOutcome::Stale);
+        assert_eq!(
+            engine.attempt(read(x, 1, 20)),
+            CommitOutcome::Committed { ts: at(3) }
+        );
+    }
+
+    #[test]
+    fn returning_to_the_initializer_does_not_restore_the_original_version() {
+        let key = Value::Unit;
+        let initial = HashMap::from([(key.clone(), Value::UInt(10))]);
+        let mut engine = CommitEngine::new(initial.clone());
+        commit(&mut engine, HashMap::from([(key.clone(), Value::UInt(9))]));
+        commit(&mut engine, initial.clone());
+        engine.gc_released_prefix(&at(2));
+        let mut rows = BTreeMap::new();
+        let mut delta = Changes::default();
+        let frontier = delta.engine(&[], &mut engine);
+        apply(&mut rows, delta);
+        let mut engine = Restored::read(rows.into_iter().collect(), 0)
+            .unwrap()
+            .transaction(frontier)
+            .unwrap();
+        assert_eq!(engine.base[&key].materialize(), initial[&key]);
+        assert!(engine.changes.is_empty());
+        assert_eq!(
+            engine.attempt(Proposal {
+                snapshot: at(0),
+                reads: initial,
+                writes: HashMap::new()
+            }),
+            CommitOutcome::Stale
+        );
+    }
+
     #[test]
     fn a_recovered_record_assignment_retries_after_a_whole_read_conflict() {
         let key = store_key(&Label::fixed("account"));
@@ -372,7 +587,7 @@ mod tests {
             ]))
         };
         let accounts = |tax, balance| {
-            Value::Function(vec![crate::interpreter::FuncBinding {
+            Value::Function(vec![FuncBinding {
                 input: account.clone(),
                 output: row(tax, balance),
             }])
@@ -421,13 +636,18 @@ mod tests {
                 assert_eq!(engine.read_as_of(&at(1), &map), Some(accounts(3, 2)));
             } else {
                 assert!(
-                    matches!(&history[&at(1)],Change::Replace(value) if *value == accounts(3,2)),
-                    "the reclaimed prefix persists its folded replacement"
+                    !history.contains_key(&at(1))
+                        && engine.base[&map].materialize() == accounts(3, 2),
+                    "the base contains the reclaimed edit"
                 );
             }
             assert_eq!(engine.read_as_of(&at(2), &map), Some(accounts(3, 4)));
             assert_eq!(
-                Change::lookup(history.values().rev(), engine.seed.get(&map), &account),
+                Change::lookup(
+                    history.values().rev(),
+                    engine.base[&map].binding(&account),
+                    &account
+                ),
                 Some(row(3, 4))
             );
         }
@@ -456,8 +676,10 @@ mod tests {
         });
     }
 
-    #[test]
-    fn recovered_absent_entry_conflicts_only_with_an_insertion_at_that_key() {
+    #[rstest::rstest]
+    fn recovered_absent_entry_conflicts_only_with_an_insertion_at_that_key(
+        #[values(false, true)] reclaimed: bool,
+    ) {
         let map = store_key(&Label::fixed("map"));
         let int = Extent::Base(BaseType::Int);
         let slots = HashMap::from([(map.clone(), map_extent(&int, &int))]);
@@ -498,6 +720,9 @@ mod tests {
                 matches!(result, CommitOutcome::Committed { .. }),
                 "the other writer inserts at tick one"
             );
+            if reclaimed {
+                engine.gc_released_prefix(&at(1));
+            }
             let mut changes = Changes::default();
             let frontier = changes.engine(&[], &mut engine);
             let bytes = checkpoint::encode("pending writer", &(pending, frontier));
@@ -552,10 +777,311 @@ mod tests {
         }
     }
 
+    fn map_of(keys: &[u64]) -> Value {
+        Value::Function(
+            keys.iter()
+                .map(|&k| FuncBinding {
+                    input: Value::UInt(k),
+                    output: Value::UInt(k),
+                })
+                .collect(),
+        )
+    }
+
+    fn edit_map(engine: &mut CommitEngine, k: u64, v: Option<u64>) {
+        let snapshot = engine.watermark().clone();
+        let change = Change::bindings(vec![(Value::UInt(k), v.map(Value::UInt))]);
+        let edits = HashMap::from([(Value::Unit, change)]);
+        assert!(
+            matches!(
+                engine.attempt_static(
+                    &[Value::Unit],
+                    Effect {
+                        snapshot,
+                        writes: HashMap::new()
+                    },
+                    Some(EntryDecision {
+                        edits,
+                        ..Default::default()
+                    })
+                ),
+                CommitOutcome::Committed { .. }
+            ),
+            "a fresh entry change commits"
+        );
+    }
+
+    #[test]
+    fn rendered_map_hash_survives_reclamation_and_recovery() {
+        let key = store_key(&Label::new("map"));
+        let uint = Extent::Base(BaseType::UInt);
+        let tiling = full_store_tiling(
+            commit_clock_domain(),
+            HashMap::from([(
+                "map".into(),
+                Tiling::Scalar(Extent::Function {
+                    domain: Box::new(uint.clone()),
+                    codomain: Box::new(uint),
+                }),
+            )]),
+        );
+        let mut engine = CommitEngine::new(HashMap::from([(key.clone(), map_of(&[42, 7]))]));
+        let edits = HashMap::from([(
+            key.clone(),
+            Change::bindings(vec![(Value::UInt(1), Some(Value::UInt(1)))]),
+        )]);
+        let result = engine.attempt_static(
+            std::slice::from_ref(&key),
+            Effect {
+                snapshot: at(0),
+                writes: HashMap::new(),
+            },
+            Some(EntryDecision {
+                edits,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(result, CommitOutcome::Committed { ts: at(1) });
+        commit(&mut engine, HashMap::new());
+        let expected = engine.read_as_of(&at(2), &key).unwrap();
+        assert_eq!(expected, map_of(&[1, 7, 42]));
+        let read = |engine: &CommitEngine| {
+            let tile = engine.render_full_store_tile(&tiling);
+            let value = store_value_at(&tile, &at(2), &key).unwrap();
+            assert_eq!(value, expected);
+            assert_eq!(
+                fold_changelog_key_ascending(&tile, [at(2)], &key, true),
+                [Some(expected.clone())]
+            );
+            value
+        };
+        let mut rows = BTreeMap::new();
+        for through in [0, 1] {
+            engine.gc_released_prefix(&at(through));
+            let before = read(&engine);
+            let mut delta = Changes::default();
+            let f = delta.engine(&[], &mut engine);
+            apply(&mut rows, delta);
+            engine = Restored::read(rows.clone().into_iter().rev().collect(), 0)
+                .unwrap()
+                .transaction(f)
+                .unwrap();
+            let after = read(&engine);
+            assert_eq!(before, after);
+            assert!(
+                HashMap::from([(before, ())]).contains_key(&after),
+                "a recovered tile resolves the original hash key"
+            );
+        }
+    }
+
+    #[test]
+    fn record_inputs_and_nested_outputs_survive_unordered_recovery() {
+        let row = |i| FuncBinding {
+            input: Value::Record(HashMap::from([
+                ("a".into(), Value::UInt(i)),
+                ("b".into(), Value::UInt(0)),
+            ])),
+            output: map_of(&[42, i]),
+        };
+        let key = Value::Unit;
+        let mut engine = CommitEngine::new(HashMap::from([(
+            key.clone(),
+            Value::Function(vec![row(7), row(3)]),
+        )]));
+        let before = engine.read_as_of(&at(0), &key).unwrap();
+        let mut delta = Changes::default();
+        let f = delta.engine(&[], &mut engine);
+        let mut rows = BTreeMap::new();
+        apply(&mut rows, delta);
+        let engine = Restored::read(rows.into_iter().rev().collect(), 0)
+            .unwrap()
+            .transaction(f)
+            .unwrap();
+        let after = engine.read_as_of(&at(0), &key).unwrap();
+        assert_eq!(before, after);
+        assert!(
+            HashMap::from([(before, ())]).contains_key(&after),
+            "a restored nested map keeps its hash and equality"
+        );
+    }
+
+    #[test]
+    fn late_map_seed_and_first_edit_share_one_checkpoint() {
+        let mut engine = CommitEngine::new(HashMap::new());
+        let mut rows = BTreeMap::new();
+        let mut initial = Changes::default();
+        initial.engine(&[], &mut engine);
+        apply(&mut rows, initial);
+        engine.install_seed(Value::Unit, map_of(&[42, 7]));
+        edit_map(&mut engine, 42, Some(130));
+        engine.gc_released_prefix(&at(1));
+        let mut delta = Changes::default();
+        let f = delta.engine(&[], &mut engine);
+        apply(&mut rows, delta);
+        let reopened = Restored::read(rows.into_iter().collect(), 0)
+            .unwrap()
+            .transaction(f)
+            .unwrap();
+        assert_eq!(
+            reopened.base[&Value::Unit].binding(&Value::UInt(7)),
+            Some(&Value::UInt(7))
+        );
+        assert_eq!(
+            reopened.base[&Value::Unit].binding(&Value::UInt(42)),
+            Some(&Value::UInt(130))
+        );
+    }
+
+    #[test]
+    fn map_equality_and_hash_survive_reclaim_and_reversed_checkpoint_delivery() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let hash = |v: &Value| {
+            let mut h = DefaultHasher::new();
+            v.hash(&mut h);
+            h.finish()
+        };
+        let mut engine = CommitEngine::new(HashMap::from([(Value::Unit, map_of(&[42, 7]))]));
+        edit_map(&mut engine, 1, Some(1));
+        let expected = map_of(&[1, 7, 42]);
+        let mut rows = BTreeMap::new();
+        for tick in [0, 1] {
+            let check = |engine: &CommitEngine| {
+                let v = engine.read_as_of(&at(1), &Value::Unit).unwrap();
+                assert_eq!(v, expected);
+                assert_eq!(hash(&v), hash(&expected));
+                assert_eq!(HashMap::from([(expected.clone(), 1)]).get(&v), Some(&1));
+            };
+            check(&engine);
+            engine.gc_released_prefix(&at(tick));
+            check(&engine);
+            let mut delta = Changes::default();
+            let f = delta.engine(&[], &mut engine);
+            apply(&mut rows, delta);
+            engine = Restored::read(rows.clone().into_iter().rev().collect(), 0)
+                .unwrap()
+                .transaction(f)
+                .unwrap();
+            check(&engine);
+        }
+    }
+
+    #[test]
+    fn one_checkpoint_covers_repeated_edits_and_reinsertion_without_rewriting_siblings() {
+        let mut engine = CommitEngine::new(HashMap::from([(Value::Unit, map_of(&[3, 1, 2]))]));
+        let mut rows = BTreeMap::new();
+        let mut initial = Changes::default();
+        initial.engine(&[], &mut engine);
+        apply(&mut rows, initial);
+        let entry = |k| path(vec![Value::UInt(4), Value::Unit, Value::UInt(k)]);
+        let untouched = rows[&entry(2)].clone();
+        edit_map(&mut engine, 3, None);
+        edit_map(&mut engine, 1, Some(12));
+        engine.gc_released_prefix(&at(2));
+        edit_map(&mut engine, 3, Some(3));
+        edit_map(&mut engine, 1, Some(1));
+        engine.gc_released_prefix(&at(4));
+        let mut delta = Changes::default();
+        let frontier = delta.engine(&[], &mut engine);
+        assert_eq!(delta.maps.len(), 1);
+        assert_eq!(delta.maps[0].entries.len(), 2, "one part per touched entry");
+        assert!(
+            delta.maps[0]
+                .entries
+                .iter()
+                .all(|(k, _)| *k != Value::UInt(2)),
+            "a deletion leaves untouched bindings intact"
+        );
+        edit_map(&mut engine, 2, None);
+        engine.gc_released_prefix(&at(5));
+        apply(&mut rows, delta);
+        assert_eq!(rows[&entry(2)], untouched);
+        let reopened = Restored::read(rows.clone().into_iter().rev().collect(), 0)
+            .unwrap()
+            .transaction(frontier)
+            .unwrap();
+        assert_eq!(
+            reopened.base[&Value::Unit].materialize(),
+            map_of(&[1, 2, 3])
+        );
+        let mut deletion = Changes::default();
+        let frontier = deletion.engine(&[], &mut engine);
+        assert_eq!(deletion.maps[0].entries, vec![(Value::UInt(2), None)]);
+        apply(&mut rows, deletion);
+        assert!(!rows.contains_key(&entry(2)));
+        let mut reopened = Restored::read(rows.clone().into_iter().collect(), 0)
+            .unwrap()
+            .transaction(frontier)
+            .unwrap();
+        assert_eq!(reopened.base[&Value::Unit].materialize(), map_of(&[1, 3]));
+        edit_map(&mut reopened, 2, Some(2));
+        reopened.gc_released_prefix(&at(6));
+        let mut insertion = Changes::default();
+        let frontier = insertion.engine(&[], &mut reopened);
+        apply(&mut rows, insertion);
+        let after = Restored::read(rows.into_iter().collect(), 0)
+            .unwrap()
+            .transaction(frontier)
+            .unwrap();
+        assert_eq!(after.base[&Value::Unit].materialize(), map_of(&[1, 2, 3]));
+    }
+
+    #[test]
+    fn a_replacement_drops_omitted_entries_and_distinguishes_empty_from_uninitialized() {
+        let mut engine = CommitEngine::new(HashMap::from([(Value::Unit, map_of(&[3, 1, 2]))]));
+        let mut rows = BTreeMap::new();
+        let mut initial = Changes::default();
+        initial.engine(&[], &mut engine);
+        apply(&mut rows, initial);
+        for keys in [&[2, 1, 4][..], &[], &[9, 7]] {
+            commit(&mut engine, HashMap::from([(Value::Unit, map_of(keys))]));
+            engine.gc_released_prefix(&engine.watermark().clone());
+            let mut delta = Changes::default();
+            let frontier = delta.engine(&[], &mut engine);
+            apply(&mut rows, delta);
+            assert_eq!(
+                rows.len(),
+                keys.len() + 1,
+                "one header and one record per surviving entry"
+            );
+            engine = Restored::read(rows.clone().into_iter().rev().collect(), 0)
+                .unwrap()
+                .transaction(frontier)
+                .unwrap();
+            assert_eq!(
+                engine.base[&Value::Unit].materialize(),
+                ordered_map(map_of(keys))
+            );
+        }
+    }
+
+    #[test]
+    fn a_map_rejects_missing_entries_and_duplicate_inputs() {
+        let mut engine = CommitEngine::new(HashMap::from([(Value::Unit, map_of(&[1, 2]))]));
+        let mut delta = Changes::default();
+        let frontier = delta.engine(&[], &mut engine);
+        let mut rows = BTreeMap::new();
+        apply(&mut rows, delta);
+        let item = rows
+            .remove_entry(&path(vec![Value::UInt(4), Value::Unit, Value::UInt(2)]))
+            .unwrap();
+        assert!(
+            Restored::read(vec![item.clone(), item], 0).is_err(),
+            "recovery rejects duplicate map inputs"
+        );
+        assert!(
+            Restored::read(rows.into_iter().collect(), 0)
+                .unwrap()
+                .transaction(frontier)
+                .is_err(),
+            "recovery requires every map binding"
+        );
+    }
+
     #[test]
     fn entry_removal_and_insertion_survive_reclaim_and_a_second_reopen() {
         let map = Value::Unit;
-        let row = |n| crate::interpreter::FuncBinding {
+        let row = |n| FuncBinding {
             input: Value::UInt(n),
             output: Value::UInt(n),
         };
@@ -602,8 +1128,9 @@ mod tests {
             );
         }
         assert!(
-            matches!(engine.changes[&map][&at(1)], Change::Replace(_)),
-            "recovery keeps the folded carry"
+            engine.changes.is_empty()
+                && engine.base[&map].materialize() == Value::Function(vec![row(2), row(3)]),
+            "recovery keeps the folded base"
         );
         commit(
             &mut engine,
@@ -613,11 +1140,15 @@ mod tests {
         let mut delta = Changes::default();
         delta.engine(&[], &mut engine);
         assert!(
+            delta.bases.iter().all(|(key, _)| key != &map),
+            "reclaiming another variable leaves the map base untouched"
+        );
+        assert!(
             delta
                 .stores
                 .iter()
                 .all(|(_, p, _)| p.as_ref() != Some(&at(1))),
-            "reclaiming another variable leaves the existing map carry untouched"
+            "reclaiming another variable leaves the existing map history untouched"
         );
     }
 
@@ -648,13 +1179,13 @@ mod tests {
             );
             let value = Value::Function(
                 (1..=tick.min(3))
-                    .map(|first| crate::interpreter::FuncBinding {
+                    .map(|first| FuncBinding {
                         input: Value::UInt(first % 3),
                         output: Value::UInt(first + 3 * ((tick - first) / 3)),
                     })
                     .collect(),
             );
-            expected.push(value);
+            expected.push(ordered_map(value));
         }
         for through in [0, 2, 4, 5] {
             engine.gc_released_prefix(&at(through));
@@ -673,7 +1204,7 @@ mod tests {
                 assert_eq!(
                     engine.read_as_of(&at(tick), &map).as_ref(),
                     Some(&expected[tick as usize - 1]),
-                    "the restored carry and suffix reproduce every live version in insertion order"
+                    "the restored base and suffix reproduce every live version in canonical order"
                 );
             }
         }
@@ -693,11 +1224,18 @@ mod tests {
             .transaction(frontier)
             .unwrap();
         assert!(
-            !restored.seed.contains_key(&key),
+            !restored.base.contains_key(&key),
             "a commit on another cell leaves the missing seed unresolved"
         );
-        restored.seed.insert(key.clone(), Value::UInt(100));
-        restored.dirty.as_mut().unwrap().seed = true;
+        restored
+            .base
+            .insert(key.clone(), CellValue::Whole(Value::UInt(100)));
+        restored
+            .base_writes
+            .as_mut()
+            .unwrap()
+            .dirty
+            .insert(key.clone());
         let mut second = Changes::default();
         let frontier = second.engine(&[], &mut restored);
         assert!(
@@ -799,7 +1337,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reclaimed_position_keeps_only_the_surviving_carry() {
+    fn a_shared_write_reclaims_each_cell_at_its_own_latest_tick() {
         let mut engine = CommitEngine::new(HashMap::new());
         commit(
             &mut engine,
@@ -824,17 +1362,14 @@ mod tests {
             .unwrap()
             .transaction(f)
             .unwrap();
-        assert_eq!(reopened.changes.len(), 2);
+        assert!(reopened.changes.is_empty());
         for (key, tick, value) in [(0, 2, 3), (1, 1, 2)] {
-            let history = &reopened.changes[&Value::UInt(key)];
             assert_eq!(
-                history.len(),
-                1,
-                "a shared carry loses only the superseded variable"
+                reopened.base[&Value::UInt(key)].materialize(),
+                Value::UInt(value)
             );
-            assert!(matches!(history[&at(tick)],Change::Replace(Value::UInt(n)) if n==value));
+            assert_eq!(reopened.latest_write(&Value::UInt(key)), Some(&at(tick)));
         }
-        assert!(!reopened.changes[&Value::UInt(0)].contains_key(&at(1)));
     }
 
     #[test]
