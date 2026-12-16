@@ -9140,6 +9140,55 @@ fn entry_commits_refuse_write_skew_through_computed_keys() {
     );
 }
 
+#[test]
+fn the_read_and_write_of_one_entry_share_the_original_binding() {
+    let code = indoc! {r#"
+        def or_zero(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v): v
+                case Option::none: 0
+        m: Cell(Map(Int, Int)) := box(map([(0, 0)]))
+        for k in source1():
+            with begin():
+                m[k] := or_zero(m[k]) + 1
+        await_final(m)
+    "#};
+    let kinds = operator_kinds_over_source1(code);
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|kind| **kind == "CheckedLookup")
+            .count(),
+        2,
+        "the expression reads its map and validation reads the original binding once: {kinds:?}"
+    );
+}
+
+#[test]
+fn the_same_key_in_two_maps_has_two_original_bindings() {
+    let code = indoc! {r#"
+        def or_zero(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v): v
+                case Option::none: 0
+        m: Cell(Map(Int, Int)) := box(map([(0, 0)]))
+        n: Cell(Map(Int, Int)) := box(map([(0, 7)]))
+        for k in source1():
+            with begin():
+                m[k] := or_zero(n[k]) + 1
+        await_final(m)
+    "#};
+    let kinds = operator_kinds_over_source1(code);
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|kind| **kind == "CheckedLookup")
+            .count(),
+        3,
+        "the expression reads n and validation reads the originals of both m and n: {kinds:?}"
+    );
+}
+
 /// Entry commits are planned for a map keyed by `Int`, `String` or `Bool`. An array cell
 /// validates and commits whole, even where its writers name disjoint positions.
 #[test]
