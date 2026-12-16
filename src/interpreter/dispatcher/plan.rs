@@ -1607,6 +1607,72 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_contributions_can_land_after_a_terminal_snapshot() {
+        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        let rows = Tiling::data_function(
+            Extent::Base(BaseType::UInt),
+            Tiling::cells(Extent::Base(BaseType::Int)),
+        );
+        let d = with_outputs(vec![vec![], vec![0]], &[output(1, rows.clone())]);
+        let source = PipelineId(0);
+        let mut late = d.pushes(source);
+        late.contribute(&keys_between(2, 5), None, |g, _| vec![g.clone()]);
+        let mut early = d.pushes(source);
+        early.contribute(&keys_between(0, 3), None, |g, _| {
+            assert_eq!(g, &keys_between(0, 1));
+            vec![g.clone()]
+        });
+        d.land(early);
+        let mut last = d.pushes(source);
+        let all = rows.universal_guard();
+        last.publish(0, &all, |g, _| {
+            assert_eq!(g, &guard_minus(&all, &keys_between(0, 5)));
+            vec![g.clone()]
+        });
+        d.land(last);
+        assert!(
+            !d.states[1].queue.is_closed(),
+            "one contribution is in flight"
+        );
+        d.land(late);
+        assert!(d.states[1].queue.is_closed());
+        for _ in 0..3 {
+            d.acknowledge(d.claim_morsel(PipelineId(1)).unwrap());
+        }
+        assert!(d.ready_to_finish(1));
+    }
+
+    #[test]
+    fn a_stale_snapshot_cannot_undo_a_newer_reservation() {
+        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        let rows = Tiling::data_function(
+            Extent::Base(BaseType::UInt),
+            Tiling::cells(Extent::Base(BaseType::Int)),
+        );
+        let d = with_outputs(vec![vec![], vec![0]], &[output(1, rows)]);
+        let source = PipelineId(0);
+        let mut stale = d.pushes(source);
+        let older = keys_between(0, 4);
+        let mut first = d.pushes(source);
+        first.publish(0, &keys_between(0, 9), |g, _| vec![g.clone()]);
+        stale.publish(0, &older, |_, _| {
+            panic!("a stale snapshot has no fresh keys")
+        });
+        d.land(stale);
+        let mut next = d.pushes(source);
+        next.publish(0, &keys_between(0, 11), |g, _| vec![g.clone()]);
+        d.land(next);
+        let suffix = d.claim_morsel(PipelineId(1)).unwrap();
+        assert_eq!(suffix.guard, keys_between(10, 11));
+        d.acknowledge(suffix);
+        d.land(first);
+        let first = d.claim_morsel(PipelineId(1)).unwrap();
+        assert_eq!(first.guard, keys_between(0, 9));
+        d.acknowledge(first);
+        assert!(d.claim_morsel(PipelineId(1)).is_none());
+    }
+
+    #[test]
     fn concurrent_publications_of_the_same_region_close_after_the_last_landing() {
         use crate::interpreter::tile_operators::test_helpers::keys_between;
         let rows = Tiling::data_function(
@@ -1724,8 +1790,9 @@ mod tests {
         );
         let mut p = d.pushes(PipelineId(0));
         let held = keys_between(2, 3);
-        p.publish(0, &held, |g, _| vec![g.clone()]);
-        p.close_released(0, &rows);
+        let all = rows.universal_guard();
+        let released = guard_minus(&all, &held);
+        p.snapshot(0, &all, Some(&released), |g, _| vec![g.clone()]);
         assert!(!d.states[1].queue.is_closed(), "held keys remain in flight");
         d.land(p);
         assert!(d.states[1].queue.is_closed());
@@ -1739,8 +1806,12 @@ mod tests {
         d.acknowledge(m);
         assert!(d.ready_to_finish(1));
         assert!(!d.ready_to_finish(2));
-        d.pushes(PipelineId(0))
-            .close_released(1, &Tiling::cells(Extent::Base(BaseType::Int)));
+        let all = Tiling::cells(Extent::Base(BaseType::Int)).universal_guard();
+        let mut last = d.pushes(PipelineId(0));
+        last.snapshot(1, &all, Some(&all), |_, _| {
+            panic!("the reader released all values")
+        });
+        d.land(last);
         assert!(
             d.ready_to_finish(2),
             "a fully released output needs no notification"
