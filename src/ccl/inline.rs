@@ -1220,16 +1220,18 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                 .zip(facts)
                 .map(|(b, facts)| {
                     scope.assuming(facts, |scope| {
-                        let guard = inline_impl(b.guard, scope);
-                        let body = scope
-                            .assuming(guard_facts(&mut Closed::default(), &guard), |scope| {
-                                inline_impl(b.body, scope)
-                            });
-                        crate::ccl::Branch {
-                            pattern: b.pattern,
-                            guard,
-                            body,
-                        }
+                        under_pattern(scope, b.pattern, |pattern, scope| {
+                            let guard = inline_impl(b.guard, scope);
+                            let body = scope
+                                .assuming(guard_facts(&mut Closed::default(), &guard), |scope| {
+                                    inline_impl(b.body, scope)
+                                });
+                            crate::ccl::Branch {
+                                pattern,
+                                guard,
+                                body,
+                            }
+                        })
                     })
                 })
                 .collect();
@@ -1500,6 +1502,23 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                 .collect(),
         ),
 
+        TypedExprNode::For {
+            position,
+            target,
+            iter,
+            body,
+        } => {
+            let iter = Box::new(inline_impl(*iter, scope));
+            let body = Box::new(scope.under(&target.name, target.ty.clone(), |scope| {
+                inline_impl(*body, scope)
+            }));
+            TypedExprNode::For {
+                position,
+                target,
+                iter,
+                body,
+            }
+        }
         TypedExprNode::Lambda { params, body } => {
             let body = scope.under_params(&params, |scope| inline_impl(*body, scope));
             TypedExprNode::Lambda {
@@ -1507,6 +1526,13 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                 body: Box::new(body),
             }
         }
+        TypedExprNode::Try { body, handlers } => TypedExprNode::Try {
+            body: Box::new(inline_impl(*body, scope)),
+            handlers: handlers
+                .into_iter()
+                .map(|h| under_handler(scope, h, inline_impl))
+                .collect(),
+        },
 
         TypedExprNode::Error => crate::unexpected_error_node!(),
 
@@ -1616,6 +1642,41 @@ fn reached_through(e: &mut Expr, call: &Site) {
         _ => {}
     }
     e.walk_children_mut(|child| reached_through(child, call));
+}
+
+/// `f` under the payload binder of a `match` arm's `pattern`, bound at its type.
+fn under_pattern<R>(
+    scope: &mut BinderScope,
+    pattern: Option<crate::ccl::Pattern>,
+    f: impl FnOnce(Option<crate::ccl::Pattern>, &mut BinderScope) -> R,
+) -> R {
+    match pattern {
+        Some(pattern) => {
+            let (name, ty) = (pattern.binding.name.clone(), pattern.binding.ty.clone());
+            scope.under(&name, ty, |scope| f(Some(pattern), scope))
+        }
+        None => f(None, scope),
+    }
+}
+
+/// `handler` with its body rewritten by `f` under the caught value's binder, bound at the type
+/// the clause catches.
+fn under_handler(
+    scope: &mut BinderScope,
+    handler: crate::ccl::Handler,
+    f: impl FnOnce(Expr, &mut BinderScope) -> Expr,
+) -> crate::ccl::Handler {
+    let crate::ccl::Handler {
+        catches,
+        binding,
+        body,
+    } = handler;
+    let body = scope.under(&binding.name, binding.ty.clone(), |scope| f(body, scope));
+    crate::ccl::Handler {
+        catches,
+        binding,
+        body,
+    }
 }
 
 /// Substitute `lambda` at every free occurrence of `name` in `expr`, and
@@ -1757,16 +1818,18 @@ fn inline_and_beta_reduce(
                 .zip(facts)
                 .map(|(b, facts)| {
                     scope.assuming(facts, |scope| {
-                        let guard = inline_and_beta_reduce(b.guard, name, lambda, scope, memo);
-                        let body = scope
-                            .assuming(guard_facts(&mut Closed::default(), &guard), |scope| {
-                                inline_and_beta_reduce(b.body, name, lambda, scope, memo)
-                            });
-                        crate::ccl::Branch {
-                            pattern: b.pattern,
-                            guard,
-                            body,
-                        }
+                        under_pattern(scope, b.pattern, |pattern, scope| {
+                            let guard = inline_and_beta_reduce(b.guard, name, lambda, scope, memo);
+                            let body = scope
+                                .assuming(guard_facts(&mut Closed::default(), &guard), |scope| {
+                                    inline_and_beta_reduce(b.body, name, lambda, scope, memo)
+                                });
+                            crate::ccl::Branch {
+                                pattern,
+                                guard,
+                                body,
+                            }
+                        })
                     })
                 })
                 .collect();
@@ -1828,6 +1891,18 @@ fn inline_and_beta_reduce(
             }
         }
 
+        TypedExprNode::Try { body, handlers } => TypedExprNode::Try {
+            body: Box::new(inline_and_beta_reduce(*body, name, lambda, scope, memo)),
+            handlers: handlers
+                .into_iter()
+                .map(|h| {
+                    under_handler(scope, h, |body, scope| {
+                        inline_and_beta_reduce(body, name, lambda, scope, memo)
+                    })
+                })
+                .collect(),
+        },
+
         TypedExprNode::Error => crate::unexpected_error_node!(),
 
         // The loop's binders shadow `name` inside the body only; the source
@@ -1842,7 +1917,9 @@ fn inline_and_beta_reduce(
             let body = if &target.name == name || &*position == name {
                 body
             } else {
-                Box::new(inline_and_beta_reduce(*body, name, lambda, scope, memo))
+                Box::new(scope.under(&target.name, target.ty.clone(), |scope| {
+                    inline_and_beta_reduce(*body, name, lambda, scope, memo)
+                }))
             };
             TypedExprNode::For {
                 position,
@@ -2315,20 +2392,34 @@ fn refinement_discharged_by(argument: &Expr, param_ty: &Type, scope: &dyn ScopeE
     if demanded.iter().all(|d| supplied.contains(d)) {
         return true;
     }
-    // An argument that is a path is the value it reads, which is what links the argument to
-    // the facts in scope about that path: `o` inside `case Option::some(v):` of a `match o`.
-    if crate::ccl::infer::solver::smt::is_path(argument) {
-        supplied.push(crate::ccl::infer::solver::smt::equal_to(argument));
-    }
+    // An argument that is a term is the value it computes, as inference's check of the call
+    // read it (`src/ccl/design/type-inference.md`, "A check reads a term as its value"). That
+    // links the argument to what the scope states of the paths it reads: `o` inside
+    // `case Option::some(v):` of a `match o`.
+    //
     // The base the query runs over is the argument's value, so the `Mut` stamp comes
     // off here for the reason it does above.
-    let base = arg_ty.mut_value_type().unwrap_or(arg_ty).peel_refinements();
+    let mut solver = Solver::new();
+    let value = arg_ty.mut_value_type().unwrap_or(arg_ty);
+    let read = crate::ccl::infer::solver::smt::equal_to_term(
+        &mut solver,
+        argument,
+        value,
+        param_ty,
+        crate::ccl::infer::solver::smt::Mint::Throwaway,
+    );
+    supplied.extend(
+        read.refinements()
+            .iter()
+            .filter(|r| !value.refinements().contains(r))
+            .map(discharge_transparent_lets),
+    );
+    let base = read.peel_refinements();
     if supplied
         .iter()
         .any(|r| crate::ccl::nominal::membership_judgment(r).is_some())
     {
         use crate::ccl::infer::solver::constrain::{ConstrainCache, constrain_subtype_in};
-        let mut solver = Solver::new();
         let lhs = Type::refined(base.clone(), supplied.iter().cloned().collect());
         let rhs = Type::refined(base.clone(), demanded.iter().cloned().collect());
         if constrain_subtype_in(&mut solver, &lhs, &rhs, &mut ConstrainCache::new(), scope).is_ok()
@@ -2338,7 +2429,7 @@ fn refinement_discharged_by(argument: &Expr, param_ty: &Type, scope: &dyn ScopeE
     }
     // A predicate the encoder cannot read, or a query the solver leaves undecided, leaves
     // the demand undischarged, and the caller's assert reports it.
-    smt_sub(&mut Solver::new(), base, &supplied, &demanded, scope).proven()
+    smt_sub(&mut solver, base, &supplied, &demanded, scope).proven()
 }
 
 // ---------------------------------------------------------------------------
