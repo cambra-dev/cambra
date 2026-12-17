@@ -1321,9 +1321,12 @@ An induction store releases its body whole once every decision is stepped and th
 or its consumed prefix covers the finite input extent. A transaction drive releases its source
 whole once it is done. A nested induction drive releases each row of its source it calls complete.
 A nested store
-releases its body a position at a time, and whole each row the body calls complete once its every
-decision is stepped, at every level above its positions: the release through the decided path names
-the row's positions only, not its paths past the last of them. An
+steps each row as a recurrence of its own, through that row's watermark. It releases each row's
+positions through that watermark, and a row whole once the body calls it complete and its every
+decision is stepped, at every level above its positions. The body can call a later row with no
+position complete before an earlier row decides its first, so each row takes its place in key order
+as it opens (`Engines::Rows`), and the drive reads the running row, the last one that has decided a
+position (`running_row`). A row's seed is released as the row opens. An
 induction store and driver subscribe to the same seed through separate slots. Either pipeline can
 read its seed when its input changes. Seed changes wake the transaction store through their entries. A drive with no
 rows above it states complete every position below its next one that its source calls complete along

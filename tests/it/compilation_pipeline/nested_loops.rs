@@ -899,6 +899,75 @@ fn a_nest_that_runs_nothing_is_followed_by_one_that_runs() {
     );
 }
 
+/// An inner loop's conditional write that reads the outer loop's element, so a row ends in one
+/// arm of the conditional and the next row starts in the other. Each row is the inner loop's
+/// recurrence under one position of the comprehension's map.
+#[rstest]
+#[timeout(Duration::from_secs(20))]
+// `h(2)` ends in the `else` arm and `h(3)` starts in the write: 0 + 2 + 6.
+#[case::a_row_ending_without_the_write(
+    indoc! {"
+        def h(a: Int):
+            r := 0
+            for b in [1, 2]:
+                if a + b > 3:
+                    r += a
+            r
+        sum([h(a) for a in [1, 2, 3]])
+    "},
+    8
+)]
+// `h(1)` ends in the `else` arm and `h(2)` starts in the write: 1 + 4 + 6.
+#[case::a_row_starting_with_the_write(
+    indoc! {"
+        def h(a: Int):
+            r := 0
+            for b in [1, 2]:
+                if b <= a:
+                    r += a
+            r
+        sum([h(a) for a in [1, 2, 3]])
+    "},
+    11
+)]
+fn a_conditional_write_reading_the_outer_element(#[case] program: &str, #[case] total: i64) {
+    check_scalar(program, Value::int(total));
+}
+
+/// Rows whose inner source has **no positions** stand before and after rows that run
+/// positions. The body calls such a row complete as soon as its source is, which can be before
+/// an earlier row decides its first position, so the rows do not open in key order.
+#[rstest]
+#[timeout(Duration::from_secs(20))]
+// `h(3)` and `h(4)` run nothing: 0 + (2 + 3) + 3 + 0.
+#[case::around_rows_that_run(
+    indoc! {r"
+        def h(a: Int):
+            r := 0
+            for b in [x for x in [1, 2, 3] if x > a]:
+                r += b
+            r
+        sum([h(a) for a in [3, 1, 2, 4]])
+    "},
+    8
+)]
+// The write is under a conditional that reads the outer element: only `h(2)` writes, at 3.
+#[case::with_a_conditional_write(
+    indoc! {r"
+        def h(a: Int):
+            r := 0
+            for b in [x for x in [1, 2, 3] if x > a]:
+                if a + b > 4:
+                    r += a
+            r
+        sum([h(a) for a in [3, 1, 2, 4]])
+    "},
+    2
+)]
+fn rows_that_run_no_position_stand_among_rows_that_run(#[case] program: &str, #[case] total: i64) {
+    check_scalar(program, Value::int(total));
+}
+
 /// A conditional **around** the inner loop, so one enclosing position runs no inner positions
 /// whatever its guard would have said. 10, then 20 →21→23, then 33 →34→36.
 #[test]
