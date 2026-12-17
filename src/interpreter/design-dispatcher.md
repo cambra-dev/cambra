@@ -146,7 +146,7 @@ A live collection inside a record or a nested row reaches its reader once that r
 
 A control request is serviced at a drained boundary. The dispatcher and its run-local scheduling
 metadata are then discarded. Retained breakers keep their accumulated values, snapshots and input
-releases. Store finish counts restart for each run. A flat induction store opens when its seed is ready, so an idle version can hand its carried
+releases. Each plan rebuilds the outstanding feeds for every reader. A flat induction store opens when its seed is ready, so an idle version can hand its carried
 value to a later version even before its first source position. A new plan starts with fresh queue and publication records.
 
 At a drained boundary every claimed morsel and finish has completed. Each induction driver retains
@@ -303,13 +303,43 @@ A breaker publishes each region of its output once, and only once the region is 
 the breaker's final guard less the region its pipeline has pushed before (`Pushes::push_final`).
 Each reader therefore receives a decided row once.
 
+A sink has no outputs. Most producers have one. A store can publish several from one
+consume. Before walking reader routes, the planner records each producer's outputs in pipeline order.
+Each entry in `BreakingProducer::outputs` has a stable index, a tiling and a downstream
+consumer. `Pushes::publish` reserves the exact difference between cumulative
+completion and prior announcements under the publication lock. It releases that lock before
+cutting morsels or calling consumers. An absent key can be complete. Values stay in the producer.
+
+Each producer contributes one feed to each reader. The planner records which outputs reach that
+reader. Universal completion seals an output against new regions. Earlier reservations may
+still land. The last landing of the last relevant sealed output closes the feed, even while
+another output remains active. A terminal observation
+also covers positions already released, without sending them. Pipeline finish settles
+remaining pull-only feeds and incremental outputs with no earlier terminal observation.
+A closed queue drains its reservations before the reader finishes. Inherited announcements
+hold the arrival feed open during startup. Every new plan announces retained completion afresh.
+
+The transaction store publishes its clock, writer decisions and observed key
+closures independently. Decision position zero announces the initial snapshot. Position `s+1`
+announces the result of proposal step `s`, including a rejection that allocates no commit tick.
+The driver checks the step, item and snapshot and retries only with a newer visible snapshot.
+A final-value output closes once every possible writer of that key has finished. A sparse
+change stream publishes the clock prefix, then the remaining absent tail at key closure.
+Carried streams continue through the store clock. These outputs all read one store snapshot.
+
+A reader subscribes to a view of the store fan-out. Its slot records both the port that wakes
+it and the release it contributes to reclamation. A decision wakes only slots for that writer.
+The driver still pulls the store snapshot and releases commit ticks through the same slot.
+A view gains a port on its first subscription. A later subscription to the same view shares the
+port and has its own release. Adding a view leaves the indices of earlier ports unchanged.
+
 Four records are authoritative:
 
 - **Completion.** A breaker's `complete()` states what it has decided, including keys whose
   payloads readers have released. `final_guard()` derives the region to publish from it, after
   releases and resumed store positions.
-- **Publication history.** `PipelineState::pushed` names the output a pipeline has pushed. A push
-  subtracts it and grows it under one lock, so two pushes from two threads push disjoint regions.
+- **Publication history.** Each output has a `Publication::announced` guard and an outstanding
+  reservation count in `OutputProgress`. Concurrent reservations cover disjoint regions.
 - **Queue history.** A queue holds its ready morsels and those in flight, and counts the morsels
   reserved and acknowledged. It keeps no region history and refuses no morsel as a repeat. In a
   debug build it also records the union of the acknowledged guards for the finish check.
