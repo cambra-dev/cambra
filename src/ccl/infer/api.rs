@@ -18,6 +18,7 @@ use crate::ccl::chl_print::chl_type;
 use crate::ccl::infer::CheckMode;
 use crate::ccl::infer::solver::compact::JoinedPosition;
 use crate::ccl::infer::solver::display::InferredPoly;
+use crate::ccl::infer::solver::smt::Smt;
 use crate::ccl::infer::solver::traits::InstanceTable;
 use crate::ccl::provenance::NodeId;
 use crate::ccl::subst::{JoinSite, Subst};
@@ -70,6 +71,10 @@ pub struct TypeInferenceContext {
 
     /// The scheme each generalized binder in [`Self::root_reported`] is bound at.
     pub(crate) root_schemes: super::NotedSchemes,
+
+    /// The SMT state of the compile this context serves ([`Smt`]). The queries of its typing
+    /// runs go through it, and so do the queries of the passes after inference.
+    pub(crate) smt: Rc<Smt>,
 }
 
 /// RAII guard returned by [`TypeInferenceContext::enter_scope`].
@@ -113,13 +118,22 @@ impl TypeInferenceContext {
             inert: Vec::new(),
             root_reported: HashSet::new(),
             root_schemes: Default::default(),
+            smt: Rc::default(),
         }
     }
 
     /// A context for a program, whose compilation sets the instances its lowering found before
-    /// inference reads them. Until then its table is empty.
+    /// inference reads them ([`Self::begin_compile`]). Until then its table is empty.
     pub(crate) fn for_program() -> Self {
         Self::with_instances(InstanceTable::default())
+    }
+
+    /// Begin a compile of a program declaring `instances`: the instances its lowering found,
+    /// and an SMT state no earlier compile has used. A context outlives its compiles, and an SMT
+    /// state's s-expression arena keeps every term the state's queries built.
+    pub(crate) fn begin_compile(&mut self, instances: InstanceTable) {
+        self.instances = Rc::new(instances);
+        self.smt = Rc::default();
     }
 
     /// Push a fresh lexical scope and return a guard that pops it on drop.
@@ -2618,6 +2632,7 @@ pub fn infer(
         expr,
         &ctx.source_types,
         &ctx.instances,
+        &ctx.smt,
         &ctx.root_reported,
         &ctx.root_public,
         &ctx.marks,
@@ -2652,6 +2667,7 @@ pub fn check_module(
         expr,
         &ctx.source_types,
         &ctx.instances,
+        &ctx.smt,
         params,
         reported,
         public,
@@ -3603,10 +3619,11 @@ fn collect_type_errors(
 pub(crate) fn typecheck(
     expr: &Expr,
     instances: &Rc<InstanceTable>,
+    smt: &Rc<Smt>,
     mode: CheckMode,
 ) -> Result<(), Vec<InferError>> {
     check_fully_typed(expr)?;
-    crate::ccl::infer::check::check(expr, instances, mode).map_err(unlocated)
+    crate::ccl::infer::check::check(expr, instances, smt, mode).map_err(unlocated)
 }
 
 /// [`typecheck`] of a term that reads binders outside it, with each in scope
@@ -3614,10 +3631,11 @@ pub(crate) fn typecheck(
 pub(crate) fn typecheck_fragment(
     expr: &Expr,
     instances: &Rc<InstanceTable>,
+    smt: &Rc<Smt>,
     mode: CheckMode,
 ) -> Result<(), Vec<InferError>> {
     check_fully_typed(expr)?;
-    crate::ccl::infer::check::check_fragment(expr, instances, mode).map_err(unlocated)
+    crate::ccl::infer::check::check_fragment(expr, instances, smt, mode).map_err(unlocated)
 }
 
 /// [`typecheck`] for planning's output, at [`Strictness::Planned`], where a refinement predicate
@@ -3629,10 +3647,12 @@ pub(crate) fn typecheck_planned(
     expr: &Expr,
     sources: &HashMap<String, Type>,
     instances: &Rc<InstanceTable>,
+    smt: &Rc<Smt>,
     mode: CheckMode,
 ) -> Result<(), Vec<InferError>> {
     check_annotated(expr, Strictness::Planned).map_err(unlocated)?;
-    crate::ccl::infer::check::check_against(expr, Some(sources), instances, mode).map_err(unlocated)
+    crate::ccl::infer::check::check_against(expr, Some(sources), instances, smt, mode)
+        .map_err(unlocated)
 }
 
 /// [`typecheck`] of a tree declaring no instance of its own, against `std`'s instances lowered
@@ -3642,6 +3662,7 @@ pub(crate) fn typecheck_against_std(expr: &Expr) -> Result<(), Vec<InferError>> 
     typecheck(
         expr,
         &Rc::new(crate::ccl::lower::std_instances()),
+        &Rc::default(),
         CheckMode::Full,
     )
 }
@@ -3657,6 +3678,7 @@ pub(crate) fn typecheck_planned_against_std(
         expr,
         sources,
         &Rc::new(crate::ccl::lower::std_instances()),
+        &Rc::default(),
         CheckMode::Full,
     )
 }
@@ -3672,6 +3694,7 @@ pub(crate) fn typecheck_planned_against_std(
 pub(crate) fn check_pre_channelize(
     expr: &Expr,
     instances: &Rc<InstanceTable>,
+    smt: &Rc<Smt>,
     mode: CheckMode,
 ) -> Result<(), Vec<LocatedInferError>> {
     // The relaxation applies only when the tree carries transient histories
@@ -3685,7 +3708,7 @@ pub(crate) fn check_pre_channelize(
         Strictness::Strict
     };
     check_annotated(expr, strictness)?;
-    crate::ccl::infer::check::check(expr, instances, mode)
+    crate::ccl::infer::check::check(expr, instances, smt, mode)
 }
 
 /// The errors of a located list, for a caller whose errors are compiler bugs:
@@ -3750,7 +3773,14 @@ fn has_pre_channelize_artifacts(expr: &Expr) -> bool {
 /// (`src/ccl/design/type-inference.md`, "Checking a definition alone"). A definition reads
 /// places declared outside it. Every binder is bound at one site, so one map from each name to
 /// its place's kind serves every tree.
-pub fn check_places(expr: &Expr, checked_alone: &[Expr]) -> Result<(), Vec<LocatedInferError>> {
+///
+/// An overlap the place keys decide is an SMT query, which goes through `smt`, the state of the
+/// compile the run belongs to.
+pub fn check_places(
+    expr: &Expr,
+    checked_alone: &[Expr],
+    smt: &Rc<Smt>,
+) -> Result<(), Vec<LocatedInferError>> {
     fn collect_places(
         expr: &Expr,
         places: &mut HashMap<Name, crate::ccl::place::PlaceKind>,
@@ -3823,6 +3853,7 @@ pub fn check_places(expr: &Expr, checked_alone: &[Expr]) -> Result<(), Vec<Locat
             &mut scope,
             indexed.loans,
             &storage,
+            smt,
         );
         unordered_accesses(
             tree,
@@ -3831,6 +3862,7 @@ pub fn check_places(expr: &Expr, checked_alone: &[Expr]) -> Result<(), Vec<Locat
             &mut scope,
             indexed.writes,
             &storage,
+            smt,
         );
         captured_mut_writes(tree, &places, &mut found);
         // A function returning a mutable variable carries it at the lambda, its binding and
@@ -4111,6 +4143,7 @@ fn exclusive_borrows(
     scope: &mut crate::ccl::infer::solver::smt::BinderScope,
     indexed: bool,
     storage: &crate::ccl::place::StorageRoots,
+    smt: &Rc<Smt>,
 ) {
     fn parts<'a>(
         argument: &'a Expr,
@@ -4157,10 +4190,9 @@ fn exclusive_borrows(
                     .is_none_or(|name| places.get(name).is_some_and(|kind| kind.is_exclusive()))
             {
                 let region = place.footprint();
-                if let Some((earlier, _)) = borrowed
-                    .iter()
-                    .find(|(_, earlier_region)| region.overlaps_in(earlier_region, scope, storage))
-                {
+                if let Some((earlier, _)) = borrowed.iter().find(|(_, earlier_region)| {
+                    region.overlaps_in(earlier_region, scope, storage, smt)
+                }) {
                     // Loans that differ only in their indices overlap because the compiler
                     // could not show the indices differ.
                     if shares_index_terms(earlier, place) {
@@ -4185,7 +4217,7 @@ fn exclusive_borrows(
             let capabilities = capabilities.at_arguments(&arguments);
             for (place, region) in &borrowed {
                 let cell = storage.is_cell_region(region);
-                if capabilities.accesses(region, cell, scope, storage) {
+                if capabilities.accesses(region, cell, scope, storage, smt) {
                     report(place, PlaceDefect::BorrowedTwice);
                 }
             }
@@ -4196,7 +4228,7 @@ fn exclusive_borrows(
         {
             if let Some((place, _)) = borrowed.iter().find(|(_, region)| {
                 let cell = storage.is_cell_region(region);
-                find_latent_capability(&part.ty, &|c| c.accesses(region, cell, scope, storage))
+                find_latent_capability(&part.ty, &|c| c.accesses(region, cell, scope, storage, smt))
                     .is_some()
             }) {
                 report(place, PlaceDefect::BorrowedTwice);
@@ -4207,7 +4239,7 @@ fn exclusive_borrows(
         }
     }
     walk_children_scoped(expr, scope, indexed, &mut |child, scope| {
-        exclusive_borrows(child, places, errors, scope, indexed, storage);
+        exclusive_borrows(child, places, errors, scope, indexed, storage, smt);
     });
 }
 
@@ -4311,10 +4343,11 @@ fn unordered_accesses(
     scope: &mut crate::ccl::infer::solver::smt::BinderScope,
     indexed: bool,
     storage: &crate::ccl::place::StorageRoots,
+    smt: &Rc<Smt>,
 ) {
     let mut reads = HashMap::new();
     collect_reads(expr, places, &mut reads);
-    visit_statements(expr, &reads, errors, scope, indexed, storage, false);
+    visit_statements(expr, &reads, errors, scope, indexed, storage, smt, false);
 }
 
 /// Each binding of a mutable variable's read, to the read's capabilities.
@@ -4366,6 +4399,11 @@ fn statement_parts(expr: &Expr) -> (Vec<(&TypedBinding, &Expr)>, &Expr) {
 
 /// Check each statement whose parts begin at or under `expr`; `chained` when `expr` continues
 /// the parts of a statement already checked.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the walk's position, its reads and errors, and the scope, storage and SMT state an \
+              overlap is decided in"
+)]
 fn visit_statements(
     expr: &Expr,
     reads: &HashMap<&Name, &crate::ccl::capabilities::Capabilities>,
@@ -4373,6 +4411,7 @@ fn visit_statements(
     scope: &mut crate::ccl::infer::solver::smt::BinderScope,
     indexed: bool,
     storage: &crate::ccl::place::StorageRoots,
+    smt: &Rc<Smt>,
     chained: bool,
 ) {
     if !chained && is_part(expr) {
@@ -4382,7 +4421,7 @@ fn visit_statements(
         for (binding, part) in parts.iter().take(pushed) {
             scope.push_let(binding, part);
         }
-        check_statement(&parts, statement, reads, errors, scope, storage);
+        check_statement(&parts, statement, reads, errors, scope, storage, smt);
         for _ in 0..pushed {
             scope.pop();
         }
@@ -4391,7 +4430,7 @@ fn visit_statements(
     walk_children_scoped(expr, scope, indexed, &mut |child, scope| {
         let chained = continues
             && matches!(&expr.node, TypedExprNode::Let { body, .. } if std::ptr::eq(body.as_ref(), child));
-        visit_statements(child, reads, errors, scope, indexed, storage, chained);
+        visit_statements(child, reads, errors, scope, indexed, storage, smt, chained);
     });
 }
 
@@ -4460,6 +4499,7 @@ fn check_statement(
     errors: &mut Vec<LocatedInferError>,
     scope: &crate::ccl::infer::solver::smt::BinderScope,
     storage: &crate::ccl::place::StorageRoots,
+    smt: &Rc<Smt>,
 ) {
     use crate::ccl::capabilities::Capabilities;
     /// A part, a read standing as an operand, or the statement: what it does, and where.
@@ -4563,11 +4603,11 @@ fn check_statement(
     for y in 0..nodes.len() {
         for x in (0..y).filter(|&x| !reach[x].contains(&y) && !reach[y].contains(&x)) {
             let Some((place, writer)) = summaries[x]
-                .writes_into(&nodes[y].accesses, &summaries[y], scope, storage)
+                .writes_into(&nodes[y].accesses, &summaries[y], scope, storage, smt)
                 .map(|p| (p, x))
                 .or_else(|| {
                     summaries[y]
-                        .writes_into(&nodes[x].accesses, &summaries[x], scope, storage)
+                        .writes_into(&nodes[x].accesses, &summaries[x], scope, storage, smt)
                         .map(|p| (p, y))
                 })
                 // Two tops, which name no place, may reach one cell: one writes what the other
@@ -4689,6 +4729,7 @@ impl Summary {
         other_summary: &Summary,
         scope: &crate::ccl::infer::solver::smt::BinderScope,
         storage: &crate::ccl::place::StorageRoots,
+        smt: &Rc<Smt>,
     ) -> Option<String> {
         use crate::ccl::place::{Footprint, FootprintRoot};
         let region = self
@@ -4697,13 +4738,13 @@ impl Summary {
             .find(|(region, cell)| {
                 other
                     .iter()
-                    .any(|c| c.accesses(region, *cell, scope, storage))
+                    .any(|c| c.accesses(region, *cell, scope, storage, smt))
             })
             .or_else(|| {
                 other_summary.touches.iter().find(|(region, cell)| {
                     self.may_write
                         .iter()
-                        .any(|top| top.accesses(region, *cell, scope, storage))
+                        .any(|top| top.accesses(region, *cell, scope, storage, smt))
                 })
             })
             .map(|(region, _)| region)?;
@@ -4774,7 +4815,8 @@ mod tests {
                 &region(0),
                 false,
                 &Default::default(),
-                &Default::default()
+                &Default::default(),
+                &Rc::default()
             ))
             .is_some()
         );
@@ -4783,7 +4825,8 @@ mod tests {
                 &region(1),
                 false,
                 &Default::default(),
-                &Default::default()
+                &Default::default(),
+                &Rc::default()
             ))
             .is_none()
         );
@@ -4816,6 +4859,7 @@ mod tests {
                 &mut Default::default(),
                 false,
                 &Default::default(),
+                &Rc::default(),
             );
             assert_eq!(errors.len(), usize::from(conflicts));
         }
@@ -4866,7 +4910,7 @@ mod tests {
             body,
         )
         .with_ty(Type::Base(BaseType::Unit));
-        assert!(check_places(&program, &[]).is_ok());
+        assert!(check_places(&program, &[], &Rc::default()).is_ok());
     }
 
     #[test]

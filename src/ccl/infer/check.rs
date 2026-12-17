@@ -5,7 +5,7 @@
 use crate::ccl::ccl_utils::{TermMemo, strip_refinements_in};
 use crate::ccl::expr::CallObligation;
 use crate::ccl::infer::solver::Solver;
-use crate::ccl::infer::solver::smt::ScopeEnv;
+use crate::ccl::infer::solver::smt::{ScopeEnv, Smt};
 use crate::ccl::infer::solver::{
     ConstrainCache, Derivation, PolyScheme,
     constrain::admits_in_context,
@@ -1795,9 +1795,10 @@ fn check_unbox(ty: &Type, label: &str, ctx: &mut CheckCtx) {
 pub(crate) fn check(
     expr: &Expr,
     instances: &Rc<InstanceTable>,
+    smt: &Rc<Smt>,
     mode: CheckMode,
 ) -> Result<(), Vec<LocatedInferError>> {
-    check_against(expr, None, instances, mode)
+    check_against(expr, None, instances, smt, mode)
 }
 
 /// [`check`] of a tree declaring no instance of its own, against `std`'s instances lowered afresh
@@ -1807,6 +1808,7 @@ pub(crate) fn check_against_std(expr: &Expr) -> Result<(), Vec<LocatedInferError
     check(
         expr,
         &Rc::new(crate::ccl::lower::std_instances()),
+        &Rc::default(),
         CheckMode::Full,
     )
 }
@@ -1817,9 +1819,10 @@ pub(crate) fn check_against(
     expr: &Expr,
     sources: Option<&HashMap<String, Type>>,
     instances: &Rc<InstanceTable>,
+    smt: &Rc<Smt>,
     mode: CheckMode,
 ) -> Result<(), Vec<LocatedInferError>> {
-    check_under(expr, sources, &BTreeSet::new(), instances, mode)
+    check_under(expr, sources, &BTreeSet::new(), instances, smt, mode)
 }
 
 /// [`check`] of a term that stands under binders outside it: every name the term reads
@@ -1837,10 +1840,11 @@ pub(crate) fn check_against(
 pub(crate) fn check_fragment(
     expr: &Expr,
     instances: &Rc<InstanceTable>,
+    smt: &Rc<Smt>,
     mode: CheckMode,
 ) -> Result<(), Vec<LocatedInferError>> {
     let outer = crate::ccl::free_names::names(expr, crate::ccl::free_names::EVERY_READ);
-    check_under(expr, None, &outer, instances, mode)
+    check_under(expr, None, &outer, instances, smt, mode)
 }
 
 /// [`check_against`] with the binders `outer` in scope around `expr`.
@@ -1849,13 +1853,14 @@ fn check_under(
     sources: Option<&HashMap<String, Type>>,
     outer: &BTreeSet<Name>,
     instances: &Rc<InstanceTable>,
+    smt: &Rc<Smt>,
     mode: CheckMode,
 ) -> Result<(), Vec<LocatedInferError>> {
     // The walk opens a type's binders to reach the predicates beneath them, once per node
     // that carries the type, so one memo keeps each opened predicate one allocation and
     // `checked_predicates` checks it once.
     crate::ccl::subst::with_conversion_memo(|| {
-        check_memoized(expr, sources, outer, instances, mode)
+        check_memoized(expr, sources, outer, instances, smt, mode)
     })
 }
 
@@ -1864,10 +1869,17 @@ fn check_memoized(
     sources: Option<&HashMap<String, Type>>,
     outer: &BTreeSet<Name>,
     instances: &Rc<InstanceTable>,
+    smt: &Rc<Smt>,
     mode: CheckMode,
 ) -> Result<(), Vec<LocatedInferError>> {
     let mut cloned = expr.clone_preserving_ids();
-    let mut ctx = CheckCtx::new(Solver::new(), cloned.node_id(), Rc::clone(instances), mode);
+    // A run of its own, whose SMT queries go through the compile's state.
+    let mut ctx = CheckCtx::new(
+        Solver::sharing(smt),
+        cloned.node_id(),
+        Rc::clone(instances),
+        mode,
+    );
     ctx.sources = sources.cloned();
     ctx.root_cells = crate::ccl::place::root_cells(expr);
     for name in outer {
@@ -2112,6 +2124,7 @@ mod tests {
             check(
                 tree,
                 &std::rc::Rc::new(crate::ccl::lower::std_instances()),
+                &Rc::default(),
                 mode,
             )
             .map_err(|errs| errs.len())

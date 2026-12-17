@@ -4187,6 +4187,7 @@ mod tests {
             crate::ccl::infer::check_pre_channelize(
                 &result,
                 &Rc::new(crate::ccl::lower::std_instances()),
+                &Rc::default(),
                 crate::ccl::infer::CheckMode::Full
             ),
             Ok(()),
@@ -4265,6 +4266,7 @@ mod tests {
             crate::ccl::infer::check_pre_channelize(
                 &result,
                 &Rc::new(crate::ccl::lower::std_instances()),
+                &Rc::default(),
                 crate::ccl::infer::CheckMode::Full
             ),
             Ok(()),

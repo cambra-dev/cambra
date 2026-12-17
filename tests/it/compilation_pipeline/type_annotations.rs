@@ -2095,8 +2095,13 @@ fn check_over_pi_typed_collection(body: Expr) {
     ));
     let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
     infer(&mut expr, &mut ctx).unwrap_or_else(|errs| panic!("inference must succeed: {errs:?}"));
-    crate::ccl::infer::typecheck(&expr, &ctx.instances, crate::ccl::infer::CheckMode::Full)
-        .unwrap_or_else(|errs| panic!("the tree must type-check: {errs:?}"));
+    crate::ccl::infer::typecheck(
+        &expr,
+        &ctx.instances,
+        &ctx.smt,
+        crate::ccl::infer::CheckMode::Full,
+    )
+    .unwrap_or_else(|errs| panic!("the tree must type-check: {errs:?}"));
 }
 
 /// A parameter whose annotation is a Pi-typed collection, used bare: `λ c : 𝐶 → c`.
@@ -2149,8 +2154,13 @@ fn collection_contains_of_an_inferred_pi_typed_collection() {
     let mut expr = opaque_output::run(comprehension::run(expr, lctx.shared_holes()));
     let mut ctx = TypeInferenceContext::with_instances(lctx.take_instances());
     infer(&mut expr, &mut ctx).unwrap_or_else(|errs| panic!("inference must succeed: {errs:?}"));
-    crate::ccl::infer::typecheck(&expr, &ctx.instances, crate::ccl::infer::CheckMode::Full)
-        .unwrap_or_else(|errs| panic!("the tree must type-check: {errs:?}"));
+    crate::ccl::infer::typecheck(
+        &expr,
+        &ctx.instances,
+        &ctx.smt,
+        crate::ccl::infer::CheckMode::Full,
+    )
+    .unwrap_or_else(|errs| panic!("the tree must type-check: {errs:?}"));
 }
 
 /// A compute function composed with a refining lambda, then applied:
@@ -2189,8 +2199,13 @@ fn dependent_function_composition() {
     let mut expr = uniquify::run(Expr::let_bind("fc", Occurrence::mint(), fc, call));
     let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
     infer(&mut expr, &mut ctx).unwrap_or_else(|errs| panic!("inference must succeed: {errs:?}"));
-    crate::ccl::infer::typecheck(&expr, &ctx.instances, crate::ccl::infer::CheckMode::Full)
-        .unwrap_or_else(|errs| panic!("the tree must type-check: {errs:?}"));
+    crate::ccl::infer::typecheck(
+        &expr,
+        &ctx.instances,
+        &ctx.smt,
+        crate::ccl::infer::CheckMode::Full,
+    )
+    .unwrap_or_else(|errs| panic!("the tree must type-check: {errs:?}"));
 }
 
 /// TODO: Allow a comprehension over a collection whose elements read a mutable

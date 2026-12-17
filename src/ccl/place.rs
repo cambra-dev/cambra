@@ -785,12 +785,14 @@ impl Footprint {
     }
 
     /// Whether the regions can overlap under the facts at a call. All their shared exact
-    /// index keys must coincide for an overlap. An unnameable key supplies no equality.
+    /// index keys must coincide for an overlap. An unnameable key supplies no equality. Whether
+    /// the facts refute the keys' equalities is an SMT query, which goes through `smt`.
     pub(crate) fn overlaps_in(
         &self,
         other: &Self,
         scope: &crate::ccl::infer::solver::smt::BinderScope,
         storage: &StorageRoots,
+        smt: &std::rc::Rc<crate::ccl::infer::solver::smt::Smt>,
     ) -> bool {
         let local = |region: &Self| {
             region
@@ -815,20 +817,21 @@ impl Footprint {
         {
             return false;
         }
-        a.overlaps_in_scope(b, scope)
+        a.overlaps_in_scope(b, scope, smt)
     }
 
     fn overlaps_in_scope(
         &self,
         other: &Self,
         scope: &crate::ccl::infer::solver::smt::BinderScope,
+        smt: &std::rc::Rc<crate::ccl::infer::solver::smt::Smt>,
     ) -> bool {
         use crate::ccl::infer::solver::smt::{WithFacts, refuted};
         use crate::ccl::{BaseType, BinOpKind, CompareKind};
         if !self.overlaps(other) {
             return false;
         }
-        let mut solver = crate::ccl::infer::solver::Solver::new();
+        let mut solver = crate::ccl::infer::solver::Solver::sharing(smt);
         let root_keys = self
             .root
             .reference_key()

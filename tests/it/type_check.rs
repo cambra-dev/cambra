@@ -3428,6 +3428,7 @@ fn infer_and_check(code: &str) -> Type {
     crate::ccl::infer::check_pre_channelize(
         &expr,
         &ictx.instances,
+        &ictx.smt,
         crate::ccl::infer::CheckMode::Full,
     )
     .expect("post-inference consistency wall must accept the inferred tree");
@@ -4237,8 +4238,13 @@ mod letrec_typing {
             ty, cnt_ty,
             "the letrec's type is its body's (a read of cnt)"
         );
-        crate::ccl::infer::typecheck(&expr, &ctx.instances, crate::ccl::infer::CheckMode::Full)
-            .expect("strict typecheck passes");
+        crate::ccl::infer::typecheck(
+            &expr,
+            &ctx.instances,
+            &ctx.smt,
+            crate::ccl::infer::CheckMode::Full,
+        )
+        .expect("strict typecheck passes");
 
         // The shape is also well-formed by the guardedness check.
         let TypedExprNode::LetRec { bindings, .. } = &expr.node else {
@@ -4285,8 +4291,13 @@ mod letrec_typing {
         let mut ctx = TypeInferenceContext::with_instances(crate::ccl::lower::std_instances());
         let ty = infer(&mut expr, &mut ctx).expect("mutually referencing bindings resolve");
         assert_eq!(ty, int());
-        crate::ccl::infer::typecheck(&expr, &ctx.instances, crate::ccl::infer::CheckMode::Full)
-            .expect("strict typecheck passes");
+        crate::ccl::infer::typecheck(
+            &expr,
+            &ctx.instances,
+            &ctx.smt,
+            crate::ccl::infer::CheckMode::Full,
+        )
+        .expect("strict typecheck passes");
     }
 }
 
@@ -6195,6 +6206,7 @@ fn no_sum_quantifies_an_index() {
     crate::ccl::infer::check_pre_channelize(
         &expr,
         &ictx.instances,
+        &ictx.smt,
         crate::ccl::infer::CheckMode::Full,
     )
     .expect("post-inference consistency wall must accept the tree");

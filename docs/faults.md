@@ -491,11 +491,12 @@ restored on unwind by a guard, or holds only values that stay valid after an unw
 | `NO_BOUNDS` | `src/ccl/infer_var.rs` | a shared empty list, never written |
 | `PRELUDE_NAMES` | `src/ccl/load/mod.rs` | the prelude's names, parsed once per thread |
 
-The SMT state of a typing run is held by its `Solver` and dropped with it (`Smt` in
-`src/ccl/infer/solver/smt.rs`), so an unwind leaves none behind. A thread-local added later needs a
-guard or a value that stays valid, and the change that catches a compile panic checks the list
-again. The compiler cannot move to its own thread instead, since a compiled program holds `Rc`s and
-is not `Send`.
+The SMT state of a compile is held by its `TypeInferenceContext`, not by a thread-local (`Smt` in
+`src/ccl/infer/solver/smt.rs`). The next compile replaces it
+(`TypeInferenceContext::begin_compile`), so no later compile reads what an unwind leaves behind. A
+thread-local added later needs a guard or a value that stays valid, and the change that catches a
+compile panic checks the list again. The compiler cannot move to its own thread instead, since a
+compiled program holds `Rc`s and is not `Send`.
 
 ## Resource limits
 

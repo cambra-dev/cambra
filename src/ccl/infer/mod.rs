@@ -786,6 +786,10 @@ pub(crate) fn bool_lit_ty(b: bool) -> Type {
 /// Each arm is closed over the bindings local to it, so an arm type reads only names bound
 /// around the `Case`. The variable's telescope is those names, which is the part of the
 /// enclosing scope the bounds can mention.
+///
+/// The join raises no SMT query, so its solver has an SMT state of its own, which stays empty.
+/// Each arm is a lower bound of a fresh variable that has no upper bound, so no edge has a
+/// refined right side for the deficit rule to decide.
 pub(crate) fn join_resolved_types<'a>(
     arms: impl IntoIterator<Item = &'a Type>,
 ) -> Result<Type, InferError> {
@@ -810,6 +814,12 @@ pub(crate) fn join_resolved_types<'a>(
         resolve_var_type(solver, &result).map_err(|e| map_coalesce_err(e, "Case arm"))?;
     // A run of its own closes what it hands back, as every run does.
     solve::Closer::new(&crate::ccl::ccl_utils::PredMemo::replacing()).ty(&mut resolved);
+    #[cfg(test)]
+    assert_eq!(
+        solver.smt().queries(),
+        0,
+        "a join of resolved types raised an SMT query"
+    );
     Ok(resolved)
 }
 
@@ -824,6 +834,7 @@ pub(crate) fn run(
     expr: &mut Expr,
     sources: &HashMap<String, Type>,
     instances: &Rc<solver::traits::InstanceTable>,
+    smt: &Rc<solver::smt::Smt>,
     reported: &HashSet<Name>,
     public: &HashSet<Name>,
     marks: &HashMap<NodeId, crate::ccl::lower::Mark>,
@@ -832,6 +843,7 @@ pub(crate) fn run(
         expr,
         sources,
         instances,
+        smt,
         &[],
         reported,
         public,
@@ -1052,6 +1064,7 @@ pub(crate) fn run_with_params(
     expr: &mut Expr,
     sources: &HashMap<String, Type>,
     instances: &Rc<solver::traits::InstanceTable>,
+    smt: &Rc<solver::smt::Smt>,
     params: &[ModuleCheckParam],
     reported: &HashSet<Name>,
     public: &HashSet<Name>,
@@ -1071,7 +1084,9 @@ pub(crate) fn run_with_params(
         mut errors,
         mut recovered,
         ..
-    } = match run_once(expr, sources, instances, params, reported, public, marks) {
+    } = match run_once(
+        expr, sources, instances, smt, params, reported, public, marks,
+    ) {
         Ok(typed) => {
             return RunOutcome {
                 before: pristine,
@@ -1115,7 +1130,7 @@ pub(crate) fn run_with_params(
             unavailable = unavailable_contracts(&rest);
         }
         let failure = match run_once(
-            &mut rest, sources, instances, params, reported, public, marks,
+            &mut rest, sources, instances, smt, params, reported, public, marks,
         ) {
             Ok(found) => {
                 typed = Some(found);
@@ -1514,10 +1529,15 @@ fn values_ending_function_blocks(expr: &TypedExpr) -> Vec<NodeId> {
 /// coalesce settles its tree's capabilities as coalesce does
 /// ([`solve::settle_capabilities`]), and every run closes what it hands back besides
 /// ([`solve::close_outputs`]), so nothing of the run's capability variables leaves it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the module check's inputs, each read by every run"
+)]
 fn run_once(
     expr: &mut Expr,
     sources: &HashMap<String, Type>,
     instances: &Rc<solver::traits::InstanceTable>,
+    smt: &Rc<solver::smt::Smt>,
     params: &[ModuleCheckParam],
     reported: &HashSet<Name>,
     public: &HashSet<Name>,
@@ -1528,8 +1548,9 @@ fn run_once(
     // Convert source registry once; reuse across all node emissions.
     let mut sub_ctx = {
         // The run's solver: the sources' variables are minted in it, and the context that
-        // types the tree takes it over, so the two share one graph.
-        let mut pre = InferCtx::new(Solver::new(), HashMap::new(), expr.node_id());
+        // types the tree takes it over, so the two share one graph. Its SMT queries go through
+        // the compile's state.
+        let mut pre = InferCtx::new(Solver::sharing(smt), HashMap::new(), expr.node_id());
         let translated: HashMap<String, Type> = sources
             .iter()
             .map(|(k, v)| (k.clone(), pre.normalize_annotation(v)))
@@ -1947,7 +1968,11 @@ fn attempt_run(
     sub_ctx.name_other_feed_places(&mut errors);
     // The mutability rules on resolved types read the tree coalesce left, which is
     // whole past a node coalesce failed at, and each definition it checked alone.
-    errors.extend(check_places(expr, &checked_alone).err().unwrap_or_default());
+    errors.extend(
+        check_places(expr, &checked_alone, sub_ctx.solver.smt())
+            .err()
+            .unwrap_or_default(),
+    );
     if !errors.is_empty() {
         return Err(failed(errors));
     }
