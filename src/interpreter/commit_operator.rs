@@ -1873,7 +1873,6 @@ impl Checkpointed for CommitProducer {
 }
 impl CommitProducer {
     /// The group restores every member before it replays any input release.
-    #[cfg(test)]
     pub(crate) fn restore_attempt_rows(
         &self,
         members: &[crate::interpreter::dispatcher::BreakerHandle],

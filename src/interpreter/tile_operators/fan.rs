@@ -3669,6 +3669,46 @@ mod tests {
     }
 
     #[test]
+    fn both_zip_arms_must_belong_to_the_checkpoint_group() {
+        use crate::interpreter::{
+            durability::session::CheckpointGroup,
+            tile_operators::{fanout::MemoProducer, share_breaker},
+        };
+        let arm = || Arc::new(RwLock::new(zip_rows(&[1], 0)));
+        let mut zip = scripted_flat_zip(arm(), arm());
+        zip.inputs = zip
+            .inputs
+            .into_iter()
+            .map(|input| {
+                let tiling = input.tiling().clone();
+                share_breaker(MemoProducer::over(input, &tiling))
+            })
+            .collect();
+        let mut group = CheckpointGroup {
+            fan: None,
+            store: None,
+            members: zip
+                .inputs
+                .iter()
+                .map(|arm| arm.shared_breaker().unwrap().clone())
+                .collect(),
+            pipelines: vec![0, 1],
+        };
+        assert!(group.internal(&zip), "both memos release in the same cut");
+        group.members.pop();
+        group.pipelines.pop();
+        assert!(
+            !group.internal(&zip),
+            "the second arm crosses the group boundary"
+        );
+        zip.inputs.swap(0, 1);
+        assert!(
+            !group.internal(&zip),
+            "the first arm crosses the group boundary"
+        );
+    }
+
+    #[test]
     fn flat_zip_preserves_pairs_after_complementary_field_releases() {
         let left = Arc::new(RwLock::new(zip_rows(&[7, 9], 100)));
         let right = Arc::new(RwLock::new(zip_rows(&[7, 9], 200)));

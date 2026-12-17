@@ -793,6 +793,7 @@ fn loop_body_at_each_boundary(#[values(false, true)] live: bool) {
     }
 }
 enum Workload {
+    Integrated(usize),
     Run(usize),
     Refuse,
 }
@@ -806,7 +807,7 @@ fn ahead_run(
     workload: Workload,
 ) {
     let (count, fail) = match workload {
-        Workload::Run(n) => (n, false),
+        Workload::Run(n) | Workload::Integrated(n) => (n, false),
         Workload::Refuse => (8, true),
     };
     use crate::interpreter::durability::{
@@ -821,6 +822,13 @@ fn ahead_run(
         batches: AtomicUsize,
     }
     impl CheckpointStorage for Storage {
+        fn manifest(
+            &self,
+            graph: &crate::interpreter::durability::records::Manifest,
+            restoring: bool,
+        ) -> Result<(), CheckpointError> {
+            self.inner.manifest(graph, restoring)
+        }
         fn open(
             &self,
             key: u64,
@@ -897,23 +905,39 @@ fn ahead_run(
         batches: AtomicUsize::new(0),
     });
     let committer = Arc::new(CheckpointCommitter::new(storage.clone()));
-    committer.open(1127).unwrap();
-    if fail {
-        memory.fail_commits();
+    struct Measure(StoreCell, usize, bool);
+    impl RunObserver for Measure {
+        fn configure_dispatcher(&mut self, _: &mut Dispatcher) {
+            self.0
+                .read()
+                .as_transaction_store()
+                .unwrap()
+                .measure_ahead(self.1, self.2);
+        }
+        fn drained(&mut self, _: bool) -> std::ops::ControlFlow<()> {
+            std::ops::ControlFlow::Break(())
+        }
     }
-    crate::interpreter::durability::bind_transactions(
-        committer.clone(),
-        &[(store.clone(), graph.handles)],
-    );
-    store
-        .read()
-        .as_transaction_store()
-        .unwrap()
-        .measure_ahead(writers, serial);
     let mut targets = Targets::default();
     targets.add_sinks(&program);
+    let mut measure = Measure(store.clone(), writers, serial);
     let start = std::time::Instant::now();
-    let end = targets.run_with_workers(rows, workers, &mut PauseAtOnce);
+    let end = if matches!(workload, Workload::Integrated(_)) {
+        std::mem::take(&mut targets)
+            .bind(committer.clone(), 1127)
+            .unwrap()
+            .run(rows, workers, &mut measure)
+    } else {
+        committer.open(1127).unwrap();
+        if fail {
+            memory.fail_commits();
+        }
+        crate::interpreter::durability::bind_transactions(
+            committer.clone(),
+            &[(store.clone(), graph.handles)],
+        );
+        targets.run_with_workers(rows, workers, &mut measure)
+    };
     let us = start.elapsed().as_micros();
     if fail {
         let Err(reason) = end else {
@@ -958,6 +982,23 @@ fn ahead_refusal() {
 }
 
 #[test]
+fn integrated_ahead_progress() {
+    for workers in [1, 4] {
+        for conflict in [false, true] {
+            ahead_run(
+                4,
+                conflict,
+                workers,
+                1,
+                false,
+                false,
+                Workload::Integrated(32),
+            );
+        }
+    }
+}
+
+#[test]
 fn ahead_progress() {
     for workers in [1, 4] {
         for conflict in [false, true] {
@@ -986,7 +1027,7 @@ fn ahead_benchmark() {
                                     rows,
                                     disk,
                                     serial,
-                                    Workload::Run(96),
+                                    Workload::Integrated(96),
                                 );
                             }
                         }
@@ -1203,5 +1244,758 @@ fn ahead_held_stale_retry() {
             Value::int(3),
             "both crash cuts retry the unfinished item without new input"
         );
+    }
+}
+
+#[rstest_log::rstest]
+#[case::sum("out << sum([1, 2, 3])", 6)]
+#[case::loop_body(
+    indoc! {"
+        total := 0
+        for x in [1, 2, 3]:
+            total += sum([x * y for y in [1, 2]])
+        out << total
+    "},
+    18
+)]
+#[case::transaction(
+    indoc! {"
+        n: Cell(Int) := 0
+        for x in [1, 2, 3]:
+            with begin():
+                n := n + x
+        out << await_final(n)
+    "},
+    6
+)]
+#[case::two_stores(
+    indoc! {"
+        n: Cell(Int) := 0
+        m: Cell(Int) := 10
+        for x in [1, 2, 3]:
+            with begin():
+                n := n + x
+        for y in [2,3]:
+            with begin():
+                m := m - y
+        out << (await_final(n) + await_final(m))
+    "},
+    11
+)]
+fn durable_targets_reopen(
+    #[case] body: &str,
+    #[case] expected: i64,
+    #[values(1, 4)] workers: usize,
+) {
+    use crate::interpreter::{
+        SinkReadError, dispatcher::Ended, durability::redb_storage::TempFile,
+    };
+    let path = TempFile::new();
+    let text = format!("out = test_sink()\n{body}\n");
+    for restart in [false, true] {
+        let mut ctx = GlobalContext::default();
+        let sink = ctx.register_test_sink("out");
+        let p = compile_program(&mut ctx, &LoadedProgram::test(&text)).unwrap();
+        let mut targets = Targets::default();
+        targets.add_sinks(&p);
+        let mut run = targets.checkpointed(&path.0, 1128).unwrap();
+        assert!(matches!(
+            run.run(1, workers, &mut PauseAtOnce).unwrap(),
+            Ended::Done(_)
+        ));
+        if restart {
+            assert_eq!(
+                sink.written_so_far(),
+                Err(SinkReadError::NothingWritten),
+                "a terminal checkpoint suppresses the complete sink delivery"
+            );
+        } else {
+            assert_eq!(
+                sink.value().unwrap().as_function()[0].output,
+                Value::int(expected)
+            );
+        }
+    }
+}
+
+#[rstest_log::rstest]
+fn durable_targets_resume_holes(#[values(1, 4)] workers: usize) {
+    use crate::interpreter::{dispatcher::Ended, durability::redb_storage::TempFile};
+    let path = TempFile::new();
+    let text = indoc! {"
+        out = test_sink()
+        n: Cell(Int) := 0
+        for x in [item for item in source1() if item > 0]:
+            with begin():
+                n := n + x
+                if x > 1:
+                    out << n
+    "};
+    for restart in [false, true] {
+        let mut ctx = GlobalContext::default();
+        let feeds = live_int_sources(&mut ctx, &["source1"]);
+        let sink = ctx.register_test_sink("out");
+        let p = compile_program(&mut ctx, &LoadedProgram::test(text)).unwrap();
+        let mut targets = Targets::default();
+        targets.add_sinks(&p);
+        let mut run = targets.checkpointed(&path.0, 1128).unwrap();
+        let mut decided = Predicate::False;
+        for (i, n) in [(7, 30), (3, 1), (5, 0), (2, 9)] {
+            if i == 2 && !restart {
+                break;
+            }
+            let k = Value::UInt(i);
+            decided = decided.union(&Predicate::point(k.clone()));
+            let mut feed = feeds[0].write().unwrap();
+            feed.add_data(&[(k, Value::int(n))]);
+            feed.set_yield_predicate(decided.clone());
+            drop(feed);
+            if !restart || i == 2 {
+                assert!(matches!(
+                    run.run(1, workers, &mut PauseAtOnce).unwrap(),
+                    Ended::Paused(_)
+                ));
+            }
+        }
+        let expected = if restart {
+            vec![(2, 40)]
+        } else {
+            vec![(7, 30)]
+        };
+        assert_eq!(
+            keyed_ints(&sink.written_so_far().unwrap()),
+            expected,
+            "the next attempt uses the recovered mutation and original source key"
+        );
+    }
+}
+
+#[rstest_log::rstest]
+fn a_partial_store_resumes_after_a_commit_before_the_last_initializer(
+    #[values(1, 4)] workers: usize,
+    #[values(false, true)] blind: bool,
+) {
+    use crate::interpreter::{dispatcher::Ended, durability::redb_storage::TempFile};
+    let text = if blind {
+        indoc! {"
+            out = test_sink()
+            settled = test_sink()
+            a: Cell(Int) := 0
+            c: Cell(Int) := sum(source1())
+            for x in [7]:
+                with begin():
+                    a := x
+                    out << x
+            for z in [0]:
+                with begin():
+                    c := a + z
+                    settled << a + z
+        "}
+    } else {
+        indoc! {"
+            out = test_sink()
+            settled = test_sink()
+            a: Cell(Int) := 10
+            b: Cell(Int) := 100
+            c: Cell(Int) := sum(source1())
+            for x in [1]:
+                with begin():
+                    b := b + a + x
+                    out << b
+            for y in [2]:
+                with begin():
+                    b := b + c + y
+            settled << await_final(b)
+        "}
+    };
+    let path = TempFile::new();
+    for restart in [false, true] {
+        let mut ctx = GlobalContext::default();
+        let feeds = live_int_sources(&mut ctx, &["source1"]);
+        let commits = ctx.register_test_sink("out");
+        let settled = ctx.register_test_sink("settled");
+        let program = compile_program(&mut ctx, &LoadedProgram::test(text)).unwrap();
+        let mut targets = Targets::default();
+        targets.add_sinks(&program);
+        let mut run = targets.checkpointed(&path.0, 1270).unwrap();
+        if !restart {
+            assert!(matches!(
+                run.run(1, workers, &mut PauseAtOnce).unwrap(),
+                Ended::Paused(_)
+            ));
+            assert_eq!(
+                single_value(&commits.written_so_far().unwrap()),
+                Value::int(if blind { 7 } else { 111 }),
+                "the covered writer must publish before the missing seed arrives"
+            );
+            assert!(
+                settled
+                    .written_so_far()
+                    .ok()
+                    .is_none_or(|v| v.as_function().is_empty()),
+                "the second writer waits even for a cell it only writes"
+            );
+        } else {
+            let mut feed = feeds[0].write().unwrap();
+            feed.add_data(&[(Value::UInt(0), Value::int(20))]);
+            feed.set_yield_predicate(Predicate::True);
+            drop(feed);
+            assert!(matches!(
+                run.run(1, workers, &mut PauseAtOnce).unwrap(),
+                Ended::Done(_)
+            ));
+            assert!(
+                commits
+                    .written_so_far()
+                    .ok()
+                    .is_none_or(|v| v.as_function().is_empty()),
+                "the acknowledged reply is never replayed"
+            );
+            assert_eq!(
+                single_value(&settled.value().unwrap()),
+                Value::int(if blind { 7 } else { 133 }),
+                "the waiting writer reads the recovered value"
+            );
+        }
+    }
+}
+
+#[rstest_log::rstest]
+fn filtered_driver_releases_without_a_reply_or_later_commit(
+    #[values(1, 4)] workers: usize,
+    #[values(false, true)] delayed_seed: bool,
+) {
+    use crate::interpreter::{dispatcher::Ended, durability::redb_storage::TempFile};
+    let seed = if delayed_seed { "sum(source2())" } else { "0" };
+    let text = formatdoc! {"
+        out = test_sink()
+        n: Cell(Int) := {seed}
+        for x in [item for item in source1() if item > 0]:
+            with begin():
+                n := n + x
+        out << await_final(n)
+    "};
+    let path = TempFile::new();
+    let mut before_restart = None;
+    for restart in [false, true] {
+        let mut ctx = GlobalContext::default();
+        let feeds = live_int_sources(&mut ctx, &["source1", "source2"]);
+        let sink = ctx.register_test_sink("out");
+        let p = compile_program(&mut ctx, &LoadedProgram::test(&text)).unwrap();
+        let mut targets = Targets::default();
+        targets.add_sinks(&p);
+        let mut graph = Graph::default();
+        let root = p
+            .outputs
+            .iter()
+            .find(|o| o.name == "out")
+            .unwrap()
+            .sink_consumer
+            .as_ref()
+            .unwrap()
+            .producer_slot();
+        graph.walk(&**root.read().unwrap().as_ref().unwrap());
+        let mut run = targets.checkpointed(&path.0, 1128).unwrap();
+        let mut decided = Predicate::False;
+        for (i, n) in [(7, 0), (3, 0), (5, 9), (2, 0)] {
+            if !restart && i == 5 {
+                break;
+            }
+            if i == 5 && delayed_seed {
+                let mut seed = feeds[1].write().unwrap();
+                seed.add_data(&[(Value::UInt(0), Value::int(17))]);
+                seed.set_yield_predicate(Predicate::True);
+            }
+            let k = Value::UInt(i);
+            decided = decided.union(&Predicate::point(k.clone()));
+            let mut feed = feeds[0].write().unwrap();
+            feed.add_data(&[(k, Value::int(n))]);
+            feed.set_yield_predicate(decided.clone());
+            drop(feed);
+            if restart && i == 7 {
+                continue;
+            }
+            assert!(matches!(
+                run.run(1, workers, &mut PauseAtOnce).unwrap(),
+                Ended::Paused(_)
+            ));
+            let mut checked = false;
+            for handle in &graph.handles {
+                let mut driver = false;
+                handle.visit_input_producers(&mut |role, input| {
+                    if role != "source" {
+                        return;
+                    }
+                    driver = true;
+                    let gate = input.base().release_gate.get().unwrap();
+                    assert_eq!(
+                        gate.issued().whole_keys(),
+                        decided,
+                        "the driver finishes exactly the decided items"
+                    );
+                    assert_eq!(
+                        gate.forwarded(),
+                        gate.issued(),
+                        "key {i} retires without another commit"
+                    );
+                });
+                if driver {
+                    checked = true;
+                    let complete = handle.complete();
+                    if restart {
+                        let gaps = before_restart.as_ref().unwrap();
+                        assert!(
+                            complete.subsumes(gaps),
+                            "a new attempt preserves every filtered gap across recovery"
+                        );
+                    } else {
+                        assert!(
+                            !complete.is_empty(),
+                            "a filtered gap closes attempts without a proposal"
+                        );
+                        before_restart = Some(complete);
+                    }
+                }
+            }
+            assert!(checked, "the graph contains a source subscription");
+        }
+
+        if restart {
+            feeds[0]
+                .write()
+                .unwrap()
+                .set_yield_predicate(Predicate::True);
+            assert!(matches!(
+                run.run(1, workers, &mut PauseAtOnce).unwrap(),
+                Ended::Done(_)
+            ));
+            assert_eq!(
+                sink.value().unwrap().as_function()[0].output,
+                Value::int(if delayed_seed { 26 } else { 9 }),
+                "recovery preserves the unresolved seed and applies the one live input once"
+            );
+        }
+    }
+}
+
+// The original two_writers_replying_on_one_store case has ten replies.
+// Check keys and balances directly, independent of rendering and delivery order.
+#[rstest_log::rstest]
+fn both_writers_recover_their_replies(
+    #[values(1, 4)] workers: usize,
+    #[values(1, usize::MAX)] rows: usize,
+) {
+    use crate::interpreter::{
+        dispatcher::Ended,
+        durability::{
+            committer::{CheckpointCommitter, MemoryStorage},
+            records::CheckpointKey,
+        },
+    };
+    struct Restart {
+        db: MemoryStorage,
+        released: Predicate,
+        delivered: usize,
+        persisted: Option<(TileGuard, Value)>,
+    }
+    #[cfg(test)]
+    struct Capture {
+        db: Arc<MemoryStorage>,
+        cuts: Arc<Mutex<Vec<Restart>>>,
+        feed: crate::ccl::SourceDefinition<TestDataSource>,
+        sink: Arc<crate::interpreter::TestSink>,
+        delivered: usize,
+    }
+    impl RunObserver for Capture {
+        fn configure_dispatcher(&mut self, dispatcher: &mut Dispatcher) {
+            let db = self.db.clone();
+            let cuts = self.cuts.clone();
+            let feed = self.feed.runtime();
+            let sink = self.sink.clone();
+            let delivered = self.delivered;
+            dispatcher.after_morsel = Some(Arc::new(move || {
+                let mut cuts = cuts.lock().unwrap();
+                // Read the release first. Its checkpoint must already be in this snapshot.
+                let released = feed.read().unwrap().get_released_predicate();
+                let snapshot = db.crashed();
+                if snapshot.commits().0 == 0
+                    || cuts.last().is_some_and(|last| {
+                        last.db.commits() == snapshot.commits() && last.delivered == delivered
+                    })
+                {
+                    return;
+                }
+                let saved = snapshot.record(&CheckpointKey::Sink(0)).map(|bytes| {
+                    checkpoint::try_decode::<(TileGuard, bool)>("sink", &bytes).unwrap()
+                });
+                if !matches!(saved, Some((_, true))) {
+                    // Only replies already delivered at this cut can support the
+                    // saved release. Never borrow rows from the completed run.
+                    let persisted = saved.and_then(|(guard, _)| match sink.written_so_far() {
+                        Ok(value) => Some((guard, value)),
+                        Err(crate::interpreter::SinkReadError::NothingWritten) => None,
+                        Err(error) => panic!("a partial sink answer must be valid: {error:?}"),
+                    });
+                    cuts.push(Restart {
+                        db: snapshot,
+                        released,
+                        delivered,
+                        persisted,
+                    });
+                }
+            }));
+        }
+        fn drained(&mut self, _: bool) -> std::ops::ControlFlow<()> {
+            std::ops::ControlFlow::Break(())
+        }
+    }
+    let text = indoc! {"
+        out: Feed(_)
+        pool: Cell(Int) := 100
+        for x in source1():
+            with begin():
+                pool := pool - x
+                out << pool
+        for y in source1():
+            with begin():
+                pool := pool + 10 * y
+                out << pool
+        out
+    "};
+    let cuts = Arc::new(Mutex::new(Vec::new()));
+    let run = |restart: Restart, record: bool| {
+        let Restart {
+            db,
+            released,
+            delivered,
+            persisted,
+        } = restart;
+        let db = Arc::new(db);
+        let mut ctx = GlobalContext::default();
+        let feeds = live_int_sources(&mut ctx, &["source1"]);
+        let mut program = compile_program(&mut ctx, &LoadedProgram::test(text)).unwrap();
+        let producer = program.main_mut().unwrap().producer.take().unwrap();
+        let sink = Arc::new(crate::interpreter::TestSink::default());
+        let mut targets = Targets::default();
+        targets.add_main(
+            &program,
+            Arc::new(std::sync::RwLock::new(Some(producer))),
+            sink.clone(),
+        );
+        let mut run = targets
+            .bind(Arc::new(CheckpointCommitter::new(db.clone())), 1125)
+            .unwrap();
+        let batches = two_batches();
+        for end in delivered..=2 {
+            let mut feed = feeds[0].write().unwrap();
+            let start = if end == delivered { 0 } else { end - 1 };
+            let kept = batches[start..end]
+                .iter()
+                .flat_map(|(items, _)| items)
+                .filter(|(k, _)| !released.contains(k))
+                .cloned()
+                .collect::<Vec<_>>();
+            feed.add_data(&kept);
+            feed.set_yield_predicate(batches[end - 1].1.clone());
+            drop(feed);
+            let mut capture = Capture {
+                db: db.clone(),
+                cuts: cuts.clone(),
+                feed: feeds[0].clone(),
+                sink: sink.clone(),
+                delivered: end,
+            };
+            let mut pause = PauseAtOnce;
+            let observer: &mut dyn RunObserver = if record { &mut capture } else { &mut pause };
+            let status = run.run(rows, workers, observer).unwrap();
+            assert_eq!(matches!(status, Ended::Done(_)), end == 2);
+        }
+        let written = sink.value().unwrap();
+        // Keep only rows covered by the crashed sink's durable release. Any
+        // other row must come from the restored graph, even if sent before.
+        let prior = persisted.iter().flat_map(|(guard, value)| {
+            value
+                .as_function()
+                .iter()
+                .filter(move |b| guard.covers_path(std::slice::from_ref(&b.input)))
+        });
+        let mut replies = [[None; 5]; 2];
+        for binding in prior.chain(written.as_function().iter()) {
+            let Value::Union { tag, inner } = &binding.input else {
+                panic!("each reply carries its writer tag")
+            };
+            let Value::UInt(item) = **inner else {
+                panic!("each reply carries its source position")
+            };
+            let site = match tag.to_string().as_str() {
+                "out<<" => 0,
+                "out<<#1" => 1,
+                other => panic!("unexpected writer {other}"),
+            };
+            assert!(
+                replies[site][item as usize]
+                    .replace(binding.output.as_int().to_i64().unwrap())
+                    .is_none(),
+                "a writer replies only once per source item"
+            );
+        }
+        // A deposit can return the balance to a previous value. Try every
+        // matching continuation so a valid detour is never mistaken for a loss.
+        fn serial(pool: i64, left: [[Option<i64>; 5]; 2]) -> bool {
+            if left.iter().flatten().all(Option::is_none) {
+                return pool == 100 - 15 + 150;
+            }
+            left.iter()
+                .zip([-1, 10])
+                .enumerate()
+                .any(|(site, (writer, scale))| {
+                    writer.iter().enumerate().any(|(item, reply)| {
+                        let expected = pool + scale * (i64::try_from(item).unwrap() + 1);
+                        if *reply != Some(expected) {
+                            return false;
+                        }
+                        let mut rest = left;
+                        rest[site][item] = None;
+                        serial(expected, rest)
+                    })
+                })
+        }
+        assert!(
+            replies.iter().flatten().all(Option::is_some),
+            "both writers must reply to all five source items: {replies:?}"
+        );
+        assert!(
+            serial(100, replies),
+            "all ten replies must share one serial history: {replies:?}"
+        );
+    };
+    run(
+        Restart {
+            db: MemoryStorage::default(),
+            released: Predicate::False,
+            delivered: 1,
+            persisted: None,
+        },
+        true,
+    );
+    let cuts = std::mem::take(&mut *cuts.lock().unwrap());
+    for end in [1, 2] {
+        assert!(
+            cuts.iter().any(|c| c.delivered == end),
+            "both input deliveries must contribute crash cuts"
+        );
+    }
+    let reclaimed = cuts
+        .iter()
+        .filter(|c| c.released.contains(&Value::UInt(0)))
+        .count();
+    assert!(
+        reclaimed > 0,
+        "a restart must omit a reclaimed source position"
+    );
+    eprintln!(
+        "workers={workers} rows={rows} restores={} reclaimed={reclaimed}",
+        cuts.len()
+    );
+    for cut in cuts {
+        run(cut, false);
+    }
+}
+
+#[rstest_log::rstest]
+#[case::conflict("sum(gate())", 0, false, 55)]
+#[case::partial_sum("sum([v + x for v in gate()])", 1, false, 30)]
+#[case::replayed_sum("sum([v + x for v in gate()])", 1, true, 30)]
+fn a_pending_map_increment_resumes_without_its_source(
+    #[case] aggregate: &str,
+    #[case] other_key: i64,
+    #[case] replay: bool,
+    #[case] expected: i64,
+    #[values(1, 4)] workers: usize,
+) {
+    use crate::interpreter::durability::redb_storage::TempFile;
+    let path = TempFile::new();
+    let text = formatdoc! {"
+        def or_zero(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v): v
+                case Option::none: 0
+        out = test_sink()
+        m: Cell(Map(Int, Int)) := box(map([(0, 10)]))
+        for x in source1():
+            with begin():
+                n = or_zero(m[0]) + {aggregate} + x
+                m[0] := n
+                out << n
+        for y in source2():
+            with begin():
+                m[{other_key}] := y
+    "};
+    for phase in 0..3 {
+        let mut ctx = GlobalContext::default();
+        let feeds = live_int_sources(&mut ctx, &["source1", "source2", "gate"]);
+        let sink = ctx.register_test_sink("out");
+        let p = compile_program(&mut ctx, &LoadedProgram::test(&text)).unwrap();
+        let mut targets = Targets::default();
+        targets.add_sinks(&p);
+        let mut run = targets.checkpointed(&path.0, 1133).unwrap();
+        let send = |i: usize, k: u64, n: i64, done: bool| {
+            let mut feed = feeds[i].write().unwrap();
+            feed.add_data(&[(Value::UInt(k), Value::int(n))]);
+            feed.set_yield_predicate(if done {
+                Predicate::True
+            } else {
+                Predicate::point(Value::UInt(k))
+            });
+        };
+        let partial = other_key == 1;
+        if phase == 0 {
+            send(0, 7, 3, false);
+            if partial {
+                send(2, 0, 9, false);
+            }
+            run.run(1, workers, &mut PauseAtOnce).unwrap();
+            // The other writer’s commit captures the waiting attempt at the earlier tick.
+            send(1, 0, 50, false);
+        } else if phase == 1 {
+            if replay {
+                send(2, 0, 9, false);
+            }
+            send(2, u64::from(partial), 2, true);
+        }
+        run.run(1, workers, &mut PauseAtOnce).unwrap();
+        let values = sink
+            .written_so_far()
+            .ok()
+            .map(|t| keyed_ints(&t))
+            .unwrap_or_default();
+        assert_eq!(
+            values,
+            if phase == 1 {
+                vec![(7, expected)]
+            } else {
+                vec![]
+            },
+            "the retained item replies once at its original key when the body completes, phase {phase}"
+        );
+    }
+}
+
+#[rstest_log::rstest]
+fn offline_readers_recover_distinct_ticks_of_the_same_map(#[values(1, 4)] workers: usize) {
+    use crate::interpreter::durability::redb_storage::TempFile;
+    let path = TempFile::new();
+    let text = formatdoc! {"
+        def or_zero(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v): v
+                case Option::none: 0
+        left = test_sink()
+        right = test_sink()
+        m: Cell(Map(Int, Int)) := box(map([(0, 10), (1, 20)]))
+        offset: Cell(Int) := 3
+        prices: Cell(Map(Int, Int)) := box(map([(0, 7), (1, 9)]))
+        for x in first():
+            with begin():
+                i = x + sum(block1())
+                n = or_zero(m[i]) + offset + or_zero(prices[i])
+                m[x] := n
+                offset := offset + 1
+                left << n
+        for y in second():
+            with begin():
+                n = or_zero(m[y + sum(block2())]) + 2
+                m[y] := n
+                right << n
+        for k in updates():
+            with begin():
+                m[k] := 50
+    "};
+    for phase in 0..2 {
+        let mut ctx = GlobalContext::default();
+        let feeds = live_int_sources(
+            &mut ctx,
+            &["first", "second", "updates", "block1", "block2"],
+        );
+        let left = ctx.register_test_sink("left");
+        let right = ctx.register_test_sink("right");
+        let p = compile_program(&mut ctx, &LoadedProgram::test(&text)).unwrap();
+        let root = p
+            .outputs
+            .iter()
+            .find(|o| o.name == "left")
+            .unwrap()
+            .sink_consumer
+            .as_ref()
+            .unwrap()
+            .producer_slot()
+            .clone();
+        let mut graph = Graph::default();
+        graph.walk(&**root.read().unwrap().as_ref().unwrap());
+        let store = graph.store.unwrap();
+        let mut targets = Targets::default();
+        targets.add_sinks(&p);
+        let mut run = targets.checkpointed(&path.0, 1133).unwrap();
+        if phase == 1 {
+            run.run(1, workers, &mut PauseAtOnce).unwrap();
+        }
+        let mut send = |i: usize, k: u64, n: i64| {
+            let mut feed = feeds[i].write().unwrap();
+            feed.add_data(&[(Value::UInt(k), Value::int(n))]);
+            feed.set_yield_predicate(if i >= 3 {
+                Predicate::True
+            } else {
+                Predicate::point(Value::UInt(k))
+            });
+            drop(feed);
+            run.run(1, workers, &mut PauseAtOnce).unwrap();
+        };
+        if phase == 0 {
+            send(0, 7, 0);
+            send(2, 0, 1);
+            send(1, 8, 1);
+            send(2, 1, 2);
+        } else {
+            {
+                let producer = store.read();
+                let tile = producer.get_impl(producer.tiling().universal_guard());
+                assert!(
+                    tile.store_change_positions().is_empty(),
+                    "the first restored tile omits edits held only for recovery"
+                );
+                let Tile::Store { decided, .. } = &tile else {
+                    unreachable!()
+                };
+                assert!(
+                    crate::interpreter::commit_operator::store_decided_positions(decided, 0)
+                        .is_empty(),
+                    "the first restored tile omits released decisions"
+                );
+                let Value::Function(rows) = tile
+                    .store_seed("m")
+                    .expect("the restored store publishes the initialized map")
+                    .index_at(0)
+                else {
+                    unreachable!()
+                };
+                assert!(
+                    rows.iter()
+                        .any(|r| r.input == Value::int(1) && r.output == Value::int(50)),
+                    "the restored tile starts from the released value"
+                );
+            }
+            send(4, 0, 0);
+            assert_eq!(
+                keyed_ints(&right.written_so_far().unwrap()),
+                vec![(8, 52)],
+                "the later snapshot includes the update to key one"
+            );
+            send(3, 0, 0);
+            assert_eq!(
+                keyed_ints(&left.written_so_far().unwrap()),
+                vec![(7, 20)],
+                "the first reader can still finish from the base"
+            );
+        }
     }
 }
