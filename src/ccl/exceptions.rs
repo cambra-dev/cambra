@@ -14,7 +14,9 @@
 //! exception, and passes the rest on to the `try` around it.
 
 use crate::ccl::infer::solver::Solver;
+use crate::ccl::infer::solver::smt::Smt;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use crate::ccl::Duplicate;
 use crate::ccl::ccl_utils::{
@@ -30,10 +32,11 @@ use crate::ccl::{
 };
 
 /// Replace every `raise` and `try` in `expr`, which then raises nothing: every `Raise` is
-/// discharged (`src/ccl/design/type-inference.md`, "Discharging capabilities").
-pub fn eliminate(expr: Expr) -> Result<Expr, provenance::Located<String>> {
+/// discharged (`src/ccl/design/type-inference.md`, "Discharging capabilities"). Which clause
+/// catches an exception is decided through `smt`, the SMT state of the compile.
+pub fn eliminate(expr: Expr, smt: &Rc<Smt>) -> Result<Expr, provenance::Located<String>> {
     use crate::ccl::capabilities::{Capability, Effect, Family};
-    let mut expr = replace(expr)?;
+    let mut expr = replace(expr, smt)?;
     crate::ccl::capabilities::discharge(&mut expr, &|item| match item {
         Capability::Causes(e) => matches!(e, Effect::Raise(_)),
         Capability::Every(top) => top.family == Some(Family::Raise),
@@ -43,11 +46,14 @@ pub fn eliminate(expr: Expr) -> Result<Expr, provenance::Located<String>> {
 }
 
 /// [`eliminate`]'s rewrite.
-fn replace(expr: Expr) -> Result<Expr, provenance::Located<String>> {
+fn replace(expr: Expr, smt: &Rc<Smt>) -> Result<Expr, provenance::Located<String>> {
     if !holds_raise(&expr) {
         return Ok(expr);
     }
-    let mut cx = Cx::default();
+    let mut cx = Cx {
+        smt: Rc::clone(smt),
+        ..Cx::default()
+    };
     let mut expr = match cx.elim(expr, &[]) {
         Elim::Pure(e) => e,
         Elim::Raising(_) => {
@@ -395,10 +401,10 @@ enum Elim {
 type Arms = [(Label, Type)];
 
 /// Whether an exception of type `raised` is caught by a clause catching `catches`, decided as
-/// inference decides it (`InferCtx::settle_catches`).
-fn caught(raised: &Type, catches: &Type) -> bool {
+/// inference decides it (`InferCtx::settle_catches`), with its SMT queries through `smt`.
+fn caught(smt: &Rc<Smt>, raised: &Type, catches: &Type) -> bool {
     crate::ccl::infer::solver::constrain::constrain_subtype_in(
-        &mut Solver::new(),
+        &mut Solver::sharing(smt),
         raised,
         catches,
         &mut crate::ccl::infer::solver::constrain::ConstrainCache::new().without_capabilities(),
@@ -729,6 +735,9 @@ struct Cx {
     /// The first shape met that elimination does not compile, left in the tree as it stood,
     /// at the `raise` that reaches it. [`eliminate`] answers it once the walk ends.
     refused: Option<provenance::Located<String>>,
+    /// The compile's SMT state, which deciding the clause that catches an exception reads
+    /// ([`caught`]).
+    smt: Rc<Smt>,
 }
 
 /// A comprehension's filter that may raise, `raising`, which its domain states as `held`:
@@ -820,49 +829,49 @@ impl Cx {
     }
 
     /// The exception types that may escape `e`, in the order it raises them.
-    fn escapes(e: &Expr, out: &mut Vec<Type>) {
+    fn escapes(&self, e: &Expr, out: &mut Vec<Type>) {
         match &e.node {
             TypedExprNode::Raise { value } => {
-                Self::escapes(value, out);
+                self.escapes(value, out);
                 out.push(raised_type(value));
             }
             TypedExprNode::Try { body, handlers } => {
                 let mut inner = Vec::new();
-                Self::escapes(body, &mut inner);
+                self.escapes(body, &mut inner);
                 out.extend(
                     inner
                         .into_iter()
-                        .filter(|s| !handlers.iter().any(|h| caught(s, &h.catches))),
+                        .filter(|s| !handlers.iter().any(|h| caught(&self.smt, s, &h.catches))),
                 );
                 for h in handlers {
-                    Self::escapes(&h.body, out);
+                    self.escapes(&h.body, out);
                 }
             }
             // A function raises where it is applied, and one applied where it stands raises
             // there. A collection's elements are evaluated where it stands.
             TypedExprNode::Apply { argument, function } => {
-                Self::escapes(projected_element_ref(argument), out);
+                self.escapes(projected_element_ref(argument), out);
                 let function = projected_element_ref(function);
                 match function.node {
                     TypedExprNode::Lambda { .. } => {
-                        function.walk_children(|c| Self::escapes(c, out));
+                        function.walk_children(|c| self.escapes(c, out));
                     }
-                    _ => Self::escapes(function, out),
+                    _ => self.escapes(function, out),
                 }
             }
             // A loop that only feeds runs its body where it stands.
-            TypedExprNode::Lambda { body, .. } if is_feeding_loop(body) => Self::escapes(body, out),
+            TypedExprNode::Lambda { body, .. } if is_feeding_loop(body) => self.escapes(body, out),
             TypedExprNode::Lambda { .. } if !e.ty.is_collection() => {}
             // A comprehension's filter is evaluated at each position before its element.
             TypedExprNode::Cast { target, value } => {
                 crate::ccl::ccl_utils::walk_refined_predicates(
                     target,
                     &mut HashSet::new(),
-                    &mut |predicate, _| Self::escapes(predicate, out),
+                    &mut |predicate, _| self.escapes(predicate, out),
                 );
-                Self::escapes(value, out);
+                self.escapes(value, out);
             }
-            _ => e.walk_children(|c| Self::escapes(c, out)),
+            _ => e.walk_children(|c| self.escapes(c, out)),
         }
     }
 
@@ -1428,7 +1437,7 @@ impl Cx {
         let iter_ty = iter.ty.clone();
         let iter = self.elim(iter, arms);
         let mut raised = Vec::new();
-        Self::escapes(&body, &mut raised);
+        self.escapes(&body, &mut raised);
         let inner = self.arms(&raised);
         let body = match self.elim(body, &inner) {
             Elim::Pure(body) => Elim::Pure(statement_form(body)),
@@ -1715,7 +1724,7 @@ impl Cx {
         arms: &Arms,
     ) -> Elim {
         let mut raised = Vec::new();
-        Self::escapes(&body, &mut raised);
+        self.escapes(&body, &mut raised);
         let inner = self.arms(&raised);
         let value_ty = body.ty.clone();
         let element = self.elim(body, &inner);
@@ -1849,7 +1858,7 @@ impl Cx {
 
         // The filter's outcome at each position.
         let mut raised = Vec::new();
-        Self::escapes(&filter, &mut raised);
+        self.escapes(&filter, &mut raised);
         let inner = self.arms(&raised);
         let filter_at = TypedBinding {
             name: Name::fresh_like(&param.name),
@@ -2054,7 +2063,7 @@ impl Cx {
     /// the only place the filtered collection is read.
     fn pure_filter(&mut self, filter: Expr) -> Expr {
         let mut raised = Vec::new();
-        Self::escapes(&filter, &mut raised);
+        self.escapes(&filter, &mut raised);
         let inner = self.arms(&raised);
         let bool_ty = Type::Base(BaseType::Bool);
         let mut pure = match self.elim(filter, &inner) {
@@ -2107,7 +2116,7 @@ impl Cx {
     /// types is still one body.
     fn elim_try(&mut self, body: Expr, handlers: Vec<Handler>, ty: &Type, arms: &Arms) -> Elim {
         let mut raised = Vec::new();
-        Self::escapes(&body, &mut raised);
+        self.escapes(&body, &mut raised);
         let inner = self.arms(&raised);
         let body_ty = body.ty.clone();
         let body = self.elim(body, &inner);
@@ -2131,7 +2140,10 @@ impl Cx {
         for (tag, raised_ty) in &inner {
             let z = binding(Name::fresh("__exc"), raised_ty.clone());
             let payload = tvar(&z.name, raised_ty.clone());
-            match handlers.iter().position(|h| caught(raised_ty, &h.catches)) {
+            match handlers
+                .iter()
+                .position(|h| caught(&self.smt, raised_ty, &h.catches))
+            {
                 Some(j) => sort_branches.push((z, clause_tag(j), payload)),
                 None => {
                     if !passed.iter().any(|(t, _)| t == tag) {

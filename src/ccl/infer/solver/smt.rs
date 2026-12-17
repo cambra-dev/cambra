@@ -68,15 +68,23 @@
 //! Z3, linked into the compiler, decides each query in process. A query is one
 //! self-contained SMT-LIB script: the `declare-sort` and `declare-const` commands for what it
 //! reads, its assertions, and one `check-sat`. `easy_smt` builds the script's s-expressions and
-//! renders them as text, which Z3 parses and decides ([`decide`]). No state carries
-//! from one query to the next. The contexts both run in belong to the typing run's [`Solver`]
-//! ([`Smt`]), so they are dropped with the run.
+//! renders them as text, which Z3 parses and decides ([`decide`]).
+//!
+//! A compile builds its queries in one s-expression arena and decides them in one Z3 context.
+//! Both belong to the compile's SMT state ([`Smt`]), and the compile's first query creates them.
+//! Each typing run's solver shares that state ([`Solver::sharing`]), and so does the solver of
+//! each later pass that raises a query. A solver made by [`Solver::new`] has a state of its own:
+//! the solver a check on closed types runs in (`Vars::solving`), the detached solver a rendering
+//! reads through, the solvers of lowering's trait checks, and a test's. No declaration or
+//! assertion carries from one query to the next: `decide` runs each script between a `push` and
+//! a `pop`, and the resource limit counts from each `check-sat` ([`RLIMIT`]).
 //!
 //! The scripts use quantifier-free linear integer arithmetic, `Bool`, uninterpreted sorts with
 //! equality, and Z3's built-in `String` sort.
 
 use crate::ccl::infer::solver::Solver;
 use crate::int::Int;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use easy_smt::{Context, ContextBuilder, SExpr};
@@ -891,12 +899,12 @@ impl ScopeEnv for WithFacts<'_> {
 /// One query: encode it, render it as a script ("The solver"), and decide the script.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the run's solver, its SMT state, and the query's base, target and three \
-              refinement lists"
+    reason = "the solver, the contexts its SMT state holds, and the query's base, target and \
+              three refinement lists"
 )]
 fn check(
     solver: &mut Solver,
-    smt: &mut Smt,
+    contexts: &mut Contexts,
     base: &Type,
     target: Option<&Type>,
     lhs: &[Refinement],
@@ -904,14 +912,14 @@ fn check(
     rhs: &[Refinement],
     scope: &dyn ScopeEnv,
 ) -> Result<bool, SmtError> {
-    let ctx = &mut smt.sexprs;
+    let ctx = &mut contexts.sexprs;
     let mut enc = Encode::new(ctx, scope, base);
     let formula = enc.query(solver, target, lhs, assumed, rhs)?;
     let decls = enc.decls;
     let commands = script(ctx, decls, formula);
     let text = render(ctx, &commands);
     log::debug!("check\n{text}");
-    decide(&smt.z3, &text)
+    decide(&contexts.z3, &text)
 }
 
 /// The query's commands, without the `check-sat`: the `declare-sort` of [`UNSOLVED_SORT`] where
@@ -955,8 +963,8 @@ fn render(ctx: &Context, commands: &[SExpr]) -> String {
 /// Decide a script [`render`] produced: `Ok(true)` when it is unsatisfiable, which proves the
 /// entailment, and `Ok(false)` when it is satisfiable.
 ///
-/// The script runs on the run's Z3 context ([`Smt::z3`]) between a `(push)` and a `(pop)`. The
-/// `pop` removes every declaration and assertion the script made (SMT-LIB 2.6, with
+/// The script runs on the compile's Z3 context ([`Contexts::z3`]) between a `(push)` and a
+/// `(pop)`. The `pop` removes every declaration and assertion the script made (SMT-LIB 2.6, with
 /// `:global-declarations` off), so no query sees another's. The reason for an `unknown` is read
 /// before the `pop`, which clears it. A script Z3 rejects, or answers with anything but one
 /// verdict and its reason, may leave the scope stack anywhere, so the context is `(reset)`
@@ -997,19 +1005,42 @@ fn decide(z3: &Z3Context, script: &str) -> Result<bool, SmtError> {
 /// past the limit answers `unknown`.
 pub(crate) const RLIMIT: u64 = 1_000_000;
 
-/// The state every SMT query of one typing run shares, held by the run's [`Solver`]
-/// ([`with_smt`]) and dropped with it.
-pub(crate) struct Smt {
+/// The SMT state of one compile: the s-expression arena and the Z3 context its queries are built
+/// and decided in ([`Contexts`]), which the first query creates.
+///
+/// The compile's [`TypeInferenceContext`](crate::ccl::infer::TypeInferenceContext) holds it
+/// ([`TypeInferenceContext::begin_compile`](crate::ccl::infer::TypeInferenceContext::begin_compile)),
+/// and the compile's solvers share it ([`Solver::sharing`]). A solver made by [`Solver::new`]
+/// has one of its own.
+#[derive(Default)]
+pub struct Smt {
+    /// `None` until the first query.
+    contexts: RefCell<Option<Contexts>>,
+    /// How many queries have gone through this state.
+    #[cfg(test)]
+    queries: std::cell::Cell<u32>,
+}
+
+impl Smt {
+    /// How many queries have gone through this state.
+    #[cfg(test)]
+    pub(crate) fn queries(&self) -> u32 {
+        self.queries.get()
+    }
+}
+
+/// The contexts an [`Smt`] holds once its first query has run.
+struct Contexts {
     /// The context each query builds its s-expressions in. Its arena interns every atom and
-    /// list once, so later queries of the run reuse what earlier ones built.
+    /// list once, so later queries of the compile reuse what earlier ones built.
     sexprs: Context,
     /// The Z3 context that decides each query ([`decide`]).
     z3: Z3Context,
 }
 
-impl Smt {
+impl Contexts {
     fn new() -> Self {
-        Smt {
+        Contexts {
             sexprs: ContextBuilder::new()
                 .without_solver()
                 .build()
@@ -1019,16 +1050,21 @@ impl Smt {
     }
 }
 
-/// Run `f` against `solver`'s SMT state, which the run's first query creates.
+/// Run `f` against the contexts of the SMT state `solver` shares, which the state's first query
+/// creates.
 ///
-/// The state is taken out of the solver for the call, since `f` needs both mutably. A query
-/// does not raise another query, so no call nests inside `f`.
-fn with_smt<T>(solver: &mut Solver, f: impl FnOnce(&mut Solver, &mut Smt) -> T) -> T {
-    let mut smt = solver.smt.take().unwrap_or_else(|| Box::new(Smt::new()));
-    let out = f(solver, &mut smt);
-    debug_assert!(solver.smt.is_none(), "an SMT query nested inside another");
-    solver.smt = Some(smt);
-    out
+/// The contexts are borrowed from the shared state for the call, beside the solver `f` also
+/// needs mutably. A query does not raise another query, so no call nests inside `f`: a nested
+/// call finds the contexts borrowed and panics.
+fn with_smt<T>(solver: &mut Solver, f: impl FnOnce(&mut Solver, &mut Contexts) -> T) -> T {
+    let smt = std::rc::Rc::clone(solver.smt());
+    let mut contexts = smt
+        .contexts
+        .try_borrow_mut()
+        .expect("an SMT query nested inside another");
+    #[cfg(test)]
+    smt.queries.set(smt.queries.get() + 1);
+    f(solver, contexts.get_or_insert_with(Contexts::new))
 }
 
 /// A Z3 context that evaluates SMT-LIB text (`Z3_eval_smtlib2_string`).

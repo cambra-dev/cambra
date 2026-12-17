@@ -866,6 +866,11 @@ fn an_upper_bound_alone_does_not_count_as_a_value_reaching_a_payload() {
         infer(&mut e, &mut ctx).expect("two call sites type-check"),
         int()
     );
-    crate::ccl::infer::check_pre_channelize(&e, &ctx.instances, crate::ccl::infer::CheckMode::Full)
-        .expect("every arm's recorded type is the join the wall recomputes");
+    crate::ccl::infer::check_pre_channelize(
+        &e,
+        &ctx.instances,
+        &ctx.smt,
+        crate::ccl::infer::CheckMode::Full,
+    )
+    .expect("every arm's recorded type is the join the wall recomputes");
 }

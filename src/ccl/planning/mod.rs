@@ -30,7 +30,11 @@ use crate::ccl::{
     BaseType, BinOpKind, Builtin, CompareKind, Expr, Lit, LogicKind, Name, ProjKey, Type,
     TypedExprNode,
     ccl_utils::apply_primitive,
-    infer::{CheckMode, InferError, solver::traits::InstanceTable, typecheck_fragment},
+    infer::{
+        CheckMode, InferError,
+        solver::{smt::Smt, traits::InstanceTable},
+        typecheck_fragment,
+    },
     lambda_elim::{self, compose, id},
     provenance,
     simplify::simplify,
@@ -78,6 +82,8 @@ pub(super) struct FragmentChecker {
     /// The program's instances: a rewrite's term can state an obligation an instance the
     /// program declares answers, as `converse` states `Equatable` of its keys.
     instances: Rc<InstanceTable>,
+    /// The compile's SMT state, which a check that queries goes through.
+    smt: Rc<Smt>,
     mode: CheckMode,
 }
 
@@ -85,17 +91,30 @@ pub(super) struct FragmentChecker {
 /// ([`crate::ccl::lower::std_instances`]), with every refinement kept.
 #[cfg(test)]
 pub(super) fn std_checker() -> FragmentChecker {
-    FragmentChecker::new(Rc::new(crate::ccl::lower::std_instances()), CheckMode::Full)
+    FragmentChecker::new(
+        Rc::new(crate::ccl::lower::std_instances()),
+        Rc::default(),
+        CheckMode::Full,
+    )
 }
 
 impl FragmentChecker {
-    /// The check of a program declaring `instances`, in `mode`.
-    pub(super) fn new(instances: Rc<InstanceTable>, mode: CheckMode) -> FragmentChecker {
-        FragmentChecker { instances, mode }
+    /// The check of a program declaring `instances`, in `mode`, within the compile whose SMT
+    /// state is `smt`.
+    pub(super) fn new(
+        instances: Rc<InstanceTable>,
+        smt: Rc<Smt>,
+        mode: CheckMode,
+    ) -> FragmentChecker {
+        FragmentChecker {
+            instances,
+            smt,
+            mode,
+        }
     }
 
     pub(super) fn check(&self, fragment: &Expr) -> Result<(), Vec<InferError>> {
-        typecheck_fragment(fragment, &self.instances, self.mode)
+        typecheck_fragment(fragment, &self.instances, &self.smt, self.mode)
     }
 }
 
@@ -145,8 +164,14 @@ pub(crate) use predicates::fn_of_bare_predicate;
 /// a union at its element ([`refuse_a_union_applied_at_the_input`]), or a per-group narrowing
 /// no filter materializes ([`per_group_filter::reject_unmaterialized_narrowings`]).
 ///
-/// Every term planning builds is checked in `mode`, the mode of the check `expr` answers to.
-pub fn run(expr: Expr, instances: &Rc<InstanceTable>, mode: CheckMode) -> Result<Expr, String> {
+/// Every term planning builds is checked in `mode`, the mode of the check `expr` answers to,
+/// within the compile whose SMT state is `smt`.
+pub fn run(
+    expr: Expr,
+    instances: &Rc<InstanceTable>,
+    smt: &Rc<Smt>,
+    mode: CheckMode,
+) -> Result<Expr, String> {
     // Planning compiles the predicates it reaches by eliminating their lambdas, so one memo
     // serves every binder conversion of a predicate shared across sites.
     let mut expr = crate::ccl::subst::with_conversion_memo(|| {
@@ -154,7 +179,11 @@ pub fn run(expr: Expr, instances: &Rc<InstanceTable>, mode: CheckMode) -> Result
             expr,
             Root::Program,
             &PlanningPhase::ALL,
-            &mut PlanningCtx::of(FragmentChecker::new(Rc::clone(instances), mode)),
+            &mut PlanningCtx::of(FragmentChecker::new(
+                Rc::clone(instances),
+                Rc::clone(smt),
+                mode,
+            )),
         )
     })?;
     // Projection pruning runs on the planned program, after the final `simplify`

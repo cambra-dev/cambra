@@ -27,8 +27,9 @@ use crate::{
         Expr, Home, Name, Type, TypedExprNode, anf, channelize, comprehension, erase_refinements,
         infer::{
             CheckMode, Contract, InferError, LocatedInferError, TypeInferenceContext, check_module,
-            check_pre_channelize, infer, solver::traits::InstanceTable, typecheck,
-            typecheck_planned,
+            check_pre_channelize, infer,
+            solver::{smt::Smt, traits::InstanceTable},
+            typecheck, typecheck_planned,
         },
         inline, lambda_elim,
         lower::{
@@ -1942,9 +1943,10 @@ fn pre_channelize_wall(
     boundary: &str,
     blame: &Blame<'_>,
     instances: &Rc<InstanceTable>,
+    smt: &Rc<Smt>,
     mode: CheckMode,
 ) -> Result<(), Vec<CompileError>> {
-    check_pre_channelize(expr, instances, mode).map_err(|errs| {
+    check_pre_channelize(expr, instances, smt, mode).map_err(|errs| {
         if errs.iter().all(|e| {
             matches!(
                 e.error,
@@ -2002,6 +2004,7 @@ fn settle(
     check: Check<'_>,
     mode: CheckMode,
     instances: &Rc<InstanceTable>,
+    smt: &Rc<Smt>,
 ) -> Result<(), Vec<CompileError>> {
     assert_unique_node_ids(ir, boundary);
     #[cfg(debug_assertions)]
@@ -2012,12 +2015,12 @@ fn settle(
     debug!("{boundary} CCL (typed):\n{}", symbolic_typed(ir));
     let outcome = match check {
         Check::PreChannelizeReportingAmbiguity(blame) => {
-            return pre_channelize_wall(ir, boundary, blame, instances, mode);
+            return pre_channelize_wall(ir, boundary, blame, instances, smt, mode);
         }
-        Check::PreChannelize => check_pre_channelize(ir, instances, mode)
+        Check::PreChannelize => check_pre_channelize(ir, instances, smt, mode)
             .map_err(|errs| errs.into_iter().map(|e| e.error).collect()),
-        Check::Typed => typecheck(ir, instances, mode),
-        Check::Planned(sources) => typecheck_planned(ir, sources, instances, mode),
+        Check::Typed => typecheck(ir, instances, smt, mode),
+        Check::Planned(sources) => typecheck_planned(ir, sources, instances, smt, mode),
     };
     outcome.unwrap_or_else(|errs| invalid_tree(ir, boundary, &errs));
     Ok(())
@@ -2226,7 +2229,8 @@ fn run_frontend(
     // Drain sink bindings before taking sources.
     let sink_bindings = ctx.lowering_ctx().take_sink_bindings();
     // The instances the program declares are inference's to read.
-    ctx.inference_ctx().instances = Rc::new(ctx.lowering_ctx().take_instances());
+    let instances = ctx.lowering_ctx().take_instances();
+    ctx.inference_ctx().begin_compile(instances);
 
     // Check identity before keying attribution by NodeId: duplicate live IDs
     // would collapse separate nodes' entries. Both boundary assertions are
@@ -3146,7 +3150,8 @@ pub fn check_program(
     }
     // The instances the program declares are each module's check's to read, as they are
     // the linked program's inference's.
-    ctx.inference_ctx().instances = Rc::new(ctx.lowering_ctx().take_instances());
+    let instances = ctx.lowering_ctx().take_instances();
+    ctx.inference_ctx().begin_compile(instances);
     let root = program.sources().root();
     let (interface, cells) = checks
         .iter()
@@ -3212,6 +3217,8 @@ fn run_passes(
     let capture_provenance = record && provenance_capture_enabled();
     // What the checks between phases read a nominal type's comparisons from.
     let instances = Rc::clone(&ctx.inference_ctx().instances);
+    // The compile's SMT state, which inference's queries and the later passes' queries go through.
+    let smt = Rc::clone(&ctx.inference_ctx().smt);
 
     if at_phase_output(Phase::Uniquify, &expr, stop, capture, panes) {
         return Ok(expr);
@@ -3430,6 +3437,7 @@ fn run_passes(
         Check::PreChannelizeReportingAmbiguity(&blame),
         CheckMode::Full,
         &instances,
+        &smt,
     )?;
 
     // An expression statement that causes nothing, reported once the checks that diagnose
@@ -3498,12 +3506,12 @@ fn run_passes(
     }
     expr = recorded(capture_provenance, Phase::Inline, || {
         let expr = transact_phase::materialize_root_refs(expr);
-        let expr = inline::inline_compute_lambdas(expr);
+        let expr = inline::inline_compute_lambdas(expr, &smt);
         let expr = transact_phase::materialize_ref_accesses(expr).map_err(Refused::Unsupported)?;
         inline::check_parameter_lists_eliminated(&expr).map_err(Refused::Unsupported)?;
         crate::ccl::observe_world::check_filters(&expr)
             .map_err(|m| Refused::Internal("observeWorld", m))?;
-        crate::ccl::exceptions::eliminate(expr).map_err(Refused::Unsupported)
+        crate::ccl::exceptions::eliminate(expr, &smt).map_err(Refused::Unsupported)
     })
     .map_err(|refused| match refused {
         Refused::Internal(stage, message) => vec![CompileError::Internal { stage, message }],
@@ -3515,6 +3523,7 @@ fn run_passes(
         Check::PreChannelizeReportingAmbiguity(&blame),
         CheckMode::Full,
         &instances,
+        &smt,
     )?;
     #[cfg(debug_assertions)]
     crate::ccl::capabilities::assert_monotone(&expr, &sink_feeds, "inline");
@@ -3578,6 +3587,7 @@ fn run_passes(
         Check::PreChannelize,
         CheckMode::Full,
         &instances,
+        &smt,
     )?;
     #[cfg(debug_assertions)]
     crate::ccl::capabilities::assert_monotone(&expr, &sink_feeds, "transact");
@@ -3603,6 +3613,7 @@ fn run_passes(
         Check::PreChannelize,
         CheckMode::Full,
         &instances,
+        &smt,
     )?;
     audit_letrec.finish(&phase_out);
     #[cfg(debug_assertions)]
@@ -3624,6 +3635,7 @@ fn run_passes(
         Check::PreChannelize,
         CheckMode::RefinementBlind,
         &instances,
+        &smt,
     )?;
     if at_phase_output(Phase::EraseRefinements, &phase_out, stop, capture, panes) {
         return Ok(phase_out);
@@ -3645,7 +3657,7 @@ fn run_passes(
     })
     .map_err(|error| blame.channelize(error, ctx.lowering_ctx()))?;
     ctx.lowering_ctx()
-        .check_sink_domains(&channelized)
+        .check_sink_domains(&channelized, &smt)
         .map_err(|error| blame.unsupported(error, Some(&channelized)))?;
     settle(
         &channelized,
@@ -3653,6 +3665,7 @@ fn run_passes(
         Check::Typed,
         CheckMode::RefinementBlind,
         &instances,
+        &smt,
     )?;
 
     // Retain the post-channelize tree for the inspector's downstream pane. On the
@@ -3709,6 +3722,7 @@ fn run_passes(
         Check::Typed,
         CheckMode::RefinementBlind,
         &instances,
+        &smt,
     )?;
     if at_phase_output(Phase::LambdaElim, &lambda_elim, stop, capture, panes) {
         return Ok(lambda_elim);
@@ -3732,17 +3746,19 @@ fn run_passes(
         crate::ccl::generalize::close_free_params(&mut recognized);
         crate::ccl::generalize::generalize_out_of_scope(&mut recognized).map_err(|u| u.0)?;
         debug!("Letrec recognized CCL:\n{}", symbolic(&recognized));
-        if let Err(errs) = typecheck(&recognized, &instances, CheckMode::RefinementBlind) {
+        if let Err(errs) = typecheck(&recognized, &instances, &smt, CheckMode::RefinementBlind) {
             invalid_tree(&recognized, "letrec recognition", &errs);
         }
         // Planning reads generic types by their bodies and builds types of its own, some
         // under binders the morphisms it builds then leave (`src/ccl/design/type-parameters.md`,
         // "Generalized types").
-        planning::run(recognized, &instances, CheckMode::RefinementBlind).and_then(|mut planned| {
-            crate::ccl::generalize::close_free_params(&mut planned);
-            crate::ccl::generalize::generalize_out_of_scope(&mut planned).map_err(|u| u.0)?;
-            Ok(planned)
-        })
+        planning::run(recognized, &instances, &smt, CheckMode::RefinementBlind).and_then(
+            |mut planned| {
+                crate::ccl::generalize::close_free_params(&mut planned);
+                crate::ccl::generalize::generalize_out_of_scope(&mut planned).map_err(|u| u.0)?;
+                Ok(planned)
+            },
+        )
     })
     .map_err(|message| {
         vec![CompileError::Internal {
@@ -3768,6 +3784,7 @@ fn run_passes(
         Check::Planned(ctx.inference_ctx().source_types()),
         CheckMode::RefinementBlind,
         &instances,
+        &smt,
     )?;
 
     // Invariant (debug): planning's `iterate`/`restrict` markers live in the
@@ -4113,6 +4130,34 @@ mod tests {
     use super::*;
     use rstest::rstest;
 
+    /// A compile decides its SMT queries in the one SMT state its inference context holds
+    /// ([`TypeInferenceContext::begin_compile`]), which opens one Z3 context. Inference asks
+    /// whether `3` satisfies `_ >= 0`, and the check after inference and the inliner ask it
+    /// again, so the compile that runs past inference raises more queries through that state
+    /// than the compile that stops after it.
+    #[test]
+    fn a_compile_decides_its_smt_queries_in_one_state() {
+        let program = LoadedProgram::test(indoc::indoc! {r#"
+            def f(e: {Int where _ >= 0}):
+                2 ** e
+
+            f(3)
+        "#});
+        let queries = |stop| {
+            let mut ctx = GlobalContext::new();
+            run_frontend(&mut ctx, &program, stop, &[], false).expect("compiles");
+            ctx.inference_ctx().smt.queries()
+        };
+        let inferred = queries(Phase::Infer);
+        let compiled = queries(Phase::Planning);
+        assert!(inferred > 0, "inference decides `3` against `_ >= 0`");
+        assert!(
+            compiled > inferred,
+            "the passes after inference query through the compile's SMT state: {compiled} \
+             queries against inference's {inferred}"
+        );
+    }
+
     #[test]
     fn a_failed_module_retains_only_established_export_contracts() {
         let text = indoc::indoc! {r#"
@@ -4146,7 +4191,8 @@ mod tests {
         let mut ctx = GlobalContext::default();
         let lowering = LoweringSession::install();
         assert!(lower_for_check(&program, ctx.lowering_ctx()).is_empty());
-        ctx.inference_ctx().instances = Rc::new(ctx.lowering_ctx().take_instances());
+        let instances = ctx.lowering_ctx().take_instances();
+        ctx.inference_ctx().begin_compile(instances);
         let checks = std::mem::take(&mut ctx.lowering_ctx().module_checks);
         let ids = checks
             .iter()

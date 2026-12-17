@@ -344,9 +344,9 @@ pub struct Solver {
     bounds_before: Option<HashMap<Slot, SavedBounds>>,
     #[cfg(debug_assertions)]
     reading_saved_slots: HashSet<Slot>,
-    /// The state the run's SMT queries share (`smt::with_smt`): `None` until the run's first
-    /// query. Boxed because its s-expression context is about 1KB.
-    pub(crate) smt: Option<Box<crate::ccl::infer::solver::smt::Smt>>,
+    /// The SMT state every query this solver raises goes through: its compile's, or one of its
+    /// own ([`Smt`](crate::ccl::infer::solver::smt::Smt)).
+    smt: Rc<crate::ccl::infer::solver::smt::Smt>,
 }
 
 /// The only code that makes a detached solver, so a rendering is the only reader of one: no
@@ -400,9 +400,9 @@ impl dyn Vars + '_ {
         self.run_mut().expect(REACHED_FROM_CLOSED)
     }
 
-    /// `f` run in the typing run's solver, or for closed types in a solver of its own. A check
-    /// that solves, such as a subtype check, reaches no variable of closed types, and what it
-    /// mints there is its own.
+    /// `f` run in the typing run's solver, or for closed types in a solver of its own
+    /// ([`Solver::new`]), with an SMT state of its own. A check that solves, such as a subtype
+    /// check, reaches no variable of closed types, and what it mints there is its own.
     pub(crate) fn solving<R>(&mut self, f: impl FnOnce(&mut Solver) -> R) -> R {
         match self.run_mut() {
             Some(solver) => f(solver),
@@ -499,8 +499,14 @@ impl Default for Solver {
 }
 
 impl Solver {
-    /// A solver with nothing recorded.
+    /// A solver with nothing recorded and an SMT state of its own.
     pub fn new() -> Self {
+        Self::sharing(&Rc::default())
+    }
+
+    /// A solver with nothing recorded, whose SMT queries go through `smt`: the state of the
+    /// compile that makes it ([`Smt`](crate::ccl::infer::solver::smt::Smt)).
+    pub(crate) fn sharing(smt: &Rc<crate::ccl::infer::solver::smt::Smt>) -> Self {
         Solver {
             id: SolverId(SOLVER_COUNTER.fetch_add(1, Ordering::Relaxed)),
             detached: false,
@@ -534,8 +540,14 @@ impl Solver {
             bounds_before: None,
             #[cfg(debug_assertions)]
             reading_saved_slots: HashSet::new(),
-            smt: None,
+            smt: Rc::clone(smt),
         }
+    }
+
+    /// The SMT state this solver's queries go through, for a solver made alongside it to share
+    /// ([`Self::sharing`]).
+    pub(crate) fn smt(&self) -> &Rc<crate::ccl::infer::solver::smt::Smt> {
+        &self.smt
     }
 
     /// Keep each inference variable's bounds as they stand now, for the variables written until
@@ -762,7 +774,9 @@ impl Solver {
     /// code that makes one): each variable reads as minted, with nothing recorded on it. A
     /// rendering shows what a type holds, and what a run recorded on its variables only through
     /// that run's solver. It may mint variables of its own, as resolving a type does, and record
-    /// on those; recording on any other variable through it panics.
+    /// on those; recording on any other variable through it panics. A rendering can raise an SMT
+    /// query, as normalizing a capability's clauses does, and `Display` reaches no compile, so
+    /// the solver has an SMT state of its own.
     fn detached() -> Self {
         let mut solver = Self::new();
         solver.detached = true;

@@ -2166,10 +2166,21 @@ solver's reason: its resource limit, or another reason Z3 names. A script the so
 misencoding in this compiler, and the query panics.
 
 Z3, built from source by the `z3-sys` crate and linked into the compiler, decides each query in
-process as one self-contained SMT-LIB script. Each typing run's solver holds one Z3 context, created
-at the run's first query, and runs each script between a `push` and a `pop`, so no query sees
-another's declarations. A query has a fixed Z3 resource limit (`:rlimit`) and answers `unknown` past
-it. Running the compiler needs no external solver.
+process as one self-contained SMT-LIB script. Running the compiler needs no external solver. Each
+script runs between a `push` and a `pop`, so no query sees another's declarations. A query has a
+fixed Z3 resource limit (`:rlimit`), counted from its own `check-sat`, and answers `unknown` past
+it.
+
+A compile decides its queries in one Z3 context. The context belongs to the compile's SMT state
+(`Smt` in `infer/solver/smt.rs`), which the compile's `TypeInferenceContext` holds, and the
+compile's first query creates it. `TypeInferenceContext::begin_compile` installs a new state at the
+start of each compile. Each typing run's solver shares the state (`Solver::sharing`), and so do the
+place checks the run makes after coalescing. The passes after inference share it too: the
+consistency checks between phases, planning's checks of the terms it builds, the inliner, exception
+elimination, and the sink-domain check. A solver made by `Solver::new` has a state of its own. Three
+such solvers can query: the solver a check on closed types runs in (`Vars::solving` on `Closed`),
+the detached solver a rendering reads through, and the solvers of lowering's trait checks, which run
+before the compile's state is installed.
 
 The expression encoder accepts integer and boolean literals, scalar variables and projected
 fields, unary negation and boolean negation, addition and subtraction, multiplication with a

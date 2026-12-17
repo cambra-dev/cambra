@@ -1290,10 +1290,11 @@ impl Capabilities {
         cell: bool,
         scope: &crate::ccl::infer::solver::smt::BinderScope,
         storage: &crate::ccl::place::StorageRoots,
+        smt: &Rc<crate::ccl::infer::solver::smt::Smt>,
     ) -> bool {
         self.set()
             .items()
-            .any(|item| item.accesses(region, cell, scope, storage))
+            .any(|item| item.accesses(region, cell, scope, storage, smt))
     }
 }
 
@@ -2710,9 +2711,10 @@ impl Capability {
         cell: bool,
         scope: &crate::ccl::infer::solver::smt::BinderScope,
         storage: &crate::ccl::place::StorageRoots,
+        smt: &Rc<crate::ccl::infer::solver::smt::Smt>,
     ) -> bool {
         if let Some(access) = self.footprint() {
-            return access.overlaps_in(region, scope, storage);
+            return access.overlaps_in(region, scope, storage, smt);
         }
         match self {
             Capability::Every(_) | Capability::Param(_) => if cell {
@@ -5818,10 +5820,10 @@ mod tests {
         };
         let region = Footprint::reference(addresses(&["a"]), None);
         let scope = Default::default();
-        assert!(region.overlaps_in(&root_a.into(), &scope, &storage));
-        assert!(!region.overlaps_in(&root_b.into(), &scope, &storage));
-        assert!(!region.overlaps_in(&local.into(), &scope, &storage));
-        assert!(region.overlaps_in(&loan.into(), &scope, &storage));
+        assert!(region.overlaps_in(&root_a.into(), &scope, &storage, &Rc::default()));
+        assert!(!region.overlaps_in(&root_b.into(), &scope, &storage, &Rc::default()));
+        assert!(!region.overlaps_in(&local.into(), &scope, &storage, &Rc::default()));
+        assert!(region.overlaps_in(&loan.into(), &scope, &storage, &Rc::default()));
     }
 
     #[test]

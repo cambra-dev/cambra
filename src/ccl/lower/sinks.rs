@@ -76,10 +76,11 @@ impl LoweringContext {
     /// Inference defers comparisons against those domains; the sink retains its contract.
     ///
     /// The contracts are this compile's, so the check takes them: a later compile of an edited
-    /// program records its own.
+    /// program records its own. Its SMT queries go through `smt`, the compile's SMT state.
     pub(crate) fn check_sink_domains(
         &mut self,
         program: &Expr,
+        smt: &Rc<crate::ccl::infer::solver::smt::Smt>,
     ) -> Result<(), crate::ccl::provenance::Located<String>> {
         use crate::ccl::{infer::solver, provenance::Located};
         let mut sink_domains = std::mem::take(&mut self.sink_domains);
@@ -109,7 +110,7 @@ impl LoweringContext {
                 .read_view()
                 .domain()
                 .expect("a sink receives a data function");
-            let mut solver = solver::Solver::new();
+            let mut solver = solver::Solver::sharing(smt);
             let mut cache = solver::ConstrainCache::new();
             let agrees = solver::constrain_subtype_in(
                 &mut solver,

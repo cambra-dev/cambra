@@ -90,8 +90,9 @@ use crate::ccl::{
 };
 
 use crate::ccl::Duplicate;
-use crate::ccl::infer::solver::smt::{BinderScope, ScopeEnv, smt_sub};
+use crate::ccl::infer::solver::smt::{BinderScope, ScopeEnv, Smt, smt_sub};
 use std::collections::HashSet;
+use std::rc::Rc;
 
 // ---------------------------------------------------------------------------
 // Public entry points
@@ -109,9 +110,9 @@ use std::collections::HashSet;
 ///
 /// Literal product projections fold here when the product holds a function or a feed's read
 /// ([`fold_product_projection`]); `crate::ccl::simplify` folds ordinary data tuples.
-pub fn inline_compute_lambdas(expr: Expr) -> Expr {
-    let mut expr = inline_impl(expr, &mut BinderScope::default());
-    reduce_parameter_list_calls_in_types(&mut expr, &PredMemo::new());
+pub fn inline_compute_lambdas(expr: Expr, smt: &Rc<Smt>) -> Expr {
+    let mut expr = inline_impl(expr, &mut BinderScope::default(), smt);
+    reduce_parameter_list_calls_in_types(&mut expr, smt, &PredMemo::new());
     let expr = crate::ccl::observe_world::eliminate(expr);
     inline_list_element_reads(expr, &PredMemo::new()).0
 }
@@ -120,12 +121,15 @@ pub fn inline_compute_lambdas(expr: Expr) -> Expr {
 /// quote, as [`inline_impl`] does in the tree: a compiler instance's function called in a
 /// comprehension's filter stands there (`InstanceBody::build`), and past inlining a lambda
 /// binds one parameter.
-fn reduce_parameter_list_calls_in_types(expr: &mut Expr, memo: &PredMemo) {
-    fn reduce(expr: Expr) -> Expr {
+fn reduce_parameter_list_calls_in_types(expr: &mut Expr, smt: &Rc<Smt>, memo: &PredMemo) {
+    fn reduce(expr: Expr, smt: &Rc<Smt>) -> Expr {
         let mut expr = expr;
-        expr.map_children(reduce);
+        expr.map_children(|child| reduce(child, smt));
         if calls_a_parameter_list(&expr) {
-            return reduce(beta_reduce_folded_call(expr, &mut BinderScope::default()));
+            return reduce(
+                beta_reduce_folded_call(expr, &mut BinderScope::default(), smt),
+                smt,
+            );
         }
         expr
     }
@@ -138,11 +142,11 @@ fn reduce_parameter_list_calls_in_types(expr: &mut Expr, memo: &PredMemo) {
                 return false;
             }
             let old = std::mem::replace(pred, Expr::lit(Lit::Unit));
-            *pred = reduce(old);
+            *pred = reduce(old, smt);
             true
         });
     });
-    expr.walk_children_mut(|child| reduce_parameter_list_calls_in_types(child, memo));
+    expr.walk_children_mut(|child| reduce_parameter_list_calls_in_types(child, smt, memo));
 }
 
 /// Refuse a parameter-list lambda that has no resolved call to eliminate it.
@@ -152,7 +156,7 @@ pub(crate) fn check_parameter_lists_eliminated(
     fn in_type(ty: &Type, seen: &mut HashSet<usize>) -> Option<provenance::NodeId> {
         let mut found = None;
         ty.walk_held_terms(&mut |term| {
-            if found.is_none() && seen.insert(std::rc::Rc::as_ptr(term) as usize) {
+            if found.is_none() && seen.insert(Rc::as_ptr(term) as usize) {
                 found = find(term, seen);
             }
         });
@@ -378,7 +382,7 @@ fn calls_a_parameter_list(expr: &Expr) -> bool {
 /// The inliner leaves the latter for `lambda_elim`, whose comprehension and scalar
 /// shapes depend on it (`src/ccl/design/optimization.md`, "Substitution and
 /// beta-reduction"). The caller has also checked [`calls_a_lambda`].
-fn beta_reduce_folded_call(expr: Expr, scope: &mut BinderScope) -> Expr {
+fn beta_reduce_folded_call(expr: Expr, scope: &mut BinderScope, smt: &Rc<Smt>) -> Expr {
     let node_id = expr.node_id();
     let own = expr.own_capabilities.clone();
     let TypedExprNode::Apply { function, argument } = expr.node else {
@@ -394,6 +398,7 @@ fn beta_reduce_folded_call(expr: Expr, scope: &mut BinderScope) -> Expr {
         *argument,
         "a lambda held in a product",
         scope,
+        smt,
     )
     .doing_of_its_own(&own)
 }
@@ -1031,11 +1036,11 @@ fn anf_chain_builds_a_product(e: &Expr) -> bool {
 /// routes them through the defer-aware [`crate::ccl::subst::Subst`] engine,
 /// which renames a fed-to place when a defer-mediating UDF is inlined. The
 /// defer-returning lift itself lives in `channelize::lift_defer`.
-fn inline_impl(expr: Expr, scope: &mut BinderScope) -> Expr {
-    crate::util::ensure_sufficient_stack(|| inline_node(expr, scope))
+fn inline_impl(expr: Expr, scope: &mut BinderScope, smt: &Rc<Smt>) -> Expr {
+    crate::util::ensure_sufficient_stack(|| inline_node(expr, scope, smt))
 }
 
-fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
+fn inline_node(expr: Expr, scope: &mut BinderScope, smt: &Rc<Smt>) -> Expr {
     // Carry `node_id` through every rebuild: reconstructing a node with
     // inlined children is a Preserve (the same node, same identity), so the
     // input id must flow onto the rebuilt `Expr` rather than being re-minted.
@@ -1057,7 +1062,7 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
             branches,
             refuted,
         } => {
-            let scrutinee = scrutinee.map(|s| Box::new(inline_impl(*s, scope)));
+            let scrutinee = scrutinee.map(|s| Box::new(inline_impl(*s, scope, smt)));
             let facts = match scrutinee.as_deref() {
                 Some(s) => {
                     crate::ccl::nominal::typed_case_facts(&mut Closed::default(), s, &branches)
@@ -1072,8 +1077,8 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                 .map(|(b, facts)| {
                     scope.assuming(facts, |scope| crate::ccl::Branch {
                         pattern: b.pattern,
-                        guard: inline_impl(b.guard, scope),
-                        body: inline_impl(b.body, scope),
+                        guard: inline_impl(b.guard, scope, smt),
+                        body: inline_impl(b.body, scope, smt),
                     })
                 })
                 .collect();
@@ -1091,11 +1096,13 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
             if binding.parameter_mode == crate::ccl::place::ParameterMode::Borrow
                 && binding.ty.is_place()
             {
-                let body = substitute_one(*body, binding, *bound_expr, scope);
-                return inline_impl(body, scope);
+                let body = substitute_one(*body, binding, *bound_expr, scope, smt);
+                return inline_impl(body, scope, smt);
             }
-            let bound_expr = inline_impl(*bound_expr, scope);
-            let body = scope.under_let(&binding, &bound_expr, |scope| inline_impl(*body, scope));
+            let bound_expr = inline_impl(*bound_expr, scope, smt);
+            let body = scope.under_let(&binding, &bound_expr, |scope| {
+                inline_impl(*body, scope, smt)
+            });
 
             // Alias: `let y = x` is pure α-renaming — substitute y → x in body
             // and drop the Let.  This must run before lambda_elim so that the
@@ -1150,7 +1157,7 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                         provenance::enter(node_id, "inline.split", provenance::Nature::Machinery);
                     split_product_let(&binding, bound_expr, body)
                 };
-                return inline_impl(split, scope);
+                return inline_impl(split, scope, smt);
             }
 
             if !binder_spelled_in_a_type
@@ -1168,6 +1175,7 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                     return inline_impl(
                         substitute_function(body, &binding.name, &bound_expr),
                         scope,
+                        smt,
                     );
                 }
                 if binding.ty == bound_expr.ty {
@@ -1177,9 +1185,9 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                     let mut body = body;
                     crate::ccl::subst::Subst::rename(binding.name, repl_name.clone())
                         .rewrite_expr(&mut body);
-                    return inline_impl(body, scope);
+                    return inline_impl(body, scope, smt);
                 }
-                return inline_impl(substitute(body, &binding.name, &bound_expr), scope);
+                return inline_impl(substitute(body, &binding.name, &bound_expr), scope, smt);
             }
 
             // **An A-normalization temp naming a closed atom** is an alias as well. The pass
@@ -1194,7 +1202,7 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                 )
             {
                 let _g = provenance::enter(node_id, "inline.alias", provenance::Nature::Machinery);
-                return inline_impl(substitute(body, &binding.name, &bound_expr), scope);
+                return inline_impl(substitute(body, &binding.name, &bound_expr), scope, smt);
             }
 
             // **An A-normalization temp read once.** The temp exists to give
@@ -1235,7 +1243,7 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                 // inside a refinement predicate, an `Rc` no term walk rebuilds.
                 // Leave the binding standing.
                 return match unplaced {
-                    None => inline_impl(body, scope),
+                    None => inline_impl(body, scope, smt),
                     Some(bound_expr) => Expr {
                         node_id,
                         site,
@@ -1290,7 +1298,7 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                 // the substitution and land between the projection and the
                 // former again, one level in.
                 let former = flatten_anf_bindings(bound_expr);
-                return inline_impl(substitute(body, &binding.name, &former), scope);
+                return inline_impl(substitute(body, &binding.name, &former), scope, smt);
             }
 
             if !binder_spelled_in_a_type && should_inline(&bound_expr.ty) {
@@ -1312,6 +1320,7 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                     &binding.name,
                     &bound_expr,
                     scope,
+                    smt,
                     // One memo for the whole `[name ↦ lambda]` rewrite, so a
                     // predicate rebuilt at one node is re-pointed at (not
                     // re-derived for) its occurrences on every other node this
@@ -1320,7 +1329,7 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                     // `Rc` to a different result.
                     &PredMemo::new(),
                 );
-                return inline_impl(reduced, scope);
+                return inline_impl(reduced, scope, smt);
             }
 
             TypedExprNode::Let {
@@ -1340,12 +1349,12 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
         TypedExprNode::Compose(terms) => TypedExprNode::Compose(
             terms
                 .into_iter()
-                .map(|term| inline_impl(term, scope))
+                .map(|term| inline_impl(term, scope, smt))
                 .collect(),
         ),
 
         TypedExprNode::Lambda { params, body } => {
-            let body = scope.under_params(&params, |scope| inline_impl(*body, scope));
+            let body = scope.under_params(&params, |scope| inline_impl(*body, scope, smt));
             TypedExprNode::Lambda {
                 params,
                 body: Box::new(body),
@@ -1370,13 +1379,13 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                 capabilities,
                 own_capabilities,
             };
-            expr.map_children(|child| inline_impl(child, scope));
+            expr.map_children(|child| inline_impl(child, scope, smt));
             let expr = expr.absorbing_children_capabilities();
             // A lambda of a parameter list called where it stands is a compiler instance's
             // function (`InstanceBody::build`); it is reduced at its call as a `def` is, since
             // past inlining a lambda binds one parameter.
             if (calls_a_projection && calls_a_lambda(&expr)) || calls_a_parameter_list(&expr) {
-                return inline_impl(beta_reduce_folded_call(expr, scope), scope);
+                return inline_impl(beta_reduce_folded_call(expr, scope, smt), scope, smt);
             }
             return fold_product_projection(expr);
         }
@@ -1485,6 +1494,7 @@ fn inline_and_beta_reduce(
     name: &Name,
     lambda: &Expr,
     scope: &mut BinderScope,
+    smt: &Rc<Smt>,
     memo: &PredMemo,
 ) -> Expr {
     // Direct occurrence: replace the variable with the Lambda value — a UDF used
@@ -1516,7 +1526,7 @@ fn inline_and_beta_reduce(
     // A binder's own type is in the enclosing scope (a binder does not bind in
     // its own type), so the shadowing checks further down do not apply to it.
     let mut expr = expr;
-    expr.walk_type_slots_mut(|ty| inline_in_type_predicates(ty, name, lambda, scope, memo));
+    expr.walk_type_slots_mut(|ty| inline_in_type_predicates(ty, name, lambda, scope, smt, memo));
 
     // Apply chain ending in `Var(name)` — beta-reduce after recursively
     // substituting the argument and collapsing the function side.
@@ -1536,11 +1546,11 @@ fn inline_and_beta_reduce(
             TypedExprNode::Apply { function, argument } => (function, argument),
             _ => unreachable!(),
         };
-        let argument = inline_and_beta_reduce(*argument, name, lambda, scope, memo);
-        let function = inline_and_beta_reduce(*function, name, lambda, scope, memo);
+        let argument = inline_and_beta_reduce(*argument, name, lambda, scope, smt, memo);
+        let function = inline_and_beta_reduce(*function, name, lambda, scope, smt, memo);
         match function.node {
             TypedExprNode::Lambda { params, body } => {
-                return beta_reduce(node_id, params, *body, argument, name, scope)
+                return beta_reduce(node_id, params, *body, argument, name, scope, smt)
                     .doing_of_its_own(&own_capabilities);
             }
             // Not a Lambda (e.g. the bound expression is Var("id") rather
@@ -1586,8 +1596,8 @@ fn inline_and_beta_reduce(
             branches,
             refuted,
         } => {
-            let scrutinee =
-                scrutinee.map(|s| Box::new(inline_and_beta_reduce(*s, name, lambda, scope, memo)));
+            let scrutinee = scrutinee
+                .map(|s| Box::new(inline_and_beta_reduce(*s, name, lambda, scope, smt, memo)));
             let facts = match scrutinee.as_deref() {
                 Some(s) => {
                     crate::ccl::nominal::typed_case_facts(&mut Closed::default(), s, &branches)
@@ -1602,8 +1612,8 @@ fn inline_and_beta_reduce(
                 .map(|(b, facts)| {
                     scope.assuming(facts, |scope| crate::ccl::Branch {
                         pattern: b.pattern,
-                        guard: inline_and_beta_reduce(b.guard, name, lambda, scope, memo),
-                        body: inline_and_beta_reduce(b.body, name, lambda, scope, memo),
+                        guard: inline_and_beta_reduce(b.guard, name, lambda, scope, smt, memo),
+                        body: inline_and_beta_reduce(b.body, name, lambda, scope, smt, memo),
                     })
                 })
                 .collect();
@@ -1619,7 +1629,7 @@ fn inline_and_beta_reduce(
                 TypedExprNode::Lambda { params, body }
             } else {
                 let body = scope.under_params(&params, |scope| {
-                    inline_and_beta_reduce(*body, name, lambda, scope, memo)
+                    inline_and_beta_reduce(*body, name, lambda, scope, smt, memo)
                 });
                 TypedExprNode::Lambda {
                     params,
@@ -1633,12 +1643,12 @@ fn inline_and_beta_reduce(
             bound_expr,
             body,
         } => {
-            let new_bound = inline_and_beta_reduce(*bound_expr, name, lambda, scope, memo);
+            let new_bound = inline_and_beta_reduce(*bound_expr, name, lambda, scope, smt, memo);
             let new_body = if &binding.name == name {
                 *body
             } else {
                 scope.under_let(&binding, &new_bound, |scope| {
-                    inline_and_beta_reduce(*body, name, lambda, scope, memo)
+                    inline_and_beta_reduce(*body, name, lambda, scope, smt, memo)
                 })
             };
             TypedExprNode::Let {
@@ -1658,9 +1668,16 @@ fn inline_and_beta_reduce(
                 TypedExprNode::LetRec {
                     bindings: bindings
                         .into_iter()
-                        .map(|(b, def)| (b, inline_and_beta_reduce(def, name, lambda, scope, memo)))
+                        .map(|(b, def)| {
+                            (
+                                b,
+                                inline_and_beta_reduce(def, name, lambda, scope, smt, memo),
+                            )
+                        })
                         .collect(),
-                    body: Box::new(inline_and_beta_reduce(*body, name, lambda, scope, memo)),
+                    body: Box::new(inline_and_beta_reduce(
+                        *body, name, lambda, scope, smt, memo,
+                    )),
                 }
             }
         }
@@ -1675,11 +1692,15 @@ fn inline_and_beta_reduce(
             iter,
             body,
         } => {
-            let iter = Box::new(inline_and_beta_reduce(*iter, name, lambda, scope, memo));
+            let iter = Box::new(inline_and_beta_reduce(
+                *iter, name, lambda, scope, smt, memo,
+            ));
             let body = if &target.name == name || &*position == name {
                 body
             } else {
-                Box::new(inline_and_beta_reduce(*body, name, lambda, scope, memo))
+                Box::new(inline_and_beta_reduce(
+                    *body, name, lambda, scope, smt, memo,
+                ))
             };
             TypedExprNode::For {
                 position,
@@ -1703,7 +1724,9 @@ fn inline_and_beta_reduce(
                 capabilities,
                 own_capabilities,
             };
-            expr.map_children(|child| inline_and_beta_reduce(child, name, lambda, scope, memo));
+            expr.map_children(|child| {
+                inline_and_beta_reduce(child, name, lambda, scope, smt, memo)
+            });
             return expr.absorbing_children_capabilities();
         }
     };
@@ -1730,6 +1753,7 @@ fn beta_reduce(
     argument: Expr,
     callee: impl std::fmt::Display,
     scope: &mut BinderScope,
+    smt: &Rc<Smt>,
 ) -> Expr {
     // A domain refinement on this outer lambda encodes a precondition
     // `P(arg)` that beta reduction must not lose. Such refinements ride
@@ -1795,13 +1819,13 @@ fn beta_reduce(
         };
         let arg_ty = &arg.ty;
         assert!(
-            refinement_discharged_by(&arg, &param_ty, &*scope),
+            refinement_discharged_by(&arg, &param_ty, &*scope, smt),
             "inline: outer lambda for `{callee}` has parameter type {param_ty} which the \
              argument type {arg_ty} does not entail; beta reduction would silently drop \
              the precondition. This needs a `restrict` lift, not a substitution.",
         );
     }
-    substitute_floating_lets(body, params, argument, scope)
+    substitute_floating_lets(body, params, argument, scope, smt)
 }
 
 /// `body` with each `let` binding a name in `names` renamed fresh, so a term reading those
@@ -1853,6 +1877,7 @@ fn substitute_floating_lets(
     params: Vec<TypedBinding>,
     argument: Expr,
     scope: &mut BinderScope,
+    smt: &Rc<Smt>,
 ) -> Expr {
     let mut lets = Vec::new();
     let mut value = argument;
@@ -1883,7 +1908,7 @@ fn substitute_floating_lets(
         }
         1 => {
             let param = params.into_iter().next().expect("one parameter");
-            substitute_one(body, param, value, scope)
+            substitute_one(body, param, value, scope, smt)
         }
         // A call passes a parameter list its arguments, the list built where the call stands
         // (`docs/chl-spec.md`, "Parameter lists"): no tuple value spreads over one.
@@ -1892,7 +1917,7 @@ fn substitute_floating_lets(
                 .into_iter()
                 .zip(parts)
                 .fold(body, |body, (param, part)| {
-                    substitute_one(body, param, part, scope)
+                    substitute_one(body, param, part, scope, smt)
                 }),
             other => unreachable!(
                 "a call of a lambda of {n} parameters passes the list of its arguments, got {}",
@@ -1962,7 +1987,13 @@ fn await_final_of_the_root(expr: &mut Expr, place: &Place) {
 /// beta-reduced where a use is a call ([`inline_and_beta_reduce`]): a call through the
 /// parameter reaches the function's body as a call of its own, its readings and sites reached
 /// through that call (`docs/chl-spec.md`, "Inputs from outside the program").
-fn substitute_one(body: Expr, param: TypedBinding, value: Expr, scope: &mut BinderScope) -> Expr {
+fn substitute_one(
+    body: Expr,
+    param: TypedBinding,
+    value: Expr,
+    scope: &mut BinderScope,
+    smt: &Rc<Smt>,
+) -> Expr {
     // A borrowed place is what the parameter names in the body: its writes and feeds land on
     // the place the caller lent. Inlining consumes the borrow.
     let value = match value.node {
@@ -1980,7 +2011,7 @@ fn substitute_one(body: Expr, param: TypedBinding, value: Expr, scope: &mut Bind
         node => Expr { node, ..value },
     };
     if matches!(value.node, TypedExprNode::Lambda { .. }) {
-        inline_and_beta_reduce(body, &param.name, &value, scope, &PredMemo::new())
+        inline_and_beta_reduce(body, &param.name, &value, scope, smt, &PredMemo::new())
     } else if is_shared_computation(&value, &param.name, &body) {
         bind_argument(param, value, body)
     } else {
@@ -2017,7 +2048,7 @@ fn substitute_function(body: Expr, name: &Name, value: &Expr) -> Expr {
 
 /// Rename every free use of `name` in `e` to a name of its own, recording each with its call
 /// site, where it is a call.
-fn rename_uses(e: &mut Expr, name: &Name, uses: &mut Vec<(Name, Option<std::rc::Rc<Site>>)>) {
+fn rename_uses(e: &mut Expr, name: &Name, uses: &mut Vec<(Name, Option<Rc<Site>>)>) {
     let call = e.site.clone();
     match &mut e.node {
         TypedExprNode::Var(n) if n == name => {
@@ -2062,6 +2093,7 @@ fn inline_in_type_predicates(
     name: &Name,
     lambda: &Expr,
     scope: &mut BinderScope,
+    smt: &Rc<Smt>,
     memo: &PredMemo,
 ) {
     walk_held_terms_mut(ty, memo, &(), &mut |pred, memo| {
@@ -2073,7 +2105,7 @@ fn inline_in_type_predicates(
             return false;
         }
         let old = std::mem::replace(pred, Expr::lit(Lit::Unit));
-        *pred = inline_and_beta_reduce(old, name, lambda, scope, memo);
+        *pred = inline_and_beta_reduce(old, name, lambda, scope, smt, memo);
         true
     });
 }
@@ -2112,7 +2144,12 @@ fn is_name_in_function_position(expr: &Expr, name: &Name) -> bool {
 ///
 /// Anything subtler than both is exactly what should trip the assert and get a real
 /// `restrict` lift.
-fn refinement_discharged_by(argument: &Expr, param_ty: &Type, scope: &dyn ScopeEnv) -> bool {
+fn refinement_discharged_by(
+    argument: &Expr,
+    param_ty: &Type,
+    scope: &dyn ScopeEnv,
+    smt: &Rc<Smt>,
+) -> bool {
     let arg_ty = &argument.ty;
     if param_ty.refinements().is_empty() {
         return true;
@@ -2152,7 +2189,7 @@ fn refinement_discharged_by(argument: &Expr, param_ty: &Type, scope: &dyn ScopeE
     let base = arg_ty.mut_value_type().unwrap_or(arg_ty).peel_refinements();
     // A predicate the encoder cannot read, or a query the solver leaves undecided, leaves
     // the demand undischarged, and the caller's assert reports it.
-    smt_sub(&mut Solver::new(), base, &supplied, &demanded, scope).proven()
+    smt_sub(&mut Solver::sharing(smt), base, &supplied, &demanded, scope).proven()
 }
 
 // ---------------------------------------------------------------------------
@@ -2194,7 +2231,7 @@ mod tests {
         assert!(check_parameter_lists_eliminated(&value).is_err());
         let quoted = Expr::lit(Lit::Unit).with_ty(Type::refined_one(
             Type::Base(BaseType::Unit),
-            Refinement::born(std::rc::Rc::new(lambda())),
+            Refinement::born(Rc::new(lambda())),
         ));
         assert!(check_parameter_lists_eliminated(&quoted).is_err());
         let single = Expr::lambda("a", Occurrence::mint(), Type::Hole, Expr::var("a"));
@@ -2380,7 +2417,7 @@ mod tests {
     #[test]
     fn scalar_let_unchanged() {
         let expr = scalar_let();
-        let result = inline_compute_lambdas(expr.duplicate());
+        let result = inline_compute_lambdas(expr.duplicate(), &Rc::default());
         assert_eq!(result, expr);
     }
 
@@ -2395,7 +2432,7 @@ mod tests {
         let id_expr = TypedExpr::var("id").with_ty(fun_ty.clone());
         let body = TypedExpr::var("f").with_ty(fun_ty.clone());
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), id_expr.duplicate(), body);
-        let result = inline_compute_lambdas(expr);
+        let result = inline_compute_lambdas(expr, &Rc::default());
         // Alias `f → id` is substituted; result is just `id`.
         assert_eq!(result, id_expr);
     }
@@ -2410,7 +2447,7 @@ mod tests {
         let curry_expr = TypedExpr::var("curry_add").with_ty(curried_ty.clone());
         let body = TypedExpr::var("f").with_ty(curried_ty.clone());
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), curry_expr.duplicate(), body);
-        let result = inline_compute_lambdas(expr);
+        let result = inline_compute_lambdas(expr, &Rc::default());
         assert_eq!(result, curry_expr);
     }
 
@@ -2428,7 +2465,7 @@ mod tests {
         .with_ty(int.clone());
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), id_expr.duplicate(), apply);
 
-        let result = inline_compute_lambdas(expr);
+        let result = inline_compute_lambdas(expr, &Rc::default());
 
         // The Let wrapper should be gone; Var(f) replaced by id_expr.
         // Note: id_expr is Var("id"), not a Lambda, so Apply(Lit(3), id_expr)
@@ -2463,7 +2500,7 @@ mod tests {
             .with_ty(Type::Tuple(vec![int.clone(), int.clone()]));
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), id_expr.duplicate(), body);
 
-        let result = inline_compute_lambdas(expr);
+        let result = inline_compute_lambdas(expr, &Rc::default());
 
         let expected_call3 = TypedExpr::new(TypedExprNode::Apply {
             argument: Box::new(TypedExpr::lit(Lit::int(3)).with_ty(int.clone())),
@@ -2509,7 +2546,10 @@ mod tests {
         let body = TypedExpr::tuple(vec![call(computed.duplicate()), call(read("a"))])
             .with_ty(Type::Tuple(vec![int.clone(), int.clone()]));
 
-        let result = inline_compute_lambdas(TypedExpr::let_bind("f", Occurrence::mint(), f, body));
+        let result = inline_compute_lambdas(
+            TypedExpr::let_bind("f", Occurrence::mint(), f, body),
+            &Rc::default(),
+        );
 
         let TypedExprNode::Tuple(calls) = &result.node else {
             panic!("expected the tuple of the two calls, got {result:?}");
@@ -2551,7 +2591,7 @@ mod tests {
         let body = TypedExpr::lit(Lit::int(42)).with_ty(int.clone());
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), id_expr, body);
 
-        let result = inline_compute_lambdas(expr);
+        let result = inline_compute_lambdas(expr, &Rc::default());
         let expected = TypedExpr::lit(Lit::int(42)).with_ty(int);
         assert_eq!(result, expected);
     }
@@ -2579,7 +2619,7 @@ mod tests {
         let inner_let = TypedExpr::let_bind("g", Occurrence::mint(), id_g.duplicate(), outer_apply);
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), id_f.duplicate(), inner_let);
 
-        let result = inline_compute_lambdas(expr);
+        let result = inline_compute_lambdas(expr, &Rc::default());
 
         // Both f and g should be substituted with id.
         let expected_inner = TypedExpr::new(TypedExprNode::Apply {
@@ -2672,6 +2712,7 @@ mod tests {
             &Name::raw("f"),
             &lambda,
             &mut BinderScope::default(),
+            &Rc::default(),
             &PredMemo::new(),
         );
         assert_alpha_eq(&result, &lambda, "the use is the lambda");
@@ -2699,6 +2740,7 @@ mod tests {
             &Name::raw("f"),
             &lambda,
             &mut BinderScope::default(),
+            &Rc::default(),
             &PredMemo::new(),
         );
         assert_eq!(result, arg);
@@ -2733,6 +2775,7 @@ mod tests {
             &Name::raw("f"),
             &lambda,
             &mut BinderScope::default(),
+            &Rc::default(),
             &PredMemo::new(),
         );
         assert_eq!(result, TypedExpr::lit(Lit::int(1)).with_ty(int));
@@ -2764,6 +2807,7 @@ mod tests {
             &Name::raw("f"),
             &replacement,
             &mut BinderScope::default(),
+            &Rc::default(),
             &PredMemo::new(),
         );
         assert_eq!(result, shadowed);
@@ -2808,7 +2852,7 @@ mod tests {
             .with_ty(list.clone());
         let expr = TypedExpr::let_bind("rep", Occurrence::mint(), outer, call);
 
-        let result = inline_compute_lambdas(expr);
+        let result = inline_compute_lambdas(expr, &Rc::default());
 
         let expected =
             TypedExpr::lambda("__iter_record", Occurrence::mint(), range, arg).with_ty(list);
@@ -2843,7 +2887,7 @@ mod tests {
             TypedExpr::apply(arg.duplicate(), TypedExpr::var("id").with_ty(udf_ty)).with_ty(int);
         let expr = TypedExpr::let_bind("id", Occurrence::mint(), lambda, call);
 
-        assert_eq!(inline_compute_lambdas(expr), arg);
+        assert_eq!(inline_compute_lambdas(expr, &Rc::default()), arg);
     }
 
     /// Reading through the place does not weaken the guard: a mutable variable whose *value*
@@ -2872,7 +2916,10 @@ mod tests {
         )
         .with_ty(int);
 
-        let _ = inline_compute_lambdas(TypedExpr::let_bind("id", Occurrence::mint(), lambda, call));
+        let _ = inline_compute_lambdas(
+            TypedExpr::let_bind("id", Occurrence::mint(), lambda, call),
+            &Rc::default(),
+        );
     }
 
     /// The complement: a parameter refinement the argument does *not* carry is a
@@ -2902,7 +2949,7 @@ mod tests {
         let call = TypedExpr::apply(arg, TypedExpr::var("f").with_ty(udf_ty)).with_ty(int.clone());
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), lambda, call);
 
-        let _ = inline_compute_lambdas(expr);
+        let _ = inline_compute_lambdas(expr, &Rc::default());
     }
 
     // inline_compute_lambdas — end-to-end pass behaviour
@@ -2916,7 +2963,7 @@ mod tests {
         let ident = TypedExpr::var("id").with_ty(fn_ty(int.clone(), int.clone()));
         let body = TypedExpr::var("f").with_ty(fn_ty(int.clone(), int.clone()));
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), ident.duplicate(), body);
-        let result = inline_compute_lambdas(expr);
+        let result = inline_compute_lambdas(expr, &Rc::default());
         assert_eq!(result, ident);
     }
 
@@ -2930,7 +2977,7 @@ mod tests {
         let ident = TypedExpr::var("g").with_ty(curried.clone());
         let body = TypedExpr::var("f").with_ty(curried);
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), ident.duplicate(), body);
-        let result = inline_compute_lambdas(expr);
+        let result = inline_compute_lambdas(expr, &Rc::default());
         assert_eq!(result, ident);
     }
 
@@ -2986,7 +3033,7 @@ mod tests {
         .with_ty(list.clone());
         let expr = TypedExpr::let_bind("doubles", Occurrence::mint(), outer_lambda, call);
 
-        let result = inline_compute_lambdas(expr);
+        let result = inline_compute_lambdas(expr, &Rc::default());
 
         // Expected: the top-level node is the inner Lambda (no more Let, no
         // more outer `λ xs`), with `xs` substituted by the concrete list.
@@ -3079,7 +3126,7 @@ mod tests {
             .with_ty(list.clone());
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), outer_lambda, call);
 
-        let result = inline_compute_lambdas(expr);
+        let result = inline_compute_lambdas(expr, &Rc::default());
 
         // Expected: outer Let / outer `λ __arg_pair` are gone; a projection of
         // `__arg_pair` reads the tuple literal's component, so the list literal now
@@ -3124,7 +3171,7 @@ mod tests {
         .with_ty(int.clone());
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), lambda, call);
 
-        let result = inline_compute_lambdas(expr);
+        let result = inline_compute_lambdas(expr, &Rc::default());
         let expected = TypedExpr::lit(Lit::int(42)).with_ty(int);
         assert_eq!(result, expected);
     }
@@ -3188,7 +3235,7 @@ mod tests {
         .with_ty(int.clone());
 
         let expr = TypedExpr::let_bind("add", Occurrence::mint(), lambda, call);
-        let result = inline_compute_lambdas(expr);
+        let result = inline_compute_lambdas(expr, &Rc::default());
 
         // Expected: 1 + 2 — a projection of the tuple the parameter takes reads its
         // component.
@@ -3249,8 +3296,10 @@ mod tests {
         })
         .with_ty(int.clone());
 
-        let result =
-            inline_compute_lambdas(TypedExpr::let_bind("add", Occurrence::mint(), lambda, call));
+        let result = inline_compute_lambdas(
+            TypedExpr::let_bind("add", Occurrence::mint(), lambda, call),
+            &Rc::default(),
+        );
 
         let TypedExprNode::Let {
             binding: floated,
