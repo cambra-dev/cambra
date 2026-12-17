@@ -9,7 +9,7 @@ use serde::{Serialize, de::DeserializeOwned};
 /// The version of the encoding [`encode`] writes, its first byte. A change to a checkpointed
 /// type's serialized shape changes it, and [`decode`] refuses any other. Its high bit marks a
 /// build with debug assertions, whose checkpoints hold fields a release build's do not.
-const FORMAT: u8 = 30 | if cfg!(debug_assertions) { 0x80 } else { 0 };
+const FORMAT: u8 = 31 | if cfg!(debug_assertions) { 0x80 } else { 0 };
 
 /// Encode `state`, which the breaker `breaker` copies out, as its checkpoint's bytes: the
 /// [`FORMAT`] byte, then `state` in postcard.
@@ -115,7 +115,6 @@ pub fn detach<T: Serialize + Send + 'static>(
 /// Borrow a store and its participating breakers without waiting on the cycle.
 /// Failure drops reservations before any member copies state. Encoding begins
 /// after all the reservations and the store borrow have been released.
-#[cfg(test)]
 pub(crate) fn detach_group(
     store: &super::StoreCell,
     handles: &[crate::interpreter::dispatcher::BreakerHandle],

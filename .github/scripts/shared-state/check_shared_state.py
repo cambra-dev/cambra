@@ -217,6 +217,12 @@ EXPECTED_EXCEPTIONS = [
     # breaker also signals its owner when downstream release abandons its input.
     ("src/interpreter/tile_operators/mod.rs", "cell of `Arc<crate::interpreter::durability::ReleaseGate>`"),
     ("src/interpreter/tile_operators/mod.rs", "cell of `Box<dyn Fn() + Send + Sync>`"),
+    # The committer retries owner IDs and remembers which translated keys it
+    # submitted. Neither cell carries operator values.
+    ("src/interpreter/durability/session.rs", "cell of `HashSet<usize>`"),
+    ("src/interpreter/durability/session.rs", "cell of `TileGuard`"),
+    # Sink callbacks return exact releases to their subscription after persistence.
+    ("src/interpreter/tile_operators/sink_subscription.rs", "shared cell of `SinkReleases`"),
 ]
 
 # Inner types that are legitimate by construction. Matched against the inner
