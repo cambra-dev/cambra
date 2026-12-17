@@ -24,7 +24,7 @@ pub fn bindings_are_list(bindings: &[FuncBinding]) -> bool {
 }
 
 /// A function binding represents a single input-output pair for a function
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct FuncBinding {
     pub input: Value,
     pub output: Value,
@@ -61,11 +61,11 @@ pub(crate) fn retain_vec<T>(v: &mut Vec<T>, mask: &[bool]) {
 
 /// Internal changes travel through the same row operations as scalar columns.
 /// A generic value reader expands only the requested row.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChangeColumn {
     pub(crate) rows: Vec<ChangeRow>,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ChangeRow {
     Snapshot(crate::interpreter::commit_operator::map_pages::MapRoot),
     Map(crate::interpreter::commit_operator::map_pages::MapSeed),
@@ -98,7 +98,7 @@ impl ChangeColumn {
 
 /// Columnar data for vectorized execution.
 /// Each variant holds a typed batch of values produced during interpretation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ColumnValue {
     Units(usize),
     Ints(IntColumn),

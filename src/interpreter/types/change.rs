@@ -3,7 +3,7 @@ use crate::interpreter::{FuncBinding, Value};
 use indexmap::IndexMap;
 use smol_str::SmolStr;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Change {
     Remove,
     Replace(Value),
