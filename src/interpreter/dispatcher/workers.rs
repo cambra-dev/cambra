@@ -904,14 +904,7 @@ mod tests {
         dispatcher.acknowledge(published);
     }
 
-    /// Both morsels read row 7. Pause A during its pull or during release after its merge. B must
-    /// publish, reach the sink and release just its field before A can return.
-    #[rstest_log::rstest]
-    #[case::during_read(false)]
-    #[case::during_release(true)]
-    fn cached_memo_delivers_a_sibling_field_while_the_first_worker_is_paused(
-        #[case] on_release: bool,
-    ) {
+    fn sibling_fields() -> (Tiling, Tile, TileGuard, TileGuard) {
         use super::*;
         use crate::interpreter::{ColumnValue, CurryLevel, Tile, types::BaseType};
         let scalar = Tiling::cells(Extent::Base(BaseType::Int));
@@ -940,8 +933,45 @@ mod tests {
             )
             .guard(&tiling)
         };
+        let a = field("a");
+        let b = field("b");
+        (tiling, row, a, b)
+    }
+
+    #[test]
+    fn a_memo_skips_a_field_released_before_its_sibling_arrives() {
+        use super::*;
+        let (tiling, row, a, b) = sibling_fields();
+        use crate::interpreter::tile_operators::{MemoProducer, test_helpers::ProjectionSpy};
+        let (spy, _, _) = ProjectionSpy::new(row, tiling.clone());
+        let mut memo = MemoProducer::over(Box::new(spy), &tiling);
+        let sink = PipelineId(1);
+        memo.base_mut()
+            .pushing_to(Arc::new(Entry::new(sink, tiling.clone())));
+        let d = Dispatcher::new(vec![vec![], vec![0]], 1).with_source(&memo);
+        let mut pushes = d.pushes(PipelineId(0));
+        in_a_run(|| {
+            memo.release(b);
+            memo.consume_for_dispatch(InputId::ONLY, a.clone(), &mut pushes);
+        });
+        d.land(pushes);
+        let arrived = d.claim_morsel(sink).unwrap();
+        assert_eq!(arrived.guard, a);
+        d.acknowledge(arrived);
+        assert!(d.claim_morsel(sink).is_none());
+    }
+
+    /// Both morsels read row 7. Pause A during its pull or during release after its merge. B must
+    /// publish, reach the sink and release just its field before A can return.
+    #[rstest_log::rstest]
+    #[case::during_read(false)]
+    #[case::during_release(true)]
+    fn cached_memo_delivers_a_sibling_field_while_the_first_worker_is_paused(
+        #[case] on_release: bool,
+    ) {
+        let (tiling, row, a, b) = sibling_fields();
         let (mut first, second, remaining) =
-            deliver_sibling_morsels(&row, &tiling, [field("a"), field("b")], on_release);
+            deliver_sibling_morsels(&row, &tiling, [a, b], on_release);
         first.merge(second);
         assert_eq!(first, row);
         assert!(

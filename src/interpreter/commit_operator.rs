@@ -1357,7 +1357,7 @@ impl BreakingProducer for CommitProducer {
             })
         };
         for (port, region) in regions.iter().enumerate() {
-            pushes.publish(first + port, region, |delta, _| vec![delta.clone()]);
+            pushes.publish(first + port, region, None, |delta, _| vec![delta.clone()]);
         }
     }
 
@@ -1369,10 +1369,6 @@ impl BreakingProducer for CommitProducer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.complete_in_state(&state)
-    }
-
-    fn publishes_released(&self) -> bool {
-        true
     }
 
     /// The store pushes the ticks each consume decides.
@@ -6695,6 +6691,7 @@ impl BreakingProducer for TransactDriverProducer {
             pushes.publish(
                 usize::from(self.base().downstream.is_some()),
                 &guard,
+                None,
                 |region, _| vec![region.clone()],
             );
         }
@@ -6710,10 +6707,6 @@ impl BreakingProducer for TransactDriverProducer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.rendered.to_guard()
-    }
-
-    fn publishes_released(&self) -> bool {
-        true
     }
 }
 
@@ -7722,11 +7715,13 @@ impl BreakingProducer for TransactWriterProducer {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.render(&state).to_guard()
-    }
-
-    fn publishes_released(&self) -> bool {
-        true
+        if state.driver_terminal && state.emitted.is_empty() {
+            return self.tiling().universal_guard();
+        }
+        // Each validation moves one position from the window into the released prefix.
+        // Rejection consumes the proposal position even though the item will retry.
+        let end = state.validated_base + uint_of_row(state.emitted.len());
+        TileGuard::Function(FunctionGuard::Domain(Predicate::below(Value::UInt(end))))
     }
 }
 
@@ -11420,7 +11415,7 @@ mod tests {
             CommitOutcome::Committed { .. }
         ));
         let published = engine.render_full_store_tile(&tiling);
-        let writer_breaker = writer.shared_breaker().unwrap();
+        let writer_breaker = writer.shared_breaker().unwrap().clone();
         writer_breaker.consume_in_pipeline(
             InputId::ONLY,
             writer_breaker.input_tiling(InputId::ONLY).universal_guard(),
@@ -11454,9 +11449,15 @@ mod tests {
         let mut published = published;
         set_test_outcome(&mut published, 0, 1, true);
         *snapshot.write().unwrap() = published;
+        let proposed = writer_breaker.complete();
         writer.release(TileGuard::Function(FunctionGuard::Domain(
             Predicate::at_or_below(Value::UInt(0)),
         )));
+        assert_eq!(
+            writer_breaker.complete(),
+            proposed,
+            "reclaiming a validated proposal preserves its completion"
+        );
         let mut rows = None;
         drive_under_writer(&mut writer, &mut |drive| {
             rows = Some(advance_drive_in_place(drive));
