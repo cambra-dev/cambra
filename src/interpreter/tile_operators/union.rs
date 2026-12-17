@@ -2810,6 +2810,10 @@ mod projection_tests {
                 &mut SubscribeContext::new(),
             );
             notify_input(&m, &region);
+            assert_eq!(
+                std::mem::take(&mut *arrivals.write().unwrap()),
+                std::slice::from_ref(&region)
+            );
             notify_input(&a, &region);
             assert_eq!(*arrivals.read().unwrap(), vec![region.clone()]);
             let first = reader.read_in_pipeline(keys_between(5, 5));
