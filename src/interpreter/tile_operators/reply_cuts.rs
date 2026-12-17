@@ -16,8 +16,33 @@ use crate::interpreter::{
     tile_operators::{BreakingProducer, StoreCell, checkpoint},
 };
 
+use crate::interpreter::durability::disk_cuts::{Part, saved};
+
+fn apply_changes(
+    previous: &[Part],
+    snapshots: impl IntoIterator<Item = checkpoint::Snapshot>,
+) -> Vec<Part> {
+    snapshots
+        .into_iter()
+        .enumerate()
+        .map(|(i, snapshot)| {
+            let mut rows = previous.get(i).map(|p| p.2.clone()).unwrap_or_default();
+            for range in snapshot.ranges {
+                rows.retain(|key, _| !range.contains(key));
+            }
+            for (key, value) in snapshot.parts {
+                if let Some(value) = value {
+                    rows.insert(key, value);
+                } else {
+                    rows.remove(&key);
+                }
+            }
+            (snapshot.state, snapshot.guards, rows)
+        })
+        .collect()
+}
 struct Cut {
-    parts: Vec<(Vec<u8>, Vec<u8>)>,
+    parts: Vec<Part>,
     answer: Tile,
     sink_input: Tile,
     sink_release: TileGuard,
@@ -81,17 +106,19 @@ fn at_reply<T>(reader: &dyn TileProducer, f: &mut impl FnMut(&dyn TileProducer) 
     result.expect("a reply has a store publisher")
 }
 
-fn capture(slot: &ProducerSlot) -> Cut {
+fn capture(slot: &ProducerSlot, previous: &[Part]) -> Cut {
     let root = slot.read().unwrap();
     let reader = &**root.as_ref().unwrap();
     let mut graph = Graph::default();
     graph.walk(reader);
-    let parts = graph
-        .detach()
-        .expect("a serial cut reserves every state")
-        .into_iter()
-        .map(|copy| copy().whole())
-        .collect();
+    let parts = apply_changes(
+        previous,
+        graph
+            .detach()
+            .expect("a serial cut reserves every state")
+            .into_iter()
+            .map(|copy| copy()),
+    );
     Cut {
         parts,
         answer: at_reply(reader, &mut |p| read(p)),
@@ -99,32 +126,18 @@ fn capture(slot: &ProducerSlot) -> Cut {
         sink_release: reader.obsolete_guard(),
     }
 }
-fn install(slot: &ProducerSlot, parts: &[(Vec<u8>, Vec<u8>)], released: TileGuard) {
-    install_keyed(slot, parts, &vec![GroupRows::new(); parts.len()], released);
-}
-type GroupRows = std::collections::HashMap<Vec<u8>, Vec<u8>>;
-fn install_keyed(
-    slot: &ProducerSlot,
-    parts: &[(Vec<u8>, Vec<u8>)],
-    keyed: &[GroupRows],
-    released: TileGuard,
-) {
+fn install(slot: &ProducerSlot, parts: &[Part], released: TileGuard) {
     let root = slot.read().unwrap();
     let reader = &**root.as_ref().unwrap();
     let mut graph = Graph::default();
     graph.walk(reader);
     let decoded: Vec<Vec<TileGuard>> = parts
         .iter()
-        .map(|(_, guards)| checkpoint::decode("input guards", guards))
+        .map(|(_, guards, _)| checkpoint::decode("input guards", guards))
         .collect();
-    assert_eq!(
-        keyed.len(),
-        parts.len(),
-        "each group member has a keyed state"
-    );
-    let mut records = parts.iter().zip(&decoded).zip(keyed);
+    let mut records = parts.iter().zip(&decoded);
     graph.each(|p| {
-        let (((state, _), guards), rows) = records.next().unwrap();
+        let ((state, _, rows), guards) = records.next().unwrap();
         p.restore_parts(state, rows.clone().into_iter().collect(), guards)
             .unwrap()
     });
@@ -186,8 +199,12 @@ impl RunObserver for Trace {
     fn configure_dispatcher(&mut self, dispatcher: &mut Dispatcher) {
         let root = self.root.clone();
         let cuts = self.cuts.clone();
-        cuts.lock().unwrap().push(capture(&root));
-        dispatcher.after_morsel = Some(Arc::new(move || cuts.lock().unwrap().push(capture(&root))));
+        cuts.lock().unwrap().push(capture(&root, &[]));
+        dispatcher.after_morsel = Some(Arc::new(move || {
+            let mut cuts = cuts.lock().unwrap();
+            let next = capture(&root, &cuts.last().unwrap().parts);
+            cuts.push(next);
+        }));
     }
     fn drained(&mut self, _: bool) -> std::ops::ControlFlow<()> {
         std::ops::ControlFlow::Continue(())
@@ -256,7 +273,8 @@ fn reply_cuts(#[values(false, true)] tagged: bool, #[values(false, true)] confli
         .set_yield_predicate(Predicate::True);
     targets.run_with_workers(1, 1, &mut trace).unwrap();
     let mut cuts = trace.cuts.lock().unwrap();
-    cuts.push(capture(&root));
+    let last = capture(&root, &cuts.last().unwrap().parts);
+    cuts.push(last);
     let mut crash_indices = vec![cuts.len() - 1];
     let mut stale = 0;
     let mut pending_commit = 0;
@@ -439,6 +457,7 @@ fn filtered_progress_on_an_open_source_survives_without_a_tick(#[values(false, t
         .unwrap()
         .tiling()
         .empty_guard();
+    let mut previous_parts = Vec::new();
     for (offset, value) in [(7, 30), (3, 1), (5, 0)] {
         let key = Value::UInt(offset);
         decided = decided.union(&Predicate::point(key.clone()));
@@ -448,15 +467,12 @@ fn filtered_progress_on_an_open_source_survives_without_a_tick(#[values(false, t
             source.set_yield_predicate(decided.clone());
         }
         targets.run_with_workers(1, 1, &mut PauseAtOnce).unwrap();
-        let mut cut = capture(&root);
+        let mut cut = capture(&root, &previous_parts);
+        previous_parts = cut.parts.clone();
         if let Some(writer) = &gated {
-            use crate::interpreter::durability::records::CheckpointKey;
             let stored = writer.crashed().open(1127).unwrap();
             for (i, part) in cut.parts.iter_mut().enumerate() {
-                *part = (
-                    stored[&CheckpointKey::State(i)].clone(),
-                    stored[&CheckpointKey::Released(i)].clone(),
-                );
+                *part = saved(&stored, i);
             }
         }
         let got = cut.answer.level_statement();
@@ -633,7 +649,13 @@ fn concurrent_reply_cuts(#[values(1, 4)] workers: usize) {
     let mut disk = false;
     for (index, (parts, released)) in frames.drain(..).enumerate() {
         let mut frame: crate::interpreter::durability::disk_cuts::Frame = (
-            parts.into_iter().map(|encode| encode().whole()).collect(),
+            apply_changes(
+                prior.as_ref().map_or(
+                    &[][..],
+                    |old: &crate::interpreter::durability::disk_cuts::Frame| &old.0,
+                ),
+                parts.into_iter().map(|encode| encode()),
+            ),
             checkpoint::encode("sink", &released),
         );
         if !disk
@@ -780,26 +802,12 @@ fn loop_body_at_each_boundary(#[values(false, true)] live: bool) {
     let mut cuts = trace.cuts.lock().unwrap();
     assert!(cuts.len() > 1);
     eprintln!("loop live {live} cuts {}", cuts.len());
-    let mut keyed = vec![GroupRows::new(); cuts[0].0.len()];
+    let mut parts = Vec::new();
     for (index, (changes, guard)) in cuts.drain(..).enumerate() {
-        let mut parts = Vec::new();
-        assert_eq!(changes.len(), keyed.len());
-        for (snapshot, rows) in changes.into_iter().zip(&mut keyed) {
-            for range in snapshot.ranges {
-                rows.retain(|key, _| !range.contains(key));
-            }
-            for (key, value) in snapshot.parts {
-                if let Some(value) = value {
-                    rows.insert(key, value);
-                } else {
-                    rows.remove(&key);
-                }
-            }
-            parts.push((snapshot.state, snapshot.guards));
-        }
+        parts = apply_changes(&parts, changes);
         let (program, _feeds, sink, root) = build(false);
         let released = guard.whole_keys();
-        install_keyed(&root, &parts, &keyed, guard);
+        install(&root, &parts, guard);
         let mut restart = Targets::default();
         restart.add_sinks(&program);
         let ended = restart.run_with_workers(1, 1, &mut PauseAtOnce).unwrap();
@@ -1066,7 +1074,7 @@ fn ahead_benchmark() {
     }
 }
 #[cfg(test)]
-type TransactionFrame = Vec<(Vec<u8>, Vec<u8>)>;
+type TransactionFrame = Vec<Part>;
 #[cfg(test)]
 struct HoldDecisions {
     store: StoreCell,
@@ -1076,7 +1084,6 @@ struct HoldDecisions {
 }
 impl RunObserver for HoldDecisions {
     fn configure_dispatcher(&mut self, dispatcher: &mut Dispatcher) {
-        use crate::interpreter::durability::records::CheckpointKey;
         let writer = self.writer.clone();
         let store = self.store.clone();
         let seen = self.seen.clone();
@@ -1118,16 +1125,7 @@ impl RunObserver for HoldDecisions {
                 return;
             }
             let records = writer.crashed().open(1127).unwrap();
-            seen.push(
-                (0..members)
-                    .map(|i| {
-                        (
-                            records[&CheckpointKey::State(i)].clone(),
-                            records[&CheckpointKey::Released(i)].clone(),
-                        )
-                    })
-                    .collect(),
-            );
+            seen.push((0..members).map(|i| saved(&records, i)).collect());
         }));
     }
     fn drained(&mut self, _: bool) -> std::ops::ControlFlow<()> {
