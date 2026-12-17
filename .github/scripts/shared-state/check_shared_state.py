@@ -122,12 +122,9 @@ EXPECTED_EXCEPTIONS = [
     ("src/interpreter/dispatcher.rs", "cell of `OutputProgress`"),
     # The lock a dispatcher's sleeping worker waits under; it guards no data.
     ("src/interpreter/dispatcher.rs", "cell of `()`"),
-    # The notification caches in front of a pairing operator's inputs (`SharedDelivered`) and of
-    # an aligned operator's arms (`SharedAligned`): the regions each input has delivered, which the
-    # consumers in front of the inputs read and grow on each delivery. What crosses them is
-    # predicates, never a tile.
+    # The consumers of a pairing operator share the regions each input has delivered
+    # (`SharedDelivered`). Only predicates cross between them.
     ("src/interpreter/notifications.rs", "shared cell of `Delivered`"),
-    ("src/interpreter/notifications.rs", "shared cell of `AlignedDelivered`"),
     # `MemoProducer::reading_input`: held shared by each consume while it reads the input and
     # exclusively by a release of the input, so a release waits for the consumes in flight. It
     # guards no data.

@@ -1499,9 +1499,9 @@ impl Tile {
     /// incomplete too. A key `keep` leaves out and `withheld` does not name is dropped for
     /// good.
     ///
-    /// The levels below `level` keep their statements. Under a withheld path they speak of
-    /// entries this tile no longer holds, and a consumer releases by the keys it holds
-    /// ([`Self::to_guard`]), so nothing reads them.
+    /// A child can state completion even when the tile holds no parent row. Withholding
+    /// a key removes completion for its descendants at every level beneath `level`, so
+    /// [`Self::to_guard`] leaves those values live.
     pub(crate) fn withhold(&mut self, level: CurryLevel, keep: &[bool], withheld: &[&[Value]]) {
         let regions: Vec<Predicate> = (0..=level.index())
             .map(|depth| {
@@ -1517,13 +1517,10 @@ impl Tile {
         self.values_at_mut(level).retain_keys(keep);
     }
 
-    /// Take `regions[d]` out of what the collection at level `d` states, for each `d` from the
-    /// outermost ([`Self::unstate_at`]), and keep the paths beneath an unstated path complete
-    /// where `regions[d + 1]` does not name them. Before it unstates level `d`, this states at
-    /// level `d + 1` what level `d` stated of `regions[d]`, so a path the level beneath no
-    /// longer states on its own ([`Self::drop_covered_completion`]) stays complete unless a
-    /// deeper region takes it out too. The last region pushes nothing down: the levels beneath
-    /// it hold whatever the caller placed there, which this does not speak for.
+    /// Reopens the paths in `regions`, one predicate per level from the outermost.
+    /// Each intermediate level passes inherited completion to its children before it
+    /// reopens, so siblings outside the next region stay complete. The last region
+    /// reopens its entire subtree, including statements beneath keys the tile omits.
     ///
     /// # Panics
     ///
@@ -1542,17 +1539,33 @@ impl Tile {
                 continue;
             }
             let level = CurryLevel::new(depth);
-            if depth + 1 < regions.len() {
-                let covered = self.values_at(level).level_statement().intersect(region);
+            let stated = self.values_at(level).level_statement();
+            let Tile::DataFunction {
+                domain_predicate,
+                keys_follow_beneath,
+                codomain,
+                ..
+            } = self.values_at_mut(level)
+            else {
+                unreachable!("a reopened path names a collection at {level}")
+            };
+            *domain_predicate = stated.minus(region);
+            *keys_follow_beneath = KeysFollow::DoesNot;
+            if depth + 1 == regions.len() {
+                codomain.state_derived();
+                codomain.map_level_predicates(&mut |below, child| {
+                    child.minus(&region.descend(below + 1))
+                });
+            } else {
+                let covered = stated.intersect(region);
                 if !covered.is_false()
                     && let Tile::DataFunction {
                         domain_predicate, ..
-                    } = self.values_at_mut(CurryLevel::new(depth + 1))
+                    } = codomain.as_mut()
                 {
                     *domain_predicate = domain_predicate.union(&covered.descend(1));
                 }
             }
-            self.unstate_at(level, region);
         }
     }
 
@@ -1573,29 +1586,6 @@ impl Tile {
         };
         *keys_follow_beneath = follows;
         self
-    }
-
-    /// Take `region` out of what the collection at `level` states, as
-    /// [`level_statement`](Self::level_statement) reads it, and state that its keys do not follow
-    /// the level beneath (`KeysFollow::DoesNot`): the level beneath keeps its statement, which
-    /// would widen the level back over `region`, and a merge with a side that follows would too.
-    /// Every operator that narrows a level's statement in place narrows it through this.
-    ///
-    /// # Panics
-    ///
-    /// When `values_at(level)` is no collection.
-    pub(crate) fn unstate_at(&mut self, level: CurryLevel, region: &Predicate) {
-        let stated = self.values_at(level).level_statement();
-        let Tile::DataFunction {
-            domain_predicate,
-            keys_follow_beneath,
-            ..
-        } = self.values_at_mut(level)
-        else {
-            unreachable!("`level_statement` has read a collection at {level}")
-        };
-        *domain_predicate = stated.minus(region);
-        *keys_follow_beneath = KeysFollow::DoesNot;
     }
 
     /// Keep the keys `mask` names, dropping the rest — a filter along the *key* axis,
@@ -10391,6 +10381,31 @@ mod tests {
         assert_eq!(cache.unstated_complete_paths(), None, "{cache:?}");
     }
 
+    #[test]
+    fn withholding_one_row_preserves_derived_completion_in_its_sibling() {
+        let mut children = groups_following(Predicate::True);
+        let Tile::DataFunction { row_starts, .. } = &mut children else {
+            unreachable!("the children form a collection")
+        };
+        *row_starts = vec![0, 1];
+        let mut tile = Tile::data_function(
+            Tile::from_uints(vec![7, 8]),
+            Box::new(children),
+            Predicate::False,
+            BitSet::new(),
+        );
+        tile.withhold(CurryLevel::OUTERMOST, &[true, false], &[&[Value::UInt(8)]]);
+        let complete = tile.completion_at(CurryLevel::new(1));
+        assert!(
+            complete.contains_path(&[Value::UInt(7), Value::UInt(0)]),
+            "the retained row keeps the completion derived from its children"
+        );
+        assert!(
+            !complete.contains_path(&[Value::UInt(8), Value::UInt(1)]),
+            "the withheld row leaves its children open"
+        );
+    }
+
     /// A withheld key's prefix is stated incomplete, and the level stops following the level
     /// beneath, whose statement would otherwise widen it back over the key withheld.
     #[test]
@@ -10417,13 +10432,12 @@ mod tests {
         assert!(!stated.contains(&Value::UInt(1)), "{tile:?}");
     }
 
-    /// Narrowing a following level takes the region out of what it stated through the flag and
-    /// sets the flag to `KeysFollow::DoesNot`, so the complete level beneath does not widen it
-    /// back.
+    /// Reopening a key also reopens its children. The sibling keeps the completion
+    /// it inherited while the parent followed the level beneath.
     #[test]
     fn narrowing_a_following_level_takes_the_region_out_of_its_derived_statement() {
         let mut tile = groups_following(Predicate::True);
-        tile.unstate_at(CurryLevel::OUTERMOST, &Predicate::point(Value::UInt(1)));
+        tile.unstate_down(&[Predicate::point(Value::UInt(1))]);
         let Tile::DataFunction {
             keys_follow_beneath,
             ..
@@ -10432,6 +10446,15 @@ mod tests {
             unreachable!("a collection")
         };
         assert_eq!(*keys_follow_beneath, KeysFollow::DoesNot, "{tile:?}");
+        let children = tile.completion_at(CurryLevel::new(1));
+        assert!(
+            !children.contains_path(&[Value::UInt(1), Value::UInt(4)]),
+            "reopening a key clears its child statement"
+        );
+        assert!(
+            children.contains_path(&[Value::UInt(0), Value::UInt(3)]),
+            "reopening a key preserves its sibling's child statement"
+        );
         let stated = tile.level_statement();
         assert!(!stated.contains(&Value::UInt(1)), "{tile:?}");
         assert!(stated.contains(&Value::UInt(7)), "{tile:?}");

@@ -192,25 +192,17 @@ impl TileOperator for CheckedLookup {
                 // A stream of keys is pulled at the projection, and each answer sits at its key's
                 // position; the collection is read whole, since every key is answered against
                 // all of it.
-                // An answer exists once both have delivered (`AlignedInputs`).
-                use crate::interpreter::notifications::{AlignedInputs, InputRows};
-                let aligned = AlignedInputs::new(CurryLevel::OUTERMOST, 2);
-                let rows = match keys.tiling().is_data_function() {
-                    true => InputRows::Keys,
-                    false => InputRows::Whole,
-                };
                 let keys = keys.clone().subscribe(
                     keys.tiling().universal_guard(),
-                    aligned.consumer(0, rows, forwarding_consumer_keeping_keys(&shared)),
+                    consumer_keeping_keys_if(
+                        keys.tiling().is_data_function(),
+                        forwarding_consumer_keeping_keys(&shared),
+                    ),
                     cx,
                 );
                 let collection = collection.clone().subscribe(
                     collection.tiling().universal_guard(),
-                    aligned.consumer(
-                        1,
-                        InputRows::Whole,
-                        forwarding_consumer_keeping_keys(&shared),
-                    ),
+                    forwarding_consumer(&shared),
                     cx,
                 );
                 ProducerSource::Split { collection, keys }
