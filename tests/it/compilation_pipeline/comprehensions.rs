@@ -15,7 +15,7 @@ use super::helpers::*;
 
 #[test]
 fn projecting_away_the_outer_value_exposes_a_constant_inner_list() {
-    let code = "sum([sum([(x, y).1 for y in [1, 2, 3]]) for x in [4, 5]])";
+    let code = "ys = [1, 2, 3]\nsum([sum([(x, y).1 for y in ys]) for x in [4, 5]])";
     check_scalar(code, Value::int(12));
     let kinds = operator_kinds_over_source1(code);
     assert!(!kinds.contains(&"Product"), "{kinds:?}");

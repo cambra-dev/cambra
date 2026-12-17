@@ -131,6 +131,20 @@ fn inner_list_sources_need_no_product_even_when_the_body_reads_outer_values() {
 }
 
 #[test]
+fn a_live_collection_shared_by_two_loop_depths_needs_no_product() {
+    let code = indoc! {r"
+        xs = source1()
+        total := 0
+        for x in xs:
+            for y in xs:
+                total += x * y
+        total
+    "};
+    let kinds = operator_kinds_over_source1(code);
+    assert!(!kinds.contains(&"Product"), "{kinds:?}");
+}
+
+#[test]
 fn three_nested_loops_accumulate_a_conditional_sum() {
     check_sink(
         indoc! {r"

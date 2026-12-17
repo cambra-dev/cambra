@@ -39,7 +39,7 @@
 //! | Literal tuple projection | `(e₀, …, eₙ).i` | `eᵢ` | ✗ (drops siblings) |
 //! | CCC universal | `⟨.1, .0 ≫ curry(f)⟩ ≫ apply` | `f` | ✗ (drops structure) |
 //! | Exponential beta | `⟨g, curry(h)⟩ ≫ apply` | `⟨id, g⟩ ≫ h` | ✗ (restructures) |
-//! | Constant list | `curry(.1 ≫ L)`, list literal `L` with unchanged domain | `const(L)` | ✗ (drops structure) |
+//! | Constant collection | `curry(.1 ≫ L)`, collection `L` with unchanged domain | `const(L)` | ✗ (drops structure) |
 //! | Exponential eta | `curry(⟨.1, .0 ≫ f⟩ ≫ apply ≫ g)`, `f` a chain | `f ≫ map(g)` | ✗ (drops structure) |
 //! | Const-apply | `⟨f, const(g)⟩ ≫ apply` | `f ≫ g` | ✗ (drops `const` wrap) |
 //! | Apply-compose | `⟨x, ⟨F, G⟩ ≫ compose⟩ ≫ apply` | `⟨⟨x, F⟩ ≫ apply, G⟩ ≫ apply` | ✗ (restructures) |
@@ -1936,15 +1936,14 @@ fn try_zip_distribute_compose(expr: &mut Expr) -> bool {
     )
 }
 
-/// `curry(.1 ≫ L)` returns the same list literal `L` for every enclosing value.
-/// A filter can narrow the inner key domain without changing the lookup, so the
-/// entire result collection type must agree with the literal's type.
+/// `curry(.1 ≫ L)` returns the same collection `L` for every enclosing value.
+/// Only the inner key reaches `L` through `.1`. A filter can still narrow the key
+/// domain, so the result type must match `L` including its domain.
 fn try_constant_collection(expr: &mut Expr) -> bool {
     let Some((projection, collection)) = as_curry(expr).and_then(as_compose) else {
         return false;
     };
     if !is_proj_idx(projection, 1)
-        || !matches!(collection.node, TypedExprNode::List(_))
         || !matches!(collection.ty.fun_kind(), Some(FunKind::Data(None)))
         || expr.ty.codomain().as_ref() != Some(&collection.ty)
     {
@@ -1953,7 +1952,7 @@ fn try_constant_collection(expr: &mut Expr) -> bool {
     let ty = expr.ty.clone();
     let collection = into_compose(into_argument(take(expr)))
         .pop()
-        .expect("the matched composition ends in a list literal");
+        .expect("the matched composition ends in a collection");
     *expr = apply_primitive(collection, Builtin::Const, ty);
     true
 }

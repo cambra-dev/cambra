@@ -1634,6 +1634,33 @@ fn two_ready_writers_over_sources_of_different_lengths(#[values(1, 2, usize::MAX
             total += x * y
     out << total
 "}, [45, 165, 45])]
+#[case::a_named_inner_source(indoc! {"
+    out = test_sink()
+    ys = source1()
+    total := 0
+    for x in [1, 2]:
+        for y in ys:
+            total += x * y
+    out << total
+"}, [45, 165, 45])]
+#[case::one_source_at_both_depths(indoc! {"
+    out = test_sink()
+    xs = source1()
+    total := 0
+    for x in xs:
+        for y in xs:
+            total += x * y
+    out << total
+"}, [225, 3025, 225])]
+#[case::a_filtered_inner_source(indoc! {"
+    out = test_sink()
+    ys = [v for v in source1() if v > 2]
+    total := 0
+    for x in [1, 2]:
+        for y in ys:
+            total += x * y
+    out << total
+"}, [36, 156, 36])]
 fn a_loop_over_a_live_source(
     #[case] source: &str,
     #[case] expected: [i64; 3],
