@@ -59,6 +59,39 @@ pub(crate) fn retain_vec<T>(v: &mut Vec<T>, mask: &[bool]) {
     v.truncate(write);
 }
 
+/// Internal changes travel through the same row operations as scalar columns.
+/// A generic value reader expands only the requested row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeColumn {
+    pub(crate) rows: Vec<ChangeRow>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChangeRow {
+    Edit(super::Change),
+    Writes(HashMap<Value, super::Change>),
+}
+impl ChangeRow {
+    fn value(&self) -> Value {
+        match self {
+            Self::Edit(edit) => edit.sparse_value(),
+            Self::Writes(writes) => Value::Function(
+                writes
+                    .iter()
+                    .map(|(key, edit)| FuncBinding {
+                        input: key.clone(),
+                        output: edit.sparse_value(),
+                    })
+                    .collect(),
+            ),
+        }
+    }
+}
+impl ChangeColumn {
+    fn with_rows(rows: Vec<ChangeRow>) -> Tile {
+        Tile::Scalar(ColumnValue::Changes(Self { rows }))
+    }
+}
+
 /// Columnar data for vectorized execution.
 /// Each variant holds a typed batch of values produced during interpretation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +102,7 @@ pub enum ColumnValue {
     Strings(Vec<SmolStr>),
     Bools(Vec<bool>),
     Variants(Vec<Value>),
+    Changes(ChangeColumn),
 }
 
 use crate::interpreter::UnionArm;
@@ -226,6 +260,7 @@ impl ColumnValue {
             Self::Units(n) => *n,
             Self::Bools(v) => v.len(),
             Self::Strings(v) => v.len(),
+            Self::Changes(c) => c.rows.len(),
             Self::Variants(v) => v.len(),
         }
     }
@@ -311,6 +346,7 @@ impl Tile {
             Tile::Scalar(ColumnValue::Ints(v)) => v.get(i).map(Value::Int),
             Tile::Scalar(ColumnValue::UInts(v)) => v.get(i).copied().map(Value::UInt),
             Tile::Scalar(ColumnValue::Strings(v)) => v.get(i).cloned().map(Value::String),
+            Tile::Scalar(ColumnValue::Changes(c)) => c.rows.get(i).map(ChangeRow::value),
             Tile::Scalar(ColumnValue::Variants(v)) => v.get(i).cloned(),
             Tile::Record { fields, .. } if !fields.is_empty() => {
                 let row = fields
@@ -352,6 +388,9 @@ impl Tile {
             Tile::Scalar(ColumnValue::UInts(v)) => Tile::Scalar(ColumnValue::UInts(vec![v[0]; n])),
             Tile::Scalar(ColumnValue::Strings(v)) => {
                 Tile::Scalar(ColumnValue::Strings(vec![v[0].clone(); n]))
+            }
+            Tile::Scalar(ColumnValue::Changes(c)) => {
+                ChangeColumn::with_rows(vec![c.rows[0].clone(); n])
             }
             Tile::Scalar(ColumnValue::Variants(v)) => {
                 Tile::Scalar(ColumnValue::Variants(vec![v[0].clone(); n]))
@@ -439,6 +478,7 @@ impl Tile {
             Tile::Scalar(ColumnValue::Ints(v)) => v.reserve(additional),
             Tile::Scalar(ColumnValue::UInts(v)) => v.reserve_exact(additional),
             Tile::Scalar(ColumnValue::Strings(v)) => v.reserve_exact(additional),
+            Tile::Scalar(ColumnValue::Changes(c)) => c.rows.reserve_exact(additional),
             Tile::Scalar(ColumnValue::Variants(v)) => v.reserve_exact(additional),
             Tile::Scalar(ColumnValue::Bools(v)) => v.reserve_exact(additional),
             Tile::Record { fields: r, .. } => r.values_mut().for_each(|v| v.reserve(additional)),
@@ -547,6 +587,9 @@ impl Tile {
             Tile::Scalar(ColumnValue::Strings(v)) => Tile::Scalar(ColumnValue::Strings(
                 indices.map(|i| v[i].clone()).collect(),
             )),
+            Tile::Scalar(ColumnValue::Changes(c)) => {
+                ChangeColumn::with_rows(indices.map(|i| c.rows[i].clone()).collect())
+            }
             Tile::Scalar(ColumnValue::Variants(v)) => Tile::Scalar(ColumnValue::Variants(
                 indices.map(|i| v[i].clone()).collect(),
             )),
@@ -606,7 +649,7 @@ impl Tile {
                     .is_some_and(|e| arm.values().is_compatible_with_extent(e))
             }),
             // Variants is the fallback used for Union, unknown, etc.
-            (Tile::Scalar(ColumnValue::Variants(_)), _) => true,
+            (Tile::Scalar(ColumnValue::Variants(_) | ColumnValue::Changes(_)), _) => true,
             _ => false,
         })
     }
@@ -673,6 +716,9 @@ impl Tile {
             Tile::Scalar(ColumnValue::UInts(v)) => Box::new(take(v).into_iter().map(Value::UInt)),
             Tile::Scalar(ColumnValue::Strings(v)) => {
                 Box::new(take(v).into_iter().map(Value::String))
+            }
+            Tile::Scalar(ColumnValue::Changes(c)) => {
+                Box::new(take(&mut c.rows).into_iter().map(|row| row.value()))
             }
             Tile::Scalar(ColumnValue::Variants(v)) => Box::new(take(v).into_iter()),
             Tile::Record { .. } => {
@@ -820,6 +866,7 @@ impl Tile {
             Tile::Scalar(ColumnValue::UInts(_)) => Tile::Scalar(ColumnValue::UInts(Vec::new())),
             Tile::Scalar(ColumnValue::Strings(_)) => Tile::Scalar(ColumnValue::Strings(Vec::new())),
             Tile::Scalar(ColumnValue::Bools(_)) => Tile::Scalar(ColumnValue::Bools(Vec::new())),
+            Tile::Scalar(ColumnValue::Changes(_)) => ChangeColumn::with_rows(Vec::new()),
             Tile::Scalar(ColumnValue::Variants(_)) => {
                 Tile::Scalar(ColumnValue::Variants(Vec::new()))
             }
@@ -837,6 +884,7 @@ impl Tile {
             Tile::Scalar(ColumnValue::UInts(v)) => v.clear(),
             Tile::Scalar(ColumnValue::Strings(v)) => v.clear(),
             Tile::Scalar(ColumnValue::Bools(v)) => v.clear(),
+            Tile::Scalar(ColumnValue::Changes(c)) => c.rows.clear(),
             Tile::Scalar(ColumnValue::Variants(v)) => v.clear(),
             Tile::Record { .. } => *self = self.select_rows(&[]),
             Tile::Union(_) => {
@@ -907,6 +955,7 @@ impl Tile {
             Tile::Scalar(ColumnValue::Ints(v)) => v.rotate_suffix(at, added),
             Tile::Scalar(ColumnValue::UInts(v)) => v[at..].rotate_right(added),
             Tile::Scalar(ColumnValue::Strings(v)) => v[at..].rotate_right(added),
+            Tile::Scalar(ColumnValue::Changes(c)) => c.rows[at..].rotate_right(added),
             Tile::Scalar(ColumnValue::Variants(v)) => v[at..].rotate_right(added),
             _ => {
                 *self =
@@ -927,6 +976,20 @@ impl Tile {
             }
             (Tile::Scalar(ColumnValue::Strings(s)), Tile::Scalar(ColumnValue::Strings(mut o))) => {
                 s.append(&mut o)
+            }
+            // An empty proposal starts as a generic map column until a writer supplies
+            // the first batch of changes. Neither case converts an existing row.
+            (
+                Tile::Scalar(left @ ColumnValue::Variants(_)),
+                Tile::Scalar(right @ ColumnValue::Changes(_)),
+            ) if left.is_empty() => *left = right,
+            (Tile::Scalar(ColumnValue::Changes(_)), Tile::Scalar(ColumnValue::Variants(rows)))
+                if rows.is_empty() => {}
+            (
+                Tile::Scalar(ColumnValue::Changes(left)),
+                Tile::Scalar(ColumnValue::Changes(mut right)),
+            ) => {
+                left.rows.append(&mut right.rows);
             }
             (
                 Tile::Scalar(ColumnValue::Variants(s)),
@@ -980,6 +1043,7 @@ impl Tile {
             Tile::Scalar(ColumnValue::Ints(v)) => v.retain(mask),
             Tile::Scalar(ColumnValue::UInts(v)) => retain_vec(v, mask),
             Tile::Scalar(ColumnValue::Strings(v)) => retain_vec(v, mask),
+            Tile::Scalar(ColumnValue::Changes(c)) => retain_vec(&mut c.rows, mask),
             Tile::Scalar(ColumnValue::Variants(v)) => retain_vec(v, mask),
             Tile::Scalar(ColumnValue::Bools(v)) => retain_vec(v, mask),
             Tile::Record { .. } => self.retain_rows(mask),

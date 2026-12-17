@@ -1965,16 +1965,16 @@ where one shared codomain could only name the union of what the keys hold. And t
 store carry the same fields. Fragments of one base can append their changes field by field.
 Merging fragments from different base ticks could apply a released edit twice.
 
-A key's changelog holds one cell per write. A record or collection uses a tagged cell for a
-replacement or a set of field or entry changes. A change can update a nested value. Removing a
-binding differs from replacing it with an empty collection.
+A key's changelog holds one cell per write. A change column holds a record or collection edit
+directly. The history stores only the fields or entries that changed. A change can update a nested
+value. Removing a binding differs from replacing it with an empty collection.
 Replacements and edits use the key's existing changelog and commit positions. A snapshot folds
 the edits over the latest replacement or the base. The last edit of the requested entry and the
 last replacement of its map each invalidate a snapshot older than their commit tick.
 
-A proposal carries one write set. Each key maps to a replacement or a nested change. A fired
-reply is a replacement. The store separates replies before validation and stages them on
-success. The optional `entry_accesses` field carries observations alone.
+A proposal column holds one write set per attempt. Each key maps to a replacement or a nested
+change. A fired reply is a replacement. The store separates replies before validation and stages
+them on success. The optional `entry_accesses` field carries observations alone.
 
 ### The decision record
 
