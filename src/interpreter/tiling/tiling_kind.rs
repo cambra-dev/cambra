@@ -167,11 +167,38 @@ impl Tiling {
                 domain: domain.clone(),
                 codomain: Box::new(match value {
                     Tiling::Scalar(_) | Tiling::Record(_) | Tiling::Union(_) => {
-                        Tiling::cells(crate::interpreter::types::Change::extent(&value.extent()))
+                        Tiling::Scalar(value.extent())
                     }
                     other => other.clone(),
                 }),
             }
+        }))
+    }
+
+    /// The empty history has the same physical columns as a populated store.
+    fn empty_store_state(&self, rows: usize) -> Tile {
+        let Tiling::Record(logs) = self.store_state() else {
+            unreachable!("each store has a record of histories")
+        };
+        Tile::record(transform_hashmap_values(&logs, |log| {
+            let Tiling::DataFunction { domain, codomain } = log else {
+                unreachable!("each history is a collection")
+            };
+            let empty = match codomain.as_ref() {
+                Tiling::Scalar(Extent::Function { .. } | Extent::Record(_) | Extent::Union(_)) => {
+                    Tile::Scalar(ColumnValue::Changes(
+                        crate::interpreter::types::ChangeColumn { rows: Vec::new() },
+                    ))
+                }
+                _ => codomain.empty_at_no_rows(),
+            };
+            Tile::grouped(
+                vec![0; rows],
+                Tile::from_values(Vec::new(), domain),
+                Box::new(empty),
+                Predicate::False,
+                BitSet::new(),
+            )
         }))
     }
 
@@ -264,7 +291,7 @@ impl Tiling {
             // nested store's collection of them at one per enclosing row.
             Tiling::Store { domain, codomain } => Tile::Store {
                 base_tick: None,
-                state: Box::new(self.store_state().empty_at_rows(rows)),
+                state: Box::new(self.empty_store_state(rows)),
                 seed: Box::new(codomain.empty_at_rows(rows)),
                 decided: Box::new(Tile::grouped(
                     vec![0; rows],
