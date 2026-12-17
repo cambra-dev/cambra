@@ -1918,3 +1918,17 @@ mod projection_tests {
         lookup.read_in_pipeline(keys_between(0, 1));
     }
 }
+
+#[cfg(test)]
+impl CheckedLookup {
+    pub(crate) fn at_snapshot(
+        map: &crate::interpreter::commit_operator::MapReference,
+        key: &Value,
+    ) -> Value {
+        map.lookup(key).map_or_else(none, some_of)
+    }
+    pub(crate) fn at_materialized_row(tile: &Tile, key: &Value) -> Value {
+        answer_in_row(&Value::UInt(0), key, tile, 0, &Predicate::True)
+            .expect("a materialized attempt is complete")
+    }
+}

@@ -2604,6 +2604,11 @@ pub trait TileProducer: Send + Sync {
         None
     }
 
+    /// A transaction driver pauses automatic history release before reading its store.
+    fn snapshot_read(&self) -> Option<SnapshotRead> {
+        None
+    }
+
     fn as_transaction_store(&self) -> Option<&crate::interpreter::commit_operator::CommitProducer> {
         None
     }
