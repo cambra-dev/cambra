@@ -385,3 +385,231 @@ fn an_entry_reader_carries_the_published_root_in_its_attempt() {
     assert!(map.shares_root(published));
     assert_eq!(map.get(&int(1)), Some(&int(11)));
 }
+
+#[test]
+fn the_oldest_snapshot_holds_the_suffix_until_its_reader_releases_it() {
+    let f = Fixture::new(32);
+    f.put(1);
+    f.publish();
+    let read = f.slot.snapshot_read().unwrap();
+    read.retain(1);
+    read.enable_history();
+    read.retain_history(Some(1));
+    drop(read);
+    for i in 2..=2049 {
+        f.put(i);
+        if i % 256 == 1 {
+            f.publish();
+        }
+    }
+    {
+        let borrow = f.cell.read();
+        let state = borrow.as_transaction_store().unwrap().state.lock().unwrap();
+        let tile = state.breaker.snapshot.as_ref().unwrap();
+        let Tile::Store { decided, .. } = tile else {
+            unreachable!()
+        };
+        assert_eq!(
+            changelog(tile, &f.map).unwrap().0.len(),
+            256,
+            "the output omits edits released by every live reader"
+        );
+        assert_eq!(
+            store_decided_positions(decided, 0).len(),
+            256,
+            "the output omits released decision rows"
+        );
+        assert_eq!(
+            store_frontier(tile),
+            Some(pos(2049)),
+            "trimming the output preserves its frontier"
+        );
+        assert_eq!(
+            {
+                let Value::Function(rows) = store_seed_value(tile, &f.map).unwrap() else {
+                    unreachable!()
+                };
+                rows.into_iter().find(|r| r.input == int(0)).unwrap().output
+            },
+            int(1793),
+            "the tile starts from the last released value"
+        );
+    }
+    assert_eq!(f.len(), 2048, "the base can absorb only the first tick");
+    let read = f.slot.snapshot_read().unwrap();
+    read.pending(None);
+    read.retain_history(None);
+    drop(read);
+    assert_eq!(
+        f.len(),
+        0,
+        "dropping the last snapshot releases the entire suffix"
+    );
+}
+
+#[test]
+fn a_history_reader_can_lag_behind_publication_and_ahead_of_recovery() {
+    let f = Fixture::new(4);
+    let history = f._fan.slot().subscribe(
+        f._fan.tiling().universal_guard(),
+        Box::new(|| {}),
+        &mut SubscribeContext::new(),
+    );
+    let read = f.slot.snapshot_read().unwrap();
+    read.enable_history();
+    read.retain_history(Some(0));
+    drop(read);
+    f.put(10);
+    f.edit(Change::bindings(vec![(int(1), None)]));
+    f.put(30);
+    f.publish();
+    history.release(TileGuard::Function(FunctionGuard::Domain(
+        Predicate::at_or_below(Value::UInt(2)),
+    )));
+    f.edit(Change::bindings(vec![(int(1), Some(int(40)))]));
+    f.publish();
+    {
+        let borrow = f.cell.read();
+        let state = borrow.as_transaction_store().unwrap().state.lock().unwrap();
+        let tile = state.breaker.snapshot.as_ref().unwrap();
+        let engine = state.engine.read().unwrap();
+        let Tile::Store { decided, .. } = tile else {
+            unreachable!()
+        };
+        assert_eq!(
+            store_decided_positions(decided, 0),
+            vec![pos(3), pos(4)],
+            "only the live suffix appears in the tile"
+        );
+        for t in 3..=4 {
+            assert_eq!(
+                store_value_at(tile, &pos(t), &f.map),
+                engine.read_as_of(&pos(t), &f.map),
+                "each live tick folds from the released prefix"
+            );
+        }
+    }
+    assert_eq!(f.len(), 4, "recovery still owns the original four edits");
+    f.slot.snapshot_read().unwrap().retain_history(None);
+    assert_eq!(f.len(), 2, "the history reader still owns two ticks");
+    history.release(history.tiling().universal_guard());
+    assert_eq!(f.len(), 0, "the final reader releases the remaining suffix");
+}
+
+#[test]
+fn a_concurrent_snapshot_read_defers_the_final_reclaim() {
+    let f = Fixture::new(4);
+    let other = f
+        ._fan
+        .view(StoreOutput::Decisions(1))
+        .current_recurrence_slot()
+        .subscribe(
+            f._fan.tiling().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+    let read = f.slot.snapshot_read().unwrap();
+    read.enable_history();
+    read.retain_history(Some(0));
+    drop(read);
+    f.put(10);
+    f.publish();
+    let later = other.snapshot_read().unwrap();
+    later.enable_history();
+    f.slot.snapshot_read().unwrap().retain_history(None);
+    f.put(20);
+    f.publish();
+    assert_eq!(
+        f.len(),
+        2,
+        "an overlapping pull can still register the earlier snapshot"
+    );
+    later.retain_history(Some(1));
+    drop(later);
+    assert_eq!(
+        f.len(),
+        1,
+        "the known snapshot permits reclamation up to its tick"
+    );
+    other.snapshot_read().unwrap().retain_history(None);
+    assert_eq!(
+        f.len(),
+        0,
+        "the last reader releases history without another publication"
+    );
+}
+
+#[test]
+fn the_live_suffix_matches_fully_reclaimed_map_and_scalar_cells() {
+    let map = acct("map");
+    let count = acct("count");
+    let tiling = full_store_tiling(
+        commit_clock_domain(),
+        HashMap::from([
+            (
+                "map".into(),
+                Tiling::Scalar(Extent::Function {
+                    domain: Box::new(value_extent()),
+                    codomain: Box::new(value_extent()),
+                }),
+            ),
+            ("count".into(), Tiling::cells(value_extent())),
+        ]),
+    );
+    let build = || {
+        let mut engine = CommitEngine::new(HashMap::from([
+            (map.clone(), int_map(&[(0, 10), (1, 20)])),
+            (count.clone(), int(1)),
+        ]));
+        for (key, edit) in [
+            (&count, Change::Replace(int(7))),
+            (&map, Change::bindings(vec![(int(0), None)])),
+            (&map, Change::Replace(int_map(&[(1, 12), (3, 21)]))),
+            (&count, Change::Replace(int(9))),
+            (&map, Change::bindings(vec![(int(0), Some(int(50)))])),
+        ] {
+            let effect = Effect {
+                snapshot: engine.watermark(),
+                writes: HashMap::from([(key.clone(), edit)]),
+            };
+            assert!(matches!(
+                engine.attempt_static(&[], effect, None),
+                CommitOutcome::Committed { .. }
+            ));
+        }
+        engine
+    };
+    for physical in 0..=5 {
+        let mut held = build();
+        held.gc_released_prefix(&pos(physical));
+        let mut live = LiveBase::default();
+        for logical in physical..=5 {
+            let mut reference = build();
+            reference.gc_released_prefix(&pos(logical));
+            let released = Predicate::at_or_below(Value::UInt(logical));
+            live.advance(&held, &released);
+            let tile =
+                super::super::store_tile(&[(Vec::new(), &held)], &tiling, false, Some(&live));
+            let expected = reference.render_full_store_tile(&tiling);
+            assert_eq!(
+                tile.store_change_positions(),
+                expected.store_change_positions(),
+                "published ticks depend only on the readers"
+            );
+            for key in [&map, &count] {
+                assert_eq!(
+                    store_seed_value(&tile, key),
+                    store_seed_value(&expected, key),
+                    "the seed absorbs exactly the released edits"
+                );
+                for tick in logical + 1..=5 {
+                    assert_eq!(
+                        store_value_at(&tile, &pos(tick), key),
+                        store_value_at(&expected, &pos(tick), key),
+                        "live values are independent of recovery retention"
+                    );
+                }
+            }
+        }
+    }
+}
