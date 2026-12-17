@@ -3665,6 +3665,7 @@ mod tests {
                 records,
                 vec![],
                 std::slice::from_ref(&sink),
+                &[],
                 1,
             )
             .unwrap();
