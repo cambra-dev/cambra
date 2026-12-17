@@ -277,11 +277,15 @@ impl Session {
         mut records: Records,
         mut checkpoint_groups: Vec<CheckpointGroup>,
         sinks: &[Arc<SinkConsumer>],
+        sources: &[crate::interpreter::tile_operators::ExternalSource],
         count: usize,
     ) -> Result<Arc<Self>, CheckpointError> {
         checkpoint_groups.sort_by_key(|l| !l.transaction());
         let mut owner = vec![None; count];
+        let nonempty = !records.is_empty();
         let mut manifest = Manifest::new();
+        let admissions = super::admission::prepare(sources, &writer, &mut manifest, &mut records)
+            .map_err(mismatch)?;
         let mut id = 0;
         for plan in &checkpoint_groups {
             let first = id;
@@ -329,10 +333,7 @@ impl Session {
             }
             restored.push(guard);
         }
-        writer.manifest(
-            &manifest,
-            !records.is_empty() || restored.iter().any(Option::is_some),
-        )?;
+        writer.manifest(&manifest, nonempty)?;
         let mut saved = Vec::new();
         for i in 0..root_start {
             let entry = match (
@@ -389,6 +390,7 @@ impl Session {
                 return Err(mismatch("checkpoint inputs differ from the planned graph"));
             }
         }
+        super::admission::install(admissions).map_err(mismatch)?;
         // The freshly built graph is private until installation succeeds. Restore
         // every state before an input release can re-enter an upstream member.
         id = 0;
@@ -431,6 +433,18 @@ impl Session {
         }
         for plan in &checkpoint_groups {
             plan.each(|p| p.recovered());
+        }
+        // Check every reader that can replay releases before its first pull.
+        // Validate after replay, including translated releases, before scheduling.
+        for source in sources {
+            if let Some(input) = source.write().unwrap().admission() {
+                input.0.validate_retained().map_err(mismatch)?;
+            }
+        }
+        for source in sources {
+            if let Some(input) = source.write().unwrap().admission() {
+                input.0.finish_restore();
+            }
         }
         let mut groups = HashMap::new();
         let mut transactions = Vec::new();

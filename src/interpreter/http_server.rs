@@ -908,6 +908,9 @@ impl HttpServerDataSource {
 }
 
 impl DataSourceDomainExtentImpl for HttpServerDataSource {
+    fn admission(&mut self) -> Option<crate::interpreter::SourceAdmission<'_>> {
+        Some(crate::interpreter::SourceAdmission(&mut self.buf))
+    }
     fn get_id(&self) -> &str {
         &self.id
     }
@@ -929,12 +932,15 @@ impl DataSourceDomainExtentImpl for HttpServerDataSource {
     }
 
     /// Take the requests the dispatcher thread has queued, at most
-    /// [`POLL_BUDGET`](crate::interpreter::stream_buffer::POLL_BUDGET) of them. Returns `true` if
-    /// at least one arrived.
+    /// [`POLL_BUDGET`](crate::interpreter::stream_buffer::POLL_BUDGET) of them. Returns true
+    /// when requests become visible, including replay. A durable stream waits for admission.
     ///
     /// Panics when the dispatcher has failed or the route's channel has no sender. Either way no
     /// request reaches the route again, and the program has no way to go on serving it.
     fn check_for_new_data(&mut self) -> bool {
+        if let Some(progress) = self.buf.resume_admission() {
+            return progress;
+        }
         let mut got_data = false;
         for _ in 0..crate::interpreter::stream_buffer::POLL_BUDGET {
             match self
@@ -960,7 +966,7 @@ impl DataSourceDomainExtentImpl for HttpServerDataSource {
                 ),
             }
         }
-        got_data
+        self.buf.finish_poll(got_data)
     }
 
     fn get_yield_predicate(&self) -> Predicate {
@@ -987,8 +993,8 @@ impl DataSourceDomainExtentImpl for HttpServerDataSource {
 
     /// The requests still in flight, which is what the inspector renders as the
     /// route's live tail.
-    fn retained_window(&self) -> Option<std::ops::Range<u64>> {
-        Some(self.buf.retained_window())
+    fn retained_sample(&self, limit: usize) -> Option<(usize, Vec<u64>)> {
+        Some(self.buf.retained_sample(limit))
     }
 
     fn output_value_extent(&self) -> Extent {
@@ -1271,6 +1277,71 @@ mod tests {
             receiver: Mutex::new(receiver),
             shared: Arc::new(HttpServerSharedState::new()),
             id: "route".to_string(),
+        }
+    }
+
+    #[test]
+    fn durable_http_replays_the_value_without_reusing_its_connection() {
+        use crate::interpreter::durability::{admission, committer::CheckpointCommitter};
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let mut writer = Arc::new(CheckpointCommitter::in_memory());
+        for pos in 0..2 {
+            let (send, receive) = mpsc::channel();
+            let mut route = source_reading(vec![]);
+            route.receiver = Mutex::new(receive);
+            let route = Arc::new(std::sync::RwLock::new(route));
+            admission::reopen(route.clone(), &writer);
+            let mut source = route.write().unwrap();
+            let mut client = TcpStream::connect(server.server_addr().to_ip().unwrap()).unwrap();
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let request = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            let value = http_tuple([
+                Value::String("GET".into()),
+                Value::String("/".into()),
+                Value::Function(vec![]),
+                Value::String(pos.to_string().into()),
+            ]);
+            send.send(RouteMessage::Request(value.clone(), Box::new(request)))
+                .unwrap();
+            if pos == 1 {
+                assert!(
+                    source.check_for_new_data(),
+                    "recovery announces the original request before polling the next"
+                );
+                assert_eq!(tuple_part(source.buf.get(0), 3), &Value::String("0".into()));
+                assert!(
+                    source.shared.pending.lock().unwrap().is_empty(),
+                    "a restored value has no live socket"
+                );
+            }
+            assert!(
+                !source.check_for_new_data(),
+                "a request is hidden until committed"
+            );
+            assert!(source.buf.get_opt(pos).is_none());
+            assert_eq!(
+                source
+                    .shared
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                vec![pos],
+                "only the new request owns a connection"
+            );
+            writer.flush();
+            if pos == 1 {
+                assert!(source.check_for_new_data());
+                assert_eq!(source.buf.get(pos), &value);
+            }
+            writer = Arc::new(writer.crashed());
         }
     }
 
