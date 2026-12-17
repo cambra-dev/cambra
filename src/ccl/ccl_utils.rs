@@ -188,10 +188,11 @@ pub(crate) fn tag_test(scrut: &Expr, tag: Label) -> Expr {
 
 /// Assemble a writer **decision**: the record `{writes: {𝑘: …}, __to_<feed>: …, …}` — the
 /// single encoding shared by the transaction writer ([`crate::ccl::transact_phase`]) and the
-/// induction writer ([`crate::ccl::mut_elim`]). Both feed it to the interpreter through the
-/// same `body_decision_at` decoder, so the shape is built in exactly one place.
+/// induction writer ([`crate::ccl::mut_elim`]). The interpreter decodes both with
+/// `decision_writes`. Executable lowering can replace a projected transaction slot
+/// with a tuple of individually guarded assignments.
 ///
-/// `writes` are `(key, value, fire, declared)` in write-set order, each written at its variable's
+/// `writes` carry one guarded expression per root, each written at its variable's
 /// declared type. `feeds` are `(field, value, fire)` in tap order, each fed at its
 /// [`FeedValue`]'s row type `𝑉`. Each entry holds `` {`fired{𝑉} | `idle} ``
 /// ([`V_FIRED`](crate::ccl::V_FIRED)): the value at the positions its `fire` path admits, and
@@ -205,19 +206,10 @@ pub(crate) fn tag_test(scrut: &Expr, tag: Label) -> Expr {
 /// an arm's `variant_project` answers only on its own arm's positions; under the tag, the
 /// non-firing positions are `` `idle `` and the value is asked for nowhere else.
 pub(crate) fn writer_decision(
-    writes: &[(Label, Expr, Expr, Type)],
+    writes: Vec<(Label, Expr)>,
     feeds: &[(Label, FeedValue, Expr)],
     entry_accesses: Option<Expr>,
 ) -> Expr {
-    let written: Vec<(Label, Expr)> = writes
-        .iter()
-        .map(|(key, value, fire, declared)| {
-            (
-                key.clone(),
-                tap_gated(fire.duplicate(), value.duplicate(), declared.clone()),
-            )
-        })
-        .collect();
     let fed: Vec<(Label, Expr)> = feeds
         .iter()
         .map(|(field, value, fire)| {
@@ -239,7 +231,7 @@ pub(crate) fn writer_decision(
         );
         Expr::new(TypedExprNode::Record(RecordEntry::minted(fields))).with_ty(ty)
     };
-    let mut fields = vec![(F_WRITES, record(written))];
+    let mut fields = vec![(F_WRITES, record(writes))];
     if let Some(entries) = entry_accesses {
         fields.push((F_ENTRY_ACCESSES, entries));
     }

@@ -848,7 +848,8 @@ impl LiveProgram {
         // what separates asking from doing.
         let planned = ctx
             .sources_and_sinks()
-            .compile_to(loaded, Phase::Planning)?;
+            .compile_to(loaded, Phase::Planning)
+            .and_then(crate::ccl::context::executable_plan)?;
         Ok(DiffReport {
             diff,
             unreadable: ctx.unreadable_inputs(&branch.operator_map, &branch.program.ast, &planned),
@@ -904,6 +905,7 @@ impl LiveProgram {
         let planned = ctx
             .sources_and_sinks_mut()
             .compile_to_opening(loaded, Phase::Planning)
+            .and_then(crate::ccl::context::executable_plan)
             .inspect_err(|_| ctx.sources_and_sinks_mut().release_unrouted_ports())?;
         // What the new version can take over is read off its planned tree,
         // before anything is built from it, so a version that would lose a value
