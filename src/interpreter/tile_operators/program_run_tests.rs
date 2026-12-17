@@ -6021,3 +6021,151 @@ fn reply_ports_keep_equal_offsets_on_live_concatenation_distinct(#[values(1, 4)]
     assert_eq!(phase, 2);
     assert_eq!(sink.value().unwrap().as_function().len(), 2);
 }
+
+/// Only the writer that reads the missing seed waits. Both item sources have already closed
+/// when the seed arrives, so only the store can wake the waiting driver.
+#[rstest_log::rstest]
+fn transaction_writers_wait_only_for_their_own_seeds(
+    #[values(1, 4)] workers: usize,
+    #[values(1, usize::MAX)] rows: usize,
+    #[values(false, true)] delay_a: bool,
+) {
+    let mut ctx = GlobalContext::default();
+    let feeds = live_int_sources(&mut ctx, &["source1", "source2", "source3"]);
+    let commits = ctx.register_test_sink("out");
+    let settled = ctx.register_test_sink("settled");
+    let text = indoc! {"
+        out = test_sink()
+        settled = test_sink()
+        a: Cell(Int) := sum(source1())
+        b: Cell(Int) := sum(source2())
+        c: Cell(Int) := sum(source3())
+        for x in [1]:
+            with begin():
+                b := b + a + x
+                out << b
+        for y in [2]:
+            with begin():
+                b := b + c + y
+                out << b
+        settled << await_final(b)
+    "};
+    let mut program = compile_program(&mut ctx, &LoadedProgram::test(text))
+        .unwrap_or_else(|errors| panic!("{text} compiles: {errors:?}"));
+    let _operators = ctx.take_operator_map();
+    let seed = |index: usize| {
+        let mut feed = feeds[index].write().unwrap_or_else(PoisonError::into_inner);
+        feed.add_data(&[(Value::UInt(0), Value::int([10, 100, 20][index]))]);
+        feed.set_yield_predicate(crate::interpreter::Predicate::True);
+    };
+    let (early, late, first) = if delay_a { (2, 0, 122) } else { (0, 2, 111) };
+    seed(early);
+    let mut idle = 0;
+    crate::interpreter::dispatcher::run_program_polling_with_workers(
+        &mut program,
+        rows,
+        workers,
+        &mut || {
+            match idle {
+                0 => {
+                    assert!(
+                        commits
+                            .written_so_far()
+                            .ok()
+                            .is_none_or(|value| value.as_function().is_empty()),
+                        "both writers need b: {:?}",
+                        commits.written_so_far()
+                    );
+                    seed(1);
+                }
+                1 => {
+                    let written = commits.written_so_far().expect("the seeded writer commits");
+                    assert_eq!(single_value(&written), Value::int(first));
+                    assert!(
+                        settled.written_so_far().is_err(),
+                        "b still has a pending writer"
+                    );
+                    seed(late);
+                }
+                _ => panic!("the final seed wakes the writer with a buffered item"),
+            }
+            idle += 1;
+        },
+    )
+    .unwrap();
+    assert_eq!(idle, 2);
+    assert_eq!(single_value(&settled.value().unwrap()), Value::int(133));
+}
+
+#[rstest_log::rstest]
+#[case::blind_write(indoc! {"
+    out = test_sink()
+    target: Cell(Int) := sum(source1())
+    for x in [7]:
+        with begin():
+            target := x
+            out << x
+"}, 7)]
+#[case::record(indoc! {"
+    out = test_sink()
+    stock: Cell({a: Int, b: Int}) := (a=10, b=sum(source1()))
+    for x in [1]:
+        with begin():
+            stock.a := stock.a + x
+            out << stock.a
+"}, 11)]
+#[case::tuple(indoc! {"
+    out = test_sink()
+    stock: Cell({Int, Int}) := (10, sum(source1()))
+    for x in [1]:
+        with begin():
+            stock.0 := stock.0 + x
+            out << stock.0
+"}, 11)]
+#[case::write_only_target(indoc! {"
+    out = test_sink()
+    a: Cell(Int) := 10
+    b: Cell(Int) := sum(source1())
+    for x in [1]:
+        with begin():
+            b := a + x
+            out << a + x
+"}, 11)]
+fn a_transaction_waits_for_each_whole_cell_it_touches(
+    #[case] text: &str,
+    #[case] expected: i64,
+    #[values(1, 4)] workers: usize,
+) {
+    let mut ctx = GlobalContext::default();
+    let feeds = live_int_sources(&mut ctx, &["source1"]);
+    let commits = ctx.register_test_sink("out");
+    let mut program = compile_program(&mut ctx, &LoadedProgram::test(text))
+        .unwrap_or_else(|errors| panic!("{text} compiles: {errors:?}"));
+    let _operators = ctx.take_operator_map();
+    let mut closed = false;
+    crate::interpreter::dispatcher::run_program_polling_with_workers(
+        &mut program,
+        1,
+        workers,
+        &mut || {
+            assert!(!closed, "the final seed wakes the writer");
+            assert!(
+                commits
+                    .written_so_far()
+                    .ok()
+                    .is_none_or(|value| value.as_function().is_empty()),
+                "no transaction commits before all cells it reads or writes are initialized"
+            );
+            let mut feed = feeds[0].write().unwrap_or_else(PoisonError::into_inner);
+            feed.add_data(&[(Value::UInt(0), Value::int(100))]);
+            feed.set_yield_predicate(crate::interpreter::Predicate::True);
+            closed = true;
+        },
+    )
+    .unwrap();
+    assert!(closed);
+    assert_eq!(
+        single_value(&commits.value().unwrap()),
+        Value::int(expected)
+    );
+}
