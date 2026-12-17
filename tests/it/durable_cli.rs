@@ -87,6 +87,31 @@ const TXN_MAP: &str = indoc! {"
     sum(await_final(m))
 "};
 
+// Two commits edit siblings in one entry. Recovery needs both changes and the untouched row.
+const TXN_FIELDS: &str = indoc! {"
+    accounts: Cell(Array(2, {tax: Int, balance: Int})) := [(tax=1, balance=2), (tax=5, balance=6)]
+    i = int_to_uint(0)
+    for x in [3, 4]:
+        with begin():
+            if x == 3:
+                accounts[i]!.tax := x
+            else:
+                accounts[i]!.balance := x
+    sum([r.tax * 10 + r.balance for r in await_final(accounts)])
+"};
+
+const TXN_REPEAT: &str = indoc! {"
+    def or_zero(o: Option(Int)) => Int:
+        match o:
+            case Option::some(v): v
+            case Option::none: 0
+    m: Cell(Map(Int, Int)) := box(map([(0, 7)]))
+    for k in [1, 2, 1, 2, 0]:
+        with begin():
+            m[k] := or_zero(m[k]) + 1
+    sum(await_final(m))
+"};
+
 const P_PLAIN: &str = indoc! {"
     total := 0
     for i in [1, 2, 3, 4, 5, 6, 7, 8]:
@@ -553,6 +578,8 @@ fn crash_at_each_point(
 #[case::loop_sum("loop", LOOP, 55)]
 #[case::txn("txn", TXN, 79)]
 #[case::txn_map("txn_map", TXN_MAP, 216)]
+#[case::txn_repeat("txn_repeat", TXN_REPEAT, 12)]
+#[case::txn_fields("txn_fields", TXN_FIELDS, 90)]
 #[case::p_plain("p_plain", P_PLAIN, 36)]
 #[case::p_comp("p_comp", P_COMP, 99)]
 #[case::p_gb("p_gb", P_GB, 360)]
@@ -755,6 +782,8 @@ fn repeated_crashes_recover_the_answer(
 #[case::loop_sum("loop", LOOP, 55)]
 #[case::txn("txn", TXN, 79)]
 #[case::txn_map("txn_map", TXN_MAP, 216)]
+#[case::txn_repeat("txn_repeat", TXN_REPEAT, 12)]
+#[case::txn_fields("txn_fields", TXN_FIELDS, 90)]
 #[case::p_plain("p_plain", P_PLAIN, 36)]
 #[case::p_comp("p_comp", P_COMP, 99)]
 #[case::p_gb("p_gb", P_GB, 360)]
