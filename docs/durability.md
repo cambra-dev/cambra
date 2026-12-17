@@ -1820,6 +1820,33 @@ deliveries. A sink writes its terminal record during its finish claim.
 A named sink signals completion after that record commits. A crash
 between printing to stdout and committing the release can repeat output.
 
+### Checkpoint directory layout
+
+The CLI stores program identity, the immutable graph and the number of
+data partitions in `run.redb`. All groups share `data-0.redb` by default.
+Storage can assign logical owners to several files for benchmarks and
+crash tests. It selects a partition by taking the owner's index modulo
+the count. A transaction group uses its head's index for all members.
+Sharing a file allows one sync to cover independent groups. A slow sync
+can also delay every owner in that file.
+
+A crash keeps a prefix of each partition's commits. There is no global
+prefix across partitions. A store and its transaction drivers and writers
+share one atomic group. Outside that group either side of a subscription
+can be ahead. A holder may reclaim a region only after the reader's
+release for that region is durable. If the holder is ahead, it retains
+everything the older reader can still need. If the reader is ahead, it
+replays its saved release to the older holder. This ordering rules out
+some combinations of past records. The independent prefix test varies
+only writes pending together, keeping all prior durable support intact.
+
+Storage initializes and syncs data files before publishing their count.
+Reopening checks the file set, partition indices and count. A crash
+during initialization may leave empty files. Recovery refuses orphaned
+data records and duplicate keys across partitions. Keep the directory
+as a unit. File indices alone cannot identify a file copied from another
+run of the same program.
+
 ### Nested induction recovery
 
 Each driver checkpoints with its own recurrence store even when the path
