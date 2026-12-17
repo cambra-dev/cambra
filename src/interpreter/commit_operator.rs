@@ -1264,6 +1264,8 @@ impl Breaker for InductionStoreProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let depth = self.tiling().levels();
         let was_terminal = state.breaker.terminal();
+        #[cfg(debug_assertions)]
+        let before = state.engines.decision_region(&state.complete_rows[..depth]);
         let previous = state.complete_rows[..depth].to_vec();
         let mut decisions = Predicate::False;
         let tile = self.step(&mut state, |row, index| {
@@ -1304,13 +1306,22 @@ impl Breaker for InductionStoreProducer {
                 }
             };
             drop(state);
-            pushes.append(
-                port,
-                delta,
-                terminal,
-                #[cfg(debug_assertions)]
-                complete,
-            );
+            #[cfg(debug_assertions)]
+            {
+                let fresh = guard_minus(&complete, &before);
+                debug_assert!(
+                    complete.subsumes(&before) && fresh.subsumes(&delta) && delta.subsumes(&fresh),
+                    "the induction store announces exactly the positions decided by this step"
+                );
+                debug_assert_eq!(
+                    terminal,
+                    complete.is_universal(),
+                    "the last decision closes the stream"
+                );
+            }
+            if !delta.is_empty() {
+                pushes.deliver(port, terminal, |_| vec![delta]);
+            }
         } else {
             drop(state);
         }
@@ -1355,7 +1366,10 @@ impl BreakingProducer for InductionStoreProducer {
                 .decision_region(&state.complete_rows[..self.tiling().levels()])
         };
         drop(state);
-        pushes.publish(first, &region, |delta, _| vec![delta.clone()]);
+        // A new plan receives the retained prefix once. Each consume extends it.
+        if !region.is_empty() {
+            pushes.deliver(first, region.is_universal(), |_| vec![region]);
+        }
     }
 
     fn retires_on_complete(&self) -> bool {

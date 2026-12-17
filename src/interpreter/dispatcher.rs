@@ -27,7 +27,7 @@ use intervalsets::Bounding;
 
 use crate::interpreter::tile_operators::InputId;
 use crate::interpreter::tile_operators::{
-    Breaker, BreakingProducer, FunctionGuard, Tiling, guard_minus, partition_gap, spelled_part,
+    Breaker, BreakingProducer, FunctionGuard, Publisher, Tiling, guard_minus, partition_gap,
 };
 use crate::interpreter::{
     Consumer, Extent, Predicate, Projection, SharedConsumer, TileGuard, Value,
@@ -342,7 +342,6 @@ struct OutputProgress {
 
 #[derive(Default)]
 struct Publication {
-    announced: Option<TileGuard>,
     in_flight: usize,
     sealed: bool,
 }
@@ -395,7 +394,7 @@ impl OutputProgress {
 /// It is fixed before the dispatcher is shared, since the methods that set it take `&mut self`.
 struct PipelineInfo {
     /// Each output names its downstream consumer in producer order.
-    outputs: Box<[Output]>,
+    outputs: Box<[Publisher]>,
     /// The pipelines it reads: the breakers its chain pulls.
     reads: Vec<usize>,
     /// Readers reachable through this pipeline. Each owes one feed, shared
@@ -746,7 +745,7 @@ impl Dispatcher {
         progress
             .ports
             .resize_with(outputs.len(), Publication::default);
-        self.infos[id].outputs = outputs.into_boxed_slice();
+        self.infos[id].outputs = outputs.into_iter().map(Publisher::new).collect();
     }
 
     #[cfg(test)]
@@ -1387,7 +1386,7 @@ impl Dispatcher {
         let mut landing = Landing::push(self, PipelineId(pipeline));
         let state = &self.states[pipeline];
         for Push { port, morsels } in pending {
-            let target = &self.infos[pipeline].outputs[*port].downstream;
+            let target = &self.infos[pipeline].outputs[*port].output.downstream;
             for guard in morsels {
                 let projection = Projection::of(guard).unwrap_or_else(|why| {
                     self.refuse(format!(
@@ -1622,7 +1621,7 @@ struct Push {
     morsels: Vec<TileGuard>,
 }
 
-impl Pushes<'_> {
+impl<'d> Pushes<'d> {
     pub(crate) fn fail_subscription(&self, reason: String) {
         self.dispatcher.subscription_failure.set(reason).ok();
         self.dispatcher.fail();
@@ -1665,209 +1664,43 @@ impl Pushes<'_> {
         self.dispatcher.morsel_rows
     }
 
-    /// Reserves the newly completed region a projection can name. The publication lock
-    /// makes concurrent reservations disjoint. After reservation the dispatcher filters
-    /// released rows and delivers the remaining morsels in producer order.
-    ///
-    /// # Panics
-    ///
-    /// Panics if [`guard_minus`] cannot express the exact difference. Debug builds also
-    /// check that the morsels partition the region for delivery ([`partition_gap`]).
-    pub fn push_final<B: BreakingProducer + ?Sized>(&mut self, breaker: &B) {
-        if !self.has_readers() || breaker.base().downstream.is_none() {
-            return;
-        }
-        // A collection field of a record can be complete through only some rows.
-        // A later snapshot includes any completion a projection cannot yet name.
-        // Finish checks that the entire region has a spelling.
-        let complete = breaker.complete();
-        let spelled = spelled_part(&complete).unwrap_or_else(|| breaker.tiling().empty_guard());
-        self.unspelled = Projection::of(&complete).is_err() && !complete.is_empty();
-        self.snapshot(
-            0,
-            &spelled,
-            Some(&breaker.obsolete_guard()),
-            |guard, rows| breaker.morsels(guard, rows),
-        );
+    pub(crate) fn set_unspelled(&mut self, value: bool) {
+        self.unspelled = value;
     }
 
-    /// Reserve exactly the newly visible region. A terminal reservation
-    /// closes its feed only after all older reservations have also landed.
-    pub fn publish(
+    pub(crate) fn output(&self, port: usize) -> &'d Publisher {
+        self.dispatcher.infos[self.pipeline]
+            .outputs
+            .get(port)
+            .expect("a planned output pushes to a consumer")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pipeline_id(&self) -> usize {
+        self.pipeline
+    }
+
+    /// The producer reserves a delivery before cutting it into morsels. Even an
+    /// empty delivery counts until it lands, since it can close a feed.
+    pub(crate) fn deliver(
         &mut self,
         port: usize,
-        complete: &TileGuard,
-        cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
-    ) {
-        self.snapshot(port, complete, None, cut);
-    }
-
-    pub(crate) fn snapshot(
-        &mut self,
-        port: usize,
-        complete: &TileGuard,
-        obsolete: Option<&TileGuard>,
-        cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
-    ) {
-        self.reserve(port, complete, |before, _| {
-            debug_assert!(
-                complete.subsumes(before),
-                "a growing snapshot covers every prior announcement on port {port}: {complete:?} after {before:?}"
-            );
-            complete.clone()
-        }, obsolete, cut);
-    }
-
-    pub(crate) fn contribute(
-        &mut self,
-        delta: &TileGuard,
-        obsolete: Option<&TileGuard>,
-        cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
-    ) {
-        if delta.is_empty() {
-            return;
-        }
-        self.reserve(0, delta, TileGuard::union, obsolete, cut);
-    }
-
-    /// A serial producer can supply disjoint additions after its opening snapshot.
-    /// The producer owns completion for the rest of the run, including the last addition.
-    pub(crate) fn append(
-        &mut self,
-        port: usize,
-        delta: TileGuard,
         terminal: bool,
-        #[cfg(debug_assertions)] complete: TileGuard,
+        cut: impl FnOnce(usize) -> Vec<TileGuard>,
     ) {
-        #[cfg(not(debug_assertions))]
-        if delta.is_empty() {
-            return;
-        }
         let mut progress = self.dispatcher.states[self.pipeline].progress();
         let publication = &mut progress.ports[port];
-        #[cfg(debug_assertions)]
-        {
-            let tiling = &self.dispatcher.infos[self.pipeline].outputs[port].tiling;
-            debug_assert!(
-                delta.check_from(tiling),
-                "an addition uses its output's coordinates"
-            );
-
-            let before = publication
-                .announced
-                .take()
-                .unwrap_or_else(|| tiling.empty_guard());
-            let expected = guard_minus(&complete, &before);
-            debug_assert!(
-                complete.subsumes(&before)
-                    && expected.subsumes(&delta)
-                    && delta.subsumes(&expected),
-                "an addition covers exactly the new part of the output: {delta:?} expected {expected:?}"
-            );
-            debug_assert_eq!(
-                terminal,
-                complete.is_universal(),
-                "the last addition completes the output"
-            );
-            publication.announced = Some(complete);
-            if delta.is_empty() {
-                return;
-            }
-        }
         assert!(
             !publication.sealed,
-            "a sealed output receives no more additions"
+            "a completed output reserves no new region"
         );
         publication.sealed = terminal;
         publication.in_flight += 1;
         drop(progress);
         self.pending.push(Push {
             port,
-            morsels: vec![delta],
+            morsels: cut(self.morsel_rows()),
         });
-    }
-
-    fn reserve(
-        &mut self,
-        port: usize,
-        offered: &TileGuard,
-        advance: impl FnOnce(&TileGuard, &TileGuard) -> TileGuard,
-        obsolete: Option<&TileGuard>,
-        cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
-    ) {
-        if !self.has_readers() {
-            return;
-        }
-        let output = self.dispatcher.infos[self.pipeline]
-            .outputs
-            .get(port)
-            .expect("a planned output pushes to a consumer");
-        let mut progress = self.dispatcher.states[self.pipeline].progress();
-        let publication = &mut progress.ports[port];
-        debug_assert!(
-            offered.check_from(&output.tiling),
-            "completion uses its output's coordinates"
-        );
-        let region = match &publication.announced {
-            Some(before) => guard_minus(offered, before),
-            None => offered.clone(),
-        };
-        if region.is_empty() {
-            return;
-        }
-        assert!(
-            !publication.sealed,
-            "a completed output reserves no new region"
-        );
-        // A snapshot replaces the guard. Memo extends it with just the fresh
-        // part of this append while the same lock still protects the difference.
-        let complete = match &publication.announced {
-            Some(before) => advance(before, &region),
-            None => offered.clone(),
-        };
-        publication.sealed = complete.is_universal();
-        publication.announced = Some(complete);
-        publication.in_flight += 1;
-        drop(progress);
-        // Release changes which morsels a reader needs. The reservation still
-        // covers the full region and can close a feed without delivering a row.
-        let region = match obsolete {
-            Some(obsolete) => {
-                crate::interpreter::tile_operators::for_delivery(region, obsolete, &output.tiling)
-            }
-            None => region,
-        };
-        let morsels = if region.is_empty() {
-            Vec::new()
-        } else {
-            cut(&region, self.dispatcher.morsel_rows)
-        };
-        debug_assert!(
-            partition_gap(&region, &morsels).is_none(),
-            "the morsels of a pushed guard partition it: {}",
-            partition_gap(&region, &morsels).unwrap_or_default()
-        );
-        self.pending.push(Push { port, morsels });
-    }
-    #[cfg(test)]
-    pub(crate) fn push(
-        &mut self,
-        guard: &TileGuard,
-        cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
-    ) {
-        if !self.has_readers() || guard.is_empty() {
-            return;
-        }
-        let mut fresh = false;
-        self.contribute(guard, None, |delta, rows| {
-            fresh = delta == guard;
-            cut(delta, rows)
-        });
-        debug_assert!(
-            fresh,
-            "the reader of pipeline {} consumes each region once",
-            self.pipeline
-        );
     }
 }
 

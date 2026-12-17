@@ -47,6 +47,8 @@ use crate::{
     pretty_tree::InspectNode,
 };
 
+mod publication;
+pub(crate) use publication::Publisher;
 mod aggregate;
 mod breaker_reader;
 pub(crate) mod checkpoint;

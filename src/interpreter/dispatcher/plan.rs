@@ -1235,13 +1235,18 @@ pub struct Planned {
 
 impl OutputProgress {
     /// Each reader owes one feed per producer, however many domains reach it.
-    pub(super) fn plan_reader(&mut self, outputs: &[Output], reader: usize) -> bool {
+    pub(super) fn plan_reader(&mut self, outputs: &[Publisher], reader: usize) -> bool {
         let ports: Vec<_> = outputs
             .iter()
             .enumerate()
             .filter_map(|(id, port)| {
-                (!routes_to(&port.downstream, &pushes_of(&port.tiling), reader).is_empty())
-                    .then_some(id)
+                (!routes_to(
+                    &port.output.downstream,
+                    &pushes_of(&port.output.tiling),
+                    reader,
+                )
+                .is_empty())
+                .then_some(id)
             })
             .collect();
         if ports.is_empty() {
@@ -2074,7 +2079,9 @@ mod tests {
         dispatcher.set_outputs(0, ports.to_vec());
         for id in 1..dispatcher.infos.len() {
             assert!(
-                dispatcher.states[0].progress().plan_reader(ports, id),
+                dispatcher.states[0]
+                    .progress()
+                    .plan_reader(&dispatcher.infos[0].outputs, id),
                 "each test reader is reached by an output"
             );
             dispatcher.plan_route(PipelineId(id), PipelineId(0), true);
@@ -2116,6 +2123,36 @@ mod tests {
             d.acknowledge(d.claim_morsel(PipelineId(1)).unwrap());
         }
         assert!(d.ready_to_finish(1));
+    }
+
+    #[test]
+    fn a_terminal_delivery_waits_for_an_earlier_position_to_land() {
+        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        let rows = Tiling::data_function(
+            Extent::Base(BaseType::UInt),
+            Tiling::cells(Extent::Base(BaseType::Int)),
+        );
+        let d = with_outputs(vec![vec![], vec![0]], &[output(1, rows.clone())]);
+        let reader = PipelineId(1);
+        let mut first = d.pushes(PipelineId(0));
+        let mut last = d.pushes(PipelineId(0));
+        let position = keys_between(0, 0);
+        let suffix = guard_minus(&rows.universal_guard(), &position);
+        first.deliver(0, false, |_| vec![position.clone()]);
+        last.deliver(0, true, |_| vec![suffix.clone()]);
+        d.land(last);
+        let end = d.claim_morsel(reader).unwrap();
+        assert_eq!(end.guard, suffix);
+        d.acknowledge(end);
+        assert!(
+            !d.states[1].queue.is_closed(),
+            "the first position is still in flight"
+        );
+        d.land(first);
+        let start = d.claim_morsel(reader).unwrap();
+        assert_eq!(start.guard, position);
+        d.acknowledge(start);
+        assert!(d.ready_to_finish(1), "both deliveries landed and drained");
     }
 
     #[test]

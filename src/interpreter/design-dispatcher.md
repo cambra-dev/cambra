@@ -307,17 +307,22 @@ A store can publish several from one consume. Before walking reader routes, the 
 each producer's outputs in pipeline order. Each entry in `BreakingProducer::outputs` has a stable
 index, a tiling and a downstream consumer.
 
-Under the publication lock, `Pushes::reserve` subtracts prior announcements from the incoming
-guard. An empty difference changes nothing. For example, a worker can arrive with a snapshot
-through key 3 after a peer has announced through key 5. A snapshot that adds keys covers all
-earlier announcements and replaces the guard directly. This keeps a prefix in the form the
-producer built. A memo worker contributes only its own region, so the dispatcher takes the union
-of that contribution and the earlier announcements.
+The producer reserves a delivery for each newly decided region. A producer whose snapshots can
+overlap uses one `Publisher` per output in the current plan. Under its lock, the publisher
+subtracts earlier announcements from the incoming guard. A snapshot through key 3 adds nothing
+after another worker has announced through key 5. A snapshot that adds keys covers all earlier
+announcements and replaces the guard. A memo contributes only its own region, so its publisher
+takes the union with earlier announcements.
 
-The reservation covers the full difference, including absent keys and keys readers have released.
-After dropping the lock, the dispatcher removes released keys from delivery and cuts the rest into
-morsels. A reservation can therefore seal an output without sending a morsel. Values stay in the
-producer.
+The publisher holds the lock until `Pushes::deliver` counts the reservation. A concurrent worker
+can then seal the output while the first worker cuts its region into morsels. The reservation
+covers absent keys and keys readers have released. The producer omits released keys from delivery,
+so a reservation can seal an output without sending a morsel.
+
+The serial induction store publishes its retained decision prefix when the plan opens. It then
+announces position zero when a row opens and one new position per iteration, including an
+iteration that carries the previous value. Closing the row decides the remaining suffix. These
+regions are disjoint, so the store reserves them directly.
 
 Each producer contributes one feed to each reader. The planner records which outputs reach that
 reader. Universal completion seals an output against new regions. Earlier reservations may
@@ -346,8 +351,8 @@ Four records are authoritative:
 
 - **Completion.** A breaker's `complete()` states what it has decided, including keys whose
   payloads readers have released. Reclaiming a value preserves its completion.
-- **Publication history.** Each output has a `Publication::announced` guard and an outstanding
-  reservation count in `OutputProgress`. Concurrent reservations cover disjoint regions.
+- **Publication history.** A producer with overlapping snapshots records `Publisher::announced`.
+  The dispatcher counts outstanding deliveries and records whether the producer sealed the output.
 - **Queue history.** A queue holds its ready morsels and those in flight, and counts the morsels
   reserved and acknowledged. It keeps no region history and refuses no morsel as a repeat. In a
   debug build it also records the union of the acknowledged guards for the finish check.
