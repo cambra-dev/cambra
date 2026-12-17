@@ -1,5 +1,6 @@
 //! Core types for the CCL interpreter: Guard, Extent, BaseType, Value, FuncBinding, Tile.
 
+mod change;
 mod column_value;
 mod column_view;
 mod extent;
@@ -9,6 +10,7 @@ mod row_order;
 mod tile_rows;
 mod value;
 
+pub(crate) use change::Change;
 pub use column_value::*;
 pub use column_view::*;
 pub use extent::*;

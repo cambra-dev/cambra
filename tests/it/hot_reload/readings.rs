@@ -266,3 +266,43 @@ fn a_transactional_variable_keeps_its_reading() {
         "the reload took the reading again: before: {before:?}, after: {after:?}"
     );
 }
+
+#[test]
+fn direct_path_reload_keeps_the_map_and_resumes_the_reply_loop() {
+    let source = indoc! {"
+        def or_zero(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v): v
+                case Option::none: 0
+        counts: Cell(Map(Int, Int)) := empty_map()
+        replies: Feed(_)
+        for x in source1():
+            with begin():
+                next_count = or_zero(counts[1]) + x
+                counts[1] := next_count
+                replies << next_count
+        [y for y in replies]
+    "};
+    let replacement = indoc! {"
+        def or_zero(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v): v
+                case Option::none: 0
+        counts: Cell(Map(Int, Int)) := empty_map()
+        replies: Feed(_)
+        for x in source1():
+            with begin():
+                next_count = or_zero(counts[1]) + x * 10
+                counts[1] := next_count
+                counts[2] := x
+                replies << next_count
+        [y for y in replies]
+    "};
+    let (before, after) = across_a_reload(source, replacement);
+    assert_eq!(before, [1]);
+    assert_eq!(
+        after,
+        [21],
+        "the new writer reads the first writer's committed entry"
+    );
+}
