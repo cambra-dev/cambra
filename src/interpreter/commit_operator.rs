@@ -1845,6 +1845,10 @@ impl Checkpointed for CommitProducer {
         if engine.base.len() != saved.base_count {
             return Err("transaction base count disagrees with the checkpoint".into());
         }
+        log::debug!(
+            "restored transaction store at commit tick {}",
+            engine.watermark()
+        );
         restored.check()?;
         let mut guard = self
             .state
@@ -6463,7 +6467,83 @@ impl BreakingProducer for InductionDriverProducer {
     }
 }
 
+impl InductionStoreProducer {
+    pub(crate) fn settle_recovered_rows(&self, rows: &Projection) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .body_producer
+            .release(rows.guard(state.body_producer.tiling()));
+        for (_, seed) in &state.seed_producers {
+            seed.release(rows.guard(seed.tiling()));
+        }
+        for (depth, complete) in state.complete_rows.iter_mut().enumerate() {
+            *complete = complete.union(&rows.whole_keys_at(CurryLevel::new(depth)));
+        }
+        let tile = self.render_store(&state);
+        state.breaker.publish(tile);
+    }
+}
+
 impl Checkpointed for InductionDriverProducer {
+    fn induction_recurrence(&self) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.store_producer.recurrence_of()
+    }
+
+    fn settle_recovered_rows(&self, rows: &Projection) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let depth = state.window.levels_above();
+        let row_level = CurryLevel::new(depth - 1);
+        let keys = rows.whole_keys_at(row_level);
+        let guard = rows.guard(self.tiling());
+        state.window.reclaim(&guard);
+        state.rendered.remove_guarded(guard);
+        if state
+            .emitted_through
+            .as_ref()
+            .and_then(Path::split_position)
+            .is_some_and(|(row, _)| keys.contains_path(row))
+        {
+            state.decided_through = state.emitted_through.clone();
+        }
+        if state
+            .reseeded
+            .as_ref()
+            .is_some_and(|(row, _)| keys.contains_path(row))
+        {
+            state.reseeded = None;
+        }
+        for input in [&state.source_producer, &state.store_producer]
+            .into_iter()
+            .chain(&state.seeds)
+        {
+            input.release(rows.guard(input.tiling()));
+        }
+        let pair_keys = keys.with_levels_paired(depth - 1, depth - 1, ("_0", "_1"));
+        let pairs = &state
+            .nested
+            .as_ref()
+            .expect("a nested drive has pairs")
+            .pairs;
+        pairs.release(Projection::keys_at(row_level, pair_keys).guard(pairs.tiling()));
+        if state.source_complete.len() <= depth {
+            state.source_complete.resize(depth + 1, Predicate::False);
+        }
+        for (level, complete) in state.source_complete.iter_mut().enumerate() {
+            *complete = complete.union(&rows.whole_keys_at(CurryLevel::new(level)));
+        }
+        state.source_fully_released |= keys.is_true();
+    }
+
     /// The window of emitted rows, the cursors over the source, what the source called complete
     /// and absent, and the last rendering. The decoded source is a cache of input the drive has
     /// not released. A drive compiled again reads its source whole at its first step, since
@@ -6512,9 +6592,53 @@ impl Checkpointed for InductionDriverProducer {
         state.reseeded = saved.reseeded;
         state.rendered = saved.rendered;
     }
+
+    fn recovered(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut released = state.source_producer.obsolete_guard();
+        // A flat drive over an advanced stream inherits the prefix consumed by its
+        // predecessor. The new source subscription has issued no release for that prefix.
+        if let Some(through) = &state.source_released_through {
+            let levels = path_levels(state.source_producer.tiling());
+            released = released.union(&domain_prefix_over(through.to_vec(), &levels));
+        }
+        retain_released_completion(&mut state.source_complete, &released);
+    }
+}
+
+/// Keep the facts about source keys the driver released. Its decoded source is rebuilt from
+/// the first read after a restart. That read can come from an older checkpoint, so only a new
+/// source statement can prove the unreleased part of a row has no outstanding positions.
+fn retain_released_completion(complete: &mut [Predicate], release: &TileGuard) {
+    let released =
+        Projection::of(release).expect("a driver's source release names whole positions");
+    for (depth, statement) in complete.iter_mut().enumerate() {
+        *statement = statement.intersect(&released.whole_keys_at(CurryLevel::new(depth)));
+    }
 }
 
 impl InductionDriverProducer {
+    /// A replayed decision can reach the store before the driver reaches its position.
+    /// The body needs no new row in the skipped interval once every reader has released it.
+    fn released_decision(&self, state: &InductionDriverState) -> Option<Path> {
+        let through = state
+            .decided_through
+            .as_ref()
+            .filter(|p| Some(*p) > state.emitted_through.as_ref())?;
+        let levels = path_levels(self.tiling());
+        let prefix = domain_prefix_over(through.to_vec(), &levels);
+        let owed = match &state.emitted_through {
+            Some(last) => guard_minus(&prefix, &domain_prefix_over(last.to_vec(), &levels)),
+            None => prefix,
+        };
+        self.local_obsolete_guard()
+            .subsumes(&owed)
+            .then(|| through.clone())
+    }
+
     /// Emit the next safe position when the store has decided its predecessor, then
     /// release the consumed inputs and render the body's input.
     fn step(&self, state: &mut InductionDriverState) -> Tile {
@@ -6685,12 +6809,15 @@ impl InductionDriverProducer {
                 .cloned()
                 .unwrap_or(Predicate::False)
         };
-        debug_assert!(
-            frontier.as_ref() <= state.emitted_through.as_ref(),
-            "the store decided through {frontier:?} but the driver has only emitted \
-             through {:?} — a decision cannot precede the input it decides",
-            state.emitted_through
-        );
+        if let Some(through) = self.released_decision(state) {
+            if state.first_position && state.nested.is_none() {
+                for seed in &state.seeds {
+                    seed.release(seed.tiling().universal_guard());
+                }
+            }
+            state.first_position = false;
+            state.emitted_through = Some(through);
+        }
         // What the source calls complete, stated at the position level: each level's
         // statement read at the paths beneath it, completeness being downward-closed.
         let settled = (0..=levels_above)
@@ -14588,6 +14715,50 @@ mod tests {
             &rows_without_pending_positions(1, &none),
             &[7, 7]
         ));
+    }
+
+    #[test]
+    fn recovery_waits_for_the_source_to_restate_the_unreleased_part_of_a_row() {
+        let closed = Predicate::at_or_below(Value::UInt(1));
+        let mut complete = vec![closed.clone(), closed.descend(1)];
+        // All of row 0 and the first position of row 1 have been consumed. Before the
+        // crash the driver knew every position of row 1, but its source may restore behind it.
+        let released = domain_prefix_over(vec![Value::UInt(1), Value::UInt(0)], &[]);
+        retain_released_completion(&mut complete, &released);
+        assert!(
+            complete[0].contains(&Value::UInt(0)),
+            "the earlier released row stays closed"
+        );
+        assert!(
+            !complete[0].contains(&Value::UInt(1)),
+            "an empty read cannot finish the partial row"
+        );
+        assert!(
+            complete[1].contains_path(&position_path(&[1, 0])),
+            "the emitted position stays decided"
+        );
+        assert!(
+            !complete[1].contains_path(&position_path(&[1, 1])),
+            "the next position needs redelivery"
+        );
+    }
+
+    #[test]
+    fn recovery_keeps_a_whole_row_released_in_overlapping_parts() {
+        let first = Predicate::at_or_below(Value::UInt(1));
+        let second = Predicate::point(Value::UInt(1)).union(&Predicate::point(Value::UInt(2)));
+        let zero = Predicate::point(Value::UInt(0));
+        let keys = Predicate::qualified(first, zero.clone())
+            .union(&Predicate::qualified(second, Predicate::True.minus(&zero)));
+        let release =
+            CurryLevel::new(1).wrap_guard(TileGuard::Function(FunctionGuard::Domain(keys)));
+        let mut complete = [Predicate::True];
+        retain_released_completion(&mut complete, &release);
+        assert_eq!(
+            complete[0],
+            Predicate::point(Value::UInt(1)),
+            "only row 1 was released at every child key"
+        );
     }
 
     /// A source that delivered row 1 before row 0 leaves row 1 unfolded and has no say about
