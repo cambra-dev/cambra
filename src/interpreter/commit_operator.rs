@@ -3468,8 +3468,15 @@ impl InductionStoreProducer {
         // a row's last position, and the level beneath it whole, before the level above learns
         // the row has ended, and a release of the row whole then leaves the store no step that
         // would read that.
+        // A statement through a row's last position is not `True`: the stepped prefix
+        // (`Predicate::at_or_below_in`) and the body's statement leave out the positions past the
+        // level's extent. A row is therefore whole where its stated keys cover that extent.
         for level in (0..state.complete_rows.len().saturating_sub(1)).rev() {
-            let whole = state.complete_rows[level + 1].rows_whole_beneath();
+            let extent = self
+                .tiling()
+                .values_at(CurryLevel::new(level + 1))
+                .domain_extent();
+            let whole = state.complete_rows[level + 1].rows_whole_beneath_in(extent.as_ref());
             state.complete_rows[level] = state.complete_rows[level].union(&whole);
         }
         state.complete_rows[0].close_over_tags(state.body_producer.tiling());
@@ -3581,7 +3588,7 @@ impl InductionStoreProducer {
         debug_assert!(
             !seeds_complete
                 || !state.body_producer.obsolete_guard().is_universal()
-                || state.complete_rows[0].is_true(),
+                || state.complete_rows[0].covers_extent(self.tiling().domain_extent().as_ref()),
             "an induction store with complete seeds and a fully released body has settled every row"
         );
         self.render_store(state)
@@ -5933,15 +5940,24 @@ impl InductionDriverProducer {
                 }
             }
             // A whole child domain closes its enclosing row even when the source states
-            // that completion only at the deeper level.
+            // that completion only at the deeper level. Over a finite extent the source can
+            // state a row through its last position without stating it `True`, so a row is
+            // whole where its stated keys cover the level's extent.
             for level in (0..state.source_complete.len().saturating_sub(1)).rev() {
-                state.source_complete[level] = state.source_complete[level]
-                    .union(&state.source_complete[level + 1].rows_whole_beneath());
+                let extent = state
+                    .source_producer
+                    .tiling()
+                    .values_at(CurryLevel::new(level + 1))
+                    .domain_extent();
+                let whole = state.source_complete[level + 1].rows_whole_beneath_in(extent.as_ref());
+                state.source_complete[level] = state.source_complete[level].union(&whole);
             }
+            // Over a finite extent of rows, a statement of every row need not be `True`.
+            let rows = state.source_producer.tiling().domain_extent();
             state.source.terminal |= state
                 .source_complete
                 .first()
-                .is_some_and(Predicate::is_true);
+                .is_some_and(|complete| complete.covers_extent(rows.as_ref()));
             // Invariant: no path at or below the cursor arrives after the drive has passed
             // it. The source may deliver in any order. The drive holds this by emitting a
             // position only once the source calls every path before it complete (`waits`
@@ -9209,6 +9225,108 @@ mod tests {
                 Some(int(value))
             );
         }
+    }
+
+    /// A nested store closes a row once the keys stated for it cover the inner extent, though
+    /// no statement of the row is `True`. Over two rows of the inner extent `0..3`, row 0
+    /// decides positions 0 and 1. The next pull omits that released prefix and states position 2
+    /// of row 0 complete with no decision. Row 0 is then complete and released whole, and row 1,
+    /// with no position stated, stays open.
+    #[test]
+    fn a_nested_store_closes_a_row_its_statements_cover() {
+        use crate::interpreter::tile_operators::test_helpers::NotifyingOp;
+
+        let (rows, positions) = (Extent::uint_range(2), Extent::uint_range(3));
+        let decisions = decision_extent("acc");
+        let tiling = Tiling::data_function(
+            rows.clone(),
+            Tiling::data_function(positions.clone(), Tiling::cells(decisions.clone())),
+        );
+        let (body, _, current, _) = NotifyingOp::scripted(tiling.empty_tile(), tiling);
+        let released = body.released();
+        let (seed, _) = NotifyingOp::new(
+            Tile::data_function(
+                Tile::from_uints(vec![0, 1]),
+                Box::new(Tile::from_ints(vec![0, 0])),
+                Predicate::True,
+                BitSet::new(),
+            ),
+            Tiling::data_function(rows.clone(), Tiling::cells(value_extent())),
+        );
+        let store = InductionStore::new(
+            vec![(acct("acc"), Arc::new(seed))],
+            vec![acct("acc")],
+            Vec::new(),
+            nested_store_tiling(rows, positions.clone(), store_values(&["acc"])),
+            None,
+        );
+        store.body_input_setter()(Arc::new(body));
+        let fan = Arc::new(FanOut::new_cyclic(Arc::new(store)));
+        let op = fan.slot();
+        let reader = op.clone().subscribe(
+            op.tiling().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+        let row = |positions: Vec<u64>, values: Vec<Value>, stated: Predicate| {
+            Tile::data_function(
+                Tile::from_uints(vec![0]),
+                Box::new(Tile::grouped(
+                    vec![0],
+                    Tile::from_uints(positions),
+                    Box::new(Tile::from_values(values, &decisions)),
+                    stated,
+                    BitSet::new(),
+                )),
+                Predicate::False,
+                BitSet::new(),
+            )
+        };
+        let row_0 = Predicate::point(Value::UInt(0));
+        let pull = |tile: Tile| {
+            *current.write().unwrap() = tile;
+            let arrived = fan
+                .store()
+                .expect("the store is subscribed")
+                .write()
+                .as_breaking()
+                .unwrap()
+                .input_tiling(InputId::ONLY)
+                .universal_guard();
+            consume_input(&fan, 0, arrived);
+            reader.get(reader.tiling().universal_guard())
+        };
+        let first = pull(row(
+            vec![0, 1],
+            vec![
+                decision_value("acc", Some(int(1))),
+                decision_value("acc", Some(int(2))),
+            ],
+            Predicate::qualified(row_0.clone(), Predicate::at_or_below(Value::UInt(1))),
+        ));
+        assert!(
+            first.completion_at(CurryLevel::new(0)).is_false(),
+            "row 0 has stated positions 0 and 1 of 0..3: {first:?}"
+        );
+        let second = pull(row(
+            Vec::new(),
+            Vec::new(),
+            Predicate::qualified(row_0.clone(), Predicate::point(Value::UInt(2))),
+        ));
+        assert_eq!(
+            second.completion_at(CurryLevel::new(0)),
+            row_0,
+            "row 0 is complete and row 1 is open: {second:?}"
+        );
+        assert!(
+            released
+                .read()
+                .unwrap()
+                .iter()
+                .any(|guard| guard.covers_path(&[Value::UInt(0)])),
+            "row 0 is released whole: {:?}",
+            released.read().unwrap()
+        );
     }
 
     /// A single-key decision body: over its `(read, item)` input (a driver's tile), writes
@@ -12869,6 +12987,120 @@ mod tests {
         assert!(
             !paths.contains(&vec![Value::UInt(1), Value::UInt(0)]),
             "the drive entered row 1 while the source had not called row 0 complete: {paths:?}"
+        );
+    }
+
+    /// A nested drive leaves a row the source states through its last position, though no
+    /// statement of the row is `True`: over the inner extent `0..2`, row 0 states positions 0 and
+    /// 1 complete, and once the store decides both the drive enters row 1.
+    #[test]
+    fn a_nested_drive_leaves_a_row_stated_through_its_last_position() {
+        let acc = acct("acc");
+        let uint = Extent::Base(BaseType::UInt);
+        let positions = Extent::uint_range(2);
+        let pair_extent = Extent::Record(HashMap::from([
+            (tuple_field(0), uint.clone()),
+            (tuple_field(1), positions.clone()),
+        ]));
+        let pair = |r: u64, p: u64| {
+            Value::Record(HashMap::from([
+                (tuple_field(0), Value::UInt(r)),
+                (tuple_field(1), Value::UInt(p)),
+            ]))
+        };
+        let row_0 = Predicate::point(Value::UInt(0));
+        // Row 0 holds positions 0 and 1 and states both; row 1 holds position 0 and states none.
+        let source = Arc::new(RwLock::new(Tile::data_function(
+            Tile::from_uints(vec![0, 1]),
+            Box::new(Tile::grouped(
+                vec![0, 2],
+                Tile::from_uints(vec![0, 1, 0]),
+                Box::new(Tile::from_ints(vec![1, 2, 10])),
+                Predicate::qualified(row_0.clone(), Predicate::at_or_below(Value::UInt(1))),
+                BitSet::new(),
+            )),
+            Predicate::False,
+            BitSet::new(),
+        )));
+        let source_tiling = Tiling::data_function(
+            uint.clone(),
+            Tiling::data_function(positions.clone(), Tiling::cells(value_extent())),
+        );
+        let pairs_tiling =
+            Tiling::data_function(pair_extent.clone(), Tiling::cells(value_extent()));
+        let store_tiling =
+            nested_store_tiling(uint.clone(), positions.clone(), store_values(&["acc"]));
+        let mut engines = Engines::unopened(&store_tiling);
+        let render =
+            |e: &Engines| render_engines(e, &store_tiling, &[Predicate::False, Predicate::False]);
+        let store = Arc::new(RwLock::new(render(&engines)));
+        let (nested, inner) = InductionDriver::nested_parts(
+            Arc::new(SharedSource {
+                tiling: pairs_tiling,
+                tile: Arc::new(RwLock::new(Tile::data_function(
+                    Tile::from_values(vec![pair(0, 0), pair(0, 1), pair(1, 0)], &pair_extent),
+                    Box::new(Tile::from_ints(vec![100, 100, 200])),
+                    Predicate::True,
+                    BitSet::new(),
+                ))),
+            }),
+            Vec::new(),
+            &pair_extent,
+        );
+        let driver = Arc::new(InductionDriver::new(
+            Arc::new(SharedSource {
+                tiling: store_tiling.clone(),
+                tile: store.clone(),
+            }),
+            Arc::new(SharedSource {
+                tiling: source_tiling,
+                tile: source,
+            }),
+            Some(nested),
+            vec![Arc::new(SharedSource {
+                tiling: Tiling::data_function(uint.clone(), Tiling::Scalar(value_extent())),
+                tile: Arc::new(RwLock::new(Tile::data_function(
+                    Tile::from_uints(vec![0, 1]),
+                    Box::new(Tile::from_ints(vec![0, 0])),
+                    Predicate::True,
+                    BitSet::new(),
+                ))),
+            })],
+            vec![acc.clone()],
+            vec![value_extent()],
+            value_extent(),
+            inner,
+            None,
+        ));
+        let g = driver.tiling().universal_guard();
+        let mut cx = SubscribeContext::new();
+        let mut producer = driver.clone().subscribe(g, Box::new(|| {}), &mut cx);
+        let emitted = |t: &Tile| -> Vec<Vec<Value>> {
+            decided_paths(t)
+                .into_iter()
+                .map(|(p, _)| p.to_vec())
+                .collect()
+        };
+        // The store decides each position of row 0 the drive emits.
+        for position in 0..2 {
+            let paths = emitted(&consume_nested_drive_and_read(&mut producer));
+            assert!(
+                paths.contains(&vec![Value::UInt(0), Value::UInt(position)]),
+                "the drive emits position {position} of row 0: {paths:?}"
+            );
+            engines
+                .store_at(&[Value::UInt(0)], &mut || {
+                    CommitEngine::seeded_at(None, HashMap::from([(acc.clone(), int(0))]))
+                })
+                .step(pos(position), Some(HashMap::from([(acc.clone(), int(1))])));
+            *store
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = render(&engines);
+        }
+        let paths = emitted(&consume_nested_drive_and_read(&mut producer));
+        assert!(
+            paths.contains(&vec![Value::UInt(1), Value::UInt(0)]),
+            "the drive enters row 1 once row 0 is stated through its last position: {paths:?}"
         );
     }
 

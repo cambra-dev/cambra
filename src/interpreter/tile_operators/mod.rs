@@ -3309,6 +3309,7 @@ pub(crate) mod test_helpers {
         consumer: InputConsumer,
         script: Option<std::sync::Arc<std::sync::RwLock<Tile>>>,
         pulled: GuardLog,
+        released: GuardLog,
     }
 
     impl NotifyingOp {
@@ -3322,9 +3323,15 @@ pub(crate) mod test_helpers {
                     consumer: consumer.clone(),
                     script: None,
                     pulled: GuardLog::default(),
+                    released: GuardLog::default(),
                 },
                 consumer,
             )
+        }
+
+        /// The guards released to the producers this operator hands out.
+        pub(crate) fn released(&self) -> GuardLog {
+            self.released.clone()
         }
 
         /// An operator whose producer answers what the returned cell holds, cut to the guard it
@@ -3369,6 +3376,7 @@ pub(crate) mod test_helpers {
             spy.script = self.script.clone();
             spy.after_snapshot = self.after_snapshot.clone();
             spy.pulled = self.pulled.clone();
+            spy.released = self.released.clone();
             Box::new(spy)
         }
     }
