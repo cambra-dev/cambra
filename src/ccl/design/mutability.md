@@ -2611,7 +2611,8 @@ the cell's declaration identity and projects the carried value when seeding its 
 A transaction can validate and update an entry of a materialized map keyed by `Int`, `String` or
 `Bool`. Any other cell, an array included, validates and commits its whole value at each commit,
 whatever positions its writers name. `transact_phase::entry_accesses` takes each map's entry keys
-from the block capabilities that also select its storage keys. Projected cell writes retain their typed paths until the planner runs.
+from the block capabilities that also select its storage keys. Projected cell
+writes retain their typed paths until the planner runs.
 A literal key becomes a constant in the decision. For a computed write on the block's statement
 spine, the planner binds the path's index operand once and uses that binding in the decision's entry
 keys. The assignment uses the same binding. A computed read reuses
@@ -2624,14 +2625,15 @@ For a write such as `m[i].count := n`, the transaction walk keeps the typed plac
 and emits the evaluated index, the field name and the new count. Each assignment
 has its own branch guard. The checked writer pairs these assignments with the
 snapshot in a `PlaceWrites` expression. After planning, executable lowering keeps
-only the assignments for a map whose original entries the body already observes.
-Other projected roots keep their base beside the assignments.
+only the assignments in that slot. The store supplies their base at commit. A
+whole read still validates the entire cell. Entry observations travel separately.
 The writer composes fired assignments in source order. A later replacement
 supersedes earlier changes below it. A later read of a written variable in the
 same block makes the walk build that variable's updated value in the body instead.
 
-The writer applies the changes to the captured variable before proposing
-a replacement or computing the changed map entries.
+The writer forwards direct assignments even when the new value equals the snapshot value.
+When the body builds an updated map, the writer compares its planned entries with the observed
+bindings and sends the differences. Other whole writes remain replacements.
 
 The decision carries the evaluated keys in its `entry_accesses` field. Each retry evaluates
 the decision against its own snapshot and carries that attempt's keys into the proposal.
@@ -2646,7 +2648,7 @@ entry write, the store validates every possible written entry before it applies 
 of the proposed map to the current map. The decision can carry an unchanged snapshot entry
 from a conditional branch. Validating that entry protects any intervening update to it.
 
-The map's changelog records the changed entries at the commit tick. A whole-map write records
+The changelog records each nested change at its commit tick. A whole-map write records
 a replacement. Snapshot reads fold the entry edits over the seed or the latest replacement.
 Completion and reload still use the cell's whole value. See
 [One changelog per key](../../interpreter/design-operators.md#one-changelog-per-key).
