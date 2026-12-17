@@ -1373,7 +1373,7 @@ mod consuming_tests {
         extract.release(int().universal_guard());
         assert_eq!(extract.complete(), int().empty_guard());
         push_to(&mut extract, &[1]);
-        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX);
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX).with_source(&extract);
         dispatcher.finish_by_hand(PipelineId(0), |pushes| {
             extract.finish(InputId::ONLY, pushes)
         });
