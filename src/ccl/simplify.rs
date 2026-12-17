@@ -292,11 +292,7 @@ fn apply_simplification_rules(expr: &mut Expr, contains_iteration: bool) -> bool
         changed |= ruled("simplify.uncurry_curried", expr, try_uncurry_curried);
         changed |= ruled("simplify.ccc_universal", expr, try_ccc_universal);
         changed |= ruled("simplify.exponential_beta", expr, try_exponential_beta);
-        changed |= ruled(
-            "simplify.constant_collection",
-            expr,
-            try_constant_collection,
-        );
+        changed |= try_constant_collection(expr);
         changed |= ruled("simplify.exponential_eta", expr, try_exponential_eta);
         changed |= ruled("simplify.const_apply", expr, try_const_apply);
         changed |= ruled("simplify.apply_compose", expr, try_apply_compose);
@@ -1939,7 +1935,7 @@ fn try_zip_distribute_compose(expr: &mut Expr) -> bool {
 /// `curry(.1 ≫ L)` returns the same collection `L` for every enclosing value.
 /// Only the inner key reaches `L` through `.1`. A filter can still narrow the key
 /// domain, so the result type must match `L` including its domain.
-fn try_constant_collection(expr: &mut Expr) -> bool {
+pub(super) fn try_constant_collection(expr: &mut Expr) -> bool {
     let Some((projection, collection)) = as_curry(expr).and_then(as_compose) else {
         return false;
     };
@@ -1949,6 +1945,11 @@ fn try_constant_collection(expr: &mut Expr) -> bool {
     {
         return false;
     }
+    let _g = crate::ccl::provenance::enter(
+        expr.node_id(),
+        "simplify.constant_collection",
+        crate::ccl::provenance::Nature::Machinery,
+    );
     let ty = expr.ty.clone();
     let collection = into_compose(into_argument(take(expr)))
         .pop()

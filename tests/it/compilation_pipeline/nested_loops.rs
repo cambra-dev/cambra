@@ -145,6 +145,34 @@ fn a_live_collection_shared_by_two_loop_depths_needs_no_product() {
 }
 
 #[test]
+fn a_shared_filtered_source_needs_no_product() {
+    let code = indoc! {r"
+        xs = [v for v in source1() if v > 2]
+        total := 0
+        for x in xs:
+            for y in xs:
+                total += x * y
+        total
+    "};
+    let kinds = operator_kinds_over_source1(code);
+    assert!(!kinds.contains(&"Product"), "{kinds:?}");
+}
+
+#[test]
+fn a_filter_reading_the_outer_row_keeps_its_per_row_domain() {
+    check_scalar(
+        indoc! {r"
+            total := 0
+            for x in [1, 2]:
+                for y in [v for v in [1, 2, 3] if v > 1 and v > x]:
+                    total += x * y
+            total
+        "},
+        Value::int(11),
+    );
+}
+
+#[test]
 fn three_nested_loops_accumulate_a_conditional_sum() {
     check_sink(
         indoc! {r"

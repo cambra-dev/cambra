@@ -1661,6 +1661,15 @@ fn two_ready_writers_over_sources_of_different_lengths(#[values(1, 2, usize::MAX
             total += x * y
     out << total
 "}, [36, 156, 36])]
+#[case::a_shared_filtered_source(indoc! {"
+    out = test_sink()
+    xs = [v for v in source1() if v > 2]
+    total := 0
+    for x in xs:
+        for y in xs:
+            total += x * y
+    out << total
+"}, [144, 2704, 144])]
 fn a_loop_over_a_live_source(
     #[case] source: &str,
     #[case] expected: [i64; 3],
