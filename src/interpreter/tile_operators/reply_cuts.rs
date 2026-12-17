@@ -90,7 +90,7 @@ fn capture(slot: &ProducerSlot) -> Cut {
         .detach()
         .expect("a serial cut reserves every state")
         .into_iter()
-        .map(|copy| copy())
+        .map(|copy| copy().whole())
         .collect();
     Cut {
         parts,
@@ -618,7 +618,7 @@ fn concurrent_reply_cuts(#[values(1, 4)] workers: usize) {
     let mut disk = false;
     for (index, (parts, released)) in frames.drain(..).enumerate() {
         let mut frame: crate::interpreter::durability::disk_cuts::Frame = (
-            parts.into_iter().map(|encode| encode()).collect(),
+            parts.into_iter().map(|encode| encode().whole()).collect(),
             checkpoint::encode("sink", &released),
         );
         if !disk
@@ -681,7 +681,7 @@ impl RunObserver for LoopTrace {
                 .detach()
                 .expect("a serial loop cut reserves all state")
                 .into_iter()
-                .map(|copy| copy())
+                .map(|copy| copy().whole())
                 .collect();
             cuts.lock().unwrap().push((parts, reader.obsolete_guard()));
         }));
