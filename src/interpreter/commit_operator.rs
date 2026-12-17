@@ -34,8 +34,8 @@
 //! changelogs, so heterogeneity across ticks needs no encoding of its own.
 //!
 //! Each writer has a fixed read footprint. Its proposal carries the snapshot tick,
-//! whole writes and source position. A map entry plan adds the observed bindings and
-//! edits. The store validates each whole key by tick and each selected entry by value.
+//! a single map of changes and the source position. Entry plans add observed bindings.
+//! The store validates each whole key by tick and each selected entry by value.
 //!
 //! Writers compute proposals concurrently. A store validates them serially against its clock.
 
@@ -66,13 +66,14 @@ use crate::interpreter::{
 
 use crate::interpreter::operator_conversion::{store_key, store_key_name};
 use crate::interpreter::operator_graph::{EdgeRole, InputEdgeSpec, value, value_keyed, value_late};
-use crate::interpreter::store_change::{StoreChange, map_entry};
 use crate::interpreter::tile_operators::InputId;
 use crate::interpreter::tile_operators::{
     OperatorBase, ProducerStateInfo, column_of_rows, impl_operator_base, impl_producer_base,
     stored_value_tile, with_values_at,
 };
 use crate::interpreter::tiling::{domain_prefix_over, row_watermark, store_frontier_rows};
+#[cfg(any(test, debug_assertions))]
+use crate::interpreter::types::map_entry;
 
 /// The domains of `tiling`'s levels, outermost first, down to and including a store's
 /// positions: what a path through an induction store or its source runs through.
@@ -96,7 +97,32 @@ fn path_levels(tiling: &Tiling) -> Vec<Extent> {
 
 struct Effect {
     snapshot: Position,
-    writes: HashMap<Value, Value>,
+    writes: HashMap<Value, Change>,
+}
+
+impl Effect {
+    fn decode(snapshot: Position, writes: Value) -> Self {
+        let Value::Function(rows) = writes else {
+            unreachable!("a proposal carries one change per written key")
+        };
+        Self {
+            snapshot,
+            writes: rows
+                .into_iter()
+                .map(|b| (b.input, Change::from_tile(b.output)))
+                .collect(),
+        }
+    }
+
+    fn replacements(snapshot: Position, writes: HashMap<Value, Value>) -> Self {
+        Self {
+            snapshot,
+            writes: writes
+                .into_iter()
+                .map(|(key, value)| (key, Change::Replace(value)))
+                .collect(),
+        }
+    }
 }
 
 /// A transaction proposal, evaluated against a snapshot.
@@ -116,6 +142,7 @@ pub struct Proposal {
     pub writes: HashMap<Value, Value>,
 }
 
+#[derive(Default)]
 struct EntryAccesses {
     reads: HashMap<Value, Vec<Value>>,
     writes: HashMap<Value, Vec<Value>>,
@@ -124,13 +151,12 @@ struct EntryAccesses {
 impl EntryAccesses {
     /// The body pairs each possible key with its binding at the original tick.
     /// A missing binding is an observation too. The same key can occur on both paths.
-    fn from_value(value: Value) -> (Self, HashMap<Value, Value>) {
+    fn from_value(value: Value) -> (Self, EntryBindings) {
         use crate::ccl::{FieldKey, V_NONE, V_SOME};
-        use crate::interpreter::FuncBinding;
         let Value::Record(mut fields) = value else {
             unreachable!("entry accesses form a record");
         };
-        let mut originals = HashMap::new();
+        let mut originals = EntryBindings::new();
         let mut take = |label: Label| {
             let Some(region) = fields.remove(&label.runtime_key()) else {
                 return HashMap::new();
@@ -141,12 +167,7 @@ impl EntryAccesses {
             maps.into_iter()
                 .map(|(label, entries)| {
                     let key = store_key(&Label::from_runtime_key(&label));
-                    let Value::Function(bindings) = originals
-                        .entry(key.clone())
-                        .or_insert_with(|| Value::Function(vec![]))
-                    else {
-                        unreachable!("entry observations form a sparse map")
-                    };
+                    let bindings = originals.entry(key.clone()).or_default();
                     let mut fields = match entries {
                         Value::Unit => return (key, Vec::new()),
                         Value::Record(fields) => fields,
@@ -167,15 +188,18 @@ impl EntryAccesses {
                         else {
                             unreachable!("a checked lookup reports presence or absence")
                         };
-                        if tag == V_SOME {
-                            if !bindings.iter().any(|b| b.input == input) {
-                                bindings.push(FuncBinding {
-                                    input: input.clone(),
-                                    output: *inner,
-                                });
-                            }
+                        let observed = match tag {
+                            t if t == V_SOME => Some(*inner),
+                            t if t == V_NONE => None,
+                            _ => unreachable!("a checked lookup reports presence or absence"),
+                        };
+                        if let Some((_, prior)) = bindings.iter().find(|(k, _)| k == &input) {
+                            debug_assert_eq!(
+                                prior, &observed,
+                                "a snapshot has one binding per map key"
+                            );
                         } else {
-                            assert!(tag == V_NONE, "a checked lookup returns some or none");
+                            bindings.push((input.clone(), observed));
                         }
                         keys.push(input);
                     }
@@ -197,54 +221,59 @@ impl EntryAccesses {
     fn project(
         &self,
         writes: &mut HashMap<Value, Value>,
-        mut snapshot: impl FnMut(&Value) -> Value,
+        mut decision: EntryDecision,
+        lookup: impl Fn(&Value, &Value) -> Option<Value>,
     ) -> EntryDecision {
-        let mut decision = EntryDecision::default();
-        for key in self
-            .reads
-            .keys()
-            .chain(self.writes.keys().filter(|k| !self.reads.contains_key(*k)))
-        {
-            let edit = if let Some(keys) = self.writes.get(key)
-                && let Some(value) = writes.remove(key)
-            {
-                Some((keys, value))
-            } else {
-                None
-            };
-            if edit.is_none() && !self.reads.contains_key(key) {
-                continue;
-            }
-            let original = snapshot(key);
-            if let Some(reads) = self.reads.get(key) {
-                let mut observed = Vec::new();
-                for entry in reads
-                    .iter()
-                    .chain(edit.iter().flat_map(|(keys, _)| keys.iter()))
-                {
-                    if !observed.iter().any(|(k, _)| k == entry) {
-                        observed.push((entry.clone(), map_entry(&original, entry).cloned()));
+        for (key, keys) in &self.writes {
+            if let Some(candidate) = writes.remove(key) {
+                let Value::Function(entries) = candidate else {
+                    unreachable!("planned entries belong to maps")
+                };
+                let mut edits = Vec::new();
+                for entry in keys {
+                    if !entries.iter().any(|binding| binding.input == *entry)
+                        && lookup(key, entry).is_some()
+                    {
+                        edits.push((entry.clone(), None));
                     }
                 }
-                decision.observed.insert(key.clone(), observed);
-            }
-            if let Some((keys, candidate)) = edit {
-                let restrict = |mut map: Value| {
-                    let Value::Function(entries) = &mut map else {
-                        unreachable!("planned entries belong to maps")
-                    };
-                    entries.retain(|pair| keys.contains(&pair.input));
-                    map
-                };
-                let StoreChange::Entries(changes) =
-                    StoreChange::between_entries(&restrict(original), restrict(candidate), keys)
-                else {
-                    unreachable!("a planned map write yields entry edits")
-                };
-                decision.edits.insert(key.clone(), changes);
+                for binding in entries {
+                    if keys.contains(&binding.input)
+                        && lookup(key, &binding.input).as_ref() != Some(&binding.output)
+                    {
+                        edits.push((binding.input, Some(binding.output)));
+                    }
+                }
+                decision.edits.insert(key.clone(), Change::bindings(edits));
             }
         }
+        for (key, reads) in &self.reads {
+            let mut observed = Vec::new();
+            // A fired map validates all candidates, including unfired branches.
+            let candidates = self
+                .writes
+                .get(key)
+                .filter(|_| decision.edits.contains_key(key));
+            for entry in reads.iter().chain(candidates.into_iter().flatten()) {
+                if !observed.iter().any(|(k, _)| k == entry) {
+                    observed.push((entry.clone(), lookup(key, entry)));
+                }
+            }
+            decision.observed.insert(key.clone(), observed);
+        }
+
         decision
+    }
+
+    #[cfg(test)]
+    fn project_values(
+        &self,
+        writes: &mut HashMap<Value, Value>,
+        snapshot: impl Fn(&Value) -> Value,
+    ) -> EntryDecision {
+        self.project(writes, EntryDecision::default(), |key, entry| {
+            map_entry(&snapshot(key), entry).cloned()
+        })
     }
 }
 
@@ -255,80 +284,51 @@ type EntryBindings = HashMap<Value, Vec<(Value, Option<Value>)>>;
 #[derive(Default)]
 struct EntryDecision {
     observed: EntryBindings,
-    edits: EntryBindings,
+    edits: HashMap<Value, Change>,
 }
 
 impl EntryDecision {
-    fn into_value(
-        self,
-        slots: &HashMap<Value, Extent>,
-        writes: &HashMap<Value, Vec<Value>>,
-    ) -> Value {
-        let mut observed = HashMap::new();
-        for (key, bindings) in self.observed {
-            observed.insert(
-                store_key_name(&key).unwrap(),
-                StoreChange::Entries(bindings).to_tile(&slots[&key]),
-            );
-        }
-        let mut edits = self.edits;
-        let mut changes = HashMap::new();
-        for key in writes.keys() {
-            let fired = edits
-                .remove(key)
-                .map(|edits| crate::interpreter::FuncBinding {
-                    input: Value::Unit,
-                    output: StoreChange::Entries(edits).to_tile(&slots[key]),
-                });
-            changes.insert(
-                store_key_name(key).unwrap(),
-                Value::Function(fired.into_iter().collect()),
-            );
-        }
-        let mut fields = HashMap::new();
-        if !observed.is_empty() {
-            fields.insert(F_ENTRY_READS.runtime_key(), Value::Record(observed));
-        }
-        if !changes.is_empty() {
-            fields.insert(F_ENTRY_WRITES.runtime_key(), Value::Record(changes));
-        }
-        Value::Record(fields)
+    fn observations(&self, slots: &HashMap<Value, Extent>) -> Value {
+        Value::Record(
+            self.observed
+                .iter()
+                .map(|(key, bindings)| {
+                    (
+                        store_key_name(key).unwrap(),
+                        Change::bindings(bindings.clone()).to_tile(&slots[key]),
+                    )
+                })
+                .collect(),
+        )
     }
 
-    fn from_value(value: Value) -> Self {
-        let Value::Record(mut fields) = value else {
-            unreachable!("entry decisions form a record")
+    fn decode(value: Value) -> EntryBindings {
+        let Value::Record(maps) = value else {
+            unreachable!("each observed map has one decision field")
         };
-        let mut decode = |field: Label, optional: bool| {
-            let Some(values) = fields.remove(&field.runtime_key()) else {
-                return HashMap::new();
-            };
-            let Value::Record(maps) = values else {
-                unreachable!("each map has one decision field")
-            };
-            maps.into_iter()
-                .filter_map(|(name, mut value)| {
-                    if optional {
-                        let Value::Function(mut fired) = value else {
-                            unreachable!("a map write fires at most once")
-                        };
-                        assert!(
-                            fired.len() <= 1,
-                            "one proposal carries at most one edit set per map"
-                        );
-                        value = fired.pop()?.output;
-                    }
-                    let StoreChange::Entries(bindings) = StoreChange::from_tile(value) else {
-                        unreachable!("entry decisions carry individual bindings")
-                    };
-                    Some((store_key(&Label::from_runtime_key(&name)), bindings))
-                })
-                .collect()
-        };
-        Self {
-            observed: decode(F_ENTRY_READS, false),
-            edits: decode(F_ENTRY_WRITES, true),
-        }
+        maps.into_iter()
+            .map(|(name, value)| {
+                let Change::Entries(entries) = Change::from_tile(value) else {
+                    unreachable!("observations name map entries")
+                };
+                let bindings = entries
+                    .into_iter()
+                    .map(|(input, edit)| {
+                        (
+                            input,
+                            match edit {
+                                Change::Replace(value) => Some(value),
+                                Change::Remove => None,
+                                _ => {
+                                    unreachable!("observations hold the original value or absence")
+                                }
+                            },
+                        )
+                    })
+                    .collect();
+                (store_key(&Label::from_runtime_key(&name)), bindings)
+            })
+            .collect()
     }
 }
 
@@ -361,7 +361,7 @@ pub struct CommitEngine {
     /// commit's staleness check, which versions a reclaim keeps — and the rendered store
     /// is one changelog per key too. A write set spanning several keys lands at one
     /// position in each of their changelogs.
-    changes: HashMap<Value, BTreeMap<Position, StoreChange>>,
+    changes: HashMap<Value, BTreeMap<Position, Change>>,
     /// The decided frontier: every position `≤ decided` is decided. `None` before
     /// anything is decided.
     ///
@@ -482,18 +482,14 @@ impl CommitEngine {
             self.write_at(
                 &position,
                 w.into_iter()
-                    .map(|(key, value)| (key, StoreChange::Replace(value))),
+                    .map(|(key, value)| (key, Change::Replace(value))),
             );
         }
         self.debug_check();
     }
 
     /// Land `writes` at `position`, one entry in each key's changelog.
-    fn write_at(
-        &mut self,
-        position: &Position,
-        writes: impl IntoIterator<Item = (Value, StoreChange)>,
-    ) {
+    fn write_at(&mut self, position: &Position, writes: impl IntoIterator<Item = (Value, Change)>) {
         for (key, value) in writes {
             self.changes
                 .entry(key)
@@ -573,14 +569,7 @@ impl CommitEngine {
     /// to retry.
     pub fn attempt(&mut self, p: Proposal) -> CommitOutcome {
         let keys = p.reads.keys().cloned().collect::<Vec<_>>();
-        self.attempt_static(
-            &keys,
-            Effect {
-                snapshot: p.snapshot,
-                writes: p.writes,
-            },
-            None,
-        )
+        self.attempt_static(&keys, Effect::replacements(p.snapshot, p.writes), None)
     }
 
     #[cfg(test)]
@@ -595,20 +584,15 @@ impl CommitEngine {
                 keys.push(k.clone());
             }
         }
-        let entries = plan.project(&mut p.writes, |key| {
+        let entries = plan.project_values(&mut p.writes, |key| {
             p.reads
                 .get(key)
                 .cloned()
                 .unwrap_or_else(|| Value::Function(vec![]))
         });
-        self.attempt_static(
-            &keys,
-            Effect {
-                snapshot: p.snapshot,
-                writes: p.writes,
-            },
-            Some(entries),
-        )
+        let mut effect = Effect::replacements(p.snapshot, p.writes);
+        effect.writes.extend(entries.edits);
+        self.attempt_static(&keys, effect, Some(entries.observed))
     }
 
     /// The latest write survives collection. A whole read conflicts with every later
@@ -617,33 +601,25 @@ impl CommitEngine {
         &mut self,
         keys: &[Value],
         p: Effect,
-        entries: Option<EntryDecision>,
+        entries: Option<EntryBindings>,
     ) -> CommitOutcome {
         debug_assert!(
             p.snapshot <= *self.watermark(),
             "a writer reads an available snapshot"
         );
-        if let Some(entries) = &entries {
-            debug_assert!(
-                entries
-                    .observed
-                    .keys()
-                    .chain(entries.edits.keys())
-                    .all(|key| keys.contains(key)),
-                "every map observation and edit belongs to the writer's read footprint"
-            );
-            debug_assert!(
-                entries.edits.keys().all(|key| !p.writes.contains_key(key)),
-                "each proposal writes a map by either replacement or entry edits"
-            );
-        }
+        debug_assert!(
+            entries
+                .as_ref()
+                .is_none_or(|observed| observed.keys().all(|key| keys.contains(key))),
+            "each observation belongs to the read footprint"
+        );
         for key in keys {
             if self
                 .latest_write(key)
                 .is_none_or(|tick| tick <= &p.snapshot)
             {
                 #[cfg(debug_assertions)]
-                if let Some(observed) = entries.as_ref().and_then(|e| e.observed.get(key)) {
+                if let Some(observed) = entries.as_ref().and_then(|e| e.get(key)) {
                     let map = self.read_as_of(&p.snapshot, key);
                     for (entry, expected) in observed {
                         debug_assert_eq!(
@@ -655,32 +631,24 @@ impl CommitEngine {
                 }
                 continue;
             }
-            let Some(observed) = entries.as_ref().and_then(|e| e.observed.get(key)) else {
+            let Some(observed) = entries.as_ref().and_then(|e| e.get(key)) else {
                 return CommitOutcome::Stale;
             };
             for (entry, expected) in observed {
-                let latest = self
-                    .changes
-                    .get(key)
-                    .into_iter()
-                    .flat_map(|log| log.values().rev())
-                    .find_map(|change| change.entry(entry))
-                    .unwrap_or_else(|| self.seed.get(key).and_then(|seed| map_entry(seed, entry)));
-                if expected.as_ref() != latest {
+                let latest = Change::lookup(
+                    self.changes
+                        .get(key)
+                        .into_iter()
+                        .flat_map(|log| log.values().rev()),
+                    self.seed.get(key),
+                    entry,
+                );
+                if expected != &latest {
                     return CommitOutcome::Stale;
                 }
             }
         }
-        let writes = p
-            .writes
-            .into_iter()
-            .map(|(key, value)| (key, StoreChange::Replace(value)))
-            .chain(
-                entries
-                    .into_iter()
-                    .flat_map(|e| e.edits)
-                    .map(|(key, edits)| (key, StoreChange::Entries(edits))),
-            );
+        let writes = p.writes;
         // Allocate-on-validate on a dense clock: the watermark is the last allocated
         // tick, so the next one follows it.
         let c = next_commit_tick(self.watermark());
@@ -704,7 +672,7 @@ impl CommitEngine {
                 .rev()
                 .map(|(_, change)| Cow::Borrowed(change))
         });
-        StoreChange::fold(changes, || self.seed.get(key).cloned())
+        Change::fold(changes, || self.seed.get(key).cloned())
     }
 
     /// Read-side commit-log GC: reclaim the committed versions at positions `≤ through`,
@@ -749,21 +717,21 @@ impl CommitEngine {
         self.decided_positions.retain(|p| p > through);
         for (key, log) in &mut self.changes {
             let reachable = match log.range((Excluded(through), Unbounded)).next() {
-                Some((next, StoreChange::Replace(_))) => {
+                Some((next, Change::Replace(_))) => {
                     earliest_live.as_ref().is_some_and(|live| live < next)
                 }
-                Some((_, StoreChange::Entries(_))) | None => true,
+                _ => true,
             };
             let carry_source = reachable
                 .then(|| {
                     let mut prefix = log.range(..=through).rev().peekable();
                     let position = prefix.peek()?.0.clone();
                     let value =
-                        StoreChange::fold(prefix.map(|(_, change)| Cow::Borrowed(change)), || {
+                        Change::fold(prefix.map(|(_, change)| Cow::Borrowed(change)), || {
                             self.seed.get(key).cloned()
                         })
                         .expect("a committed change has a value");
-                    Some((position, StoreChange::Replace(value)))
+                    Some((position, Change::Replace(value)))
                 })
                 .flatten();
             log.retain(|p, _| p > through);
@@ -1830,7 +1798,7 @@ pub fn store_value_at(tile: &Tile, t: &Position, key: &Value) -> Option<Value> {
         .rev()
         .skip_while(|i| Position::new(written.index_at(*i)) > *t)
         .map(|i| Cow::Owned(changelog_change(values, i)));
-    StoreChange::fold(changes, || store_seed_value(tile, key))
+    Change::fold(changes, || store_seed_value(tile, key))
 }
 
 /// `key`'s value before any change — the store's seed. `None` if `tile` is not a
@@ -1849,8 +1817,8 @@ pub fn store_delta_at(tile: &Tile, t: &Position, key: &Value) -> Option<Value> {
     let (written, values) = changelog(tile, key)?;
     let index = (0..written.len()).find(|i| &written.index_at(*i) == t.value())?;
     match changelog_change(values, index) {
-        StoreChange::Replace(value) => Some(value),
-        StoreChange::Entries(_) => store_value_at(tile, t, key),
+        Change::Replace(value) => Some(value),
+        _ => store_value_at(tile, t, key),
     }
 }
 
@@ -1920,7 +1888,11 @@ pub fn fold_changelog_key_ascending(
             if position > t {
                 break;
             }
-            carry = Some(changelog_change(values, idx).apply(carry));
+            carry = Some(
+                changelog_change(values, idx)
+                    .apply(carry)
+                    .expect("committed edits have a compatible carry"),
+            );
             if !carry_forward && position == t {
                 exact = carry.clone();
             }
@@ -2280,8 +2252,8 @@ fn changelog<'a>(tile: &'a Tile, key: &Value) -> Option<(&'a Tile, &'a Tile)> {
     tile.store_changelog(&store_key_name(key)?)
 }
 
-fn changelog_change(values: &Tile, i: usize) -> StoreChange {
-    StoreChange::from_tile(values.index_at(i))
+fn changelog_change(values: &Tile, i: usize) -> Change {
+    Change::from_tile(values.index_at(i))
 }
 
 /// A proposal keeps the attempt key and supplies the writes for that attempt.
@@ -2554,7 +2526,7 @@ struct ReadyProposal {
     step: u64,
     item: Position,
     proposal: Effect,
-    entry_accesses: Option<EntryDecision>,
+    entry_accesses: Option<EntryBindings>,
 }
 
 #[doc(hidden)]
@@ -2809,12 +2781,8 @@ impl CommitProducer {
                 Some(ReadyProposal {
                     step,
                     item,
-                    proposal: Effect {
-                        snapshot,
-                        writes: value_to_map(&writes.index_at(j)),
-                    },
-                    entry_accesses: entries
-                        .map(|column| EntryDecision::from_value(column.index_at(j))),
+                    proposal: Effect::decode(snapshot, writes.index_at(j)),
+                    entry_accesses: entries.map(|column| EntryDecision::decode(column.index_at(j))),
                 })
             })
             .collect()
@@ -2955,17 +2923,19 @@ impl CommitProducer {
                 "writer {k} submitted {item} before retrying its rejected proposal"
             );
             #[cfg(debug_assertions)]
-            let written: Vec<Value> = proposal
-                .writes
-                .keys()
-                .chain(entry_accesses.iter().flat_map(|plan| plan.edits.keys()))
-                .cloned()
-                .collect();
+            let written: Vec<Value> = proposal.writes.keys().cloned().collect();
             let snapshot = proposal.snapshot.clone();
             let replies: Vec<_> = self
                 .taps
                 .iter()
-                .filter_map(|tap| proposal.writes.remove(&tap.key).map(|value| (tap, value)))
+                .filter_map(|tap| {
+                    proposal.writes.remove(&tap.key).map(|change| {
+                        let Change::Replace(value) = change else {
+                            unreachable!("a reply writes one value")
+                        };
+                        (tap, value)
+                    })
+                })
                 .collect();
             let committed = matches!(
                 state
@@ -7201,6 +7171,12 @@ fn decision_writes(
     );
     let n_carry = write_keys.len() - tap_fields.len();
     let mut writes_rec = decision.writes()?;
+    let slots = match &writes_rec {
+        DecisionRow::Columns(Tile::Record { fields, .. }, _) => fields.len(),
+        DecisionRow::Packed(fields) => fields.len(),
+        _ => unreachable!("a decision exposes its write slots as a record"),
+    };
+    assert_eq!(slots, n_carry, "a decision has one slot per carry key");
     for key in &write_keys[..n_carry] {
         let Value::Union {
             tag: crate::ccl::FieldKey::Name(name),
@@ -7210,24 +7186,7 @@ fn decision_writes(
             return None;
         };
         let slot = writes_rec.take(&name.runtime_key())?;
-        if let Value::Record(mut fields) = slot {
-            // A packet holds only guarded assignments. A pair with a packet
-            // in its second slot also carries the original whole value.
-            if matches!(fields.get(&tuple_field(1)), Some(Value::Record(_))) {
-                let base = fields.remove(&tuple_field(0))?;
-                let packet = fields.remove(&tuple_field(1))?;
-                let change =
-                    Change::from_write(packet).expect("a projected root has valid assignments");
-                emit(
-                    key,
-                    change.map(|edit| {
-                        edit.apply(Some(base))
-                            .expect("the assignment matches the projected root")
-                    }),
-                );
-                continue;
-            }
-            let slot = Value::Record(fields);
+        if matches!(slot, Value::Record(_)) {
             let edits = changes.as_deref_mut()?;
             if let Some(change) =
                 Change::from_write(slot).expect("a typed edit slot carries valid assignments")
@@ -7303,44 +7262,25 @@ impl TransactWriter {
     pub(crate) fn with_entry_accesses(
         mut self,
         extent: Option<Extent>,
-        keys: &[Value],
-        extents: &[Extent],
+        slots: HashMap<Value, Extent>,
     ) -> Self {
-        let Some(extent) = extent else {
+        self.entry_extents = slots;
+        let Some(Extent::Record(plan)) = extent else {
             return self;
         };
-        let Extent::Record(plan) = extent else {
-            unreachable!("the entry access plan is a record")
+        let Some(Extent::Record(reads)) = plan.get(&F_ENTRY_READS.runtime_key()) else {
+            return self;
         };
-        let mut fields = HashMap::new();
-        for field in [F_ENTRY_READS, F_ENTRY_WRITES] {
-            let mut maps = HashMap::new();
-            if let Some(region) = plan.get(&field.runtime_key()) {
-                let Extent::Record(names) = region else {
-                    unreachable!("entry regions name each planned map")
-                };
-                for name in names.keys() {
-                    let key = store_key(&Label::from_runtime_key(name));
-                    let index = keys
-                        .iter()
-                        .position(|k| *k == key)
-                        .expect("a planned map entry has a driver slot");
-                    self.entry_extents.insert(key, extents[index].clone());
-                    let mut bindings = StoreChange::extent(&extents[index]);
-                    if field == F_ENTRY_WRITES {
-                        // An idle write has no binding. A fired write can have zero edits.
-                        bindings = Extent::Function {
-                            domain: Box::new(Extent::Base(BaseType::Unit)),
-                            codomain: Box::new(bindings),
-                        };
-                    }
-                    maps.insert(name.clone(), bindings);
-                }
-            }
-            if !maps.is_empty() {
-                fields.insert(field.runtime_key(), Extent::Record(maps));
-            }
+        if reads.is_empty() {
+            return self;
         }
+        let fields = reads
+            .keys()
+            .map(|name| {
+                let key = store_key(&Label::from_runtime_key(name));
+                (name.clone(), Change::extent(&self.entry_extents[&key]))
+            })
+            .collect();
         let Tiling::DataFunction { domain, codomain } = self.tiling() else {
             unreachable!("proposals form a collection")
         };
@@ -7410,7 +7350,7 @@ impl TileOperator for TransactWriter {
 /// identifies the item in the published outcome. The driver position names the row to release.
 struct InFlightProposal {
     attempt: AttemptKey,
-    /// Whole-cell replacements and fired taps.
+    /// Each cell or reply has one encoded change.
     writes: HashMap<Value, Value>,
     entry_accesses: Option<Value>,
 }
@@ -7483,21 +7423,43 @@ impl TransactWriterProducer {
     /// The proposal carries the bindings the body observed at its original tick.
     fn proposal(&self, decision: BodyDecision, attempt: AttemptKey) -> InFlightProposal {
         let mut writes = decision.writes;
-        debug_assert!(
-            decision.changes.is_empty() || decision.entry_accesses.is_some(),
-            "a projected write without a whole base has an entry plan"
-        );
-        let entry_accesses = decision.entry_accesses.map(|plan| {
-            let (plan, originals) = EntryAccesses::from_value(plan);
-            for (key, change) in decision.changes {
-                let value = change
-                    .apply(Some(originals[&key].clone()))
-                    .expect("the entry plan supplies the projected base");
-                writes.insert(key, value);
-            }
-            let decision = plan.project(&mut writes, |key| originals[key].clone());
-            decision.into_value(&self.entry_extents, &plan.writes)
+        let (plan, originals) = decision
+            .entry_accesses
+            .map(EntryAccesses::from_value)
+            .unwrap_or_default();
+        let direct = EntryDecision {
+            edits: decision.changes,
+            ..Default::default()
+        };
+        let result = plan.project(&mut writes, direct, |key, entry| {
+            originals[key]
+                .iter()
+                .find(|(k, _)| k == entry)
+                .expect("each planned entry carries an observation")
+                .1
+                .clone()
         });
+        let entry_accesses = self
+            .entry_access_extent
+            .as_ref()
+            .map(|_| result.observations(&self.entry_extents));
+        let writes = writes
+            .into_iter()
+            .map(|(key, v)| (key, Change::Replace(v)))
+            .chain(result.edits)
+            .map(|(key, change)| {
+                let encoded = match self.entry_extents.get(&key) {
+                    Some(extent) => change.to_tile(extent),
+                    None => {
+                        let Change::Replace(value) = change else {
+                            unreachable!("a projected write has a declared extent")
+                        };
+                        value
+                    }
+                };
+                (key, encoded)
+            })
+            .collect();
         InFlightProposal {
             writes,
             entry_accesses,
@@ -8327,11 +8289,13 @@ mod tests {
         assert!(tile.check_from(&tiling));
         let (_, changes) = tile.store_changelog("map").unwrap();
         for (index, edit) in [(0, (int(2), Some(int(30)))), (1, (int(0), Some(int(11))))] {
-            let StoreChange::Entries(entries) = StoreChange::from_tile(changes.index_at(index))
-            else {
+            let Change::Entries(entries) = Change::from_tile(changes.index_at(index)) else {
                 panic!("the keyed writes store entry changes");
             };
-            assert_eq!(entries, [edit]);
+            assert_eq!(entries.len(), 1);
+            assert!(
+                matches!(entries.get(&edit.0),Some(Change::Replace(v)) if Some(v)==edit.1.as_ref())
+            );
         }
         assert_eq!(
             fold_changelog_key_ascending(&tile, [pos(1), pos(2)], &key, true),
@@ -8343,7 +8307,7 @@ mod tests {
         engine.gc_released_prefix(&pos(1));
         assert!(matches!(
             engine.changes[&key].get(&pos(1)),
-            Some(StoreChange::Replace(_))
+            Some(Change::Replace(_))
         ));
         let tile = engine.render_full_store_tile(&tiling);
         assert_eq!(
@@ -8405,12 +8369,12 @@ mod tests {
         let tile = engine.render_full_store_tile(&tiling);
         assert!(tile.check_from(&tiling));
         let (_, changes) = tile.store_changelog("map").unwrap();
-        let StoreChange::Entries(removal) =
-            StoreChange::from_tile(changes.index_at(changes.len() - 1))
+        let Change::Entries(removal) = Change::from_tile(changes.index_at(changes.len() - 1))
         else {
             panic!("a dropped entry is stored as an entry edit");
         };
-        assert_eq!(removal, [(int(3), None)]);
+        assert_eq!(removal.len(), 1);
+        assert!(matches!(removal.get(&int(3)), Some(Change::Remove)));
         assert_eq!(
             store_value_at(&tile, &pos(6), &key),
             Some(int_map(&[(2, 50)])),
@@ -8457,7 +8421,20 @@ mod tests {
         };
         let mut writes =
             HashMap::from([(map.clone(), int_map(&[(1, 10), (2, 20), (3, 30), (5, 50)]))]);
-        let decision = access.project(&mut writes, |_| original.clone());
+        let whole = access.project_values(&mut writes, |_| original.clone());
+        let direct = EntryDecision {
+            edits: HashMap::from([(map.clone(), Change::bindings(vec![(int(5), Some(int(50)))]))]),
+            ..EntryDecision::default()
+        };
+        let decision = access.project(&mut writes, direct, |key, entry| {
+            assert_eq!(key, &map);
+            map_entry(&original, entry).cloned()
+        });
+        assert_eq!(decision.observed, whole.observed);
+        assert_eq!(
+            decision.edits[&map].clone().apply(Some(original.clone())),
+            whole.edits[&map].clone().apply(Some(original.clone()))
+        );
         assert!(
             writes.is_empty(),
             "an entry proposal carries no map replacement"
@@ -8467,9 +8444,9 @@ mod tests {
             codomain: Box::new(Extent::Base(BaseType::Int)),
         };
         let slots = HashMap::from([(map.clone(), extent)]);
-        let decision = EntryDecision::from_value(decision.into_value(&slots, &access.writes));
+        let observed = EntryDecision::decode(decision.observations(&slots));
         assert_eq!(
-            decision.observed[&map],
+            observed[&map],
             [
                 (int(1), Some(int(10))),
                 (int(4), None),
@@ -8477,7 +8454,9 @@ mod tests {
                 (int(5), None)
             ]
         );
-        assert_eq!(decision.edits[&map], [(int(5), Some(int(50)))]);
+        assert!(
+            matches!(&decision.edits[&map],Change::Entries(edits) if edits.len()==1 && matches!(edits.get(&int(5)),Some(Change::Replace(v)) if *v==int(50)))
+        );
         let other_writes = if change_cell {
             balances(&[("cell", 1)])
         } else {
@@ -8493,9 +8472,9 @@ mod tests {
             &[map.clone(), cell],
             Effect {
                 snapshot: pos(1),
-                writes,
+                writes: decision.edits,
             },
-            Some(decision),
+            Some(observed),
         );
         if stale {
             assert_eq!(outcome, CommitOutcome::Stale);
@@ -11410,10 +11389,7 @@ mod tests {
         assert_eq!(
             engine.attempt_static(
                 &[acct("pool")],
-                Effect {
-                    snapshot: pos(1),
-                    writes: balances(&[("pool", 99)])
-                },
+                Effect::replacements(pos(1), balances(&[("pool", 99)])),
                 None
             ),
             CommitOutcome::Stale,

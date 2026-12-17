@@ -4936,8 +4936,8 @@ fn copy_into_inner_writers(e: &mut Expr, scope: &mut Vec<Kept>, in_history: bool
     e.walk_children_mut(|c| copy_into_inner_writers(c, scope, in_history));
 }
 
-/// Each planned map has its original bindings in the entry observations.
-/// Other projected roots retain the base in their own decision slot.
+/// The store applies projected changes to its committed base. Only the guarded
+/// assignments travel in the decision slot. Observations travel separately.
 pub(crate) fn lower_executable_writes(tree: &mut Expr) -> Result<(), String> {
     tree.fold_children_mut(Ok(()), |result, child| {
         result.and_then(|()| lower_executable_writes(child))
@@ -4949,13 +4949,7 @@ pub(crate) fn lower_executable_writes(tree: &mut Expr) -> Result<(), String> {
         if !has_places(&writer.body) {
             continue;
         }
-        let decision = writer.body.ty.codomain();
-        let maps = decision
-            .as_ref()
-            .and_then(|ty| ty.product_field(&ProjKey::Field(crate::ccl::F_ENTRY_ACCESSES)))
-            .and_then(|(_, ty)| ty.product_field(&ProjKey::Field(crate::ccl::F_ENTRY_WRITES)))
-            .map(|(_, ty)| ty);
-        if select_writes(&mut writer.body, false, maps).is_none() || has_places(&writer.body) {
+        if select_writes(&mut writer.body, false).is_none() || has_places(&writer.body) {
             return Err(format!(
                 "expected a projected assignment in the writer decision, got {}",
                 symbolic(&writer.body)
@@ -4968,17 +4962,17 @@ pub(crate) fn lower_executable_writes(tree: &mut Expr) -> Result<(), String> {
 fn has_places(expr: &Expr) -> bool {
     matches!(expr.node, TypedExprNode::Builtin(Builtin::PlaceWrites)) || expr.any_child(has_places)
 }
-fn select_writes(expr: &mut Expr, writes: bool, maps: Option<&Type>) -> Option<()> {
+fn select_writes(expr: &mut Expr, writes: bool) -> Option<()> {
     use crate::ccl::F_WRITES;
     let domain = expr.ty.domain();
     match &mut expr.node {
         TypedExprNode::Let { body, .. } => {
-            select_writes(body, writes, maps)?;
+            select_writes(body, writes)?;
             expr.ty = body.ty.clone();
         }
         TypedExprNode::Compose(steps) => {
             let last = steps.last_mut()?;
-            select_writes(last, writes, maps)?;
+            select_writes(last, writes)?;
             expr.ty = Type::fun_like(&expr.ty, domain?, last.ty.codomain()?);
         }
         TypedExprNode::Apply { argument, function }
@@ -4987,7 +4981,7 @@ fn select_writes(expr: &mut Expr, writes: bool, maps: Option<&Type>) -> Option<(
                 TypedExprNode::Builtin(Builtin::Zip | Builtin::Const)
             ) =>
         {
-            select_writes(argument, writes, maps)?;
+            select_writes(argument, writes)?;
             let result = if matches!(function.node, TypedExprNode::Builtin(Builtin::Zip)) {
                 let Type::Record(fields) = &argument.ty else {
                     return None;
@@ -5007,13 +5001,9 @@ fn select_writes(expr: &mut Expr, writes: bool, maps: Option<&Type>) -> Option<(
         TypedExprNode::Record(fields) => {
             for field in fields.iter_mut() {
                 if !writes && field.label == F_WRITES {
-                    select_writes(&mut field.value, true, maps)?;
+                    select_writes(&mut field.value, true)?;
                 } else if writes && has_places(&field.value) {
-                    let sparse = maps.is_some_and(|ty| {
-                        ty.product_field(&ProjKey::Field(field.label.clone()))
-                            .is_some()
-                    });
-                    select_packet(&mut field.value, sparse)?;
+                    select_packet(&mut field.value)?;
                 }
             }
             expr.ty = Type::record(
@@ -5030,7 +5020,7 @@ fn select_writes(expr: &mut Expr, writes: bool, maps: Option<&Type>) -> Option<(
 
 // A constant slot applies the marker directly. A row-dependent slot
 // composes the zipped snapshot and assignments with the same marker.
-fn select_packet(slot: &mut Expr, sparse: bool) -> Option<()> {
+fn select_packet(slot: &mut Expr) -> Option<()> {
     let input = match &mut slot.node {
         TypedExprNode::Compose(steps) => {
             let [zip, marker] = steps.as_mut_slice() else {
@@ -5048,10 +5038,6 @@ fn select_packet(slot: &mut Expr, sparse: bool) -> Option<()> {
         }
         _ => return None,
     };
-    if !sparse {
-        *slot = std::mem::take(input);
-        return Some(());
-    }
     let pair = match &mut input.node {
         TypedExprNode::Apply { argument, function }
             if matches!(function.node, TypedExprNode::Builtin(Builtin::Zip)) =>
