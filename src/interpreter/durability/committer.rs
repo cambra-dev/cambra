@@ -759,6 +759,39 @@ impl CheckpointCommitter {
         });
     }
 
+    /// Enumerate only batches pending together. Already committed support
+    /// (for example a reader release that allowed reclamation) stays durable.
+    #[cfg(test)]
+    pub(crate) fn independent_cuts(&self) -> (Vec<usize>, Vec<MemoryStorage>) {
+        let queue = self.quiet();
+        assert!(queue.held, "the crash matrix requires a frozen queue");
+        let mut cuts = vec![self.memory().crashed()];
+        let mut lengths = vec![];
+        for (partition, lane) in &queue.lanes {
+            if lane.batches.is_empty() {
+                continue;
+            }
+            lengths.push(lane.batches.len());
+            let mut next = Vec::new();
+            for db in cuts {
+                next.push(db.crashed());
+                for (_, batch) in &lane.batches {
+                    db.commit(
+                        *partition,
+                        vec![Batch {
+                            writes: batch.writes.clone(),
+                            ranges: batch.ranges.clone(),
+                        }],
+                    )
+                    .unwrap();
+                    next.push(db.crashed());
+                }
+            }
+            cuts = next;
+        }
+        (lengths, cuts)
+    }
+
     /// How many files hold batches queued and not committed.
     #[cfg(test)]
     pub(crate) fn queued_files(&self) -> usize {
@@ -800,6 +833,39 @@ impl CheckpointCommitter {
         self.halt_with_at_least(0)
             .expect("a crash always halts the committer");
         lost.is_some_and(|batch| !batch.durable()) && kept.is_some_and(|batch| batch.durable())
+    }
+
+    /// Advance other partitions without acknowledging a single write of
+    /// the held group. Include follow-up captures requested after commit.
+    #[cfg(test)]
+    pub(crate) fn crash_before_partition(&self, held: Partition) {
+        let mut kept = false;
+        for _ in 0..64 {
+            let mut work = false;
+            self.flush_prefixes(|queue| {
+                queue
+                    .lanes
+                    .iter()
+                    .map(|(lane, state)| {
+                        if *lane == held {
+                            return 0;
+                        }
+                        work |= !state.batches.is_empty();
+                        state.batches.len()
+                    })
+                    .collect()
+            });
+            if !work {
+                assert!(kept, "a split cut must persist another partition");
+                assert!(
+                    self.halt_with_at_least(1).is_some(),
+                    "the held partition must lose a pending batch"
+                );
+                return;
+            }
+            kept = true;
+        }
+        panic!("a paused graph must stop producing follow-up writes");
     }
 
     /// Commit, of each lane in file order, the first as many queued batches as `prefixes` answers
