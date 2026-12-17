@@ -1380,25 +1380,23 @@ step order. An idle writer holds no other writer back. Commit ticks, allocated o
 proposals, define the serialization. Arbitration guarantees no particular winner among independent
 transactions ([8.5 Ordering and concurrency](../../docs/chl-spec.md#85-ordering-and-concurrency)).
 
-The store, its writers and their drives speak through tiles. Each body-input row carries its item's
-source position after the read slots and the item (`item_position_field`, `_{r+1}`). The body reads
-no position (`transaction_body_domain`, `src/ccl/infer/emit.rs`). Its writer copies the position
-into the proposal `{snap, writes, pos}` (`proposal_stream_tiling`). The source position identifies
-the item to retry. A writer with a map entry plan also sends `entry_accesses`. Its observations
-record the value or absence of each entry read and each candidate of a fired write. Its edits
-record the bindings to put or remove. A fired write can have no edits. An idle write carries no
-candidate, and contributes no edits.
+The drive, body and writer share one key per attempt. It holds the step, the source position
+and the snapshot tick the drive sampled. The position identifies the item to retry. The tick
+keeps the proposal tied to its original snapshot even if a sibling commits while the body runs.
+The body reads the captured values. Each writer input identifies a fixed read footprint from
+`WriterSite::read_keys`. Waiting for a cell at startup adds no read to this footprint.
 
-A drive outputs its attempt-row collection and a writer outputs its proposal-row collection.
-The attempt row carries `item_position` and `attempt_snapshot` beside the body's slots. The latter
-is the frontier the driver sampled, so a body that runs while a sibling commits still proposes
-against its original snapshot. The body receives the captured values. Each writer input identifies
-a fixed read footprint from `WriterSite::read_keys`. Waiting for a cell at startup adds no read
-to this footprint. Validation uses the fields and map entries the proposal reads. Source progress
-is the driver's release guard; no separate stream-level statement duplicates it. Acknowledging a
-product key releases that key alone; a later delivery may contain a smaller key. The drive caches
-source rows between notifications, removes acknowledged rows by key, and releases decided-absent
-positions when it reads source news. An induction drive retains its prefix ordering instead.
+The proposal carries `writes`. A writer with a map entry plan also sends `entry_accesses`.
+Its observations record the value or absence of each entry read and each candidate of a fired
+write. Its edits record the bindings to put or remove. A fired write can have no edits. An idle
+write carries no candidate and contributes no edits.
+
+For replies, a separate driver output tells the store which positions cannot produce another
+attempt. A writer that validates map entries reads the original bindings from the driver.
+
+The drive caches source rows between notifications and releases decided gaps and acknowledged
+items by key. Acknowledging a product key releases that key alone. A later delivery may contain a
+smaller key. An induction drive retains its prefix ordering instead.
 
 Every decision is a proposal whose read set the engine validates, including a deny or grant
 that writes nothing. A successful validation takes one commit tick. The store releases every
@@ -1874,10 +1872,12 @@ its keys. The operator validates proposals and serializes commits on the store's
   slot. The tap's key closes when that writer finishes, independent of the reading writer.
 - **`TransactDriver` / `TransactDriverProducer`** — one per `with begin():` site: it owns the
   transaction source, folds `(frontier, snapshot)` for the site's read keys out of the cyclic store,
-  and produces the decision body's `(snap…, item)` input. A row is emitted once per `(item,
-  frontier)`, so a retry at a moved frontier is a fresh position and a re-pull at an unchanged one
-  emits nothing. It closes (terminal) once every transaction has committed over a source that can
-  deliver no more — the writer's completeness signal, since the writer owns no source of its own. It
+  and produces the decision body's `(snap…, item)` input. Each attempt has a key
+  `(step, item position, snapshot tick)`. The step increases even when a retry repeats an item
+  or a source delivers positions out of order. Each step has exactly one key. The driver writes
+  the three fields of `AttemptKey` directly into the domain columns. The writer finds the largest
+  step and reads the item position and snapshot tick from that row. A release through
+  a step covers all item positions and snapshot ticks at that step and every earlier one. The driver
   releases each finished source key when the store reports that its attempt committed. The
   driver reads the outcome for its writer, proposal step, item and snapshot. A stale decision leaves the
   item in flight, and the driver emits it again at the current frontier. Only one item is
@@ -1885,19 +1885,17 @@ its keys. The operator validates proposals and serializes commits on the store's
   driver decodes the source after a source notification and releases positions the source
   has decided absent. It also releases the store below the decided frontier so the store
   can reclaim its changelog.
-- **`TransactWriter` / `TransactWriterProducer`** — one *fused* writer per site (fused, not fanned:
-  a stateful append-only proposal stream cannot be split across fanned slots without desyncing).
-  Each consumption decides the driver's newest live position and appends a `{snap, writes,
-  pos}` proposal with `entry_accesses` for planned map entries. The driver supplies `pos`, the
-  item's source position (`F_ITEM_POSITION`). When the decision also reads an
+- **`TransactWriter` / `TransactWriterProducer`** appends a proposal for each complete body
+  decision. The decision key supplies the item position and the original snapshot tick.
+  The body supplies the writes and any reply values. When the decision also reads an
   induction accumulator, that value arrives co-iterated in the writer *source* or broadcast as a
   constant — see
   [mutability.md](../ccl/design/mutability.md#reading-an-induction-accumulator-in-a-commit-decision),
   "Reading an induction accumulator in a commit decision".
 
-  The driver sits behind a `FanOut` with slots for the writer and the body. When the store
-  releases a proposal, the writer releases its attempt row through both slots. The body forwards
-  the prefix release to its driver slot. Their intersection reclaims the attempt row. The
+  The body alone wakes the writer. A writer with an entry plan also reads the original map
+  bindings from a retained driver slot. Validation releases the attempt through the body and
+  any retained slot. The
   source item remains the driver's responsibility and advances on a committed outcome.
 
 - **`StoreFinalRead` / `StoreFinalReadProducer`** — the **settled read** of a store key: the key's carried value at the position its own writers finish, or the store's seed if nothing wrote it, in the tiling of `V` (`Tiling::from_extent`), so a collection-valued key arrives as a level, as every store read hands it out. Two terms reduce to it, differing in what mints them rather than in what they sample: a surface `await_final` on a `Txn` key, and `final_read`, an induction accumulator's trailing read. It samples through `store_current` at the store's closure, so it is neither a reduction nor a projection of the history, and needs no seed operand. Empty (and so non-terminal) until the store reports the key settled — `closed_keys.contains(key) || terminal`, so it settles once every writer that can write the key has drained rather than waiting on a store-mate's. It reads the store whole and cuts the settled value and its completeness to the requested output keys. Without enclosing rows, a partial output release hides those keys while retaining the store slot. A universal release retires it and releases the store slot; other readers hold their own guards through the fan, which the fan intersects, so the store still reclaims a version only once all of them have released it.
