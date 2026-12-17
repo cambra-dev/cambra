@@ -1032,7 +1032,7 @@ impl Tile {
             missing.extend(0..selected.len());
         }
         if keep.contains(&false) {
-            self.retain_rows(&keep);
+            self.remove_rows_except(&keep);
         }
         held
     }
@@ -1281,7 +1281,7 @@ impl Tile {
     ///
     /// The mask is over this tile's own rows, so a scalar keeps the entries it names, a
     /// record keeps them in every field, and a collection keeps those rows' whole groups.
-    pub fn retain_rows(&mut self, mask: &[bool]) {
+    pub fn remove_rows_except(&mut self, mask: &[bool]) {
         match self {
             // A column that carries no row has nothing to filter, and a mask over the rows
             // names nothing in it. A record's fields stand over the same rows without being
@@ -1292,7 +1292,7 @@ impl Tile {
             Tile::Aggregation { terminal, .. } if terminal.is_empty() => {}
             cv @ Tile::Scalar(_) => cv.retain(mask),
             Tile::Record { fields, absent } if absent.is_empty() => {
-                fields.values_mut().for_each(|t| t.retain_rows(mask))
+                fields.values_mut().for_each(|t| t.remove_rows_except(mask))
             }
             // Each arm keeps the rows the mask names among its own, renumbered among those kept.
             Tile::Union(arms) => {
@@ -1300,7 +1300,7 @@ impl Tile {
                 for (_, arm) in arms.iter_mut() {
                     let arm_mask: Vec<bool> = arm.rows.iter().map(|&r| mask[r]).collect();
                     arm.rows = arm.rows.iter().filter_map(|&r| renumbered[r]).collect();
-                    arm.tile.retain_rows(&arm_mask);
+                    arm.tile.remove_rows_except(&arm_mask);
                 }
             }
             // A record with absent cells keeps its rows by gathering them, and a store is
@@ -1331,7 +1331,7 @@ impl Tile {
                 terminal,
                 ..
             } => {
-                accumulator.retain_rows(mask);
+                accumulator.remove_rows_except(mask);
                 crate::interpreter::types::retain_vec(terminal, mask);
             }
         }
@@ -1339,8 +1339,8 @@ impl Tile {
 
     /// This tile's rows in the order `rows` names them, each as many times as it appears.
     ///
-    /// A gather rather than a filter: [`Tile::retain_rows`] is the case where every row goes to a
-    /// row of its own or to none, and this is what an operator uses when it rebuilds a
+    /// A gather rather than a filter: [`Tile::remove_rows_except`] is the case where every row
+    /// goes to a row of its own or to none, and this is what an operator uses when it rebuilds a
     /// collection by looking rows up.
     pub fn select_rows(&self, rows: &[usize]) -> Tile {
         match self {
@@ -1494,23 +1494,33 @@ impl Tile {
         regrouped
     }
 
-    /// Keep the keys of `level` that `keep` names, as [`Self::retain_keys`] does, where some
-    /// of those left out are **withheld** rather than dropped: `withheld` holds their paths.
+    /// Keep the keys of `level` that `keep` names and remove the rest, as
+    /// [`Self::remove_except`] does, and reopen the statement over the removed keys `pending`
+    /// names: their paths.
     ///
-    /// A withheld key arrives later beneath the same row, so no level may call complete a
-    /// prefix of its path, and each level down to `level` stops stating the prefix that
-    /// reaches it. Completeness closes downward, so the rows above a withheld key are
-    /// incomplete too. A key `keep` leaves out and `withheld` does not name is dropped for
-    /// good.
+    /// A pending key is one whose answer is not decided yet, so it arrives again beneath the
+    /// same row. No level may call a prefix of its path complete, so each level down to `level`
+    /// stops stating the prefix that reaches it. Completeness closes downward, so the rows above
+    /// a pending key are incomplete too. A removed key that `pending` does not name is decided,
+    /// and it is removed for good.
     ///
-    /// The levels below `level` keep their statements. Under a withheld path they speak of
+    /// The statement is narrowed before the keys are removed. On a level whose keys follow the
+    /// level beneath, [`Self::level_statement`] reads the statement from the keys the level
+    /// holds, so it must still hold the pending ones.
+    ///
+    /// The levels below `level` keep their statements. Under a pending path they speak of
     /// entries this tile no longer holds, and a consumer releases by the keys it holds
     /// ([`Self::to_guard`]), so nothing reads them.
-    pub(crate) fn withhold(&mut self, level: CurryLevel, keep: &[bool], withheld: &[&[Value]]) {
+    pub(crate) fn remove_except_reopening(
+        &mut self,
+        level: CurryLevel,
+        keep: &[bool],
+        pending: &[&[Value]],
+    ) {
         let regions: Vec<Predicate> = (0..=level.index())
             .map(|depth| {
                 Predicate::union_all(
-                    withheld
+                    pending
                         .iter()
                         .map(|path| Predicate::exactly(&path[..=depth]))
                         .collect(),
@@ -1518,7 +1528,7 @@ impl Tile {
             })
             .collect();
         self.unstate_down(&regions);
-        self.values_at_mut(level).retain_keys(keep);
+        self.values_at_mut(level).remove_except(keep);
     }
 
     /// Take `regions[d]` out of what the collection at level `d` states, for each `d` from the
@@ -1603,12 +1613,12 @@ impl Tile {
     }
 
     /// Keep the keys `mask` names, dropping the rest — a filter along the *key* axis,
-    /// which is within each row rather than across rows ([`Self::retain_rows`]).
+    /// which is within each row rather than across rows ([`Self::remove_rows_except`]).
     ///
     /// The mask is over this collection's keys, which is what a predicate over its elements
     /// produces. A key goes with the value under it, as a row goes with its group; what
     /// differs is the axis, so rows keep their identity and only their groups shrink.
-    pub fn retain_keys(&mut self, mask: &[bool]) {
+    pub fn remove_except(&mut self, mask: &[bool]) {
         let Tile::DataFunction {
             row_starts,
             domain,
@@ -1617,7 +1627,7 @@ impl Tile {
             ..
         } = self
         else {
-            panic!("retain_keys is a collection's: {self:?}")
+            panic!("remove_except is a collection's: {self:?}")
         };
         let starts = row_starts.to_vec();
         let mut new_starts = Vec::with_capacity(starts.len());
@@ -1637,7 +1647,7 @@ impl Tile {
         **domain = domain.select_indices(survivors.iter().copied(), survivors.len());
         *deleted = moved;
         *row_starts = new_starts;
-        codomain.retain_rows(mask);
+        codomain.remove_rows_except(mask);
     }
 
     /// Mark the keys `mask` does **not** name deleted, and state them complete in
@@ -1661,7 +1671,7 @@ impl Tile {
     /// # Panics
     ///
     /// When the tile is no collection.
-    pub fn reject_keys(&mut self, mask: &[bool]) {
+    pub fn mark_deleted_except(&mut self, mask: &[bool]) {
         let Tile::DataFunction {
             row_starts,
             domain,
@@ -1669,7 +1679,7 @@ impl Tile {
             ..
         } = self
         else {
-            panic!("reject_keys is a collection's: {self:?}")
+            panic!("mark_deleted_except is a collection's: {self:?}")
         };
         debug_assert_eq!(
             row_starts.len(),
@@ -1708,10 +1718,10 @@ impl Tile {
                 if !deleted.is_empty() {
                     let removed = std::mem::take(deleted);
                     let keep: Vec<bool> = (0..domain.len()).map(|k| !removed.contains(k)).collect();
-                    self.retain_keys(&keep);
+                    self.remove_except(&keep);
                 }
                 let Tile::DataFunction { codomain, .. } = self else {
-                    unreachable!("retaining keys leaves a collection a collection")
+                    unreachable!("removing keys leaves a collection a collection")
                 };
                 codomain.compact();
             }
@@ -2090,7 +2100,7 @@ impl Tile {
                     ]);
                 }
                 let mut open_values = (**codomain).clone();
-                open_values.retain_rows(&open);
+                open_values.remove_rows_except(&open);
                 let open_paths: Vec<Vec<Value>> = key_paths
                     .unwrap_or_else(|| self.key_paths(row_paths))
                     .into_iter()
@@ -3143,7 +3153,7 @@ impl Tile {
     ) {
         let paths = self.key_paths(&row_paths);
         let mask: Vec<bool> = paths.iter().map(|p| keep(p)).collect();
-        self.retain_keys(&mask);
+        self.remove_except(&mask);
         if depth == 0 {
             return;
         }
@@ -3154,7 +3164,7 @@ impl Tile {
             .map(|(path, _)| path)
             .collect();
         let Tile::DataFunction { codomain, .. } = self else {
-            unreachable!("retain_keys leaves the collection it filtered")
+            unreachable!("remove_except leaves the collection it filtered")
         };
         codomain.retain_paths_under(depth - 1, survivors, keep);
     }
@@ -3370,7 +3380,7 @@ impl Tile {
                     .chain(complete_keys)
                     .collect();
                 let mut open_values = (**codomain).clone();
-                open_values.retain_rows(
+                open_values.remove_rows_except(
                     &(0..key_paths.len())
                         .map(|key| !complete[key])
                         .collect::<Vec<bool>>(),
@@ -3620,7 +3630,7 @@ impl Tile {
         debug_assert_eq!(
             row_starts.len(),
             1,
-            "a held prefix reads one row: the root, or the one group retain_rows keeps"
+            "a held prefix reads one row: the root, or the one group remove_rows_except keeps"
         );
         // The row is a collection of its own, so its keys are read against the part of the
         // statement about it.
@@ -3694,7 +3704,7 @@ impl Tile {
             }
         } else {
             let mut group = (**codomain).clone();
-            group.retain_rows(
+            group.remove_rows_except(
                 &(0..domain.len())
                     .map(|i| i == last_index)
                     .collect::<Vec<bool>>(),
@@ -3873,9 +3883,10 @@ impl Tile {
     /// rather than released: the statement calls it complete while [`compact`](Self::compact)
     /// removes it, so this tile states the key absent.
     ///
-    /// At the outermost level the keys are read as a column, as [`reject_keys`](Self::reject_keys)
-    /// states them, and `released` is read through its whole keys
-    /// ([`TileGuard::whole_keys`]). Below it only the deleted keys' paths are built.
+    /// At the outermost level the keys are read as a column, as
+    /// [`mark_deleted_except`](Self::mark_deleted_except) states them, and `released` is read
+    /// through its whole keys ([`TileGuard::whole_keys`]). Below it only the deleted keys' paths
+    /// are built.
     pub(crate) fn rejected_at(&self, level: CurryLevel, released: &TileGuard) -> Predicate {
         let node = self.values_at(level);
         let Tile::DataFunction {
@@ -6188,14 +6199,14 @@ mod tests {
     /// Filtering the innermost level of three keeps every key above it, so a `B` key whose
     /// `C` entries all go keeps its identity and holds an empty group.
     #[test]
-    fn retaining_innermost_keys_of_three_empties_rather_than_removes() {
+    fn removing_innermost_keys_of_three_empties_rather_than_drops_them() {
         let mut tile = abc();
         let innermost = tile
             .innermost_depth()
             .unwrap_or_else(|| unreachable!("three levels"));
         // Keep only `C` keys 201 and 300 — `B=1`'s only entry goes.
         tile.values_at_mut(CurryLevel::new(innermost))
-            .retain_keys(&(0..4).map(|k| k >= 2).collect::<Vec<bool>>());
+            .remove_except(&(0..4).map(|k| k >= 2).collect::<Vec<bool>>());
 
         assert_eq!(
             tile.row_paths_at(2),
@@ -6384,7 +6395,7 @@ mod tests {
         assert_eq!(gathered.rows(), 3);
 
         let mut kept = (**codomain).clone();
-        kept.retain_rows(&(0..2).map(|row| row == 0).collect::<Vec<bool>>());
+        kept.remove_rows_except(&(0..2).map(|row| row == 0).collect::<Vec<bool>>());
         let Tile::Record { fields, absent } = &kept else {
             panic!("expected a record, got {kept:?}");
         };
@@ -7345,9 +7356,9 @@ mod tests {
     /// component sits over are this collection's own keys, which is why a key mask reaches
     /// it at all.
     #[test]
-    fn retaining_a_key_takes_its_group_from_a_collection_component() {
+    fn removing_a_key_takes_its_group_from_a_collection_component() {
         let mut tile = rows_with_a_collection_component();
-        tile.retain_keys(&(0..2).map(|i| i == 0).collect::<Vec<bool>>());
+        tile.remove_except(&(0..2).map(|i| i == 0).collect::<Vec<bool>>());
         let Tile::DataFunction { codomain, .. } = &tile else {
             unreachable!()
         };
@@ -8665,9 +8676,9 @@ mod tests {
 
     /// A filter keeps each arm's surviving rows, renumbered among those kept.
     #[test]
-    fn retaining_union_rows_renumbers_each_arm() {
+    fn removing_union_rows_renumbers_each_arm() {
         let mut tile = options(&[Some(vec![1]), None, Some(vec![2])], true);
-        tile.retain_rows(&[true, false, true]);
+        tile.remove_rows_except(&[true, false, true]);
         assert_eq!(tile, options(&[Some(vec![1]), Some(vec![2])], true));
     }
 
@@ -9923,7 +9934,7 @@ mod tests {
         assert!(!tile.is_empty(), "the outer keys are still data: {tile:?}");
     }
 
-    // ── Tile::retain_keys ─────────────────────────────────────────────────────
+    // ── Tile::remove_except ───────────────────────────────────────────────────
 
     fn three_groups() -> Tile {
         two_level_uint_int(
@@ -9936,19 +9947,20 @@ mod tests {
     }
 
     #[test]
-    fn retain_keys_keep_all_is_noop() {
+    fn remove_except_keep_all_is_noop() {
         let mut tile = three_groups();
         let Tile::DataFunction { codomain, .. } = &mut tile else {
             unreachable!("three_groups is a collection of collections")
         };
-        codomain.retain_keys(&[true; 6]);
+        codomain.remove_except(&[true; 6]);
         assert_eq!(tile, three_groups());
     }
 
-    /// A filter whose predicate has answered every entry it holds withholds none: `withhold`
-    /// then drops the rejected keys as `retain_keys` does and leaves the statement as it was.
+    /// A filter whose predicate has answered every entry it holds leaves none pending:
+    /// `remove_except_reopening` then removes as `remove_except` does and leaves the statement
+    /// as it was.
     #[test]
-    fn withhold_nothing_is_retain_keys() {
+    fn reopening_nothing_is_remove_except() {
         let stated = Predicate::at_or_below(Value::UInt(20));
         let keep = [true, false, true];
         let groups = || {
@@ -9960,14 +9972,14 @@ mod tests {
                 stated.clone(),
             )
         };
-        let mut withheld_none = groups();
-        withheld_none.withhold(CurryLevel::OUTERMOST, &keep, &[]);
-        let mut retained = groups();
-        retained.retain_keys(&keep);
-        assert_eq!(withheld_none, retained);
+        let mut reopened = groups();
+        reopened.remove_except_reopening(CurryLevel::OUTERMOST, &keep, &[]);
+        let mut removed = groups();
+        removed.remove_except(&keep);
+        assert_eq!(reopened, removed);
         let Tile::DataFunction {
             domain_predicate, ..
-        } = &withheld_none
+        } = &reopened
         else {
             unreachable!("two_level_uint_int is a collection")
         };
@@ -9975,12 +9987,12 @@ mod tests {
     }
 
     #[test]
-    fn retain_keys_keep_none_leaves_every_group_empty() {
+    fn remove_except_keep_none_leaves_every_group_empty() {
         let mut tile = three_groups();
         let Tile::DataFunction { codomain, .. } = &mut tile else {
             unreachable!("three_groups is a collection of collections")
         };
-        codomain.retain_keys(&[false; 6]);
+        codomain.remove_except(&[false; 6]);
         assert_eq!(
             tile,
             two_level_uint_int(
@@ -9994,13 +10006,13 @@ mod tests {
     }
 
     #[test]
-    fn retain_keys_keep_entire_first_group() {
+    fn remove_except_keep_entire_first_group() {
         let mut tile = three_groups();
         // Keep positions 0,1 (group 10); groups 20 and 30 are left empty.
         let Tile::DataFunction { codomain, .. } = &mut tile else {
             unreachable!("three_groups is a collection of collections")
         };
-        codomain.retain_keys(&(0..6).map(|i| i < 2).collect::<Vec<bool>>());
+        codomain.remove_except(&(0..6).map(|i| i < 2).collect::<Vec<bool>>());
         assert_eq!(
             tile,
             two_level_uint_int(
@@ -10014,12 +10026,12 @@ mod tests {
     }
 
     #[test]
-    fn retain_keys_keep_entire_middle_group() {
+    fn remove_except_keep_entire_middle_group() {
         let mut tile = three_groups();
         let Tile::DataFunction { codomain, .. } = &mut tile else {
             unreachable!("three_groups is a collection of collections")
         };
-        codomain.retain_keys(&(0..6).map(|i| (2..5).contains(&i)).collect::<Vec<bool>>());
+        codomain.remove_except(&(0..6).map(|i| (2..5).contains(&i)).collect::<Vec<bool>>());
         assert_eq!(
             tile,
             two_level_uint_int(
@@ -10033,12 +10045,12 @@ mod tests {
     }
 
     #[test]
-    fn retain_keys_keep_entire_last_group() {
+    fn remove_except_keep_entire_last_group() {
         let mut tile = three_groups();
         let Tile::DataFunction { codomain, .. } = &mut tile else {
             unreachable!("three_groups is a collection of collections")
         };
-        codomain.retain_keys(&(0..6).map(|i| i == 5).collect::<Vec<bool>>());
+        codomain.remove_except(&(0..6).map(|i| i == 5).collect::<Vec<bool>>());
         assert_eq!(
             tile,
             two_level_uint_int(
@@ -10052,12 +10064,12 @@ mod tests {
     }
 
     #[test]
-    fn retain_keys_drop_entire_middle_group() {
+    fn remove_except_drop_entire_middle_group() {
         let mut tile = three_groups();
         let Tile::DataFunction { codomain, .. } = &mut tile else {
             unreachable!("three_groups is a collection of collections")
         };
-        codomain.retain_keys(&(0..6).map(|i| !(2..5).contains(&i)).collect::<Vec<bool>>());
+        codomain.remove_except(&(0..6).map(|i| !(2..5).contains(&i)).collect::<Vec<bool>>());
         assert_eq!(
             tile,
             two_level_uint_int(
@@ -10071,13 +10083,13 @@ mod tests {
     }
 
     #[test]
-    fn retain_keys_partial_mask_within_group() {
+    fn remove_except_partial_mask_within_group() {
         let mut tile = three_groups();
         // One survivor in each of groups 10 and 20; group 30 keeps nothing.
         let Tile::DataFunction { codomain, .. } = &mut tile else {
             unreachable!("three_groups is a collection of collections")
         };
-        codomain.retain_keys(&(0..6).map(|i| i == 1 || i == 3).collect::<Vec<bool>>());
+        codomain.remove_except(&(0..6).map(|i| i == 1 || i == 3).collect::<Vec<bool>>());
         assert_eq!(
             tile,
             two_level_uint_int(
@@ -10091,13 +10103,13 @@ mod tests {
     }
 
     #[test]
-    fn retain_keys_partial_mask_empties_the_groups_it_clears() {
+    fn remove_except_partial_mask_empties_the_groups_it_clears() {
         let mut tile = three_groups();
         // Keep d2[2] and d2[4] (both in group 20); groups 10 and 30 are left empty.
         let Tile::DataFunction { codomain, .. } = &mut tile else {
             unreachable!("three_groups is a collection of collections")
         };
-        codomain.retain_keys(&(0..6).map(|i| i == 2 || i == 4).collect::<Vec<bool>>());
+        codomain.remove_except(&(0..6).map(|i| i == 2 || i == 4).collect::<Vec<bool>>());
         assert_eq!(
             tile,
             two_level_uint_int(
@@ -10326,7 +10338,7 @@ mod tests {
     /// that key complete, although the level beneath states nothing of its own: a merge drops a
     /// statement beneath a path an enclosing level states ([`Tile::drop_covered_completion`]).
     #[test]
-    fn withholding_one_path_beneath_a_stated_key_keeps_its_siblings_complete() {
+    fn reopening_one_path_beneath_a_stated_key_keeps_its_siblings_complete() {
         let mut tile = Tile::data_function(
             Tile::from_uints(vec![0]),
             Box::new(Tile::grouped(
@@ -10340,7 +10352,7 @@ mod tests {
             BitSet::new(),
         );
         let withheld: &[Value] = &[Value::UInt(0), Value::UInt(1)];
-        tile.withhold(CurryLevel::new(1), &[false, true], &[withheld]);
+        tile.remove_except_reopening(CurryLevel::new(1), &[false, true], &[withheld]);
         let path = |keys: &[u64]| keys.iter().map(|&k| Value::UInt(k)).collect::<Vec<_>>();
         assert!(
             !tile
@@ -10398,10 +10410,10 @@ mod tests {
     /// A withheld key's prefix is stated incomplete, and the level stops following the level
     /// beneath, whose statement would otherwise widen it back over the key withheld.
     #[test]
-    fn withholding_a_key_of_a_following_level_takes_it_out_of_the_statement() {
+    fn reopening_a_key_of_a_following_level_takes_it_out_of_the_statement() {
         let mut tile = groups_following(Predicate::True);
         let withheld: &[Value] = &[Value::UInt(1)];
-        tile.withhold(CurryLevel::OUTERMOST, &[true, false], &[withheld]);
+        tile.remove_except_reopening(CurryLevel::OUTERMOST, &[true, false], &[withheld]);
         let stated = tile.level_statement();
         assert!(!stated.contains(&Value::UInt(1)), "{tile:?}");
         assert!(stated.contains(&Value::UInt(0)), "{tile:?}");

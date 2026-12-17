@@ -690,7 +690,7 @@ impl TileProducer for MapExtractAggregateProducer {
                 .map(|(path, _)| Predicate::exactly(path))
                 .collect(),
         );
-        output.values_at_mut(keys).retain_keys(mask);
+        output.values_at_mut(keys).remove_except(mask);
         // Extracted collections are a column over the groups kept, so their statements name
         // only those paths. The input's enclosing completion statements remain unchanged.
         let values = CurryLevel::new(self.input.tiling().levels());
