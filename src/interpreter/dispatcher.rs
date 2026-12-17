@@ -1724,10 +1724,21 @@ impl Pushes<'_> {
         obsolete: Option<&TileGuard>,
         cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
     ) {
+        self.contribute_at(0, delta, obsolete, cut);
+    }
+
+    /// The producer supplies the part of this output that may have grown.
+    pub(crate) fn contribute_at(
+        &mut self,
+        port: usize,
+        delta: &TileGuard,
+        obsolete: Option<&TileGuard>,
+        cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
+    ) {
         if delta.is_empty() {
             return;
         }
-        self.reserve(0, delta, TileGuard::union, obsolete, cut);
+        self.reserve(port, delta, TileGuard::union, obsolete, cut);
     }
 
     fn reserve(

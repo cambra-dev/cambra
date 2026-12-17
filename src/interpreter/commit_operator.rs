@@ -1247,8 +1247,52 @@ impl Breaker for InductionStoreProducer {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tile = self.step(&mut state);
+        let tile = self.step(&mut state, |_, _| {});
         state.breaker.publish(tile);
+    }
+
+    fn consume_for_dispatch(
+        &self,
+        _: InputId,
+        _: TileGuard,
+        pushes: &mut crate::interpreter::dispatcher::Pushes<'_>,
+    ) {
+        let port = usize::from(self.base().downstream.is_some());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut decisions = Predicate::False;
+        let tile = self.step(&mut state, |row, index| {
+            let next = Predicate::at_or_below(Value::UInt(index)).beneath(row, 0);
+            decisions = if decisions.is_false() {
+                next
+            } else {
+                decisions.union(&next)
+            };
+        });
+        state.breaker.publish(tile);
+        let region = if pushes.output_count() == port || !pushes.has_readers() {
+            None
+        } else if state.breaker.terminal() {
+            Some(self.tiling().universal_guard())
+        } else {
+            Some(Engines::with_completed_rows(
+                decisions,
+                &state.complete_rows,
+            ))
+        };
+        drop(state);
+        pushes.push_final(self);
+        if let Some(region) = region {
+            if self.tiling().levels() == 0 {
+                if !region.is_empty() {
+                    pushes.publish(port, &region, |g, _| vec![g.clone()]);
+                }
+            } else {
+                pushes.contribute_at(port, &region, None, |g, _| vec![g.clone()]);
+            }
+        }
     }
 }
 impl BreakingProducer for InductionStoreProducer {
@@ -1968,8 +2012,11 @@ impl Engines {
                     .collect(),
             }
         }
+        Self::with_completed_rows(prefixes(self, &mut Vec::new()), complete)
+    }
+
+    fn with_completed_rows(prefix: Predicate, complete: &[Predicate]) -> TileGuard {
         let depth = complete.len() - 1;
-        let prefix = prefixes(self, &mut Vec::new());
         let positions =
             CurryLevel::new(depth).wrap_guard(TileGuard::Function(FunctionGuard::Domain(prefix)));
         complete[..depth]
@@ -3807,7 +3854,7 @@ impl InductionStoreProducer {
     /// One step of the store: read the seeds and the body, open the rows and decide the
     /// positions the body has decided, release what the store has consumed, and render the
     /// store. A dispatcher consume makes as many steps as its morsel requires.
-    fn step(&self, state: &mut InductionState) -> Tile {
+    fn step(&self, state: &mut InductionState, mut decision: impl FnMut(&[Value], u64)) -> Tile {
         // The flat store opens as soon as its seed is available. Enclosing positions
         // identify nested stores, so their seeds stay keyed by row.
         let mut seeds_ready = vec![Predicate::True; self.tiling().levels()];
@@ -3818,6 +3865,7 @@ impl InductionStoreProducer {
         if let Some(seed) = row_seeds.get(&Path::default()) {
             let seed = seed.clone();
             self.open_at(state, &Path::default(), &seed);
+            decision(&[], 0);
             // The seed is read once, at the store's opening, so it is released there.
             for (_, producer) in &mut state.seed_producers {
                 producer.release(producer.tiling().universal_guard());
@@ -3834,6 +3882,7 @@ impl InductionStoreProducer {
         for (row, seed) in &row_seeds {
             if !row.is_empty() && state.engines.get(row).is_none() {
                 self.open_at(state, row, seed);
+                decision(row, 0);
             }
         }
         // Consume the body's decisions **in ascending position order**, starting past
@@ -3907,6 +3956,7 @@ impl InductionStoreProducer {
             let write_set = self.write_set(writes);
             let engine = self.open_at(state, &row, &seed);
             engine.step(inner.clone(), write_set);
+            decision(&row, engine.iterations);
             debug_assert_eq!(
                 engine.decided_watermark(),
                 Some(&inner),
