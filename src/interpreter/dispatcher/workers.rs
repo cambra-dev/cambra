@@ -340,12 +340,15 @@ impl WorkerPool {
         let stats = &self.stats[package.pipeline.0];
         stats.claims.fetch_add(1, Ordering::Relaxed);
         stats.used.fetch_or(1 << (worker % 64), Ordering::Relaxed);
-        if dispatcher.infos[package.pipeline.0]
+        let incremental = dispatcher.infos[package.pipeline.0]
             .reads
             .iter()
-            .any(|p| dispatcher.states[*p].phase.load() != Phase::Finished)
-        {
+            .any(|p| dispatcher.states[*p].phase.load() != Phase::Finished);
+        if incremental {
             stats.incremental.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(probe) = &dispatcher.worker_claim_probe {
+            probe(incremental);
         }
     }
 
@@ -1310,13 +1313,9 @@ mod tests {
         let two = customer_history_item(&tiling, 2);
         let four = customer_history_item(&tiling, 4);
         let queue = Queue::new();
-        queue.append(&[
-            two.clone(),
-            four.clone(),
-            whole.clone(),
-            whole.clone(),
-            two.clone(),
-        ]);
+        for guard in [&two, &four, &whole, &whole, &two] {
+            queue.append(guard);
+        }
         let claim = || {
             queue
                 .claim(0, false, || Some(()))
@@ -1636,23 +1635,61 @@ mod tests {
     }
     #[test]
     fn native_pipelines_publish_before_dependencies_close() {
+        use super::super::{Dispatcher, Ended, RunObserver, Targets};
+        use std::ops::ControlFlow;
+        use std::sync::{Arc, RwLock};
+
+        // Hold one upstream claim until another worker takes a downstream claim.
+        // Otherwise one worker can drain the entire graph before its peers start.
+        struct HoldFirst;
+        impl RunObserver for HoldFirst {
+            fn configure_dispatcher(&mut self, dispatcher: &mut Dispatcher) {
+                let (send, receive) = mpsc::channel();
+                let first = Mutex::new(Some(receive));
+                dispatcher.worker_claim_probe = Some(Arc::new(move |incremental| {
+                    if incremental {
+                        let _ = send.send(());
+                    } else {
+                        let wait = first.lock().unwrap().take();
+                        if let Some(wait) = wait {
+                            wait.recv_timeout(Duration::from_secs(15))
+                                .expect("a reader claims work before its dependency closes");
+                        }
+                    }
+                }));
+            }
+
+            fn drained(&mut self, _: bool) -> ControlFlow<()> {
+                ControlFlow::Continue(())
+            }
+        }
+
         let values = (0..512)
             .map(|x| x.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        let run = evaluate(
-            &format!("xs = [{values}]\nys = [x * 2 for x in xs]\n[y + 1 for y in ys]"),
-            4,
+        let source = formatdoc! {"
+            xs = [{values}]
+            ys = [x * 2 for x in xs]
+            [y + 1 for y in ys]
+        "};
+        let mut context = GlobalContext::default();
+        let mut program = compile_program(&mut context, &LoadedProgram::test(&source)).unwrap();
+        let producer = program.main_mut().unwrap().producer.take().unwrap();
+        let mut targets = Targets::default();
+        targets.add_main(
+            &program,
+            Arc::new(RwLock::new(Some(producer))),
+            Arc::new(crate::interpreter::TestSink::default()),
         );
+        let Ended::Done(planned) = targets.run_with_workers(8, 4, &mut HoldFirst).unwrap() else {
+            panic!("a finite pipeline runs to completion")
+        };
+        assert!(planned.iter().any(|p| p.workers_used > 1), "{:#?}", planned);
         assert!(
-            run.planned.iter().any(|p| p.workers_used > 1),
+            planned.iter().any(|p| p.incremental_claims > 0),
             "{:#?}",
-            run.planned
-        );
-        assert!(
-            run.planned.iter().any(|p| p.incremental_claims > 0),
-            "{:#?}",
-            run.planned
+            planned
         );
     }
     /// A `:=` loop over a collection the workers build answers at more than one worker what it
