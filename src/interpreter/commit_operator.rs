@@ -1938,34 +1938,6 @@ pub fn store_current(tile: &Tile, key: &Value) -> Option<(Position, Value)> {
     store_value_at(tile, &f, key).map(|v| (f, v))
 }
 
-/// The prefix `released`, a release of a domain whose consumer releases it in order, covers:
-/// nothing, every position through one, or the whole domain.
-///
-/// # Panics
-///
-/// Where `released` is not a prefix of the domain ([`Predicate::as_prefix_in`]): a reader that
-/// drops what such a release covers by position would otherwise drop positions below it that
-/// its consumer has not taken. A reader that cannot rely on the order keeps its exact release
-/// ([`TileGuard::whole_keys`]).
-fn released_prefix(released: &Predicate) -> ReleasedExtent {
-    match released.as_prefix_in(None) {
-        Some(crate::interpreter::Prefix::Nothing) => ReleasedExtent::Nothing,
-        Some(crate::interpreter::Prefix::Through(position)) => ReleasedExtent::Through(position),
-        Some(crate::interpreter::Prefix::All) => ReleasedExtent::All,
-        None => panic!("a prefix-releasing consumer releases a prefix of its domain: {released:?}"),
-    }
-}
-
-/// The prefix a release covers ([`released_prefix`]): nothing, a bounded prefix `≤ tick`, or
-/// the whole (terminal) domain.
-#[derive(Default)]
-enum ReleasedExtent {
-    #[default]
-    Nothing,
-    Through(Position),
-    All,
-}
-
 /// The tiling a store read hands out for `value_extent`, one level deeper when the value
 /// is a collection.
 ///
@@ -2278,35 +2250,17 @@ fn changelog_change(values: &Tile, i: usize) -> StoreChange {
     StoreChange::from_tile(values.index_at(i))
 }
 
-/// Field names of the proposal-stream codomain record. `F_WRITES` is shared with
-/// the CCL side: it names the writer decision's write set (the contract between the
-/// letrec phase, inference, and this engine) and is reused here for the proposal's
-/// write-set map.
-const F_SNAP: &str = "snap";
-
-/// The source position of the item a proposal is for, which a consuming store keys its take
-/// by (`src/interpreter/design-operators.md`, "Ready transaction decisions").
-const F_POS: &str = "pos";
-/// The tiling of a writer's proposal stream: `step → {snap, writes, pos}`,
-/// where `writes` is a map-valued (`Key ⇀ Value`) cell and
-/// `pos` is a position of `item_positions`, the transaction source's.
+/// A proposal keeps the attempt key and supplies the writes for that attempt.
 pub fn proposal_stream_tiling(
     key_extent: &Extent,
     value_extent: &Extent,
     item_positions: &Extent,
 ) -> Tiling {
-    let fields = HashMap::from([
-        (
-            SmolStr::from(F_SNAP),
-            Tiling::cells(Extent::Base(BaseType::UInt)),
-        ),
-        (
-            F_WRITES.runtime_key(),
-            Tiling::cells(map_extent(key_extent, value_extent)),
-        ),
-        (SmolStr::from(F_POS), Tiling::cells(item_positions.clone())),
-    ]);
-    Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::Record(fields))
+    let fields = HashMap::from([(
+        F_WRITES.runtime_key(),
+        Tiling::cells(map_extent(key_extent, value_extent)),
+    )]);
+    Tiling::data_function(attempt_domain(item_positions), Tiling::Record(fields))
 }
 
 /// The keys of one declared cell, each with its initializer or its subscription.
@@ -2315,7 +2269,7 @@ type CellSeed<T> = Vec<(Value, T)>;
 /// A commit operator over a multi-key store `Position ⇀ (Key ⇀ Value)`,
 /// fed by `n_writers` concurrent writers.
 ///
-/// Each writer input — a proposal stream `step → {snap, writes, pos}` with
+/// Each writer input — a proposal stream keyed by `(step, item, tick)` with
 /// map-valued writes — is wired after construction via
 /// [`CommitOperator::writer_input_setter`]. That ordering is what allows the
 /// cycle. The driver reads the store and passes its snapshot to the body and writer.
@@ -2817,18 +2771,18 @@ impl CommitProducer {
         // emitted and (by the retry/advance protocol) committed. Monotonic: writers don't
         // un-finish, so latch with `|=` rather than `=` (a transient non-`True` pull after
         // terminality must not un-set it — the store's terminality gates output convergence).
-        state.writer_terminal[k] |= matches!(domain_predicate, Predicate::True);
+        state.writer_terminal[k] |= domain_predicate.is_true();
         // A map entry plan adds its observations and edits to the base proposal record.
         let Tile::Record { fields, absent } = *codomain else {
             unreachable!(
-                "the proposal stream's codomain is a {{snap, writes, pos}} record \
+                "the proposal stream's codomain is a record of writes and optional entry accesses \
                  (proposal_stream_tiling); got a non-Record codomain"
             );
         };
         crate::interpreter::tile_operators::assert_no_absent_cells(&absent);
-        let snaps = record_field(&fields, F_SNAP);
+
         let writes = record_field(&fields, &F_WRITES.runtime_key());
-        let positions = record_field(&fields, F_POS);
+
         let entries_name = F_ENTRY_ACCESSES.runtime_key();
         let entries = fields
             .contains_key(&entries_name)
@@ -2839,27 +2793,14 @@ impl CommitProducer {
         // steps already attempted — a step value, not a column position.
         (0..domain.len())
             .filter_map(|j| {
-                // The proposal-stream domain extent is `Base(UInt)` (proposal_stream_tiling), so
-                // a step is always a UInt.
-                let Value::UInt(step) = domain.index_at(j) else {
-                    unreachable!(
-                        "proposal step is a UInt (the proposal-stream domain extent is \
-                         Base(UInt))"
-                    );
-                };
+                let AttemptKey { step, item, tick } = AttemptKey::at(&domain, j);
                 if step < state.consumed[k] {
                     return None; // attempted on an earlier pull (below the live edge)
                 }
-                // `snap` is a position of the commit clock, a `Scalar(UInt)` column to match it.
-                let snapshot = Position::new(snaps.index_at(j));
-                debug_assert!(
-                    matches!(snapshot.value(), Value::UInt(_)),
-                    "a proposal's snapshot is a commit-clock position, which is a UInt; got \
-                     {snapshot}"
-                );
+                let snapshot = Position::new(Value::UInt(tick));
                 Some(ReadyProposal {
                     step,
-                    item: Position::new(positions.index_at(j)),
+                    item,
                     proposal: Effect {
                         snapshot,
                         writes: value_to_map(&writes.index_at(j)),
@@ -2874,7 +2815,7 @@ impl CommitProducer {
     /// Release validated proposals through step `step` of writer `k`.
     fn release_steps(&self, state: &mut CommitState, k: usize, step: u64) {
         state.writer_producers[k].release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::at_or_below(Value::UInt(step)),
+            attempt_prefix(step),
         )));
     }
 
@@ -4669,18 +4610,14 @@ impl TileProducer for StoreDenseReadProducer {
     }
 }
 
-/// One emitted body-input row: the snapshot the decision reads, the source item
-/// it is for, that item's source position, and the domain position the row
-/// occupies.
-///
-/// The source position is what makes a release interpretable on the transaction
-/// side (it says *which* item a reclaimed row belongs to). It is distinct from
-/// `position` there — a retried item occupies several attempt positions — and equal
-/// to it on the induction side, where a row's position *is* its source position.
+/// Induction keeps the source position. A transaction gives each retry its own step.
+enum DriverKey {
+    Induction(Position),
+    Attempt(AttemptKey),
+}
+
+/// One emitted body-input row, with the key the body preserves.
 struct DriverRow {
-    /// The store frontier a transaction attempt's decision reads at ([`F_ATTEMPT_SNAPSHOT`]);
-    /// `None` for an induction row, which reads its slots alone.
-    snapshot_at: Option<Position>,
     snapshot: Vec<Value>,
     /// This row's item, as the **one-row tile** the source delivered it in. An item that
     /// holds a collection is a level here and stays one all the way to the body, which is
@@ -4695,21 +4632,25 @@ struct DriverRow {
     /// level above it, outermost first. Levels rather than components of the position,
     /// which is what keeps a position a plain value of its own domain.
     outer_row: Option<Path>,
-    item_position: Position,
-    /// The row's absolute domain position, which the body's decision is looked
-    /// up by ([`body_decision_at`]). Ascending across the window, and on the
-    /// induction side not necessarily contiguous: a restricted loop source
-    /// delivers a subset of its extent's positions and the recurrence runs over
-    /// exactly those.
-    position: Position,
+    key: DriverKey,
 }
 
 impl DriverRow {
+    fn attempt(&self) -> &AttemptKey {
+        let DriverKey::Attempt(key) = &self.key else {
+            unreachable!("every transaction driver row carries an attempt key")
+        };
+        key
+    }
+
     /// The path this row stands at in the drive's output: the rows above it, then its
     /// position.
     fn path(&self) -> Vec<Value> {
         let mut path: Vec<Value> = self.outer_row.as_ref().map_or(Vec::new(), |p| p.to_vec());
-        path.push(self.position.value().clone());
+        path.push(match &self.key {
+            DriverKey::Induction(pos) => pos.value().clone(),
+            DriverKey::Attempt(key) => key.value(),
+        });
         path
     }
 }
@@ -4736,11 +4677,11 @@ struct DriverGroup {
 ///
 /// Positions are **absolute and ascending**, each carried on its row: released
 /// rows compact off the front without renumbering the rest, because the body
-/// looks a decision up by domain *value* ([`body_decision_at`]). They need not be
-/// contiguous — a restricted induction source has positions its extent does not.
+/// identifies each induction row by source position and each transaction attempt by step.
+/// A restricted induction source may skip positions.
 struct DriverWindow {
     /// The body-input domain — the loop extent for an induction drive, the
-    /// attempt counter for a transactional one — for the position column.
+    /// attempt key for a transactional one — for the position column.
     domain: Extent,
     /// The enclosing position and parameter a **nested** writer's body takes, and `None` for
     /// a top-level one. See [`body_input_tiling`].
@@ -4750,17 +4691,13 @@ struct DriverWindow {
     /// so an empty window can still render the slot: with no rows there is no slice to
     /// take the shape from.
     item: Tiling,
-    /// For a transaction drive, the extent of its source's positions, which each row carries
-    /// its item's position in ([`F_ITEM_POSITION`]); `None` for an induction drive, whose
-    /// row's position is its item's.
+    /// Only transaction keys include a source position inside the attempt key.
     item_positions: Option<Extent>,
-    /// How many rows have ever been pushed — the transaction driver's next attempt
-    /// position, its attempts being a contiguous `UInt` domain of its own. Held
-    /// across compaction, so a window emptied by a release still knows where it is.
+    /// The next attempt step survives compaction of every row in the window.
     /// The induction driver takes its positions from its source instead and never
     /// reads this.
     attempts: u64,
-    /// The last row and position pushed, for the ascending check. A domain need carry no
+    /// The last induction row and position pushed, for the ascending check. A domain need carry no
     /// successor, so the window records what it has rather than what comes next, and it
     /// records the **row** beside it: a nested store restarts its positions at each
     /// enclosing position, so the check is per row and the window's own contents cannot say
@@ -4824,41 +4761,38 @@ impl DriverWindow {
         }
     }
 
-    /// The next attempt position of a driver whose positions are its own contiguous
-    /// count — the transaction driver's.
-    fn next_attempt(&self) -> Position {
-        Position::new(Value::UInt(self.attempts))
-    }
-
-    /// Append an inner row at absolute position `position`, under `outer_row`.
-    #[allow(clippy::too_many_arguments)]
+    /// Appends a body row under its enclosing path.
     fn push(
         &mut self,
         snapshot: Vec<Value>,
         item: Tile,
         enclosing: Option<Tile>,
         outer_row: Option<Path>,
-        item_position: Position,
-        position: Position,
-        snapshot_at: Option<Position>,
+        key: DriverKey,
     ) {
         debug_assert_eq!(
             snapshot.len(),
             self.read_extents.len(),
             "a body-input row carries one snapshot value per read key"
         );
-        // Positions ascend **within an outer row**: a nested store restarts its positions at
-        // each enclosing position, and the outer row is the level above rather than a
-        // component of the position, so the two runs are independent.
-        debug_assert!(
-            self.highest_pushed
-                .as_ref()
-                .is_none_or(|(r, h)| *r != outer_row || position > *h),
-            "body-input positions ascend within an outer row: pushing {position} at or below \
-             the highest already pushed ({:?})",
-            self.highest_pushed
-        );
-        self.highest_pushed = Some((outer_row.clone(), position.clone()));
+        match &key {
+            DriverKey::Induction(position) => {
+                debug_assert!(
+                    self.highest_pushed
+                        .as_ref()
+                        .is_none_or(|(r, h)| *r != outer_row || position > h),
+                    "induction positions ascend within each enclosing row"
+                );
+                self.highest_pushed = Some((outer_row.clone(), position.clone()));
+            }
+            DriverKey::Attempt(attempt) => {
+                debug_assert_eq!(
+                    attempt.step, self.attempts,
+                    "attempt steps are contiguous across retries"
+                );
+                self.attempts = decision_position(Some(attempt.step));
+            }
+        }
         if self.groups.last().is_none_or(|g| g.outer_row != outer_row) {
             self.groups.push(DriverGroup {
                 outer_row: outer_row.clone(),
@@ -4878,15 +4812,12 @@ impl DriverWindow {
         );
         let group = self.groups.last_mut().expect("a group was just ensured");
         group.inner_rows.push(DriverRow {
-            snapshot_at,
             snapshot,
             item,
             enclosing,
             outer_row,
-            item_position,
-            position,
+            key,
         });
-        self.attempts += 1;
     }
 
     /// Drop the rows a release names: whole rows of a level by `Domain`, and within
@@ -4921,32 +4852,6 @@ impl DriverWindow {
         }
     }
 
-    /// Reclaim the attempt rows covered by a release.
-    fn acknowledge(&mut self, pred: &Predicate) {
-        // A body that fans this input holds a `Memo`, which pulls it several times per round. A
-        // released position must not re-emit, which would duplicate a domain position in that
-        // `Memo`'s append-merge, so the rows the release covers leave the window here.
-        let extent = released_prefix(pred);
-        // Only a window with no rows above its positions acknowledges, so its inner rows are
-        // the one group's.
-        debug_assert!(
-            self.nested.is_none(),
-            "a release is acknowledged by a window with no rows above its positions"
-        );
-        let Some(group) = self.groups.first_mut() else {
-            return;
-        };
-        let drop_through = match extent {
-            ReleasedExtent::Nothing => return,
-            ReleasedExtent::All => group.inner_rows.len(),
-            // Positions ascend, so the released ones are a prefix of the window.
-            ReleasedExtent::Through(ref w) => {
-                group.inner_rows.partition_point(|r| r.position <= *w)
-            }
-        };
-        group.inner_rows.drain(..drop_through);
-    }
-
     /// Every position the drive has emitted, as the prefix through the last one pushed.
     ///
     /// Beneath an enclosing position the positions restart, so the prefix is a path's: every
@@ -4956,6 +4861,12 @@ impl DriverWindow {
     /// `(0,0) (0,1) (1,0)` holds positions `0, 1, 0`, and the keys alone claim position
     /// `1` under enclosing position `1` as well.
     fn emitted_prefix(&self) -> Predicate {
+        if self.item_positions.is_some() {
+            return self
+                .attempts
+                .checked_sub(1)
+                .map_or(Predicate::False, attempt_prefix);
+        }
         let Some((row, position)) = &self.highest_pushed else {
             return Predicate::False;
         };
@@ -5010,7 +4921,7 @@ impl DriverWindow {
         // the column stacks them ([`Predicate::beneath`]).
         let items = column_of_rows(
             self.inner_rows().map(|r| {
-                let path = r.path();
+                let path = std::cell::LazyCell::new(|| r.path());
                 let mut item = r.item.clone();
                 item.map_level_predicates(&mut |depth, pred| pred.beneath(&path, depth));
                 item
@@ -5038,34 +4949,6 @@ impl DriverWindow {
             column.qualify_under_rows(&held_rows);
             column
         });
-        let mut fields = fields;
-        if let Some(extent) = &self.item_positions {
-            fields.insert(
-                SmolStr::new_static(F_ATTEMPT_SNAPSHOT),
-                Tile::from_values(
-                    self.inner_rows()
-                        .map(|row| {
-                            row.snapshot_at
-                                .as_ref()
-                                .expect("a transaction attempt carries its snapshot")
-                                .value()
-                                .clone()
-                        })
-                        .collect(),
-                    &Extent::Base(BaseType::UInt),
-                ),
-            );
-
-            fields.insert(
-                SmolStr::new_static(F_ITEM_POSITION),
-                Tile::from_values(
-                    self.inner_rows()
-                        .map(|r| r.item_position.value().clone())
-                        .collect(),
-                    extent,
-                ),
-            );
-        }
         let slots = Tile::record(fields);
         let codomain = match &self.nested {
             None => slots,
@@ -5090,15 +4973,23 @@ impl DriverWindow {
                 (tuple_field(1), slots),
             ])),
         };
-        let positions: Vec<Value> = self
-            .inner_rows()
-            .map(|r| r.position.value().clone())
-            .collect();
-        let domain = Tile::from_values(positions, &self.domain);
+        let domain = if let Some(items) = &self.item_positions {
+            AttemptKey::columns(self.inner_rows().map(DriverRow::attempt), items)
+        } else {
+            let positions = self
+                .inner_rows()
+                .map(|row| {
+                    let DriverKey::Induction(pos) = &row.key else {
+                        unreachable!("every induction row carries a source position")
+                    };
+                    pos.value().clone()
+                })
+                .collect();
+            Tile::from_values(positions, &self.domain)
+        };
         // A row is final once it is emitted: it was built from one `(item, frontier)` pair,
         // and a retry at a moved frontier is a fresh position. `push` asserts that by
-        // refusing a position at or below the highest already pushed in its row, against a
-        // `highest_pushed` that survives compaction, so the check spans pulls. Reporting the
+        // checking each key against a cursor that survives compaction. Reporting the
         // emitted positions rather than `False` lets a fold over a field's own collection
         // settle per row. Waiting for the whole drive to finish would never end, since the
         // drive waits on the decision that fold feeds.
@@ -5363,7 +5254,6 @@ impl InductionDriver {
                 body,
                 &read_extents,
                 item.clone(),
-                None,
             )),
             store_op,
             // **No [`Memo`] over the source.** This drive's release to it is its progress
@@ -6128,9 +6018,7 @@ impl InductionDriverProducer {
                     item.clone(),
                     enclosing,
                     row,
-                    inner.clone(),
-                    inner,
-                    None,
+                    DriverKey::Induction(inner),
                 );
                 if state.first_position && state.nested.is_none() {
                     for seed in &mut state.seeds {
@@ -6233,13 +6121,13 @@ impl InductionDriverProducer {
 }
 
 /// The transaction body's input, produced from the store read back through the
-/// cycle: `DataFunction(UInt → {_0: snap_{k₀}, …, _{r-1}: snap_{k_{r-1}}, _r:
+/// cycle: `DataFunction((step, item position, tick) → {_0: snap_{k₀}, …, _{r-1}: snap_{k_{r-1}}, _r:
 /// item})` — the [`InductionDriver`]'s sibling, differing only in how the item
 /// advances.
 ///
 /// The store publishes the latest validation outcome for each writer. The driver reads the
 /// outcome for its pending item and snapshot before taking another item or retrying the same
-/// item. The writer releases validated attempt rows through both slots of the driver's fan-out.
+/// item. The writer releases validated attempt rows through its body and any captured base.
 pub struct TransactDriver {
     pub(crate) ordered: bool,
     /// These cells gate the first attempt but supply no snapshot slot.
@@ -6263,15 +6151,88 @@ pub struct TransactDriver {
     read_extents: Vec<Extent>,
     /// The item slot's tiling, taken from the source ([`source_item_tiling`]).
     item: Tiling,
-    /// The extent of the source's positions, which each body-input row carries its item's in
-    /// ([`F_ITEM_POSITION`]).
+    /// The source position forms the second component of an attempt key.
     item_positions: Extent,
 }
 
+/// The step leads the key so a retry and an out-of-order item both advance it.
+fn attempt_domain(items: &Extent) -> Extent {
+    Extent::record(HashMap::from([
+        (tuple_field(0), Extent::Base(BaseType::UInt)),
+        (tuple_field(1), items.clone()),
+        (tuple_field(2), Extent::Base(BaseType::UInt)),
+    ]))
+}
+
+/// The driver assigns one step per attempt. Only the source position has a
+/// program-dependent type. The body sees the same three columns as any tuple.
+struct AttemptKey {
+    step: u64,
+    item: Position,
+    tick: u64,
+}
+
+impl AttemptKey {
+    /// A path predicate takes a complete value, including the two non-ordering fields.
+    fn value(&self) -> Value {
+        Value::Record(HashMap::from([
+            (tuple_field(0), Value::UInt(self.step)),
+            (tuple_field(1), self.item.value().clone()),
+            (tuple_field(2), Value::UInt(self.tick)),
+        ]))
+    }
+
+    fn columns<'a>(keys: impl Iterator<Item = &'a Self>, extent: &Extent) -> Tile {
+        let (mut steps, mut items, mut ticks) = (Vec::new(), Vec::new(), Vec::new());
+        for key in keys {
+            steps.push(key.step);
+            items.push(key.item.value().clone());
+            ticks.push(key.tick);
+        }
+        Tile::tuple(vec![
+            Tile::from_uints(steps),
+            Tile::from_values(items, extent),
+            Tile::from_uints(ticks),
+        ])
+    }
+
+    /// The body preserves the driver's domain. Step alone identifies a row within one writer.
+    fn steps(domain: &Tile) -> &[u64] {
+        let Tile::Record { fields, .. } = domain else {
+            panic!("an attempt domain has three columns")
+        };
+        let Tile::Scalar(ColumnValue::UInts(steps)) = &fields[&tuple_field(0)] else {
+            panic!("attempt steps are unsigned integers")
+        };
+        steps
+    }
+
+    fn at(domain: &Tile, row: usize) -> Self {
+        let Tile::Record { fields, .. } = domain else {
+            panic!("an attempt domain has three columns")
+        };
+        Self {
+            step: Self::steps(domain)[row],
+            item: Position::new(fields[&tuple_field(1)].index_at(row)),
+            tick: fields[&tuple_field(2)].index_at(row).as_uint(),
+        }
+    }
+}
+
+/// Exactly one item and snapshot can occur at a given step. All other combinations
+/// at that step are decided absent, even when source keys arrive out of order.
+fn attempt_prefix(step: u64) -> Predicate {
+    Predicate::record(HashMap::from([
+        (tuple_field(0), Predicate::at_or_below(Value::UInt(step))),
+        (tuple_field(1), Predicate::True),
+        (tuple_field(2), Predicate::True),
+    ]))
+}
+
 impl TransactDriver {
-    /// A driver whose rows each carry their item's source position ([`F_ITEM_POSITION`]).
-    /// Its store input is a recurrence slot of `fan.view(StoreOutput::Decisions(writer))`
-    /// so a rejection wakes the driver even when the clock stands still.
+    /// Each attempt key carries the step, source position and snapshot tick.
+    /// The store input reads `fan.view(StoreOutput::Decisions(writer))` through a recurrence
+    /// slot so a rejection wakes the driver even when the clock stands still.
     /// `write_keys` names the cells the writer can update, excluding its reply taps.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -6305,11 +6266,10 @@ impl TransactDriver {
         let item_positions = item_positions.clone();
         Self {
             base: OperatorBase::new(body_input_tiling(
-                &Extent::Base(BaseType::UInt),
+                &attempt_domain(&item_positions),
                 None,
                 &read_extents,
                 item.clone(),
-                Some(&item_positions),
             )),
             store_op,
             writer,
@@ -6379,10 +6339,9 @@ impl TileOperator for TransactDriver {
                 source_producer: inputs.source_producer,
                 source_news: inputs.source_news,
                 source: DecodedSource::default(),
-                // A transaction driver's body-input domain is its own attempt counter, not
-                // its source's positions: a retried item takes a fresh attempt position.
+                // A retry takes a fresh step at the same source position.
                 window: DriverWindow::new(
-                    Extent::Base(BaseType::UInt),
+                    attempt_domain(&self.item_positions),
                     None,
                     self.read_extents.clone(),
                     self.item.clone(),
@@ -6415,15 +6374,14 @@ struct TransactionDriverState {
     source_news: crate::interpreter::tile_operators::Arrivals,
     /// The source as of its last read, with a position a path of one component.
     source: DecodedSource,
-    /// Attempt rows retained until both the writer and body slots release them.
+    /// Attempt rows retained until their readers release them.
     window: DriverWindow,
     /// The source item and snapshot of the attempt awaiting an outcome.
     pending_attempt: Option<(Position, Position)>,
 }
 
 /// A driver holds at most the pending attempt and one earlier row. A body can defer its
-/// release while a consume is in flight, so the two fan-out slots can release at different
-/// times. The next writer consume repeats the release of the older row through both slots.
+/// release while a consume is in flight. The next consume releases the older row again.
 const MAX_LIVE_ATTEMPTS: usize = 2;
 
 impl TransactDriverProducer {
@@ -6451,12 +6409,12 @@ impl TransactDriverProducer {
                 .window
                 .inner_rows()
                 .zip(state.window.inner_rows().skip(1))
-                .all(|(a, b)| a.item_position == b.item_position),
+                .all(|(a, b)| a.attempt().item == b.attempt().item),
             "the driver's live window spans more than one item: {:?}",
             state
                 .window
                 .inner_rows()
-                .map(|r| r.item_position.clone())
+                .map(|r| &r.attempt().item)
                 .collect::<Vec<_>>(),
         );
         debug_assert!(
@@ -6614,16 +6572,14 @@ impl TransactDriverProducer {
             // An attempt occupies the next contiguous position: a retried item
             // takes a fresh one, which is why a row's source position and its own
             // position are separate here.
-            let attempt = state.window.next_attempt();
-            state.window.push(
-                snap_in,
-                item,
-                None,
-                None,
-                pos.clone(),
-                attempt,
-                Some(frontier.clone()),
-            );
+            let attempt = AttemptKey {
+                step: state.window.attempts,
+                item: pos.clone(),
+                tick: frontier.value().as_uint(),
+            };
+            state
+                .window
+                .push(snap_in, item, None, None, DriverKey::Attempt(attempt));
             state.pending_attempt = Some((pos, frontier));
         }
         self.debug_assert_window_invariants(state);
@@ -6807,14 +6763,14 @@ impl TileProducer for TransactDriverProducer {
 
         // A release reclaims an attempt row. The store's published outcome determines
         // whether its source item can also be released.
-        state.window.acknowledge(&obsolete_guard.whole_keys());
+        state.window.reclaim(&obsolete_guard);
         self.debug_assert_window_invariants(state);
     }
 }
 
 /// The body-input tiling both writers' drivers produce: `domain → {_0…_{r-1}: read, _r:
 /// item}`, where `domain` is the loop's positions for an induction drive and the attempt
-/// counter for a transactional one. A nested drive stands the rows above its positions over
+/// key for a transactional one. A nested drive stands the rows above its positions over
 /// that, one level each, and wraps the slots with the enclosing parameter
 /// ([`wrap_enclosing_tiling`]).
 ///
@@ -6831,20 +6787,8 @@ fn body_input_tiling(
     nested: Option<&NestedBody>,
     read_extents: &[Extent],
     item: Tiling,
-    item_positions: Option<&Extent>,
 ) -> Tiling {
-    let mut fields = body_input_fields(read_extents, item, |_, ext| Tiling::from_extent(ext));
-    if let Some(extent) = item_positions {
-        fields.insert(
-            SmolStr::new_static(F_ATTEMPT_SNAPSHOT),
-            Tiling::cells(Extent::Base(BaseType::UInt)),
-        );
-
-        fields.insert(
-            SmolStr::new_static(F_ITEM_POSITION),
-            Tiling::cells(extent.clone()),
-        );
-    }
+    let fields = body_input_fields(read_extents, item, |_, ext| Tiling::from_extent(ext));
     let slots = Tiling::Record(fields);
     let per_position = Tiling::data_function(
         domain.clone(),
@@ -6935,41 +6879,34 @@ fn body_input_fields<T>(
     fields
 }
 
-/// The source position of the item driver row `pos` was built for, read off its
-/// [`F_ITEM_POSITION`] field.
-fn item_position_at(driver_tile: &Tile, pos: &Position) -> Value {
-    driver_field_at(driver_tile, pos, F_ITEM_POSITION)
-}
-
-fn driver_field_at(driver_tile: &Tile, pos: &Position, field: &str) -> Value {
-    let (row, fields) = driver_row(driver_tile, pos);
-    fields[field].index_at(row)
-}
-
-fn driver_row<'a>(driver_tile: &'a Tile, pos: &Position) -> (usize, &'a HashMap<SmolStr, Tile>) {
+fn driver_row<'a>(
+    driver_tile: &'a Tile,
+    attempt: &AttemptKey,
+) -> (usize, &'a HashMap<SmolStr, Tile>) {
     let Tile::DataFunction {
         domain, codomain, ..
     } = driver_tile
     else {
         panic!("a transaction driver renders a collection of rows, got {driver_tile:?}")
     };
-    let row = (0..domain.len())
-        .find(|&i| &domain.index_at(i) == pos.value())
-        .unwrap_or_else(|| panic!("the attempt {pos} is a row of its driver"));
+    let row = AttemptKey::steps(domain)
+        .iter()
+        .position(|&s| s == attempt.step)
+        .expect("the captured driver retains the decision's attempt step");
+    let captured = AttemptKey::at(domain, row);
+    assert_eq!(
+        captured.tick, attempt.tick,
+        "the captured row and decision read the same snapshot tick"
+    );
+    assert_eq!(
+        captured.item, attempt.item,
+        "the captured row and decision identify the same source item"
+    );
     let Tile::Record { fields, .. } = codomain.as_ref() else {
         panic!("a transaction driver's row is a record of its slots")
     };
     (row, fields)
 }
-
-/// The field of a transaction driver's row holding the source position of its item, beside the
-/// body's slots ([`TransactDriver::new`]). The writer keys its proposals and its taps by it, which
-/// is how a consuming store learns the item a proposal is for. It is not a tuple field, so no
-/// projection of the body's parameter reaches it.
-pub(crate) const F_ITEM_POSITION: &str = "item_position";
-/// The field of a transaction driver's row holding the store frontier the attempt's decision reads
-/// at. The writer copies that tick even if another writer commits while the body runs.
-const F_ATTEMPT_SNAPSHOT: &str = "attempt_snapshot";
 
 /// The `` `fired `` tag of a write's or a tap's `` {`fired{𝑉} | `idle} ``, matched by name
 /// so a variant materialized in any arm order reads the same.
@@ -6977,16 +6914,16 @@ fn is_fired_tag(tag: &crate::ccl::FieldKey) -> bool {
     matches!(tag, crate::ccl::FieldKey::Name(n) if n == crate::ccl::V_FIRED)
 }
 
-/// The newest position present in a body-input tile — the attempt a writer is
-/// currently deciding, superseding any older live one (see the caller). `None`
-/// when the driver has emitted nothing live.
-fn newest_body_position(tile: &Tile) -> Option<Position> {
+/// Finds the newest attempt and the last step it supersedes. A body can reorder
+/// its rows, so the last physical row need not carry the greatest step.
+fn newest_attempt(tile: &Tile) -> Option<(AttemptKey, Option<u64>)> {
     let Tile::DataFunction { domain, .. } = tile else {
         return None;
     };
-    (0..domain.len())
-        .map(|i| Position::new(domain.index_at(i)))
-        .max()
+    let steps = AttemptKey::steps(domain);
+    let (row, step) = steps.iter().enumerate().max_by_key(|(_, s)| *s)?;
+    let older = steps.iter().copied().filter(|s| s < step).max();
+    Some((AttemptKey::at(domain, row), older))
 }
 
 /// Release a store's changelog at or below `through` on this consumer's slot of the store.
@@ -7021,6 +6958,7 @@ fn last_position_below(
 }
 
 /// Every position of a collection tile's domain. Empty for any other tile.
+#[cfg(test)]
 fn domain_positions(tile: &Tile) -> Vec<Position> {
     let Tile::DataFunction { domain, .. } = tile else {
         return Vec::new();
@@ -7076,7 +7014,7 @@ fn decided_paths(tile: &Tile) -> Vec<(Path, usize)> {
     out
 }
 
-/// Extract a writer body's *decision* at position `pos` of its input.
+/// Reads the transaction body's decision for attempt `step`.
 ///
 /// The body returns a **decision record** `{writes: {𝑘: …}, __to_<defer>*}`
 /// ([`crate::ccl::ccl_utils::writer_decision`]), each write and each tap holding
@@ -7088,10 +7026,10 @@ fn decided_paths(tile: &Tile) -> Vec<(Path, usize)> {
 /// it is `` `idle ``. A carry key's entry is the written value, and a tap's is its whole
 /// `` `fired `` value, which the store holds tag and all: the IR reads a tap through
 /// ``variant_project(`fired)``, so the stream's restriction to fired positions happens there, on
-/// a value whose type says what it is. `None` where the body has not decided `pos`.
+/// a value whose type says what it is. `None` where the body has not decided `step`.
 fn body_decision_at(
     tile: &Tile,
-    pos: &Position,
+    step: u64,
     write_keys: &[Value],
     tap_fields: &[SmolStr],
 ) -> Option<(Vec<Option<Value>>, Option<Value>)> {
@@ -7102,7 +7040,7 @@ fn body_decision_at(
     let Tile::DataFunction { domain: keys, .. } = &tile else {
         unreachable!("keeping whole decisions leaves a collection a collection")
     };
-    let row = (0..keys.len()).find(|&i| &keys.index_at(i) == pos.value())?;
+    let row = AttemptKey::steps(keys).iter().position(|&s| s == step)?;
     let Value::Record(decision) = decisions.index_at(row) else {
         return None;
     };
@@ -7129,7 +7067,7 @@ fn whole_decisions(body_tile: &Tile) -> Option<(Tile, Tile)> {
         Tile::Record { .. } | Tile::Union(_) => {
             let mut tile = body_tile.clone();
             let positions = CurryLevel::new(tile.innermost_depth()?);
-            let complete = tile.completion_at(positions);
+            let complete = tile.complete_paths_at(positions);
             let paths = tile.paths_at(positions);
             let whole: Vec<bool> = paths
                 .iter()
@@ -7214,27 +7152,14 @@ fn decision_writes(
     Some(writes)
 }
 
-/// A complete transaction writer over a multi-key [`CommitOperator`], fused into
-/// one operator (body application and proposal construction)
-/// so it has a *single* consumer — the `CommitProducer` — and emits a
-/// **stable, append-only** proposal stream (positions never shift), exactly like
-/// the hand-written `TokenWriter`. Fusing is load-bearing: a writer split across
-/// fanned operators desyncs, because the `FanOut` compacts released positions
-/// per-slot and the proposal positions would re-index out from under the
-/// `CommitProducer`'s cursor.
-///
-/// Each consume: take the newest live position from the [`TransactDriver`] — which built
-/// that row from `(item, frontier)`, one row per pair — pull the body for its decision,
-/// and append the proposal `{snap: frontier, writes: {key ↦ new}, pos: item}`.
-/// Validation releases the driver row. The published commit outcome advances the driver to
-/// the next item. A rejection makes the driver emit a new attempt at the current frontier.
+/// A writer appends a proposal for each complete body decision. The decision key identifies
+/// the original item and snapshot even if another writer commits while the body evaluates.
+/// Validation releases the attempt. The published outcome advances the driver to the next
+/// item or makes it retry the same item at a newer tick.
 pub struct TransactWriter {
     base: OperatorBase,
     body_op: std::sync::Arc<dyn TileOperator>,
-    /// The writer’s own slot of the [`TransactDriver`]. The writer pulls it to identify the
-    /// current attempt and holds the row until validation. A body that fans its input through
-    /// a `Memo` can release the row as soon as it consumes it.
-    driver_op: std::sync::Arc<dyn TileOperator>,
+    captured: Option<std::sync::Arc<dyn TileOperator>>,
     /// Runtime keys the body writes, aligned with the decision's `writes` tuple
     /// followed by the `tap_fields` taps (`write_keys[j]` ↦ the `j`-th committed
     /// value). A reply (`resps << e`) rides the writer body as a `__to_<defer>`
@@ -7243,7 +7168,7 @@ pub struct TransactWriter {
     /// the transaction.
     write_keys: Vec<Value>,
     /// Decision-record field names of the reply taps, in `write_keys` tail order.
-    /// Each fired reply uses the item position the proposal already carries in [`F_POS`].
+    /// Each fired reply uses the item position of its attempt.
     tap_fields: Vec<SmolStr>,
     /// The extent of the transaction source's positions, which each proposal carries its
     /// item's in.
@@ -7256,7 +7181,7 @@ impl TransactWriter {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         body_op: std::sync::Arc<dyn TileOperator>,
-        driver_op: std::sync::Arc<dyn TileOperator>,
+        captured: Option<std::sync::Arc<dyn TileOperator>>,
         write_keys: Vec<Value>,
         tap_fields: Vec<SmolStr>,
         key_extent: Extent,
@@ -7270,7 +7195,7 @@ impl TransactWriter {
                 &item_positions,
             )),
             body_op,
-            driver_op,
+            captured,
             write_keys,
             tap_fields,
             item_positions,
@@ -7345,7 +7270,9 @@ impl TileOperator for TransactWriter {
 
     fn visit_inputs(&self, visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {
         visit(value("body_op", &*self.body_op));
-        visit(value("driver_op", &*self.driver_op));
+        if let Some(base) = &self.captured {
+            visit(value("captured", &**base));
+        }
     }
     fn subscribe(
         self: std::sync::Arc<Self>,
@@ -7357,23 +7284,10 @@ impl TileOperator for TransactWriter {
         let body_tiling = self.body_op.tiling().clone();
         let (entry, body_entry) =
             crate::interpreter::dispatcher::Entry::unplaced(body_tiling.clone());
-        let body_consumer = shared_consumer(Box::new(entry));
-        let body_producer = self.body_op.clone().subscribe(
-            body_tiling.universal_guard(),
-            forwarding_consumer_keeping_keys(&body_consumer),
-            cx,
-        );
-        // Forward the driver's notification to this writer's consumer: the driver
-        // owns the transaction source, so a request arriving on a live source
-        // reaches this writer, and through it the commit cycle, along this edge.
-        let driver_producer = self.driver_op.clone().subscribe(
-            self.driver_op.tiling().universal_guard(),
-            crate::interpreter::notifications::through_values(
-                CurryLevel::new(1),
-                forwarding_consumer_keeping_keys(&body_consumer),
-            ),
-            cx,
-        );
+        let body_producer =
+            self.body_op
+                .clone()
+                .subscribe(body_tiling.universal_guard(), Box::new(entry), cx);
         crate::interpreter::tile_operators::share_breaker(TransactWriterProducer {
             base: ProducerBase::new(
                 TransactWriterProducer::alloc_id(),
@@ -7389,10 +7303,12 @@ impl TileOperator for TransactWriter {
             entry_access_extent: self.entry_access_extent.clone(),
             state: std::sync::Mutex::new(TransactionWriterState {
                 body_producer,
-                driver_producer,
-                last_decided_pos: None,
-                driver_terminal: false,
-                validated_base: 0,
+                captured: self.captured.as_ref().map(|base| {
+                    base.clone()
+                        .subscribe(base.tiling().universal_guard(), Box::new(|| {}), cx)
+                }),
+                last_decided_step: None,
+                complete: Predicate::False,
                 emitted: Vec::new(),
             }),
         })
@@ -7404,15 +7320,10 @@ impl TileOperator for TransactWriter {
 /// The store checks the snapshot tick and any observed map entries. The source position
 /// identifies the item in the published outcome. The driver position names the row to release.
 struct InFlightProposal {
-    /// The store frontier at which the driver captured the read slots.
-    snapshot: Position,
+    attempt: AttemptKey,
     /// Whole-cell replacements and fired taps.
     writes: HashMap<Value, Value>,
     entry_accesses: Option<Value>,
-    /// The [`TransactDriver`] position this proposal was decided from.
-    attempt: Position,
-    /// The source position of the attempt's item, as the driver's row states it.
-    item: Position,
 }
 
 struct TransactWriterProducer {
@@ -7429,70 +7340,25 @@ struct TransactWriterProducer {
 }
 struct TransactionWriterState {
     body_producer: Box<dyn TileProducer>,
-    /// The driver slot this writer acks on (see [`TransactWriter::driver_op`]).
-    driver_producer: Box<dyn TileProducer>,
-    /// The driver position whose decision this writer has already acted on, so a
-    /// re-pull re-reads a *not-ready* decision without re-deciding a settled one.
-    last_decided_pos: Option<Position>,
-    /// Whether the driver has closed — every transaction attempted and acked over
-    /// a source that can deliver no more. The writer owns no source; this is its
-    /// completeness signal.
-    driver_terminal: bool,
-    /// Absolute proposal-stream position of `emitted[0]` — the number of leading
-    /// proposals the consumer has validated and released, which `release_impl`
-    /// has compacted away. The proposal stream is an **offset window**: its
-    /// positions are absolute and consumer-indexed (`CommitProducer` reads them
-    /// by value), so the released prefix is dropped without renumbering the live
-    /// suffix. Bounds the writer's retained state on a long-lived store.
-    validated_base: u64,
-    /// Proposals not yet released — append-only within the live window. The
-    /// entry at vector index `i` is absolute position `validated_base + i`.
+    captured: Option<Box<dyn TileProducer>>,
+    /// The last step that produced a proposal. A pending decision can still be read again.
+    last_decided_step: Option<u64>,
+    /// Attempt keys whose proposals are decided, including keys without a row.
+    complete: Predicate,
     emitted: Vec<InFlightProposal>,
 }
 
 impl TransactWriterProducer {
     fn render(&self, state: &TransactionWriterState) -> Tile {
-        let n = state.emitted.len();
         let writes: Vec<Value> = state
             .emitted
             .iter()
             .map(|p| map_to_value(&p.writes))
             .collect();
-        // Terminal only when the driver has closed — every transaction attempted
-        // and acked, over a source that can deliver no more — *and* no proposal
-        // is still in flight. The driver owns the source, so its closing is the
-        // completeness signal; a live-source writer stays non-terminal when
-        // momentarily drained, so the store (and any reply tap read off it) is
-        // not prematurely declared complete.
-        let terminal = state.driver_terminal && state.emitted.is_empty();
-        let mut fields = HashMap::from([
-            (
-                SmolStr::from(F_SNAP),
-                Tile::from_values(
-                    state
-                        .emitted
-                        .iter()
-                        .map(|p| p.snapshot.value().clone())
-                        .collect(),
-                    &Extent::Base(BaseType::UInt),
-                ),
-            ),
-            (
-                F_WRITES.runtime_key(),
-                Tile::Scalar(ColumnValue::Variants(writes)),
-            ),
-            (
-                SmolStr::from(F_POS),
-                Tile::from_values(
-                    state
-                        .emitted
-                        .iter()
-                        .map(|p| p.item.value().clone())
-                        .collect(),
-                    &self.item_positions,
-                ),
-            ),
-        ]);
+        let mut fields = HashMap::from([(
+            F_WRITES.runtime_key(),
+            Tile::Scalar(ColumnValue::Variants(writes)),
+        )]);
         if let Some(extent) = &self.entry_access_extent {
             fields.insert(
                 F_ENTRY_ACCESSES.runtime_key(),
@@ -7511,28 +7377,22 @@ impl TransactWriterProducer {
             );
         }
         Tile::data_function(
-            // Absolute positions: the live window is `[validated_base, …)`; the
-            // released prefix has been compacted away. Positions never renumber.
-            Tile::from_uints(
-                (state.validated_base..state.validated_base + uint_of_row(n)).collect(),
+            AttemptKey::columns(
+                state.emitted.iter().map(|p| &p.attempt),
+                &self.item_positions,
             ),
             Box::new(Tile::record(fields)),
-            if terminal {
-                Predicate::True
-            } else {
-                Predicate::False
-            },
+            state.complete.clone(),
             BitSet::new(),
         )
     }
 
-    /// Release validated attempt rows through both slots of the driver's fan-out.
-    fn release_attempts_through(&self, state: &mut TransactionWriterState, pos: &Position) {
-        let guard = TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(
-            pos.value().clone(),
-        )));
-        state.driver_producer.release(guard.clone());
-        state.body_producer.release(guard);
+    fn release_attempts_through(&self, state: &mut TransactionWriterState, step: u64) {
+        let guard = TileGuard::Function(FunctionGuard::Domain(attempt_prefix(step)));
+        state.body_producer.release(guard.clone());
+        if let Some(base) = &mut state.captured {
+            base.release(guard);
+        }
     }
 
     /// The proposal carries fired tap values and the original item position.
@@ -7571,12 +7431,12 @@ impl TransactWriterProducer {
             state
                 .emitted
                 .windows(2)
-                .all(|w| w[0].attempt < w[1].attempt),
+                .all(|w| w[0].attempt.step < w[1].attempt.step),
             "the live proposal window is out of attempt order: {:?}",
             state
                 .emitted
                 .iter()
-                .map(|p| p.attempt.clone())
+                .map(|p| p.attempt.step)
                 .collect::<Vec<_>>()
         );
     }
@@ -7619,56 +7479,19 @@ impl Breaker for TransactWriterProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        // The decisions for every live attempt. Which one to act on is settled
-        // below, off the driver: the driver emits a row once per `(item, frontier)`,
-        // so a position appearing here is a distinct attempt, and re-pulling at an
-        // unchanged pair adds none.
         let body_tile = state
             .body_producer
             .get(state.body_producer.tiling().universal_guard());
-        // The attempt to decide is the newest live position on this writer's own
-        // driver slot — the row the driver emitted for `(current, frontier)` this
-        // pull, or the one still in flight from an earlier one. Reading it here
-        // rather than counting positions independently keeps the writer and the
-        // driver from inventing two numberings that could drift.
-        let driver_tile = state
-            .driver_producer
-            .get(state.driver_producer.tiling().universal_guard());
-        state.driver_terminal = driver_tile.is_terminal();
-        let newest = newest_body_position(&driver_tile);
-        // The body can run while another writer commits. Its proposal must retain the
-        // frontier captured by this attempt, never the frontier at proposal consumption.
-        let snapshot = newest.as_ref().map(|position| {
-            Position::new(driver_field_at(&driver_tile, position, F_ATTEMPT_SNAPSHOT))
-        });
-        // A newer attempt makes earlier driver rows reclaimable even if a body slot still
-        // holds them.
-        debug_assert!(
-            newest
-                .as_ref()
-                .is_none_or(|n| state.last_decided_pos.as_ref().is_none_or(|d| n >= d)),
-            "the driver's newest position {newest:?} went backwards past the decided watermark {:?}",
-            state.last_decided_pos
-        );
-        // Release older rows through both slots of the driver's fan-out.
-        if let Some(pos) = &newest
-            && let Some(through) = last_position_below(domain_positions(&driver_tile), pos)
-        {
-            let superseded = TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(
-                through.value().clone(),
-            )));
-            state.driver_producer.release(superseded.clone());
-            state.body_producer.release(superseded);
+        let mut complete = body_tile.level_statement();
+        let newest = newest_attempt(&body_tile);
+        if let Some((_, Some(through))) = &newest {
+            self.release_attempts_through(state, *through);
         }
-        // Decide a position once. A *new* newest position is a fresh attempt (a
-        // new item, or a retry of this one at a moved frontier); an unchanged one
-        // is either already decided — the driver suppresses re-emitting at an
-        // unchanged `(item, frontier)` — or a not-ready decision to re-read.
-        if let Some(pos) = newest
-            && Some(&pos) != state.last_decided_pos.as_ref()
-            && let Some(frontier) = snapshot
+        // A pending decision can be read again. A retry gets a fresh step.
+        if let Some((attempt, _)) = newest
+            && Some(attempt.step) != state.last_decided_step
         {
-            let item = Position::new(item_position_at(&driver_tile, &pos));
+            let step = attempt.step;
             // Every decision proposes, a deny and a grant that writes nothing included: a
             // transaction takes a tick whatever it writes, so the engine, and not this
             // writer's pull timing, places the snapshot it read
@@ -7676,17 +7499,17 @@ impl Breaker for TransactWriterProducer {
             // releases this attempt row. The outcome tells the driver whether to move past the
             // item or retry it at the current frontier.
             let writes =
-                match body_decision_at(&body_tile, &pos, &self.write_keys, &self.tap_fields) {
+                match body_decision_at(&body_tile, step, &self.write_keys, &self.tap_fields) {
                     Some((writes, accesses)) => Some((self.proposal_writes(writes), accesses)),
                     None => {
-                        // No decision at `pos`. If the body is **terminal**, the
+                        // No decision at `step`. If the body is **terminal**, the
                         // decision-body shape is genuinely unsupported (e.g. a reply
                         // tap fed a list-/function-valued expression) — retrying would
                         // re-read the same `None`, so fail loudly.
                         if body_tile.is_terminal() {
                             panic!(
                                 "commit operator: decision body produced no scalar/record \
-                             decision at position {pos} — unsupported decision-body tile shape"
+                             decision at step {step} — unsupported decision-body tile shape"
                             );
                         }
                         // An open body can still publish a decision at this position. For
@@ -7699,7 +7522,12 @@ impl Breaker for TransactWriterProducer {
             if let Some((mut writes, entry_accesses)) = writes {
                 let entry_accesses = entry_accesses.map(|plan| {
                     let plan = EntryAccesses::from_value(plan);
-                    let (row, fields) = driver_row(&driver_tile, &pos);
+                    let base = state
+                        .captured
+                        .as_mut()
+                        .expect("an entry plan retains its map snapshot");
+                    let driver_tile = base.get(base.tiling().universal_guard());
+                    let (row, fields) = driver_row(&driver_tile, &attempt);
                     let decision = plan.project(&mut writes, |key| {
                         let (index, _) = &self.entry_slots[key];
                         materialized_row(fields[&tuple_field(*index)].select_rows(&[row]))
@@ -7711,25 +7539,48 @@ impl Breaker for TransactWriterProducer {
                     state.emitted.is_empty(),
                     "a new attempt follows the release of its previous proposal"
                 );
-                state.last_decided_pos = Some(pos.clone());
+                state.last_decided_step = Some(step);
                 // The writer holds the attempt row until validation releases its proposal.
                 state.emitted.push(InFlightProposal {
-                    snapshot: frontier,
                     writes,
                     entry_accesses,
-                    attempt: pos,
-                    item,
+                    attempt,
                 });
+            } else {
+                // A visible key can still lack a decision. Only this attempt stays open.
+                complete = complete.minus(&Predicate::point(attempt.value()));
             }
         }
         self.debug_assert_position_invariant(state);
-        if state.driver_terminal && state.emitted.is_empty() {
+        // A held decision can complete without an explicit statement. Releasing
+        // the proposal can remove the only row that proved its completion.
+        for proposal in &state.emitted {
+            let key = proposal.attempt.value();
+            if !complete.contains(&key) {
+                complete = complete.union(&Predicate::point(key));
+            }
+        }
+        if !complete.subsumes(&state.complete) {
+            complete = complete.union(&state.complete);
+        }
+        debug_assert!(
+            state
+                .emitted
+                .iter()
+                .all(|p| complete.contains(&p.attempt.value())),
+            "each proposal is covered by its body's completion: {complete:?}"
+        );
+        // A body can close through several disjoint statements. No single
+        // arm needs to be universal when their union covers every attempt.
+        state.complete = complete;
+        if state.emitted.is_empty() && state.complete.subsumes(&Predicate::True) {
+            state.complete = Predicate::True;
             state
                 .body_producer
                 .release(state.body_producer.tiling().universal_guard());
-            state
-                .driver_producer
-                .release(state.driver_producer.tiling().universal_guard());
+            if let Some(base) = &mut state.captured {
+                base.release(base.tiling().universal_guard());
+            }
         }
     }
 }
@@ -7744,13 +7595,7 @@ impl BreakingProducer for TransactWriterProducer {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.driver_terminal && state.emitted.is_empty() {
-            return self.tiling().universal_guard();
-        }
-        // Each validation moves one position from the window into the released prefix.
-        // Rejection consumes the proposal position even though the item will retry.
-        let end = state.validated_base + uint_of_row(state.emitted.len());
-        TileGuard::Function(FunctionGuard::Domain(Predicate::below(Value::UInt(end))))
+        TileGuard::Function(FunctionGuard::Domain(state.complete.clone()))
     }
 }
 
@@ -7761,7 +7606,9 @@ impl TransactWriterProducer {
         visit: &mut dyn FnMut(&str, &dyn TileProducer),
     ) {
         visit("body", &*state.body_producer);
-        visit("driver", &*state.driver_producer);
+        if let Some(base) = &state.captured {
+            visit("captured", &**base);
+        }
     }
 }
 
@@ -7827,32 +7674,15 @@ impl TileProducer for TransactWriterProducer {
         // The window holds rows, so it acts on the rows the release names whole. What the
         // release names of a row's values is withheld from the output (`get_impl`).
         let pred = &obsolete_guard.whole_keys();
-        // The entry at vector index `i` is absolute position `validated_base + i`
-        // (positions are stable; the consumer releases by that absolute value).
-        let last_attempt = state
+        let drop = state
             .emitted
             .iter()
-            .enumerate()
-            .filter(|(i, _)| pred.contains(&Value::UInt(state.validated_base + uint_of_row(*i))))
-            .map(|(_, p)| p.attempt.clone())
-            .max();
-        if let Some(pos) = last_attempt {
-            self.release_attempts_through(state, &pos);
-        }
-        // Drop the released leading prefix and advance the window base. Releases
-        // are prefixes (`at_or_below(step)`, accumulated across validations), so the
-        // released positions form a run from `validated_base` up. Dropping frees
-        // the proposal records (their write maps) without renumbering the
-        // live suffix — `CommitProducer` reads remaining positions by value.
-        let mut drop = 0;
-        while drop < state.emitted.len()
-            && pred.contains(&Value::UInt(state.validated_base + uint_of_row(drop)))
-        {
-            drop += 1;
-        }
+            .take_while(|p| pred.contains(&p.attempt.value()))
+            .count();
         if drop > 0 {
+            let step = state.emitted[drop - 1].attempt.step;
+            self.release_attempts_through(state, step);
             state.emitted.drain(0..drop);
-            state.validated_base += uint_of_row(drop);
         }
     }
 }
@@ -8341,6 +8171,21 @@ mod tests {
 
     fn int(n: i64) -> Value {
         Value::int(n)
+    }
+
+    fn attempt_key(step: u64, item: &Position, tick: &Position) -> Position {
+        Position::new(
+            AttemptKey {
+                step,
+                item: item.clone(),
+                tick: tick.value().as_uint(),
+            }
+            .value(),
+        )
+    }
+
+    fn newest_body_position(tile: &Tile) -> Option<Position> {
+        newest_attempt(tile).map(|(key, _)| Position::new(key.value()))
     }
 
     /// A position of a store's domain, which every engine here runs on a `UInt`
@@ -9382,11 +9227,10 @@ mod tests {
 
     impl AddIfBody {
         fn new(input: Arc<dyn TileOperator>, threshold: i64, key: &str) -> Self {
-            // The decision record, one column of records.
-            let tiling = Tiling::data_function(
-                Extent::Base(BaseType::UInt),
-                Tiling::cells(decision_extent(key)),
-            );
+            let Tiling::DataFunction { domain, .. } = input.tiling() else {
+                panic!("a body reads a collection")
+            };
+            let tiling = Tiling::data_function(domain.clone(), Tiling::cells(decision_extent(key)));
             Self {
                 input,
                 tiling,
@@ -10935,17 +10779,21 @@ mod tests {
         let step = 3;
         let item = pos(4);
         let proposal = Tile::data_function(
-            Tile::from_uints(vec![step]),
-            Box::new(Tile::record(HashMap::from([
-                (F_SNAP.into(), Tile::from_uints(vec![0])),
-                (
-                    F_WRITES.runtime_key(),
-                    Tile::Scalar(ColumnValue::Variants(vec![map_to_value(&balances(&[(
-                        "n", 1,
-                    )]))])),
-                ),
-                (F_POS.into(), Tile::from_uints(vec![4])),
-            ]))),
+            AttemptKey::columns(
+                [&AttemptKey {
+                    step,
+                    item: item.clone(),
+                    tick: 0,
+                }]
+                .into_iter(),
+                &uint,
+            ),
+            Box::new(Tile::record(HashMap::from([(
+                F_WRITES.runtime_key(),
+                Tile::Scalar(ColumnValue::Variants(vec![map_to_value(&balances(&[(
+                    "n", 1,
+                )]))])),
+            )]))),
             Predicate::True,
             BitSet::new(),
         );
@@ -10974,10 +10822,92 @@ mod tests {
         );
         assert_eq!(
             *released.read().unwrap(),
-            vec![TileGuard::Function(FunctionGuard::Domain(
-                Predicate::at_or_below(Value::UInt(step)),
-            ))]
+            vec![TileGuard::Function(FunctionGuard::Domain(attempt_prefix(
+                step
+            ),))]
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "the captured row and decision read the same snapshot tick")]
+    fn a_captured_map_cannot_come_from_a_different_tick_at_the_same_step() {
+        let key = AttemptKey {
+            step: 4,
+            item: pos(9),
+            tick: 11,
+        };
+        let domain = AttemptKey::columns(std::iter::once(&key), &Extent::Base(BaseType::UInt));
+        let captured = Tile::data_function(
+            domain,
+            Box::new(Tile::record(HashMap::from([(
+                tuple_field(0),
+                Tile::from_uints(vec![1]),
+            )]))),
+            Predicate::True,
+            BitSet::new(),
+        );
+        driver_row(&captured, &AttemptKey { tick: 12, ..key });
+    }
+
+    #[test]
+    fn attempt_columns_preserve_composite_items_when_the_body_reorders_rows() {
+        let uint = Extent::Base(BaseType::UInt);
+        let items = Extent::record(HashMap::from([
+            (tuple_field(0), uint.clone()),
+            (tuple_field(1), uint),
+        ]));
+        let item = Position::new(Value::Record(HashMap::from([
+            (tuple_field(0), Value::UInt(900)),
+            (tuple_field(1), Value::UInt(3)),
+        ])));
+        let keys = [
+            AttemptKey {
+                step: 7,
+                item: item.clone(),
+                tick: 23,
+            },
+            AttemptKey {
+                step: 4,
+                item: item.clone(),
+                tick: 11,
+            },
+        ];
+        let domain = AttemptKey::columns(keys.iter(), &items);
+        let expected = Tile::from_values(
+            keys.iter().map(AttemptKey::value).collect(),
+            &attempt_domain(&items),
+        );
+        assert_eq!(
+            domain, expected,
+            "typed columns preserve the body's tuple domain"
+        );
+        let body = Tile::data_function(
+            domain,
+            Box::new(Tile::from_uints(vec![1, 2])),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let (latest, older) = newest_attempt(&body).unwrap();
+        assert_eq!(latest.step, 7);
+        assert_eq!(latest.item, item);
+        assert_eq!(latest.tick, 23);
+        assert_eq!(older, Some(4), "only the older live step is superseded");
+    }
+
+    #[test]
+    fn attempt_release_follows_steps_across_sparse_items_and_retries() {
+        let first = attempt_key(0, &pos(900), &pos(7));
+        let retry = attempt_key(1, &pos(900), &pos(12));
+        let next = attempt_key(2, &pos(3), &pos(13));
+        assert!(
+            first < retry && retry < next,
+            "attempt order follows the step"
+        );
+        let release = TileGuard::Function(FunctionGuard::Domain(attempt_prefix(1)));
+        for key in [&first, &retry] {
+            assert!(release.covers_path(std::slice::from_ref(key.value())));
+        }
+        assert!(!release.covers_path(std::slice::from_ref(next.value())));
     }
 
     /// A resumed drive skips the source prefix whose decisions committed before the reload
@@ -11012,7 +10942,10 @@ mod tests {
             breaker.consume_in_pipeline(InputId::ONLY, whole);
         });
         let rows = producer.read_in_pipeline(guard);
-        assert_eq!(item_position_at(&rows, &pos(0)), Value::UInt(1));
+        assert_eq!(
+            newest_body_position(&rows),
+            Some(attempt_key(0, &pos(1), &pos(0)))
+        );
     }
 
     /// Six writers each draw 1 from a pool of 100, each reading and writing the one key `pool`.
@@ -11049,6 +10982,20 @@ mod tests {
         let mut ctx = GlobalContext::default();
         let sink = ctx.register_test_sink("out");
         let mut program = compile_program(&mut ctx, &LoadedProgram::test(source)).unwrap();
+        use crate::interpreter::operator_graph::GraphNode;
+        let mut writers = 0;
+        for node in program.operator_graph.nodes() {
+            if let GraphNode::Operator {
+                kind: "TransactWriter",
+                inputs,
+                ..
+            } = node
+            {
+                writers += 1;
+                assert_eq!(inputs.len(), 1, "a whole-value writer reads only its body");
+            }
+        }
+        assert_eq!(writers, 6, "each transaction site has a writer");
         crate::interpreter::dispatcher::run_program_with_workers(&mut program, 1, workers)
             .expect("contending writers dispatch");
         let Ok(Value::Function(bindings)) = sink.value() else {
@@ -11142,7 +11089,14 @@ mod tests {
         };
         let mut reader = subscribe();
         let attempt = advance_drive(&mut reader);
-        let (row, fields) = driver_row(&attempt, &pos(0));
+        let (row, fields) = driver_row(
+            &attempt,
+            &AttemptKey {
+                step: 0,
+                item: pos(0),
+                tick: 0,
+            },
+        );
         assert_eq!(
             materialized_row(fields[&tuple_field(0)].select_rows(&[row])),
             seed.in_key_order()
@@ -11327,7 +11281,7 @@ mod tests {
                 *snapshot.write().unwrap() = early;
                 assert_eq!(
                     newest_body_position(&advance_drive(&mut driver)),
-                    Some(pos(retry - 1)),
+                    Some(attempt_key(retry - 1, &pos(0), &pos(retry - 1))),
                     "rejection requires a newer visible snapshot before retry"
                 );
                 let mut wrong = engine.render_full_store_tile(&tiling);
@@ -11335,7 +11289,7 @@ mod tests {
                 *snapshot.write().unwrap() = wrong;
                 assert_eq!(
                     newest_body_position(&advance_drive(&mut driver)),
-                    Some(pos(retry - 1)),
+                    Some(attempt_key(retry - 1, &pos(0), &pos(retry - 1))),
                     "only the pending proposal step can acknowledge this item"
                 );
                 assert!(matches!(
@@ -11360,30 +11314,33 @@ mod tests {
                 }
                 assert_eq!(
                     newest_body_position(&advance_drive(&mut driver)),
-                    Some(pos(retry - 1)),
+                    Some(attempt_key(retry - 1, &pos(0), &pos(retry - 1))),
                     "the read has no verdict for the current attempt"
                 );
                 if retry > 1 {
                     set_test_outcome(&mut published, retry - 1, retry - 1, false);
                     *snapshot.write().unwrap() = published;
                 }
-                driver.release(TileGuard::Function(FunctionGuard::Domain(
-                    Predicate::at_or_below(Value::UInt(retry - 1)),
-                )));
+                driver.release(TileGuard::Function(FunctionGuard::Domain(attempt_prefix(
+                    retry - 1,
+                ))));
             }
             let rows = advance_drive(&mut driver);
             let Tile::DataFunction { domain, .. } = &rows else {
                 panic!("attempt rows")
             };
             assert_eq!(domain.len(), 1, "retry {retry}: {rows:?}");
-            assert_eq!(newest_body_position(&rows), Some(pos(retry)));
+            assert_eq!(
+                newest_body_position(&rows),
+                Some(attempt_key(retry, &pos(0), &pos(retry)))
+            );
         }
         let mut published = engine.render_full_store_tile(&tiling);
         set_test_outcome(&mut published, 8, 8, true);
         *snapshot.write().unwrap() = published;
-        driver.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::at_or_below(Value::UInt(8)),
-        )));
+        driver.release(TileGuard::Function(FunctionGuard::Domain(attempt_prefix(
+            8,
+        ))));
         let rows = advance_drive(&mut driver);
         assert!(
             rows.is_terminal(),
@@ -11418,25 +11375,28 @@ mod tests {
         assert_eq!(*engine.watermark(), pos(3), "rejection consumes no tick");
     }
 
-    /// Run `at` on the drive that `writer` reads through its driver slot.
+    /// Run `at` on the drive that `writer` reads through its body.
     fn drive_under_writer(
         writer: &mut Box<dyn TileProducer>,
         at: &mut dyn FnMut(&dyn TileProducer),
     ) {
         writer.visit_chain_inputs(&mut |_, breaker| {
             breaker.visit_chain_inputs(&mut |name, slot| {
-                if name == "driver" {
+                assert_eq!(
+                    name, "body",
+                    "a whole-value writer subscribes only to its body"
+                );
+                if slot.shared_breaker().is_some() {
+                    at(slot);
+                } else {
                     slot.visit_chain_inputs(&mut |_, drive| at(drive));
                 }
             });
         });
     }
 
-    /// A writer that supersedes an attempt releases it on its body as well as on its driver slot.
-    /// The drive reclaims a row once both slots of its fan release it, and the body here reads
-    /// the drive's slot directly, so the release on the body keeps an item retried at every
-    /// frontier within [`MAX_LIVE_ATTEMPTS`] rows. The body is the slot itself, which never
-    /// decides, so each commit that moves the store's frontier makes the drive retry the item.
+    /// The body forwards the attempt rows without deciding them. Superseding a row
+    /// releases it through the body, even if the same item keeps retrying.
     #[test]
     fn a_superseded_attempt_is_released_on_the_writers_body() {
         use crate::interpreter::tile_operators::test_helpers::NotifyingOp;
@@ -11455,10 +11415,9 @@ mod tests {
             value_extent(),
             None,
         ));
-        let fan = Arc::new(FanOut::new(driver));
         let writer = Arc::new(TransactWriter::new(
-            fan.slot(),
-            fan.slot(),
+            driver,
+            None,
             vec![acct("pool")],
             Vec::new(),
             Extent::Base(BaseType::Unit),
@@ -11490,11 +11449,22 @@ mod tests {
             drive_under_writer(&mut writer, &mut |drive| {
                 newest = newest_body_position(&advance_drive_in_place(drive));
             });
-            assert_eq!(newest, Some(pos(retry)), "the drive retries the item");
+            assert_eq!(
+                newest,
+                Some(attempt_key(retry, &pos(0), &pos(retry))),
+                "the drive retries the item"
+            );
             writer.visit_chain_inputs(&mut |_, breaker| {
                 let breaker = breaker.as_breaking().expect("the writer is a breaker");
                 let whole = breaker.input_tiling(InputId::ONLY).universal_guard();
                 breaker.consume_in_pipeline(InputId::ONLY, whole);
+                assert!(
+                    !breaker
+                        .complete()
+                        .whole_keys()
+                        .contains(attempt_key(retry, &pos(0), &pos(retry)).value()),
+                    "a visible attempt without a decision cannot complete its proposal"
+                );
             });
             let mut live = Vec::new();
             drive_under_writer(&mut writer, &mut |drive| {
@@ -11505,15 +11475,62 @@ mod tests {
             });
             assert_eq!(
                 live,
-                vec![pos(retry)],
+                vec![attempt_key(retry, &pos(0), &pos(retry))],
                 "retry {retry}: the writer's supersession leaves only the newest attempt live"
             );
         }
     }
 
-    /// Validation releases the attempt on the writer's driver and body slots. The driver
-    /// reclaims the attempt row after both slots release it and finishes when it reads the
-    /// committed outcome. The body slot in this test forwards the release directly.
+    #[test]
+    fn a_held_decision_completes_its_proposal_without_an_explicit_statement() {
+        use crate::interpreter::tile_operators::test_helpers::NotifyingOp;
+        let uint = Extent::Base(BaseType::UInt);
+        let attempt = AttemptKey {
+            step: 0,
+            item: pos(3),
+            tick: 0,
+        };
+        let decision = decision_extent("pool");
+        let body = Tiling::data_function(attempt_domain(&uint), Tiling::cells(decision.clone()));
+        let row = Tile::data_function(
+            AttemptKey::columns([&attempt].into_iter(), &uint),
+            Box::new(Tile::from_values(
+                vec![decision_value("pool", Some(int(9)))],
+                &decision,
+            )),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let (source, _, snapshot, _) = NotifyingOp::scripted(row, body.clone());
+        let op = Arc::new(TransactWriter::new(
+            Arc::new(source),
+            None,
+            vec![acct("pool")],
+            Vec::new(),
+            Extent::Base(BaseType::Unit),
+            value_extent(),
+            uint,
+        ));
+        let writer = op.clone().subscribe(
+            op.tiling().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+        let breaker = writer.shared_breaker().unwrap().clone();
+        let pull = || breaker.consume_in_pipeline(InputId::ONLY, body.universal_guard());
+        pull();
+        let complete = breaker.complete().whole_keys();
+        assert!(complete.contains(&attempt.value()));
+        assert!(!complete.is_true());
+        writer.release(TileGuard::Function(FunctionGuard::Domain(attempt_prefix(
+            0,
+        ))));
+        *snapshot.write().unwrap() = body.empty_tile();
+        pull();
+        assert!(breaker.complete().whole_keys().contains(&attempt.value()));
+    }
+
+    /// The body alone propagates the release of a validated attempt to the driver.
     #[test]
     fn a_commit_ack_reaches_the_drive_through_the_writers_body() {
         use crate::interpreter::tile_operators::test_helpers::NotifyingOp;
@@ -11532,10 +11549,9 @@ mod tests {
             value_extent(),
             None,
         ));
-        let fan = Arc::new(FanOut::new(driver));
         let writer = Arc::new(TransactWriter::new(
-            Arc::new(AddIfBody::new(fan.slot(), i64::MIN, "pool")),
-            fan.slot(),
+            Arc::new(AddIfBody::new(driver, i64::MIN, "pool")),
+            None,
             vec![acct("pool")],
             Vec::new(),
             Extent::Base(BaseType::Unit),
@@ -11584,21 +11600,16 @@ mod tests {
         let proposals = writer.read_in_pipeline(writer.tiling().universal_guard());
         assert_eq!(
             domain_positions(&proposals),
-            vec![pos(0)],
-            "the body decides the attempt: {proposals:?}"
-        );
-        assert_eq!(
-            driver_field_at(&proposals, &pos(0), F_SNAP),
-            Value::UInt(1),
-            "the proposal carries the driver's original snapshot"
+            vec![attempt_key(0, &pos(0), &pos(1))],
+            "the proposal carries the original step, item and snapshot"
         );
         let mut published = published;
         set_test_outcome(&mut published, 0, 1, true);
         *snapshot.write().unwrap() = published;
         let proposed = writer_breaker.complete();
-        writer.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::at_or_below(Value::UInt(0)),
-        )));
+        writer.release(TileGuard::Function(FunctionGuard::Domain(attempt_prefix(
+            0,
+        ))));
         assert_eq!(
             writer_breaker.complete(),
             proposed,
