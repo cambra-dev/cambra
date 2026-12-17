@@ -19,7 +19,7 @@
 //!   The writer reports the timestamp the driver observed as its proposal's snapshot.
 //!
 //! Both the **engine** and the **operator** are multi-key. The store is
-//! `Position ⇀ {key: value}`, held in the engine as one changelog per key; the in-engine
+//! `Position ⇀ {key: value}`, held in commit order for transactions. The in-engine
 //! read is `read_as_of(t, key)` (the key's latest change at or below `t`), and the
 //! whole-store render is
 //! [`CommitEngine::render_full_store_tile`]. Disjoint write sets never conflict;
@@ -43,6 +43,8 @@
 use crate::interpreter::tile_operators::test_helpers::ConsumeInPipeline as _;
 use bit_set::BitSet;
 mod change;
+mod commit_log;
+use commit_log::CommitLog;
 mod replies;
 use crate::interpreter::types::Change;
 pub(crate) use replies::{TransactionReplies, WriterProgress};
@@ -470,9 +472,16 @@ pub struct CommitEngine {
     /// Each fold starts from this value. An induction row keeps its initializer.
     /// A transaction cell advances through the ticks all readers have released.
     base: HashMap<Value, CellValue>,
-    /// Only transaction stores validate proposals. A reclaimed write still invalidates
-    /// a whole-cell read at an earlier snapshot, even if the value has changed back.
-    base_writes: Option<Box<BaseWrites>>,
+    history: History,
+}
+
+enum History {
+    Transaction(Box<CommitLog>),
+    Induction(InductionHistory),
+}
+
+#[derive(Default)]
+struct InductionHistory {
     changes: HashMap<Value, BTreeMap<Position, Change>>,
     /// The decided frontier: every position `≤ decided` is decided. `None` before
     /// anything is decided.
@@ -489,7 +498,7 @@ pub struct CommitEngine {
     /// all, so the engine records what it was driven at rather than leaving a reader
     /// to reconstruct it.
     ///
-    /// Reclaimed with the changelog by [`gc_released_prefix`](Self::gc_released_prefix).
+    /// Reclaimed with the changelog by [`gc_released_prefix`](CommitEngine::gc_released_prefix).
     /// The watermark is `decided`, which a reclaim leaves alone, so trimming this loses no
     /// bound.
     decided_positions: Vec<Position>,
@@ -500,12 +509,58 @@ impl CommitEngine {
     /// positions it decided.
     pub fn held_values(&self) -> usize {
         self.base.len()
-            + self.changes.values().map(BTreeMap::len).sum::<usize>()
-            + self.decided_positions.len()
+            + match &self.history {
+                History::Transaction(log) => {
+                    log.commits.len() + log.commits.iter().map(Vec::len).sum::<usize>()
+                }
+                History::Induction(h) => {
+                    h.decided_positions.len() + h.changes.values().map(BTreeMap::len).sum::<usize>()
+                }
+            }
     }
 
+    fn changed_keys(&self) -> impl Iterator<Item = &Value> {
+        let (dense, sparse) = match &self.history {
+            History::Transaction(log) => (Some(log.latest.keys()), None),
+            History::Induction(h) => (None, Some(h.changes.keys())),
+        };
+        dense
+            .into_iter()
+            .flatten()
+            .chain(sparse.into_iter().flatten())
+    }
+    fn transactions(&self) -> &CommitLog {
+        let History::Transaction(log) = &self.history else {
+            panic!("only transactions use the commit clock")
+        };
+        log
+    }
+    fn induction(&self) -> &InductionHistory {
+        let History::Induction(h) = &self.history else {
+            panic!("only induction stores have sparse positions")
+        };
+        h
+    }
+    fn positions(&self) -> impl DoubleEndedIterator<Item = Position> + '_ {
+        let (dense, sparse) = match &self.history {
+            History::Transaction(log) => (Some(log.positions()), None),
+            History::Induction(h) => (None, Some(h.decided_positions.iter().cloned())),
+        };
+        dense
+            .into_iter()
+            .flatten()
+            .chain(sparse.into_iter().flatten())
+    }
+    #[cfg(test)]
+    fn records<'a>(&'a self, key: &'a Value) -> BTreeMap<Position, &'a Change> {
+        self.transactions()
+            .iter(key)
+            .map(|(t, c)| (Position::new(Value::UInt(t)), c))
+            .collect()
+    }
     fn install_seed(&mut self, key: Value, value: Value) {
         let cell = CellValue::transaction(value);
+
         let prior = self.base.insert(key, cell);
         assert!(
             prior.is_none(),
@@ -524,10 +579,7 @@ impl CommitEngine {
                 .into_iter()
                 .map(|(k, v)| (k, CellValue::transaction(v)))
                 .collect(),
-            base_writes: Some(Box::default()),
-            changes: HashMap::new(),
-            decided: Some(commit_clock_start()),
-            decided_positions: vec![commit_clock_start()],
+            history: History::Transaction(Box::new(CommitLog::new())),
         }
     }
 
@@ -542,7 +594,10 @@ impl CommitEngine {
     /// over.
     pub fn seeded_at(resumed_after: Option<Position>, init: HashMap<Value, Value>) -> Self {
         Self {
-            decided: resumed_after,
+            history: History::Induction(InductionHistory {
+                decided: resumed_after,
+                ..Default::default()
+            }),
             base: init
                 .into_iter()
                 .map(|(k, v)| (k, CellValue::Whole(v)))
@@ -550,8 +605,6 @@ impl CommitEngine {
             // The predecessor's positions are decided but this store holds no record of
             // them, so they are not its domain: a reader is offered what this store ran,
             // and the positions it inherited are ones its consumers have already taken.
-            decided_positions: Vec::new(),
-            ..Self::unopened()
         }
     }
 
@@ -563,10 +616,7 @@ impl CommitEngine {
     pub fn unopened() -> Self {
         Self {
             base: HashMap::new(),
-            base_writes: None,
-            changes: HashMap::new(),
-            decided: None,
-            decided_positions: Vec::new(),
+            history: History::Induction(InductionHistory::default()),
         }
     }
 
@@ -574,16 +624,14 @@ impl CommitEngine {
     /// before anything is decided (an induction engine before its first
     /// [`step`](Self::step); a transactional engine is decided at tick `0` from
     /// the start).
-    pub fn decided_watermark(&self) -> Option<&Position> {
-        self.decided.as_ref()
+    pub fn decided_watermark(&self) -> Option<Position> {
+        match &self.history {
+            History::Transaction(log) => Some(log.watermark()),
+            History::Induction(h) => h.decided.clone(),
+        }
     }
-
-    /// The watermark frontier of a **transactional** engine, which is decided from
-    /// the start. Panics on an induction engine that has not stepped.
-    fn watermark(&self) -> &Position {
-        self.decided
-            .as_ref()
-            .expect("a transactional engine is decided at its clock's first tick from the start")
+    fn watermark(&self) -> Position {
+        self.transactions().watermark()
     }
 
     /// Position-driven induction step (the sequential, no-conflict dual of
@@ -596,13 +644,17 @@ impl CommitEngine {
     /// right decided region. There is no conflict/retry: a single writer visits each
     /// position once in order.
     pub fn step(&mut self, position: Position, writes: Option<HashMap<Value, Value>>) {
+        let History::Induction(h) = &mut self.history else {
+            panic!("only induction stores step at explicit positions")
+        };
         debug_assert!(
-            self.decided.as_ref().is_none_or(|w| position > *w),
+            h.decided.as_ref().is_none_or(|w| position > *w),
             "induction positions advance strictly monotonically (got {position}, watermark {:?})",
-            self.decided
+            h.decided
         );
-        self.decided = Some(position.clone());
-        self.decided_positions.push(position.clone());
+        h.decided = Some(position.clone());
+        h.decided_positions.push(position.clone());
+
         if let Some(w) = writes {
             debug_assert!(
                 !w.is_empty(),
@@ -620,45 +672,59 @@ impl CommitEngine {
 
     /// Land `writes` at `position`, one entry in each key's changelog.
     fn write_at(&mut self, position: &Position, writes: impl IntoIterator<Item = (Value, Change)>) {
-        for (key, value) in writes {
-            self.changes
-                .entry(key)
-                .or_default()
-                .insert(position.clone(), value);
+        match &mut self.history {
+            History::Induction(h) => {
+                for (key, value) in writes {
+                    h.changes
+                        .entry(key)
+                        .or_default()
+                        .insert(position.clone(), value);
+                }
+            }
+            History::Transaction(log) => {
+                let mut it = writes.into_iter();
+                let mut row = Vec::new();
+                if let Some(first) = it.next() {
+                    row.reserve_exact(1 + it.size_hint().0);
+                    row.push(first);
+                    row.extend(it);
+                }
+                log.append(position, row);
+            }
         }
     }
 
     /// The position `key` was last written at, or `None` where it stands at its seed.
     fn latest_write(&self, key: &Value) -> Option<&Position> {
-        self.changes
-            .get(key)
-            .and_then(|log| log.last_key_value())
-            .map(|(position, _)| position)
-            .or_else(|| self.base_writes.as_ref()?.ticks.get(key))
+        let log = self.transactions();
+        log.latest(key).or_else(|| log.base_writes.ticks.get(key))
     }
 
     /// The invariants no type holds: the domain ascends, it lies within the frontier, and
     /// no change lands above the frontier.
     fn debug_check(&self) {
+        let History::Induction(h) = &self.history else {
+            return;
+        };
         debug_assert!(
-            self.decided_positions.windows(2).all(|w| w[0] < w[1]),
+            h.decided_positions.windows(2).all(|w| w[0] < w[1]),
             "a store's decided positions ascend: {:?}",
-            self.decided_positions
+            h.decided_positions
         );
         debug_assert!(
-            self.decided_positions
+            h.decided_positions
                 .last()
-                .is_none_or(|last| self.decided.as_ref().is_some_and(|w| last <= w)),
+                .is_none_or(|last| h.decided.as_ref().is_some_and(|w| last <= w)),
             "a store's decided positions lie within its frontier {:?}: {:?}",
-            self.decided,
-            self.decided_positions
+            h.decided,
+            h.decided_positions
         );
         debug_assert!(
-            self.changes.values().all(|log| log
+            h.changes.values().all(|log| log
                 .last_key_value()
-                .is_none_or(|(p, _)| self.decided.as_ref().is_some_and(|w| p <= w))),
+                .is_none_or(|(p, _)| h.decided.as_ref().is_some_and(|w| p <= w))),
             "no change lands above a store's frontier {:?}",
-            self.decided
+            h.decided
         );
         // A change is made at a position the store decided. A reclaim drops positions from
         // the domain but keeps, per key, the latest change at or before the earliest live
@@ -666,30 +732,28 @@ impl CommitEngine {
         // the domain, and nothing else outside it.
         #[cfg(debug_assertions)]
         {
-            let stray: Vec<(&Value, Vec<&Position>)> = self
+            let stray: Vec<(&Value, Vec<&Position>)> = h
                 .changes
                 .iter()
                 .map(|(key, log)| {
                     let outside: Vec<&Position> = log
                         .keys()
-                        .filter(|p| self.decided_positions.binary_search(p).is_err())
+                        .filter(|p| h.decided_positions.binary_search(p).is_err())
                         .collect();
                     (key, outside)
                 })
                 .filter(|(_, outside)| {
                     outside.len() > 1
-                        || outside.iter().any(|p| {
-                            self.decided_positions
-                                .first()
-                                .is_some_and(|first| *p > first)
-                        })
+                        || outside
+                            .iter()
+                            .any(|p| h.decided_positions.first().is_some_and(|first| *p > first))
                 })
                 .collect();
             debug_assert!(
                 stray.is_empty(),
                 "a store's changes lie at its decided positions, bar one carry source per key \
                  below them: {stray:?} outside {:?}",
-                self.decided_positions
+                h.decided_positions
             );
         }
     }
@@ -735,7 +799,7 @@ impl CommitEngine {
         entries: Option<EntryBindings>,
     ) -> CommitOutcome {
         debug_assert!(
-            p.snapshot <= *self.watermark(),
+            p.snapshot <= self.watermark(),
             "a writer reads an available snapshot"
         );
         debug_assert!(
@@ -755,13 +819,11 @@ impl CommitEngine {
                 return CommitOutcome::Stale;
             };
             for (entry, expected) in observed {
-                let latest = Change::lookup(
-                    self.changes
-                        .get(key)
-                        .into_iter()
-                        .flat_map(|log| log.values().rev()),
-                    self.base.get(key).and_then(|cell| cell.binding(entry)),
+                let latest = self.transactions().lookup(
+                    self,
+                    key,
                     entry,
+                    self.watermark().value().as_uint(),
                 );
                 if expected != &latest {
                     return CommitOutcome::Stale;
@@ -771,9 +833,8 @@ impl CommitEngine {
         let writes = p.writes;
         // Allocate-on-validate on a dense clock: the watermark is the last allocated
         // tick, so the next one follows it.
-        let c = next_commit_tick(self.watermark());
-        self.decided = Some(c.clone());
-        self.decided_positions.push(c.clone());
+        let c = next_commit_tick(&self.watermark());
+
         self.write_at(&c, writes);
         self.debug_check();
         CommitOutcome::Committed { ts: c }
@@ -784,20 +845,26 @@ impl CommitEngine {
     /// there is none — or `None` if `t` is beyond the watermark or `key` has
     /// neither a write at or below `t` nor a seed.
     pub fn read_as_of(&self, t: &Position, key: &Value) -> Option<Value> {
-        if self.decided.as_ref().is_none_or(|w| t > w) {
+        if self.decided_watermark().as_ref().is_none_or(|w| t > w) {
             return None;
         }
-        let changes = self.changes.get(key).into_iter().flat_map(|log| {
-            log.range(..=t)
-                .rev()
-                .map(|(_, change)| Cow::Borrowed(change))
-        });
-        let value = Change::fold(changes, || self.base.get(key).map(CellValue::value))?;
-        Some(if self.base_writes.is_some() {
-            ordered_map(value)
-        } else {
-            value
-        })
+        let seed = || self.base.get(key).map(CellValue::value);
+        match &self.history {
+            History::Transaction(log) => Change::fold(
+                log.through(key, t.value().as_uint())
+                    .rev()
+                    .map(|(_, edit)| Cow::Borrowed(edit)),
+                seed,
+            )
+            .map(ordered_map),
+            History::Induction(h) => Change::fold(
+                h.changes
+                    .get(key)
+                    .into_iter()
+                    .flat_map(|log| log.range(..=t).rev().map(|(_, edit)| Cow::Borrowed(edit))),
+                seed,
+            ),
+        }
     }
 
     /// Reclaims a prefix released by every reader. Transaction stores fold the prefix
@@ -806,103 +873,51 @@ impl CommitEngine {
     pub fn gc_released_prefix(&mut self, through: &Position) {
         #[cfg(debug_assertions)]
         let (keys, live) = (
-            self.changes
-                .keys()
+            self.changed_keys()
                 .chain(self.base.keys())
                 .cloned()
                 .collect::<Vec<_>>(),
-            self.decided_positions
-                .iter()
-                .filter(|p| *p > through)
-                .chain(self.decided.iter())
-                .cloned()
+            self.positions()
+                .filter(|p| p > through)
+                .chain(self.decided_watermark())
                 .collect::<Vec<_>>(),
         );
         #[cfg(debug_assertions)]
         let before = self.folds_at(&keys, &live);
-        // Read before the domain is trimmed: whether a key's carry source is reachable is
-        // asked against the earliest position still live.
-        let earliest_live = self
-            .decided_positions
-            .iter()
-            .find(|p| *p > through)
-            .cloned();
-        // The released positions leave the domain. The watermark is `decided`, which a
-        // release leaves alone: it says a position will not be read at again, not that the
-        // store never ran it.
-        self.decided_positions.retain(|p| p > through);
-        for (key, log) in &mut self.changes {
-            if let Some(base_writes) = &mut self.base_writes {
-                let mut prefix = log.range(..=through).rev().peekable();
-                let Some((tick, _)) = prefix.peek() else {
-                    continue;
-                };
-                base_writes.ticks.insert(key.clone(), (*tick).clone());
-                let mut cell = self.base.remove(key);
-                for (_, change) in log.range(..=through) {
-                    match change {
-                        Change::Entries(edits) => {
-                            let Some(CellValue::Map(map)) = &mut cell else {
-                                panic!("an entry edit has a map base")
-                            };
-                            for (input, edit) in edits {
-                                let old = map.remove(input);
-                                if !matches!(edit, Change::Remove) {
-                                    map.insert(
-                                        input.clone(),
-                                        edit.clone()
-                                            .apply(old)
-                                            .expect("a committed edit applies to its binding"),
-                                    );
-                                }
-                            }
+
+        match &mut self.history {
+            History::Transaction(log) => log.batch(through, &mut self.base),
+            History::Induction(h) => {
+                h.decided_positions.retain(|p| p > through);
+                let earliest_live = h.decided_positions.first().cloned();
+                for (key, log) in &mut h.changes {
+                    let reachable = match log.range((Excluded(through), Unbounded)).next() {
+                        Some((next, Change::Replace(_))) => {
+                            earliest_live.as_ref().is_some_and(|live| live < next)
                         }
-                        Change::Replace(value) => {
-                            let next = CellValue::transaction(value.clone());
-                            cell = Some(next);
-                        }
-                        other => {
-                            let old = cell.take().map(|c| c.value());
-                            cell = Some(CellValue::Whole(
-                                other
-                                    .clone()
-                                    .apply(old)
-                                    .expect("a committed field edit applies to its base"),
-                            ));
-                        }
+                        _ => true,
+                    };
+                    let carry_source = reachable
+                        .then(|| {
+                            let mut prefix = log.range(..=through).rev().peekable();
+                            let position = prefix.peek()?.0.clone();
+                            let value = Change::fold(
+                                prefix.map(|(_, change)| Cow::Borrowed(change)),
+                                || self.base.get(key).map(CellValue::materialize),
+                            )
+                            .expect("a committed change has a value");
+                            Some((position, Change::Replace(value)))
+                        })
+                        .flatten();
+
+                    log.retain(|p, _| p > through);
+                    if let Some((p, v)) = carry_source {
+                        log.insert(p, v);
                     }
                 }
-                self.base.insert(
-                    key.clone(),
-                    cell.expect("a committed prefix supplies a value"),
-                );
-                log.retain(|p, _| p > through);
-                continue;
-            }
-            let reachable = match log.range((Excluded(through), Unbounded)).next() {
-                Some((next, Change::Replace(_))) => {
-                    earliest_live.as_ref().is_some_and(|live| live < next)
-                }
-                _ => true,
-            };
-            let carry_source = reachable
-                .then(|| {
-                    let mut prefix = log.range(..=through).rev().peekable();
-                    let position = prefix.peek()?.0.clone();
-                    let value =
-                        Change::fold(prefix.map(|(_, change)| Cow::Borrowed(change)), || {
-                            self.base.get(key).map(CellValue::materialize)
-                        })
-                        .expect("a committed change has a value");
-                    Some((position, Change::Replace(value)))
-                })
-                .flatten();
-            log.retain(|p, _| p > through);
-            if let Some((p, v)) = carry_source {
-                log.insert(p, v);
+                h.changes.retain(|_, log| !log.is_empty());
             }
         }
-        self.changes.retain(|_, log| !log.is_empty());
         self.debug_check();
         #[cfg(debug_assertions)]
         debug_assert!(
@@ -1119,7 +1134,7 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
     debug_assert!(
         engines
             .iter()
-            .flat_map(|(_, e)| e.changes.keys().chain(e.base.keys()))
+            .flat_map(|(_, e)| e.changed_keys().chain(e.base.keys()))
             .all(|key| { store_key_name(key).is_some_and(|name| logs.contains_key(&name)) }),
         "a write or seed names a key outside the store's declared key space, so \
          rendering would drop it: declared {:?}",
@@ -1153,7 +1168,20 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
             let mut written: Vec<Value> = Vec::new();
             for (_, engine) in engines {
                 starts.push(positions.len());
-                for (pos, v) in engine.changes.get(&runtime).into_iter().flatten() {
+                if let History::Transaction(log) = &engine.history {
+                    for (t, v) in log.iter(&runtime) {
+                        positions.push(Value::UInt(t));
+                        written.push(v.to_tile(&value_extent));
+                    }
+                    continue;
+                }
+                for (pos, v) in engine
+                    .induction()
+                    .changes
+                    .get(&runtime)
+                    .into_iter()
+                    .flatten()
+                {
                     positions.push(pos.value().clone());
                     written.push(v.to_tile(&value_extent));
                 }
@@ -1189,27 +1217,27 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
         .collect();
     let decided: Vec<Vec<Position>> = engines
         .iter()
-        .map(|(_, engine)| engine.decided_positions.clone())
+        .map(|(_, engine)| engine.positions().collect())
         .collect();
     Tile::Store {
         state: Box::new(Tile::record(state)),
         seed: Box::new(Tile::record(seed_fields)),
-        base_tick: engines
-            .first()
-            .and_then(|(_, e)| e.base_writes.as_ref())
-            .map(|writes| {
-                writes
+        base_tick: engines.first().and_then(|(_, e)| match &e.history {
+            History::Transaction(log) => Some(
+                log.base_writes
                     .ticks
                     .values()
                     .max()
                     .cloned()
-                    .unwrap_or_else(commit_clock_start)
-            }),
+                    .unwrap_or_else(commit_clock_start),
+            ),
+            _ => None,
+        }),
         decided: Box::new(decided_positions_tile(&decided, &domain, decided_through)),
         frontier: Box::new(store_frontier_rows(
             engines
                 .iter()
-                .map(|(_, engine)| engine.decided.as_ref().map(|w| w.value().clone())),
+                .map(|(_, engine)| engine.decided_watermark().map(|w| w.value().clone())),
             &domain,
             match terminal {
                 true => Predicate::True,
@@ -1685,7 +1713,7 @@ impl Engines {
             // position covered beyond it is not a prefix to reclaim through. The decided
             // positions ascend, so the walk is in order.
             let mut through: Option<Position> = None;
-            for decided in &engine.decided_positions {
+            for decided in &engine.induction().decided_positions {
                 let last = at.len() - 1;
                 at[last] = decided.value().clone();
                 if !obsolete_guard.covers_path(&at) {
@@ -1981,7 +2009,7 @@ fn rendered_value(tile: &Tile, value: Value) -> Value {
 /// `key`'s value as of position `t`, folding its changelog through `t` over the seed.
 /// `None` if `tile` is not a store or the key has no value at that position. The
 /// tile-level analog of [`CommitEngine::read_as_of`] (which folds the engine's
-/// `BTreeMap`); this folds the rendered changelog a consumer holds.
+/// history). This folds the rendered changelog a consumer holds.
 pub fn store_value_at(tile: &Tile, t: &Position, key: &Value) -> Option<Value> {
     let (written, values) = changelog(tile, key)?;
     let changes = (0..written.len())
@@ -2885,13 +2913,12 @@ impl TileProducer for CommitProducer {
             ),
         };
         let engine = &mut state.engine;
-        if let Some(through) = engine
-            .decided_positions
-            .iter()
+        let through = engine
+            .transactions()
+            .positions()
             .take_while(|tick| pred.contains(tick.value()))
-            .last()
-            .cloned()
-        {
+            .last();
+        if let Some(through) = through {
             engine.gc_released_prefix(&through);
         }
     }
@@ -3075,7 +3102,7 @@ impl CommitProducer {
                 debug_assert!(
                     state
                         .engine
-                        .decided
+                        .decided_watermark()
                         .as_ref()
                         .is_some_and(|frontier| &ready.proposal.snapshot <= frontier),
                     "a dispatched proposal reads a published snapshot, never a future frontier"
@@ -3732,7 +3759,7 @@ impl InductionStoreProducer {
                 .engines
                 .get(&row)
                 .and_then(CommitEngine::decided_watermark)
-                .is_some_and(|d| inner <= *d)
+                .is_some_and(|d| inner <= d)
             {
                 continue;
             }
@@ -3777,7 +3804,7 @@ impl InductionStoreProducer {
             let engine = self.open_at(state, &row, &seed);
             engine.step(inner.clone(), write_set);
             debug_assert_eq!(
-                engine.decided_watermark(),
+                engine.decided_watermark().as_ref(),
                 Some(&inner),
                 "a step at position {inner} advances the row's watermark to it"
             );
@@ -8496,7 +8523,7 @@ mod tests {
             ],
         );
         engine.gc_released_prefix(&pos(1));
-        assert!(!engine.changes[&key].contains_key(&pos(1)));
+        assert!(!engine.records(&key).contains_key(&pos(1)));
         assert_eq!(
             engine.base[&key].materialize(),
             int_map(&[(0, 10), (1, 20), (2, 30)])
@@ -8514,7 +8541,7 @@ mod tests {
         });
         patch(&mut engine, 3, 2, &[(3, 40), (2, 50)]);
         engine.gc_released_prefix(&pos(2));
-        assert_eq!(engine.changes[&key].len(), 2);
+        assert_eq!(engine.records(&key).len(), 2);
         let tile = engine.render_full_store_tile(&tiling);
         assert_eq!(
             store_delta_at(&tile, &pos(4), &key),
@@ -8600,7 +8627,7 @@ mod tests {
             |engine: &mut CommitEngine, value: Value, mut writes: HashMap<Value, Value>| {
                 writes.insert(map.clone(), value);
                 let result = engine.attempt(Proposal {
-                    snapshot: engine.watermark().clone(),
+                    snapshot: engine.watermark(),
                     reads: HashMap::new(),
                     writes,
                 });
@@ -8657,7 +8684,7 @@ mod tests {
         overwrite(&mut engine, int_map(latest), other_writes);
         engine.gc_released_prefix(&pos(1));
         assert!(
-            !engine.changes[&map].contains_key(&pos(1)),
+            !engine.records(&map).contains_key(&pos(1)),
             "the proposed snapshot has been reclaimed"
         );
         let outcome = engine.attempt_static(
@@ -8670,7 +8697,7 @@ mod tests {
         );
         if stale {
             assert_eq!(outcome, CommitOutcome::Stale);
-            assert_eq!(*engine.watermark(), pos(2), "a rejection consumes no tick");
+            assert_eq!(engine.watermark(), pos(2), "a rejection consumes no tick");
             assert_eq!(engine.read_as_of(&pos(2), &map), Some(int_map(latest)));
         } else {
             assert_eq!(outcome, CommitOutcome::Committed { ts: pos(3) });
@@ -8703,7 +8730,7 @@ mod tests {
             ));
         }
         assert_eq!(
-            engine.read_as_of(engine.watermark(), &key),
+            engine.read_as_of(&engine.watermark(), &key),
             Some(int_map(&[(0, 10), (1, 10), (2, 20)]))
         );
     }
@@ -8790,7 +8817,7 @@ mod tests {
             .get(std::slice::from_ref(&row))
             .expect("the row is open once a position of it is reached");
         assert_eq!(
-            engine.decided_watermark(),
+            engine.decided_watermark().as_ref(),
             None,
             "an induction row is undecided until it steps"
         );
@@ -8974,7 +9001,7 @@ mod tests {
         e.step(pos(3), Some(balances(&[("acc", 7)]))); // i=4 → x_3 = 3 + 4
 
         assert_eq!(
-            e.decided_watermark(),
+            e.decided_watermark().as_ref(),
             Some(&pos(3)),
             "frontier reaches the final position, not the latest write"
         );
@@ -10020,7 +10047,7 @@ mod tests {
             }),
             CommitOutcome::Stale
         );
-        assert_eq!(e.decided_watermark(), Some(&pos(1)));
+        assert_eq!(e.decided_watermark().as_ref(), Some(&pos(1)));
         assert_eq!(e.read_as_of(&pos(1), &acct("alice")), Some(int(70)));
     }
 
@@ -10037,7 +10064,7 @@ mod tests {
             }),
             CommitOutcome::Committed { ts: pos(1) }
         );
-        assert_eq!(e.decided_watermark(), Some(&pos(1)));
+        assert_eq!(e.decided_watermark().as_ref(), Some(&pos(1)));
         assert_eq!(e.read_as_of(&pos(1), &acct("alice")), Some(int(100)));
     }
 
@@ -10062,7 +10089,7 @@ mod tests {
             }),
             CommitOutcome::Stale
         );
-        assert_eq!(e.decided_watermark(), Some(&pos(1)));
+        assert_eq!(e.decided_watermark().as_ref(), Some(&pos(1)));
     }
 
     /// Two writers touch *disjoint* keys from the same snapshot: both commit, no
@@ -10127,10 +10154,7 @@ mod tests {
         let mut e = CommitEngine::new(balances(&[("n", 0)]));
         // Three sequential writes — ticks 1, 2, 3 all write `n`.
         for i in 1..=3i64 {
-            let snap = e
-                .decided_watermark()
-                .cloned()
-                .expect("a commit engine is decided");
+            let snap = e.decided_watermark().expect("a commit engine is decided");
             assert_eq!(
                 e.attempt(Proposal {
                     snapshot: snap.clone(),
@@ -10144,7 +10168,7 @@ mod tests {
         e.gc_released_prefix(&pos(2));
         assert_eq!(e.read_as_of(&pos(3), &acct("n")), Some(int(3)));
         assert_eq!(e.base[&acct("n")].materialize(), int(2));
-        assert_eq!(e.changes[&acct("n")].len(), 1);
+        assert_eq!(e.records(&acct("n")).len(), 1);
         // Re-running with the same prefix is a no-op (idempotent).
         e.gc_released_prefix(&pos(2));
         assert_eq!(e.read_as_of(&pos(3), &acct("n")), Some(int(3)));
@@ -10208,10 +10232,7 @@ mod tests {
     fn repeated_writes_to_one_key_are_dense() {
         let mut e = CommitEngine::new(balances(&[("n", 0)]));
         for i in 1..=4 {
-            let snap = e
-                .decided_watermark()
-                .cloned()
-                .expect("a commit engine is decided");
+            let snap = e.decided_watermark().expect("a commit engine is decided");
             let Value::Int(prev) = e.read_as_of(&snap, &acct("n")).unwrap() else {
                 unreachable!()
             };
@@ -10225,7 +10246,7 @@ mod tests {
                 CommitOutcome::Committed { ts: pos(i) }
             );
         }
-        assert_eq!(e.decided_watermark(), Some(&pos(4)));
+        assert_eq!(e.decided_watermark().as_ref(), Some(&pos(4)));
         assert_eq!(e.read_as_of(&pos(4), &acct("n")), Some(int(4)));
     }
 
@@ -10306,7 +10327,7 @@ mod tests {
                         let reads: HashMap<Value, Value> = t
                             .reads
                             .iter()
-                            .map(|&k| (key(k), engine.read_as_of(snap, &key(k)).unwrap()))
+                            .map(|&k| (key(k), engine.read_as_of(&snap, &key(k)).unwrap()))
                             .collect();
                         let sum: i64 = t.reads.iter().map(|&k| read_int(&reads, k)).sum();
                         let writes: HashMap<Value, Value> = t
@@ -10355,7 +10376,7 @@ mod tests {
             let wm = engine.watermark();
             for i in 0..KEYS as usize {
                 assert_eq!(
-                    engine.read_as_of(wm, &key(i)),
+                    engine.read_as_of(&wm, &key(i)),
                     Some(serial[&key(i)].clone()),
                     "seed {seed}, key {i}: engine state diverged from the serial replay"
                 );
@@ -11013,7 +11034,7 @@ mod tests {
         let before = {
             let mut state = producer.state.lock().unwrap();
             state.writer_producers[0] = Box::new(writer);
-            state.engine.watermark().clone()
+            state.engine.watermark()
         };
         let proposals = proposal_input_tiling(1).universal_guard();
         producer.validate_ready(&proposals);
@@ -11560,7 +11581,7 @@ mod tests {
             CommitOutcome::Stale,
             "a later write conflicts even after reclaiming the read version"
         );
-        assert_eq!(*engine.watermark(), pos(3), "rejection consumes no tick");
+        assert_eq!(engine.watermark(), pos(3), "rejection consumes no tick");
     }
 
     /// Run `at` on the drive that `writer` reads through its body.
@@ -12014,7 +12035,7 @@ mod tests {
             }),
             CommitOutcome::Committed { ts: pos(2) }
         );
-        assert_eq!(engine.decided_watermark(), Some(&pos(2)));
+        assert_eq!(engine.decided_watermark().as_ref(), Some(&pos(2)));
         assert_eq!(engine.read_as_of(&pos(2), &acct("pool")), Some(int(30)));
     }
 
@@ -12730,7 +12751,7 @@ mod tests {
                 // store would drop a row the per-row read has not answered.
                 let mut open = 0;
                 engines.for_each_store_mut(&mut |_, engine| {
-                    assert_eq!(engine.decided_positions.last(), Some(&pos(p)));
+                    assert_eq!(engine.positions().next_back().as_ref(), Some(&pos(p)));
                     open += 1;
                 });
                 assert_eq!(open, rows.len(), "every running row stays open at {p}");
