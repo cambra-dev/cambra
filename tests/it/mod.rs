@@ -30,6 +30,8 @@ mod compilation_pipeline;
 mod constraint_order_fuzz;
 mod differential_interp;
 mod dispatch_cli;
+#[cfg(all(unix, debug_assertions))]
+mod durable_cli;
 mod editor_grammars;
 mod generated_pairs;
 mod hot_reload;

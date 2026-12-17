@@ -1799,3 +1799,39 @@ decided. It may have advanced since the store last pulled its proposals.
 The store therefore saves the source positions it has decided once per
 writer with replies. All taps of that writer recover the same positions,
 including items for which no tap fired.
+
+### Starting and resuming a CLI run
+
+Run `cambra --durable DIR program.cambra` again after a crash. The CLI
+checks a digest of the executable, checkpoint format and loaded source
+texts in load order. It runs one program without inspection or control.
+The process needs read access to the checkpoint directory and its
+ancestors so that it can sync directory entries after creation or a
+previous interrupted attempt.
+A restart recovers admitted stdin and HTTP rows before accepting more
+input. An HTTP connection cannot survive a restart.
+
+The committer reports work from the first pending write through the
+last release callback and any writes it schedules. A finite run with no
+work and no open input still detects a stalled graph. Live sources can
+continue polling while storage works. A pause separately flushes held
+deliveries. A sink writes its terminal record during its finish claim.
+A named sink signals completion after that record commits. A crash
+between printing to stdout and committing the release can repeat output.
+
+### Nested induction recovery
+
+Each driver checkpoints with its own recurrence store even when the path
+between them crosses another store. A transaction that supplies a loop
+seed retains its own drivers and writers. The innermost enclosing induction
+store owns the remaining body chains that every path reaches through it.
+
+After replay, a driver keeps source completion only for the whole keys
+covered by its source release at each depth. It can skip a decision ahead
+of its cursor only when all readers released the entire skipped interval.
+If every path from a driver to an output goes through its store, recovery
+intersects the external readers' releases and settles rows whose complete
+history they all released. A bypass disables that shortcut. Settling the
+body can discharge another loop, so recovery repeats the walk until no
+row advances. Reclamation still requires every reader, including the
+recurrence. Changed guards are checkpointed even without another claim.
