@@ -2063,6 +2063,17 @@ pub trait Checkpointed: TileProducer {
         Ok(())
     }
 
+    /// The recurrence fan whose store and induction driver must checkpoint the same decisions.
+    fn induction_recurrence(&self) -> Option<usize> {
+        None
+    }
+
+    /// Discharge whole enclosing rows after every external reader of a nested induction
+    /// has released them.
+    fn settle_recovered_rows(&self, _: &Projection) {
+        unreachable!("only a nested induction driver receives its store's settled rows")
+    }
+
     /// Rebuild derived progress after all input releases have been replayed,
     /// before the recovered graph can be read.
     fn recovered(&self) {}

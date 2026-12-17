@@ -45,7 +45,7 @@ fn run_with_modules(
 }
 
 /// Integer value columns, excluding UInt domain keys, across printed output tiles.
-fn printed_ints(output: &Output) -> Vec<i64> {
+pub(super) fn printed_ints(output: &Output) -> Vec<i64> {
     let flat: String = String::from_utf8_lossy(&output.stdout)
         .chars()
         .filter(|c| !c.is_whitespace())
