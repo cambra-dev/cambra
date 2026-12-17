@@ -2,7 +2,7 @@
 use super::*;
 use std::collections::VecDeque;
 
-#[derive(Default)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct CommitLog {
     pub(super) base_writes: BaseWrites,
     pub(super) maps: HashMap<Value, Versions>,
@@ -12,7 +12,7 @@ pub(super) struct CommitLog {
     pub(super) latest: HashMap<Value, Position>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Versions {
     current: Option<MapRoot>,
     pub(super) last: HashMap<Value, u64>,

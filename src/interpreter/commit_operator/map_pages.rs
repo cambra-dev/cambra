@@ -6,7 +6,8 @@ use std::sync::Arc;
 type Page = HashMap<Value, Value>;
 type Branch = Vec<Arc<Page>>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(from = "Vec<FuncBinding>", into = "Vec<FuncBinding>")]
 pub(crate) struct MapRoot {
     branches: Arc<Vec<Arc<Branch>>>,
     count: usize,
@@ -132,7 +133,7 @@ impl MapRoot {
 
 /// A whole-value fold starts from the base. Point reads use the immutable
 /// version at this publication, even while a later checkpoint is pending.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct MapSeed {
     pub(crate) base: MapRoot,
     pub(crate) current: MapRoot,
