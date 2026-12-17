@@ -998,12 +998,11 @@ impl LiveProgram {
         let bound_elsewhere = self.routes_bound_except(Some(at));
         self.debug_assert_sink_consumers_unshared(at);
         let branch = &mut self.branches[at];
-        branch.tear_down();
-        // The offer holds the branch's operators until conversion is over, as a
-        // single program's reload always has; the entry takes the new operator
-        // map once the compile is done.
+        // A sole reader can disappear during teardown. Protect its unreleased
+        // reply rows and exact release history until its successor subscribes.
         let previous = std::mem::take(&mut branch.operator_map);
         ctx.offer_predecessor(&previous);
+        branch.tear_down();
         drop(previous);
         // The tree the torn-down graph was built from is still here — a teardown
         // drops the producers, not the program — so the compile below can be

@@ -679,9 +679,9 @@ in __hist.pool#6 ▷ final_read
 ```
 
 Both sites land in **one** `Transact` because they write the same variable — that is the
-partition rule from `transact_phase`, and it is what makes their commits share a clock. A
-reply tap rides as an ordinary store key (`to_out_0`, `to_out_1`) rather than as a second
-mechanism.
+partition rule from `transact_phase`, and it is what makes their commits share a clock. Each
+reply tap has a name in the transaction's write set. The commit producer publishes its
+values by source item, separately from the commit clock.
 
 `Transact` is the **only** recurrence carrier — every loop and every transaction becomes
 one. Its header says what the keys are, what each writer reads and writes, and what it
@@ -694,17 +694,13 @@ rather than a dead binding, which is what a key read *only* by an await looks li
 The `Transact`'s domain picks the engine: a concrete iteration extent (**Example A**'s
 `0..3`) gives an `InductionStore`, `Txn` (**Example B**) gives the commit operator.
 
-Reads then fall out of two independent choices. The **store kind** picks the operator, and a
-per-key `carry_forward` flag picks what it means:
+A variable keeps its last written value across positions. A reply is an event.
+A transaction that fires no reply still completes its source item on the tap.
 
-| Store | A key read is | carrying — a variable | non-carrying — a reply tap |
-|---|---|---|---|
-| induction changelog | `StoreDenseRead` over the positions the store decided | every position folds the latest write ≤ it | only the positions that fired |
-| commit (`Txn`) | `StoreValueStream` over the commit log | a value at every tick | only the tick that wrote it |
-
-Carrying is what makes a variable a variable: a tick that wrote some *other* key leaves this
-one's value standing. A reply is an event instead, so it appears only where it fired — which
-is why two writers' taps to one defer do not smear across the shared clock.
+| Store | Variable | Reply tap |
+|---|---|---|
+| Induction | `StoreDenseRead` folds writes through each position | A sparse read returns positions that fired |
+| Transaction | `store_value_at` samples a cell | `TransactionReplies` groups replies by item |
 
 Two wrappers sit on top of that, and neither is mutability-specific:
 
@@ -796,7 +792,7 @@ against the direction of the `get` that causes it.
 |---|---|---|
 | store | `InductionStore` | `CommitOperator` + `TransactWriter` |
 | driver | `InductionDriver` | `TransactDriver` |
-| readers | `StoreDenseRead`, `StoreFinalRead` (one per enclosing position under a nest) | `StoreValueStream`, `StoreFinalRead` |
+| readers | `StoreDenseRead`, `StoreFinalRead` (one per enclosing position under a nest) | `TransactDriver`, `StoreFinalRead` |
 
 **Why the driver is a separate operator.** The accumulator has to reach the body, and the
 only sanctioned route is a tile pulled along an edge. Splitting the roles puts it on one:
