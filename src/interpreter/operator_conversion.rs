@@ -4130,7 +4130,8 @@ fn build_commit_store(
     let mut keys_map: HashMap<Label, KeyReadInfo> = HashMap::with_capacity(keys.len());
     // Per scalar key, the stream giving its seed, the value it holds before any commit (a
     // literal init is a constant; a computed init streams to its value).
-    let mut seed_ops: Vec<(Value, Arc<dyn TileOperator>)> = Vec::new();
+    let mut seed_ops = Vec::new();
+    let mut cell_indices = HashMap::new();
     let continues = ctx.store_continues(keys, paths);
 
     // The store-wide per-commit value extent types a *proposal's* write set
@@ -4171,7 +4172,12 @@ fn build_commit_store(
             }
             None => convert_impl(&k.init, None, ctx)?,
         };
-        seed_ops.push((runtime_key.clone(), seed_op));
+        // The identity used at handover also groups a split cell's initializers.
+        let cell = *cell_indices.entry(&paths[i]).or_insert_with(|| {
+            seed_ops.push(Vec::new());
+            seed_ops.len() - 1
+        });
+        seed_ops[cell].push((runtime_key.clone(), seed_op));
         let prior = keys_map.insert(
             field,
             KeyReadInfo {
@@ -4284,13 +4290,17 @@ fn build_commit_store(
         .iter()
         .map(|w| w.read_keys.iter().map(runtime_key).collect())
         .collect();
-    let commit =
-        CommitOperator::with_seed_ops(seed_ops, store_values, read_keys.clone(), writer_write_keys)
-            .with_completion_keys(completion)
-            .with_taps(
-                reply_taps.clone(),
-                fans.iter().map(|fan| fan.output()).collect(),
-            );
+    let commit = CommitOperator::with_seed_cells(
+        seed_ops,
+        store_values,
+        read_keys.clone(),
+        writer_write_keys,
+    )
+    .with_completion_keys(completion)
+    .with_taps(
+        reply_taps.clone(),
+        fans.iter().map(|fan| fan.output()).collect(),
+    );
     let setters: Vec<_> = (0..writers.len())
         .map(|k| (commit.writer_input_setter(k), commit.finished_setter(k)))
         .collect();
@@ -4374,6 +4384,7 @@ fn build_commit_store(
                 source_op.tiling()
             )));
         };
+        let mut write_keys: Vec<Value> = w.write_keys.iter().map(runtime_key).collect();
         let mut driver = TransactDriver::new(
             // The driver is placed inside this store by `set_writer` below, so
             // its read of the store is a recurrence rather than a reader.
@@ -4383,6 +4394,7 @@ fn build_commit_store(
             writer,
             source_op,
             read_keys[writer].clone(),
+            &write_keys,
             read_extents.clone(),
             item_extent,
             drive_resume,
@@ -4403,7 +4415,6 @@ fn build_commit_store(
         }
         let body_op = convert_at(&w.body, Some(driver_fan.slot()), CurryLevel::new(1), ctx)?;
         // A tap travels in the proposal. Once accepted the store owns its replies.
-        let mut write_keys: Vec<Value> = w.write_keys.iter().map(runtime_key).collect();
         let mut tap_fields: Vec<Label> = Vec::with_capacity(taps.len());
         for (field, tap_ty) in taps {
             let tap_value_extent = ctx.extent_of(&tap_ty)?;

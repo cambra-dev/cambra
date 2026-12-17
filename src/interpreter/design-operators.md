@@ -1359,6 +1359,21 @@ The source positions of different transaction writers need no common ordering.
 
 #### Ready transaction decisions
 
+A transaction writer can start once every declared cell in its static read or write set has
+an initial value. A blind replacement waits for the target cell. Reply taps have no initializer.
+A record or tuple cell becomes available in one step, when every component is ready. This also
+gives reload a whole value to carry. Empty collections are complete values.
+
+Writers that share a clock start independently. If one writer reads `a, b` and another reads
+`b, c`, the first can commit while `c` is pending. When `c` arrives, the second reads the latest
+committed `b`. Installing a seed consumes no tick. A snapshot reads the last write to a cell
+at or before its tick, or the cell's initial value if no such write exists.
+
+The store publishes position zero of a writer's decision stream when the writer can start.
+A source item can wake the driver first. The driver checks the same cells and retains the item
+until they are ready, even if its source closes. The store finishes once every writer has
+finished and every cell has its seed.
+
 A consuming transaction store attempts ready decisions without comparing different writers' source
 positions. A proposal delivery wakes the store, which validates new proposals in each writer's
 step order. An idle writer holds no other writer back. Commit ticks, allocated only for successful
@@ -1378,8 +1393,8 @@ A drive outputs its attempt-row collection and a writer outputs its proposal-row
 The attempt row carries `item_position` and `attempt_snapshot` beside the body's slots. The latter
 is the frontier the driver sampled, so a body that runs while a sibling commits still proposes
 against its original snapshot. The body receives the captured values. Each writer input identifies
-a fixed read footprint from `WriterSite::read_keys`. The store waits for every initializer
-or inherited value before opening. Empty collections are seeded values too. Source progress
+a fixed read footprint from `WriterSite::read_keys`. Waiting for a cell at startup adds no read
+to this footprint. Validation uses the fields and map entries the proposal reads. Source progress
 is the driver's release guard; no separate stream-level statement duplicates it. Acknowledging a
 product key releases that key alone; a later delivery may contain a smaller key. The drive caches
 source rows between notifications, removes acknowledged rows by key, and releases decided-absent

@@ -744,9 +744,14 @@ impl Dispatcher {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_source(mut self, source: &dyn Breaker) -> Self {
+    pub(crate) fn with_source(self, source: &dyn Breaker) -> Self {
+        self.with_source_at(PipelineId(0), source)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_source_at(mut self, id: PipelineId, source: &dyn Breaker) -> Self {
         if let Some(producer) = source.as_producer() {
-            self.set_outputs(0, producer.outputs());
+            self.set_outputs(id.0, producer.outputs());
         }
         self
     }
