@@ -51,8 +51,8 @@ impl SinkOutput {
     #[cfg(debug_assertions)]
     fn record(&self, tile: &Tile, release: &TileGuard) {
         let retired = release.whole_keys();
-        // A package releasing every row it carries adds no identities. Its release can
-        // still retire history from earlier packages, even if this tile has no rows.
+        // A morsel releasing every row it carries adds no identities. Its release can
+        // still retire history from earlier morsels, even if this tile has no rows.
         let open_rows = !retired.is_true()
             && tile
                 .live_keys()
@@ -105,14 +105,14 @@ impl<T: DataSink + 'static> From<Arc<T>> for SinkOutput {
     }
 }
 
-/// The pipeline breaker of a sink or a `main` output: it consumes a package by pulling the
-/// producer at the package's guard, releasing what the answer states, and handing the answer
+/// The pipeline breaker of a sink or a `main` output: it consumes a morsel by pulling the
+/// producer at the morsel's guard, releasing what the answer states, and handing the answer
 /// to the sink ([`Hands`]). No
 /// pipeline reads it, so it is no producer: it offers nothing and pushes nothing.
 ///
-/// A package's answer states only its own region complete, so it is terminal only where the
-/// package is the producer's whole input. The sink is done once its producer is released whole
-/// ([`input_released`]), however many packages that took.
+/// A morsel's answer states only its own region complete, so it is terminal only where the
+/// morsel is the producer's whole input. The sink is done once its producer is released whole
+/// ([`input_released`]), however many morsels that took.
 ///
 /// [`input_released`]: Breaker::input_released
 pub(crate) struct SinkBreaker {
@@ -125,18 +125,18 @@ pub(crate) struct SinkBreaker {
 
 /// When a [`SinkBreaker`] hands its sink what it pulled.
 enum Hands {
-    /// Each package's answer, as the package is consumed: a sink output's breaker.
-    EachPackage,
+    /// Each morsel's answer, as the morsel is consumed: a sink output's breaker.
+    EachMorsel,
     /// A `main` output's breaker, whose driver prints each answer. At finish it hands the
     /// driver the terminal answer.
     Main {
-        /// Whether it hands each package's answer as it consumes it, and at its finish the answer
+        /// Whether it hands each morsel's answer as it consumes it, and at its finish the answer
         /// that states it complete where no answer before was terminal
-        /// ([`SinkBreaker::hand_each_package`]); otherwise it merges the answers and hands them
+        /// ([`SinkBreaker::hand_each_morsel`]); otherwise it merges the answers and hands them
         /// once, at its finish.
-        each_package: bool,
-        /// The answers of the packages consumed, merged: all of them, or, where it hands each
-        /// package's answer, in a debug build only, for the check that they add up to a terminal
+        each_morsel: bool,
+        /// The answers of the morsels consumed, merged: all of them, or, where it hands each
+        /// morsel's answer, in a debug build only, for the check that they add up to a terminal
         /// one.
         answer: Option<Box<Tile>>,
         /// Whether an answer handed so far was terminal.
@@ -152,14 +152,14 @@ impl SinkBreaker {
         #[cfg(debug_assertions)]
         self.sink.record(&tile, _release);
         match &mut *self.hands.lock().unwrap_or_else(PoisonError::into_inner) {
-            Hands::EachPackage => self.sink.target.process(&tile),
+            Hands::EachMorsel => self.sink.target.process(&tile),
             Hands::Main {
-                each_package,
+                each_morsel,
                 answer,
                 handed_terminal,
                 ..
             } => {
-                if *each_package {
+                if *each_morsel {
                     *handed_terminal |= tile.is_terminal();
                     self.sink.target.process(&tile);
                     if !cfg!(debug_assertions) {
@@ -175,12 +175,12 @@ impl SinkBreaker {
     }
 
     /// The breaker of the sink that hands what it pulls of `producer`, which `subscribe` has
-    /// filled, to `sink`, one answer per package.
+    /// filled, to `sink`, one answer per morsel.
     pub(crate) fn new(producer: ProducerSlot, sink: impl Into<SinkOutput>) -> Self {
         Self {
             producer,
             sink: sink.into(),
-            hands: Mutex::new(Hands::EachPackage),
+            hands: Mutex::new(Hands::EachMorsel),
         }
     }
 
@@ -191,21 +191,21 @@ impl SinkBreaker {
             producer,
             sink: sink.into(),
             hands: Mutex::new(Hands::Main {
-                each_package: false,
+                each_morsel: false,
                 answer: None,
                 handed_terminal: false,
             }),
         }
     }
 
-    /// Have a `main` output hand each package's answer as it consumes it, and at its finish the
+    /// Have a `main` output hand each morsel's answer as it consumes it, and at its finish the
     /// answer that states it complete: a run over a live source finishes it only once every
     /// source yields everything.
-    pub(crate) fn hand_each_package(&self) {
-        if let Hands::Main { each_package, .. } =
+    pub(crate) fn hand_each_morsel(&self) {
+        if let Hands::Main { each_morsel, .. } =
             &mut *self.hands.lock().unwrap_or_else(PoisonError::into_inner)
         {
-            *each_package = true;
+            *each_morsel = true;
         }
     }
 
@@ -224,7 +224,7 @@ impl Breaker for SinkBreaker {
     /// A sink's breaker keeps no mode: it pulls its producer at each consume, in a dispatched run
     /// only.
     fn consume_impl(&self, _: InputId, guard: TileGuard) {
-        // `get` and `release` take the producer shared, so workers consume several packages at
+        // `get` and `release` take the producer shared, so workers consume several morsels at
         // once.
         let slot = Self::reading(&self.producer);
         let producer = slot.as_ref().expect("a sink has subscribed its producer");
@@ -236,7 +236,7 @@ impl Breaker for SinkBreaker {
 
     fn finish(&self, _input: InputId, _: &mut Pushes<'_>) {
         let Hands::Main {
-            each_package,
+            each_morsel,
             answer,
             handed_terminal,
         } = &mut *self.hands.lock().unwrap_or_else(PoisonError::into_inner)
@@ -252,7 +252,7 @@ impl Breaker for SinkBreaker {
             answer.merge(rest.clone());
             *answer
         });
-        if *each_package {
+        if *each_morsel {
             debug_assert!(
                 merged.as_ref().is_none_or(Tile::is_terminal) || rest.is_terminal(),
                 "the answers handed to a `main` output add up to a terminal one: {merged:?}"
@@ -264,7 +264,7 @@ impl Breaker for SinkBreaker {
             }
             return;
         }
-        // Packages merge in the order they finish, so the answer is put in key order once, here.
+        // Morsels merge in the order they finish, so the answer is put in key order once, here.
         let answer = merged.unwrap_or(rest).in_key_order();
         debug_assert!(
             answer.is_terminal(),
@@ -323,10 +323,10 @@ mod tests {
         (SinkBreaker::new(producer, sink.clone()), sink)
     }
 
-    /// A package reaches the sink as the producer's answer at its guard, and the producer is
+    /// A morsel reaches the sink as the producer's answer at its guard, and the producer is
     /// released at what the answer states.
     #[test]
-    fn a_package_reaches_the_sink_and_releases_what_it_answered() {
+    fn a_morsel_reaches_the_sink_and_releases_what_it_answered() {
         let (breaker, sink) = sink_over(Tile::Scalar(ColumnValue::ints(vec![3])));
         breaker.consume_in_pipeline(
             InputId::ONLY,
@@ -336,9 +336,9 @@ mod tests {
         assert!(breaker.input_released(InputId::ONLY).is_universal());
     }
 
-    /// A collection consumed in two packages is released whole only once both are consumed.
+    /// A collection consumed in two morsels is released whole only once both are consumed.
     #[test]
-    fn a_collection_is_released_whole_once_every_package_is_consumed() {
+    fn a_collection_is_released_whole_once_every_morsel_is_consumed() {
         let tiling = Tiling::data_function(
             Extent::Base(BaseType::Int),
             Tiling::cells(Extent::Base(BaseType::Int)),
@@ -358,12 +358,12 @@ mod tests {
         breaker.consume_in_pipeline(InputId::ONLY, domain(one.clone()));
         assert!(
             !breaker.input_released(InputId::ONLY).is_universal(),
-            "one package of two"
+            "one morsel of two"
         );
         breaker.consume_in_pipeline(InputId::ONLY, domain(Predicate::True.minus(&one)));
         assert!(
             breaker.input_released(InputId::ONLY).is_universal(),
-            "both packages"
+            "both morsels"
         );
         assert_eq!(sink.0.load(Ordering::SeqCst), 2);
     }
@@ -507,7 +507,7 @@ mod tests {
             .collect()
     }
 
-    /// A `main` output's breaker merges its packages' answers and hands them once, at its finish,
+    /// A `main` output's breaker merges its morsels' answers and hands them once, at its finish,
     /// with what the producer states complete: a terminal answer.
     #[test]
     fn a_main_output_is_handed_its_merged_answers_at_its_finish() {
@@ -515,12 +515,12 @@ mod tests {
         assert_eq!(handed(breaker, &sink, &script), [(vec![0, 2, 3], true)]);
     }
 
-    /// A `main` output's breaker that hands each package's answer hands each as it consumes it,
+    /// A `main` output's breaker that hands each morsel's answer hands each as it consumes it,
     /// then at its finish the answer that states it complete, since none before was terminal.
     #[test]
-    fn a_main_output_handing_each_package_hands_its_answers_as_it_consumes_them() {
+    fn a_main_output_handing_each_morsel_hands_its_answers_as_it_consumes_them() {
         let (breaker, sink, script) = main_over();
-        breaker.hand_each_package();
+        breaker.hand_each_morsel();
         assert_eq!(
             handed(breaker, &sink, &script),
             [
@@ -564,7 +564,7 @@ mod tests {
             let sink = Arc::new(Recording::default());
             let breaker = SinkBreaker::main(slot.clone(), sink.clone());
             if stream {
-                breaker.hand_each_package();
+                breaker.hand_each_morsel();
             }
             breaker.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
             assert!(obsolete(&slot).is_universal());
@@ -578,7 +578,7 @@ mod tests {
     }
 
     #[test]
-    fn finishing_a_scalar_main_sends_the_value_from_its_package() {
+    fn finishing_a_scalar_main_sends_the_value_from_its_morsel() {
         let tiling = Tiling::cells(Extent::Base(BaseType::Int));
         let value = Tile::Scalar(ColumnValue::ints(vec![42]));
         let (spy, pulls, _) = ProjectionSpy::new(value.clone(), tiling.clone());
@@ -635,15 +635,15 @@ mod tests {
         drop(pulls);
         let sent = sink.0.lock().unwrap();
         let [first, second, last] = sent.as_slice() else {
-            panic!("expected two packages and a terminal send: {sent:?}")
+            panic!("expected two morsels and a terminal send: {sent:?}")
         };
-        for (package, key) in [(first, 1), (second, 2)] {
-            assert!(!package.is_terminal());
+        for (morsel, key) in [(first, 1), (second, 2)] {
+            assert!(!morsel.is_terminal());
             let Tile::DataFunction {
                 domain, codomain, ..
-            } = package
+            } = morsel
             else {
-                panic!("expected a collection: {package:?}")
+                panic!("expected a collection: {morsel:?}")
             };
             assert_eq!(**domain, Tile::Scalar(ColumnValue::ints(vec![key])));
             assert_eq!(**codomain, Tile::Scalar(ColumnValue::ints(vec![100 * key])));
@@ -788,7 +788,7 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "undelivered collection rows at finish")]
-    fn finishing_a_sink_detects_a_missing_package() {
+    fn finishing_a_sink_detects_a_missing_morsel() {
         let int = Extent::Base(BaseType::Int);
         let tiling = Tiling::data_function(int.clone(), Tiling::cells(int));
         let (producer, _, _) = ProjectionSpy::new(input(vec![1, 2], Predicate::True), tiling);

@@ -57,10 +57,10 @@ fn service_inspected(
     reply
 }
 
-/// The variable that sets the rows a dispatched run's cut of a work package targets.
+/// The variable that sets the rows a producer targets per morsel.
 const MORSEL_ROWS_VAR: &str = "CAMBRA_MORSEL_ROWS";
 
-/// The rows a dispatched run's cut of a work package targets where [`MORSEL_ROWS_VAR`] is unset.
+/// The rows a producer targets per morsel where [`MORSEL_ROWS_VAR`] is unset.
 const DEFAULT_MORSEL_ROWS: usize = 1 << 16;
 
 /// Compile and run `loaded` through the dispatcher.
@@ -87,7 +87,7 @@ fn run_dispatched(ctx: &mut GlobalContext, loaded: &LoadedProgram) -> Result<(),
     Ok(())
 }
 
-/// The rows a dispatched run's cut of a work package targets: [`MORSEL_ROWS_VAR`], or
+/// The rows a producer targets per morsel: [`MORSEL_ROWS_VAR`], or
 /// [`DEFAULT_MORSEL_ROWS`] where it is unset.
 ///
 /// # Panics
@@ -285,7 +285,7 @@ impl Published {
 /// rendered to stderr by [`eprint_errors`], so the caller's job is just to exit
 /// non-zero.
 ///
-/// Runs every branch through [`LiveProgram::run_sinks`] with cuts of work packages targeting `rows`
+/// Runs every branch through [`LiveProgram::run_sinks`] with morsels targeting `rows`
 /// rows.
 fn run_program(
     ctx: &mut GlobalContext,

@@ -29,21 +29,19 @@ ends the dispatched run and the process with it
 - **Version.** One revision of the program's source and the operator graph built from it. Each
   branch runs one version, and a reload replaces it
   ([Vocabulary](../src/ccl/design/program-evolution.md#vocabulary)).
-- **Breaker.** An operator that consumes its input in packages and keeps state between them, as a
+- **Breaker.** An operator that consumes its input in morsels and keeps state between them, as a
   memo, an aggregate and a store do
   ([Pipeline breakers](../src/interpreter/design-operators.md#pipeline-breakers)).
 - **Pipeline.** The operators that feed one input of a breaker, back to the breakers and sources
   they read ([The dispatcher](../src/interpreter/design-dispatcher.md#the-dispatcher)).
-- **Package.** A region of one pipeline's input that its breaker consumes in one step, which the
-  dispatcher's documents also call a work package
-  ([The dispatcher](../src/interpreter/design-dispatcher.md#the-dispatcher)). A pusher cuts what it
-  pushes into packages of at most the morsel size, called morsels
+- **Morsel.** A region of one pipeline's input that its breaker consumes in one step.
+  A producer cuts its output into morsels before delivery
   ([Morsels from producers](../src/interpreter/design-dispatcher.md#morsels-from-producers)).
 - **Claim.** A worker's turn at one unit of dispatcher work, from taking it to acknowledging it: a
-  package's consume or a pipeline's finish
+  morsel's consume or a pipeline's finish
   ([A worker's claim](../src/interpreter/design-dispatcher.md#a-workers-claim),
   [Who claims what](../src/interpreter/design-dispatcher.md#who-claims-what)). One claim consumes
-  each package. A finish is a claim with no package. The claim-memory limit
+  each morsel. A finish is a claim with no morsel. The claim-memory limit
   applies per claim, and a reload cancels the claims in flight
   ([A claim that runs long](#a-claim-that-runs-long)).
 - **Dispatched run.** One execution of the operator graph by the dispatcher, from its start to a
@@ -203,7 +201,7 @@ position domains.
 - A transaction drive never attempts a stalled attempt again, since each attempt is a position of
   its own. It attempts the stalled item again only after the store progresses
   ([A transaction retries a stalled item after progress](#a-transaction-retries-a-stalled-item-after-progress)).
-- An ordered pipeline whose breaker's positions are independent claims its next package past a
+- An ordered pipeline whose breaker's positions are independent claims its next morsel past a
   set-aside one. One whose positions are sequential claims nothing past it.
 
 A pause keeps every set-aside region, as it keeps the rest of a breaker's state
@@ -305,7 +303,7 @@ A fault is contained at the smallest level that holds everything it may have lef
 | Level | Holds | Stalled by | Region withheld |
 |---|---|---|---|
 | Row | one row of one kernel | a check in the kernel | the row's position |
-| Package | one claim's region of a pipeline | a caught panic that poisoned no lock | the package's region, cut as small as the dispatcher can cut it |
+| Morsel | one claim's region of a pipeline | a caught panic that poisoned no lock | the morsel's region, cut as small as the dispatcher can cut it |
 | Operator | one operator's retained state | a poisoned state lock | every position not yet released through the operator |
 | Pipeline | queue and publication state | a poisoned lock | every unfinished position |
 | Home | one run's part of the operator graph | a panic starting it alone, or quarantine after repeated crashes | every position of the home, until a reload or a new binary |
@@ -334,27 +332,27 @@ its statement and reports one stall entry per faulted row
 
 ### Caught panics
 
-Each claim runs under `catch_unwind`. It covers a package and the pushes it lands or a pipeline's
+Each claim runs under `catch_unwind`. It covers a morsel and the pushes it lands or a pipeline's
 finish. A panic that reaches the claim's catch is a defect in Cambra. The claim handles it in
 four steps.
 
 1. **Find what it poisoned.** The claim checks the state lock of each operator in its pipeline, its
    pipeline's queue and its publication state for poison (`Mutex::is_poisoned`).
 2. **Stall a poisoned owner.** With a lock poisoned, the lock's owner stalls at its level
-   ([Poisoned locks mark poisoned state](#poisoned-locks-mark-poisoned-state)), and the package
+   ([Poisoned locks mark poisoned state](#poisoned-locks-mark-poisoned-state)), and the morsel
    stalls with it.
-3. **Cut, then withhold.** With nothing poisoned, a package of many rows that panicked at one of
+3. **Cut, then withhold.** With nothing poisoned, a morsel of many rows that panicked at one of
    them would stall more than it must. Where the dispatcher can cut the region, as
    `CAMBRA_MORSEL_ROWS` cuts it, the claim re-queues the two halves, and a half that panics again is
-   cut again. A panic at one row costs two claims per halving of the package. A region that cannot
+   cut again. A panic at one row costs two claims per halving of the morsel. A region that cannot
    be cut stalls: the claim acknowledges it to the dispatcher as consumed, merges nothing and
    releases nothing upstream. The integration rules below guarantee that a panic before the
-   package's integration ends leaves the breaker holding none of it. The breaker sets the region
+   morsel's integration ends leaves the breaker holding none of it. The breaker sets the region
    aside ([A stalled position is set aside](#a-stalled-position-is-set-aside)). A panic after the
-   integration ends resumes the package instead of cutting it
+   integration ends resumes the morsel instead of cutting it
    ([A panic after integration](#a-panic-after-integration)).
 4. **Record.** The stall entry holds the panic's message and backtrace. It names the breaker whose
-   package panicked and the homes of its pipeline, since the operation that panicked is unknown.
+   morsel panicked and the homes of its pipeline, since the operation that panicked is unknown.
 
 The coordinator catches panics in each claim and each source poll separately. A panic while
 polling stalls the source at its next position. Arrivals it has yet to announce stay unreleased.
@@ -387,12 +385,12 @@ taken with `unwrap_or_else(PoisonError::into_inner)`. Others panic again at the 
 with `lock().unwrap()`, as `routes` and `pending` in `http_server.rs` are. Under this design, every
 runtime lock is taken through one helper that, on poison, unwinds with a typed payload naming the
 lock's owner (`std::panic::panic_any(Poisoned(owner))`). The claim's catch recognizes the payload,
-marks the owner poisoned, and withholds its own package as stalled behind that owner. Every later
+marks the owner poisoned, and withholds its own morsel as stalled behind that owner. Every later
 claim that reaches the owner does the same, so no thread reads the half-changed state.
 
 A poisoned operator answers no pull: its pipeline's claims are withheld, and its readers see
 everything it has not released as not arrived. A poisoned
-pipeline takes no package and does not finish. Each is recorded once, with the first panic's
+pipeline takes no morsel and does not finish. Each is recorded once, with the first panic's
 message.
 
 Three kinds of state are still read after a panic, and none of them stalls anything:
@@ -433,15 +431,15 @@ Once recovery catch-up exists, a restart computes the state again from the obser
 
 ### Integration that cannot be half done
 
-A breaker computes a package's contribution from its input and then integrates it into its state
+A breaker computes a morsel's contribution from its input and then integrates it into its state
 ([Pipeline breakers](../src/interpreter/design-operators.md#pipeline-breakers)). A panic while
 computing leaves the state untouched. A panic while integrating must too, or the breaker is
 poisoned. Each breaker integrates so that a panic leaves its state whole:
 
 | Breaker | A panic in integration could leave | Rule |
 |---|---|---|
-| `Memo` | the package merged in part | Merge under the cache lock. On a panic, remove the package's region from the cache (`Tile::remove_guarded`) and clear the poison. The memo releases its input after the merge, so the input still holds the region. |
-| `Aggregate`, `MapAggregate` | an accumulator folded in part | Fold the package into a fresh accumulator, then combine it with the held one. A panic in the fold leaves the held accumulator as it was. |
+| `Memo` | the morsel merged in part | Merge under the cache lock. On a panic, remove the morsel's region from the cache (`Tile::remove_guarded`) and clear the poison. The memo releases its input after the merge, so the input still holds the region. |
+| `Aggregate`, `MapAggregate` | an accumulator folded in part | Fold the morsel into a fresh accumulator, then combine it with the held one. A panic in the fold leaves the held accumulator as it was. |
 | Commit engine | a decision without its writes: `CommitEngine::attempt` sets `decided` and pushes `decided_positions` before `write_at` | Stage the writes, then allocate the tick and publish the decision and its writes together. A panic before the tick leaves no decision, so the attempt stalls and its item parks. A panic after it poisons the store. |
 | Induction store | a step appended in part | Compute the step's value, then append it. |
 | Sink | a row sent but not marked as sent | Mark the row as sending when the claim hands it over, and as sent once its write ends ([A sink writes outside its claim](#a-sink-writes-outside-its-claim)). A row a panic leaves between the two marks is recorded as possibly sent and not sent again ([An effect and its record are not atomic](durability.md#an-effect-and-its-record-are-not-atomic)). The HTTP sink already removes a pending request before it sends the response. |
@@ -451,20 +449,20 @@ operator level.
 
 ### A panic after integration
 
-After integrating a package, a claim still releases its input, pushes its delta and lands its
-pushes before it acknowledges the package
+After integrating a morsel, a claim still releases its input, pushes its delta and lands its
+pushes before it acknowledges the morsel
 ([A worker's claim](../src/interpreter/design-dispatcher.md#a-workers-claim)). A panic in those
-steps poisons no lock, and it leaves the breaker's state whole and holding the package. Cutting the
-package then fails in two ways. A memo's `Tile::append` returns no delta for a region its cache
+steps poisons no lock, and it leaves the breaker's state whole and holding the morsel. Cutting the
+morsel then fails in two ways. A memo's `Tile::append` returns no delta for a region its cache
 already holds, so the halves push nothing and the readers wait with no stall entry. An aggregate
 that had not yet released its input folds the halves a second time.
 
-So a claim marks its package integrated once the integration ends. A panic after the mark
-re-queues the package whole and marked, without cutting it. The claim of a marked package skips the
+So a claim marks its morsel integrated once the integration ends. A panic after the mark
+re-queues the morsel whole and marked, without cutting it. The claim of a marked morsel skips the
 consume and resumes after the integration: it releases the input, pushes what the breaker's state
-completes within the package's region, and lands its pushes. A peer's claim may already have
-pushed part of that region, and the dispatcher subtracts the region pushed so far from each push
-(`Pushes::push_region`). A second panic in the claim of a marked package poisons the breaker at the
+completes within the morsel's region, and lands its pushes. A peer's claim may already have
+pushed part of that region, and the dispatcher subtracts the region pushed so far from each push.
+A second panic in the claim of a marked morsel poisons the breaker at the
 operator level, since a reload would re-announce the unreleased input and integrate it a second
 time.
 
@@ -510,7 +508,7 @@ operand limit keep each kernel call short, and a reload cancels a claim between 
 | Limit | Measures | Over the limit | Default |
 |---|---|---|---|
 | Retained state | bytes a home's producers hold between claims | the home's sources stop admitting; if that does not bring it under, the home stalls at its sources | none per home; the process cap below |
-| Claim memory | bytes one claim builds: rows its operators multiply and values its kernels grow | the package is cut finer, or its rows stall | 1 GiB |
+| Claim memory | bytes one claim builds: rows its operators multiply and values its kernels grow | the morsel is cut finer, or its rows stall | 1 GiB |
 | Kernel operand | bytes of each operand of an `Int` kernel whose time grows faster than its operands | the row stalls | 1 MiB |
 
 The process also has a retained-state cap, three quarters of the memory its cgroup or machine
@@ -526,9 +524,9 @@ maintained as it merges and releases, never by walking its state, and a home's r
 sum over its producers.
 
 A home over its limit has its admission stopped: the dispatcher sets the limit on outstanding
-packages of each of its live sources to zero, so they admit no new input while its claims drain.
+morsels of each of its live sources to zero, so they admit no new input while its claims drain.
 `Dispatcher::limit` takes that limit, which no live run sets today, and it asserts a limit of at
-least one package, so a limit of zero needs a change to it. State that release reclaims falls back
+least one morsel, so a limit of zero needs a change to it. State that release reclaims falls back
 under the limit, and the sources admit again. State that grows with input the home has already
 taken does not fall: once the home's claims have drained and it is still over, each of its sources
 stalls at its next position, with the kind "retained state". An HTTP route whose home has its
@@ -559,9 +557,9 @@ of code grow it:
   `Int::pow` (`chl-int`) panics where it could not hold its result: an exponent above `u32::MAX`
   with a base other than `-1`, `0` or `1`. Under this design the bound stalls that row first.
 
-The claim adds each estimate to what it has already built. Over the claim's limit, a package whose
+The claim adds each estimate to what it has already built. Over the claim's limit, a morsel whose
 region the dispatcher can cut goes back to its queue cut in two. A row whose own bound passes the
-limit stalls, since no cut makes it fit ([Kernel faults](#kernel-faults)). A package that cannot be
+limit stalls, since no cut makes it fit ([Kernel faults](#kernel-faults)). A morsel that cannot be
 cut stalls its rows. Each such stall has the kind "claim memory". A stdin line longer than the limit
 stalls its position, since no claim could hold it.
 
@@ -589,8 +587,8 @@ its cancellation once per 1,024-row block of a scalar program (`BLOCK_ROWS` in
 kernel that loops, as `**` between its squarings. It checks only while it computes, before it
 integrates anything into a breaker
 ([Integration that cannot be half done](#integration-that-cannot-be-half-done)). A cancelled claim
-stops at its next check, discards what it computed, and returns its package to the queue unclaimed,
-so the reconstruction after the boundary re-announces the package as it does any package no claim
+stops at its next check, discards what it computed, and returns its morsel to the queue unclaimed,
+so the reconstruction after the boundary re-announces the morsel as it does any morsel no claim
 took. A claim that outlasts the grace is computed again after each reload, so it finishes once
 reloads leave it the time it needs.
 
@@ -634,7 +632,7 @@ reload for as long as the reader takes.
 A sink's claim therefore never waits on its reader. The claim computes what the sink sends, so
 the claim's limits cover that work, and the write happens outside the claim. The claim ends once
 its output is handed over. A sink still releases an answer's region only once the answer is sent.
-Release and acknowledgement are already separate: a transaction drive acknowledges its packages
+Release and acknowledgement are already separate: a transaction drive acknowledges its morsels
 long before it releases an item at its decision's commit
 ([Ready transaction decisions](../src/interpreter/design-operators.md#ready-transaction-decisions)).
 The sink's pipeline finishes only once every region it consumed is released
@@ -666,7 +664,7 @@ starts itself again with `--supervised`, and the parent restarts the child whene
 abnormally. The parent holds no program state.
 
 The child keeps a **crash journal**: a file it maps into memory, with one slot per worker,
-coordinator and source thread. A claim writes its homes, its pipeline, its package's region and its
+coordinator and source thread. A claim writes its homes, its pipeline, its morsel's region and its
 start time to its thread's slot when it starts, and clears the slot when it ends. Handlers for
 SIGSEGV, SIGBUS, SIGABRT, SIGILL and SIGFPE find the faulting thread's slot by `gettid` and mark it
 as the culprit. Each then restores the handler it replaced and re-raises, so Rust's own stack
@@ -745,7 +743,7 @@ integer.
 |---|---|---|---|
 | A product of large inputs | `Product`, cartesian iteration, `ColumnValue::cartesian_product`, `repeat_tile` | allocates the whole output | cut finer, or its rows stall on claim memory |
 | A claim that runs long | any operator | runs to the end, and every reload waits for it | runs to the end unless a reload cancels it after the grace; it is then computed again after the boundary |
-| A package region that cannot be cut | the dispatcher | one claim, whatever its size | the region stalls at its limit |
+| A morsel region that cannot be cut | the dispatcher | one claim, whatever its size | the region stalls at its limit |
 
 ### State that outgrows a run
 
@@ -805,11 +803,11 @@ caught panic contains it at the level its state needs:
 
 | Component | Files | Contained at |
 |---|---|---|
-| Value kernels | `scalar_ops.rs`, `scalar_expr/`, `unary_op.rs` | package: kernels hold no state |
+| Value kernels | `scalar_ops.rs`, `scalar_expr/`, `unary_op.rs` | morsel: kernels hold no state |
 | Tiles, guards and predicates | `interpreter/tiling/` | the level of their caller |
-| Operators answering pulls | `tile_operators/` (combinators, fan-out, projection) | package, or operator where a state lock is poisoned |
-| Breakers | `tile_operators/` (memo, aggregates, converse) | package, through the integration rules |
-| Stores and transactions | `commit_operator.rs` | package, operator on lock poison |
+| Operators answering pulls | `tile_operators/` (combinators, fan-out, projection) | morsel, or operator where a state lock is poisoned |
+| Breakers | `tile_operators/` (memo, aggregates, converse) | morsel, through the integration rules |
+| Stores and transactions | `commit_operator.rs` | morsel, operator on lock poison |
 | The dispatcher | `dispatcher.rs`, `dispatcher/` | pipeline |
 | Sources and their polls | `stdio.rs`, `http_server.rs` | the next source position |
 | Starting a dispatched run | `run_targets` (`dispatcher/plan.rs`) | the reload's refusal at a reload's first start, the homes whose start panics at a later one, the operator for a retained breaker's publication |
@@ -850,7 +848,7 @@ contained as any panic is.
   pipeline holding a stall does not finish, and the dispatched run's ends gain `Ended::Stalled`.
   [Induction pipelines](../src/interpreter/design-dispatcher.md#induction-pipelines)
   explains why a stalled decision holds up the driver. An ordered pipeline claims
-  past a set-aside package where its breaker's positions are independent.
+  past a set-aside morsel where its breaker's positions are independent.
   [Transaction pipelines](../src/interpreter/design-dispatcher.md#transaction-pipelines)
   counts a stalled attempt as one that made no progress. The document's "run" becomes "dispatched
   run", since a run of the program is a workload

@@ -1,12 +1,12 @@
-//! A dispatcher of work packages between the pipelines of a program, shared by the threads that
+//! A dispatcher of morsels between the pipelines of a program, shared by the threads that
 //! claim them.
 //!
 //! A pipeline is a [`Breaker`] and the chain it owns; the breaker of a pipeline that
 //! another reads is a [`BreakingProducer`]. The dispatcher holds the graph of pipelines and a queue
-//! of work packages per pipeline, each package one morsel. A cut targets `morsel_rows` held rows
+//! of morsels per pipeline. A cut targets `morsel_rows` held rows
 //! where the shape supports cutting, and a shape that does not is one morsel. Each pipeline
-//! finishes once, after its queue closes and every package is acknowledged. A per-pipeline lock
-//! protects ready and in-flight packages; acknowledgement removes an in-flight entry. Operator
+//! finishes once, after its queue closes and every morsel is acknowledged. A per-pipeline lock
+//! protects ready and in-flight morsels; acknowledgement removes an in-flight entry. Operator
 //! execution holds no queue lock. A worker sleeps while there is nothing to claim, and a change
 //! that can end a sleep wakes the sleepers. The dispatcher holds no breaker. The single-threaded
 //! driver, [`run`], reaches the breakers through
@@ -50,17 +50,17 @@ pub(crate) use plan::{default_workers, run_program_polling_with_workers};
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub struct PipelineId(pub usize);
 
-/// A guard for one pipeline's breaker to consume: one morsel of a pushed guard, or of a source
-/// pipeline's input.
+/// A region of one pipeline's input for its breaker to consume. The pipeline and index
+/// identify this delivery even when another morsel names the same region.
 #[cfg_attr(test, derive(Clone, Debug, PartialEq))]
-pub struct WorkPackage {
+pub struct Morsel {
     pub pipeline: PipelineId,
     pub guard: TileGuard,
-    /// The package's index in its pipeline, never reused within a run.
+    /// The morsel's index in its pipeline, never reused within a run.
     pub(crate) index: usize,
 }
 
-impl WorkPackage {
+impl Morsel {
     fn consume(&self, breaker: &dyn Breaker, input: InputId, pushes: &mut Pushes<'_>) {
         debug_assert!(
             self.guard.check_from(&breaker.input_tiling(input)),
@@ -77,10 +77,10 @@ impl WorkPackage {
 pub enum Admission {
     /// The region is queued, or names nothing.
     Queued,
-    /// The source has as many packages outstanding as its [limit](Dispatcher::limit); nothing is
+    /// The source has as many morsels outstanding as its [limit](Dispatcher::limit); nothing is
     /// queued.
     Full,
-    /// The run's claims have stopped or the run has failed, so no claim takes a package; nothing
+    /// The run's claims have stopped or the run has failed, so no claim takes a morsel; nothing
     /// is queued.
     Stopped,
 }
@@ -88,9 +88,9 @@ pub enum Admission {
 /// What a worker does next, as [`Dispatcher::try_claim`] answers.
 #[cfg_attr(test, derive(Debug))]
 pub enum Next {
-    /// Hand the package to its pipeline's breaker, then [`acknowledge`](Dispatcher::acknowledge)
+    /// Hand the morsel to its pipeline's breaker, then [`acknowledge`](Dispatcher::acknowledge)
     /// it.
-    Package(WorkPackage),
+    Morsel(Morsel),
     /// Finish the pipeline, which the claim moved to finishing, then
     /// [`finish`](Dispatcher::finish) it: push what it completed and no consume pushed, through the
     /// breaker's [`finish`][Breaker::finish], its last call.
@@ -163,11 +163,11 @@ const CLOSED: usize = 1 << (usize::BITS - 1);
 const RETIRED: usize = 1 << (usize::BITS - 2);
 const RESERVATION_COUNT: usize = !(CLOSED | RETIRED);
 
-/// Unclaimed and in-flight packages of one pipeline. Acknowledged packages retain no entry.
+/// Unclaimed and in-flight morsels of one pipeline. Acknowledged morsels retain no entry.
 struct Queue {
-    // shared-state-ok: package lifecycle and guards naming input regions; never tiles.
+    // shared-state-ok: morsel lifecycle and guards naming input regions; never tiles.
     state: Mutex<QueueState>,
-    /// Reservations include packages whose append still holds the queue lock. Closing freezes
+    /// Reservations include morsels whose append still holds the queue lock. Closing freezes
     /// the count, so a finish compares acknowledgements against that count without taking a lock.
     reserved: AtomicUsize,
 }
@@ -191,7 +191,7 @@ impl Queue {
         }
     }
 
-    /// A producer's nonempty morsel reserves one index and becomes one package.
+    /// A producer's nonempty morsel reserves one queue index.
     fn append_locked(&self, state: &mut QueueState, piece: &TileGuard) -> bool {
         if piece.is_empty() {
             return !self.is_closed();
@@ -208,19 +208,19 @@ impl Queue {
         self.append_locked(&mut state, piece)
     }
 
-    /// Move the oldest ready package to in-flight while its dependencies permit the claim and it
-    /// names no region a package in flight names.
-    fn claim<R>(
+    /// Move the oldest ready morsel to in-flight while its dependencies permit the claim and it
+    /// names no region a morsel in flight names.
+    fn claim_morsel<R>(
         &self,
         pipeline: usize,
         ordered: bool,
         reserve: impl FnOnce() -> Option<R>,
-    ) -> Option<(WorkPackage, R)> {
+    ) -> Option<(Morsel, R)> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        // A pipeline can be notified of a region again before its package for the region is
+        // A pipeline can be notified of a region again before its morsel for the region is
         // acknowledged, as a reader keyed by one row is at each push of what it reads. Two
-        // packages naming one region would read it at once, and the first to finish releases what
-        // the other still reads, so the later one waits, and the packages behind it with it.
+        // morsels naming one region would read it at once, and the first to finish releases what
+        // the other still reads, so the later one waits, and the morsels behind it with it.
         let overlaps = |state: &QueueState| {
             state.ready.front().is_some_and(|(_, next)| {
                 state
@@ -229,7 +229,7 @@ impl Queue {
                     .any(|running| !next.intersect(running).is_empty())
             })
         };
-        // An append publishes prerequisite work before queuing this package. Inspect dependencies
+        // An append publishes prerequisite work before queuing this morsel. Inspect dependencies
         // after observing it under the lock; the check reads counters and takes no queue lock.
         if state.ready.is_empty() || (ordered && !state.in_flight.is_empty()) || overlaps(&state) {
             return None;
@@ -238,7 +238,7 @@ impl Queue {
         let (index, guard) = state.ready.pop_front()?;
         state.in_flight.insert(index, guard.clone());
         Some((
-            WorkPackage {
+            Morsel {
                 pipeline: PipelineId(pipeline),
                 guard,
                 index,
@@ -248,31 +248,31 @@ impl Queue {
     }
 
     /// Remove a matching claim, and answer whether it was one: `None` where no claim matches, and
-    /// otherwise whether the package at the head of the queue met the removed one, which
-    /// [`claim`](Self::claim) holds back while they overlap. Monotonic indices distinguish
+    /// otherwise whether the morsel at the head of the queue met the removed one, which
+    /// [`claim_morsel`](Self::claim_morsel) holds back while they overlap. Monotonic indices distinguish
     /// repeated reads of the same guard.
-    fn acknowledge(&self, package: &WorkPackage, on_ack: impl FnOnce()) -> Option<bool> {
+    fn acknowledge(&self, morsel: &Morsel, on_ack: impl FnOnce()) -> Option<bool> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.in_flight.get(&package.index) != Some(&package.guard) {
+        if state.in_flight.get(&morsel.index) != Some(&morsel.guard) {
             return None;
         }
         #[cfg(debug_assertions)]
         {
             state.consumed = Some(match state.consumed.take() {
-                Some(before) => before.union(&package.guard),
-                None => package.guard.clone(),
+                Some(before) => before.union(&morsel.guard),
+                None => morsel.guard.clone(),
             });
         }
         on_ack();
-        state.in_flight.remove(&package.index);
+        state.in_flight.remove(&morsel.index);
         let freed_head = state
             .ready
             .front()
-            .is_some_and(|(_, next)| !next.intersect(&package.guard).is_empty());
+            .is_some_and(|(_, next)| !next.intersect(&morsel.guard).is_empty());
         Some(freed_head)
     }
 
-    /// Reserve the next package index while the queue is open.
+    /// Reserve the next morsel index while the queue is open.
     fn reserve(&self) -> Option<usize> {
         let mut reserved = self.reserved.load(Ordering::Acquire);
         loop {
@@ -304,7 +304,7 @@ impl Queue {
         self.reserved.load(Ordering::Acquire) & RETIRED != 0
     }
 
-    /// Retire an open queue. Packages reserved before retirement still drain.
+    /// Retire an open queue. Morsels reserved before retirement still drain.
     fn retire(&self) {
         let _ = self
             .reserved
@@ -313,7 +313,7 @@ impl Queue {
             });
     }
 
-    /// Freeze the reservation count. Packages already reserved still drain.
+    /// Freeze the reservation count. Morsels already reserved still drain.
     fn close(&self) {
         self.reserved.fetch_or(CLOSED, Ordering::AcqRel);
     }
@@ -331,9 +331,9 @@ struct PipelineInfo {
     /// ([`order`](Dispatcher::order)).
     ordered: bool,
     /// The pipelines it reads that it takes no push from, and that it waits to be quiescent before
-    /// it takes a package ([`follow`](Dispatcher::follow)).
+    /// it takes a morsel ([`follow`](Dispatcher::follow)).
     follows: Vec<usize>,
-    /// For a source, the most packages queued for it and not yet acknowledged that a publisher finds
+    /// For a source, the most morsels queued for it and not yet acknowledged that a publisher finds
     /// before it queues more ([`limit`](Dispatcher::limit)); `usize::MAX` for none.
     limit: usize,
     /// Whether it takes the arrivals of live sources although it reads pipelines
@@ -362,7 +362,7 @@ struct PipelineState {
     // shared-state-ok: the region a pipeline has pushed, which its pushes read and grow under the
     // lock; what crosses it is a guard naming a region, never a tile.
     pushed: Mutex<Option<TileGuard>>,
-    /// How many of the pipeline's packages have been acknowledged.
+    /// How many of the pipeline's morsels have been acknowledged.
     acknowledged: AtomicUsize,
 }
 
@@ -393,13 +393,13 @@ impl PipelineState {
         }
     }
 
-    /// An open queue owes only its packages. Closing also creates a final publication
+    /// An open queue owes only its morsels. Closing also creates a final publication
     /// obligation, discharged after the last notifications land.
     fn finish_published(&self, reserved: usize) -> bool {
         reserved & CLOSED == 0 || self.phase.load() == Phase::Finished
     }
 
-    /// Reservations include every claimable package. Read acknowledgements first so the
+    /// Reservations include every claimable morsel. Read acknowledgements first so the
     /// subsequent reservation count cannot fall behind them.
     fn outstanding(&self) -> usize {
         let acknowledged = self.acknowledged.load(Ordering::Acquire);
@@ -413,9 +413,9 @@ type TransitionHook = Box<dyn FnOnce() + Send>;
 #[cfg(test)]
 type StoreConsumeProbe = Arc<dyn Fn(PipelineId) + Sync + Send>;
 
-/// The graph of pipelines, the work packages queued for each pipeline, and what each has consumed.
+/// The graph of pipelines, the morsels queued for each pipeline, and what each has consumed.
 pub struct Dispatcher {
-    /// The held rows a cut of a work package targets, where its shape supports cutting.
+    /// The held rows a producer targets per morsel, where its shape supports cutting.
     morsel_rows: usize,
     /// What each pipeline is, fixed before the dispatcher is shared.
     infos: Vec<PipelineInfo>,
@@ -446,7 +446,7 @@ pub struct Dispatcher {
 #[derive(Default)]
 struct DispatchSignal {
     /// Advances at every change that can make a claim succeed or end the run: an append, a close,
-    /// an acknowledgement that frees an ordered pipeline's next package, completes a queue or
+    /// an acknowledgement that frees an ordered pipeline's next morsel, completes a queue or
     /// returns credit to a limited source, a finish, and a failure.
     generation: AtomicU64,
     /// How many threads sleep in [`Dispatcher::wait`]. An advance takes the `sleep` lock only when
@@ -487,10 +487,10 @@ impl Dispatcher {
     }
 
     /// The dispatcher of the pipelines `reads` describes: `reads[p]` lists the pipelines `p`
-    /// reads. A cut of a work package targets `morsel_rows` held rows where the shape supports
-    /// cutting, and leaves any other shape whole.
+    /// reads. A producer targets `morsel_rows` held rows per morsel where the shape
+    /// supports cutting, and leaves any other shape whole.
     ///
-    /// Crate-private: a run executes the one dispatcher it builds, and a package is acknowledged
+    /// Crate-private: a run executes the one dispatcher it builds, and a morsel is acknowledged
     /// through the dispatcher that issued it, so no caller holds two.
     ///
     /// # Panics
@@ -571,12 +571,12 @@ impl Dispatcher {
         self.signal.generation.load(Ordering::SeqCst)
     }
 
-    /// Whether every pipeline of `pipelines` has consumed every package queued for it, and every
-    /// pipeline it reads has drained too. Packages land their pushes before acknowledging. A
+    /// Whether every pipeline of `pipelines` has consumed every morsel queued for it, and every
+    /// pipeline it reads has drained too. Morsels land their pushes before acknowledging. A
     /// closed pipeline must also have landed its finish's pushes.
     ///
     /// Recheck the reservation counts after the walk. Within a feedback cycle, one pipeline
-    /// can publish to an already visited reader before acknowledging its own package.
+    /// can publish to an already visited reader before acknowledging its own morsel.
     fn quiescent(&self, pipelines: impl IntoIterator<Item = usize>) -> bool {
         let mut visited = vec![false; self.infos.len()];
         let mut drained = Vec::new();
@@ -622,14 +622,14 @@ impl Dispatcher {
         let appended = queue.append(guard);
         assert!(
             appended || queue.is_retired(),
-            "pipeline {} takes packages before the last pipeline it reads finishes",
+            "pipeline {} takes morsels before the last pipeline it reads finishes",
             reader.0
         );
         self.advance();
     }
 
     /// Schedule `reader` after the pipeline `read` is quiescent. Its work is supplied
-    /// separately, so a publication by `read` does not queue an extra package.
+    /// separately, so a publication by `read` does not queue an extra morsel.
     ///
     /// # Panics
     ///
@@ -773,20 +773,20 @@ impl Dispatcher {
     }
 
     /// Wait for credit before admitting another morsel when the source has at least
-    /// `packages` unacknowledged packages. [`Self::try_admit`] returns [`Admission::Full`]
+    /// `morsels` unacknowledged morsels. [`Self::try_admit`] returns [`Admission::Full`]
     /// instead of waiting.
     ///
     /// # Panics
     ///
-    /// When `pipeline` reads a pipeline, or `packages` is zero.
-    pub fn limit(&mut self, pipeline: PipelineId, packages: usize) {
+    /// When `pipeline` reads a pipeline, or `morsels` is zero.
+    pub fn limit(&mut self, pipeline: PipelineId, morsels: usize) {
         let p = pipeline.0;
         assert!(
             self.infos[p].reads.is_empty(),
             "pipeline {p} is limited only as a source: a reader is queued what is pushed to it"
         );
-        assert!(packages > 0, "a source's limit is at least one package");
-        self.infos[p].limit = packages;
+        assert!(morsels > 0, "a source's limit is at least one morsel");
+        self.infos[p].limit = morsels;
     }
 
     /// The handle a breaker of `pipeline` pushes through. Its pushes land at
@@ -803,14 +803,14 @@ impl Dispatcher {
     }
 
     /// The handle a worker thread holds while it claims: when the thread panics, dropping the
-    /// handle fails the run, so no other worker waits for a package the panicking one claimed.
+    /// handle fails the run, so no other worker waits for a morsel the panicking one claimed.
     pub fn worker(&self) -> Worker<'_> {
         Worker(self)
     }
 
     /// The handle a thread holds while it publishes, worker or not: when the thread panics,
     /// dropping it fails the run as a [`Worker`] does, so no thread waits for what the panicking
-    /// publication would have published, a package, a close or a finish.
+    /// publication would have published, a morsel, a close or a finish.
     fn publisher(&self) -> Worker<'_> {
         Worker(self)
     }
@@ -851,7 +851,7 @@ impl Dispatcher {
 
     /// Queue one producer morsel unchanged, waiting for credit on a limited source.
     /// A publisher waiting for credit returns [`Admission::Stopped`] when claims stop or the
-    /// run fails. A publisher that checked just before a stop may still queue its package.
+    /// run fails. A publisher that checked just before a stop may still queue its morsel.
     ///
     /// # Panics
     ///
@@ -915,7 +915,7 @@ impl Dispatcher {
 
     /// Close a pipeline that takes arrivals: nothing more of its input arrives. A source's queue
     /// closes; one that takes arrivals beside the pipelines it reads counts the close toward its
-    /// queue's close. Later deliveries to a retired pipeline create no packages.
+    /// queue's close. Later deliveries to a retired pipeline create no morsels.
     ///
     /// # Panics
     ///
@@ -944,18 +944,18 @@ impl Dispatcher {
         self.advance();
     }
 
-    /// The package at the front of `pipeline`'s queue, recorded as claimed, where a claim may take
-    /// one after observing its dependencies' progress. An ordered pipeline has at most one package
+    /// The morsel at the front of `pipeline`'s queue, recorded as claimed, where a claim may take
+    /// one after observing its dependencies' progress. An ordered pipeline has at most one morsel
     /// in flight.
-    fn claim_from<R>(
+    fn claim_morsel_from<R>(
         &self,
         pipeline: usize,
         reserve: impl FnOnce() -> Option<R>,
-    ) -> Option<(WorkPackage, R)> {
+    ) -> Option<(Morsel, R)> {
         let state = &self.states[pipeline];
         state
             .queue
-            .claim(pipeline, self.infos[pipeline].ordered, || {
+            .claim_morsel(pipeline, self.infos[pipeline].ordered, || {
                 if self.takes_from(pipeline) {
                     reserve()
                 } else {
@@ -964,7 +964,7 @@ impl Dispatcher {
             })
     }
 
-    /// Whether `pipeline` may finish: it is running, its queue is closed and every package in it
+    /// Whether `pipeline` may finish: it is running, its queue is closed and every morsel in it
     /// acknowledged. Its queue closes once nothing more can be queued for it, so the finish is
     /// its last.
     fn ready_to_finish(&self, pipeline: usize) -> bool {
@@ -995,9 +995,9 @@ impl Dispatcher {
             .then_some(reservation)
     }
 
-    /// What to do next, without blocking. A claim takes the package at the front of `preferred`'s
+    /// What to do next, without blocking. A claim takes the morsel at the front of `preferred`'s
     /// queue where it may, and otherwise of the lowest pipeline whose queue it may take from; an
-    /// ordered pipeline is skipped while a package of it is in flight. With no package to claim,
+    /// ordered pipeline is skipped while a morsel of it is in flight. With no morsel to claim,
     /// it moves the lowest pipeline that may finish to finishing and hands its finish out, so
     /// exactly one claim does so for each pipeline. Otherwise it answers [`Next::Done`] once every
     /// pipeline has finished, and [`Next::Wait`] before. After a failure it answers
@@ -1027,11 +1027,11 @@ impl Dispatcher {
             self.state(preferred);
         }
         let scan = preferred.map(|p| p.0).into_iter().chain(0..count);
-        if let Some((package, reservation)) = scan
+        if let Some((morsel, reservation)) = scan
             .filter(|&p| admits(PipelineId(p)))
-            .find_map(|p| self.claim_from(p, || reserve(PipelineId(p))))
+            .find_map(|p| self.claim_morsel_from(p, || reserve(PipelineId(p))))
         {
-            return (Next::Package(package), reservation);
+            return (Next::Morsel(morsel), reservation);
         }
         for p in (0..count).filter(|&p| admits(PipelineId(p))) {
             if let Some(reservation) = self.try_begin_finish(p, || reserve(PipelineId(p))) {
@@ -1060,19 +1060,19 @@ impl Dispatcher {
         }
     }
 
-    /// Whether a package of a pipeline `takes` admits is in flight, or claimable now: a claimant
+    /// Whether a morsel of a pipeline `takes` admits is in flight, or claimable now: a claimant
     /// restricted to those pipelines may still change the run. Read before
-    /// [`changed_since`](Self::changed_since), it misses no package: one that becomes claimable
-    /// after it advances the generation. A package held back because its region meets one in
-    /// flight becomes claimable at that package's acknowledgement, which advances the generation
+    /// [`changed_since`](Self::changed_since), it misses no morsel: one that becomes claimable
+    /// after it advances the generation. A morsel held back because its region meets one in
+    /// flight becomes claimable at that morsel's acknowledgement, which advances the generation
     /// ([`acknowledge`](Self::acknowledge)).
-    pub(crate) fn may_claim_where(&self, takes: &dyn Fn(PipelineId) -> bool) -> bool {
+    pub(crate) fn may_claim_morsel_where(&self, takes: &dyn Fn(PipelineId) -> bool) -> bool {
         (0..self.infos.len())
             .filter(|&p| takes(PipelineId(p)))
-            .any(|p| self.may_claim_from(p))
+            .any(|p| self.may_claim_morsel_from(p))
     }
 
-    fn may_claim_from(&self, p: usize) -> bool {
+    fn may_claim_morsel_from(&self, p: usize) -> bool {
         if self.states[p].outstanding() == 0 {
             return false;
         }
@@ -1099,7 +1099,7 @@ impl Dispatcher {
     }
 
     /// Wake every thread asleep in [`wait`](Self::wait), as a change that can make a claim succeed
-    /// does: a claimant that waited for a package in flight learns that it was acknowledged.
+    /// does: a claimant that waited for a morsel in flight learns that it was acknowledged.
     pub(crate) fn wake_claimants(&self) {
         self.advance();
     }
@@ -1152,39 +1152,39 @@ impl Dispatcher {
         self.signal.sleepers.fetch_sub(1, Ordering::SeqCst);
     }
 
-    /// Record `package` as consumed. After a failure it records nothing.
+    /// Record `morsel` as consumed. After a failure it records nothing.
     ///
     /// # Panics
     ///
-    /// When `package` is not one a claim handed out for its pipeline and not yet acknowledged.
-    pub fn acknowledge(&self, package: WorkPackage) {
+    /// When `morsel` is not one a claim handed out for its pipeline and not yet acknowledged.
+    pub fn acknowledge(&self, morsel: Morsel) {
         if self.has_failed() {
             return;
         }
-        let p = package.pipeline.0;
-        let state = self.state(package.pipeline);
+        let p = morsel.pipeline.0;
+        let state = self.state(morsel.pipeline);
         let mut acknowledged = 0;
-        let freed_head = state.queue.acknowledge(&package, || {
+        let freed_head = state.queue.acknowledge(&morsel, || {
             // Record consumption before unlocking the next ordered claim or publishing finish.
             #[cfg(test)]
             self.record(Event::Consume {
-                pipeline: package.pipeline,
-                guard: package.guard.clone(),
+                pipeline: morsel.pipeline,
+                guard: morsel.guard.clone(),
             });
             acknowledged = state.acknowledged.fetch_add(1, Ordering::AcqRel) + 1;
         });
         let refused = || match self.infos[p].ordered {
             true => format!(
                 "ordered pipeline {p} consumes the morsel claimed for it, in queue order: {:?}",
-                package.guard
+                morsel.guard
             ),
             false => format!(
-                "pipeline {p} consumes a package claimed for it: {:?}",
-                package.guard
+                "pipeline {p} consumes a morsel claimed for it: {:?}",
+                morsel.guard
             ),
         };
         self.ensure(freed_head.is_some(), refused);
-        // An acknowledgement frees an ordered pipeline's next package or a package that waited
+        // An acknowledgement frees an ordered pipeline's next morsel or a morsel that waited
         // on the acknowledged one's region, may let the pipeline finish or a pipeline that follows
         // it claim, and returns credit to a limited source. A claimant asleep on the
         // generation wakes only where it advances.
@@ -1201,7 +1201,7 @@ impl Dispatcher {
     ///
     /// # Panics
     ///
-    /// When the pipeline has begun to finish already, a package queued for it has not been
+    /// When the pipeline has begun to finish already, a morsel queued for it has not been
     /// acknowledged, a pipeline it reads has not finished, its queue is not closed, or it is held.
     pub fn begin_finish(&self, pipeline: PipelineId) {
         let p = pipeline.0;
@@ -1213,7 +1213,7 @@ impl Dispatcher {
 
     /// Land what `pushes` holds now, while the pipeline runs: each morsel climbs the breaker's
     /// consumer to the [`Entry`] of each pipeline that reads it, which queues it there, and the
-    /// reader may claim the packages before the pipeline finishes. A breaker's push names only what
+    /// reader may claim the morsels before the pipeline finishes. A breaker's push names only what
     /// it has completed ([`Pushes::push_final`]), so the reader's chain reads it final. After a
     /// failure it lands nothing.
     ///
@@ -1289,7 +1289,7 @@ impl Dispatcher {
 
     /// Mark the pipeline `pushes` belongs to finished, land what it pushed, and close the queue of
     /// each pipeline that reads it, where every other pipeline that one reads has finished. A
-    /// reader may claim the packages landed there before, and finish only once its queue is
+    /// reader may claim the morsels landed there before, and finish only once its queue is
     /// closed. The last finish ends the run. After a failure it records nothing.
     ///
     /// # Panics
@@ -1323,7 +1323,7 @@ impl Dispatcher {
         self.advance();
     }
 
-    /// Every pipeline with a claim in flight, and what the claim took: a package no acknowledgement
+    /// Every pipeline with a claim in flight, and what the claim took: a morsel no acknowledgement
     /// has completed, or the pipeline's finish, which moved it to finishing and which
     /// [`finish`](Self::finish) has not completed.
     #[cfg(debug_assertions)]
@@ -1336,7 +1336,7 @@ impl Dispatcher {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if !queue.in_flight.is_empty() {
-                in_flight.push((pipeline, "a claimed package"));
+                in_flight.push((pipeline, "a claimed morsel"));
             }
             if matches!(state.phase.load(), Phase::Finishing | Phase::Publishing) {
                 in_flight.push((pipeline, "its claimed finish"));
@@ -1345,7 +1345,7 @@ impl Dispatcher {
         in_flight
     }
 
-    /// How many of `pipeline`'s packages are queued and not acknowledged.
+    /// How many of `pipeline`'s morsels are queued and not acknowledged.
     #[cfg(test)]
     pub(crate) fn outstanding(&self, pipeline: PipelineId) -> usize {
         self.state(pipeline).outstanding()
@@ -1371,18 +1371,17 @@ impl Dispatcher {
             .push(event);
     }
 
-    /// The package at the front of the queue of the lowest pipeline a claim may take from,
-    /// recorded as claimed. Unlike a claim, it never begins a finish.
+    /// Claim the first available morsel in pipeline order. Leave finishes for the caller.
     #[cfg(test)]
-    pub(crate) fn pop(&self) -> Option<WorkPackage> {
-        (0..self.infos.len()).find_map(|p| self.claim_of(PipelineId(p)))
+    pub(crate) fn claim_any_morsel(&self) -> Option<Morsel> {
+        (0..self.infos.len()).find_map(|p| self.claim_morsel(PipelineId(p)))
     }
 
-    /// The package at the front of `pipeline`'s queue, claimed, where a claim may take one.
+    /// Claim the front morsel of `pipeline` if it is ready.
     #[cfg(test)]
-    pub(crate) fn claim_of(&self, pipeline: PipelineId) -> Option<WorkPackage> {
-        self.claim_from(pipeline.0, || Some(()))
-            .map(|(package, ())| package)
+    pub(crate) fn claim_morsel(&self, pipeline: PipelineId) -> Option<Morsel> {
+        self.claim_morsel_from(pipeline.0, || Some(()))
+            .map(|(morsel, ())| morsel)
     }
 
     /// Finish `pipeline` as a claim does, with `push` in place of the breaker: begin the finish,
@@ -1491,7 +1490,7 @@ impl Drop for Worker<'_> {
     }
 }
 
-/// What a breaker pushes through: one morsel of its keys per work package. The dispatcher
+/// What a breaker pushes through: the morsels of its output. The dispatcher
 /// [lands](Dispatcher::land) them, as the driver does after each consume, or
 /// [finishes](Dispatcher::finish) the pipeline: each morsel climbs the breaker's consumer as a push
 /// ([`Consumer::notify`]), each operator on the way restates it in its own keys, and the [`Entry`] of
@@ -1537,15 +1536,15 @@ impl StoreReaders {
 }
 
 impl Pushes<'_> {
-    /// Complete a breaker package. A follower can observe the body's last acknowledgement,
+    /// Complete a breaker morsel. A follower can observe the body's last acknowledgement,
     /// so all pending output must land and a previous release decision must expire first.
-    fn acknowledge(self, package: WorkPackage) {
+    fn acknowledge(self, morsel: Morsel) {
         let dispatcher = self.dispatcher;
-        assert_eq!(self.pipeline, package.pipeline.0);
+        assert_eq!(self.pipeline, morsel.pipeline.0);
         if !self.pending.is_empty() {
             dispatcher.land(self);
         }
-        dispatcher.acknowledge(package);
+        dispatcher.acknowledge(morsel);
     }
 
     /// Whether this plan has already announced any of the producer's output.
@@ -1591,8 +1590,8 @@ impl Pushes<'_> {
     }
 
     /// Push what `breaker` has completed and the pipeline has not pushed before, its final guard
-    /// less the region pushed, for the pipelines that read it: one package per morsel the breaker
-    /// cuts it into, in the breaker's order. A push of nothing new pushes nothing, and so does a
+    /// less the region pushed, for the pipelines that read it: the morsels in the order
+    /// the breaker produces them. A push of nothing new pushes nothing, and so does a
     /// breaker no pipeline reads. The difference and the region's growth are one step under the
     /// region's lock, so two pushes of one pipeline from two threads push disjoint regions, and a
     /// finish pushes only what no consume pushed.
@@ -1697,7 +1696,7 @@ impl Pushes<'_> {
 }
 
 impl Drop for Pushes<'_> {
-    /// Refuses to drop pushes that never landed, which would lose the reader's packages.
+    /// Refuses to drop pushes that never landed, which would lose the reader's morsels.
     fn drop(&mut self) {
         if !thread::panicking() {
             let landed = self.pending.is_empty();
@@ -1779,7 +1778,7 @@ impl<'d> Landing<'d> {
     /// The part of `region` that the shared consumer at address `join` has not passed on in this
     /// landing, recorded as passed on; `None` where that part is empty. A push that fans out and
     /// meets again at one shared consumer reaches it once per path, and a reader reads its
-    /// package only once the landing has ended, so a region repeated within one landing names
+    /// morsel only once the landing has ended, so a region repeated within one landing names
     /// nothing new. A landing that queues nothing passes every region on: a planner's probe or
     /// route walk reads every path.
     pub(crate) fn unjoined(&mut self, join: usize, region: &Projection) -> Option<Projection> {
@@ -1856,7 +1855,7 @@ impl<'d> Landing<'d> {
         }
     }
 
-    /// Queue `guard`, a guard of the input of `reader`'s breaker, as a package of `reader`, named as
+    /// Queue `guard`, a guard of the input of `reader`'s breaker, as a morsel of `reader`, named as
     /// the rows of that input ([`Dispatcher::rows_named`]). A
     /// reader that follows the pipeline that pushed ([`Dispatcher::follow`]) takes no push: a loop's
     /// round queues its rows. A probe and a routing landing record the arrival and queue nothing.
@@ -1887,7 +1886,7 @@ impl<'d> Landing<'d> {
             format!("pipeline {from} pushes to pipeline {r}, which reads it")
         });
         let info = &dispatcher.infos[r];
-        // A follower's packages are scheduled separately.
+        // A follower's morsels are scheduled separately.
         if info.follows.contains(&from) {
             return;
         }
@@ -1900,7 +1899,7 @@ impl<'d> Landing<'d> {
         let queue = &dispatcher.states[r];
         dispatcher.ensure(
             queue.queue.append(guard) || queue.queue.is_retired(),
-            || format!("pipeline {r} receives packages before the last pipeline it reads finishes"),
+            || format!("pipeline {r} receives morsels before the last pipeline it reads finishes"),
         );
     }
 
@@ -1928,8 +1927,8 @@ pub(crate) struct Route {
     pub(crate) pipeline: PipelineId,
 }
 
-/// The consumer at the input of a pipeline's breaker: a push that reaches it is queued as a work
-/// package of the breaker's pipeline, and a notification passes to the consumer it wraps.
+/// The consumer at the input of a pipeline's breaker: a push that reaches it is queued as a
+/// morsel of the breaker's pipeline, and a notification passes to the consumer it wraps.
 ///
 /// A push arrives as a region of the input's keys at any level, which `Entry` takes as a guard of
 /// the input's tiling: `Everything` is the universal guard, and a region of keys is the guard of
@@ -2110,15 +2109,15 @@ pub(crate) enum Event {
 }
 
 /// Run every pipeline to its end on the calling thread. A source pipeline, one that reads no
-/// pipeline, starts with its breaker's input whole, as one package per source morsel,
-/// and is closed. The driver consumes the package of the lowest pipeline that has one; when no
+/// pipeline, starts with its breaker's input whole, one source morsel at a time,
+/// and is closed. The driver consumes the morsel of the lowest pipeline that has one; when no
 /// pipeline has one, it finishes the lowest pipeline that may finish. It stops when every pipeline
-/// has finished. Every breaker initializes its per-run state before the first package.
+/// has finished. Every breaker initializes its per-run state before the first morsel.
 ///
 /// # Panics
 ///
 /// When a pipeline cannot finish though nothing is queued, which an acyclic graph rules out; in a
-/// debug build, when a package's guard is not a guard of the tiling its breaker's input answers,
+/// debug build, when a morsel's guard is not a guard of the tiling its breaker's input answers,
 /// when a pipeline consumes a region it consumed before, or when a breaker's morsels do not
 /// partition its final guard; and at any of the invariants [`finish_pipeline`] asserts.
 pub fn run(dispatcher: &Dispatcher, breakers: &[BreakerHandle]) {
@@ -2218,7 +2217,7 @@ fn drive(dispatcher: &Dispatcher, reach: &mut Reach<'_>) {
     start_with(dispatcher, reach);
     loop {
         match dispatcher.try_claim(None) {
-            Next::Package(package) => consume_with(dispatcher, reach, package),
+            Next::Morsel(morsel) => consume_with(dispatcher, reach, morsel),
             Next::Finish { pipeline } => finish_with(dispatcher, reach, pipeline),
             Next::Wait(_) => {
                 panic!("an acyclic graph with nothing queued has a pipeline that may finish")
@@ -2229,7 +2228,7 @@ fn drive(dispatcher: &Dispatcher, reach: &mut Reach<'_>) {
     }
 }
 
-/// Queue each source pipeline's input whole, as one package per source morsel, and
+/// Queue each source pipeline's input whole, one source morsel at a time, and
 /// close it. [`run`] starts here.
 fn start_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>) {
     for (pipeline, info) in dispatcher.infos.iter().enumerate() {
@@ -2239,7 +2238,7 @@ fn start_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>) {
                 input = Some(breaker.input_tiling(at));
             });
             let input = input.expect("a reach calls the breaker it reaches");
-            // This driver preloads its inputs before it can claim a package to return credit.
+            // This driver preloads its inputs before it can claim a morsel to return credit.
             let whole = input.universal_guard();
             let pieces = crate::interpreter::tile_operators::morsels::range_morsels(
                 &input,
@@ -2255,33 +2254,32 @@ fn start_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>) {
     }
 }
 
-/// Hand `package` to its pipeline's breaker, land what the breaker complete since its last push
-/// ([`Pushes::push_final`]) where the breaker is a producer ([`Breaker::as_producer`]) that
-/// pushes while consuming ([`BreakingProducer::pushes_while_consuming`]), then acknowledge the
-/// package. The push lands before the acknowledgement, which may let the pipeline finish.
+/// Hand `morsel` to its pipeline's breaker. If the breaker publishes while consuming,
+/// land its pushes before acknowledging the morsel. The acknowledgement may let the
+/// pipeline finish.
 ///
 /// # Panics
 ///
-/// As [`Dispatcher::acknowledge`] says of a package; in a debug build, as [`run`] says of a
-/// package.
+/// As [`Dispatcher::acknowledge`] says of a morsel; in a debug build, as [`run`] says of a
+/// morsel.
 #[cfg(test)]
-pub(crate) fn consume(dispatcher: &Dispatcher, breakers: &[BreakerHandle], package: WorkPackage) {
-    consume_with(dispatcher, &mut handles(breakers), package);
+pub(crate) fn consume(dispatcher: &Dispatcher, breakers: &[BreakerHandle], morsel: Morsel) {
+    consume_with(dispatcher, &mut handles(breakers), morsel);
 }
 
-fn consume_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, package: WorkPackage) {
-    let mut pushes = dispatcher.pushes(package.pipeline);
-    reach(package.pipeline, &mut |breaker, input| {
-        package.consume(breaker, input, &mut pushes);
+fn consume_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, morsel: Morsel) {
+    let mut pushes = dispatcher.pushes(morsel.pipeline);
+    reach(morsel.pipeline, &mut |breaker, input| {
+        morsel.consume(breaker, input, &mut pushes);
     });
-    pushes.acknowledge(package);
+    pushes.acknowledge(morsel);
 }
 
 /// Finish `pipeline`, after checking what a finish rests on.
 ///
 /// # Panics
 ///
-/// When the pipeline has begun to finish already, its queue is not closed or not empty, a package
+/// When the pipeline has begun to finish already, its queue is not closed or not empty, a morsel
 /// claimed for it is in flight, or a pipeline it reads has not finished. In a debug build, also
 /// when its breaker's input has not released every guard the pipeline acknowledged
 /// ([`Breaker::input_released`]), and where the guard algebra has no exact difference of the
@@ -2343,7 +2341,7 @@ fn finish_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, pipeline: Pipelin
 mod tests {
     #[test]
     #[should_panic(
-        expected = "pipeline 0 takes packages before the last pipeline it reads finishes"
+        expected = "pipeline 0 takes morsels before the last pipeline it reads finishes"
     )]
     fn an_open_feed_does_not_allow_appending_to_an_ordinary_closed_queue() {
         let dispatcher = Dispatcher::new(vec![vec![]], 1);
@@ -2352,7 +2350,7 @@ mod tests {
     }
 
     #[test]
-    fn a_retired_queue_ignores_later_deliveries_and_drains_its_packages() {
+    fn a_retired_queue_ignores_later_deliveries_and_drains_its_morsels() {
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1);
         let source = PipelineId(0);
         let reader = PipelineId(1);
@@ -2363,12 +2361,12 @@ mod tests {
         Landing::push(&dispatcher, source).queue(reader, &guard);
         dispatcher.queue_for(reader, &guard);
 
-        let Next::Package(package) = dispatcher.try_claim(None) else {
-            panic!("the retired queue still has its reserved package");
+        let Next::Morsel(morsel) = dispatcher.try_claim(None) else {
+            panic!("the retired queue still has its reserved morsel");
         };
-        assert_eq!(package.pipeline, reader);
+        assert_eq!(morsel.pipeline, reader);
         assert!(!dispatcher.ready_to_finish(reader.0));
-        dispatcher.acknowledge(package);
+        dispatcher.acknowledge(morsel);
         assert!(dispatcher.ready_to_finish(reader.0));
     }
 
@@ -2450,7 +2448,7 @@ mod tests {
                     !dispatcher.quiescent(dispatcher.infos[self.reader.0].reads.iter().copied())
                 );
                 assert!(
-                    dispatcher.claim_of(PipelineId(3)).is_none(),
+                    dispatcher.claim_morsel(PipelineId(3)).is_none(),
                     "the follower must wait for this publication"
                 );
                 assert!(!dispatcher.only_arrivals_remain(self.reader));
@@ -2475,13 +2473,13 @@ mod tests {
         dispatcher.finish(pushes);
         assert!(dispatcher.only_arrivals_remain(reader));
         dispatcher.close(reader);
-        let package = dispatcher
-            .claim_of(follower)
+        let morsel = dispatcher
+            .claim_morsel(follower)
             .expect("the last push is claimable");
-        assert_eq!(package.guard, keys_between(1, 1));
-        dispatcher.acknowledge(package);
+        assert_eq!(morsel.guard, keys_between(1, 1));
+        dispatcher.acknowledge(morsel);
         let last = dispatcher
-            .claim_of(reader)
+            .claim_morsel(reader)
             .expect("the final publication landed");
         assert_eq!(last.guard, keys_between(0, 0));
         assert!(!dispatcher.ready_to_finish(reader.0));
@@ -2525,35 +2523,35 @@ mod tests {
     use super::*;
     use crate::interpreter::BaseType;
 
-    /// A package whose region meets one in flight waits for that package's acknowledgement, and the
-    /// packages behind it wait with it; a package disjoint from every one in flight claims at once.
+    /// A morsel whose region meets one in flight waits for that morsel's acknowledgement, and the
+    /// morsels behind it wait with it; a morsel disjoint from every one in flight claims at once.
     #[test]
-    fn a_package_waits_for_an_overlapping_one_in_flight() {
+    fn a_morsel_waits_for_an_overlapping_one_in_flight() {
         use crate::interpreter::tile_operators::test_helpers::keys_between;
         let dispatcher = Dispatcher::new(vec![vec![]], 1 << 20).unrecorded();
         let source = PipelineId(0);
         dispatcher.admit(source, &keys_between(0, 9));
         let first = dispatcher
-            .claim_of(source)
-            .expect("the first package claims");
+            .claim_morsel(source)
+            .expect("the first morsel claims");
         dispatcher.admit(source, &keys_between(20, 29));
         let disjoint = dispatcher
-            .claim_of(source)
-            .expect("a package disjoint from the one in flight claims");
+            .claim_morsel(source)
+            .expect("a morsel disjoint from the one in flight claims");
         assert_eq!(disjoint.guard, keys_between(20, 29));
         dispatcher.admit(source, &keys_between(5, 14));
         dispatcher.admit(source, &keys_between(40, 49));
         assert!(
-            dispatcher.claim_of(source).is_none(),
-            "a package meeting one in flight waits, and the package behind it waits with it"
+            dispatcher.claim_morsel(source).is_none(),
+            "a morsel meeting one in flight waits, and the morsel behind it waits with it"
         );
         dispatcher.acknowledge(first);
         let overlapping = dispatcher
-            .claim_of(source)
-            .expect("the acknowledgement frees the overlapping package");
+            .claim_morsel(source)
+            .expect("the acknowledgement frees the overlapping morsel");
         assert_eq!(overlapping.guard, keys_between(5, 14));
-        for package in [disjoint, overlapping] {
-            dispatcher.acknowledge(package);
+        for morsel in [disjoint, overlapping] {
+            dispatcher.acknowledge(morsel);
         }
     }
 
@@ -2582,12 +2580,14 @@ mod tests {
             queue.append(guard);
         }
         for guard in guards {
-            let (package, ()) = queue.claim(0, false, || Some(())).expect("disjoint field");
-            assert_eq!(package.guard, guard);
+            let (morsel, ()) = queue
+                .claim_morsel(0, false, || Some(()))
+                .expect("disjoint field");
+            assert_eq!(morsel.guard, guard);
         }
     }
 
-    /// The acknowledgement that frees a package waiting on an overlapping one wakes a claimant
+    /// The acknowledgement that frees a morsel waiting on an overlapping one wakes a claimant
     /// asleep on the pipeline, with no other change to the dispatcher. The claimant is asleep in
     /// [`Dispatcher::wait`] before the acknowledgement, and must return within a bounded wait.
     #[test]
@@ -2598,8 +2598,8 @@ mod tests {
         let source = PipelineId(0);
         dispatcher.admit(source, &keys_between(0, 9));
         let first = dispatcher
-            .claim_of(source)
-            .expect("the first package claims");
+            .claim_morsel(source)
+            .expect("the first morsel claims");
         dispatcher.admit(source, &keys_between(5, 14));
         let (claimed, woke) = std::sync::mpsc::channel();
         thread::scope(|scope| {
@@ -2607,7 +2607,7 @@ mod tests {
                 let next = dispatcher.claim(None);
                 claimed.send(next).expect("the test waits for the claim");
             });
-            // The claimant finds only the overlapping package and sleeps.
+            // The claimant finds only the overlapping morsel and sleeps.
             let deadline = Instant::now() + Duration::from_secs(10);
             while dispatcher.signal.sleepers.load(Ordering::SeqCst) == 0 {
                 assert!(Instant::now() < deadline, "the claimant never slept");
@@ -2619,11 +2619,11 @@ mod tests {
                 // Release the claimant so the scope can end, then report the missed wake.
                 dispatcher.fail();
             }
-            let Ok(Next::Package(package)) = next else {
+            let Ok(Next::Morsel(morsel)) = next else {
                 panic!("the acknowledgement left the claimant asleep: {next:?}")
             };
-            assert_eq!(package.guard, keys_between(5, 14));
-            dispatcher.acknowledge(package);
+            assert_eq!(morsel.guard, keys_between(5, 14));
+            dispatcher.acknowledge(morsel);
         });
     }
 
@@ -2688,7 +2688,7 @@ mod tests {
     }
 
     /// A publisher waiting for credit on a limited source returns once the run's claims stop,
-    /// since no claim will acknowledge a package to give it credit. It is asleep in
+    /// since no claim will acknowledge a morsel to give it credit. It is asleep in
     /// [`Dispatcher::wait`] before the stop, and must return within a bounded wait.
     #[test]
     fn a_publisher_waiting_for_credit_returns_when_claims_stop() {
@@ -2732,7 +2732,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_ordered_claims_reserve_one_package() {
+    fn concurrent_ordered_claims_reserve_one_morsel() {
         use crate::interpreter::tile_operators::test_helpers::keys_between;
         use std::sync::Barrier;
         let mut dispatcher = Dispatcher::new(vec![vec![]], 1).unrecorded();
@@ -2741,12 +2741,12 @@ mod tests {
         dispatcher.admit(source, &keys_between(0, 0));
         dispatcher.admit(source, &keys_between(1, 1));
         let start = Barrier::new(8);
-        let packages = thread::scope(|scope| {
+        let morsels = thread::scope(|scope| {
             let claims: Vec<_> = (0..8)
                 .map(|_| {
                     scope.spawn(|| {
                         start.wait();
-                        dispatcher.claim_of(source)
+                        dispatcher.claim_morsel(source)
                     })
                 })
                 .collect();
@@ -2755,19 +2755,19 @@ mod tests {
                 .filter_map(|claim| claim.join().unwrap())
                 .collect::<Vec<_>>()
         });
-        assert_eq!(packages.len(), 1);
-        for package in packages {
-            dispatcher.acknowledge(package);
+        assert_eq!(morsels.len(), 1);
+        for morsel in morsels {
+            dispatcher.acknowledge(morsel);
         }
         let next = dispatcher
-            .claim_of(source)
+            .claim_morsel(source)
             .expect("acknowledgement unlocks the next claim");
         assert_eq!(next.guard, keys_between(1, 1));
         dispatcher.acknowledge(next);
-        assert!(dispatcher.claim_of(source).is_none());
+        assert!(dispatcher.claim_morsel(source).is_none());
     }
 
-    /// A package claimed and not acknowledged, and a finish claimed and not completed, are each in
+    /// A morsel claimed and not acknowledged, and a finish claimed and not completed, are each in
     /// flight; nothing is once each completes.
     #[test]
     #[cfg(debug_assertions)]
@@ -2777,9 +2777,11 @@ mod tests {
         let dispatcher = Dispatcher::new(vec![vec![]], usize::MAX).unrecorded();
         let source = PipelineId(0);
         dispatcher.admit(source, &keys_between(0, 0));
-        let package = dispatcher.claim_of(source).expect("the delivered package");
-        assert_eq!(dispatcher.in_flight(), [(0, "a claimed package")]);
-        dispatcher.acknowledge(package);
+        let morsel = dispatcher
+            .claim_morsel(source)
+            .expect("the delivered morsel");
+        assert_eq!(dispatcher.in_flight(), [(0, "a claimed morsel")]);
+        dispatcher.acknowledge(morsel);
         assert_eq!(dispatcher.in_flight(), []);
         dispatcher.close(source);
         let Next::Finish { pipeline, .. } = dispatcher.try_claim(None) else {
@@ -2829,10 +2831,10 @@ mod tests {
         assert_eq!(dispatcher.states[0].queue.reserved(), 1);
         assert_eq!(dispatcher.states[0].acknowledged.load(Ordering::Acquire), 0);
         if !manual {
-            let Next::Package(package) = dispatcher.try_claim(None) else {
+            let Next::Morsel(morsel) = dispatcher.try_claim(None) else {
                 panic!("the arrival remains claimable")
             };
-            dispatcher.acknowledge(package);
+            dispatcher.acknowledge(morsel);
             assert!(matches!(dispatcher.try_claim(None), Next::Finish { .. }));
             dispatcher.finish(dispatcher.pushes(PipelineId(0)));
             assert!(matches!(dispatcher.try_claim(None), Next::Done));

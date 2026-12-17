@@ -17,14 +17,14 @@ A region crosses an operator through reads, notifications and releases.
 | Path | What crosses | Needs a path |
 | --- | --- | --- |
 | Pull (`TileProducer::get`) | the region asked for | yes |
-| Notification (`Consumer::notify`) and package | the region a breaker decided | yes |
+| Notification (`Consumer::notify`) and morsel | the region a breaker decided | yes |
 | Release (`TileProducer::release`) | the region read no more | yes |
 
 `Consumer::notify` marks cached reads dirty and forwards the region through the dispatcher routes.
 A breaker pushes each region of its output once (`Pushes::push_final`), so pushing `k` for a decided
-position at `(k, j)` would hand the reader the row `k` at its first position. A pull at a package's
+position at `(k, j)` would hand the reader the row `k` at its first position. A pull at a morsel's
 region answers that region and no more (`Tile::within`). The breaker releases its input at what the
-answer states, and in a debug build a finish checks that the release covers every package the
+answer states, and in a debug build a finish checks that the release covers every morsel the
 pipeline acknowledged (`finish_with`).
 
 ## Representation
