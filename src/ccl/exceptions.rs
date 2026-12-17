@@ -428,7 +428,7 @@ fn value_match(o: &TypedBinding, arms: Vec<(Label, TypedBinding, Expr)>, result:
                 body,
             })
             .collect(),
-        refuted: Vec::new(),
+        refuted: Default::default(),
     })
     .with_ty(result.clone())
 }
@@ -1234,7 +1234,7 @@ impl Cx {
                                 body: otherwise,
                             },
                         ],
-                        refuted: Vec::new(),
+                        refuted: Default::default(),
                     })
                     .with_ty(ty);
                 self.elim(case, arms)
@@ -1289,7 +1289,7 @@ impl Cx {
         kept: Kept,
         scrutinee: Option<Box<Expr>>,
         branches: Vec<Branch>,
-        refuted: Vec<Label>,
+        refuted: crate::ccl::Refuted,
         ty: &Type,
         arms: &Arms,
     ) -> Elim {
@@ -1312,7 +1312,7 @@ impl Cx {
             let inner = Expr::new(TypedExprNode::Case {
                 scrutinee: None,
                 branches: inner,
-                refuted: Vec::new(),
+                refuted: Default::default(),
             })
             .with_ty(ty.clone());
             let split = Expr::let_in(c, first.guard, inner).with_ty(ty.clone());
@@ -1327,7 +1327,7 @@ impl Cx {
                 kept.rebuild(TypedExprNode::Case {
                     scrutinee: None,
                     branches,
-                    refuted: Vec::new(),
+                    refuted: Default::default(),
                 })
                 .with_ty(ty.clone())
             };
@@ -1921,7 +1921,7 @@ impl Cx {
                         body: dropped_value(),
                     },
                 ],
-                refuted: Vec::new(),
+                refuted: Default::default(),
             })
             .with_ty(kept_ty.clone()),
         )];

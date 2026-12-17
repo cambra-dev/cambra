@@ -5010,6 +5010,7 @@ fn describe_type_form(e: &ChlExpr) -> &'static str {
         ChlExpr::Feed { .. } => "a feed",
         ChlExpr::Borrow(_) => "a borrow",
         ChlExpr::Block(_) => "a block",
+        ChlExpr::Unreachable => "`unreachable`",
         // `Error` is a parser recovery placeholder, which the caller surfaces
         // through `ParseResult::errors` before this message is ever read.
         ChlExpr::Error => "a malformed expression",
@@ -6433,6 +6434,12 @@ pub(super) fn lower_match_over(
             ),
         ));
     }
+    if arms.iter().all(is_unreachable_arm) {
+        return Err(LoweringError::unsupported(
+            match_span,
+            "every arm of this `match` is `unreachable`, so it has no arm that computes a value",
+        ));
+    }
     let scrutinee_expr = lower_expr(scrutinee, ctx)?;
     // Retain the scrutinee for type checking without requiring it to be a variant.
     // Channelization removes this sequence after inference.
@@ -6441,9 +6448,55 @@ pub(super) fn lower_match_over(
         return Ok(ctx.tag_image(Expr::expr_stmt(scrutinee_expr, body), match_span));
     }
     let mut branches = Vec::with_capacity(arms.len());
+    // The constructors the arms name, and the tags of those an `unreachable` arm states did not
+    // build the scrutinee. The `Case` records the stated ones, and inference proves each or
+    // requires it of the scrutinee's type (`src/ccl/design/type-inference.md`, "Unreachable
+    // arms").
+    let mut named: Vec<SmolStr> = Vec::new();
+    let mut refuted: Vec<crate::ccl::Label> = Vec::new();
     for arm in arms {
+        if is_unreachable_arm(arm) {
+            match (&arm.pattern, &nominal) {
+                (Some(ArmPattern::Constructor(pattern)), Some(decl)) => {
+                    let (pattern, _, _) = nominal::constructor_arm_pattern(decl, pattern, ctx);
+                    let PatternHead::Constructor { ctor, .. } = &pattern.head else {
+                        unreachable!("a constructor arm's pattern names a constructor")
+                    };
+                    named.push(ctor.clone());
+                    refuted.push(decl.tag(ctor));
+                }
+                // `case _: unreachable` states it of every constructor no arm before it names.
+                (None, Some(decl)) => refuted.extend(
+                    decl.body()
+                        .ctors
+                        .iter()
+                        .filter(|c| !named.contains(&c.name))
+                        .map(|c| decl.tag(&c.name)),
+                ),
+                // Over a variant with no `case _:`, the tags the arms name are the scrutinee's
+                // (`emit_case`), so an arm left out states what an `unreachable` arm does.
+                (Some(ArmPattern::Tag(_)), None) if defaults == 0 => {}
+                // Beside `case _:`, the arms leave the scrutinee's variant open, and an open
+                // variant has no spelling for a tag it lacks.
+                (Some(ArmPattern::Tag(_)), None) => {
+                    return Err(LoweringError::internal(
+                        match_span,
+                        "an `unreachable` tag arm beside `case _:` is not yet supported: the \
+                         default arm would take the tag",
+                    ));
+                }
+                (None, None) => {}
+                (Some(ArmPattern::Constructor(_)), None) | (Some(ArmPattern::Tag(_)), Some(_)) => {
+                    unreachable!("a `match`'s arms name constructors of one nominal type or tags")
+                }
+            }
+            continue;
+        }
         if let (Some(ArmPattern::Constructor(pattern)), Some(decl)) = (&arm.pattern, &nominal) {
             let (pattern, _, binds) = nominal::constructor_arm_pattern(decl, pattern, ctx);
+            if let PatternHead::Constructor { ctor, .. } = &pattern.head {
+                named.push(ctor.clone());
+            }
             // Every name the arm binds shadows an outer one in its body, as a tag arm's
             // binder does: the payload's, which is the parameter's own name for a
             // constructor of one parameter, and each projected parameter's.
@@ -6528,10 +6581,20 @@ pub(super) fn lower_match_over(
         Expr::new(TypedExprNode::Case {
             scrutinee: Some(Box::new(scrutinee_expr)),
             branches,
-            refuted: Vec::new(),
+            refuted: crate::ccl::Refuted {
+                tags: refuted,
+                by_unwrap: false,
+            },
         }),
         match_span,
     ))
+}
+
+/// Whether `arm`'s whole body is `unreachable` (`docs/chl-spec.md`, "4.10 `match` — tag
+/// dispatch").
+fn is_unreachable_arm(arm: &MatchArm) -> bool {
+    matches!(arm.body.as_slice(), [stmt]
+        if matches!(&stmt.node, ChlStmt::Expr(e) if matches!(e.node, ChlExpr::Unreachable)))
 }
 
 /// The first tag or constructor appearing on more than one arm, if any: a tag by its
@@ -6625,7 +6688,7 @@ pub(super) fn lower_if(
         Expr::new(TypedExprNode::Case {
             scrutinee: None,
             branches: out_branches,
-            refuted: Vec::new(),
+            refuted: Default::default(),
         }),
         if_span,
     ))
@@ -6693,6 +6756,9 @@ fn builtin_body(
     let module = builtin_module(at, is_top_level, ctx)?;
     if let Some(StdioBuiltin::Lines) = StdioBuiltin::supplied_by(&module, name) {
         return lines_body(at, params, output, ctx);
+    }
+    if (module.as_str(), name) == KEYS_DEF {
+        return keys_body(at, params, output, ctx);
     }
     if let Some(kind) = ReadingKind::supplied_by(&module, name) {
         if let Some(param) = params.first() {
@@ -6766,6 +6832,38 @@ fn builtin_body(
         "lower.builtin_def",
     );
     Ok(ctx.tag_image(Expr::apply(argument, function), at))
+}
+
+/// The std module and the name of the `@Builtin def` that takes a collection's keys.
+const KEYS_DEF: (&str, &str) = ("std", "keys");
+
+/// The body of `std::keys`, declared at `at`: the keys of its one parameter's key-to-value
+/// function, `c ▷ Indexable::values`, each at itself ([`Builtin::MapDomain`]). A sum's keys are
+/// its witness's, which the function carries, so the body reads the function through `unbox`, as
+/// a loop reads its source. The result's key type is the collection's, which a written type
+/// cannot name, so the declaration writes none.
+fn keys_body(
+    at: Span,
+    params: &[Param],
+    output: Option<&Spanned<ChlExpr>>,
+    ctx: &mut LoweringContext,
+) -> Result<Expr, LoweringError> {
+    let ([param], None) = (params, output) else {
+        return Err(LoweringError::unsupported(
+            at,
+            "`std::keys` takes one parameter and writes no result type",
+        ));
+    };
+    let read = ctx.tag_machinery(
+        Expr::var(param.name.as_str().to_string()),
+        param.name_span,
+        "lower.builtin_def",
+    );
+    let values = indexable_values(read, at, ctx);
+    let unbox = ctx.tag_machinery(Expr::builtin(Builtin::Unbox), at, "lower.builtin_def");
+    let unboxed = ctx.tag_machinery(Expr::apply(values, unbox), at, "lower.builtin_def");
+    let map_domain = ctx.tag_machinery(Expr::builtin(Builtin::MapDomain), at, "lower.builtin_def");
+    Ok(ctx.tag_image(Expr::apply(unboxed, map_domain), at))
 }
 
 /// The nominal type `ty` names where it is the single-constructor form `type N = R` of a module

@@ -367,7 +367,7 @@ folds:
 == tests/programs/storefront/v0.cambra
 diagnostics:
   41:23-41:25 found 'in', expected binary operator, comparison operator, boolean operator, postfix operation, 'if', '<<', '->', '=>', '|=>', '**', '!', '}', or '::'
-    41:1-41:41 while parsing statement
+    41:1-41:40 while parsing statement
     41:21-41:22 while parsing expression
   62:12-62:18 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'if', '<<', '<:', '^=', '->', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
     62:5-62:39 while parsing statement
@@ -377,7 +377,7 @@ symbols:
   variable Qty 31:1-31:25 (name 31:1-31:4)
   variable ItemPricing 32:1-32:72 (name 32:1-32:12)
   variable catalog 34:1-38:2 (name 34:1-34:8)
-  variable SKU 41:1-41:41 (name 41:1-41:4)
+  variable SKU 41:1-41:40 (name 41:1-41:4)
   variable inventory 47:1-51:2 (name 47:1-47:10)
   module std::http 53:1-53:17 (name 53:8-53:17)
   variable order_reqs 55:1-55:67 (name 55:1-55:11)
@@ -415,7 +415,7 @@ folds:
 == tests/programs/storefront/v1.cambra
 diagnostics:
   38:23-38:25 found 'in', expected binary operator, comparison operator, boolean operator, postfix operation, 'if', '<<', '->', '=>', '|=>', '**', '!', '}', or '::'
-    38:1-38:41 while parsing statement
+    38:1-38:40 while parsing statement
     38:21-38:22 while parsing expression
   75:12-75:18 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'if', '<<', '<:', '^=', '->', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
     75:5-75:39 while parsing statement
@@ -425,7 +425,7 @@ symbols:
   variable Qty 28:1-28:25 (name 28:1-28:4)
   variable ItemPricing 29:1-29:72 (name 29:1-29:12)
   variable catalog 31:1-35:2 (name 31:1-31:8)
-  variable SKU 38:1-38:41 (name 38:1-38:4)
+  variable SKU 38:1-38:40 (name 38:1-38:4)
   variable inventory 44:1-48:2 (name 44:1-44:10)
   module std::http 50:1-50:17 (name 50:8-50:17)
   variable order_reqs 52:1-52:67 (name 52:1-52:11)
@@ -564,15 +564,15 @@ symbols:
   variable events 24:1-24:16 (name 24:1-24:7)
   function bump 28:1-38:29 (name 28:5-28:9)
   function evens 40:1-42:16 (name 40:5-40:10)
-  variable opaque 57:1-57:16 (name 57:1-57:7)
-  variable pairs 58:1-58:57 (name 58:1-58:6)
-  variable escapes 59:1-59:29 (name 59:1-59:8)
-  variable totals 60:1-60:46 (name 60:1-60:7)
-  variable inc 61:1-61:18 (name 61:1-61:4)
-  variable held 62:1-62:28 (name 62:1-62:5)
-  variable apply 63:1-63:22 (name 63:1-63:6)
-  variable evens 64:1-64:43 (name 64:1-64:6)
-  variable n 79:1-79:42 (name 79:1-79:2)
+  variable opaque 62:1-62:16 (name 62:1-62:7)
+  variable pairs 63:1-63:57 (name 63:1-63:6)
+  variable escapes 64:1-64:29 (name 64:1-64:8)
+  variable totals 65:1-65:46 (name 65:1-65:7)
+  variable inc 66:1-66:18 (name 66:1-66:4)
+  variable held 67:1-67:28 (name 67:1-67:5)
+  variable apply 68:1-68:22 (name 68:1-68:6)
+  variable evens 69:1-69:43 (name 69:1-69:6)
+  variable n 84:1-84:42 (name 84:1-84:2)
 folds:
   1-5 comment
   12-13
@@ -582,7 +582,10 @@ folds:
   33-34
   40-42
   41-42
-  44-50
+  44-55
   45-49
   46-47
   48-49
+  50-54
+  51-52
+  53-54

@@ -357,6 +357,7 @@ where
             // `target` is a type; its refinement predicate is reached by the
             // caller's type walk, not here (see the module docs).
             N::Cast { value, .. } => open(f, value),
+            N::Member { key, .. } => open(f, key),
             N::BinOp { left, right, .. } => {
                 open(f, left);
                 open(f, right);
@@ -787,10 +788,14 @@ pub(crate) fn assert_binders_unique(e: &TypedExpr) {
 /// `ids` choosing whether the rebuild keeps its ids, and the rebuilt copy renames the binders it
 /// introduces in turn.
 pub(crate) fn freshen_bound_names(e: &mut TypedExpr, ids: crate::ccl::Ids) {
+    freshen_bound_names_recorded(e, ids);
+}
+
+pub(crate) fn freshen_bound_names_recorded(e: &mut TypedExpr, ids: crate::ccl::Ids) -> Renames {
     let mut fresh = Renames::new();
     collect_bound_names(e, &mut fresh);
     if fresh.is_empty() {
-        return;
+        return fresh;
     }
     let read_from_outside = crate::ccl::free_names::names(e, crate::ccl::free_names::VALUE_READS);
     let escaped: Renames = fresh
@@ -799,6 +804,7 @@ pub(crate) fn freshen_bound_names(e: &mut TypedExpr, ids: crate::ccl::Ids) {
         .map(|(from, to)| (from.clone(), to.clone()))
         .collect();
     rename(e, Some(&fresh), Renames::new(), &escaped, ids);
+    fresh
 }
 
 /// Rename each binder `renames` maps, at every site `e` binds it, and retarget each reference
@@ -1260,6 +1266,7 @@ where
         | N::Error
         | N::Apply { .. }
         | N::Cast { .. }
+        | N::Member { .. }
         | N::BinOp { .. }
         | N::UnaryOp(..)
         | N::Aggregate { .. }
@@ -1342,6 +1349,12 @@ mod tests {
             node(N::Cast {
                 value: Box::new(var("v")),
                 target: Type::Hole,
+            }),
+            node(N::Member {
+                key: Box::new(var("k")),
+                collection: Some(Rc::new(var("c"))),
+                domain: Type::Hole,
+                source: None,
             }),
             comprehension_two_guarded_generators(),
             TypedExpr::binop(
@@ -1525,7 +1538,7 @@ mod tests {
                     body: var("b1"),
                 },
             ],
-            refuted: Vec::new(),
+            refuted: Default::default(),
         })
     }
 
@@ -1573,6 +1586,7 @@ mod tests {
         N::Builtin(_) => "Builtin",
         N::Apply { .. } => "Apply",
         N::Cast { .. } => "Cast",
+        N::Member { .. } => "Member",
         N::Comprehension { .. } => "Comprehension",
         N::BinOp { .. } => "BinOp",
         N::UnaryOp(..) => "UnaryOp",

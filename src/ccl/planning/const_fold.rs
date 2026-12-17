@@ -449,7 +449,7 @@ fn check_int_operation(
 
 /// Evaluate a closed scalar application with the runtime kernel and a compile-time result cap.
 pub(crate) fn eval_binop(op: BinOpKind, left: &Lit, right: &Lit) -> Result<Lit, ConstEvalError> {
-    let op = crate::scalar_ops::BinOpKind::from(op);
+    let op = crate::scalar_ops::BinOpKind::from(op.logical_form());
     use crate::scalar_ops as rt;
     use crate::view::View;
     /// One position per operand: a value repeated once.

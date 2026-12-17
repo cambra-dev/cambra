@@ -596,6 +596,31 @@ impl Printer<'_, '_> {
             // A sum's witness, read inside the sum's values: the sum is a collection
             // around the written part, and the witness is its key type.
             Type::WitnessRef(_) => OUTER_KEYS.to_string(),
+            // The key type of the collection a sum's first binder is projected from: the keys
+            // of that collection. A later binder ranges over keys nothing in CHL names.
+            Type::WitnessProjection(p) if p.position == 0 => {
+                let keys = self.keys_of(&p.term, &Vec::new());
+                let sum = [Some(p.term.as_ref()), indexable_values_argument(&p.term)]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|term| term.ty.peel_refinements().sum());
+                let base = match sum {
+                    Some([w, ..]) => match w.type_kind() {
+                        TypeKind::UIntRanges => BaseType::UInt.keyword().to_string(),
+                        TypeKind::Enumerated(candidates)
+                            if candidates.iter().all(|c| matches!(c, Type::UIntRange(_))) =>
+                        {
+                            BaseType::UInt.keyword().to_string()
+                        }
+                        TypeKind::LosslessSubtypesOf(key) | TypeKind::SubtypesOf(key) => {
+                            self.ty(&key)
+                        }
+                        _ => "_".to_string(),
+                    },
+                    _ => "_".to_string(),
+                };
+                format!("{{{base} where _ in {keys}}}")
+            }
             Type::WitnessProjection(p) => {
                 let collection = self.expr(&p.term, Prec::Lowest, &Vec::new());
                 format!("‹the keys of {collection}›")
@@ -949,21 +974,43 @@ impl Printer<'_, '_> {
             TypedExprNode::BinOp {
                 left, op, right, ..
             } => {
+                if let Some(text) = self.membership_equivalence(left, op, right, env) {
+                    return (Prec::Cmp, text);
+                }
                 let l = self.expr_inner(left, env);
                 let r = self.expr_inner(right, env);
                 infix(op, l, r)
             }
+            TypedExprNode::Member {
+                key,
+                collection: Some(collection),
+                ..
+            } => (
+                Prec::Cmp,
+                format!(
+                    "{} in {}",
+                    self.expr(key, Prec::Xor, env),
+                    self.keys_of(collection, env)
+                ),
+            ),
+            TypedExprNode::Member { key, domain, .. } => (
+                Prec::Atom,
+                format!(
+                    "({}: {})",
+                    self.expr(key, Prec::Lowest, env),
+                    self.ty(domain)
+                ),
+            ),
             TypedExprNode::UnaryOp(UnaryOpKind::Neg, operand, _) => (
                 Prec::Unary,
                 format!("-{}", self.expr(operand, Prec::Unary, env)),
             ),
-            TypedExprNode::UnaryOp(
-                op @ (UnaryOpKind::Not | UnaryOpKind::NotRefined),
-                operand,
-                _,
-            ) => (
+            TypedExprNode::UnaryOp(UnaryOpKind::Not, operand, _) => {
+                not_of(self.expr_inner(operand, env))
+            }
+            TypedExprNode::UnaryOp(UnaryOpKind::NotRefined, operand, _) => (
                 Prec::Not,
-                format!("{} {}", unary_text(*op), self.expr(operand, Prec::Not, env)),
+                format!("^not {}", self.expr(operand, Prec::Not, env)),
             ),
             TypedExprNode::List(elts) => {
                 let parts: Vec<String> = elts
@@ -1170,10 +1217,7 @@ impl Printer<'_, '_> {
                 Prec::Unary,
                 format!("-{}", at_least(argument.written(), Prec::Unary)),
             )),
-            TypedExprNode::Builtin(Builtin::NotFn) => written((
-                Prec::Not,
-                format!("not {}", at_least(argument.written(), Prec::Not)),
-            )),
+            TypedExprNode::Builtin(Builtin::NotFn) => written(not_of(argument.written())),
             // A constructor's observers, as a predicate writes them: `Option`'s by its methods
             // `is_none` and `value`. Another type's constructors have no surface spelling.
             TypedExprNode::Builtin(Builtin::CtorIs(c)) if c.decl.is_option() => {
@@ -1248,14 +1292,62 @@ impl Printer<'_, '_> {
             TypedExprNode::TraitFn { trait_, .. } if trait_.is_std(StdTrait::Iterable) => {
                 Some(argument)
             }
+            // `values(c)` is `std`'s call of `Indexable`'s `values`. Another trait function
+            // prints as the call a program writes, through `summon`.
+            TypedExprNode::TraitFn {
+                trait_, function, ..
+            } if trait_.is_std(StdTrait::Indexable) && function.as_str() == "values" => {
+                let (_, arg) = argument.written();
+                written((Prec::Postfix, format!("values({arg})")))
+            }
             TypedExprNode::TraitFn {
                 trait_, function, ..
             } => {
                 let (_, arg) = argument.written();
-                written((Prec::Postfix, format!("{trait_}::{function}({arg})")))
+                let operands = vec!["_"; trait_.arity()].join(", ");
+                written((
+                    Prec::Postfix,
+                    format!("summon({trait_}({operands}))::{function}({arg})"),
+                ))
             }
             _ => self.call(f, argument, env),
         }
+    }
+
+    /// `keys(𝑐)` for the key-to-value function `collection` of a membership judgment:
+    /// `collection` is `𝑐 ▷ Indexable::values`, or `𝑐` itself once the call is answered.
+    fn keys_of<'a>(&mut self, collection: &'a Expr, env: &Env<'a>) -> String {
+        let read = indexable_values_argument(collection).unwrap_or(collection);
+        format!("keys({})", self.expr(read, Prec::Lowest, env))
+    }
+
+    /// The checked lookup's refinement `(𝑘 in keys(𝑐)) == not 𝑝` as `𝑝 == (𝑘 not in keys(𝑐))`,
+    /// the form `docs/chl-spec.md` writes under "Subscript and unwrap syntax \[Decided\]".
+    fn membership_equivalence<'a>(
+        &mut self,
+        left: &'a Expr,
+        op: &BinOpKind,
+        right: &'a Expr,
+        env: &Env<'a>,
+    ) -> Option<String> {
+        if op.unrefined() != BinOpKind::Compare(crate::ccl::CompareKind::Equals) {
+            return None;
+        }
+        let (
+            TypedExprNode::Member {
+                key,
+                collection: Some(collection),
+                ..
+            },
+            TypedExprNode::UnaryOp(UnaryOpKind::Not, present, _),
+        ) = (&left.node, &right.node)
+        else {
+            return None;
+        };
+        let present = self.expr(present, Prec::Xor, env);
+        let key = self.expr(key, Prec::Xor, env);
+        let keys = self.keys_of(collection, env);
+        Some(format!("{present} == ({key} not in {keys})"))
     }
 
     /// `f` applied to `argument`: a proven lookup `f[a]!` for a collection, a call `f(a)`
@@ -1335,6 +1427,19 @@ fn at_least((prec, text): (Prec, String), min: Prec) -> String {
     }
 }
 
+/// `not 𝑝` in CHL. Each `(Prec::Not, text)` this printer writes is `not ` followed by an operand
+/// at `Prec::Not` or above, so the negation of one writes that operand: a predicate's
+/// `not (_ ▷ ctor_is(Option::some))` reads `_.is_none()`.
+fn not_of((prec, text): (Prec, String)) -> (Prec, String) {
+    match text.strip_prefix("not ") {
+        Some(operand) if prec == Prec::Not => (Prec::Not, operand.to_string()),
+        _ => (
+            Prec::Not,
+            format!("not {}", at_least((prec, text), Prec::Not)),
+        ),
+    }
+}
+
 /// `l op r` in CHL. `nand`, `nor` and `xnor` have no CHL operator, so each is written as
 /// the negation of the operator it complements.
 fn infix(op: &BinOpKind, l: (Prec, String), r: (Prec, String)) -> (Prec, String) {
@@ -1391,14 +1496,6 @@ fn binop_prec(op: &BinOpKind) -> (Prec, Prec, Prec) {
         BinOpKind::Arithmetic(A::Mul | A::FloorDiv) => leftward(Prec::Mul),
         BinOpKind::Arithmetic(A::Pow) => (Prec::Pow, Prec::Postfix, Prec::Pow),
         refined => unreachable!("`unrefined` answers no `{refined:?}`"),
-    }
-}
-
-/// A boolean negation's CHL spelling.
-fn unary_text(op: UnaryOpKind) -> &'static str {
-    match op {
-        UnaryOpKind::NotRefined => "^not",
-        _ => "not",
     }
 }
 
@@ -1494,6 +1591,19 @@ fn expr_spellings(e: &Expr, out: &mut HashSet<String>) {
         _ => {}
     }
     e.walk_children(|c| expr_spellings(c, out));
+}
+
+/// `𝑐` where `term` is `𝑐 ▷ Indexable::values`.
+fn indexable_values_argument(term: &Expr) -> Option<&Expr> {
+    match &term.node {
+        TypedExprNode::Apply { argument, function }
+            if matches!(&function.node, TypedExprNode::TraitFn { trait_, function, .. }
+                if trait_.is_std(StdTrait::Indexable) && function.as_str() == "values") =>
+        {
+            Some(argument)
+        }
+        _ => None,
+    }
 }
 
 fn lit_text(lit: &Lit) -> String {

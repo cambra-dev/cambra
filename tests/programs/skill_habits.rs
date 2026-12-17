@@ -818,6 +818,32 @@ const ROWS: &[Row] = &[
         )],
     ),
     row(
+        "a `match` with arms only for the cases that can occur",
+        &[
+            refused(
+                indoc! {"
+                    def f(o: {Option(Int) where not _.is_none()}) => Int:
+                        match o:
+                            case Option::some(v): v
+                    f(Option::some(4))
+                "},
+                "`match` over `Option` has no arm for `Option::none`",
+            ),
+            writes(
+                indoc! {"
+                    import std::io::stdout
+                    import std::string
+                    def f(o: {Option(Int) where not _.is_none()}) => Int:
+                        match o:
+                            case Option::some(v): v
+                            case Option::none: unreachable
+                    stdout::writeln(string::from_int(f(Option::some(4))))
+                "},
+                &["4"],
+            ),
+        ],
+    ),
+    row(
         "a `yield` generator with setup and several loops",
         &[writes(
             indoc! {r"
@@ -915,6 +941,18 @@ const ROWS: &[Row] = &[
                     t := 0
                     for v in m:
                         t += v
+                    stdout::writeln(string::from_int(t))
+                "#},
+                &["3"],
+            ),
+            writes(
+                indoc! {r#"
+                    import std::io::stdout
+                    import std::string
+                    m = map(["a": 1, "b": 2])
+                    t := 0
+                    for k in keys(m):
+                        t += m[k]!
                     stdout::writeln(string::from_int(t))
                 "#},
                 &["3"],

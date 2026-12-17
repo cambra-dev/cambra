@@ -3018,15 +3018,16 @@ fn options_compare_by_value() {
     t = sum([1, 2])
     sum([1 for x in [Option::some(t)] if t > 0])
 "#})]
+#[case::payload_also_iterated(indoc! {r#"
+    b = box([1])
+    sum([1 for x in [Option::some(b)]]) * sum([1 for y in b])
+"#})]
 fn an_option_built_in_a_collection_literal(#[case] code: &str) {
     check_scalar(code, Value::int(1));
 }
 
-/// An `Option` of a boxed list, read through an annotation on a second binding.
-///
-/// `Option(T)` requires `Equatable(T, T)` (`stdlib/src/std.cambra`). With that requirement,
-/// inference reports the boxed list's position type `{UInt where _ < 2}` where the annotation
-/// states `List(_)`.
+/// An `Option` of a boxed list reads through an annotation on a second binding. The declaration of
+/// `Option(T)` requires nothing of `T` (`stdlib/src/std.cambra`).
 #[rstest]
 #[case::unwrap(indoc! {r#"
     y = Option::some(box([1, 2]))
@@ -3042,7 +3043,6 @@ fn an_option_built_in_a_collection_literal(#[case] code: &str) {
     z: Option(List(Int)) = y
     sum(first(y))
 "#})]
-#[should_panic(expected = "expected List(_), found UInt")]
 fn an_option_of_a_boxed_list_read_through_an_annotation(#[case] code: &str) {
     check_scalar(code, Value::int(3));
 }
@@ -3343,5 +3343,70 @@ fn a_chain_of_extracts_on_a_deeply_nested_value() {
         start.elapsed() < std::time::Duration::from_secs(30),
         "compiling took {:?}",
         start.elapsed()
+    );
+}
+
+/// The declaration can hold a value without an equality instance.
+#[test]
+fn option_identity_without_equality() {
+    check_scalar(
+        indoc! {r#"
+            type Opaque = Int
+            o = Option::some(Opaque::new(4))
+            Opaque::extract(o!)
+        "#},
+        Value::int(4),
+    );
+}
+
+/// An actual comparison still owes the instance's requirement.
+#[test]
+fn option_identity_does_not_supply_equality() {
+    check_compile_error(
+        indoc! {r#"
+            type Opaque = Int
+            o = Option::some(Opaque::new(4))
+            o == o
+        "#},
+        "No Equatable instance",
+    );
+}
+
+#[test]
+fn option_identity_lookup_with_opaque_payload() {
+    check_scalar(
+        indoc! {r#"
+            type Opaque = Int
+            xs = [Opaque::new(4)]
+            o = xs[int_to_uint(0)]
+            Opaque::extract(o!)
+        "#},
+        Value::int(4),
+    );
+}
+
+#[test]
+fn option_identity_unwrap_or_without_equality() {
+    check_scalar(
+        indoc! {r#"
+            type Opaque = Int
+            def get(o: Option(Opaque)) => Int:
+                Opaque::extract(o.unwrap_or(Opaque::new(9)))
+            (get(Option::none), get(Option::some(Opaque::new(4))))
+        "#},
+        make_tuple(&[Value::int(9), Value::int(4)]),
+    );
+}
+
+#[test]
+fn option_identity_checked_result_comparison_requires_equality() {
+    check_compile_error(
+        indoc! {r#"
+            type Opaque = Int
+            xs = [Opaque::new(4)]
+            o = xs[int_to_uint(0)]
+            o == o
+        "#},
+        "No Equatable instance",
     );
 }

@@ -755,71 +755,63 @@ fn present_key_domain(
     Type::refined_one(key, Refinement::born(Rc::new(predicate)))
 }
 
-/// Lower `target[index]!` as application and `target[index]` as checked lookup.
-/// Neither spelling projects a product; projection uses `.` regardless of the index's shape.
+/// `collection ▷ Indexable::values`, the key-to-value function of `collection`, lowered from the
+/// source at `at`. A subscript reads it, and `std::keys` takes its keys.
+pub(super) fn indexable_values(collection: Expr, at: Span, ctx: &mut LoweringContext) -> Expr {
+    let trait_ = ctx.std_trait(crate::ccl::infer::solver::traits::StdTrait::Indexable);
+    let values = ctx.tag_machinery(
+        Expr::new(TypedExprNode::TraitFn {
+            operands: (0..trait_.arity()).map(|_| Type::Hole).collect(),
+            assoc: Vec::new(),
+            trait_,
+            function: "values".into(),
+            obligation: Default::default(),
+        }),
+        at,
+        "lower.indexable_values",
+    );
+    ctx.tag_machinery(
+        Expr::apply(collection, values),
+        at,
+        "lower.indexable_values",
+    )
+}
+
+/// Lower `target[index]` as a checked lookup of the collection's values.
 /// See `docs/chl-spec.md`, "3.9 Subscript and attribute access".
 pub(super) fn lower_subscript(
     target: &Spanned<ChlExpr>,
     index: &Spanned<ChlExpr>,
-    checked: bool,
     span: Span,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
     let collection = lower_expr(target, ctx)?;
+    let collection = indexable_values(collection, target.span, ctx);
     let key = lower_expr(index, ctx)?;
-    if checked {
-        // The checked lookup reads the collection's `Values`
-        // (`src/ccl/design/collections.md`, "The `Indexable` trait").
-        let trait_ = ctx
-            .instances
-            .std_trait(crate::ccl::infer::solver::traits::StdTrait::Indexable);
-        let values = ctx.tag_machinery(
-            Expr::new(TypedExprNode::TraitFn {
-                operands: (0..trait_.arity()).map(|_| Type::Hole).collect(),
-                assoc: Vec::new(),
-                trait_,
-                function: "values".into(),
-                obligation: Default::default(),
-            }),
-            target.span,
-            "lower.indexable_values",
-        );
-        let collection = ctx.tag_machinery(
-            Expr::apply(collection, values),
-            target.span,
-            "lower.indexable_values",
-        );
-        // Pair collection and key so point-free conversion can treat lookup as a morphism
-        // from a zip. Record both manufactured nodes; the caller tags the Apply root.
-        // See `src/ccl/design/provenance.md`, "The recorder".
-        // The lookup answers `std`'s `Option`, which inference reads off the stamp
-        // (`emit_lookup_checked`). A module the prelude reaches lowers after `std`.
-        let option = ctx.std_option.clone().ok_or_else(|| {
-            LoweringError::internal(
-                span,
-                "a checked lookup answers `std`'s `Option`, and this module lowers \
-                 before `std`: a std module that writes `c[k]` imports `std`",
-            )
-        })?;
-        let answer = Type::fun(Type::Hole, Type::Nominal(option, vec![Type::Hole]));
-        let op = ctx.tag_machinery(
-            Expr::builtin(Builtin::LookupChecked).with_ty(answer),
+    // Pair collection and key so point-free conversion can treat lookup as a morphism
+    // from a zip. Record both manufactured nodes; the caller tags the Apply root.
+    // See `src/ccl/design/provenance.md`, "The recorder".
+    // The lookup answers `std`'s `Option`, which inference reads off the stamp
+    // (`emit_lookup_checked`). A module the prelude reaches lowers after `std`.
+    let option = ctx.std_option.clone().ok_or_else(|| {
+        LoweringError::internal(
             span,
-            "lower.lookup_checked",
-        );
-        let pair = ctx.tag_machinery(
-            Expr::tuple(vec![collection, key]),
-            span,
-            "lower.lookup_checked.pair",
-        );
-        return Ok(Expr::apply(pair, op));
-    }
-    // The proven lookup applies the collection itself at the key, which for a structural
-    // collection is its own `Values`. Applied to `values(c)`, the key would meet the variable
-    // `values` answers in, and a generic definition's check reads that variable with the key's
-    // type as a second domain beside the collection's. A nominal collection's `Values` is not
-    // read here.
-    Ok(Expr::apply(key, collection))
+            "a checked lookup answers `std`'s `Option`, and this module lowers \
+             before `std`: a std module that writes `c[k]` imports `std`",
+        )
+    })?;
+    let answer = Type::fun(Type::Hole, Type::Nominal(option, vec![Type::Hole]));
+    let op = ctx.tag_machinery(
+        Expr::builtin(Builtin::LookupChecked).with_ty(answer),
+        span,
+        "lower.lookup_checked",
+    );
+    let pair = ctx.tag_machinery(
+        Expr::tuple(vec![collection, key]),
+        span,
+        "lower.lookup_checked.pair",
+    );
+    Ok(Expr::apply(pair, op))
 }
 
 /// Preserve an explicit borrow's operand; ordinary arguments use value lowering.
@@ -909,6 +901,18 @@ pub(super) fn lower_place(
                 .path
                 .push(Projection::Index(Box::new(lower_key(index, ctx)?)));
             Ok(place)
+        }
+        // `c[k]!` names the entry `c[k]` reads: the `!` is a spelling of the path, which
+        // `check_write_spelling` checks, and not a step of it.
+        ChlExpr::Unwrap(operand) if matches!(operand.node, ChlExpr::Subscript { .. }) => {
+            lower_place(
+                operand,
+                ctx,
+                allow_borrow,
+                invalid_root,
+                lower_key,
+                lower_reference,
+            )
         }
         _ => Err(LoweringError::unsupported(expr.span, invalid_root)),
     }

@@ -1014,7 +1014,7 @@ _ in _ : forall (C, E) (e: E, c: C) => Bool requires r: Iterable(C), r::Elements
 
 - **`in` tests what iteration binds** ([4.6 `for` — iteration](#46-for--iteration)): the key of a
   `Set`, the value of an `Array`, `List` or `Collection`, and the entry `(k, v)` of a `Map` or
-  `FullMap`. Key membership in a map is `k in m.keys()`. `k in m` with `k: K` is a type error,
+  `FullMap`. Key membership in a map is `k in keys(m)`. `k in m` with `k: K` is a type error,
   since the items of `m` are `(K, V)`.
 - **The item type is `Equatable`.** A nominal item type has membership only through an
   `Equatable` instance ([Equality and order](#equality-and-order)). A collection-valued item
@@ -1027,7 +1027,7 @@ _ in _ : forall (C, E) (e: E, c: C) => Bool requires r: Iterable(C), r::Elements
   answered once an equal item is present, and `false` requires the final collection. Over a live
   feed with no final domain, `false` may never be answered.
 - **A true key-membership guard refines the key.** Under a true `k in s`, `k` is refined to the
-  domain of `s`; under a true `k in m.keys()`, to the domain of `m`, so `m[k]!` checks there
+  domain of `s`; under a true `k in keys(m)`, to the domain of `m`, so `m[k]!` checks there
   ([Subscript and unwrap syntax [Decided]](#subscript-and-unwrap-syntax-decided)). Value
   membership in a `List` gives no index evidence.
 
@@ -1044,7 +1044,7 @@ the first form expects.
 | `i + 1 in ks` | `(i + 1) in ks` |
 | `x in a ++ b` | `x in (a ++ b)` |
 | `not k in s` | `not (k in s)`, which is `k not in s` |
-| `k in m.keys() and m[k]! > 0` | `(k in m.keys()) and (m[k]! > 0)` |
+| `k in keys(m) and m[k]! > 0` | `(k in keys(m)) and (m[k]! > 0)` |
 | `a if k in s else b` | `a if (k in s) else b` |
 | `\r -> r.key in allowed` | `\r -> (r.key in allowed)` |
 | `{String where _ in ks}` | the strings `ks` holds |
@@ -1336,13 +1336,13 @@ For a record key, the field sets must agree.
 Checked lookup `c[k]` returns `Option::some` with the value when the key is present and `Option::none`
 when absent. For a set, the value is unit. Presence can be established before the domain is final;
 absence requires the final domain. A live feed with no final domain may never answer an absent-key
-lookup.
+lookup. The checked result carries a refinement that relates `some` to membership in the
+collection's actual key domain. A proof that the key belongs to that domain also permits
+unwrapping the checked result after binding it to a name.
 
-The `!` operator can be used with lookup (as `c[k]!`) to return a non-option-wrapped value,
-requiring a proof that `k` is in the domain of `c`.  A `FullMap(K, V)` accepts a key of type `K`; a
-refined present-key domain instead requires membership in that refinement. Proven lookup does not
-define an absent-key runtime result. `!` can be used generally as a postfix operator to unwrap
-`Option` when it can be proven that it is an `Option::some`.
+`c[k]!` unwraps the `Option` returned by `c[k]`. This requires proof that `k` is in the domain of
+`c`. A `FullMap(K, V)` accepts a key of type `K`. A refined present-key domain requires membership
+in that refinement. Postfix `!` can unwrap any `Option` proven to be `Option::some`.
 
 #### Subscript and unwrap syntax [Decided]
 
@@ -1350,19 +1350,21 @@ define an absent-key runtime result. `!` can be used generally as a postfix oper
 postfix `!` takes an `Option` refined to exclude `none`:
 
 ```
-_[_] : (m: Map(K, V), k: K) => {Option(V) where _.is_none() == (k not in m.keys())}
-_!   : (o: {Option(T) where not _.is_none()}) => {T where _ == o.value()}
+_[_] : (m: Map(K, V), k: K) => {Option(V) where _.is_none() == (k not in keys(m))}
+_!   : (o: {Option(T) where not _.is_none()}) => {T where _ ≡ o.value()}
 ```
 
-`x!` calls the method `Option::value`.
+`x!` is the `match` over `x` with the arms `case Option::some(v): v` and
+`case Option::none: unreachable`, so `x` must be an `Option` that `none` did not build
+([4.10 `match` — tag dispatch](#410-match--tag-dispatch)).
 
 `Option` is a nominal type ([6.8 Nominal types and methods](#68-nominal-types-and-methods)),
 so presence is stated by a term predicate over it rather than by a subtype naming one constructor.
-`is_none` is a method of `Option` declared with it, and the predicate calls it because a nominal
-type has no `==`. A lookup into a `Set` has the same type at `Option(unit)`. A lookup into an
-`Array(n, T)` states presence as `i < n`, and a `FullMap` lookup's result is
-`{Option(V) where not _.is_none()}` for every key. **[Open]** — the predicate a `List(T)` lookup
-states presence by. An index drawn from iterating `xs` is present.
+`is_none` tests a constructor without comparing its payload. A lookup into a `Set` has the same
+type at `Option(unit)`. A lookup into an `Array(n, T)` states membership as `i < n`, and a `FullMap`
+lookup's result is `{Option(V) where not _.is_none()}` for every key. A lookup `xs[i]` into a
+`List(T)` states membership as `i in keys(xs)`, the list's own index domain, rather than all of
+`UInt`. An index drawn from iterating `xs` is present.
 
 #### Constructors state what they build
 
@@ -1374,15 +1376,15 @@ The constructors state which one built a value and what it took:
 
 ```
 Option::none    : {Option(T) where _.is_none()}
-Option::some(v) : {Option(T) where not _.is_none() and _.value() == v}
+Option::some(v) : {Option(T) where not _.is_none() and _.value() ≡ v}
 ```
 
-The payload's statement is an equality, so `Option(T)` requires `Equatable(T, T)`:
-`type Option(T) requires Equatable(T, T)`. A constructor states its declaration's `requires`
-clause, so `Option::some(v)` is a type error where `v`'s type has no `Equatable` instance. The lookup
-`c[k]` answers an `Option(V)` and requires `Equatable(V, V)` of the collection's values. `unit` is
-`Equatable`, so a lookup into a `Set` is well-typed. **[Open]** — a statement of the payload that
-requires no instance, which would lift the requirement from `Option` and from lookup.
+The same-value judgment `≡` is the compiler's notation for an identity established by
+construction. It is internal: a program cannot write it. It does not require `Equatable`:
+construction stores the argument without comparing it. `Option(T)` therefore imposes no trait
+requirement on `T`, and checked lookup does not require equality of the payload. Its key comparison
+still requires `Equatable` of the key and positions. The instance `Equatable(Option(T), Option(T))`
+requires `Equatable(T, T)` where an operation compares Options.
 
 In a refinement predicate, `Option::is_none(o)` and `Option::value(o)` name the same functions as
 `o.is_none()` and `o.value()`, and mean the same.
@@ -1391,7 +1393,7 @@ What the solver uses of a constructor's type is up to the compiler. The method `
 the payload of `o`, or `w` when `o` is `Option::none`:
 
 ```
-unwrap_or : (o: Option(T), w: T) => {T where (o.is_none() and _ == w) or (not o.is_none() and _ == o.value())}
+unwrap_or : (o: Option(T), w: T) => {T where (o.is_none() and _ ≡ w) or (not o.is_none() and _ ≡ o.value())}
 ```
 
 `c[k]!` is accepted exactly where the refinement on `c[k]` entails `not _.is_none()`: under an
@@ -1613,7 +1615,7 @@ elements as inputs arrive.
 > pattern in the `for` binder, as in `for k, v in m` or `for (k, v) in m`, and likewise
 > `for k, g in groupby(c, key)`. A single binder takes the whole entry rather than the group
 > ([4.6 `for` — iteration](#46-for--iteration)), so iterating the groups alone is
-> `groupby(c, key).values()`.
+> `values(groupby(c, key))`.
 >
 > `[k: v for k, v in m]` and `[e for e in m]` denote one collection. With `m: Map(K, V)`,
 > both are a collection of `{K, V}` entries over `m`'s key domain: a lookup at a key of `m` answers
@@ -2111,8 +2113,8 @@ A **single** target binds the whole element; a **tuple** target
 destructures it, so a map iterates entries unpacked as `for k, v in m:` (the
 north-star `storefront` rollup, §7.2). The keyed element carries its membership
 proof, so for a key from `for k, v in m` (or `for k in s`) the refinement on `m[k]` excludes
-`Option::none`, and `m[k]! : V` type-checks (§3.9). Reaching a map's keys or values as their own
-collections is `m.keys()` / `m.values()` / `m.items()` (§6.3).
+`Option::none`, and `m[k]! : V` type-checks (§3.9). A map's keys and values, as collections of
+their own, are `keys(m)` and `values(m)`, and its entries are `m.items()` (§6.3).
 
 **A loop walks its source's `Elements`.** `for x in c` places the built-in requirement `i:
 Iterable(C)` on `c`'s type `C`, iterates `summon(Iterable(_))::elements(c)`, and binds `x` to each
@@ -2389,6 +2391,23 @@ arms and binds no payload, since those tags can carry different payload types. I
 unique and last. A default-only match returns that arm's value without requiring a variant
 scrutinee; the scrutinee is still checked for name resolution and type correctness.
 
+An arm whose whole body is `unreachable` states that the scrutinee does not carry its tag. The
+arm is never selected, and the statement is a requirement on the scrutinee's type.
+`case _: unreachable` states it of every tag no arm before it names. At least one arm
+computes a value. `unreachable` is accepted only as the whole body of an arm:
+
+```python
+match x:
+    case `some(v):
+        v
+    case `none:
+        unreachable
+```
+
+> **Direction [Tentative] — `unreachable` as an expression.** `unreachable` would be an
+> expression of any type, accepted wherever the facts in scope entail `False`, as in
+> `xs[k]! if k < n else unreachable`.
+
 > **Direction [Decided] — matching a nominal type.** An arm may name a constructor of a nominal
 > type, `case Shape::rect(w, h):`, with one binder per declared parameter
 > ([4.3.1 Destructuring patterns](#431-destructuring-patterns),
@@ -2403,11 +2422,19 @@ scrutinee; the scrutinee is still checked for name resolution and type correctne
 > `match o`, `o` is `{Option(T) where not _.is_none() and _.value() == v}`, so `o!` is accepted
 > there. A `case _:` arm knows which constructors the arms before it name did not build the value.
 > Inside `case _:` after `case Option::none:`, `o` is `{Option(T) where not _.is_none()}`, and `o!`
-> is accepted there too. A `match` may omit an arm for a constructor that the scrutinee's refinement
-> rules out:
-> `match o: case Option::some(v): v` is complete for `o: {Option(T) where not _.is_none()}`. Which
-> facts the compiler uses to rule a constructor out is up to the compiler; a constructor it does
-> not rule out is a type error at the `match`.
+> is accepted there too.
+>
+> A `match` names every constructor of the type: a constructor no arm names, and no `case _:`
+> covers, is a type error at the `match`, even where the scrutinee's type rules it out. An arm
+> whose body is `unreachable` names its constructor and states that the constructor did not build
+> the scrutinee. The statement is a requirement on the scrutinee: its type must rule the
+> constructor out, as `{Option(T) where not _.is_none()}` rules out `none`. So a `match o:` with
+> `case Option::some(v): v` and `case Option::none: unreachable` is accepted for
+> `o: {Option(T) where not _.is_none()}` and is a type error for `o: Option(T)`. Like a refined
+> parameter's type, the requirement is checked where the scrutinee's type is known: over an
+> unannotated parameter it is the parameter's, and each call must pass a value that the constructor
+> did not build, as for `x!`. Which facts the compiler uses to prove the requirement is up to the
+> compiler; one it cannot prove is a type error, at the `match` or at the call.
 
 In a value position, including an assignment's right-hand side, every arm must produce a
 value. A statement-position match is also allowed in a loop or transaction body. An arm may
@@ -2556,10 +2583,8 @@ marked one carries its status per "How to read this document".)
   entry pairs that `map([…])` re-keys.
 - `FullMap(K, V)` — *total*-map type (§6.3): every value of `K` is a key. `K` is the finite domain
   of keys present in what built the map, and only `groupby` builds one, so a lookup always finds
-  its key. Today the proven lookup `m[k]!` answers `V`, and the key's type is its proof. Under
-  [Subscript and unwrap syntax [Decided]](#subscript-and-unwrap-syntax-decided) the checked
-  lookup `m[k]` answers `{Option(V) where not _.is_none()}`, which `!` unwraps without a proof at
-  the call.
+  its key. The checked lookup `m[k]` answers `{Option(V) where not _.is_none()}`, so `m[k]!`
+  unwraps it using the key's type as evidence.
 - `Time` — a position in the commit order (**[Tentative]**). A transaction's time is one, which
   `t::now()` answers for a transaction named `t` (**[Decided]**, §8.7).
 - `{(i: T₀), (j: T₁(i)), …}` — a tuple whose later components read the earlier ones by name
@@ -2892,12 +2917,13 @@ of a constructor into an unboxed term.
   ordering instance. Default parallel iteration and loop-carried dependencies are specified in
   [Iteration](#46-for--iteration); storage order does not establish a source-language ordering.
 - Membership `in` tests the items iteration yields, so a map's keys are tested through
-  `m.keys()` ([Membership expressions](#membership-expressions-decided)). A true key-membership
+  `keys(m)` ([Membership expressions](#membership-expressions-decided)). A true key-membership
   guard refines the key for proven access.
-- Maps iterate entries, sets keys, and arrays/lists/collections values. The methods
-  `m.keys()`, `m.values()` and `m.items()` of a `Map` or `FullMap`, and `s.keys()` of a `Set`,
-  expose lazy collection views. Numeric `sum(m)` rejects entries; `sum(m.values())` requests
-  value aggregation.
+- Maps iterate entries, sets keys, and arrays/lists/collections values. `keys(c)` and
+  `values(c)` expose the keys and the values of a collection `c`, which its `Indexable` instance
+  supplies ([Trait requirements](#trait-requirements)), and the method `m.items()` of a `Map` or
+  `FullMap` exposes its entries. Each is a lazy collection view. Numeric `sum(m)` rejects entries;
+  `sum(values(m))` requests value aggregation.
 - Arrays and lists share the `[…]` literal, chosen by annotation or usage. A set or a map is
   always built by `set([…])` or `map([…])`, since nothing re-keys a literal implicitly. The
   constructors and constant-element rule are in
@@ -3684,10 +3710,12 @@ impl Option(T):
         match self:
             case Option::some(v):
                 v
+            case Option::none:
+                unreachable
 ```
 
 `Option::some(1).value()` is accepted, and `Option::none.value()` is a type error at the call.
-The `match` needs no arm for `none`, which the refinement rules out.
+The refinement rules out `none`, which proves the `unreachable` arm.
 
 **A method may borrow its receiver.** A `self: Mut(Price)` parameter borrows a place holding
 `Price`. An unannotated `self` that the body writes or lends infers a mutable borrow of the
@@ -4566,6 +4594,12 @@ instance ([Equality and order](#equality-and-order)).
   instance. For a structural collection, `Values` and `Iterable`'s `Elements` are the same type.
   A nominal type's instances choose them separately: `Elements` is the collection a loop walks,
   and `Values` is the function a subscript reads.
+- **`keys` and `values` read `Indexable`.** The prelude's `values(c)` is
+  `summon(Indexable(_))::values(c)`, and `keys(c)` is the collection of the keys of `values(c)`,
+  each at itself, so `k in keys(c)` holds where `c` has a value at `k`. A key drawn from
+  iterating `keys(c)` is present in `c`, and `c[k]!` checks there. Both are generic definitions
+  of `std`, so an instance another module declares answers them only as the open question in
+  [Traits and instances across modules](#traits-and-instances-across-modules-decided) decides.
 
 - **A named requirement binds its instance.** In `def total(S, s: S) => Int requires a: Area(S)`,
   `a` is the instance each call passes, and `a::area(s)` calls its `area`
@@ -5125,10 +5159,8 @@ The north-star programs additionally assume non-aggregate built-ins —
 > two ways: `txn_kv` and `ledger_balance` write `c.restrict(\e -> …)`,
 > the north-star `storefront` writes `orders.filter(\o -> …)`, and
 > nothing decides between them — one of the two names has to go. Both
-> are written in **method** position, as is `catalog.keys()`. A method
-> call resolves among the methods of a
-> nominal type ([6.8 Nominal types and methods](#68-nominal-types-and-methods)). `Set`, `Map` and
-> `FullMap` are nominal, so `catalog.keys()` resolves; `List` and
+> are written in **method** position. A method call resolves among the methods of a
+> nominal type ([6.8 Nominal types and methods](#68-nominal-types-and-methods)). `List` and
 > `Collection` are structural, so `orders.filter(…)` on one names no
 > method, and a trait's function is read from an instance
 > ([Summoning an instance](#summoning-an-instance)).
@@ -5165,7 +5197,7 @@ what `groupby` is primarily designed to support.
 > ```
 >
 > (the north-star `storefront` `/stats` rollup). A single binder takes the whole
-> entry rather than the group (§4.6), so `for g in groupby(…).values()` is how to
+> entry rather than the group (§4.6), so `for g in values(groupby(…))` is how to
 > iterate the groups alone — which is what the unkeyed form above does today.
 
 ### 7.3 Sources
@@ -6255,9 +6287,9 @@ srv::respond(resps)
   around it for the definition after it to be total.
 - **No contribution removes or replaces an entry.** An entry that one transaction defines once,
   such as an idempotent charge, is a cell holding a `Map`, written under an
-  `if id not in receipts.keys():` guard.
+  `if id not in keys(receipts):` guard.
 - **A lookup waits for its entry.** `m[k]` completes once `k` is defined, before the rest of the
-  map is. A read of the values, such as `sum(m.values())` or a loop over the map, waits until every
+  map is. A read of the values, such as `sum(values(m))` or a loop over the map, waits until every
   entry is defined.
 
 ### 8.5 Ordering and concurrency
@@ -6700,12 +6732,12 @@ leave it dangling.
 
 ```python
 items: Cell(Map(Int, Item)) := Map::empty
-type ItemKey requires Transaction = {Int where _ in items.keys()}
+type ItemKey requires Transaction = {Int where _ in keys(items)}
 ```
 
 - **In a cell's content type, a refinement holds at every committed version.** An `ItemKey` read
-  from a cell is in `items.keys()` at the version that the cell's last write committed.
-- **Elsewhere, a refinement holds where the transaction checks it.** A guard `if k in items.keys():`
+  from a cell is in `keys(items)` at the version that the cell's last write committed.
+- **Elsewhere, a refinement holds where the transaction checks it.** A guard `if k in keys(items):`
   refines `k` to `ItemKey` at that point of the transaction, as any guard refines.
 - **A write to a cell that a refinement reads re-checks the later uses.** After `items.remove(j)`,
   each later use of a key `k` as an `ItemKey` requires `k != j`.
@@ -6742,7 +6774,7 @@ with begin():
 - **A write that leaves the type unchanged creates no obligation.** Overwriting the value under an
   existing key of `items` changes no key set.
 - **The program discharges an obligation** with a compensating write, a guard such as
-  `if k not in carts.keys():`, what its own writes establish, or a lookup in an index
+  `if k not in keys(carts):`, what its own writes establish, or a lookup in an index
   ([8.11 Views](#811-views)).
 - **An obligation that nothing discharges is a type error.** The error names the dependent and the
   write: without the first write above, `items.remove(k)` reports "`carts` may contain `k` in
@@ -6762,7 +6794,7 @@ A **view** is a function `() => V requires Transaction` whose definition reads c
 orders: Cell(Map(Int, Order)) := Map::empty
 
 def reserved() => Int requires Transaction:
-    sum([o.qty for o in orders.values()])
+    sum([o.qty for o in values(orders)])
 
 for req in reqs:
     with begin():
@@ -6787,7 +6819,7 @@ whose maintenance the system cannot make incremental is an error.
   ```python
   @Materialize
   def reserved() => Int requires Transaction:
-      sum([o.qty for o in orders.values()])
+      sum([o.qty for o in values(orders)])
   ```
 
 - **An index is an in-transaction materialized view keyed by the values of a field.** A key absent
@@ -6802,7 +6834,7 @@ whose maintenance the system cannot make incremental is an error.
       [i: set([r.1 for r in g]) for i, g in groupby(refs, \r -> r.0)]
 
   with begin():
-      if k not in carts_by_item().keys():
+      if k not in keys(carts_by_item()):
           items.remove(k)        # no cart holds k: the obligation is discharged
   ```
 
@@ -6821,7 +6853,7 @@ instance std::txn::Realm(Analytics)
 
 @Materialize(realm=Analytics, delay=time::minutes(5))
 def revenue_by_sku() => Map(Sku, Int) requires Transaction:
-    [sku: sum([o.qty * o.price for o in orders.values() if o.sku == sku]) for sku in skus]
+    [sku: sum([o.qty * o.price for o in values(orders) if o.sku == sku]) for sku in skus]
 
 for req in dashboard_reqs:
     report = with begin(Analytics):
@@ -7171,7 +7203,7 @@ with its top level, so no other module reaches them.
 stock: Cell(Map(String, Int)) := Map::empty
 pub def reserve(sku, qty) requires Transaction:
     …
-pub InStock = {String where _ in stock.keys()}   # intended; not supported today
+pub InStock = {String where _ in keys(stock)}   # intended; not supported today
 ```
 
 `InStock` is intended and not supported today, in one file as across modules: the compiler cannot
@@ -7445,7 +7477,7 @@ type exactly when those parts agree.
   names it and it never enters a type's identity.
 - **A declaration reaches no state and no source.** No constant reads a mutable
   variable, a feed or a source, so a value that met the declaration when built meets it for as long
-  as it lives. `InStock = {String where _ in stock.keys()}` therefore stays an alias.
+  as it lives. `InStock = {String where _ in keys(stock)}` therefore stays an alias.
 - **Type arguments compare by type equality.** A type argument may be structural: two imports
   passing `{id: String, card: String}`, one through an alias and one written out, reach one `Order`.
   A type argument compares the same whether written or inferred at the `import` or `run`.
@@ -7473,7 +7505,7 @@ value, and a public function's inferred type may carry a refinement over one:
 
 ```python
 catalog = ["tee": 25, "mug": 12]          # private
-pub SKU = {String where _ in catalog.keys()}  # public, over a private value
+pub SKU = {String where _ in keys(catalog)}  # public, over a private value
 ```
 
 An importer writes `inventory::SKU` and cannot write `inventory::catalog`. The alias's predicate was

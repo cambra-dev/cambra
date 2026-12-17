@@ -351,7 +351,7 @@ ordered.
 
 `f(g(x))` is allowed: `f` waits for its argument, so `g` runs first. `h(f(x), g(x))` is an error
 where `f` and `g` each have a footprint, because nothing orders the two sibling calls. Write sibling
-calls as separate statements. In `k in m.keys() and m[k]! > 0`, the guard makes the lookup valid.
+calls as separate statements. In `k in keys(m) and m[k]! > 0`, the guard makes the lookup valid.
 
 ### Consequences of the context model
 

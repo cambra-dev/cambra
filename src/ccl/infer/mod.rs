@@ -1688,20 +1688,23 @@ fn attempt_run(
     if emitted.is_err() || typing::Typing::recoveries(&*sub_ctx) != 0 {
         solver::traits::clear_held_answers(&mut sub_ctx.solver);
     }
-    // Every definition settled its own families' held answers as it closed; what remains
-    // names a family no definition declares, such as a module check's parameter.
+    // Definitions settle their own families as they close. Here the other families
+    // and lookup domains whose bases collected bounds can settle too.
     let emitted = emitted.and_then(|ty| {
-        solver::traits::settle_held_answers(
-            &mut sub_ctx.solver,
-            None,
-            &mut solver::ConstrainCache::new(),
-        )
-        .map_err(|e| {
-            LocatedInferError::new(
-                map_constrain_err(&mut sub_ctx.solver, e, "a requirement under `forall`"),
-                expr.node_id(),
-            )
-        })?;
+        let mut cache = solver::ConstrainCache::new();
+        solver::traits::settle_held_answers(&mut sub_ctx.solver, None, &mut cache).map_err(
+            |e| {
+                let failure = cache.take_failure();
+                let (node, label) = match failure.1 {
+                    Some(crate::ccl::infer_var::Origin::Node(node)) => {
+                        (node, "a deferred requirement")
+                    }
+                    _ => (expr.node_id(), "a requirement under `forall`"),
+                };
+                LocatedInferError::new(map_constrain_err(&mut sub_ctx.solver, e, label), node)
+                    .with_failure(failure)
+            },
+        )?;
         Ok(ty)
     });
     let mut errors = std::mem::take(&mut sub_ctx.errors);
@@ -1748,7 +1751,6 @@ fn attempt_run(
     // Which exceptions each `try` catches depends on their types, which emission has now
     // finished constraining; every check reading labels below sees what is left.
     errors.extend(sub_ctx.uncompiled_exceptions());
-    errors.extend(sub_ctx.uncompiled_lookup_answers());
     errors.extend(sub_ctx.settle_catches());
     let schemes = sub_ctx.written_schemes();
     errors.extend(

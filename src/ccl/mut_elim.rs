@@ -4210,7 +4210,7 @@ impl<'a> WriterWalk<'a> {
             let mut merged = Expr::new(TypedExprNode::Case {
                 scrutinee: None,
                 branches,
-                refuted: Vec::new(),
+                refuted: Default::default(),
             });
             // The variable's value type, as the write set states it: a refinement every value
             // of the variable carries holds of the merge, where the join of the arms' own
@@ -4244,7 +4244,7 @@ impl<'a> WriterWalk<'a> {
             Expr::new(TypedExprNode::Case {
                 scrutinee: None,
                 branches,
-                refuted: Vec::new(),
+                refuted: Default::default(),
             })
             .with_ty(ty),
         )
@@ -4415,7 +4415,7 @@ impl<'a> WriterWalk<'a> {
         let merged = Expr::new(TypedExprNode::Case {
             scrutinee: None,
             branches,
-            refuted: Vec::new(),
+            refuted: Default::default(),
         })
         .with_ty(tuple_ty.clone());
         let merge = binding(Name::fresh("__merge"), tuple_ty.clone());
@@ -4687,7 +4687,7 @@ fn gated_feed(fire: Expr, feed: Expr) -> Expr {
                 body: unit,
             },
         ],
-        refuted: Vec::new(),
+        refuted: Default::default(),
     });
     case.ty = unit_ty;
     case
@@ -4844,7 +4844,7 @@ fn conjoin_path(pi: &Expr, path: &Expr) -> Expr {
                 body: bool_lit(false),
             },
         ],
-        refuted: Vec::new(),
+        refuted: Default::default(),
     })
     .with_ty(Type::Base(BaseType::Bool))
 }

@@ -47,6 +47,11 @@ with begin():
             total := v
         case `none:
             total := 0
+    match held:
+        case Option::some(v):
+            total := v
+        case Option::none:
+            unreachable
     total := store[key]!
 
 try:

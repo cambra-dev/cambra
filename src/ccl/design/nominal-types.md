@@ -398,8 +398,8 @@ names no method.
 ### `Option` in `std`
 
 `Option(T)` is the `type` that `stdlib/src/std.cambra` declares, with the constructors `none`
-and `some(T)`, the clause `requires Equatable(T, T)`, the methods `is_none`, `value` and
-`unwrap_or`, and an instance of `Equatable`. The prelude imports it, so every module outside the
+and `some(T)`, the methods `is_none`, `value` and `unwrap_or`, and a conditional instance of
+`Equatable`. The prelude imports it, so every module outside the
 std root names it bare, and `NominalDecl::spelled` writes it bare. A message spells a member the
 prelude reaches the same way, `Option::some`, not `std::Option::some` (`chl_print`'s `spelling`).
 
@@ -413,13 +413,17 @@ module that declares its own `Option` shadows the prelude's name, and its lookup
 
 The methods are CHL:
 
-- `value`, which `x!` calls, takes `{Option(T) where not _.is_none()}`, a refined `self`
-  (`docs/chl-spec.md`, "Associated functions and methods"). Its `match` has no arm for `none`,
-  which the refinement rules out (`type-inference.md`,
-  [Unreachable arms](type-inference.md#unreachable-arms)). `lower_unwrap` applies `std`'s
-  binding of it, through the qualifier that reaches `std`'s `Option` as a method call reaches a
-  foreign candidate (`std_option_member`), so a module that shadows `Option` still unwraps
-  `std`'s.
+- `value` takes `{Option(T) where not _.is_none()}`, a refined `self`
+  (`docs/chl-spec.md`, "Associated functions and methods"). Its `match` has the arm
+  `case Option::none: unreachable`, which the refinement proves (`type-inference.md`,
+  [Unreachable arms](type-inference.md#unreachable-arms)).
+- `x!` calls no method. `lower_unwrap` writes the same `match` in place,
+  `match x: case Option::some(𝑣): 𝑣; case Option::none: unreachable`, and its `unreachable` arm
+  requires of `x`'s type that `none` did not build it. In place, the `match` lets a read through
+  `x` select the entry that a checked lookup found ([A read requires the parts its uses
+  select](mutability.md#a-read-requires-the-parts-its-uses-select)). Its arm names `std`'s `Option`,
+  reached through the qualifier that reaches it as a method call reaches a foreign candidate
+  (`std_option_decl`), so a module that shadows `Option` still unwraps `std`'s.
 - `unwrap_or` is `def Option::unwrap_or(R, T <: R, self: Option(T), fallback: R)`. The payload and
   the default each have their own parameter, so a call does not equate their types. Only the
   result's parameter lies above both.
@@ -443,7 +447,7 @@ and as the path to its payload (`type-inference.md`,
 
 `emit_nominal_ctor` refines each value it builds of a type that states its constructors
 (`nominal::states_constructors`) by `__elem ▷ ctor_is(N::c)` and, for a constructor that takes an
-argument, `(__elem ▷ ctor_payload(N::c)) == 𝑎` (`nominal::ctor_refinements`). `std`'s `Option`
+argument, `(__elem ▷ ctor_payload(N::c)) ≡ 𝑎` (`nominal::ctor_refinements`). `std`'s `Option`
 alone states its constructors (`NominalDecl::is_option`). The encoding, the arm facts and the
 coverage proof of a `match` hold for every nominal type (`type-inference.md`,
 [Arm facts](type-inference.md#arm-facts)). Trait
@@ -459,14 +463,19 @@ reads the binder outside a list literal (`inline::forget_in_types`), so neither 
 payload, as the check after inlining derives. A type's copy of the list moves with the list.
 The solver drops what it cannot read of `𝑎`, as it drops any antecedent outside its fragment.
 
-The payload is stated with `==`, which is `Equatable`'s, and a predicate can become a term
-(`compile_refinement_predicates`). `Option(T)` therefore requires `Equatable(T, T)`, which `std`
-states on the declaration: `type Option(T) requires Equatable(T, T)`. A constructor states
-its declaration's clause, so every call of `Option::some` is checked against it. A checked lookup
-builds an `Option(V)` without a constructor, and `emit_lookup_checked` requires `Equatable(V, V)`.
-`Unit` has an `Equatable` instance, which a `Set`'s lookup, answering `Option(Unit)`, needs. The
-requirement ties lookup to `Equatable`; a statement of the payload that needs no instance would lift
-it.
+The same-value judgment `≡` is `CompareKind::SameValue`, a compiler-generated proposition.
+The constructor's argument and the stored payload denote one value, so the typing rule adds no
+trait requirement. Arm facts and the result refinement of a value `match` use the same judgment.
+Predicate equality and the SMT encoding read it as logical equality; neither authorizes a
+runtime comparison. `Option(T)` requires no instance of its payload, including when a checked
+lookup constructs it. The conditional `Equatable` instance requires equality only when an
+operation compares Options.
+
+A predicate that planning lifts into an executable term compares at run time.
+`realize_same_values` realizes the judgment there as `==`, and asserts that the program's
+`Equatable` instances accept the two operand types: the program compares those values, so
+inference has required the instance. A judgment that remains in a type slot requires no such
+realization.
 
 In a refinement predicate, `Option`'s methods `is_none` and `value` read as `ctor_is(Option::none)`
 and `ctor_payload(Option::some)` (`predicate_reading`). The reading takes the place of the method's

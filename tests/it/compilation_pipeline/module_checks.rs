@@ -737,7 +737,7 @@ fn a_checked_module_writes_references() {
     );
     assert!(
         interface.contains(
-            "pub keep: (xs: List(Int)) => {‹the keys of xs› where ref(a) != ref(b)} |=> Int\n"
+            "pub keep: (xs: List(Int)) => {{_ where _ in keys(xs)} where ref(a) != ref(b)} |=> Int\n"
         ),
         "{interface}"
     );

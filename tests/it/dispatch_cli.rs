@@ -1,6 +1,6 @@
 //! CLI output and incremental stdin delivery through the dispatcher.
 
-use indoc::indoc;
+use indoc::{formatdoc, indoc};
 use std::io::Write;
 use std::process::{Output, Stdio};
 
@@ -145,6 +145,99 @@ fn stdin_programs_print_expected_values(
         "a\nb\nc\n",
     );
     cli::assert_stdout_lines(&output.stdout, expected);
+}
+
+/// A lookup into a group-by over standard input answers each key with its group's size, at the
+/// lines themselves and through a comprehension over the groups. Each line is its own morsel, so
+/// a group grows over several deliveries.
+#[rstest::rstest]
+#[case::per_line_keys("stdin_group_lookup", "g", "[read(l) for l in lines]", &["2", "1", "2"])]
+#[case::comprehension_over_groups(
+    "stdin_group_comprehension_lookup",
+    "t",
+    r#"[read(k) for k in ["a", "b", "z", "a"]]"#,
+    &["2", "1", "-1", "2"]
+)]
+fn a_group_valued_lookup_over_stdin(
+    #[case] name: &str,
+    #[case] collection: &str,
+    #[case] reads: &str,
+    #[case] expected: &[&str],
+) {
+    let source = formatdoc! {r#"
+        {OUTPUT_IMPORTS}
+        import std::io::stdin
+        lines = stdin::lines()
+        g = groupby(lines, \l -> l)
+        t = [[1 for v in grp] for grp in g]
+        def read(k):
+            match {collection}[k]:
+                case Option::some(grp):
+                    sum([1 for v in grp])
+                case Option::none:
+                    -1
+        for n in {reads}:
+            stdout::writeln(string::from_int(n))
+    "#};
+    let output = run_with(name, &source, Some("1"), "a\nb\na\n");
+    cli::assert_stdout_lines(&output.stdout, expected);
+}
+
+/// The group sizes [`a_group_valued_lookup_over_stdin`] reads at each line, summed over 256
+/// copies of one line: 256 × 256.
+#[test]
+fn a_sum_over_group_lookups_at_each_line_of_stdin() {
+    let source = formatdoc! {r#"
+        {OUTPUT_IMPORTS}
+        import std::io::stdin
+        lines = stdin::lines()
+        g = groupby(lines, \l -> l)
+        def size(k):
+            match g[k]:
+                case Option::some(vs):
+                    sum([1 for v in vs])
+                case Option::none:
+                    0
+        stdout::writeln(string::from_int(sum([size(l) for l in lines])))
+    "#};
+    let input = "a\n".repeat(256);
+    let output = run_with("stdin_group_lookup_sum", &source, None, &input);
+    cli::assert_stdout_lines(&output.stdout, &[&(256 * 256).to_string()]);
+}
+
+/// Pins a slowdown in the runtime: a proven lookup into a group-by over standard input, at the
+/// key of each line, takes time superlinear in the lines. 400 lines over 100 keys should print
+/// 1600, and the program does not exit within 5 s. A dev build takes 0.7 s for 100 lines, 5.9 s
+/// for 200 and 28 s for 400. A release build took 42.7 s for 500 lines and did not finish 1000
+/// within 2 min, while the same lookup over a literal source of 1000 rows takes 0.93 s. A profile
+/// puts the time in the guard algebra (`IntervalSet` intersection, `Predicate::as_bool`,
+/// `normalize_and_join`). The pin lifts when the time grows linearly in the lines.
+#[test]
+#[should_panic(expected = "the program did not exit within 5s")]
+fn a_proven_group_lookup_at_each_line_of_stdin_is_superlinear() {
+    use std::fs::{self, File};
+    use std::time::Duration;
+
+    let source = formatdoc! {r#"
+        {OUTPUT_IMPORTS}
+        import std::io::stdin
+        lines = stdin::lines()
+        g = groupby(lines, \l -> l)
+        stdout::writeln(string::from_int(sum([sum([1 for v in g[l]!]) for l in lines])))
+    "#};
+    let input: String = (0..400).map(|i| format!("k{}\n", i % 100)).collect();
+    let dir = ScratchDir::new();
+    let path = dir.write("program.cambra", &source);
+    let mut command = cli::command();
+    command
+        .arg(path)
+        .stdin(File::open(dir.write("stdin", &input)).expect("open stdin"))
+        .stdout(dir.create("stdout"))
+        .stderr(dir.create("stderr"));
+    let mut program = RunningProgram::spawn(&mut command, dir);
+    program.wait_for_success(Duration::from_secs(5));
+    let stdout = fs::read(program.dir.path().join("stdout")).expect("read stdout");
+    cli::assert_stdout_lines(&stdout, &["1600"]);
 }
 
 #[test]

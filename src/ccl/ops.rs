@@ -142,6 +142,9 @@ pub enum ArithmeticKind {
 pub enum CompareKind {
     /// Equality (`==`).
     Equals,
+    /// Identity established by construction or binding, in a compiler-born
+    /// refinement. It states equality without a runtime comparison requirement.
+    SameValue,
     /// Equality whose result type records the comparison (`^==`): `Equatable`, as
     /// [`Equals`](Self::Equals) is, with the result refined by `__elem == (a₁ == a₂)`.
     /// Every `…Refined` comparison is its operator's sibling in the same way.
@@ -232,6 +235,9 @@ impl From<BinOpKind> for crate::scalar_ops::BinOpKind {
             BinOpKind::Concat => rt::BinOpKind::Concat,
             BinOpKind::Compare(c) => rt::BinOpKind::Compare(match c {
                 CompareKind::Equals => rt::CompareKind::Equals,
+                CompareKind::SameValue => {
+                    unreachable!("a same-value predicate is realized before execution")
+                }
                 CompareKind::NotEquals => rt::CompareKind::NotEquals,
                 CompareKind::Less => rt::CompareKind::Less,
                 CompareKind::LessOrEq => rt::CompareKind::LessOrEq,
@@ -280,6 +286,15 @@ impl BinOpKind {
             Self::BoolLogic(L::AndRefined) => Self::BoolLogic(L::And),
             Self::BoolLogic(L::OrRefined) => Self::BoolLogic(L::Or),
             op => op,
+        }
+    }
+
+    /// Equality in the logic of refinement predicates. Unlike `unrefined`,
+    /// this equivalence does not authorize execution of the operator.
+    pub(crate) fn logical_form(self) -> Self {
+        match self {
+            Self::Compare(CompareKind::SameValue) => Self::Compare(CompareKind::Equals),
+            other => other,
         }
     }
 
@@ -332,6 +347,7 @@ impl BinOpKind {
             Self::Compare(CompareKind::GreaterOrEq) => ">=",
             Self::Compare(CompareKind::GreaterOrEqRefined) => "^>=",
             Self::Compare(CompareKind::Equals) => "==",
+            Self::Compare(CompareKind::SameValue) => "≡",
             Self::Compare(CompareKind::EqualsRefined) => "^==",
             Self::Compare(CompareKind::NotEquals) => "!=",
             Self::BoolLogic(LogicKind::And) => "and",
@@ -374,6 +390,7 @@ impl BinOpKind {
             Self::Arithmetic(ArithmeticKind::Pow) => "pow",
             Self::Concat => "concat",
             Self::Compare(CompareKind::Equals) => "eq",
+            Self::Compare(CompareKind::SameValue) => "same_value",
             Self::Compare(CompareKind::EqualsRefined) => "eq_refined",
             Self::Compare(CompareKind::NotEquals) => "neq",
             Self::Compare(CompareKind::Less) => "lt",

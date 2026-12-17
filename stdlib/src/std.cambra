@@ -49,7 +49,7 @@ instance Equatable(Int, Int)
 instance Equatable(UInt, UInt)
 instance Equatable(String, String)
 instance Equatable(Bool, Bool)
-# A `Set`'s checked lookup answers `Option(Unit)`, which `Option`'s clause requires this of. `Unit`
+# Comparing two `Option(Unit)` values, as for set lookups, uses this instance. `Unit`
 # has no order.
 instance Equatable(Unit, Unit)
 
@@ -72,13 +72,12 @@ instance forall (V, R) Equatable(Ref(V, R), Ref(V, R))
 # own `Option` shadows the prelude's name, and its lookups still answer this one.
 #
 # Each constructor states what it builds: `Option::none` is `{Option(T) where _.is_none()}`, and
-# `Option::some(v)` is `{Option(T) where not _.is_none() and _.value() == v}`. That statement of
-# the payload is an equality, so `Option(T)` requires `Equatable(T, T)` (docs/chl-spec.md,
-# "Constructors state what they build").
+# `Option::some(v)` states the constructor and the identity of its payload, without requiring
+# equality of the payload (docs/chl-spec.md, "Constructors state what they build").
 #
 # Two options are equal when both are `none`, or both are `some` of equal values. An `Option` is
 # not orderable, since its two constructors have no order.
-pub type Option(T) requires Equatable(T, T):
+pub type Option(T):
     none
     some(T)
 
@@ -101,6 +100,8 @@ impl Option(T):
         match self:
             case Option::some(v):
                 v
+            case Option::none:
+                unreachable
 
 # Returns the payload of `self`, or `fallback` when `self` is `none`. The payload and `fallback`
 # each have their own type, so a call does not equate them; the result's lies above both.
@@ -216,3 +217,13 @@ pub trait Iterable(C):
 pub trait Indexable(C):
     Values <: _ |=> _
     def values(c: C) => Values
+
+# `values(c)` is the key-to-value function of `c`, the one its `Indexable` instance returns.
+pub def values(c):
+    summon(Indexable(_))::values(c)
+
+# `keys(c)` is the collection of the keys of `values(c)`, each at itself, so `k in keys(c)` holds
+# where `c` has a value at `k`. The keys' type is the key type of `c`, which a written type does
+# not name, so the declaration writes no result type.
+@Builtin
+pub def keys(c)

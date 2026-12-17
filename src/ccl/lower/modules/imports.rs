@@ -558,6 +558,7 @@ pub(super) fn mentioned_names(expr: &ChlExpr, names: &mut HashSet<SmolStr>) {
         ChlExpr::Lit(_)
         | ChlExpr::Error
         | ChlExpr::Rest
+        | ChlExpr::Unreachable
         | ChlExpr::Forall { .. }
         | ChlExpr::IfExp { .. }
         | ChlExpr::ListComp(_)

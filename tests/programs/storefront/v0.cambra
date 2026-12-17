@@ -38,7 +38,7 @@ catalog: Map(String, ItemPricing) = [
 ]
 
 # The type of catalog keys.
-SKU = {String where _ in catalog.keys()}
+SKU = {String where _ in keys(catalog)}
 
 # A mutable, transactional map, like a column in a database.
 # A full map has an entry for every element of its domain,

@@ -148,6 +148,8 @@ enum Part {
 struct Selection {
     mention: NodeId,
     path: Vec<Part>,
+    /// Whether the selection is a checked lookup's `Option`, holding the entry `path` names.
+    in_option: bool,
 }
 
 impl Selected for Selection {
@@ -160,6 +162,14 @@ impl Selected for Selection {
                 occurrence: key.node_id(),
             },
         });
+        self.in_option = matches!(step, Step::Checked(_));
+    }
+
+    fn option_payload(&self) -> Option<Self> {
+        self.in_option.then(|| Self {
+            in_option: false,
+            ..self.clone()
+        })
     }
 }
 
@@ -207,6 +217,7 @@ impl SelectionWalk<'_> {
                 self.roots.contains(name).then(|| Selection {
                     mention: expr.node_id(),
                     path: Vec::new(),
+                    in_option: false,
                 })
             }),
             Node::Let {
@@ -218,6 +229,27 @@ impl SelectionWalk<'_> {
                 self.visit(bound_expr);
                 let selection = self.selection_taken();
                 self.with_copy(binding, selection, |walk| walk.visit(body));
+                None
+            }
+            Node::Case {
+                scrutinee: Some(scrutinee),
+                branches,
+                ..
+            } => {
+                self.take_selection(scrutinee.node_id());
+                self.visit(scrutinee);
+                let selection = self.selection_taken();
+                let payload = self.match_payload(selection, branches);
+                for branch in branches {
+                    let arm = |walk: &mut Self| {
+                        walk.visit(&branch.guard);
+                        walk.visit(&branch.body);
+                    };
+                    match payload.as_ref().and(branch.pattern.as_ref()) {
+                        Some(pattern) => self.with_copy(&pattern.binding, payload.clone(), arm),
+                        None => arm(self),
+                    }
+                }
                 None
             }
             _ => {

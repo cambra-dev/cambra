@@ -188,9 +188,6 @@ pub(super) struct InferCtx {
     /// Each `raise`'s node and the type of what it raises, which must be one the compiler carries
     /// as an exception ([`InferCtx::uncompiled_exceptions`]).
     effect_raises: Vec<(NodeId, Type)>,
-    /// Each checked lookup's node and the type of the value it answers, which must hold no
-    /// collection ([`InferCtx::uncompiled_lookup_answers`]).
-    lookup_answers: Vec<(NodeId, Type)>,
     /// What lowering marks each marked node as: an expression statement, which an inert one
     /// is refused among, or a sink binding, whose contributions cause `AffectWorld`.
     pub(super) marks: HashMap<NodeId, crate::ccl::lower::Mark>,
@@ -842,17 +839,17 @@ pub(super) struct GroupMember {
 /// ([`InferCtx::require_contribution`]), and a `let` body's type lifted past its binding
 /// ([`Typing::close_let_type`]). Recorded for every binder emission enters.
 enum ScopeExit {
-    /// A transparent `let` whose definition typed: the definition is discharged.
+    /// A transparent `let` discharges its definition or, for a failed ANF binding, its
+    /// recovery placeholder.
     Discharge(Rc<Expr>),
     /// One value over the scope, so the type keeps the name:
     ///
     /// - an opaque `let`, which carries no definiens, and whose meaning, the type it is bound
     ///   at, outlives the scope ([`InferCtx::opaque_binders`]);
+    /// - a failed source binding, which recovery retains in the tree;
     /// - a mutable variable's binder, and a `let` of a `:=` definiens: a mutable variable is
     ///   a history, the join over its seed and every write, so the definiens denotes no value
-    ///   to substitute into a type, and both are erased before any consumer of the type runs;
-    /// - a `let` whose definition did not type, or is poisoned ([`LetScheme::Poisoned`]):
-    ///   the program is already rejected.
+    ///   to substitute into a type, and both are erased before any consumer of the type runs.
     Keep,
     /// A binder taking a value per iteration or call: a lambda's parameter, a loop's or a
     /// pattern's binder, a `letrec` group member, or a chain's intermediate. The type is
@@ -896,6 +893,26 @@ impl ScopeEnv for SolverScope<'_> {
     }
     fn facts(&self) -> Vec<Expr> {
         self.facts.iter().map(Expr::clone_preserving_ids).collect()
+    }
+    fn literal_bindings(&self) -> super::solver::smt::LiteralBindings {
+        self.scope_exits
+            .iter()
+            .filter_map(|(name, exits)| {
+                let ScopeExit::Discharge(definition) = exits.last()? else {
+                    return None;
+                };
+                (self.scopes.lookup(name).is_some()
+                    && super::solver::smt::is_literal_binding(definition))
+                .then(|| (name.clone(), Rc::clone(definition)))
+            })
+            .collect()
+    }
+    fn definition(&self, name: &Name) -> Option<Rc<Expr>> {
+        self.scopes.lookup(name)?;
+        let ScopeExit::Discharge(term) = self.scope_exits.get(name)?.last()? else {
+            return None;
+        };
+        Some(Rc::clone(term))
     }
     fn is_skip_smt(&self) -> bool {
         false
@@ -1014,7 +1031,6 @@ impl InferCtx {
             capability_transactions: Vec::new(),
             capability_tries: Vec::new(),
             effect_raises: Vec::new(),
-            lookup_answers: Vec::new(),
             marks: HashMap::new(),
             selector: Default::default(),
             selection: None,
@@ -1058,26 +1074,6 @@ impl InferCtx {
                     },
                     *site,
                 ))
-            })
-            .collect()
-    }
-
-    /// An error at each checked lookup whose value's type, once emission has resolved it, holds
-    /// a collection. The lookup operator carries one scalar column as the `some` payload of a
-    /// streamed collection, so it has no payload for a value with positions of its own.
-    pub(super) fn uncompiled_lookup_answers(&mut self) -> Vec<LocatedInferError> {
-        self.lookup_answers
-            .iter()
-            .filter_map(|(site, ty)| {
-                let ty = crate::ccl::infer::solve::resolve_var_type(&mut self.solver, ty).ok()?;
-                holds_a_collection(&ty).then(|| {
-                    LocatedInferError::new(
-                        InferError::LookupAnswerHoldsACollection {
-                            value: Box::new(ty),
-                        },
-                        *site,
-                    )
-                })
             })
             .collect()
     }
@@ -2817,6 +2813,16 @@ impl InferCtx {
         let exit = if binding.transparency == BindingTransparency::Opaque {
             self.opaque_binders.insert(name.clone(), bound_ty.clone());
             ScopeExit::Keep
+        } else if name.is_anf_temp() && (definition.is_none() || let_scheme == LetScheme::Poisoned)
+        {
+            // A dependent use during recovery can still carry the binder into its type.
+            // Transport that type across the binding with the same stand-in as the definition.
+            let _recording = crate::ccl::provenance::enter(
+                self.current_node(),
+                "infer.recovered_definition",
+                crate::ccl::provenance::Nature::Machinery,
+            );
+            ScopeExit::Discharge(Rc::new(Expr::error().with_ty(bound_ty.clone())))
         } else {
             match definition {
                 Some(definition)
@@ -4707,6 +4713,18 @@ impl Typing for InferCtx {
         crate::ccl::infer::emit::emit_annotation_predicates(ty, self)
     }
 
+    fn materialize_literal_image(&mut self, predicate: &mut Expr) {
+        let scope = SolverScope {
+            scopes: &self.scopes,
+            opaque_binders: &self.opaque_binders,
+            scope_exits: &self.scope_exits,
+            facts: &self.facts,
+        };
+        super::solver::smt::materialize_literal_image(&mut self.solver, predicate, || {
+            scope.literal_bindings()
+        });
+    }
+
     fn in_written_type<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         self.written_type_predicates += 1;
         self.predicate_root_next = true;
@@ -5501,6 +5519,14 @@ impl Typing for InferCtx {
         Selecting::selection_taken(self)
     }
 
+    fn payload_selection(
+        &mut self,
+        scrutinee: Option<super::selection::Selection>,
+        branches: &[crate::ccl::Branch],
+    ) -> Option<super::selection::Selection> {
+        Selecting::match_payload(self, scrutinee, branches)
+    }
+
     fn with_read_copy<R>(
         &mut self,
         binding: &TypedBinding,
@@ -5675,10 +5701,6 @@ impl Typing for InferCtx {
 
     fn raise_type(&mut self, _recorded: &Type) -> Type {
         self.fresh()
-    }
-
-    fn record_lookup_answer(&mut self, site: NodeId, ty: &Type) {
-        self.lookup_answers.push((site, ty.clone()));
     }
 
     fn record_raise(&mut self, site: NodeId, ty: &Type) {
@@ -6090,6 +6112,22 @@ impl Typing for InferCtx {
         Ok((d, c))
     }
 
+    fn as_data_function_at(
+        &mut self,
+        t: &Type,
+        binder: &Name,
+        at: &dyn Fn() -> String,
+    ) -> Result<(Type, Type), LocatedInferError> {
+        let kind =
+            crate::ccl::ty::FunKind::fresh_data_at(&mut self.solver, self.level, &self.telescope);
+        let d = self.fresh_part(&kind);
+        let c = self.scoped(binder, &d, |ctx| ctx.fresh_part(&kind));
+        let shape =
+            Type::pi_kinded_in(&mut self.solver, binder.clone(), d.clone(), c.clone(), kind);
+        self.require_sub(t, &shape, at)?;
+        Ok((d, c))
+    }
+
     fn provide_function(
         &mut self,
         t: &Type,
@@ -6308,6 +6346,29 @@ impl Typing for InferCtx {
         Ok(applied)
     }
 
+    fn lookup_operand_term(&mut self, operand: &Expr, ty: &Type) -> Expr {
+        // The ANF operands name terms inside the lookup, whereas its answer can
+        // flow into a collection element, whose join stands outside those
+        // binders. Transport the operand through their recorded transparent
+        // discharges, not through a read of any type bounds.
+        let mut term =
+            crate::ccl::ccl_utils::predicate_term(&mut self.solver, operand).with_ty(ty.clone());
+        for name in self.telescope.iter() {
+            if !name.is_anf_temp() || !crate::ccl::ccl_utils::is_free(name, &term) {
+                continue;
+            }
+            if let Some(ScopeExit::Discharge(discharged)) =
+                self.scope_exits.get(name).and_then(|e| e.last())
+            {
+                let subst = Subst::discharge(name.clone(), discharged.clone())
+                    .copying(crate::ccl::Ids::Kept);
+                let ty = subst.apply_type_in(&mut self.solver, &term.ty);
+                term = subst.apply_expr_in(&mut self.solver, &term).with_ty(ty);
+            }
+        }
+        term.duplicate()
+    }
+
     /// Emission computes the discharge; the operator's type is not stamped yet, so
     /// `stamped` says nothing here.
     fn keyed_value_at(
@@ -6426,18 +6487,6 @@ fn mark_constant_family_holes(solver: &mut Solver, body: &Type, param: &smol_str
         );
     }
     body.walk_children(|c| mark_constant_family_holes(solver, c, param));
-}
-
-/// Whether a value of type `ty` holds a collection: is one, or has one among its components,
-/// fields, arms' payloads or a nominal type's arguments.
-fn holds_a_collection(ty: &Type) -> bool {
-    match ty {
-        Type::Refinement(base, _) => holds_a_collection(base),
-        Type::Tuple(ts) | Type::Nominal(_, ts) => ts.iter().any(holds_a_collection),
-        Type::Record(fs) => fs.iter().any(|(_, t)| holds_a_collection(t)),
-        Type::Variant(tags, _) => tags.iter().any(|(_, t)| holds_a_collection(t)),
-        _ => ty.is_collection(),
-    }
 }
 
 #[cfg(test)]

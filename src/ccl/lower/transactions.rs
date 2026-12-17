@@ -515,7 +515,7 @@ fn lower_tx_if(
         Expr::new(TypedExprNode::Case {
             scrutinee: None,
             branches: out_branches,
-            refuted: Vec::new(),
+            refuted: Default::default(),
         }),
         guard_span,
     ))

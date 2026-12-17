@@ -677,6 +677,19 @@ impl ScopeEnv for ComponentScope<'_> {
     fn is_skip_smt(&self) -> bool {
         self.outer.is_skip_smt()
     }
+    fn literal_bindings(&self) -> super::smt::LiteralBindings {
+        let mut bindings = self.outer.literal_bindings();
+        for (name, _) in &self.components {
+            bindings.remove(name);
+        }
+        bindings
+    }
+    fn definition(&self, name: &Name) -> Option<Rc<crate::ccl::TypedExpr>> {
+        if self.components.iter().any(|(binder, _)| binder == name) {
+            return None;
+        }
+        self.outer.definition(name)
+    }
 }
 
 /// Constrain `lhs <: rhs`, mutating variable bounds in place.
@@ -3325,7 +3338,7 @@ fn constrain_go_impl(
             // this arm run, which is precisely what a `let` RHS breaks.
             if let Type::Infer(rv) = rhs {
                 let into = edge_into_holder(solver, sl, sr);
-                link_watches(solver, lv, rv, &into, cache)?;
+                link_watches(solver, lhs, rv, &into, cache)?;
             }
             let mut not_compiled = DeferredNotCompiled::default();
             for low in lows.iter() {
@@ -3446,19 +3459,19 @@ fn constrain_go_impl(
             }
             match lhs {
                 Type::Infer(barrier) if barrier.is_barrier() => {
-                    link_barrier_watches(solver, barrier, rv, cache)?
+                    link_barrier_watches(solver, lhs, rv, cache)?
                 }
-                Type::Infer(lv) => {
+                Type::Infer(_) => {
                     let into = edge_into_holder(solver, sl, sr);
-                    link_watches(solver, lv, rv, &into, cache)?
+                    link_watches(solver, lhs, rv, &into, cache)?
                 }
                 // A refinement offers what its base does, so the watch follows the edge down to
                 // a refined variable as to a bare one: a map loop's positions are its key
                 // variable refined by membership.
                 Type::Refinement(inner, _) => {
-                    if let Type::Infer(lv) = &**inner {
+                    if matches!(&**inner, Type::Infer(_)) {
                         let into = edge_into_holder(solver, sl, sr);
-                        link_watches(solver, lv, rv, &into, cache)?;
+                        link_watches(solver, lhs, rv, &into, cache)?;
                     }
                 }
                 // A barrier variable's lowers are not closed against `rv`'s uppers, and
@@ -3772,6 +3785,126 @@ fn constrain_refined(
         && !rrefs.is_empty()
     {
         return Ok(());
+    }
+    // A checked answer's membership proof requires key <: actual domain. The
+    // key is not a contribution to the collection's domain equation.
+    if !deficit.is_empty()
+        && !range_demand
+        && let Some(member) = lrefs_in_ambient
+            .iter()
+            .find_map(crate::ccl::nominal::membership_judgment)
+        && rrefs_in_ambient
+            .iter()
+            .filter(|r| !lrefs_in_ambient.contains(r) && !guard.contains(r))
+            .all(|r| crate::ccl::nominal::excludes_none(&r.predicate))
+    {
+        // A branch can already state that this particular option is
+        // present, even for an abstract domain. Prefer that proof over
+        // adding a restriction to the key.
+        if !scope.is_skip_smt() && (!guard.is_empty() || !scope.facts().is_empty()) && {
+            let answer = super::smt::smt_sub_guarded(
+                solver,
+                lbase,
+                &lrefs_in_ambient,
+                guard,
+                &rrefs_in_ambient,
+                scope,
+            );
+            entailed(solver, answer, lhs, rhs, sl, sr, cache)?
+        } {
+            return constrain_go(solver, lbase, rbase, sl, sr, cache, scope);
+        }
+        let crate::ccl::TypedExprNode::Member {
+            key,
+            domain,
+            source,
+            ..
+        } = &member.node
+        else {
+            unreachable!("membership_judgment answers a Member")
+        };
+        let id = Subst::id();
+        if let (Some(_), Type::Infer(v)) = (source, domain) {
+            let proof = super::smt::MembershipProof::capture(solver, key, scope);
+            let proof_key = Type::Infer(InferVar::fresh_in(solver, v.level(solver), &v.telescope));
+            let obligation = super::traits::TraitObligation::lookup_membership(
+                key.node_id(),
+                cache.origins.1.unwrap_or(Origin::Node(key.node_id())),
+                Some(proof),
+            );
+            obligation.watch(solver, &proof_key, 1);
+            constrain_go(solver, &key.ty, &proof_key, &id, &id, cache, scope)?;
+            obligation.watch_lookup_domain(solver, v, cache)?;
+        } else if scope.facts().is_empty()
+            || !super::smt::proves_membership(solver, key, domain, scope).map_err(|why| {
+                ConstrainError::NotProven {
+                    lhs: Box::new(sl.apply_type_in(solver, lhs)),
+                    rhs: Box::new(sr.apply_type_in(solver, rhs)),
+                    why: Box::new(why),
+                }
+            })?
+        {
+            constrain_go(solver, &key.ty, domain, &id, &id, cache, scope)?;
+        }
+        return constrain_go(solver, lbase, rbase, sl, sr, cache, scope);
+    }
+    // Absence: every actual position must differ from the queried key.
+    // State that as an upper edge on the domain's variable, without resolving it.
+    if !deficit.is_empty()
+        && !range_demand
+        && let Some(member) = lrefs_in_ambient
+            .iter()
+            .find_map(crate::ccl::nominal::membership_judgment)
+        && rrefs_in_ambient
+            .iter()
+            .filter(|r| !lrefs_in_ambient.contains(r) && !guard.contains(r))
+            .all(|r| crate::ccl::nominal::tests_elem_is_none(&r.predicate))
+        && let crate::ccl::TypedExprNode::Member { key, domain, .. } = &member.node
+        && crate::ccl::subst::free_elem_indices(key).is_empty()
+    {
+        if !scope.is_skip_smt() && (!guard.is_empty() || !scope.facts().is_empty()) && {
+            let answer = super::smt::smt_sub_guarded(
+                solver,
+                lbase,
+                &lrefs_in_ambient,
+                guard,
+                &rrefs_in_ambient,
+                scope,
+            );
+            entailed(solver, answer, lhs, rhs, sl, sr, cache)?
+        } {
+            return constrain_go(solver, lbase, rbase, sl, sr, cache, scope);
+        }
+        use crate::ccl::{BinOpKind, CompareKind, Expr};
+        let base = match domain.peel_refinements() {
+            Type::Infer(v) => {
+                Type::Infer(InferVar::fresh_in(solver, v.level(solver), &v.telescope))
+            }
+            Type::UIntRange(_) => Type::Base(BaseType::UInt),
+            base => base.clone(),
+        };
+        let _g = crate::ccl::provenance::enter(
+            key.node_id(),
+            "infer.lookup_absence",
+            crate::ccl::provenance::Nature::Machinery,
+        );
+        let predicate = Expr::binop(
+            Expr::var(Name::elem()).with_ty(base.clone()),
+            BinOpKind::Compare(CompareKind::NotEquals),
+            key.as_ref().duplicate(),
+        )
+        .with_ty(Type::Base(BaseType::Bool));
+        let target = Type::refined_one(base, Refinement::born(Rc::new(predicate)));
+        constrain_go(
+            solver,
+            domain,
+            &target,
+            &Subst::id(),
+            &Subst::id(),
+            cache,
+            scope,
+        )?;
+        return constrain_go(solver, lbase, rbase, sl, sr, cache, scope);
     }
     if deficit.is_empty() && !range_demand {
         // lhs's explicit layers already supply every refinement rhs requires.

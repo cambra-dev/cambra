@@ -6,10 +6,9 @@
 //! decides the leftover cases by asking whether the lhs predicates entail the rhs
 //! ones.
 //!
-//! The encoded fragment is linear integer arithmetic over scalars. A product — a
-//! record or a tuple — has no sort of its own and is reached through its fields
-//! instead: a predicate reads one by projection, and the [`Path`] that read
-//! addresses is what an SMT constant is minted for.
+//! The encoded fragment includes linear integer arithmetic, Boolean logic and string
+//! equality. A product has no sort of its own. Each field read names a [`Path`]
+//! with its own SMT constant.
 //!
 //! A value of a nominal type has no sort of its own either, and is reached through two kinds
 //! of [`Key`] ("Nominal values" below): its constructor tag and the payload of each
@@ -184,11 +183,8 @@ pub enum Sort {
     UIntRange(u64),
     /// Represented as an integer belonging to a finite set of tag identities.
     TagSet(Vec<usize>),
-    /// A sort reached by the solver's own spelling for it, carrying no constraint
-    /// of its own. `String` is the case: z3's built-in string sort, used here as a
-    /// sort name. This reaches a built-in sort; [`Sort::Uninterpreted`] is the one
-    /// a query declares.
-    Named(String),
+    /// String equality uses Z3's built-in string sort.
+    String,
     /// The sort of a value whose type is an unsolved inference variable: one uninterpreted sort,
     /// [`UNSOLVED_SORT`], shared by every such variable, which [`script`] declares with
     /// `declare-sort`. Values of two unsolved types meet where the program compares them at a
@@ -210,7 +206,7 @@ impl Sort {
         let sort_atom = match self {
             Self::Bool => ctx.bool_sort(),
             Self::Int | Self::UInt | Self::UIntRange(_) | Self::TagSet(_) => ctx.int_sort(),
-            Self::Named(s) => ctx.atom(s),
+            Self::String => ctx.atom("String"),
             Self::Uninterpreted => ctx.atom(UNSOLVED_SORT),
         };
         let atoms = ctx.atoms();
@@ -224,7 +220,7 @@ impl Sort {
     fn membership(&self, x: SExpr, ctx: &Context) -> Option<SExpr> {
         let non_neg = ctx.gte(x, ctx.numeral(0));
         match self {
-            Self::Bool | Self::Int | Self::Named(_) | Self::Uninterpreted => None,
+            Self::Bool | Self::Int | Self::String | Self::Uninterpreted => None,
             Self::UInt => Some(ctx.and(non_neg, ctx.lte(x, ctx.numeral(u64::MAX)))),
             Self::UIntRange(n) => Some(ctx.and(non_neg, ctx.lt(x, ctx.numeral(*n)))),
             Self::TagSet(tags) => Some(
@@ -261,6 +257,15 @@ pub trait ScopeEnv {
     /// variable and answering means resolving it — there is no settled `Type` in
     /// the scope to hand out a borrow of.
     fn binder_type(&self, solver: &mut Solver, name: &Name) -> Option<Type>;
+    /// Transparent definitions that can expose a literal collection or one of its fields.
+    fn literal_bindings(&self) -> LiteralBindings {
+        LiteralBindings::new()
+    }
+    /// The definition of a transparent `let` binder the scope binds as `name`, or `None` where
+    /// the binder is opaque or not this scope's.
+    fn definition(&self, _name: &Name) -> Option<std::rc::Rc<TypedExpr>> {
+        None
+    }
     /// What the scope knows beyond its binders' types: `Bool` terms over the names it binds,
     /// each of which holds wherever the query runs. A `match` arm's facts about the value it
     /// matched are the case (`src/ccl/design/type-inference.md`, "Arm facts").
@@ -270,15 +275,51 @@ pub trait ScopeEnv {
     /// Whether a subtyping comparison carrying this environment decides a
     /// refinement deficit structurally, without raising a query at all.
     ///
-    /// Caller policy rather than part of the encoding: nothing in this module
-    /// reads it, and every implementor outside
-    /// [`constrain`](super::constrain) answers `false`. It rides the scope
-    /// because the scope is what already reaches the deficit rule. The shape it
-    /// wants is a parameter of its own on
-    /// [`constrain_subtype_in`](super::constrain::constrain_subtype_in) — an
-    /// `Option<&dyn ScopeEnv>`, where `None` is "do not ask" — which collapses
-    /// the two empty scopes this flag forces apart.
+    /// Caller policy read by the deficit rule and by deferred membership replay.
     fn is_skip_smt(&self) -> bool;
+}
+
+pub type LiteralBindings = std::collections::BTreeMap<Name, std::rc::Rc<TypedExpr>>;
+
+/// A lambda applied where it stands binds its value parameter to the argument.
+pub(crate) fn application_argument_fact(
+    function: &TypedExpr,
+    argument: &TypedExpr,
+) -> Option<TypedExpr> {
+    let TypedExprNode::Lambda { params, .. } = &function.node else {
+        return None;
+    };
+    let [parameter] = params.as_slice() else {
+        return None;
+    };
+    if argument.ty.is_place()
+        || parameter.parameter_mode == crate::ccl::place::ParameterMode::Borrow
+    {
+        return None;
+    }
+    Some(
+        TypedExpr::throwaway(TypedExprNode::BinOp {
+            left: Box::new(
+                TypedExpr::throwaway(TypedExprNode::Var(parameter.name.clone()))
+                    .with_ty(argument.ty.clone()),
+            ),
+            op: BinOpKind::Compare(CompareKind::SameValue),
+            right: Box::new(argument.clone_preserving_ids()),
+            obligation: Default::default(),
+        })
+        .with_ty(Type::Base(BaseType::Bool)),
+    )
+}
+
+pub(crate) fn is_literal_binding(e: &TypedExpr) -> bool {
+    matches!(
+        e.node,
+        TypedExprNode::List(_)
+            | TypedExprNode::Tuple(_)
+            | TypedExprNode::Record(_)
+            | TypedExprNode::Var(_)
+            | TypedExprNode::Lit(_)
+    ) && !e.ty.is_place()
 }
 
 /// The binders in scope where a query runs, each at the type the query assumes: the type it is
@@ -304,7 +345,7 @@ pub struct BinderScope {
 struct Frame {
     name: Name,
     ty: Type,
-    definition: Option<crate::ccl::Expr>,
+    definition: Option<std::rc::Rc<TypedExpr>>,
     assumed: std::cell::OnceCell<Type>,
 }
 
@@ -347,12 +388,12 @@ impl BinderScope {
 
     /// Enter a `let`'s binder: at its definition where it is transparent, and recorded past its
     /// scope where it is opaque.
-    pub fn push_let(&mut self, binding: &crate::ccl::TypedBinding, definition: &crate::ccl::Expr) {
+    pub fn push_let(&mut self, binding: &crate::ccl::TypedBinding, definition: Option<&TypedExpr>) {
         match binding.transparency {
             crate::ccl::BindingTransparency::Transparent => self.frames.push(Frame {
                 name: binding.name.clone(),
                 ty: binding.ty.clone(),
-                definition: Some(definition.clone_preserving_ids()),
+                definition: definition.map(|e| std::rc::Rc::new(e.clone_preserving_ids())),
                 assumed: std::cell::OnceCell::new(),
             }),
             crate::ccl::BindingTransparency::Opaque => {
@@ -425,7 +466,7 @@ impl BinderScope {
         definition: &crate::ccl::Expr,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        self.push_let(binding, definition);
+        self.push_let(binding, Some(definition));
         let out = f(self);
         self.pop();
         out
@@ -442,6 +483,27 @@ impl ScopeEnv for BinderScope {
             .iter()
             .map(TypedExpr::clone_preserving_ids)
             .collect()
+    }
+    fn literal_bindings(&self) -> LiteralBindings {
+        let mut bindings = LiteralBindings::new();
+        for frame in &self.frames {
+            if let Some(definition) = &frame.definition
+                && is_literal_binding(definition)
+            {
+                bindings.insert(frame.name.clone(), std::rc::Rc::clone(definition));
+            } else {
+                bindings.remove(&frame.name);
+            }
+        }
+        bindings
+    }
+    fn definition(&self, name: &Name) -> Option<std::rc::Rc<TypedExpr>> {
+        self.frames
+            .iter()
+            .rev()
+            .find(|frame| &frame.name == name)?
+            .definition
+            .clone()
     }
     fn is_skip_smt(&self) -> bool {
         false
@@ -500,12 +562,12 @@ pub fn defined_as(solver: &mut Solver, ty: Type, definition: &TypedExpr) -> Type
     Type::refined_one(ty, Refinement::born(std::rc::Rc::new(predicate)))
 }
 
-/// Whether `e` is built only from the node forms [`Encode::expr`] translates: integer and boolean
-/// literals, paths, and unary and binary operators over them. An operator the encoding has no
-/// rule for still fails there, which drops the assumption.
+/// Whether `e` consists of encodable literals, paths and unary or binary operators.
+/// An unsupported operator drops the assumption when [`Encode::expr`] reads it.
 fn in_term_fragment(e: &TypedExpr) -> bool {
     crate::util::ensure_sufficient_stack(|| match &e.node {
-        TypedExprNode::Lit(Lit::Int(_) | Lit::Bool(_)) | TypedExprNode::Var(_) => true,
+        TypedExprNode::Lit(lit) => SmtSort::of_literal(lit).is_some(),
+        TypedExprNode::Var(_) => true,
         TypedExprNode::Apply { .. } => Path::of(e).is_some(),
         TypedExprNode::UnaryOp(_, operand, _) => in_term_fragment(operand),
         TypedExprNode::BinOp { left, right, .. } => {
@@ -515,19 +577,40 @@ fn in_term_fragment(e: &TypedExpr) -> bool {
     })
 }
 
-/// An access path: a root name and the projections read through it.
+/// An access path: a root and the projections read through it.
 ///
 /// The unit an SMT constant is minted for. The encoded fragment is over scalars,
 /// so a product-typed name denotes no constant of its own — each scalar leaf a
 /// predicate reads out of it does, and keying that constant by the path is what
-/// makes two occurrences of `x.b` one constant. A bare name is the path that reads
+/// makes two occurrences of `x.b` one constant. A bare root is the path that reads
 /// nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Path {
-    /// The name the reads start from.
-    root: Name,
+    /// What the reads start from.
+    root: Root,
     /// The reads, in reading order: `x.a.b` keys `[a, b]`.
     keys: Vec<Key>,
+}
+
+/// What a [`Path`] reads from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Root {
+    /// A name the scope binds, or the subject of the predicate being translated.
+    Name(Name),
+    /// A checked lookup `(𝑐, 𝑘) ▷ lookup?` whose operands mention no refinement element: an
+    /// uninterpreted function of the collection and the key. The index is the term's position in
+    /// [`Encode::atoms`], so two structurally equal lookups in one query are one value, and its
+    /// own type states what is known of that value.
+    Lookup(usize),
+}
+
+impl std::fmt::Display for Root {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Root::Name(name) => write!(f, "{name}"),
+            Root::Lookup(index) => write!(f, "lookup#{index}"),
+        }
+    }
 }
 
 /// One read along a [`Path`].
@@ -560,7 +643,7 @@ impl Path {
     /// The path that reads nothing out of `root`.
     fn root(root: Name) -> Self {
         Path {
-            root,
+            root: Root::Name(root),
             keys: Vec::new(),
         }
     }
@@ -575,12 +658,17 @@ impl Path {
     /// Whether this path reads the subject of the predicate it appears in rather
     /// than a name the scope binds.
     fn rooted_at_subject(&self) -> bool {
-        self.root == Name::elem()
+        self.root == Root::Name(Name::elem())
     }
 
     /// The path a term addresses: a name under zero or more projections. `None`
     /// for any other term, which is then outside the fragment.
     fn of(e: &TypedExpr) -> Option<Self> {
+        Path::of_with(e, &mut |_| None)
+    }
+
+    /// [`Path::of`], where `atom` roots a term that is neither a name nor a read through one.
+    fn of_with(e: &TypedExpr, atom: &mut dyn FnMut(&TypedExpr) -> Option<Root>) -> Option<Self> {
         crate::util::ensure_sufficient_stack(|| {
             match &e.node {
                 TypedExprNode::Var(name) => Some(Path::root(name.clone())),
@@ -590,22 +678,27 @@ impl Path {
                     if let TypedExprNode::Proj(key) = &function.node
                         && let Some(component) = literal_component(argument, key)
                     {
-                        return Path::of(component);
+                        return Path::of_with(component, atom);
                     }
                     if let TypedExprNode::Builtin(Builtin::CtorPayload(c)) = &function.node
                         && let TypedExprNode::NominalCtor { ctor, payload, .. } = &argument.node
                         && *ctor == c.ctor
                     {
-                        return Path::of(payload);
+                        return Path::of_with(payload, atom);
                     }
                     let key = match &function.node {
                         TypedExprNode::Proj(key) => Key::Proj(key.clone()),
                         TypedExprNode::Builtin(Builtin::CtorPayload(c)) => {
                             Key::Payload(c.ctor.clone())
                         }
-                        _ => return None,
+                        _ => {
+                            return atom(e).map(|root| Path {
+                                root,
+                                keys: Vec::new(),
+                            });
+                        }
                     };
-                    let mut path = Path::of(argument)?;
+                    let mut path = Path::of_with(argument, atom)?;
                     path.keys.push(key);
                     Some(path)
                 }
@@ -648,8 +741,8 @@ fn literal_component<'e>(product: &'e TypedExpr, key: &ProjKey) -> Option<&'e Ty
 }
 
 /// Whether a type may state `e`: a name, a literal, a tuple, record or list of expressions a type
-/// may state, a constructor or `box` applied to one, a field or position read, an operator, or a
-/// constructor's observer applied to one.
+/// may state, a constructor or `box` applied to one, a field or position read, an operator, a
+/// constructor's observer applied to one, or a checked lookup of expressions a type may state.
 ///
 /// The grammar is closed under substituting an expression in it for a name, which is what
 /// inlining does to a type a call's argument reaches, so whether a type may state an expression
@@ -673,11 +766,43 @@ pub(crate) fn type_may_state(e: &TypedExpr) -> bool {
                 function.node,
                 TypedExprNode::Proj(_)
                     | TypedExprNode::Builtin(
-                        Builtin::CtorIs(_) | Builtin::CtorPayload(_) | Builtin::Box
+                        Builtin::CtorIs(_)
+                            | Builtin::CtorPayload(_)
+                            | Builtin::Box
+                            | Builtin::IntToUint
+                            | Builtin::LookupChecked
                     )
             ) && type_may_state(argument)
         }
         _ => false,
+    })
+}
+
+/// A guard that can be restated as a fact while checking its arm's body.
+pub(crate) fn guard_facts(
+    vars: &mut dyn crate::ccl::infer::solver::Vars,
+    guard: &TypedExpr,
+) -> Vec<TypedExpr> {
+    if matches!(guard.node, TypedExprNode::Lit(Lit::Bool(true))) {
+        return Vec::new();
+    }
+    let guard = crate::ccl::ccl_utils::normal_form_in(vars, guard);
+    (type_may_state(&guard) && !reads_place(&guard))
+        .then_some(guard)
+        .into_iter()
+        .collect()
+}
+
+fn reads_place(e: &TypedExpr) -> bool {
+    crate::util::ensure_sufficient_stack(|| e.ty.is_place() || e.any_child(reads_place))
+}
+
+/// Whether `e` reads a refinement's element. Such a term denotes a different value under each
+/// subject, so it roots no [`Root::Lookup`] path.
+fn reads_an_element(e: &TypedExpr) -> bool {
+    crate::util::ensure_sufficient_stack(|| {
+        matches!(&e.node, TypedExprNode::Var(name) if name.elem_index().is_some())
+            || e.any_child(reads_an_element)
     })
 }
 
@@ -846,6 +971,106 @@ fn try_sub_at(
     })
 }
 
+/// Whether the lexical facts establish membership for this key in this domain. A refuted
+/// query, and one outside the encoded fragment, establish nothing; an `unknown` is the solver's
+/// reason.
+pub(super) fn proves_membership(
+    solver: &mut Solver,
+    key: &TypedExpr,
+    domain: &Type,
+    scope: &dyn ScopeEnv,
+) -> Result<bool, Undecided> {
+    if scope.is_skip_smt() {
+        return Ok(false);
+    }
+    let key_ty =
+        crate::ccl::infer::solve::value_type(solver, &key.ty).unwrap_or_else(|| key.ty.clone());
+    let goal = TypedExpr::throwaway(TypedExprNode::Member {
+        key: Box::new(key.clone_preserving_ids().with_ty(key_ty)),
+        collection: None,
+        domain: domain.clone(),
+        source: None,
+    })
+    .with_ty(Type::Base(BaseType::Bool));
+    let goal = Refinement::born(std::rc::Rc::new(goal));
+    match smt_sub(solver, &Type::Base(BaseType::Bool), &[], &[goal], scope) {
+        Entailment::Proven => Ok(true),
+        Entailment::Refuted | Entailment::Unreadable => Ok(false),
+        Entailment::NotProven(why) => Err(why),
+    }
+}
+
+/// A membership demand can outlive the check that encounters it. Its proof reads the
+/// key and facts in the scope of that check, including during specialization replay.
+pub(super) struct MembershipProof {
+    pub(super) key: TypedExpr,
+    pub(super) facts: Vec<TypedExpr>,
+    pub(super) binders: std::collections::BTreeMap<Name, Type>,
+    pub(super) literals: LiteralBindings,
+    pub(super) definitions: LiteralBindings,
+    pub(super) skip_smt: bool,
+}
+
+impl MembershipProof {
+    pub(super) fn capture(solver: &mut Solver, key: &TypedExpr, scope: &dyn ScopeEnv) -> Self {
+        let facts = scope.facts();
+        let mut names = crate::ccl::ccl_utils::free_names(key);
+        for fact in &facts {
+            names.extend(crate::ccl::ccl_utils::free_names(fact));
+        }
+        let mut binders = std::collections::BTreeMap::new();
+        let mut definitions = LiteralBindings::new();
+        let mut visited = std::collections::BTreeSet::new();
+        while let Some(name) = names.pop_first() {
+            if !visited.insert(name.clone()) {
+                continue;
+            }
+            if let Some(ty) = scope.binder_type(solver, &name) {
+                names.extend(crate::ccl::subst::type_free_vars(&ty));
+                binders.insert(name.clone(), ty);
+            }
+            if let Some(definition) = scope.definition(&name)
+                && (name.is_anf_temp() || is_literal_binding(&definition))
+            {
+                names.extend(crate::ccl::ccl_utils::free_names(&definition));
+                definitions.insert(name, definition);
+            }
+        }
+        Self {
+            key: key.clone_preserving_ids(),
+            facts,
+            binders,
+            literals: scope.literal_bindings(),
+            definitions,
+            skip_smt: scope.is_skip_smt(),
+        }
+    }
+}
+
+impl ScopeEnv for MembershipProof {
+    fn binder_type(&self, _solver: &mut Solver, name: &Name) -> Option<Type> {
+        self.binders.get(name).cloned()
+    }
+
+    fn facts(&self) -> Vec<TypedExpr> {
+        self.facts
+            .iter()
+            .map(TypedExpr::clone_preserving_ids)
+            .collect()
+    }
+
+    fn literal_bindings(&self) -> LiteralBindings {
+        self.literals.clone()
+    }
+    fn definition(&self, name: &Name) -> Option<std::rc::Rc<TypedExpr>> {
+        self.definitions.get(name).cloned()
+    }
+
+    fn is_skip_smt(&self) -> bool {
+        self.skip_smt
+    }
+}
+
 /// Whether `scope`'s binders and facts are contradictory: whether `Γ` entails `false`.
 ///
 /// [`Entailment::Proven`] is the solver's proof that no value reaches a position under `scope`.
@@ -892,6 +1117,12 @@ impl ScopeEnv for WithFacts<'_> {
     }
     fn is_skip_smt(&self) -> bool {
         self.inner.is_skip_smt()
+    }
+    fn literal_bindings(&self) -> LiteralBindings {
+        self.inner.literal_bindings()
+    }
+    fn definition(&self, name: &Name) -> Option<std::rc::Rc<TypedExpr>> {
+        self.inner.definition(name)
     }
 }
 
@@ -1101,7 +1332,7 @@ impl Drop for Z3Context {
 enum SmtSort {
     Bool,
     Int,
-    Named(String),
+    String,
     Uninterpreted,
 }
 
@@ -1110,8 +1341,17 @@ impl SmtSort {
         match sort {
             Sort::Bool => SmtSort::Bool,
             Sort::Int | Sort::UInt | Sort::UIntRange(_) | Sort::TagSet(_) => SmtSort::Int,
-            Sort::Named(name) => SmtSort::Named(name.clone()),
+            Sort::String => SmtSort::String,
             Sort::Uninterpreted => SmtSort::Uninterpreted,
+        }
+    }
+
+    fn of_literal(lit: &Lit) -> Option<Self> {
+        match lit {
+            Lit::Bool(_) => Some(Self::Bool),
+            Lit::Int(_) => Some(Self::Int),
+            Lit::String(_) => Some(Self::String),
+            Lit::Unit => None,
         }
     }
 }
@@ -1160,6 +1400,8 @@ struct Encode<'a> {
     decls: Vec<Decl>,
     /// The SMT sort of each constant declared so far, for [`Encode::smt_sort_of`].
     constant_sorts: HashMap<SExpr, SmtSort>,
+    /// The checked lookups read so far, each the root of [`Root::Lookup`] paths.
+    atoms: Vec<TypedExpr>,
     /// `Γ`: what the scope claims about the leaves met so far, in the order they
     /// were met. Collected as translation goes rather than up front, because a
     /// leaf is only known to be part of the query once a predicate reads it.
@@ -1178,8 +1420,38 @@ impl<'a> Encode<'a> {
             assumed: HashSet::new(),
             decls: Vec::new(),
             constant_sorts: HashMap::new(),
+            atoms: Vec::new(),
             assumptions: Vec::new(),
         }
+    }
+
+    /// The path `e` addresses, rooted at a name or at a checked lookup ([`Root::Lookup`]).
+    fn path_of(&mut self, e: &TypedExpr) -> Option<Path> {
+        let atoms = &mut self.atoms;
+        Path::of_with(e, &mut |term| {
+            let TypedExprNode::Apply { function, argument } = &term.node else {
+                return None;
+            };
+            if !matches!(
+                function.node,
+                TypedExprNode::Builtin(Builtin::LookupChecked)
+            ) || !type_may_state(argument)
+                || reads_an_element(argument)
+            {
+                return None;
+            }
+            let index = match atoms
+                .iter()
+                .position(|atom| crate::ccl::ty::eq_term_modulo_ty_slots(atom, term))
+            {
+                Some(index) => index,
+                None => {
+                    atoms.push(term.clone_preserving_ids());
+                    atoms.len() - 1
+                }
+            };
+            Some(Root::Lookup(index))
+        })
     }
 
     /// `⋀Γ ∧ ⋀lhs ∧ ¬(⋀rhs ∧ 𝑡)` — unsatisfiable exactly when the entailment holds, where
@@ -1490,7 +1762,7 @@ impl<'a> Encode<'a> {
             Type::Base(BaseType::UInt) => Some(Sort::UInt),
             Type::UIntRange(n) => Some(Sort::UIntRange(*n)),
             Type::Base(BaseType::Bool) => Some(Sort::Bool),
-            Type::Base(BaseType::String) => Some(Sort::Named("String".to_string())),
+            Type::Base(BaseType::String) => Some(Sort::String),
             Type::History { .. } => self.sort(ty.history_parts()?.1),
             Type::Infer(_) => Some(Sort::Uninterpreted),
             _ => None,
@@ -1511,6 +1783,17 @@ impl<'a> Encode<'a> {
                 } else {
                     self.ctx.false_()
                 }),
+                TypedExprNode::Lit(Lit::String(s)) => Ok(self.string_literal(s)),
+                // On its defined inputs int_to_uint preserves the integer.
+                // Leave its partiality unasserted; treating a negative argument
+                // as another integer only weakens facts about its result.
+                TypedExprNode::Apply { function, argument }
+                    if matches!(function.node, TypedExprNode::Builtin(Builtin::IntToUint)) =>
+                {
+                    let encoded = self.expr(solver, argument)?;
+                    self.settled_operand(e, argument, encoded)?;
+                    Ok(encoded)
+                }
                 // Both operands are SMT `Int`s, so the relation between an `Int` and a `UInt`
                 // is the solver's `=`.
                 TypedExprNode::Apply { function, argument }
@@ -1524,6 +1807,52 @@ impl<'a> Encode<'a> {
                     };
                     let (int, uint) = (self.expr(solver, int)?, self.expr(solver, uint)?);
                     Ok(self.ctx.eq(int, uint))
+                }
+                TypedExprNode::Apply {
+                    argument: key,
+                    function,
+                } if let TypedExprNode::Apply {
+                    argument: collection,
+                    function: contains,
+                } = &function.node
+                    && matches!(
+                        contains.node,
+                        TypedExprNode::Builtin(Builtin::CollectionContains)
+                    ) =>
+                {
+                    if image_contains_at_a_read(solver, self.scope, collection, key) {
+                        return Ok(self.ctx.true_());
+                    }
+                    let bindings = self.scope.literal_bindings();
+                    let elements =
+                        literal_image(solver, collection, &bindings).ok_or_else(|| {
+                            format!(
+                                "the image of {} is not available as a literal",
+                                symbolic(collection)
+                            )
+                        })?;
+                    let encoded_key = self.expr(solver, key)?;
+                    let sort = self
+                        .smt_sort_of(key, encoded_key)
+                        .ok_or_else(|| unencodable(e))?;
+                    let mut choices = Vec::new();
+                    for element in elements {
+                        let element =
+                            resolve_literal(element, &bindings).ok_or_else(|| unencodable(e))?;
+                        if !matches!(element.node, TypedExprNode::Lit(_)) {
+                            return Err(unencodable(e));
+                        }
+                        let value = self.expr(solver, element)?;
+                        if self.smt_sort_of(element, value).as_ref() != Some(&sort) {
+                            return Err(unencodable(e));
+                        }
+                        choices.push(self.ctx.eq(encoded_key, value));
+                    }
+                    Ok(if choices.is_empty() {
+                        self.ctx.false_()
+                    } else {
+                        self.ctx.or_many(choices)
+                    })
                 }
                 // Which constructor built a nominal value: its tag ("Nominal values").
                 TypedExprNode::Apply { function, argument }
@@ -1540,7 +1869,7 @@ impl<'a> Encode<'a> {
                             self.ctx.false_()
                         });
                     }
-                    let value = Path::of(argument).ok_or_else(|| unencodable(e))?;
+                    let value = self.path_of(argument).ok_or_else(|| unencodable(e))?;
                     let value = self.reroot(value);
                     let tag = self.tag(solver, value)?;
                     Ok(self.ctx.eq(tag, self.ctx.numeral(c.index())))
@@ -1549,10 +1878,11 @@ impl<'a> Encode<'a> {
                 // Each addresses a leaf of the value the root denotes, and the path is what names
                 // that leaf. An `Apply` that is not such a chain addresses no leaf and falls
                 // through.
-                TypedExprNode::Var(_) | TypedExprNode::Apply { .. } => match Path::of(e) {
+                TypedExprNode::Var(_) | TypedExprNode::Apply { .. } => match self.path_of(e) {
                     Some(path) => self.leaf(solver, path, &e.ty),
                     None => Err(unencodable(e)),
                 },
+                TypedExprNode::Member { key, domain, .. } => self.member(solver, key, domain),
                 TypedExprNode::UnaryOp(op, inner, _) => {
                     let operand = self.expr(solver, inner)?;
                     self.settled_operand(e, inner, operand)?;
@@ -1574,10 +1904,9 @@ impl<'a> Encode<'a> {
                     left, op, right, ..
                 } => {
                     let (l, r) = (self.expr(solver, left)?, self.expr(solver, right)?);
-                    // Equality is the one operation an uninterpreted sort has; the cross-sort
-                    // check below rejects comparing it with any other sort.
+                    // The encoding supports equality on strings and unsolved types.
                     if !matches!(
-                        op.unrefined(),
+                        op.logical_form().unrefined(),
                         BinOpKind::Compare(CompareKind::Equals | CompareKind::NotEquals)
                     ) {
                         self.settled_operand(e, left, l)?;
@@ -1616,6 +1945,64 @@ impl<'a> Encode<'a> {
         })
     }
 
+    /// State membership in a settled domain, without consulting a domain
+    /// variable's current bounds. Lookup proof delivery constrains the key
+    /// against the actual domain; this encoding gives later checks the same
+    /// membership proposition.
+    fn member(
+        &mut self,
+        solver: &mut Solver,
+        key: &TypedExpr,
+        domain: &Type,
+    ) -> Result<SExpr, String> {
+        if key.ty == *domain
+            && !matches!(
+                domain.peel_refinements(),
+                Type::Infer(_) | Type::Hole | Type::Undetermined(_)
+            )
+        {
+            return Ok(self.ctx.true_());
+        }
+        let mut conjuncts = Vec::new();
+        match domain.peel_refinements() {
+            Type::UIntRange(n)
+                if matches!(
+                    key.ty.peel_refinements(),
+                    Type::Base(BaseType::UInt) | Type::UIntRange(_)
+                ) =>
+            {
+                let k = self.expr(solver, key)?;
+                self.settled_operand(key, key, k)?;
+                conjuncts.push(self.ctx.gte(k, self.numeral(&Int::small(0))));
+                conjuncts.push(self.ctx.lt(k, self.numeral(&Int::from(*n))));
+            }
+            base if key.ty.peel_refinements() == base
+                && !matches!(base, Type::Infer(_) | Type::Hole | Type::Undetermined(_)) => {}
+            other => return Err(format!("the domain {other} has no membership encoding")),
+        }
+        for r in domain.refinements() {
+            if crate::ccl::subst::free_elem_indices(&r.predicate)
+                .iter()
+                .any(|&up| up != 0)
+                || !crate::ccl::subst::free_elem_indices(key).is_empty()
+            {
+                return Err(format!(
+                    "membership in {domain} reads an outer refinement element"
+                ));
+            }
+            let stated =
+                crate::ccl::subst::Subst::discharge(Name::elem(), key.clone_preserving_ids())
+                    .copying(crate::ccl::Ids::Kept)
+                    .apply_expr_in(solver, &r.predicate);
+            conjuncts.push(self.proposition(solver, &stated)?);
+        }
+        Ok(if conjuncts.is_empty() {
+            self.ctx.true_()
+        } else {
+            self.ctx.and_many(conjuncts)
+        })
+    }
+
     /// `𝑙 == 𝑟` or `𝑙 != 𝑟` for two paths to a product, nominal value or variant, which have no
     /// sort: equal reads at every leaf ([`Encode::paths_equal`]). `None` for any other term.
     fn structural_equality(
@@ -1629,12 +2016,12 @@ impl<'a> Encode<'a> {
         else {
             return None;
         };
-        let negated = match op.unrefined() {
+        let negated = match op.logical_form().unrefined() {
             BinOpKind::Compare(CompareKind::Equals) => false,
             BinOpKind::Compare(CompareKind::NotEquals) => true,
             _ => return None,
         };
-        let (l, r) = (Path::of(left)?, Path::of(right)?);
+        let (l, r) = (self.path_of(left)?, self.path_of(right)?);
         let (l, r) = (self.reroot(l), self.reroot(r));
         let ty = self
             .path_type(solver, &l)
@@ -1750,8 +2137,7 @@ impl<'a> Encode<'a> {
         Ok(self.ctx.and_many(conjuncts))
     }
 
-    /// `Err` when `operand`, encoded as `encoded`, is a value of an unsolved variable's
-    /// uninterpreted sort, which `term` orders, computes with or reads as a proposition.
+    /// Reject a use of an equality-only operand in another operation.
     fn settled_operand(
         &self,
         term: &TypedExpr,
@@ -1761,6 +2147,11 @@ impl<'a> Encode<'a> {
         match self.smt_sort_of(operand, encoded) {
             Some(SmtSort::Uninterpreted) => Err(format!(
                 "{} reads {}, whose type is unsolved, as more than a value with equality",
+                symbolic(term),
+                symbolic(operand)
+            )),
+            Some(SmtSort::String) => Err(format!(
+                "{} uses {} outside string equality",
                 symbolic(term),
                 symbolic(operand)
             )),
@@ -1807,8 +2198,8 @@ impl<'a> Encode<'a> {
             return Some(sort.clone());
         }
         match &e.node {
-            TypedExprNode::Lit(Lit::Int(_)) => Some(SmtSort::Int),
-            TypedExprNode::Lit(Lit::Bool(_)) => Some(SmtSort::Bool),
+            TypedExprNode::Lit(lit) => SmtSort::of_literal(lit),
+            TypedExprNode::Member { .. } => Some(SmtSort::Bool),
             TypedExprNode::UnaryOp(op, _, _) => Some(match op.unrefined() {
                 UnaryOpKind::Neg => SmtSort::Int,
                 _ => SmtSort::Bool,
@@ -1833,7 +2224,7 @@ impl<'a> Encode<'a> {
         let c = self.ctx;
         // A `^` sibling computes what its operator computes and differs only in its result
         // type (`src/ccl/ops.rs`), so both are one SMT operation.
-        Ok(match op.unrefined() {
+        Ok(match op.logical_form().unrefined() {
             BinOpKind::Arithmetic(ArithmeticKind::Add) => c.plus(l, r),
             BinOpKind::Arithmetic(ArithmeticKind::Sub) => c.sub(l, r),
             // A product stays linear when one factor is a constant.
@@ -1858,8 +2249,7 @@ impl<'a> Encode<'a> {
             // SMT-LIB's `div` is Euclidean rather than floor division, so `//`
             // would encode as something else at a negative divisor. `**` is a
             // repeated product, nonlinear for the reason `*` is, and SMT-LIB has
-            // no integer exponentiation to state it with. `++` is on strings,
-            // which have no sort here.
+            // no integer exponentiation to state it with.
             BinOpKind::Arithmetic(
                 ArithmeticKind::Mul | ArithmeticKind::FloorDiv | ArithmeticKind::Pow,
             )
@@ -1886,6 +2276,19 @@ impl<'a> Encode<'a> {
         } else {
             magnitude
         }
+    }
+
+    /// Two lowercase hexadecimal digits per UTF-8 byte preserve equality for every string.
+    /// Each encoded literal uses only ASCII digits and letters inside its SMT-LIB quotes.
+    fn string_literal(&self, value: &str) -> SExpr {
+        use std::fmt::Write;
+        let mut literal = String::with_capacity(2 * value.len() + 2);
+        literal.push('"');
+        for byte in value.bytes() {
+            write!(&mut literal, "{byte:02x}").expect("writing to a String is infallible");
+        }
+        literal.push('"');
+        self.ctx.atom(literal)
     }
 
     /// The constant a leaf denotes, minting it on first read.
@@ -1963,10 +2366,10 @@ impl<'a> Encode<'a> {
     /// [`Encode::reroot`] has already replaced any other — so the base is what
     /// types it.
     fn path_type(&self, solver: &mut Solver, path: &Path) -> Option<Type> {
-        let mut ty = if path.rooted_at_subject() {
-            self.base.clone()
-        } else {
-            self.scope.binder_type(solver, &path.root)?
+        let mut ty = match &path.root {
+            _ if path.rooted_at_subject() => self.base.clone(),
+            Root::Name(name) => self.scope.binder_type(solver, name)?,
+            Root::Lookup(index) => self.atoms[*index].ty.clone(),
         };
         // A mutable variable mention in a predicate is a *read*, so what the path
         // denotes is the value the history holds and the facts it carries are that
@@ -2019,6 +2422,295 @@ impl<'a> Encode<'a> {
         }
         e
     }
+}
+
+/// A read at a position in the image's domain supplies a witness for membership.
+fn image_contains_at_a_read(
+    solver: &mut Solver,
+    scope: &dyn ScopeEnv,
+    image: &TypedExpr,
+    key: &TypedExpr,
+) -> bool {
+    let facts = scope.facts();
+    let mut reads = Vec::new();
+    for fact in &facts {
+        let TypedExprNode::BinOp {
+            left, op, right, ..
+        } = &fact.node
+        else {
+            continue;
+        };
+        if *op != BinOpKind::Compare(CompareKind::SameValue) {
+            continue;
+        }
+        if let TypedExprNode::Var(name) = &left.node {
+            let mut read = right.as_ref().clone_preserving_ids();
+            let mut visited = HashSet::new();
+            while let TypedExprNode::Var(alias) = &read.node
+                && visited.insert(alias.clone())
+                && let Some(definition) = scope.definition(alias)
+            {
+                read = definition.clone_preserving_ids();
+            }
+            if matches!(&read.node, TypedExprNode::Apply { argument, .. }
+                if matches!(argument.node, TypedExprNode::Var(_)))
+            {
+                reads.push((name, read));
+            }
+        }
+    }
+    if reads.is_empty() {
+        return false;
+    }
+    let Some(domain) =
+        crate::ccl::infer::solve::value_type(solver, &image.ty).and_then(|ty| ty.domain())
+    else {
+        return false;
+    };
+    if domain.holds_type(&|ty| matches!(ty, Type::Hole) || ty.is_unresolved_variable()) {
+        return false;
+    }
+    let expanded = expand_image_operand(solver, scope, key);
+    let needed = crate::ccl::ccl_utils::free_names(&expanded);
+    for (name, read) in reads {
+        if !needed.contains(name) {
+            continue;
+        }
+        let TypedExprNode::Apply {
+            argument: position,
+            function: source,
+        } = &read.node
+        else {
+            unreachable!("the retained value is a read at a position");
+        };
+        let Some(read_domain) =
+            crate::ccl::infer::solve::value_type(solver, &source.ty).and_then(|ty| ty.domain())
+        else {
+            continue;
+        };
+        if !domain.same_with_witnesses(&read_domain) {
+            continue;
+        }
+        let at_position = TypedExpr::throwaway(TypedExprNode::Apply {
+            argument: position.copied(crate::ccl::Ids::Kept),
+            function: Box::new(image.clone_preserving_ids()),
+        });
+        let read = expand_image_operand(solver, scope, &read);
+        let key_at_position = crate::ccl::subst::Subst::discharge(name, read)
+            .copying(crate::ccl::Ids::Kept)
+            .apply_expr_in(solver, &expanded);
+        let given = crate::ccl::ccl_utils::normal_form_in(solver, &key_at_position);
+        let produced = expand_image_operand(solver, scope, &at_position);
+        if crate::ccl::ty::eq_term_modulo_ty_slots(&given, &produced) {
+            return true;
+        }
+        if let TypedExprNode::Var(position) = &position.node {
+            let bindings = scope.literal_bindings();
+            if let Some((source, projections)) = indexed_projection(&given, position)
+                && let Some(keys) = project_literal_image(
+                    solver, source, &projections, &domain, &bindings,
+                )
+                && let Some(members) = literal_image(solver, image, &bindings)
+                && keys.len() == members.len()
+                && keys.into_iter().zip(members).all(|(key, member)| {
+                    let (Some(key), Some(member)) = (
+                        resolve_literal(key, &bindings),
+                        resolve_literal(member, &bindings),
+                    ) else {
+                        return false;
+                    };
+                    matches!((&key.node, &member.node), (TypedExprNode::Lit(key), TypedExprNode::Lit(member)) if key == member)
+                })
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn expand_image_operand(solver: &mut Solver, scope: &dyn ScopeEnv, term: &TypedExpr) -> TypedExpr {
+    fn visit(scope: &dyn ScopeEnv, term: &mut TypedExpr, active: &mut HashSet<Name>) {
+        while let Some(argument) = crate::ccl::infer::solve::collection_rule_argument(term) {
+            *term = argument;
+        }
+        if let TypedExprNode::Var(name) = &term.node
+            && let Some(definition) = scope.definition(name)
+            && (name.is_anf_temp() || is_literal_binding(&definition))
+        {
+            let name = name.clone();
+            if active.insert(name.clone()) {
+                *term = definition.clone_preserving_ids();
+                visit(scope, term, active);
+                active.remove(&name);
+            }
+            return;
+        }
+        term.walk_children_mut(|child| visit(scope, child, active));
+    }
+    let mut expanded = term.clone_preserving_ids();
+    visit(scope, &mut expanded, &mut HashSet::new());
+    crate::ccl::ccl_utils::normal_form_in(solver, &expanded)
+}
+
+/// Follow transparent aliases without evaluating a mutable read or arbitrary code.
+fn resolve_literal<'a>(
+    mut e: &'a TypedExpr,
+    bindings: &'a LiteralBindings,
+) -> Option<&'a TypedExpr> {
+    let mut remaining = bindings.len();
+    while let TypedExprNode::Var(name) = &e.node {
+        remaining = remaining.checked_sub(1)?;
+        e = bindings.get(name)?;
+    }
+    Some(e)
+}
+
+/// The product fields a pointwise projection reads, in order. Inlining can expose
+/// the projection as a function over an explicit parameter.
+fn projection_keys(stage: &TypedExpr) -> Option<Vec<ProjKey>> {
+    match &stage.node {
+        TypedExprNode::Proj(key) => Some(vec![key.clone()]),
+        TypedExprNode::Lambda { params, body } if let [parameter] = params.as_slice() => {
+            let path = Path::of(body)?;
+            if path.root != Root::Name(parameter.name.clone()) {
+                return None;
+            }
+            path.keys
+                .into_iter()
+                .map(|key| match key {
+                    Key::Proj(key) => Some(key),
+                    Key::Payload(_) | Key::VariantPayload(_) | Key::Tag => None,
+                })
+                .collect()
+        }
+        _ => None,
+    }
+}
+
+/// A position read followed by structural projections.
+fn indexed_projection<'a>(
+    body: &'a TypedExpr,
+    position: &Name,
+) -> Option<(&'a TypedExpr, Vec<Vec<ProjKey>>)> {
+    let mut projections = Vec::new();
+    let mut read = body;
+    while let TypedExprNode::Apply { function, argument } = &read.node
+        && let Some(keys) = projection_keys(function)
+    {
+        projections.push(keys);
+        read = argument;
+    }
+    let TypedExprNode::Apply { function, argument } = &read.node else {
+        return None;
+    };
+    if !matches!(&argument.node, TypedExprNode::Var(name) if name == position) {
+        return None;
+    }
+    projections.reverse();
+    Some((function.as_ref(), projections))
+}
+
+/// The image of a list through structural projections. Elements stay in position order.
+fn literal_image<'a>(
+    solver: &mut Solver,
+    source: &'a TypedExpr,
+    bindings: &'a LiteralBindings,
+) -> Option<Vec<&'a TypedExpr>> {
+    let source = resolve_literal(source, bindings)?;
+    let (input, projections) = match &source.node {
+        TypedExprNode::List(elements) => return Some(elements.iter().collect()),
+        TypedExprNode::Compose(stages) => {
+            let (input, stages) = stages.split_first()?;
+            let projections = stages
+                .iter()
+                .map(projection_keys)
+                .collect::<Option<Vec<_>>>()?;
+            (input, projections)
+        }
+        TypedExprNode::Lambda { params, body } if let [position] = params.as_slice() => {
+            indexed_projection(body, &position.name)?
+        }
+        _ => return None,
+    };
+    // Resolve the data function as a value so its input is read in negative polarity.
+    let domain = crate::ccl::infer::solve::value_type(solver, &source.ty)?.domain()?;
+    project_literal_image(solver, input, &projections, &domain, bindings)
+}
+
+/// A projection can enumerate the whole source only when its index domain is unchanged.
+fn project_literal_image<'a>(
+    solver: &mut Solver,
+    input: &'a TypedExpr,
+    projections: &[Vec<ProjKey>],
+    domain: &Type,
+    bindings: &'a LiteralBindings,
+) -> Option<Vec<&'a TypedExpr>> {
+    let mut image = literal_image(solver, input, bindings)?;
+    if *domain != Type::index_range(image.len()) {
+        return None;
+    }
+    for key in projections.iter().flatten() {
+        for element in &mut image {
+            *element = literal_component(resolve_literal(element, bindings)?, key)?;
+        }
+    }
+    Some(image)
+}
+
+/// Store an exact literal image with its membership predicate so the predicate
+/// can be read after the collection's transparent definitions leave scope.
+pub(crate) fn materialize_literal_image(
+    solver: &mut Solver,
+    predicate: &mut TypedExpr,
+    bindings: impl FnOnce() -> LiteralBindings,
+) {
+    let TypedExprNode::Apply { function, .. } = &mut predicate.node else {
+        return;
+    };
+    let TypedExprNode::Apply {
+        function: contains,
+        argument: source,
+    } = &mut function.node
+    else {
+        return;
+    };
+    if !matches!(
+        contains.node,
+        TypedExprNode::Builtin(Builtin::CollectionContains)
+    ) || matches!(source.node, TypedExprNode::List(_))
+    {
+        return;
+    }
+    let bindings = bindings();
+    let Some(image) = literal_image(solver, source, &bindings) else {
+        return;
+    };
+    let Some(keys) = image
+        .into_iter()
+        .map(|row| {
+            let key = resolve_literal(row, &bindings)?;
+            let TypedExprNode::Lit(lit) = &key.node else {
+                return None;
+            };
+            SmtSort::of_literal(lit).map(|_| key)
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return;
+    };
+    // A key supplies the element type of the materialized list. An empty image
+    // keeps the morphism that relates its key type to uses of the collection.
+    if keys.is_empty() {
+        return;
+    }
+    let _copies = crate::ccl::provenance::enter(
+        source.node_id(),
+        "infer.materialize_literal_image",
+        crate::ccl::provenance::Nature::Machinery,
+    );
+    use crate::ccl::Duplicate;
+    source.node = TypedExprNode::List(keys.into_iter().map(TypedExpr::duplicate).collect());
 }
 
 /// The report for a term the encoding does not cover.
@@ -2553,15 +3245,12 @@ mod tests {
     }
 
     /// A refinement body whose sort is not `Bool` has no encoding, rather than a script Z3
-    /// rejects: `{String | __elem}` is a string where a proposition belongs.
+    /// rejects: `{Int | __elem}` is an integer where a proposition belongs.
     #[test]
     fn a_body_that_is_not_a_proposition_is_not_encoded() {
         let solver = &mut Solver::new();
-        let string = Type::Base(BaseType::String);
-        let subject = Refinement::born(Rc::new(
-            TypedExpr::var(Name::elem()).with_ty(string.clone()),
-        ));
-        let err = try_sub(solver, &string, &[], &[subject], &NoScope).unwrap_err();
+        let subject = Refinement::born(Rc::new(TypedExpr::var(Name::elem()).with_ty(int())));
+        let err = try_sub(solver, &int(), &[], &[subject], &NoScope).unwrap_err();
         assert!(
             matches!(&err, SmtError::Encoding { message, .. } if message.contains("not a proposition")),
             "{err}"

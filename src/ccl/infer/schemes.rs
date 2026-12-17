@@ -46,6 +46,8 @@ pub enum OperatorResult {
 /// operands is that they share a variable, which also forces every other lattice
 /// dimension to agree.
 pub(super) enum OpSignature {
+    /// The compiler-generated same-value judgment `≡`, not a trait invocation.
+    SameValue,
     /// A fixed signature: `and`, `or`, …, `++`, and `not`, with the refinement the operator
     /// states of its result, if it states one.
     Scheme(PolyScheme, Option<crate::ccl::RefinementTemplate>),
@@ -160,6 +162,10 @@ pub struct OperatorSchemes {
     /// is what pins a key domain's key type from inside that domain's own
     /// refinement.
     collection_contains: PolyScheme,
+    /// `∀𝑑 𝑣. ((𝑘: 𝑑) ⤇ 𝑣) ⇒ (𝑑 ⤇ 𝑑)` — [`Builtin::MapDomain`], a collection's keys, each at
+    /// itself. Inline-built because `𝑑` is shared between the parameter's domain and both
+    /// positions of the result.
+    map_domain: PolyScheme,
 }
 
 /// The level every operator scheme is quantified at.
@@ -233,6 +239,31 @@ impl OperatorSchemes {
             fun(
                 Type::data_fun(iota, kappa.clone()),
                 fun(kappa, prim(BaseType::Bool)),
+            ),
+        );
+
+        // MapDomain: ∀δ ε. ((k: δ) ⤇ ε) ⇒ (δ ⤇ δ). The parameter is a data function, whose
+        // domain is invariant, so `δ` is the argument's key domain exactly. A dependent
+        // collection's element type mentions its key, as `box`'s does, so `ε` stands under
+        // the parameter's binder.
+        let elem = crate::ccl::Name::from("__keys_k");
+        let delta = fresh_var(solver, BODY_LEVEL);
+        let epsilon = Type::Infer(crate::ccl::InferVar::fresh_in(
+            solver,
+            BODY_LEVEL,
+            &crate::ccl::infer_var::Telescope::empty().extended(elem.clone()),
+        ));
+        let map_domain = PolyScheme::poly(
+            SCHEME_LEVEL,
+            fun(
+                Type::Fun {
+                    binder: crate::ccl::FunBinder::Whole(elem),
+                    fun_kind: crate::ccl::FunKind::Data(None),
+                    domain: Box::new(delta.clone()),
+                    codomain: Box::new(epsilon),
+                    capabilities: crate::ccl::capabilities::Capabilities::none(),
+                },
+                Type::data_fun(delta.clone(), delta),
             ),
         );
 
@@ -382,6 +413,7 @@ impl OperatorSchemes {
         Self {
             box_intro,
             collection_contains,
+            map_domain,
             bool_logic,
             concat,
             not_op,
@@ -415,6 +447,9 @@ impl OperatorSchemes {
     /// released before the rule takes `ctx` mutably; a [`PolyScheme`] is `Rc`-shaped,
     /// so this is cheap.
     pub(super) fn binop(&self, op: BinOpKind) -> OpSignature {
+        if op == BinOpKind::Compare(crate::ccl::CompareKind::SameValue) {
+            return OpSignature::SameValue;
+        }
         let refinement = refinement_of_binop(op);
         let Some(trait_) = OperatorCall::trait_of_binop(op) else {
             let scheme = match op {
@@ -467,6 +502,7 @@ impl OperatorSchemes {
         let stored = match b {
             Builtin::Box => &self.box_intro,
             Builtin::CollectionContains => &self.collection_contains,
+            Builtin::MapDomain => &self.map_domain,
             Builtin::Uncurry(n) => return Some(Cow::Owned(uncurry_scheme(solver, n))),
             Builtin::FinalOrDefault => &self.final_or_default,
             Builtin::CtorIs(ctor) => {

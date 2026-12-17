@@ -571,6 +571,13 @@ impl InferBounds {
     pub fn set_upper(&mut self, bounds: Vec<Bound>) {
         self.upper = Rc::new(bounds);
     }
+
+    /// Install both bound lists as given, keeping whatever `Rc` sharing the caller built between
+    /// them or with another variable's lists.
+    pub(crate) fn set_bound_lists(&mut self, lower: Rc<Vec<Bound>>, upper: Rc<Vec<Bound>>) {
+        self.lower = lower;
+        self.upper = upper;
+    }
 }
 
 /// The binders a bound recorded on an inference variable may close against:
@@ -645,15 +652,32 @@ impl Telescope {
 
     /// This scope without the lexical entries `dropped` names, with `added` entered innermost
     /// (each that is not already an entry).
+    ///
+    /// The result shares this scope's nodes below the outermost dropped entry, and rebuilds only
+    /// the entries kept above it.
     pub fn rescoped(
         &self,
         dropped: impl Fn(&Name) -> bool,
         added: impl IntoIterator<Item = Name>,
     ) -> Telescope {
-        let mut kept: Vec<Name> = self.iter().filter(|n| !dropped(n)).cloned().collect();
-        kept.reverse();
+        // The kept entries, innermost first; the first `rebuilt` of them sit above a dropped one.
+        let mut kept: Vec<&Name> = Vec::new();
+        let mut rebuilt = 0;
+        let mut below = self;
+        let mut cur = self;
+        while let Some(node) = cur.lexical.as_ref() {
+            cur = &node.parent;
+            if dropped(&node.binder) {
+                rebuilt = kept.len();
+                below = cur;
+            } else {
+                kept.push(&node.binder);
+            }
+        }
+        kept.truncate(rebuilt);
         kept.into_iter()
-            .fold(Telescope::empty(), |t, n| t.extended(n))
+            .rev()
+            .fold(below.clone(), |t, n| t.extended(n.clone()))
             .entered(added)
     }
 
@@ -1389,6 +1413,26 @@ impl InferVar {
         &solver.infer_state(self).suspensions
     }
 
+    /// The variable this one stands for under a substitution: the `v` whose suspensions, or
+    /// whose suspensions minted during a read (`Solver::read_suspensions`), record this one.
+    /// `None` for a variable no substitution minted on another.
+    pub(crate) fn suspended_from(&self, solver: &Solver) -> Option<Rc<InferVar>> {
+        self.bounds(solver)
+            .lower()
+            .iter()
+            .find_map(|b| match &b.ty {
+                Type::Infer(v)
+                    if v.suspensions(solver)
+                        .iter()
+                        .chain(solver.read_suspensions.get(&v.uid).into_iter().flatten())
+                        .any(|(_, held)| held.uid == self.uid) =>
+                {
+                    Some(Rc::clone(v))
+                }
+                _ => None,
+            })
+    }
+
     /// The suspensions, for appending one. Annotation diagnostics retain the earlier prefix.
     pub fn suspensions_mut<'s>(
         &self,
@@ -1632,6 +1676,63 @@ mod tests {
                     actual.iter().eq(expected.iter()),
                     "site {site:?}, original {original:?}"
                 );
+            }
+        }
+    }
+
+    /// Rescoping keeps the kept entries in order and enters the added ones innermost, and the
+    /// result shares the nodes below the outermost dropped entry.
+    #[test]
+    fn rescoped_shares_the_entries_below_the_outermost_dropped_one() {
+        let scope = ["a", "b", "c", "d"]
+            .into_iter()
+            .fold(Telescope::empty(), |t, n| t.extended(Name::raw(n)));
+        let added = || [Name::raw("e"), Name::raw("b")];
+        for dropped in [
+            &[][..],
+            &["a"],
+            &["b"],
+            &["c", "a"],
+            &["d"],
+            &["a", "b", "c", "d"],
+        ] {
+            let dropped: Vec<Name> = dropped.iter().map(|n| Name::raw(*n)).collect();
+            let actual = scope.rescoped(|n| dropped.contains(n), added());
+            let mut kept: Vec<Name> = scope
+                .iter()
+                .filter(|n| !dropped.contains(n))
+                .cloned()
+                .collect();
+            kept.reverse();
+            let expected = kept
+                .into_iter()
+                .fold(Telescope::empty(), |t, n| t.extended(n))
+                .entered(added());
+            assert!(actual.iter().eq(expected.iter()), "dropping {dropped:?}");
+            let below = match scope.iter().filter(|n| dropped.contains(n)).last() {
+                Some(outermost) => scope
+                    .split_at(outermost)
+                    .expect("an entry")
+                    .0
+                    .lexical
+                    .expect("a node")
+                    .parent
+                    .clone(),
+                None => scope.clone(),
+            };
+            if let Some(shared) = &below.lexical {
+                let mut cur = &actual;
+                while !cur
+                    .lexical
+                    .as_ref()
+                    .is_some_and(|node| Rc::ptr_eq(node, shared))
+                {
+                    cur = &cur
+                        .lexical
+                        .as_ref()
+                        .expect("the shared node is reached")
+                        .parent;
+                }
             }
         }
     }
