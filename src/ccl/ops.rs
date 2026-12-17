@@ -946,6 +946,9 @@ pub enum Builtin {
     /// The post-phase `typecheck` checks that type directly, so the builtin needs no
     /// scheme in [`crate::ccl::infer::OperatorSchemes`].
     Insert,
+    /// Apply the ordered, guarded places to the input snapshot. A transaction
+    /// decision carries this one typed expression until executable lowering.
+    PlaceWrites,
     /// ``variant_is(c) : Union({cᵢ: Pᵢ}) ⇒ Bool`` — whether a union value carries
     /// the arm named `c`. **Total** where [`Self::VariantProject`] restricts:
     /// every position of the scrutinee's domain gets an answer, `true` on the
@@ -1169,6 +1172,7 @@ impl Builtin {
             Self::FinalOrDefault => "final_or_default",
             Self::GetPrevSeq => "get_prev_seq",
             Self::GetPrevTxn => "get_prev_txn",
+            Self::PlaceWrites => "place_writes",
             Self::BeginTxn { .. } => "begin",
             Self::AwaitFinal => "await_final",
             Self::CellRef(_) | Self::CellAddress(_) => "ref",
