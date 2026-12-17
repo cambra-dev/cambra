@@ -11,6 +11,8 @@
               unused"
 )]
 
+#[cfg(debug_assertions)]
+pub(crate) mod abort_point;
 pub(crate) mod admission;
 pub(crate) mod committer;
 mod gate;

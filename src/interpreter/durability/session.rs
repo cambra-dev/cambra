@@ -41,6 +41,8 @@ pub(crate) fn edges(inputs: &[Option<Arc<ReleaseGate>>], bytes: &[u8]) -> Vec<Ed
 pub(crate) struct CheckpointGroup {
     /// The recurrence fan identifying this group's store, including feedback reads.
     pub(crate) fan: Option<usize>,
+    /// Settle nested rows on recovery only when every path to each driver crosses this store.
+    pub(crate) settle: bool,
     pub(crate) store: Option<StoreCell>,
     pub(crate) members: Vec<BreakerHandle>,
     pub(crate) pipelines: Vec<usize>,
@@ -186,18 +188,30 @@ pub(crate) struct Root {
     gate: Arc<ReleaseGate>,
 }
 impl Root {
-    pub(crate) fn record(&self, terminal: bool) -> Result<(), CheckpointError> {
+    pub(crate) fn record(
+        &self,
+        terminal: bool,
+        done: Option<&crate::interpreter::sinks::DoneNotifier>,
+    ) -> Result<(), CheckpointError> {
         let guard = self.gate.issued();
         let encoded = checkpoint::encode("sink", &(&guard, terminal));
-        self.writer
-            .upgrade()
-            .ok_or(CheckpointError::Stopped)?
-            .write_for(
-                CheckpointFile::Sink(self.index),
-                Batch::of(vec![(CheckpointKey::Sink(self.index), Some(encoded))]),
-                Some(self.key),
-                vec![(self.gate.clone(), guard)],
-            )?;
+        let writer = self.writer.upgrade().ok_or(CheckpointError::Stopped)?;
+        let written = writer.write_for(
+            CheckpointFile::Sink(self.index),
+            Batch::of(vec![(CheckpointKey::Sink(self.index), Some(encoded))]),
+            Some(self.key),
+            vec![(self.gate.clone(), guard)],
+        )?;
+        if terminal && let Some(done) = done.cloned() {
+            writer.subscribe(
+                written,
+                Box::new(move |result| {
+                    if result.is_ok() {
+                        done.signal();
+                    }
+                }),
+            );
+        }
         Ok(())
     }
 }
@@ -245,6 +259,96 @@ fn translations(
     found
 }
 
+/// Only external readers can prove that a nested row is no longer needed.
+/// Releasing its body can settle another loop. Gather again until no
+/// driver advances. Actual reclamation still includes the recurrence slot.
+fn settle_rows(roots: &[ProducerSlot], checkpoint_groups: &[CheckpointGroup]) {
+    use crate::interpreter::{CurryLevel, Predicate, Projection};
+    fn walk(
+        p: &dyn TileProducer,
+        seen: &mut HashSet<usize>,
+        releases: &mut HashMap<usize, TileGuard>,
+    ) {
+        if p.recurrence_of().is_some() {
+            return;
+        }
+        if let Some(read) = p.store_read() {
+            let g = p.obsolete_guard();
+            releases
+                .entry(read.fan)
+                .and_modify(|held| *held = held.intersect(&g))
+                .or_insert(g);
+            return;
+        }
+        if p.shared_breaker().is_some()
+            || p.as_breaking().is_some()
+            || !seen.insert(std::ptr::from_ref(p.base()).addr())
+        {
+            return;
+        }
+        p.visit_chain_inputs(&mut |_, input| walk(input, seen, releases));
+    }
+    let mut applied = HashMap::<usize, Predicate>::new();
+    if !checkpoint_groups.iter().any(|group| group.settle) {
+        return;
+    }
+    loop {
+        let mut releases = HashMap::new();
+        let mut seen = HashSet::new();
+        for root in roots {
+            walk(
+                &**root.read().unwrap().as_ref().unwrap(),
+                &mut seen,
+                &mut releases,
+            );
+        }
+        for plan in checkpoint_groups {
+            plan.each(|p| {
+                p.visit_input_producers(&mut |_, input| walk(input, &mut seen, &mut releases))
+            });
+        }
+        let mut changed = false;
+        for plan in checkpoint_groups {
+            if !plan.settle {
+                continue;
+            }
+            let fan = plan
+                .fan
+                .expect("only a group with a recurrence store settles nested rows");
+            let Some(guard) = releases.get(&fan) else {
+                continue;
+            };
+            let store = plan.store.as_ref().unwrap().read();
+            let Some(depth) = store.tiling().levels().checked_sub(1) else {
+                continue;
+            };
+            let level = CurryLevel::new(depth);
+            let keys = Projection::of(guard)
+                .expect("a store release names rows or history positions")
+                .whole_keys_at(level);
+            if keys.is_false() || applied.get(&fan).is_some_and(|prior| prior.subsumes(&keys)) {
+                continue;
+            }
+            let rows = Projection::keys_at(level, keys.clone());
+            store
+                .as_induction_store()
+                .expect("only induction drivers settle enclosing rows")
+                .settle_recovered_rows(&rows);
+            drop(store);
+            for h in &plan.members {
+                if h.induction_recurrence() == Some(fan) {
+                    h.settle_recovered_rows(&rows);
+                }
+            }
+            applied.insert(fan, keys);
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
 pub(crate) struct Session {
     translations: Vec<Translation>,
     pub(crate) writer: Arc<CheckpointCommitter>,
@@ -279,6 +383,13 @@ impl Session {
         checkpoint_groups.sort_by_key(|l| !l.transaction());
         let mut owner = vec![None; count];
         let nonempty = !records.is_empty();
+        log::info!(
+            "durable run starts from {} breaker records",
+            records
+                .keys()
+                .filter(|k| matches!(k, CheckpointKey::State(_)))
+                .count()
+        );
         let mut manifest = Manifest::new();
         let admissions = super::admission::prepare(sources, &writer, &mut manifest, &mut records)
             .map_err(mismatch)?;
@@ -447,6 +558,9 @@ impl Session {
         for plan in &checkpoint_groups {
             plan.each(|p| p.recovered());
         }
+        if nonempty {
+            settle_rows(&roots, &checkpoint_groups);
+        }
         // Check every reader that can replay releases before its first pull.
         // Validate after replay, including translated releases, before scheduling.
         for source in sources {
@@ -459,6 +573,7 @@ impl Session {
                 input.0.finish_restore();
             }
         }
+        let mut discharge = Vec::new();
         let mut groups = HashMap::new();
         let mut transactions = Vec::new();
         id = 0;
@@ -466,15 +581,26 @@ impl Session {
             let first = id;
             let transaction = plan.transaction();
             let mut gates = Vec::new();
+            let mut advanced = false;
             plan.each(|p| {
                 let mut inputs = Vec::new();
                 p.visit_input_producers(&mut |_, input| {
+                    if nonempty && plan.settle {
+                        let release = input.obsolete_guard();
+                        advanced |= !release.is_empty()
+                            && saved[id]
+                                .as_ref()
+                                .is_none_or(|(_, guards)| !guards[inputs.len()].subsumes(&release));
+                    }
                     let direct = plan.internal(input);
                     inputs.push((!direct).then(|| attach(input)));
                 });
                 gates.push(inputs);
                 id += 1;
             });
+            if advanced {
+                discharge.push(plan.pipelines[0]);
+            }
             if transaction {
                 transactions.push((plan.store.clone().unwrap(), plan.members.clone()));
             }
@@ -492,6 +618,12 @@ impl Session {
         }
         for (index, (sink, answer)) in sinks.iter().zip(answers).enumerate() {
             let gate = attach(&**roots[index].read().unwrap().as_ref().unwrap());
+            // A named sink can release its entire input before its finish claim commits.
+            // Only a terminal record completes the subscription on restart.
+            let terminal = answer.as_ref().is_some_and(|(_, done)| *done);
+            if terminal || answer.is_some_and(|(released, _)| released.is_universal()) {
+                log::info!("recovered sink {index}: an earlier run already sent its answer");
+            }
             sink.bind_root(
                 Root {
                     writer: Arc::downgrade(&writer),
@@ -499,7 +631,7 @@ impl Session {
                     index,
                     gate,
                 },
-                answer.is_some_and(|(_, done)| done),
+                terminal,
             );
         }
         super::bind_transactions(writer.clone(), &transactions);
@@ -565,6 +697,11 @@ impl Session {
                     .is_ok(),
                 "each translated input has one subscription"
             );
+        }
+        // A settled nested row may never receive another claim. Include
+        // its reconstructed input guards in the next durable cut now.
+        for pipeline in discharge {
+            session.changed(pipeline)?;
         }
         Ok(session)
     }
