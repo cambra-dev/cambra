@@ -4047,9 +4047,8 @@ fn key_value_types(transact: &Expr) -> HashMap<Label, Type> {
 
 /// The store key of mutable variable `reg`: `` `reg(unit) ``.
 ///
-/// A store holds one changelog per mutable variable, a keyed one included, since a keyed
-/// write commits the whole collection (`mut_elim::desugar_keyed_writes`). The tag names the
-/// variable, and the `unit` payload is the one key a variable occupies.
+/// A store holds one changelog per mutable variable. An entry index belongs to the write
+/// within that changelog. The tag names the variable and the payload is `unit`.
 ///
 /// The tag is also the name a decision's write set is keyed by, which `body_decision_at`
 /// reads back — so the engine's own tests build their keys here rather than restating
@@ -4082,10 +4081,8 @@ pub(crate) fn store_key_name(key: &Value) -> Option<SmolStr> {
 /// The extent of a store's key space — one arm per mutable variable, plus one per reply tap (a tap
 /// occupies a write-only arm of its own).
 ///
-/// Every arm is `Unit`, a keyed mutable variable included: `desugar_keyed_writes` rewrites `m[k] :=
-/// v` into the whole-value write `m := insert(m, k, v)`, so a mutable variable holds its whole
-/// collection at the single key `` `reg(unit) `` and the data key never reaches this key
-/// space. The tag is what would keep two mutable variables' keys disjoint if one ever did.
+/// Each arm holds `Unit`. For `m[k] := v`, the store key names `m` and the assignment
+/// selects `k` within its value.
 fn store_key_extent(arms: Vec<(Label, Extent)>) -> Extent {
     Extent::Union(TagMap::from_arms(
         arms.into_iter()

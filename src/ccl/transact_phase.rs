@@ -4127,7 +4127,6 @@ fn build_writer(
             value_ty,
         )
     });
-    crate::ccl::mut_elim::rewrite_projected_writes(&mut site.block, &|name| Some(value_ty(name)));
     walk.walk(site.block, &mut kept);
     if let Some(value) = &site.value
         && let Some(tag) = &value.commits_on
