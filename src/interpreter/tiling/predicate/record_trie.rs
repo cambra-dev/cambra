@@ -1016,7 +1016,11 @@ impl RecordTrie {
                         Some(dict) => {
                             Predicate::from_column_value(&dict.values).is_applicable_to(e)
                         }
-                        None => Predicate::point(field.kind.sample()).is_applicable_to(e),
+                        // A scalar field needs only its type. A dictionary's UInt IDs
+                        // describe its encoding, so the branch above checks its values.
+                        None => e.check_element(|element| {
+                            value_is_of_extent(&field.kind.sample(), element)
+                        }),
                     })
             })
     }
@@ -1461,6 +1465,54 @@ mod tests {
             }
         }
         assert_eq!(p, p.intersect(&cut).union(&p.minus(&cut)));
+    }
+
+    #[test]
+    fn indexed_scalar_fields_accept_the_same_extents_as_their_points() {
+        let source = crate::interpreter::TestDataSource::new(
+            "source",
+            crate::ccl::Type::Base(BaseType::Int),
+            Extent::Base(BaseType::Int),
+        );
+        for (kind, column) in [
+            (
+                Kind::Bool,
+                Tile::Scalar(ColumnValue::Bools(vec![false, true])),
+            ),
+            (Kind::Int, Tile::from_ints(vec![-1, 2])),
+            (Kind::UInt, Tile::from_uints(vec![7, 9])),
+            (Kind::Text, Tile::strings(&["a", "b"])),
+        ] {
+            let keys = Tile::record(HashMap::from([
+                ("step".into(), Tile::from_uints(vec![0, 1])),
+                ("item".into(), column),
+            ]));
+            let region = Predicate::from_column_value(&keys);
+            assert!(
+                matches!(region, Predicate::Record(RecordPredicate::Indexed(_))),
+                "the paired keys exercise indexed record validation"
+            );
+            for item in [
+                Extent::Base(BaseType::Bool),
+                Extent::Base(BaseType::Int),
+                Extent::Base(BaseType::UInt),
+                Extent::Base(BaseType::String),
+                Extent::uint_range_interval(5, 10),
+                Extent::restricted(Extent::Base(BaseType::UInt)),
+                Extent::DataSourceDomain(source.runtime()),
+            ] {
+                let expected = Predicate::point(kind.sample()).is_applicable_to(&item);
+                let extent = Extent::record(HashMap::from([
+                    ("step".into(), Extent::Base(BaseType::UInt)),
+                    ("item".into(), item),
+                ]));
+                assert_eq!(
+                    region.is_applicable_to(&extent),
+                    expected,
+                    "an indexed {kind:?} field and its point agree on {extent:?}"
+                );
+            }
+        }
     }
 
     #[test]
