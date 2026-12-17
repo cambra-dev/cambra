@@ -2,65 +2,6 @@ use super::*;
 use crate::interpreter::tile_operators::FanOut;
 use std::sync::{Arc, Mutex, Weak};
 
-/// A driver's second output is an empty collection over the source domain.
-/// It proves finished positions even when no body runs. No source value,
-/// proposal step or commit tick travels on this edge.
-pub(crate) struct Finished {
-    base: OperatorBase,
-    // shared-state-ok: this driver output holds only the guard its subscription reads as a tile.
-    complete: Mutex<Predicate>,
-}
-impl Finished {
-    pub(crate) fn new(domain: Extent) -> Arc<Self> {
-        Arc::new(Self {
-            base: OperatorBase::new(read_tiling(domain, &Extent::Base(BaseType::UInt))),
-            complete: Mutex::new(Predicate::False),
-        })
-    }
-    pub(super) fn include(&self, keys: &Predicate) {
-        let mut complete = self.complete.lock().unwrap();
-        *complete = complete.union(keys);
-    }
-    pub(super) fn keys(&self) -> Predicate {
-        self.complete.lock().unwrap().clone()
-    }
-}
-impl TileOperator for Finished {
-    impl_operator_base!();
-    fn visit_inputs(&self, _: &mut dyn FnMut(InputEdgeSpec<'_>)) {}
-    fn subscribe(
-        self: Arc<Self>,
-        _: TileGuard,
-        _: Box<dyn Consumer>,
-        cx: &mut SubscribeContext,
-    ) -> Box<dyn TileProducer> {
-        Box::new(FinishedReader {
-            base: ProducerBase::new(FinishedReader::alloc_id(), self.tiling(), self.clone(), cx),
-            output: self,
-        })
-    }
-}
-struct FinishedReader {
-    base: ProducerBase,
-    output: Arc<Finished>,
-}
-impl TileProducer for FinishedReader {
-    impl_producer_base!();
-    fn get_impl(&self, guard: TileGuard) -> Tile {
-        let mut tile = self.tiling().empty_tile();
-        let Tile::DataFunction {
-            domain_predicate, ..
-        } = &mut tile
-        else {
-            unreachable!()
-        };
-        *domain_predicate = self.output.keys();
-        tile.restrict_to(&guard.projection_for(self), self.tiling());
-        tile
-    }
-    fn release_impl(&self, _: TileGuard) {}
-}
-
 /// All taps of one writer decide the same source positions, even if none fire.
 #[derive(Default)]
 pub(crate) struct WriterProgress {
@@ -80,9 +21,9 @@ impl Default for Progress {
     }
 }
 impl WriterProgress {
-    pub(super) fn include(&self, keys: &Predicate) {
+    pub(super) fn include(&self, items: &Predicate) {
         let mut state = self.state.lock().unwrap();
-        state.complete = state.complete.union(keys);
+        state.complete = state.complete.union(items);
     }
     pub(super) fn decide(&self, item: &Position) {
         let mut state = self.state.lock().unwrap();
@@ -518,7 +459,7 @@ mod tests {
         let pos = Position::new(Value::UInt(5));
         tap.stage(&pos, Value::UInt(42));
         tap.progress.decide(&pos);
-        tap.progress.include(&Predicate::point(Value::UInt(6)));
+        tap.progress.decide(&Position::new(Value::UInt(6)));
         let query = item(5).union(&item(6));
         std::thread::scope(|scope| {
             scope.spawn(|| {

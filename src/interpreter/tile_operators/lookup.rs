@@ -94,19 +94,15 @@ impl CheckedLookup {
         // Field 0 is the collection. A nested function tiling is either one collection shared
         // by every row or a collection per row, one run beneath each row; the tiling does not
         // tell them apart, and the producer does, by the level's run count. A scalar is a
-        // materialized map value per row. Anything else is a collection whose values are
-        // themselves collections, which has no answer shape.
+        // materialized map value per row. A nested payload becomes one value at a decided key.
         let collection = fields
             .get(&tuple_field(0))
             .ok_or_else(|| "`lookup?`'s input rows have no collection field".to_string())?;
         match collection {
-            Tiling::DataFunction { codomain, .. } if !codomain.holds_a_level() => {}
-            Tiling::Scalar(Extent::Function { .. }) => {}
+            Tiling::DataFunction { .. } | Tiling::Scalar(Extent::Function { .. }) => {}
             other => {
                 return Err(format!(
-                    "`c[k]` over a collection whose values are themselves collections is not \
-                     supported yet: the answer would carry a collection as its `some` \
-                     payload, and its tiling is {other}"
+                    "a checked lookup reads a collection in field 0, got {other}"
                 ));
             }
         }
@@ -281,7 +277,9 @@ fn answer_in_value(key: &Value, m: &Value) -> Value {
 fn answer_for(key: &Value, coll: &Tile) -> Option<Value> {
     match coll {
         Tile::DataFunction { domain, .. } => {
-            answer_in_run(key, coll, 0..domain.len(), || coll.is_terminal())
+            answer_in_run(key, coll, 0..domain.len(), None, || {
+                coll.level_statement().contains(key) || coll.is_terminal()
+            })
         }
         col @ Tile::Scalar(_) if !col.is_empty() => Some(answer_in_value(key, &col.index_at(0))),
         // A materialized collection that has not arrived yet.
@@ -297,6 +295,7 @@ fn answer_in_run(
     key: &Value,
     coll: &Tile,
     run: std::ops::Range<usize>,
+    parent: Option<&Value>,
     decided: impl FnOnce() -> bool,
 ) -> Option<Value> {
     let Tile::DataFunction {
@@ -305,11 +304,16 @@ fn answer_in_run(
     else {
         unreachable!("a streamed collection is a function tile: {coll:?}")
     };
-    assert!(
-        !codomain.holds_a_level(),
-        "a streamed collection maps keys to values, so its keys are one level"
-    );
     match run.into_iter().find(|&i| &domain.index_at(i) == key) {
+        // The key can exist before its nested collection is complete. Only the
+        // selected binding enters the option, once the row is decided.
+        Some(i) if codomain.holds_a_level() => {
+            let path: Vec<_> = parent.into_iter().chain([key]).cloned().collect();
+            let selected = codomain.group_under(i, &path, decided());
+            selected
+                .is_terminal()
+                .then(|| some_of(materialized_row(selected)))
+        }
         Some(i) => codomain.value_at(i).map(some_of),
         None if decided() => Some(none()),
         None => None,
@@ -361,7 +365,7 @@ fn answer_in_row(
     complete: &Predicate,
 ) -> Option<Value> {
     let (start, end) = level.row_run(row);
-    answer_in_run(key, level, start..end, || {
+    answer_in_run(key, level, start..end, Some(position), || {
         complete.contains_path(&[position.clone(), key.clone()])
     })
 }
@@ -974,6 +978,64 @@ mod tests {
         let tiling =
             Tiling::data_function(uint(), Tiling::data_function(uint(), Tiling::cells(int())));
         (tile, tiling)
+    }
+
+    #[test]
+    fn a_checked_lookup_waits_for_the_selected_collection() {
+        let (groups, _) = grouped_keys();
+        let key = Value::UInt(1);
+        assert_eq!(answer_in_run(&key, &groups, 0..2, None, || false), None);
+        let bindings = [2, 10]
+            .into_iter()
+            .enumerate()
+            .map(|(i, value)| crate::interpreter::FuncBinding {
+                input: Value::UInt(i as u64),
+                output: Value::int(value),
+            })
+            .collect();
+        assert_eq!(
+            answer_in_run(&key, &groups, 0..2, None, || true),
+            Some(some_of(Value::Function(bindings)))
+        );
+    }
+
+    #[test]
+    fn a_paired_lookup_can_finish_one_child_of_an_open_map() {
+        let (mut groups, _) = grouped_keys();
+        let position = Value::UInt(7);
+        let key = Value::UInt(1);
+        let Tile::DataFunction {
+            codomain,
+            domain_predicate,
+            ..
+        } = &mut groups
+        else {
+            unreachable!()
+        };
+        *domain_predicate = Predicate::False;
+        let Tile::DataFunction {
+            domain_predicate, ..
+        } = codomain.as_mut()
+        else {
+            unreachable!()
+        };
+        *domain_predicate = Predicate::exactly(&[position.clone(), key.clone()]).descend(1);
+        assert_eq!(
+            answer_in_row(&position, &Value::UInt(0), &groups, 0, &Predicate::False),
+            None
+        );
+        let values = [2, 10]
+            .into_iter()
+            .enumerate()
+            .map(|(i, value)| crate::interpreter::FuncBinding {
+                input: Value::UInt(i as u64),
+                output: Value::int(value),
+            })
+            .collect();
+        assert_eq!(
+            answer_in_row(&position, &key, &groups, 0, &Predicate::False),
+            Some(some_of(Value::Function(values)))
+        );
     }
 
     /// The map `{1: 10, 2: 20}`, with its domain decided or not.
