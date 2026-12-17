@@ -2,7 +2,7 @@
 use super::*;
 use std::collections::VecDeque;
 
-#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Default)]
 pub(super) struct CommitLog {
     pub(super) base_writes: BaseWrites,
     maps: HashMap<Value, Versions>,
@@ -11,14 +11,14 @@ pub(super) struct CommitLog {
     pub(super) latest: HashMap<Value, Position>,
 }
 
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy)]
 struct ChangeLocation {
     tick: u64,
     slot: usize,
     offset: usize,
 }
 
-#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Default)]
 struct Versions {
     entries: HashMap<Value, VecDeque<ChangeLocation>>,
     replacements: VecDeque<u64>,
@@ -135,6 +135,15 @@ impl CommitLog {
         }
     }
 
+    pub(super) fn restored(first_tick: u64, len: usize, base_writes: BaseWrites) -> Self {
+        Self {
+            first_tick,
+            commits: VecDeque::with_capacity(len),
+            base_writes,
+            ..Self::default()
+        }
+    }
+
     /// The empty queue retains the last reclaimed tick as its frontier.
     pub(super) fn watermark(&self) -> Position {
         let t = match self.commits.len().checked_sub(1) {
@@ -155,7 +164,10 @@ impl CommitLog {
     fn commit(&self, t: u64) -> &[(Value, Change)] {
         &self.commits[(t - self.first_tick) as usize]
     }
-
+    pub(super) fn writes(&self, p: &Position) -> Option<HashMap<Value, Change>> {
+        let i = p.value().as_uint().checked_sub(self.first_tick)?;
+        Some(self.commits.get(i as usize)?.iter().cloned().collect())
+    }
     pub(super) fn append(&mut self, p: &Position, writes: Vec<(Value, Change)>) {
         let t = p.value().as_uint();
         assert_eq!(
@@ -234,7 +246,12 @@ impl CommitLog {
             None => e.base.get(key)?.binding(input).cloned(),
         }
     }
-    pub(super) fn batch(&mut self, through: &Position, base: &mut HashMap<Value, CellValue>) {
+    pub(super) fn batch(
+        &mut self,
+        through: &Position,
+        base: &mut HashMap<Value, CellValue>,
+        dirty: bool,
+    ) {
         let end = through.value().as_uint();
         if end < self.first_tick {
             return;
@@ -253,7 +270,7 @@ impl CommitLog {
                 .sum::<usize>()
                 > n
         {
-            self.release(through, base);
+            self.release(through, base, dirty);
             return;
         }
         let writes = &mut self.base_writes;
@@ -283,7 +300,9 @@ impl CommitLog {
                 self.latest.remove(&k);
             }
             writes.ticks.insert(k.clone(), t);
-
+            if dirty {
+                writes.dirty.insert(k.clone());
+            }
             let Some(versions) = self.maps.get_mut(&k) else {
                 continue;
             };
@@ -293,10 +312,13 @@ impl CommitLog {
             else {
                 panic!("a map replacement preserves the cell type")
             };
-
+            let mut keys = dirty.then(|| writes.edits.entry(k).or_default());
             let resets = versions.replacements.partition_point(|t| *t <= end);
             let reset = versions.replacements.drain(..resets).next_back();
             if reset.is_some() {
+                if let Some(keys) = keys.as_deref_mut() {
+                    keys.extend(map.keys().cloned());
+                }
                 map.clear();
             }
             versions.entries.retain(|input, chain| {
@@ -343,6 +365,9 @@ impl CommitLog {
                     }
                 }
                 if changed {
+                    if let Some(keys) = keys.as_deref_mut() {
+                        keys.insert(input.clone());
+                    }
                     if !pending.is_empty() {
                         let mut value = initial.or_else(|| map.remove(input));
                         for edit in pending.into_iter().rev() {
@@ -375,7 +400,7 @@ impl CommitLog {
             .checked_add(1)
             .expect("the next tick fits the commit clock");
     }
-    fn release(&mut self, through: &Position, base: &mut HashMap<Value, CellValue>) {
+    fn release(&mut self, through: &Position, base: &mut HashMap<Value, CellValue>, dirty: bool) {
         let writes = &mut self.base_writes;
         while self.first_tick <= through.value().as_uint() {
             let row = self
@@ -392,7 +417,10 @@ impl CommitLog {
                     self.latest.remove(&key);
                 }
                 writes.ticks.insert(key.clone(), p);
-
+                if dirty {
+                    writes.dirty.insert(key.clone());
+                }
+                let mut touched = dirty.then(|| writes.edits.entry(key.clone()).or_default());
                 match change {
                     Change::Entries(edits) => {
                         let Some(CellValue::Map(map)) = base.get_mut(&key) else {
@@ -401,7 +429,9 @@ impl CommitLog {
                         let versions = self.maps.get_mut(&key).unwrap();
                         for (input, edit) in edits {
                             versions.pop(&input, tick);
-
+                            if let Some(keys) = touched.as_deref_mut() {
+                                keys.insert(input.clone());
+                            }
                             let old = map.remove(&input);
                             if !matches!(edit, Change::Remove) {
                                 map.insert(
@@ -424,7 +454,14 @@ impl CommitLog {
                             }
                         }
                         let next = CellValue::transaction(value);
-
+                        if let Some(keys) = touched {
+                            if let Some(CellValue::Map(old)) = base.get(&key) {
+                                keys.extend(old.keys().cloned());
+                            }
+                            if let CellValue::Map(new) = &next {
+                                keys.extend(new.keys().cloned());
+                            }
+                        }
                         base.insert(key, next);
                     }
                     edit => {

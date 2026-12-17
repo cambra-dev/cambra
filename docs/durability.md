@@ -1745,3 +1745,50 @@ before unlocking. A release of complementary fields uses the accumulated
 guard to determine when the whole row disappears. A bounded interval of
 whole unsigned keys can be removed directly in storage. Other releases
 identify affected outermost keys before compaction.
+
+### Transaction and induction stores
+
+The store reserves its group before detaching changes. The header records the decided frontier
+and first live position of each engine. A live position has a record even when it wrote nothing.
+Recovery orders positions by their Cambra values. Live transaction ticks are consecutive.
+Induction positions can have gaps.
+
+Each initialized transaction variable has one base record keyed by the variable. Its first value
+comes from the initializer. Once every reader releases a prefix of ticks, the store applies the
+writes in that prefix to the affected bases. Each base records its own last write tick so a
+proposal that read an older version can still fail validation. A late initializer adds a base
+without advancing the clock. The header counts the initialized variables.
+
+The same checkpoint updates the changed bases and deletes the released ticks. Each live tick
+retains only its writes, including the path and replacement of a nested assignment. Recovery
+reads a snapshot by applying the retained changes through its tick to the base. The last
+decision remains the frontier even when no ticks remain.
+
+A map's base record holds its entry count. An initialized empty map has a record with count
+zero. A map awaiting its initializer has no record. Each entry has a separate record keyed by
+variable and input. Its value is the entry's output. Recovery builds a hash map from these
+records and checks the count and uniqueness of the inputs.
+
+Reclamation applies changes in commit order. A checkpoint writes each affected entry once.
+Changing a field in one entry writes that entry's entire output. Deletion removes its record.
+Reinsertion writes to the same address. A whole-map replacement removes omitted keys.
+
+The store materializes the base in deterministic order for a whole-map read or a rendered
+seed. A binding vector compares and hashes in sequence, so the hash table's iteration order
+must not affect the recovered value. An ordered CHL loop follows the order of its keys.
+
+An induction row keeps its initializer. A write below its first live position can still supply
+a value carried into a later read. The header includes the induction tree and its completion.
+Removing an enclosing row removes its descendants' seeds and positions, including any positions
+already pending deletion.
+
+Each outstanding reply uses a separate key containing the tap index and
+the original source item. The store captures these records together with
+its writer outcomes and engine changes. Independent readers release a
+whole reply through their shared fan-out. A later capture deletes that
+part. On restart the saved downstream releases also reclaim any reply
+whose deletion was pending. The writer saves the attempt keys its body has
+decided. It may have advanced since the store last pulled its proposals.
+The store therefore saves the source positions it has decided once per
+writer with replies. All taps of that writer recover the same positions,
+including items for which no tap fired.

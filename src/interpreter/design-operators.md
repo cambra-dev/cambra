@@ -1987,7 +1987,7 @@ contributes no write.
 ### Transaction progress
 
 The driver releases the store below the oldest snapshot its retained rows and pending
-proposal still need.
+proposal still need. A checkpoint protects that release through the ordinary input gate.
 The driver retains a source item until its proposal commits. Its body and writer run when their
 inputs publish. The store validates each new proposal, releases it, and publishes the latest
 validation outcome for its writer. An outcome notification reaches the driver independently of

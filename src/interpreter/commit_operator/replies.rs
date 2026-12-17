@@ -64,6 +64,7 @@ pub(crate) struct TransactionReplies {
 type ReplyBuffer = Arc<Mutex<Replies>>;
 
 struct Replies {
+    dirty: Option<std::collections::HashSet<Value>>,
     rows: HashMap<Value, Value>,
     released: TileGuard,
 }
@@ -96,6 +97,9 @@ impl TransactionReplies {
         let Some(buffer) = self.buffer() else { return };
         let mut state = buffer.lock().unwrap();
         if !state.released.whole_keys().contains(item) {
+            if let Some(keys) = &mut state.dirty {
+                keys.insert(item.clone());
+            }
             assert!(
                 state.rows.insert(item.clone(), value).is_none(),
                 "a resumed drive skips finished items, so each reply buffer receives item {item:?} at most once"
@@ -167,6 +171,7 @@ impl TileOperator for ReplyRead {
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
         let buffer = Arc::new(Mutex::new(Replies {
+            dirty: None,
             rows: HashMap::new(),
             released: self.tiling().empty_guard(),
         }));
@@ -232,7 +237,16 @@ impl TileProducer for ReplyReader {
         let mut state = self.buffer.lock().unwrap();
         state.released = state.released.union(&guard);
         let whole = state.released.whole_keys();
-        state.rows.retain(|item, _| !whole.contains(item));
+        let Replies { dirty, rows, .. } = &mut *state;
+        rows.retain(|item, _| {
+            if !whole.contains(item) {
+                return true;
+            }
+            if let Some(keys) = dirty {
+                keys.insert(item.clone());
+            }
+            false
+        });
     }
 }
 
@@ -240,13 +254,29 @@ impl TileProducer for ReplyReader {
 pub(super) type Saved = HashMap<Value, Value>;
 
 impl TransactionReplies {
+    pub(super) fn detach(&self, index: usize, changes: &mut store_parts::Changes) {
+        let Some(buffer) = self.buffer() else { return };
+        let mut state = buffer.lock().unwrap();
+        let Replies { dirty, rows, .. } = &mut *state;
+        let delta = checkpoint::parts::detach(
+            dirty,
+            || rows.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            |k| rows.get(k).cloned(),
+        );
+        changes
+            .replies
+            .extend(delta.into_iter().map(|(k, v)| (index, k, v)));
+    }
+    #[cfg(test)]
     pub(super) fn snapshot(&self) -> Saved {
         self.buffer()
             .map_or_else(HashMap::new, |buffer| buffer.lock().unwrap().rows.clone())
     }
     pub(super) fn restore(&self, rows: Saved) {
         if let Some(buffer) = self.buffer() {
-            buffer.lock().unwrap().rows = rows;
+            let mut state = buffer.lock().unwrap();
+            state.rows = rows;
+            state.dirty = Some(Default::default());
         } else {
             assert!(
                 rows.is_empty(),
@@ -372,6 +402,47 @@ mod tests {
             expected.in_key_order(),
             "prefiltering preserves the exact nested projection"
         );
+    }
+
+    #[test]
+    fn only_a_jointly_released_reply_generates_a_checkpoint_deletion() {
+        let tap = tap();
+        let fan = tap.fan();
+        let first = subscribe(&fan);
+        let second = subscribe(&fan);
+        for n in [2, 5] {
+            tap.stage(&Position::new(Value::UInt(n)), Value::UInt(100 + n));
+        }
+        let mut initial = store_parts::Changes::default();
+        tap.detach(3, &mut initial);
+        first.release(item(2).union(&item(5)));
+        let mut partial = store_parts::Changes::default();
+        tap.detach(3, &mut partial);
+        assert!(
+            partial.replies.is_empty(),
+            "one reader cannot remove a shared reply"
+        );
+        second.release(item(5));
+        let mut later = store_parts::Changes::default();
+        tap.detach(3, &mut later);
+        assert_eq!(
+            later.replies,
+            vec![(3, Value::UInt(5), None)],
+            "only the intersection becomes a deletion"
+        );
+        let saved = initial.finish(checkpoint::detach("test".into(), (), vec![]))();
+        let parts = saved
+            .parts
+            .into_iter()
+            .map(|(k, v)| (k, v.unwrap()))
+            .collect();
+        let restored = store_parts::Restored::read(parts, 4).unwrap();
+        assert_eq!(
+            restored.replies[3].len(),
+            2,
+            "release after detach cannot change the prior durable prefix"
+        );
+        assert_eq!(restored.replies[3][&Value::UInt(5)], Value::UInt(105));
     }
 
     #[test]
