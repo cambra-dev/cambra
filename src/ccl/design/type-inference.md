@@ -2259,8 +2259,11 @@ A comparison whose operands encode at two SMT sorts, a `String` and an `Int`, ha
 
 ##### An unsolved variable is an uninterpreted sort
 
-A path whose type is an unsolved inference variable `?𝑛` encodes at an uninterpreted sort, one
-per variable (`Sort::Uninterpreted`), which the query declares with `declare-sort`. A value of
+A path whose type is an unsolved inference variable `?𝑛` encodes at one uninterpreted sort that
+every unsolved variable shares (`Sort::Uninterpreted`), which the query declares with
+`declare-sort`. Values of two unsolved types meet where the program compares them at a common
+supertype. `r != s` over two `Ref(Int)` parameters compares their allocation sites, whose types are
+two variables until the function generalizes, so the guard is a fact about one sort. A value of
 that sort has equality and no other operation. A term that orders it, computes with it or uses it as
 a proposition has no encoding, and so does a comparison of it with a value of another sort.
 `x == x` holds at `?𝑛`. `_.value() == 3` about an `Option(?𝑛)` has no encoding, since `3` is an
@@ -6034,8 +6037,9 @@ A transaction's footprint is the union of the regions named by its read requirem
 effects, including capabilities held by tops. A writer's footprint is the footprint of the
 transactions it runs. `place::Footprint` is the operand of both access families. Its root is a
 storage binding or a reference address type and an optional key. Its path selects fields and
-collection entries. `EvaluatedKey` names a literal or an immutable
-evaluated value, including a parameter in a function's capability type. An unknown key ranges
+collection entries. An entry key is an `EvaluatedKey`: a literal or an immutable evaluated value,
+including a parameter in a function's capability type. A reference root's key is a `FootprintKey`:
+an evaluated key, or a path of field, entry and dereference steps from one. An unknown key ranges
 over all entries or, on a reference root, all addresses in its type.
 
 The address type is an ordinary inferred type operand. Freshening and materialization of
@@ -6072,7 +6076,12 @@ A constraint's capability edge carries the two substitutions its sides are read 
 edge's bound does (`KeyTransport::Edge`). A key crossing it is first expressed in the two sides'
 common frame, then restated at a formal of the receiving variable whose actual is that same key
 (a value name or literal) (`Subst::read_key_back`). If no such formal exists, the key must denote
-the same value in the receiving scope.
+the same value in the receiving scope. Both transports restate a reference key one part at a
+time, so a path through a formal's actual reads as the same path through the formal. Before the
+body's edge restates a key at the parameters, it restates each dereference the body read at one of
+its read points (`Filter::read_points`). After a call's edge restates a key at the arguments, it
+stamps each dereference with no read point with the call's (`Filter::read_at`)
+([A path through a reference reads it when the function starts](mutability.md#a-path-through-a-reference-reads-it-when-the-function-starts)).
 The compaction substitution summary includes the key names the capability graph reads, so it
 retains discharges on a returning function's type even when no refinement predicate reads
 the parameter. A composition that cannot express its component's parameter-relative key

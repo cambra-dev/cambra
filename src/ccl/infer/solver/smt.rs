@@ -189,12 +189,17 @@ pub enum Sort {
     /// sort name. This reaches a built-in sort; [`Sort::Uninterpreted`] is the one
     /// a query declares.
     Named(String),
-    /// The sort of an unsolved inference variable: an uninterpreted sort, one per variable,
-    /// which [`script`] declares with `declare-sort`. A value of it has equality and nothing
-    /// else, so a term ordering it, computing with it or using it as a proposition has no
-    /// encoding ([`Encode::expr`]).
-    Uninterpreted(String),
+    /// The sort of a value whose type is an unsolved inference variable: one uninterpreted sort,
+    /// [`UNSOLVED_SORT`], shared by every such variable, which [`script`] declares with
+    /// `declare-sort`. Values of two unsolved types meet where the program compares them at a
+    /// common supertype, as two `Ref(Int)` parameters' allocation sites do, and every value has
+    /// equality with every other. A value of it has equality and nothing else, so a term ordering
+    /// it, computing with it or using it as a proposition has no encoding ([`Encode::expr`]).
+    Uninterpreted,
 }
+
+/// The name [`script`] declares [`Sort::Uninterpreted`] by.
+const UNSOLVED_SORT: &str = "Unsolved";
 
 impl Sort {
     /// The commands declaring a constant of this sort, and asserting its constraint
@@ -205,7 +210,8 @@ impl Sort {
         let sort_atom = match self {
             Self::Bool => ctx.bool_sort(),
             Self::Int | Self::UInt | Self::UIntRange(_) | Self::TagSet(_) => ctx.int_sort(),
-            Self::Named(s) | Self::Uninterpreted(s) => ctx.atom(s),
+            Self::Named(s) => ctx.atom(s),
+            Self::Uninterpreted => ctx.atom(UNSOLVED_SORT),
         };
         let atoms = ctx.atoms();
         let mut commands = vec![ctx.list(vec![atoms.declare_const, sym_atom, sort_atom])];
@@ -218,7 +224,7 @@ impl Sort {
     fn membership(&self, x: SExpr, ctx: &Context) -> Option<SExpr> {
         let non_neg = ctx.gte(x, ctx.numeral(0));
         match self {
-            Self::Bool | Self::Int | Self::Named(_) | Self::Uninterpreted(_) => None,
+            Self::Bool | Self::Int | Self::Named(_) | Self::Uninterpreted => None,
             Self::UInt => Some(ctx.and(non_neg, ctx.lte(x, ctx.numeral(u64::MAX)))),
             Self::UIntRange(n) => Some(ctx.and(non_neg, ctx.lt(x, ctx.numeral(*n)))),
             Self::TagSet(tags) => Some(
@@ -908,22 +914,20 @@ fn check(
     decide(&smt.z3, &text)
 }
 
-/// The query's commands, without the `check-sat`: one `declare-sort` per uninterpreted sort
-/// the constants use, the constants' declarations, and the assertion of `formula`.
+/// The query's commands, without the `check-sat`: the `declare-sort` of [`UNSOLVED_SORT`] where
+/// a constant uses it, the constants' declarations, and the assertion of `formula`.
 fn script(ctx: &Context, decls: Vec<Decl>, formula: SExpr) -> Vec<SExpr> {
     let atoms = ctx.atoms();
     let mut commands = Vec::new();
-    let mut declared_sorts = HashSet::new();
-    for decl in &decls {
-        if let Sort::Uninterpreted(name) = &decl.sort
-            && declared_sorts.insert(name.clone())
-        {
-            commands.push(ctx.list(vec![
-                atoms.declare_sort,
-                ctx.atom(name.as_str()),
-                ctx.numeral(0),
-            ]));
-        }
+    if decls
+        .iter()
+        .any(|decl| matches!(decl.sort, Sort::Uninterpreted))
+    {
+        commands.push(ctx.list(vec![
+            atoms.declare_sort,
+            ctx.atom(UNSOLVED_SORT),
+            ctx.numeral(0),
+        ]));
     }
     for Decl {
         symbol,
@@ -1091,7 +1095,7 @@ enum SmtSort {
     Bool,
     Int,
     Named(String),
-    Uninterpreted(String),
+    Uninterpreted,
 }
 
 impl SmtSort {
@@ -1100,7 +1104,7 @@ impl SmtSort {
             Sort::Bool => SmtSort::Bool,
             Sort::Int | Sort::UInt | Sort::UIntRange(_) | Sort::TagSet(_) => SmtSort::Int,
             Sort::Named(name) => SmtSort::Named(name.clone()),
-            Sort::Uninterpreted(name) => SmtSort::Uninterpreted(name.clone()),
+            Sort::Uninterpreted => SmtSort::Uninterpreted,
         }
     }
 }
@@ -1481,7 +1485,7 @@ impl<'a> Encode<'a> {
             Type::Base(BaseType::Bool) => Some(Sort::Bool),
             Type::Base(BaseType::String) => Some(Sort::Named("String".to_string())),
             Type::History { .. } => self.sort(ty.history_parts()?.1),
-            Type::Infer(var) => Some(Sort::Uninterpreted(format!("T!{}", var.uid))),
+            Type::Infer(_) => Some(Sort::Uninterpreted),
             _ => None,
         }
     }
@@ -1748,7 +1752,7 @@ impl<'a> Encode<'a> {
         encoded: SExpr,
     ) -> Result<(), String> {
         match self.smt_sort_of(operand, encoded) {
-            Some(SmtSort::Uninterpreted(_)) => Err(format!(
+            Some(SmtSort::Uninterpreted) => Err(format!(
                 "{} reads {}, whose type is unsolved, as more than a value with equality",
                 symbolic(term),
                 symbolic(operand)
@@ -1888,8 +1892,8 @@ impl<'a> Encode<'a> {
     /// settles: declaring the leaf is what the surrounding predicate needs, and the
     /// assumption is the part that can be dropped. A path type that is an unsolved
     /// variable falls back the same way when the slot is settled, since the slot's sort
-    /// says more than an uninterpreted one; when neither is settled, the path's
-    /// variable gives the leaf its sort ([`Sort::Uninterpreted`]).
+    /// says more than an uninterpreted one; when neither is settled, the leaf takes
+    /// [`Sort::Uninterpreted`].
     fn leaf(&mut self, solver: &mut Solver, path: Path, ty: &Type) -> Result<SExpr, String> {
         let path = self.reroot(path);
         self.leaf_at(solver, path, ty)
@@ -1900,7 +1904,7 @@ impl<'a> Encode<'a> {
         if let Some(e) = self.vars.get(&path) {
             return Ok(*e);
         }
-        let settled = |sort: &Sort| !matches!(sort, Sort::Uninterpreted(_));
+        let settled = |sort: &Sort| !matches!(sort, Sort::Uninterpreted);
         let path_sort = self
             .path_type(solver, &path)
             .and_then(|bound| self.sort(&bound));
@@ -2363,6 +2367,32 @@ mod tests {
         let unequal = [unsolved_cmp(&var, CompareKind::NotEquals)];
         assert!(try_sub(solver, &var, &equal, &equal, &scope).unwrap());
         assert!(!try_sub(solver, &var, &equal, &unequal, &scope).unwrap());
+    }
+
+    /// Values of two unsolved variables' types share the uninterpreted sort, so a comparison
+    /// across them is decided, as two `Ref(Int)` parameters' allocation sites compare.
+    #[test]
+    fn two_unsolved_variables_compare() {
+        let solver = &mut Solver::new();
+        let elem = Type::Infer(crate::ccl::InferVar::fresh(solver, 1));
+        let other = Type::Infer(crate::ccl::InferVar::fresh(solver, 1));
+        let scope = scoped("x", other.clone());
+        let compare = |op, swapped: bool| {
+            let (elem, x) = (
+                TypedExpr::var(Name::elem()).with_ty(elem.clone()),
+                TypedExpr::var(Name::raw("x")).with_ty(other.clone()),
+            );
+            let (left, right) = if swapped { (x, elem) } else { (elem, x) };
+            Refinement::born(Rc::new(
+                TypedExpr::binop(left, BinOpKind::Compare(op), right)
+                    .with_ty(Type::Base(BaseType::Bool)),
+            ))
+        };
+        let equal = [compare(CompareKind::Equals, false)];
+        let equal_swapped = [compare(CompareKind::Equals, true)];
+        let unequal = [compare(CompareKind::NotEquals, true)];
+        assert!(try_sub(solver, &elem, &equal, &equal_swapped, &scope).unwrap());
+        assert!(!try_sub(solver, &elem, &equal, &unequal, &scope).unwrap());
     }
 
     /// An uninterpreted sort has no order, and no value of it compares with an `Int`.

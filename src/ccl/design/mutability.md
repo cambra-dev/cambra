@@ -390,9 +390,68 @@ The ordinary path checker types its projections against the content type; a loan
 same `Mut(V)` type as a loan of a named cell. The type of the Ref operand names the realm,
 which the place's transaction requirement records. Read and write capabilities use the
 transactional family for a reference root, including after substitution of a lent path.
-Overlap checks use reference site sets, keys and projected paths. The shared SMT encoder
+Cell regions use allocation-site address types for named and indirect accesses. A named cell's
+region has one site with a Unit key; it retains its lexical name for scope and substitution.
+Coverage and overlap compare site sets, keys and projected paths. A local declaration
+does not alias a cell; a loan parameter whose storage is unknown may. The shared SMT encoder
 compares reference addresses as structural variants: a guard such as `r != s` establishes
 disjointness even when the references' site sets overlap.
+
+A written cell capability uses the ordinary place syntax, including `ReadCell(*r)` and
+`WriteCell(r->cart->items[k])`. The signature's parameter types supply each reference operand's
+address type. Clause keys close over the parameter coordinates and restate at the caller's
+arguments, including reference paths and their address types. A reference region with a key covers
+only a region with the same key. One whose key is a wildcard covers a region whose settled
+allocation sites are a subset of its own. Substitution of a specialized reference argument restates
+the address type at the argument's settled type before restating its key. A `let` that copies a
+reference-valued access records the access's path as the binder's key, so a region keyed by the
+binder names the path. An evaluated key names an immutable value or a literal. A reference key can
+also be a path that reads another cell; it names the content that read selects
+([A path through a reference reads it when the function starts](#a-path-through-a-reference-reads-it-when-the-function-starts)).
+Entry indices and the equality terms in loan overlap queries admit only evaluated keys. Restating
+an entry index to a symbolic path widens its region or discards its exclusion.
+
+#### A path through a reference reads it when the function starts
+
+A clause path names the content each dereference in it reads when the function starts, or, in a
+function that runs transactions, when the transaction reading it starts (`docs/chl-spec.md`,
+"Discharging requirements and effects"). `WriteCell(r->target->a)` names part of the cell that
+`r->target` holds at that point. Inference keys a body's region by the content its reads select at
+the points they read, and the edge from the body to its function's type restates each key as the
+path a clause would write.
+
+A dereference in a key (`FootprintKey::Deref`) carries the **read point** it read at, the
+`ReadPoint` naming the lambda whose body read it and a point in that body. A dereference with no
+point reads the content when the function starts, which is how a clause writes it. The body's
+`ReadPoints` (`crate::ccl::read_points`) records each point and each write that can change what a
+later read selects: a write of a transactional cell's part, with the key of the value it stores, a
+loan of one, and a call. Each also records the loops, transactions and `match` arms it stands in.
+Two reads with no write between them in the same constructs share a point.
+
+A `let` that copies a reference-valued access stamps each dereference in the access's path with the
+current point. A call's edge stamps each dereference that carries no point in what the callee
+requires and causes, because the callee reads at its start what the caller reads at the call. The
+edge of a collection, which is evaluated where it is built, stamps the point where it is built.
+
+The edge from the body's capability variables to its function's type restates a key read at one of
+the body's points by the writes that can precede the read and change the place it reads:
+
+- With no such write, the key is the read's path, with no point.
+- With one such write that runs before every read at the point and writes exactly that place, the
+  key is the key of the value the write stores. `r->target := o` followed by `r->target->a += 5`
+  causes `WriteCell(o->a)`.
+- Otherwise the key widens to a wildcard, which only a wildcard region or a top covers.
+
+A write precedes a read when it comes earlier in the body and is not in another arm of a `match` or
+an `if` the read is in, or when a loop runs both. A read in a transaction sees only writes in that
+transaction. A call can change a place when its settled capabilities hold a `WriteCell` that
+overlaps the place, a top over `WriteCell`, or a clause parameter.
+
+A call's capabilities are complete once inference settles the capabilities' types
+(`capabilities::capability_types_settled`). Each body's table reads them the first time it
+restates a key after that point. Until then every key keeps its points, and a scheme `cambra check`
+writes is rendered after it. A copy of a body made at instantiation renames the table's keys and
+takes the copy's call variables, so a call through a parameter is decided by what each use passes.
 
 Before inlining, each reference becomes a value of the compiler's `Ref` whose payload is the
 variant of the linked cell's declaration site with a `Unit` key. The site includes its run path and
@@ -401,8 +460,8 @@ access with a closed address variant over root cells becomes a match on
 the nominal payload and its site tag. Each arm reads or writes the corresponding named cell.
 The branch writes retain the original projection path. Inlining substitutes a reference loan
 as a place before this dispatch, so it introduces no storage or separate loan mechanism.
-Capability regions at those sites restate to the corresponding binding and path before
-transaction planning. A positive
+Before transaction planning, cell regions resolve to the corresponding storage bindings and
+paths, including the singleton regions of directly named cells. A positive
 region can widen to the union of the possible roots; an exclusion of a single unknown choice
 of root cannot widen to that union.
 

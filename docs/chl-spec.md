@@ -4023,11 +4023,11 @@ footprints and `await_final` dependencies even when the body makes no assignment
   block, or a module's top level. At its end, `Write(x)`, `Append(x)` and `Read(x)` for each `x`
   the scope binds are dropped: every write to `x` stands inside the scope, so nothing outside it
   observes one, and every call inside the scope has a position in `x`'s history to read at.
-- **Transactional state belongs to the run.** A root cell is declared at a
-  module's top level, and declaring one in a `def` body, a loop or a block is an error. Its history
-  grows as transactions commit after the top level has run, so no scope ends it: a read of `x`
-  requires `Transaction` and `ReadCell(x)`, a write requires `Transaction` and causes `WriteCell(x)`,
-  and no construct discharges `ReadCell(x)` or `WriteCell(x)`.
+- **Transactional state belongs to the run.** A root cell is declared at a module's top level, and
+  declaring one in a `def` body, a loop or a block is an error. Its history grows as transactions
+  commit after the top level has run, so no scope ends it: a read of `x` requires `Transaction` and
+  `ReadCell(x)`, a write requires `Transaction` and causes `WriteCell(x)`, and no construct
+  discharges `ReadCell(x)` or `WriteCell(x)`.
 - **A block's transactional capabilities are its transaction's footprint.** The `ReadCell(x)` and
   `WriteCell(x)` of a `with begin():` block's body name the variables its transaction reads and
   writes, which decide the transactions it commits in an order with ([8.5 Ordering and
@@ -4040,21 +4040,25 @@ footprints and `await_final` dependencies even when the body makes no assignment
   field and entry paths. A key can name a literal, an immutable value in scope, or a function
   parameter. A call restates a parameter key at its argument. An unavailable key ranges over all
   entries. A loan of `&x.a` does not overlap a captured read or write of `x.b`, and distinct keys
-  are disjoint when the facts at the call prove them unequal.
-  A read requires the parts its uses select: a copy selects through its uses, and a copy used
-  whole, an unused copy and any other operand require the whole region. Applying a stored function
-  requires the entry it is applied at. A whole-root clause
-  covers its subregions. A written `ReadCell(x.a)` or `WriteCell(x[k])` names the same
-  region as an inferred access. A read through a reference `r` requires the cell `r` names,
-  `ReadCell(*r)`, or the part of it a projection selects, as `ReadCell(r->a)`. Writing a path
-  through a reference in a clause is **[Planned]**; until then only a top such as `ReadCell(*)`
-  states one. Paths in a clause
-  must start at a cell and select fields and entries of its value type. An entry key must
-  be a literal or the name of an immutable value, including a named function parameter.
-  Each path is checked in the scope of the signature. These regions can occur in clauses
-  on definitions, in exact function types, and in exclusions from a capability top.
-  The commit planner uses separate keys for the fields of a record cell and the positions of a
-  tuple cell. A whole-cell read or write uses a single transaction snapshot or commit across them.
+  are disjoint when the facts at the call prove them unequal. A read requires the parts its uses
+  select: a copy selects through its uses, and a copy used whole, an unused copy and any other
+  operand require the whole region. Applying a stored function requires the entry it is applied at.
+  A whole-root clause covers its subregions. A read through a reference `r` requires the cell `r`
+  names, `ReadCell(*r)`, or the part of it a projection selects, as `ReadCell(r->a)`. A dereference
+  in a path reads its reference when the function starts, or, in a function that runs
+  transactions, when the transaction reading it starts: `WriteCell(r->target->a)` names part of the
+  cell `r->target` holds then. A read through a reference after a write that can change what it
+  selects names the value that write stored, when the write stores exactly the place the read
+  reads: `r->target := o` followed by `r->target->a += 5` causes `WriteCell(o->a)`. A clause states
+  any other such read only with a top, such as `WriteCell(*)`. A written `ReadCell(x.a)`,
+  `WriteCell(x[k])`, or `WriteCell(r->cart->items[k])` names the same region as an inferred
+  access. A path starts at a cell or follows a reference value; a field or entry selects
+  part of its content, and a dereference selects the cell addressed by a `Ref`. An entry key must
+  be a literal or the name of an immutable value, including a named function parameter. Each path
+  is checked in the scope of the signature. These regions can occur in clauses on definitions, in
+  exact function types, and in exclusions from a capability top. The commit planner uses separate
+  keys for the fields of a record cell and the positions of a tuple cell. A whole-cell read or write
+  uses a single transaction snapshot or commit across them.
 - **A top reaches the variables in scope where it stands.** The direction, not yet implemented, is
   that effect tops are capture-avoiding. When a type moves under a binder that declares a place,
   by weakening or by substitution, that place's effects leave the top as an explicit `except`

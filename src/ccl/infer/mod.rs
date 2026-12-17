@@ -27,6 +27,7 @@ mod api;
 mod check;
 mod context;
 mod emit;
+pub(crate) use emit::gathered_reference;
 mod schemes;
 mod selection;
 pub(crate) mod solve;
@@ -893,9 +894,15 @@ fn push_capability_failures(errors: &mut Vec<LocatedInferError>, expr: &Expr, ct
     let mut chosen: Vec<(crate::ccl::capabilities::Exceeded, String)> = Vec::new();
     let mut index: HashMap<_, usize> = HashMap::new();
     for failure in crate::ccl::capabilities::exceeded_uppers(&mut ctx.solver) {
+        // Written as the node the error is reported at names it.
+        let shown = failure
+            .capability
+            .entered
+            .as_ref()
+            .unwrap_or(&failure.capability.item);
         let item = match failure.blame {
-            Blame::Clause(at) => ctx.item_beyond_clause(&failure.capability.item, at),
-            _ => failure.capability.item.rendered(&mut ctx.solver),
+            Blame::Clause(at) => ctx.item_beyond_clause(shown, at),
+            _ => shown.rendered(&mut ctx.solver),
         };
         let copy = up_to_variable_names(&failure.capability.item.rendered(&mut ctx.solver));
         match index.entry((failure.capability.at, copy, failure.blame)) {
@@ -912,6 +919,31 @@ fn push_capability_failures(errors: &mut Vec<LocatedInferError>, expr: &Expr, ct
         }
     }
     for (failure, item) in chosen {
+        // A path read after a write that can change it names no cell a clause or a written type
+        // names, so the error names the path as the body reads it.
+        if let Some(entered) = &failure.capability.entered
+            && let Some(reference) =
+                crate::ccl::capabilities::read_after_write(entered, &failure.capability.item)
+        {
+            let written = match failure.blame {
+                Blame::Clause(at) | Blame::Written(at) | Blame::Bound(at) => Some(at),
+                Blame::Signature(at) => at,
+                Blame::NestedTransaction { .. } | Blame::Predicate(_) => None,
+            };
+            errors.push(
+                LocatedInferError {
+                    error: InferError::ReadAfterWrite {
+                        item: entered.rendered(&mut ctx.solver),
+                        reference,
+                    },
+                    node_id: failure.capability.at.unwrap_or_else(|| expr.node_id()),
+                    also: Box::default(),
+                    related: RelatedPositions::default(),
+                }
+                .with_failure((None, written.map(Origin::Written))),
+            );
+            continue;
+        }
         // A compiler trait's signature is written nowhere, so it labels nothing.
         let (error, written) = match failure.blame {
             Blame::Clause(at) => (InferError::CapabilityBeyondClause { item }, Some(at)),
@@ -1699,6 +1731,7 @@ fn attempt_run(
     // finished constraining; every check reading labels below sees what is left.
     errors.extend(sub_ctx.uncompiled_exceptions());
     errors.extend(sub_ctx.settle_catches());
+    let schemes = sub_ctx.written_schemes();
     errors.extend(
         crate::ccl::capabilities::partly_caught(&mut sub_ctx.solver)
             .into_iter()
@@ -2081,7 +2114,7 @@ fn attempt_run(
     }
     Ok(Inferred {
         ty: expr.ty.clone(),
-        schemes: std::mem::take(&mut sub_ctx.schemes_noted),
+        schemes,
         opened,
         top_level,
         inert,

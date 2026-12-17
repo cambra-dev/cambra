@@ -2129,9 +2129,9 @@ fn can_infer_after_lowering(errors: &[CompileError], contained: bool) -> bool {
 /// The compiler frontend: source in, a CCL tree at `stop`'s output out.
 ///
 /// Owns the phase sequence and its checks. [`compile_program`] runs through
-/// [`Phase::Planning`] before operator conversion; [`compile_to`] stops at the requested
-/// output. A stopped tree has passed only the checks reached before that stop; a later
-/// phase can still reject it. See `src/ccl/design/diffing.md`, "Which phase to diff".
+/// [`Phase::Planning`] before operator conversion; [`SourceSinkRegistry::compile_to`] stops at
+/// the requested output. A stopped tree has passed only the checks reached before that stop; a
+/// later phase can still reject it. See `src/ccl/design/diffing.md`, "Which phase to diff".
 ///
 /// `capture` names the phase outputs to retain as panes; `record` selects
 /// whether the run installs the provenance table and opens the per-phase
@@ -3803,7 +3803,7 @@ pub fn compile_to(program: &LoadedProgram, phase: Phase) -> Result<Expr, Vec<Com
 /// registries are thrown away on return. So nothing here binds a port, registers
 /// a route, or mutates the live compilation contexts, which is what makes it safe
 /// to answer a diff query about a *running* program: the naive alternative —
-/// [`compile_to`]'s fresh [`GlobalContext`] — would try to bind a port the
+/// the free function `compile_to`'s fresh [`GlobalContext`] — would try to bind a port the
 /// running program already holds and fail.
 fn compile_to_in(
     lowering: LoweringContext,
