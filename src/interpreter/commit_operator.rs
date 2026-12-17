@@ -394,6 +394,9 @@ pub struct CommitEngine {
     /// The watermark is `decided`, which a reclaim leaves alone, so trimming this loses no
     /// bound.
     decided_positions: Vec<Position>,
+    /// Induction decisions since this engine opened or was restored. A fresh dispatcher
+    /// announces the restored snapshot at zero. Only source positions survive recovery.
+    iterations: u64,
 }
 
 impl CommitEngine {
@@ -413,6 +416,7 @@ impl CommitEngine {
     pub fn new(init: HashMap<Value, Value>) -> Self {
         Self {
             dirty: None,
+            iterations: 0,
             seed: init,
             changes: HashMap::new(),
             decided: Some(commit_clock_start()),
@@ -448,6 +452,7 @@ impl CommitEngine {
     pub fn unopened() -> Self {
         Self {
             dirty: None,
+            iterations: 0,
             seed: HashMap::new(),
             changes: HashMap::new(),
             decided: None,
@@ -486,6 +491,10 @@ impl CommitEngine {
             "induction positions advance strictly monotonically (got {position}, watermark {:?})",
             self.decided
         );
+        self.iterations = self
+            .iterations
+            .checked_add(1)
+            .expect("each induction decision has a successor in its row");
         self.decided = Some(position.clone());
         self.decided_positions.push(position.clone());
         if let Some(dirty) = &mut self.dirty {
@@ -1248,45 +1257,37 @@ impl BreakingProducer for InductionStoreProducer {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::interpreter::dispatcher::Output::from_producer(self)
+        let mut outputs: Vec<_> = crate::interpreter::dispatcher::Output::from_producer(self)
             .into_iter()
-            .chain(state.breaker.cycle.as_ref().and_then(Cycle::opening_output))
-            .collect()
+            .collect();
+        if let Some(cycle) = &state.breaker.cycle {
+            outputs.extend(cycle.view_outputs());
+        }
+        outputs
     }
 
     fn push_output(&self, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
         pushes.push_final(self);
-        if pushes.output_count() < 2 {
+        let first = usize::from(self.base().downstream.is_some());
+        if pushes.output_count() == first || !pushes.has_readers() {
             return;
         }
         let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(tile) = state.breaker.snapshot.as_ref() else {
-            return;
-        };
-        // A retired row stays covered even after its seed has been reclaimed.
-        let opened = if state.breaker.terminal() {
-            self.tiling().universal_guard()
-        } else if let Some(depth) = self.tiling().levels().checked_sub(1) {
-            let at = CurryLevel::new(depth);
-            let rows = state
-                .complete_rows
-                .iter()
-                .take(depth + 1)
-                .enumerate()
-                .map(|(i, p)| p.descend(depth - i))
-                .collect::<Predicate>()
-                .union(&tile.paths_predicate(at));
-            at.wrap_guard(TileGuard::Function(FunctionGuard::Domain(rows)))
-        } else if matches!(state.engines, Engines::Store(Some(_))) {
+        debug_assert!(
+            state.breaker.cycle.as_ref().is_some_and(|cycle| cycle
+                .views(|views| views.len() == 1 && matches!(*views[0], StoreView::Decisions(0)))),
+            "an induction store publishes one decision stream for its only writer"
+        );
+        let region = if state.breaker.terminal() {
             self.tiling().universal_guard()
         } else {
-            return;
+            state.engines.decision_region(&state.complete_rows)
         };
         drop(state);
-        pushes.publish(1, &opened, |g, _| vec![g.clone()]);
+        pushes.publish(first, &region, |delta, _| vec![delta.clone()]);
     }
 
     fn retires_on_complete(&self) -> bool {
@@ -1471,11 +1472,11 @@ impl Breaker for CommitProducer {
     }
 }
 
-/// A writer’s decisions and a cell’s final value become available independently.
-/// Only their notification routes are separate. All pull the same store tile.
+/// Selects which changes wake a reader. All views read the same store tile.
 #[derive(PartialEq)]
-pub enum StoreOutput {
-    /// The opening snapshot and each decision for one writer, including rejections.
+pub enum StoreView {
+    /// Position zero announces the initial snapshot. Each iteration or transaction
+    /// attempt advances the prefix, including carries and rejected proposals.
     Decisions(usize),
     /// The final value of one key when it closes.
     Final(Value),
@@ -1486,11 +1487,16 @@ fn decision_position(step: Option<u64>) -> u64 {
     step.map_or(0, |s| s.checked_add(1).expect("a proposal has a successor"))
 }
 
-impl StoreOutput {
+impl StoreView {
     pub(crate) fn tiling(&self, clock: &Tiling) -> Tiling {
         match self {
             Self::Final(_) => seed_input_tiling(),
-            Self::Decisions(_) => clock.clone(),
+            Self::Decisions(_) => match clock {
+                Tiling::DataFunction { domain, codomain } => {
+                    Tiling::data_function(domain.clone(), self.tiling(codomain))
+                }
+                _ => Tiling::data_function(commit_clock_domain(), seed_input_tiling()),
+            },
         }
     }
 
@@ -1940,6 +1946,42 @@ impl Engines {
             }
             _ => None,
         }
+    }
+
+    /// Each row has its own decision prefix. Whole enclosing rows stay complete
+    /// after reclamation. The innermost source keys never name decision numbers.
+    fn decision_region(&self, complete: &[Predicate]) -> TileGuard {
+        fn prefixes(engines: &Engines, path: &mut Vec<Value>) -> Predicate {
+            match engines {
+                Engines::Store(None) => Predicate::False,
+                Engines::Store(Some(engine)) => {
+                    Predicate::at_or_below(Value::UInt(engine.iterations)).beneath(path, 0)
+                }
+                Engines::Rows(rows) => rows
+                    .iter()
+                    .map(|(key, below)| {
+                        path.push(key.clone());
+                        let prefix = prefixes(below, path);
+                        path.pop();
+                        prefix
+                    })
+                    .collect(),
+            }
+        }
+        let depth = complete.len() - 1;
+        let prefix = prefixes(self, &mut Vec::new());
+        let positions =
+            CurryLevel::new(depth).wrap_guard(TileGuard::Function(FunctionGuard::Domain(prefix)));
+        complete[..depth]
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.is_false())
+            .fold(positions, |region, (i, p)| {
+                region.union(
+                    &CurryLevel::new(i)
+                        .wrap_guard(TileGuard::Function(FunctionGuard::Domain(p.clone()))),
+                )
+            })
     }
 
     /// Every open store, with the path of rows that reaches it — the empty path for a
@@ -4217,7 +4259,7 @@ pub struct StoreFinalRead {
 
 impl StoreFinalRead {
     /// A flat read of `key` from `store_op`. A transaction store supplies a slot of
-    /// `fan.view(StoreOutput::Final(key))` so closure alone wakes the read.
+    /// `fan.view(StoreView::Final(key))` so closure alone wakes the read.
     ///
     /// The read releases nothing of the store before it retires. The store's history is released
     /// as it runs only where `store_op` is a current-value slot of the store's fan-out
@@ -5591,16 +5633,29 @@ impl TileOperator for InductionDriver {
             source_news.consumer(Box::new(entry)),
             cx,
         );
-        let mut subscribe = |op: &std::sync::Arc<dyn TileOperator>| {
-            let entry =
-                crate::interpreter::dispatcher::Entry::at(placement.clone(), op.tiling().clone());
-            op.clone()
-                .subscribe(op.tiling().universal_guard(), Box::new(entry), cx)
-        };
-        let store_producer = subscribe(&self.store_op);
+        // Decision numbers and source keys share only the enclosing row coordinates.
+        let entry = crate::interpreter::dispatcher::Entry::at(
+            placement.clone(),
+            self.source_op.tiling().clone(),
+        );
+        let store_producer = self.store_op.clone().subscribe(
+            self.store_op.tiling().universal_guard(),
+            crate::interpreter::notifications::through_values(
+                CurryLevel::new(self.store_op.tiling().levels()),
+                Box::new(entry),
+            ),
+            cx,
+        );
         let nested = self.nested.as_ref().map(|n| NestedDrive {
             body: n.body.clone(),
-            enclosing: subscribe(&n.enclosing),
+            enclosing: n.enclosing.clone().subscribe(
+                n.enclosing.tiling().universal_guard(),
+                Box::new(crate::interpreter::dispatcher::Entry::at(
+                    placement.clone(),
+                    n.enclosing.tiling().clone(),
+                )),
+                cx,
+            ),
         });
         let rendered = self.tiling().empty_tile();
         crate::interpreter::tile_operators::share_breaker(InductionDriverProducer {
@@ -6554,7 +6609,7 @@ fn finished_items(statement: &Predicate) -> Predicate {
 
 impl TransactDriver {
     /// Each attempt key carries the step, source position and snapshot tick.
-    /// The store input reads `fan.view(StoreOutput::Decisions(writer))` through a recurrence
+    /// The store input reads `fan.view(StoreView::Decisions(writer))` through a recurrence
     /// slot so a rejection wakes the driver even when the clock stands still.
     /// `write_keys` names the cells the writer can update, excluding its reply taps.
     #[allow(clippy::too_many_arguments)]
@@ -9012,6 +9067,42 @@ mod tests {
     }
 
     #[test]
+    fn induction_decisions_count_iterations_within_each_row() {
+        let mut engines = Engines::Rows(Vec::new());
+        let seed = &mut || CommitEngine::seeded_at(None, balances(&[("acc", 0)]));
+        let open = [Predicate::False, Predicate::False];
+        let covers =
+            |guard: &TileGuard, row, n| guard.covers_path(&[Value::UInt(row), Value::UInt(n)]);
+        assert!(engines.decision_region(&open).is_empty());
+        engines.store_at(&[Value::UInt(0)], seed);
+        let initial = engines.decision_region(&open);
+        assert!(covers(&initial, 0, 0));
+        assert!(!covers(&initial, 0, 1));
+        assert!(!covers(&initial, 1, 0));
+
+        let first = engines.store_at(&[Value::UInt(0)], seed);
+        first.step(pos(10), Some(balances(&[("acc", 5)])));
+        first.step(pos(50), None);
+        first.gc_released_prefix(&pos(50));
+        engines.store_at(&[Value::UInt(1)], seed);
+        let next = engines.decision_region(&open);
+        assert!(covers(&next, 0, 2));
+        assert!(!covers(&next, 0, 3));
+        assert!(covers(&next, 1, 0));
+        assert!(!covers(&next, 1, 1));
+
+        let row = Predicate::point(Value::UInt(0));
+        engines.remove_covered(&TileGuard::Function(FunctionGuard::Domain(row.clone())));
+        let closed = engines.decision_region(&[row, Predicate::False]);
+        assert!(
+            closed.subsumes(&next),
+            "a released row retains its entire decision prefix"
+        );
+        assert!(covers(&closed, 0, 51));
+        assert!(!covers(&closed, 1, 1));
+    }
+
+    #[test]
     fn nested_store_completion_preserves_each_rows_frontier() {
         let uint = Extent::Base(BaseType::UInt);
         let tiling = nested_store_tiling(uint.clone(), uint, store_values(&["acc"]));
@@ -10869,8 +10960,8 @@ mod tests {
             (slot, log)
         };
         let (_clock, ticks) = observe(&store.fan);
-        let (_driver, wakes) = observe(&store.fan.view(StoreOutput::Decisions(0)));
-        let (_final, finals) = observe(&store.fan.view(StoreOutput::Final(acct("n"))));
+        let (_driver, wakes) = observe(&store.fan.view(StoreView::Decisions(0)));
+        let (_final, finals) = observe(&store.fan.view(StoreView::Final(acct("n"))));
         let cell = store.fan.store().unwrap();
         let producer = cell.write();
         let producer = producer.as_transaction_store().unwrap();
@@ -10890,7 +10981,7 @@ mod tests {
             closed_keys: vec![],
         });
         *attempts = vec![None];
-        let decisions = StoreOutput::Decisions(0);
+        let decisions = StoreView::Decisions(0);
         drop(state);
         for position in 0..=2 {
             let mut state = producer.state.lock().unwrap();
@@ -10936,7 +11027,7 @@ mod tests {
         let mut tile = state.breaker.offer();
         let before = store_frontier(&tile);
         let key = acct("n");
-        let scalar = StoreOutput::Final(key.clone());
+        let scalar = StoreView::Final(key.clone());
         let Tile::Store { closures, .. } = &mut tile else {
             panic!("a store tile")
         };
@@ -10956,7 +11047,7 @@ mod tests {
         state.breaker.snapshot = Some(tile);
         assert!(scalar.complete(producer, &state).is_universal());
         assert!(
-            StoreOutput::Final(acct("other"))
+            StoreView::Final(acct("other"))
                 .complete(producer, &state)
                 .is_empty()
         );
@@ -10986,13 +11077,13 @@ mod tests {
                 &mut SubscribeContext::new(),
             )
         };
-        let reader = subscribe(StoreOutput::Final(acct("n")), 1);
-        let _driver = subscribe(StoreOutput::Decisions(0), 2);
+        let reader = subscribe(StoreView::Final(acct("n")), 1);
+        let _driver = subscribe(StoreView::Decisions(0), 2);
         let cell = fan.store().unwrap();
         let earlier = cell.write().as_transaction_store().unwrap().outputs();
         drop(reader);
         fan.reopen();
-        let _added = subscribe(StoreOutput::Final(acct("other")), 1);
+        let _added = subscribe(StoreView::Final(acct("other")), 1);
         fan.settle_handover();
         let later = cell.write().as_transaction_store().unwrap().outputs();
         assert_eq!((earlier.len(), later.len()), (3, 4));
@@ -11026,7 +11117,7 @@ mod tests {
         )));
         let whole = fan.tiling().universal_guard();
         let subscribe = || {
-            fan.view(StoreOutput::Final(acct("n"))).slot().subscribe(
+            fan.view(StoreView::Final(acct("n"))).slot().subscribe(
                 whole.clone(),
                 Box::new(|| {}),
                 &mut SubscribeContext::new(),
@@ -11061,9 +11152,9 @@ mod tests {
         let tiling = fan.tiling().clone();
         let dispatcher = Dispatcher::new(vec![vec![], vec![0], vec![0], vec![0]], 1);
         let _slots = [
-            StoreOutput::Decisions(0),
-            StoreOutput::Decisions(1),
-            StoreOutput::Final(Value::UInt(0)),
+            StoreView::Decisions(0),
+            StoreView::Decisions(1),
+            StoreView::Final(Value::UInt(0)),
         ]
         .into_iter()
         .enumerate()
@@ -11147,7 +11238,7 @@ mod tests {
         let producer = producer.as_transaction_store().unwrap();
         let mut state = producer.state.lock().unwrap();
         let key = producer.writer_reads[0][0].clone();
-        let decisions = StoreOutput::Decisions(0);
+        let decisions = StoreView::Decisions(0);
         state.engine = CommitEngine::new(HashMap::new());
         state.writer_terminal.fill(false);
         state.published_terminal.fill(false);
@@ -11562,8 +11653,7 @@ mod tests {
         store.writer_input_setter(0)(writer.clone());
         let fan = Arc::new(FanOut::new_cyclic(store));
         let driver = Arc::new(TransactDriver::new(
-            fan.view(StoreOutput::Decisions(0))
-                .current_recurrence_slot(),
+            fan.view(StoreView::Decisions(0)).current_recurrence_slot(),
             0,
             Arc::new(ItemSource::new(&[1])),
             vec![acct("ready")],
@@ -11591,7 +11681,7 @@ mod tests {
             dispatcher.land(pushes);
             let state = producer.state.lock().unwrap();
             assert_eq!(store_frontier(&state.breaker.offer()), Some(pos(0)));
-            StoreOutput::Decisions(0).complete(producer, &state)
+            StoreView::Decisions(0).complete(producer, &state)
         };
         let seed_delivery = || {
             consume_input(

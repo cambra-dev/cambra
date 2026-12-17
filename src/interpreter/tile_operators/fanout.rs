@@ -16,7 +16,7 @@ use std::sync::{Arc, Weak};
 use super::*;
 use crate::ccl::provenance::NodeId;
 use crate::interpreter::Prefix;
-use crate::interpreter::commit_operator::StoreOutput;
+use crate::interpreter::commit_operator::StoreView;
 use crate::interpreter::operator_graph::{share, value};
 use crate::{
     interpreter::{
@@ -42,7 +42,7 @@ use crate::{
 struct FanOutReentrancy {
     /// Port zero is the store clock. Appending a view preserves the indices of
     /// existing views across a handover, even when a slot disappears.
-    views: Vec<Arc<StoreOutput>>,
+    views: Vec<Arc<StoreView>>,
     /// Cache of the most-recently-returned tile from the inner producer,
     /// used to serve re-entrant `FanOutProducer::get_impl` calls.
     ///
@@ -205,7 +205,6 @@ fn serves(names: &[Named], reader: SlotReader) -> bool {
 
 /// A subscription's delivery and reclamation state. Only a named reader can have a successor.
 struct Subscription {
-    recurrence: bool,
     port: usize,
     consumer: SharedConsumer,
     release: TileGuard,
@@ -513,7 +512,7 @@ pub struct Cycle {
 }
 
 impl Cycle {
-    pub(crate) fn views<R>(&self, read: impl FnOnce(&[Arc<StoreOutput>]) -> R) -> R {
+    pub(crate) fn views<R>(&self, read: impl FnOnce(&[Arc<StoreView>]) -> R) -> R {
         let shared = self.shared.upgrade().expect(DEAD_RECURRENCE);
         let state = shared.read().unwrap_or_else(PoisonError::into_inner);
         read(
@@ -523,23 +522,6 @@ impl Cycle {
                 .expect("a store fan-out is cyclic")
                 .views,
         )
-    }
-
-    /// A seed opens the recurrence before any position is decided. Other readers
-    /// subscribe only to decisions.
-    pub(crate) fn opening_output(&self) -> Option<crate::interpreter::dispatcher::Output> {
-        let shared = self.shared.upgrade().expect(DEAD_RECURRENCE);
-        let state = shared.read().unwrap_or_else(PoisonError::into_inner);
-        let mut readers = state.slots.iter().filter(|s| s.recurrence && s.live());
-        let slot = readers.next()?;
-        debug_assert!(
-            readers.next().is_none(),
-            "an induction store has a single driver"
-        );
-        Some(crate::interpreter::dispatcher::Output {
-            tiling: self.tiling.clone(),
-            downstream: slot.consumer.clone(),
-        })
     }
 
     pub(crate) fn view_outputs(&self) -> Vec<crate::interpreter::dispatcher::Output> {
@@ -677,7 +659,7 @@ impl<'a> Drop for SubscribingInnerGuard<'a> {
 /// underlying operator.  Call [`FanOut::slot`] to get additional handles;
 /// subscribing to any handle will reuse the same inner producer.
 pub struct FanOut {
-    view: Option<Arc<StoreOutput>>,
+    view: Option<Arc<StoreView>>,
     publisher: Option<Publisher>,
     // shared-state-ok: the fan-out's own input operator, shared with the slots
     // that are views of this one operator. It holds an *operator*, not values
@@ -781,7 +763,7 @@ impl FanOut {
 
     /// A view selects which publication wakes its slots. Each slot still reads
     /// the same store and contributes its own release to the shared intersection.
-    pub fn view(&self, output: StoreOutput) -> Self {
+    pub fn view(&self, output: StoreView) -> Self {
         Self {
             publisher: self.publisher.clone(),
             view: Some(Arc::new(output)),
@@ -1254,7 +1236,7 @@ impl FanHold {
 }
 
 struct FanOutSlot {
-    view: Option<Arc<StoreOutput>>,
+    view: Option<Arc<StoreView>>,
     publisher: Option<Publisher>,
     // shared-state-ok: the same operator handle as [`FanOut::input`] and the same
     // mutable state as [`FanOut::shared`] — a slot is a view of one fan-out,
@@ -1378,7 +1360,6 @@ impl TileOperator for FanOutSlot {
                 }) + 1
             });
             shared.slots.push(Subscription {
-                recurrence: matches!(self.hold, FanHold::Recurrence { .. }),
                 port,
                 subscriber: Arc::downgrade(&slot),
                 consumer: Arc::from(consumer),

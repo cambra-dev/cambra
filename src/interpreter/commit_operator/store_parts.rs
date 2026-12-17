@@ -574,9 +574,17 @@ mod tests {
         let mut first = Changes::default();
         let before = first.engine(&[], &mut engine);
         engine.gc_released_prefix(&at(8));
+        assert_eq!(
+            engine.iterations, 2,
+            "reclamation preserves decision numbers including carries"
+        );
         apply(&mut rows, first);
         let mut saved = Restored::read(rows.clone().into_iter().rev().collect(), 0).unwrap();
         let prior = saved.engine(&[], before).unwrap();
+        assert_eq!(
+            prior.iterations, 0,
+            "restored positions belong to the initial snapshot"
+        );
         assert_eq!(
             prior.decided_positions,
             vec![at(2), at(8)],
@@ -606,6 +614,20 @@ mod tests {
         assert!(
             next.stores.is_empty(),
             "an unchanged restored engine rewrites no parts"
+        );
+        assert_eq!(
+            reopened.iterations, 0,
+            "a restored snapshot opens at decision zero"
+        );
+        reopened.step(at(20), None);
+        assert_eq!(
+            reopened.iterations, 1,
+            "the first new carry advances the restored view once"
+        );
+        assert_eq!(
+            reopened.decided,
+            Some(at(20)),
+            "the store keeps the actual source key"
         );
     }
 

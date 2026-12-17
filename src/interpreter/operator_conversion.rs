@@ -1,7 +1,7 @@
 use crate::ccl::RecordEntry;
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::{F_ENTRY_ACCESSES, Label};
-use crate::interpreter::commit_operator::StoreOutput;
+use crate::interpreter::commit_operator::StoreView;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
 use bit_set::BitSet;
@@ -4374,7 +4374,7 @@ fn build_commit_store(
             // The driver is placed inside this store by `set_writer` below, so
             // its read of the store is a recurrence rather than a reader.
             store_fan
-                .view(StoreOutput::Decisions(writer))
+                .view(StoreView::Decisions(writer))
                 .current_recurrence_slot(),
             writer,
             source_op,
@@ -5623,7 +5623,7 @@ fn build_nested_induction_store(
     let (nested, positions) =
         InductionDriver::nested_parts(enclosing_fan.slot(), standing, &pair_domain);
     let driver = InductionDriver::new(
-        fan.recurrence_slot(),
+        fan.view(StoreView::Decisions(0)).recurrence_slot(),
         nested_source,
         Some(nested),
         w.read_keys.iter().map(runtime_key).collect(),
@@ -5785,7 +5785,7 @@ resolves to the other's value",
     let driver = InductionDriver::new(
         // The driver is placed inside this store by `set_body` below, so its
         // read of the store's changelog is a recurrence rather than a reader.
-        fan.recurrence_slot(),
+        fan.view(StoreView::Decisions(0)).recurrence_slot(),
         source_op,
         // No rows above it: the body takes the position alone and the accumulator carries
         // from the store's own seed at the first one.
@@ -5857,7 +5857,7 @@ fn convert_store_settled_read(
         // slot replaces no reader; a read per row reads the rows its predecessor left.
         match levels_above {
             0 if info.kind == StoreReadKind::Commit => fan
-                .view(StoreOutput::Final(runtime_key.clone()))
+                .view(StoreView::Final(runtime_key.clone()))
                 .current_slot(),
             0 => fan.current_slot(),
             _ => ctx.current_slot_read_by(&fan, reader),
