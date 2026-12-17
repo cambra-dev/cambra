@@ -287,6 +287,9 @@ why the refinement separator moved off `|`.
 one ([Reloading a nominal type](#reloading-a-nominal-type)). Its argument there is a path:
 `@RenamedFrom(Price)`, `@RenamedFrom(old_mod::Price)`, `@RenamedFrom(circ)`.
 
+**[Decided]** — `@Materialize` decorates a view `def` ([8.11 Views](#811-views)). **[Open]** — a
+decorator that declares an index by its source cell and field, and the declaration it decorates.
+
 ### 1.10 Semicolons
 
 `;` is a statement separator on a single line: `x = 1; y = 2` is two
@@ -1409,6 +1412,10 @@ An unpinned live feed still cannot establish absence. A provisional `Option::non
 correction would require incremental view maintenance, not an irrevocable answer.
 A timeout-based answer would depend on wall-clock timing. These alternatives do not change
 the current rule: a lookup decides absence only once the collection's domain is final.
+
+A cell's content has such a cut already: a transaction reads it at its own version. A loop that
+writes each arriving element into a cell, one transaction per element, lets a later transaction
+decide absence among the elements committed before it.
 
 ### 3.10 Lambda
 
@@ -5258,7 +5265,7 @@ clock read ([7.5 Time [Decided]](#75-time-decided)).
 > **Direction.** **[Planned]**: a response map defined key by key,
 > `resps: OnceMap(server::Reqs, http::Response)` with `resps[k] = …` on every path, passed whole to
 > `respond`, which lets a handler answer from several places rather than in one comprehension
-> ([mutability-model.md, "Sinks"](../src/ccl/design/mutability-model.md#sinks)). **[Open]**: a
+> ([`OnceMap`](#oncemap)). **[Open]**: a
 > route's response type carrying a contract refinement,
 > `{http::Response where _.status() < 500}` ("never answers 500"), and a bare structured value
 > answered as a 200 carrying its serialization, as the north-star `storefront` `/stats` answers
@@ -5714,9 +5721,8 @@ is a lookup at the current position. Sequential rebinding, loop
 accumulation (§4.6), and concurrent transactions are then *one* model over
 three domains — a degenerate statement sequence, a `for` loop's iteration
 order, and the transaction commit order `Txn` — not three mechanisms. A
-**feed** (`<<`, §3.7) is the *same* kind of object under a different
-merge law (§8.4): a mutable variable is *last-write-wins*, a feed is
-*append-only*.
+**feed** (`<<`, §3.7) has no history: it is a deferred collection, an
+immutable place defined by contributions that combine without order (§8.4).
 
 ### 8.1 Mutation is explicit: the `:=` operator
 
@@ -5803,6 +5809,66 @@ with begin():
     *larger += 1
 await_final(reserve)
 ```
+
+Inside a transaction a cell's content is a `Mut(V)` place
+([6.2 Non-purity as type wrappers](#62-non-purity-as-type-wrappers)), and `*r` denotes that place
+in the statement that dereferences `r`. Two references that name one cell denote one place, so
+their reads and writes take effect in the order the statements are written. This program leaves
+30 in `x`:
+
+```python
+x: Cell(Int) := 1
+def f(r: Ref(Int), s: Ref(Int)):
+    *r := 10
+    *s := *s + 5
+    *r := *r * 2
+with begin():
+    f(ref(x), ref(x))
+await_final(x)
+```
+
+`t = *r` reads the cell's content into the value variable `t`, as `b = a` reads a mutable variable
+([8.1](#81-mutation-is-explicit-the--operator)). `t` is not a second place. After `t = *r` and
+`*r := 5`, `t` holds the value read before the write, and `t := 9` is an error.
+
+`&*r` lends the place for one call, and the loan is exclusive for that call
+([Places and values](#places-and-values)). Two references whose allocation sites are not known to
+differ, such as two `Ref(Int)` parameters, may name one cell and count as one place there.
+`add(&*r, &*s)` with two such references is an error, and so is `g(&*r)` where `g` writes through
+`s`. References formed in place from two root cells name different cells, so
+`add(&*ref(x), &*ref(y))` is accepted.
+
+#### Cells allocated at run time
+
+**[Decided]** ([mutability.md, "Cells"](../src/ccl/design/mutability.md#cells)) — a transaction
+allocates a cell that no variable names, and the program reaches it only through references:
+
+```text
+Ref::new(v: V) => Ref(V, R)                       requires Transaction(R)
+pin(r: Ref(V, R)) => Pin(V, R)                    requires Transaction(R)
+pin(r: Ref(V, R), ttl: Duration) => Pin(V, R)     requires Transaction(R)
+unpin(p: Pin(V, R))                               requires Transaction(R)
+resolve(p: Pin(V, R)) => Option(Ref(V, R))        requires Transaction(R)
+```
+
+- **`Ref::new(v)` allocates a cell holding `v`** in the realm of the enclosing transaction. The
+  allocation is part of the transaction's commit, so a reference to the cell leaves the
+  transaction only if it commits. Two allocations never conflict. The cell is read, written and
+  lent through `*` and `->`, as a root cell's reference is.
+- **`Ref` has equality and hashing, and no order.** An order would expose allocation order.
+- **An allocated cell lives while a reference to it is reachable or it is pinned.** It is reclaimed
+  after that.
+- **The type graph of cells has an edge from one allocation site to another when a value stored in
+  the first site's cells can hold a `Ref` to the second's.** A recursive type whose cycle passes
+  through no `Ref` adds no edge. A program whose type graph of cells has a cycle is an error naming
+  the cycle.
+- **A `Pin(V, R)` is a key to an allocated cell for a reference that leaves the program**, such
+  as one in a cookie. It is plain data and can be serialized. A pinned cell stays allocated until
+  `unpin(p)`, or until `ttl` has passed since the pin committed, when the system unpins it in a
+  commit of its own. `resolve(p)` returns `Option::none` where `p` names no cell, an unpinned and
+  reclaimed one included.
+
+Holding or passing a `Ref` or a `Pin` requires no transaction.
 
 #### Projected writes
 
@@ -5971,6 +6037,38 @@ for req in withdraw_reqs:
   ([8.3 Reads](#83-reads)). It reads several variables at one snapshot:
   `(a, b) = with begin(): (a, b)`.
 
+#### Retries and deadlines
+
+The engine runs a transaction again when another commit changed what it read. A program observes
+one result per transaction and never the attempts behind it. An attempt that does not commit writes
+nothing and sends no output.
+
+**[Decided]** ([mutability.md, "Transaction
+outcomes"](../src/ccl/design/mutability.md#transaction-outcomes)) — a transaction that conflicts
+repeatedly still commits, so no program needs a retry limit to terminate. `with begin(deadline=d):`
+raises `std::txn::GaveUp`, a nominal exception, when the transaction has not committed within the
+duration `d`:
+
+```python
+for req in reqs:
+    try:
+        v = with begin(deadline=time::milliseconds(50)):
+            reserve(req.sku, req.qty)
+        resps << v
+    except GaveUp:
+        resps << "unavailable"
+```
+
+- **A deadline is a duration, not an attempt count.** The number of attempts depends on the
+  engine's strategy, which a program cannot observe.
+- **A block with a deadline causes `Raise(GaveUp)` and requires `ObserveWorld`.** Whether it gives
+  up depends on load and time, as a clock reading does
+  ([Inputs from outside the program](#inputs-from-outside-the-program)).
+- **A transaction that gives up writes nothing and sends no output.** It takes a commit position,
+  as an aborted transaction does, and reload and recovery replay the outcome recorded there.
+- **A program catches `GaveUp` inside the loop body.** An exception that escapes an iteration
+  orders the iterations ([Exceptions](#exceptions)).
+
 ### 8.3 Reads
 
 - **In-context** (inside the mutating loop or transaction) — a bare reference is
@@ -6116,6 +6214,45 @@ observable:
   block's value waits for that block's transaction to commit, which every path of the block does
   ([A block is also the value it computes](#a-block-is-also-the-value-it-computes)). **To gate or
   commit-order a reply, put it inside the transaction.**
+
+#### `OnceMap`
+
+**[Decided]** ([mutability.md, "Deferred
+collections"](../src/ccl/design/mutability.md#deferred-collections)) — `OnceMap(K, V)` is a second
+deferred collection. Its value is a total map `K |=> V`, defined key by key:
+
+```python
+run std::http::serve(port="8080", method="POST", path="/order") as srv
+resps: OnceMap(srv::Reqs, http::Response)
+for k, req in srv::requests:
+    v = with begin():
+        reserve(req.body.sku, req.body.qty)
+    resps[k] = to_response(v)
+srv::respond(resps)
+```
+
+- **`m[k] = v` defines the entry at `k`.** It is written with `=`, since nothing is overwritten,
+  and a `OnceMap` has no `:=`. A parameter whose entries the body defines is a `OnceMap(K, V)`
+  parameter, lent with `&` as a feed is. The definitions of a map's entries are those in its
+  declaring scope, those in a function or run it lends the map to with `&`, and those in a `def` of
+  the declaring module that captures it.
+- **Each key is defined at most once.** The compiler proves it from the program: a key distinct by
+  construction, such as the enclosing loop's position, or a key from a source that declares its
+  keys distinct. A definition it cannot prove distinct is a type error.
+- **Every key is defined.** A lookup `m[k]` has type `V`, not `Option(V)`. The compiler proves
+  totality from the declaring scope's own code: a loop over a source of the keys of `K` that
+  defines `m[k]` on every path through its body. A definition inside a function does not count
+  toward totality, because the number of calls is not known.
+- **A definition inside a `with begin():` block** happens only if its transaction commits, so it
+  does not count toward totality. The program defines the entry after the block, from the block's
+  value, as above. Every path of such a block commits; a block that may raise needs a `try`
+  around it for the definition after it to be total.
+- **No contribution removes or replaces an entry.** An entry that one transaction defines once,
+  such as an idempotent charge, is a cell holding a `Map`, written under an
+  `if id not in receipts.keys():` guard.
+- **A lookup waits for its entry.** `m[k]` completes once `k` is defined, before the rest of the
+  map is. A read of the values, such as `sum(m.values())` or a loop over the map, waits until every
+  entry is defined.
 
 ### 8.5 Ordering and concurrency
 
@@ -6287,6 +6424,15 @@ or every transaction its writers run denies, the await is `x`'s initializer.
 > wrongly-refused program takes a dependency that comes back into a related
 > variable, and the refusal is a compile error, never a wrong answer.
 
+**[Decided]** ([mutability.md, "history and
+await_final"](../src/ccl/design/mutability.md#history-and-await_final)) — `history(x)` on a cell
+`x: Cell(V, R)` is a collection keyed by commit position, with one element per commit that writes
+`x`. The element at a commit's position in `R`'s commit order is the content `x` holds after that
+commit. Its elements are delivered as the commits happen, and it is complete once no transaction can
+write `x` again. `await_final(x)` is its
+last element. Both take a root cell named directly or a `Ref`, and a loop that reads either keeps
+the cell allocated. A deferred collection has no `history`: its contributions have no order.
+
 ### 8.7 Transactions as contextual parameters
 
 (2026-06-29 §6; the north-star `txn_kv` program is the worked example.)
@@ -6457,6 +6603,243 @@ succeeds, the running program holds nothing at the address, so a version without
 deletes no state.
 
 `@Discard` replaces retiring a variable by loading it into an unused binding.
+
+### 8.10 Types that read cells
+
+**[Decided]** ([mutability.md, "Versions and version-indexed
+types"](../src/ccl/design/mutability.md#versions-and-version-indexed-types)) — the rules of this
+section. A written type annotation whose predicate reads a cell is implemented, as
+[6.4 Refinement syntax](#64-refinement-syntax) states.
+
+A **version** of a realm is a committed state of its cells: their content after one commit in the
+realm's commit order. A transaction reads the version before its own place in the commit order, its
+**read version** ([8.3 Reads](#83-reads)). Inside a transaction, each cell it writes holds a
+transaction-local `Mut`: a read sees the transaction's last write to the cell, and only the final
+value commits.
+
+A type whose definition reads a cell is **version-indexed**: it is one type per version, and it is
+declared with `requires Transaction`.
+
+```python
+users: Cell(Set(Int)) := Set::empty
+type UserKey requires Transaction = {Int where _ in users}
+```
+
+`UserKey` at a version is the integers that `users` holds at that version. Inside a transaction, a
+version-indexed type is checked at the transaction's read version and at its position in the
+transaction-local `Mut` of each cell it reads, so a check after a write to `users` reads the
+written set.
+
+- **The clause names the realm of the cells the definition reads.** `requires Transaction(App)`
+  names the realm `App`, and `requires Transaction(_)` infers it. A bare `requires Transaction`
+  names the default realm. A definition reads the cells of one realm.
+- **A type's clause is exactly `Transaction`.** It supplies a version and grants no access, so
+  `type UserKey requires Transaction, ReadCell(users) = …` is an error.
+
+Every mention of a version-indexed type as the type of a value is checked at a version that
+something in scope supplies:
+
+- **A `with begin():` block checks the types in it at the block's read version and its position.**
+  `k` below is checked against `users` as the block holds it at that point:
+
+  ```python
+  with begin():
+      if 7 in users:
+          k: UserKey = 7
+  ```
+
+- **`Cell`, `Ref` and `Pin` supply every committed version to their content type.**
+  `sessions: Cell(List(UserKey)) := []` declares a cell whose content is a `List(UserKey)` at every
+  committed version. A transaction reads it at its read version and position.
+- **A type declared with `requires Transaction` checks the types in its definition where it is
+  itself checked.** In `type Session requires Transaction = {user: UserKey, at: time::Instant}`,
+  `UserKey` is checked wherever `Session` is.
+- **A function type with `requires Transaction` checks its parameter and result types where each
+  call is checked.** A call of `def owner(k: UserKey) => Int requires Transaction` inside a block
+  checks `k` against `users` as the block holds it at the call.
+- **A constructor that supplies no version inherits the requirement from its arguments.**
+  `Map(UserKey, Int)` requires a transaction. `Cell(Map(UserKey, Int))` does not, because `Cell`
+  supplies the version.
+
+The clause carries the requirement through signatures:
+
+- **A signature that mentions a version-indexed type requires `Transaction`.** `def f(k: UserKey)
+  => T:` is an error. `def f(k: UserKey) => T requires Transaction:` checks `k` where each call is
+  checked.
+- **The clause stands before `=` on a type and after the result on a function.** A declaration may
+  use both, and each clause belongs to its own abstraction:
+  `type Handler requires Transaction = (k: UserKey) => T requires Transaction`.
+- **A version-indexed type passes unapplied where the expected kind is version-indexed.** In
+  `def eg(Fam: Type requires Transaction, v: Fam) => R requires Transaction`, `Fam` is unapplied,
+  and `v: Fam` applies it, so `eg` needs its own clause. `Cell` takes its argument this way.
+
+A value leaves its transaction as plain data:
+
+- **A value leaves its transaction only through a cast to a type that mentions no version.** The
+  cast is a type ascription on the binding that receives the block's value:
+
+  ```python
+  u: Int = with begin(): pick_user()     # pick_user() => UserKey requires Transaction
+  k: Cell(UserKey) := u                  # error: an Int is not a UserKey
+  ```
+
+- **A block whose value type is version-indexed is an error without the cast.**
+- **A value with no version-free supertype cannot leave its transaction.** A function whose type
+  mentions the version is one.
+
+#### Validated keys
+
+A key whose type reads a cell is **validated**: the compiler checks it at every write that could
+leave it dangling.
+
+```python
+items: Cell(Map(Int, Item)) := Map::empty
+type ItemKey requires Transaction = {Int where _ in items.keys()}
+```
+
+- **In a cell's content type, a refinement holds at every committed version.** An `ItemKey` read
+  from a cell is in `items.keys()` at the version that the cell's last write committed.
+- **Elsewhere, a refinement holds where the transaction checks it.** A guard `if k in items.keys():`
+  refines `k` to `ItemKey` at that point of the transaction, as any guard refines.
+- **A write to a cell that a refinement reads re-checks the later uses.** After `items.remove(j)`,
+  each later use of a key `k` as an `ItemKey` requires `k != j`.
+- **A refinement reads only the cells of its own module.** A key that crosses a module boundary is
+  plain data, which a guard validates.
+
+#### Invariants over cell contents
+
+A refinement in a cell's content type is an invariant over every committed version. The cells whose
+content types mention a version-indexed type that reads a cell `d` are `d`'s **dependents**. A write
+to `d` creates an **obligation** on each dependent: the dependent's content inhabits its content
+type at the version that the write's transaction commits.
+
+```python
+type Cart requires Transaction = {lines: List(ItemKey)}
+carts: Cell(Map(Int, Cart)) := Map::empty
+
+with begin():
+    carts := map([c: Cart::new(lines=[i for i in cart.lines if i != k]) for c, cart in carts])
+    items.remove(k)            # no cart holds k: the obligation is discharged
+```
+
+- **An obligation is checked at the commit point.** Between two of its writes, a transaction may
+  hold content that violates an invariant. Writing `items.remove(k)` before `carts` above commits
+  the same content, and passes through content in which a cart holds a removed key.
+- **A covariant occurrence creates an obligation at a write that narrows the type.** A dependent
+  that holds values of the type, such as `List(ItemKey)`, is obligated by a removal from `items`.
+- **A contravariant occurrence creates an obligation at a write that widens the type.** A dependent
+  that accepts values of the type, such as a stored function taking an `ItemKey`, is obligated by
+  an insertion into `items`.
+- **An invariant occurrence creates an obligation at every write that changes the type.** A
+  dependent whose type is exactly the type, such as `FullMap(ItemKey, T)`, is obligated by any
+  insertion or removal.
+- **A write that leaves the type unchanged creates no obligation.** Overwriting the value under an
+  existing key of `items` changes no key set.
+- **The program discharges an obligation** with a compensating write, a guard such as
+  `if k not in carts.keys():`, what its own writes establish, or a lookup in an index
+  ([8.11 Views](#811-views)).
+- **An obligation that nothing discharges is a type error.** The error names the dependent and the
+  write: without the first write above, `items.remove(k)` reports "`carts` may contain `k` in
+  `lines`". The compiler never inserts a runtime check.
+- **A write through a `Ref` that may name a cell `x` counts as a write to `x` at an unknown path.**
+  The facts that separate references ([Places and values](#places-and-values)) can show that it
+  names another cell.
+
+### 8.11 Views
+
+**[Decided]** ([mutability.md, "Views"](../src/ccl/design/mutability.md#views)) — the rules of this
+section.
+
+A **view** is a function `() => V requires Transaction` whose definition reads cells:
+
+```python
+orders: Cell(Map(Int, Order)) := Map::empty
+
+def reserved() => Int requires Transaction:
+    sum([o.qty for o in orders.values()])
+
+for req in reqs:
+    with begin():
+        resps << reserved()
+```
+
+- **A call evaluates the definition at the calling transaction's read version and position.** The
+  call above reads `orders` as the transaction holds it, after the transaction's own writes before
+  the call.
+- **A view reads the cells and views of one realm.**
+- **A view admits no writes.**
+- **The refinement checker reads a view's definition.** A fact read from a view entails a fact about
+  the cells it reads, as the index below shows.
+
+`@Materialize` makes the system maintain a view's value as the cells it reads change. A definition
+whose maintenance the system cannot make incremental is an error.
+
+- **An in-transaction materialized view, `@Materialize`, is maintained inside each transaction that
+  writes one of its sources.** The maintenance writes are part of that transaction's footprint, so
+  the definition holds at every version and after each write inside a transaction:
+
+  ```python
+  @Materialize
+  def reserved() => Int requires Transaction:
+      sum([o.qty for o in orders.values()])
+  ```
+
+- **An index is an in-transaction materialized view keyed by the values of a field.** A key absent
+  from an index discharges a deletion obligation
+  ([Invariants over cell contents](#invariants-over-cell-contents)). The checker reads the index's
+  definition, so `k` absent from it entails that no cart's `lines` holds `k`:
+
+  ```python
+  @Materialize
+  def carts_by_item() => Map(ItemKey, Set(Int)) requires Transaction:
+      refs = [(i, c) for c, cart in carts for i in cart.lines]
+      [i: set([r.1 for r in g]) for i, g in groupby(refs, \r -> r.0)]
+
+  with begin():
+      if k not in carts_by_item().keys():
+          items.remove(k)        # no cart holds k: the obligation is discharged
+  ```
+
+- **[Open]** — a declaration of an index by its source cell and field, such as
+  `@Index(carts, \c -> c.lines)`, and the declaration it decorates. The refinement checker reads
+  such an index by the rule "a key absent from the index occurs in no source entry's field" rather
+  than by its definition.
+
+A **deferred materialized view**, `@Materialize(realm=R, delay=t)`, is maintained after its sources
+commit, by commits in realm `R`. Without `realm=`, `R` is the default realm. Its `requires` clause
+names its sources' realm:
+
+```python
+type Analytics = {}
+instance std::txn::Realm(Analytics)
+
+@Materialize(realm=Analytics, delay=time::minutes(5))
+def revenue_by_sku() => Map(Sku, Int) requires Transaction:
+    [sku: sum([o.qty * o.price for o in orders.values() if o.sku == sku]) for sku in skus]
+
+for req in dashboard_reqs:
+    report = with begin(Analytics):
+        (revenue_by_sku(), source_version(revenue_by_sku))
+    dashboard_resps << render(report)
+```
+
+- **At each version `τ` of `R`, the view holds its definition applied to the sources at one
+  committed source version, `src(τ)`.** `src` is monotone: a later version of `R` never holds an
+  older source version.
+- **`delay` is a target for how far `src(τ)` trails `τ`, not a bound.** The engine schedules
+  maintenance so that each maintenance commit installs a source version committed five minutes
+  before it. Maintenance that runs long installs an older one.
+- **`source_version(v)` returns `src(τ)` at the reading transaction's read version.** It is a
+  position in the source realm's commit order. The block above returns it beside the revenue it
+  describes.
+- **A key read from a deferred materialized view is valid at `src(τ)`.** It leaves the view only
+  through a cast to its base type, and the view discharges no deletion obligation.
+- **A value crosses between realms as plain data or through a deferred materialized view.** No view
+  reads two realms.
+- **A transaction that reads a deferred materialized view and its sources sees them at different
+  versions.** When the view is in its sources' realm, a transaction there reads the sources at its
+  read version `τ` and the view at `src(τ)`. A view in a separate realm, such as `Analytics`, keeps
+  the two apart, because no transaction reads both.
 
 ---
 
