@@ -74,11 +74,12 @@ mod reading;
 mod rekey_sorted;
 mod reshape;
 mod scalar;
-mod sink_breaker;
+mod sink_subscription;
 #[cfg(test)]
 mod store_breaker_tests;
 mod union;
 
+pub(crate) use crate::interpreter::sinks::SinkConsumer;
 pub use aggregate::*;
 pub use combinators::*;
 pub use cycle_slot::*;
@@ -93,7 +94,7 @@ pub use reading::*;
 pub use rekey_sorted::*;
 pub use reshape::*;
 pub use scalar::*;
-pub(crate) use sink_breaker::{SinkBreaker, SinkOutput};
+pub(crate) use sink_subscription::SinkOutput;
 pub use union::*;
 
 /// Static descriptor of a computation node in the tile dataflow graph.

@@ -32,7 +32,7 @@ pub type ProducerSlot = Arc<RwLock<Option<Box<dyn TileProducer>>>>;
 
 /// Signals one sink's completion to a shared done channel.
 ///
-/// Each [`SinkConsumer`] holds one `DoneNotifier`.  When a terminal tile is
+/// Each named [`SinkConsumer`] holds one `DoneNotifier`. When a terminal tile is
 /// received, [`signal`](Self::signal) decrements the shared `remaining` counter;
 /// the last sink to complete sends `()` on `tx`, firing `SinksHandle::done`.
 pub struct DoneNotifier {
@@ -69,9 +69,16 @@ impl DoneNotifier {
 // Sink consumer
 // ---------------------------------------------------------------------------
 
+pub(crate) enum Completion {
+    /// Main reconciles its answer when its pipeline finishes.
+    AtFinish,
+    /// Named outputs reconcile together and notify the caller after all pipelines finish.
+    Notify(DoneNotifier),
+}
+
 /// The dispatcher consumer of a program's sink output.
 /// A region delivery queues work for its sink pipeline. After every pipeline finishes,
-/// [`complete`](Self::complete) reconciles terminal output and signals [`DoneNotifier`].
+/// [`complete`](Self::complete) reconciles terminal output and signals [`DoneNotifier`] for named sinks.
 /// The producer slot is filled after subscription returns.
 ///
 /// The operator the consumer subscribes to holds it weakly
@@ -84,11 +91,11 @@ impl DoneNotifier {
 /// it (`CompiledOutput::sink_consumer`), and a notification takes no lock on it.
 pub struct SinkConsumer {
     /// The compiled responses producer, filled in after subscribe returns.
-    producer: ProducerSlot,
+    pub(crate) producer: ProducerSlot,
     /// The sink that receives completed morsels and the final terminal tile.
-    sink: SinkOutput,
-    done: DoneNotifier,
-    /// Whether [`complete`](Self::complete) has run, which signals `done` at most once.
+    pub(crate) sink: SinkOutput,
+    completion: Completion,
+    /// Whether [`complete`](Self::complete) has run, which signals a named sink at most once.
     completed: AtomicBool,
     /// The sink's pipeline in a dispatched run, and the tiling of the producer it pulls,
     /// which a push names regions of ([`place`](Self::place)).
@@ -98,38 +105,90 @@ pub struct SinkConsumer {
 }
 
 impl SinkConsumer {
+    pub(crate) fn with_output(
+        producer: ProducerSlot,
+        sink: SinkOutput,
+        completion: Completion,
+    ) -> Self {
+        Self {
+            producer,
+            sink,
+            completion,
+            completed: AtomicBool::new(false),
+            placed: RwLock::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn over(producer: ProducerSlot, sink: impl Into<SinkOutput>) -> Self {
+        let done = DoneNotifier::create(1).0.pop().unwrap();
+        Self::with_output(producer, sink.into(), Completion::Notify(done))
+    }
+
     /// Pair `sink` and `done` with an empty producer slot for the caller to fill after subscription.
     pub fn new(sink: Arc<dyn DataSink>, done: DoneNotifier) -> (Self, ProducerSlot) {
         let producer = Arc::new(RwLock::new(None));
-        (
-            Self {
-                producer: producer.clone(),
-                sink: SinkOutput::new(sink),
-                done,
-                completed: AtomicBool::new(false),
-                placed: RwLock::new(None),
-            },
-            producer,
-        )
+        let subscription = Self::with_output(
+            producer.clone(),
+            SinkOutput::new(sink),
+            Completion::Notify(done),
+        );
+        (subscription, producer)
     }
 
-    /// Reconcile terminal output and signal completion after all sink pipelines finish.
+    /// Named outputs reconcile together after all sink pipelines finish.
+    pub(crate) fn finish_pipeline(&self) {
+        if let Completion::AtFinish = self.completion {
+            self.complete();
+        }
+    }
+
+    /// Reconciles terminal output and signals a named sink’s completion notifier.
     pub(crate) fn complete(&self) {
         if self.completed.swap(true, Ordering::AcqRel) {
             return;
         }
-        let slot = self.producer.read().unwrap_or_else(PoisonError::into_inner);
-        let producer = slot.as_ref().expect("a compiled sink holds its producer");
-        let tile = terminal_at_finish(&**producer, &self.sink);
+        // A callback can read or replace the producer slot. No slot borrow
+        // crosses user code, and a failed callback cannot acknowledge an input.
+        struct Completing<'a>(&'a AtomicBool);
+        impl Drop for Completing<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+        }
+        let _claim = Completing(&self.completed);
+        let (id, tile) = {
+            let slot = self.producer.read().unwrap_or_else(PoisonError::into_inner);
+            let producer = slot.as_ref().expect("a compiled sink holds its producer");
+            (
+                producer.producer_id(),
+                terminal_at_finish(&**producer, &self.sink),
+            )
+        };
         let release = sink_release(self.sink.target.as_ref(), &tile);
         let tile = live_rows(tile);
-        self.sink.target.process(&tile);
-        producer.release(release);
-        assert!(
-            tile.is_terminal(),
-            "a finished sink reconciles a terminal tile"
-        );
-        self.done.signal();
+        if let Completion::Notify(_) = self.completion {
+            assert!(
+                tile.is_terminal(),
+                "a named sink reconciles a terminal tile"
+            );
+        }
+        self.sink.target.finish(Some(&tile));
+        self.release_delivery(id, release);
+        if let Completion::Notify(done) = &self.completion {
+            done.signal();
+        }
+    }
+
+    pub(crate) fn release_delivery(&self, id: usize, guard: TileGuard) {
+        let slot = self.producer.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(producer) = slot.as_ref()
+            && producer.producer_id() == id
+        {
+            producer.release(guard);
+        }
     }
 
     /// The slot holding the producer this consumer pulls, which a dispatched run walks.
