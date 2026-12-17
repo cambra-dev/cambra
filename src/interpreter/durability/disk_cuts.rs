@@ -5,7 +5,48 @@ use super::{
     redb_storage::{RedbStorage, TempFile},
 };
 use std::{path::Path, sync::Arc};
-pub(crate) type Frame = (Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>);
+pub(crate) type Rows = std::collections::BTreeMap<Vec<u8>, Vec<u8>>;
+pub(crate) type Part = (Vec<u8>, Vec<u8>, Rows);
+pub(crate) type Frame = (Vec<Part>, Vec<u8>);
+
+pub(crate) fn saved(records: &std::collections::HashMap<CheckpointKey, Vec<u8>>, i: usize) -> Part {
+    let rows = records
+        .iter()
+        .filter_map(|(key, v)| match key {
+            CheckpointKey::Part(owner, k) if *owner == i => Some((k.clone(), v.clone())),
+            _ => None,
+        })
+        .collect();
+    (
+        records[&CheckpointKey::State(i)].clone(),
+        records[&CheckpointKey::Released(i)].clone(),
+        rows,
+    )
+}
+fn write_parts(parts: &[Part], previous: Option<&[Part]>) -> Batch {
+    let mut batch = Batch::default();
+    for (i, (state, release, rows)) in parts.iter().enumerate() {
+        if let Some(old) = previous {
+            for key in old[i].2.keys().filter(|k| !rows.contains_key(*k)) {
+                batch
+                    .writes
+                    .push((CheckpointKey::Part(i, key.clone()), None));
+            }
+        }
+        for (key, value) in rows {
+            batch
+                .writes
+                .push((CheckpointKey::Part(i, key.clone()), Some(value.clone())));
+        }
+        batch
+            .writes
+            .push((CheckpointKey::State(i), Some(state.clone())));
+        batch
+            .writes
+            .push((CheckpointKey::Released(i), Some(release.clone())));
+    }
+    batch
+}
 // The crash test stores opaque frames. Give each part a stable position
 // and validate the shape of the frame on every reopen.
 fn entities(frame: &Frame) -> super::records::Manifest {
@@ -25,15 +66,12 @@ fn write(path: &Path, frame: &Frame, stop: usize) {
     committer
         .manifest(&entities(frame), !old.is_empty())
         .unwrap();
-    let mut batch = Batch::default();
-    for (i, (state, release)) in frame.0.iter().enumerate() {
-        batch
-            .writes
-            .push((CheckpointKey::State(i), Some(state.clone())));
-        batch
-            .writes
-            .push((CheckpointKey::Released(i), Some(release.clone())));
-    }
+    let previous = (!old.is_empty()).then(|| {
+        (0..frame.0.len())
+            .map(|i| saved(&old, i))
+            .collect::<Vec<_>>()
+    });
+    let mut batch = write_parts(&frame.0, previous.as_deref());
     batch
         .writes
         .push((CheckpointKey::Sink(0), Some(frame.1.clone())));
@@ -88,14 +126,14 @@ pub(crate) fn crash(previous: &Frame, next: &Frame, stop: usize) -> Frame {
     let storage = RedbStorage::create(&db.0).unwrap();
     let mut records = storage.open(1125).unwrap();
     storage.manifest(&entities(next), true).unwrap();
-    let parts = (0..next.0.len())
-        .map(|i| {
-            (
-                records.remove(&CheckpointKey::State(i)).unwrap(),
-                records.remove(&CheckpointKey::Released(i)).unwrap(),
-            )
-        })
-        .collect();
+    let parts: Vec<_> = (0..next.0.len()).map(|i| saved(&records, i)).collect();
+    for (i, (_, _, rows)) in parts.iter().enumerate() {
+        records.remove(&CheckpointKey::State(i));
+        records.remove(&CheckpointKey::Released(i));
+        for key in rows.keys() {
+            records.remove(&CheckpointKey::Part(i, key.clone()));
+        }
+    }
     let result = (parts, records.remove(&CheckpointKey::Sink(0)).unwrap());
     assert!(records.is_empty());
     assert_eq!(
@@ -106,8 +144,6 @@ pub(crate) fn crash(previous: &Frame, next: &Frame, stop: usize) -> Frame {
     result
 }
 
-type Part = (Vec<u8>, Vec<u8>);
-
 /// Subscribe in reverse write order and advance storage one group
 /// checkpoint at a time. A commit clock cannot identify the middle batch.
 pub(crate) fn held_decisions(frames: [&[Part]; 3]) {
@@ -115,16 +151,8 @@ pub(crate) fn held_decisions(frames: [&[Part]; 3]) {
     committer.open(1127).unwrap();
     committer.commit_at_steps();
     let (send, recv) = std::sync::mpsc::channel();
-    let written = frames.map(|frame| {
-        let mut batch = Batch::default();
-        for (i, (state, release)) in frame.iter().enumerate() {
-            batch
-                .writes
-                .push((CheckpointKey::State(i), Some(state.clone())));
-            batch
-                .writes
-                .push((CheckpointKey::Released(i), Some(release.clone())));
-        }
+    let written = [0, 1, 2].map(|i: usize| {
+        let batch = write_parts(frames[i], i.checked_sub(1).map(|p| frames[p]));
         committer.write(CheckpointFile::Group(0), batch).unwrap()
     });
     for (i, batch) in written.iter().enumerate().rev() {
@@ -150,9 +178,8 @@ pub(crate) fn held_decisions(frames: [&[Part]; 3]) {
         );
         assert!(recv.try_recv().is_err(), "a later decision stays pending");
         let records = committer.crashed().open(1127).unwrap();
-        for (i, (state, release)) in frame.iter().enumerate() {
-            assert_eq!(records[&CheckpointKey::State(i)], *state);
-            assert_eq!(records[&CheckpointKey::Released(i)], *release);
+        for (i, part) in frame.iter().enumerate() {
+            assert_eq!(saved(&records, i), *part);
         }
         for (i, handle) in written.iter().enumerate() {
             assert_eq!(
