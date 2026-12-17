@@ -32,6 +32,18 @@ fn an_independent_filter_preserves_the_existing_inner_domain() {
     assert!(!kinds.contains(&"Product"), "{kinds:?}");
 }
 
+/// The domain keeps 2 and 3. The conditional maps 2 to 10 on both rows.
+#[test]
+fn an_inner_gate_survives_a_different_filter_on_the_same_key() {
+    check_scalar(
+        indoc! {"
+            ys = [1, 2, 3]
+            sum([sum([(x, y).1 if y > 2 else 10 for y in ys if y > 1]) for x in [1, 2]])
+        "},
+        Value::int(26),
+    );
+}
+
 #[test]
 fn projecting_away_the_outer_value_preserves_the_inner_filter() {
     check_scalar(

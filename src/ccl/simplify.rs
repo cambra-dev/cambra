@@ -1936,35 +1936,14 @@ fn try_zip_distribute_compose(expr: &mut Expr) -> bool {
     )
 }
 
-/// A pair filter may disappear only when it tests the inner key alone and the
-/// resulting collection already enforces that predicate. A scalar step can
-/// otherwise change the key or drop rows without a trace in the result type.
-fn is_inner_domain_filter(filter: &Expr, domain: &Type) -> bool {
-    let TypedExprNode::Apply { argument, function } = &filter.node else {
-        return false;
-    };
-    let TypedExprNode::Compose(steps) = &argument.node else {
-        return false;
-    };
-    let [projection, tail @ ..] = steps.as_slice() else {
-        return false;
-    };
-    is_builtin(function, Builtin::FilterValues)
-        && is_proj_idx(projection, 1)
-        && domain.refinements().iter().any(|r| {
-            if r.is_collection_membership() {
-                return false;
-            }
-            let predicate = crate::ccl::planning::fn_of_bare_predicate(
-                domain.peel_refinements(),
-                &r.predicate,
-                &[],
-            );
-            match &predicate.node {
-                TypedExprNode::Compose(parts) => parts.as_slice() == tail,
-                _ => std::slice::from_ref(&predicate) == tail,
-            }
-        })
+/// Planning lifts each independent domain predicate onto the pair through `.1`.
+/// Runtime gates stay inside the conditional's disjoint join, even for one arm.
+/// Planning folds those joins only after pairing the remaining curries.
+fn is_inner_domain_filter(filter: &Expr) -> bool {
+    matches!(&filter.node, TypedExprNode::Apply { argument, function }
+        if is_builtin(function, Builtin::FilterValues)
+            && matches!(&argument.node, TypedExprNode::Compose(steps)
+                if steps.first().is_some_and(|p| is_proj_idx(p, 1))))
 }
 
 /// `curry(.1 ≫ L)` shares one collection across the enclosing rows. A new
@@ -2011,7 +1990,15 @@ fn try_constant_collection(expr: &mut Expr) -> bool {
             return false;
         }
     }
-    if !filters.iter().all(|f| is_inner_domain_filter(f, &domain)) {
+    if !filters.is_empty()
+        && (!filters.iter().all(is_inner_domain_filter)
+            || filters.len()
+                != domain
+                    .refinements()
+                    .iter()
+                    .filter(|r| !r.is_collection_membership())
+                    .count())
+    {
         return false;
     }
     let ty = expr.ty.clone();
