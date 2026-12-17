@@ -41,6 +41,7 @@
 
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ConsumeInPipeline as _;
+use crate::interpreter::types::{ChangeColumn, ChangeRow};
 use bit_set::BitSet;
 mod change;
 mod commit_log;
@@ -1154,20 +1155,20 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
     let state = logs
         .into_iter()
         .map(|(key, log)| {
-            let Tiling::DataFunction { codomain, .. } = log else {
+            let Tiling::DataFunction { .. } = log else {
                 unreachable!("a store key's changelog tiling is a collection")
             };
             let value_extent = value_tilings[&key].extent();
             let runtime = store_key(&Label::from_runtime_key(&key));
             let mut starts = Vec::with_capacity(engines.len());
             let mut positions: Vec<Value> = Vec::new();
-            let mut written: Vec<Value> = Vec::new();
+            let mut written = Vec::new();
             for (_, engine) in engines {
                 starts.push(positions.len());
                 if let History::Transaction(log) = &engine.history {
                     for (t, v) in log.iter(&runtime) {
                         positions.push(Value::UInt(t));
-                        written.push(v.to_tile(&value_extent));
+                        written.push(v);
                     }
                     continue;
                 }
@@ -1179,7 +1180,7 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
                     .flatten()
                 {
                     positions.push(pos.value().clone());
-                    written.push(v.to_tile(&value_extent));
+                    written.push(v);
                 }
             }
             // A seed column is read **per row**, so it holds one value per row — or none
@@ -1199,10 +1200,24 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
                 engines.len()
             );
             seed_fields.insert(key.clone(), Tile::from_values(seeds, &value_extent));
+            let changes = match &value_extent {
+                Extent::Function { .. } | Extent::Union(_) | Extent::Record(_) => {
+                    Tile::Scalar(ColumnValue::Changes(ChangeColumn {
+                        rows: written.into_iter().cloned().map(ChangeRow::Edit).collect(),
+                    }))
+                }
+                _ => Tile::from_values(
+                    written
+                        .into_iter()
+                        .map(|edit| edit.to_tile(&value_extent))
+                        .collect(),
+                    &value_extent,
+                ),
+            };
             let tile = Tile::grouped(
                 starts,
                 Tile::from_values(positions, &domain),
-                Box::new(Tile::from_values(written, &codomain.extent())),
+                Box::new(changes),
                 // A changelog holds every write its engine has committed, so it is complete
                 // exactly where that store has decided.
                 decided_through.clone(),
@@ -2468,6 +2483,12 @@ fn changelog<'a>(tile: &'a Tile, key: &Value) -> Option<(&'a Tile, &'a Tile)> {
 }
 
 fn changelog_change(values: &Tile, i: usize) -> Change {
+    if let Tile::Scalar(ColumnValue::Changes(column)) = values {
+        let ChangeRow::Edit(edit) = &column.rows[i] else {
+            unreachable!("a store history contains individual edits")
+        };
+        return edit.clone();
+    }
     Change::from_tile(values.index_at(i))
 }
 
@@ -2995,7 +3016,17 @@ impl CommitProducer {
                 Some(ReadyProposal {
                     step,
                     item,
-                    proposal: Effect::decode(snapshot, writes.index_at(j)),
+                    proposal: if let Tile::Scalar(ColumnValue::Changes(column)) = writes {
+                        let ChangeRow::Writes(changes) = &column.rows[j] else {
+                            unreachable!("each proposal carries a write set")
+                        };
+                        Effect {
+                            snapshot,
+                            writes: changes.clone(),
+                        }
+                    } else {
+                        Effect::decode(snapshot, writes.index_at(j))
+                    },
                     entry_accesses: entries.map(|column| EntryDecision::decode(column.index_at(j))),
                 })
             })
@@ -7550,8 +7581,8 @@ impl TileOperator for TransactWriter {
 /// identifies the item in the published outcome. The driver position names the row to release.
 struct InFlightProposal {
     attempt: AttemptKey,
-    /// Each cell or reply has one encoded change.
-    writes: HashMap<Value, Value>,
+    /// Each cell or reply has one change.
+    writes: HashMap<Value, Change>,
     entry_accesses: Option<Value>,
 }
 
@@ -7578,14 +7609,14 @@ struct TransactionWriterState {
 
 impl TransactWriterProducer {
     fn render(&self, state: &TransactionWriterState) -> Tile {
-        let writes: Vec<Value> = state
+        let writes = state
             .emitted
             .iter()
-            .map(|p| map_to_value(&p.writes))
+            .map(|p| ChangeRow::Writes(p.writes.clone()))
             .collect();
         let mut fields = HashMap::from([(
             F_WRITES.runtime_key(),
-            Tile::Scalar(ColumnValue::Variants(writes)),
+            Tile::Scalar(ColumnValue::Changes(ChangeColumn { rows: writes })),
         )]);
         if let Some(extent) = &self.entry_access_extent {
             fields.insert(
@@ -7647,18 +7678,6 @@ impl TransactWriterProducer {
             .into_iter()
             .map(|(key, v)| (key, Change::Replace(v)))
             .chain(result.edits)
-            .map(|(key, change)| {
-                let encoded = match self.entry_extents.get(&key) {
-                    Some(extent) => change.to_tile(extent),
-                    None => {
-                        let Change::Replace(value) = change else {
-                            unreachable!("a projected write has a declared extent")
-                        };
-                        value
-                    }
-                };
-                (key, encoded)
-            })
             .collect();
         InFlightProposal {
             writes,
@@ -11926,6 +11945,12 @@ mod tests {
             domain_positions(&proposals),
             vec![attempt_key(0, &pos(0), &pos(1))],
             "the proposal carries the original step, item and snapshot"
+        );
+        let mut merged = writer.tiling().empty_tile();
+        merged.merge(proposals.clone());
+        assert_eq!(
+            merged, proposals,
+            "the first proposal fills its declared empty tile"
         );
         let mut published = published;
         set_test_outcome(&mut published, 0, 1, true);

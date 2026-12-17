@@ -80,6 +80,7 @@ impl<'a> Row<'a> {
                 },
                 ColumnValue::UInts(v) => Cell::UInt(*v.get(i)?),
                 ColumnValue::Strings(v) => Cell::String(v.get(i)?),
+                ColumnValue::Changes(_) => return None,
                 ColumnValue::Variants(v) => return Self::Boxed(v.get(i)?).cell(),
             },
             Self::Column(Tile::Record { fields, absent }, i) if !fields.is_empty() => {
