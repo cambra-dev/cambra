@@ -38,7 +38,6 @@ refine-ops = []
 compiler-scaling = []
 
 [dev-dependencies]
-redb = "=5.0.0"
 # The differential interpreter, for the differential suite. A dev-dependency because only the
 # tests compare the two; the library must not consult the interpreter it is checked against.
 chl-interp = { path = "chl-interp" }
@@ -48,6 +47,7 @@ rstest-log = "0.2.0"
 test-log = "0.2.19"
 
 [dependencies]
+redb = "=5.0.0"
 # CHL parser, its own crate so a consumer can depend on the front end alone.
 # See chl-parser/design-chl-parser.md.
 chl-parser = { path = "chl-parser" }
