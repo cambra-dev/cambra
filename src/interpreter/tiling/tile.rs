@@ -258,7 +258,7 @@ pub enum Tile {
         /// The key's value at a position is the fold over its changelog through that
         /// position.
         state: Box<Tile>,
-        /// The store's value before any change — one entry per key, the codomain
+        /// The base before the retained changes. The seed fields form the codomain
         /// record over one row. It is the base of the step function, not a point of
         /// its domain: a changelog is keyed by the positions writes land at, and
         /// there is no position below the first, so the base is held beside the
@@ -269,6 +269,10 @@ pub enum Tile {
         /// A key the seed omits (a collection-valued one, whose log starts empty) has
         /// no value until its first change.
         seed: Box<Tile>,
+        /// Transaction bases start at tick zero and advance to the latest folded
+        /// write. Induction stores have no base tick. Two fragments with
+        /// different bases cannot append their logs without replaying released edits.
+        base_tick: Option<Position>,
         /// The store's **domain**: the positions it has decided, ascending. This is the
         /// set the per-key changelogs are sparse against — a position here that a key's
         /// changelog omits is decided-absent for that key, its value holding from the
@@ -1227,6 +1231,7 @@ impl Tile {
                 Tile::Store {
                     state: s_state,
                     seed: s_seed,
+                    base_tick: s_tick,
                     decided: s_decided,
                     frontier: s_frontier,
                     closures: s_closures,
@@ -1235,12 +1240,18 @@ impl Tile {
                 Tile::Store {
                     state: o_state,
                     seed: o_seed,
+                    base_tick: o_tick,
                     decided: o_decided,
                     frontier: o_frontier,
                     closures: o_closures,
                     attempts: o_attempts,
                 },
             ) => {
+                if s_frontier.rows() == 0 {
+                    *s_tick = o_tick;
+                } else if o_frontier.rows() != 0 {
+                    assert_eq!(*s_tick, o_tick, "merged store fragments share a base tick");
+                }
                 s_closures.merge(o_closures, s_frontier.rows(), o_frontier.rows(), whole);
                 if !o_attempts.is_empty() {
                     s_attempts.resize_with(s_attempts.len().max(o_attempts.len()), || None);
@@ -1258,7 +1269,7 @@ impl Tile {
                 // way they do: a store gains positions as keys of its own run, and the
                 // rows it gains are the enclosing level's, which is what `whole` says.
                 s_decided.merge_part(*o_decided, whole);
-                // Each seed arrives once per key. A later snapshot can supply another key
+                // Each key has one value at a given base. A later snapshot can supply another key
                 // without changing the commit clock or any seed already present.
                 if !whole {
                     s_seed.merge_part(*o_seed, false);
@@ -1281,7 +1292,7 @@ impl Tile {
                         } else {
                             assert!(
                                 column.is_empty() || *seed == column,
-                                "a store's seed for {key} stays fixed after it arrives"
+                                "a store's base for {key} stays fixed at the same tick"
                             );
                         }
                     }
@@ -1456,6 +1467,7 @@ impl Tile {
             Tile::Store {
                 state,
                 seed,
+                base_tick,
                 decided,
                 frontier,
                 closures,
@@ -1463,6 +1475,7 @@ impl Tile {
             } => Tile::Store {
                 state: Box::new(state.select_rows(rows)),
                 seed: Box::new(seed.select_rows(rows)),
+                base_tick: base_tick.clone(),
                 decided: Box::new(decided.select_rows(rows)),
                 frontier: Box::new(frontier.select_rows(rows)),
                 closures: closures.select(rows),
@@ -8006,6 +8019,7 @@ mod tests {
                     BitSet::new(),
                 ),
             )]))),
+            base_tick: None,
             seed: Box::new(Tile::record(HashMap::from([(
                 "acc".into(),
                 Tile::Scalar(ColumnValue::ints(vec![0])),
