@@ -122,7 +122,7 @@ impl TileOperator for Converse {
 struct ConverseProducer {
     base: ProducerBase,
     /// The upstream producer whose output is inverted.
-    input: Box<dyn TileProducer>,
+    input: Arc<dyn TileProducer>,
     /// Each input row read and not released, as the output path it stands at and its own input
     /// path, by the last read of it. A row with input path `[𝑠…, key]`, the standing keys `𝑠…`
     /// then its key, stands at `[𝑠…, value, key]`. A release names output paths, and an input
@@ -151,10 +151,17 @@ impl ConverseProducer {
     ) -> Self {
         Self {
             base,
-            input,
+            input: input.into(),
             held: Mutex::new(Vec::new()),
             level,
             empty_level,
+        }
+    }
+
+    fn release_input(&self, guard: TileGuard) {
+        self.input.release(guard);
+        if let Some(gate) = self.input.base().release_gate.get() {
+            gate.request_checkpoint()
         }
     }
 
@@ -394,6 +401,9 @@ fn converse_collection(input_tile: Tile) -> (Tile, Vec<(Value, Value)>) {
 }
 
 impl TileProducer for ConverseProducer {
+    fn translated_input(&self) -> Option<Arc<dyn TileProducer>> {
+        Some(self.input.clone())
+    }
     fn state_info(&self) -> ProducerStateInfo {
         ProducerStateInfo::holding(
             2 * self
@@ -462,7 +472,7 @@ impl TileProducer for ConverseProducer {
         // row arriving later with a released value would put the group back into a region the
         // consumer has let go; it is released upstream on the pull that first holds it, since
         // the release reached `release_impl` before the row arrived.
-        let released = self.obsolete_guard();
+        let released = self.local_obsolete_guard();
         if !released.is_empty() {
             out.remove_guarded(released);
         }
@@ -486,13 +496,13 @@ impl TileProducer for ConverseProducer {
     /// where the output path it stands at is: the rows held now, and a row arriving later
     /// on a later release delivery, once a read identifies which group it joins.
     fn release_impl(&self, _obsolete_guard: TileGuard) {
-        let obsolete_guard = self.obsolete_guard().clone();
+        let obsolete_guard = self.local_obsolete_guard().clone();
         if obsolete_guard.is_universal() {
             self.held
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clear();
-            return self.input.release(self.input.tiling().universal_guard());
+            return self.release_input(self.input.tiling().universal_guard());
         }
         // A member `[𝑠…, value, key]` is the smallest region an input row stands at, so a guard
         // naming a strict part of one covers no held path: releasing it would forward nothing,
@@ -549,8 +559,7 @@ impl TileProducer for ConverseProducer {
                 .collect()
         };
         let held = self.input_rows(covered);
-        self.input
-            .release(TileGuard::flatten_or(vec![standing, held]));
+        self.release_input(TileGuard::flatten_or(vec![standing, held]));
     }
 }
 
@@ -674,7 +683,7 @@ impl TileProducer for MapDomainProducer {
         tile
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn local_obsolete_guard(&self) -> TileGuard {
         crate::interpreter::tiling::through_shared_levels(
             self.input.obsolete_guard(),
             self.level.index() + 1,
@@ -925,7 +934,7 @@ impl TileProducer for UncurryProducer {
         self.release_impl(guard);
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn local_obsolete_guard(&self) -> TileGuard {
         let at = self.level.index();
         crate::interpreter::tiling::through_standing_levels(
             self.input.obsolete_guard(),
@@ -1254,7 +1263,7 @@ impl TileProducer for FilterProducer {
         self.filtered(&projection)
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn local_obsolete_guard(&self) -> TileGuard {
         self.input.obsolete_guard()
     }
 
@@ -1581,7 +1590,7 @@ impl TileProducer for RestrictProducer {
         }
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn local_obsolete_guard(&self) -> TileGuard {
         crate::interpreter::tiling::through_shared_levels(
             self.predicate.obsolete_guard(),
             1,
@@ -2040,7 +2049,7 @@ impl TileProducer for ProductProducer {
         {
             *domain_predicate = domain_predicate.union(&rows_complete);
         }
-        tile.remove_guarded(self.obsolete_guard().clone());
+        tile.remove_guarded(self.local_obsolete_guard().clone());
         // The completeness intersected above is each side's, which a side states over the region
         // it was pulled at and the pairing restates over the product's keys, so it is cut to the
         // projection whether or not the sides were pulled at more.
@@ -3459,7 +3468,7 @@ mod tests {
         use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
         let (input, next) = ScriptedProducer::new(growing_rows(&[10, 10, 20], &[10]), two_rows().1);
         let mut converse = nested_converse();
-        converse.input = Box::new(input);
+        converse.input = Arc::new(input);
         (converse, next)
     }
 
@@ -5279,7 +5288,7 @@ mod uncurry_projection_tests {
             self.tile.restricted_after_release(
                 &projection_guard.projection(&self.name()),
                 self.tiling(),
-                self.obsolete_guard(),
+                self.local_obsolete_guard(),
             )
         }
 

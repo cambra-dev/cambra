@@ -447,11 +447,11 @@ impl BreakingProducer for ScriptBreaker {
 }
 
 impl Checkpointed for ScriptBreaker {
-    fn checkpoint(&self) -> Vec<u8> {
-        unreachable!("no durable run copies a test breaker")
+    fn reserve_checkpoint(&self, _: Reservation) -> Option<Reserved<'_>> {
+        unreachable!("scripted dispatch does not checkpoint")
     }
 
-    fn restore(&self, _state: &[u8]) {
+    fn restore(&self, _state: &[u8], _: &[TileGuard]) {
         unreachable!("no durable run restores a test breaker")
     }
 }
@@ -1526,11 +1526,11 @@ impl BreakingProducer for SharedHeld {
 }
 
 impl Checkpointed for SharedHeld {
-    fn checkpoint(&self) -> Vec<u8> {
-        unreachable!("no durable run copies a test breaker")
+    fn reserve_checkpoint(&self, _: Reservation) -> Option<Reserved<'_>> {
+        unreachable!("scripted dispatch does not checkpoint")
     }
 
-    fn restore(&self, _state: &[u8]) {
+    fn restore(&self, _state: &[u8], _: &[TileGuard]) {
         unreachable!("no durable run restores a test breaker")
     }
 }
