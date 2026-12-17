@@ -625,11 +625,11 @@ fn a_projection_reads_a_field_of_a_record_column() {
     );
 }
 
-/// A lone operation fuses: `x + 1`, `neg x` and `not x` are each one scalar program. A lone
-/// projection or constant computes nothing and has no program, nor does a wrap of the whole input
-/// row.
+/// Fusing one operation would replace one operator with one.
+/// `x + 1` holds a `zip`, which counts as two operations, so it fuses, where `neg x` and
+/// `not x` are one.
 #[test]
-fn a_lone_operation_fuses() {
+fn adding_a_constant_fuses_and_a_lone_unary_operation_does_not() {
     let add = binop(BinOpKind::Arithmetic(ArithmeticKind::Add));
     let fused = fuse(&[zip(vec![id(), constant(1)]), add], &int()).unwrap();
     assert_eq!(fused.consumed, 2);
@@ -639,27 +639,15 @@ fn a_lone_operation_fuses() {
             .eval(&Tile::Scalar(ColumnValue::ints(vec![1, 2]))),
         Tile::Scalar(ColumnValue::ints(vec![2, 3]))
     );
-    let fused = fuse(&[Expr::builtin(Builtin::Neg)], &int()).expect("one unary operation");
-    assert_eq!(
-        fused
-            .program
-            .eval(&Tile::Scalar(ColumnValue::ints(vec![1, -2]))),
-        Tile::Scalar(ColumnValue::ints(vec![-1, 2]))
-    );
+    assert!(fuse(&[Expr::builtin(Builtin::Neg)], &int()).is_none());
     let bools = Extent::Base(BaseType::Bool);
-    let fused = fuse(&[Expr::builtin(Builtin::NotFn)], &bools).expect("one unary operation");
-    assert_eq!(
-        fused
-            .program
-            .eval(&Tile::Scalar(ColumnValue::Bools(vec![true, false]))),
-        Tile::Scalar(ColumnValue::Bools(vec![false, true]))
-    );
-    assert!(fuse(&[constant(1)], &int()).is_none());
-    assert!(
-        fuse_options(&[wrap("some")], &int()).is_none(),
-        "a wrap of the whole input row stays the `VariantWrap` operator, which waits for each row \
-         to be stated complete"
-    );
+    assert!(fuse(&[Expr::builtin(Builtin::NotFn)], &bools).is_none());
+}
+
+#[test]
+fn a_lone_operation_is_left_to_its_own_conversion() {
+    assert!(fuse(&[Expr::builtin(Builtin::Neg)], &int()).is_none());
+    assert!(fuse(&[binop(BinOpKind::Arithmetic(ArithmeticKind::Add))], &int()).is_none());
 }
 
 /// Two operations fuse whether or not a `zip` joins them.
@@ -687,7 +675,8 @@ fn a_chain_of_unary_operations_fuses_without_a_zip() {
 }
 
 /// A primitive reads one slot per parameter, as `zip(id, "-", "+") ≫ replace ≫ len` does: the
-/// tuple's arms are its arguments in order, and its result feeds the next operation.
+/// tuple's arms are its arguments in order, and its result feeds the next operation. A lone
+/// primitive keeps its own conversion, as a lone unary operation does.
 #[test]
 fn a_primitive_reads_a_slot_per_parameter() {
     use crate::primitive::Primitive;
@@ -721,11 +710,7 @@ fn a_primitive_reads_a_slot_per_parameter() {
         fused.program.eval(&input),
         Tile::Scalar(ColumnValue::ints(vec![3, 0, 2]))
     );
-    let lone = fuse_prefix(&chain[2..], &string_extent, &extent_of).expect("one primitive");
-    assert_eq!(
-        lone.program.eval(&input),
-        Tile::Scalar(ColumnValue::ints(vec![3, 0, 2]))
-    );
+    assert!(fuse_prefix(&chain[2..], &string_extent, &extent_of).is_none());
 }
 
 /// A primitive answering an `Option` builds the result's union, block by block, as the unfused

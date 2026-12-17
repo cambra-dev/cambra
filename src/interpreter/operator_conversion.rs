@@ -2652,13 +2652,14 @@ fn convert_impl_inner(
                         .to_string(),
                 )
             })?;
-            // An element-wise predicate over a column fuses to one program the filter applies to
-            // the input's own values, so the input is read once.
+            // An element-wise predicate over a column fuses to one program that the filter applies
+            // to the input's own values, so the input is read once. A read of a `Bool` in each
+            // element is one such program.
             let steps = match &argument.node {
                 TypedExprNode::Compose(elems) => elems.as_slice(),
                 _ => std::slice::from_ref(&**argument),
             };
-            if let Some(fused) = fusable_prefix(steps, upstream.tiling(), ctx)
+            if let Some(fused) = fusable_predicate(steps, upstream.tiling(), ctx)
                 .filter(|fused| fused.consumed == steps.len())
             {
                 assert!(
@@ -2671,11 +2672,6 @@ fn convert_impl_inner(
                     fused.program,
                     masked,
                 )));
-            }
-            // A predicate that reads a `Bool` from the element computes nothing, so it has no
-            // program: the column is the mask.
-            if let Some(path) = bool_column_path(steps, upstream.tiling(), ctx) {
-                return Ok(Arc::new(Filter::over_column(upstream, path, masked)));
             }
             // `Memo` the shared upstream: `Filter` pulls it as both the value stream
             // and (through the predicate) the boolean stream, and the transaction
@@ -6198,52 +6194,34 @@ fn convert_chain(
 /// The pointwise prefix of `chain` that fuses into one
 /// [`ScalarProgram`](scalar_expr::ScalarProgram) map over `input`, when `input` holds a column of
 /// values at the level `ctx` converts at.
-///
-/// A bare product's fields are tiles and a value holding a level is not a column, so the
-/// function has nothing to read in either ([`selects_a_tile`]).
 fn fusable_prefix(
     chain: &[Expr],
     input: &Tiling,
     ctx: &OpConversionContext,
 ) -> Option<scalar_expr::Fused> {
-    let level = ctx.level();
-    if matches!(input, Tiling::Record(_)) || input.values_at(level).holds_a_level() {
-        return None;
-    }
-    scalar_expr::fuse_prefix(chain, &value_extent_at(input, level), &|ty| {
-        ctx.extent_of(ty).ok()
-    })
+    let column = column_extent(input, ctx)?;
+    scalar_expr::fuse_prefix(chain, &column, &|ty| ctx.extent_of(ty).ok())
 }
 
-/// The path to the `Bool` that `steps` read from each element of `input`'s column at the level
-/// `ctx` converts at, when every step is `id` or a projection. An empty path is the element
-/// itself. The keys are named as `scalar_expr`'s parser names a projection.
-fn bool_column_path(
-    steps: &[Expr],
+/// [`fusable_prefix`] for a filter's predicate ([`scalar_expr::fuse_predicate`]).
+fn fusable_predicate(
+    chain: &[Expr],
     input: &Tiling,
     ctx: &OpConversionContext,
-) -> Option<crate::interpreter::FieldPath> {
+) -> Option<scalar_expr::Fused> {
+    let column = column_extent(input, ctx)?;
+    scalar_expr::fuse_predicate(chain, &column, &|ty| ctx.extent_of(ty).ok())
+}
+
+/// The extent of the column of values `input` holds at the level `ctx` converts at, or `None`
+/// where `input` holds no such column. A bare product's fields are tiles and a value holding a
+/// level is not a column, so a program has nothing to read in either ([`selects_a_tile`]).
+fn column_extent(input: &Tiling, ctx: &OpConversionContext) -> Option<Extent> {
     let level = ctx.level();
     if matches!(input, Tiling::Record(_)) || input.values_at(level).holds_a_level() {
         return None;
     }
-    let mut extent = value_extent_at(input, level);
-    let mut path = Vec::new();
-    for step in steps {
-        match &step.node {
-            TypedExprNode::Builtin(Builtin::Id) => {}
-            TypedExprNode::Proj(key) => {
-                let name = match key {
-                    ProjKey::Index(i) => tuple_field(*i),
-                    ProjKey::Field(name) => name.runtime_key(),
-                };
-                extent = extent.record_fields()?.get(&name)?.clone();
-                path.push(name);
-            }
-            _ => return None,
-        }
-    }
-    matches!(extent, Extent::Base(BaseType::Bool)).then_some(path)
+    Some(value_extent_at(input, level))
 }
 
 /// `MapResult(input, Constant(def))`: `def`, typed `domain ⇒ codomain`, applied to each value of

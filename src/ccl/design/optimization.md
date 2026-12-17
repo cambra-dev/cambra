@@ -803,21 +803,21 @@ the wrap lowering puts around a function's result, `let __output = 𝑒 in __out
 a function call inlined into a chain fuses with it. An unfused `let` converts its definiens as a
 chain, of one element when it is not a composition, so a definiens fuses even where its body does
 not. A variable the prefix does not bind is read from an operator outside the program, so the prefix
-ends before it. A prefix of one operation fuses, so `neg x`, `not x`, a lone primitive, and a `zip`
-such as `(x, x)` or the one-field `(a=x)` are each one program. A prefix that ends at a read of the
-input or at a constant has no program, since it computes nothing. A ``variant_wrap`` of the whole
-input row has no program either: the `VariantWrap` operator keeps only the rows whose paths its
-input states complete, and a program wraps every row present. A ``variant_wrap`` of the whole input
-row has no program either: the `VariantWrap` operator wraps a row's value once all of it has
-arrived, and a program would wrap a row whose record fields have only partly arrived. A comparison
-of two records, `==` or `!=`, is read as one comparison per field both records carry, joined by
-`and` or `or`. Each record is read from the input, a constant, or built by a `zip` in the prefix.
-Two variants built in the prefix or held as constants compare their payloads when their tags agree,
-so the program builds no union. Two variants of different tags differ at every row, and two `unit`
-values are equal at every row, so those comparisons are decided while parsing. A decided field that
-cannot change the join is left out, and one that can decides the whole comparison. A comparison
-decided as a whole, a record against a non-record, a union read from the input, and an ordering of
-records or of variants have no program, and the prefix ends before them.
+ends before it. A prefix is taken only when it holds at least two operations: `id`, a composition, a
+`let` and a variable count as none, a `zip` as two, and every other element as one. A `zip` alone
+meets the count, so `(x, x)` and the one-field `(a=x)` fuse. A lone unary operation keeps its own
+conversion, since it is one operator either way. A filter's predicate has no minimum
+(`scalar_expr::fuse_predicate`). The `Filter` evaluates a fused predicate over its input's values,
+so fusing even one operation removes the `Memo`, the `FanOut` and the predicate's second stream. A
+read of a `Bool` in each element is the program of that one read. A comparison of two records, `==`
+or `!=`, is read as one comparison per field both records carry, joined by `and` or `or`. Each
+record is read from the input, a constant, or built by a `zip` in the prefix. Two variants built in
+the prefix or held as constants compare their payloads when their tags agree, so the program builds
+no union. Two variants of different tags differ at every row, and two `unit` values are equal at
+every row, so those comparisons are decided while parsing. A decided field that cannot change the
+join is left out, and one that can decides the whole comparison. A comparison decided as a whole, a
+record against a non-record, a union read from the input, and an ordering of records or of variants
+have no program, and the prefix ends before them.
 
 A ``variant_wrap(`𝑐)`` or a variant constant yields a union column with the one arm `𝑐`, which
 holds every row. An absent arm reads as an empty one, so the program builds no other arm. A union

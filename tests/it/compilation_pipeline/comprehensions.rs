@@ -2171,6 +2171,10 @@ fn a_strength_pairs_the_fields_its_body_reads(
     r"[[r.n for r in g if r.ok] for g in groupby([(n=x, ok=x > 2) for x in source1()], \r -> r.n // 2)]",
     16
 )]
+#[case::per_group_nested_bool_field(
+    r"[[r.n for r in g if r.f.ok] for g in groupby([(n=x, f=(ok=x > 2)) for x in source1()], \r -> r.n // 2)]",
+    16
+)]
 #[case::per_group_aggregate(
     r"[[sum([x + y for x in g if x > 2]) for g in groupby([1,2,3,4,5,6], \x -> x // 2)] for y in [10, 20]]",
     43
@@ -2210,6 +2214,14 @@ fn an_element_wise_filter_predicate_runs_inside_the_filter(
         out = test_sink()
         rows = [(n=1, ok=True), (n=2, ok=False), (n=3, ok=True), (n=4, ok=True)]
         out << [[r.n for r in g if r.ok] for g in groupby(rows, \r -> r.n // 2)]
+    "},
+    "[(): [[1], [2: 3], [3: 4]]]"
+)]
+#[case::nested_bool_field(
+    indoc! {r"
+        out = test_sink()
+        rows = [(n=1, f=(ok=True)), (n=2, f=(ok=False)), (n=3, f=(ok=True)), (n=4, f=(ok=True))]
+        out << [[r.n for r in g if r.f.ok] for g in groupby(rows, \r -> r.n // 2)]
     "},
     "[(): [[1], [2: 3], [3: 4]]]"
 )]

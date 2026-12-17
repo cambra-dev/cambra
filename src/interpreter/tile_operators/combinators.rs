@@ -13,8 +13,8 @@ use crate::interpreter::tiling::KeysFollow;
 use super::*;
 use crate::interpreter::operator_graph::value;
 use crate::interpreter::{
-    ColumnValue, Consumer, Extent, FieldPath, Projection, SubscribeContext, Value, live_keys,
-    shared_consumer, tuple_field,
+    ColumnValue, Consumer, Extent, Projection, SubscribeContext, Value, live_keys, shared_consumer,
+    tuple_field,
 };
 
 /// Inverts a function operator, producing a lookup-function from codomain to domain.
@@ -1131,9 +1131,6 @@ enum FilterPredicate<S> {
     Stream(S),
     /// A program over the column of the input's values beneath the masked level.
     Program(ScalarProgram),
-    /// A `Bool` in the column of the input's values beneath the masked level, at `path` through
-    /// its records. An empty path is the column itself.
-    Column(FieldPath),
 }
 
 impl<S> FilterPredicate<S> {
@@ -1145,7 +1142,6 @@ impl<S> FilterPredicate<S> {
                 unreachable!("a stream predicate is subscribed, not copied")
             }
             FilterPredicate::Program(program) => FilterPredicate::Program(program.clone()),
-            FilterPredicate::Column(path) => FilterPredicate::Column(path.clone()),
         }
     }
 
@@ -1173,7 +1169,6 @@ impl<S> FilterPredicate<S> {
                 Self::Program(program) => {
                     TileRows::select_readable_paths(codomain, program.input_paths(), &mut ready)
                 }
-                Self::Column(path) => TileRows::select_readable_paths(codomain, [path], &mut ready),
                 Self::Stream(_) => unreachable!("a stream predicate answers on its own"),
             }
             if ready.contains(&false) {
@@ -1192,19 +1187,10 @@ impl<S> FilterPredicate<S> {
     fn mask(&self, column: &Tile) -> Vec<bool> {
         match self {
             FilterPredicate::Stream(_) => unreachable!("a stream predicate answers on its own"),
-            // The program's answers are a fresh column, so the mask moves out of it.
             FilterPredicate::Program(program) => match program.eval(column) {
                 Tile::Scalar(ColumnValue::Bools(answers)) => answers,
                 other => panic!("a filter's program answers booleans: {other:?}"),
             },
-            // The answers borrow the input's column, so the mask copies them.
-            FilterPredicate::Column(path) => {
-                let answers = crate::interpreter::scalar_expr::field(column, path);
-                answers
-                    .as_bools()
-                    .unwrap_or_else(|| panic!("a filter's column holds booleans: {answers:?}"))
-                    .to_vec()
-            }
         }
     }
 }
@@ -1258,22 +1244,6 @@ impl Filter {
         program: ScalarProgram,
         level: CurryLevel,
     ) -> Self {
-        Self::reading_values(input, FilterPredicate::Program(program), level)
-    }
-
-    /// Retain the keys of `input` at `level` whose value holds `true` at `path`: the value
-    /// itself where `path` is empty, and a field of its records otherwise.
-    ///
-    /// Panics unless `input` holds a collection at `level` whose values are a column.
-    pub fn over_column(input: Arc<dyn TileOperator>, path: FieldPath, level: CurryLevel) -> Self {
-        Self::reading_values(input, FilterPredicate::Column(path), level)
-    }
-
-    fn reading_values(
-        input: Arc<dyn TileOperator>,
-        predicate: FilterPredicate<Arc<dyn TileOperator>>,
-        level: CurryLevel,
-    ) -> Self {
         let tiling = input.tiling().clone();
         assert!(
             level.index() < tiling.levels()
@@ -1286,7 +1256,7 @@ impl Filter {
         Self {
             base: OperatorBase::new(tiling),
             input,
-            predicate,
+            predicate: FilterPredicate::Program(program),
             level,
         }
     }
@@ -1463,7 +1433,7 @@ impl TileProducer for FilterProducer {
                 self.input.release(guard);
                 return;
             }
-            FilterPredicate::Program(_) | FilterPredicate::Column(_) => {
+            FilterPredicate::Program(_) => {
                 // A later pull still reads the predicate's operands in every row the consumer
                 // has not released whole, so the input releases only rows released whole. A
                 // release that names whole rows passes through; after a release of part of a
@@ -4698,12 +4668,26 @@ mod filter_projection_tests {
             ))
         };
         let key = CurryLevel::new(1).wrap_guard(TileGuard::Function(FunctionGuard::Domain(row)));
+        let row_extent = Extent::Record(
+            [
+                ("ok".into(), Extent::Base(BaseType::Bool)),
+                ("n".into(), Extent::Base(BaseType::Int)),
+            ]
+            .into(),
+        );
+        let reads_ok = crate::interpreter::scalar_expr::fuse_predicate(
+            &[crate::ccl::Expr::proj_field("ok")],
+            &row_extent,
+            &|_| None,
+        )
+        .expect("a read of a `Bool` is a predicate program")
+        .program;
         let filter_over_spy = || {
             let (input, _, released) = ProjectionSpy::new(tiling.empty_tile(), tiling.clone());
             let filter = FilterProducer {
                 base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
                 input: Box::new(input),
-                predicate: FilterPredicate::Column(vec!["ok".into()]),
+                predicate: FilterPredicate::Program(reads_ok.clone()),
                 level: CurryLevel::new(1),
             };
             (filter, released)
@@ -4726,10 +4710,70 @@ mod filter_projection_tests {
         assert_eq!(*released.read().unwrap(), [key]);
     }
 
+    /// A predicate that reads a `Bool` two fields deep is the program of that read, and a deleted
+    /// row whose operand has no cell is not read: of keys 0, 1 and 2, key 1 is deleted with no
+    /// `f.ok` cell, key 0 holds `true` and key 2 `false`, so only key 0 is kept.
+    #[test]
+    fn a_fused_filter_reads_a_nested_field_and_skips_a_deleted_row() {
+        use crate::ccl::Expr;
+        use crate::interpreter::scalar_expr::fuse_predicate;
+        use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
+
+        let inner = Extent::Record([("ok".into(), Extent::Base(BaseType::Bool))].into());
+        let extent = Extent::Record(
+            [
+                ("f".into(), inner),
+                ("n".into(), Extent::Base(BaseType::Int)),
+            ]
+            .into(),
+        );
+        let tiling = Tiling::data_function(Extent::uint_range(3), Tiling::cells(extent.clone()));
+        let reads_f_ok = fuse_predicate(
+            &[Expr::proj_field("f"), Expr::proj_field("ok")],
+            &extent,
+            &|_| None,
+        )
+        .expect("a read of a nested `Bool` is a predicate program")
+        .program;
+        let rows = Tile::Record {
+            fields: [
+                (
+                    "f".into(),
+                    Tile::Record {
+                        fields: [(
+                            "ok".into(),
+                            Tile::Scalar(ColumnValue::Bools(vec![true, false])),
+                        )]
+                        .into(),
+                        absent: [("ok".into(), [1].into_iter().collect())].into(),
+                    },
+                ),
+                ("n".into(), Tile::from_ints(vec![10, 20, 30])),
+            ]
+            .into(),
+            absent: Default::default(),
+        };
+        let input = Tile::data_function(
+            Tile::from_uints(vec![0, 1, 2]),
+            Box::new(rows),
+            Predicate::True,
+            [1].into_iter().collect(),
+        );
+        let (input, _) = ScriptedProducer::new(input, tiling.clone());
+        let mut filter = FilterProducer {
+            base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
+            input: Box::new(input),
+            predicate: FilterPredicate::Program(reads_f_ok),
+            level: CurryLevel::OUTERMOST,
+        };
+        let answer = filter.read_in_pipeline(tiling.universal_guard());
+        assert_eq!(answer.row_paths_at(1), [vec![Value::UInt(0)]], "{answer:?}");
+    }
+
     #[test]
     fn fused_filters_wait_for_their_operands_at_each_key() {
         use crate::ccl::{Builtin, Expr};
-        use crate::interpreter::scalar_expr::fuse_prefix;
+        use crate::interpreter::scalar_expr::{fuse_predicate, fuse_prefix};
         use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
 
         let extent = Extent::Record(
@@ -4747,8 +4791,11 @@ mod filter_projection_tests {
         )
         .unwrap()
         .program;
+        let reads_ok = fuse_predicate(&[Expr::proj_field("ok")], &extent, &|_| None)
+            .expect("a read of a `Bool` is a predicate program")
+            .program;
         for (predicate, pass) in [
-            (FilterPredicate::Column(vec!["ok".into()]), true),
+            (FilterPredicate::Program(reads_ok), true),
             (FilterPredicate::Program(program), false),
         ] {
             let input_at = |arrived| {

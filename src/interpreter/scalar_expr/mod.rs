@@ -10,13 +10,12 @@
 use crate::interpreter::Tile;
 mod case;
 mod eval;
-pub(crate) use eval::field;
 mod parse;
 mod split;
 #[cfg(test)]
 mod tests;
 
-pub use parse::fuse_prefix;
+pub use parse::{fuse_predicate, fuse_prefix};
 
 use smol_str::SmolStr;
 
