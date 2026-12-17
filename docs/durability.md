@@ -1614,3 +1614,28 @@ them would require stable constructor and field identities, rules for
 payload changes and a way to preserve ordering in collection keys. A
 migration would also need to translate predicates, intervals, completion
 and release guards, then rebuild or translate derived operator state.
+
+### Transaction validation while a checkpoint commits
+
+A bound transaction group has an ordinary input on its store pipeline for
+checkpoint progress. Each writer can have one proposal outstanding. The
+store validates proposals serially against its latest internal state. A
+worker queues the group checkpoint and returns to work without waiting for
+storage. A busy group releases every reservation before copying and schedules
+a delayed input. Other groups can keep validating.
+
+The store keeps its unpublished snapshots in submission order. A checkpoint
+covers the store tile, each writer's outcome and closure, and the complete
+source positions shared by that writer's reply taps. The subscription
+counts covered checkpoints and queues a delivery. The store then publishes
+the newest covered snapshot. A rejection takes no commit tick, so its own
+checkpoint and a newer visible snapshot are both required before retry.
+Updates that only establish absence or closure can also require a checkpoint.
+
+The store limits its shared snapshot queue to the number of writers, with a
+minimum of one slot for initialization. Further progress coalesces until a slot
+opens. The input closes after the terminal snapshot is published. A storage
+failure ends the run and rejects reuse of that graph. A fresh graph can
+restore the last complete group. This layer assumes the caller has already
+identified disjoint transaction groups. Source admission, durable sink
+delivery and release gating are separate steps of the durable run.
