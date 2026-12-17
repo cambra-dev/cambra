@@ -4415,13 +4415,23 @@ fn build_commit_store(
             driver.finished = Some((finished, fan.output()));
             fan
         });
-        // A driver window row is reclaimed when the writer and body slots both release it.
-        // The writer holds its slot until the store validates the proposal.
-        let driver_fan = Arc::new(FanOut::new(Arc::new(driver)));
-        if let Some(fan) = finished_fan {
-            set_finished(fan.published_by(&driver_fan, false).slot());
-        }
-        let body_op = convert_at(&w.body, Some(driver_fan.slot()), CurryLevel::new(1), ctx)?;
+        // A map entry still validates against the binding at the original tick.
+        let needs_base = w.body.ty.codomain().is_some_and(|ty| {
+            ty.product_field(&ProjKey::Field(F_ENTRY_ACCESSES))
+                .is_some()
+        });
+        let mut captured = None;
+        let input: Arc<dyn TileOperator> = if needs_base || finished_fan.is_some() {
+            let driver_fan = Arc::new(FanOut::new(Arc::new(driver)));
+            if let Some(fan) = finished_fan {
+                set_finished(fan.published_by(&driver_fan, false).slot());
+            }
+            captured = needs_base.then(|| driver_fan.slot());
+            driver_fan.slot()
+        } else {
+            Arc::new(driver)
+        };
+        let body_op = convert_at(&w.body, Some(input), CurryLevel::new(1), ctx)?;
         // A tap travels in the proposal. Once accepted the store owns its replies.
         let mut tap_fields: Vec<Label> = Vec::with_capacity(taps.len());
         for (field, tap_ty) in taps {
@@ -4456,7 +4466,7 @@ fn build_commit_store(
         }
         let proposals = CommitWriter::new(
             body_op,
-            driver_fan.slot(),
+            captured,
             write_keys,
             tap_fields.iter().map(Label::runtime_key).collect(),
             key_extent.clone(),
