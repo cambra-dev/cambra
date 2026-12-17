@@ -498,6 +498,8 @@ pub struct Dispatcher {
     #[cfg(test)]
     recording: bool,
     #[cfg(test)]
+    pub(crate) after_morsel: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
     store_consume_probe: Option<StoreConsumeProbe>,
     #[cfg(test)]
     transition_hooks: [OnceLock<Mutex<Option<TransitionHook>>>; 2],
@@ -613,6 +615,8 @@ impl Dispatcher {
             events: Mutex::new(Vec::new()),
             #[cfg(test)]
             recording: true,
+            #[cfg(test)]
+            after_morsel: None,
             #[cfg(test)]
             store_consume_probe: None,
             #[cfg(test)]
@@ -1605,6 +1609,10 @@ impl Pushes<'_> {
     /// so all pending output must land and a previous release decision must expire first.
     fn acknowledge(self, morsel: Morsel) {
         let dispatcher = self.dispatcher;
+        #[cfg(test)]
+        if let Some(probe) = &dispatcher.after_morsel {
+            probe();
+        }
         assert_eq!(self.pipeline, morsel.pipeline.0);
         if !self.pending.is_empty() {
             dispatcher.land(self);
