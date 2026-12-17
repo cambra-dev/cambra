@@ -4256,6 +4256,24 @@ fn readers_over_a_live_pipeline_wait_for_inputs(#[values(1, usize::MAX)] rows: u
     );
 }
 
+#[rstest_log::rstest]
+fn a_fresh_inner_filter_reads_each_delivery_of_a_shared_source(
+    #[values(1, usize::MAX)] rows: usize,
+) {
+    let source = indoc! {"
+        out = test_sink()
+        ys = source1()
+        out << [sum([(x, y).1 for y in ys if y > 2]) for x in ys]
+    "};
+    for ((delivery, batches), (count, sum)) in
+        deliveries().into_iter().zip([(5, 12), (10, 52), (5, 12)])
+    {
+        let (value, _) = dispatched_live(source, rows, batches);
+        let expected: Vec<_> = (0..count).map(|key| (key, sum)).collect();
+        assert_eq!(keyed_ints(&value), expected, "{delivery}");
+    }
+}
+
 /// The sums of `a_sum_over_rows_carrying_a_constant` over a live list. The sum's pipeline holds
 /// each row until the constant is decided and reads it once at its outermost key, above the level
 /// the constant applies at, where `MapResultToConst` panics on a pull at or beneath that level, so

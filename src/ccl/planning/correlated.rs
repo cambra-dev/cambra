@@ -59,10 +59,6 @@ pub(super) fn emit_correlated_filters(
     expr: &mut Expr,
     ctx: &mut PlanningCtx,
 ) -> Result<(), String> {
-    // Loop recognition can introduce a curry after lambda elimination simplified the body.
-    // Where the inner collection already carries the full filter, folding the curry here
-    // avoids applying the same predicate again to each enclosing pair.
-    crate::ccl::simplify::try_constant_collection(expr);
     let node_id = expr.node_id();
     if let TypedExprNode::Apply { argument, function } = &mut expr.node
         && is_builtin(function, Builtin::Curry)

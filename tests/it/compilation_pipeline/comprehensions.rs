@@ -22,6 +22,17 @@ fn projecting_away_the_outer_value_exposes_a_constant_inner_list() {
 }
 
 #[test]
+fn an_independent_filter_preserves_the_existing_inner_domain() {
+    let code = indoc! {"
+        ys = [v for v in [1, 2, 3] if v > 1]
+        sum([sum([(x, y).1 for y in ys if y < 3]) for x in [1, 2]])
+    "};
+    check_scalar(code, Value::int(4));
+    let kinds = operator_kinds_over_source1(code);
+    assert!(!kinds.contains(&"Product"), "{kinds:?}");
+}
+
+#[test]
 fn projecting_away_the_outer_value_preserves_the_inner_filter() {
     check_scalar(
         "sum([sum([(x, y).1 for y in [1, 2, 3] if x > 4]) for x in [4, 5]])",

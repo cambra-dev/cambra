@@ -39,7 +39,7 @@
 //! | Literal tuple projection | `(e₀, …, eₙ).i` | `eᵢ` | ✗ (drops siblings) |
 //! | CCC universal | `⟨.1, .0 ≫ curry(f)⟩ ≫ apply` | `f` | ✗ (drops structure) |
 //! | Exponential beta | `⟨g, curry(h)⟩ ≫ apply` | `⟨id, g⟩ ≫ h` | ✗ (restructures) |
-//! | Constant collection | `curry(.1 ≫ L)`, collection `L` with unchanged domain | `const(L)` | ✗ (drops structure) |
+//! | Constant collection | `curry(.1 ≫ L)`, independent inner domain `D` | `const(L restricted to D)` | ✗ (drops structure) |
 //! | Exponential eta | `curry(⟨.1, .0 ≫ f⟩ ≫ apply ≫ g)`, `f` a chain | `f ≫ map(g)` | ✗ (drops structure) |
 //! | Const-apply | `⟨f, const(g)⟩ ≫ apply` | `f ≫ g` | ✗ (drops `const` wrap) |
 //! | Apply-compose | `⟨x, ⟨F, G⟩ ≫ compose⟩ ≫ apply` | `⟨⟨x, F⟩ ≫ apply, G⟩ ≫ apply` | ✗ (restructures) |
@@ -292,7 +292,11 @@ fn apply_simplification_rules(expr: &mut Expr, contains_iteration: bool) -> bool
         changed |= ruled("simplify.uncurry_curried", expr, try_uncurry_curried);
         changed |= ruled("simplify.ccc_universal", expr, try_ccc_universal);
         changed |= ruled("simplify.exponential_beta", expr, try_exponential_beta);
-        changed |= try_constant_collection(expr);
+        changed |= ruled(
+            "simplify.constant_collection",
+            expr,
+            try_constant_collection,
+        );
         changed |= ruled("simplify.exponential_eta", expr, try_exponential_eta);
         changed |= ruled("simplify.const_apply", expr, try_const_apply);
         changed |= ruled("simplify.apply_compose", expr, try_apply_compose);
@@ -1932,28 +1936,91 @@ fn try_zip_distribute_compose(expr: &mut Expr) -> bool {
     )
 }
 
-/// `curry(.1 ≫ L)` returns the same collection `L` for every enclosing value.
-/// Only the inner key reaches `L` through `.1`. A filter can still narrow the key
-/// domain, so the result type must match `L` including its domain.
-pub(super) fn try_constant_collection(expr: &mut Expr) -> bool {
-    let Some((projection, collection)) = as_curry(expr).and_then(as_compose) else {
+/// A pair filter may disappear only when it tests the inner key alone and the
+/// resulting collection already enforces that predicate. A scalar step can
+/// otherwise change the key or drop rows without a trace in the result type.
+fn is_inner_domain_filter(filter: &Expr, domain: &Type) -> bool {
+    let TypedExprNode::Apply { argument, function } = &filter.node else {
+        return false;
+    };
+    let TypedExprNode::Compose(steps) = &argument.node else {
+        return false;
+    };
+    let [projection, tail @ ..] = steps.as_slice() else {
+        return false;
+    };
+    is_builtin(function, Builtin::FilterValues)
+        && is_proj_idx(projection, 1)
+        && domain.refinements().iter().any(|r| {
+            if r.is_collection_membership() {
+                return false;
+            }
+            let predicate = crate::ccl::planning::fn_of_bare_predicate(
+                domain.peel_refinements(),
+                &r.predicate,
+                &[],
+            );
+            match &predicate.node {
+                TypedExprNode::Compose(parts) => parts.as_slice() == tail,
+                _ => std::slice::from_ref(&predicate) == tail,
+            }
+        })
+}
+
+/// `curry(.1 ≫ L)` shares one collection across the enclosing rows. A new
+/// independent filter narrows the shared collection through the same cast as
+/// a filtered comprehension. Planning may already have emitted the filter on
+/// the pair, in which case the domain must account for each emitted filter.
+fn try_constant_collection(expr: &mut Expr) -> bool {
+    let Some(TypedExprNode::Compose(steps)) = as_curry(expr).map(|g| &g.node) else {
+        return false;
+    };
+    let [filters @ .., projection, collection] = steps.as_slice() else {
         return false;
     };
     if !is_proj_idx(projection, 1)
         || !matches!(collection.ty.fun_kind(), Some(FunKind::Data(None)))
-        || expr.ty.codomain().as_ref() != Some(&collection.ty)
+        || crate::ccl::subst::is_dependent(crate::ccl::generalize::opened(&expr.ty))
     {
         return false;
     }
-    let _g = crate::ccl::provenance::enter(
-        expr.node_id(),
-        "simplify.constant_collection",
-        crate::ccl::provenance::Nature::Machinery,
-    );
+    let Some(result) = expr.ty.codomain() else {
+        return false;
+    };
+    let Some(domain) = result.domain() else {
+        return false;
+    };
+    let narrow = result != collection.ty;
+    if narrow {
+        let Some(from) = collection.ty.domain() else {
+            return false;
+        };
+        if !matches!(result.fun_kind(), Some(FunKind::Data(None)))
+            || collection.ty.codomain() != result.codomain()
+            || from.peel_refinements() != domain.peel_refinements()
+            || from.refinements().len() >= domain.refinements().len()
+            || !from
+                .refinements()
+                .iter()
+                .all(|r| domain.refinements().contains(r))
+            || domain
+                .refinements()
+                .iter()
+                .any(|r| r.is_collection_membership())
+        {
+            return false;
+        }
+    }
+    if !filters.iter().all(|f| is_inner_domain_filter(f, &domain)) {
+        return false;
+    }
     let ty = expr.ty.clone();
-    let collection = into_compose(into_argument(take(expr)))
+    let mut collection = into_compose(into_argument(take(expr)))
         .pop()
         .expect("the matched composition ends in a collection");
+    if narrow {
+        collection = crate::ccl::ccl_utils::make_cast(collection, result.clone()).with_ty(result);
+    }
     *expr = apply_primitive(collection, Builtin::Const, ty);
     true
 }
