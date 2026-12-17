@@ -3,18 +3,19 @@
 //! records and commits them through background threads to a
 //! [`CheckpointStorage`](committer::CheckpointStorage), so no writer waits for storage. A
 //! [`ReleaseGate`](gate::ReleaseGate) holds a data holder's releases until the records they rest on
-//! are durable. No run uses either yet.
+//! are durable. Bound transaction groups use the committer for publication.
 
 #![expect(
     dead_code,
-    reason = "no run writes checkpoints or gates a release yet, and the tests leave parts of both \
+    reason = "the public durable run is still being assembled, and tests leave some helpers \
               unused"
 )]
 
-mod committer;
+pub(crate) mod committer;
 mod gate;
-mod records;
-mod redb_storage;
+pub(crate) mod records;
+pub(crate) mod redb_storage;
+pub(crate) mod session;
 
 pub(crate) use gate::ReleaseGate;
 
@@ -32,4 +33,17 @@ pub(crate) fn protect_versions(roots: &[crate::interpreter::sinks::ProducerSlot]
             version.serve();
         }
     }
+}
+
+/// Bind the transaction groups after graph validation, before placing subscriptions.
+/// The durable run owns the committer. Each group consumes a consecutive range of
+/// breaker IDs and the store follows its members.
+pub(crate) fn bind_transactions(
+    committer: std::sync::Arc<committer::CheckpointCommitter>,
+    groups: &[(
+        crate::interpreter::tile_operators::StoreCell,
+        Vec<crate::interpreter::dispatcher::BreakerHandle>,
+    )],
+) {
+    crate::interpreter::commit_operator::ahead::install(committer, groups);
 }
