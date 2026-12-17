@@ -1578,6 +1578,180 @@ fn filtered_driver_releases_without_a_reply_or_later_commit(
     }
 }
 
+#[rstest_log::rstest]
+fn durable_stdin_reopens_before_publication_and_after_release(#[values(1, 4)] workers: usize) {
+    use crate::interpreter::{
+        SinkReadError,
+        dispatcher::Ended,
+        durability::redb_storage::TempFile,
+        stdio::{StdinDataSource, StdinMessage},
+    };
+    let path = TempFile::new();
+    let text = indoc! {"
+        import std::io::stdin
+        out = test_sink()
+        total = test_sink()
+        total << sum([1 for line in stdin::lines()])
+        for line in stdin::lines():
+            out << (1 if line == \"a\" else 2)
+    "};
+    for phase in 0..4 {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut ctx = GlobalContext::default();
+        ctx.register_source(Arc::new(std::sync::RwLock::new(StdinDataSource::reading(
+            rx,
+        ))));
+        let sink = ctx.register_test_sink("out");
+        let total = ctx.register_test_sink("total");
+        let p = compile_program(&mut ctx, &LoadedProgram::test(text)).unwrap();
+        let mut targets = Targets::default();
+        targets.add_sinks(&p);
+        let mut run = targets.checkpointed(&path.0, 1159).unwrap();
+        if phase != 1 {
+            tx.send(StdinMessage::Line(
+                if phase == 0 { "a" } else { "b" }.into(),
+            ))
+            .unwrap();
+        }
+        if phase == 2 {
+            tx.send(StdinMessage::Eof).unwrap();
+        }
+        let mut end = run.run(1, workers, &mut PauseAtOnce).unwrap();
+        if phase == 2 {
+            assert!(
+                matches!(end, Ended::Paused(_)),
+                "new input and EOF must wait for durable admission"
+            );
+            end = run.run(1, workers, &mut PauseAtOnce).unwrap();
+        }
+        assert_eq!(
+            matches!(end, Ended::Done(_)),
+            phase >= 2,
+            "only committed EOF closes the stream at phase {phase}"
+        );
+        if phase == 2 {
+            assert_eq!(
+                total.value().unwrap().as_function()[0].output,
+                Value::int(2),
+                "the terminal reader counts each input once across two restarts"
+            );
+        }
+        match phase {
+            0 | 3 => assert_eq!(
+                sink.written_so_far(),
+                Err(SinkReadError::NothingWritten),
+                "queued and post-EOF input stay invisible"
+            ),
+            1 => assert_eq!(
+                keyed_ints(&sink.written_so_far().unwrap()),
+                vec![(0, 1)],
+                "offline recovery publishes the retained row"
+            ),
+            _ => assert_eq!(
+                keyed_ints(&sink.written_so_far().unwrap()),
+                vec![(1, 2)],
+                "a reclaimed prefix preserves the next source key"
+            ),
+        }
+    }
+}
+
+/// Construct the redb cut after a sink saved an out-of-order release.
+/// Reopen with just the sink record as evidence for the deleted row.
+#[rstest_log::rstest]
+fn durable_stdin_sparse_guard_replay(
+    #[values(1, 4)] workers: usize,
+    #[values(false, true)] missing_guard: bool,
+) {
+    use crate::interpreter::{
+        durability::{
+            committer::CheckpointStorage,
+            records::{Batch, CheckpointKey, Partition},
+            redb_storage::{RedbStorage, TempFile},
+        },
+        stdio::{StdinDataSource, StdinMessage},
+    };
+    let path = TempFile::new();
+    for phase in 0..2 {
+        if phase == 1 {
+            let storage = RedbStorage::create(&path.0).unwrap();
+            let saved = storage.open(1159).unwrap();
+            let key = CheckpointKey::Input(0, 1u64.to_be_bytes());
+            assert!(
+                saved.contains_key(&key),
+                "the admission persisted the middle row before publication"
+            );
+            let released = if missing_guard { 0 } else { 1 };
+            let guard = TileGuard::Function(crate::interpreter::FunctionGuard::Domain(
+                Predicate::point(Value::UInt(released)),
+            ));
+            let changes = vec![
+                (key, None),
+                (
+                    CheckpointKey::Sink(0),
+                    Some(checkpoint::encode("sink", &(guard, false))),
+                ),
+            ];
+            storage
+                .commit(Partition::Data(0), vec![Batch::of(changes)])
+                .unwrap();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut ctx = GlobalContext::default();
+        ctx.register_source(Arc::new(std::sync::RwLock::new(StdinDataSource::reading(
+            rx,
+        ))));
+        let sink = ctx.register_test_sink("out");
+        let p = compile_program(
+            &mut ctx,
+            &LoadedProgram::test(indoc! {"
+                import std::io::stdin
+                out = test_sink()
+                for line in stdin::lines():
+                    out << (1 if line == \"a\" else 2)
+            "}),
+        )
+        .unwrap();
+        let mut targets = Targets::default();
+        targets.add_sinks(&p);
+        let mut run = targets.checkpointed(&path.0, 1159).unwrap();
+        if phase == 0 {
+            for s in ["a", "b", "c"] {
+                tx.send(StdinMessage::Line(s.into())).unwrap();
+            }
+        }
+        let result = run.run(1, workers, &mut PauseAtOnce);
+        if phase == 1 && missing_guard {
+            let err = result
+                .err()
+                .expect("a missing row requires a persisted release");
+            assert!(
+                format!("{err:?}").contains("missing source row 1"),
+                "{err:?}"
+            );
+        } else {
+            result.unwrap();
+            if phase == 1 {
+                assert_eq!(
+                    keyed_ints(&sink.written_so_far().unwrap()),
+                    vec![(0, 1), (2, 2)],
+                    "guard replay preserves the exact outstanding keys without another input"
+                );
+            }
+        }
+    }
+    if missing_guard {
+        let storage = RedbStorage::create(&path.0).unwrap();
+        assert!(
+            storage
+                .open(1159)
+                .unwrap()
+                .contains_key(&CheckpointKey::Input(0, 0u64.to_be_bytes())),
+            "a refused recovery must not delete even a row covered by the replayed guard"
+        );
+    }
+}
+
 // The original two_writers_replying_on_one_store case has ten replies.
 // Check keys and balances directly, independent of rendering and delivery order.
 #[rstest_log::rstest]

@@ -397,6 +397,12 @@ pub fn project_leaves(mut values: Tile, paths: &[FieldPath]) -> Tile {
 }
 
 pub trait DataSourceDomainExtentImpl: Send + Sync {
+    /// A replayable source reproduces its positions itself. A stream whose next
+    /// arrival needs a fresh position returns its admission buffer here.
+    fn admission(&mut self) -> Option<crate::interpreter::SourceAdmission<'_>> {
+        None
+    }
+
     fn get_id(&self) -> &str;
     fn check_for_new_data(&mut self) -> bool;
     /// Returns the current yield predicate: the region of domain values
@@ -547,20 +553,9 @@ pub trait DataSourceDomainExtentImpl: Send + Sync {
         self.producer_retirement(producer)
     }
 
-    /// The half-open range of indices this source still holds, or `None` for a
-    /// source that retains nothing addressable.
-    ///
-    /// A range because every source with a window keeps a contiguous run of
-    /// indices: it appends at the end and drops only a released prefix. A
-    /// reader can therefore fetch the part it wants with `get` and leave the
-    /// rest.
-    ///
-    /// `&self`, so reading it moves no data and releases nothing — unlike
-    /// [`TileProducer::get`](crate::interpreter::tile_operators::TileProducer::get),
-    /// which is a consumer taking delivery. `None` and `Some(empty)` are
-    /// different answers: the first says this kind of source has no window, the
-    /// second that its window is currently empty.
-    fn retained_window(&self) -> Option<std::ops::Range<u64>> {
+    /// Number of retained rows and up to the last limit retained keys,
+    /// in ascending order. Sampling must skip reclaimed positions.
+    fn retained_sample(&self, _limit: usize) -> Option<(usize, Vec<u64>)> {
         None
     }
 }
