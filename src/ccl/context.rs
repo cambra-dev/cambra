@@ -3858,6 +3858,18 @@ pub fn compile_replacement(
     compile_version(ctx, program, Some(previous), bound_elsewhere)
 }
 
+/// Compare executable trees during reload and diff. A reload must reject
+/// any unsupported writer shape while the current graph is still serving.
+pub(crate) fn executable_plan(mut tree: Expr) -> Result<Expr, Vec<CompileError>> {
+    mut_elim::lower_executable_writes(&mut tree).map_err(|message| {
+        vec![CompileError::Internal {
+            stage: "transaction write lowering",
+            message,
+        }]
+    })?;
+    Ok(tree)
+}
+
 fn compile_version(
     ctx: &mut GlobalContext,
     program: &LoadedProgram,
@@ -3896,7 +3908,7 @@ fn compile_version(
     // diff — must not act on a route the running program still serves.
     // Boxed before anything records a node: a `NodeId` is an address, and the
     // tree conversion walks is the tree `CompiledProgram::ast` keeps.
-    let join_planned = Box::new(join_planned);
+    let join_planned = Box::new(executable_plan(join_planned)?);
     let routes = ctx.lowering.routes_bound_this_pass().clone();
     let still_bound: HashSet<String> = routes.union(bound_elsewhere).cloned().collect();
     ctx.retire_routes_absent_from(&still_bound);

@@ -4127,7 +4127,7 @@ fn build_writer(
             value_ty,
         )
     });
-    walk.walk(site.block, &mut kept);
+    walk.transaction(site.block, &mut kept);
     if let Some(value) = &site.value
         && let Some(tag) = &value.commits_on
     {
