@@ -606,10 +606,7 @@ mod tests {
                 chain
             }
             TestBreaker::ScalarAggregate => {
-                let output = Tiling::Aggregation {
-                    kind: AggregateKind::Sum,
-                    accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
-                };
+                let output = Tiling::cells(Extent::Base(BaseType::Int));
                 let chain =
                     crate::interpreter::tile_operators::aggregate_over(input, &output, &[reader.0]);
                 scalar = Some(chain.clone());
@@ -618,10 +615,7 @@ mod tests {
             TestBreaker::MapAggregate => {
                 let output = Tiling::data_function(
                     Extent::uint_range(KEYS),
-                    Tiling::Aggregation {
-                        kind: AggregateKind::Sum,
-                        accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
-                    },
+                    Tiling::cells(Extent::Base(BaseType::Int)),
                 );
                 let producer = map_aggregate_over(input, &output, AggregateKind::Sum, &[reader.0]);
                 let chain =
@@ -724,17 +718,8 @@ mod tests {
                 panic!("grouped sums")
             };
             assert_eq!(domain.index_at(0), Value::UInt(key));
-            let Tile::Aggregation {
-                accumulator,
-                terminal,
-                ..
-            } = *codomain
-            else {
-                panic!("sum")
-            };
-            assert_eq!(terminal, vec![true]);
             assert_eq!(
-                *accumulator,
+                *codomain,
                 Tile::Scalar(ColumnValue::ints(vec![30 * key as i64 + 3]))
             );
         };
@@ -790,16 +775,7 @@ mod tests {
                 .claim_of(reader)
                 .expect("the final sum was published");
             let tile = in_a_run(|| scalar.get(package.guard.clone()));
-            let Tile::Aggregation {
-                accumulator,
-                terminal,
-                ..
-            } = tile
-            else {
-                panic!("expected a sum");
-            };
-            assert_eq!(terminal, vec![true]);
-            assert_eq!(*accumulator, Tile::Scalar(ColumnValue::ints(vec![10])));
+            assert_eq!(tile, Tile::Scalar(ColumnValue::ints(vec![10])));
             dispatcher.acknowledge(package);
             assert_eq!(
                 dispatcher.outstanding(reader),

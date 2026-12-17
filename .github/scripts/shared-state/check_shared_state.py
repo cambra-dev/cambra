@@ -152,8 +152,7 @@ EXPECTED_EXCEPTIONS = [
     # `consume_impl` and `release` take `&self` and change it under the lock
     # (`src/interpreter/design-dispatcher.md`, "Shared native pipeline execution"). No other
     # operator holds the producer, so nothing crosses the cell between operators.
-    ("src/interpreter/tile_operators/aggregate.rs", "cell of `Tile`"),
-    ("src/interpreter/tile_operators/aggregate.rs", "cell of `ExtractedAggregate`"),
+    ("src/interpreter/tile_operators/aggregate.rs", "cell of `AggregateState`"),
     ("src/interpreter/tile_operators/aggregate.rs", "cell of `MapAggregateState`"),
     ("src/interpreter/tile_operators/extract_final.rs", "cell of `FinalValueState`"),
     ("src/interpreter/tile_operators/fanout.rs", "cell of `Tile`"),
