@@ -57,8 +57,8 @@ sketch:
 ```python
 import std::config
 
-type Payments = {base_url: String}
-type PaymentsKey = {api_key: String}
+Payments = {base_url: String}
+PaymentsKey = {api_key: String}
 
 payments     = config::key("payments", T=Payments)
 payments_key = config::key("payments_key", T=Secret(PaymentsKey))
@@ -73,21 +73,36 @@ for c in charges:
 
 - **A key is a name in the realm.** Any module may call `config::key` at its top level. Two modules
   that name the same key read the same value, as two modules calling one endpoint do.
-- **One version's reader types for a key share a value.** Two reader types share a value when some
-  stored value decodes at both. A version whose reader types for one key share no value fails to
-  compile, and the error names each `config::key` call. A field that a reader type does not name is
-  ignored, so `{a: Int}` and `{b: String}` share a value, and `{a: Int}` and `{a: String}` do not.
-  The refinement checker decides whether two refinements share a value, as it decides refinement
-  subtyping.
-- **The name is a constant.** The engine therefore knows every key a version reads, and the reader
-  type of each read, when it compiles the version.
+- **A key is one cell.** The program declares one root cell of `config::Config` for each key name
+  that its modules name. `config::key(name, T=𝑇)` is `ref` of that cell, at type
+  `Ref(𝑇, config::Config)`. Two calls that name one key return equal references.
+- **One version reads a key at one type.** A reference is invariant in its content type
+  ([chl-spec.md, "References to root cells"](chl-spec.md#references-to-root-cells)), so every
+  `config::key` call that names one key gives the same `T`. Two calls with different types fail
+  to compile, and the error names both calls. Field labels belong to the module that writes them
+  ([chl-spec.md, "9.12 Field labels and tags belong to a
+  module"](chl-spec.md#912-field-labels-and-tags-belong-to-a-module)). So `{base_url: String}`
+  written in two modules is two types, and a second module that reads a key imports the reader
+  type of the module that declares it.
+- **The check runs on the assembled program.** A module checked on its own checks its own
+  `config::key` calls against each other. Its interface lists the keys it reads, and a key name
+  that is a `const` parameter stays unresolved there. The program assembled from its root declares
+  one cell per key name, which checks the calls of every module and every run together, as route
+  uniqueness is checked ([chl-spec.md, "9.14 Checking a module on its
+  own"](chl-spec.md#914-checking-a-module-on-its-own)).
+- **`config::key` is a special form,** as `ref` and `await_final` are. Its `name` is a constant
+  expression ([chl-spec.md, "9.19 Constants"](chl-spec.md#919-constants)) that matches
+  `[a-z][a-z0-9_]*`, and `T=` gives the reader type. The engine therefore knows every key a version
+  reads, and the reader type of each read, when it compiles the version. The form has no function
+  type, so it is not passed as a value.
 - **A library run more than once with different configuration takes the key name as a constant.**
   The key name is a `const param`, or the library takes the `Ref` or the value as a `param`.
 - **A read is a transaction in the config realm.** A transaction runs in one realm
   ([mutability.md, "Realms"](../src/ccl/design/mutability.md#realms)), so a transaction
   in the program's realm does not read a key. `config::read(k)` runs a read-only transaction in
   `config::Config` and returns the value as plain data. Code inside a transaction takes the value as
-  a parameter.
+  a parameter. `read` is a function whose body is a block in value position ([chl-spec.md, "A
+  block is also the value it computes"](chl-spec.md#a-block-is-also-the-value-it-computes)).
 - **A configuration change never reruns a use.** A request handled before a change keeps the value
   it read. A transaction that read the old value can commit after the `config set` is acknowledged
   ([Open questions](#open-questions)).
@@ -114,7 +129,9 @@ commits in another realm, at another point.
 
 ### Program code never writes configuration
 
-Program code puts no state into the config realm. Each of these is a compile error in program code:
+Program code puts no state into the config realm. Only a `with begin(config::Config):` block
+supplies `Transaction(config::Config)`, so one check covers every write to a key: such a block
+causes no `WriteCell`. Each of these is a compile error in program code:
 
 - a write to a key
 - a cell declared in `config::Config`
@@ -135,22 +152,22 @@ Every name is a placeholder ([Open questions](#open-questions)).
 | Member | Type | Does |
 | --- | --- | --- |
 | `Config` | nominal type with a `std::txn::Realm` instance | The config realm |
-| `key(name, T)` | `@Builtin`; `name` a constant `String`, `T` a type | `Ref(T, Config)` to the key `name`, read at `T` |
+| `key(name, T)` | special form; `name` a constant `String`, `T` a type | `Ref(T, Config)` to the cell of the key `name`, read at `T` |
 | `read(k)` | `Ref(T, Config) => T` | `with begin(Config): *k` |
 | `read_or(k, d)` | `{Ref(Option(T), Config), T} => T` | `read(k)`'s value, or `d` when it is `none` |
-| `Secret(T)` | nominal builtin, covariant in `T` | Holds a value that only `reveal` unwraps |
-| `secret(v)` | `@Builtin`, `T => Secret(T)` | Wraps `v` as a `Secret` |
-| `s.flat_map(f)` | `@Builtin`, `{Secret(T), (T => Secret(U) requires Context except ReadCell(*))} => Secret(U)` | Applies `f` to the value `s` holds |
-| `reveal(s)` | `@Builtin`, `Secret(T) => T` | The value `s` holds |
-| `s.map(f)` | `{Secret(T), (T => U requires Context except ReadCell(*))} => Secret(U)` | `s.flat_map(\x -> secret(f(x)))` |
-| `s.map2(t, f)` | `{Secret(T), Secret(U), ({T, U} => V requires Context except ReadCell(*))} => Secret(V)` | `s.flat_map(\x -> t.map(\y -> f(x, y)))` |
+| `Secret(T)` | `pub abstract type Secret(T) = T`, covariant in `T` | Holds a value that only `reveal` unwraps |
+| `secret(v)` | `T => Secret(T)` | `Secret::new(v)` |
+| `s.flat_map(f)` | `{Secret(T), (T => Secret(U))} => Secret(U)` | `f(reveal(s))` |
+| `reveal(s)` | `Secret(T) => T` | `Secret::extract(s)` |
+| `s.map(f)` | `{Secret(T), (T => U)} => Secret(U)` | `s.flat_map(\x -> secret(f(x)))` |
+| `s.map2(t, f)` | `{Secret(T), Secret(U), ({T, U} => V)} => Secret(V)` | `s.flat_map(\x -> t.map(\y -> f(x, y)))` |
 | `sequence(xs)` | `List(Secret(T)) => Secret(List(T))` | A fold of `xs` over `map2` |
 | `secret_eq(s, guess)` | `{Secret(T), T} => Bool requires Equatable(T, T)` | `reveal(s.map(\v -> constant_time_eq(v, guess)))` |
 | `hmac_verify(key, msg, sig)` | `{Secret(String), String, String} => Bool` | `reveal(key.map(\k -> constant_time_eq(hmac_sha256(k, msg), sig)))` |
 
-`Secret` is read-only, so a `Secret(T)` is a `Secret(U)` whenever `T` is a subtype of `U`, as the
-stated variances of `Set` and `Map` are ([chl-spec.md, "Collection
-operations"](chl-spec.md#collection-operations)).
+`Secret` is read-only, so a `Secret(T)` is a `Secret(U)` whenever `T` is a subtype of `U`. The
+variance is computed from the constructor's parameter type, `T` ([chl-spec.md, "Declaring a
+nominal type"](chl-spec.md#declaring-a-nominal-type)).
 
 ### Optionality and encoding
 
@@ -168,6 +185,10 @@ A value is written as JSON and decoded at the reader type:
   that holds a field it does not know.
 - **A refinement is checked at decoding.** A value that fails `{Int where _ > 0}` does not decode at
   it.
+- **A reader type is built from decodable types.** These are `Int`, `UInt`, `Bool` and `String`;
+  records, tuples and `List`; `Map` and `Set` whose keys are `String`; `Option` and `Secret`; and
+  refinements of these. `config::key` at any other type is a compile error that names the position.
+  A nominal reader type waits on [the encoding of other types](#open-questions).
 - **A reader type requires no transaction.** A reader type mentions no version-indexed type
   ([mutability.md, "Types that require a
   transaction"](../src/ccl/design/mutability.md#types-that-require-a-transaction)), so no
@@ -178,7 +199,9 @@ A value is written as JSON and decoded at the reader type:
 - **Each position marked `Secret(X)` decodes at `X` and is wrapped.** `{base_url: String, key:
   Secret(String)}` is a reader type with one secret position. An optional secret is
   `Option(Secret(X))` rather than `Secret(Option(X))`: whether a secret is configured is not secret,
-  and code branches on it without `reveal`.
+  and code branches on it without `reveal`. `Option` requires no `Equatable` instance of its
+  argument ([chl-spec.md, "Constructors state what they
+  build"](chl-spec.md#constructors-state-what-they-build)), so `Option(Secret(X))` is well formed.
 
 A refusal names the key and the field, and omits the value at every secret position.
 
@@ -242,14 +265,15 @@ configuration that source ran with.
 
 ## Secret configuration
 
-A secret's type is **`Secret(T)`**, a nominal builtin as `Set` and `Map` are ([chl-spec.md,
-"Collection operations"](chl-spec.md#collection-operations)). A builtin has no constructors and no
-`extract`. `secret(v)` builds a `Secret`. A program stores a `Secret`, passes it, and holds it in a
-cell. It computes on the value inside through the **secret combinators**, whose results are `Secret`
-values again. `flat_map` is the one `@Builtin` combinator, and `map`, `map2` and `sequence` are
-ordinary polymorphic functions that `std::config` writes over it ([The `std::config`
-interface](#the-stdconfig-interface)). `reveal` is the one operation that unwraps a `Secret`
-([Revealing a secret](#revealing-a-secret)). The spelling below is a placeholder:
+A secret's type is **`Secret(T)`**, which `std::config` declares as `pub abstract type Secret(T) =
+T`. An abstract type exports no constructor, `new` or `extract` ([chl-spec.md, "9.5
+Visibility"](chl-spec.md#95-visibility)), so only `std::config` builds or unwraps a `Secret`.
+`secret(v)` builds one. A program stores a `Secret`, passes it, and holds it in a cell. It computes
+on the value inside through the **secret combinators**, whose results are `Secret` values again.
+`flat_map`, `map`, `map2` and `sequence` are ordinary polymorphic functions of `std::config`
+([The `std::config` interface](#the-stdconfig-interface)). Outside `std::config`, `reveal` is the
+one operation that unwraps a `Secret` ([Revealing a secret](#revealing-a-secret)). The spelling
+below is a placeholder:
 
 ```python
 for req in charges:
@@ -294,12 +318,14 @@ this, and none of them is particular to secrets:
   writes a cell or raises is refused at the call. Its result is its one output, and that result is a
   `Secret`. `map`, `map2` and `sequence` call their functions inside a function they pass to
   `flat_map`, and their written parameter types state the same bound.
-- **The function a combinator applies reads no cell.** Its requirements are `Context except
-  ReadCell(*)`. A transaction's footprint names each place it reads, per path ([mutability.md,
-  "Footprints and elision"](../src/ccl/design/mutability.md#footprints-and-elision)). A read
-  of `limits[k]` inside `key.map(\k -> limits[k])` would put the key into the footprint,
-  `limits["sk_live_…"]`, and no redaction covers footprints. A program reads a cell before the
-  combinator and captures the value.
+- **The function a combinator applies requires nothing.** Its type has no `requires` clause, so it
+  reads no cell. A transaction's footprint names each place it reads, per path ([mutability.md,
+  "Footprints and elision"](../src/ccl/design/mutability.md#footprints-and-elision)). A read of
+  `limits[k]` inside `key.map(\k -> limits[k])` would put the key into the footprint,
+  `limits["sk_live_…"]`, and no redaction covers footprints. The same clause refuses a reading of
+  the clock or of a random number, and a read of a loop's accumulator. A program reads each of these
+  before the combinator and captures the value. Because the function requires nothing, a combinator
+  requires nothing either, and a program calls it inside or outside a transaction.
 - **`Secret` has no `Equatable` or `Orderable` instance.** `==` on a `Secret`, and a `Secret` as the
   key of a `Set`, a `Map` or a `groupby`, are type errors ([chl-spec.md, "Equality and
   order"](chl-spec.md#equality-and-order)).
@@ -323,9 +349,10 @@ for req in charges:
 ### Redaction
 
 The inspector, the control port's replies, outbound telemetry, errors and the engine's logs redact
-every `Secret`-typed value. They also redact every term evaluated inside a function that `flat_map`
-applies, including the terms of each function it calls, so the functions `map` and `map2` apply are
-covered. Every call is resolved when the program is compiled ([chl-spec.md, "Inputs from outside the
+every `Secret`-typed value. They also redact every term evaluated in `flat_map`'s body, which
+unwraps its argument, and every term evaluated inside the function `flat_map` applies, including
+the terms of each function it calls. The functions `map` and `map2` apply are therefore covered.
+Every call is resolved when the program is compiled ([chl-spec.md, "Inputs from outside the
 program"](chl-spec.md#inputs-from-outside-the-program)), so the redacted terms are fixed before the
 program runs. Redaction is decided from types and call paths, never by matching a value's text,
 which GitHub Actions does and which misses an encoded or reformatted copy ([Security
@@ -339,12 +366,12 @@ the plain value leaks it into outbound telemetry.
 
 ### Revealing a secret
 
-`reveal(s)` returns the value `s` holds. It is a `@Builtin` of type `Secret(T) => T` and causes no
-effect. Every unwrap of a secret is a call of `reveal` in the program's source, as every unwrap in
-Rust's `secrecy` crate is a call of `expose_secret`
-([secrecy](https://docs.rs/secrecy/latest/secrecy/)). The function a combinator applies reads no
-cell and causes nothing, so a `reveal` inside it returns its result only into the `Secret` that the
-combinator returns.
+`reveal(s)` returns the value `s` holds. It is a function of `std::config` of type
+`Secret(T) => T`, and it causes no effect. Every unwrap of a secret in a program's source is a call
+of `reveal`, as every unwrap in Rust's `secrecy` crate is a call of `expose_secret`
+([secrecy](https://docs.rs/secrecy/latest/secrecy/)). The function a combinator applies requires
+nothing and causes nothing, so a `reveal` inside it returns its result only into the `Secret` that
+the combinator returns.
 
 A value computed from a secret and meant to leave as a plain value, such as ciphertext or a
 signature, leaves through `reveal`: `reveal(key.map(\k -> aes_gcm(k, nonce, pt)))`.
@@ -441,9 +468,18 @@ does. Undecided: whether the program or the engine's deployment names the path, 
 program ties it to one host; how a change is detected; and what a deleted or unreadable file, or a
 value the write check refuses, does to the key.
 
-## Secret values at rest [Open]
+## Configuration at rest [Open]
 
-A secret is at rest in two places:
+The config realm persists with the run, as every realm does ([durability.md, "The observation
+log"](durability.md#the-observation-log)). A restart recovers it, so after a restart a running
+version reads the values it read before. The engine persists nothing today
+([durability.md](durability.md)), so every start is a first start until durability lands.
+Undecided: what `--config` does at a start that recovers config values. It may overwrite them with
+the file, or refuse the flag.
+
+A secret that is persisted is encrypted. Whether every configuration value at rest is encrypted,
+and the scheme, wait on the security design ([Out of scope](#out-of-scope)). A secret is at rest in
+two places:
 
 - **The config realm's commit records.** The record of each `config set` holds the values it wrote
   ([durability.md, "The observation log"](durability.md#the-observation-log)).
@@ -454,9 +490,8 @@ A secret is at rest in two places:
   created by
 branch-and-reload"](../src/ccl/design/program-evolution.md#a-branch-is-created-by-branch-and-reload)).
 
-A secret that is persisted is encrypted. The scheme waits on the security design ([Out of
-scope](#out-of-scope)). A key held in memory only is deferred: it is absent after a restart, so a
-running version that requires it has no value to read during recovery.
+A key held in memory only is deferred: it is absent after a restart, so a running version that
+requires it has no value to read during recovery.
 
 ## What can go wrong
 
@@ -473,7 +508,7 @@ rest](https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/)). Here:
 no configuration per version, so `/branch/<name>/info` and a reload to an earlier source carry no
 values. A key that a later version reads at a `Secret` position was shown by the earlier versions,
 and its history in the config realm stays unredacted. A value that becomes secret moves to a new
-key. [Secret values at rest [Open]](#secret-values-at-rest-open) covers the rest.
+key. [Configuration at rest [Open]](#configuration-at-rest-open) covers the rest.
 
 ### Code and configuration are applied out of order
 
@@ -549,8 +584,8 @@ expired key, is the application's to detect.
   - **General cross-realm reads.** Any transaction reads any realm, and its commit checks those
     reads. This gives up the independence of realms that programs write, which is what lets the
     engine split a realm.
-- **Where secret values live at rest** ([Secret values at rest
-  [Open]](#secret-values-at-rest-open)).
+- **How configuration is encrypted at rest, and what `--config` does at a start that recovers
+  values** ([Configuration at rest [Open]](#configuration-at-rest-open)).
 - **Local files** ([Local files [Open]](#local-files-open)).
 - **The encoding of other types**, such as variants and `time::Instant`, beyond the rules in
   [Optionality and encoding](#optionality-and-encoding).
@@ -559,17 +594,17 @@ expired key, is the application's to detect.
   all of it. A format combinator whose result keeps its plain segments visible, or a structured body
   with `Secret` leaves that the sink encodes, would redact only the secret parts.
 - **Combining secrets without nesting.** Combining N secrets nests `flat_map` N deep. A second
-  `@Builtin` combinator, `using(f)`, would combine any number at one depth. It calls `f` once,
-  passing it a function that unwraps any secret, and returns `f`'s result as a `Secret`:
+  combinator, `using(f)`, would combine any number at one depth. It calls `f` once, passing it a
+  function that unwraps any secret, and returns `f`'s result as a `Secret`:
   `using(\unwrap -> unwrap(a) + unwrap(b) + unwrap(c))` is a `Secret`. `using` computes nothing that
   nested `flat_map` does not: inside the innermost function of `a.flat_map(\x -> b.flat_map(\y ->
   …))`, `x` and `y` are plain values, as `unwrap(a)` and `unwrap(b)` are. It removes the nesting and
   nothing else. The unwrapping function exists only as `f`'s argument. `f` causes nothing, so it
   cannot store the function, and the function leaves `f` only inside the `Secret` that `using`
-  returns. `using`'s type is `((forall (T) Secret(T) => T) => U requires Context except ReadCell(*))
-  => Secret(U)`: its argument is a function that takes a polymorphic argument, which is **[Open]**
-  and an error ([chl-spec.md, "Polymorphic type
-  annotations"](chl-spec.md#polymorphic-type-annotations)). `using` waits on that rule.
+  returns. `using`'s type is `((forall (T) Secret(T) => T) => U) => Secret(U)`: its argument is a
+  function that takes a polymorphic argument, which is **[Open]** and an error ([chl-spec.md,
+  "Polymorphic type annotations"](chl-spec.md#polymorphic-type-annotations)). `using` waits on
+  that rule.
 - **Computing on a secret without a lambda.** Every computation on a secret is a function passed to
   a combinator. A type that names a scope, `In(s, T)` for a value computed under `with secrets() as
   s:`, would let ordinary operators apply to a secret, with the compiler lifting each one as `map`
@@ -603,13 +638,14 @@ These belong to a security design that comes later:
 
 ## Dependencies
 
-- `Secret` as a nominal builtin covariant in `T`, and `secret`, `flat_map` and `reveal` as
-  `@Builtin` functions of `std::config` ([chl-spec.md, "9.16 The std
-  root"](chl-spec.md#916-the-std-root)).
-- `config::key`, a `@Builtin` that returns `Ref(T, config::Config)` at the reader type `T`. The type
+- `Secret` as `pub abstract type Secret(T) = T` in `std::config`, whose functions `secret`,
+  `flat_map` and `reveal` are written in CHL. The engine recognizes the type by its path for
+  redaction.
+- `config::key`, a special form that returns `Ref(T, config::Config)` to the cell of its key, read
+  at `T`. The program declares one cell per key name when it is assembled from its root. The type
   checker does not prove that the key's value is a `T`. The install check and the write check
-  guarantee it. `T` requires no transaction, and the compiler refuses a version whose reader types
-  for one key share no value.
+  guarantee it. `T` is built from decodable types and requires no transaction, and a version reads
+  each key at one type.
 - A realm that program code reads and never writes. Program code causes no `WriteCell` in it,
   declares no cell or materialized view in it, calls no `Ref::new` in its transactions, and
   maintains no in-transaction materialized view inside its transactions. The control port commits
@@ -626,13 +662,15 @@ branch-and-reload"](../src/ccl/design/program-evolution.md#a-branch-is-created-b
 - A `--config FILE` flag on the `cambra` CLI, which commits one `config set` before a start
   installs a version ([The first start](#the-first-start)).
 - Cells, transactions, `history` and per-path footprints as
-  [mutability.md](../src/ccl/design/mutability.md) describes them, including
-  `ReadCell(*)` for the bound on a combinator's function.
+  [mutability.md](../src/ccl/design/mutability.md) describes them.
+- A `with begin():` block in value position, in a function that a loop calls, for `config::read`
+  and `read_or` ([chl-spec.md, "A block is also the value it
+  computes"](chl-spec.md#a-block-is-also-the-value-it-computes)). The compiler refuses one today.
 - A primitive by which a sink writes a `Secret` value, with outbound telemetry redacting what it
   records of that write. Every sink is built into the engine today, and each one that handles a
   secret writes it through this primitive.
 - The std root ([chl-spec.md, "9.16 The std root"](chl-spec.md#916-the-std-root)), which holds
   `std::config`.
 - An outbound (sink, source) pair, for remote keystores.
-- The observation log's entries and checkpoints for a `Secret` value, for [Secret values at rest
-  [Open]](#secret-values-at-rest-open).
+- The observation log's entries and checkpoints for the config realm, with each secret position
+  encrypted, for [Configuration at rest [Open]](#configuration-at-rest-open).
