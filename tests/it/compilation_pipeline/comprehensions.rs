@@ -14,6 +14,22 @@ use rstest_log::rstest;
 use super::helpers::*;
 
 #[test]
+fn projecting_away_the_outer_value_exposes_a_constant_inner_list() {
+    let code = "sum([sum([(x, y).1 for y in [1, 2, 3]]) for x in [4, 5]])";
+    check_scalar(code, Value::int(12));
+    let kinds = operator_kinds_over_source1(code);
+    assert!(!kinds.contains(&"Product"), "{kinds:?}");
+}
+
+#[test]
+fn projecting_away_the_outer_value_preserves_the_inner_filter() {
+    check_scalar(
+        "sum([sum([(x, y).1 for y in [1, 2, 3] if x > 4]) for x in [4, 5]])",
+        Value::int(6),
+    );
+}
+
+#[test]
 fn nested_conditional_does_not_capture_a_sibling_arms_division() {
     check_scalar(
         "sum([10 // x if x > 1 else (10 // x if x != 0 else 0) for x in [2, 1, 0]])",

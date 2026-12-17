@@ -116,6 +116,21 @@ fn nesting_is_unbounded(#[case] program: &str, #[case] total: i64) {
 }
 
 #[test]
+fn inner_list_sources_need_no_product_even_when_the_body_reads_outer_values() {
+    let code = indoc! {r"
+        total := 0
+        for x in [1, 2]:
+            for y in [1, 2]:
+                for z in [1, 2]:
+                    total += x * y * z
+        total
+    "};
+    check_scalar(code, Value::int(27));
+    let kinds = operator_kinds_over_source1(code);
+    assert!(!kinds.contains(&"Product"), "{kinds:?}");
+}
+
+#[test]
 fn three_nested_loops_accumulate_a_conditional_sum() {
     check_sink(
         indoc! {r"
@@ -1831,8 +1846,8 @@ fn a_flat_loop_holds_the_same_store_state_at_any_length() {
 
 /// The planned tree of a nest. The inner loop is a `transact under` the `(enclosing,
 /// position)` pair, seeded per enclosing position and read back per enclosing position with
-/// `final_read`. A constant inner source is paired with each enclosing position through
-/// `strength_over`; a source the outer row holds is the row itself (`over .1`).
+/// `final_read`. A constant inner list is shared across enclosing positions through
+/// `const`. A source the outer row holds comes from the row itself (`over .1`).
 ///
 /// A writer decision fires each write on its gate, and a gate built from literals folds: the
 /// nests above write unconditionally and plan to a `` `fired `` write alone, with no filter.
@@ -1849,7 +1864,7 @@ fn a_flat_loop_holds_the_same_store_state_at_any_length() {
     "#},
     indoc! {r#"
         let s : Int = 0
-        in let __hist : {s: (0..2 ⤇ Int)} = transact (s = 0) { [s]⇒[s] over iterate ≫ [1, 2] do let __hist : ((Int, Int) ⇒ {s: (0..2 ⤇ Int)}) = transact under ((Int, Int), 0..2) (s = .0) { [s]⇒[s] over iterate ▷ const ▷ strength_over ≫ (.1 ≫ [10, 20]) ▷ map do (writes: (s: (.1 ≫ .0, (.1 ≫ .1, .0 ≫ .0 ≫ .1) ▷ zip ≫ mul) ▷ zip ≫ add ≫ variant_wrap(`fired)) ▷ zip) ▷ zip }
+        in let __hist : {s: (0..2 ⤇ Int)} = transact (s = 0) { [s]⇒[s] over iterate ≫ [1, 2] do let __hist : ((Int, Int) ⇒ {s: (0..2 ⤇ Int)}) = transact under ((Int, Int), 0..2) (s = .0) { [s]⇒[s] over (iterate ≫ [10, 20]) ▷ const do (writes: (s: (.1 ≫ .0, (.1 ≫ .1, .0 ≫ .0 ≫ .1) ▷ zip ≫ mul) ▷ zip ≫ add ≫ variant_wrap(`fired)) ▷ zip) ▷ zip }
         in let s : ((Int, Int) ⇒ Int) = __hist ≫ .s ≫ final_read
         in (writes: (s: s ≫ variant_wrap(`fired)) ▷ zip) ▷ zip }
         in let s : Int = __hist.s ▷ final_read
