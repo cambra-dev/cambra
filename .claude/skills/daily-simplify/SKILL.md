@@ -255,10 +255,16 @@ Triage is the filter. Most raw suggestions should die here. For every candidate:
 4. **History.** Drop a candidate that matches a history entry (Step 0).
 5. **Atomicity.** If the candidate is really two changes, keep the smaller standalone one, and log
    the other as flagged but not attempted.
-6. **Encapsulation candidates.** Confirm the `producers` list yourself: grep for every
+6. **Instances.** Grep `$SCOUT` for every instance of the candidate's pattern: the duplicated
+   expression, the copied function, the citation form, the unused-item shape. Record the count and
+   the locations. The attempt takes all of them, and its budget covers them. When the instances
+   exceed the size rule in item 8, the attempt takes the largest set that fits, and the log lists
+   the rest under "Structural findings" with their locations. A candidate whose pattern appears in
+   more places than its finder cited is not complete until the attempt has handled or logged each.
+7. **Encapsulation candidates.** Confirm the `producers` list yourself: grep for every
    constructor of the boundary's input. Reject the candidate if any re-derivation it deletes is
    verification rather than load-bearing, i.e. it only asserts and fails loudly.
-7. **Size.** Anything whose honest estimate exceeds roughly 400 changed lines or 8 files is too big
+8. **Size.** Anything whose honest estimate exceeds roughly 400 changed lines or 8 files is too big
    for a daily attempt. Log it under "Structural findings", with enough detail for a later run or a
    human to pick it up. Do not attempt it.
 
@@ -271,8 +277,8 @@ Select at most **four** candidates to attempt. Rank them by:
 Assign each one:
 
 - a slug (kebab-case, ≤ 5 words);
-- a **budget**: the files the change may touch, the maximum changed lines (2× the finder's
-  estimate, at least 40), and the expected sign of the net production line count. For an
+- a **budget**: the files the change may touch, the maximum changed lines (2× the estimate for all
+  instances from item 6, at least 40), and the expected sign of the net production line count. For an
   `encapsulation` candidate, files whose only change is deleting a load-bearing re-derivation do
   not count against the 8-file limit.
 
@@ -325,6 +331,7 @@ Dispatch one `general-purpose` implementer in the foreground and wait for its re
 prompt from `$SKILL/prompts/implementer.md`, filled with:
 
 - the candidate verbatim, after triage
+- every instance of its pattern that triage found (Step 4, "Instances"), with locations
 - `WS`, `SCRATCH` and `SKILL`
 - the budget
 - the design-doc sections triage read
