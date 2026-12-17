@@ -157,7 +157,7 @@ pub fn check_dispatched_outcomes(source: &str, expected: &[&str]) {
         match (run_dispatched(source, rows), pin) {
             (Dispatched::Ran(Compiled::Value(value)), None) => assert!(
                 expected.contains(&value.to_string().as_str()),
-                "{test}: unexpected result at {rows} rows per package: {value}; expected one of {expected:?}"
+                "{test}: unexpected result at {rows} rows per morsel: {value}; expected one of {expected:?}"
             ),
             (Dispatched::Refused(why), Some(refusal)) => assert!(
                 why.starts_with(refusal),

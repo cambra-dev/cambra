@@ -3215,7 +3215,7 @@ struct Held {
 
 /// What a transaction writer over a live `source1()` leaves when its items arrive in batches
 /// with reloads between them, each run to a drained boundary at `morsel_rows` rows to a work
-/// package: what its sinks hold after each batch and right after each reload, with the source
+/// morsel: what its sinks hold after each batch and right after each reload, with the source
 /// still open, and the pool `total` takes once the source closes.
 ///
 /// `source` is the writer's iteration, over `source1()`; `step` is its body, which reads `x`.
@@ -3324,7 +3324,7 @@ fn transactions_across_reloads(
 }
 
 /// Run `main`, a program of sinks alone, to its next drained boundary, `morsel_rows` rows to a
-/// work package.
+/// morsel.
 fn run_to_idle(live: &mut LiveProgram, morsel_rows: usize) {
     struct Pause;
     impl cambra::interpreter::dispatcher::RunObserver for Pause {

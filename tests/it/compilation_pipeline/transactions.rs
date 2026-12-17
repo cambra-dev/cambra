@@ -7531,8 +7531,8 @@ fn a_checked_lookup_at_keys_off_a_source_in_a_writing_transaction() {
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
     let mut result = producer.run();
     result.compact();
-    // The live `main` output hands each package's answer as it lands, so the rows arrive in
-    // package order.
+    // The live `main` output hands each morsel's answer as it lands, so the rows arrive in
+    // morsel order.
     assert_eq!(
         result.in_key_order(),
         reply_stream(&[0, 1, 2], &[10, 0, 10])

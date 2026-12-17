@@ -2831,7 +2831,7 @@ mod variant_projection_tests {
     }
 
     #[test]
-    fn disjoint_tag_packages_reach_the_sink_once_while_a_release_is_being_forwarded() {
+    fn disjoint_tag_morsels_reach_the_sink_once_while_a_release_is_being_forwarded() {
         use crate::interpreter::{
             DataSink,
             dispatcher::{Dispatcher, PipelineId, in_pipeline_for_test},
@@ -2875,13 +2875,13 @@ mod variant_projection_tests {
             dispatcher.admit(reader, &keys_between(key, key));
         }
         let consume = || {
-            let package = dispatcher
-                .claim_of(reader)
+            let morsel = dispatcher
+                .claim_morsel(reader)
                 .expect("a claim for a disjoint key");
             in_pipeline_for_test(|| {
-                sink.consume_impl(InputId::ONLY, package.guard.clone());
+                sink.consume_impl(InputId::ONLY, morsel.guard.clone());
             });
-            dispatcher.acknowledge(package);
+            dispatcher.acknowledge(morsel);
         };
         std::thread::scope(|threads| {
             threads.spawn(consume);
@@ -2889,7 +2889,7 @@ mod variant_projection_tests {
                 .recv_timeout(TIMEOUT)
                 .expect("key 7 reached the input's release");
             // A widened internal pull during forwarding can still see the input's key 7.
-            // There is no second sink package for key 7.
+            // There is no second sink morsel for key 7.
             let mut during = in_pipeline_for_test(|| {
                 slot.read()
                     .unwrap()

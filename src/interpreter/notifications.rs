@@ -1196,7 +1196,7 @@ impl Consumer for Pairing {
     /// [`pass_on`](Self::pass_on) says.
     fn notify(&self, region: &Projection, landing: &mut Landing<'_>) {
         // A delivery grows what has been delivered and is cut by it: a landing that queues
-        // packages, a breaker's push or a range's arrival ([`Landing::is_delivery`]). Any other
+        // morsels, a breaker's push or a range's arrival ([`Landing::is_delivery`]). Any other
         // landing states what is decided rather than what arrived, so it is cut by nothing and
         // takes every pair it decides.
         let delivery = landing.is_delivery();
