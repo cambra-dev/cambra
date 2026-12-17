@@ -17,7 +17,7 @@ Keep the fresh reader cold in three ways:
 
 - **When rewriting an existing description, tell the subagent not to read the current title or body.** A weak description anchors its own rewrite on the framing you are trying to escape.
 - **Read the diff with `gh pr diff <n>`, not `gh pr diff --patch <n>`.** `--patch` prefixes the commit message, and under `gh pr create --fill` the commit message *is* the existing body — so a draft meant to be blind has already read the text it replaces.
-- **Hand over captured evidence, and no narrative.** Error text you reproduced, output you ran, sizes you measured: the drafter cannot obtain these, because it never ran the failure. What it must not inherit is your framing, your vocabulary, and your account of the investigation.
+- **Hand over captured evidence, and no narrative.** Error text you reproduced, the example's output before and after the change, sizes you measured: the drafter cannot obtain these, because it never ran the failure. What it must not inherit is your framing, your vocabulary, and your account of the investigation.
 
 When you cannot delegate, hold to the same discipline directly: work from the diff and the files it touches, and treat any sentence you could not have written from the diff alone as suspect.
 
@@ -38,13 +38,13 @@ The title obeys the body's rules too: it stands alone, and it uses the reviewer'
 
 ## The body
 
-**Open with a summary that stands alone** — one paragraph, before the first heading: **why** (the problem in terms the reviewer can understand), **what** (a concise description of the change), **so what** (the impact of the change). A reader who stops there should be able to say what the PR does and why it exists. An opening that starts mid-mechanism fails that test; that sentence is the second paragraph's job.
+**Open with a summary that stands alone** — one paragraph, before the first heading, in plain English, for a reader who has not read the diff or the code it touches: **why** (what was wrong or missing before the change), **what** (what the change does), **so what** (what holds after it). A reader who stops there should be able to say what the PR does and why it exists. An opening that starts mid-mechanism fails that test; that sentence is the second paragraph's job.
+
+**Show the change on one small example, directly under the summary.** Give a Cambra program, a call or an input in a fenced block, with what it did before the change and what it does now. When the change moves text a human reads (an error message, a log line, CLI output, a rendered doc), the example is that text before and after. The diff carries the signature; what a program does with it is what the diff does not carry. Capture both halves from a run, or from a test the diff changes, rather than composing them from the code or a format string. A change that alters no program's behaviour and no output says so in one sentence and shows no example.
 
 **The description is a review guide.** Order sections the way the change should be read: the core mechanism of the change first, then its consequences, then test coverage and docs changes. One idea per section, and name a section for the idea rather than for the files it touches — a section per changed file is noise. A section named "X and Y" is two sections, or a bullet list. Each section says what the code did before alongside what it does now: a section written only in the new state reads as documentation, and the reviewer cannot tell which half of it is the change.
 
-**Quote the output the change alters.** A change that moves text a human reads — an error message, a log line, CLI output, a rendered doc — shows that text before and after, and gives the mechanism a clause. A reviewer recovers a signature from the diff; the message that signature produces is what the diff does not carry. Capture both halves from a run rather than composing them from the format string.
-
-**Focus on the *changes*. Push long-lived information to the docs.** Some content belongs only in a PR description: what connects the old and new versions of the code — why the old shape was wrong, what a reviewer should be suspicious of, how to read the diff. Everything else belongs in the codebase itself, with the description carrying a short summary of it. Gloss in one line any term a reviewer cannot resolve from the title and the diff's file names — inherited repo jargon as much as a term the PR coins. Fluency in the local vocabulary is what hides which words those are.
+**Focus on the *changes*. Push long-lived information to the docs.** Some content belongs only in a PR description: what connects the old and new versions of the code — why the old shape was wrong, what a reviewer should be suspicious of, how to read the diff. Everything else belongs in the codebase itself, with the description carrying a short summary of it.
 
 **Where the body and a doc would say the same thing, cite and summarize in a sentence.** One sentence handing off to a doc or a code pointer beats a restatement: the restatement drifts from the doc by the next change, and then two places disagree. Use repo-relative Markdown links, which GitHub resolves in a PR body, and point at a heading rather than a section number — `§3.9` rots at the next reordering, which is why the repo's reference conventions require a heading. `./ci.sh doc_refs` does **not** check descriptions (nor anything under `.claude/`), so confirm by hand that the heading exists and the anchor spells it correctly.
 
@@ -64,7 +64,9 @@ Compute the budget before drafting, from the diff's changed lines (`additions + 
 | 1,000 lines | ~300 words |
 | 10,000 lines | ~900 words |
 
-Under about 100 words the description is the summary paragraph and nothing else — no headings, no `## Tests` section. Headings start earning their keep when there is a reading order to impose.
+A fenced block does not count against the budget. Keep the example under about ten lines.
+
+Under about 100 words the description is the summary paragraph and its example, and nothing else — no headings, no `## Tests` section. Headings start earning their keep when there is a reading order to impose.
 
 **Cut what neither motivates nor orients** — investigation narrative (wrong hypotheses, the order in which things were discovered) and re-narration of what the diff already shows. Compression must not cost accuracy, though: re-check every name, count, and list that survives against the diff.
 
@@ -81,8 +83,8 @@ PRs here are often created with `gh pr create --fill`, so the PR body is the com
 Write three revisions before posting. A description is read by every reviewer and then survives as the commit message, so it earns the extra passes:
 
 1. **Draft** from the diff.
-2. **Check against the rules.** Is the title an imperative? Does the opening stand alone? Is the section order a reading order? Is anything durable stated only here — or restated here from a comment the diff itself adds? Then count the words and compare against the budget; if the draft is over, the cut comes from what the codebase already says, not from the reviewer's map.
-3. **Check against the diff.** Re-verify every name, count, and list, and re-run whatever produced a quoted message or a measured number — neither is a name, a count, or a list, and both go stale the moment a format string changes. A compression pass introduces factual errors more readily than a draft does — an over-cut description that says a pass is affected when the diff exempts it is worse than a long one.
+2. **Check against the rules.** Is the title an imperative? Does the opening stand alone? Can a reader who has not opened the diff say what changes from the summary and the example alone? Is the section order a reading order? Is anything durable stated only here — or restated here from a comment the diff itself adds? Then count the words and compare against the budget; if the draft is over, the cut comes from what the codebase already says, not from the reviewer's map.
+3. **Check against the diff.** Re-verify every name, count, and list, and re-run whatever produced a quoted message, an example's output or a measured number — none of them is a name, a count, or a list, and each goes stale the moment the code behind it changes. A compression pass introduces factual errors more readily than a draft does — an over-cut description that says a pass is affected when the diff exempts it is worse than a long one.
 
 ## Posting and updating
 
