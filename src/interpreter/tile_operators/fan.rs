@@ -3684,6 +3684,7 @@ mod tests {
             .collect();
         let mut group = CheckpointGroup {
             fan: None,
+            settle: false,
             store: None,
             members: zip
                 .inputs
