@@ -1440,20 +1440,14 @@ impl MapAggregateProducer {
             Some(before) => before.union(&stated).settled(state.accumulators.keys()),
             None => stated,
         };
-        let publication = pushes.filter(|p| p.has_readers()).map(|pushes| {
-            let region = after.final_region(self.tiling());
-            let delta = match &before {
-                Some(before) => guard_minus(&region, &before.final_region(self.tiling())),
-                None => region,
-            };
-            (pushes, delta)
-        });
+        let complete = after.final_region(self.tiling());
         state.stated = Some(after);
         drop(state);
         self.input.release(released);
-        if let Some((pushes, delta)) = publication {
-            let held = held_after_release(delta, &self.obsolete_guard(), self.tiling());
-            pushes.publish(0, &held, |new, rows| self.morsels(new, rows));
+        if let Some(pushes) = pushes {
+            pushes.publish(0, &complete, Some(&self.obsolete_guard()), |new, rows| {
+                self.morsels(new, rows)
+            });
         }
     }
 }
