@@ -318,6 +318,40 @@ pub trait DataSink: Send + Sync {
     fn consumes_whole_rows(&self) -> bool {
         false
     }
+
+    /// Deliver the live rows together with the exact input region, including absent keys.
+    /// A synchronous sink persists in process. A batching sink retains the delivery with the
+    /// buffered rows and releases it only once they are durable, at latest during flush.
+    fn deliver(&self, tile: &Tile, input: SinkDelivery) -> Result<(), SinkError> {
+        self.process(tile);
+        input.release();
+        Ok(())
+    }
+
+    /// Persist the terminal reconciliation. A buffered implementation can retain
+    /// the delivery until the immediately following flush.
+    fn finish_delivery(&self, rest: Option<&Tile>, input: SinkDelivery) -> Result<(), SinkError> {
+        self.finish(rest);
+        input.release();
+        Ok(())
+    }
+
+    /// Block until every tile sent to [`process`](Self::process) so far is durable. A write
+    /// that cannot be made durable answers why: the run ends with the error, and no durable
+    /// record holds the tiles' release, so a recovered run sends them again.
+    fn flush(&self) -> Result<(), SinkError> {
+        Ok(())
+    }
+}
+
+/// Why a sink could not take or keep what it was sent, as the message says ([`DataSink`]).
+#[derive(Clone, Debug)]
+pub struct SinkError(pub String);
+
+impl std::fmt::Display for SinkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the sink failed: {}", self.0)
+    }
 }
 
 /// The field names that lead through nested records to a leaf of a source's values.
@@ -978,5 +1012,49 @@ mod tests {
         };
         assert!(wide_fn.includes(&narrow_fn));
         assert!(!narrow_fn.includes(&wide_fn));
+    }
+}
+
+/// A single delivery on the subscription that produced it. A sink may retain it through flush.
+/// Dropping it leaves the region unreleased. A completed run cannot release into a later one.
+#[must_use]
+pub struct SinkDelivery {
+    pub(crate) guard: crate::interpreter::TileGuard,
+    pub(crate) input: std::sync::Weak<std::sync::Mutex<SinkReleases>>,
+}
+#[derive(Default)]
+pub(crate) struct SinkReleases {
+    pub(crate) released: Option<crate::interpreter::TileGuard>,
+    pub(crate) outstanding: usize,
+    pub(crate) terminal: bool,
+    pub(crate) buffered: bool,
+}
+impl SinkDelivery {
+    pub(crate) fn mark_terminal(&self) {
+        if let Some(input) = self.input.upgrade() {
+            input.lock().unwrap().terminal = true;
+        }
+    }
+    pub(crate) fn buffer_answer(&self) {
+        if let Some(input) = self.input.upgrade() {
+            input.lock().unwrap().buffered = true;
+        }
+    }
+    pub fn guard(&self) -> &crate::interpreter::TileGuard {
+        &self.guard
+    }
+    /// Record persistence without calling the graph or taking a producer lock from inside a sink.
+    pub fn release(self) {
+        if let Some(input) = self.input.upgrade() {
+            let mut state = input.lock().unwrap();
+            state.released = Some(match state.released.take() {
+                Some(g) => g.union(&self.guard),
+                None => self.guard,
+            });
+            state.outstanding = state
+                .outstanding
+                .checked_sub(1)
+                .expect("only a delivered region can be released");
+        }
     }
 }
