@@ -14,6 +14,7 @@
 mod committer;
 mod gate;
 mod records;
+mod redb_storage;
 
 pub(crate) use gate::ReleaseGate;
 
