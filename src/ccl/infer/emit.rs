@@ -2063,6 +2063,7 @@ fn emit_lookup_checked<C: Typing>(
     let (_keys, codomain) =
         ctx.as_function_at(&view, &binder, &|| "checked lookup collection".to_string())?;
     let at_key = ctx.keyed_value_at(&codomain, Some(&binder), key, &function.ty);
+    ctx.record_lookup_answer(function.node_id(), &at_key);
     ctx.require_trait(
         Trait::lookup_key(),
         function.node_id(),
@@ -4429,13 +4430,13 @@ fn arm_facts_recording(scrut: &Expr) -> crate::ccl::provenance::RecordingGuard {
 /// `(𝑝.0 ▷ ctor_is(Option::some) and __elem == 𝑝.0 ▷ ctor_payload(Option::some)) or
 /// (𝑝.0 ▷ ctor_is(Option::none) and __elem == 𝑝.1)`.
 ///
-/// `None` when some arm's body is not a term ([`is_term`]): copying an arbitrary body into a
-/// type would copy a program into it, and an arm that writes or feeds is no term, which keeps
-/// the refinement off the `match`es the mutability phases rewrite into guards.
+/// `None` when a type may not state some arm's body ([`type_may_state`]): copying an arbitrary
+/// body into a type would copy a program into it, and a type may not state an arm that writes or
+/// feeds, which keeps the refinement off the `match`es the mutability phases rewrite into guards.
 ///
-/// `None` also when the scrutinee is no term, which [`arm_facts`] states no fact of.
+/// `None` also when a type may not state the scrutinee, of which [`arm_facts`] states no fact.
 ///
-/// [`is_term`]: crate::ccl::infer::solver::smt::is_term
+/// [`type_may_state`]: crate::ccl::infer::solver::smt::type_may_state
 /// [`arm_facts`]: crate::ccl::nominal::arm_facts
 fn derived_case_refinement(
     solver: &mut Solver,
@@ -4495,7 +4496,7 @@ fn derived_case_refinement(
                 b.body.clone_preserving_ids(),
             ),
         };
-        if !crate::ccl::infer::solver::smt::is_term(&body) {
+        if !crate::ccl::infer::solver::smt::type_may_state(&body) {
             return None;
         }
         let mut conjuncts = facts;

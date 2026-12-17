@@ -237,6 +237,16 @@ pub enum ConstrainError {
         /// `Orderable` of its positions.
         operator: crate::ccl::provenance::NodeId,
     },
+    /// A part of two compared collections satisfies no instance of the comparison's trait:
+    /// their positions, or their values (`docs/chl-spec.md`, "Equality and order"). One
+    /// collection alone is one whose positions are not known.
+    CollectionsNotComparable {
+        trait_: Trait,
+        part: super::traits::CollectionPart,
+        collections: Vec<Type>,
+        /// The node whose obligation refused it.
+        operator: crate::ccl::provenance::NodeId,
+    },
     /// A method call failed once its receiver's type arrived: the type's method is one the
     /// call cannot reach (its binding is not in scope at the call, is still being emitted,
     /// or declares another number of parameters, [`super::traits::MethodRow`]), or a second
@@ -2732,7 +2742,8 @@ fn constrain_go_impl(
                             ConstrainError::NotProven { .. }
                             | ConstrainError::NotOfKind { .. }
                             | ConstrainError::ParamReadsBinder { .. }
-                            | ConstrainError::NoTraitInstance { .. } => Err(err),
+                            | ConstrainError::NoTraitInstance { .. }
+                            | ConstrainError::CollectionsNotComparable { .. } => Err(err),
                             _ if matches!(&**d0, Type::Infer(_))
                                 && matches!(&**d1, Type::Infer(_))
                                 && let Some(domains) = colliding_domains(&err) =>

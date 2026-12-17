@@ -1171,6 +1171,17 @@ impl OccurrenceIndex {
                     stack.push(bound_ty);
                 }
                 stack.extend(upper.iter().map(|b| b.ty.clone()));
+                // An edge `v <: 𝑤` carries `𝑤`'s watches down to `v` (`link_watches`), so the
+                // operands of the obligations watching `v` reach a `𝑤` holding `v` in a lower
+                // bound when no type of the tree holds `𝑤`.
+                let watching: Vec<_> = v
+                    .watches(solver)
+                    .iter()
+                    .map(|(o, _)| Rc::clone(o))
+                    .collect();
+                for obligation in watching {
+                    stack.extend(obligation.operands().into_iter().flatten());
+                }
             }
         }
     }

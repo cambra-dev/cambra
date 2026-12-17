@@ -678,6 +678,10 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
     /// `site`. Check records nothing.
     fn record_raise(&mut self, _site: NodeId, _ty: &Type) {}
 
+    /// Record that the checked lookup at `site` answers values of type `ty`, which the lookup
+    /// operator must be able to carry as its `some` payload. Check records nothing.
+    fn record_lookup_answer(&mut self, _site: NodeId, _ty: &Type) {}
+
     /// Run `f` as the body of the `try` at `node`, whose clauses catch the types `catches`:
     /// Emit collects what the body causes on a variable of its own, and the exceptions a
     /// clause catches stop there once inference decides which those are. Check runs `f`.

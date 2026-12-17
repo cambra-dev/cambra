@@ -2996,6 +2996,57 @@ fn options_compare_by_value() {
     );
 }
 
+/// An `Option` built in a collection literal's element. Inlining moves the payload's binding into
+/// the element and discharges it in every type that names it, where a type may state the payload
+/// (`box` of a list literal), and drops what those types state of it where a type may not (an
+/// aggregate, a comprehension), as the check after inlining derives
+/// (`src/ccl/design/nominal-types.md`, "A constructed value states its constructor and payload").
+#[rstest]
+#[case::boxed_list("sum([1 for x in [Option::some(box([1]))]])")]
+#[case::aggregate("sum([1 for x in [Option::some(sum([1, 2]))]])")]
+#[case::boxed_comprehension("sum([1 for x in [Option::some(box([y * 2 for y in [1, 2]]))]])")]
+#[case::map_value("sum([1 for k in map([1: Option::some(box([1]))])])")]
+#[case::bound_payload(indoc! {r#"
+    b = box([1])
+    sum([1 for x in [Option::some(b)]])
+"#})]
+#[case::bound_aggregate(indoc! {r#"
+    t = sum([1, 2])
+    sum([1 for x in [Option::some(t)]])
+"#})]
+#[case::aggregate_read_outside_the_list(indoc! {r#"
+    t = sum([1, 2])
+    sum([1 for x in [Option::some(t)] if t > 0])
+"#})]
+fn an_option_built_in_a_collection_literal(#[case] code: &str) {
+    check_scalar(code, Value::int(1));
+}
+
+/// An `Option` of a boxed list, read through an annotation on a second binding.
+///
+/// `Option(T)` requires `Equatable(T, T)` (`stdlib/src/std.cambra`). With that requirement,
+/// inference reports the boxed list's position type `{UInt where _ < 2}` where the annotation
+/// states `List(_)`.
+#[rstest]
+#[case::unwrap(indoc! {r#"
+    y = Option::some(box([1, 2]))
+    z: Option(List(Int)) = y
+    sum(y!)
+"#})]
+#[case::matched(indoc! {r#"
+    def first(o):
+        match o:
+            case Option::some(v): v
+            case Option::none: box([7])
+    y = Option::some(box([1, 2]))
+    z: Option(List(Int)) = y
+    sum(first(y))
+"#})]
+#[should_panic(expected = "expected List(_), found UInt")]
+fn an_option_of_a_boxed_list_read_through_an_annotation(#[case] code: &str) {
+    check_scalar(code, Value::int(3));
+}
+
 /// A module's own `Option` shadows the prelude's name, and a checked lookup still answers
 /// `std`'s (`docs/chl-spec.md`, "9.16 The std root").
 #[test]

@@ -176,12 +176,15 @@ fn observe(
 /// `__elem ▷ ctor_is(N::c)`, and `(__elem ▷ ctor_payload(N::c)) == argument` for a constructor
 /// that takes an argument (`docs/chl-spec.md`, "Constructors state what they build").
 ///
-/// The argument is stated only where it is a term ([`is_term`]), as [`arm_facts`] states the
-/// scrutinee: any other argument would copy a program into the type. Of a term the refinement
-/// encoding cannot read, it drops what it cannot read, as it drops any assumption outside its
-/// fragment.
+/// The argument is stated only where a type may state it ([`type_may_state`]), as [`arm_facts`]
+/// states the scrutinee: any other argument would copy a program into the type. Where inlining
+/// moves an argument a type may not state into a list element, it drops the statement from the
+/// types that named the argument's binder (`inline::forget_in_types`), so they agree with the
+/// type the check after inlining derives from the payload it finds. Of an argument the
+/// refinement encoding cannot read, such as `box([1])`, it drops what it cannot read, as it drops
+/// any assumption outside its fragment.
 ///
-/// [`is_term`]: crate::ccl::infer::solver::smt::is_term
+/// [`type_may_state`]: crate::ccl::infer::solver::smt::type_may_state
 pub fn ctor_refinements(
     solver: &mut Solver,
     ctor: &CtorRef,
@@ -198,7 +201,7 @@ pub fn ctor_refinements(
         .decl
         .ctor(&ctor.ctor)
         .is_some_and(|c| !c.params.is_empty());
-    if takes_argument && crate::ccl::infer::solver::smt::is_term(&argument) {
+    if takes_argument && crate::ccl::infer::solver::smt::type_may_state(&argument) {
         refinements.push(born(
             TypedExpr::binop(
                 ctor_payload(solver, elem(), ctor, args),
@@ -228,12 +231,12 @@ pub fn states_constructors(decl: &NominalDecl) -> bool {
 /// what the arm binds, `(scrutinee ▷ ctor_payload(N::c)) == 𝑣` for `payload`'s binder `𝑣`
 /// (`src/ccl/design/type-inference.md`, "Arm facts").
 ///
-/// `None` when `scrutinee` is not a term ([`is_term`]): a fact restates the scrutinee, and only a
-/// term can be restated without copying a program into a type. The grammar is closed under
-/// substitution, so a scrutinee that a `let`'s discharge or an inlined call rewrites keeps its
-/// facts.
+/// `None` when a type may not state `scrutinee` ([`type_may_state`]): a fact restates the
+/// scrutinee, and only what a type may state can be restated without copying a program into a
+/// type. The grammar is closed under substituting an expression in it for a name, so a scrutinee
+/// that a `let`'s discharge or an inlined call rewrites to such an expression keeps its facts.
 ///
-/// [`is_term`]: crate::ccl::infer::solver::smt::is_term
+/// [`type_may_state`]: crate::ccl::infer::solver::smt::type_may_state
 pub fn arm_facts(
     vars: &mut dyn Vars,
     scrutinee: &crate::ccl::TypedExpr,
@@ -243,7 +246,7 @@ pub fn arm_facts(
     payload: Option<&crate::ccl::TypedBinding>,
 ) -> Option<Vec<crate::ccl::TypedExpr>> {
     use crate::ccl::{BinOpKind, CompareKind, TypedExpr};
-    if !crate::ccl::infer::solver::smt::is_term(scrutinee) {
+    if !crate::ccl::infer::solver::smt::type_may_state(scrutinee) {
         return None;
     }
     let ctor = CtorRef {
@@ -272,7 +275,7 @@ pub fn arm_facts(
 /// ctor_is(N::c))` for each `c` in `named`, the constructors the arms before it name
 /// (`src/ccl/design/type-inference.md`, "Arm facts").
 ///
-/// `None` when `scrutinee` is not a term, as for [`arm_facts`]. A `match` arm has no guard, so an
+/// `None` when a type may not state `scrutinee`, as for [`arm_facts`]. A `match` arm has no guard, so an
 /// arm before the default one rejects only the values its constructor did not build.
 pub fn default_arm_facts(
     vars: &mut dyn Vars,

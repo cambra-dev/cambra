@@ -504,10 +504,10 @@ The two compilation shapes are:
   some rows have answers.
 
 `reject_unanswerable_lookup_collection` accepts a one-level streamed function with a scalar
-codomain, or a scalar containing one materialized function value. A streamed group-by has a
-collection-valued codomain, so its checked lookup fails conversion even though inference
-can type the dependent Option result. Materialized maps are not subject to that same
-streamed-scalar-codomain restriction.
+codomain, or a scalar containing one materialized function value. Inference refuses a checked
+lookup whose value holds a collection, such as a lookup into a group-by, before conversion
+sees it (`InferCtx::uncompiled_lookup_answers`). The refusal covers materialized maps too, so
+every collection-valued lookup gets the same diagnostic.
 
 Runtime details and release behavior belong to `interpreter/tile_operators/lookup.rs`.
 The collection docs do not promise query completion from an Option result type alone.

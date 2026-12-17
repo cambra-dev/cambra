@@ -11115,10 +11115,27 @@ mod tests {
             )])),
         )
         .extent();
-        let seed = seed_value(&value).unwrap();
+        // A map's equality ignores the order of its bindings, so the order is compared as a
+        // sequence of bindings.
+        let in_order = |map: &Value| -> Vec<(Value, Value)> {
+            let Value::Function(bindings) = map else {
+                panic!("expected a map, found {map:?}")
+            };
+            bindings
+                .iter()
+                .map(|binding| (binding.input.clone(), binding.output.clone()))
+                .collect()
+        };
+        // `materialize_collections` puts a map's bindings in key order, so the seed is put out of
+        // it here.
+        let Value::Function(mut bindings) = seed_value(&value).unwrap() else {
+            panic!("the seed is a map")
+        };
+        bindings.reverse();
+        let seed = Value::Function(bindings);
         assert_ne!(
-            seed.clone().in_key_order(),
-            seed,
+            in_order(&seed.clone().in_key_order()),
+            in_order(&seed),
             "the seed arrives out of key order"
         );
         let mut engine = CommitEngine::new(HashMap::from([(key.clone(), seed.clone())]));
@@ -11149,8 +11166,10 @@ mod tests {
         let attempt = advance_drive(&mut reader);
         let (row, fields) = driver_row(&attempt, &pos(0));
         assert_eq!(
-            materialized_row(fields[&tuple_field(0)].select_rows(&[row])),
-            seed.in_key_order()
+            in_order(&materialized_row(
+                fields[&tuple_field(0)].select_rows(&[row])
+            )),
+            in_order(&seed.in_key_order())
         );
 
         assert!(matches!(

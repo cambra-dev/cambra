@@ -647,28 +647,35 @@ fn literal_component<'e>(product: &'e TypedExpr, key: &ProjKey) -> Option<&'e Ty
     }
 }
 
-/// Whether `e` is a term a type may state: a name, a literal, a tuple or record of terms, a
-/// constructor applied to a term, a field or position read, an operator, or a constructor's
-/// observer applied to a term.
+/// Whether a type may state `e`: a name, a literal, a tuple, record or list of expressions a type
+/// may state, a constructor or `box` applied to one, a field or position read, an operator, or a
+/// constructor's observer applied to one.
 ///
-/// The grammar is closed under substituting a term for a name, which is what inlining does to a
-/// type a call's argument reaches, so whether a term qualifies does not change between the type
-/// inference records and the type a later check derives. It is wider than what the encoding
-/// reads ([`in_term_fragment`]): the encoding drops what it cannot read of an antecedent.
-pub(crate) fn is_term(e: &TypedExpr) -> bool {
+/// The grammar is closed under substituting an expression in it for a name, which is what
+/// inlining does to a type a call's argument reaches, so whether a type may state an expression
+/// does not change between the type inference records and the type a later check derives. Where
+/// inlining moves a definiens outside the grammar into the list elements that read its binder, it
+/// drops what types state of the binder (`inline::forget_in_types`). The grammar is wider than
+/// what the encoding reads ([`in_term_fragment`]): the encoding drops what it cannot read of an
+/// antecedent.
+pub(crate) fn type_may_state(e: &TypedExpr) -> bool {
     crate::util::ensure_sufficient_stack(|| match &e.node {
         TypedExprNode::Var(_) | TypedExprNode::Lit(_) => true,
-        TypedExprNode::Tuple(elems) => elems.iter().all(is_term),
-        TypedExprNode::Record(entries) => entries.iter().all(|entry| is_term(&entry.value)),
-        TypedExprNode::NominalCtor { payload, .. } => is_term(payload),
-        TypedExprNode::UnaryOp(_, operand, _) => is_term(operand),
-        TypedExprNode::BinOp { left, right, .. } => is_term(left) && is_term(right),
+        TypedExprNode::Tuple(elems) | TypedExprNode::List(elems) => {
+            elems.iter().all(type_may_state)
+        }
+        TypedExprNode::Record(entries) => entries.iter().all(|entry| type_may_state(&entry.value)),
+        TypedExprNode::NominalCtor { payload, .. } => type_may_state(payload),
+        TypedExprNode::UnaryOp(_, operand, _) => type_may_state(operand),
+        TypedExprNode::BinOp { left, right, .. } => type_may_state(left) && type_may_state(right),
         TypedExprNode::Apply { function, argument } => {
             matches!(
                 function.node,
                 TypedExprNode::Proj(_)
-                    | TypedExprNode::Builtin(Builtin::CtorIs(_) | Builtin::CtorPayload(_))
-            ) && is_term(argument)
+                    | TypedExprNode::Builtin(
+                        Builtin::CtorIs(_) | Builtin::CtorPayload(_) | Builtin::Box
+                    )
+            ) && type_may_state(argument)
         }
         _ => false,
     })

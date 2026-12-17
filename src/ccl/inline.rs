@@ -91,7 +91,7 @@ use crate::ccl::{
 
 use crate::ccl::Duplicate;
 use crate::ccl::infer::solver::smt::{BinderScope, ScopeEnv, smt_sub};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 // ---------------------------------------------------------------------------
 // Public entry points
@@ -659,7 +659,10 @@ fn does_something(e: &Expr) -> bool {
 /// everywhere in `expr` — its term tree and the refinement predicates riding its
 /// type slots alike. Reports whether anything moved. A definiens that does
 /// something besides computing its value stays ([`does_something`]): each copy
-/// would do it again.
+/// would do it again. Once a definiens moves, every type in its binder's scope
+/// states the definiens in the binder's place ([`discharge_in_types`]), or, for a
+/// definiens a type may not state, drops what it stated of the binder
+/// ([`forget_in_types`]).
 ///
 /// A list literal's elements are a value position. Op-conversion compiles the
 /// whole literal to one table read at graph-build time, so an element is
@@ -761,7 +764,17 @@ fn inline_list_element_reads(mut expr: Expr, memo: &PredMemo) -> (Expr, bool) {
         // A type's copy of a list follows a list that moves, and with none to move the types
         // stay as they are ([`move_into_list_elements`]).
         let types = a_list_element_reads(&binding.name, &body);
-        move_into_list_elements(*body, &binding.name, &bound_expr, &PredMemo::new(), types)
+        let definiens = flatten_anf_bindings(bound_expr.as_ref().clone_preserving_ids());
+        let mut body = *body;
+        if types && !crate::ccl::infer::solver::smt::type_may_state(&definiens) {
+            forget_in_types(&mut body, &binding.name);
+        }
+        let (mut body, here) =
+            move_into_list_elements(body, &binding.name, &bound_expr, &PredMemo::new(), types);
+        if here {
+            discharge_in_types(&mut body, &binding.name, &definiens);
+        }
+        (body, here)
     };
 
     // Drop the `Let` only when this rewrite moved the definiens and left no reader
@@ -790,6 +803,124 @@ fn inline_list_element_reads(mut expr: Expr, memo: &PredMemo) -> (Expr, bool) {
         .absorbing_children_capabilities(),
         moved || here,
     )
+}
+
+/// Discharge `name` by `definiens` in every type `expr` holds, its binders' types included.
+///
+/// [`inline_list_element_reads`] puts a binder's definiens at the list elements that read the
+/// binder, so an element's type states the definiens where it stated the binder. The check after
+/// inlining relates the definiens to the binder only where the refinement encoding reads the
+/// definiens (`src/ccl/design/type-inference.md`, "The scope a query runs in"), and a `box` is
+/// outside that fragment. Without the discharge, `[Option::some(box([1]))]` has an element
+/// stating `box([1])` in a list whose element type states the binder. The binder is
+/// transparent, and a type leaving its scope takes the same discharge. Of a definiens a type
+/// may not state, the types state nothing by now ([`forget_in_types`]).
+fn discharge_in_types(expr: &mut Expr, name: &Name, definiens: &Expr) {
+    let env = HashMap::from([(name.clone(), definiens.clone_preserving_ids())]);
+    fn go(expr: &mut Expr, env: &HashMap<Name, Expr>) {
+        expr.walk_type_slots_mut(|ty| {
+            *ty = crate::ccl::subst::Subst::discharge_env_in_type(&mut Closed::default(), ty, env);
+        });
+        expr.walk_binders_mut(|b| crate::ccl::subst::Subst::discharge_env_in_binder(b, env));
+        expr.walk_children_mut(|child| go(child, env));
+    }
+    go(expr, &env);
+}
+
+/// Drop each refinement of a value that reads `name` outside a list literal from every type
+/// `expr` holds, its binders' types and the terms its types hold included
+/// ([`without_value_refinements_naming`]).
+///
+/// [`inline_list_element_reads`] runs this before it moves a definiens a type may not state
+/// ([`type_may_state`]), such as the aggregate of `[Option::some(sum([1, 2]))]`, into the
+/// elements that read its binder. The check after inlining derives each element's type again
+/// from the definiens it finds there, and states nothing of a definiens a type may not state
+/// ([`ctor_refinements`], [`arm_facts`]), so the types inference recorded must state nothing of
+/// it either. A type's copy of the list is a term the type holds, and loses the same refinements.
+/// A refinement that reads `name` only inside a list stays, such as a key's membership
+/// `_ in [𝑡]`: [`move_into_list_elements`] moves the definiens into a type's copy of the list as
+/// it moves it into the list, so the type and the term still agree.
+///
+/// [`type_may_state`]: crate::ccl::infer::solver::smt::type_may_state
+/// [`ctor_refinements`]: crate::ccl::nominal::ctor_refinements
+/// [`arm_facts`]: crate::ccl::nominal::arm_facts
+fn forget_in_types(expr: &mut Expr, name: &Name) {
+    let forget = |ty: &mut Type| {
+        *ty = without_value_refinements_naming(ty, name);
+        walk_held_terms_mut(ty, &PredMemo::new(), &(), &mut |held, _| {
+            if !is_free(name, held) {
+                return false;
+            }
+            forget_in_types(held, name);
+            true
+        });
+    };
+    expr.walk_type_slots_mut(forget);
+    expr.walk_binders_mut(|b| {
+        forget(&mut b.ty);
+        if let Some(annotation) = &mut b.user_annotation {
+            forget(&mut annotation.ty);
+        }
+    });
+    expr.walk_children_mut(|child| forget_in_types(child, name));
+}
+
+/// `ty` without each refinement of a value that reads `name` outside a list literal
+/// ([`read_outside_a_list`]): what `ty` states of every value `name` might take. A refinement of
+/// a collection's domain is kept, for the discharge to state the definiens in, since a
+/// collection with fewer keys is no supertype of one with more. A computation's parameter is a
+/// value, and its refinements go.
+fn without_value_refinements_naming(ty: &Type, name: &Name) -> Type {
+    match ty {
+        Type::Refinement(base, refinements) => {
+            let kept: Vec<Refinement> = refinements
+                .iter()
+                .filter(|r| !read_outside_a_list(name, &r.predicate))
+                .cloned()
+                .collect();
+            Type::refined(
+                without_value_refinements_naming(base, name),
+                kept.into_iter().collect(),
+            )
+        }
+        Type::Fun {
+            binder,
+            fun_kind,
+            domain,
+            codomain,
+            capabilities,
+        } => Type::Fun {
+            binder: binder.clone(),
+            fun_kind: fun_kind.clone(),
+            domain: if matches!(fun_kind, FunKind::Compute) {
+                Box::new(without_value_refinements_naming(domain, name))
+            } else {
+                domain.clone()
+            },
+            codomain: Box::new(without_value_refinements_naming(codomain, name)),
+            capabilities: capabilities.clone(),
+        },
+        _ => {
+            let mut ty = ty.clone();
+            ty.walk_children_mut(|child| *child = without_value_refinements_naming(child, name));
+            ty
+        }
+    }
+}
+
+/// Whether `e` reads `name` at a position other than inside a list literal's elements. A read
+/// inside the types `e`'s nodes carry does not count: [`forget_in_types`] reaches those types
+/// through the terms a type holds.
+fn read_outside_a_list(name: &Name, e: &Expr) -> bool {
+    match &e.node {
+        TypedExprNode::List(_) => false,
+        TypedExprNode::Var(read) if read == name => true,
+        _ => {
+            let mut found = false;
+            e.walk_children(|c| found = found || read_outside_a_list(name, c));
+            found
+        }
+    }
 }
 
 /// Replace every read of `name` inside a list element of `body` with `definiens`,
@@ -1778,7 +1909,7 @@ fn beta_reduce(
                     )
                 };
                 let part = |j: usize| built[j].clone_preserving_ids();
-                let earlier: std::collections::HashMap<Name, Expr> = params[..i]
+                let earlier: HashMap<Name, Expr> = params[..i]
                     .iter()
                     .enumerate()
                     .map(|(j, p)| (p.name.clone(), part(j)))
@@ -1956,12 +2087,17 @@ fn await_final_of_the_root(expr: &mut Expr, place: &Place) {
 }
 
 /// `body[param := value]`: bound to it where `value` is a computation `body` reads more than
-/// once, and substituted otherwise.
+/// once, or a collection former that a type in `body` names, and substituted otherwise.
 ///
 /// A function a parameter takes is inlined at each of its uses as a let-bound function is, and
 /// beta-reduced where a use is a call ([`inline_and_beta_reduce`]): a call through the
 /// parameter reaches the function's body as a call of its own, its readings and sites reached
-/// through that call (`docs/chl-spec.md`, "Inputs from outside the program").
+/// through that call (`docs/chl-spec.md`, "Inputs from outside the program"). A collection
+/// former that a type names stays bound, as a let-bound one does ([`should_inline`]). Such a
+/// type states an expression that reads the parameter, and a type may not state a former, a
+/// lambda (`smt::type_may_state`), so substituting it would leave the type stating what a type
+/// may not. A post-inline check that derives the type again over the substituted former would
+/// then derive less than inference recorded.
 fn substitute_one(body: Expr, param: TypedBinding, value: Expr, scope: &mut BinderScope) -> Expr {
     // A borrowed place is what the parameter names in the body: its writes and feeds land on
     // the place the caller lent. Inlining consumes the borrow.
@@ -1979,7 +2115,10 @@ fn substitute_one(body: Expr, param: TypedBinding, value: Expr, scope: &mut Bind
         }
         node => Expr { node, ..value },
     };
-    if matches!(value.node, TypedExprNode::Lambda { .. }) {
+    let is_lambda = matches!(value.node, TypedExprNode::Lambda { .. });
+    if is_lambda && !should_inline(&value.ty) && spelled_in_a_type(&body, &param.name) {
+        bind_argument(param, value, body)
+    } else if is_lambda {
         inline_and_beta_reduce(body, &param.name, &value, scope, &PredMemo::new())
     } else if is_shared_computation(&value, &param.name, &body) {
         bind_argument(param, value, body)
