@@ -1417,8 +1417,11 @@ See [Transaction pipelines](design-dispatcher.md#transaction-pipelines).
 The store reclaims its changelog where every fan-out slot has released it
 (`CommitProducer::release_impl`). The driver reads through a current-value recurrence slot.
 A publication pairs the map root with its tick. A later write copies a shared page before
-changing it. The driver materializes the bindings for its body, so the store can reclaim
-the published changes while the body runs.
+changing it. When a writer reads a map only by entry, the driver can carry the root in the
+attempt row if the writer leaves the map unchanged or sends ordered edits to the store.
+A checked lookup reads the entry from that row even after a later publication. Other reads
+materialize the bindings for the body.
+In either case the store can reclaim the published changes while the body runs.
 
 The store retains write ticks for validation. A pull protects the previous validation floor
 until the driver reports its pending attempt's tick or reports that no attempt remains.
@@ -2432,8 +2435,9 @@ column of records, which is a store read's rule and not a source's.
 A projected assignment such as `accounts[i].tax := n` sends the index, field and value to the
 store. The store applies that change at the commit position. A later read in the same body can
 require the updated map there. In that case the writer compares the resulting bindings with
-the snapshot for the planned keys. The driver materializes the snapshot even when
-the body reads only one key.
+the snapshot for the planned keys. Only the whole-value form of this update needs
+the materialized snapshot. For example, an increment that reads `m[k]` and sends a single
+edit for `k` reads the entry directly from the root.
 
 **A per-row collection is complete as soon as its row arrives.** A map value carries its own
 keys, so nothing waits on a domain closing to know the group is whole. A producer opening one

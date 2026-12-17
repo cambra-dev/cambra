@@ -1,4 +1,3 @@
-#[cfg(test)]
 use crate::interpreter::ColumnValue;
 use crate::interpreter::Tile;
 #[cfg(test)]
@@ -403,6 +402,16 @@ impl CheckedLookupProducer {
                 RowCollection::Shared(tile) => answer_for(&keys.index_at(i), tile),
                 RowCollection::Level { tile, complete } => {
                     answer_in_row(&domain.index_at(i), &keys.index_at(i), tile, i, complete)
+                }
+                RowCollection::PerRow(Tile::Scalar(ColumnValue::Changes(c))) => {
+                    let crate::interpreter::types::ChangeRow::Snapshot(map) = &c.rows[i] else {
+                        unreachable!("a snapshot row holds a map")
+                    };
+                    Some(
+                        map.get(&keys.index_at(i))
+                            .cloned()
+                            .map_or_else(none, some_of),
+                    )
                 }
                 RowCollection::PerRow(col) => {
                     Some(answer_in_value(&keys.index_at(i), &col.index_at(i)))
