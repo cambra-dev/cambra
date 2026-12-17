@@ -492,6 +492,10 @@ fn closed(set: &CapabilitySet) -> bool {
 }
 
 pub(super) fn plan(
+    (option, param): (
+        &std::rc::Rc<crate::ccl::nominal::NominalDecl>,
+        &super::WriterParam,
+    ),
     set: &CapabilitySet,
     additional: &CapabilitySet,
     block: &mut Expr,
@@ -502,6 +506,31 @@ pub(super) fn plan(
     if !closed(set) || !closed(additional) {
         return None;
     }
+    let observe = |name: &Name, keys: Vec<Expr>| {
+        use crate::ccl::{Builtin, Duplicate};
+        let index = reads
+            .iter()
+            .position(|k| k == name)
+            .expect("a planned entry has a snapshot slot");
+        let value = param
+            .snapshot(index)
+            .ty
+            .peel_refinements()
+            .codomain()
+            .expect("a planned map has a value type");
+        let answer = Type::option_of(option, value);
+        tuple(
+            keys.into_iter()
+                .map(|key| {
+                    let pair = tuple(vec![param.snapshot(index), key.duplicate()]);
+                    let lookup = Expr::builtin(Builtin::LookupChecked)
+                        .with_ty(Type::fun(pair.ty.clone(), answer.clone()));
+                    let original = Expr::apply(pair, lookup).with_ty(answer.clone());
+                    tuple(vec![key, original])
+                })
+                .collect(),
+        )
+    };
     let mut entry_reads = Vec::new();
     let mut entry_writes = Vec::new();
     let mut captures = Captures::default();
@@ -527,14 +556,14 @@ pub(super) fn plan(
             }) else {
                 continue;
             };
-            entry_writes.push((name.field_key(), tuple(keys)));
+            entry_writes.push((name.field_key(), observe(name, keys)));
         }
         let query = Capability::Requires(Requirement::read_cell_region(region.clone()));
         if let Some(keys) = entries(set, &region, &query)
             && (!keys.is_empty() || patches_map)
         {
             if let Some(keys) = literal_entries(&keys, &base) {
-                entry_reads.push((name.field_key(), tuple(keys)));
+                entry_reads.push((name.field_key(), observe(name, keys)));
             } else if !additional.may_include(&query) {
                 read_candidates.push((name, base, query));
             }
@@ -544,7 +573,7 @@ pub(super) fn plan(
         let analysis = Reads::new(block, reads);
         for (name, base, query) in read_candidates {
             if let Some(keys) = analysis.entries(name, &base, &query) {
-                entry_reads.push((name.field_key(), tuple(keys)));
+                entry_reads.push((name.field_key(), observe(name, keys)));
             }
         }
     }
