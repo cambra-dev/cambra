@@ -205,6 +205,7 @@ fn serves(names: &[Named], reader: SlotReader) -> bool {
 
 /// A subscription's delivery and reclamation state. Only a named reader can have a successor.
 struct Subscription {
+    recurrence: bool,
     port: usize,
     consumer: SharedConsumer,
     release: TileGuard,
@@ -522,6 +523,23 @@ impl Cycle {
                 .expect("a store fan-out is cyclic")
                 .views,
         )
+    }
+
+    /// A seed opens the recurrence before any position is decided. Other readers
+    /// subscribe only to decisions.
+    pub(crate) fn opening_output(&self) -> Option<crate::interpreter::dispatcher::Output> {
+        let shared = self.shared.upgrade().expect(DEAD_RECURRENCE);
+        let state = shared.read().unwrap_or_else(PoisonError::into_inner);
+        let mut readers = state.slots.iter().filter(|s| s.recurrence && s.live());
+        let slot = readers.next()?;
+        debug_assert!(
+            readers.next().is_none(),
+            "an induction store has a single driver"
+        );
+        Some(crate::interpreter::dispatcher::Output {
+            tiling: self.tiling.clone(),
+            downstream: slot.consumer.clone(),
+        })
     }
 
     pub(crate) fn view_outputs(&self) -> Vec<crate::interpreter::dispatcher::Output> {
@@ -1360,6 +1378,7 @@ impl TileOperator for FanOutSlot {
                 }) + 1
             });
             shared.slots.push(Subscription {
+                recurrence: matches!(self.hold, FanHold::Recurrence { .. }),
                 port,
                 subscriber: Arc::downgrade(&slot),
                 consumer: Arc::from(consumer),
