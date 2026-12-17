@@ -369,9 +369,10 @@ runs in the ordinary graph. A proposal delivery names its writer's index, so the
 store can validate that writer's proposals directly.
 
 The driver holds one source item and emits a row containing the item and its snapshot. The
-proposal records the snapshot and the versions read by the body. The store serializes validation
-and allocates a commit tick on success. It releases every validated proposal through its writer
-and publishes the latest outcome for each writer in the store snapshot.
+proposal records the snapshot tick, whole writes and any map entry observations and edits.
+The store validates against the writer's static read keys and the entry observations. It
+allocates a tick on success, releases every validated proposal through its writer and publishes
+the latest outcome for each writer in the store snapshot.
 
 An outcome notification follows the driver's store subscription and can arrive without a change
 to the commit clock. The driver reads the outcome for its pending item and snapshot. A commit
