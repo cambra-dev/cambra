@@ -981,7 +981,7 @@ per group where a shared statement already covers those members.
 ### What a producer holds
 
 `TileProducer::state_info` reports values retained by that producer between pulls, excluding
-its inputs' state. Counts include cached cells (`Tile::cell_count`), accumulators, store seeds,
+its inputs' state. Counts include cached cells (`Tile::cell_count`), accumulators, store bases,
 changelog entries, decided positions and driver-window rows. A stateless producer returns zero.
 `inspect` attaches the count to the producer's node for retention measurements.
 
@@ -1013,7 +1013,7 @@ Each check reads a level's statement through
 
 A violation panics with the producer tree. The diagnostic ends a branch at a producer whose
 lock is unavailable. Store checks cover both semantic reads at decided positions and the
-component collections: seeds, frontiers, changelogs and decided positions.
+component collections: bases, frontiers, changelogs and decided positions.
 Frontiers must not move backward. Store release guards name sequencing positions.
 
 For output assembled from multiple inputs, completeness requires all contributing inputs to
@@ -1941,14 +1941,14 @@ changelogs hold a tick rather than an encoding of its own.
 The key space comes from the tiling, which names every key statically, so a key nothing has written
 is present with an empty changelog. Two consequences follow. A key carries its own value extent,
 where one shared codomain could only name the union of what the keys hold. And two renders of one
-store carry the same fields, which is what lets `merge` append them field by field.
+store carry the same fields. Fragments must share a base tick before merging their logs.
 
 A key's changelog holds one cell per write. A record or collection uses a tagged cell for a
 replacement or a set of field or entry changes. A change can update a nested value. Removing a
 binding differs from replacing it with an empty collection.
 Replacements and edits use the key's existing changelog and commit positions. A snapshot folds
-the edits over the latest replacement or the seed. Entry validation searches backward for the
-requested key. It folds nested changes since the last replacement, removal or seed.
+the edits over the latest replacement or the base. Entry validation searches backward for the
+requested key. It folds nested changes since the last replacement, removal or base.
 
 A proposal carries one write set. Each key maps to a replacement or a nested change. A fired
 reply is a replacement. The store separates replies before validation and stages them on
@@ -2667,7 +2667,7 @@ below the highest position it has seen.
 A flat loop's induction stores hold at most 2 values at 10, 45 and 90 positions
 (`a_flat_loop_holds_the_same_store_state_at_any_length`). Over `for y in [1, 2]: total += x * y`
 nested in 5, 10 or 20 enclosing positions, the stores never hold more than 10 values at once,
-counting seeds, changelog entries and decided positions as `TileProducer::state_info` does
+counting bases, changelog entries and decided positions as `TileProducer::state_info` does
 (`a_long_nest_holds_the_same_store_state_at_any_length`); without the reclaim they hold two more per
 enclosing position. Over `for y in [1, …, 𝑛]` nested in 5 enclosing positions, the stores and the
 fan-outs over them hold the same number of values at 𝑛 of 5, 10 and 20
@@ -2692,7 +2692,14 @@ serves either depth. `StoreFinalRead` under rows holds one value where the induc
 store, so it passes on a row's release only once that row's value is released whole
 (`through_shared_levels`).
 
-**A reclaim keeps the carry source a live position reads.** For each key the entry kept from the
+**A transaction store advances its base.** Each initialized cell starts at its seed. Once all
+readers release ticks through 3, a cell written at ticks 1 and 5 takes its value at 1 as its
+base and keeps the write at 5. A read at tick 4 returns the base. The cell retains tick 1 for
+validation even if no later write remains. The store tile names the greatest write tick folded
+into any base. A cell can become initialized at the same tick, and a cell already present keeps
+its value at that base tick.
+
+**An induction store keeps the carry source a live position reads.** For each key the entry from the
 released prefix is the prefix folded to one replacement (`CommitEngine::gc_released_prefix`), and
 it is kept only where some position can still fold back to it:
 

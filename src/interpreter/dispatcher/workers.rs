@@ -1094,10 +1094,10 @@ mod tests {
         };
         let one = |value, terminal| {
             let mut t = store.empty_tile();
-            let Tile::Store { seed, closures, .. } = &mut t else {
+            let Tile::Store { base, closures, .. } = &mut t else {
                 unreachable!()
             };
-            **seed = Tile::record(
+            **base = Tile::record(
                 [(
                     "balance".into(),
                     Tile::Scalar(ColumnValue::ints(vec![value])),
@@ -1176,11 +1176,11 @@ mod tests {
         let Tile::Record { fields, .. } = first.deepest_values() else {
             unreachable!()
         };
-        let Tile::Store { seed, closures, .. } = &fields["account"] else {
+        let Tile::Store { base, closures, .. } = &fields["account"] else {
             unreachable!()
         };
         assert!(closures.at(0).terminal);
-        let Tile::Record { fields, .. } = &**seed else {
+        let Tile::Record { fields, .. } = &**base else {
             unreachable!()
         };
         assert_eq!(fields["balance"], Tile::Scalar(ColumnValue::ints(vec![13])));
@@ -1233,10 +1233,10 @@ mod tests {
         let Tile::Record { fields, .. } = store.deepest_values() else {
             unreachable!()
         };
-        let Tile::Store { seed, .. } = &fields["account"] else {
+        let Tile::Store { base, .. } = &fields["account"] else {
             unreachable!()
         };
-        let Tile::Record { fields, .. } = &**seed else {
+        let Tile::Record { fields, .. } = &**base else {
             unreachable!()
         };
         assert_eq!(fields["balance"], Tile::Scalar(ColumnValue::ints(vec![29])));

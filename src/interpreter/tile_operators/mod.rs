@@ -453,6 +453,7 @@ enum EntryValue {
     Tag(crate::ccl::FieldKey),
     Value(Option<Value>),
     Frontier(Option<crate::interpreter::Position>),
+    Base(Option<crate::interpreter::Position>, Option<Value>),
     Row(Tile),
 }
 
@@ -573,7 +574,7 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                     );
                 }
             }
-            // A store's row is what it answers: its frontier, each key's seed, and each
+            // A store's row is what it answers: its frontier, each key's base, and each
             // key's value at every position it has decided. Its changelog is only how it
             // answers — reclaiming a released prefix keeps every carry source a live
             // position folds to, so the answers outside what was released do not move.
@@ -584,8 +585,8 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                 ..
             } => {
                 use crate::interpreter::commit_operator::{
-                    fold_changelog_key_ascending, store_decided_positions, store_frontier,
-                    store_seed_value,
+                    fold_changelog_key_ascending, store_base_value, store_decided_positions,
+                    store_frontier,
                 };
                 use crate::interpreter::operator_conversion::store_key;
                 let part = |name: &str| {
@@ -609,6 +610,7 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                         },
                     );
                     let Tile::Store {
+                        base_tick,
                         decided: row_decided,
                         ..
                     } = &one
@@ -619,14 +621,14 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                     let names: Vec<SmolStr> = one.store_keys().cloned().collect();
                     for name in names {
                         let key = store_key(&crate::ccl::Label::from_runtime_key(&name));
-                        // A store waiting for its seed has none yet; once it has one it
-                        // keeps it.
-                        let seed = store_seed_value(&one, &key);
+                        // Initialization persists across reclamation. The base value stays
+                        // fixed until the store folds another write into it.
+                        let base = store_base_value(&one, &key);
                         entries.insert(
-                            (part(&format!("seed.{name}")), path.clone()),
+                            (part(&format!("base.{name}")), path.clone()),
                             Entry {
-                                complete: seed.is_some(),
-                                value: EntryValue::Value(seed),
+                                complete: base.is_some(),
+                                value: EntryValue::Base(base_tick.clone(), base),
                             },
                         );
                         let values = fold_changelog_key_ascending(
@@ -887,6 +889,11 @@ fn completeness_violation(
         }
         match result_entries.get(&(label.clone(), path.clone())) {
             Some(now) if now.value == entry.value => {}
+            Some(now)
+                if matches!(
+                    (&entry.value, &now.value),
+                    (EntryValue::Base(a, Some(_)), EntryValue::Base(b, Some(_))) if b > a
+                ) => {}
             None if is_released(label, path, &entry.value) => {}
             now => {
                 return Some(format!(
@@ -945,6 +952,10 @@ fn overlapping_violation(
             && first.complete
             && other.complete
             && first.value != other.value
+            && !matches!(
+                (&first.value, &other.value),
+                (EntryValue::Base(a, _), EntryValue::Base(b, _)) if a != b
+            )
         {
             return Some(format!(
                 "{name} returned incompatible completed values at {:?} {:?}: {:?} and {:?}",
@@ -2655,7 +2666,7 @@ pub(crate) fn try_unpoison<T>(result: std::sync::TryLockResult<T>) -> Result<T, 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProducerStateInfo {
     /// The values held: a cached tile's cells ([`Tile::cell_count`]), an accumulator's, or a
-    /// store's changelog entries, decided positions and seeds.
+    /// store's changelog entries, decided positions and bases.
     pub values: usize,
 }
 
