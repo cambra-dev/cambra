@@ -85,7 +85,7 @@ use crate::ccl::{
     feed_nest::LoopFeed,
     mut_elim::{
         Declared, FeedSite, WriterParam, WriterWalk, binding, close_recurrence_group,
-        fold_induction_loop, hoist_feeds, is_writing_case, tvar,
+        fold_induction_loop, fun_parts, hoist_feeds, is_writing_case, tvar,
     },
     provenance,
     provenance::{Located, NodeId},
@@ -177,9 +177,11 @@ struct RawSite {
     /// The loop's position, which the block reads where a reading in it takes its operand
     /// (`src/ccl/observe_world.rs`).
     position: Name,
-    /// The writer's iteration source `Fun(D, item)` (the loop's `iter`, or the
-    /// synthesized `[unit]` for a standalone transaction), restricted to the positions
-    /// where the branches around the block run ([`restrict_to_path`]).
+    /// The writer's iteration source (the loop's `iter`, or the synthesized `[unit]` for a
+    /// standalone transaction), restricted to the positions where the branches around the
+    /// block run ([`restrict_to_path`]). Its read view is `Fun(D, item)`. A loop over a feed
+    /// holds the channel itself, typed `Feed` until `channelize`, so the phase reads the
+    /// source's domain and item type through [`fun_parts`].
     source: Expr,
     /// The `with begin():` block body — a `Let`/`MutWrite`/`Case`/`Feed` chain
     /// ending in `Unit`, from which the decision lambda is built (feeds become
@@ -2898,10 +2900,7 @@ fn strip_valued_block(
     g.blame(&[begin_id]);
     let value_ty = binding.ty.clone();
     let (position, target, source, enclosing_writes) = site_source(enclosing);
-    let dom = source
-        .ty
-        .domain()
-        .expect("transact_phase: writer source is a function");
+    let (dom, _) = fun_parts(&source.ty);
     let defer = Name::fresh("__block_value");
     let values = Name::fresh("__values");
     let block = feed_block_value(*block, &defer, &value_ty);
@@ -3974,11 +3973,7 @@ fn build_writer(
             .expect("transact_phase: footprint key must be a mutable variable key")
     };
     let read_tys: Vec<Type> = site.read_keys.iter().map(value_ty).collect();
-    let orig_item_ty = site
-        .source
-        .ty
-        .codomain()
-        .expect("transact_phase: writer source must have function type");
+    let (_, orig_item_ty) = fun_parts(&site.source.ty);
 
     // Partition the induction accumulators this site reads:
     //
@@ -4168,10 +4163,7 @@ fn build_zip_source(
     accs: &[(Name, Expr, Type)],
     position: bool,
 ) -> (Expr, Type) {
-    let dom = source
-        .ty
-        .domain()
-        .expect("transact_phase: writer source is a function");
+    let (dom, _) = fun_parts(&source.ty);
     let mut elt_tys = vec![item_ty.clone()];
     elt_tys.extend(accs.iter().map(|(_, _, t)| t.clone()));
     if position {
@@ -4295,21 +4287,6 @@ fn builtin_ty(b: Builtin, ty: Type) -> Expr {
     let mut e = Expr::builtin(b);
     e.ty = ty;
     e
-}
-
-/// Destructure a (possibly refinement-wrapped) function type into
-/// `(domain, codomain)`.
-fn fun_parts(ty: &Type) -> (Type, Type) {
-    let mut t = ty;
-    while let Type::Refinement(inner, _) = t {
-        t = inner;
-    }
-    match t {
-        Type::Fun {
-            domain, codomain, ..
-        } => ((**domain).clone(), (**codomain).clone()),
-        other => panic!("transact_phase: writer source is not a function: {other}"),
-    }
 }
 
 /// One site's **per-key commit view** — the point-free projection of its

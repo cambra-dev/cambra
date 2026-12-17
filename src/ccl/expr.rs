@@ -3846,7 +3846,9 @@ pub struct WriterSite {
     pub write_keys: Vec<Name>,
     /// Iteration source — a `Fun(D, item)` whose domain drives this writer and
     /// whose codomain elements are passed to [`Self::body`]. Sits *outside* the
-    /// snapshot-parameter scope.
+    /// snapshot-parameter scope. Before `channelize`, where `transact_phase` builds the
+    /// writer, a loop over a feed holds the channel here, typed `Feed`, and the function is
+    /// its read view.
     pub source: TypedExpr,
     /// The per-position decision — ``Fun(Tuple(snap…, item), {writes: {k: {`fired{new} |
     /// `idle}…}, __to_<defer>*})``: reads the mutable variable snapshot and returns each
