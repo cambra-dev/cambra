@@ -71,7 +71,6 @@ pub(crate) mod morsels;
 #[cfg(test)]
 mod program_run_tests;
 mod reading;
-mod rekey_sorted;
 mod reshape;
 mod scalar;
 mod sink_subscription;
@@ -91,7 +90,6 @@ pub use iterate::*;
 pub use lookup::*;
 pub use map::*;
 pub use reading::*;
-pub use rekey_sorted::*;
 pub use reshape::*;
 pub use scalar::*;
 pub(crate) use sink_subscription::SinkOutput;

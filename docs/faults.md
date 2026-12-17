@@ -758,7 +758,6 @@ Each also needs its own reclamation to be right, or the limit only turns a leak 
 | Transaction drive window | `DriverWindow`, bounded by `MAX_LIVE_ATTEMPTS` | per ack | a stalled attempt is abandoned and leaves the window |
 | A stream source's buffer | `UIntStreamBuffer` (`src/interpreter/stream_buffer.rs`) | only an unbroken released prefix (`released_prefix`) | reclaims each released key, since one stalled request would otherwise hold every later request |
 | Pending HTTP requests | `http_server.rs` | at the response | charged; a request whose response stalls waits as a slow response does, and how to bound such requests is an [open question](#open-questions) |
-| `RekeySorted` pending rows | `tile_operators/rekey_sorted.rs` | at the next key | charged |
 | Dispatcher regions | `PipelineState` | for one dispatched run | breakers keep set-aside regions |
 | The stall record | the branch | at a reload | capped per operator |
 

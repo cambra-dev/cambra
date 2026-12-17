@@ -611,6 +611,7 @@ impl<'a> Drop for SubscribingInnerGuard<'a> {
 /// subscribing to any handle will reuse the same inner producer.
 pub struct FanOut {
     view: Option<Arc<StoreOutput>>,
+    publisher: Option<Publisher>,
     // shared-state-ok: the fan-out's own input operator, shared with the slots
     // that are views of this one operator. It holds an *operator*, not values
     // passed between operators — the same reason `CycleSlot` is legitimate.
@@ -621,7 +622,39 @@ pub struct FanOut {
     shared: Arc<RwLock<FanOutShared>>,
 }
 
+/// An additional output has a graph dependency, without a subscription
+/// to the primary output. Feedback must never own its enclosing store.
+#[derive(Clone)]
+enum Publisher {
+    External(Arc<FanOut>),
+    Feedback(usize),
+}
+
 impl FanOut {
+    pub(crate) fn published_by(&self, store: &Arc<FanOut>, feedback: bool) -> Self {
+        Self {
+            view: self.view.clone(),
+            publisher: Some(if feedback {
+                Publisher::Feedback(store.id())
+            } else {
+                Publisher::External(store.clone())
+            }),
+            input: self.input.clone(),
+            tiling: self.tiling.clone(),
+            shared: self.shared.clone(),
+        }
+    }
+
+    pub(crate) fn output(&self) -> crate::interpreter::dispatcher::Output {
+        crate::interpreter::dispatcher::Output {
+            tiling: self.tiling.clone(),
+            downstream: Arc::new(FanOutInput {
+                slots: None,
+                shared: Arc::downgrade(&self.shared),
+            }),
+        }
+    }
+
     /// Construct a new `FanOut` wrapping `input`.  Use this for ordinary
     /// (non-cyclic) op graphs; the resulting fan-out doesn't pay any
     /// cyclic-mode overhead.  If a slot of this fan-out ends up
@@ -671,6 +704,7 @@ impl FanOut {
         }));
         Self {
             view: None,
+            publisher: None,
             input,
             tiling,
             shared,
@@ -681,6 +715,7 @@ impl FanOut {
     /// the same store and contributes its own release to the shared intersection.
     pub fn view(&self, output: StoreOutput) -> Self {
         Self {
+            publisher: self.publisher.clone(),
             view: Some(Arc::new(output)),
             input: self.input.clone(),
             tiling: self.tiling.clone(),
@@ -804,6 +839,7 @@ impl FanOut {
     ) -> Arc<dyn TileOperator> {
         Arc::new(FanOutSlot {
             view: self.view.clone(),
+            publisher: self.publisher.clone(),
             hold,
             current_values,
             base: OperatorBase::new(self.tiling.clone()),
@@ -842,7 +878,6 @@ impl FanOut {
     }
 
     /// The id every slot's producer of this fan-out names.
-    #[cfg(test)]
     pub(crate) fn id(&self) -> usize {
         self.shared
             .read()
@@ -852,7 +887,6 @@ impl FanOut {
 
     /// A cyclic fan-out's store, which a test drives as a pipeline breaker. `None` for an
     /// ordinary fan-out, and before the store is subscribed.
-    #[cfg(test)]
     pub(crate) fn store(&self) -> Option<StoreCell> {
         match &self
             .shared
@@ -981,6 +1015,10 @@ impl FanOut {
         let mut shared = self.shared.write().unwrap_or_else(PoisonError::into_inner);
         shared.retired = None;
         shared.compact();
+        drop(shared);
+        if self.publisher.is_some() {
+            settle_output(&self.shared, self.tiling());
+        }
     }
 
     /// The name of every producer registered with a data source from inside
@@ -1044,6 +1082,74 @@ const DEAD_RECURRENCE: &str = "a recurrence reads the fan-out whose input chain 
      that read happens only while the fan-out's store is pulled or steps itself";
 
 impl FanHold {
+    fn ensure_input(&self, intent_guard: TileGuard, tiling: &Tiling, cx: &mut SubscribeContext) {
+        let shared_rc = self.shared();
+        // Decide whether *this* call should drive the inner subscribe.
+        // `producer.is_none()` is the standard "first subscription" check;
+        // in cyclic mode, `!reentrancy.subscribing_inner` makes the path
+        // re-entrancy-safe: a sibling-slot subscribe triggered from
+        // inside the inner subscribe call sees the flag set and just
+        // returns a producer (the outer call will populate `producer`
+        // before anyone pulls).
+        let should_subscribe = {
+            let mut shared = shared_rc.write().unwrap_or_else(PoisonError::into_inner);
+            if shared.producer.is_some() {
+                false
+            } else if let Some(re) = shared.reentrancy.as_mut() {
+                if re.subscribing_inner {
+                    false
+                } else {
+                    re.subscribing_inner = true;
+                    true
+                }
+            } else {
+                true
+            }
+        };
+
+        // Drive the inner subscribe (first non-reentrant subscriber only).
+        // We must not hold a read of `shared` during `input.subscribe`
+        // because that call may synchronously fire the notification closure,
+        // which itself borrows `shared`.
+        if should_subscribe {
+            // RAII: any path out of this block (success or panic) resets
+            // `subscribing_inner` to `false`.  Without the guard, a panic
+            // from the inner `subscribe` would leave the flag set
+            // forever and silently skip every future subscribe attempt
+            // on this fan-out.
+            let _guard = SubscribingInnerGuard { shared: &shared_rc };
+            let shared_weak = Arc::downgrade(&shared_rc);
+            cx.begin_source_producers();
+            let inner = self.subscribe_input(
+                intent_guard,
+                Box::new(FanOutInput {
+                    slots: None,
+                    shared: shared_weak,
+                }),
+                cx,
+            );
+            let producers = cx.end_source_producers();
+            let mut shared = shared_rc.write().unwrap_or_else(PoisonError::into_inner);
+            let (held, cell) = match shared.reentrancy.is_some() {
+                true => {
+                    let cell = Arc::new(Store::new(inner));
+                    (Inner::Store(cell.clone()), Some(cell))
+                }
+                false => (Inner::Owned(Arc::new(RwLock::new(inner))), None),
+            };
+            shared.producer = Some(held);
+            shared.source_producers = producers;
+            drop(shared);
+            if let Some(cell) = cell {
+                cell.write().enter_cycle(Cycle {
+                    shared: Arc::downgrade(&shared_rc),
+                    tiling: tiling.clone(),
+                });
+            }
+            // `_guard` drops here, resetting `subscribing_inner`.
+        }
+    }
+
     fn shared(&self) -> Arc<RwLock<FanOutShared>> {
         match self {
             FanHold::Reader { shared, .. } => shared.clone(),
@@ -1081,6 +1187,7 @@ impl FanHold {
 
 struct FanOutSlot {
     view: Option<Arc<StoreOutput>>,
+    publisher: Option<Publisher>,
     // shared-state-ok: the same operator handle as [`FanOut::input`] and the same
     // mutable state as [`FanOut::shared`] — a slot is a view of one fan-out,
     // not a second one. Operators and their bookkeeping, not values.
@@ -1109,6 +1216,14 @@ impl TileOperator for FanOutSlot {
 
     fn visit_inputs(&self, visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {
         self.hold.with_input(|op| visit(share(op)));
+        if let Some(Publisher::External(owner)) = &self.publisher {
+            owner.with_input(|op| {
+                visit(InputEdgeSpec {
+                    role: crate::interpreter::operator_graph::EdgeRole::Named("publisher"),
+                    ..share(op)
+                })
+            });
+        }
     }
 
     fn inspect_in(&self, walk: &mut Inspection<'_>) -> InspectNode {
@@ -1118,9 +1233,16 @@ impl TileOperator for FanOutSlot {
             .unwrap_or_else(PoisonError::into_inner)
             .id;
         if walk.first_fanout(id) {
-            InspectNode::new(format!("FanOut#{id}"))
+            let node = InspectNode::new(format!("FanOut#{id}"))
                 .with_tiling(self.tiling().to_string())
-                .child("input", self.hold.with_input(|op| op.inspect_in(walk)))
+                .child("input", self.hold.with_input(|op| op.inspect_in(walk)));
+            if let Some(Publisher::External(owner)) = &self.publisher
+                && walk.first_fanout(owner.id())
+            {
+                node.child("publisher", owner.with_input(|op| op.inspect_in(walk)))
+            } else {
+                node
+            }
         } else {
             InspectNode::leaf(format!("→ FanOut#{id}"))
         }
@@ -1133,6 +1255,15 @@ impl TileOperator for FanOutSlot {
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
         let shared_rc = self.shared();
+        if let Some(Publisher::External(owner)) = &self.publisher {
+            // Store construction may install a feedback reader on this same
+            // output. Finish it before deciding who subscribes the tap.
+            FanHold::Reader {
+                shared: owner.shared.clone(),
+                input: owner.input.clone(),
+            }
+            .ensure_input(owner.tiling.universal_guard(), &owner.tiling, cx);
+        }
         // Register the consumer and reserve its release-guard slot. The slot
         // number lives in the cell the producer holds, so `compact` can renumber.
         let slot = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1189,71 +1320,7 @@ impl TileOperator for FanOutSlot {
             (seed, inherited)
         }; // the lock is released here before we might call input.subscribe
 
-        // Decide whether *this* call should drive the inner subscribe.
-        // `producer.is_none()` is the standard "first subscription" check;
-        // in cyclic mode, `!reentrancy.subscribing_inner` makes the path
-        // re-entrancy-safe: a sibling-slot subscribe triggered from
-        // inside the inner subscribe call sees the flag set and just
-        // returns a producer (the outer call will populate `producer`
-        // before anyone pulls).
-        let should_subscribe = {
-            let mut shared = shared_rc.write().unwrap_or_else(PoisonError::into_inner);
-            if shared.producer.is_some() {
-                false
-            } else if let Some(re) = shared.reentrancy.as_mut() {
-                if re.subscribing_inner {
-                    false
-                } else {
-                    re.subscribing_inner = true;
-                    true
-                }
-            } else {
-                true
-            }
-        };
-
-        // Drive the inner subscribe (first non-reentrant subscriber only).
-        // We must not hold a read of `shared` during `input.subscribe`
-        // because that call may synchronously fire the notification closure,
-        // which itself borrows `shared`.
-        if should_subscribe {
-            // RAII: any path out of this block (success or panic) resets
-            // `subscribing_inner` to `false`.  Without the guard, a panic
-            // from the inner `subscribe` would leave the flag set
-            // forever and silently skip every future subscribe attempt
-            // on this fan-out.
-            let _guard = SubscribingInnerGuard { shared: &shared_rc };
-            let shared_weak = Arc::downgrade(&shared_rc);
-            cx.begin_source_producers();
-            let inner = self.hold.subscribe_input(
-                intent_guard,
-                Box::new(FanOutInput {
-                    slots: None,
-                    shared: shared_weak,
-                }),
-                cx,
-            );
-            let producers = cx.end_source_producers();
-            let mut shared = shared_rc.write().unwrap_or_else(PoisonError::into_inner);
-            let (held, cell) = match shared.reentrancy.is_some() {
-                true => {
-                    let cell = Arc::new(Store::new(inner));
-                    (Inner::Store(cell.clone()), Some(cell))
-                }
-                false => (Inner::Owned(Arc::new(RwLock::new(inner))), None),
-            };
-            shared.producer = Some(held);
-            shared.source_producers = producers;
-            drop(shared);
-            if let Some(cell) = cell {
-                cell.write().enter_cycle(Cycle {
-                    shared: Arc::downgrade(&shared_rc),
-                    tiling: self.tiling().clone(),
-                });
-            }
-            // `_guard` drops here, resetting `subscribing_inner`.
-        }
-
+        self.hold.ensure_input(intent_guard, self.tiling(), cx);
         // The fan-out's own id rather than a fresh one, so every slot's
         // producer reads as the same `FanOut#n`. `ProbeTable` keys on
         // `(node_id, producer_id)`, and that stays unique here because each
@@ -1269,6 +1336,7 @@ impl TileOperator for FanOutSlot {
         );
         base.inherit_release(seed);
         Box::new(FanOutProducer {
+            publisher: self.publisher.clone(),
             base,
             // The producer a subscription hands out holds the fan-out the same
             // way this slot does: a recurrence's producer must not own it
@@ -1286,6 +1354,7 @@ impl TileOperator for FanOutSlot {
 }
 
 struct FanOutProducer {
+    publisher: Option<Publisher>,
     base: ProducerBase,
     /// A recurrence holds its fan-out weakly because the store owns the recurrence.
     hold: FanHold,
@@ -1329,6 +1398,39 @@ impl FanOutProducer {
     fn shared(&self) -> Arc<RwLock<FanOutShared>> {
         self.hold.shared()
     }
+}
+
+impl Drop for FanOutProducer {
+    fn drop(&mut self) {
+        // An independently closing output may never see another release.
+        // Remove this reader from the ordinary meet before the token drops.
+        // During handover counted_slots still protects named predecessors.
+        if self.publisher.is_some() {
+            let shared = self.shared();
+            {
+                let mut state = shared.write().unwrap_or_else(PoisonError::into_inner);
+                state.slots[self.index()].subscriber = Weak::new();
+            }
+            settle_output(&shared, self.tiling());
+        }
+    }
+}
+
+/// Outside handover an additional output with no subscribers stops retaining
+/// rows. A later subscriber opens a new input on the still-running publisher.
+fn settle_output(shared: &Arc<RwLock<FanOutShared>>, tiling: &Tiling) {
+    {
+        let mut state = shared.write().unwrap_or_else(PoisonError::into_inner);
+        if state.retired.is_none() && !state.slots.iter().any(Subscription::live) {
+            state.producer = None;
+            // A retired reader may have released even future positions.
+            // That promise ends with its subscription.
+            state.slots.clear();
+            state.released = tiling.empty_guard();
+            return;
+        }
+    }
+    release_shared(shared);
 }
 
 impl TileProducer for FanOutProducer {
@@ -1375,6 +1477,12 @@ impl TileProducer for FanOutProducer {
 
     /// Visit the shared input when both its handle and its producer can be read immediately.
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
+        if let Some(Publisher::External(owner)) = &self.publisher
+            && let Some(cell) = owner.store()
+            && let Ok(store) = cell.try_read()
+        {
+            visit("publisher", &**store);
+        }
         let shared = match &self.hold {
             FanHold::Reader { shared, .. } => Some(shared.clone()),
             FanHold::Recurrence { shared, .. } => shared.upgrade(),
@@ -1409,6 +1517,11 @@ impl TileProducer for FanOutProducer {
         let FanHold::Reader { shared, .. } = &self.hold else {
             return;
         };
+        let shared = match &self.publisher {
+            Some(Publisher::External(owner)) => &owner.shared,
+            Some(Publisher::Feedback(_)) => return,
+            None => shared,
+        };
         let input = shared
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1432,6 +1545,12 @@ impl TileProducer for FanOutProducer {
     }
 
     fn store_read(&self) -> Option<StoreRead> {
+        if let Some(Publisher::External(owner)) = &self.publisher {
+            return Some(StoreRead {
+                fan: owner.id(),
+                store: owner.store()?,
+            });
+        }
         let FanHold::Reader { shared, .. } = &self.hold else {
             return None;
         };
@@ -1447,6 +1566,9 @@ impl TileProducer for FanOutProducer {
     }
 
     fn recurrence_of(&self) -> Option<usize> {
+        if let Some(Publisher::Feedback(id)) = &self.publisher {
+            return Some(*id);
+        }
         match &self.hold {
             FanHold::Recurrence { shared, .. } => shared
                 .upgrade()
@@ -1503,7 +1625,22 @@ impl TileProducer for FanOutProducer {
                     Err(_) => InspectNode::leaf("store, stepping".to_string()),
                 },
             };
-            node.child("input", input)
+            let node = node.child("input", input);
+            if let Some(Publisher::External(owner)) = &self.publisher
+                && let Some(cell) = owner.store()
+                && walk.first_fanout(owner.id())
+            {
+                let publisher = if walk.diagnostic {
+                    cell.inspect_diagnostic(walk)
+                } else if let Ok(store) = cell.try_read() {
+                    store.inspect_in(walk)
+                } else {
+                    InspectNode::leaf("store, stepping")
+                };
+                node.child("publisher", publisher)
+            } else {
+                node
+            }
         } else {
             InspectNode::leaf(format!("→ {}", self.name()))
         }
@@ -2608,6 +2745,28 @@ mod tests {
         let new = a_reader();
         let _read = read_by(&fan, new, Some(a_reader()), &mut sched);
         assert_eq!(fan.released_by(new), Some(released_through(3)));
+    }
+
+    #[test]
+    fn published_output_settles_a_retired_reader_without_another_delivery() {
+        let fan = keyed_fan();
+        let fan = fan.published_by(&Arc::new(keyed_fan()), false);
+        let mut cx = SubscribeContext::new();
+        let slow = read_by(&fan, a_reader(), None, &mut cx);
+        let fast = read_by(&fan, a_reader(), None, &mut cx);
+        fast.release(released_points(&[0, 2]));
+        fan.reopen();
+        drop(slow);
+        assert!(
+            fan.shared.read().unwrap().released.is_empty(),
+            "a replacement is still entitled to the retired slot's rows"
+        );
+        fan.settle_handover();
+        assert_eq!(
+            fan.shared.read().unwrap().released,
+            released_points(&[0, 2]),
+            "the surviving reader alone constrains reclamation after handover"
+        );
     }
 
     /// The slots a handover retires hold the reclamation intersection back until it settles,
