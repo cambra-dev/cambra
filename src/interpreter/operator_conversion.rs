@@ -4280,11 +4280,11 @@ fn build_commit_store(
         fans.iter().map(|fan| fan.output()).collect(),
     );
     let setters: Vec<_> = (0..writers.len())
-        .map(|k| (commit.writer_input_setter(k), commit.finished_setter(k)))
+        .map(|k| commit.writer_input_setter(k))
         .collect();
     let store_fan = Arc::new(FanOut::new_cyclic(Arc::new(commit)));
 
-    for (writer, (((set_writer, set_finished), w), taps)) in setters
+    for (writer, ((set_writer, w), taps)) in setters
         .into_iter()
         .zip(writers.iter())
         .zip(per_writer_taps)
@@ -4378,30 +4378,7 @@ fn build_commit_store(
             drive_resume,
         );
         driver.ordered = w.ordered;
-        let finished_fan = (!taps.is_empty()).then(|| {
-            let finished =
-                crate::interpreter::commit_operator::Finished::new(item_positions.clone());
-            let fan = FanOut::new(finished.clone());
-            driver.finished = Some((finished, fan.output()));
-            fan
-        });
-        // A map entry still validates against the binding at the original tick.
-        let needs_base = w.body.ty.codomain().is_some_and(|ty| {
-            ty.product_field(&ProjKey::Field(F_ENTRY_ACCESSES))
-                .is_some()
-        });
-        let mut captured = None;
-        let input: Arc<dyn TileOperator> = if needs_base || finished_fan.is_some() {
-            let driver_fan = Arc::new(FanOut::new(Arc::new(driver)));
-            if let Some(fan) = finished_fan {
-                set_finished(fan.published_by(&driver_fan, false).slot());
-            }
-            captured = needs_base.then(|| driver_fan.slot());
-            driver_fan.slot()
-        } else {
-            Arc::new(driver)
-        };
-        let body_op = convert_at(&w.body, Some(input), CurryLevel::new(1), ctx)?;
+        let body_op = convert_at(&w.body, Some(Arc::new(driver)), CurryLevel::new(1), ctx)?;
         // A tap travels in the proposal. Once accepted the store owns its replies.
         let mut tap_fields: Vec<Label> = Vec::with_capacity(taps.len());
         for (field, tap_ty) in taps {
@@ -4436,7 +4413,6 @@ fn build_commit_store(
         }
         let proposals = CommitWriter::new(
             body_op,
-            captured,
             write_keys,
             tap_fields.iter().map(Label::runtime_key).collect(),
             key_extent.clone(),
