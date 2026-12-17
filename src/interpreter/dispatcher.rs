@@ -1724,21 +1724,67 @@ impl Pushes<'_> {
         obsolete: Option<&TileGuard>,
         cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
     ) {
-        self.contribute_at(0, delta, obsolete, cut);
-    }
-
-    /// The producer supplies the part of this output that may have grown.
-    pub(crate) fn contribute_at(
-        &mut self,
-        port: usize,
-        delta: &TileGuard,
-        obsolete: Option<&TileGuard>,
-        cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
-    ) {
         if delta.is_empty() {
             return;
         }
-        self.reserve(port, delta, TileGuard::union, obsolete, cut);
+        self.reserve(0, delta, TileGuard::union, obsolete, cut);
+    }
+
+    /// A serial producer can supply disjoint additions after its opening snapshot.
+    /// The producer owns completion for the rest of the run, including the last addition.
+    pub(crate) fn append(
+        &mut self,
+        port: usize,
+        delta: TileGuard,
+        terminal: bool,
+        #[cfg(debug_assertions)] complete: TileGuard,
+    ) {
+        #[cfg(not(debug_assertions))]
+        if delta.is_empty() {
+            return;
+        }
+        let mut progress = self.dispatcher.states[self.pipeline].progress();
+        let publication = &mut progress.ports[port];
+        #[cfg(debug_assertions)]
+        {
+            let tiling = &self.dispatcher.infos[self.pipeline].outputs[port].tiling;
+            debug_assert!(
+                delta.check_from(tiling),
+                "an addition uses its output's coordinates"
+            );
+
+            let before = publication
+                .announced
+                .take()
+                .unwrap_or_else(|| tiling.empty_guard());
+            let expected = guard_minus(&complete, &before);
+            debug_assert!(
+                complete.subsumes(&before)
+                    && expected.subsumes(&delta)
+                    && delta.subsumes(&expected),
+                "an addition covers exactly the new part of the output: {delta:?} expected {expected:?}"
+            );
+            debug_assert_eq!(
+                terminal,
+                complete.is_universal(),
+                "the last addition completes the output"
+            );
+            publication.announced = Some(complete);
+            if delta.is_empty() {
+                return;
+            }
+        }
+        assert!(
+            !publication.sealed,
+            "a sealed output receives no more additions"
+        );
+        publication.sealed = terminal;
+        publication.in_flight += 1;
+        drop(progress);
+        self.pending.push(Push {
+            port,
+            morsels: vec![delta],
+        });
     }
 
     fn reserve(

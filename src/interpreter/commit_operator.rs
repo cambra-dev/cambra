@@ -1237,7 +1237,7 @@ impl Breaker for InductionStoreProducer {
         for placement in &self.seed_placements {
             placement.set(None);
         }
-        self.push_output(pushes);
+        pushes.push_final(self);
     }
 
     /// Re-read all dependencies on a change to the body or a seed. A seed can settle
@@ -1262,9 +1262,12 @@ impl Breaker for InductionStoreProducer {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let depth = self.tiling().levels();
+        let was_terminal = state.breaker.terminal();
+        let previous = state.complete_rows[..depth].to_vec();
         let mut decisions = Predicate::False;
         let tile = self.step(&mut state, |row, index| {
-            let next = Predicate::at_or_below(Value::UInt(index)).beneath(row, 0);
+            let next = Predicate::point(Value::UInt(index)).beneath(row, 0);
             decisions = if decisions.is_false() {
                 next
             } else {
@@ -1272,27 +1275,46 @@ impl Breaker for InductionStoreProducer {
             };
         });
         state.breaker.publish(tile);
-        let region = if pushes.output_count() == port || !pushes.has_readers() {
-            None
-        } else if state.breaker.terminal() {
-            Some(self.tiling().universal_guard())
-        } else {
-            Some(Engines::with_completed_rows(
-                decisions,
-                &state.complete_rows,
-            ))
-        };
-        drop(state);
-        pushes.push_final(self);
-        if let Some(region) = region {
-            if self.tiling().levels() == 0 {
-                if !region.is_empty() {
-                    pushes.publish(port, &region, |g, _| vec![g.clone()]);
-                }
-            } else {
-                pushes.contribute_at(port, &region, None, |g, _| vec![g.clone()]);
+        if !was_terminal && pushes.output_count() > port && pushes.has_readers() {
+            let terminal = state.breaker.terminal();
+            let mut delta = CurryLevel::new(depth)
+                .wrap_guard(TileGuard::Function(FunctionGuard::Domain(decisions)));
+            if terminal || previous != state.complete_rows[..depth] {
+                // A closing row also decides the suffix beyond its last iteration.
+                // Excluding the new prefixes keeps that suffix disjoint from this step.
+                let covered = state.engines.decision_region(&previous);
+                let closed = if terminal {
+                    self.tiling().universal_guard()
+                } else {
+                    Engines::with_completed_rows(Predicate::False, &state.complete_rows[..depth])
+                };
+                let suffix = guard_minus(&closed, &covered);
+                delta = if delta.is_empty() {
+                    suffix
+                } else {
+                    delta.union(&suffix)
+                };
             }
+            #[cfg(debug_assertions)]
+            let complete = {
+                if terminal {
+                    self.tiling().universal_guard()
+                } else {
+                    state.engines.decision_region(&state.complete_rows[..depth])
+                }
+            };
+            drop(state);
+            pushes.append(
+                port,
+                delta,
+                terminal,
+                #[cfg(debug_assertions)]
+                complete,
+            );
+        } else {
+            drop(state);
         }
+        pushes.push_final(self);
     }
 }
 impl BreakingProducer for InductionStoreProducer {
@@ -1328,7 +1350,9 @@ impl BreakingProducer for InductionStoreProducer {
         let region = if state.breaker.terminal() {
             self.tiling().universal_guard()
         } else {
-            state.engines.decision_region(&state.complete_rows)
+            state
+                .engines
+                .decision_region(&state.complete_rows[..self.tiling().levels()])
         };
         drop(state);
         pushes.publish(first, &region, |delta, _| vec![delta.clone()]);
@@ -2016,10 +2040,10 @@ impl Engines {
     }
 
     fn with_completed_rows(prefix: Predicate, complete: &[Predicate]) -> TileGuard {
-        let depth = complete.len() - 1;
+        let depth = complete.len();
         let positions =
             CurryLevel::new(depth).wrap_guard(TileGuard::Function(FunctionGuard::Domain(prefix)));
-        complete[..depth]
+        complete
             .iter()
             .enumerate()
             .filter(|(_, p)| !p.is_false())
@@ -9120,7 +9144,7 @@ mod tests {
     fn induction_decisions_count_iterations_within_each_row() {
         let mut engines = Engines::Rows(Vec::new());
         let seed = &mut || CommitEngine::seeded_at(None, balances(&[("acc", 0)]));
-        let open = [Predicate::False, Predicate::False];
+        let open = [Predicate::False];
         let covers =
             |guard: &TileGuard, row, n| guard.covers_path(&[Value::UInt(row), Value::UInt(n)]);
         assert!(engines.decision_region(&open).is_empty());
@@ -9143,7 +9167,7 @@ mod tests {
 
         let row = Predicate::point(Value::UInt(0));
         engines.remove_covered(&TileGuard::Function(FunctionGuard::Domain(row.clone())));
-        let closed = engines.decision_region(&[row, Predicate::False]);
+        let closed = engines.decision_region(&[row]);
         assert!(
             closed.subsumes(&next),
             "a released row retains its entire decision prefix"
