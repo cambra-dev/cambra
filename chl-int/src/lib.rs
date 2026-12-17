@@ -28,10 +28,22 @@ use num_integer::Integer;
 use num_traits::{Signed, ToPrimitive};
 
 /// An integer of any size. See the [module documentation](self).
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(from = "Repr")]
 pub struct Int(Repr);
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+// Normalize a decoded big value through the same constructor as arithmetic.
+// Equality and hashing require every value that fits in i64 to be inline.
+impl From<Repr> for Int {
+    fn from(value: Repr) -> Self {
+        match value {
+            Repr::Small(n) => Self::small(n),
+            Repr::Big(n) => Self::from_big(Arc::unwrap_or_clone(n)),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 enum Repr {
     Small(i64),
     /// A value outside `i64`, never one `Small` could hold.
