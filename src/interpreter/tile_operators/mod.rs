@@ -453,6 +453,7 @@ enum EntryValue {
     Tag(crate::ccl::FieldKey),
     Value(Option<Value>),
     Frontier(Option<crate::interpreter::Position>),
+    Base(Option<crate::interpreter::Position>, Option<Value>),
     Row(Tile),
 }
 
@@ -609,6 +610,7 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                         },
                     );
                     let Tile::Store {
+                        base_tick,
                         decided: row_decided,
                         ..
                     } = &one
@@ -619,14 +621,14 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                     let names: Vec<SmolStr> = one.store_keys().cloned().collect();
                     for name in names {
                         let key = store_key(&crate::ccl::Label::from_runtime_key(&name));
-                        // A store waiting for its seed has none yet; once it has one it
-                        // keeps it.
+                        // Initialization persists across reclamation. The base value stays
+                        // fixed until the store folds another write into it.
                         let seed = store_seed_value(&one, &key);
                         entries.insert(
                             (part(&format!("seed.{name}")), path.clone()),
                             Entry {
                                 complete: seed.is_some(),
-                                value: EntryValue::Value(seed),
+                                value: EntryValue::Base(base_tick.clone(), seed),
                             },
                         );
                         let values = fold_changelog_key_ascending(
@@ -887,6 +889,11 @@ fn completeness_violation(
         }
         match result_entries.get(&(label.clone(), path.clone())) {
             Some(now) if now.value == entry.value => {}
+            Some(now)
+                if matches!(
+                    (&entry.value, &now.value),
+                    (EntryValue::Base(a, Some(_)), EntryValue::Base(b, Some(_))) if b > a
+                ) => {}
             None if is_released(label, path, &entry.value) => {}
             now => {
                 return Some(format!(
@@ -945,6 +952,10 @@ fn overlapping_violation(
             && first.complete
             && other.complete
             && first.value != other.value
+            && !matches!(
+                (&first.value, &other.value),
+                (EntryValue::Base(a, _), EntryValue::Base(b, _)) if a != b
+            )
         {
             return Some(format!(
                 "{name} returned incompatible completed values at {:?} {:?}: {:?} and {:?}",
