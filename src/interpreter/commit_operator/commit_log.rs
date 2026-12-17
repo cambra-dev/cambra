@@ -26,6 +26,7 @@ struct Versions {
 
 impl Versions {
     // The log owns each immutable edit. Offsets refer to its original binding order.
+    #[cfg(test)]
     fn lookup(
         &self,
         log: &CommitLog,
@@ -150,6 +151,7 @@ impl CommitLog {
     ) -> impl DoubleEndedIterator<Item = Position> + ExactSizeIterator + '_ {
         (0..self.commits.len()).map(|i| Position::new(Value::UInt(self.first_tick + i as u64)))
     }
+    #[cfg(test)]
     fn commit(&self, t: u64) -> &[(Value, Change)] {
         &self.commits[(t - self.first_tick) as usize]
     }
@@ -201,6 +203,25 @@ impl CommitLog {
                     .map(|(_, v)| (self.first_tick + i as u64, v))
             })
     }
+    /// Every retained write advances its version, including a removal or an
+    /// assignment of the same value. A replacement also covers absent keys.
+    pub(super) fn changed_since(&self, key: &Value, input: &Value, snapshot: u64) -> bool {
+        if snapshot < self.first_tick.saturating_sub(1) {
+            // No live attempt can release past its snapshot. Reject a stale
+            // external proposal if its evidence has already been reclaimed.
+            return true;
+        }
+        self.maps.get(key).is_some_and(|map| {
+            map.replacements.back().is_some_and(|&tick| tick > snapshot)
+                || map
+                    .entries
+                    .get(input)
+                    .and_then(|chain| chain.back())
+                    .is_some_and(|location| location.tick > snapshot)
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn lookup(
         &self,
         e: &CommitEngine,
