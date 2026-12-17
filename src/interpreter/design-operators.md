@@ -981,7 +981,7 @@ per group where a shared statement already covers those members.
 ### What a producer holds
 
 `TileProducer::state_info` reports values retained by that producer between pulls, excluding
-its inputs' state. Counts include cached cells (`Tile::cell_count`), accumulators, store seeds,
+its inputs' state. Counts include cached cells (`Tile::cell_count`), accumulators, store bases,
 changelog entries, decided positions and driver-window rows. A stateless producer returns zero.
 `inspect` attaches the count to the producer's node for retention measurements.
 
@@ -1948,7 +1948,7 @@ replacement or a set of field or entry changes. A change can update a nested val
 binding differs from replacing it with an empty collection.
 Replacements and edits use the key's existing changelog and commit positions. A snapshot folds
 the edits over the latest replacement or the base. Entry validation searches backward for the
-requested key. It folds nested changes since the last replacement, removal or seed.
+requested key. It folds nested changes since the last replacement, removal or base.
 
 A proposal carries one write set. Each key maps to a replacement or a nested change. A fired
 reply is a replacement. The store separates replies before validation and stages them on

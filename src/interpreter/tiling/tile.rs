@@ -258,7 +258,7 @@ pub enum Tile {
         /// The key's value at a position is the fold over its changelog through that
         /// position.
         state: Box<Tile>,
-        /// The base before the retained changes. The seed fields form the codomain
+        /// The base before the retained changes. The base fields form the codomain
         /// record over one row. It is the base of the step function, not a point of
         /// its domain: a changelog is keyed by the positions writes land at, and
         /// there is no position below the first, so the base is held beside the
@@ -266,9 +266,9 @@ pub enum Tile {
         /// below the position it asks about resolves here
         /// ([`store_value_at`](crate::interpreter::commit_operator::store_value_at)).
         ///
-        /// A key the seed omits (a collection-valued one, whose log starts empty) has
+        /// A key the base omits (a collection-valued one, whose log starts empty) has
         /// no value until its first change.
-        seed: Box<Tile>,
+        base: Box<Tile>,
         /// Transaction bases start at tick zero and advance to the latest folded
         /// write. Induction stores have no base tick. Two fragments with
         /// different bases cannot append their logs without replaying released edits.
@@ -276,7 +276,7 @@ pub enum Tile {
         /// The store's **domain**: the positions it has decided, ascending. This is the
         /// set the per-key changelogs are sparse against — a position here that a key's
         /// changelog omits is decided-absent for that key, its value holding from the
-        /// latest earlier change or from `seed`.
+        /// latest earlier change or from `base`.
         ///
         /// A reader that must present one row per position (an accumulator co-iterated
         /// with another source) takes them from here. `frontier` bounds this set but
@@ -306,7 +306,7 @@ pub enum Tile {
         /// domain and leaves the frontier, and a store resuming its predecessor's run is
         /// decided through positions it never ran.
         ///
-        /// Per row, the way `seed` and `decided` are, because the rows of a nested store
+        /// Per row, the way `base` and `decided` are, because the rows of a nested store
         /// are different stores that got to different places. Projecting one row out is then
         /// the ordinary row retain, with no watermark to recover. Closing the domain is the
         /// separate `terminal` axis, so a closed store keeps its watermarks.
@@ -554,7 +554,7 @@ impl Tile {
             (
                 Tile::Store {
                     state,
-                    seed,
+                    base,
                     decided,
                     frontier,
                     ..
@@ -568,7 +568,7 @@ impl Tile {
                 // The parts are collections over the store's own rows, so each states its
                 // completeness under the levels the store stands beneath.
                 state.check_from_over(&tiling.store_state(), levels)
-                    && seed.check_from_over(codomain, levels)
+                    && base.check_from_over(codomain, levels)
                     && decided.check_from_over(&positions, levels)
                     && frontier.check_from_over(&positions, levels)
             }
@@ -1210,7 +1210,7 @@ impl Tile {
             (
                 Tile::Store {
                     state: s_state,
-                    seed: s_seed,
+                    base: s_base,
                     base_tick: s_tick,
                     decided: s_decided,
                     frontier: s_frontier,
@@ -1219,7 +1219,7 @@ impl Tile {
                 },
                 Tile::Store {
                     state: o_state,
-                    seed: o_seed,
+                    base: o_base,
                     base_tick: o_tick,
                     decided: o_decided,
                     frontier: o_frontier,
@@ -1250,28 +1250,28 @@ impl Tile {
                 // rows it gains are the enclosing level's, which is what `whole` says.
                 s_decided.merge_part(*o_decided, whole);
                 // Each key has one value at a given base. A later snapshot can supply another key
-                // without changing the commit clock or any seed already present.
+                // without changing the commit clock or any base already present.
                 if !whole {
-                    s_seed.merge_part(*o_seed, false);
-                } else if s_seed.is_empty() {
-                    *s_seed = o_seed;
-                } else if !o_seed.is_empty() {
+                    s_base.merge_part(*o_base, false);
+                } else if s_base.is_empty() {
+                    *s_base = o_base;
+                } else if !o_base.is_empty() {
                     let (
                         Tile::Record { fields: held, .. },
                         Tile::Record {
                             fields: incoming, ..
                         },
-                    ) = (&mut **s_seed, *o_seed)
+                    ) = (&mut **s_base, *o_base)
                     else {
-                        unreachable!("store seeds form a record of columns")
+                        unreachable!("store bases form a record of columns")
                     };
                     for (key, column) in incoming {
-                        let seed = held.get_mut(&key).expect("a store has a fixed key space");
-                        if seed.is_empty() {
-                            *seed = column;
+                        let base = held.get_mut(&key).expect("a store has a fixed key space");
+                        if base.is_empty() {
+                            *base = column;
                         } else {
                             assert!(
-                                column.is_empty() || *seed == column,
+                                column.is_empty() || *base == column,
                                 "a store's base for {key} stays fixed at the same tick"
                             );
                         }
@@ -1441,12 +1441,12 @@ impl Tile {
                 accumulator: Box::new(accumulator.select_rows(rows)),
                 terminal: rows.iter().map(|&row| terminal[row]).collect(),
             },
-            // A store is vectorized over rows like anything else — one changelog, seed,
+            // A store is vectorized over rows like anything else — one changelog, base,
             // decided set and frontier per row — so gathering rows gathers each of them.
             // Each row keeps its own terminal flag and closed keys.
             Tile::Store {
                 state,
-                seed,
+                base,
                 base_tick,
                 decided,
                 frontier,
@@ -1454,7 +1454,7 @@ impl Tile {
                 attempts,
             } => Tile::Store {
                 state: Box::new(state.select_rows(rows)),
-                seed: Box::new(seed.select_rows(rows)),
+                base: Box::new(base.select_rows(rows)),
                 base_tick: base_tick.clone(),
                 decided: Box::new(decided.select_rows(rows)),
                 frontier: Box::new(frontier.select_rows(rows)),
@@ -2886,7 +2886,7 @@ impl Tile {
 
     /// How many values this tile holds: every key of every level and every cell beneath
     /// them, a record's fields each counted, and a store's changelog entries, decided
-    /// positions, seeds and frontier.
+    /// positions, bases and frontier.
     pub fn cell_count(&self) -> usize {
         match self {
             Tile::Scalar(cv) => cv.len(),
@@ -2898,13 +2898,13 @@ impl Tile {
             Tile::Aggregation { accumulator, .. } => accumulator.cell_count(),
             Tile::Store {
                 state,
-                seed,
+                base,
                 decided,
                 frontier,
                 ..
             } => {
                 state.cell_count()
-                    + seed.cell_count()
+                    + base.cell_count()
                     + decided.cell_count()
                     + frontier.cell_count()
             }
@@ -2939,21 +2939,21 @@ impl Tile {
         }
     }
 
-    /// A store key's seed — its value before any change — as the one-entry column it
+    /// A store key's base — its value before the retained changes — as the one-entry column it
     /// is held in. `None` for a tile that is not a store, for a key outside its key
-    /// space, and for a key the seed omits (whose value is unknown until its first
+    /// space, and for a key the base omits (whose value is unknown until its first
     /// change).
-    pub fn store_seed(&self, key: &str) -> Option<&Tile> {
-        let Tile::Store { seed, .. } = self else {
+    pub fn store_base(&self, key: &str) -> Option<&Tile> {
+        let Tile::Store { base, .. } = self else {
             return None;
         };
-        let Tile::Record { fields: keys, .. } = &**seed else {
-            unreachable!("a store's seed is a per-key record; got {seed:?}")
+        let Tile::Record { fields: keys, .. } = &**base else {
+            unreachable!("a store's base is a per-key record; got {base:?}")
         };
         let column = keys.get(key)?;
         debug_assert!(
             column.is_complete_column(),
-            "a store seed holds materialized cells"
+            "a store base holds materialized cells"
         );
         (!column.is_empty()).then_some(column)
     }
@@ -4968,7 +4968,7 @@ fn valid_over_settled(
         // map is keyed by its keys.
         Tile::Store {
             state,
-            seed,
+            base,
             decided,
             frontier,
             closures,
@@ -5021,7 +5021,7 @@ fn valid_over_settled(
                 })
             };
             valid_over(state, rows)
-                && valid_over(seed, rows)
+                && valid_over(base, rows)
                 && valid_over(decided, rows)
                 && valid_over(frontier, rows)
                 && ascends_per_row(decided)
@@ -7976,7 +7976,7 @@ mod tests {
                 ),
             )]))),
             base_tick: None,
-            seed: Box::new(Tile::record(HashMap::from([(
+            base: Box::new(Tile::record(HashMap::from([(
                 "acc".into(),
                 Tile::Scalar(ColumnValue::ints(vec![0])),
             )]))),

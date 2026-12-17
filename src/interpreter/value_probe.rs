@@ -895,7 +895,7 @@ pub(crate) fn one_key_store(
                 BitSet::new(),
             ),
         )]))),
-        seed: Box::new(Tile::record(HashMap::from([(
+        base: Box::new(Tile::record(HashMap::from([(
             SmolStr::from(key),
             Tile::Scalar(ColumnValue::Units(0)),
         )]))),

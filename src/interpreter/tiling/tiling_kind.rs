@@ -265,7 +265,7 @@ impl Tiling {
             Tiling::Store { domain, codomain } => Tile::Store {
                 base_tick: None,
                 state: Box::new(self.store_state().empty_at_rows(rows)),
-                seed: Box::new(codomain.empty_at_rows(rows)),
+                base: Box::new(codomain.empty_at_rows(rows)),
                 decided: Box::new(Tile::grouped(
                     vec![0; rows],
                     Tile::from_values(Vec::new(), domain),

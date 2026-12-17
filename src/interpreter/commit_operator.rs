@@ -1132,7 +1132,7 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
             .iter()
             .flat_map(|(_, e)| e.changes.keys().chain(e.base.keys()))
             .all(|key| { store_key_name(key).is_some_and(|name| logs.contains_key(&name)) }),
-        "a write or seed names a key outside the store's declared key space, so \
+        "a write or base names a key outside the store's declared key space, so \
          rendering would drop it: declared {:?}",
         logs.keys().collect::<Vec<_>>(),
     );
@@ -1150,7 +1150,7 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
             })
             .collect::<Predicate>(),
     };
-    let mut seed_fields = HashMap::with_capacity(logs.len());
+    let mut base_fields = HashMap::with_capacity(logs.len());
     let state = logs
         .into_iter()
         .map(|(key, log)| {
@@ -1169,23 +1169,23 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
                     written.push(v.to_tile(&value_extent));
                 }
             }
-            // A seed column is read **per row**, so it holds one value per row — or none
-            // at all, which is how a key the seed omits (a collection-valued one, whose
-            // log starts empty) is spelled. Anything between attributes every seed past
+            // A base column is read **per row**, so it holds one value per row — or none
+            // at all, which is how a key the base omits (a collection-valued one, whose
+            // log starts empty) is spelled. Anything between attributes every base past
             // the gap to the wrong row, which is a wrong answer rather than a crash: the
             // column carries no keys of its own to disagree with.
-            let seeds: Vec<Value> = engines
+            let bases: Vec<Value> = engines
                 .iter()
                 .filter_map(|(_, engine)| engine.base.get(&runtime).map(CellValue::materialize))
                 .collect();
             assert!(
-                seeds.is_empty() || seeds.len() == engines.len(),
-                "a store key's seed is one value per row or none at all: `{key}` has {} \
+                bases.is_empty() || bases.len() == engines.len(),
+                "a store key's base is one value per row or none at all: `{key}` has {} \
                  over {} rows",
-                seeds.len(),
+                bases.len(),
                 engines.len()
             );
-            seed_fields.insert(key.clone(), Tile::from_values(seeds, &value_extent));
+            base_fields.insert(key.clone(), Tile::from_values(bases, &value_extent));
             let tile = Tile::grouped(
                 starts,
                 Tile::from_values(positions, &domain),
@@ -1204,7 +1204,7 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
         .collect();
     Tile::Store {
         state: Box::new(Tile::record(state)),
-        seed: Box::new(Tile::record(seed_fields)),
+        base: Box::new(Tile::record(base_fields)),
         base_tick: engines
             .first()
             .and_then(|(_, e)| e.base_writes.as_ref())
@@ -1891,17 +1891,17 @@ fn seed_value(tile: &Tile) -> Option<Value> {
 
 // ── Step-function reads over a `Tile::Store` changelog ────────────────────────
 //
-// A `Tile::Store` is its seed and its changelogs: key `k`'s holds the positions that
+// A `Tile::Store` is its base and its changelogs: key `k`'s holds the positions that
 // wrote `k`, strictly ascending, against the values written there, with `frontier` each
 // row's decided watermark. These functions are the sanctioned way to read a store's value.
-// A decided position without a write holds the latest earlier value or the seed.
+// A decided position without a write holds the latest earlier value or the base.
 // Transaction drivers sample that value at their snapshot. Induction readers fold
 // the same changelog across the loop positions they need.
 
 /// The watermark of a store tile's running row, the last one. `None`
 /// if `tile` is not a [`Tile::Store`] or that row is undecided. A store with no change at all is
 /// decided wherever its frontier says: the changelog is sparse, so an empty one is a
-/// run of carries over the seed rather than an absence of decisions.
+/// run of carries over the base rather than an absence of decisions.
 ///
 /// The watermark is read off the frontier's own entry rather than decoded from the predicate
 /// `at_or_below(w)` would state: over a record or a union position that predicate is a
@@ -1989,7 +1989,7 @@ fn rendered_value(tile: &Tile, value: Value) -> Value {
     }
 }
 
-/// `key`'s value as of position `t`, folding its changelog through `t` over the seed.
+/// `key`'s value as of position `t`, folding its changelog through `t` over the base.
 /// `None` if `tile` is not a store or the key has no value at that position. The
 /// tile-level analog of [`CommitEngine::read_as_of`] (which folds the engine's
 /// `BTreeMap`); this folds the rendered changelog a consumer holds.
@@ -1999,14 +1999,14 @@ pub fn store_value_at(tile: &Tile, t: &Position, key: &Value) -> Option<Value> {
         .rev()
         .skip_while(|i| Position::new(written.index_at(*i)) > *t)
         .map(|i| Cow::Owned(changelog_change(values, i)));
-    Change::fold(changes, || store_seed_value(tile, key)).map(|v| rendered_value(tile, v))
+    Change::fold(changes, || store_base_value(tile, key)).map(|v| rendered_value(tile, v))
 }
 
-/// `key`'s value before any change — the store's seed. `None` if `tile` is not a
+/// `key`'s value before the retained changes — the store's base. `None` if `tile` is not a
 /// store, `key` is outside its key space, or the key has no value until its first
 /// change (a collection-valued one, whose log starts empty).
-pub fn store_seed_value(tile: &Tile, key: &Value) -> Option<Value> {
-    Some(tile.store_seed(&store_key_name(key)?)?.index_at(0))
+pub fn store_base_value(tile: &Tile, key: &Value) -> Option<Value> {
+    Some(tile.store_base(&store_key_name(key)?)?.index_at(0))
 }
 
 /// `key`'s value written **at exactly** tick `t` — the delta at tick `t` if it
@@ -2078,9 +2078,9 @@ pub fn fold_changelog_key_ascending(
     };
     let n = written.len();
     let mut idx = 0usize; // next unprocessed change index (monotonic)
-    // The running latest write ≤ the current query, starting at the store's seed —
+    // The running latest write ≤ the current query, starting at the store's base —
     // the value every key holds before its first change.
-    let mut carry: Option<Value> = store_seed_value(tile, key);
+    let mut carry: Option<Value> = store_base_value(tile, key);
     let mut out = Vec::with_capacity(queries.len());
     for t in queries {
         let mut exact: Option<Value> = None;
@@ -2106,7 +2106,7 @@ pub fn fold_changelog_key_ascending(
 }
 
 /// The full snapshot record as of position `t`: every key's value there
-/// ([`store_value_at`]), a key with neither a change `≤ t` nor a seed omitted. Empty if
+/// ([`store_value_at`]), a key with neither a change `≤ t` nor a base omitted. Empty if
 /// `tile` is not a store. This is the multi-key,
 /// **snapshot-consistent** read — one fold yields a coherent record across all
 /// keys at a single commit time, which a bank of independent per-key
@@ -2131,16 +2131,14 @@ pub fn store_snapshot_at(tile: &Tile, t: &Position) -> HashMap<Value, Value> {
 pub fn store_value_now(tile: &Tile, key: &Value) -> Option<Value> {
     match store_frontier(tile) {
         Some(f) => store_value_at(tile, &f, key),
-        None => store_seed_value(tile, key),
+        None => store_base_value(tile, key),
     }
 }
 
-/// `key`'s current value — its latest change at or below the decided frontier —
-/// or its seed where nothing wrote it, with the frontier position. `None` if the store is
-/// undecided, or `key` has no value there at all ([`store_value_at`]). Unlike an `ExtractFinal` over a `DataFunction`, this is
-/// defined *without the stream ever terminating*: it reads the decided frontier,
-/// which a live store advances on every commit. This is the read the writers
-/// perform on the store they read back through the cycle.
+/// The decided frontier and the value of `key` there. The value starts at the base
+/// and includes every retained change through the frontier. Returns `None` if the
+/// store has no frontier or the key has no value there ([`store_value_at`]).
+/// Writers can read this snapshot while the store is still live.
 pub fn store_current(tile: &Tile, key: &Value) -> Option<(Position, Value)> {
     let f = store_frontier(tile)?;
     store_value_at(tile, &f, key).map(|v| (f, v))
@@ -6089,7 +6087,7 @@ impl InductionDriverProducer {
                     let seeds: Vec<Option<Value>> = self
                         .read_keys
                         .iter()
-                        .map(|k| store_seed_value(&store, k))
+                        .map(|k| store_base_value(&store, k))
                         .collect();
                     assert!(
                         seeds
@@ -6783,7 +6781,7 @@ impl TransactDriverProducer {
                 || self
                     .write_only
                     .iter()
-                    .all(|name| store.store_seed(name).is_some()))
+                    .all(|name| store.store_base(name).is_some()))
             && let Some(snap_in) = self
                 .read_keys
                 .iter()
@@ -8941,7 +8939,7 @@ mod tests {
 
     /// **A store whose keys hold different value types** renders each changelog at its own
     /// key's type: a `String` key's values are a string column and an `Int` key's an int
-    /// column, seed and changelog alike, where one shared codomain could only name their
+    /// column, base and changelog alike, where one shared codomain could only name their
     /// union. A tick writing one key appears in that key's changelog alone.
     #[test]
     fn a_store_renders_each_key_at_its_own_value_type() {
@@ -8972,17 +8970,17 @@ mod tests {
         assert_eq!(*name_values, Tile::Scalar(ColumnValue::Strings(Vec::new())));
         assert_eq!(*count_ticks, Tile::from_uints(vec![1]));
         assert_eq!(*count_values, Tile::Scalar(ColumnValue::ints(vec![1])));
-        let Tile::Store { seed, .. } = &tile else {
+        let Tile::Store { base, .. } = &tile else {
             panic!("a render is a store: {tile:?}")
         };
-        let Tile::Record { fields: seeds, .. } = seed.as_ref() else {
-            panic!("a store's seed is a record per key: {seed:?}")
+        let Tile::Record { fields: bases, .. } = base.as_ref() else {
+            panic!("a store's base is a record per key: {base:?}")
         };
         assert_eq!(
-            seeds["name"],
+            bases["name"],
             Tile::Scalar(ColumnValue::Strings(vec!["a".into()]))
         );
-        assert_eq!(seeds["count"], Tile::Scalar(ColumnValue::ints(vec![0])));
+        assert_eq!(bases["count"], Tile::Scalar(ColumnValue::ints(vec![0])));
     }
 
     /// Position-driven induction: `x := 0; for i in [1,2,3,4]: if i > 2: x += i`.
@@ -10434,7 +10432,7 @@ mod tests {
 
     /// A store key's seed — its value before any change.
     fn seed_of(tile: &Tile, key: &str) -> Option<Value> {
-        store_seed_value(tile, &store_key(&Label::new(key)))
+        store_base_value(tile, &store_key(&Label::new(key)))
     }
 
     /// A store key's changelog as `(tick, value)` pairs.
@@ -10485,7 +10483,7 @@ mod tests {
             .store_keys()
             .filter_map(|name| {
                 let key = store_key(&Label::from_runtime_key(name));
-                Some((key.clone(), store_seed_value(tile, &key)?))
+                Some((key.clone(), store_base_value(tile, &key)?))
             })
             .collect();
         let entries = std::iter::once((commit_clock_start(), seed))
@@ -12893,16 +12891,16 @@ mod tests {
     // ── Tile::Store step-function reads (Stage 2) ─────────────────────────────
 
     /// Build a `Tile::Store` over `accounts` from `(tick, &[(account, balance)])` write
-    /// sets (ticks must be strictly ascending), holding `seed` before any of them and
+    /// sets (ticks must be strictly ascending), holding `base` before any of them and
     /// decided through `frontier`.
     ///
     /// `accounts` is the key space, spelled out because it is static: two fragments of
     /// one store hold the same keys whatever either of them has been written, which is
-    /// what lets them merge. A fragment that is not the first passes an empty `seed`,
-    /// the way a store's later tiles carry no seed of their own.
+    /// what lets them merge. A fragment that is not the first passes an empty `base`,
+    /// the way a store's later tiles carry no base of their own.
     fn store_tile(
         accounts: &[&str],
-        seed: &[(&str, i64)],
+        base: &[(&str, i64)],
         entries: &[(u64, &[(&str, i64)])],
         frontier: Predicate,
     ) -> Tile {
@@ -12929,10 +12927,10 @@ mod tests {
                 (account.into(), tile)
             })
             .collect();
-        let seed_record = accounts
+        let base_record = accounts
             .iter()
             .map(|a| {
-                let column = match seed.iter().find(|(k, _)| k == a) {
+                let column = match base.iter().find(|(k, _)| k == a) {
                     Some((_, v)) => Tile::from_ints(vec![*v]),
                     None => Tile::from_ints(vec![]),
                 };
@@ -12942,7 +12940,7 @@ mod tests {
         let tile = Tile::Store {
             base_tick: None,
             state: Box::new(Tile::record(state)),
-            seed: Box::new(Tile::record(seed_record)),
+            base: Box::new(Tile::record(base_record)),
             // The domain a hand-built store stands over: its change positions, since
             // these fixtures record no carry.
             decided: Box::new(one_row_decided(Tile::from_uints(
@@ -13185,8 +13183,8 @@ mod tests {
             (part("bob", 8), part("alice", 7)),
         ] {
             left.merge(right);
-            assert_eq!(store_seed_value(&left, &acct("alice")), Some(int(7)));
-            assert_eq!(store_seed_value(&left, &acct("bob")), Some(int(8)));
+            assert_eq!(store_base_value(&left, &acct("alice")), Some(int(7)));
+            assert_eq!(store_base_value(&left, &acct("bob")), Some(int(8)));
         }
     }
 
@@ -13240,7 +13238,7 @@ mod tests {
         let store = |state: Tile| Tile::Store {
             base_tick: None,
             state: Box::new(state),
-            seed: Box::new(Tile::record(HashMap::new())),
+            base: Box::new(Tile::record(HashMap::new())),
             decided: Box::new(one_row_decided(Tile::from_uints(vec![]))),
             frontier: Box::new(one_row_decided(Tile::from_uints(vec![]))),
             closures: crate::interpreter::StoreClosures::uniform(false),
@@ -13257,7 +13255,7 @@ mod tests {
         let decided_through = |decided: Vec<u64>, frontier: Vec<u64>| Tile::Store {
             base_tick: None,
             state: Box::new(Tile::record(HashMap::new())),
-            seed: Box::new(Tile::record(HashMap::new())),
+            base: Box::new(Tile::record(HashMap::new())),
             decided: Box::new(one_row_decided(Tile::from_uints(decided))),
             frontier: Box::new(one_row_decided(Tile::from_uints(frontier))),
             closures: crate::interpreter::StoreClosures::uniform(false),
