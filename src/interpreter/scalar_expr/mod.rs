@@ -15,13 +15,13 @@ mod split;
 #[cfg(test)]
 mod tests;
 
-pub use parse::fuse_prefix;
+pub use parse::{fuse_predicate, fuse_prefix};
 
 use smol_str::SmolStr;
 
 use crate::ccl::FieldKey;
 
-use super::{BaseType, BinOpKind as InterpreterBinOp, Extent, UnaryOpKind, Value};
+use super::{BaseType, BinOpKind as InterpreterBinOp, Extent, FieldPath, UnaryOpKind, Value};
 use case::{CaseFn, CaseGate, PAYLOAD, Shape};
 
 /// The index of an instruction, which is also the slot it writes.
@@ -35,7 +35,7 @@ enum Instr {
     /// A column other than of `Int`, `UInt`, `String` or `Bool` has no view, so no operation reads
     /// one ([`ScalarProgram::operands_have_views`]), and a constructor copies its rows.
     Input {
-        path: Vec<SmolStr>,
+        path: FieldPath,
     },
     /// One value of a base type at every row. A `Unit` constant has no view, so no operation
     /// reads one ([`ScalarProgram::operands_have_views`]).
@@ -119,23 +119,13 @@ pub struct ScalarProgram {
 }
 
 impl ScalarProgram {
-    pub(crate) fn input_views<'a>(
-        &self,
-        input: &'a Tile,
-    ) -> Option<Vec<crate::interpreter::TileRows<'a>>> {
+    pub(crate) fn input_paths(&self) -> impl Iterator<Item = &FieldPath> {
         self.instrs
             .iter()
             .filter_map(|instruction| match instruction {
                 Instr::Input { path } => Some(path),
                 _ => None,
             })
-            .map(|path| {
-                path.iter()
-                    .try_fold(crate::interpreter::TileRows::new(input), |rows, name| {
-                        rows.field(name)
-                    })
-            })
-            .collect()
     }
 
     /// The input fields this program reads, other than [`PAYLOAD`]: the first segment of each

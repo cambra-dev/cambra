@@ -2638,8 +2638,9 @@ fn convert_impl_inner(
         // the collection to filter, and keeps each surviving entry's value, where `restrict`
         // would return the domain identity for a source a map re-indexes. It masks the keys
         // its elements stand at; under `map`, which converts it one level in, those are the
-        // keys of each element collection. The fed input feeds both the `Filter` value stream
-        // and the predicate, so it is fanned to the two.
+        // keys of each element collection. An element-wise predicate over a column runs inside
+        // the `Filter`; any other predicate is a second stream, so the fed input is fanned to
+        // the value stream and the predicate.
         TypedExprNode::Apply { argument, function }
             if as_builtin(function) == Some(Builtin::FilterValues) =>
         {
@@ -2651,6 +2652,27 @@ fn convert_impl_inner(
                         .to_string(),
                 )
             })?;
+            // An element-wise predicate over a column fuses to one program that the filter applies
+            // to the input's own values, so the input is read once. A read of a `Bool` in each
+            // element is one such program.
+            let steps = match &argument.node {
+                TypedExprNode::Compose(elems) => elems.as_slice(),
+                _ => std::slice::from_ref(&**argument),
+            };
+            if let Some(fused) = fusable_predicate(steps, upstream.tiling(), ctx)
+                .filter(|fused| fused.consumed == steps.len())
+            {
+                assert!(
+                    matches!(fused.codomain, Extent::Base(BaseType::Bool)),
+                    "a filter's predicate answers booleans, got {}",
+                    fused.codomain
+                );
+                return Ok(Arc::new(Filter::over_values(
+                    upstream,
+                    fused.program,
+                    masked,
+                )));
+            }
             // `Memo` the shared upstream: `Filter` pulls it as both the value stream
             // and (through the predicate) the boolean stream, and the transaction
             // writer re-pulls the body once per proposal — without the memo the two
@@ -6172,21 +6194,34 @@ fn convert_chain(
 /// The pointwise prefix of `chain` that fuses into one
 /// [`ScalarProgram`](scalar_expr::ScalarProgram) map over `input`, when `input` holds a column of
 /// values at the level `ctx` converts at.
-///
-/// A bare product's fields are tiles and a value holding a level is not a column, so the
-/// function has nothing to read in either ([`selects_a_tile`]).
 fn fusable_prefix(
     chain: &[Expr],
     input: &Tiling,
     ctx: &OpConversionContext,
 ) -> Option<scalar_expr::Fused> {
+    let column = column_extent(input, ctx)?;
+    scalar_expr::fuse_prefix(chain, &column, &|ty| ctx.extent_of(ty).ok())
+}
+
+/// [`fusable_prefix`] for a filter's predicate ([`scalar_expr::fuse_predicate`]).
+fn fusable_predicate(
+    chain: &[Expr],
+    input: &Tiling,
+    ctx: &OpConversionContext,
+) -> Option<scalar_expr::Fused> {
+    let column = column_extent(input, ctx)?;
+    scalar_expr::fuse_predicate(chain, &column, &|ty| ctx.extent_of(ty).ok())
+}
+
+/// The extent of the column of values `input` holds at the level `ctx` converts at, or `None`
+/// where `input` holds no such column. A bare product's fields are tiles and a value holding a
+/// level is not a column, so a program has nothing to read in either ([`selects_a_tile`]).
+fn column_extent(input: &Tiling, ctx: &OpConversionContext) -> Option<Extent> {
     let level = ctx.level();
     if matches!(input, Tiling::Record(_)) || input.values_at(level).holds_a_level() {
         return None;
     }
-    scalar_expr::fuse_prefix(chain, &value_extent_at(input, level), &|ty| {
-        ctx.extent_of(ty).ok()
-    })
+    Some(value_extent_at(input, level))
 }
 
 /// `MapResult(input, Constant(def))`: `def`, typed `domain ⇒ codomain`, applied to each value of

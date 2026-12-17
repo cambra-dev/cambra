@@ -1,6 +1,7 @@
-use crate::interpreter::Tile;
+use crate::interpreter::scalar_expr::ScalarProgram;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
+use crate::interpreter::{Tile, TileRows};
 use bit_set::BitSet;
 use log::trace;
 use std::collections::HashMap;
@@ -1095,8 +1096,11 @@ impl UncurryProducer {
 /// program: an entry's own values may be collections too, so the level to filter is not the
 /// innermost one. A `filter_values` masks the keys its elements stand at, and under `map`
 /// those are the keys of each element collection, one level further in. The predicate takes
-/// one of two forms.
+/// one of three forms.
 ///
+/// - **A scalar program over the input's own values** ([`Filter::over_values`]). The values
+///   beneath the masked level are a column, and the program maps it to one boolean per key
+///   there, so the filter reads its input once and needs no second stream.
 /// - **A function value**, at the outermost level. It is applied to the input's keys, and
 ///   the answer is the mask over them.
 /// - **A collection over the input's levels down to the masked one, with `Bool` beneath.**
@@ -1115,9 +1119,80 @@ pub struct Filter {
     /// The function input to filter.
     input: Arc<dyn TileOperator>,
     /// The boolean predicate applied to each domain element.
-    predicate: Arc<dyn TileOperator>,
+    predicate: FilterPredicate<Arc<dyn TileOperator>>,
     /// The level whose keys the mask names.
     level: CurryLevel,
+}
+
+/// What a [`Filter`] decides its keys by. `S` is the second stream: the predicate operator
+/// in a [`Filter`], and its producer once subscribed.
+enum FilterPredicate<S> {
+    /// A second stream: a function value, or a collection with `Bool` beneath.
+    Stream(S),
+    /// A program over the column of the input's values beneath the masked level.
+    Program(ScalarProgram),
+}
+
+impl<S> FilterPredicate<S> {
+    /// A copy of this predicate over the stream type `T`. Panics on a stream: only a predicate
+    /// that reads the input's own values carries over unchanged.
+    fn without_stream<T>(&self) -> FilterPredicate<T> {
+        match self {
+            FilterPredicate::Stream(_) => {
+                unreachable!("a stream predicate is subscribed, not copied")
+            }
+            FilterPredicate::Program(program) => FilterPredicate::Program(program.clone()),
+        }
+    }
+
+    /// Keep a key aligned with its predicate operands as fields arrive independently.
+    /// Missing operands leave the input's completion statement in force.
+    fn filter_keys(&self, collection: &mut Tile) {
+        let Tile::DataFunction {
+            domain, codomain, ..
+        } = collection
+        else {
+            unreachable!("a filter masks the keys of a collection")
+        };
+        let keys = domain.len();
+        if keys == 0 {
+            return;
+        }
+        // A whole column can still be empty while its keys are already present.
+        if codomain.rows() == 0 {
+            collection.retain_keys(&vec![false; keys]);
+            return;
+        }
+        if !codomain.is_complete_column() {
+            let mut ready = vec![false; keys];
+            match self {
+                Self::Program(program) => {
+                    TileRows::select_readable_paths(codomain, program.input_paths(), &mut ready)
+                }
+                Self::Stream(_) => unreachable!("a stream predicate answers on its own"),
+            }
+            if ready.contains(&false) {
+                collection.retain_keys(&ready);
+                if !ready.contains(&true) {
+                    return;
+                }
+            }
+        }
+        let mask = self.mask(collection.deepest_values());
+        collection.retain_keys(&mask);
+    }
+
+    /// One answer per row of `column`, the input's values beneath the masked level. Panics on
+    /// a stream, whose answers come from its own producer.
+    fn mask(&self, column: &Tile) -> Vec<bool> {
+        match self {
+            FilterPredicate::Stream(_) => unreachable!("a stream predicate answers on its own"),
+            FilterPredicate::Program(program) => match program.eval(column) {
+                Tile::Scalar(ColumnValue::Bools(answers)) => answers,
+                other => panic!("a filter's program answers booleans: {other:?}"),
+            },
+        }
+    }
 }
 
 impl Filter {
@@ -1154,7 +1229,34 @@ impl Filter {
         Self {
             base: OperatorBase::new(tiling),
             input,
-            predicate,
+            predicate: FilterPredicate::Stream(predicate),
+            level,
+        }
+    }
+
+    /// Retain the keys of `input` at `level` where `program`, applied to the column of
+    /// values beneath `level`, answers `true`.
+    ///
+    /// Panics unless `input` holds a collection at `level` whose values are a column, holding
+    /// no level of their own.
+    pub fn over_values(
+        input: Arc<dyn TileOperator>,
+        program: ScalarProgram,
+        level: CurryLevel,
+    ) -> Self {
+        let tiling = input.tiling().clone();
+        assert!(
+            level.index() < tiling.levels()
+                && !tiling
+                    .values_at(CurryLevel::new(level.index() + 1))
+                    .holds_a_level(),
+            "a filter over values masks the keys at {level}, whose values must be a column: \
+             {tiling}"
+        );
+        Self {
+            base: OperatorBase::new(tiling),
+            input,
+            predicate: FilterPredicate::Program(program),
             level,
         }
     }
@@ -1165,7 +1267,9 @@ impl TileOperator for Filter {
 
     fn visit_inputs(&self, visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {
         visit(value("input", &*self.input));
-        visit(value("predicate", &*self.predicate));
+        if let FilterPredicate::Stream(predicate) = &self.predicate {
+            visit(value("predicate", &**predicate));
+        }
     }
 
     fn subscribe(
@@ -1174,6 +1278,28 @@ impl TileOperator for Filter {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
+        let predicate = match &self.predicate {
+            FilterPredicate::Stream(predicate) => predicate,
+            values => {
+                // One input, so its notifications are the filter's.
+                let input = self.input.clone().subscribe(
+                    self.input.tiling().universal_guard(),
+                    forwarding_consumer_keeping_keys(&shared_consumer(consumer)),
+                    cx,
+                );
+                return forwarding_subscription(FilterProducer {
+                    base: ProducerBase::new(
+                        FilterProducer::alloc_id(),
+                        self.tiling(),
+                        self.clone(),
+                        cx,
+                    ),
+                    input,
+                    predicate: values.without_stream(),
+                    level: self.level,
+                });
+            }
+        };
         let shared = shared_consumer(consumer);
         // A side that is a collection is pulled at the projection and shares the mask's keys; a
         // side that is not is read whole. An entry exists once both sides have delivered it
@@ -1192,11 +1318,11 @@ impl TileOperator for Filter {
             )
         };
         let input_producer = side(0, &self.input, cx);
-        let predicate_producer = side(1, &self.predicate, cx);
+        let predicate_producer = side(1, predicate, cx);
         forwarding_subscription(FilterProducer {
             base: ProducerBase::new(FilterProducer::alloc_id(), self.tiling(), self.clone(), cx),
             input: input_producer,
-            predicate: predicate_producer,
+            predicate: FilterPredicate::Stream(predicate_producer),
             level: self.level,
         })
     }
@@ -1209,7 +1335,7 @@ impl TileOperator for Filter {
 struct FilterProducer {
     base: ProducerBase,
     input: Box<dyn TileProducer>,
-    predicate: Box<dyn TileProducer>,
+    predicate: FilterPredicate<Box<dyn TileProducer>>,
     level: CurryLevel,
 }
 
@@ -1218,18 +1344,25 @@ impl TileProducer for FilterProducer {
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("input", &*self.input);
-        visit("predicate", &*self.predicate);
+        if let FilterPredicate::Stream(predicate) = &self.predicate {
+            visit("predicate", &**predicate);
+        }
     }
 
-    /// The levels down to the masked one with a collection predicate, and every level with a
-    /// function predicate. A collection predicate holds no level beneath the masked one, so it
-    /// cannot be pulled at a projection there; a function predicate masks the outermost keys and
-    /// is read whole.
+    /// The levels down to the masked one with a collection predicate or one over the input's
+    /// values, and every level with a function predicate. A collection predicate holds no level
+    /// beneath the masked one, so it cannot be pulled at a projection there; a function predicate
+    /// masks the outermost keys and is read whole. A predicate over the values answers each key
+    /// from the value under that key.
     fn restates(&self) -> Restates {
-        match self.predicate_is_a_collection() {
+        let predicate = match &self.predicate {
+            FilterPredicate::Stream(predicate) => predicate,
+            _ => return Restates::Above(CurryLevel::new(self.level.index() + 1)),
+        };
+        match predicate.tiling().is_data_function() {
             true => {
                 debug_assert_eq!(
-                    CurryLevel::innermost_of(self.predicate.tiling()),
+                    CurryLevel::innermost_of(predicate.tiling()),
                     Some(self.level),
                     "a filter's collection predicate answers each key at its masked level"
                 );
@@ -1244,7 +1377,12 @@ impl TileProducer for FilterProducer {
     fn input_level(&self, role: &str, level: CurryLevel) -> Option<CurryLevel> {
         match role {
             "input" => Some(level),
-            "predicate" => self.predicate_is_a_collection().then_some(level),
+            "predicate" => match &self.predicate {
+                FilterPredicate::Stream(predicate) => {
+                    predicate.tiling().is_data_function().then_some(level)
+                }
+                _ => unreachable!("a filter's predicate over its input's values is no input"),
+            },
             other => unreachable!("a filter's inputs are `input` and `predicate`, not `{other}`"),
         }
     }
@@ -1256,56 +1394,114 @@ impl TileProducer for FilterProducer {
         if projection == Projection::Nothing {
             return self.tiling().empty_tile();
         }
-
-        self.filtered(&projection)
+        match &self.predicate {
+            FilterPredicate::Stream(predicate) => self.filtered(&**predicate, &projection),
+            values => {
+                let mut out = self.filtered_by_values(values, &projection);
+                // A field released here stays in the input until its row is released whole
+                // (`release_impl`), so it is taken back out of the answer.
+                self.base.remove_locally_released(&mut out);
+                out
+            }
+        }
     }
 
     fn obsolete_guard(&self) -> TileGuard {
-        self.input.obsolete_guard()
+        match &self.predicate {
+            FilterPredicate::Stream(_) => self.input.obsolete_guard(),
+            _ => released_over_keys(self, &*self.input, self.values_level().index()),
+        }
     }
 
     fn forward_release(&self, guard: TileGuard) {
-        // Our tiling is the data input's, so its release checks and records this guard.
-        self.release_impl(guard);
+        match &self.predicate {
+            // Our tiling is the data input's, so its release checks and records this guard.
+            FilterPredicate::Stream(_) => self.release_impl(guard),
+            // A release of whole rows goes to the input as it is. A part of a row is recorded
+            // here, and `release_impl` forwards the rows the record completes.
+            _ => release_over_keys(self, guard, self.values_level().index()),
+        }
     }
 
     fn release_impl(&self, guard: TileGuard) {
-        if !self.predicate_is_a_collection() {
-            self.input.release(guard);
-            return;
-        }
+        let predicate = match &self.predicate {
+            FilterPredicate::Stream(predicate) if predicate.tiling().is_data_function() => {
+                predicate
+            }
+            // A function predicate is read whole. Only its data input has rows to release.
+            FilterPredicate::Stream(_) => {
+                self.input.release(guard);
+                return;
+            }
+            FilterPredicate::Program(_) => {
+                // A later pull still reads the predicate's operands in every row the consumer
+                // has not released whole, so the input releases only rows released whole. A
+                // release that names whole rows passes through; after a release of part of a
+                // row, the keys the accumulated record covers, however many releases completed
+                // them.
+                let levels = self.values_level().index();
+                let lift = |g: TileGuard| {
+                    crate::interpreter::tiling::through_shared_levels(
+                        g,
+                        levels,
+                        self.input.tiling(),
+                    )
+                };
+                let whole = match lift(guard.clone()) {
+                    keys if keys == guard => keys,
+                    _ => lift(self.base.recorded_release()),
+                };
+                if !whole.is_empty() {
+                    self.input.release(whole);
+                }
+                return;
+            }
+        };
         // A whole outer key has the same meaning on both inputs. Send just the increment.
         if matches!(guard, TileGuard::Function(FunctionGuard::Domain(_))) {
             self.input.release(guard.clone());
-            self.predicate.release(guard);
+            predicate.release(guard);
             return;
         }
         // Complementary field releases can finish a row. Its mask is needed until the
         // data input's accumulated release covers that row, regardless of delivery order.
         self.input.release(guard);
-        self.predicate.release(predicate_release(
+        predicate.release(predicate_release(
             self.input.obsolete_guard(),
-            self.predicate.tiling(),
+            predicate.tiling(),
         ));
     }
 }
 
 impl FilterProducer {
-    /// Whether the predicate is a collection over the input's levels down to the masked one,
-    /// rather than a function applied to the outermost keys.
-    fn predicate_is_a_collection(&self) -> bool {
-        self.predicate.tiling().is_data_function()
+    /// The level of the values beneath the masked keys, which a predicate over the input's values
+    /// reads.
+    fn values_level(&self) -> CurryLevel {
+        CurryLevel::new(self.level.index() + 1)
     }
 
-    /// The input's rows the predicate keeps, for the keys `projection` names.
-    fn filtered(&self, projection: &Projection) -> Tile {
+    /// The input's rows `predicate`, which reads the input's own values, keeps for the keys
+    /// `projection` names.
+    fn filtered_by_values(
+        &self,
+        predicate: &FilterPredicate<Box<dyn TileProducer>>,
+        projection: &Projection,
+    ) -> Tile {
+        let mut input = self.input.get(projection.guard(self.input.tiling()));
+        compact_answer(&mut input, || self.input.withheld_guard());
+        predicate.filter_keys(input.values_at_mut(self.level));
+        input
+    }
+
+    /// The input's rows the stream `predicate` keeps, for the keys `projection` names.
+    fn filtered(&self, predicate: &dyn TileProducer, projection: &Projection) -> Tile {
         let guard_for = |tiling: &Tiling| match tiling.is_data_function() {
             true => projection.guard(tiling),
             false => tiling.universal_guard(),
         };
-        let pred_guard = guard_for(self.predicate.tiling());
+        let pred_guard = guard_for(predicate.tiling());
         let i_guard = guard_for(self.input.tiling());
-        let predicate_result = self.predicate.get(pred_guard);
+        let predicate_result = predicate.get(pred_guard);
         let input_result = self.input.get(i_guard);
 
         match (predicate_result, input_result) {
@@ -1318,7 +1514,7 @@ impl FilterProducer {
                     let Tiling::Scalar(Extent::Function {
                         domain: argument_extent,
                         ..
-                    }) = self.predicate.tiling()
+                    }) = predicate.tiling()
                     else {
                         unreachable!("a computable predicate has a function extent")
                     };
@@ -2510,7 +2706,7 @@ mod tests {
         let mut filter = FilterProducer {
             base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
             input: Box::new(TestTileProducer::new(input, tiling.clone())),
-            predicate: Box::new(predicate),
+            predicate: FilterPredicate::Stream(Box::new(predicate)),
             level: CurryLevel::new(1),
         };
         filter.read_in_pipeline(filter.tiling().universal_guard())
@@ -2699,11 +2895,11 @@ mod tests {
         let mut filter = FilterProducer {
             base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
             input: Box::new(TestTileProducer::new(input, tiling.clone())),
-            predicate: keep_false.subscribe(
+            predicate: FilterPredicate::Stream(keep_false.subscribe(
                 Tiling::cells(bool_to_bool()).universal_guard(),
                 Box::new(|| {}),
                 &mut SubscribeContext::new(),
-            ),
+            )),
             level: CurryLevel::OUTERMOST,
         };
         let mut answer = filter.read_in_pipeline(tiling.universal_guard());
@@ -4444,12 +4640,276 @@ mod filter_projection_tests {
             FilterProducer {
                 base: ProducerBase::unowned(FilterProducer::alloc_id(), &in_tiling),
                 input: Box::new(input),
-                predicate: Box::new(predicate),
+                predicate: FilterPredicate::Stream(Box::new(predicate)),
                 level: CurryLevel::OUTERMOST,
             },
             input_pulled,
             predicate_pulled,
         )
+    }
+
+    #[test]
+    fn fused_filter_forwards_a_row_once_its_fields_are_released_whole() {
+        let keys = Extent::Base(BaseType::UInt);
+        let row_tiling = Tiling::Record(
+            [
+                ("ok".into(), Tiling::cells(Extent::Base(BaseType::Bool))),
+                ("n".into(), Tiling::cells(Extent::Base(BaseType::Int))),
+            ]
+            .into(),
+        );
+        let tiling = Tiling::data_function(keys.clone(), Tiling::data_function(keys, row_tiling));
+        let row = Predicate::exactly(&[Value::UInt(1), Value::UInt(2)]);
+        let cell = TileGuard::Scalar(Predicate::qualified(row.clone(), Predicate::True));
+        let none = || TileGuard::Scalar(Predicate::False);
+        let fields = |ok: TileGuard, n: TileGuard| {
+            CurryLevel::new(2).wrap_guard(TileGuard::Record(
+                [("ok".into(), ok), ("n".into(), n)].into(),
+            ))
+        };
+        let key = CurryLevel::new(1).wrap_guard(TileGuard::Function(FunctionGuard::Domain(row)));
+        let row_extent = Extent::Record(
+            [
+                ("ok".into(), Extent::Base(BaseType::Bool)),
+                ("n".into(), Extent::Base(BaseType::Int)),
+            ]
+            .into(),
+        );
+        let reads_ok = crate::interpreter::scalar_expr::fuse_predicate(
+            &[crate::ccl::Expr::proj_field("ok")],
+            &row_extent,
+            &|_| None,
+        )
+        .expect("a read of a `Bool` is a predicate program")
+        .program;
+        let filter_over_spy = || {
+            let (input, _, released) = ProjectionSpy::new(tiling.empty_tile(), tiling.clone());
+            let filter = FilterProducer {
+                base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
+                input: Box::new(input),
+                predicate: FilterPredicate::Program(reads_ok.clone()),
+                level: CurryLevel::new(1),
+            };
+            (filter, released)
+        };
+        // Either field alone: the predicate still reads `ok` on a later pull, so nothing is
+        // forwarded until the other field completes the row, in either order.
+        for (first, second) in [
+            (fields(cell.clone(), none()), fields(none(), cell.clone())),
+            (fields(none(), cell.clone()), fields(cell.clone(), none())),
+        ] {
+            let (filter, released) = filter_over_spy();
+            filter.release(first);
+            assert!(released.read().unwrap().is_empty());
+            filter.release(second);
+            assert_eq!(*released.read().unwrap(), std::slice::from_ref(&key));
+        }
+        // A release of the whole row goes to the input at once.
+        let (filter, released) = filter_over_spy();
+        filter.release(key.clone());
+        assert_eq!(*released.read().unwrap(), [key]);
+    }
+
+    /// A predicate that reads a `Bool` two fields deep is the program of that read, and a deleted
+    /// row whose operand has no cell is not read: of keys 0, 1 and 2, key 1 is deleted with no
+    /// `f.ok` cell, key 0 holds `true` and key 2 `false`, so only key 0 is kept.
+    #[test]
+    fn a_fused_filter_reads_a_nested_field_and_skips_a_deleted_row() {
+        use crate::ccl::Expr;
+        use crate::interpreter::scalar_expr::fuse_predicate;
+        use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
+
+        let inner = Extent::Record([("ok".into(), Extent::Base(BaseType::Bool))].into());
+        let extent = Extent::Record(
+            [
+                ("f".into(), inner),
+                ("n".into(), Extent::Base(BaseType::Int)),
+            ]
+            .into(),
+        );
+        let tiling = Tiling::data_function(Extent::uint_range(3), Tiling::cells(extent.clone()));
+        let reads_f_ok = fuse_predicate(
+            &[Expr::proj_field("f"), Expr::proj_field("ok")],
+            &extent,
+            &|_| None,
+        )
+        .expect("a read of a nested `Bool` is a predicate program")
+        .program;
+        let rows = Tile::Record {
+            fields: [
+                (
+                    "f".into(),
+                    Tile::Record {
+                        fields: [(
+                            "ok".into(),
+                            Tile::Scalar(ColumnValue::Bools(vec![true, false])),
+                        )]
+                        .into(),
+                        absent: [("ok".into(), [1].into_iter().collect())].into(),
+                    },
+                ),
+                ("n".into(), Tile::from_ints(vec![10, 20, 30])),
+            ]
+            .into(),
+            absent: Default::default(),
+        };
+        let input = Tile::data_function(
+            Tile::from_uints(vec![0, 1, 2]),
+            Box::new(rows),
+            Predicate::True,
+            [1].into_iter().collect(),
+        );
+        let (input, _) = ScriptedProducer::new(input, tiling.clone());
+        let mut filter = FilterProducer {
+            base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
+            input: Box::new(input),
+            predicate: FilterPredicate::Program(reads_f_ok),
+            level: CurryLevel::OUTERMOST,
+        };
+        let answer = filter.read_in_pipeline(tiling.universal_guard());
+        assert_eq!(answer.row_paths_at(1), [vec![Value::UInt(0)]], "{answer:?}");
+    }
+
+    #[test]
+    fn fused_filters_wait_for_their_operands_at_each_key() {
+        use crate::ccl::{Builtin, Expr};
+        use crate::interpreter::scalar_expr::{fuse_predicate, fuse_prefix};
+        use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
+
+        let extent = Extent::Record(
+            [
+                ("ok".into(), Extent::Base(BaseType::Bool)),
+                ("n".into(), Extent::Base(BaseType::Int)),
+            ]
+            .into(),
+        );
+        let tiling = Tiling::data_function(Extent::uint_range(3), Tiling::cells(extent.clone()));
+        let program = fuse_prefix(
+            &[Expr::proj_field("ok"), Expr::builtin(Builtin::NotFn)],
+            &extent,
+            &|_| None,
+        )
+        .unwrap()
+        .program;
+        let reads_ok = fuse_predicate(&[Expr::proj_field("ok")], &extent, &|_| None)
+            .expect("a read of a `Bool` is a predicate program")
+            .program;
+        for (predicate, pass) in [
+            (FilterPredicate::Program(reads_ok), true),
+            (FilterPredicate::Program(program), false),
+        ] {
+            let input_at = |arrived| {
+                let rows = Tile::Record {
+                    fields: [
+                        (
+                            "ok".into(),
+                            Tile::Scalar(ColumnValue::Bools(if arrived {
+                                vec![pass, pass, !pass]
+                            } else {
+                                vec![pass, !pass]
+                            })),
+                        ),
+                        ("n".into(), Tile::from_ints(vec![10, 30])),
+                    ]
+                    .into(),
+                    // Key 0 receives its predicate later. Key 1 can pass even without n.
+                    absent: if arrived {
+                        [("n".into(), [1].into_iter().collect())].into()
+                    } else {
+                        [
+                            ("ok".into(), [0].into_iter().collect()),
+                            ("n".into(), [1].into_iter().collect()),
+                        ]
+                        .into()
+                    },
+                };
+                Tile::data_function(
+                    Tile::from_uints(vec![0, 1, 2]),
+                    Box::new(rows),
+                    Predicate::False,
+                    BitSet::new(),
+                )
+            };
+            let waiting = Tile::data_function(
+                Tile::from_uints(vec![0, 1, 2]),
+                Box::new(Tiling::cells(extent.clone()).empty_at_no_rows()),
+                Predicate::False,
+                BitSet::new(),
+            );
+            let (input, next) = ScriptedProducer::new(waiting, tiling.clone());
+            let mut filter = FilterProducer {
+                base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
+                input: Box::new(input),
+                predicate,
+                level: CurryLevel::OUTERMOST,
+            };
+            let waiting = filter.read_in_pipeline(tiling.universal_guard());
+            assert!(waiting.row_paths_at(1).is_empty());
+            assert!(waiting.complete_keys().is_false());
+            *next.write().unwrap() = input_at(false);
+            let first = filter.read_in_pipeline(tiling.universal_guard());
+            assert_eq!(first.row_paths_at(1), [vec![Value::UInt(1)]]);
+            assert!(!first.complete_keys().contains(&Value::UInt(0)));
+            *next.write().unwrap() = input_at(true);
+            let later = filter.read_in_pipeline(tiling.universal_guard());
+            assert_eq!(
+                later.row_paths_at(1),
+                [vec![Value::UInt(0)], vec![Value::UInt(1)]]
+            );
+        }
+    }
+
+    #[test]
+    fn a_fused_predicate_skips_deleted_keys_at_every_level_before_division() {
+        use crate::ccl::{ArithmeticKind, BinOpKind, Builtin, CompareKind, Expr, Lit};
+        use crate::interpreter::scalar_expr::fuse_prefix;
+        use crate::interpreter::tile_operators::test_helpers::TestTileProducer;
+
+        let int = Extent::Base(BaseType::Int);
+        let constant = |n: i64| Expr::apply(Expr::lit(Lit::int(n)), Expr::builtin(Builtin::Const));
+        let zip = |arms| Expr::apply(Expr::tuple(arms), Expr::builtin(Builtin::Zip));
+        let id = || Expr::builtin(Builtin::Id);
+        // 10 // d > 1
+        let chain = [
+            zip(vec![constant(10), id()]),
+            Expr::builtin(Builtin::from(BinOpKind::Arithmetic(
+                ArithmeticKind::FloorDiv,
+            ))),
+            zip(vec![id(), constant(1)]),
+            Expr::builtin(Builtin::from(BinOpKind::Compare(CompareKind::Greater))),
+        ];
+        let program = fuse_prefix(&chain, &int, &|_| None).unwrap().program;
+        let keys = Extent::Base(BaseType::UInt);
+        let tiling = Tiling::data_function(
+            keys.clone(),
+            Tiling::data_function(keys, Tiling::cells(int)),
+        );
+        // The first zero belongs to a deleted parent, the second is itself deleted.
+        let inner = Tile::grouped(
+            vec![0, 1],
+            Tile::from_uints(vec![0, 0, 1, 2]),
+            Box::new(Tile::from_ints(vec![0, 0, 2, 20])),
+            Predicate::True,
+            [1].into_iter().collect(),
+        );
+        let input = Tile::data_function(
+            Tile::from_uints(vec![0, 1]),
+            Box::new(inner),
+            Predicate::True,
+            [0].into_iter().collect(),
+        );
+        let mut filter = FilterProducer {
+            base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
+            input: Box::new(TestTileProducer::new(input, tiling.clone())),
+            predicate: FilterPredicate::Program(program),
+            level: CurryLevel::new(1),
+        };
+        let answer = filter.read_in_pipeline(tiling.universal_guard());
+        assert_eq!(
+            answer.row_paths_at(2),
+            [vec![Value::UInt(1), Value::UInt(1)]]
+        );
+        assert_eq!(*answer.deepest_values(), Tile::from_ints(vec![2]));
     }
 
     #[test]
@@ -4505,10 +4965,13 @@ mod filter_projection_tests {
             Predicate::True,
             BitSet::new(),
         );
+        let FilterPredicate::Stream(stream) = &filter.predicate else {
+            unreachable!("built with a stream predicate")
+        };
         let (predicate, _, predicate_released) =
-            ProjectionSpy::new(answers, filter.predicate.tiling().clone());
+            ProjectionSpy::new(answers, stream.tiling().clone());
         filter.input = Box::new(input);
-        filter.predicate = Box::new(predicate);
+        filter.predicate = FilterPredicate::Stream(Box::new(predicate));
         let kept = filter.read_in_pipeline(keys_between(0, ROWS - 1));
         assert_eq!(int_entries(&kept), [(0, 0), (2, 20), (4, 40), (6, 60)]);
         filter.release(kept.to_guard());
@@ -4591,7 +5054,7 @@ mod filter_projection_tests {
         let mut filter = FilterProducer {
             base: ProducerBase::unowned(FilterProducer::alloc_id(), &in_tiling),
             input: Box::new(input),
-            predicate: Box::new(predicate),
+            predicate: FilterPredicate::Stream(Box::new(predicate)),
             level: CurryLevel::OUTERMOST,
         };
 
@@ -4686,7 +5149,7 @@ mod filter_projection_tests {
         FilterProducer {
             base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
             input: Box::new(input),
-            predicate: Box::new(predicate),
+            predicate: FilterPredicate::Stream(Box::new(predicate)),
             level: CurryLevel::new(1),
         }
     }
@@ -4736,7 +5199,7 @@ mod filter_projection_tests {
             Box::new(FilterProducer {
                 base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
                 input: Box::new(input),
-                predicate: Box::new(predicate),
+                predicate: FilterPredicate::Stream(Box::new(predicate)),
                 level: CurryLevel::new(2),
             }) as Box<dyn TileProducer>
         };
@@ -4767,7 +5230,7 @@ mod filter_projection_tests {
         let by_function = FilterProducer {
             base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
             input: Box::new(input),
-            predicate: Box::new(predicate),
+            predicate: FilterPredicate::Stream(Box::new(predicate)),
             level: CurryLevel::OUTERMOST,
         };
         assert!(matches!(by_function.restates(), Restates::Every));
