@@ -5,9 +5,16 @@ use std::collections::VecDeque;
 #[derive(Default)]
 pub(super) struct CommitLog {
     pub(super) base_writes: BaseWrites,
+    maps: HashMap<Value, Versions>,
     first_tick: u64,
     pub(super) commits: VecDeque<Vec<(Value, Change)>>,
     pub(super) latest: HashMap<Value, Position>,
+}
+
+#[derive(Default)]
+struct Versions {
+    entries: HashMap<Value, u64>,
+    replacement: u64,
 }
 
 impl CommitLog {
@@ -41,8 +48,27 @@ impl CommitLog {
             self.first_tick + self.commits.len() as u64,
             "every successful transaction advances the dense clock once"
         );
-        for (key, _) in &writes {
+        for (key, change) in &writes {
             self.latest.insert(key.clone(), p.clone());
+            match change {
+                Change::Entries(edits) => {
+                    let versions = self.maps.entry(key.clone()).or_default();
+                    for input in edits.keys() {
+                        versions.entries.insert(input.clone(), t);
+                    }
+                }
+                Change::Replace(Value::Function(_)) => {
+                    // The replacement covers every input, including absent entries.
+                    self.maps.insert(
+                        key.clone(),
+                        Versions {
+                            replacement: t,
+                            ..Versions::default()
+                        },
+                    );
+                }
+                _ => {}
+            }
         }
         self.commits.push_back(writes);
     }
@@ -72,6 +98,21 @@ impl CommitLog {
                     .map(|(_, v)| (self.first_tick + i as u64, v))
             })
     }
+    /// Every retained write advances its version, including a removal or an
+    /// assignment of the same value. A replacement also covers absent keys.
+    pub(super) fn changed_since(&self, key: &Value, input: &Value, snapshot: u64) -> bool {
+        if snapshot < self.first_tick.saturating_sub(1) {
+            // No live attempt can release past its snapshot. Reject a stale
+            // external proposal if its evidence has already been reclaimed.
+            return true;
+        }
+        self.maps.get(key).is_some_and(|map| {
+            map.replacement > snapshot
+                || map.entries.get(input).is_some_and(|&tick| tick > snapshot)
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn lookup(
         &self,
         e: &CommitEngine,
@@ -109,7 +150,15 @@ impl CommitLog {
                         let Some(CellValue::Map(map)) = base.get_mut(&key) else {
                             panic!("an entry edit has a map base")
                         };
+                        let versions = self
+                            .maps
+                            .get_mut(&key)
+                            .expect("a committed map edit has versions");
                         for (input, edit) in edits {
+                            // A later retained write can already own this entry's version.
+                            if versions.entries.get(&input) == Some(&tick) {
+                                versions.entries.remove(&input);
+                            }
                             let old = map.remove(&input);
                             if !matches!(edit, Change::Remove) {
                                 map.insert(

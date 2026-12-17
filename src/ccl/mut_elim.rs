@@ -3569,6 +3569,8 @@ pub(crate) struct WriterWalk<'a> {
     // Each projected root collects one gated edit per source write. These
     // branch-local values leave the writer in the decision, never as replies.
     edit_slots: HashMap<Name, Name>,
+    /// A later statement also reads the value produced by these assignments.
+    read_back: HashSet<Name>,
     /// What each name the walk resolves holds where it stands.
     env: HashMap<Name, Expr>,
     /// The variables written on some paths that the block does not read, so no snapshot stands
@@ -3649,21 +3651,21 @@ fn edit_path(path: &[crate::ccl::place::Projection], value: Expr) -> Expr {
 
 impl<'a> WriterWalk<'a> {
     pub(crate) fn transaction(&mut self, block: Expr, kept: &mut Vec<Kept>) {
-        // A later read needs the applied value. Choose one representation
-        // per root, using the existing value expression for these roots.
-        let mut roots = projected_roots(&block);
+        // A read after a write needs its applied value inside the block.
+        // The proposal still carries only the assignments that fired.
+        let roots = projected_roots(&block);
         fn visit(e: &Expr, written: &mut HashSet<Name>, roots: &mut HashSet<Name>) {
             if let TypedExprNode::Var(name) = &e.node
                 && written.contains(name)
             {
-                roots.remove(name);
+                roots.insert(name.clone());
             }
             e.walk_children(&mut |c| visit(c, written, roots));
             if let TypedExprNode::MutWrite { place, .. } = &e.node {
                 written.insert(place.binding_name().clone());
             }
         }
-        visit(&block, &mut HashSet::new(), &mut roots);
+        visit(&block, &mut HashSet::new(), &mut self.read_back);
         for root in self
             .writes
             .iter()
@@ -3684,7 +3686,7 @@ impl<'a> WriterWalk<'a> {
         mut value: Expr,
         site: StmtSite,
         kept: &mut Vec<Kept>,
-    ) {
+    ) -> (Place, Expr) {
         let name = place.binding_name().clone();
         let mut bind = |operand: &mut Expr| {
             let mut reads = Vec::new();
@@ -3729,9 +3731,10 @@ impl<'a> WriterWalk<'a> {
                 Projection::Index(_) => {}
             }
         }
-        let edit = edit_path(&place.path, value);
+        let edit = edit_path(&place.path, value.duplicate());
         let row = edit.ty.clone();
         self.feed(slot, FeedValue::new(edit, row), site, 0, None);
+        (place, value)
     }
 
     pub(crate) fn new(
@@ -3743,6 +3746,7 @@ impl<'a> WriterWalk<'a> {
     ) -> Self {
         WriterWalk {
             edit_slots: HashMap::new(),
+            read_back: HashSet::new(),
             env,
             held_as_taps: HashSet::new(),
             written: Vec::new(),
@@ -3877,13 +3881,20 @@ impl<'a> WriterWalk<'a> {
                             "writer walk: a write to `{name}`, which the writer's write set \
                              does not hold, would be dropped from the decision"
                         );
-                        if let Some(slot) = self.edit_slots.get(name).cloned() {
-                            self.feed_edit(slot, place, *value, site, kept);
-                            return self.walk_chain(*body, kept);
-                        }
+                        let (place, value) = if let Some(slot) = self.edit_slots.get(name).cloned()
+                        {
+                            let read_back = self.read_back.contains(name);
+                            let operands = self.feed_edit(slot, place, *value, site, kept);
+                            if !read_back {
+                                return self.walk_chain(*body, kept);
+                            }
+                            operands
+                        } else {
+                            (place, *value)
+                        };
                         let (name, name_occurrence, value) = resolve_write(
                             place,
-                            *value,
+                            value,
                             |name| self.env[name].duplicate(),
                             |expr| {
                                 Subst::discharge_env_in_place(

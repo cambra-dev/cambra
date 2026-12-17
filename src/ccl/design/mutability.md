@@ -2628,12 +2628,9 @@ snapshot in a `PlaceWrites` expression. After planning, executable lowering keep
 only the assignments in that slot. The store supplies their base at commit. A
 whole read still validates the entire cell. Entry observations travel separately.
 The writer composes fired assignments in source order. A later replacement
-supersedes earlier changes below it. A later read of a written variable in the
-same block makes the walk build that variable's updated value in the body instead.
-
-The writer forwards direct assignments even when the new value equals the snapshot value.
-When the body builds an updated map, the writer compares its planned entries with the observed
-bindings and sends the differences. Other whole writes remain replacements.
+supersedes earlier changes below it. When a later statement reads the written
+variable, the body computes its local value from the same bound operands. The proposal
+still carries each assignment that fired, including a write of the existing value.
 
 The decision carries the evaluated keys in its `entry_accesses` field. Each retry evaluates
 the decision against its own snapshot and carries that attempt's keys into the proposal.
@@ -2641,12 +2638,11 @@ Whole-map accesses and accesses whose keys cannot be captured at the decision us
 validation. A replacement that uses any part of a map snapshot validates the full snapshot
 when the planner cannot identify every written entry.
 
-Each writer still evaluates against a full snapshot of the map. When the map changes after
-that snapshot, the store compares the observed entries with the current entries. A lookup
-of a missing key observes absence, so an insertion at that key requires a retry. For an
-entry write, the store validates every possible written entry before it applies that part
-of the proposed map to the current map. The decision can carry an unchanged snapshot entry
-from a conditional branch. Validating that entry protects any intervening update to it.
+The store checks the last write tick of each observed entry against the attempt's snapshot.
+A later assignment, removal or whole-map replacement invalidates the read, even when the value
+is unchanged. A whole-map replacement also covers absent entries. The writer validates all
+candidate keys of a fired map, including the ones a conditional branch did not write.
+Only executed writes advance entry versions.
 
 The changelog records each nested change at its commit tick. A whole-map write records
 a replacement. Snapshot reads fold the entry edits over the seed or the latest replacement.

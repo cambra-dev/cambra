@@ -367,6 +367,7 @@ impl CellValue {
         }
     }
 
+    #[cfg(test)]
     fn binding(&self, key: &Value) -> Option<&Value> {
         match self {
             Self::Map(map) => map.get(key),
@@ -829,16 +830,11 @@ impl CommitEngine {
             let Some(observed) = entries.as_ref().and_then(|e| e.get(key)) else {
                 return CommitOutcome::Stale;
             };
-            for (entry, expected) in observed {
-                let latest = self.transactions().lookup(
-                    self,
-                    key,
-                    entry,
-                    self.watermark().value().as_uint(),
-                );
-                if expected != &latest {
-                    return CommitOutcome::Stale;
-                }
+            if observed.iter().any(|(entry, _)| {
+                self.transactions()
+                    .changed_since(key, entry, p.snapshot.value().as_uint())
+            }) {
+                return CommitOutcome::Stale;
             }
         }
         let writes = p.writes;
@@ -6738,16 +6734,6 @@ impl TransactDriverProducer {
             .store_producer
             .get(state.store_producer.tiling().universal_guard());
         let frontier = store_frontier(&store);
-        // Release the store below the decided frontier: this driver reads only the frontier
-        // and each key's latest value at or below it, which the store's reclaim keeps, so the
-        // changelog behind the frontier is dead to it. The release names the last change
-        // strictly below the frontier, so the frontier's own change survives. Without it this
-        // slot holds the `FanOut`'s meet where the store began, and every pull of the loop
-        // re-reads a changelog as long as the loop has run.
-        if let Some(f) = &frontier {
-            release_store_below(&mut *state.store_producer, &store, f);
-        }
-
         let mut rejected = None;
         if let Some((item, snapshot)) = &state.pending_attempt
             && let Tile::Store { attempts, .. } = &store
@@ -6772,6 +6758,24 @@ impl TransactDriverProducer {
                 rejected = Some(item);
             }
         }
+
+        // A body can outlive its outcome and a proposal can outlive its body row.
+        // The existing subscription protects both snapshots through checkpoint release.
+        if let Some(f) = &frontier {
+            let oldest = state
+                .window
+                .inner_rows()
+                .map(|row| row.attempt().tick)
+                .chain(
+                    state
+                        .pending_attempt
+                        .iter()
+                        .map(|(_, snapshot)| snapshot.value().as_uint()),
+                )
+                .fold(f.value().as_uint(), u64::min);
+            release_store_below(&mut *state.store_producer, oldest);
+        }
+
         let next_item = if state.pending_attempt.is_some() {
             None
         } else if let Some(item) = &rejected {
@@ -7140,35 +7144,13 @@ fn newest_attempt(tile: &Tile) -> Option<(AttemptKey, Option<u64>)> {
     Some((AttemptKey::at(domain, row), older))
 }
 
-/// Release a store's changelog at or below `through` on this consumer's slot of the store.
-///
-/// The commit store reclaims a version once every slot behind its `FanOut` has released it.
-fn release_store_through(store: &mut dyn TileProducer, through: &Position) {
-    store.release(TileGuard::Function(FunctionGuard::Domain(
-        Predicate::at_or_below(through.value().clone()),
-    )));
-}
-
-/// Release a store's changelog through its last change strictly below `bound`, which leaves
-/// the change at `bound` itself for the fold to find. A store with no change below `bound`
-/// releases nothing.
-fn release_store_below(store: &mut dyn TileProducer, tile: &Tile, bound: &Position) {
-    if let Some(below) = last_position_below(tile.store_change_positions(), bound) {
-        release_store_through(store, &below);
+/// The transaction clock is dense. An empty write set still occupies a tick.
+fn release_store_below(store: &mut dyn TileProducer, oldest: u64) {
+    if let Some(through) = oldest.checked_sub(1) {
+        store.release(TileGuard::Function(FunctionGuard::Domain(
+            Predicate::at_or_below(Value::UInt(through)),
+        )));
     }
-}
-
-/// The largest of `positions` strictly below `bound`, or `None` where none is.
-///
-/// A release names a prefix by a position that exists, so a consumer keeping `bound`
-/// itself releases the last position under it rather than its predecessor: a domain
-/// carries no predecessor operation, and the positions that exist are what a release
-/// can name.
-fn last_position_below(
-    positions: impl IntoIterator<Item = Position>,
-    bound: &Position,
-) -> Option<Position> {
-    positions.into_iter().filter(|p| p < bound).max()
 }
 
 /// Every position of a collection tile's domain. Empty for any other tile.
@@ -8504,6 +8486,20 @@ mod tests {
                     "a retained snapshot folds edits over the released base"
                 );
             }
+            assert_eq!(
+                log.changed_since(&map, &int(1), released),
+                released < 5,
+                "a later same-value assignment survives release of the previous write"
+            );
+            assert_eq!(
+                log.changed_since(&map, &int(99), released),
+                released < 3,
+                "whole replacement invalidates even an absent entry"
+            );
+            assert!(
+                !log.changed_since(&map, &int(1), 5),
+                "a snapshot includes its own tick"
+            );
         }
     }
 
@@ -8720,7 +8716,18 @@ mod tests {
         } else {
             HashMap::new()
         };
-        overwrite(&mut engine, int_map(latest), other_writes);
+        let mut other = Effect::replacements(engine.watermark(), other_writes);
+        let mut updates = HashMap::from([(map.clone(), int_map(latest))]);
+        let changes = EntryAccesses {
+            reads: HashMap::new(),
+            writes: HashMap::from([(map.clone(), (1..=4).map(int).collect())]),
+        }
+        .project_values(&mut updates, |_| original.clone());
+        other.writes.extend(changes.edits);
+        assert!(matches!(
+            engine.attempt_static(&[], other, None),
+            CommitOutcome::Committed { .. }
+        ));
         engine.gc_released_prefix(&pos(1));
         assert!(
             !engine.records(&map).contains_key(&pos(1)),
@@ -8793,6 +8800,121 @@ mod tests {
     }
 
     #[test]
+    fn release_includes_ticks_that_wrote_nothing() {
+        use crate::interpreter::tile_operators::test_helpers::ProjectionSpy;
+        let mut engine = CommitEngine::new(balances(&[("pool", 100)]));
+        for tick in 0..8 {
+            assert_eq!(
+                engine.attempt(Proposal {
+                    snapshot: pos(tick),
+                    reads: HashMap::new(),
+                    writes: HashMap::new()
+                }),
+                CommitOutcome::Committed { ts: pos(tick + 1) }
+            );
+        }
+        let tiling = full_store_tiling(
+            commit_clock_domain(),
+            HashMap::from([("pool".into(), Tiling::cells(value_extent()))]),
+        );
+        let tile = engine.render_full_store_tile(&tiling);
+        assert!(tile.store_change_positions().is_empty());
+        let (mut slot, _, releases) = ProjectionSpy::new(tile, tiling);
+        release_store_below(&mut slot, 0);
+        release_store_below(&mut slot, 8);
+        let guards = releases.read().unwrap();
+        assert_eq!(guards.len(), 1, "tick zero has no predecessor");
+        assert_eq!(
+            guards[0].whole_keys(),
+            Predicate::at_or_below(Value::UInt(7)),
+            "an empty transaction advances the release prefix"
+        );
+    }
+
+    #[test]
+    fn reading_after_an_equal_assignment_preserves_only_the_fired_entry() {
+        let mut fixture = DispatchedStore::new(indoc::indoc! {"
+            out = test_sink()
+            m: Cell(Map(Int, Int)) := box(map([(0, 10), (1, 11)]))
+            for x in [1, 2]:
+                with begin():
+                    if x == 1:
+                        m[0] := 10
+                    else:
+                        m[1] := 11
+                    out << m[0]
+        "});
+        let tile = fixture.snapshot();
+        let (_, edits) = tile.store_changelog("m").expect("the program writes m");
+        assert_eq!(
+            edits.len(),
+            2,
+            "each same-value assignment writes a version"
+        );
+        for (row, key) in [(0, 0), (1, 1)] {
+            let Change::Entries(entries) = changelog_change(edits, row) else {
+                panic!("a projected assignment remains an entry edit")
+            };
+            assert_eq!(
+                entries.keys().collect::<Vec<_>>(),
+                vec![&int(key)],
+                "only the executed branch advances its entry version"
+            );
+        }
+    }
+
+    #[test]
+    fn entry_versions_detect_equal_writes_aba_and_replacements_covering_absence() {
+        let map = acct("map");
+        for (changes, entry) in [
+            (vec![Change::bindings(vec![(int(1), Some(int(10)))])], 1),
+            (
+                vec![
+                    Change::bindings(vec![(int(1), Some(int(9)))]),
+                    Change::bindings(vec![(int(1), Some(int(10)))]),
+                ],
+                1,
+            ),
+            (vec![Change::Replace(int_map(&[(1, 10)]))], 2),
+        ] {
+            let mut engine = CommitEngine::new(HashMap::from([(map.clone(), int_map(&[(1, 10)]))]));
+            for change in changes {
+                let p = Effect {
+                    snapshot: engine.watermark(),
+                    writes: HashMap::from([(map.clone(), change)]),
+                };
+                assert!(matches!(
+                    engine.attempt_static(&[], p, None),
+                    CommitOutcome::Committed { .. }
+                ));
+            }
+            assert_eq!(
+                engine.transactions().lookup(
+                    &engine,
+                    &map,
+                    &int(entry),
+                    engine.watermark().value().as_uint()
+                ),
+                (entry == 1).then(|| int(10)),
+                "the current entry agrees with the snapshot even though the version changed",
+            );
+            let reads = HashMap::from([(
+                map.clone(),
+                vec![(int(entry), (entry == 1).then(|| int(10)))],
+            )]);
+            let p = Effect {
+                snapshot: pos(0),
+                writes: HashMap::new(),
+            };
+            assert_eq!(
+                engine.attempt_static(std::slice::from_ref(&map), p, Some(reads)),
+                CommitOutcome::Stale,
+                "a later entry version invalidates the snapshot even when its value matches"
+            );
+        }
+    }
+
+    #[test]
     fn literal_entry_absence_is_validated_against_insertions() {
         let label = Label::fixed("map");
         let key = store_key(&label);
@@ -8808,11 +8930,18 @@ mod tests {
         };
         for inserted in [1, 2] {
             let mut engine = CommitEngine::new(HashMap::from([(key.clone(), initial.clone())]));
-            engine.attempt(Proposal {
-                snapshot: commit_clock_start(),
-                reads: HashMap::new(),
-                writes: HashMap::from([(key.clone(), int_map(&[(inserted, 10)]))]),
-            });
+            let writes = HashMap::from([(
+                key.clone(),
+                Change::bindings(vec![(int(inserted), Some(int(10)))]),
+            )]);
+            engine.attempt_static(
+                &[],
+                Effect {
+                    snapshot: pos(0),
+                    writes,
+                },
+                None,
+            );
             let outcome = engine.attempt_with_entry_accesses(observer.clone(), &accesses);
             assert_eq!(matches!(outcome, CommitOutcome::Stale), inserted == 1);
         }
