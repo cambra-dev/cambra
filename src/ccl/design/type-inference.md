@@ -2337,8 +2337,9 @@ this prevents an unrelated contradictory binder from proving an otherwise unsupp
 | --- | --- |
 | Emission through `constrain_subtype_in` | `InferCtx` supplies lexical and recorded opaque binder types. `value_type` resolves their positive contributions with opposite-side compaction disabled, so a use's demand cannot prove itself. |
 | Post-inference checks | `CheckCtx` supplies lexical and opaque binder types from the tree through `constrain_subtype_in` and `constrain_subtype_under_in`. Recorded `Var` types are trusted; a missing scope entry contributes no assumption rather than a name-resolution error. |
-| Inlining's discharge check | `BinderScope` supplies the `let` and lambda binders, the loop targets and the `match` payload binders enclosing the call, the opaque binders met so far, and the facts of the `match` arms enclosing the call ([Arm facts](#arm-facts)). The argument is read as its term ([A check reads a term as its value](#a-check-reads-a-term-as-its-value)), which links the arm facts about the paths it reads to the query. |
-| Coalescing | `ResolvingScope` supplies the binders the walk has entered, resolved, a loop's target and a `match` arm's payload binder included, and the facts of the `match` arms enclosing the position. A specialization decides both of its pin edges under it. |
+| Inlining's discharge check | `BinderScope` supplies the binders enclosing the call ([A walk enters binders through one function](#a-walk-enters-binders-through-one-function)), the opaque binders met so far, and the facts of the `match` arms enclosing the call ([Arm facts](#arm-facts)). The argument is read as its term ([A check reads a term as its value](#a-check-reads-a-term-as-its-value)), which links the arm facts about the paths it reads to the query. |
+| Coalescing | `ResolvingScope` supplies the binders the walk has entered, each resolved, and the facts of the `match` arms enclosing the position. A specialization decides both of its pin edges under it. |
+| The borrow and ordering checks | `BinderScope` supplies the binders enclosing the call or statement, and a branch's guard with the negation of every guard before it as facts. The walk enters no binder in a program with no indexed place, where no check reads the scope. |
 | `NoScope` | Supplies no binder types. Used by probes without a program scope. The query can prove less than one with lexical assumptions. |
 | `SkipSmtScope` | Suppresses the query. `constrain_subtype` uses this structural-only policy. |
 
@@ -2357,6 +2358,44 @@ refinement, of a scope assumption or of a fact that has no encoding becomes a fr
 entailment proven for every truth value of the atom holds for its actual one. The connectives
 around the atom are still encoded. An unencodable rhs predicate makes the comparison undecidable by
 the encoder, and the comparison falls back to structural rejection.
+
+###### A walk enters binders through one function
+
+Coalescing, the borrow and ordering checks, and inlining each walk the typed tree and build a
+`BinderScope`. `BinderScope::enter` is the one function that brings a binder into scope. It takes
+the `Binders` value that `scope::for_each_scoped_item` states for the child being walked
+([Binding structure lives in one place](ir.md#binding-structure-lives-in-one-place)), and its match
+over the kinds of `Binders` has no wildcard arm.
+
+| `Binders` | What a query assumes |
+| --- | --- |
+| `Let` | A transparent binder's type refined by `__elem == definition`. An opaque binder's type, which is kept after the walk leaves the `let`. |
+| `One`, `Params`, `Group`, `Generators`, `Fed` | Each binder's type. A group member's definition reads the group and is not stated. |
+| `Loop`, `Position` | The position at the domain of the loop's source, and the target at its type. Where the source's type states no domain, the position is in scope and a query assumes nothing about it. |
+
+The borrow and ordering checks pass each `Binders` value the scoped walk yields
+(`walk_children_scoped`). Inlining consumes the tree, and coalescing resolves it in place, so
+each visits a node's children itself. Where one of them handles a binding node in an arm of its
+own, the arm passes the same `Binders` value. Inlining maps every other node's children with
+`BinderScope::map_children`, which enters the binders the scoped walk states for each child.
+
+The post-inference check keeps a `BinderScope` as well (`CheckCtx::proof_scope`), and reads no
+`Binders` value. The shared typing rules state each binder they type through `Typing::scoped` and
+`Typing::scoped_let`, and `CheckCtx` enters it with `BinderScope::enter_built` or
+`BinderScope::enter_let`. `enter_let` builds the frame `enter` builds for `Binders::Let`. It states
+no definition for a `let` whose right-hand side did not type.
+
+A query reads only binders the walk entered. `BinderScope::assert_binds` checks it in a debug
+build, on each lookup, and names the walk and the name. A name the walk did not enter is otherwise
+looked up as a name about which nothing is known, and a proof that needed its facts fails at the
+query, far from the construct whose binder was left out: inlining's discharge check fails for a
+call that inference accepted.
+
+A specialization's pin edges are exempt
+([Specialization scope and lifecycle](#specialization-scope-and-lifecycle)). They compare the
+specialization's type with the use's type under the binders in scope at the use. The
+specialization's variables carry bounds that name binders of the definition, which are not in scope
+at the use, and the query assumes nothing about them (`ResolvingScope::pinning_a_specialization`).
 
 ##### The set is the representation, not just the reading
 
