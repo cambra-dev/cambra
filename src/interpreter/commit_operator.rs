@@ -3537,10 +3537,9 @@ pub fn nested_engines_tiling(
 /// driven by *iteration position* rather than by concurrent proposals.
 ///
 /// There is exactly one writer, visiting each iteration position once in order: no proposals, no
-/// conflicts, no retries. The store is the *consuming* half of the recurrence — it reads the body's
-/// decision record `{writes, __to_<defer>*}` ([`decision_at_index`] decodes each write's `` `fired
-/// ``/`` `idle `` tag) and [`step`](CommitEngine::step)s the engine, appending a change of the
-/// writes that fire and **carrying** where none does (no change; each value inherits). Its cycle
+/// conflicts, no retries. The store consumes a single unconditional scalar write directly.
+/// For other bodies [`decision_at_index`] decodes the writes and taps in a decision record.
+/// [`CommitEngine::step`] appends the writes that fire. Each idle key retains its value. Its cycle
 /// partner [`InductionDriver`] produces the body's `(prev…, item)` input from the changelog this
 /// store emits, read back through a `FanOut::new_cyclic` — so the accumulator crosses between them
 /// as a tile, like every other operator-to-operator value.
@@ -3549,8 +3548,7 @@ pub fn nested_engines_tiling(
 /// conditional write is sparse in position space (a position where it is idle appends
 /// nothing to its changelog) while the frontier still tracks the whole extent.
 pub struct InductionStore {
-    /// The writer body `` λ (prev…, item) → {writes(, __to_<defer>…)} ``,
-    /// compiled around an [`InductionDriver`]. Filled after construction through
+    /// The writer body compiled around an [`InductionDriver`]. Filled after construction through
     /// [`body_input_setter`](Self::body_input_setter): the body reads the driver,
     /// which reads this store back through the cycle, so it cannot exist yet
     /// when the store is built.
@@ -7613,10 +7611,21 @@ fn decision_at_index(
     write_keys: &[Value],
     tap_fields: &[SmolStr],
 ) -> Option<Vec<Option<Value>>> {
-    let Value::Record(mut decision) = decisions.value_at(row)? else {
-        return None;
-    };
-    decision_writes(&mut decision, write_keys, tap_fields, None)
+    match decisions.value_at(row)? {
+        Value::Record(mut decision) => decision_writes(&mut decision, write_keys, tap_fields, None),
+        value @ (Value::Int(_)
+        | Value::UInt(_)
+        | Value::String(_)
+        | Value::Bool(_)
+        | Value::Unit) => {
+            assert!(
+                write_keys.len() == 1 && tap_fields.is_empty(),
+                "a scalar induction decision writes exactly one key and has no taps"
+            );
+            Some(vec![Some(value)])
+        }
+        _ => None,
+    }
 }
 
 fn decision_writes(

@@ -5488,6 +5488,90 @@ fn convert_nested_seeds(
         .collect()
 }
 
+/// A single unconditional scalar write needs only its value at each position. The
+/// store knows the key. A second field (including a tap), a conditional tag or a
+/// structured payload keeps the ordinary decision representation.
+fn scalar_induction_write<'a>(expr: &'a Expr, key: &Label) -> Option<&'a [Expr]> {
+    fn field<'a>(expr: &'a Expr, name: &Label) -> Option<&'a Expr> {
+        let TypedExprNode::Apply { argument, function } = &expr.node else {
+            return None;
+        };
+        let TypedExprNode::Record(fields) = &argument.node else {
+            return None;
+        };
+        let [entry] = fields.as_slice() else {
+            return None;
+        };
+        (as_builtin(function) == Some(Builtin::Zip) && entry.label == *name).then_some(&entry.value)
+    }
+    let slot = field(field(expr, &crate::ccl::F_WRITES)?, key)?;
+    let TypedExprNode::Compose(chain) = &slot.node else {
+        return None;
+    };
+    let (tag, value) = chain.split_last()?;
+    let Some(Builtin::VariantWrap(FieldKey::Name(label))) = as_builtin(tag) else {
+        return None;
+    };
+    (label == crate::ccl::V_FIRED
+        && matches!(
+            tag.ty.domain()?.peel_refinements(),
+            Type::Base(_) | Type::UIntRange(_)
+        ))
+    .then_some(value)
+}
+
+/// The enclosing loop can bind another store before returning its final value.
+/// These bindings stay in scope when the body returns the scalar directly.
+fn convert_induction_body(
+    w: &WriterSite,
+    driver: InductionDriver,
+    level: CurryLevel,
+    ctx: &mut OpConversionContext,
+) -> Result<Arc<dyn TileOperator>, ConversionError> {
+    fn body(
+        expr: &Expr,
+        input: Option<Arc<dyn TileOperator>>,
+        key: &Label,
+        ctx: &mut OpConversionContext,
+    ) -> Result<Arc<dyn TileOperator>, ConversionError> {
+        if let TypedExprNode::Let {
+            binding,
+            bound_expr,
+            body: rest,
+        } = &expr.node
+        {
+            return crate::util::ensure_sufficient_stack(|| {
+                let mut scope = ctx.enter_scope();
+                let input =
+                    compile_let_binding(expr.node_id(), binding, bound_expr, input, &mut scope)?;
+                body(rest, input, key, &mut scope)
+            });
+        }
+        // A nested driver can project its local pair before binding another store.
+        if let TypedExprNode::Compose(chain) = &expr.node
+            && let Some((last, prefix)) = chain.split_last()
+            && prefix
+                .iter()
+                .all(|e| matches!(e.node, TypedExprNode::Proj(_)))
+        {
+            let input = convert_chain(prefix, input, ctx)?;
+            return body(last, Some(input), key, ctx);
+        }
+        if let Some(value) = scalar_induction_write(expr, key) {
+            return convert_chain(value, input, ctx);
+        }
+        convert_as_chain(expr, input, ctx)
+    }
+    let input = Some(Arc::new(driver) as Arc<dyn TileOperator>);
+    let enclosing = ctx.level.replace(level);
+    let result = match w.write_keys.as_slice() {
+        [key] => body(&w.body, input, &key.field_key(), ctx),
+        _ => convert_as_chain(&w.body, input, ctx),
+    };
+    ctx.level = enclosing;
+    result
+}
+
 /// Compile a **nested** `Transact`'s components against the enclosing body's input.
 ///
 /// Every component is an ordinary vectorized morphism of the enclosing parameter, so
@@ -5643,7 +5727,7 @@ fn build_nested_induction_store(
         source: source_fan,
         paired,
     });
-    let body = convert_lifted(&w.body, Some(Arc::new(driver)), ctx);
+    let body = convert_induction_body(w, driver, CurryLevel::new(ctx.level().index() + 1), ctx);
     ctx.iterations.pop();
     set_body(body?);
     Ok(StoreReadInfo {
@@ -5800,12 +5884,7 @@ resolves to the other's value",
         resumed_after,
     );
     // The body runs over the store's own domain, whatever the `Transact` sits in.
-    set_body(convert_at(
-        &w.body,
-        Some(Arc::new(driver)),
-        CurryLevel::new(1),
-        ctx,
-    )?);
+    set_body(convert_induction_body(w, driver, CurryLevel::new(1), ctx)?);
     Ok(StoreReadInfo {
         fan,
         keys: keys_map,

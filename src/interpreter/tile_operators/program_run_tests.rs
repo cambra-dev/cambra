@@ -770,6 +770,32 @@ fn a_nested_driver_shares_the_enclosing_memo_and_reads_its_unshared_source_direc
     );
 }
 
+#[test]
+fn unconditional_scalar_writes_reach_nested_induction_stores_directly() {
+    use crate::interpreter::operator_graph::GraphNode;
+    let source = indoc! {"
+        out = test_sink()
+        total := 0
+        for line in [1, 2]:
+            for x in [1, 2]:
+                for y in [1, 2, 3]:
+                    total += x * y
+        out << total
+    "};
+    answers(source, "36", &["InductionDriver", "SinkConsumer"]);
+    let graph = operator_graph(source, false);
+    assert!(
+        !graph.nodes().iter().any(|node| matches!(
+            node,
+            GraphNode::Operator {
+                kind: "RecordWrap" | "VariantWrap",
+                ..
+            }
+        )),
+        "the inner addition and the outer final read return their values without decision wrappers"
+    );
+}
+
 /// The second loop's seed reads the first loop's store: a scope reads a scope.
 #[test]
 fn two_loops_in_sequence() {
