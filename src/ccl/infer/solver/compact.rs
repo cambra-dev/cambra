@@ -3718,6 +3718,32 @@ fn compact_bound(
     ct
 }
 
+/// A lookup may reach a join before its key domain is known. Its pending elimination
+/// records the collection whose keys supply the domain. Later substitutions carry the
+/// collection's free names into the scope of the join.
+fn lookup_domain_reads<'s>(
+    solver: &'s Solver,
+    mut source: &'s crate::ccl::infer_var::InferVar,
+) -> BTreeSet<Name> {
+    let mut path: Vec<&Subst> = Vec::new();
+    while let Some(bound) = source.bounds(solver).suspension_bound() {
+        let subst = &bound.ty_subst;
+        if let Some((term, _)) = subst.top_elim() {
+            let mut reads = crate::ccl::ccl_utils::free_names(&term);
+            for step in path.into_iter().rev() {
+                reads = step.names_after(reads);
+            }
+            return reads;
+        }
+        let Type::Infer(parent) = &bound.ty else {
+            break;
+        };
+        path.push(subst);
+        source = parent;
+    }
+    BTreeSet::new()
+}
+
 /// Compact `ty` at polarity `pol`, composing `subst_acc` — the substitution
 /// accumulated from the edges walked so far — into every refinement predicate
 /// materialized along the way. `subst_acc` is `Subst::id()` for ordinary
@@ -3939,21 +3965,19 @@ fn compact_go_inner(
                 // are joined ([`CompactState::join_entries`]).
                 let scope = subst_acc.shadow(&Name::elem());
                 let mut joined = scope.joined_over_in(&r.predicate);
-                // A checked lookup can still be waiting for its domain. A witness projection
-                // through a local read then names that read only after the join has run.
-                if let Some(member) = crate::ccl::nominal::membership_judgment(r)
+                if scope.joined_binders().next().is_some()
+                    && let Some(member) = crate::ccl::nominal::membership_judgment(r)
                     && let crate::ccl::TypedExprNode::Member {
-                        collection: Some(collection),
-                        source: Some(_),
+                        source: Some(Type::Infer(v)),
                         ..
                     } = &member.node
-                    && let Some(read) = crate::ccl::nominal::indexable_values_argument(collection)
-                    && let crate::ccl::TypedExprNode::Var(name) = &read.node
-                    && (name.is_anf_temp() || name.is_mut_read())
-                    && scope.unkeyed_joined_binders().any(|n| n == name)
-                    && !joined.contains(name)
                 {
-                    joined.push(name.clone());
+                    let reads = lookup_domain_reads(solver, v);
+                    for name in scope.joined_binders() {
+                        if reads.contains(name) && !joined.contains(name) {
+                            joined.push(name.clone());
+                        }
+                    }
                 }
                 if !joined.is_empty() {
                     st.impure += 1;
@@ -5190,6 +5214,56 @@ mod tests {
             carried, 0,
             "of {arrived} entries brought to a variable, the walk carried {carried} below it"
         );
+    }
+
+    #[test]
+    fn a_lookup_domain_tracks_the_defining_read_across_substitutions() {
+        use crate::ccl::infer_var::{InferVar, Telescope};
+        let solver = &mut Solver::new();
+        let x = Name::raw("x");
+        let y = Name::raw("y");
+        let keys = Type::Infer(InferVar::fresh_in(solver, 5, &Telescope::empty()));
+        let read =
+            Subst::eliminating(Rc::new(TypedExpr::var(x.clone()))).apply_type_in(solver, &keys);
+        let renamed = Subst::rename(x.clone(), y.clone()).apply_type_in(solver, &read);
+        let Type::Infer(v) = &renamed else {
+            unreachable!()
+        };
+        assert_eq!(lookup_domain_reads(solver, v), BTreeSet::from([y.clone()]));
+        use crate::ccl::infer::solver::{FreshenCache, FreshenLevel, freshen_above};
+        let Type::Infer(copy) = freshen_above(
+            solver,
+            0,
+            &renamed,
+            FreshenLevel::At(1),
+            &mut FreshenCache::new(),
+        ) else {
+            unreachable!()
+        };
+        assert_eq!(
+            lookup_domain_reads(solver, &copy),
+            BTreeSet::from([y.clone()])
+        );
+        let keyed = Subst::join_at_key(y, TypedExpr::var("position"));
+        let Type::Infer(at_key) = keyed.in_data_domain().apply_type_in(solver, &renamed) else {
+            unreachable!()
+        };
+        assert_eq!(
+            lookup_domain_reads(solver, &at_key),
+            BTreeSet::from([Name::raw("position")])
+        );
+        let unrelated = InferVar::fresh_in(solver, 0, &Telescope::empty().extended(x.clone()));
+        let Type::Infer(parent) = keys else {
+            unreachable!()
+        };
+        unrelated
+            .bounds_mut(solver)
+            .lower_mut()
+            .push(crate::ccl::Bound::suspended_on(
+                &parent,
+                Subst::eliminating(Rc::new(TypedExpr::var(x))),
+            ));
+        assert!(lookup_domain_reads(solver, &unrelated).is_empty());
     }
 
     #[test]

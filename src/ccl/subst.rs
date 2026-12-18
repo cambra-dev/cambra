@@ -903,6 +903,14 @@ impl Subst {
         Subst::of_binders(m)
     }
 
+    /// The binders that the substitution joins over, including those with a term at the key.
+    pub(crate) fn joined_binders(&self) -> impl Iterator<Item = &Binder> {
+        self.binders
+            .iter()
+            .filter(|(_, mapping)| matches!(mapping, Mapping::Join(..)))
+            .map(|(name, _)| name)
+    }
+
     /// The binders this substitution joins over with no term at the key ([`Mapping::Join`]).
     pub fn unkeyed_joined_binders(&self) -> impl Iterator<Item = &Binder> {
         self.binders
@@ -929,10 +937,9 @@ impl Subst {
     /// The binders this substitution joins over that occur free in `e`, with or without a term
     /// at the key: the ones a position other than a collection's domain has no answer for.
     pub fn joined_over_in(&self, e: &TypedExpr) -> Vec<Name> {
-        self.binders
-            .iter()
-            .filter(|(k, m)| matches!(m, Mapping::Join(..)) && is_free(k, e))
-            .map(|(k, _)| k.clone())
+        self.joined_binders()
+            .filter(|k| is_free(k, e))
+            .cloned()
             .collect()
     }
 
@@ -1117,8 +1124,9 @@ impl Subst {
         crate::ccl::infer_var::enforce_bound_scope(solver, &held, "lower", &bound);
         crate::ccl::infer_var::enforce_bound_scope(solver, &held, "upper", &bound);
         let bounds = Rc::new(vec![bound]);
-        held.bounds_mut(solver)
-            .set_bound_lists(Rc::clone(&bounds), bounds);
+        let definition = held.bounds_mut(solver);
+        definition.set_bound_lists(Rc::clone(&bounds), bounds);
+        definition.suspension = true;
         Type::Infer(held)
     }
 

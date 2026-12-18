@@ -4205,24 +4205,79 @@ mod tests {
         compile_program(&mut ctx, &LoadedProgram::test(code)).expect("compiles")
     }
 
-    #[test]
-    fn a_checked_lookup_can_leave_its_transaction_through_a_feed() {
-        let program = LoadedProgram::test(indoc::indoc! {"
-            out = test_sink()
-            m: Cell(Map(Int, Int)) := box(map([(0, 10), (1, 11)]))
-            for x in [1, 2]:
-                with begin():
-                    if x == 1:
-                        m[0] := 10
-                    else:
-                        m[1] := 11
-                    out << m[0]
-        "});
+    #[rstest]
+    #[case::conditional_entries(indoc::indoc! {"
+        out = test_sink()
+        m: Cell(Map(Int, Int)) := box(map([(0, 10), (1, 11)]))
+        for x in [1, 2]:
+            with begin():
+                if x == 1:
+                    m[0] := 10
+                else:
+                    m[1] := 11
+                out << m[0]
+    "})]
+    #[case::changing_membership(indoc::indoc! {"
+        out = test_sink()
+        m: Cell(Map(Int, Int)) := box(map([(0, 10)]))
+        for x in [1, 2]:
+            with begin():
+                if x == 1:
+                    m := box(map([(1, 11)]))
+                else:
+                    m := box(map([(0, 10)]))
+                out << m[0]
+    "})]
+    #[case::let_bound(indoc::indoc! {"
+        out = test_sink()
+        m: Cell(Map(Int, Int)) := box(map([(0, 10)]))
+        for x in [1, 2]:
+            with begin():
+                m[0] := x
+                snapshot = m
+                answer = snapshot[0]
+                out << answer
+    "})]
+    #[case::keyed_feed(indoc::indoc! {"
+        out = test_sink()
+        for m in [box(map([(0, 10)])), box(map([(1, 11)]))]:
+            out << m[0]
+    "})]
+    fn a_checked_lookup_can_leave_its_scope_through_a_feed(#[case] code: &str) {
+        let program = LoadedProgram::test(code);
         let mut ctx = GlobalContext::default();
         ctx.register_test_sink("out");
-        ctx.sources_and_sinks()
+        let inferred = ctx
+            .sources_and_sinks()
             .compile_to(&program, Phase::Infer)
-            .expect("the feed's type is independent of the transaction's snapshot");
+            .expect("the feed's type is independent of each lookup's local map");
+        let Type::Record(outputs) = &inferred.ty else {
+            panic!("the program exposes its feeds as a record")
+        };
+        let [(_, output)] = outputs.as_slice() else {
+            panic!("the program has one output feed")
+        };
+        let answer = output.codomain().expect("the output is a collection");
+        assert_eq!(
+            answer.option_payload(),
+            Some(&Type::Base(crate::ccl::BaseType::Int))
+        );
+        assert!(
+            answer.refinements().is_empty(),
+            "the feed carries no local membership guarantee"
+        );
+    }
+
+    #[test]
+    fn a_local_checked_lookup_keeps_its_membership_refinement() {
+        let program = LoadedProgram::test("map([(0, 10), (1, 11)])[0]");
+        let expr = compile_to(&program, Phase::Infer).expect("a local lookup typechecks");
+        assert!(
+            expr.ty
+                .refinements()
+                .iter()
+                .any(|r| crate::ccl::nominal::membership_judgment(r).is_some())
+        );
     }
 
     /// Lowering's own recording overhead, measured rather than gated.

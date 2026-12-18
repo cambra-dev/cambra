@@ -137,21 +137,6 @@ pub fn ctor_is(
     )
 }
 
-/// `𝑐` where `term` is `𝑐 ▷ Indexable::values`.
-pub(crate) fn indexable_values_argument(term: &crate::ccl::Expr) -> Option<&crate::ccl::Expr> {
-    use crate::ccl::TypedExprNode;
-    use crate::ccl::infer::solver::traits::StdTrait;
-    match &term.node {
-        TypedExprNode::Apply { argument, function }
-            if matches!(&function.node, TypedExprNode::TraitFn { trait_, function, .. }
-                if trait_.is_std(StdTrait::Indexable) && function.as_str() == "values") =>
-        {
-            Some(argument)
-        }
-        _ => None,
-    }
-}
-
 /// The checked answer is present exactly when the key inhabits the actual domain.
 /// Keep this as a proof term, not an eagerly evaluated test of inference bounds.
 pub fn lookup_checked_refinement(

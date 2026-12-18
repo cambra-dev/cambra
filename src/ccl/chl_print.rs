@@ -17,7 +17,6 @@
 //! anything else as [`NOT_PRINTABLE`].
 
 use crate::ccl::infer::solver::Closed;
-use crate::ccl::nominal::indexable_values_argument;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt;
@@ -1592,6 +1591,19 @@ fn expr_spellings(e: &Expr, out: &mut HashSet<String>) {
         _ => {}
     }
     e.walk_children(|c| expr_spellings(c, out));
+}
+
+/// `𝑐` where `term` is `𝑐 ▷ Indexable::values`.
+fn indexable_values_argument(term: &Expr) -> Option<&Expr> {
+    match &term.node {
+        TypedExprNode::Apply { argument, function }
+            if matches!(&function.node, TypedExprNode::TraitFn { trait_, function, .. }
+                if trait_.is_std(StdTrait::Indexable) && function.as_str() == "values") =>
+        {
+            Some(argument)
+        }
+        _ => None,
+    }
 }
 
 fn lit_text(lit: &Lit) -> String {

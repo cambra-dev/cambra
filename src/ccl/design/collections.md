@@ -505,9 +505,10 @@ of A-normalization temporaries, so a result can leave the operand's scope or bec
 element type of a larger collection.
 
 When a transaction feeds a checked lookup, its key domain may still be unknown at the join.
-The domain can later project a witness through the transaction’s local read. The join counts
-that read among the names the answer depends on, so a feed carrying answers from different
-snapshots keeps the option type without promising membership in one snapshot’s keys.
+The pending elimination on the source type records which collection supplies the keys.
+The join includes reads of that collection when it checks which names leave scope.
+For example, a feed of `m[0]` from different snapshots of a map of integers carries
+`Option(Int)`. Each lookup retains its membership refinement within its own snapshot.
 
 When a consumer demands that the answer excludes `none`, the refinement deficit rule can
 use an already available proof, such as a matching constructor arm. Otherwise it checks
