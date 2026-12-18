@@ -6527,3 +6527,6 @@ fn a_transaction_waits_for_each_whole_cell_it_touches(
         Value::int(expected)
     );
 }
+
+#[path = "reply_cuts.rs"]
+mod reply_cuts;

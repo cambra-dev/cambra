@@ -308,7 +308,7 @@ impl TileProducer for ExtractFinalProducer {
         let state = &mut *state_guard;
 
         let projection = projection_of_one_value(&self.name(), "extracts one final value", &guard);
-        if projection == Projection::Nothing || self.obsolete_guard().is_universal() {
+        if projection == Projection::Nothing || self.local_obsolete_guard().is_universal() {
             return self.tiling().empty_tile();
         }
         // A final record of values is pulled at a part of it as any record is.
@@ -355,7 +355,7 @@ impl Breaker for ExtractFinalProducer {
         let state = &mut *state_guard;
 
         assert!(
-            self.obsolete_guard().is_universal() || state.final_tile.is_some(),
+            self.local_obsolete_guard().is_universal() || state.final_tile.is_some(),
             "{} finishes after it extracted its value: the source released whole and any \
              default it fell back to converged",
             self.name()
@@ -380,7 +380,7 @@ impl Breaker for ExtractFinalProducer {
 
     fn finish_parallel_input(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.obsolete_guard().is_universal() || state.complete {
+        if self.local_obsolete_guard().is_universal() || state.complete {
             return;
         }
         self.source.release(self.source.tiling().universal_guard());
@@ -404,7 +404,7 @@ impl ExtractFinalProducer {
             "{} consumes a guard of its source's tiling: {guard:?}",
             self.name()
         );
-        if self.obsolete_guard().is_universal() || guard.is_empty() || self.extracted() {
+        if self.local_obsolete_guard().is_universal() || guard.is_empty() || self.extracted() {
             return false;
         }
         let mut answered = self.source.get(guard);
@@ -414,7 +414,7 @@ impl ExtractFinalProducer {
         let state = &mut *state_guard;
         // A peer can extract the value and its reader can reclaim it during the pull.
         // Completion survives that release even though the cached tile is gone.
-        if state.complete || self.obsolete_guard().is_universal() {
+        if state.complete || self.local_obsolete_guard().is_universal() {
             self.source.release(upstream_guard);
             return false;
         }
@@ -488,15 +488,24 @@ impl BreakingProducer for ExtractFinalProducer {
 impl Checkpointed for ExtractFinalProducer {
     /// The final value once there is one, whether it is complete, and the row at the greatest key
     /// merged so far.
-    fn checkpoint(&self) -> Vec<u8> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        checkpoint::encode(
-            &self.name(),
-            &(&state.final_tile, state.complete, &state.merged),
-        )
+    fn reserve_checkpoint(&self, mode: Reservation) -> Option<Reserved<'_>> {
+        let state = mode.lock(&self.state)?;
+        Some(Box::new(move || {
+            checkpoint::detach(
+                self.name(),
+                (
+                    state.final_tile.clone(),
+                    state.complete,
+                    state.merged.clone(),
+                ),
+                std::iter::once(self.source.obsolete_guard())
+                    .chain(self.default.iter().map(|d| d.obsolete_guard()))
+                    .collect(),
+            )
+        }))
     }
 
-    fn restore(&self, state: &[u8]) {
+    fn restore(&self, state: &[u8], _: &[TileGuard]) {
         let (final_tile, complete, merged) =
             checkpoint::decode::<(Option<Tile>, bool, Tile)>(&self.name(), state);
         *self.state.lock().unwrap_or_else(PoisonError::into_inner) = FinalValueState {
@@ -887,7 +896,7 @@ mod tests {
 
             fn get_impl(&self, guard: TileGuard) -> Tile {
                 let mut tile = int_list_column(vec![0], Predicate::True);
-                tile.remove_guarded(self.obsolete_guard());
+                tile.remove_guarded(self.local_obsolete_guard());
                 tile.compact();
                 tile.restrict_to(&guard.projection_for(self), self.tiling());
                 if guard == indices_between(1, 1) {
