@@ -1438,9 +1438,7 @@ pub struct CompiledProgram {
     pub(crate) provenance_table: ProvenanceTable,
     /// The static structure of the operator graph.
     ///
-    /// Walked from the compiled outputs before they are subscribed, which is the
-    /// last point at which every operator still holds its inputs: `subscribe`
-    /// takes each `CycleSlot` and each store's keyed inputs. See
+    /// The graph walk starts at the compiled outputs before subscription. See
     /// [`operator_graph`](crate::interpreter::operator_graph).
     ///
     /// Retained unconditionally, unlike
@@ -3938,9 +3936,7 @@ fn compile_version(
     // a rebuilt operator alive, and a source goes on retaining data for a
     // producer nobody reads.
     ctx.conversion_ctx().release_offer();
-    // Before the subscribe loop below: `subscribe` takes every `CycleSlot` and
-    // every store's keyed inputs, so an operator asked for its inputs afterwards
-    // would answer without them.
+    // The graph includes every store's feedback edge and the slots chosen for shared inputs.
     let operator_graph = boundary_session.into_graph(&per_field_ops);
     assert_graph_invariants(&operator_graph);
 

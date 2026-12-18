@@ -32,7 +32,7 @@ Concretely:
   `FanOut::recurrence_slot`, which does not own the fan: an owning
   handle taken from inside the fan's own input chain retains that whole
   subgraph for the life of the process — see [`FanHold`].
-- Constructor-time wiring (a [`CycleSlot`], filled through its
+- Constructor-time wiring (an [`OperatorSlot`], filled through its
   `setter` once the rest of the cycle exists) passes `TileOperator`
   handles, not raw values.  The operator graph is static; values flow
   through it at `get` time.

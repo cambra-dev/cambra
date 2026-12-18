@@ -648,7 +648,7 @@ fn a_crash_after_a_durable_commit_recovers_from_its_record() {
 // The pure loop may restart cold if it outruns the commit thread. The
 // loop_body_at_each_boundary test restores the captured rounds directly.
 #[rstest::rstest]
-#[case::nested_round(NESTED_ACCUMULATOR, 120, 116, false)]
+#[case::nested_round(NESTED_ACCUMULATOR, 110, 116, false)]
 #[case::seeded_writers(TXN_SEED, 60, 85, true)]
 fn retained_output_on_restart(
     #[case] source: &str,

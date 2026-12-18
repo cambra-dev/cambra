@@ -202,8 +202,7 @@ pub struct OperatorEdge {
     /// cross-references. A cycle is a `"value"` edge with
     /// [`deferred`](Self::deferred) set.
     pub kind: &'static str,
-    /// Whether the edge was wired after its consumer was constructed, through a
-    /// `CycleSlot`. An attribute of when, not of ownership.
+    /// Whether this edge is a store feedback input wired after construction.
     pub deferred: bool,
     /// The id of the node this edge subscribes — an entry of the same pane's
     /// [`nodes`](PaneEntry::nodes).

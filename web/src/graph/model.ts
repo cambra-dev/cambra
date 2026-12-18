@@ -224,9 +224,8 @@ export function drawGraphOf(pane: OperatorPane): DrawGraph {
 /**
  * The wire edges a drawn graph never lays out: they close the cycles.
  *
- * An edge wired late is the one a `CycleSlot` filled, and a `CycleSlot` is the
- * only way an operator subscribes something built after it — so these are
- * exactly the edges whose removal leaves the graph acyclic. The test is
+ * Store feedback edges close the cycles. Removing them leaves the graph
+ * acyclic. The test is
  * `deferred` alone. A joined edge takes its `kind` from the branch it replaced,
  * which is `share`, while `deferred` stays the consumer's.
  */

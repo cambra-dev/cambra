@@ -988,10 +988,9 @@ captures its own operators. Products constructed after a child returns are attri
 parent frame unless the site opens a finer recording, as per-writer commit-store construction
 does. The operator graph includes output sink nodes, which also have identities and attribution.
 
-Graph-edge recording is distinct from provenance parent recording. Deferred inputs are registered
-when a `CycleSlot` is filled. The graph is captured before subscription takes slots and keyed
-inputs; a later traversal cannot recover those consumed inputs. The graph is retained even when
-phase-table capture is disabled.
+The graph walk records operator edges independently of provenance parents. It runs after
+conversion has wired each `OperatorSlot` and before subscription. Stores mark their feedback
+edges as deferred. The graph is retained even when phase-table capture is disabled.
 
 Planning's predicate-to-term copies use predicate origins, as specified under
 [Walking the ids](#walking-the-ids). They do not need an operator-conversion attribution rule.

@@ -47,11 +47,12 @@ use crate::{
         scalar_expr,
         tile_operators::{
             Aggregate, CheckedLookup, Constant, Converse, ExtractAggregate, ExtractFinal, FanOut,
-            Filter, FlattenTupleDomain, IterateExtent, Lookup, MakeRecord, MapAggregate, MapDomain,
-            MapExtractAggregate, MapResult, MapResultToConst, MapResultToConstMode,
-            MapResultWithSource, Memo, PermuteRecordDomain, Product, ReadingSource, Readings,
-            Restrict, SelectField, SlotReader, TileOperator, Tiling, Uncurry, UnionOperator,
-            VariantIs, VariantProject, VariantWrap, Version, zip_arms_at, zip_arms_named_at,
+            Filter, FlattenTupleDomain, InputReaders, IterateExtent, Lookup, MakeRecord,
+            MapAggregate, MapDomain, MapExtractAggregate, MapResult, MapResultToConst,
+            MapResultToConstMode, MapResultWithSource, Memo, PermuteRecordDomain, Product,
+            ReadingSource, Readings, Restrict, SelectField, SlotReader, TileOperator, Tiling,
+            Uncurry, UnionOperator, VariantIs, VariantProject, VariantWrap, Version, zip_arms_at,
+            zip_arms_named_at,
         },
         tuple_field,
         uint_of_row,
@@ -579,11 +580,10 @@ pub struct OpConversionContext {
 /// A binding made outside it is keyed by the enclosing positions, and a reference made
 /// inside it runs over this `Transact`'s own. Lifting one to the other is pairing it with the
 /// keys beneath each enclosing position ([`lift_into_iteration`]).
-#[derive(Clone)]
 pub(crate) struct OpenIteration {
     /// The curried source: one inner collection per enclosing position, which is the keys a
     /// binding from outside is spread over.
-    source: Option<Arc<FanOut>>,
+    source: InputReaders,
     /// The level the iteration adds beneath its enclosing positions, which a lifted binding is
     /// paired at ([`Product::per_row_at`]).
     paired: CurryLevel,
@@ -2406,8 +2406,8 @@ fn convert_impl_inner(
                             level,
                         )));
                     }
-                    // Generic path: fan_out the input so every slot shares the
-                    // same upstream producer.  The arms' runtime tilings depend
+                    // The arms that keep their input share one producer.
+                    // The arms' runtime tilings depend
                     // on the upstream `input` — scalar upstream produces scalar
                     // arms, function upstream produces function arms.  `zip_arms_at`
                     // picks the matching combinator.
@@ -2420,19 +2420,22 @@ fn convert_impl_inner(
                     // request stream (input-driven) with an induction accumulator
                     // read (leaf) position-by-position; `zip_arms_at` co-aligns them by
                     // domain.
-                    let mut readers = ZipReaders::new(input, elts.iter(), ctx);
+                    let mut readers = InputReaders::new(input);
                     let mut ops = Vec::new();
                     for elt in elts {
-                        ops.push(convert_impl(elt, readers.input_for(elt, ctx), ctx)?);
+                        ops.push(convert_impl(
+                            elt,
+                            (!is_leaf_zip_arm(elt, ctx)).then(|| readers.reader()),
+                            ctx,
+                        )?);
                     }
+                    readers.finish();
                     Ok(zip_arms_at(ops, level))
                 }
                 TypedExprNode::Record(fields) => {
                     // zip(Record({f1: e1, ..., fn: en})) — produced by Record lambda elimination.
-                    // Fan the shared input out to each field morphism, then combine into a named Record.
-                    // A **leaf** field takes none, on the same rule the tuple arms follow.
-                    let mut readers =
-                        ZipReaders::new(input, fields.iter().map(|entry| &entry.value), ctx);
+                    // Record fields read the input on the same terms as tuple arms.
+                    let mut readers = InputReaders::new(input);
                     let ops: Result<Vec<_>, _> = fields
                         .iter()
                         .map(
@@ -2441,12 +2444,14 @@ fn convert_impl_inner(
                                  value: elt,
                                  ..
                              }| {
-                                let arm_input = readers.input_for(elt, ctx);
+                                let arm_input =
+                                    (!is_leaf_zip_arm(elt, ctx)).then(|| readers.reader());
                                 Ok((name.runtime_key(), convert_impl(elt, arm_input, ctx)?))
                             },
                         )
                         .collect();
                     let ops = ops?;
+                    readers.finish();
                     Ok(zip_arms_named_at(ops, level))
                 }
                 other => Err(ConversionError::Unsupported(format!(
@@ -3000,12 +3005,13 @@ fn convert_impl_inner(
                     // iteration's positions where the consumer here runs over these, so it is
                     // lifted once per iteration between the two. Read through, the two
                     // domains disagree at whatever pairs them.
-                    let op = ctx.iterations[depth..]
-                        .iter()
-                        .try_fold(op, lift_into_iteration)?;
+                    let narrowed = binding.narrowed;
                     let lifted_level = binding
                         .level
                         .map(|bound_at| bound_at.index() + (ctx.iterations.len() - depth));
+                    let op = ctx.iterations[depth..]
+                        .iter_mut()
+                        .try_fold(op, lift_into_iteration)?;
                     match input {
                         // Deeper still, the reference stands under a comprehension's map,
                         // whose input holds a collection beneath each of the binding's rows.
@@ -3021,9 +3027,7 @@ fn convert_impl_inner(
                         // `filter_values`, a `variant_project` — the binding holds keys the
                         // reader's input does not. Pairing the two keeps the binding's values
                         // at the input's keys, which `Zip` intersects.
-                        Some(input)
-                            if depth == ctx.iterations.len() && ctx.narrowed > binding.narrowed =>
-                        {
+                        Some(input) if depth == ctx.iterations.len() && ctx.narrowed > narrowed => {
                             let level = ctx.level();
                             proj_named_field(
                                 zip_arms_at(vec![input, op], level),
@@ -5531,18 +5535,8 @@ fn build_nested_induction_store(
             source_nested.tiling()
         )));
     };
-    // Only references to enclosing aligned bindings lift through this source.
-    // Otherwise the driver is its sole reader.
-    let lifts = free_names(&w.body).iter().any(|name| {
-        ctx.lookup(name)
-            .is_some_and(|binding| binding.kind == BindingKind::Aligned)
-    });
-    let (nested_source, source_fan) = if lifts {
-        let fan = Arc::new(FanOut::new(Arc::new(Memo::new(source_nested))));
-        (fan.slot(), Some(fan))
-    } else {
-        (source_nested, None)
-    };
+    let mut source = InputReaders::new(source_nested);
+    let nested_source = source.reader();
     // Lifted reads still use the inner source at this level.
     let paired = CurryLevel::new(standing.len() + 1);
     // The driver takes the source **curried**, one inner collection per enclosing position,
@@ -5639,12 +5633,13 @@ fn build_nested_induction_store(
     // `Transact`'s positions, where a binding made in the enclosing body is keyed by the
     // enclosing one. A reference to such a binding is lifted rather than read through,
     // which is what the depth tells the `Var` arm.
-    ctx.iterations.push(OpenIteration {
-        source: source_fan,
-        paired,
-    });
+    ctx.iterations.push(OpenIteration { source, paired });
     let body = convert_lifted(&w.body, Some(Arc::new(driver)), ctx);
-    ctx.iterations.pop();
+    ctx.iterations
+        .pop()
+        .expect("each nested store closes its own iteration")
+        .source
+        .finish();
     set_body(body?);
     Ok(StoreReadInfo {
         fan,
@@ -6010,16 +6005,9 @@ fn reject_unanswerable_lookup_collection(tiling: &Tiling) -> Result<(), Conversi
 /// two.
 fn lift_into_iteration(
     op: Arc<dyn TileOperator>,
-    open: &OpenIteration,
+    open: &mut OpenIteration,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
-    let paired = Arc::new(Product::per_row_at(
-        op,
-        open.source
-            .as_ref()
-            .expect("an aligned binding lifted into an iteration shares its source with the driver")
-            .slot(),
-        open.paired,
-    ));
+    let paired = Arc::new(Product::per_row_at(op, open.source.reader(), open.paired));
     // The pairing adds its level at `open.paired`, so the pairs stand one level further in.
     proj_named_field(
         paired,
@@ -6040,11 +6028,13 @@ fn lift_into_level(
     bound_at: CurryLevel,
     level: CurryLevel,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
-    let keys = Arc::new(FanOut::new(Arc::new(Memo::new(input))));
-    (bound_at.index()..level.index()).try_fold(op, |op, row| {
-        let paired = Arc::new(Product::per_row_at(op, keys.slot(), CurryLevel::new(row)));
+    let mut keys = InputReaders::new(input);
+    let lifted = (bound_at.index()..level.index()).try_fold(op, |op, row| {
+        let paired = Arc::new(Product::per_row_at(op, keys.reader(), CurryLevel::new(row)));
         proj_named_field(paired, &tuple_field(0), CurryLevel::new(row + 1))
-    })
+    })?;
+    keys.finish();
+    Ok(lifted)
 }
 
 /// Build an operator that extracts a named field from the record codomain of `input`.
@@ -6483,50 +6473,6 @@ fn zip_pair(expr: &Expr) -> Option<(&Expr, &Expr)> {
     match elts.as_slice() {
         [source, default] => Some((source, default)),
         _ => None,
-    }
-}
-
-/// The input a zip's non-leaf arms read: the input itself for a lone reader, a memoized fan
-/// otherwise.
-///
-/// A fan exists so that several arms share one upstream producer. A single reader has no one to
-/// share with, so it reads the input directly. A leaf arm is a source over its own domain and
-/// reads none (`is_leaf_zip_arm`).
-enum ZipReaders {
-    Lone(Option<Arc<dyn TileOperator>>),
-    Fan(Arc<FanOut>),
-}
-
-impl ZipReaders {
-    fn new<'e>(
-        input: Arc<dyn TileOperator>,
-        arms: impl Iterator<Item = &'e Expr>,
-        ctx: &OpConversionContext,
-    ) -> Self {
-        match arms.filter(|e| !is_leaf_zip_arm(e, ctx)).count() {
-            1 => Self::Lone(Some(input)),
-            _ => Self::Fan(Arc::new(FanOut::new(Arc::new(Memo::new(input))))),
-        }
-    }
-
-    /// The input `arm` reads, or `None` for a leaf arm. A lone reader takes the input, so it is
-    /// asked for once.
-    fn input_for(
-        &mut self,
-        arm: &Expr,
-        ctx: &OpConversionContext,
-    ) -> Option<Arc<dyn TileOperator>> {
-        if is_leaf_zip_arm(arm, ctx) {
-            return None;
-        }
-        match self {
-            Self::Lone(input) => Some(
-                input
-                    .take()
-                    .expect("a lone reader is the zip's one non-leaf arm, asked once"),
-            ),
-            Self::Fan(fan) => Some(fan.slot()),
-        }
     }
 }
 
