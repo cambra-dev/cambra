@@ -491,6 +491,30 @@ fn closed(set: &CapabilitySet) -> bool {
     set.vars.is_empty() && set.named_requires.is_empty() && set.named_causes.is_empty()
 }
 
+/// A point read can use the root even when the key is conditional or the writer
+/// replaces the map. Validation still needs its own proof that it can enumerate
+/// the keys. A projected write can introduce a read of the old map during lowering.
+pub(super) fn point_reads(
+    set: &CapabilitySet,
+    additional: &CapabilitySet,
+    reads: &[Name],
+    value_ty: impl Fn(&Name) -> Type,
+) -> Vec<Label> {
+    if !closed(set) || !closed(additional) {
+        return Vec::new();
+    }
+    reads
+        .iter()
+        .filter_map(|name| {
+            map_key_type(&value_ty(name))?;
+            let region = super::product_cells::footprint(name);
+            let query = Capability::Requires(Requirement::read_cell_region(region.clone()));
+            let keys = entries(set, &region, &query)?;
+            (!keys.is_empty() && !additional.may_include(&query)).then(|| name.field_key())
+        })
+        .collect()
+}
+
 pub(super) fn plan(
     (option, param): (
         &std::rc::Rc<crate::ccl::nominal::NominalDecl>,

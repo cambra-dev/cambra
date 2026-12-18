@@ -781,6 +781,8 @@ pub enum Builtin {
     /// site identity recognition needs (the source stream + iteration domain)
     /// lives in the commit-record binding, not in the oracle.
     BeginTxn {
+        /// Storage labels survive factoring, which can reorder the snapshot slots.
+        point_reads: Vec<Label>,
         /// The enclosing loop has a non-transactional accumulator.
         ordered: bool,
     },

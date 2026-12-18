@@ -307,7 +307,16 @@ impl<'a> RowCollection<'a> {
     fn answer(&self, row: usize, path: &[Value], key: Value, layout: &Tiling) -> Answer {
         match self {
             Self::Boxed { cells, per_row } => {
-                match cells.value_at(if *per_row { row } else { 0 }) {
+                let index = if *per_row { row } else { 0 };
+                if let Some(crate::interpreter::types::StoreRow::Snapshot(map)) =
+                    cells.store_row(index)
+                {
+                    return map
+                        .get(&key)
+                        .cloned()
+                        .map_or(Answer::Absent, Answer::Stored);
+                }
+                match cells.value_at(index) {
                     Some(Value::Function(bindings)) => bindings
                         .into_iter()
                         .find(|b| b.input == key)

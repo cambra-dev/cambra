@@ -362,14 +362,7 @@ impl CellValue {
     fn value(&self) -> Value {
         match self {
             Self::Whole(value) => value.clone(),
-            Self::Map(map) => Value::Function(
-                map.iter()
-                    .map(|(input, output)| crate::interpreter::FuncBinding {
-                        input: input.clone(),
-                        output: output.clone(),
-                    })
-                    .collect(),
-            ),
+            Self::Map(map) => Value::Function(map.bindings()),
         }
     }
 
@@ -4955,6 +4948,7 @@ struct DriverGroup {
 /// identifies each induction row by source position and each transaction attempt by step.
 /// A restricted induction source may skip positions.
 struct DriverWindow {
+    shared_maps: BitSet,
     /// The body-input domain — the loop extent for an induction drive, the
     /// attempt key for a transactional one — for the position column.
     domain: Extent,
@@ -5030,6 +5024,7 @@ impl DriverWindow {
             read_extents,
             item,
             item_positions,
+            shared_maps: BitSet::new(),
             attempts: 0,
             highest_pushed: None,
             groups: Vec::new(),
@@ -5244,10 +5239,11 @@ impl DriverWindow {
             // tick, so it is opened into the level the body reads it as. The column states
             // its values whole without knowing which rows it stands under, so it is qualified
             // by the rows it does.
-            let mut column = stored_value_tile(
-                self.inner_rows().map(|r| r.snapshot[i].clone()).collect(),
-                ext,
-            );
+            let values = self.inner_rows().map(|r| r.snapshot[i].clone()).collect();
+            if self.shared_maps.contains(i) {
+                return Tile::Scalar(ColumnValue::Variants(values));
+            }
+            let mut column = stored_value_tile(values, ext);
             column.qualify_under_rows(&held_rows);
             column
         });
@@ -6567,6 +6563,16 @@ pub(super) fn finished_items(statement: &Predicate) -> Predicate {
 }
 
 impl TransactDriver {
+    pub(crate) fn share_map(&mut self, i: usize) {
+        let Tiling::DataFunction { codomain, .. } = &mut self.base.tiling else {
+            unreachable!()
+        };
+        let Tiling::Record(fields) = codomain.as_mut() else {
+            unreachable!()
+        };
+        fields.insert(tuple_field(i), Tiling::Scalar(self.read_extents[i].clone()));
+    }
+
     /// Each attempt key carries the step, source position and snapshot tick.
     /// The store input reads `fan.view(StoreOutput::Decisions(writer))` through a recurrence
     /// slot so a rejection wakes the driver even when the clock stands still.
@@ -6679,13 +6685,31 @@ impl TileOperator for TransactDriver {
                 source_news: inputs.source_news,
                 source: DecodedSource::default(),
                 // A retry takes a fresh step at the same source position.
-                window: DriverWindow::new(
-                    attempt_domain(&self.item_positions),
-                    None,
-                    self.read_extents.clone(),
-                    self.item.clone(),
-                    Some(self.item_positions.clone()),
-                ),
+                window: DriverWindow {
+                    shared_maps: {
+                        let Tiling::DataFunction { codomain, .. } = self.tiling() else {
+                            unreachable!()
+                        };
+                        let Tiling::Record(fields) = codomain.as_ref() else {
+                            unreachable!()
+                        };
+                        (0..self.read_extents.len())
+                            .filter(|&i| {
+                                matches!(
+                                    &fields[&tuple_field(i)],
+                                    Tiling::Scalar(Extent::Function { .. })
+                                )
+                            })
+                            .collect()
+                    },
+                    ..DriverWindow::new(
+                        attempt_domain(&self.item_positions),
+                        None,
+                        self.read_extents.clone(),
+                        self.item.clone(),
+                        Some(self.item_positions.clone()),
+                    )
+                },
                 pending_attempt: None,
             }),
         })
@@ -6904,7 +6928,23 @@ impl TransactDriverProducer {
             && let Some(snap_in) = self
                 .read_keys
                 .iter()
-                .map(|key| store_value_at(&store, &frontier, key))
+                .enumerate()
+                .map(|(i, key)| {
+                    if state.window.shared_maps.contains(i) {
+                        let base = store.store_base(&store_key_name(key)?)?;
+                        let Some(c) = base.store_row(0) else {
+                            unreachable!("a shared transaction map has a published root")
+                        };
+                        let StoreRow::Map(map) = c else {
+                            unreachable!("a shared transaction map has one root per publication")
+                        };
+                        Some(Value::Store(Box::new(StoreRow::Snapshot(
+                            map.current.clone(),
+                        ))))
+                    } else {
+                        store_value_at(&store, &frontier, key)
+                    }
+                })
                 .collect::<Option<Vec<_>>>()
         {
             let pos = Position::new(path[0].clone());
@@ -8119,13 +8159,17 @@ mod tests {
         }
 
         fn snapshot(&mut self) -> Tile {
+            self.snapshot_with(Self::run)
+        }
+
+        fn snapshot_with(&mut self, run: impl FnOnce(&mut Self)) -> Tile {
             let reader = self.fan.slot();
             let producer = reader.clone().subscribe(
                 reader.tiling().universal_guard(),
                 Box::new(|| {}),
                 &mut SubscribeContext::new(),
             );
-            self.run();
+            run(self);
             producer.get(producer.tiling().universal_guard())
         }
     }

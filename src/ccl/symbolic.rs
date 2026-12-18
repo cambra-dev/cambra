@@ -1420,6 +1420,7 @@ mod tests {
                 name: "i".into(),
                 init: Expr::lit(Lit::int(0)), site: None, }],
             writers: vec![WriterSite {
+                point_reads: vec![],
                 ordered: false,
                 read_keys: vec!["i".into()],
                 write_keys: vec!["i".into()],
@@ -1444,6 +1445,7 @@ mod tests {
                     init: Expr::lit(Lit::int(1)), site: None, },
             ],
             writers: vec![WriterSite {
+                point_reads: vec![],
                 ordered: false,
                 read_keys: vec!["x".into(), "y".into()],
                 write_keys: vec!["x".into(), "y".into()],
@@ -1464,6 +1466,7 @@ mod tests {
                 name: "i".into(),
                 init: Expr::proj_index(0), site: None, }],
             writers: vec![WriterSite {
+                point_reads: vec![],
                 ordered: false,
                 read_keys: vec!["i".into()],
                 write_keys: vec!["i".into()],

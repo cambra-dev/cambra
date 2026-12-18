@@ -1841,6 +1841,7 @@ mod tests {
                 site: None,
             }],
             writers: vec![WriterSite {
+                point_reads: vec![],
                 ordered: false,
                 read_keys: vec!["acc".into()],
                 write_keys: vec!["acc".into()],
