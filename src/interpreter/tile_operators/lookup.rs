@@ -2070,3 +2070,21 @@ mod projection_tests {
         lookup.read_in_pipeline(keys_between(0, 1));
     }
 }
+
+#[cfg(test)]
+impl CheckedLookup {
+    pub(crate) fn at_snapshot(
+        map: &crate::interpreter::commit_operator::MapReference,
+        key: &Value,
+    ) -> Value {
+        map.lookup(key).map_or_else(none, some_of)
+    }
+    pub(crate) fn at_materialized_row(tile: &Tile, key: &Value) -> Value {
+        let Tile::DataFunction { domain, codomain, .. } = tile else {
+            panic!("a materialized map has a tiled domain")
+        };
+        (0..domain.rows())
+            .find(|&i| domain.index_at(i) == *key)
+            .map_or_else(none, |i| some_of(codomain.index_at(i)))
+    }
+}

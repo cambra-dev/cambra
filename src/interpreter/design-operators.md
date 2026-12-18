@@ -1417,12 +1417,18 @@ See [Transaction pipelines](design-dispatcher.md#transaction-pipelines).
 
 The store reclaims its changelog where every fan-out slot has released it
 (`CommitProducer::release_impl`). The driver reads through a current-value recurrence slot.
-The writer holds the attempt row through validation and owns no store slot. A delayed body
-can still propose after the store reclaims the historical version. A whole read conflicts with
-any later write to its key, even a write of the same value. For an entry read, the store checks
-the observed bindings against their current values when the map has a later write. An entry
-observed absent must still be absent. Two writers at the same snapshot can therefore commit
-edits to disjoint entries unless one also reads an entry the other changes.
+A publication pairs the map root with its tick. A later write copies a shared page before
+changing it. The driver materializes the bindings for its body, so the store can reclaim
+the published changes while the body runs.
+
+The store retains write ticks for validation. A pull protects the previous validation floor
+until the driver reports its pending attempt's tick or reports that no attempt remains.
+The oldest pending tick bounds how far the store can advance the floor. An entry check
+against a snapshot older than the floor reports a conflict. A whole read conflicts
+with any later write to its key, even a write of the same value. An entry read conflicts with
+any later write to that entry or replacement of the whole map, including a replacement that
+leaves an absent entry absent. Two writers at the same snapshot can therefore commit edits to
+disjoint entries unless one also reads an entry the other changes.
 
 A drive's source release is exactly the set of items whose decisions committed, plus the positions
 it decided absent, until the drive is exhausted and releases its source whole. A resuming
@@ -1978,9 +1984,10 @@ immediately before `first_tick`.
 
 Readers release a prefix up to the first tick any reader still needs. The store folds that
 prefix into the base and advances `first_tick` by the number of removed slots.
-A map records the latest write tick per entry and its latest whole replacement tick.
-A replacement covers absent entries too. Reclaiming a write removes its entry tick only
-when no later write has superseded it. Recovery derives these ticks from the retained writes.
+When the entire queue is released and every written cell is a map, the base shares the
+published immutable roots. Otherwise the store applies the released edits in commit order.
+Entry write ticks and whole replacement ticks remain available until no pending attempt
+needs them. A replacement covers absent entries too.
 
 Induction positions can have gaps. Each induction row records its positions and frontier
 separately.
@@ -2023,8 +2030,8 @@ contributes no write.
 
 ### Transaction progress
 
-The driver releases the store below the oldest snapshot its retained rows and pending
-proposal still need.
+Publication releases history through the published tick for current-value readers.
+Each driver keeps its pending attempt’s validation tick until the store answers it.
 The driver retains a source item until its proposal commits. Its body and writer run when their
 inputs publish. The store validates each new proposal, releases it, and publishes the latest
 validation outcome for its writer. An outcome notification reaches the driver independently of
@@ -2478,8 +2485,8 @@ A projected assignment such as `accounts[i].tax := n` sends the index, field and
 store. The store applies that change at the commit position. When a later statement reads the
 updated map, the body computes it from the same operands. The writer still forwards each
 assignment that fired, even if it leaves the value unchanged.
-The driver still materializes the map when it reads the
-snapshot (`TODO(store-key-levels)`).
+The driver materializes the snapshot even when
+the body reads only one key.
 
 **A per-row collection is complete as soon as its row arrives.** A map value carries its own
 keys, so nothing waits on a domain closing to know the group is whole. A producer opening one
