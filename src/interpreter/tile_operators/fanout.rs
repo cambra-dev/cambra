@@ -4848,7 +4848,8 @@ mod consuming_tests {
             drop(reading);
             let (_, guards) = copy
                 .expect("a waiting release cannot hold the lock needed by an independent snapshot")(
-            );
+            )
+            .whole();
             let guards: Vec<TileGuard> = checkpoint::decode("memo", &guards);
             assert!(
                 guards[0].is_empty(),

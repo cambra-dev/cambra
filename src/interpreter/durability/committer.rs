@@ -1426,7 +1426,12 @@ impl CheckpointStorage for MemoryStorage {
                     );
                 }
             }
-            for breaker in batch.writes.iter().filter_map(|(key, _)| key.breaker()) {
+            for breaker in batch
+                .writes
+                .iter()
+                .filter_map(|(key, _)| key.breaker())
+                .chain(batch.ranges.iter().map(|(owner, _)| *owner))
+            {
                 let first = *state.files.entry(breaker).or_insert(file);
                 assert_eq!(
                     first, file,

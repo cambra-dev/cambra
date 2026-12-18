@@ -35,6 +35,8 @@ pub(crate) enum CheckpointKey {
     /// moved.
     Released(usize),
     State(usize),
+    /// A keyed part belongs to its breaker's state, including the empty key.
+    Part(usize, Vec<u8>),
     /// A sink's record, by the index of the root it pulls among the run's roots.
     Sink(usize),
 }
@@ -44,9 +46,10 @@ impl CheckpointKey {
     #[cfg(test)]
     pub(crate) fn breaker(&self) -> Option<usize> {
         match self {
-            Self::Identity(breaker) | Self::Released(breaker) | Self::State(breaker) => {
-                Some(*breaker)
-            }
+            Self::Identity(breaker)
+            | Self::Released(breaker)
+            | Self::State(breaker)
+            | Self::Part(breaker, _) => Some(*breaker),
             Self::Source(_) | Self::Input(..) | Self::Translation(_) | Self::Sink(_) => None,
         }
     }
@@ -55,18 +58,43 @@ impl CheckpointKey {
 /// Records that become durable together.
 #[derive(Default)]
 pub(crate) struct Batch {
+    /// Apply these before point changes in this batch. The inclusive bounds
+    /// are physical bytes. Only order-preserving key encodings admit ranges.
+    pub(crate) ranges: Vec<(usize, std::ops::RangeInclusive<Vec<u8>>)>,
     /// Each sets its key's latest record, or, as `None`, deletes the key's record.
     pub(crate) writes: Vec<(CheckpointKey, Option<Vec<u8>>)>,
 }
 
 impl Batch {
+    pub(crate) fn snapshot(
+        &mut self,
+        id: usize,
+        snapshot: crate::interpreter::tile_operators::Snapshot,
+    ) {
+        self.ranges
+            .extend(snapshot.ranges.into_iter().map(|r| (id, r)));
+        self.writes.extend(
+            snapshot
+                .parts
+                .into_iter()
+                .map(|(key, value)| (CheckpointKey::Part(id, key), value)),
+        );
+        self.writes
+            .push((CheckpointKey::State(id), Some(snapshot.state)));
+        self.writes
+            .push((CheckpointKey::Released(id), Some(snapshot.guards)));
+    }
+
     /// A batch of `writes` alone.
     pub(crate) fn of(writes: Vec<(CheckpointKey, Option<Vec<u8>>)>) -> Self {
-        Self { writes }
+        Self {
+            writes,
+            ..Self::default()
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.writes.is_empty()
+        self.writes.is_empty() && self.ranges.is_empty()
     }
 }
 
@@ -124,6 +152,11 @@ pub(super) fn check_batch(batch: &Batch) {
 /// write each record as its key's latest, and delete each record the batch deletes.
 #[cfg(test)]
 pub(super) fn make_durable(durable: &mut HashMap<CheckpointKey, Vec<u8>>, batch: Batch) {
+    for (owner, bounds) in batch.ranges {
+        durable.retain(
+            |key, _| !matches!(key, CheckpointKey::Part(i, k) if *i == owner && bounds.contains(k)),
+        );
+    }
     for (key, record) in batch.writes {
         match record {
             Some(record) => durable.insert(key, record),
