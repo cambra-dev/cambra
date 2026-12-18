@@ -3667,6 +3667,16 @@ fn a_flat_driver_wakes_when_its_seed_arrives(#[values(1, usize::MAX)] rows: usiz
         total += count
     out << total
 "}, false, 23)]
+#[case::nested_nonempty(indoc! {"
+    out = test_sink()
+    total := 0
+    for x in [1, 2]:
+        count := x + sum(source2())
+        for y in source1():
+            count += y
+        total += count
+    out << total
+"}, true, 29)]
 #[case::unread_seed(indoc! {"
     out = test_sink()
     x := 0

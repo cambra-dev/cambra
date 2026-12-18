@@ -1375,17 +1375,13 @@ whole once it is done. A nested induction drive releases each row of its source 
 A nested store
 releases its body a position at a time, and whole each row the body calls complete once its every
 decision is stepped, at every level above its positions: the release through the decided path names
-the row's positions only, not its paths past the last of them. An
-induction store and driver subscribe to the same seed through separate slots. Either pipeline can
-read its seed when its input changes. Seed changes wake the transaction store through their entries. A drive with no
-rows above it states complete every position below its next one that its source calls complete along
-with every position before, so a position it reads past, one the source filtered out or holds
-nothing at, is stated as one it emitted. This progress is a region over the source extent,
-including record-keyed product positions. An induction store with no rows
-above it releases its body through what the body states complete and holds no decision at, and a
-transaction drive releases its source through what it has read past, so either releases such a
-position without waiting for a later one to be decided. The dispatcher's finish checks that a
-store's input released every morsel the pipeline consumed.
+the row's positions only, not its paths past the last of them. Seed changes wake the store.
+Each row's first snapshot wakes the driver through the store's ordinary output.
+A flat driver advances through the prefix its source has decided, including absent positions.
+The prefix uses the source extent, including record keys for products. The induction store
+releases each absent position the body marks complete. A transaction driver releases each
+source position it reads past. At finish the dispatcher checks that the store released every
+morsel its pipeline consumed.
 
 The planner registers a store's pipeline before following the edges to its inputs. Each reader
 of its cyclic fan-out reads that pipeline. Seed and proposal deliveries wake a transaction store
@@ -2558,7 +2554,7 @@ way over both.
 
 ### The store
 
-`InductionStore` holds one `CommitEngine` per open store. An engine records four things: the
+`InductionStore` holds one `CommitEngine` per open store. An engine retains the
 **seed**, the value every key stands at before any change; a **changelog** per key, holding the
 positions that wrote it; the **domain**, the positions it has decided; and the **frontier**, the
 watermark every position at or below has been decided through. A position a key's changelog omits
@@ -2571,12 +2567,10 @@ domain, because a changelog is keyed by the positions writes land at and no posi
 the first. A fold that finds no change at or below the position it asks about resolves to the
 seed.
 
-A store opens on the pull its seed arrives, not at subscribe. A seed is ordinary dataflow: `b :=
-a` after a loop over `a` settles once that loop reaches its final position, which takes as many
-pulls as it has positions. The store reads its seed streams at the head of every `get`, and
-`Engines::store_at` opens the engine once every key's seed carries a value, a store waiting on
-the slowest of them (`a_store_waits_for_every_accumulators_seed`). Until then the store renders
-an undecided frontier and the driver holds its first position back.
+Each row opens when every accumulator has a seed. For example, the seed of `b := a` after
+a loop over `a` arrives when that loop produces its final value. A literal seed for another
+accumulator can arrive earlier. The store waits for both before announcing the row's first
+snapshot (`a_store_waits_for_every_accumulators_seed`).
 
 The store consumes the body's decision records (`decision_at_index` decodes each write's tag) in
 ascending position order from its decided watermark and `step`s the engine. A position appends a
@@ -2604,14 +2598,11 @@ in lexicographic order and one over a concatenation runs each part in turn.
 
 ### The driver
 
-`InductionDriver` owns the iteration source and produces the body's `(prev…, item)` input. It
-holds no part of the recurrence and reads the store on two axes:
-
-- The **frontier** is a position cursor. `step` advances the watermark whether or not the
-  position wrote anything, so a frontier equal to `emitted_through` says every emitted position
-  is decided and the next may go.
-- The **previous accumulator** is the key's value at the frontier (`store_value_now`): the value
-  after the predecessor iteration's position, which is what the recurrence means.
+`InductionDriver` reads the iteration source and produces the body's `(prev…, item)` input.
+Its [store output](design-dispatcher.md#induction-pipelines) wakes it when a row opens or
+an iteration finishes. The store frontier gives the last decided source position. When it
+matches `emitted_through`, every emitted position has a decision. The driver reads the
+accumulator at the selected row's frontier, or the seed if that row has no decision.
 
 What the driver keeps is `emitted_through`, the item cursor, because a restricted source's
 positions are sparser than its extent's and the frontier does not name the next one. The next
@@ -2628,13 +2619,9 @@ consumed prefix is released.
 The driver reads the source when the source has notified since the last read, and answers every
 other pull from the last decode (`DecodedSource`: the undelivered items in drive order, and every
 path the source held, deleted rows included). A tile only grows between a source's notifications
-and the driver's own releases, so the last read still describes it. An emitted position leaves
-the decode, and a release forgets every path through it. A pull that emits one position costs
-that position, and a loop over `n` rows costs `n` rather than `n²`. The source notifies through a
-flag the driver sets ahead of the forwarding consumer, because the forwarding consumer drops a
-notification that re-enters it behind a closed gate. The nested drive's enclosing-parameter and
-reseed streams are still decoded on every pull (`decode_pairs_pathed`), as are the row-level
-completeness reads over the undelivered paths, so a nested loop keeps the quadratic term.
+and the driver's own releases, so the last read still describes it. An emitted position leaves the
+decode, and a release forgets every path through it. A nested driver reads the enclosing
+parameter when it selects an inner position.
 
 The driver releases the source prefix it has consumed: every position it has emitted, and every
 filtered row it has read past. A filtered row stays in the source tile, marked deleted, and no
@@ -2648,25 +2635,14 @@ It records that absence independently of the next item to execute. Such keys req
 and do not permit a delivered item to run out of order. Completion of a whole child domain closes
 its enclosing row, including when the source states completion only at the child level.
 
-A **nested drive** is the same driver at a deeper path, carrying two additions in `NestedDrive`.
-It **reseeds** at each enclosing position: a boundary is a position whose enclosing components
-differ from the last one emitted, and there the previous accumulator comes from the accumulator's
-reseed stream rather than from the store. It **passes the enclosing parameter through**, because
-parameter elimination gave the body `((ᴘ, Pos), slots)`, and rewriting that would leave each
-inner level's own type stale. At depth zero both vanish: the only boundary is the first position,
-where the store already holds its seed.
+A **nested drive** reads each row's accumulator from that row's store. Its first position
+takes the seed. The body takes `((ᴘ, Pos), slots)`, where `ᴘ` is the enclosing parameter and
+`Pos` is the selected inner key. The driver constructs the pair when it emits the position.
 
-A nested drive states which rows at each level are complete, and a row is complete once the
-source will put no more positions under it and the store has folded every position it did. The
-first half is the source's statement, which the drive accumulates across pulls: the source may
-stop stating a row once the drive has released it, and the store can fold the row's last
-position after that release. The second half is that no position under the row is left to
-decide: no position the source has delivered and the drive has not emitted, and no emitted
-position past the store's frontier. Positions run in order, so everything at or below the
-frontier is decided. The drive counts the positions it has emitted as well as those the source
-still holds, because an emitted position is released back to the source before the store decides
-it. A row with no position under it is folded when it arrives, so a source that holds no
-positions leaves every row folded.
+The driver completes a row once the source has closed it and the driver has emitted every
+position in it. The driver retains the source’s completion across pulls because a source can
+stop stating a released row. The store can still be waiting for the body to decide the last
+position. An empty row needs no body decision.
 
 ### One induction store at every depth
 
@@ -2873,19 +2849,9 @@ The driver's own release runs outward, to the iteration source. It reclaims the 
 `emitted_through` advances and releases the source in full once the source is complete and every
 delivered position has been emitted, which ends the driver.
 
-**A nested induction store's inputs release as the drive passes them.** The enclosing parameter
-(`pairs`) is keyed by the body's `(enclosing, position)` pairs, and the driver reads it only at
-positions past its cursor, so it releases it through `emitted_through`. The region is
-`domain_prefix` over the path with its last two components composed back into the pair, which
-`Predicate::at_or_below` spells as a staircase over the pair's fields. Each accumulator's seed is
-keyed by the enclosing positions and read once per row: the driver reads it as the reseed at a
-row's first position, and the store reads it to open the row. The driver therefore releases the
-rows through its cursor's, and the store the rows through the path it has decided
-(`release_seeds_through`). Seed and reseed are one stream behind a `FanOut`, so either consumer
-holding its branch pins it. The pairs are built from the enclosing input by `Product` and
-`Uncurry`, which re-deliver the whole run on every pull unless it is released. `Uncurry` forwards a
-release of pairs as the inner keys they name under their outer keys, under whatever standing rows
-qualify it, so the row being run is reclaimed as it goes rather than when it finishes.
+A nested driver releases the enclosing parameter when its row is complete. Each inner position
+can still read that parameter until then. The store retains each opened row's seed in its engine
+and releases the seed inputs through the row of its last decision (`release_seeds_through`).
 
 ## Open Challenges
 

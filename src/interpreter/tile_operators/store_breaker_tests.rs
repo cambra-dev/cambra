@@ -129,6 +129,40 @@ impl Compiled {
     }
 }
 
+/// The seed and source key zero can arrive in separate publications.
+#[test]
+fn the_seed_does_not_decide_position_zero() {
+    let compiled = Compiled::of(SUM);
+    let progress = || {
+        let TileGuard::Record(fields) = compiled
+            .store
+            .read()
+            .as_induction_store()
+            .unwrap()
+            .progress()
+        else {
+            panic!("induction completion names both the seed and source positions")
+        };
+        fields
+    };
+    compiled.breaker(|store| {
+        store.consume_in_pipeline(
+            InputId::ONLY,
+            store.input_tiling(InputId::ONLY).empty_guard(),
+        )
+    });
+    let opening = progress();
+    assert!(opening["seed"].is_universal());
+    assert!(opening["positions"].is_empty());
+    compiled.step_to(0);
+    let first = progress();
+    assert_eq!(first["seed"], opening["seed"]);
+    assert_eq!(first, progress());
+    assert!(guard_minus(&first["seed"], &opening["seed"]).is_empty());
+    assert!(first["positions"].covers_path(&[Value::index(0)]));
+    assert!(!first["positions"].covers_path(&[Value::index(1)]));
+}
+
 /// An induction store short of terminal holds the positions it has stepped, its decided region,
 /// which grows a position a step.
 #[test]
