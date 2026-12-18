@@ -49,6 +49,7 @@ use crate::{
 
 mod aggregate;
 mod breaker_reader;
+pub(crate) mod checkpoint;
 pub(crate) use breaker_reader::share_breaker;
 mod combinators;
 mod cycle_slot;
@@ -1942,7 +1943,7 @@ pub trait Breaker {
 /// it publishes in a later pass. The dispatcher calls [`Breaker::finish`] after the queue closes
 /// and every morsel is acknowledged.
 /// A placed producer's [`get_impl`](TileProducer::get_impl) reads state without pulling its input.
-pub trait BreakingProducer: TileProducer + Breaker {
+pub trait BreakingProducer: TileProducer + Breaker + Checkpointed {
     /// Each subscription domain in the order used by publication.
     fn outputs(&self) -> Vec<crate::interpreter::dispatcher::Output> {
         crate::interpreter::dispatcher::Output::from_producer(self)
@@ -2001,6 +2002,26 @@ pub trait BreakingProducer: TileProducer + Breaker {
     fn entry_placements(&self, input: InputId) -> Vec<crate::interpreter::dispatcher::Placement> {
         self.entry_placement(input).into_iter().collect()
     }
+}
+
+/// A breaker's state as bytes that a breaker of a graph compiled again from the same text installs.
+pub trait Checkpointed: TileProducer {
+    /// The breaker's state encoded as bytes ([`checkpoint::encode`]): what a recovered breaker
+    /// needs to answer every region its readers have not released, and nothing a run rebuilds.
+    /// It can be taken where a loop's or a transaction's request is open. It holds no handle on
+    /// an operator or a data source, so it carries nothing of the graph it came from into another.
+    fn checkpoint(&self) -> Vec<u8>;
+
+    /// Install `state`, which [`checkpoint`](Self::checkpoint) copied out of the breaker at the
+    /// same position of a graph compiled from the same text, into this breaker, which has run
+    /// nothing. It releases none of its inputs. A store publishes its rendering through its cyclic
+    /// fan-out, as a step does, and the release that publication sends the store waits until the
+    /// store is no longer borrowed.
+    fn restore(&self, state: &[u8]);
+
+    /// Rebuild derived progress after all input releases have been replayed,
+    /// before the recovered graph can be read.
+    fn recovered(&self) {}
 }
 
 /// [`TileProducer::release`]'s body: check `guard`'s shape, normalize it, accumulate it
