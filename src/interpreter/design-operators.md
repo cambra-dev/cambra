@@ -529,9 +529,9 @@ collection levels inside the arms' values rather than treating them as additiona
 levels. [A product value is a record of tiles](#a-product-value-is-a-record-of-tiles) specifies
 the separate case of a record-valued expression.
 
-A zip converts its input once for the arms that read it. One non-leaf arm reads the input itself,
-and two or more read slots of a memoized `FanOut`, so a single reader pays for neither the fan nor
-the `Memo`. A leaf arm (a store read) is a source over its own domain and reads none. Without the
+A zip converts its input once. An arm that reads an aligned binding can discard the input it
+received. A leaf arm (a store read) has its own domain and receives no input. One remaining reader
+reads the input directly. Two or more readers take slots of a memoized `FanOut`. Without the
 `Memo`, the lone arm sees the input's deleted rows and releases the input only when its own consumer
 does, so an arm chain that does not hand back what it consumes holds the producer upstream. A
 `Transact` writer body reads the driver's slot directly. The writer releases validated attempt
@@ -1461,13 +1461,13 @@ identities with `record_sink`; the walk adds each recorded sink and its output e
 `compile_program` walks newly constructed operators before subscribing them. Subscription runs on
 the thread that compiles or reloads the program, and a dispatched run constructs no producer.
 A store subscribes to its seeds by reference and clones the shared writer or loop-body input
-from its `CycleSlot`. The graph walk can still visit those inputs after subscription, including
+from its `OperatorSlot`. The graph walk can still visit those inputs after subscription, including
 when reload reuses the store. The implementation is in `operator_graph.rs`.
 
 `visit_inputs` is required on every operator. The graph walk and the default `TileOperator::inspect`
 implementation both read it; an omitted input can remove an edge or subtree from both. Its callback
 borrows each target only for the call, permitting inputs held behind a lock, including fan inputs
-and `CycleSlot` contents. `inspect_annotation` supplies non-input metadata such as a constant's
+and `OperatorSlot` contents. `inspect_annotation` supplies non-input metadata such as a constant's
 value or variant tag.
 
 Edges are stored on consumers and point to their inputs, opposite the direction of dataflow and
@@ -1479,7 +1479,7 @@ an inputless operator has in-degree zero and a sink has out-degree zero.
 |---|---|
 | `Value` | Input owned by one consumer in the operator graph. These edges form a forest. |
 | `Share` | A fan slot's reference to its fan input. Several slots may name the same input. |
-| `Value { deferred: true }` | Input wired through a `CycleSlot` after its consumer was constructed. The consumer retains the wired operator in the slot. |
+| `Value { deferred: true }` | Store feedback input wired after the store was built. |
 | Role | Named field, vector position, or store key. These remain distinct even when their display labels match. |
 
 `OperatorGraph::walk_starts` derives the ownership roots: recorded nodes targeted by no `Value`
@@ -1496,10 +1496,13 @@ Deferred edges identify late wiring; removing them breaks cycles in the complete
 This is separate from the value-edge forest:
 `Share` denotes shared ownership whether or not that edge participates in a cycle.
 
-`CycleSlot` holds an operator during construction, not runtime values. Its clones share one cell.
-The caller fills it once, the graph walk borrows it through `peek`, and each subscription clones
-the wired `Arc` through `get`. A required input must be wired before subscription. Each setter
-closure is `FnOnce`. Filling the cell twice through different setters panics in every build.
+An `OperatorSlot` holds one operator. A store fills its feedback slot after constructing the
+writer. The graph walk borrows the writer through `peek`, and subscription clones its handle
+through `get`. Filling a slot twice panics in every build.
+
+An ordinary reader starts with the input's tiling and correlations. Once conversion knows
+which readers remain, it wires each slot to the input or a shared fan-out slot. Inspection
+and subscription see that target directly. Only store feedback edges are deferred.
 
 A data source is not a graph node. `IterateExtent` enumerates its domain and registers its source
 handle with `SourceRegistry`; `MapResultWithSource` reads values at supplied keys. A source lookup descends from an
@@ -2230,11 +2233,14 @@ join returns the binding at every key, and the join claims a key twice.
 
 ### Fan-out and sharing
 
-Four arms share an input across multiple downstream consumers:
+`InputReaders` wires the edges that operators retain after conversion. A single edge reaches the
+input directly. Multiple edges share one `Memo` through separate `FanOut` slots. A nested driver
+shares its source only when a lifted binding reads the inner keys. A comprehension lifting a
+binding through several levels shares its input among the products at those levels. These edges
+are fixed before inspection and subscription.
 
-- **`Apply(_, Zip)` with `Tuple` / `Record` arguments** fans the input out to
-  each tuple / record element; the elements get `Some(fan_out_slot)` and
-  combine via [`zip_arms_at`] (function-tiled arms) or [`MakeRecord`] (scalar arms).
+- **`Apply(_, Zip)` with `Tuple` / `Record` arguments** uses `InputReaders` for the arms and
+  combines them via [`zip_arms_at`] (function-tiled arms) or [`MakeRecord`] (scalar arms).
   The 2-arm Zip-with-const fast path skips the fan-out and emits a single
   `MapResultToConst` instead. A **store-read arm** (`__hist.k`, or a nested store's
   `__hist ≫ .k`, one history per enclosing position) is a *leaf*

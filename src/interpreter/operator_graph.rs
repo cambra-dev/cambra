@@ -24,10 +24,8 @@ use crate::interpreter::tiling::Tiling;
 pub enum EdgeKind {
     /// An input the operator owns: an `Arc<dyn TileOperator>` no other operator holds.
     ///
-    /// `deferred` marks an input wired through a [`CycleSlot`] after its owner was constructed.
+    /// `deferred` marks a store's feedback input, wired after construction.
     /// It does not change exclusive ownership.
-    ///
-    /// [`CycleSlot`]: crate::interpreter::tile_operators::CycleSlot
     Value { deferred: bool },
     /// A `FanOutSlot`'s edge to its fan input, which other slots may also reach.
     /// Excluded from the exclusive-ownership forest.
@@ -104,9 +102,7 @@ pub(crate) fn value_keyed<'a>(
     }
 }
 
-/// An owned input wired through a [`CycleSlot`] after its holder was built.
-///
-/// [`CycleSlot`]: crate::interpreter::tile_operators::CycleSlot
+/// An owned feedback input wired after its store was built.
 pub(crate) fn value_late<'a>(role: EdgeRole, op: &'a dyn TileOperator) -> InputEdgeSpec<'a> {
     InputEdgeSpec {
         role,
@@ -320,11 +316,8 @@ impl BoundarySession {
 
     /// Walk `outputs` into the graph, ending the session.
     ///
-    /// Call before subscribing newly constructed operators: subscription consumes
-    /// [`CycleSlot`] contents and store inputs. Already-subscribed reused operators expose
-    /// only the inputs they still hold.
-    ///
-    /// [`CycleSlot`]: crate::interpreter::tile_operators::CycleSlot
+    /// Conversion has connected each retained reader to its input or shared slot.
+    /// A reused store still exposes its feedback edges after subscription.
     pub(crate) fn into_graph(
         self,
         outputs: &[(SmolStr, std::sync::Arc<dyn TileOperator>)],

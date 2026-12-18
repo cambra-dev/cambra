@@ -1563,7 +1563,7 @@ mod tests {
     }
 
     /// Whether the subscription relation is acyclic, optionally with the edges
-    /// wired through a `CycleSlot` removed. Kahn over the whole graph.
+    /// marked deferred removed. Kahn over the whole graph.
     fn subscription_relation_is_acyclic(
         graph: &crate::interpreter::operator_graph::OperatorGraph,
         without_deferred: bool,
@@ -1603,12 +1603,9 @@ mod tests {
 
     /// **Every cycle in the operator graph runs through a deferred edge.**
     ///
-    /// A `CycleSlot` is the only way an operator subscribes something built after
-    /// it — every other input is handed to a constructor, so it names an operator
-    /// that already exists — and a slot-held input is the only one stated
-    /// deferred. So the deferred edges are the set whose removal leaves the
-    /// relation acyclic, which is the set a layered layout withholds from ranking
-    /// and draws back as returns.
+    /// A store's feedback input can depend on the store itself. The layout removes
+    /// these edges for ranking. Ordinary readers select an existing input or a fan
+    /// over that input, so choosing the target after conversion creates no cycle.
     ///
     /// A few programs rather than every compile: this is a property of the shapes
     /// the corpus reaches, and `assert_graph_invariants` should not carry a graph
@@ -1647,7 +1644,7 @@ mod tests {
             assert!(
                 deferred > 0,
                 "{name}: the graph has a cycle and no deferred edge, so a construct closed a \
-                 cycle without a `CycleSlot` and the cycle set no longer names it",
+                 cycle without a deferred feedback edge and the cycle set no longer names it",
             );
         }
         assert!(

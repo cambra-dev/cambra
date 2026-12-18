@@ -261,7 +261,9 @@ pub fn convert(v: TileValue, ty: &Type) -> Value {
 /// [`convert`] where the type says nothing more than the value does.
 fn convert_untyped(v: TileValue) -> Value {
     match v {
-        TileValue::Store(_) => unreachable!("a store row converts before it leaves the interpreter"),
+        TileValue::Store(_) => {
+            unreachable!("a store row converts before it leaves the interpreter")
+        }
         TileValue::Int(i) => Value::Int((&i).into()),
         TileValue::UInt(u) => Value::Int(u.into()),
         TileValue::String(s) => Value::Str(s.to_string()),

@@ -96,8 +96,8 @@ class Detection(unittest.TestCase):
         )
         self.assertEqual(findings(src), [])
 
-    def test_flags_a_hand_rolled_cycle_slot(self) -> None:
-        # `CycleSlot` is the one definition of this cell (justified at its own
+    def test_flags_a_hand_rolled_operator_slot(self) -> None:
+        # `OperatorSlot` is the one definition of this cell (justified at its own
         # declaration), so a second copy has to argue for itself rather than
         # inherit the first one's reasoning.
         self.assertEqual(

@@ -5,8 +5,8 @@
 // the other way round: an operator's inputs are the operators it subscribes.
 //
 // Two kinds, both on the wire. `value` is an exclusively owned subscription and
-// `share` one several consumers hold. An edge wired late — the one a
-// `CycleSlot` filled, carrying `deferred` — is what closes a cycle: removing
+// `share` one several consumers hold. Store feedback edges carry
+// `deferred` and close the cycles in the graph. Removing
 // those makes every graph acyclic, so they are withheld from the layout and
 // drawn as back edges rather than broken by the engine's heuristic.
 //

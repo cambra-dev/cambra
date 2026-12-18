@@ -62,7 +62,7 @@ use crate::interpreter::{
     Projection, Restates, SharedConsumer, SubscribeContext, Tile, TileGuard, Tiling, Value,
     forwarding_consumer_keeping_keys, shared_consumer,
     tile_operators::{
-        Breaker, BreakingProducer, Cycle, CycleSlot, ProducerBase, TileOperator, TileProducer,
+        Breaker, BreakingProducer, Cycle, OperatorSlot, ProducerBase, TileOperator, TileProducer,
         guard_minus, materialize_collections, materialized_row, subscribe_forwarding_keeping_keys,
         try_unpoison,
     },
@@ -2614,7 +2614,7 @@ pub struct CommitOperator {
     /// is constant. A computed initializer supplies its key once the value settles.
     seed_ops: Vec<CellSeed<std::sync::Arc<dyn TileOperator>>>,
     base: OperatorBase,
-    writer_inputs: Vec<CycleSlot<dyn TileOperator>>,
+    writer_inputs: Vec<std::sync::Arc<OperatorSlot>>,
     /// Per writer, the keys it may write — its **static** footprint, so a
     /// conditionally-written key still counts. This is what lets the store close
     /// a key when the writers that can touch it finish, rather than only when
@@ -2686,7 +2686,7 @@ impl CommitOperator {
             seed_ops,
             base: OperatorBase::new(output_tiling),
             writer_inputs: (0..writer_write_keys.len())
-                .map(|_| CycleSlot::new())
+                .map(|_| OperatorSlot::new())
                 .collect(),
             taps: vec![],
             outputs: vec![],
@@ -3407,7 +3407,7 @@ pub struct InductionStore {
     /// [`body_input_setter`](Self::body_input_setter): the body reads the driver,
     /// which reads this store back through the cycle, so it cannot exist yet
     /// when the store is built.
-    body_input: CycleSlot<dyn TileOperator>,
+    body_input: std::sync::Arc<OperatorSlot>,
     /// Keys written, in decision-`writes` order: the accumulator mutable variables, then
     /// any reply-tap (`__to_<defer>`) keys.
     write_keys: Vec<Value>,
@@ -3451,7 +3451,7 @@ impl InductionStore {
              hands its variables on"
         );
         Self {
-            body_input: CycleSlot::new(),
+            body_input: OperatorSlot::new(),
             write_keys,
             tap_fields,
             seed_ops,

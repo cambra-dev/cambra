@@ -107,7 +107,7 @@ EXPECTED_EXCEPTIONS = [
     # parameter to carry it; what crosses it is one bit, never a tile.
     ("src/interpreter/dispatcher.rs", "ambient mutable state"),
     ("src/interpreter/dispatcher.rs", "ambient mutable state"),
-    ("src/interpreter/tile_operators/cycle_slot.rs", "shared cell of `Arc<T>`"),
+    ("src/interpreter/tile_operators/operator_slot.rs", "cell of `Arc<dyn TileOperator>`"),
     # `BreakerHandle`, the dispatcher's handle on a pipeline's breaker; see its type doc. The
     # driver calls the breaker through it, and what crosses it is a call, never a tile.
     # A worker's handle on a `main` or tap sink's breaker, as `BreakerHandle` is on a chain's: the
@@ -213,7 +213,7 @@ ALLOWED_INNER = {
     #
     # No entry here spells a *slot*. `Option<Box<dyn TileOperator>>` and the bare
     # `Box<dyn TileOperator>` are both deliberately absent, because either shape
-    # hand-rolls what `CycleSlot` already is, and `CycleSlot` carries its own
+    # hand-rolls what `OperatorSlot` already is, and `OperatorSlot` carries its own
     # justification — a second copy has to argue for itself. No site holds either
     # form, and allowing the *kind* would blanket-excuse every future hand-rolled
     # one.
