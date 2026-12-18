@@ -7,6 +7,7 @@ description = "The exact integer type shared by the CHL parser and Cambra runtim
 repository = "https://github.com/cambra-dev/cambra"
 
 [dependencies]
-num-bigint = "0.5"
+num-bigint = { version = "0.5", features = ["serde"] }
+serde = { version = "1", features = ["derive", "rc"] }
 num-integer = "0.1"
 num-traits = "0.2"
