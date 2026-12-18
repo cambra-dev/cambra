@@ -4,7 +4,12 @@ mod pushdown;
 use crate::ccl::{Expr, Type, TypedExprNode};
 
 pub(super) fn run(expr: &mut Expr) {
-    expr.walk_children_mut(run);
+    push_down(expr);
+    crate::ccl::simplify::simplify_constant_strength_sources(expr);
+}
+
+fn push_down(expr: &mut Expr) {
+    expr.walk_children_mut(push_down);
     let chain = expr.node_id();
     let TypedExprNode::Compose(steps) = &mut expr.node else {
         return;
@@ -14,7 +19,7 @@ pub(super) fn run(expr: &mut Expr) {
         let (before, after) = steps.split_at_mut(i + 1);
         if pushdown::rewrite_pair(chain, &mut before[i], &mut after[0]) {
             for step in &mut steps[i..i + 2] {
-                run(step);
+                push_down(step);
             }
         } else {
             i += 1;

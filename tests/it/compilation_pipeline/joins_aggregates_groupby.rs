@@ -2129,7 +2129,7 @@ fn a_set_of_key_dependent_elements(#[case] code: &str) {
             acc := acc + sum([x + acc for x in xs])"},
     "acc",
     "[(): 28]",
-    "(xs ▷ const, .0) ▷ strength_over"
+    ".0 ≫ xs ▷ const ▷ strength_over"
 )]
 #[case::a_built_collection_its_scope_filters(
     "ys = [1, 2, 3]",
@@ -2485,13 +2485,13 @@ fn a_filtered_generator_reading_a_constant(
 #[case::each_group_s_sum_beside_a_field_of_the_enclosing_record(
     "[[sum(g) + r.a for g in GROUPS] for r in [(a=1, b=2), (a=3, b=4)]]",
     "[(): [[2, 6, 10, 7], [4, 8, 12, 9]]]",
-    "≫ sum) ▷ const, .a) ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map",
+    "≫ sum) ▷ const ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map",
     1
 )]
 #[case::each_collection_s_sum_beside_a_field_of_the_enclosing_record(
     "[[sum(g) + r.a for g in [[z for z in [1, 2, 3, 4, 5, 6] if z > k] for k in [1, 2, 3]]] for r in [(a=1, b=2), (a=3, b=4)]]",
     "[(): [[21, 19, 16], [23, 21, 18]]]",
-    "≫ sum) ▷ const, .a) ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map",
+    "≫ sum) ▷ const ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map",
     0
 )]
 fn a_generator_over_a_dependent_collection_composes_with_it(
@@ -2510,7 +2510,7 @@ fn a_generator_over_a_dependent_collection_composes_with_it(
 #[rstest]
 #[case::outer(
     "[sum([x + (y // 3) for x in xs]) for y in ys]",
-    "floor_div) ▷ strength_over ≫ ((.1 ≫ xs, .0) ▷ zip ≫ add) ▷ map",
+    "floor_div ≫ xs ▷ map_domain ▷ const ▷ strength_over ≫ ((.1 ≫ xs, .0) ▷ zip ≫ add) ▷ map",
     "Function [ (): Function [ 10, 14 ] ]"
 )]
 #[case::inner(
@@ -2555,6 +2555,74 @@ fn one_sided_division_moves_before_strength(
     assert_eq!(plan.matches("floor_div").count(), 1, "{plan}");
     run_program(&mut program, 1).unwrap();
     assert_eq!(sink.value().unwrap().to_string(), expected);
+}
+
+#[rstest]
+#[case::some_rows(3, "[(): [[1: 9, 2: 13], [1: 10, 2: 14]]]")]
+#[case::no_rows(13, "[(): [[], []]]")]
+fn strength_uses_a_filtered_shared_collection_after_the_outer_part(
+    #[case] threshold: usize,
+    #[case] expected: &str,
+) {
+    let setup = formatdoc! {"
+        xs = [2, 8, 12]
+        kept = [x for x in xs if x > {threshold}]
+        recs = [(a=3, b=100), (a=6, b=200)]
+    "};
+    let expr = "[[x + r.a // 3 for x in kept] for r in recs]";
+    let plan = planned_algebra(&format!("{setup}{expr}"));
+    assert!(
+        plan.contains(
+            ".a ≫ (id, 3 ▷ const) ▷ zip ≫ floor_div ≫ kept ▷ const ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map"
+        ),
+        "{plan}"
+    );
+    check_sink(
+        &format!("{setup}out = test_sink()\nout << {expr}"),
+        expected,
+    );
+}
+
+#[test]
+fn strength_uses_a_live_filtered_shared_collection() {
+    use crate::it::serving::ProgramRunner;
+    use cambra::ccl::context::{CompileResultExt, compile_program};
+    use cambra::ccl::load::LoadedProgram;
+    use cambra::ccl::symbolic::symbolic;
+
+    let mut ctx = GlobalContext::default();
+    let source = TestDataSource::new(
+        "source1",
+        Type::Base(BaseType::Int),
+        Extent::Base(BaseType::Int),
+    );
+    ctx.register_source(source.clone());
+    let loaded = LoadedProgram::test(indoc! {"
+        xs = source1()
+        kept = [x for x in xs if x > 3]
+        recs = [(a=3, b=100), (a=6, b=200)]
+        sum([sum([x + r.a // 3 for x in kept]) for r in recs])
+    "});
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
+    let plan = symbolic(&compiled.ast);
+    assert!(
+        plan.contains("floor_div ≫ kept ▷ const ▷ strength_over"),
+        "{plan}"
+    );
+    let mut runner = ProgramRunner::new(compiled);
+    runner.run();
+
+    for (index, value) in [2, 8, 12].into_iter().enumerate() {
+        let key = Value::uint_from_row(index);
+        {
+            let mut source = source.write().unwrap();
+            source.add_data(&[(key.clone(), Value::int(value))]);
+            source.set_yield_predicate(Predicate::at_or_below(key));
+        }
+        runner.run();
+    }
+    source.write().unwrap().set_yield_predicate(Predicate::True);
+    assert_eq!(runner.run(), Tile::Scalar(ColumnValue::ints(vec![46])));
 }
 
 /// Both sides project an amount from their group elements before pairing the sums.
