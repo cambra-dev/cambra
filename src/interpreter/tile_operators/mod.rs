@@ -1667,7 +1667,15 @@ fn names_whole_keys(guard: &TileGuard) -> bool {
 
 /// Keeps the still-held output of either a whole snapshot or one consume's contribution.
 pub(crate) fn for_delivery(held: TileGuard, obsolete: &TileGuard, tiling: &Tiling) -> TileGuard {
+    // A partial publication can lose its own field while its siblings remain live.
+    // Whole-key notifications still carry the row for every remaining field.
     let left = match names_collection_keys(obsolete) {
+        true if !obsolete.is_empty()
+            && Projection::of(&held).is_ok_and(|part| part.names_part_of_values())
+            && Projection::of(obsolete).is_ok() =>
+        {
+            guard_minus(&held, obsolete)
+        }
         true => match keys_released_whole(obsolete) {
             Some(released) if !held.is_empty() => guard_minus(&held, &released),
             _ => held,

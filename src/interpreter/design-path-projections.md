@@ -115,8 +115,9 @@ those keys (`Projection::Within`), and the difference is the projections' differ
 difference is spelled over the shape the two guards name (`tiling::skeleton`). `minus_disjoint_arms`
 takes the difference only where the release reads as no projection, and it panics where such an arm
 names part of what is left. The dispatcher reserves the part of completion that a projection spells
-(`spelled_part`). It then removes keys readers released whole (`keys_released_whole`,
-`for_delivery`). A key some of whose cells a reader released stays held. A push can name
+(`spelled_part`). For a partial publication, `for_delivery` subtracts the released fields
+when the release has a projection. For a whole-key publication or a release without a projection,
+it removes only keys released whole (`keys_released_whole`). A push can name
 keys, and the fields of a record under rows where some fields are
 final and others still grow. `SelectField` restates
 every level above the record: a selector pulled at a path leaves the inner loop's drive holding the
