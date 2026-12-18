@@ -345,7 +345,12 @@ struct OutputProgress {
 struct Publication {
     announced: Option<TileGuard>,
     in_flight: usize,
-    sealed: bool,
+}
+
+impl Publication {
+    fn drained(&self) -> bool {
+        self.in_flight == 0 && self.announced.as_ref().is_some_and(TileGuard::is_universal)
+    }
 }
 
 impl OutputProgress {
@@ -356,39 +361,26 @@ impl OutputProgress {
             "a notification lands exactly one prior reservation"
         );
         publication.in_flight -= 1;
-        if publication.sealed && publication.in_flight == 0 {
-            self.close_if_ready(dispatcher, false);
-        }
-    }
-
-    fn seal_all(&mut self, dispatcher: &Dispatcher) {
-        for port in &mut self.ports {
-            assert_eq!(
-                port.in_flight, 0,
-                "pipeline finish follows every reserved notification"
-            );
-            port.sealed = true;
-        }
-        self.close_if_ready(dispatcher, true);
-    }
-
-    /// A pull-only reader waits for finish. A subscribed reader waits for the
-    /// last landing on every output it reads, including outputs that stayed silent.
-    fn close_if_ready(&mut self, dispatcher: &Dispatcher, finishing: bool) {
-        self.readers.retain(|(reader, ports)| {
-            let ready = if ports.is_empty() {
-                finishing
-            } else {
-                ports.iter().all(|&id| {
-                    let port = &self.ports[id];
-                    port.sealed && port.in_flight == 0
-                })
-            };
-            if ready {
+        if publication.drained() {
+            self.readers.retain(|(reader, ports)| {
+                if ports.is_empty() || !ports.iter().all(|&id| self.ports[id].drained()) {
+                    return true;
+                }
                 dispatcher.count_toward_close(*reader);
-            }
-            !ready
-        });
+                false
+            });
+        }
+    }
+
+    /// Finish closes the remaining feeds, including silent outputs and pull-only readers.
+    fn finish(&mut self, dispatcher: &Dispatcher) {
+        assert!(
+            self.ports.iter().all(|port| port.in_flight == 0),
+            "pipeline finish follows every reserved notification"
+        );
+        for (reader, _) in self.readers.drain(..) {
+            dispatcher.count_toward_close(reader);
+        }
     }
 }
 
@@ -1420,7 +1412,7 @@ impl Dispatcher {
         self.record(Event::Finish(PipelineId(p)));
         self.land_in(p, &pending);
         phase.0.store(Phase::Finished as u8, Ordering::Release);
-        self.states[p].progress().seal_all(self);
+        self.states[p].progress().finish(self);
         self.unfinished.fetch_sub(1, Ordering::AcqRel);
         self.advance();
     }
@@ -1636,88 +1628,84 @@ impl Pushes<'_> {
         self.dispatcher.morsel_rows
     }
 
-    /// Push what `breaker` has completed and the pipeline has not pushed before, its final guard
-    /// less the region pushed, for the pipelines that read it: the morsels in the order
-    /// the breaker produces them. A push of nothing new pushes nothing, and so does a
-    /// breaker no pipeline reads. The difference and the region's growth are one step under the
-    /// region's lock, so two pushes of one pipeline from two threads push disjoint regions, and a
-    /// finish pushes only what no consume pushed.
+    /// Reserves the newly completed region a projection can name. The publication lock
+    /// makes concurrent reservations disjoint. After reservation the dispatcher filters
+    /// released rows and delivers the remaining morsels in producer order.
     ///
     /// # Panics
     ///
-    /// Where the guard algebra has no exact difference of the two ([`guard_minus`]); in a debug
-    /// build, when the morsels do not partition what is pushed ([`partition_gap`]).
+    /// Panics if [`guard_minus`] cannot express the exact difference. Debug builds also
+    /// check that the morsels partition the region for delivery ([`partition_gap`]).
     pub fn push_final<B: BreakingProducer + ?Sized>(&mut self, breaker: &B) {
         if !self.has_readers() || breaker.base().downstream.is_none() {
             return;
         }
-        // A push names a projection of the breaker's keys, so it pushes the part of the final
-        // guard a projection spells. The rest, such as a record whose collection field is
-        // complete through some rows, is pushed once a projection spells what it has grown to, at
-        // the latest once it is whole, which a finish checks.
-        let (complete, terminal) = breaker.publication();
+        // A collection field of a record can be complete through only some rows.
+        // A later snapshot includes any completion a projection cannot yet name.
+        // Finish checks that the entire region has a spelling.
+        let complete = breaker.complete();
         let spelled = spelled_part(&complete).unwrap_or_else(|| breaker.tiling().empty_guard());
         self.unspelled = Projection::of(&complete).is_err() && !complete.is_empty();
-        self.publish(0, &spelled, |guard, rows| breaker.morsels(guard, rows));
-        if terminal && !self.unspelled && !spelled.is_universal() {
-            self.close_released(0, breaker.tiling());
-        }
+        self.publish(
+            0,
+            &spelled,
+            Some(&breaker.obsolete_guard()),
+            |guard, rows| breaker.morsels(guard, rows),
+        );
     }
 
-    /// The terminal observation has already reserved every still-held key.
-    /// A delayed observation from another worker may include keys since
-    /// released. Account for them without notifying or losing older claims.
-    fn close_released(&self, port: usize, tiling: &Tiling) {
-        let mut progress = self.dispatcher.states[self.pipeline].progress();
-        let publication = &mut progress.ports[port];
-        if !publication.sealed {
-            publication.announced = Some(tiling.universal_guard());
-            publication.sealed = true;
-            progress.close_if_ready(self.dispatcher, false);
-        }
-    }
-
-    /// Reserve exactly the newly visible region. A terminal reservation
-    /// closes its feed only after all older reservations have also landed.
+    /// Publishes the part of a completed region that no worker has announced yet.
+    /// The region may include earlier announcements or just this worker's contribution.
     pub fn publish(
         &mut self,
         port: usize,
-        complete: &TileGuard,
+        offered: &TileGuard,
+        obsolete: Option<&TileGuard>,
         cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
     ) {
-        if !self.has_readers() {
+        if offered.is_empty() || !self.has_readers() {
             return;
         }
         let output = self.dispatcher.infos[self.pipeline]
             .outputs
             .get(port)
             .expect("a planned output pushes to a consumer");
-        debug_assert!(
-            complete.check_from(&output.tiling),
-            "completion uses its output's coordinates"
-        );
         let mut progress = self.dispatcher.states[self.pipeline].progress();
         let publication = &mut progress.ports[port];
+        debug_assert!(
+            offered.check_from(&output.tiling),
+            "completion uses its output's coordinates"
+        );
         let region = match &publication.announced {
-            Some(before) => guard_minus(complete, before),
-            None => complete.clone(),
+            Some(before) => guard_minus(offered, before),
+            None => offered.clone(),
         };
         if region.is_empty() {
             return;
         }
         assert!(
-            !publication.sealed,
+            self.dispatcher.states[self.pipeline].phase.load() != Phase::Finished,
             "a completed output reserves no new region"
         );
-        let announced = publication
-            .announced
-            .take()
-            .map_or_else(|| region.clone(), |before| before.union(&region));
-        publication.sealed = announced.is_universal();
-        publication.announced = Some(announced);
+        publication.announced = Some(match &publication.announced {
+            Some(before) if !offered.is_universal() => before.union(&region),
+            _ => offered.clone(),
+        });
         publication.in_flight += 1;
         drop(progress);
-        let morsels = cut(&region, self.dispatcher.morsel_rows);
+        // Release changes which morsels a reader needs. The reservation still
+        // covers the full region and can close a feed without delivering a row.
+        let region = match obsolete {
+            Some(obsolete) => {
+                crate::interpreter::tile_operators::for_delivery(region, obsolete, &output.tiling)
+            }
+            None => region,
+        };
+        let morsels = if region.is_empty() {
+            Vec::new()
+        } else {
+            cut(&region, self.dispatcher.morsel_rows)
+        };
         debug_assert!(
             partition_gap(&region, &morsels).is_none(),
             "the morsels of a pushed guard partition it: {}",
@@ -1735,7 +1723,7 @@ impl Pushes<'_> {
             return;
         }
         let mut fresh = false;
-        self.publish(0, guard, |delta, rows| {
+        self.publish(0, guard, None, |delta, rows| {
             fresh = delta == guard;
             cut(delta, rows)
         });
@@ -2517,7 +2505,9 @@ mod tests {
             }],
         );
         let mut pushes = dispatcher.pushes(PipelineId(1));
-        pushes.publish(0, &indices_between(0, 0), |guard, _| vec![guard.clone()]);
+        pushes.publish(0, &indices_between(0, 0), None, |guard, _| {
+            vec![guard.clone()]
+        });
 
         dispatcher.finish(pushes);
         assert!(dispatcher.only_arrivals_remain(reader));

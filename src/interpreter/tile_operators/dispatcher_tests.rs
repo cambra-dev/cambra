@@ -177,6 +177,7 @@ impl BreakingProducer for Scripted {
             pushes.publish(
                 port + usize::from(self.base().downstream.is_some()),
                 &output.tiling.universal_guard(),
+                None,
                 |g, _| vec![g.clone()],
             );
         }

@@ -161,7 +161,7 @@ impl TransactionReplies {
         tiling: &Tiling,
     ) {
         let complete = TileGuard::Function(FunctionGuard::Domain(self.progress.visible()));
-        pushes.publish(port, &complete, |region, rows| {
+        pushes.publish(port, &complete, None, |region, rows| {
             let requested = region.touched_keys();
             if requested
                 .as_uint_range()

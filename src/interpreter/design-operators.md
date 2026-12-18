@@ -1203,7 +1203,7 @@ consumes one input per pipeline it is the breaker of: `inputs` answers how many,
 transaction store, which consumes one per writer. `consume_impl`, `input_tiling` and
 `input_released` name the input (`InputId`). A breaker that other pipelines read is also a producer,
 which answers pulls from that state: `BreakingProducer`, a subtrait of `TileProducer` and `Breaker`,
-adds `complete`, `final_guard`, `morsels`, `pushes_while_consuming` and `entry_placement`,
+adds `complete`, `morsels`, `pushes_while_consuming` and `entry_placement`,
 the placement of the entry at an input, which a planner sets to that input's pipeline. Its
 `as_producer` answers itself, and the driver's push after each consume and `Breaker`'s default
 `finish` push through that producer. A sink's breaker is no producer, so its `as_producer` answers
@@ -1225,18 +1225,17 @@ single ordered answer. A live `main` sends tiles as they arrive and sends a fina
 only when none of those deliveries was terminal. The planner assigns each breaker it drives a pipeline. Its reads
 answer held state, including an empty answer before its first consume. Operators kept inside
 another pipeline read their inputs within that pipeline's execution.
-`final_guard` is provided over `complete()`: it is `complete()` less the guard released
-to the breaker, and the driver pushes the part of it no earlier push named, after each consume and
-at its `finish`. When a pipeline may finish is the dispatcher's to check ([The
-dispatcher](design-dispatcher.md#the-dispatcher)). A release removes rows from the state and leaves the statement of the
-tile as it was, so the difference is taken in the guard algebra. `guard_minus`
+
+After a consume and at finish, the dispatcher reserves the part of the completion guard that
+earlier pushes have yet to name. A release removes rows from the state and preserves the
+statement of the tile. The dispatcher subtracts releases from the new region before delivery
+([Reading each row once](design-dispatcher.md#reading-each-row-once)). `guard_minus`
 (`tile_operators/mod.rs`) spells it for guards of a collection's outermost keys, of a scalar and of
 an aggregation, none of them qualified by an enclosing path, and for a record of such guards field
 by field. Two guards of a collection's keys at any levels differ as their projections do: a release
-up to the path `(𝑘, 𝑗)` leaves of a held row 𝑘 its paths past 𝑗, which `TileGuard::closed_over`
-drops where the row's level is a finite range of positions with none past 𝑗; `final_guard` closes
-the difference over the producer's tiling. A state of another shape has no spelling, and a push
-after the first panics naming the gap instead of answering a smaller or larger region.
+up to the path `(𝑘, 𝑗)` leaves the paths past 𝑗 in row 𝑘. Even when 𝑗 is the last position,
+`for_delivery` preserves this suffix to signal the end of the row. A difference with no exact
+spelling panics.
 
 ### Memo
 
@@ -1244,8 +1243,9 @@ A memo answers every pull from its cache. `consume_impl` reads its input at the 
 inserts each new keyed value once, and releases the region the answer states complete. An open
 parent can gain new children. Debug builds check that each completed key receives a payload only
 once, even across deliveries. A close can extend the completion statement without adding a value. A
-consume entirely within an already released region reads nothing. The dispatcher publishes the
-cached region after each consume. There is no notification gate or deferred wakeup queue.
+consume entirely within an already released region reads nothing. After releasing its input,
+each worker contributes the region it added to the cache. A peer can finish first, so either
+contribution may arrive first. There is no notification gate or deferred wakeup queue.
 
 ### Aggregate
 
@@ -1276,8 +1276,9 @@ under its key (`Stated::settled`). The input releases a complete group whole and
 beneath its key, so a group that arrives later in a region already consumed is still the input's to
 answer. Present enclosing keys whose children are empty are retained alongside the accumulators:
 no accumulator path names such a key, but a later fold still needs its empty group and completeness.
-Each dispatched consume records which group keys and enclosing rows became final in that fold.
-After releasing its input, it queues the newly final region for its readers. An input that closes
+Each worker takes a snapshot of all final groups and enclosing rows under the fold lock. It
+offers that snapshot after releasing its input. A later fold can publish both workers' results
+while the first worker still holds its input. An input that closes
 a group can publish its result even when it adds no element. The pipeline's finish covers the
 remaining output once the input closes. Releasing output drops the accumulators it covers and
 forwards the release to the input.
@@ -1358,9 +1359,8 @@ it is terminal, and it pushes the ticks each consume decides (`pushes_while_cons
 `true`). Store publications reach each subscribed reader through its fan-out.
 A transaction driver reads each cell at its snapshot with `store_value_at`. A reply tap publishes
 the transaction's reply at the original source position. An induction loop's `StoreDenseRead`
-answers every decided position its reader has not released. A store's
-`final_guard` names the store's publishable output. A release of a store with no rows above it names the positions a reader
-reads no more and removes nothing from the store tile; a nested store's offer cuts the rows its
+answers every decided position its reader has not released. A flat store keeps the
+positions its reader releases in its tile. A nested store's offer cuts the rows its
 readers released ([Induction pipelines](design-dispatcher.md#induction-pipelines)). A consuming store answers a pull from its
 snapshot. Its first consume opens it, and a pull before that answers the unopened store, which
 states nothing final. The store advances when its pipeline consumes a morsel. A transaction
