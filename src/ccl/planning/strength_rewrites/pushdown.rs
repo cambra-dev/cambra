@@ -4,6 +4,7 @@ use crate::ccl::ccl_utils::{apply_primitive, is_builtin};
 use crate::ccl::generalize::{body as quantified_body, free_params, regeneralized};
 use crate::ccl::lambda_elim::{strength_over, typed_tuple};
 use crate::ccl::provenance;
+use crate::ccl::simplify::simplify_map_domain_lookup;
 use crate::ccl::subst::is_dependent;
 use crate::ccl::{
     BinOpKind, Builtin, Duplicate, Expr, ProjKey, RecordEntry, Type, TypedExprNode as Node,
@@ -463,8 +464,19 @@ fn pair_collection_values(strength: &Expr, map: &Expr) -> Option<(Expr, Expr)> {
             && lookup.ty == collection.ty)
             .then_some((None, tail))
     })?;
-    let source_ty = yielding(&source.ty, collection.ty.clone())?;
-    let source = apply_primitive(collection.as_ref().duplicate(), Builtin::Const, source_ty);
+    let map_lookup = apply_primitive(
+        collection.as_ref().duplicate(),
+        Builtin::Map,
+        Type::fun(keys.ty.clone(), collection.ty.clone()),
+    );
+    let collection_ty = collection.ty.clone();
+    let mut values = compose(
+        [keys.as_ref().duplicate(), map_lookup],
+        collection_ty.clone(),
+    );
+    simplify_map_domain_lookup(&mut values).then_some(())?;
+    let source_ty = yielding(&source.ty, collection_ty)?;
+    let source = apply_primitive(values, Builtin::Const, source_ty);
     let strength = strength_over(source, strength.ty.fun_kind()?);
     let mut map_ty = map.ty.clone();
     crate::ccl::planning::set_domain_ty(&mut map_ty, &strength.ty.codomain()?);
