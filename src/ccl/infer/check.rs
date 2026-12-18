@@ -497,6 +497,10 @@ impl Typing for CheckCtx {
         false
     }
 
+    fn term_mint(&self) -> crate::ccl::infer::solver::smt::Mint {
+        crate::ccl::infer::solver::smt::Mint::Throwaway
+    }
+
     fn solver(&mut self) -> &mut Solver {
         &mut self.solver
     }
@@ -1368,7 +1372,13 @@ fn check_node_rule(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedI
         // it builds — a Σ-headed chain is a Σ, a predicate over a witness-domained
         // collection is a collection over that witness — so neither side names an index its
         // own type does not bind.
-        ctx.require_sub(&ty, &expr.ty, &|| format!("type of {}", symbolic(expr)))?;
+        // A node is the value it computes, so a recorded refinement is checked of its term
+        // (`src/ccl/design/type-inference.md`, "A check reads a term as its value").
+        let recorded = expr.ty.clone();
+        let derived = super::emit::as_term(ctx, expr, &ty, &recorded);
+        ctx.require_sub(&derived, &expr.ty, &|| {
+            format!("type of {}", symbolic(expr))
+        })?;
         // A generic derivation meets the type the node states as an instance of it, and the
         // node is that instance to what reads it (`src/ccl/design/type-parameters.md`, "Generalized
         // types").

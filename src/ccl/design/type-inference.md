@@ -1060,6 +1060,10 @@ They do not justify a transformation by erasing its predicates first. A pass tha
 refined type must leave the node reconstructable under the checking rules; see
 [Refinements on the lattice](#refinements-on-the-lattice).
 
+A node is reconciled as the value it computes
+([A check reads a term as its value](#a-check-reads-a-term-as-its-value)): where the recorded type
+holds a refinement, the reconstructed type is refined by the node's term.
+
 Post-planning checks use structural predicate equality. Semantic entailment at that stage requires
 an SMT encoding for point-free expressions.
 
@@ -2315,8 +2319,10 @@ names the binder carries the same fact. For `__anf = t.a`, a type naming `__anf`
 assumption `__anf == t.a`, though a projection's result type carries no refinement of its own.
 The definition is stated in its predicate normal form
 ([Predicates are compared by normal form](#predicates-are-compared-by-normal-form)), so a check
-after lambda elimination reads `(x, 1) ▷ add` as `x + 1`. Only a definition built from the
-encoder's term forms is stated.
+after lambda elimination reads `(x, 1) ▷ add` as `x + 1`. A definition built from the encoder's
+term forms is stated whole, and a record or tuple component by component
+([A check reads a term as its value](#a-check-reads-a-term-as-its-value)). No other definition is
+stated.
 
 Lookups are demand-driven. For `x = 2`, the predicate `t + x == t + 2` needs the assumption
 `x == 2`. For `y = x + 1`, translating `y`'s refinement can trigger the lookup of `x`.
@@ -2328,8 +2334,8 @@ this prevents an unrelated contradictory binder from proving an otherwise unsupp
 | --- | --- |
 | Emission through `constrain_subtype_in` | `InferCtx` supplies lexical and recorded opaque binder types. `value_type` resolves their positive contributions with opposite-side compaction disabled, so a use's demand cannot prove itself. |
 | Post-inference checks | `CheckCtx` supplies lexical and opaque binder types from the tree through `constrain_subtype_in` and `constrain_subtype_under_in`. Recorded `Var` types are trusted; a missing scope entry contributes no assumption rather than a name-resolution error. |
-| Inlining's discharge check | `BinderScope` supplies the `let` and lambda binders enclosing the call, the opaque binders met so far, and the facts of the `match` arms enclosing the call ([Arm facts](#arm-facts)). A loop target or pattern binder contributes no type. An argument that is a path is assumed equal to the parameter's value (`smt::equal_to`), which links the arm facts about the path to the query. |
-| Coalescing | `ResolvingScope` supplies the binders the walk has entered, resolved, and the facts of the `match` arms enclosing the position. A specialization decides both of its pin edges under it. |
+| Inlining's discharge check | `BinderScope` supplies the `let` and lambda binders, the loop targets and the `match` payload binders enclosing the call, the opaque binders met so far, and the facts of the `match` arms enclosing the call ([Arm facts](#arm-facts)). The argument is read as its term ([A check reads a term as its value](#a-check-reads-a-term-as-its-value)), which links the arm facts about the paths it reads to the query. |
+| Coalescing | `ResolvingScope` supplies the binders the walk has entered, resolved, a loop's target and a `match` arm's payload binder included, and the facts of the `match` arms enclosing the position. A specialization decides both of its pin edges under it. |
 | `NoScope` | Supplies no binder types. Used by probes without a program scope. The query can prove less than one with lexical assumptions. |
 | `SkipSmtScope` | Suppresses the query. `constrain_subtype` uses this structural-only policy. |
 
@@ -2432,6 +2438,67 @@ The following construction sites preserve this requirement:
 - Join planning stamps `PermuteDomain` with the actual input morphism's type, including domain
   refinements. Stamping the builtin with an unrefined type while its application retains the
   refined input would leave the two nodes unreconcilable.
+
+#### A check reads a term as its value
+
+A check of an expression `𝑒` of type `𝑇` against a type that holds a refinement is a check of
+`{𝑇 | __elem == 𝑒}` (`smt::equal_to_term`). What the scope states of the paths `𝑒` reads then
+holds of the checked value. For `v : {{a: Int, b: Int} | __elem.a > 0 and __elem.b > 0}`, the
+type of `v.a` is `Int`, and `v.a` checked against `{Int | __elem > 0}` is proven: the term names
+the field of `v` that the value is, and `v`'s refinement states that field positive.
+
+These checks read their term:
+
+| Check | Site |
+| --- | --- |
+| An annotation and an annotated `let`, an output annotation included | `emit_node_inner`, `emit_let_bound` |
+| A call's argument against the function's domain | `emit_apply` |
+| The post-inference check's reconciliation of a derived type with the recorded one | `check_node_rule` |
+| Inlining's check of an argument against its parameter | `refinement_discharged_by` |
+
+The first three are the shared rules, so a check after inference derives what inference derived
+([The post-inference check](#the-post-inference-check-shared-rules)).
+
+`equal_to_term` reads an expression by its form:
+
+- **A term.** A term (`smt::type_may_state`) is refined by `__elem == 𝑒`, where its type is one a query
+  states something of: a scalar, a product, a nominal type or a closed variant.
+- **A record or tuple built in place.** Each component is refined by its own term, where the
+  demand is a product of the same shape. `(a: v.a, b: 7)` is read as
+  `{a: {Int | __elem == v.a}, b: {Int | __elem == 7}}`. A call's argument list is read as the
+  tuple of its arguments, against the telescope of the function's parameters.
+- **A conditional.** A guard-only `Case` is refined by the disjunction over its branches of the
+  branch's guard, the negation of each guard before it, and `__elem == body`
+  (`smt::conditional_refinement`). A `match` over a nominal value states the same of its arms
+  ([Arm facts](#arm-facts)).
+- **Any other expression** is read in its predicate normal form
+  ([Predicates are compared by normal form](#predicates-are-compared-by-normal-form)) and then by
+  the form that has. A block is its last expression with its transparent bindings discharged.
+
+The reading adds nothing where the demand holds no refinement, where the expression has none of
+these forms (a call of a function is no term), and where the demand leaves the position to an
+inference variable, which would take the term as a bound.
+
+A transparent `let` binder defined as a record or tuple is looked up at its type with each
+component refined the same way (`smt::defined_as`), so `c = (cost: n)` states `c.cost == n`
+([The scope a query runs in](#the-scope-a-query-runs-in)).
+
+A field read has a variable for its type until coalescing resolves the record it reads. A product
+with such a component is compared with the demand at the demand's base there
+(`constrain::read_at_demand`): the edge between the bases has bounded the variable by that base,
+and the query needs a sort to order the component by.
+
+A typing run keeps the refined type where its base is a variable
+([A variable base takes a guarded bound](#a-variable-base-takes-a-guarded-bound)), so emission
+mints the predicate's nodes as machinery of the checked expression (`Mint::Recorded`), the nodes
+a reduction built included. A check that only queries builds throwaways (`Mint::Throwaway`): the
+post-inference check and inlining. The shared rules take the choice from their context
+(`Typing::term_mint`).
+
+A failed check reports the type inference gave the expression. `as_inferred` takes the
+refinements the reading added off the type the error names, which may be a component of the
+checked type. Where the inferred type is a variable, as a block's is, the error names the read
+type, whose components show their terms.
 
 #### Feed places as invariant histories
 

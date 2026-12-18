@@ -1033,6 +1033,10 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
     /// lists already met their calls.
     fn reads_argument_lists(&self) -> bool;
 
+    /// How a term read for a check mints its nodes ([`as_term`](super::emit::as_term)):
+    /// emission keeps the read type in a variable's bounds, and a check only queries it.
+    fn term_mint(&self) -> crate::ccl::infer::solver::smt::Mint;
+
     /// Type an application `function(argument)`.
     ///
     /// The result is the function's codomain with its Pi binder *discharged* to

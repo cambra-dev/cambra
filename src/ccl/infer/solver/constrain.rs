@@ -3946,9 +3946,10 @@ fn constrain_refined(
             Err(mismatch(solver, lhs, rhs, sl, sr))
         }
     } else {
+        let read_at = read_at_demand(lbase, rbase);
         let answer = super::smt::smt_sub_guarded(
             solver,
-            lbase,
+            &read_at,
             &lrefs_in_ambient,
             guard,
             &rrefs_in_ambient,
@@ -3959,6 +3960,57 @@ fn constrain_refined(
         } else {
             Err(mismatch(solver, lhs, rhs, sl, sr))
         }
+    }
+}
+
+/// `lbase` as a query against `rbase` reads it: each position inside a product that `lbase`
+/// leaves to a variable is read at `rbase`'s base there, with the refinements `lbase` states of
+/// it. The edge the query decides also constrains `lbase <: rbase`, so a value of the variable
+/// is a value of that base, and reading it there gives its scalars an SMT sort. A record a
+/// program builds from field reads has such positions: each read's type is a variable until
+/// coalescing (`src/ccl/design/type-inference.md`, "A check reads a term as its value").
+fn read_at_demand(lbase: &Type, rbase: &Type) -> Type {
+    let refinements = || {
+        lbase
+            .refinements()
+            .iter()
+            .cloned()
+            .collect::<RefinementSet>()
+    };
+    match (lbase.peel_refinements(), rbase.peel_refinements()) {
+        (Type::Infer(_), demanded)
+            if !matches!(demanded, Type::Infer(_) | Type::Hole | Type::BoundedHole(_)) =>
+        {
+            Type::refined(demanded.clone(), refinements())
+        }
+        (Type::Record(fields), Type::Record(demanded)) => Type::refined(
+            Type::Record(
+                fields
+                    .iter()
+                    .map(|(label, field)| {
+                        let field = match demanded.iter().find(|(l, _)| l == label) {
+                            Some((_, at)) => read_at_demand(field, at),
+                            None => field.clone(),
+                        };
+                        (label.clone(), field)
+                    })
+                    .collect(),
+            ),
+            refinements(),
+        ),
+        (Type::Tuple(parts), Type::Tuple(demanded)) if parts.len() == demanded.len() => {
+            Type::refined(
+                Type::Tuple(
+                    parts
+                        .iter()
+                        .zip(demanded)
+                        .map(|(part, at)| read_at_demand(part, at))
+                        .collect(),
+                ),
+                refinements(),
+            )
+        }
+        _ => lbase.clone(),
     }
 }
 
