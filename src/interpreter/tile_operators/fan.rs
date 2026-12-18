@@ -379,12 +379,21 @@ impl ZipState {
         }
     }
 
-    fn remember_dropped(&mut self, arm: usize, dropped: TileGuard) {
-        self.held[arm].retain(|path| !dropped.covers_path(path));
-        // A pair an arm no longer holds is no matched pair: a one-field read of it consults every
-        // arm again ([`ZipProducer::matched_field`]). Every key the drop touches leaves, which
-        // can only send a read to every arm.
-        self.emitted = self.emitted.minus(&dropped.touched_keys());
+    fn remember_dropped(&mut self, arm: usize, dropped: &TileGuard, released: Option<&TileGuard>) {
+        // An arm can mark a scalar deleted after this zip released its field.
+        // Keep that match so the other fields can still deliver values for the row.
+        let emitted = &self.emitted;
+        self.held[arm].retain(|path| {
+            !dropped.covers_path(path)
+                || (released.is_some_and(|guard| guard.covers_path(path))
+                    && path.first().is_some_and(|row| emitted.contains(row)))
+        });
+        let keys = dropped.touched_keys();
+        let unmatched = match released {
+            Some(guard) => keys.minus(&guard.whole_keys()),
+            None => keys,
+        };
+        self.emitted = self.emitted.minus(&unmatched);
     }
 }
 
@@ -530,10 +539,11 @@ impl ZipProducer {
         );
         let mut answer = input.get(TileGuard::flatten_or(vec![part]));
         if let Some(dropped) = compact_answer(&mut answer, || input.withheld_guard()) {
+            let released = self.released_scalar_field(arm);
             self.state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .remember_dropped(arm, dropped);
+                .remember_dropped(arm, &dropped, released.as_ref());
         }
         answer.unfollow_values_at(self.level);
         let Tile::DataFunction { domain, .. } = &answer else {
@@ -551,6 +561,19 @@ impl ZipProducer {
         fields.insert(name.clone(), field);
         answer
     }
+    /// The rows a scalar arm gave back when this zip released its field.
+    fn released_scalar_field(&self, arm: usize) -> Option<TileGuard> {
+        let input = &self.inputs[arm];
+        (!input.tiling().values_at(self.level).holds_a_level()).then(|| {
+            TileGuard::flatten_or(vec![crate::interpreter::tiling::onto_record_field(
+                self.obsolete_guard().clone(),
+                self.level.index(),
+                &self.names[arm],
+                input.tiling(),
+            )])
+        })
+    }
+
     /// Assemble the owned inputs. Only a missing row can consult the arm's release history.
     ///
     /// `rejected` holds, per level above the pair, the rows an arm rejected
@@ -973,22 +996,8 @@ impl TileProducer for ZipProducer {
         // sibling holding a level keeps the row open (`src/interpreter/design-operators.md`,
         // "The release contract"). Such a row stays, holding no cell of that field; only a
         // row an arm lacks without having released it is one the arms disagree on.
-        let released: Vec<Option<TileGuard>> = self
-            .names
-            .iter()
-            .zip(self.inputs.iter())
-            .map(|(name, input)| {
-                // In canonical form, where a release of every cell under a key names the
-                // key, which is what a path is read against.
-                (!input.tiling().values_at(self.level).holds_a_level()).then(|| {
-                    TileGuard::flatten_or(vec![crate::interpreter::tiling::onto_record_field(
-                        self.obsolete_guard().clone(),
-                        self.level.index(),
-                        name,
-                        input.tiling(),
-                    )])
-                })
-            })
+        let released: Vec<_> = (0..self.inputs.len())
+            .map(|arm| self.released_scalar_field(arm))
             .collect();
         let rows_level = self.level.enclosing().expect("a pair stands beneath a row");
         let held: Vec<_> = tiles.iter().map(|t| t.paths_at(rows_level)).collect();
@@ -1026,8 +1035,8 @@ impl TileProducer for ZipProducer {
         let finish = |mut state: std::sync::MutexGuard<'_, ZipState>,
                       emitted: Option<&Predicate>| {
             for (arm, guard) in dropped.into_iter().enumerate() {
-                if let Some(guard) = guard {
-                    state.remember_dropped(arm, guard);
+                if let Some(dropped) = guard {
+                    state.remember_dropped(arm, &dropped, released[arm].as_ref());
                 }
             }
             if let Some(keys) = emitted {
@@ -1750,14 +1759,21 @@ mod tests {
     use crate::interpreter::{BaseType, ColumnValue, Extent, Value, validate_tile};
     use bit_set::BitSet;
 
-    /// A row an arm deletes leaves the matched pairs, so a later one-field read of it consults
-    /// every arm rather than the one whose field it reads.
+    /// Rejecting a row forgets its match. Releasing a matched field keeps the match
+    /// so the other fields can still deliver values for that row.
     #[test]
-    fn a_row_an_arm_drops_is_no_matched_pair() {
+    fn a_released_field_preserves_an_emitted_match() {
         let row = |k| Predicate::point(Value::UInt(k));
         let mut state = ZipState::new(2);
         state.emitted = row(7).union(&row(8));
-        state.remember_dropped(0, TileGuard::Function(FunctionGuard::Domain(row(7))));
+        let keys = |k| TileGuard::Function(FunctionGuard::Domain(row(k)));
+        state.held[0].extend([7, 8, 9].map(|key| vec![Value::UInt(key)]));
+        state.remember_dropped(0, &keys(8), Some(&keys(8)));
+        state.remember_dropped(0, &keys(7), Some(&keys(8)));
+        state.remember_dropped(0, &keys(9), Some(&keys(9)));
+        assert!(state.held[0].contains(&vec![Value::UInt(8)]));
+        assert!(!state.held[0].contains(&vec![Value::UInt(7)]));
+        assert!(!state.held[0].contains(&vec![Value::UInt(9)]));
         assert!(!state.emitted.contains_path(&[Value::UInt(7)]));
         assert!(state.emitted.contains_path(&[Value::UInt(8)]));
     }

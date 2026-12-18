@@ -243,19 +243,32 @@ fn product() -> Built {
 }
 
 #[test]
-fn a_product_pairs_each_delivery_with_the_other_sides_keys() {
-    for arm in [0, 1] {
-        for sent in [region(), another_region(), Projection::Everything] {
-            let (operator, inputs) = product();
-            let (log, seen) = RegionLog::new();
-            let guard = operator.tiling().universal_guard();
-            let _reader = operator.subscribe(guard, Box::new(log), &mut SubscribeContext::new());
-            notify_input(&inputs[1 - arm], &Projection::Everything);
-            assert!(seen.read().unwrap().is_empty());
-            notify_input(&inputs[arm], &sent);
-            assert_eq!(*seen.read().unwrap(), [sent]);
-        }
+fn product_rows_wake_before_the_inner_side_delivers() {
+    for sent in [region(), another_region(), Projection::Everything] {
+        assert_eq!(received(&product, 0, &sent), [sent]);
     }
+}
+
+#[test]
+fn product_inner_keys_wake_only_under_delivered_rows() {
+    let (operator, inputs) = product();
+    let (log, seen) = RegionLog::new();
+    let guard = operator.tiling().universal_guard();
+    let _reader = operator.subscribe(guard, Box::new(log), &mut SubscribeContext::new());
+
+    let rows = region();
+    let inside = Projection::of_path(&[Value::UInt(2), Value::UInt(1)]);
+    let outside = Projection::of_path(&[Value::UInt(6), Value::UInt(1)]);
+    notify_input(&inputs[1], &inside);
+    assert!(seen.read().unwrap().is_empty());
+
+    notify_input(&inputs[0], &rows);
+    assert_eq!(std::mem::take(&mut *seen.write().unwrap()), [rows]);
+
+    notify_input(&inputs[1], &outside);
+    assert!(seen.read().unwrap().is_empty());
+    notify_input(&inputs[1], &inside);
+    assert_eq!(*seen.read().unwrap(), [inside]);
 }
 
 fn int() -> Extent {
