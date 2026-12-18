@@ -1,7 +1,7 @@
 use crate::ccl::RecordEntry;
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::{F_ENTRY_ACCESSES, Label};
-use crate::interpreter::commit_operator::StoreOutput;
+use crate::interpreter::commit_operator::StoreView;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
 use bit_set::BitSet;
@@ -579,8 +579,7 @@ pub struct OpConversionContext {
 ///
 /// A binding made outside it is keyed by the enclosing positions, and a reference made
 /// inside it runs over this `Transact`'s own. Lifting one to the other is pairing it with the
-/// keys beneath each enclosing position, the construction that built this `Transact`'s pairs
-/// with the binding in the enclosing parameter's place ([`lift_into_iteration`]).
+/// keys beneath each enclosing position ([`lift_into_iteration`]).
 #[derive(Clone)]
 pub(crate) struct OpenIteration {
     /// The curried source: one inner collection per enclosing position, which is the keys a
@@ -4398,7 +4397,7 @@ fn build_commit_store(
             // The driver is placed inside this store by `set_writer` below, so
             // its read of the store is a recurrence rather than a reader.
             store_fan
-                .view(StoreOutput::Decisions(writer))
+                .view(StoreView::Decisions(writer))
                 .current_recurrence_slot(),
             writer,
             source_op,
@@ -5546,21 +5545,8 @@ fn build_nested_induction_store(
         )));
     };
     let source_fan = Arc::new(FanOut::new(Arc::new(Memo::new(source_nested))));
-    // The body takes `(ᴘ, Pos)`, so each row's parameter is paired with the keys of **its
-    // own** collection ([`Product::per_row_at`]).
-    // The `Transact`'s rows stand beneath the levels left standing, and the pairing adds the
-    // level beneath them: where the program puts this loop, not what the operands' tilings
-    // happen to hold.
+    // Lifted reads still use the inner source at this level.
     let paired = CurryLevel::new(standing.len() + 1);
-    let pairs = Arc::new(Uncurry::new_at(
-        Arc::new(Product::per_row_at(
-            enclosing_fan.slot(),
-            source_fan.slot(),
-            paired,
-        )),
-        CurryLevel::new(standing.len()),
-    ));
-    let pairs_fan = Arc::new(FanOut::new(Arc::new(Memo::new(pairs))));
     // The driver takes the source **curried**, one inner collection per enclosing position,
     // because that is where per-row completeness is stated: the outer level's
     // `domain_predicate` names the rows that will gain no more items, and flattening to
@@ -5573,7 +5559,6 @@ fn build_nested_induction_store(
     ]));
 
     let mut keys_map: HashMap<Label, KeyReadInfo> = HashMap::with_capacity(keys.len());
-    let mut seed_ops: Vec<Arc<dyn TileOperator>> = Vec::new();
     let mut store_seed_ops: Vec<(Value, Arc<dyn TileOperator>)> = Vec::new();
     // A seed is a morphism of the enclosing parameter, one per enclosing position, so it is
     // converted at the enclosing body's own iteration and reads its bindings as they are.
@@ -5584,13 +5569,7 @@ fn build_nested_induction_store(
         let rk = store_key(&field);
         let value_ty = &value_tys[&field];
         let value_extent = ctx.extent_of(value_ty)?;
-        // Fanned, because a nested `Transact`'s seed has two readers: the driver snapshots
-        // the body with it at an enclosing boundary, and the store folds a carry to it at
-        // a position that writes nothing. One reader would leave the other disagreeing —
-        // which is the shape of every "write between the loops" case.
-        let seed_fan = Arc::new(FanOut::new(Arc::new(Memo::new(seed))));
-        seed_ops.push(seed_fan.slot());
-        store_seed_ops.push((rk.clone(), seed_fan.slot()));
+        store_seed_ops.push((rk.clone(), seed));
         let prior = keys_map.insert(
             field.clone(),
             KeyReadInfo {
@@ -5646,19 +5625,13 @@ fn build_nested_induction_store(
     );
     let set_body = store.body_input_setter();
     let fan = Arc::new(FanOut::new_cyclic(Arc::new(store)));
-    // The two things a nested drive adds: the enclosing parameter its body takes, and
-    // where each accumulator restarts at an enclosing position boundary. The positions it
-    // sequences are the inner half of the pair domain.
+    // The driver pairs the enclosing parameter with the selected inner position.
     let (nested, positions) =
-        InductionDriver::nested_parts(pairs_fan.slot(), standing, &pair_domain);
+        InductionDriver::nested_parts(enclosing_fan.slot(), standing, &pair_domain);
     let driver = InductionDriver::new(
-        fan.recurrence_slot(),
+        fan.view(StoreView::Decisions(0)).recurrence_slot(),
         nested_source,
         Some(nested),
-        seed_ops
-            .into_iter()
-            .map(|op| Arc::new(Memo::new(op)) as Arc<dyn TileOperator>)
-            .collect(),
         w.read_keys.iter().map(runtime_key).collect(),
         parts.read_extents,
         item_extent,
@@ -5803,18 +5776,6 @@ resolves to the other's value",
     // they attribute to the writer rather than to the enclosing binding.
     let _writer_scope = crate::ccl::provenance::converting(w.body.node_id());
     let read_keys: Vec<_> = w.read_keys.iter().map(runtime_key).collect();
-    let mut driver_seeds = HashMap::new();
-    for (key, seed) in &mut seed_ops {
-        if read_keys.contains(key) {
-            let shared = Arc::new(FanOut::new(seed.clone()));
-            *seed = shared.slot();
-            driver_seeds.insert(key.clone(), shared);
-        }
-    }
-    let driver_seeds = read_keys
-        .iter()
-        .map(|key| driver_seeds[key].slot())
-        .collect();
     let store = InductionStore::new(
         seed_ops,
         parts.write_keys,
@@ -5830,12 +5791,11 @@ resolves to the other's value",
     let driver = InductionDriver::new(
         // The driver is placed inside this store by `set_body` below, so its
         // read of the store's changelog is a recurrence rather than a reader.
-        fan.recurrence_slot(),
+        fan.view(StoreView::Decisions(0)).recurrence_slot(),
         source_op,
         // No rows above it: the body takes the position alone and the accumulator carries
         // from the store's own seed at the first one.
         None,
-        driver_seeds,
         read_keys,
         parts.read_extents,
         item_extent,
@@ -5903,7 +5863,7 @@ fn convert_store_settled_read(
         // slot replaces no reader; a read per row reads the rows its predecessor left.
         match levels_above {
             0 if info.kind == StoreReadKind::Commit => fan
-                .view(StoreOutput::Final(runtime_key.clone()))
+                .view(StoreView::Final(runtime_key.clone()))
                 .current_slot(),
             0 => fan.current_slot(),
             _ => ctx.current_slot_read_by(&fan, reader),

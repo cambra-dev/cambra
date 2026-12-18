@@ -16,7 +16,7 @@ use std::sync::{Arc, Weak};
 use super::*;
 use crate::ccl::provenance::NodeId;
 use crate::interpreter::Prefix;
-use crate::interpreter::commit_operator::{CommitEngine, StoreOutput, store_frontier};
+use crate::interpreter::commit_operator::{CommitEngine, StoreView, store_frontier};
 use crate::interpreter::operator_graph::{share, value};
 #[cfg(test)]
 use crate::interpreter::{commit_operator::MapReference, operator_conversion::store_key_name};
@@ -44,7 +44,7 @@ use crate::{
 struct FanOutReentrancy {
     /// Port zero is the store clock. Appending a view preserves the indices of
     /// existing views across a handover, even when a slot disappears.
-    views: Vec<Arc<StoreOutput>>,
+    views: Vec<Arc<StoreView>>,
     /// Cache of the most-recently-returned tile from the inner producer,
     /// used to serve re-entrant `FanOutProducer::get_impl` calls.
     ///
@@ -549,7 +549,7 @@ impl Cycle {
         shared.write().unwrap().reentrancy.as_mut().unwrap().history = history;
     }
 
-    pub(crate) fn views<R>(&self, read: impl FnOnce(&[Arc<StoreOutput>]) -> R) -> R {
+    pub(crate) fn views<R>(&self, read: impl FnOnce(&[Arc<StoreView>]) -> R) -> R {
         let shared = self.shared.upgrade().expect(DEAD_RECURRENCE);
         let state = shared.read().unwrap_or_else(PoisonError::into_inner);
         read(
@@ -697,7 +697,7 @@ impl<'a> Drop for SubscribingInnerGuard<'a> {
 /// underlying operator.  Call [`FanOut::slot`] to get additional handles;
 /// subscribing to any handle will reuse the same inner producer.
 pub struct FanOut {
-    view: Option<Arc<StoreOutput>>,
+    view: Option<Arc<StoreView>>,
     publisher: Option<Publisher>,
     // shared-state-ok: the fan-out's own input operator, shared with the slots
     // that are views of this one operator. It holds an *operator*, not values
@@ -801,7 +801,7 @@ impl FanOut {
 
     /// A view selects which publication wakes its slots. Each slot still reads
     /// the same store and contributes its own release to the shared intersection.
-    pub fn view(&self, output: StoreOutput) -> Self {
+    pub fn view(&self, output: StoreView) -> Self {
         Self {
             publisher: self.publisher.clone(),
             view: Some(Arc::new(output)),
@@ -1274,7 +1274,7 @@ impl FanHold {
 }
 
 struct FanOutSlot {
-    view: Option<Arc<StoreOutput>>,
+    view: Option<Arc<StoreView>>,
     publisher: Option<Publisher>,
     // shared-state-ok: the same operator handle as [`FanOut::input`] and the same
     // mutable state as [`FanOut::shared`] — a slot is a view of one fan-out,
