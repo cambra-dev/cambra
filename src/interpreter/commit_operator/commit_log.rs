@@ -1,19 +1,21 @@
-//! One dense transaction queue owns all variable edits. Released ticks fold into the base in commit order.
+//! One dense transaction queue owns all variable edits. Validation outlives the released edits.
 use super::*;
 use std::collections::VecDeque;
 
 #[derive(Default)]
 pub(super) struct CommitLog {
     pub(super) base_writes: BaseWrites,
-    maps: HashMap<Value, Versions>,
+    pub(super) maps: HashMap<Value, Versions>,
+    pub(super) floor: u64,
     first_tick: u64,
     pub(super) commits: VecDeque<Vec<(Value, Change)>>,
     pub(super) latest: HashMap<Value, Position>,
 }
 
 #[derive(Default)]
-struct Versions {
-    entries: HashMap<Value, u64>,
+pub(super) struct Versions {
+    current: Option<MapRoot>,
+    pub(super) last: HashMap<Value, u64>,
     replacement: u64,
 }
 
@@ -25,7 +27,6 @@ impl CommitLog {
         }
     }
 
-    /// The empty queue retains the last reclaimed tick as its frontier.
     pub(super) fn watermark(&self) -> Position {
         let t = match self.commits.len().checked_sub(1) {
             Some(last) => self.first_tick + last as u64,
@@ -41,7 +42,15 @@ impl CommitLog {
     ) -> impl DoubleEndedIterator<Item = Position> + ExactSizeIterator + '_ {
         (0..self.commits.len()).map(|i| Position::new(Value::UInt(self.first_tick + i as u64)))
     }
-    pub(super) fn append(&mut self, p: &Position, writes: Vec<(Value, Change)>) {
+    pub(super) fn current(&self, key: &Value) -> Option<&MapRoot> {
+        self.maps.get(key)?.current.as_ref()
+    }
+    pub(super) fn append(
+        &mut self,
+        p: &Position,
+        writes: Vec<(Value, Change)>,
+        base: &HashMap<Value, CellValue>,
+    ) {
         let t = p.value().as_uint();
         assert_eq!(
             t,
@@ -50,24 +59,31 @@ impl CommitLog {
         );
         for (key, change) in &writes {
             self.latest.insert(key.clone(), p.clone());
-            match change {
-                Change::Entries(edits) => {
-                    let versions = self.maps.entry(key.clone()).or_default();
-                    for input in edits.keys() {
-                        versions.entries.insert(input.clone(), t);
+            if matches!(
+                change,
+                Change::Entries(_) | Change::Replace(Value::Function(_))
+            ) {
+                let versions = self.maps.entry(key.clone()).or_default();
+                let root = versions.current.get_or_insert_with(|| match base.get(key) {
+                    Some(CellValue::Map(base)) => base.clone(),
+                    _ => MapRoot::from(Vec::new()),
+                });
+                root.apply(change);
+                if t <= self.floor {
+                    continue;
+                }
+                match change {
+                    Change::Replace(_) => {
+                        versions.last.clear();
+                        versions.replacement = t;
                     }
+                    Change::Entries(edits) => {
+                        for input in edits.keys() {
+                            versions.last.insert(input.clone(), t);
+                        }
+                    }
+                    _ => unreachable!(),
                 }
-                Change::Replace(Value::Function(_)) => {
-                    // The replacement covers every input, including absent entries.
-                    self.maps.insert(
-                        key.clone(),
-                        Versions {
-                            replacement: t,
-                            ..Versions::default()
-                        },
-                    );
-                }
-                _ => {}
             }
         }
         self.commits.push_back(writes);
@@ -101,17 +117,28 @@ impl CommitLog {
     /// Every retained write advances its version, including a removal or an
     /// assignment of the same value. A replacement also covers absent keys.
     pub(super) fn changed_since(&self, key: &Value, input: &Value, snapshot: u64) -> bool {
-        if snapshot < self.first_tick.saturating_sub(1) {
-            // No live attempt can release past its snapshot. Reject a stale
-            // external proposal if its evidence has already been reclaimed.
-            return true;
-        }
-        self.maps.get(key).is_some_and(|map| {
-            map.replacement > snapshot
-                || map.entries.get(input).is_some_and(|&tick| tick > snapshot)
-        })
+        snapshot < self.floor
+            || self.maps.get(key).is_some_and(|map| {
+                map.replacement > snapshot || map.last.get(input).is_some_and(|t| *t > snapshot)
+            })
     }
-
+    pub(super) fn retire(&mut self, floor: u64) {
+        if floor <= self.floor {
+            return;
+        }
+        self.floor = floor;
+        let all = floor >= self.first_tick + self.commits.len() as u64 - 1;
+        for map in self.maps.values_mut() {
+            if all {
+                map.last = HashMap::new()
+            } else {
+                map.last.retain(|_, t| *t > floor)
+            }
+            if map.replacement <= floor {
+                map.replacement = 0;
+            }
+        }
+    }
     #[cfg(test)]
     pub(super) fn lookup(
         &self,
@@ -120,14 +147,45 @@ impl CommitLog {
         input: &Value,
         tick: u64,
     ) -> Option<Value> {
+        assert!(
+            tick >= self.first_tick.saturating_sub(1),
+            "a live map reference reads at or after the moving base"
+        );
         Change::lookup(
             self.through(key, tick).rev().map(|(_, change)| change),
             e.base.get(key).and_then(|cell| cell.binding(input)),
             input,
         )
     }
-
-    pub(super) fn release(&mut self, through: &Position, base: &mut HashMap<Value, CellValue>) {
+    pub(super) fn batch(&mut self, through: &Position, base: &mut HashMap<Value, CellValue>) {
+        let end = through.value().as_uint();
+        if end < self.first_tick {
+            return;
+        }
+        let n = (end - self.first_tick + 1) as usize;
+        assert!(
+            n <= self.commits.len(),
+            "a released prefix consists of committed ticks"
+        );
+        if n != self.commits.len() || !self.latest.keys().all(|k| self.maps.contains_key(k)) {
+            self.release(through, base);
+            return;
+        }
+        let writes = &mut self.base_writes;
+        for (key, t) in self.latest.drain() {
+            let root = self.maps[&key]
+                .current
+                .as_ref()
+                .expect("each written map has a current root");
+            base.insert(key.clone(), CellValue::Map(root.clone()));
+            writes.ticks.insert(key, t);
+        }
+        self.commits.clear();
+        self.first_tick = end
+            .checked_add(1)
+            .expect("the next tick fits the commit clock");
+    }
+    fn release(&mut self, through: &Position, base: &mut HashMap<Value, CellValue>) {
         let writes = &mut self.base_writes;
         while self.first_tick <= through.value().as_uint() {
             let row = self
@@ -144,21 +202,13 @@ impl CommitLog {
                     self.latest.remove(&key);
                 }
                 writes.ticks.insert(key.clone(), p);
-
                 match change {
                     Change::Entries(edits) => {
                         let Some(CellValue::Map(map)) = base.get_mut(&key) else {
                             panic!("an entry edit has a map base")
                         };
-                        let versions = self
-                            .maps
-                            .get_mut(&key)
-                            .expect("a committed map edit has versions");
+
                         for (input, edit) in edits {
-                            // A later retained write can already own this entry's version.
-                            if versions.entries.get(&input) == Some(&tick) {
-                                versions.entries.remove(&input);
-                            }
                             let old = map.remove(&input);
                             if !matches!(edit, Change::Remove) {
                                 map.insert(
@@ -170,7 +220,6 @@ impl CommitLog {
                     }
                     Change::Replace(value) => {
                         let next = CellValue::transaction(value);
-
                         base.insert(key, next);
                     }
                     edit => {
@@ -183,5 +232,15 @@ impl CommitLog {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+impl CommitLog {
+    pub(super) fn validation_size(&self, key: &Value) -> (u64, usize) {
+        (
+            self.floor,
+            self.maps.get(key).map_or(0, |map| map.last.len()),
+        )
     }
 }

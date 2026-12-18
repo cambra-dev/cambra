@@ -16,8 +16,10 @@ use std::sync::{Arc, Weak};
 use super::*;
 use crate::ccl::provenance::NodeId;
 use crate::interpreter::Prefix;
-use crate::interpreter::commit_operator::StoreOutput;
+use crate::interpreter::commit_operator::{CommitEngine, StoreOutput, store_frontier};
 use crate::interpreter::operator_graph::{share, value};
+#[cfg(test)]
+use crate::interpreter::{commit_operator::MapReference, operator_conversion::store_key_name};
 use crate::{
     interpreter::{
         Consumer, Position, Projection, SubscribeContext, notifications::shared_consumer,
@@ -50,6 +52,7 @@ struct FanOutReentrancy {
     /// particular) already return cumulative tiles, so each non-reentrant
     /// pull supplants the previous cache rather than appending to it.
     cached_tile: Arc<Tile>,
+    history: Weak<RwLock<CommitEngine>>,
     /// Re-entrancy guard for the inner subscribe path.  `FanOutSlot::subscribe`
     /// of one slot can transitively trigger `subscribe` on a sibling
     /// (e.g. an induction loop's drive subscribes to its store slot while
@@ -161,9 +164,89 @@ struct Subscription {
     consumer: SharedConsumer,
     release: TileGuard,
     current_values: bool,
+    snapshot: SnapshotState,
     /// The producer owns the strong token. Compaction writes its new index through this handle.
     subscriber: Weak<std::sync::atomic::AtomicUsize>,
     history: Option<Box<ReaderHistory>>,
+}
+
+/// A pull can overlap publication before its pending tick is known.
+#[derive(Default)]
+struct SnapshotState {
+    reading: bool,
+    pending: Option<u64>,
+}
+
+/// A pull hands its pending tick back under the same lock that ends the read.
+pub struct SnapshotRead {
+    pending: std::cell::Cell<Option<u64>>,
+    shared: Arc<RwLock<FanOutShared>>,
+    slot: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl SnapshotRead {
+    /// Only a published seed and tick authorize a read. Validation can already
+    /// be ahead of this frontier while waiting for the durable commit.
+    #[cfg(test)]
+    pub(crate) fn point_map(&self, key: &Value) -> Option<(u64, MapReference)> {
+        let state = self.shared.read().unwrap();
+        let cycle = state.reentrancy.as_ref()?;
+        let tile = &cycle.cached_tile;
+        let tick = store_frontier(tile)?.value().as_uint();
+        let base = tile.store_base(&store_key_name(key)?)?;
+        if let Tile::Scalar(ColumnValue::Changes(column)) = base
+            && let [crate::interpreter::types::ChangeRow::Map(map)] = column.rows.as_slice()
+        {
+            return Some((tick, MapReference::Published(map.current.clone())));
+        }
+        None
+    }
+    #[cfg(test)]
+    pub(crate) fn retain(&self, tick: u64) {
+        self.pending(Some(tick))
+    }
+    pub(crate) fn pending(&self, tick: Option<u64>) {
+        self.pending.set(tick);
+    }
+}
+impl Drop for SnapshotRead {
+    fn drop(&mut self) {
+        let mut shared = self.shared.write().unwrap_or_else(PoisonError::into_inner);
+        let index = self.slot.load(std::sync::atomic::Ordering::Acquire);
+        let snapshot = &mut shared.slots[index].snapshot;
+        snapshot.reading = false;
+        let old = std::mem::replace(&mut snapshot.pending, self.pending.get());
+        if old != snapshot.pending || old.is_none() {
+            shared.retire_validation();
+        }
+    }
+}
+
+impl FanOutShared {
+    fn retire_validation(&self) {
+        let Some(cycle) = &self.reentrancy else {
+            return;
+        };
+        let Some(engine) = cycle.history.upgrade() else {
+            return;
+        };
+        let Some(frontier) = store_frontier(&cycle.cached_tile) else {
+            return;
+        };
+        let mut floor = frontier.value().as_uint();
+        for slot in self.slots.iter().filter(|s| s.live() && s.current_values) {
+            if slot.snapshot.reading {
+                return;
+            }
+            if let Some(tick) = slot.snapshot.pending {
+                floor = floor.min(tick)
+            }
+        }
+        // A busy store can defer pruning until the next publication.
+        if let Ok(mut e) = engine.try_write() {
+            e.retire_validation(floor)
+        }
+    }
 }
 
 impl Subscription {
@@ -463,6 +546,11 @@ pub struct Cycle {
 }
 
 impl Cycle {
+    pub(crate) fn bind_history(&self, history: Weak<RwLock<CommitEngine>>) {
+        let shared = self.shared.upgrade().expect(DEAD_RECURRENCE);
+        shared.write().unwrap().reentrancy.as_mut().unwrap().history = history;
+    }
+
     pub(crate) fn views<R>(&self, read: impl FnOnce(&[Arc<StoreOutput>]) -> R) -> R {
         let shared = self.shared.upgrade().expect(DEAD_RECURRENCE);
         let state = shared.read().unwrap_or_else(PoisonError::into_inner);
@@ -530,6 +618,7 @@ impl Cycle {
                     slot.release = slot.release.union(&prefix);
                 }
             }
+            state.retire_validation();
         }
         release_shared(&shared);
     }
@@ -681,6 +770,7 @@ impl FanOut {
             Some(FanOutReentrancy {
                 views: Vec::new(),
                 cached_tile,
+                history: Weak::new(),
                 subscribing_inner: false,
             }),
         )
@@ -1316,6 +1406,7 @@ impl TileOperator for FanOutSlot {
                 release: seed.clone(),
                 history,
                 current_values: self.current_values,
+                snapshot: SnapshotState::default(),
             });
             (seed, inherited)
         }; // the lock is released here before we might call input.subscribe
@@ -1456,6 +1547,28 @@ impl TileProducer for FanOutProducer {
             .acknowledged
             .union(&obsolete_guard)
             .closed_over(tiling);
+    }
+
+    fn snapshot_read(&self) -> Option<SnapshotRead> {
+        let shared = self.shared();
+        let pending = {
+            let mut state = shared.write().unwrap_or_else(PoisonError::into_inner);
+            let slot = &mut state.slots[self.index()];
+            if !slot.current_values || self.named {
+                return None;
+            }
+            assert!(
+                !slot.snapshot.reading,
+                "one driver reads a transaction slot at a time"
+            );
+            slot.snapshot.reading = true;
+            std::cell::Cell::new(slot.snapshot.pending)
+        };
+        Some(SnapshotRead {
+            pending,
+            shared,
+            slot: self.slot.clone(),
+        })
     }
 
     fn inherited_completion(&self) -> Option<(SharedConsumer, Projection)> {

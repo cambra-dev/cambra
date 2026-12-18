@@ -1,0 +1,335 @@
+use super::*;
+use crate::interpreter::tile_operators::{CheckedLookup, StoreCell};
+
+struct Fixture {
+    slot: Box<dyn TileProducer>,
+    cell: StoreCell,
+    _fan: FanOut,
+    _writers: [Arc<ItemSource>; 2],
+    map: Value,
+    extent: Extent,
+}
+impl Fixture {
+    fn new(n: i64) -> Self {
+        let map = acct("map");
+        let extent = Extent::Function {
+            domain: Box::new(value_extent()),
+            codomain: Box::new(value_extent()),
+        };
+        let initial = Value::Function(
+            (0..n)
+                .map(|k| crate::interpreter::FuncBinding {
+                    input: int(k),
+                    output: int(k),
+                })
+                .collect(),
+        );
+        let store = Arc::new(CommitOperator::new(
+            HashMap::from([(map.clone(), initial)]),
+            HashMap::from([("map".into(), Tiling::cells(extent.clone()))]),
+            vec![vec![map.clone()], vec![]],
+            vec![vec![], vec![map.clone()]],
+        ));
+        let writers = [
+            Arc::new(ItemSource::new(&[])),
+            Arc::new(ItemSource::new(&[])),
+        ];
+        for (i, w) in writers.iter().enumerate() {
+            store.writer_input_setter(i)(w.clone());
+        }
+        let fan = FanOut::new_cyclic(store);
+        let slot = fan
+            .view(StoreOutput::Decisions(0))
+            .current_recurrence_slot()
+            .subscribe(
+                fan.tiling().universal_guard(),
+                Box::new(|| {}),
+                &mut SubscribeContext::new(),
+            );
+        let cell = fan.store().unwrap();
+        Self {
+            slot,
+            cell,
+            _fan: fan,
+            _writers: writers,
+            map,
+            extent,
+        }
+    }
+    fn capture(&self, reference: bool) -> (u64, AttemptMap) {
+        let read = self.slot.snapshot_read().unwrap();
+        let (tick, map) = if reference {
+            let (tick, snap) = read.point_map(&self.map).expect("a published map");
+            (tick, AttemptMap::Reference(snap))
+        } else {
+            let tile = self.slot.get(self.slot.tiling().universal_guard());
+            let frontier = store_frontier(&tile).unwrap();
+            let map = store_value_at(&tile, &frontier, &self.map).unwrap();
+            (
+                frontier.value().as_uint(),
+                AttemptMap::Materialized(stored_value_tile(vec![map], &self.extent)),
+            )
+        };
+        read.retain(tick);
+        (tick, map)
+    }
+    fn publish(&self) {
+        let borrow = self.cell.write();
+        let p = borrow.as_transaction_store().unwrap();
+        let mut state = p.state.lock().unwrap();
+        let tile = p.render_store(&mut state);
+        state.breaker.publish(tile);
+    }
+    fn edit(&self, change: Change) {
+        let borrow = self.cell.write();
+        let p = borrow.as_transaction_store().unwrap();
+        let state = p.state.lock().unwrap();
+        let mut engine = state.engine.write().unwrap();
+        let p = Effect {
+            snapshot: engine.watermark(),
+            writes: HashMap::from([(self.map.clone(), change)]),
+        };
+        assert!(matches!(
+            engine.attempt_static(&[], p, None),
+            CommitOutcome::Committed { .. }
+        ));
+    }
+    fn put(&self, i: i64) {
+        self.edit(Change::bindings(vec![(int(0), Some(int(i)))]));
+    }
+    fn release(&self, tick: u64) {
+        self.slot.snapshot_read().unwrap().pending(None);
+        self.slot.release(TileGuard::Function(FunctionGuard::Domain(
+            Predicate::at_or_below(Value::UInt(tick)),
+        )));
+    }
+    fn len(&self) -> usize {
+        let borrow = self.cell.read();
+        let s = borrow.as_transaction_store().unwrap().state.lock().unwrap();
+        s.engine.read().unwrap().transactions().commits.len()
+    }
+}
+enum AttemptMap {
+    Reference(MapReference),
+    Materialized(Tile),
+}
+impl AttemptMap {
+    fn at(&self, k: &Value) -> Value {
+        match self {
+            Self::Reference(map) => CheckedLookup::at_snapshot(map, k),
+            Self::Materialized(tile) => CheckedLookup::at_materialized_row(tile, k),
+        }
+    }
+}
+
+#[test]
+fn old_reads_follow_the_published_tick_and_survive_replacement() {
+    let f = Fixture::new(64);
+    let (_, old) = f.capture(true);
+    let (_, expected) = f.capture(false);
+    for change in [
+        Change::bindings(vec![(int(0), Some(int(9)))]),
+        Change::bindings(vec![(int(0), None)]),
+        Change::Replace(int_map(&[(2, 77), (4, 88)])),
+        Change::bindings(vec![(int(0), Some(int(42)))]),
+    ] {
+        let (prior, prev) = f.capture(true);
+        f.edit(change);
+        let (before, pending) = f.capture(true);
+        assert_eq!(prior, before);
+        for k in [0, 2, 4, 50, 200].map(int) {
+            assert_eq!(pending.at(&k), prev.at(&k));
+            assert_eq!(old.at(&k), expected.at(&k));
+        }
+        f.publish();
+        let (tick, map) = f.capture(true);
+        assert_eq!(tick, prior + 1);
+        let (_, materialized) = f.capture(false);
+        for k in [0, 2, 4, 50, 200].map(int) {
+            assert_eq!(map.at(&k), materialized.at(&k));
+        }
+    }
+    assert_eq!(old.at(&int(0)), expected.at(&int(0)));
+    drop((old, expected));
+    f.release(4);
+    assert_eq!(f.len(), 0);
+}
+
+#[test]
+fn held_reference_survives_concurrent_writes() {
+    let f = Fixture::new(1000);
+    let (_, old) = f.capture(true);
+    let (_, materialized) = f.capture(false);
+    let expected = materialized.at(&int(0));
+    let start = std::sync::Barrier::new(5);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                start.wait();
+                for _ in 0..8192 {
+                    assert_eq!(old.at(&int(0)), expected);
+                }
+            });
+        }
+        start.wait();
+        for i in 1..=4096 {
+            f.put(i);
+            if i % 512 == 0 {
+                f.publish();
+            }
+        }
+    });
+    assert_eq!(old.at(&int(0)), expected);
+    drop(old);
+    f.release(0);
+    assert_eq!(f.len(), 0);
+    let (_, latest) = f.capture(true);
+    assert_ne!(latest.at(&int(0)), expected);
+}
+
+#[test]
+fn nested_edits_read_the_correct_base_after_reclamation() {
+    let key = acct("map");
+    let row = |x| Value::Record(HashMap::from([("x".into(), int(x)), ("y".into(), int(7))]));
+    let map = Value::Function(vec![crate::interpreter::FuncBinding {
+        input: int(1),
+        output: row(10),
+    }]);
+    let owner = Arc::new(RwLock::new(CommitEngine::new(HashMap::from([(
+        key.clone(),
+        map,
+    )]))));
+    let snap = |tick| {
+        let e = owner.read().unwrap();
+        e.transactions().lookup(&e, &key, &int(1), tick)
+    };
+    let mut roots = Vec::new();
+    for x in 11..=14 {
+        let change = Change::Entries(indexmap::IndexMap::from([(
+            int(1),
+            Change::Fields(indexmap::IndexMap::from([(
+                "x".into(),
+                Change::Replace(int(x)),
+            )])),
+        )]));
+        let p = Effect {
+            snapshot: pos((x - 11) as u64),
+            writes: HashMap::from([(key.clone(), change)]),
+        };
+        assert!(matches!(
+            owner.write().unwrap().attempt_static(&[], p, None),
+            CommitOutcome::Committed { .. }
+        ));
+        roots.push(MapReference::Published(
+            owner
+                .read()
+                .unwrap()
+                .transactions()
+                .current(&key)
+                .unwrap()
+                .clone(),
+        ));
+    }
+    for tick in 0..=4 {
+        assert_eq!(snap(tick), Some(row(10 + tick as i64)));
+    }
+    owner.write().unwrap().gc_released_prefix(&pos(2));
+    for (i, map) in roots.iter().enumerate() {
+        assert_eq!(map.lookup(&int(1)), Some(row(11 + i as i64)));
+    }
+    for tick in 2..=4 {
+        assert_eq!(snap(tick), Some(row(10 + tick as i64)));
+    }
+}
+
+#[test]
+fn pages_share_untouched_bindings_and_survive_reclamation() {
+    let f = Fixture::new(10000);
+    let (_, old) = f.capture(true);
+    let expected = old.at(&int(0));
+    f.put(1234);
+    f.publish();
+    let (_, next) = f.capture(true);
+    assert_ne!(next.at(&int(0)), expected);
+    if let (
+        AttemptMap::Reference(MapReference::Published(a)),
+        AttemptMap::Reference(MapReference::Published(b)),
+    ) = (&old, &next)
+    {
+        assert!(
+            (1..10000)
+                .filter(|k| std::ptr::eq(a.get(&int(*k)).unwrap(), b.get(&int(*k)).unwrap()))
+                .count()
+                > 9800,
+            "a single edit shares the untouched pages"
+        );
+        f.release(1);
+        assert_eq!(f.len(), 0);
+        assert_eq!(old.at(&int(0)), expected);
+    } else {
+        panic!("the fixture captures immutable map roots");
+    }
+}
+
+#[test]
+fn a_growing_map_preserves_old_roots() {
+    let mut root = MapRoot::from(Vec::new());
+    for i in 0..1024 {
+        root.insert(int(i), int(i));
+    }
+    let first = root.clone();
+    for i in 0..10000 {
+        root.insert(int(i), int(i + 1));
+    }
+    assert_eq!(first.len(), 1024);
+    for i in 0..10000 {
+        assert_eq!(root.get(&int(i)), Some(&int(i + 1)));
+        assert_eq!(first.get(&int(i)).cloned(), (i < 1024).then(|| int(i)));
+    }
+}
+
+#[test]
+fn the_oldest_pending_attempt_bounds_validation_during_a_concurrent_pull() {
+    let f = Fixture::new(8);
+    let sibling = f
+        ._fan
+        .view(StoreOutput::Decisions(1))
+        .current_recurrence_slot()
+        .subscribe(
+            f._fan.tiling().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+    let check = |floor, count| {
+        let borrow = f.cell.read();
+        let state = borrow.as_transaction_store().unwrap().state.lock().unwrap();
+        let e = state.engine.read().unwrap();
+        let log = e.transactions();
+        assert_eq!(log.commits.len(), 0, "pending attempts retain no value log");
+        assert_eq!(
+            log.validation_size(&f.map),
+            (floor, count),
+            "the oldest unvalidated snapshot bounds retained entry ticks"
+        );
+    };
+    let reading = f.slot.snapshot_read().unwrap();
+    let (tick, root) = reading.point_map(&f.map).unwrap();
+    f.put(55);
+    f.publish();
+    check(0, 1);
+    reading.retain(tick);
+    drop(reading);
+    let later = sibling.snapshot_read().unwrap();
+    let (tick2, root2) = later.point_map(&f.map).unwrap();
+    later.retain(tick2);
+    drop(later);
+    f.edit(Change::bindings(vec![(int(1), None)]));
+    f.publish();
+    check(0, 2);
+    f.release(tick);
+    check(1, 1);
+    sibling.snapshot_read().unwrap().pending(None);
+    check(2, 0);
+    assert_eq!(root.lookup(&int(0)), Some(int(0)));
+    assert_eq!(root2.lookup(&int(0)), Some(int(55)));
+}
