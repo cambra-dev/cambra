@@ -59,12 +59,17 @@ squash-merge takes it.
 
 ## The body
 
-**Open with a summary that stands alone** — one paragraph, before the first heading, in plain
-English, for a reader who has not read the diff or the code it touches. Its first sentence says what
-differs after the change for someone running a program or calling the code, or says that nothing
-does. Then **why** (what was wrong or missing before the change) and **what** (what the change does
-to get there). A reader who stops there should be able to say what the PR does and why it exists. An
-opening that starts mid-mechanism fails that test; that sentence is the second paragraph's job.
+**Write the whole description in plain English, in simple words.** The reader has not read the diff
+or the code it touches. A function name, a type name or a term from the design docs tells that
+reader nothing on its own. The first sentence that uses one says what it is or does. If that is all
+the sentence needs, leave the name out.
+
+**Open with a summary that stands alone** — one paragraph, before the first heading. Its first
+sentence says what differs after the change for someone running a program or calling the code, or
+says that nothing does. Then **why** (what was wrong or missing before the change) and **what**
+(what the change does to get there). A reader who stops there should be able to say what the PR does
+and why it exists. An opening that starts mid-mechanism fails that test; that sentence is the second
+paragraph's job.
 
 **Show the change on one small example, directly under the summary.** Give a Cambra program, a call
 or an input in a fenced block, with what it did before the change and what it does now. When the
@@ -162,10 +167,11 @@ the commit message, so it earns the extra passes:
 1. **Draft** from the diff.
 2. **Check against the rules.** Is the title an imperative? Does the opening stand alone, and does
    its first sentence say what changes? Can a reader who has not opened the diff say what changes
-   from the summary and the example alone? Is the section order a reading order? Is anything durable
-   stated only here — or restated here from a comment the diff itself adds? Then count the words and
-   compare against the budget; if the draft is over, the cut comes from what the codebase already
-   says, not from the reviewer's map.
+   from the summary and the example alone? Is every sentence in plain English, and does every code
+   name or doc term come with what it is or does? Is the section order a reading order? Is anything
+   durable stated only here — or restated here from a comment the diff itself adds? Then count the
+   words and compare against the budget; if the draft is over, the cut comes from what the codebase
+   already says, not from the reviewer's map.
 3. **Check against the diff.** Re-verify every name, count, and list, and check every quoted
    message, example output and measured number against what the author handed over. None of them is
    a name, a count, or a list, and each goes stale the moment the code behind it changes, so the
