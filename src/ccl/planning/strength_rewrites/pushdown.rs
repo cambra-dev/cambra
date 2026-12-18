@@ -2,7 +2,7 @@
 use super::compose;
 use crate::ccl::ccl_utils::{apply_primitive, is_builtin};
 use crate::ccl::generalize::{body as quantified_body, free_params, regeneralized};
-use crate::ccl::lambda_elim::{strength_over, typed_tuple};
+use crate::ccl::lambda_elim::typed_tuple;
 use crate::ccl::provenance;
 use crate::ccl::simplify::simplify_map_domain_lookup;
 use crate::ccl::subst::is_dependent;
@@ -400,16 +400,18 @@ impl<'a> Reads<'a> {
 /// Pair a named collection's values when the mapped body only uses its inner key to look up that
 /// collection. Keeping the same collection preserves the keys the existing `map_domain` supplies.
 fn pair_collection_values(strength: &Expr, map: &Expr) -> Option<(Expr, Expr)> {
-    let Node::Apply {
-        argument: source,
-        function,
-    } = &strength.node
-    else {
+    let Node::Apply { argument, function } = &strength.node else {
         return None;
     };
     if !is_builtin(function, Builtin::StrengthOver) {
         return None;
     }
+    let operand = quantified_body(&function.ty).domain()?;
+    let StrengthOperands {
+        source,
+        source_ty,
+        part,
+    } = strength_operands(argument, &operand)?;
     let Node::Apply {
         argument: keys,
         function,
@@ -472,12 +474,11 @@ fn pair_collection_values(strength: &Expr, map: &Expr) -> Option<(Expr, Expr)> {
         collection_ty.clone(),
     );
     simplify_map_domain_lookup(&mut values).then_some(())?;
-    let source_ty = yielding(&source.ty, collection_ty)?;
-    let source = apply_primitive(values, Builtin::Const, source_ty);
-    let strength = strength_over(source, strength.ty.fun_kind()?);
-    let mut map_ty = map.ty.clone();
-    crate::ccl::planning::set_domain_ty(&mut map_ty, &strength.ty.codomain()?);
-    Some((strength, apply_primitive(body, Builtin::Map, map_ty)))
+    let source = apply_primitive(values, Builtin::Const, yielding(&source.ty, collection_ty)?);
+    let source_ty = source_type(source_ty, &value)?;
+    let part = part.map(|(part, ty)| (part.duplicate(), ty.clone()));
+    let (source, operand) = strength_argument(source, source_ty, part);
+    rebuild_pair(strength, map, source, operand, body, Side::Inner, &value)
 }
 
 type PairedRead<'a> = (Option<(usize, Type)>, &'a [Expr]);
@@ -586,6 +587,78 @@ fn mapped_source(source: &Expr, step: &Expr, value: &Type) -> Option<Expr> {
     Some(compose([source.duplicate(), map], output))
 }
 
+struct StrengthOperands<'a> {
+    source: &'a Expr,
+    source_ty: &'a Type,
+    part: Option<(&'a Expr, &'a Type)>,
+}
+
+fn strength_operands<'a>(argument: &'a Expr, operand_ty: &'a Type) -> Option<StrengthOperands<'a>> {
+    match (&argument.node, operand_ty) {
+        (Node::Tuple(args), Type::Tuple(types)) => {
+            let [source, part] = args.as_slice() else {
+                return None;
+            };
+            let [source_ty, part_ty] = types.as_slice() else {
+                return None;
+            };
+            Some(StrengthOperands {
+                source,
+                source_ty,
+                part: Some((part, part_ty)),
+            })
+        }
+        (Node::Tuple(_), _) | (_, Type::Tuple(_)) => None,
+        _ => Some(StrengthOperands {
+            source: argument,
+            source_ty: operand_ty,
+            part: None,
+        }),
+    }
+}
+
+fn strength_argument(source: Expr, source_ty: Type, part: Option<(Expr, Type)>) -> (Expr, Type) {
+    match part {
+        Some((part, part_ty)) => (
+            typed_tuple(vec![source, part]),
+            Type::Tuple(vec![source_ty, part_ty]),
+        ),
+        None => (source, source_ty),
+    }
+}
+
+fn rebuild_pair(
+    strength: &Expr,
+    map: &Expr,
+    source: Expr,
+    operand: Type,
+    body: Expr,
+    side: Side,
+    value: &Type,
+) -> Option<(Expr, Expr)> {
+    let Node::Apply {
+        function: builtin, ..
+    } = &strength.node
+    else {
+        return None;
+    };
+    let signature = quantified_body(&builtin.ty);
+    let paired_collection = |c: &Type| yielding(c, side.replace(&c.codomain()?, value)?);
+    let signature = regeneralized(
+        &builtin.ty,
+        Type::fun_like(
+            signature,
+            operand,
+            strength_type(&signature.codomain()?, side, value)?,
+        ),
+    );
+    let strength = Expr::apply(source, builtin.as_ref().duplicate().with_ty(signature))
+        .with_ty(strength_type(&strength.ty, side, value)?);
+    let mut map_ty = map.ty.clone();
+    crate::ccl::planning::set_domain_ty(&mut map_ty, &paired_collection(&map.ty.domain()?)?);
+    Some((strength, apply_primitive(body, Builtin::Map, map_ty)))
+}
+
 /// Factor one side of the paired row at a time. An inner fold maps over the values of
 /// the collection source. An outer fold becomes the part strength pairs with those values.
 fn factor(strength: &Expr, map: &Expr, side: Side) -> Option<(Expr, Expr)> {
@@ -634,21 +707,12 @@ fn factor(strength: &Expr, map: &Expr, side: Side) -> Option<(Expr, Expr)> {
         };
         Some((projection, tail))
     })?;
-    let signature = quantified_body(&builtin.ty);
-    let operand_ty = signature.domain()?;
-    let (source, source_ty, part) = match (&argument.node, &operand_ty) {
-        (Node::Tuple(args), Type::Tuple(types)) => {
-            let [source, part] = args.as_slice() else {
-                return None;
-            };
-            let [source_ty, part_ty] = types.as_slice() else {
-                return None;
-            };
-            (source, source_ty, Some((part, part_ty)))
-        }
-        (Node::Tuple(_), _) | (_, Type::Tuple(_)) => return None,
-        _ => (argument.as_ref(), &operand_ty, None),
-    };
+    let operand_ty = quantified_body(&builtin.ty).domain()?;
+    let StrengthOperands {
+        source,
+        source_ty,
+        part,
+    } = strength_operands(argument, &operand_ty)?;
     let (source, source_ty, part) = match side {
         Side::Inner => (
             mapped_source(source, &step, &value)?,
@@ -678,49 +742,33 @@ fn factor(strength: &Expr, map: &Expr, side: Side) -> Option<(Expr, Expr)> {
             (source.duplicate(), source_ty.clone(), Some((part, ty)))
         }
     };
-    let (source, operand) = match part {
-        Some((part, part_ty)) => (
-            typed_tuple(vec![source, part]),
-            Type::Tuple(vec![source_ty, part_ty]),
-        ),
-        None => (source, source_ty),
-    };
-    let paired_collection = |c: &Type| yielding(c, side.replace(&c.codomain()?, &value)?);
-    let signature = regeneralized(
-        &builtin.ty,
-        Type::fun_like(
-            signature,
-            operand,
-            strength_type(&signature.codomain()?, side, &value)?,
-        ),
-    );
-    let strength = Expr::apply(source, builtin.as_ref().duplicate().with_ty(signature))
-        .with_ty(strength_type(&strength.ty, side, &value)?);
-    let mut map_ty = map.ty.clone();
-    crate::ccl::planning::set_domain_ty(&mut map_ty, &paired_collection(&map.ty.domain()?)?);
-    Some((strength, apply_primitive(body, Builtin::Map, map_ty)))
+    let (source, operand) = strength_argument(source, source_ty, part);
+    rebuild_pair(strength, map, source, operand, body, side, &value)
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::run;
     use super::*;
+    use crate::ccl::lambda_elim::strength_over;
     use crate::ccl::planning::test_helpers::{data_fun_ty, fun_ty, int_ty, tuple_ty};
     use crate::ccl::symbolic::symbolic;
     use crate::ccl::{ArithmeticKind, BaseType, CompareKind, FunKind};
 
     #[rstest::rstest]
-    #[case::same_collection(Some("xs"), false, true)]
-    #[case::different_collection(Some("other"), false, false)]
-    #[case::raw_key(None, false, false)]
-    #[case::outer_after_inner(None, true, true)]
+    #[case::same_collection(Some("xs"), false, false, true)]
+    #[case::different_collection(Some("other"), false, false, false)]
+    #[case::raw_key(None, false, false, false)]
+    #[case::raw_key_with_part(None, true, false, false)]
+    #[case::outer_after_inner(None, false, true, true)]
     fn shared_collection_pushdown_checks_every_inner_key_read(
         #[case] second_lookup: Option<&str>,
+        #[case] has_part: bool,
         #[case] outer_work: bool,
         #[case] expected: bool,
     ) {
-        use crate::ccl::Name;
-        use crate::ccl::lambda_elim::zip_pair;
+        use crate::ccl::lambda_elim::{id, strength_over_part, zip_pair};
+        use crate::ccl::{Lit, Name};
 
         let keys = Type::UIntRange(3);
         let collection = data_fun_ty(keys.clone(), int_ty());
@@ -728,7 +776,12 @@ mod tests {
         let key_set = data_fun_ty(keys.clone(), keys.clone());
         let domain = apply_primitive(xs, Builtin::MapDomain, key_set.clone());
         let source = apply_primitive(domain, Builtin::Const, fun_ty(int_ty(), key_set));
-        let strength = strength_over(source, &FunKind::Compute);
+        let strength = if has_part {
+            let part = id().with_ty(fun_ty(int_ty(), int_ty()));
+            strength_over_part(source, part, &FunKind::Compute)
+        } else {
+            strength_over(source, &FunKind::Compute)
+        };
         let strengthened = strength.ty.codomain().unwrap();
         let key =
             || Expr::proj_index(1).with_ty(fun_ty(strengthened.codomain().unwrap(), keys.clone()));
@@ -741,8 +794,16 @@ mod tests {
         let second = if outer_work {
             let pair = strengthened.codomain().unwrap();
             let outer = Expr::proj_index(0).with_ty(fun_ty(pair.clone(), int_ty()));
-            let neg = Expr::builtin(Builtin::Neg).with_ty(fun_ty(int_ty(), int_ty()));
-            Expr::compose(vec![outer, neg]).with_ty(fun_ty(pair, int_ty()))
+            let zero = apply_primitive(
+                Expr::lit(Lit::int(0)).with_ty(int_ty()),
+                Builtin::Const,
+                fun_ty(pair.clone(), int_ty()),
+            );
+            let operands = zip_pair(outer, zero, &FunKind::Compute);
+            let bool_ty = Type::Base(BaseType::Bool);
+            let gt = Expr::builtin(Builtin::BinOp(BinOpKind::Compare(CompareKind::Greater)))
+                .with_ty(fun_ty(pair_ty(), bool_ty.clone()));
+            Expr::compose(vec![operands, gt]).with_ty(fun_ty(pair, bool_ty))
         } else {
             second_lookup.map_or_else(key, read)
         };
@@ -752,7 +813,7 @@ mod tests {
         let mut term = Expr::compose(vec![strength, map]).with_ty(fun_ty(int_ty(), output));
         let before = symbolic(&term);
 
-        if outer_work {
+        let outer_first = if outer_work {
             let mut first_visit = term.duplicate();
             let id = first_visit.node_id();
             let Node::Compose(steps) = &mut first_visit.node else {
@@ -761,20 +822,33 @@ mod tests {
             let [strength, map] = steps.as_mut_slice() else {
                 unreachable!()
             };
+            let (outer_strength, outer_map) = factor(strength, map, Side::Outer).unwrap();
+            let outer_first =
+                Expr::compose(vec![outer_strength, outer_map]).with_ty(term.ty.clone());
+            assert_eq!(
+                symbolic(&outer_first),
+                "(xs ▷ map_domain ▷ const, (id, 0 ▷ const) ▷ zip ≫ gt) ▷ strength_over ≫ (.1 ≫ xs ≫ neg, .0) ▷ zip ▷ map"
+            );
             assert!(rewrite_pair(id, strength, map));
             assert_eq!(
                 symbolic(&first_visit),
-                "(xs ≫ neg) ▷ const ▷ strength_over ≫ (.1, .0 ≫ neg) ▷ zip ▷ map"
+                "(xs ≫ neg) ▷ const ▷ strength_over ≫ (.1, (.0, 0 ▷ const) ▷ zip ≫ gt) ▷ zip ▷ map"
             );
-        }
+            Some(outer_first)
+        } else {
+            None
+        };
 
         run(&mut term);
 
         let after = symbolic(&term);
-        if outer_work {
+        if let Some(mut outer_first) = outer_first {
+            run(&mut outer_first);
+            assert_eq!(outer_first, term);
+            crate::ccl::planning::std_checker().check(&term).unwrap();
             assert_eq!(
                 after,
-                "((xs ≫ neg) ▷ const, neg) ▷ strength_over ≫ (.1, .0) ▷ zip ▷ map"
+                "((xs ≫ neg) ▷ const, (id, 0 ▷ const) ▷ zip ≫ gt) ▷ strength_over ≫ (.1, .0) ▷ zip ▷ map"
             );
         } else if expected {
             assert_eq!(
