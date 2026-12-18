@@ -165,6 +165,16 @@ const NESTED_ACCUMULATOR: &str = indoc! {"
     total
 "};
 
+// The first row is empty. Later rows can report a filtered suffix before the store
+// has consumed the last present key. Only the released part survives in the store.
+const NESTED_FILTER: &str = indoc! {"
+    total := 0
+    for x in [1, 2, 3, 4]:
+        for y in [j for j in [1, 2, 3, 4, 5] if j < x]:
+            total += x * y
+    total
+"};
+
 const TRIPLE: &str = indoc! {"
     total := 0
     for a in [1, 2]:
@@ -603,6 +613,7 @@ fn crash_at_each_point(
 #[case::ints("ints", INTS, 78)]
 #[case::nested("nested", NESTED, 60)]
 #[case::nested_accumulator("nested_accumulator", NESTED_ACCUMULATOR, 116)]
+#[case::nested_filter("nested_filter", NESTED_FILTER, 35)]
 #[case::triple("triple", TRIPLE, 54)]
 #[case::loop_filter("loop_filter", LOOP_FILTER, 45)]
 #[case::zip("zip", ZIP, 585)]
@@ -807,6 +818,7 @@ fn repeated_crashes_recover_the_answer(
 #[case::ints("ints", INTS, 78)]
 #[case::nested("nested", NESTED, 60)]
 #[case::nested_accumulator("nested_accumulator", NESTED_ACCUMULATOR, 116)]
+#[case::nested_filter("nested_filter", NESTED_FILTER, 35)]
 #[case::triple("triple", TRIPLE, 54)]
 #[ignore = "crashes at every point of each run, about 2,100 processes"]
 fn a_crash_at_every_step_recovers_the_answer(

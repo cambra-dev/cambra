@@ -1803,9 +1803,15 @@ compares and hashes in sequence, so the hash table's iteration order must not af
 value. An ordered CHL loop follows the order of its keys.
 
 A flat store keeps its frontier in the header. A nested induction store keeps the root child
-count and completion in the header. Each row has a record keyed by its enclosing path and its
+count in the header. Each row has a record keyed by its enclosing path and its
 own key. A branch records its child count, including zero when the last child leaves. A leaf
 records the engine frontier. Recovery checks the counts and orders siblings by their Cambra keys.
+
+The store captures its body release with the engines. Recovery reads whole rows and the
+consumed prefix of the current row from that release. A nested body can already have stated
+that later positions are empty. It restates those gaps on replay because the store has yet
+to release them. The store always renders its restored engines for the driver. Before the
+seed arrives the rendering offers no value and decides no position.
 
 The first capture writes the tree. Later captures follow the paths of rows that opened, advanced
 or lost positions. Removing an enclosing row deletes its descendants' records, seeds and

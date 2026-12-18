@@ -1549,8 +1549,7 @@ impl BreakingProducer for InductionStoreProducer {
 }
 
 impl Checkpointed for InductionStoreProducer {
-    /// Capture the engine tree and completion together. Restore renders the
-    /// store from these parts. The compiled predecessor supplies the resume position.
+    /// The body release and engine changes belong to the same checkpoint.
     fn reserve_checkpoint(
         &self,
         mode: checkpoint::Reservation,
@@ -1563,9 +1562,7 @@ impl Checkpointed for InductionStoreProducer {
             let header = checkpoint::detach(
                 self.name(),
                 InductionStoreCheckpoint {
-                    complete_rows: state.complete_rows.clone(),
                     engines,
-                    opened: state.breaker.snapshot.is_some(),
 
                     #[cfg(debug_assertions)]
                     stepped_through: state.stepped_through.clone(),
@@ -1576,9 +1573,7 @@ impl Checkpointed for InductionStoreProducer {
         }))
     }
 
-    /// Installs the engines and, for a store a step had opened, renders it and publishes the
-    /// rendering through its cyclic fan-out, as a step does, so the operators in its cycle read
-    /// what the store held.
+    /// The cycle reads the restored store before another input can wake it.
     fn restore(&self, state: &[u8], guards: &[TileGuard]) {
         self.restore_parts(state, Vec::new(), guards)
             .expect("a store restores all its keyed state");
@@ -1587,35 +1582,38 @@ impl Checkpointed for InductionStoreProducer {
         &self,
         state: &[u8],
         parts: Vec<(Vec<u8>, Vec<u8>)>,
-        _: &[TileGuard],
+        guards: &[TileGuard],
     ) -> Result<(), String> {
         let saved = checkpoint::try_decode::<InductionStoreCheckpoint>(&self.name(), state)?;
         let mut restored = store_parts::Restored::read(parts, 0)?;
         let engines = restored.tree(saved.engines, self.tiling().levels())?;
+        let complete_rows = restored_completion(guards, self.tiling().levels())?;
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *guard;
-        state.complete_rows = saved.complete_rows;
+        state.complete_rows = complete_rows;
         state.engines = engines;
 
         #[cfg(debug_assertions)]
         {
             state.stepped_through = saved.stepped_through;
         }
-        if saved.opened {
-            let tile = self.render_store(state);
-            state
-                .breaker
-                .cycle
-                .as_ref()
-                .unwrap_or_else(|| panic!("{} is its cyclic fan-out's input", self.name()))
-                .publish(&tile);
-            state.breaker.snapshot = Some(tile);
-        }
+        let tile = self.render_store(state);
+        state.breaker.publish(tile);
         Ok(())
     }
+}
+
+/// The first input is the body. Its release covers whole rows and the consumed prefix of
+/// the current row. The body restates any unreleased gaps when it replays the suffix.
+fn restored_completion(guards: &[TileGuard], depth: usize) -> Result<Vec<Predicate>, String> {
+    let body = guards.first().ok_or("missing induction body release")?;
+    let released = Projection::of(body)?;
+    Ok((0..=depth)
+        .map(|i| released.whole_keys_at(CurryLevel::new(i)))
+        .collect())
 }
 
 /// The tiling of a store's seed input: one value, since the store reads every seed whole when it
@@ -3971,10 +3969,7 @@ impl TileOperator for InductionStore {
 /// An [`InductionStoreProducer`]'s state as a checkpoint copies it out.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct InductionStoreCheckpoint {
-    complete_rows: Vec<Predicate>,
     engines: store_parts::Shape,
-    /// Whether a step had rendered the store ([`BreakerState::snapshot`]).
-    opened: bool,
     #[cfg(debug_assertions)]
     stepped_through: Option<Path>,
 }
@@ -10525,6 +10520,76 @@ mod tests {
             reserve()
         };
         detached()
+    }
+
+    #[rstest::rstest]
+    fn induction_store_recovery_before_the_first_decision(#[values(false, true)] seeded: bool) {
+        let make = || induction_reader(ItemSource::new(&[5]));
+        let (fan, _reader) = make();
+        if seeded {
+            step_induction(&fan, 0..0);
+        }
+        let (before, cut) = {
+            let cell = fan.store().unwrap();
+            let input = cell.read();
+            let store = input.as_induction_store().unwrap();
+            (
+                store.get_impl(store.tiling().universal_guard()),
+                capture_drive(store),
+            )
+        };
+        let guards: Vec<TileGuard> = checkpoint::decode("input guards", &cut.guards);
+        let parts = cut
+            .parts
+            .into_iter()
+            .map(|(key, value)| (key, value.unwrap()))
+            .collect();
+        let (fresh, _restored_reader) = make();
+        {
+            let cell = fresh.store().unwrap();
+            let input = cell.read();
+            let store = input.as_induction_store().unwrap();
+            store.restore_parts(&cut.state, parts, &guards).unwrap();
+            assert_eq!(
+                store.get_impl(store.tiling().universal_guard()),
+                before,
+                "before the first decision recovery preserves an absent or present seed"
+            );
+            assert!(
+                store.complete().is_empty(),
+                "a seed alone decides no iteration"
+            );
+        }
+        step_induction(&fresh, 0..1);
+        let cell = fresh.store().unwrap();
+        let input = cell.read();
+        let store = input.as_induction_store().unwrap();
+        assert!(
+            store.complete().is_universal(),
+            "the recovered cycle can finish on the first input"
+        );
+    }
+
+    #[test]
+    fn induction_recovery_keeps_a_partial_row_distinct_from_a_completed_row() {
+        let guard = domain_prefix_over(vec![Value::UInt(1), Value::UInt(3)], &[]);
+        let complete = restored_completion(&[guard], 1).unwrap();
+        assert!(
+            complete[0].contains(&Value::UInt(0)),
+            "the preceding row is settled"
+        );
+        assert!(
+            !complete[0].contains(&Value::UInt(1)),
+            "the current row can receive another item"
+        );
+        assert!(
+            complete[1].contains_path(&[Value::UInt(1), Value::UInt(3)]),
+            "the released position stays complete"
+        );
+        assert!(
+            !complete[1].contains_path(&[Value::UInt(1), Value::UInt(4)]),
+            "a later position still needs a decision"
+        );
     }
 
     #[rstest::rstest]
