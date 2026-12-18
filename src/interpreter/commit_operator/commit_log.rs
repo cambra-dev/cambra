@@ -2,7 +2,7 @@
 use super::*;
 use std::collections::VecDeque;
 
-#[derive(Default)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct CommitLog {
     pub(super) cells: HashMap<Value, CellHistory>,
     pub(super) floor: u64,
@@ -12,14 +12,14 @@ pub(super) struct CommitLog {
 
 /// A cell can have a write in the base and a newer one in the queue.
 /// Map versions track conflicts independently of which writes remain queued.
-#[derive(Default)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct CellHistory {
     pub(super) base: Option<Position>,
     retained: Option<Position>,
     map: Option<Box<Versions>>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Versions {
     current: Option<MapRoot>,
     pub(super) last: HashMap<Value, u64>,

@@ -315,6 +315,25 @@ impl Label {
     }
 }
 
+/// A constructor's runtime key omits the order of its payload fields. Restoring that order
+/// preserves comparisons of checkpointed values with newly constructed values.
+impl serde::Serialize for Label {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (self.runtime_key(), self.payload_order().map(AsRef::as_ref)).serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Label {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (key, order) =
+            <(SmolStr, Option<crate::interpreter::ValueOrder>)>::deserialize(deserializer)?;
+        Ok(match order {
+            Some(order) => Label::ctor_tag(key, order.into()),
+            None => Label::from_runtime_key(&key),
+        })
+    }
+}
+
 /// Assert that `name` holds no `::`, which keeps two labels from sharing a run-time
 /// key ([`Label::runtime_key`]).
 fn debug_assert_spelling(name: &str) {

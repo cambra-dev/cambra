@@ -965,7 +965,8 @@ The list is what `TileProducer::state_info` counts
 is an inventory of what to persist. The in-process reload already hands a successor its
 predecessor's producer states through `OperatorMap::handover`, but the handover holds live
 producers. Persisting needs each producer state as data that can be written to stable storage and
-read back, which no producer defines today.
+read back. `Checkpointed::checkpoint` encodes a breaker's state as bytes and
+`Checkpointed::restore` installs it into a graph compiled again from the same text.
 
 A producer chooses when to checkpoint. Checkpointing once the input it has taken since its last
 checkpoint passes a bound keeps what recovery recomputes for that producer below the bound, which
@@ -988,6 +989,12 @@ transaction reads only earlier ticks, so recovering the cycle's producers in tic
 domino effect. The induction loop, `InductionDriver` and `InductionStore` through a cyclic
 `FanOut`, has no observation point to hold its steps, and checkpoints before each release inside
 the loop ([Open questions](#open-questions)).
+
+A nested driver stores one enclosing path per group. Its live positions share one enclosing
+value. The driver pairs that value with each position when it renders the body input. Releasing
+the last position drops the value. The path survives until the enclosing row is released.
+Flat induction drivers store their retained rows directly. A transaction driver saves its
+retained attempts and the next step number, which survives the release of every attempt.
 
 At a reload, the runtime appends the reload's entry to the observation log, and each term the reload
 pairs persists its state at its boundary guard, in the same write as the entry or before it. The
