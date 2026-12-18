@@ -33,7 +33,7 @@ impl Change {
         for change in changes {
             match change {
                 Self::Replace(map) => {
-                    base = Some(map);
+                    base = map_entry(map, key);
                     break;
                 }
                 Self::Entries(edits) => match edits.get(key) {
@@ -52,9 +52,7 @@ impl Change {
                 _ => unreachable!("a map history contains replacements and entry edits"),
             }
         }
-        Self::fold(pending.into_iter(), || {
-            base.and_then(|map| map_entry(map, key)).cloned()
-        })
+        Self::fold(pending.into_iter(), || base.cloned())
     }
 
     /// Read newest first up to the first replacement. Only its later edits
@@ -270,7 +268,7 @@ mod tests {
             let map =
                 Change::fold(changes.clone().map(Cow::Borrowed), || Some(seed.clone())).unwrap();
             assert_eq!(
-                Change::lookup(changes, Some(&seed), &k).as_ref(),
+                Change::lookup(changes, map_entry(&seed, &k), &k).as_ref(),
                 map_entry(&map, &k)
             );
         }

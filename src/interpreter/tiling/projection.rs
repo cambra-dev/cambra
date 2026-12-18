@@ -1683,9 +1683,9 @@ impl Tile {
                             kind: *kind,
                             accumulator: Box::new(layout(accumulator)),
                         },
-                        Tile::Store { seed, .. } => Tiling::Store {
+                        Tile::Store { base, .. } => Tiling::Store {
                             domain: extent(),
-                            codomain: Box::new(layout(seed)),
+                            codomain: Box::new(layout(base)),
                         },
                     }
                 }
