@@ -64,7 +64,7 @@ Compute the budget before drafting, from the diff's changed lines (`additions + 
 | 1,000 lines | ~300 words |
 | 10,000 lines | ~900 words |
 
-A fenced block does not count against the budget. Keep the example under about ten lines.
+The example's fenced blocks do not count against the budget: the program, call or input, and its output before and after. Keep the three together under about ten lines. Any other fenced block counts.
 
 The budget is a ceiling. A description that is complete at half of it stops there. When a draft is over, cut mechanism the diff shows before a limit or a caveat the reviewer must know.
 
