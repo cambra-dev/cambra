@@ -4,8 +4,7 @@ name: Guide
 # chapters under `guide/` as pages, with the compiler as a WebAssembly module beside them.
 on:
   push:
-    # `dan/guide` is here to deploy the site before the merge. Remove it before merging.
-    branches: [main, dan/guide]
+    branches: [main]
   workflow_dispatch:
 
 # One deployment at a time. A newer push waits for the running deployment instead of cancelling

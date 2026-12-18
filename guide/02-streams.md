@@ -221,10 +221,10 @@ Three parts of stream processing are not built yet.
   future work.
 - **Sequential contexts.** Order is stated today by a dependency between iterations, as in
   [the loop above that keeps a balance](#order-where-the-program-asks-for-it). In the decided
-  design a block of code is either sequential or concurrent. Statements in a sequential context run in the order they are
-  written, as in Python, and a function body is sequential by default. A module's top level is
-  concurrent, and `with concurrency::sequential():` makes a block sequential. A program's order
-  is then read from where its code sits, with no dependency analysis to follow
+  design a block of code is either sequential or concurrent. Statements in a sequential context run
+  in the order they are written, as in Python, and a function body is sequential by default. A
+  module's top level is concurrent, and `with concurrency::sequential():` makes a block sequential.
+  A program's order is then read from where its code sits, with no dependency analysis to follow
   ([8.5 Ordering and concurrency](../docs/chl-spec.md#85-ordering-and-concurrency)).
 
 Next: [State and transactions](03-state.md).
