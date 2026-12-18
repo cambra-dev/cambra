@@ -1167,7 +1167,7 @@ pulls.
 | `VariantWrap` | the payload | keeps where the result is a collection (applied at level 1 or beyond), widens at level 0 | The values at the level become one union column, which has no keys of its own at level 0. |
 | `VariantProject`, `VariantIs` | the input | keeps for a stream, widens for a bare union | A bare union has no keys of its own. |
 | `Zip` | every arm | widens at level 0, names enclosing rows below it | Any arm can complete a row. |
-| `Product` | both sides | restates | A delivery names the pairs it forms with delivered partners. A key on the shared side of a cross product pairs with every delivered row. A partial inner value names its part of field `_1` at the innermost paired level. |
+| `Product` | both sides | restates | The outer input names the enclosing rows it changes, including rows with no pairs. The inner input names its pairs under delivered rows. A partial inner value names its part of field `_1` at the innermost paired level. |
 | `MakeRecord` | every field | restates the field's region (`notifications::fielding`) | A record of values has no keys, so a region of it names it field by field. |
 | `Filter` | the predicate, the input | keeps for a side that is a collection, else widens | A collection side shares the mask's keys; the other is read whole. A predicate over the input's own values is no input, so the input's notifications are the filter's. |
 | `Uncurry` | the input | restates | A region at or beneath the paired level names the pairs it heads, a region of outer keys every pair whose first field they are. |
