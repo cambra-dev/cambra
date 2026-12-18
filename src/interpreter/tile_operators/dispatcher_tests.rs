@@ -20,8 +20,7 @@ use super::*;
 use crate::ccl::AggregateKind;
 use crate::interpreter::dispatcher::consume as hand_over;
 use crate::interpreter::dispatcher::{
-    Admission, BreakerHandle, Dispatcher, Event, Next, PipelineId, WorkPackage, finish_pipeline,
-    run,
+    Admission, BreakerHandle, Dispatcher, Event, Morsel, Next, PipelineId, finish_pipeline, run,
 };
 use crate::interpreter::{
     BaseType, ColumnValue, Extent, domain_prefix, forwarding_consumer_tagging, shared_consumer,
@@ -70,8 +69,8 @@ fn run_over(reads: Vec<Vec<usize>>, breakers: &[BreakerHandle]) -> Vec<Event> {
 /// The events of a run of `breakers` over the pipelines `reads` describes, in morsels of at most
 /// `rows` held rows.
 fn run_cut(reads: Vec<Vec<usize>>, breakers: &[BreakerHandle], rows: usize) -> Vec<Event> {
-    let dispatcher = Dispatcher::new(reads, rows);
-    run(&dispatcher, breakers);
+    let mut dispatcher = Dispatcher::new(reads, rows);
+    run(&mut dispatcher, breakers);
     dispatcher.into_events()
 }
 
@@ -85,6 +84,7 @@ struct Scripted {
     releases: Option<TileGuard>,
     /// The morsels it cuts any guard into, where the test names them.
     cut: Option<Vec<TileGuard>>,
+    outputs: Vec<crate::interpreter::dispatcher::Output>,
 }
 
 impl Scripted {
@@ -92,7 +92,7 @@ impl Scripted {
         Self::new(held, true)
     }
 
-    /// A breaker whose consume acknowledges its package and releases nothing of its input.
+    /// A breaker whose consume acknowledges its morsel and releases nothing of its input.
     #[cfg(debug_assertions)]
     fn keeping(held: TileGuard) -> Self {
         Self::new(held, false)
@@ -116,6 +116,7 @@ impl Scripted {
             held,
             releases,
             cut: None,
+            outputs: Vec::new(),
         }
     }
 
@@ -163,8 +164,58 @@ impl Breaker for Scripted {
 }
 
 impl BreakingProducer for Scripted {
+    fn outputs(&self) -> Vec<crate::interpreter::dispatcher::Output> {
+        crate::interpreter::dispatcher::Output::from_producer(self)
+            .into_iter()
+            .chain(self.outputs.iter().cloned())
+            .collect()
+    }
+
+    fn push_output(&self, pushes: &mut Pushes<'_>) {
+        pushes.push_final(self);
+        for (port, output) in self.outputs.iter().enumerate() {
+            pushes.publish(
+                port + usize::from(self.base().downstream.is_some()),
+                &output.tiling.universal_guard(),
+                |g, _| vec![g.clone()],
+            );
+        }
+    }
+
     fn complete(&self) -> TileGuard {
         self.held.clone()
+    }
+}
+
+#[rstest::rstest]
+#[case(false)]
+#[case(true)]
+fn a_breaker_can_have_a_reader_of_only_its_additional_output(#[case] primary: bool) {
+    use crate::interpreter::dispatcher::{Entry, Output};
+    let mut source = Scripted::holding(ints().universal_guard());
+    source.outputs.push(Output {
+        tiling: ints(),
+        downstream: Arc::new(Entry::new(PipelineId(1), ints())),
+    });
+    let mut breakers = vec![
+        breaker_with_readers(source, if primary { &[2] } else { &[] }),
+        Arc::new(Scripted::holding(ints().universal_guard())),
+    ];
+    let mut reads = vec![vec![], vec![0]];
+    if primary {
+        breakers.push(Arc::new(Scripted::holding(ints().universal_guard())));
+        reads.push(vec![0]);
+    }
+    let events = run_over(reads, &breakers);
+    for reader in 1..breakers.len() {
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| **event == consume(reader, ints().universal_guard()))
+                .count(),
+            1,
+            "each output is delivered once despite publication at consume and finish"
+        );
     }
 }
 
@@ -237,15 +288,17 @@ fn a_partly_released_breaker_pushes_only_what_is_left() {
     let memo = memo_over_rows(0..6, &[1]);
     memo.consume_impl(InputId::ONLY, ints().universal_guard());
     memo.release(keys_between(2, 3));
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&*memo);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
-    let package = dispatcher.pop().expect("one package for the reader");
-    assert_eq!(package.pipeline, PipelineId(1));
+    let morsel = dispatcher
+        .claim_any_morsel()
+        .expect("one morsel for the reader");
+    assert_eq!(morsel.pipeline, PipelineId(1));
     assert!(same_region(
-        &predicate(&package.guard),
+        &predicate(&morsel.guard),
         &Predicate::True.minus(&keys_predicate(2, 3))
     ));
-    assert_eq!(dispatcher.pop(), None, "one package");
+    assert_eq!(dispatcher.claim_any_morsel(), None, "one morsel");
 }
 
 /// Every pipeline reading a breaker is queued each morsel the breaker pushes, and finishes after
@@ -329,8 +382,8 @@ fn a_reader_of_two_pipelines_consumes_both_and_finishes_after_both() {
     );
 }
 
-/// A reader takes no push of a pipeline it follows, and no package before that pipeline is
-/// quiescent, having consumed every package queued for it: here pipeline 2 follows 1 and takes
+/// A reader takes no push of a pipeline it follows, and no morsel before that pipeline is
+/// quiescent, having consumed every morsel queued for it: here pipeline 2 follows 1 and takes
 /// 0's pushes.
 #[test]
 fn a_reader_takes_nothing_before_the_pipeline_it_follows_is_quiescent() {
@@ -343,7 +396,7 @@ fn a_reader_takes_nothing_before_the_pipeline_it_follows_is_quiescent() {
     let reads = vec![vec![], vec![], vec![0, 1]];
     let mut dispatcher = Dispatcher::new(reads, UNBOUNDED);
     dispatcher.follow(PipelineId(2), PipelineId(1));
-    run(&dispatcher, &breakers);
+    run(&mut dispatcher, &breakers);
     let events = dispatcher.into_events();
     let first = events
         .iter()
@@ -373,11 +426,11 @@ fn a_reader_takes_nothing_before_the_pipeline_it_follows_is_quiescent() {
     assert_eq!(consumed_by(&events, 2), vec![low]);
 }
 
-/// The driver consumes the lowest pipeline's package first and finishes only when nothing is
+/// The driver consumes the lowest pipeline's morsel first and finishes only when nothing is
 /// queued, which pins the order across two chains: pipeline 0's push lands as it consumes, and
 /// pipeline 2 consumes it before any pipeline finishes.
 #[test]
-fn the_lowest_pipelines_package_goes_first_and_finishing_waits_for_an_empty_queue() {
+fn the_lowest_pipelines_morsel_goes_first_and_finishing_waits_for_an_empty_queue() {
     let (left, right) = (keys_between(0, 1), keys_between(2, 3));
     let breakers: Vec<BreakerHandle> = vec![
         breaker_with_readers(Scripted::holding(left.clone()), &[2]),
@@ -419,12 +472,12 @@ fn an_empty_final_guard_pushes_nothing_and_the_reader_finishes() {
 
 #[test]
 #[should_panic(expected = "pipeline 1 finishes once, after its queue is closed and consumed")]
-fn finish_with_a_package_queued_panics() {
+fn finish_with_a_morsel_queued_panics() {
     let breakers: Vec<BreakerHandle> = vec![
         breaker_with_readers(Scripted::holding(ints().universal_guard()), &[1]),
         Arc::new(Scripted::holding(ints().universal_guard())),
     ];
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&*breakers[0]);
     breakers[0].consume_impl(InputId::ONLY, ints().universal_guard());
     dispatcher.close(PipelineId(0));
     finish_pipeline(&dispatcher, &breakers, PipelineId(0));
@@ -452,8 +505,8 @@ fn finish_twice_panics() {
         breaker_with_readers(Scripted::holding(ints().universal_guard()), &[1]),
         Arc::new(Scripted::holding(ints().universal_guard())),
     ];
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
-    run(&dispatcher, &breakers);
+    let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    run(&mut dispatcher, &breakers);
     finish_pipeline(&dispatcher, &breakers, PipelineId(1));
 }
 
@@ -468,12 +521,13 @@ fn finish_twice_panics() {
 fn a_source_pipeline_finishes_after_its_input_released_what_was_queued() {
     let memo = memo_over_rows(0..6, &[]);
     let dispatcher = Dispatcher::new(vec![vec![]], UNBOUNDED);
-    dispatcher.start_source(PipelineId(0), &ints(), &ints().empty_guard());
-    let Next::Package(package) = dispatcher.try_claim(None) else {
-        panic!("a started source hands out its package")
+    dispatcher.admit(PipelineId(0), &ints().universal_guard());
+    dispatcher.close(PipelineId(0));
+    let Next::Morsel(morsel) = dispatcher.try_claim(None) else {
+        panic!("a started source hands out its morsel")
     };
     memo.consume_impl(InputId::ONLY, keys_between(0, 3));
-    dispatcher.acknowledge(package);
+    dispatcher.acknowledge(morsel);
     finish_pipeline(&dispatcher, &[memo], PipelineId(0));
 }
 
@@ -516,12 +570,12 @@ fn finish_row_released_through(path: Vec<Value>) {
     ));
     let breakers: Vec<BreakerHandle> = vec![breaker];
     let dispatcher = Dispatcher::new(vec![vec![]], UNBOUNDED);
-    dispatcher.notify(PipelineId(0), &keys_between(0, 0));
+    dispatcher.admit(PipelineId(0), &keys_between(0, 0));
     dispatcher.close(PipelineId(0));
-    let Next::Package(package) = dispatcher.try_claim(None) else {
-        panic!("a notified source hands out its package")
+    let Next::Morsel(morsel) = dispatcher.try_claim(None) else {
+        panic!("a notified source hands out its morsel")
     };
-    hand_over(&dispatcher, &breakers, package);
+    hand_over(&dispatcher, &breakers, morsel);
     finish_pipeline(&dispatcher, &breakers, PipelineId(0));
 }
 
@@ -543,7 +597,7 @@ fn a_pipeline_does_not_finish_while_its_input_holds_a_position_of_a_row_it_consu
     finish_row_released_through(vec![Value::UInt(0), Value::UInt(1)]);
 }
 
-/// A reader whose breaker acknowledges its package while its input has not released it, the
+/// A reader whose breaker acknowledges its morsel while its input has not released it, the
 /// cells it read never having arrived, does not finish: what it would push could rest on rows its
 /// input has not stated.
 #[test]
@@ -557,22 +611,22 @@ fn a_reader_finishes_after_its_input_released_what_it_consumed() {
         breaker_with_readers(Scripted::holding(ints().universal_guard()), &[1]),
         Arc::new(Scripted::keeping(ints().universal_guard())),
     ];
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
-    run(&dispatcher, &breakers);
+    let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    run(&mut dispatcher, &breakers);
 }
 
-/// A package whose guard is not of the tiling the breaker's input answers is refused.
+/// A morsel whose guard is not of the tiling the breaker's input answers is refused.
 #[test]
 #[cfg(debug_assertions)]
 #[should_panic(expected = "pipeline 1 consumes a guard of the tiling its breaker's input answers")]
-fn a_package_of_another_tiling_is_refused() {
+fn a_morsel_of_another_tiling_is_refused() {
     // The aggregate pushes a guard of its sum; the scripted breaker's input answers rows.
     let breakers: Vec<BreakerHandle> = vec![
         aggregate_over(Box::new(Input::over(&source(0..6))), &sum_tiling(), &[1]),
         Arc::new(Scripted::holding(ints().universal_guard())),
     ];
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
-    run(&dispatcher, &breakers);
+    let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    run(&mut dispatcher, &breakers);
 }
 
 #[test]
@@ -840,11 +894,11 @@ fn a_partly_released_source_pushes_morsels_over_what_is_left() {
     let memo = memo_over_rows(0..6, &[1]);
     memo.consume_impl(InputId::ONLY, ints().universal_guard());
     memo.release(keys_between(2, 3));
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 2);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 2).with_source(&*memo);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
     let mut morsels = Vec::new();
-    while let Some(package) = dispatcher.pop() {
-        morsels.push(package.guard);
+    while let Some(morsel) = dispatcher.claim_any_morsel() {
+        morsels.push(morsel.guard);
     }
     let rows: Vec<_> = morsels.iter().map(|m| named(m, 0..6)).collect();
     assert_eq!(rows, vec![BTreeSet::from([0, 1]), BTreeSet::from([4, 5])]);
@@ -855,11 +909,11 @@ fn a_partly_released_source_pushes_morsels_over_what_is_left() {
 fn a_breaker_of_one_value_pushes_one_morsel() {
     let sum = aggregate_over(Box::new(Input::over(&source(SPARSE))), &sum_tiling(), &[1]);
     sum.consume_impl(InputId::ONLY, ints().universal_guard());
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1).with_source(&*sum);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| sum.finish(InputId::ONLY, pushes));
-    let package = dispatcher.pop().expect("one morsel");
-    assert_eq!(package.guard, sum_tiling().universal_guard());
-    assert_eq!(dispatcher.pop(), None, "one morsel");
+    let morsel = dispatcher.claim_any_morsel().expect("one morsel");
+    assert_eq!(morsel.guard, sum_tiling().universal_guard());
+    assert_eq!(dispatcher.claim_any_morsel(), None, "one morsel");
 }
 
 fn source_rows(keys: &BTreeSet<u64>) -> Shared {
@@ -918,7 +972,7 @@ fn overlapping_morsels_are_refused() {
     let cut = vec![keys_between(0, 5), ints().universal_guard()];
     let mut breaker = Scripted::cutting(ints().universal_guard(), cut);
     push_to(&mut breaker, &[1]);
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1).with_source(&breaker);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         breaker.finish(InputId::ONLY, pushes)
     });
@@ -931,7 +985,7 @@ fn overlapping_morsels_are_refused() {
 #[should_panic(expected = "the reader of pipeline 0 consumes each region once")]
 fn a_region_consumed_twice_is_refused() {
     let all = ints().universal_guard();
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).scripted();
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         for _ in 0..2 {
             pushes.push(&all, |guard, _| vec![guard.clone()]);
@@ -946,14 +1000,14 @@ fn a_final_guard_pushed_twice_is_pushed_once() {
     let all = ints().universal_guard();
     let mut breaker = Scripted::holding(all);
     push_to(&mut breaker, &[1]);
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&breaker);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         for _ in 0..2 {
             breaker.finish(InputId::ONLY, pushes);
         }
     });
-    let pushed: Vec<_> = std::iter::from_fn(|| dispatcher.pop())
-        .map(|package| package.guard)
+    let pushed: Vec<_> = std::iter::from_fn(|| dispatcher.claim_any_morsel())
+        .map(|morsel| morsel.guard)
         .collect();
     assert_eq!(pushed, vec![ints().universal_guard()]);
 }
@@ -974,26 +1028,31 @@ fn a_guard_naming_part_of_what_is_held_is_cut_at_the_keys_it_names() {
 #[test]
 #[should_panic(expected = "a collection is cut into morsels in key order, which the key")]
 fn keys_without_an_order_are_refused_a_cut() {
-    let keys = vec![Value::Function(vec![]); 3];
+    let keys = vec![
+        Value::ComputableFunction(crate::interpreter::FunctionDef::UnaryOp(
+            crate::interpreter::UnaryOpKind::Not,
+        ));
+        3
+    ];
     cut_at_keys(&ints().universal_guard(), keys, 1, &ints());
 }
 
-/// Each newly final group reaches the memo once, within the package row limit. A package
+/// Each newly final group reaches the memo once, within the morsel row limit. A morsel
 /// that establishes absence can reach the memo before a later one supplies more groups.
 #[test]
-fn a_map_aggregate_pushes_a_package_per_morsel_of_its_groups() {
+fn a_map_aggregate_pushes_its_groups_in_morsels() {
     for rows in [1, 3, UNBOUNDED] {
         let (events, _, _, _) = run_chain(Top::MapSumThenMemo, rows);
-        let packages = consumed_by(&events, 2);
+        let morsels = consumed_by(&events, 2);
         let mut seen = Vec::new();
-        for package in &packages {
-            let keys = named(package, SPARSE);
-            assert!(keys.len() <= rows, "at most {rows} held groups per package");
+        for morsel in &morsels {
+            let keys = named(morsel, SPARSE);
+            assert!(keys.len() <= rows, "at most {rows} held groups per morsel");
             seen.extend(keys);
         }
         assert_eq!(seen, SPARSE, "each group arrives once at morsels of {rows}");
         assert_eq!(
-            partition_gap(&sums_tiling().universal_guard(), &packages),
+            partition_gap(&sums_tiling().universal_guard(), &morsels),
             None,
             "at morsels of {rows}"
         );
@@ -1022,7 +1081,8 @@ fn ordered_reader() -> (Dispatcher, Vec<BreakerHandle>) {
         breaker_with_readers(scripted, &[1]),
         Arc::new(Scripted::holding(ints().universal_guard())),
     ];
-    let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    let mut dispatcher =
+        Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&*breakers[0]);
     dispatcher.order(PipelineId(1));
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         breakers[0].finish(InputId::ONLY, pushes)
@@ -1036,8 +1096,8 @@ fn ordered_reader() -> (Dispatcher, Vec<BreakerHandle>) {
 #[should_panic(expected = "ordered pipeline 1 consumes the morsel claimed for it, in queue order")]
 fn a_later_morsel_consumed_first_is_refused() {
     let (dispatcher, breakers) = ordered_reader();
-    let first = dispatcher.pop().expect("the lower morsel");
-    let later = WorkPackage {
+    let first = dispatcher.claim_any_morsel().expect("the lower morsel");
+    let later = Morsel {
         pipeline: first.pipeline,
         guard: TileGuard::Function(FunctionGuard::Domain(
             Predicate::True.minus(&keys_predicate(0, 1)),
@@ -1052,10 +1112,14 @@ fn a_later_morsel_consumed_first_is_refused() {
 #[test]
 fn a_claim_skips_an_ordered_pipeline_with_a_morsel_in_flight() {
     let (dispatcher, breakers) = ordered_reader();
-    let first = dispatcher.pop().expect("the lower morsel");
-    assert_eq!(dispatcher.pop(), None, "the later morsel waits");
+    let first = dispatcher.claim_any_morsel().expect("the lower morsel");
+    assert_eq!(
+        dispatcher.claim_any_morsel(),
+        None,
+        "the later morsel waits"
+    );
     hand_over(&dispatcher, &breakers, first);
-    assert!(dispatcher.pop().is_some(), "the later morsel");
+    assert!(dispatcher.claim_any_morsel().is_some(), "the later morsel");
 }
 
 /// An ordered pipeline consumes its morsels in the order they were queued, each claimed and
@@ -1063,8 +1127,8 @@ fn a_claim_skips_an_ordered_pipeline_with_a_morsel_in_flight() {
 #[test]
 fn an_ordered_pipeline_consumes_its_morsels_in_queue_order() {
     let (dispatcher, breakers) = ordered_reader();
-    while let Some(package) = dispatcher.pop() {
-        hand_over(&dispatcher, &breakers, package);
+    while let Some(morsel) = dispatcher.claim_any_morsel() {
+        hand_over(&dispatcher, &breakers, morsel);
     }
     let high = TileGuard::Function(FunctionGuard::Domain(
         Predicate::True.minus(&keys_predicate(0, 1)),
@@ -1079,41 +1143,35 @@ fn an_ordered_pipeline_consumes_its_morsels_in_queue_order() {
     );
 }
 
-/// A package handed over without being claimed is refused, ordered pipeline or not.
+/// A morsel handed over without being claimed is refused, ordered pipeline or not.
 #[test]
-#[should_panic(expected = "pipeline 1 consumes a package claimed for it")]
-fn a_package_not_claimed_is_refused() {
+#[should_panic(expected = "pipeline 1 consumes a morsel claimed for it")]
+fn a_morsel_not_claimed_is_refused() {
     let breakers: Vec<BreakerHandle> = vec![
         breaker_with_readers(Scripted::holding(ints().universal_guard()), &[1]),
         Arc::new(Scripted::holding(ints().universal_guard())),
     ];
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
-    let package = WorkPackage {
+    let morsel = Morsel {
         pipeline: PipelineId(1),
         guard: ints().universal_guard(),
         index: 0,
     };
-    hand_over(&dispatcher, &breakers, package);
+    hand_over(&dispatcher, &breakers, morsel);
 }
 
-/// A package acknowledged twice is refused: its first acknowledgement removes the claim.
+/// A morsel acknowledged twice is refused: its first acknowledgement removes the claim.
 #[test]
-#[should_panic(expected = "pipeline 0 consumes a package claimed for it")]
-fn a_package_acknowledged_twice_is_refused() {
+#[should_panic(expected = "pipeline 0 consumes a morsel claimed for it")]
+fn a_morsel_acknowledged_twice_is_refused() {
     let dispatcher = Dispatcher::new(vec![vec![]], UNBOUNDED);
-    dispatcher.start_source(PipelineId(0), &ints(), &ints().empty_guard());
-    let package = dispatcher.pop().expect("the source's one package");
-    dispatcher.acknowledge(package.clone());
-    dispatcher.acknowledge(package);
-}
-
-/// A start closes a source, which takes nothing more: a second start is refused.
-#[test]
-#[should_panic(expected = "pipeline 0 is queued nothing once it is closed")]
-fn a_second_start_of_a_source_is_refused() {
-    let dispatcher = Dispatcher::new(vec![vec![]], UNBOUNDED);
-    dispatcher.start_source(PipelineId(0), &ints(), &ints().empty_guard());
-    dispatcher.start_source(PipelineId(0), &ints(), &ints().empty_guard());
+    dispatcher.admit(PipelineId(0), &ints().universal_guard());
+    dispatcher.close(PipelineId(0));
+    let morsel = dispatcher
+        .claim_any_morsel()
+        .expect("the source's one morsel");
+    dispatcher.acknowledge(morsel.clone());
+    dispatcher.acknowledge(morsel);
 }
 
 /// Every refusal fails the run before it panics, so a later claim answers `Failed` though no
@@ -1122,33 +1180,30 @@ fn a_second_start_of_a_source_is_refused() {
 fn a_refusal_fails_the_run_before_it_panics() {
     type Misuse = fn(&Dispatcher);
     let misuses: [(&str, Misuse); 5] = [
-        ("a second start", |dispatcher| {
-            dispatcher.start_source(PipelineId(0), &ints(), &ints().empty_guard())
+        ("an arrival after close", |dispatcher| {
+            dispatcher.admit(PipelineId(0), &ints().universal_guard());
         }),
-        (
-            "a source start of a pipeline that reads one",
-            |dispatcher| dispatcher.start_source(PipelineId(1), &ints(), &ints().empty_guard()),
-        ),
+        ("an arrival at a reader", |dispatcher| {
+            dispatcher.admit(PipelineId(1), &ints().universal_guard());
+        }),
         ("an acknowledgement for no pipeline", |dispatcher| {
-            dispatcher.acknowledge(WorkPackage {
+            dispatcher.acknowledge(Morsel {
                 pipeline: PipelineId(9),
                 guard: ints().universal_guard(),
                 index: 0,
             })
         }),
-        (
-            "a finish before the package is acknowledged",
-            |dispatcher| {
-                dispatcher.begin_finish(PipelineId(0));
-            },
-        ),
+        ("a finish before the morsel is acknowledged", |dispatcher| {
+            dispatcher.begin_finish(PipelineId(0));
+        }),
         ("a finish not begun", |dispatcher| {
             dispatcher.finish(dispatcher.pushes(PipelineId(0)))
         }),
     ];
     for (what, misuse) in misuses {
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
-        dispatcher.start_source(PipelineId(0), &ints(), &ints().empty_guard());
+        dispatcher.admit(PipelineId(0), &ints().universal_guard());
+        dispatcher.close(PipelineId(0));
         let refused =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| misuse(&dispatcher)));
         assert!(refused.is_err(), "{what} is refused");
@@ -1159,25 +1214,26 @@ fn a_refusal_fails_the_run_before_it_panics() {
     }
 }
 
-/// Claim and acknowledge every package `dispatcher` hands out for `pipeline` now: each one's
+/// Claim and acknowledge every morsel `dispatcher` hands out for `pipeline` now: each one's
 /// guard, in claim order.
 fn drain(dispatcher: &Dispatcher, pipeline: usize) -> Vec<TileGuard> {
     let mut consumed = Vec::new();
-    while let Some(package) = dispatcher.claim_of(PipelineId(pipeline)) {
-        consumed.push(package.guard.clone());
-        dispatcher.acknowledge(package);
+    while let Some(morsel) = dispatcher.claim_morsel(PipelineId(pipeline)) {
+        consumed.push(morsel.guard.clone());
+        dispatcher.acknowledge(morsel);
     }
     consumed
 }
 
-/// A notified region is cut every `morsel_rows` positions counted across its runs.
+/// The source counts positions across runs. Its reader keeps those cuts even with
+/// a different target size.
 #[test]
-fn a_notified_region_is_cut_every_rows_positions_across_its_runs() {
-    let dispatcher = Dispatcher::new(vec![vec![]], 2);
-    dispatcher.notify(
-        PipelineId(0),
-        &keys_between(0, 2).union(&keys_between(10, 12)),
-    );
+fn admission_preserves_the_sources_cuts_across_runs() {
+    let dispatcher = Dispatcher::new(vec![vec![]], 1);
+    let region = keys_between(0, 2).union(&keys_between(10, 12));
+    for piece in morsels::cut_positions(&region, 2, 64) {
+        dispatcher.admit(PipelineId(0), &piece);
+    }
     let guards: Vec<_> = drain(&dispatcher, 0);
     assert_eq!(
         guards,
@@ -1189,11 +1245,11 @@ fn a_notified_region_is_cut_every_rows_positions_across_its_runs() {
     );
 }
 
-/// A notified guard that names no finite run of positions is one package.
+/// A notified guard that names no finite run of positions is one morsel.
 #[test]
-fn a_notified_guard_of_no_positions_is_one_package() {
+fn a_notified_guard_of_no_positions_is_one_morsel() {
     let dispatcher = Dispatcher::new(vec![vec![]], 2);
-    dispatcher.notify(PipelineId(0), &ints().universal_guard());
+    dispatcher.admit(PipelineId(0), &ints().universal_guard());
     assert_eq!(drain(&dispatcher, 0), vec![ints().universal_guard()]);
 }
 
@@ -1206,14 +1262,14 @@ fn a_complete_source_waits_for_its_feed_to_close() {
         Scripted::holding(ints().universal_guard()),
         &[],
     )];
-    dispatcher.notify(source, &keys_between(0, 0));
-    let package = dispatcher
-        .claim_of(source)
+    dispatcher.admit(source, &keys_between(0, 0));
+    let morsel = dispatcher
+        .claim_morsel(source)
         .expect("the first delivery is queued");
-    hand_over(&dispatcher, &breakers, package);
+    hand_over(&dispatcher, &breakers, morsel);
     assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
     assert!(matches!(
-        dispatcher.try_notify(source, &keys_between(1, 1)),
+        dispatcher.try_admit(source, &keys_between(1, 1)),
         Admission::Queued
     ));
     assert_eq!(drain(&dispatcher, source.0), vec![keys_between(1, 1)]);
@@ -1236,7 +1292,7 @@ fn a_complete_source_waits_for_its_feed_to_close() {
 fn a_source_notified_after_its_close_is_refused() {
     let dispatcher = Dispatcher::new(vec![vec![]], 2);
     dispatcher.close(PipelineId(0));
-    dispatcher.notify(PipelineId(0), &keys_between(0, 1));
+    dispatcher.admit(PipelineId(0), &keys_between(0, 1));
 }
 
 /// A pipeline that reads another is queued what that one pushes, not notified.
@@ -1244,7 +1300,7 @@ fn a_source_notified_after_its_close_is_refused() {
 #[should_panic(expected = "pipeline 1 is queued arrivals only as a source")]
 fn a_reader_notified_is_refused() {
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 2);
-    dispatcher.notify(PipelineId(1), &keys_between(0, 1));
+    dispatcher.admit(PipelineId(1), &keys_between(0, 1));
 }
 
 /// A source closes once.
@@ -1256,55 +1312,58 @@ fn a_second_close_is_refused() {
     dispatcher.close(PipelineId(0));
 }
 
-/// A limited source takes a notify only while fewer packages than its limit are outstanding,
+/// A limited source takes a notify only while fewer morsels than its limit are outstanding,
 /// and takes more once one is acknowledged.
 #[test]
 fn a_limited_source_takes_a_notify_below_its_limit() {
     let mut dispatcher = Dispatcher::new(vec![vec![]], 1);
     dispatcher.limit(PipelineId(0), 2);
     assert!(matches!(
-        dispatcher.try_notify(PipelineId(0), &keys_between(0, 0)),
+        dispatcher.try_admit(PipelineId(0), &keys_between(0, 0)),
         Admission::Queued
     ));
     assert!(matches!(
-        dispatcher.try_notify(PipelineId(0), &keys_between(1, 1)),
+        dispatcher.try_admit(PipelineId(0), &keys_between(1, 1)),
         Admission::Queued
     ));
     assert!(
         matches!(
-            dispatcher.try_notify(PipelineId(0), &keys_between(2, 2)),
+            dispatcher.try_admit(PipelineId(0), &keys_between(2, 2)),
             Admission::Full
         ),
-        "two packages are outstanding"
+        "two morsels are outstanding"
     );
-    let package = dispatcher.claim_of(PipelineId(0)).expect("a package");
+    let morsel = dispatcher.claim_morsel(PipelineId(0)).expect("a morsel");
     assert!(
         matches!(
-            dispatcher.try_notify(PipelineId(0), &keys_between(2, 2)),
+            dispatcher.try_admit(PipelineId(0), &keys_between(2, 2)),
             Admission::Full
         ),
-        "a claimed package is outstanding until it is acknowledged"
+        "a claimed morsel is outstanding until it is acknowledged"
     );
-    dispatcher.acknowledge(package);
+    dispatcher.acknowledge(morsel);
     assert!(matches!(
-        dispatcher.try_notify(PipelineId(0), &keys_between(2, 2)),
+        dispatcher.try_admit(PipelineId(0), &keys_between(2, 2)),
         Admission::Queued
     ));
     assert_eq!(dispatcher.outstanding(PipelineId(0)), 2);
 }
 
-/// A notify admitted below the limit queues every morsel it cuts, and a notify of nothing
-/// returns at once.
+/// A single large morsel takes one credit. An empty arrival needs none.
 #[test]
-fn a_notify_below_the_limit_queues_all_its_morsels() {
+fn one_producer_morsel_uses_one_credit() {
     let mut dispatcher = Dispatcher::new(vec![vec![]], 1);
     dispatcher.limit(PipelineId(0), 1);
     assert!(matches!(
-        dispatcher.try_notify(PipelineId(0), &keys_between(0, 3)),
+        dispatcher.try_admit(PipelineId(0), &keys_between(0, 3)),
         Admission::Queued
     ));
-    dispatcher.notify(PipelineId(0), &ints().empty_guard());
-    assert_eq!(dispatcher.outstanding(PipelineId(0)), 4);
+    assert!(matches!(
+        dispatcher.try_admit(PipelineId(0), &ints().empty_guard()),
+        Admission::Queued
+    ));
+    assert_eq!(dispatcher.outstanding(PipelineId(0)), 1);
+    assert_eq!(drain(&dispatcher, 0), vec![keys_between(0, 3)]);
 }
 
 /// A reader is queued what is pushed to it, which no limit holds back.
@@ -1314,22 +1373,22 @@ fn a_limited_reader_is_refused() {
     Dispatcher::new(vec![vec![], vec![0]], 1).limit(PipelineId(1), 2);
 }
 
-/// A push lands only while its pipeline has not finished.
+/// Finish seals even a silent output, so a late push fails at reservation.
 #[test]
-#[should_panic(expected = "pipeline 0 lands its pushes before it finishes")]
-fn a_push_landed_after_the_finish_is_refused() {
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+#[should_panic(expected = "a completed output reserves no new region")]
+fn a_push_reserved_after_the_finish_is_refused() {
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).scripted();
     dispatcher.finish_by_hand(PipelineId(0), |_| {});
     let mut pushes = dispatcher.pushes(PipelineId(0));
     pushes.push(&keys_between(0, 1), |guard, _| vec![guard.clone()]);
     dispatcher.land(pushes);
 }
 
-/// Pushes dropped with morsels unlanded would lose the reader's packages, which fails the run.
+/// Pushes dropped with morsels unlanded would lose the reader's morsels, which fails the run.
 #[test]
 #[should_panic(expected = "pipeline 0 lands its pushes through Dispatcher::land")]
 fn pushes_dropped_with_morsels_are_refused() {
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).scripted();
     let mut pushes = dispatcher.pushes(PipelineId(0));
     pushes.push(&keys_between(0, 1), |guard, _| vec![guard.clone()]);
     drop(pushes);
@@ -1410,8 +1469,8 @@ fn under_tags(keys_by_tag: Vec<(usize, Predicate)>) -> TileGuard {
 }
 
 /// A push climbs the reader's chain as each operator restates it: through the arm of a tagged
-/// union it lands under the arm's tag, as a guard of the reader's input. Each morsel is a package:
-/// a push passes the union's gate, which nothing pulls between the morsels.
+/// union it lands under the arm's tag, as a guard of the reader's input. Each morsel
+/// passes the union's gate, which nothing pulls between the morsels.
 #[test]
 fn a_push_lands_restated_by_the_chain_and_past_the_gate() {
     use crate::ccl::FieldKey;
@@ -1428,12 +1487,12 @@ fn a_push_lands_restated_by_the_chain_and_past_the_gate() {
     let shared = gated_entry(&input);
     let arm = forwarding_consumer_tagging(&shared, FieldKey::Index(1));
     scripted.base_mut().pushing_to(Arc::new(Boxed(arm)));
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&scripted);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         scripted.finish(InputId::ONLY, pushes)
     });
-    let queued: Vec<TileGuard> = std::iter::from_fn(|| dispatcher.pop())
-        .map(|package| package.guard)
+    let queued: Vec<TileGuard> = std::iter::from_fn(|| dispatcher.claim_any_morsel())
+        .map(|morsel| morsel.guard)
         .collect();
     assert_eq!(
         queued,
@@ -1441,7 +1500,7 @@ fn a_push_lands_restated_by_the_chain_and_past_the_gate() {
     );
     assert!(
         queued.iter().all(|guard| guard.check_from(&input)),
-        "each package is a guard of the reader's input: {queued:?}"
+        "each morsel is a guard of the reader's input: {queued:?}"
     );
 }
 
@@ -1453,15 +1512,16 @@ fn a_push_naming_every_tag_whole_lands_universal() {
     let every_tag = under_tags(vec![(0, Predicate::True), (1, Predicate::True)]);
     assert!(!every_tag.is_universal(), "{every_tag:?}");
     let mut scripted = Scripted::holding(every_tag);
+    scripted.base_mut().tiling = input.clone();
     let shared = gated_entry(&input);
     let path = forwarding_consumer_keeping_keys(&shared);
     scripted.base_mut().pushing_to(Arc::new(Boxed(path)));
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&scripted);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         scripted.finish(InputId::ONLY, pushes)
     });
-    let queued: Vec<TileGuard> = std::iter::from_fn(|| dispatcher.pop())
-        .map(|package| package.guard)
+    let queued: Vec<TileGuard> = std::iter::from_fn(|| dispatcher.claim_any_morsel())
+        .map(|morsel| morsel.guard)
         .collect();
     assert_eq!(queued, vec![input.universal_guard()]);
 }
@@ -1550,7 +1610,7 @@ fn a_push_that_re_enters_its_chain_fails_the_run() {
     let mut scripted = Scripted::cutting(keys_between(0, 1), vec![keys_between(0, 1)]);
     let path = forwarding_consumer_keeping_keys(&shared);
     scripted.base_mut().pushing_to(Arc::new(Boxed(path)));
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
+    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&scripted);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         scripted.finish(InputId::ONLY, pushes)
     });
@@ -1580,12 +1640,13 @@ fn a_push_reaches_every_slot_of_a_fan_out() {
         })
         .collect();
     scripted.base_mut().pushing_to(Arc::new(Through(input)));
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0], vec![0]], UNBOUNDED);
+    let dispatcher =
+        Dispatcher::new(vec![vec![], vec![0], vec![0]], UNBOUNDED).with_source(&scripted);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         scripted.finish(InputId::ONLY, pushes)
     });
-    let mut queued: Vec<(usize, TileGuard)> = std::iter::from_fn(|| dispatcher.pop())
-        .map(|package| (package.pipeline.0, package.guard))
+    let mut queued: Vec<(usize, TileGuard)> = std::iter::from_fn(|| dispatcher.claim_any_morsel())
+        .map(|morsel| (morsel.pipeline.0, morsel.guard))
         .collect();
     queued.sort_by_key(|(pipeline, _)| *pipeline);
     assert_eq!(
@@ -1645,6 +1706,7 @@ fn planned_through(consumer: Box<dyn Consumer>, held: TileGuard) -> Dispatcher {
     dispatcher.plan_route(PipelineId(1), PipelineId(0), reached);
     let mut scripted = Scripted::holding(held);
     scripted.base_mut().pushing_to(consumer);
+    let dispatcher = dispatcher.with_source(&scripted);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         scripted.finish(InputId::ONLY, pushes)
     });
@@ -1661,7 +1723,7 @@ fn a_push_lands_along_the_route_its_planner_walked() {
         keys_between(0, 1),
     );
     assert_eq!(
-        dispatcher.pop().map(|package| package.guard),
+        dispatcher.claim_any_morsel().map(|morsel| morsel.guard),
         Some(keys_between(0, 1))
     );
 }

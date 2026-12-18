@@ -19,12 +19,12 @@
 //! empties still has a key, while a region with no surviving sale never partitions.
 //! Pre-filtering needs none of this machinery either, its predicate being closed.
 
-use super::common::expect_scalar;
+use super::common::expect_stdout;
 
 #[test]
 fn groupby_filtered_rollup() {
-    expect_scalar(
-        include_str!("program.cambra"),
-        r#"Function [ "east": 150, "north": 0, "south": 75, "west": 200 ]"#,
+    expect_stdout(
+        "groupby_filtered_rollup",
+        &["east: 150", "north: 0", "south: 75", "west: 200"],
     );
 }

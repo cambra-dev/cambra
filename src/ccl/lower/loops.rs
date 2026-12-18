@@ -930,7 +930,7 @@ fn lower_for_body_stmt(
                 Expr::new(TypedExprNode::Case {
                     scrutinee: None,
                     branches: out_branches,
-                    refuted: Vec::new(),
+                    refuted: Default::default(),
                 }),
                 stmt.span,
             ))
@@ -1870,7 +1870,7 @@ fn lower_loop_body_chain_scoped(
             // `mut_elim::WriterWalk` merges its branches into one writer
             // decision with a per-accumulator value-`Case`. See
             // `src/ccl/design/mutability.md`, "Value-selecting `Case` and
-            // conditional induction writes (partially implemented)".
+            // conditional induction writes".
             ChlStmt::If {
                 branches,
                 else_body,
@@ -2011,7 +2011,7 @@ fn build_loop_if_case(
         Expr::new(TypedExprNode::Case {
             scrutinee: None,
             branches: out,
-            refuted: Vec::new(),
+            refuted: Default::default(),
         }),
         stmt_span,
     ))

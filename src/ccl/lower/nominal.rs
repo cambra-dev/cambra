@@ -766,9 +766,9 @@ fn lower_decl_requirements(
         .map(|(i, p)| PolyParam {
             param: Rc::clone(p),
             kind: if p.arity == 0 {
-                TypeKind::Type
+                TypeKind::Type.into()
             } else {
-                TypeKind::family(head.family_domains(i).to_vec(), None)
+                crate::ccl::ty::TypeParamKind::family(head.family_domains(i).to_vec(), None)
             },
             bound_at: None,
         })
@@ -1000,7 +1000,7 @@ pub(in crate::ccl::lower) fn predicate_term(
                         body: otherwise,
                     },
                 ],
-                refuted: Vec::new(),
+                refuted: Default::default(),
             })
         }
         _ => unreachable!("a predicate holds `{term}`"),
@@ -1795,13 +1795,16 @@ fn bind_constructor(
 /// The method `Option::is_none`, which `std` declares with `Option`.
 const IS_NONE: &str = "is_none";
 
-/// The method `Option::value`, which `std` declares with `Option`, and that `x!` calls.
+/// The method `Option::value`, which `std` declares with `Option`.
 const VALUE: &str = "value";
 
 /// `x!`: the payload of `x`, an `Option` proven `some` (`docs/chl-spec.md`, "Subscript and
-/// unwrap syntax \[Decided\]"). It applies `std`'s `Option::value`, whose parameter's
-/// refinement is the proof `x`'s type owes. A module that declares its own `Option` still
-/// unwraps `std`'s, the type its lookups answer.
+/// unwrap syntax \[Decided\]"), lowered in place to
+/// `match x: case Option::some(v): v; case Option::none: unreachable`. The `unreachable` arm
+/// requires of `x`'s type that `none` did not build it, the proof `x` owes
+/// (`src/ccl/design/type-inference.md`, "Unreachable arms"). Written where `x` is,
+/// the `match` lets a read through `x` continue into the payload, as a written `match` does. A
+/// module that declares its own `Option` still unwraps `std`'s, the type its lookups answer.
 pub(super) fn lower_unwrap(
     target: &Spanned<ChlExpr>,
     span: Span,
@@ -1811,21 +1814,43 @@ pub(super) fn lower_unwrap(
     if matches!(target.node, TypedExprNode::Error) {
         return Ok(target);
     }
-    let binding = std_option_member(VALUE, span, ctx)?;
-    let function = ctx.tag_image(Expr::var(binding), span);
-    Ok(Expr::apply(target, function))
+    let decl = std_option_decl(span, ctx)?;
+    let none = decl.tag(V_NONE.name());
+    let label = "lower.unwrap";
+    let payload = ctx.fresh_ignored_payload();
+    let read = ctx.tag_machinery(Expr::var(payload.as_str()), span, label);
+    let guard = ctx.tag_machinery(Expr::lit(Lit::Bool(true)), span, label);
+    let mut case = Expr::match_expr(
+        target,
+        vec![crate::ccl::Branch {
+            pattern: Some(Pattern {
+                head: PatternHead::Constructor {
+                    decl,
+                    ctor: V_SOME.name().into(),
+                },
+                head_occurrence: Occurrence::mint(),
+                binding: TypedBinding::new_unannotated(payload, Occurrence::mint()),
+                empty_payload: false,
+            }),
+            guard,
+            body: read,
+        }],
+    );
+    let TypedExprNode::Case { refuted, .. } = &mut case.node else {
+        unreachable!("`match_expr` builds a `Case`")
+    };
+    *refuted = crate::ccl::Refuted {
+        tags: vec![none],
+        by_unwrap: true,
+    };
+    Ok(ctx.tag_image(case, span))
 }
 
-/// The name this module reads `std`'s `Option` member `name` by: the member's own binding in
-/// `std`, which declares it, and elsewhere the binding spelled through the qualifier that
-/// reaches `std`'s `Option`, as a method call spells a foreign candidate ([`foreign_methods`]).
-fn std_option_member(
-    name: &str,
-    span: Span,
-    ctx: &LoweringContext,
-) -> Result<String, LoweringError> {
+/// `std`'s `Option`: the declaration in `std`, and elsewhere the one reached through the first
+/// qualifier that reaches it, as a method call reaches a foreign candidate ([`foreign_methods`]).
+fn std_option_decl(span: Span, ctx: &LoweringContext) -> Result<Rc<NominalDecl>, LoweringError> {
     if let Some(decl) = ctx.nominal_types.iter().find(|d| d.is_option()) {
-        return Ok(member_binding(decl, name));
+        return Ok(Rc::clone(decl));
     }
     let mut qualifiers: Vec<&super::modules::Qualifier> = ctx
         .module
@@ -1842,17 +1867,13 @@ fn std_option_member(
                 .nominal
                 .values()
                 .find(|ty| ty.public && ty.decl.is_option())?;
-            Some(format!(
-                "{}::{}",
-                qualifier.name,
-                member_binding(&option.decl, name)
-            ))
+            Some(Rc::clone(&option.decl))
         })
         .ok_or_else(|| {
             LoweringError::internal(
                 span,
-                "`x!` applies `std`'s `Option::value`, which no qualifier of this module \
-                 reaches: a std module that writes `x!` imports `std`",
+                "`x!` matches `std`'s `Option`, which no qualifier of this module reaches: a std \
+                 module that writes `x!` imports `std`",
             )
         })
 }
@@ -1975,7 +1996,7 @@ fn bind_function_of(
                 .iter()
                 .map(|p| PolyParam {
                     param: Rc::clone(p),
-                    kind: TypeKind::Type,
+                    kind: TypeKind::Type.into(),
                     bound_at: None,
                 })
                 .collect(),

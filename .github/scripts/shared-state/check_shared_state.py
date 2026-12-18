@@ -119,15 +119,12 @@ EXPECTED_EXCEPTIONS = [
     # The region a pipeline's breaker has pushed to its reader. A push of the breaker's final
     # guard pushes what is not in it and grows it in one step, so two threads pushing for one
     # pipeline push disjoint regions. What crosses it is a guard naming a region, never a tile.
-    ("src/interpreter/dispatcher.rs", "cell of `Option<TileGuard>`"),
+    ("src/interpreter/dispatcher.rs", "cell of `OutputProgress`"),
     # The lock a dispatcher's sleeping worker waits under; it guards no data.
     ("src/interpreter/dispatcher.rs", "cell of `()`"),
-    # The notification caches in front of a pairing operator's inputs (`SharedDelivered`) and of
-    # an aligned operator's arms (`SharedAligned`): the regions each input has delivered, which the
-    # consumers in front of the inputs read and grow on each delivery. What crosses them is
-    # predicates, never a tile.
+    # The consumers of a pairing operator share the regions each input has delivered
+    # (`SharedDelivered`). Only predicates cross between them.
     ("src/interpreter/notifications.rs", "shared cell of `Delivered`"),
-    ("src/interpreter/notifications.rs", "shared cell of `AlignedDelivered`"),
     # `MemoProducer::reading_input`: held shared by each consume while it reads the input and
     # exclusively by a release of the input, so a release waits for the consumes in flight. It
     # guards no data.
@@ -157,7 +154,13 @@ EXPECTED_EXCEPTIONS = [
     ("src/interpreter/tile_operators/aggregate.rs", "cell of `MapAggregateState`"),
     ("src/interpreter/tile_operators/extract_final.rs", "cell of `FinalValueState`"),
     ("src/interpreter/tile_operators/fanout.rs", "cell of `Tile`"),
-    ("src/interpreter/tile_operators/rekey_sorted.rs", "cell of `RekeyState`"),
+    # The driver's second output states finished keys through an empty collection.
+    ("src/interpreter/commit_operator/replies.rs", "cell of `Predicate`"),
+    # All reply ports of one writer publish the same exact completion.
+    ("src/interpreter/commit_operator/replies.rs", "cell of `Progress`"),
+    # The commit producer owns sparse rows behind one ordinary fan-out per tap.
+    ("src/interpreter/commit_operator/replies.rs", "cell of `Weak<Mutex<Replies>>`"),
+    ("src/interpreter/commit_operator/replies.rs", "shared cell of `Replies`"),
     # A pipeline chain producer's own state. Several worker threads pull one pipeline's chain, so
     # `get` and `release` change it through `&self` under the lock. No other operator holds the
     # producer.
@@ -169,10 +172,11 @@ EXPECTED_EXCEPTIONS = [
     ("src/interpreter/tile_operators/mod.rs", "cell of `Box<RwLock<TileGuard>>`"),
     ("src/interpreter/tile_operators/mod.rs", "cell of `TileGuard`"),
     ("src/interpreter/tile_operators/mod.rs", "cell of `Vec<RecordedAnswer>`"),
-    # A sink breaker's own state at the I/O boundary, which each consume changes through `&self`;
+    # A sink subscription's delivery history at the I/O boundary, which each consume changes through `&self`;
     # nothing reads it back into the graph.
-    ("src/interpreter/tile_operators/sink_breaker.rs", "cell of `Hands`"),
-    ("src/interpreter/tile_operators/sink_breaker.rs", "shared cell of `HashMap<EntryKey, DeliveredIdentity>`"),
+    # Finite main owns its buffered answer until its terminal delivery succeeds.
+    ("src/interpreter/tile_operators/sink_subscription.rs", "cell of `Option<Tile>`"),
+    ("src/interpreter/tile_operators/sink_subscription.rs", "shared cell of `HashMap<EntryKey, DeliveredIdentity>`"),
     # A Cartesian iteration's state, twice: the producer's field and the field of its own leaf
     # consumer (`CartesianSource`), which ingests arrivals from data sources at the I/O boundary into
     # it. No other operator reaches the cell.

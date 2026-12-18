@@ -1,13 +1,14 @@
 //! Integration tests for the demo program gallery.
 //!
 //! Each subdirectory is one demo program: a `program.cambra` source plus a
-//! `mod.rs` containing the program's `#[test]` function(s).  Shared
-//! pipeline / HTTP-client glue lives in `common/`.
+//! `mod.rs` containing the program's `#[test]` function(s).  The tests run the
+//! executable entry point through the helpers in `common/`.
 //!
 //! To add a new program: create `tests/programs/<name>/` with a
 //! `program.cambra` and a `mod.rs`, then add a `mod <name>;` line below.
 //! Every `mod.rs`'s `#[test]` items are part of the library's test build, under
-//! `it::programs::` (`cargo test -p cambra --lib programs::`).
+//! `it::programs::`, and they spawn the `cambra` executable, which `cargo it programs::` builds
+//! (`.cargo/config.toml`).
 //!
 //! `compile_timing.rs` is the gallery's ignored compile-time driver rather than
 //! a program: it discovers the `.cambra` files itself, so a new program needs
@@ -15,7 +16,7 @@
 //!
 //! For the human-facing gallery, see `docs/demo-programs.md`.
 
-mod common;
+pub(in crate::it) mod common;
 mod compile_timing;
 use crate::it::panic_message;
 use crate::it::quiet_panics;

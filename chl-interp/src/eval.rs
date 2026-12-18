@@ -549,6 +549,7 @@ const BUILTIN_FUNCTIONS: &[(&str, &str, &[usize])] = &[
     ("Exponentiable", "pow", &[0, 1]),
     ("Negatable", "neg", &[0]),
     ("Iterable", "elements", &[0]),
+    ("Indexable", "values", &[0]),
 ];
 
 /// The function of an operator's trait an arithmetic operator calls (`docs/chl-spec.md`,
@@ -2481,6 +2482,10 @@ impl Interp {
                 place.path.push(ValueProjection::Index(self.eval(index)?));
                 Ok((name, Slot::Mut(place)))
             }
+            // `c[k]!` names the entry `c[k]` reads; `write_spelling` checks the `!`.
+            Expr::Unwrap(index) if matches!(index.node, Expr::Subscript { .. }) => {
+                self.eval_place_path(index)
+            }
             _ => err("a projected write must name a place variable"),
         }
     }
@@ -3376,49 +3381,35 @@ impl Interp {
                 Ok(Value::Record(fields))
             }
 
-            // `c[k]!` is the entry at `k`; the checked `c[k]` answers `Option::some(v)` for an
-            // entry and `Option::none` where there is none (`docs/chl-spec.md`, "3.9 Subscript
-            // and attribute access").
-            Expr::Subscript {
-                target,
-                index,
-                checked,
-            } => {
+            // `c[k]` answers `Option::some(v)` for an entry and `Option::none` for an absent key.
+            Expr::Subscript { target, index } => {
                 let t = self.eval(target)?;
                 let k = self.eval(index)?;
                 if any_pending([&t, &k]) {
                     return Ok(Value::Pending);
                 }
+                let t = match t {
+                    v @ Value::Nominal { .. } => self.dispatch("Indexable", "values", vec![v])?,
+                    other => other,
+                };
+                if matches!(t, Value::Pending) {
+                    return Ok(Value::Pending);
+                }
                 match t {
                     Value::Collection(c) => {
                         let found = c.entries().iter().find(|(key, _)| *key == k);
-                        match (found, *checked) {
-                            (Some((_, v)), false) => Ok(v.clone()),
-                            (None, false) => err(format!("no entry at key {k}")),
-                            (Some((_, v)), true) => Ok(Value::Nominal {
-                                ty: OPTION.to_string(),
-                                ctor: "some".to_string(),
-                                payload: Box::new(v.clone()),
-                            }),
-                            (None, true) => Ok(Value::Nominal {
-                                ty: OPTION.to_string(),
-                                ctor: "none".to_string(),
-                                payload: Box::new(Value::Unit),
-                            }),
-                        }
-                    }
-                    Value::Record(_) if *checked => {
-                        err("a checked subscript of a product is not defined")
-                    }
-                    Value::Record(fields) => {
-                        let Value::Int(i) = k else {
-                            return err("a product is subscripted by position");
+                        let (ctor, payload) = match found {
+                            Some((_, value)) => ("some", value.clone()),
+                            None => ("none", Value::Unit),
                         };
-                        fields
-                            .into_iter()
-                            .find(|(n, _)| *n == format!("_{i}"))
-                            .map(|(_, v)| v)
-                            .ok_or_else(|| Error::Message(format!("no component _{i}")))
+                        Ok(Value::Nominal {
+                            ty: OPTION.to_string(),
+                            ctor: ctor.to_string(),
+                            payload: Box::new(payload),
+                        })
+                    }
+                    Value::Record(_) => {
+                        err("a subscript of a product is not defined; use a projection")
                     }
                     other => err(format!("cannot subscript {other}")),
                 }
@@ -3949,7 +3940,7 @@ fn int_pow(base: &BigInt, exponent: &BigInt) -> Option<BigInt> {
 }
 
 /// Apply a binary operator. A division by zero is an [`Error`]: the spec leaves it undefined
-/// (`docs/chl-spec.md`, "Partiality is not yet defined [Open]"). Integer arithmetic is exact.
+/// (`docs/chl-spec.md`, "Partiality is not yet defined \[Open\]"). Integer arithmetic is exact.
 fn binop(op: BinOp, l: Value, r: Value) -> Result<Value, Error> {
     if any_pending([&l, &r]) {
         return Ok(Value::Pending);
@@ -4011,8 +4002,8 @@ fn builtin_function(
         ("Multipliable", "mul") => pair(values).map(|(l, r)| binop(BinOp::Mul, l, r))?,
         ("Divisible", "div") => pair(values).map(|(l, r)| binop(BinOp::FloorDiv, l, r))?,
         ("Exponentiable", "pow") => pair(values).map(|(l, r)| binop(BinOp::Pow, l, r))?,
-        // A collection is its own `Elements` (`docs/chl-spec.md`, "Trait requirements").
-        ("Iterable", "elements") => match values {
+        // A structural collection is its own `Elements` and `Values`.
+        ("Iterable", "elements") | ("Indexable", "values") => match values {
             [c @ Value::Collection(_)] => Ok(c.clone()),
             _ => return None,
         },
@@ -4491,6 +4482,37 @@ mod tests {
             v.to_string(),
             "[`out<<(()): 9, `out<<#1(()): 12, `out<<#2(()): 15]"
         );
+    }
+
+    #[test]
+    fn indexable_reads_the_structural_values() {
+        let v = out(indoc! {r#"
+            out = test_sink()
+            type Wrapped = List(Int)
+            instance Indexable(Wrapped):
+                Values = List(Int)
+                def values(c):
+                    c.extract()
+            def total(c):
+                sum(summon(Indexable(_))::values(c))
+            out << total([1, 2, 3]) + total(Wrapped::new(box([4, 5])))
+        "#});
+        assert_eq!(v.to_string(), "[(): 15]");
+    }
+
+    #[test]
+    fn subscripts_read_indexable_values() {
+        let v = out(indoc! {r#"
+            out = test_sink()
+            type Wrapped = List(Int)
+            instance Indexable(Wrapped):
+                Values = List(Int)
+                def values(c):
+                    c.extract()
+            w = Wrapped::new(box([4, 5]))
+            out << (w[1] == Option::some(5) and w[1]! == 5 and (w[1])! == 5)
+        "#});
+        assert_eq!(v.to_string(), "[(): true]");
     }
 
     /// A `for` binder takes a constructor pattern apart, as the compiler does.

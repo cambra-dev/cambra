@@ -22,9 +22,7 @@ use bit_set::BitSet;
 use cambra::ccl::Type;
 use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program, render_errors};
 use cambra::ccl::load::LoadedProgram;
-use cambra::interpreter::{
-    BaseType, ColumnValue, Consumer, Extent, Predicate, TestDataSource, Tile, Value,
-};
+use cambra::interpreter::{BaseType, ColumnValue, Extent, Predicate, TestDataSource, Tile, Value};
 use rstest_log::rstest;
 use smol_str::SmolStr;
 
@@ -35,9 +33,8 @@ use indoc::{formatdoc, indoc};
 /// `needle` (pins the specific failure).
 fn check_compile_error(code: &str, needle: &str) {
     let mut ctx = GlobalContext::default();
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::from_text("<transactional-test>", code);
-    let err = match compile_program(&mut ctx, &loaded, consumer) {
+    let err = match compile_program(&mut ctx, &loaded) {
         Ok(_) => panic!("expected a compile error containing {needle:?}; program compiled"),
         Err(e) => e,
     };
@@ -772,8 +769,7 @@ fn progress_feed_inside_tx() {
 }
 
 /// A reply fed inside a block over a concatenated source is keyed by the item it answers, a
-/// position of the concatenation, whose positions are a union tagged by part: the store pairs
-/// each reply with that position and `RekeySorted` re-keys the tap by it.
+/// position of the concatenation. The tap keeps the tagged position from the original proposal.
 #[test]
 fn a_reply_over_a_concatenation_is_keyed_by_its_item() {
     check_sink(
@@ -2515,9 +2511,8 @@ fn a_finite_mut_var_completes_despite_a_live_unrelated_writer() {
         Extent::Base(BaseType::Int),
     );
     ctx.register_source(src.clone());
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     assert_eq!(stores_in(&compiled.ast), vec!["Txn[a]", "Txn[b]"]);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
@@ -2575,9 +2570,8 @@ fn a_finite_mut_var_completes_despite_a_live_writer_it_shares_a_transaction_with
         Extent::Base(BaseType::Int),
     );
     ctx.register_source(src.clone());
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     assert_eq!(
         stores_in(&compiled.ast),
         vec!["Txn[a,b]"],
@@ -2635,7 +2629,7 @@ fn final_key_notifications_wait_for_every_requested_key() {
     );
     ctx.register_source(source.clone());
     let loaded = LoadedProgram::test(code);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     source
         .write()
         .unwrap_or_else(PoisonError::into_inner)
@@ -2693,9 +2687,8 @@ fn a_read_only_mentioned_key_completes_while_a_live_writer_runs() {
         Extent::Base(BaseType::Int),
     );
     ctx.register_source(src.clone());
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     assert_eq!(
         stores_in(&compiled.ast),
         vec!["Txn[total,limit]"],
@@ -2798,8 +2791,7 @@ fn computed_live_cross_endpoint_read_compiles() {
 
     "#};
     let mut ctx = GlobalContext::default();
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-    let _ = compile_program(&mut ctx, &LoadedProgram::test(code), consumer)
+    let _ = compile_program(&mut ctx, &LoadedProgram::test(code))
         .expect("a computed live cross-endpoint read should compile");
 }
 
@@ -2830,8 +2822,7 @@ fn live_read_combining_request_and_store_compiles() {
 
     "#};
     let mut ctx = GlobalContext::default();
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-    let _ = compile_program(&mut ctx, &LoadedProgram::test(code), consumer)
+    let _ = compile_program(&mut ctx, &LoadedProgram::test(code))
         .expect("a live reply combining the request with a mutable variable read should compile");
 }
 
@@ -2867,9 +2858,8 @@ fn live_reply_combines_request_and_store() {
         Extent::Base(BaseType::Int),
     );
     ctx.register_source(src.clone());
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     // Drain the commit store first, with no request present: the reader pulls the
@@ -5368,6 +5358,22 @@ fn a_dereference_of_a_direct_or_stored_reference_reads_its_cell() {
             add(&*r, &*s)
     await_final(a) * 10 + await_final(b)
 "}, 12)]
+#[case::distinct_ref_parameters_under_guard(indoc! {"
+    a: Cell(Int) := 0
+    b: Cell(Int) := 0
+    done: Cell(Int) := 0
+    def add(p: Mut(Int), q: Mut(Int)):
+        p += 1
+        q += 2
+    def both(r: Ref(Int), s: Ref(Int)) => Int:
+        if r != s:
+            add(&*r, &*s)
+        1
+    with begin():
+        done := both(ref(a), ref(b))
+        done += both(ref(a), ref(a))
+    await_final(a) * 10 + await_final(b)
+"}, 12)]
 #[case::nested_reference(indoc! {"
     a: Cell({n: Int}) := (n=0)
     outer: Cell({target: Ref({n: Int})}) := (target=ref(a))
@@ -5386,6 +5392,22 @@ fn a_dereference_of_a_direct_or_stored_reference_reads_its_cell() {
 "}, 1)]
 fn indirect_cell_ref_write_and_loan(#[case] code: &str, #[case] expected: i64) {
     check_scalar(code, Value::int(expected));
+}
+
+#[test]
+fn a_named_cell_clause_covers_a_reference_to_its_cell() {
+    check_scalar(
+        indoc! {r#"
+        stock: Cell(Int) := 1
+        r = ref(stock)
+        def bump() requires Transaction, ReadCell(stock) causes WriteCell(stock):
+            *r += 2
+        with begin():
+            bump()
+        await_final(stock)
+    "#},
+        Value::int(3),
+    );
 }
 
 #[rstest]
@@ -5480,6 +5502,411 @@ fn indirect_cell_ref_write_and_loan(#[case] code: &str, #[case] expected: i64) {
     0
 "}, "dereference of a reference")]
 fn indirect_cell_ref_write_and_loan_diagnostics(#[case] code: &str, #[case] error: &str) {
+    check_compile_error(code, error);
+}
+
+#[rstest]
+#[case::projected(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def increment(r: Ref({a: Int, b: Int})) requires Transaction, ReadCell(r->a) causes only WriteCell(r->a):
+        r->a += 5
+    with begin():
+        increment(ref(stock))
+    final_stock = await_final(stock)
+    final_stock.a * 10 + final_stock.b
+"}, 62)]
+#[case::whole(indoc! {"
+    stock: Cell(Int) := 1
+    def increment(r: Ref(Int)) requires Transaction, ReadCell(*r) causes only WriteCell(*r):
+        *r += 5
+    with begin():
+        increment(ref(stock))
+    await_final(stock)
+"}, 6)]
+#[case::named_realm(indoc! {"
+    import std::txn
+    type Billing = {}
+    instance txn::Realm(Billing)
+    stock: Cell({a: Int, b: Int}, Billing) := (a=1, b=2)
+    def increment(r: Ref({a: Int, b: Int}, Billing)) requires only Transaction(Billing), ReadCell(r->a) causes only WriteCell(r->a):
+        r->a += 5
+    with begin(Billing):
+        increment(ref(stock))
+    final_stock = await_final(stock)
+    final_stock.a * 10 + final_stock.b
+"}, 62)]
+#[case::keyed(indoc! {"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2), (2, 3)]))
+    def replace_value(r: Ref(Map(Int, Int)), k: Int) causes only WriteCell((*r)[k]):
+        (*r)[k] := 7
+    with begin():
+        replace_value(ref(stock), 1)
+    sum(await_final(stock))
+"}, 10)]
+#[case::nested(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    holder: Cell({target: Ref({a: Int, b: Int})}) := (target=ref(stock))
+    def increment(r: Ref({target: Ref({a: Int, b: Int})})) causes only WriteCell(r->target->a):
+        r->target->a += 5
+    with begin():
+        increment(ref(holder))
+    final_stock = await_final(stock)
+    final_stock.a * 10 + final_stock.b
+"}, 62)]
+#[case::nested_call(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    holder: Cell({target: Ref({a: Int, b: Int})}) := (target=ref(stock))
+    def increment(r: Ref({a: Int, b: Int})) causes only WriteCell(r->a):
+        r->a += 5
+    def through_holder(r: Ref({target: Ref({a: Int, b: Int})})) causes only WriteCell(r->target->a):
+        increment(r->target)
+    with begin():
+        through_holder(ref(holder))
+    await_final(stock).a
+"}, 6)]
+#[case::nested_keyed(indoc! {"
+    stock: Cell({items: Map(Int, Int)}) := (items=box(map([(1, 2), (2, 3)])))
+    holder: Cell({cart: Ref({items: Map(Int, Int)})}) := (cart=ref(stock))
+    def replace_value(s: Ref({cart: Ref({items: Map(Int, Int)})}), sku: Int) causes only WriteCell(s->cart->items[sku]):
+        s->cart->items[sku] := 7
+    with begin():
+        replace_value(ref(holder), 1)
+    sum(await_final(stock).items)
+"}, 10)]
+#[case::captured(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    r = ref(stock)
+    def increment() causes only WriteCell(r->a):
+        r->a += 5
+    with begin():
+        increment()
+    await_final(stock).a
+"}, 6)]
+#[case::stored(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    holder: Cell(Ref({a: Int, b: Int})) := ref(stock)
+    def increment() causes only WriteCell(holder->a):
+        holder->a += 5
+    with begin():
+        increment()
+    await_final(stock).a
+"}, 6)]
+#[case::callback(indoc! {"
+    import std::txn
+    type Billing = {}
+    instance txn::Realm(Billing)
+    stock: Cell(Int, Billing) := 1
+    def replace_value(r: Ref(Int, Billing)) => Int requires Transaction(Billing) causes only WriteCell(*r):
+        *r := 7
+        7
+    def invoke(f: ((s: Ref(Int, Billing)) => Int requires Transaction(Billing) causes WriteCell(*s)), r: Ref(Int, Billing)):
+        f(r)
+    with begin(Billing):
+        invoke(replace_value, ref(stock))
+    await_final(stock)
+"}, 7)]
+#[case::nested_read(indoc! {"
+    import std::txn
+    type B = {}
+    instance txn::Realm(B)
+    stock: Cell({a: Int, b: Int}, B) := (a=1, b=2)
+    holder: Cell({target: Ref({a: Int, b: Int}, B)}, B) := (target=ref(stock))
+    def f(r: Ref({target: Ref({a: Int, b: Int}, B)}, B)) => Int requires only Transaction(B), ReadCell(r->target->a), ReadCell(r->target):
+        r->target->a
+    with begin(B):
+        stock.b := f(ref(holder))
+    await_final(stock).b
+"}, 1)]
+#[case::nested_read_through_a_copy(indoc! {"
+    import std::txn
+    type B = {}
+    instance txn::Realm(B)
+    stock: Cell({a: Int, b: Int}, B) := (a=1, b=2)
+    holder: Cell({target: Ref({a: Int, b: Int}, B)}, B) := (target=ref(stock))
+    def f(r: Ref({target: Ref({a: Int, b: Int}, B)}, B)) => Int requires only Transaction(B), ReadCell(r->target->a), ReadCell(r->target):
+        t = r->target
+        t->a
+    with begin(B):
+        stock.b := f(ref(holder))
+    await_final(stock).b
+"}, 1)]
+#[case::nested_read_in_a_callee(indoc! {"
+    import std::txn
+    type B = {}
+    instance txn::Realm(B)
+    stock: Cell({a: Int, b: Int}, B) := (a=1, b=2)
+    holder: Cell({target: Ref({a: Int, b: Int}, B)}, B) := (target=ref(stock))
+    def g(r: Ref({target: Ref({a: Int, b: Int}, B)}, B)) => Int:
+        r->target->a
+    def f(r: Ref({target: Ref({a: Int, b: Int}, B)}, B)) => Int requires only Transaction(B), ReadCell(r->target->a), ReadCell(r->target):
+        g(r)
+    with begin(B):
+        stock.b := f(ref(holder))
+    await_final(stock).b
+"}, 1)]
+#[case::returned_function(indoc! {"
+    import std::txn
+    type B = {}
+    instance txn::Realm(B)
+    x: Cell(Int, B) := 1
+    def mk() => ((s: Ref(Int, B)) => Int requires Transaction(B) causes WriteCell(*s)):
+        def w(s: Ref(Int, B)) => Int requires Transaction(B) causes only WriteCell(*s):
+            *s := 4
+            4
+        w
+    with begin(B):
+        mk()(ref(x))
+    await_final(x)
+"}, 4)]
+#[case::returned_function_without_a_clause(indoc! {"
+    import std::txn
+    type B = {}
+    instance txn::Realm(B)
+    x: Cell(Int, B) := 1
+    def mk() => ((s: Ref(Int, B)) => Int requires Transaction(B) causes WriteCell(*s)):
+        def w(s: Ref(Int, B)) => Int:
+            *s := 4
+            4
+        w
+    with begin(B):
+        mk()(ref(x))
+    await_final(x)
+"}, 4)]
+#[case::double_dereference(indoc! {"
+    stock: Cell(Int) := 1
+    holder: Cell(Ref(Int)) := ref(stock)
+    def replace_value(r: Ref(Ref(Int))) causes only WriteCell(**r):
+        **r := 9
+    with begin():
+        replace_value(ref(holder))
+    await_final(stock)
+"}, 9)]
+#[case::write_after_retarget(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    other: Cell({a: Int, b: Int}) := (a=3, b=4)
+    holder: Cell({target: Ref({a: Int, b: Int})}) := (target=ref(stock))
+    def f(r: Ref({target: Ref({a: Int, b: Int})}), o: Ref({a: Int, b: Int})) causes only WriteCell(o->a), WriteCell(r->target):
+        r->target := o
+        r->target->a += 5
+    with begin():
+        f(ref(holder), ref(other))
+    await_final(other).a
+"}, 8)]
+#[case::write_before_retarget(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    other: Cell({a: Int, b: Int}) := (a=3, b=4)
+    holder: Cell({target: Ref({a: Int, b: Int})}) := (target=ref(stock))
+    def f(r: Ref({target: Ref({a: Int, b: Int})}), o: Ref({a: Int, b: Int})) causes only WriteCell(r->target->a), WriteCell(r->target):
+        r->target->a += 5
+        r->target := o
+    with begin():
+        f(ref(holder), ref(other))
+    await_final(stock).a
+"}, 6)]
+#[case::write_through_a_copy_made_at_the_start(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    other: Cell({a: Int, b: Int}) := (a=3, b=4)
+    holder: Cell({target: Ref({a: Int, b: Int})}) := (target=ref(stock))
+    def f(r: Ref({target: Ref({a: Int, b: Int})}), o: Ref({a: Int, b: Int})) causes only WriteCell(r->target->a), WriteCell(r->target):
+        t = r->target
+        r->target := o
+        t->a += 5
+    with begin():
+        f(ref(holder), ref(other))
+    await_final(stock).a
+"}, 6)]
+#[case::retarget_in_another_arm(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    other: Cell({a: Int, b: Int}) := (a=3, b=4)
+    holder: Cell({target: Ref({a: Int, b: Int})}) := (target=ref(stock))
+    def f(r: Ref({target: Ref({a: Int, b: Int})}), o: Ref({a: Int, b: Int}), c: Bool) causes only WriteCell(r->target->a), WriteCell(r->target):
+        if c:
+            r->target := o
+        else:
+            r->target->a += 5
+    with begin():
+        f(ref(holder), ref(other), False)
+    await_final(stock).a
+"}, 6)]
+#[case::callee_reads_at_its_start(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    other: Cell({a: Int, b: Int}) := (a=3, b=4)
+    holder: Cell({target: Ref({a: Int, b: Int})}) := (target=ref(stock))
+    def bump(r: Ref({target: Ref({a: Int, b: Int})})):
+        r->target->a += 1
+    def f(r: Ref({target: Ref({a: Int, b: Int})}), o: Ref({a: Int, b: Int})) causes only WriteCell(r->target->a), WriteCell(r->target):
+        bump(r)
+        r->target := o
+    with begin():
+        f(ref(holder), ref(other))
+    await_final(stock).a
+"}, 2)]
+#[case::callee_after_retarget(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    other: Cell({a: Int, b: Int}) := (a=3, b=4)
+    holder: Cell({target: Ref({a: Int, b: Int})}) := (target=ref(stock))
+    def bump(r: Ref({target: Ref({a: Int, b: Int})})):
+        r->target->a += 1
+    def f(r: Ref({target: Ref({a: Int, b: Int})}), o: Ref({a: Int, b: Int})) causes only WriteCell(o->a), WriteCell(r->target):
+        r->target := o
+        bump(r)
+    with begin():
+        f(ref(holder), ref(other))
+    await_final(other).a
+"}, 4)]
+#[case::read_when_its_transaction_starts(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    other: Cell({a: Int, b: Int}) := (a=3, b=4)
+    holder: Cell({target: Ref({a: Int, b: Int})}) := (target=ref(stock))
+    def f(r: Ref({target: Ref({a: Int, b: Int})}), o: Ref({a: Int, b: Int})) causes only RunTransaction, WriteCell(r->target->a), WriteCell(r->target):
+        with begin():
+            r->target := o
+        with begin():
+            r->target->a += 1
+    f(ref(holder), ref(other))
+    await_final(other).a
+"}, 4)]
+fn written_ref_capability(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
+#[rstest]
+#[case::wrong_field(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def increment(r: Ref({a: Int, b: Int})) causes only WriteCell(r->a):
+        r->b += 5
+    with begin():
+        increment(ref(stock))
+    await_final(stock)
+"}, "WriteCell")]
+#[case::non_ref(indoc! {"
+    def increment(r: Int) causes WriteCell(*r):
+        r + 1
+    increment(1)
+"}, "a reference capability requires a Ref value, and `r` is `Int`")]
+#[case::unannotated(indoc! {"
+    stock: Cell(Int) := 1
+    def replace_value(r) causes only WriteCell(*r):
+        *r := 5
+    with begin():
+        replace_value(ref(stock))
+    await_final(stock)
+"}, "`r` needs a `Ref` annotation")]
+#[case::missing_field(indoc! {"
+    stock: Cell({a: Int}) := (a=1)
+    def increment(r: Ref({a: Int})) causes WriteCell(r->b):
+        r->a += 5
+    with begin():
+        increment(ref(stock))
+    await_final(stock)
+"}, "No field .b")]
+#[case::wrong_nested_path(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    other: Cell({a: Int, b: Int}) := (a=3, b=4)
+    def increment(r: Ref({first: Ref({a: Int, b: Int}), second: Ref({a: Int, b: Int})})) causes only WriteCell(r->first->a):
+        r->second->a += 5
+    holder: Cell({first: Ref({a: Int, b: Int}), second: Ref({a: Int, b: Int})}) := (first=ref(stock), second=ref(other))
+    with begin():
+        increment(ref(holder))
+    await_final(stock)
+"}, "WriteCell")]
+#[case::excluded_ref_field(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    def increment(r: Ref({a: Int, b: Int})) causes only (WriteCell(*) except WriteCell(r->a)):
+        r->a += 5
+    with begin():
+        increment(ref(stock))
+    await_final(stock)
+"}, "WriteCell")]
+#[case::wrong_key_type(indoc! {r#"
+    stock: Cell(Map(Int, Int)) := box(map([(1, 2)]))
+    def increment(r: Ref(Map(Int, Int)), k: String) causes WriteCell((*r)[k]):
+        (*r)[1] := 7
+    with begin():
+        increment(ref(stock), "one")
+    sum(await_final(stock))
+"#}, "written capability key of `r`: expected Int, found String")]
+#[case::read_sibling(indoc! {"
+    import std::txn
+    type Billing = {}
+    instance txn::Realm(Billing)
+    stock: Cell({a: Int, b: Int}, Billing) := (a=1, b=2)
+    def read(r: Ref({a: Int, b: Int}, Billing)) requires only Transaction(Billing), ReadCell(r->a):
+        r->b
+    with begin(Billing):
+        stock.a := read(ref(stock))
+    await_final(stock)
+"}, "ReadCell")]
+#[case::write_after_retarget_by_its_old_path(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    other: Cell({a: Int, b: Int}) := (a=3, b=4)
+    holder: Cell({target: Ref({a: Int, b: Int})}) := (target=ref(stock))
+    def f(r: Ref({target: Ref({a: Int, b: Int})}), o: Ref({a: Int, b: Int})) causes only WriteCell(r->target->a), WriteCell(r->target):
+        r->target := o
+        r->target->a += 5
+    with begin():
+        f(ref(holder), ref(other))
+    await_final(other).a
+"}, "this has `WriteCell(o->a)`")]
+#[case::write_after_a_retargeting_call(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    other: Cell({a: Int, b: Int}) := (a=3, b=4)
+    holder: Cell({target: Ref({a: Int, b: Int})}) := (target=ref(stock))
+    def retarget(r: Ref({target: Ref({a: Int, b: Int})}), o: Ref({a: Int, b: Int})):
+        r->target := o
+    def f(r: Ref({target: Ref({a: Int, b: Int})}), o: Ref({a: Int, b: Int})) causes only WriteCell(r->target->a), WriteCell(r->target):
+        retarget(r, o)
+        r->target->a += 5
+    with begin():
+        f(ref(holder), ref(other))
+    await_final(other).a
+"}, "this has `WriteCell(r->target->a)` after a write that can change `r->target`")]
+#[case::write_after_a_comprehension_retargeting(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    other: Cell({a: Int, b: Int}) := (a=3, b=4)
+    holder: Cell({target: Ref({a: Int, b: Int})}) := (target=ref(stock))
+    def re(r: Ref({target: Ref({a: Int, b: Int})}), o: Ref({a: Int, b: Int}), u: Int) => Int:
+        r->target := o
+        u
+    def f(r: Ref({target: Ref({a: Int, b: Int})}), o: Ref({a: Int, b: Int}), xs: List(Int)) causes only WriteCell(r->target->a), WriteCell(r->target):
+        ys = [re(r, o, x) for x in xs]
+        r->target->a += sum(ys)
+    with begin():
+        f(ref(holder), ref(other), box([5]))
+    await_final(other).a * 100 + await_final(stock).a
+"}, "this has `WriteCell(r->target->a)` after a write that can change `r->target`")]
+#[case::write_after_retarget_in_one_arm(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    other: Cell({a: Int, b: Int}) := (a=3, b=4)
+    holder: Cell({target: Ref({a: Int, b: Int})}) := (target=ref(stock))
+    def f(r: Ref({target: Ref({a: Int, b: Int})}), o: Ref({a: Int, b: Int}), c: Bool) causes only WriteCell(r->target->a), WriteCell(r->target):
+        if c:
+            r->target := o
+        r->target->a += 5
+    with begin():
+        f(ref(holder), ref(other), True)
+    await_final(other).a
+"}, "this has `WriteCell(r->target->a)` after a write that can change `r->target`")]
+#[case::read_after_retarget_in_a_loop(indoc! {"
+    stock: Cell({a: Int, b: Int}) := (a=1, b=2)
+    other: Cell({a: Int, b: Int}) := (a=3, b=4)
+    holder: Cell({target: Ref({a: Int, b: Int})}) := (target=ref(stock))
+    def retarget(r: Ref({target: Ref({a: Int, b: Int})}), o: Ref({a: Int, b: Int})) => Int:
+        r->target := o
+        1
+    def read(r: Ref({target: Ref({a: Int, b: Int})})) => Int:
+        r->target->a
+    def f(r: Ref({target: Ref({a: Int, b: Int})}), o: Ref({a: Int, b: Int}), xs: List(Int)) => Int requires only Transaction, ReadCell(r->target->a), ReadCell(r->target):
+        n := 0
+        for x in xs:
+            n := n + read(r)
+            n := n + retarget(r, o)
+        n
+    with begin():
+        stock.b := f(ref(holder), ref(other), [1, 2])
+    await_final(stock).b
+"}, "this has `ReadCell(r->target->a)` after a write that can change `r->target`")]
+fn written_ref_capability_diagnostics(#[case] code: &str, #[case] error: &str) {
     check_compile_error(code, error);
 }
 
@@ -5704,9 +6131,8 @@ fn indirect_cell_ref_read_requires_a_ref_in_its_transaction(
     check_compile_error(code, error);
 }
 
-/// A read through a reference requires the cell the reference names, `ReadCell(*r)`. A clause
-/// cannot write that region yet, so a clause that bounds the read refuses it, and only a top such
-/// as `ReadCell(*)` states it.
+/// A read through a reference requires the cell the reference names, `ReadCell(*r)`, which a
+/// clause that bounds the read must list.
 #[rstest]
 #[case::bounded_clause(indoc! {"
     stock: Cell(Int) := 17
@@ -5717,14 +6143,6 @@ fn indirect_cell_ref_read_requires_a_ref_in_its_transaction(
         total := read(ref(stock))
 "}, "this has `ReadCell(*r)`, which the definition's clause, bounded by `only` or `nothing`, \
      does not list")]
-#[case::written_region(indoc! {"
-    stock: Cell(Int) := 17
-    total: Cell(Int) := 0
-    def read(r: Ref(Int)) => Int requires Transaction, ReadCell(*r):
-        *r
-    with begin():
-        total := read(ref(stock))
-"}, "parse error")]
 #[case::function_type(indoc! {"
     stock: Cell(Int) := 17
     total: Cell(Int) := 0
@@ -5747,22 +6165,39 @@ fn a_read_through_a_reference_requires_the_cell_it_names(#[case] code: &str, #[c
     check_compile_error(code, error);
 }
 
-#[test]
-fn a_read_through_a_reference_is_stated_by_a_top() {
-    check_scalar(
-        indoc! {"
-            stock: Cell(Int) := 17
-            total: Cell(Int) := 0
-            def read(r: Ref(Int)):
-                *r
-            def apply(f: (Ref(Int) => Int requires Transaction, ReadCell(*))) => Int requires Transaction, ReadCell(*):
-                f(ref(stock))
-            with begin():
-                total := apply(read)
-            await_final(total)
-        "},
-        Value::int(17),
-    );
+/// A clause states a read through a reference by the region it reads or by a top over it.
+#[rstest]
+#[case::top(indoc! {"
+    stock: Cell(Int) := 17
+    total: Cell(Int) := 0
+    def read(r: Ref(Int)):
+        *r
+    def apply(f: (Ref(Int) => Int requires Transaction, ReadCell(*))) => Int requires Transaction, ReadCell(*):
+        f(ref(stock))
+    with begin():
+        total := apply(read)
+    await_final(total)
+"})]
+#[case::written_region(indoc! {"
+    stock: Cell(Int) := 17
+    total: Cell(Int) := 0
+    def read(r: Ref(Int)) => Int requires Transaction, ReadCell(*r):
+        *r
+    with begin():
+        total := read(ref(stock))
+    await_final(total)
+"})]
+#[case::bounded_region(indoc! {"
+    stock: Cell(Int) := 17
+    total: Cell(Int) := 0
+    def read(r: Ref(Int)) => Int requires only Transaction, ReadCell(*r):
+        *r
+    with begin():
+        total := read(ref(stock))
+    await_final(total)
+"})]
+fn a_read_through_a_reference_is_stated_by_its_clause(#[case] code: &str) {
+    check_scalar(code, Value::int(17));
 }
 
 #[rstest]
@@ -6215,9 +6650,8 @@ fn broadcast_off_async_source_sibling_loop() {
         .set_yield_predicate(Predicate::True);
     ctx.register_source(src.clone());
 
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     // Notification-gated re-pull to terminal, bounded so a lost-wakeup regression
@@ -6368,9 +6802,8 @@ fn live_read_progresses_past_deny() {
         Extent::Base(BaseType::Int),
     );
     ctx.register_source(src.clone());
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     // Request 0 (req = 100) arrives first and latches whatever the store has then.
@@ -7092,14 +7525,13 @@ fn a_checked_lookup_at_keys_off_a_source_in_a_writing_transaction() {
         .set_yield_predicate(Predicate::True);
     ctx.register_source(src.clone());
 
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
     let mut result = producer.run();
     result.compact();
-    // The live `main` output hands each package's answer as it lands, so the rows arrive in
-    // package order.
+    // The live `main` output hands each morsel's answer as it lands, so the rows arrive in
+    // morsel order.
     assert_eq!(
         result.in_key_order(),
         reply_stream(&[0, 1, 2], &[10, 0, 10])
@@ -8209,9 +8641,8 @@ fn a_block_value_replies_while_its_source_is_open() {
         Extent::Base(BaseType::Int),
     );
     ctx.register_source(src.clone());
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     src.write()
@@ -8231,9 +8662,10 @@ fn a_block_value_replies_while_its_source_is_open() {
     else {
         panic!("the replies are a collection, got {open:?}")
     };
+    let delivered = Predicate::at_or_below(Value::UInt(1));
     assert!(
-        domain_predicate.subsumes(&Predicate::at_or_below(Value::UInt(1))),
-        "the replies are complete as far as the requests are, got {domain_predicate:?}"
+        domain_predicate.subsumes(&delivered) && delivered.subsumes(domain_predicate),
+        "only the first two requests are complete while the source stays open, got {domain_predicate:?}"
     );
     let Tile::DataFunction {
         domain, codomain, ..
@@ -8779,7 +9211,7 @@ fn record_cell_await_waits_for_a_writer_of_another_field() {
     );
     ctx.register_source(source.clone());
     let loaded = LoadedProgram::test(code);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     {
         let mut source = source.write().unwrap_or_else(PoisonError::into_inner);
         source.add_data(&[(Value::UInt(0), Value::int(100))]);

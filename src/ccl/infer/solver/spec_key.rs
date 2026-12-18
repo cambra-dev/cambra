@@ -79,7 +79,7 @@ struct KeyView {
     ///
     /// The kind belongs in the key because it is what a clone *compiles to*: a
     /// specialization pinned at `⤇` iterates a domain that a `⇒` use does not
-    /// supply. It is read through [`KindPin::of`], the same resolved-from-bounds
+    /// supply. It is read through [`FunKind::resolved_in`](crate::ccl::ty::FunKind::resolved_in), the same resolved-from-bounds
     /// view compaction uses, rather than off the [`FunKind`](crate::ccl::ty::FunKind)
     /// itself — an inferred kind is a variable here, and keying on its *identity*
     /// (fresh per instantiation) would split every use into its own key while

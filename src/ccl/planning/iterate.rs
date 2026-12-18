@@ -330,6 +330,12 @@ fn mark_component_source(
     ctx: &mut PlanningCtx,
     memo: &PredMemo<Type>,
 ) -> Result<(), String> {
+    // A product component is an independent value, compiled with no
+    // input. A let in it may hold a collection even when its result is a
+    // scalar (a dependent lookup may keep a binder until erasure).
+    if matches!(component.node, TypedExprNode::Let { .. }) {
+        return wrap_with_iterate(component, ctx, memo, "product-component-let");
+    }
     if let TypedExprNode::Apply { argument, function } = &mut component.node
         && matches!(
             function.node,
@@ -714,7 +720,7 @@ fn all_witnesses_realized(
 ///    input, `⊔ᵢ (π̂ᵢ ▷ filter_values ≫ 𝑒ᵢ)`: its legs read the element stream fed to
 ///    the join, so one standing at a site needs an `iterate` over its domain. A `let`
 ///    binding a conditional chosen per row binds that shape.
-/// 3. `Var` references bound to a **collection** ([`FunKind::Data`]) —
+/// 3. `Var` references bound to a **collection** ([`FunKind::Data`](crate::ccl::ty::FunKind::Data)) —
 ///    op-conversion's `Var` arm returns its bound op directly under
 ///    `input=None`, and that bound op was itself iterate-wrapped at its
 ///    let-bind site. A `Var` typed as a compute function has no such wrapping behind it,

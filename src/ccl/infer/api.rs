@@ -265,6 +265,10 @@ pub enum InferError {
     /// A statement whose value is discarded and which causes nothing, so it does nothing
     /// (`docs/chl-spec.md`, "4.9 Expression statement").
     InertStatement,
+    /// A program run for its sinks whose top level, with the top levels of the modules it runs,
+    /// causes no `AffectWorld`, so running it outputs nothing (`docs/chl-spec.md`, "9.17 No
+    /// trailing expressions").
+    NoOutput,
     /// A requirement of `Transaction`, by a read or a write of a root cell
     /// made here or by a call, that no `with begin():` block's body encloses, so nothing
     /// supplies it (`docs/chl-spec.md`, "8.2 Transactions: `with begin():`").
@@ -287,6 +291,11 @@ pub enum InferError {
     CapabilityBeyondBound { item: String },
     /// A body requiring or causing `item` beyond its definition's `only` clause.
     CapabilityBeyondClause { item: String },
+    /// A body requiring or causing `item` through `reference`, read after a write that can
+    /// change what it names, where a clause or a written function type bounds it: a path there
+    /// names what its reference names when the function starts (`docs/chl-spec.md`, "Discharging
+    /// requirements and effects").
+    ReadAfterWrite { item: String, reference: String },
     /// A written type's refinement predicate causing `item`: a type causes nothing
     /// (`docs/chl-spec.md`, "6.4 Refinement syntax").
     PredicateCauses { item: String },
@@ -516,10 +525,14 @@ pub enum InferError {
     },
     /// The expression kind is not yet handled by this inference pass.
     Unsupported(String),
-    /// A `match` over a value of a nominal type `ty` with no arm for the constructors `ctors`,
-    /// whose arms the value's refinement does not rule out (`src/ccl/design/type-inference.md`,
-    /// "Unreachable arms").
+    /// A `match` over a value of a nominal type `ty` with no arm for the constructors `ctors`
+    /// (`src/ccl/design/type-inference.md`, "Unreachable arms").
     UnhandledConstructors { ty: String, ctors: Vec<String> },
+    /// A `match` over a value of a nominal type `ty` whose `unreachable` arms state that the
+    /// constructors `ctors` did not build it, where no fact in scope proves it and the type's
+    /// values do not state their constructor (`src/ccl/design/type-inference.md`, "Unreachable
+    /// arms").
+    UnprovenUnreachableArms { ty: String, ctors: Vec<String> },
     /// A [`crate::ccl::TypedExprNode::Case`] with no branches was encountered.
     ///
     /// Lowering never produces a 0-branch `Case`; this indicates a malformed
@@ -712,6 +725,25 @@ pub enum InferError {
         accepted: Vec<Type>,
         /// The operator or trait function with no applicable instance, printed in the message.
         at: String,
+    },
+    /// Two collections compared where a part of theirs satisfies no instance of the
+    /// comparison's trait: their positions, or their values (`docs/chl-spec.md`, "Equality and
+    /// order"). One collection alone is one whose positions are not known.
+    CollectionsNotComparable {
+        trait_: String,
+        part: crate::ccl::infer::solver::traits::CollectionPart,
+        collections: Vec<Type>,
+        /// The operator compared at, printed in the message.
+        at: String,
+    },
+    /// A checked lookup into a collection whose positions no key is known to compare with: a
+    /// collection whose positions are not known, or a concatenation, whose positions are tagged
+    /// with the part they come from (`docs/chl-spec.md`, "3.9 Subscript and attribute access").
+    LookupPositionsNotComparable {
+        /// The collection looked up in.
+        collection: Box<Type>,
+        /// Whether the positions are a concatenation's.
+        concatenated: bool,
     },
     /// One value carries two or more trait requirements that no type satisfies at
     /// once — `\a -> (a + 1, a + "s")` needs `a` to be both `Int` and `String`, so the
@@ -937,49 +969,12 @@ impl InferError {
             });
             (error, types.into_inner())
         }
-        fn same_type(a: &Type, b: &Type) -> bool {
-            use crate::ccl::ty::{TypeKind, WitnessId, WitnessRenaming, free_witness_refs};
-            fn bindings(ty: &Type, out: &mut Vec<(WitnessId, TypeKind)>) {
-                if let Type::Fun { fun_kind, .. } = ty {
-                    out.extend(
-                        fun_kind
-                            .witnesses()
-                            .iter()
-                            .map(|w| (*w.id(), w.type_kind())),
-                    );
-                }
-                ty.walk_children(|child| bindings(child, out));
-            }
-            let free = |ty: &Type| {
-                free_witness_refs(ty, &[])
-                    .into_iter()
-                    .collect::<std::collections::BTreeSet<_>>()
-            };
-            if free(a) != free(b) {
-                return false;
-            }
-            let (mut left, mut right) = (Vec::new(), Vec::new());
-            bindings(a, &mut left);
-            bindings(b, &mut right);
-            if left.len() != right.len() {
-                return false;
-            }
-            let renaming: WitnessRenaming = right
-                .iter()
-                .zip(&left)
-                .map(|((b, _), (a, _))| (*b, *a))
-                .collect();
-            let b = b.rename_witnesses(&renaming);
-            let mut kinds = Vec::new();
-            bindings(&b, &mut kinds);
-            a == &b && left.iter().zip(kinds).all(|((_, a), (_, b))| *a == b)
-        }
         let ((left, left_types), (right, right_types)) = (identity(self), identity(other));
         if left_types.len() != right_types.len()
             || !left_types
                 .iter()
                 .zip(&right_types)
-                .all(|(a, b)| same_type(a, b))
+                .all(|(a, b)| a.same_with_witnesses(b))
         {
             return false;
         }
@@ -1101,6 +1096,10 @@ impl InferError {
                 each(found);
                 accepted.iter_mut().for_each(&mut each);
             }
+            InferError::LookupPositionsNotComparable { collection, .. } => each(collection),
+            InferError::CollectionsNotComparable { collections, .. } => {
+                collections.iter_mut().for_each(&mut each)
+            }
             InferError::UnsatisfiableOperand { requirements } => {
                 requirements.iter_mut().for_each(&mut each_requirement)
             }
@@ -1128,10 +1127,12 @@ impl InferError {
             InferError::UnboundVariable(_)
             | InferError::NoJoinOverBinder { .. }
             | InferError::InertStatement
+            | InferError::NoOutput
             | InferError::VariablePastItsScope { .. }
             | InferError::CapabilityNotStated { .. }
             | InferError::CapabilityBeyondBound { .. }
             | InferError::CapabilityBeyondClause { .. }
+            | InferError::ReadAfterWrite { .. }
             | InferError::PredicateCauses { .. }
             | InferError::ClauseNamesNoVariable { .. }
             | InferError::CapabilityBeyondSignature { .. }
@@ -1153,6 +1154,7 @@ impl InferError {
             | InferError::Place { .. }
             | InferError::EmptyCase { .. }
             | InferError::UnhandledConstructors { .. }
+            | InferError::UnprovenUnreachableArms { .. }
             | InferError::UnresolvedHole { .. }
             | InferError::UnresolvedBoundedHole { .. }
             | InferError::UnresolvedInfer { .. }
@@ -1552,6 +1554,56 @@ fn call_arity_hint(ctx: &str, expected: &Type, found: &Type) -> Option<String> {
     })
 }
 
+/// The note for a key domain that a `Map` or `Set` key type refuses because the domain has a
+/// record field the key type does not name. Record width subtyping holds elsewhere, so the
+/// mismatch alone does not say why: the collection compares its keys by every field they carry
+/// (`src/ccl/design/collections.md`, "The six collection types").
+fn extra_key_field_note(
+    expected: &Type,
+    found: &Type,
+    w: &crate::ccl::chl_print::Writer,
+) -> Option<String> {
+    let [witness] = expected.sum()? else {
+        return None;
+    };
+    let crate::ccl::ty::TypeKind::LosslessSubtypesOf(key) = witness.type_kind() else {
+        return None;
+    };
+    let path = extra_field(found, &key)?;
+    Some(format!(
+        "note: the key type `{}` has no field `{path}`, and a `Map` or `Set` compares its keys \
+         by every field they carry",
+        w.ty(&key)
+    ))
+}
+
+/// The path to the first record field of `found` that `key` does not name, through the fields,
+/// tuple positions and variant arms the two share.
+fn extra_field(found: &Type, key: &Type) -> Option<String> {
+    match (found.peel_refinements(), key.peel_refinements()) {
+        (Type::Record(found), Type::Record(key)) => {
+            found
+                .iter()
+                .find_map(|(name, ty)| match key.iter().find(|(n, _)| n == name) {
+                    None => Some(name.name().to_string()),
+                    Some((_, key_ty)) => {
+                        extra_field(ty, key_ty).map(|path| format!("{}.{path}", name.name()))
+                    }
+                })
+        }
+        (Type::Tuple(found), Type::Tuple(key)) if found.len() == key.len() => found
+            .iter()
+            .zip(key)
+            .enumerate()
+            .find_map(|(i, (f, k))| extra_field(f, k).map(|path| format!("{i}.{path}"))),
+        (Type::Variant(found, _), Type::Variant(key, _)) => found.iter().find_map(|(tag, ty)| {
+            let (_, key_ty) = key.iter().find(|(t, _)| t == tag)?;
+            extra_field(ty, key_ty).map(|path| format!("{tag}.{path}"))
+        }),
+        _ => None,
+    }
+}
+
 /// The hint for a product mismatch: named versus positional fields, incompatible tuple widths,
 /// or a fixed-width tuple required from an open tuple bound. A type parameter found is read at
 /// its bound, which is all its definition knows.
@@ -1583,21 +1635,20 @@ fn product_keying_hint(expected: &Type, found: &Type) -> Option<&'static str> {
     }
 }
 
-/// The hint for an application whose **domain is a `Map`'s** and whose argument
-/// cannot be shown to lie in it — i.e. an attempted lookup.
+/// The hint for a key that cannot be shown to lie in a `Map`'s domain: an attempted lookup.
 ///
 /// A collection's domain is not a type an ordinary value inhabits: a `Map`'s is that
-/// collection's own present-key domain. So a bare `Int` index, literal or not, fails
-/// the edge — and the raw mismatch reads as an internal confusion rather than as what it
-/// is, a lookup whose proof obligation cannot be discharged. An `Array(3, 𝑇)`'s range
-/// domain `0..3` is left to its own message, which already says it wanted an index in the
-/// range. Named here rather than at the subscript form because `c[k]!` lowers to
-/// exactly the application `c(k)`, so the diagnosis has to be type-directed to cover both
-/// spellings.
+/// collection's own present-key domain. So a bare `Int` key, literal or not, fails the edge, and
+/// the raw mismatch reads as an internal confusion rather than as what it is, a lookup whose
+/// proof obligation cannot be discharged. An `Array(3, 𝑇)`'s range domain `0..3` is left to its
+/// own message, which already says it wanted an index in the range. Two forms raise the edge, so
+/// the diagnosis is type-directed rather than attached to either: an application `c(k)` relates
+/// its argument to the domain, and `c[k]!` relates the key to it through the checked lookup's
+/// refinement.
 ///
-/// The proven/checked operator pair this points at is specified in `docs/chl-spec.md`,
-/// "3.9 Subscript and attribute access"; the discharge it rests on is
-/// `src/ccl/design/collections.md`, "Lookup: membership discharge".
+/// The checked subscript is specified in `docs/chl-spec.md`, "3.9 Subscript and attribute
+/// access". The proof for unwrapping its result is described in `src/ccl/design/collections.md`,
+/// "The checked lookup's refinement".
 fn undischarged_index_hint(
     type_a: &Type,
     type_b: &Type,
@@ -1637,9 +1688,8 @@ fn undischarged_index_hint(
     }
     Some(format!(
         "hint: `{}` is not known to lie in the collection's domain `{}`, so this lookup is \
-         not provably total. A proven lookup needs an index whose type carries that proof \
-         (one drawn from the collection itself); write `c[k]` for the checked form, which \
-         answers `some(v)`/`none` for any key.",
+         not provably total. The key's type or an enclosing guard can establish membership. \
+         Write `c[k]` to get `some(v)` or `none` for any key.",
         w.ty(index),
         w.ty(domain)
     ))
@@ -1655,6 +1705,11 @@ impl std::fmt::Debug for InferError {
                 f,
                 "this statement causes nothing and its value is discarded, so it does nothing: \
                  remove it, or write `_ = …` to compute it and keep nothing"
+            ),
+            InferError::NoOutput => write!(
+                f,
+                "this program causes no `AffectWorld`, so running it outputs nothing: write what \
+                 it computes to a sink, such as `std::io::stdout::writeln`"
             ),
             InferError::CapabilityNotStated { item } => write!(
                 f,
@@ -1824,6 +1879,12 @@ impl std::fmt::Debug for InferError {
                 "this has `{item}`, which the definition's clause, bounded by `only` or \
                  `nothing`, does not list"
             ),
+            InferError::ReadAfterWrite { item, reference } => write!(
+                f,
+                "this has `{item}` after a write that can change `{reference}`, and a path in \
+                 a clause or a written function type names what `{reference}` names when the \
+                 function starts"
+            ),
             InferError::VariablePastItsScope { member, item } => write!(
                 f,
                 "`{member}` is public and its type has `{item}`, which names an induction variable \
@@ -1874,6 +1935,9 @@ impl std::fmt::Debug for InferError {
                     )?;
                     if let Some(hint) = product_keying_hint(expected, found) {
                         write!(f, "\n  {hint}")?;
+                    }
+                    if let Some(note) = extra_key_field_note(expected, found, &w) {
+                        write!(f, "\n  {note}")?;
                     }
                     if let Some(hint) = call_arity_hint(ctx, expected, found) {
                         write!(f, "\n  {hint}")?;
@@ -1926,6 +1990,55 @@ impl std::fmt::Debug for InferError {
                      the only type accepted there is {accepted}",
                     position + 1,
                 )
+            }
+            InferError::CollectionsNotComparable {
+                trait_,
+                part,
+                collections,
+                at,
+            } => {
+                use crate::ccl::infer::solver::traits::CollectionPart;
+                match (part, collections.as_slice()) {
+                    (_, [collection]) => write!(
+                        f,
+                        "No {trait_} instance for {at}: the positions of {} are not known to be \
+                         comparable",
+                        w.ty(collection)
+                    ),
+                    (part, [one, other]) => {
+                        let part = match part {
+                            CollectionPart::Positions => "positions",
+                            CollectionPart::Values => "values",
+                        };
+                        write!(
+                            f,
+                            "No {trait_} instance for {at}: the {part} of {} and the {part} of \
+                             {} are not comparable",
+                            w.ty(one),
+                            w.ty(other)
+                        )
+                    }
+                    _ => unreachable!("a collection comparison names one or two collections"),
+                }
+            }
+            InferError::LookupPositionsNotComparable {
+                collection,
+                concatenated,
+            } => {
+                if *concatenated {
+                    write!(
+                        f,
+                        "Cannot look up a key in a concatenation: its positions are tagged with \
+                         the part they come from, so no key compares with them"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "Cannot look up a key in {}: its positions are not known to be \
+                         comparable with a key",
+                        w.ty(collection)
+                    )
+                }
             }
             InferError::InstanceAfterUse { function, instance } => write!(
                 f,
@@ -2244,9 +2357,15 @@ impl std::fmt::Debug for InferError {
             }
             InferError::UnhandledConstructors { ty, ctors } => write!(
                 f,
-                "`match` over `{ty}` has no arm for {}, and nothing proves the matched value was \
-                 not built by it; each constructor is handled by an arm, or `case _:` covers the \
-                 rest",
+                "`match` over `{ty}` has no arm for {}; each constructor is handled by an arm, \
+                 `case _:` covers the rest, or an arm whose body is `unreachable` states that the \
+                 constructor did not build the matched value",
+                ctors.join(", ")
+            ),
+            InferError::UnprovenUnreachableArms { ty, ctors } => write!(
+                f,
+                "`match` over `{ty}` states that {} did not build the matched value, and nothing \
+                 in scope proves it",
                 ctors.join(", ")
             ),
             InferError::UnresolvedHole { .. } => {
@@ -4024,7 +4143,7 @@ fn exclusive_borrows(
                 body,
             } => {
                 if indexed {
-                    scope.push_let(binding, bound_expr);
+                    scope.push_let(binding, Some(bound_expr));
                     *pushed += 1;
                 }
                 parts(body, scope, indexed, pushed)
@@ -4276,7 +4395,7 @@ fn visit_statements(
         // The parts' regions name earlier parts' values, all bound at the statement.
         let pushed = if indexed { parts.len() } else { 0 };
         for (binding, part) in parts.iter().take(pushed) {
-            scope.push_let(binding, part);
+            scope.push_let(binding, Some(part));
         }
         check_statement(&parts, statement, reads, errors, scope, storage);
         for _ in 0..pushed {
@@ -5524,7 +5643,7 @@ mod tests {
     }
 
     /// `λ (m: Map(Int, Str)) → m` and the `Set` analog: the `Map` Σ
-    /// (`Σ (𝐷: SubtypesOf(𝐾)). 𝐷 ⤇ 𝑉`) is accepted as a parameter annotation and
+    /// (`Σ (𝐷: LosslessSubtypesOf(𝐾)). 𝐷 ⤇ 𝑉`) is accepted as a parameter annotation and
     /// round-trips through the compact/coalesce carrier with its witness **kind**
     /// (including the key type) and codomain preserved.
     #[test]
@@ -5555,7 +5674,7 @@ mod tests {
                 panic!("expected a function type, got {ty}");
             };
             // Both the param and the returned body re-form the Σ with the
-            // `SubtypesOf` witness kind — carrying its key type — not a plain data
+            // `LosslessSubtypesOf` witness kind — carrying its key type — not a plain data
             // function and not some other kind.
             for slot in [domain.as_ref(), codomain.as_ref()] {
                 // A sum is a data function carrying its binders, so the kind is read off
@@ -5563,10 +5682,10 @@ mod tests {
                 assert!(
                     slot.sum().is_some_and(|ws| matches!(
                         ws.first().map(|w| w.type_kind()),
-                        Some(crate::ccl::ty::TypeKind::SubtypesOf(k))
+                        Some(crate::ccl::ty::TypeKind::LosslessSubtypesOf(k))
                             if *k == Type::Base(BaseType::Int)
                     )),
-                    "a `Map` param should stay a SubtypesOf(Int) Σ, got {slot}"
+                    "a `Map` param should stay a LosslessSubtypesOf(Int) Σ, got {slot}"
                 );
             }
         }
@@ -6858,7 +6977,7 @@ mod tests {
                     ),
                 ),
             }],
-            refuted: Vec::new(),
+            refuted: Default::default(),
         });
         let ty = infer(&mut expr, &mut ctx).unwrap();
         assert_eq!(ty, Type::Base(BaseType::Int));
@@ -6884,7 +7003,7 @@ mod tests {
                     ),
                 ),
             }],
-            refuted: Vec::new(),
+            refuted: Default::default(),
         });
         let ty = infer(&mut expr, &mut ctx).unwrap();
         // TODO: pinned on `^+`: the arm's type records the sum, with `x` discharged to its
@@ -6911,7 +7030,7 @@ mod tests {
                     body: Expr::lit(Lit::int(2)),
                 },
             ],
-            refuted: Vec::new(),
+            refuted: Default::default(),
         });
         let ty = infer(&mut expr, &mut ctx).unwrap();
         assert_eq!(ty, Type::Base(BaseType::Int));
@@ -6924,7 +7043,7 @@ mod tests {
         let mut expr = Expr::new(TypedExprNode::Case {
             scrutinee: None,
             branches: vec![],
-            refuted: Vec::new(),
+            refuted: Default::default(),
         });
         assert!(matches!(
             infer_bare(&mut expr, &mut ctx),
@@ -7559,7 +7678,7 @@ mod tests {
             undischarged_index_hint(&key_domain, &Type::Base(BaseType::Int), &Default::default())
                 .expect("a bare index against a present-key domain is an undischarged lookup");
         assert!(
-            hint.contains("write `c[k]` for the checked"),
+            hint.contains("Write `c[k]` to get `some(v)` or `none`"),
             "the hint names the checked form: {hint}"
         );
 

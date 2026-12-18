@@ -79,15 +79,11 @@ pub struct StoreAttempt {
 /// further ticks, each carrying every key's value forward.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreClosure {
-    /// Whether the store's domain is closed: no further commit will land, so a read waiting on
-    /// the store's closure (`StoreFinalRead`, a carry `StoreValueStream`) resolves. It is
-    /// distinct from how far each row is decided (`frontier`): a live store decided through `w`
-    /// is not terminal, and once its writers finish it is, while the row's watermark stays `w`.
-    /// A carry-forward projection gains a position at every tick, so this flag alone closes it.
+    /// Once the store closes, no further commit can land. The last writer may
+    /// finish without advancing the watermark.
     pub(crate) terminal: bool,
-    /// Keys that will receive no further write, read as a set in no order. A key closes once
-    /// every writer whose write set contains it has finished, which is never later than the
-    /// store's domain closes. Only a per-key change stream may reduce on this.
+    /// A seeded key closes once every writer that could write it has finished.
+    /// Its final reader can then return while other keys still receive writes.
     pub(crate) closed_keys: Vec<Value>,
 }
 
@@ -394,7 +390,7 @@ impl Tile {
     /// every collection reached through collections, records and variant arms. Keys with no order
     /// between them keep their order, and an aggregation or a store is left as it is. A
     /// collection's key order states nothing, and with more than one worker a collection's rows
-    /// arrive in the order their packages land.
+    /// arrive in the order their morsels land.
     pub fn in_key_order(&self) -> Tile {
         let mut tile = self.clone();
         match &mut tile {
@@ -499,7 +495,7 @@ impl Tile {
 
     /// [`check_from`](Self::check_from) for a tile standing beneath collection levels over
     /// `levels`, outermost first: what each level's statement names is a path through them.
-    fn check_from_over(&self, tiling: &Tiling, levels: &[Extent]) -> bool {
+    fn check_from_over(&self, tiling: &Tiling, levels: &[&Extent]) -> bool {
         match (self, tiling) {
             (cv @ Tile::Scalar(_), Tiling::Scalar(extent)) => cv.is_compatible_with_extent(extent),
             // A record's fields stand at the record's own level.
@@ -534,7 +530,7 @@ impl Tile {
                 },
                 Tiling::DataFunction { domain, codomain },
             ) => {
-                let levels = [levels, std::slice::from_ref(domain)].concat();
+                let levels = [levels, std::slice::from_ref(&domain)].concat();
                 key_column.is_compatible_with_extent(domain)
                     && domain_predicate.is_applicable_over(&levels)
                     && value_tile.check_from_over(codomain, &levels)
@@ -613,9 +609,161 @@ impl Tile {
     /// [`validate_tile`] to report, since matching them would lose one of the values
     /// silently. At the top level the parts are keys of the outermost collection; beneath it
     /// they are rows, because a key of the level above is a row of the level below.
-    pub fn merge(&mut self, other: Tile) {
+    pub fn merge(&mut self, mut other: Tile) {
+        other.state_held_complete();
+        self.merge_stated_part(other);
+    }
+
+    /// Merge a delivery whose complete collection-valued paths have already been recorded.
+    fn merge_stated_part(&mut self, other: Tile) {
         self.merge_part(other, true);
         self.drop_covered_completion();
+    }
+
+    /// Place values beneath the existing keys and record the complete collection-valued
+    /// paths they supply. Those statements survive a later release of the placed values.
+    pub(crate) fn replace_values_at(&mut self, level: CurryLevel, values: Tile) {
+        *self.values_at_mut(level) = values;
+        self.state_held_complete();
+    }
+
+    /// Preserve completion derived from held collections before their contents can be released.
+    pub(crate) fn state_held_complete(&mut self) {
+        #[cfg(debug_assertions)]
+        let before = self.chain_statements();
+        self.state_held_complete_under(&[Vec::new()], &Predicate::False);
+        #[cfg(debug_assertions)]
+        {
+            for (level, (before, after)) in before.iter().zip(self.chain_statements()).enumerate() {
+                debug_assert!(
+                    after.subsumes(before),
+                    "stating held complete paths keeps what level {level} stated: {before:?} \
+                     is not within {after:?}"
+                );
+            }
+            debug_assert_eq!(
+                self.unstated_complete_paths(),
+                None,
+                "stating held complete paths leaves none unstated: {self:?}"
+            );
+        }
+    }
+
+    /// Fields and variant arms keep the enclosing key paths, packed down to the rows
+    /// they hold. Only a collection adds a key to the path.
+    fn state_held_complete_under(&mut self, rows: &[Vec<Value>], inherited: &Predicate) {
+        match self {
+            Tile::Record { fields, absent } => {
+                for (name, field) in fields {
+                    if !field.holds_a_level() {
+                        continue;
+                    }
+                    field.state_held_complete_under(&pack(rows, absent.get(name)), inherited);
+                }
+            }
+            Tile::Union(arms) => {
+                for (_, arm) in arms.iter_mut() {
+                    if !arm.tile.holds_a_level() {
+                        continue;
+                    }
+                    let paths = paths_of(&arm.tile, rows, &arm.rows);
+                    arm.tile.state_held_complete_under(&paths, inherited);
+                }
+            }
+            Tile::DataFunction {
+                domain, codomain, ..
+            } if !domain.is_empty() && codomain.holds_a_level() => {
+                let stated = inherited.union(&self.level_statement());
+                if stated.is_true() {
+                    return;
+                }
+                let paths = self.key_paths(rows);
+                let unstated = self.unstated_complete_keys(&paths, &stated);
+                let whole = if unstated.contains(&true) {
+                    self.paths_predicate_under(rows, Some(&unstated))
+                } else {
+                    Predicate::False
+                };
+                let Tile::DataFunction {
+                    domain_predicate,
+                    codomain,
+                    ..
+                } = self
+                else {
+                    unreachable!()
+                };
+                if !whole.is_false() {
+                    *domain_predicate = domain_predicate.union(&whole);
+                }
+                codomain.state_held_complete_under(&paths, &stated.union(&whole).descend(1));
+            }
+            _ => {}
+        }
+    }
+
+    /// Each level's own statement down the outermost chain of collections, outermost first.
+    #[cfg(debug_assertions)]
+    fn chain_statements(&self) -> Vec<Predicate> {
+        let mut statements = Vec::new();
+        let mut node = self;
+        while let Tile::DataFunction {
+            domain_predicate,
+            codomain,
+            ..
+        } = node
+        {
+            statements.push(domain_predicate.clone());
+            node = codomain;
+        }
+        statements
+    }
+
+    /// The first level on the outer chain with unstated complete collection-valued paths.
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn unstated_complete_paths(&self) -> Option<(CurryLevel, Vec<Vec<Value>>)> {
+        let mut level = CurryLevel::OUTERMOST;
+        while let node @ Tile::DataFunction {
+            domain, codomain, ..
+        } = self.values_at(level)
+        {
+            if domain.is_empty() || !codomain.holds_a_level() {
+                break;
+            }
+            let stated = self.completion_at(level);
+            if stated.is_true() {
+                break;
+            }
+            let paths = self.paths_at(level);
+            let unstated = node.unstated_complete_keys(&paths, &stated);
+            if unstated.contains(&true) {
+                let paths = paths
+                    .into_iter()
+                    .zip(unstated)
+                    .filter_map(|(path, unstated)| unstated.then_some(path))
+                    .collect();
+                return Some((level, paths));
+            }
+            level = CurryLevel::new(level.index() + 1);
+        }
+        None
+    }
+
+    /// Only live keys can supply evidence beyond the enclosing and local statements.
+    fn unstated_complete_keys(&self, paths: &[Vec<Value>], stated: &Predicate) -> Vec<bool> {
+        let Tile::DataFunction {
+            codomain, deleted, ..
+        } = self
+        else {
+            unreachable!()
+        };
+        codomain
+            .rows_complete(paths)
+            .into_iter()
+            .enumerate()
+            .map(|(key, complete)| {
+                complete && !deleted.contains(key) && !stated.contains_path(&paths[key])
+            })
+            .collect()
     }
 
     /// Drop the completion a level above already states.
@@ -833,17 +981,7 @@ impl Tile {
                                 absent.remove(name);
                             }
                         } else if field.has_record_state() {
-                            if let Some(missing) = absent.get(name) {
-                                let present = paths
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(r, _)| !missing.contains(*r))
-                                    .map(|(_, path)| path.clone())
-                                    .collect::<Vec<_>>();
-                                walk(field, &present, closed, keyed);
-                            } else {
-                                walk(field, paths, closed, keyed);
-                            }
+                            walk(field, &pack(paths, absent.get(name)), closed, keyed);
                         }
                     }
                 }
@@ -1100,20 +1238,33 @@ impl Tile {
                 // way they do: a store gains positions as keys of its own run, and the
                 // rows it gains are the enclosing level's, which is what `whole` says.
                 s_decided.merge_part(*o_decided, whole);
-                // The seed is fixed for the store's whole life, so the two sides
-                // either agree or one of them is the empty tile a store starts as.
-                // Taking `other`'s when ours is empty is what carries the seed in
-                // from the first real tile; it is not a merge of two contributions.
-                if s_seed.is_empty() {
-                    *s_seed = o_seed;
-                } else if !whole {
+                // Each seed arrives once per key. A later snapshot can supply another key
+                // without changing the commit clock or any seed already present.
+                if !whole {
                     s_seed.merge_part(*o_seed, false);
-                } else {
-                    assert!(
-                        o_seed.is_empty() || *s_seed == o_seed,
-                        "a store's seed is fixed for its whole life: two arrivals of one \
-                         store carry the same seed, got {s_seed:?} and {o_seed:?}"
-                    );
+                } else if s_seed.is_empty() {
+                    *s_seed = o_seed;
+                } else if !o_seed.is_empty() {
+                    let (
+                        Tile::Record { fields: held, .. },
+                        Tile::Record {
+                            fields: incoming, ..
+                        },
+                    ) = (&mut **s_seed, *o_seed)
+                    else {
+                        unreachable!("store seeds form a record of columns")
+                    };
+                    for (key, column) in incoming {
+                        let seed = held.get_mut(&key).expect("a store has a fixed key space");
+                        if seed.is_empty() {
+                            *seed = column;
+                        } else {
+                            assert!(
+                                column.is_empty() || *seed == column,
+                                "a store's seed for {key} stays fixed after it arrives"
+                            );
+                        }
+                    }
                 }
                 // A whole store's two halves describe its one row, which has got as far as
                 // the later of them. Rows under a collection follow one another, as the
@@ -1217,6 +1368,16 @@ impl Tile {
                         let Some(missing) = absent.get(name) else {
                             return (name.clone(), field.select_rows(rows));
                         };
+                        // A single record check after a field release only needs the
+                        // number of missing cells before this row, not a full offset table.
+                        if let &[row] = rows {
+                            if missing.contains(row) {
+                                out_absent.insert(name.clone(), BitSet::from_iter([0]));
+                                return (name.clone(), field.select_rows(&[]));
+                            }
+                            let at = row - missing.iter().take_while(|&r| r < row).count();
+                            return (name.clone(), field.select_rows(&[at]));
+                        }
                         let at = cell_positions(total, missing);
                         let picked: Vec<usize> = rows.iter().filter_map(|&r| at[r]).collect();
                         let gone: BitSet =
@@ -1351,23 +1512,74 @@ impl Tile {
     /// incomplete too. A key `keep` leaves out and `withheld` does not name is dropped for
     /// good.
     ///
-    /// The levels below `level` keep their statements. Under a withheld path they speak of
-    /// entries this tile no longer holds, and a consumer releases by the keys it holds
-    /// ([`Self::to_guard`]), so nothing reads them.
+    /// A child can state completion even when the tile holds no parent row. Withholding
+    /// a key removes completion for its descendants at every level beneath `level`, so
+    /// [`Self::to_guard`] leaves those values live.
     pub(crate) fn withhold(&mut self, level: CurryLevel, keep: &[bool], withheld: &[&[Value]]) {
-        for depth in 0..=level.index() {
-            let prefixes = Predicate::union_all(
-                withheld
-                    .iter()
-                    .map(|path| Predicate::exactly(&path[..=depth]))
-                    .collect(),
-            );
-            if prefixes.is_false() {
+        let regions: Vec<Predicate> = (0..=level.index())
+            .map(|depth| {
+                Predicate::union_all(
+                    withheld
+                        .iter()
+                        .map(|path| Predicate::exactly(&path[..=depth]))
+                        .collect(),
+                )
+            })
+            .collect();
+        self.unstate_down(&regions);
+        self.values_at_mut(level).retain_keys(keep);
+    }
+
+    /// Reopens the paths in `regions`, one predicate per level from the outermost.
+    /// Each intermediate level passes inherited completion to its children before it
+    /// reopens, so siblings outside the next region stay complete. The last region
+    /// reopens its entire subtree, including statements beneath keys the tile omits.
+    ///
+    /// # Panics
+    ///
+    /// When some `values_at(d)` is no collection.
+    pub(crate) fn unstate_down(&mut self, regions: &[Predicate]) {
+        // A region skipped at one depth pushes nothing down, so a deeper region beneath it would
+        // stay stated by the level above.
+        debug_assert!(
+            regions
+                .windows(2)
+                .all(|pair| !pair[0].is_false() || pair[1].is_false()),
+            "unstate_down takes regions that are not false above a region that is not: {regions:?}"
+        );
+        for (depth, region) in regions.iter().enumerate() {
+            if region.is_false() {
                 continue;
             }
-            self.unstate_at(CurryLevel::new(depth), &prefixes);
+            let level = CurryLevel::new(depth);
+            let stated = self.values_at(level).level_statement();
+            let Tile::DataFunction {
+                domain_predicate,
+                keys_follow_beneath,
+                codomain,
+                ..
+            } = self.values_at_mut(level)
+            else {
+                unreachable!("a reopened path names a collection at {level}")
+            };
+            *domain_predicate = stated.minus(region);
+            *keys_follow_beneath = KeysFollow::DoesNot;
+            if depth + 1 == regions.len() {
+                codomain.state_derived();
+                codomain.map_level_predicates(&mut |below, child| {
+                    child.minus(&region.descend(below + 1))
+                });
+            } else {
+                let covered = stated.intersect(region);
+                if !covered.is_false()
+                    && let Tile::DataFunction {
+                        domain_predicate, ..
+                    } = codomain.as_mut()
+                {
+                    *domain_predicate = domain_predicate.union(&covered.descend(1));
+                }
+            }
         }
-        self.values_at_mut(level).retain_keys(keep);
     }
 
     /// `self` with the collection at `level` stating `follows` of its keys, for a test that
@@ -1387,29 +1599,6 @@ impl Tile {
         };
         *keys_follow_beneath = follows;
         self
-    }
-
-    /// Take `region` out of what the collection at `level` states, as
-    /// [`level_statement`](Self::level_statement) reads it, and state that its keys do not follow
-    /// the level beneath (`KeysFollow::DoesNot`): the level beneath keeps its statement, which
-    /// would widen the level back over `region`, and a merge with a side that follows would too.
-    /// Every operator that narrows a level's statement in place narrows it through this.
-    ///
-    /// # Panics
-    ///
-    /// When `values_at(level)` is no collection.
-    pub(crate) fn unstate_at(&mut self, level: CurryLevel, region: &Predicate) {
-        let stated = self.values_at(level).level_statement();
-        let Tile::DataFunction {
-            domain_predicate,
-            keys_follow_beneath,
-            ..
-        } = self.values_at_mut(level)
-        else {
-            unreachable!("`level_statement` has read a collection at {level}")
-        };
-        *domain_predicate = stated.minus(region);
-        *keys_follow_beneath = KeysFollow::DoesNot;
     }
 
     /// Keep the keys `mask` names, dropping the rest — a filter along the *key* axis,
@@ -1541,8 +1730,22 @@ impl Tile {
     /// TODO: the index_at calls here aren't very efficient; we should optmize this by applying the
     /// predicates in a more columnar way.
     pub fn remove_guarded(&mut self, guard: TileGuard) {
-        // In canonical form, so a region naming everything beneath some keys names them
-        // ([`TileGuard::flatten_or`]) and the keys go with what they map to.
+        if !guard.is_empty() {
+            self.state_held_complete();
+            self.remove_guarded_stated(guard);
+        }
+    }
+
+    /// Memo records collection-valued completion on append, before any reader can
+    /// observe the row. Releasing it needs no further pass over the cache.
+    pub(crate) fn remove_guarded_stated(&mut self, guard: TileGuard) {
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(
+            self.unstated_complete_paths(),
+            None,
+            "release requires every complete collection-valued path to be stated before its values are removed"
+        );
+        // Canonicalize a guard naming everything beneath a key to release the key too.
         self.remove_guarded_under(TileGuard::flatten_or(vec![guard]), &[Vec::new()], false);
     }
 
@@ -1625,16 +1828,9 @@ impl Tile {
                                 t.retain_field_rows(absent.entry(k.clone()).or_default(), &keep);
                             }
                         }
-                        if let Some(missing) = absent.get(k) {
-                            let paths = row_paths
-                                .iter()
-                                .enumerate()
-                                .filter(|(r, _)| !missing.contains(*r))
-                                .map(|(_, path)| path.clone())
-                                .collect::<Vec<_>>();
-                            t.remove_guarded_under(g, &paths, under_a_level);
-                            continue;
-                        }
+                        let paths = pack(row_paths, absent.get(k));
+                        t.remove_guarded_under(g, &paths, under_a_level);
+                        continue;
                     }
                     t.remove_guarded_under(g, row_paths, under_a_level);
                 }
@@ -1728,7 +1924,11 @@ impl Tile {
     /// Whether this tile holds anything the guard names.
     pub fn contains_guarded(&self, guard: &TileGuard) -> bool {
         let mut probe = self.clone();
-        probe.remove_guarded(guard.clone());
+        probe.remove_guarded_under(
+            TileGuard::flatten_or(vec![guard.clone()]),
+            &[Vec::new()],
+            false,
+        );
         if probe == *self {
             return false;
         }
@@ -2235,21 +2435,26 @@ impl Tile {
     ///
     /// When the tile has no collection at `level`.
     pub(crate) fn complete_paths_at(&self, level: CurryLevel) -> Predicate {
+        let stated = self.completion_at(level);
+        if stated.is_true() {
+            return stated;
+        }
         let complete = self.held_values_complete_at(level);
-        self.completion_at(level)
-            .union(&self.paths_predicate_where(level, Some(&complete)))
+        stated.union(&self.paths_predicate_where(level, Some(&complete)))
     }
 
-    /// One flag per key of `level`, deleted keys included: whether the key's value is complete
-    /// by [`Self::rows_complete`]. This is the part of [`Self::complete_paths_at`] that no
-    /// statement need name.
+    /// One flag per key of `level`: whether it holds a complete value. A deleted key has
+    /// no held value, even before compaction. A statement need not name these paths.
     ///
     /// # Panics
     ///
     /// When the tile has no collection at `level`.
     fn held_values_complete_at(&self, level: CurryLevel) -> Vec<bool> {
         let Tile::DataFunction {
-            domain, codomain, ..
+            domain,
+            codomain,
+            deleted,
+            ..
         } = self.values_at(level)
         else {
             panic!("held_values_complete_at reads a collection at {level}: {self:?}");
@@ -2259,7 +2464,20 @@ impl Tile {
             true => self.paths_at(level),
             false => vec![Vec::new(); domain.len()],
         };
-        codomain.rows_complete(&paths)
+        let mut complete = codomain.rows_complete(&paths);
+        for row in deleted.iter() {
+            complete[row] = false;
+        }
+        complete
+    }
+
+    /// A finite batch alone cannot cover all integers or strings. Unit and Bool
+    /// columns can cover their domains without any statement.
+    fn needs_membership_statement(&self) -> bool {
+        matches!(
+            self,
+            Tile::Scalar(ColumnValue::Ints(_) | ColumnValue::UInts(_) | ColumnValue::Strings(_))
+        )
     }
 
     /// Whether the value in each row of this tile is complete, where `paths` holds the path that
@@ -2330,18 +2548,7 @@ impl Tile {
                         if here.is_true() {
                             return true;
                         }
-                        // A finite batch alone cannot cover all integers or strings. Unit and
-                        // Bool columns can cover their domains, even with no statement.
-                        if here.is_false()
-                            && matches!(
-                                &**domain,
-                                Tile::Scalar(
-                                    ColumnValue::Ints(_)
-                                        | ColumnValue::UInts(_)
-                                        | ColumnValue::Strings(_)
-                                )
-                            )
-                        {
+                        if here.is_false() && domain.needs_membership_statement() {
                             return false;
                         }
                         let keys_complete = keys_complete.get_or_insert_with(|| {
@@ -2880,9 +3087,12 @@ impl Tile {
     /// [`Self::paths_predicate`] over the keys of `level` that `keep` selects, one flag per key,
     /// or over every key where `keep` is `None`.
     fn paths_predicate_where(&self, level: CurryLevel, keep: Option<&[bool]>) -> Predicate {
-        let row_paths = self.row_paths_at(level.index());
-        let node = self.values_at(level);
-        let Tile::DataFunction { domain, .. } = node else {
+        self.values_at(level)
+            .paths_predicate_under(&self.row_paths_at(level.index()), keep)
+    }
+
+    fn paths_predicate_under(&self, row_paths: &[Vec<Value>], keep: Option<&[bool]>) -> Predicate {
+        let Tile::DataFunction { domain, .. } = self else {
             panic!("paths_predicate is a collection's: {self:?}")
         };
         Predicate::union_all(
@@ -2890,7 +3100,7 @@ impl Tile {
                 .iter()
                 .enumerate()
                 .filter_map(|(row, path)| {
-                    let (start, end) = node.row_run(row);
+                    let (start, end) = self.row_run(row);
                     let keys = match keep {
                         None if (start, end) == (0, domain.len()) => {
                             Predicate::from_column_value(domain)
@@ -3063,19 +3273,7 @@ impl Tile {
                     .iter()
                     .map(|(name, field)| {
                         let held = match field {
-                            Tile::Union(_) => {
-                                if let Some(missing) = absent.get(name) {
-                                    let paths = row_paths
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(r, _)| !missing.contains(*r))
-                                        .map(|(_, path)| path.clone())
-                                        .collect::<Vec<_>>();
-                                    field.held_guard(&paths)
-                                } else {
-                                    field.held_guard(row_paths)
-                                }
-                            }
+                            Tile::Union(_) => field.held_guard(&pack(row_paths, absent.get(name))),
                             _ if field.holds_a_level() => field.held_guard(row_paths),
                             Tile::Record { .. } => field.held_guard(row_paths),
                             _ if field.is_row_field() && field.rows() != 0 => {
@@ -3614,17 +3812,7 @@ impl Tile {
                 let named: HashMap<&SmolStr, TileGuard> = fields
                     .iter()
                     .filter_map(|(name, field)| {
-                        let guard = if let Some(missing) = absent.get(name) {
-                            let paths: Vec<_> = row_paths
-                                .iter()
-                                .enumerate()
-                                .filter(|(row, _)| !missing.contains(*row))
-                                .map(|(_, path)| path.clone())
-                                .collect();
-                            field.deleted_guard_under(&paths)
-                        } else {
-                            field.deleted_guard_under(row_paths)
-                        };
+                        let guard = field.deleted_guard_under(&pack(row_paths, absent.get(name)));
                         Some((name, guard?))
                     })
                     .collect();
@@ -3994,6 +4182,24 @@ fn record_rows(fields: &HashMap<SmolStr, Tile>, absent: &HashMap<SmolStr, BitSet
         .map(|(name, field)| field.rows() + absent.get(name).map_or(0, BitSet::len))
         .max()
         .unwrap_or(0)
+}
+
+/// What a packed field holds at each of its own rows, taken from `per_row`, which holds it at
+/// each record row: a field holding no cell at the record rows in `missing` keeps its cells in
+/// record-row order with those rows skipped, so its own row `𝑖` is the `𝑖`-th record row outside
+/// `missing`. With no `missing`, every record row holds a cell.
+pub(crate) fn pack<'p, T: Clone>(per_row: &'p [T], missing: Option<&BitSet>) -> Cow<'p, [T]> {
+    match missing {
+        None => Cow::Borrowed(per_row),
+        Some(missing) => Cow::Owned(
+            per_row
+                .iter()
+                .enumerate()
+                .filter(|(row, _)| !missing.contains(*row))
+                .map(|(_, held)| held.clone())
+                .collect(),
+        ),
+    }
 }
 
 /// For each of `rows` rows, the position of its cell in a column holding none at `missing`.
@@ -4612,26 +4818,13 @@ fn valid_over_settled(
             {
                 return false;
             }
-            let packed_paths = row_paths.map(|paths| {
-                paths
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| !missing.contains(*i))
-                    .map(|(_, p)| p.clone())
-                    .collect::<Vec<_>>()
-            });
-            let packed_settled: Vec<_> = settled
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| !missing.contains(*i))
-                .map(|(_, flag)| *flag)
-                .collect();
+            let field_paths = row_paths.map(|paths| pack(paths, Some(missing)));
             valid_over_settled(
                 field,
                 field.rows(),
-                packed_paths.as_deref(),
+                field_paths.as_deref(),
                 above,
-                &packed_settled,
+                &pack(settled, Some(missing)),
             )
         }),
         // Every row carries one tag, or none has arrived yet; each arm's rows are ascending and
@@ -8586,8 +8779,8 @@ mod tests {
         Value::UInt(v)
     }
 
-    /// Whether `key` is a complete key of `tile`, asserting that the membership test and the
-    /// predicate agree.
+    /// Whether `key` is a complete key of `tile`, asserting that the
+    /// predicate and the membership test agree.
     fn is_complete(tile: &Tile, key: u64) -> bool {
         let stated = tile.complete_keys().contains(&uint(key));
         assert_eq!(
@@ -8743,7 +8936,7 @@ mod tests {
         );
     }
 
-    // ── Tile::complete_paths_at ───────────────────────────────────────────────
+    // ── Tile::complete_paths_at over answers ─────────────────────────────────
 
     /// `K ⤇ J ⤇ {a: Int, items: L ⤇ Int}` with one outer key 0, the inner keys `inner` beneath
     /// it, each record holding the item 0, and `items` stating `stated(j)` beneath `[0, j]`.
@@ -8942,6 +9135,122 @@ mod tests {
         assert!(!is_complete(&tile, 0), "0 can still gain keys: {tile:?}");
     }
 
+    /// Keys `0` and `1`, each holding a one-key group, where the level beneath states only the
+    /// group under `0` whole.
+    fn two_keys_with_the_first_group_stated(deleted: BitSet) -> Tile {
+        Tile::data_function(
+            Tile::from_uints(vec![0, 1]),
+            Box::new(Tile::grouped(
+                vec![0, 1],
+                Tile::from_uints(vec![5, 6]),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2]))),
+                Predicate::qualified(Predicate::point(Value::UInt(0)), Predicate::True),
+                BitSet::new(),
+            )),
+            Predicate::False,
+            deleted,
+        )
+    }
+
+    /// A held key whose group the level beneath states whole is stated at its own level, and
+    /// a key whose group is open stays unstated. Stating twice states what stating once does.
+    #[test]
+    fn stating_held_complete_paths_states_a_key_whose_group_is_stated() {
+        let mut tile = two_keys_with_the_first_group_stated(BitSet::new());
+        assert_eq!(
+            tile.unstated_complete_paths(),
+            Some((CurryLevel::OUTERMOST, vec![vec![Value::UInt(0)]])),
+            "key 0's value is complete and unstated: {tile:?}"
+        );
+        tile.state_held_complete();
+        let stated = tile.completion_at(CurryLevel::OUTERMOST);
+        assert!(stated.contains_path(&[Value::UInt(0)]), "{tile:?}");
+        assert!(!stated.contains_path(&[Value::UInt(1)]), "{tile:?}");
+        assert_eq!(tile.unstated_complete_paths(), None, "{tile:?}");
+        let once = tile.clone();
+        tile.state_held_complete();
+        assert_eq!(tile, once);
+    }
+
+    #[test]
+    fn unstated_nested_values_and_stated_paths_give_the_same_completeness() {
+        let mut tile = two_keys_with_the_first_group_stated(BitSet::new());
+        for _ in 0..2 {
+            assert!(is_complete(&tile, 0), "the first group is complete");
+            assert!(!is_complete(&tile, 1), "the second group can grow");
+            tile.state_held_complete();
+        }
+    }
+
+    /// A cut that keeps part of a key's group, after `state_held_complete` stated the key, takes
+    /// back the key's statement: the answer states complete only the paths it keeps beneath
+    /// the key, so stating held complete paths may run before the cut.
+    #[test]
+    fn a_cut_keeping_part_of_a_stated_group_states_only_the_paths_kept() {
+        use crate::ccl::BaseType;
+        use crate::interpreter::Projection;
+        let uint = Extent::Base(BaseType::UInt);
+        let tiling = Tiling::data_function(
+            uint.clone(),
+            Tiling::data_function(uint, Tiling::cells(Extent::Base(BaseType::Int))),
+        );
+        let mut tile = Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::grouped(
+                vec![0],
+                Tile::from_uints(vec![5, 6]),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2]))),
+                Predicate::qualified(Predicate::point(Value::UInt(0)), Predicate::True),
+                BitSet::new(),
+            )),
+            Predicate::False,
+            BitSet::new(),
+        );
+        tile.state_held_complete();
+        assert!(
+            tile.completion_at(CurryLevel::OUTERMOST)
+                .contains_path(&[Value::UInt(0)]),
+            "key 0's group is stated, so key 0 is: {tile:?}"
+        );
+        let kept = Predicate::qualified(
+            Predicate::point(Value::UInt(0)),
+            Predicate::point(Value::UInt(5)),
+        );
+        tile.restrict_to(&Projection::keys_at(CurryLevel::new(1), kept), &tiling);
+        let path = |keys: &[u64]| keys.iter().map(|&k| Value::UInt(k)).collect::<Vec<_>>();
+        assert!(
+            !tile
+                .completion_at(CurryLevel::OUTERMOST)
+                .contains_path(&path(&[0])),
+            "key 0 holds part of its group: {tile:?}"
+        );
+        let beneath = tile.completion_at(CurryLevel::new(1));
+        assert!(beneath.contains_path(&path(&[0, 5])), "{tile:?}");
+        assert!(
+            !beneath.contains_path(&path(&[0, 6])),
+            "the cut path is not stated: {tile:?}"
+        );
+        assert_eq!(tile.unstated_complete_paths(), None, "{tile:?}");
+    }
+
+    /// A deleted key is never stated, whatever its value holds.
+    #[test]
+    fn stating_held_complete_paths_leaves_a_deleted_key_unstated() {
+        let mut tile = two_keys_with_the_first_group_stated(BitSet::from_iter([0]));
+        assert!(
+            !is_complete(&tile, 0),
+            "the deleted row supplies no held value"
+        );
+        assert_eq!(tile.unstated_complete_paths(), None, "{tile:?}");
+        tile.state_held_complete();
+        assert!(
+            !tile
+                .completion_at(CurryLevel::OUTERMOST)
+                .contains_path(&[Value::UInt(0)]),
+            "{tile:?}"
+        );
+    }
+
     /// A group is complete where its level states every key beneath its path apart from held
     /// keys whose values are complete; a key neither stated nor held leaves it open.
     #[test]
@@ -9082,6 +9391,240 @@ mod tests {
                 .complete_paths_at(CurryLevel::new(1))
                 .contains_path(&[Value::UInt(0), Value::UInt(0)]),
             "[0, 0] can still gain keys: {tile:?}"
+        );
+    }
+
+    // ── Tile::merge stating rows whole by parts ───────────────────────────────
+
+    /// Key 0 holding `{k: 1, items: [item ↦ item]}`, with `items` stating `items_stated` beneath
+    /// key 0 and nothing stated at the outermost level. A part read through `items` alone carries
+    /// no `k`.
+    pub(super) fn part_of_row_zero(item: u64, items_stated: Predicate, with_k: bool) -> Tile {
+        let k = match with_k {
+            true => Tile::Scalar(ColumnValue::ints(vec![1])),
+            false => Tile::Scalar(ColumnValue::ints(vec![])),
+        };
+        let absent = match with_k {
+            true => HashMap::new(),
+            false => [("k".into(), BitSet::from_iter([0]))].into(),
+        };
+        Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::Record {
+                fields: [
+                    ("k".into(), k),
+                    (
+                        "items".into(),
+                        Tile::grouped(
+                            vec![0],
+                            Tile::from_uints(vec![item]),
+                            Box::new(Tile::Scalar(ColumnValue::ints(vec![item as i64]))),
+                            Predicate::qualified(Predicate::point(Value::UInt(0)), items_stated),
+                            BitSet::new(),
+                        ),
+                    ),
+                ]
+                .into(),
+                absent,
+            }),
+            Predicate::False,
+            BitSet::new(),
+        )
+    }
+
+    fn release_k_only() -> TileGuard {
+        TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+            [
+                ("k".into(), TileGuard::Scalar(Predicate::True)),
+                (
+                    "items".into(),
+                    TileGuard::Function(FunctionGuard::Domain(Predicate::False)),
+                ),
+            ]
+            .into(),
+        ))))
+    }
+
+    /// A row completed in parts stays complete after its scalar field is released. A gap
+    /// in its collection leaves it open both before and after the release.
+    #[rstest::rstest]
+    fn merging_the_parts_of_a_row_preserves_completion_across_release(
+        #[values(false, true)] gap: bool,
+    ) {
+        let mut merged = part_of_row_zero(0, Predicate::point(Value::UInt(0)), true);
+        let rest = match gap {
+            false => Predicate::True.minus(&Predicate::point(Value::UInt(0))),
+            // Item 1 is held, so it is complete; item 2 is neither held nor stated.
+            true => Predicate::True.minus(&Predicate::at_or_below(Value::UInt(2))),
+        };
+        merged.merge(part_of_row_zero(1, rest, false));
+        assert_eq!(is_complete(&merged, 0), !gap);
+        // Release the scalar field while the enclosing key and its collection remain live.
+        merged.remove_guarded(release_k_only());
+        merged.compact();
+        assert_eq!(merged.paths_at(CurryLevel::OUTERMOST), [vec![uint(0)]]);
+        assert_eq!(
+            merged.level_statement().contains(&Value::UInt(0)),
+            !gap,
+            "{merged:?}"
+        );
+    }
+
+    /// A row whose collection closed before its scalar field arrived is stated once the field
+    /// arrives, as it is when the parts arrive the other way round: the field's part carries no
+    /// statement.
+    #[test]
+    fn a_row_completed_by_its_last_field_stays_complete_after_release() {
+        let mut merged = part_of_row_zero(0, Predicate::True, false);
+        merged.merge(Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::record(
+                [
+                    ("k".into(), Tile::Scalar(ColumnValue::ints(vec![1]))),
+                    (
+                        "items".into(),
+                        Tile::grouped(
+                            vec![0],
+                            Tile::from_uints(vec![]),
+                            Box::new(Tile::Scalar(ColumnValue::ints(vec![]))),
+                            Predicate::False,
+                            BitSet::new(),
+                        ),
+                    ),
+                ]
+                .into(),
+            )),
+            Predicate::False,
+            BitSet::new(),
+        ));
+        assert!(
+            merged.complete_keys().contains(&Value::UInt(0)),
+            "{merged:?}"
+        );
+        merged.remove_guarded(release_k_only());
+        merged.compact();
+        assert_eq!(merged.paths_at(CurryLevel::OUTERMOST), [vec![uint(0)]]);
+        assert!(
+            merged.level_statement().contains(&Value::UInt(0)),
+            "{merged:?}"
+        );
+    }
+
+    #[test]
+    fn releasing_a_field_preserves_completion_inside_a_record_collection() {
+        let path = [uint(0), uint(0)];
+        let sub = Tile::grouped(
+            vec![0],
+            Tile::from_uints(vec![5]),
+            Box::new(Tile::from_ints(vec![7])),
+            Predicate::qualified(Predicate::exactly(&path), Predicate::True),
+            BitSet::new(),
+        );
+        let item =
+            Tile::record([("b".into(), Tile::from_ints(vec![1])), ("sub".into(), sub)].into());
+        let items = Tile::grouped(
+            vec![0],
+            Tile::from_uints(vec![0]),
+            Box::new(item),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let mut tile = Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::record(
+                [
+                    ("k".into(), Tile::from_ints(vec![1])),
+                    ("items".into(), items),
+                ]
+                .into(),
+            )),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let release_b = TileGuard::Record(
+            [
+                ("b".into(), TileGuard::Scalar(Predicate::True)),
+                (
+                    "sub".into(),
+                    TileGuard::Function(FunctionGuard::Domain(Predicate::False)),
+                ),
+            ]
+            .into(),
+        );
+        let beneath = |g| TileGuard::Function(FunctionGuard::Codomain(Box::new(g)));
+        tile.remove_guarded(beneath(TileGuard::Record(
+            [
+                ("k".into(), TileGuard::Scalar(Predicate::False)),
+                ("items".into(), beneath(release_b)),
+            ]
+            .into(),
+        )));
+        tile.compact();
+        assert!(!tile.complete_keys().contains(&uint(0)));
+        // A later delivery closes membership of items. Its only key lost b on release.
+        let Tile::Record { fields, .. } = tile.deepest_values_mut() else {
+            unreachable!()
+        };
+        let Some(Tile::DataFunction {
+            domain_predicate, ..
+        }) = fields.get_mut("items")
+        else {
+            unreachable!()
+        };
+        *domain_predicate = domain_predicate.union(&Predicate::qualified(
+            Predicate::point(uint(0)),
+            Predicate::True.minus(&Predicate::point(uint(0))),
+        ));
+        assert!(tile.complete_keys().contains(&uint(0)), "{tile:?}");
+    }
+
+    /// Beneath an outer key, a record row whose collection is complete is stated at its own
+    /// level; the outer key, whose inner keys can still grow, is not.
+    #[test]
+    fn a_release_preserves_a_complete_record_row_at_its_own_level() {
+        let inner_path = Predicate::qualified(
+            Predicate::point(Value::UInt(0)),
+            Predicate::point(Value::UInt(0)),
+        );
+        let records = Tile::record(
+            [
+                ("k".into(), Tile::Scalar(ColumnValue::ints(vec![1]))),
+                (
+                    "items".into(),
+                    Tile::grouped(
+                        vec![0],
+                        Tile::from_uints(vec![0]),
+                        Box::new(Tile::Scalar(ColumnValue::ints(vec![5]))),
+                        Predicate::qualified(inner_path, Predicate::True),
+                        BitSet::new(),
+                    ),
+                ),
+            ]
+            .into(),
+        );
+        let mut cache = Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::grouped(
+                vec![0],
+                Tile::from_uints(vec![0]),
+                Box::new(records),
+                Predicate::False,
+                BitSet::new(),
+            )),
+            Predicate::False,
+            BitSet::new(),
+        );
+        cache.remove_guarded(inner_release_guard(Predicate::point(uint(0))));
+        cache.compact();
+        assert!(
+            cache
+                .completion_at(CurryLevel::new(1))
+                .contains_path(&[Value::UInt(0), Value::UInt(0)]),
+            "[0, 0]'s items are complete: {cache:?}"
+        );
+        assert!(
+            !cache.level_statement().contains(&Value::UInt(0)),
+            "key 0 can still gain inner keys: {cache:?}"
         );
     }
 
@@ -9778,6 +10321,104 @@ mod tests {
         assert!(open.level_statement().is_false(), "{open:?}");
     }
 
+    /// Withholding a path beneath a key its level states complete keeps every other path beneath
+    /// that key complete, although the level beneath states nothing of its own: a merge drops a
+    /// statement beneath a path an enclosing level states ([`Tile::drop_covered_completion`]).
+    #[test]
+    fn withholding_one_path_beneath_a_stated_key_keeps_its_siblings_complete() {
+        let mut tile = Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::grouped(
+                vec![0],
+                Tile::from_uints(vec![1, 2]),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 20]))),
+                Predicate::False,
+                BitSet::new(),
+            )),
+            Predicate::point(Value::UInt(0)),
+            BitSet::new(),
+        );
+        let withheld: &[Value] = &[Value::UInt(0), Value::UInt(1)];
+        tile.withhold(CurryLevel::new(1), &[false, true], &[withheld]);
+        let path = |keys: &[u64]| keys.iter().map(|&k| Value::UInt(k)).collect::<Vec<_>>();
+        assert!(
+            !tile
+                .completion_at(CurryLevel::OUTERMOST)
+                .contains_path(&path(&[0])),
+            "key 0 waits for its withheld path: {tile:?}"
+        );
+        let beneath = tile.completion_at(CurryLevel::new(1));
+        assert!(!beneath.contains_path(&path(&[0, 1])), "{tile:?}");
+        assert!(
+            beneath.contains_path(&path(&[0, 2])) && beneath.contains_path(&path(&[0, 3])),
+            "the held sibling and the absent key stay complete: {tile:?}"
+        );
+    }
+
+    /// The last item completes its row by its value alone. After releasing it the row's
+    /// statement still names the row.
+    #[test]
+    fn a_row_completed_by_its_last_item_stays_complete_when_the_item_is_released() {
+        let row = |items: Vec<u64>, values: Vec<i64>, beneath: Predicate| {
+            Tile::data_function(
+                Tile::from_uints(vec![0]),
+                Box::new(Tile::grouped(
+                    vec![0],
+                    Tile::from_uints(items),
+                    Box::new(Tile::Scalar(ColumnValue::ints(values))),
+                    beneath,
+                    BitSet::new(),
+                )),
+                Predicate::False,
+                BitSet::new(),
+            )
+        };
+        let mut cache = row(
+            vec![0, 1, 2, 3],
+            vec![10, 11, 12, 13],
+            Predicate::qualified(
+                Predicate::point(Value::UInt(0)),
+                Predicate::True.minus(&Predicate::point(Value::UInt(4))),
+            ),
+        );
+        cache.merge(row(vec![4], vec![14], Predicate::False));
+        assert!(is_complete(&cache, 0));
+        cache.remove_guarded(inner_release_guard(Predicate::point(uint(4))));
+        cache.compact();
+        assert!(
+            cache
+                .completion_at(CurryLevel::OUTERMOST)
+                .contains(&Value::UInt(0)),
+            "item 4 was the last open one, so row 0 is complete: {cache:?}"
+        );
+        assert_eq!(cache.unstated_complete_paths(), None, "{cache:?}");
+    }
+
+    #[test]
+    fn withholding_one_row_preserves_derived_completion_in_its_sibling() {
+        let mut children = groups_following(Predicate::True);
+        let Tile::DataFunction { row_starts, .. } = &mut children else {
+            unreachable!("the children form a collection")
+        };
+        *row_starts = vec![0, 1];
+        let mut tile = Tile::data_function(
+            Tile::from_uints(vec![7, 8]),
+            Box::new(children),
+            Predicate::False,
+            BitSet::new(),
+        );
+        tile.withhold(CurryLevel::OUTERMOST, &[true, false], &[&[Value::UInt(8)]]);
+        let complete = tile.completion_at(CurryLevel::new(1));
+        assert!(
+            complete.contains_path(&[Value::UInt(7), Value::UInt(0)]),
+            "the retained row keeps the completion derived from its children"
+        );
+        assert!(
+            !complete.contains_path(&[Value::UInt(8), Value::UInt(1)]),
+            "the withheld row leaves its children open"
+        );
+    }
+
     /// A withheld key's prefix is stated incomplete, and the level stops following the level
     /// beneath, whose statement would otherwise widen it back over the key withheld.
     #[test]
@@ -9804,13 +10445,12 @@ mod tests {
         assert!(!stated.contains(&Value::UInt(1)), "{tile:?}");
     }
 
-    /// Narrowing a following level takes the region out of what it stated through the flag and
-    /// sets the flag to `KeysFollow::DoesNot`, so the complete level beneath does not widen it
-    /// back.
+    /// Reopening a key also reopens its children. The sibling keeps the completion
+    /// it inherited while the parent followed the level beneath.
     #[test]
     fn narrowing_a_following_level_takes_the_region_out_of_its_derived_statement() {
         let mut tile = groups_following(Predicate::True);
-        tile.unstate_at(CurryLevel::OUTERMOST, &Predicate::point(Value::UInt(1)));
+        tile.unstate_down(&[Predicate::point(Value::UInt(1))]);
         let Tile::DataFunction {
             keys_follow_beneath,
             ..
@@ -9819,6 +10459,15 @@ mod tests {
             unreachable!("a collection")
         };
         assert_eq!(*keys_follow_beneath, KeysFollow::DoesNot, "{tile:?}");
+        let children = tile.completion_at(CurryLevel::new(1));
+        assert!(
+            !children.contains_path(&[Value::UInt(1), Value::UInt(4)]),
+            "reopening a key clears its child statement"
+        );
+        assert!(
+            children.contains_path(&[Value::UInt(0), Value::UInt(3)]),
+            "reopening a key preserves its sibling's child statement"
+        );
         let stated = tile.level_statement();
         assert!(!stated.contains(&Value::UInt(1)), "{tile:?}");
         assert!(stated.contains(&Value::UInt(7)), "{tile:?}");

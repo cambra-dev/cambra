@@ -340,7 +340,7 @@ pub(crate) fn tap_gated(fire: Expr, value: Expr, value_ty: Type) -> Expr {
                 body: tap_idle(value_ty),
             },
         ],
-        refuted: Vec::new(),
+        refuted: Default::default(),
     });
     case.ty = ty;
     case
@@ -1314,7 +1314,7 @@ fn read_eliminated_match(
         Expr::throwaway(TypedExprNode::Case {
             scrutinee: Some(Box::new(scrutinee?.clone_preserving_ids())),
             branches,
-            refuted: Vec::new(),
+            refuted: Default::default(),
         })
         .with_ty(ty.clone()),
     )
@@ -1624,7 +1624,7 @@ fn projection_as_match(scrutinee: Expr, tag: &Label, ty: &Type) -> Expr {
             body: read,
         }],
         // A one-constructor type has no other constructor to refute.
-        refuted: Vec::new(),
+        refuted: Default::default(),
     })
     .with_ty(ty.clone())
 }
@@ -1713,7 +1713,7 @@ fn read_fan_out(
         Expr::throwaway(TypedExprNode::Case {
             scrutinee: None,
             branches,
-            refuted: Vec::new(),
+            refuted: Default::default(),
         })
         .with_ty(ty.clone()),
     )
@@ -4395,7 +4395,7 @@ mod tests {
         Expr::new(TypedExprNode::Case {
             scrutinee: None,
             branches: vec![branch(greater, 10), branch(Expr::lit(Lit::Bool(true)), 20)],
-            refuted: Vec::new(),
+            refuted: Default::default(),
         })
     }
 

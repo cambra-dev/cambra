@@ -544,7 +544,11 @@ impl Refusals {
                     self.expr(&entry.value);
                 }
             }
-            ChlExpr::Lit(_) | ChlExpr::Name(_) | ChlExpr::Error | ChlExpr::Rest => {}
+            ChlExpr::Lit(_)
+            | ChlExpr::Name(_)
+            | ChlExpr::Error
+            | ChlExpr::Rest
+            | ChlExpr::Unreachable => {}
             ChlExpr::BinOp { left, right, .. } => {
                 self.expr(left);
                 self.expr(right);

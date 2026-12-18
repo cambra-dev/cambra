@@ -1,4 +1,4 @@
-use indoc::indoc;
+use indoc::{formatdoc, indoc};
 
 use super::helpers::{check_compile_error, check_scalar};
 
@@ -95,8 +95,8 @@ xs[int_to_uint(1)]! == 2
     )
 }
 
-/// The key's refinement refutes the bound, so the proven lookup is rejected. The key's type
-/// is `int_to_uint`'s result at the argument `5`.
+/// The key's refinement refutes the bound, so the unwrap, which handles no `Option::none`, is
+/// rejected. The key's type is `int_to_uint`'s result at the argument `5`.
 #[test]
 fn list_lookup_rejected() {
     check_compile_error(
@@ -104,6 +104,1071 @@ fn list_lookup_rejected() {
 xs = [1,2,3]
 xs[int_to_uint(5)]! == 2
         "#},
-        "Type mismatch for this call: expected {UInt where _ < 3}, found {UInt where 5 == _}",
+        "Type mismatch for a value read with no case for `Option::none`: expected {UInt where \
+         _ < 3}, found {UInt where 5 == _}",
     )
+}
+
+#[test]
+fn deferred_checked_lookup_at_an_unannotated_collection_parameter() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            def lookup(c, k):
+                c[k]
+            out = test_sink()
+            out << (lookup([1, 2], int_to_uint(1)) == Option::some(2))
+        "#},
+        "[(): true]",
+    );
+}
+
+#[test]
+fn deferred_checked_lookup_matches_on_a_parameter_map() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            def look(m, k):
+                match m[k]:
+                    case Option::some(v): v
+                    case Option::none: 0
+            out = test_sink()
+            out << look(map(["a": 1]), "a")
+        "#},
+        "[(): 1]",
+    );
+}
+
+#[test]
+fn deferred_checked_lookup_does_not_pin_a_later_write() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            xs := [1]
+            old = xs[int_to_uint(0)]
+            xs := [2]
+            out = test_sink()
+            out << old.unwrap_or(0) + xs[int_to_uint(0)].unwrap_or(0)
+        "#},
+        "[(): 3]",
+    );
+}
+
+#[test]
+fn deferred_checked_lookup_into_an_abstract_map() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            def lookup(m: Map(Int, Int)):
+                m[1]
+            out = test_sink()
+            out << (lookup(box(map([1: 10]))) == Option::some(10))
+        "#},
+        "[(): true]",
+    );
+}
+
+#[test]
+fn deferred_checked_lookup_rejects_a_wider_record_key() {
+    check_compile_error(
+        indoc! {r#"
+            m = map([(x=1, y=2): 10])
+            m[(x=1, y=2, z=3)]
+        "#},
+        "No Equatable instance",
+    );
+}
+
+#[test]
+fn deferred_checked_lookup_into_an_abstract_list() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            def lookup(xs: List(Int)):
+                xs[int_to_uint(1)]
+            out = test_sink()
+            out << (lookup(box([1, 2])) == Option::some(2))
+        "#},
+        "[(): true]",
+    );
+}
+
+#[test]
+fn deferred_checked_lookup_into_an_abstract_record_keyed_map() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            def lookup(m: Map({x: Int, y: Int}, Int)):
+                m[(x=1, y=2)]
+            out = test_sink()
+            out << (lookup(box(map([(x=1, y=2): 10]))) == Option::some(10))
+        "#},
+        "[(): true]",
+    );
+}
+
+#[test]
+fn deferred_checked_lookup_rejects_a_wider_abstract_map_key() {
+    check_compile_error(
+        indoc! {r#"
+            def lookup(m: Map({x: Int, y: Int}, Int)):
+                m[(x=1, y=2, z=3)]
+            lookup(box(map([(x=1, y=2): 10])))
+        "#},
+        "No Equatable instance",
+    );
+}
+
+#[test]
+fn deferred_checked_lookup_into_a_bounded_map_parameter() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            def lookup(m <: Map(Int, Int)):
+                m[1]
+            out = test_sink()
+            out << (lookup(box(map([1: 10]))) == Option::some(10))
+        "#},
+        "[(): true]",
+    );
+}
+
+#[test]
+fn deferred_checked_lookup_through_a_nominal_instance() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            type Wrapped = List(Int)
+            instance Indexable(Wrapped):
+                Values = List(Int)
+                def values(c):
+                    c.extract()
+            out = test_sink()
+            w = Wrapped::new(box([4, 5]))
+            out << (w[int_to_uint(1)] == Option::some(5))
+        "#},
+        "[(): true]",
+    );
+}
+
+/// A proven lookup through a nominal type's `Indexable` instance.
+#[test]
+fn a_proven_lookup_through_a_nominal_instance() {
+    check_scalar(
+        indoc! {r#"
+            type Pair = Array(2, Int)
+            instance Indexable(Pair):
+                Values = Array(2, Int)
+                def values(c):
+                    c.extract()
+            w = Pair::new([4, 5])
+            w[int_to_uint(1)]!
+        "#},
+        Value::int(5),
+    );
+}
+
+#[test]
+fn deferred_checked_lookup_into_same_comparison_type_alternatives() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            def lookup(c: Bool):
+                m = box(map([(x=1): 10])) if c else box(map([(x=2): 20]))
+                m[(x=1)]
+            out = test_sink()
+            out << (lookup(True) == Option::some(10))
+        "#},
+        "[(): true]",
+    );
+}
+
+#[test]
+fn deferred_checked_lookup_does_not_join_alternative_key_shapes() {
+    check_compile_error(
+        indoc! {r#"
+            def lookup(c: Bool):
+                m = box(map([(x=1): 10])) if c else box(map([(x=1, y=2): 20]))
+                m[(x=1)]
+            lookup(True)
+        "#},
+        "No Equatable instance",
+    );
+}
+
+/// An arbitrary Collection does not promise that its positions can be compared to a key.
+#[test]
+fn deferred_checked_lookup_requires_comparable_positions() {
+    check_compile_error(
+        indoc! {r#"
+            def lookup(c: Collection(Int)):
+                c[int_to_uint(0)]
+            lookup(box([1, 2]))
+        "#},
+        "Cannot look up a key in Collection(Int): its positions are not known to be comparable \
+         with a key",
+    );
+}
+
+/// A concatenation's positions are tagged with the part they come from, so no key compares with
+/// them.
+#[test]
+fn deferred_checked_lookup_rejects_concatenated_collections() {
+    check_compile_error(
+        indoc! {r#"
+            c = [1, 2] ++ [3, 4]
+            c[int_to_uint(0)]
+        "#},
+        "Cannot look up a key in a concatenation: its positions are tagged with the part they \
+         come from, so no key compares with them",
+    );
+}
+
+/// A proven lookup can extract a collection from its option.
+#[test]
+fn proven_lookup_can_return_a_collection() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            xss = [[1, 2], [3, 4]]
+            out = test_sink()
+            out << xss[int_to_uint(1)]![int_to_uint(0)]!
+        "#},
+        "[(): 3]",
+    );
+}
+
+/// A proven lookup in a function body, of a list the body binds or of its parameter.
+#[rstest::rstest]
+#[case::of_a_bound_list(indoc! {r#"
+    def go():
+        r = [4, 5]
+        r[int_to_uint(0)]! * 10 + r[int_to_uint(1)]!
+    go()
+"#}, 45)]
+#[case::of_a_parameter(indoc! {r#"
+    def go(r):
+        r[int_to_uint(0)]! * 10 + r[int_to_uint(1)]!
+    go([4, 5])
+"#}, 45)]
+fn a_proven_lookup_in_a_function(#[case] program: &str, #[case] expected: i64) {
+    check_scalar(program, Value::int(expected));
+}
+
+/// Ordinary unwrap preserves the collection domain under the next lookup's parameter.
+#[test]
+fn lookup_membership_nested_ordinary_unwrap() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            xss = [[1, 2], [3, 4]]
+            out = test_sink()
+            out << ((xss[int_to_uint(1)])![int_to_uint(0)])!
+        "#},
+        "[(): 3]",
+    );
+}
+
+#[test]
+fn checked_lookup_matches_a_collection_payload() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            def read(xs, key):
+                match xs[key]:
+                    case Option::some(values):
+                        sum(values)
+                    case Option::none:
+                        -1
+
+            xs = [[1, 2], [3, 4]]
+            out = test_sink()
+            out << [read(xs, int_to_uint(k)) for k in [1, 9]]
+        "#},
+        "[(): [7, -1]]",
+    );
+}
+
+#[test]
+fn checked_lookup_matches_a_record_with_a_collection_field() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            records = [(count=2, values=[1, 2, 3]), (count=3, values=[4, 5, 6])]
+            def read(key):
+                match records[key]:
+                    case Option::some(record):
+                        record.count + sum(record.values)
+                    case Option::none:
+                        0
+            out = test_sink()
+            out << read(int_to_uint(1))
+        "#},
+        "[(): 18]",
+    );
+}
+
+#[test]
+fn checked_lookup_returns_the_collection_at_each_pairs_key() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            def read(matrix, key):
+                match matrix[key]:
+                    case Option::some(values):
+                        sum(values)
+                    case Option::none:
+                        -1
+
+            matrices = [[[1, 2], [3, 4]], [[5, 6], [7, 8]]]
+            out = test_sink()
+            out << [read(m, int_to_uint(1)) for m in matrices]
+        "#},
+        "[(): [7, 15]]",
+    );
+}
+
+#[test]
+fn checked_lookup_answers_a_variant_payload() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            type Shape:
+                circle(Int)
+                square(Int)
+            m = map([1: Shape::circle(2), 2: Shape::square(3)])
+            def size(s: Shape) => Int:
+                match s:
+                    case Shape::circle(r):
+                        r
+                    case Shape::square(w):
+                        w * w
+            def read(k: Int) => Int:
+                match m[k]:
+                    case Option::some(s):
+                        size(s)
+                    case Option::none:
+                        -1
+            out = test_sink()
+            out << [read(k) for k in [1, 2, 3]]
+        "#},
+        "[(): [2, 9, -1]]",
+    );
+}
+
+/// Each row reads its own boxed map, whose values are boxed lists.
+#[test]
+fn checked_lookup_answers_a_collection_payload_from_a_boxed_map_per_row() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            def get(m: Map(Int, List(Int)), k: Int) => Int:
+                match m[k]:
+                    case Option::some(vs):
+                        sum(vs)
+                    case Option::none:
+                        -1
+            m1 = box(map([1: box([1, 2])]))
+            m2 = box(map([1: box([3]), 2: box([4, 5])]))
+            out = test_sink()
+            out << [get(m1 if b else m2, k) for b in [True, False] for k in [1, 2]]
+        "#},
+        "[(): [(_0: 0, _1: 0): 3, (_0: 0, _1: 1): -1, (_0: 1, _1: 0): 3, (_0: 1, _1: 1): 9]]",
+    );
+}
+
+/// A checked lookup into a map whose values are boxed lists answers the boxed list at a present
+/// key and `none` at an absent one.
+#[rstest::rstest]
+#[case::present("m[1] == Option::some(box([1, 2]))", true)]
+#[case::absent("m[2] == Option::some(box([1, 2]))", false)]
+fn a_checked_lookup_answers_a_boxed_value(#[case] comparison: &str, #[case] expected: bool) {
+    let program = formatdoc! {"
+        m = map([1: box([1, 2])])
+        {comparison}"};
+    check_scalar(&program, Value::Bool(expected));
+}
+
+#[rstest::rstest]
+#[case::same_values("[1, 2] == [1, 2]", true)]
+#[case::different_values("[1, 2] == [1, 3]", false)]
+#[case::different_domains("[1] != [1, 2]", true)]
+#[case::maps("map([1: 10, 2: 20]) == map([2: 20, 1: 10])", true)]
+#[case::different_map_keys("map([1: 10, 2: 20]) == map([2: 10, 3: 20])", false)]
+#[case::nested("[[1, 2], [3, 4]] == [[1, 2], [3, 4]]", true)]
+#[case::nested_mismatch("[[1, 2], [3, 4]] != [[1, 2], [3, 5]]", true)]
+#[case::record("(a=1, b=[2, 3]) == (a=1, b=[2, 3])", true)]
+#[case::boxed("box([1, 2]) == box([1, 2])", true)]
+#[case::mixed("box([1, 2]) == [1, 2]", true)]
+#[case::generic(indoc! {r#"
+    def eq(a, b):
+        a == b
+    eq([1, 2], [1, 2])
+"#}, true)]
+#[case::abstract_list(indoc! {r#"
+    def eq(a: List(Int), b: List(Int)):
+        a == b
+    eq(box([1, 2]), box([1, 2]))
+"#}, true)]
+#[case::options("Option::some(box([1, 2])) == Option::some(box([1, 2]))", true)]
+#[case::streamed_options("Option::some([1, 2]) == Option::some([1, 2])", true)]
+fn collection_equality_runtime(#[case] code: &str, #[case] expected: bool) {
+    check_scalar(code, Value::Bool(expected));
+}
+
+#[rstest::rstest]
+#[case::explicit_collection_requirement(indoc! {r#"
+    def equal(T, U, a: List(T), b: List(U)) => Bool requires Equatable(List(T), List(U)):
+        a == b
+    equal(box([1, 2]), box([1, 2]))
+"#})]
+#[case::explicit_collection_parameter_requirement(indoc! {r#"
+    def equal(T, U, a: List(T), b: U) => Bool requires Equatable(List(T), U):
+        a == b
+    equal(box([1, 2]), box([1, 2]))
+"#})]
+#[case::collection_as_map_key(indoc! {r#"
+    xs = box([1, 2])
+    m = map([xs: 10, box([3, 4]): 20])
+    m[box([1, 2])] == Option::some(10)
+"#})]
+#[case::collection_key_stream(indoc! {r#"
+    m = map([box([1, 2]): 10, box([3, 4]): 20])
+    sum([m[k].unwrap_or(0) for k in [box([3, 4]), box([1, 2])]]) == 30
+"#})]
+#[case::collection_as_set_key(indoc! {r#"
+    xs = [box([1, 2]), box([1, 2]), box([2, 3])]
+    sum([1 for x in set(xs)]) == 2
+"#})]
+#[case::collection_values_per_row(indoc! {r#"
+    sum([1 for row in [[1, 2], [1, 3], [1, 2]] if row == [1, 2]]) == 2
+"#})]
+#[case::map_literal_argument_matched_in_a_payload(indoc! {r#"
+    def f(m):
+        match Option::some(m):
+            case Option::some(v): v
+            case Option::none: m
+    f(map([1: 10])) == map([1: 10])
+"#})]
+#[case::set_literal_argument_matched_in_a_payload(indoc! {r#"
+    def f(m):
+        match Option::some(m):
+            case Option::some(v): v
+            case Option::none: m
+    f(set([1, 2])) == set([2, 1])
+"#})]
+#[case::an_option_of_a_list_written_as_a_type(indoc! {r#"
+    def f(x: Option(List(Int))) => Bool:
+        x.is_none()
+    not f(Option::some(box([1, 2])))
+"#})]
+#[case::an_option_of_a_map_written_as_a_type(indoc! {r#"
+    def f(x: Option(Map(Int, Int))) => Bool:
+        x.is_none()
+    not f(Option::some(box(map([1: 2]))))
+"#})]
+#[case::an_option_of_a_tuple_written_as_a_type(indoc! {r#"
+    def f(x: Option({Int, Int})) => Bool:
+        x.is_none()
+    not f(Option::some((1, 2)))
+"#})]
+#[case::a_type_requiring_equality_of_a_list(indoc! {r#"
+    type P(T) requires Equatable(T, T) = T
+    def f(x: P(List(Int))) => Int:
+        1
+    f(P::new(box([1, 2]))) == 1
+"#})]
+fn collection_equality_additional_uses(#[case] code: &str) {
+    check_scalar(code, Value::Bool(true));
+}
+
+/// Two `Option`s holding a map a function received compare by their entries, whether the map is
+/// a literal argument, a let-bound map, or a boxed one.
+#[rstest::rstest]
+#[case::literal_argument("wrap(map([1: 10])) == wrap(map([1: 10]))")]
+#[case::let_bound(indoc! {r#"
+    a = map([1: 10])
+    wrap(a) == wrap(a)
+"#})]
+#[case::boxed(indoc! {r#"
+    a = box(map([1: 10]))
+    wrap(a) == wrap(a)
+"#})]
+fn options_of_a_map_argument_compare_by_entries(#[case] comparison: &str) {
+    let wrap = indoc! {r#"
+        def wrap(m):
+            Option::some(m)
+    "#};
+    check_scalar(&format!("{wrap}{comparison}"), Value::Bool(true));
+}
+
+#[rstest::rstest]
+#[case::singleton("box(map([box([1,2]): 10]))[box([1,2])].unwrap_or(0)", 10)]
+#[case::different_lengths(
+    "box(map([box([1]): 10, box([1,2]): 20]))[box([1,2])].unwrap_or(0)",
+    20
+)]
+fn a_boxed_map_can_use_boxed_collections_as_keys(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
+/// `unwrap_or` with a collection fallback, on a lookup into a map whose values are boxed lists of
+/// differing lengths. Both programs answer 3, the sum of the list at key 2. Conversion receives a
+/// conditional it has no operator for.
+#[rstest::rstest]
+#[case::literal("sum(map([1: box([1, 2]), 2: box([3])])[2].unwrap_or(box([0])))")]
+#[case::chosen_by_a_conditional(indoc! {r#"
+    def pick(c: Bool):
+        if c:
+            box(map([1: box([1])]))
+        else:
+            box(map([1: box([1, 2]), 2: box([3])]))
+    sum(pick(1 == 2)[2].unwrap_or(box([0])))
+"#})]
+#[should_panic(expected = "is not yet supported in operator_conversion")]
+fn a_lookup_of_a_boxed_list_unwrapped_with_a_list_fallback(#[case] code: &str) {
+    check_scalar(code, Value::int(3));
+}
+
+/// An `Option` holding a collection compared with `Option::none`.
+///
+/// No value reaches the payload of `Option::none`, so it takes the type of its position, which the
+/// instance for `Option` compares with the other payload: the collection
+/// (`src/ccl/design/type-inference.md`, "The type of a position"). The cases reach that position
+/// through a binding, an annotation and a function's parameter.
+#[rstest::rstest]
+#[case::boxed_list("Option::some(box([1, 2])) == Option::none")]
+#[case::list("Option::some([1, 2]) == Option::none")]
+#[case::map("Option::some(map([1: 2])) == Option::none")]
+#[case::bound(indoc! {r#"
+    x = Option::none
+    y = Option::some(box([1, 2]))
+    x == y
+"#})]
+#[case::annotated(indoc! {r#"
+    x: Option(List(Int)) = Option::some(box([1, 2]))
+    x == Option::none
+"#})]
+#[case::annotated_parameter(indoc! {r#"
+    def f(o: Option(List(Int))) => Bool:
+        o == Option::none
+    f(Option::some(box([1, 2])))
+"#})]
+#[case::parameter(indoc! {r#"
+    def f(o) => Bool:
+        o == Option::none
+    f(Option::some(box([1, 2])))
+"#})]
+#[case::payload_parameter(indoc! {r#"
+    def f(o: List(Int)) => Bool:
+        Option::some(o) == Option::none
+    f(box([1, 2]))
+"#})]
+fn an_option_of_a_collection_compared_with_none(#[case] code: &str) {
+    check_scalar(code, Value::Bool(false));
+}
+
+/// A conditional choosing between maps keyed by boxed lists is a sum whose candidates are
+/// themselves refined sums: the key type of `map([box([1]): 10])` is one.
+///
+/// A key is a value of the list the map is grouped from, so realization keeps its `box`
+/// (`src/ccl/design/type-inference.md`, "Which `Case` a site realizes, and what a leg
+/// instantiates").
+#[rstest::rstest]
+#[case::looked_up("pick(1 == 2)[box([1, 2])].unwrap_or(0) == 20")]
+#[case::iterated("sum([1 for kv in pick(1 == 2)]) == 2")]
+fn a_conditional_choosing_maps_keyed_by_boxed_lists(#[case] read: &str) {
+    let pick = indoc! {r#"
+        def pick(c: Bool):
+            if c:
+                box(map([box([1]): 10]))
+            else:
+                box(map([box([1, 2]): 20, box([3]): 30]))
+    "#};
+    check_scalar(&format!("{pick}{read}"), Value::Bool(true));
+}
+
+#[test]
+fn paired_lookup_uses_a_collection_key_in_its_rows_map() {
+    check_scalar(
+        indoc! {r#"
+            def get(m, k):
+                m[k].unwrap_or(0)
+            m1 = box(map([box([1, 2]): 10]))
+            m2 = box(map([box([3, 4]): 20]))
+            keys = [[1, 2], [3, 4]]
+            sum([get(m1 if b else m2, k) for b in [True, False] for k in keys])
+        "#},
+        Value::int(30),
+    );
+}
+
+#[test]
+fn lookup_membership_unwraps_a_known_list_position() {
+    check_scalar(
+        indoc! {r#"
+            xs = [1,2,3]
+            answer = xs[int_to_uint(1)]
+            answer!
+        "#},
+        Value::int(2),
+    );
+}
+
+#[test]
+fn lookup_membership_rejects_an_absent_list_position() {
+    check_compile_error(
+        indoc! {r#"
+            xs = [1,2,3]
+            answer = xs[int_to_uint(5)]
+            answer!
+        "#},
+        "Type mismatch",
+    );
+}
+
+#[test]
+fn lookup_membership_unwrap_bounds_a_lambda_key() {
+    check_scalar(
+        indoc! {r#"
+            xs = [1, 2, 3]
+            f = \i -> (xs[i])!
+            f(int_to_uint(1))
+        "#},
+        Value::int(2),
+    );
+}
+
+#[test]
+fn lookup_membership_unwrap_rejects_an_absent_lambda_key() {
+    check_compile_error(
+        indoc! {r#"
+            xs = [1, 2, 3]
+            f = \i -> (xs[i])!
+            f(int_to_uint(5))
+        "#},
+        "Type mismatch",
+    );
+}
+
+#[test]
+fn lookup_membership_unwraps_a_mutable_list_lookup() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            xs := [1, 2, 3]
+            out = test_sink()
+            out << (xs[int_to_uint(1)])!
+        "#},
+        "[(): 2]",
+    );
+}
+
+#[test]
+fn lookup_membership_unwraps_a_nested_collection() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            xss = [[1, 2], [3, 4]]
+            out = test_sink()
+            out << sum((xss[int_to_uint(1)])!)
+        "#},
+        "[(): 7]",
+    );
+}
+
+#[test]
+fn lookup_membership_guard_unwrap() {
+    check_scalar(
+        indoc! {r#"
+            def f(xs: List(Int), k: UInt):
+                r = xs[k]
+                match r:
+                    case Option::some(_): r!
+                    case Option::none: 0
+            f(box([1, 2, 3]), int_to_uint(1))
+        "#},
+        Value::int(2),
+    );
+}
+
+/// A guard bounding the key proves the lookup in its true arm, whether it is written in the
+/// conditional, bound to a name first, or stated of the `Int` the key is converted from.
+#[rstest::rstest]
+#[case::in_the_conditional(indoc! {r#"
+    def get(k: UInt):
+        xs[k]! if k < int_to_uint(3) else 0
+    get(int_to_uint(1))
+"#})]
+#[case::bound_to_a_name(indoc! {r#"
+    def get(k: UInt):
+        ok = k < int_to_uint(3)
+        xs[k]! if ok else 0
+    get(int_to_uint(1))
+"#})]
+#[case::of_a_converted_key(indoc! {r#"
+    def get(k: Int):
+        xs[int_to_uint(k)]! if k < 3 else 0
+    get(1)
+"#})]
+fn lookup_membership_uses_a_range_guard(#[case] code: &str) {
+    let program = formatdoc! {"
+        xs = [1, 2, 3]
+        {code}"};
+    check_scalar(&program, Value::int(2));
+}
+
+/// A guard supplies a fact only to its own arm, and only when it is a term
+/// (`src/ccl/design/collections.md`, "Which guards supply a fact"). An `else` arm is not given
+/// the negation of the guard before it, and `r.is_none()` in a guard is a call to the method's
+/// function, not a term, so none of these proves its unwrap.
+#[rstest::rstest]
+#[case::negated_into_the_else_arm(indoc! {r#"
+    def get(k: UInt):
+        0 if k >= int_to_uint(3) else xs[k]!
+"#})]
+#[case::a_bound_result_tested_by_a_method(indoc! {r#"
+    def get(k: UInt):
+        r = xs[k]
+        r! if not r.is_none() else 0
+"#})]
+#[case::the_lookup_tested_by_a_method(indoc! {r#"
+    def get(k: UInt):
+        xs[k]! if not xs[k].is_none() else 0
+"#})]
+fn a_guard_that_is_not_a_fact_of_its_arm_leaves_the_unwrap_unproven(#[case] get: &str) {
+    let program = formatdoc! {"
+        xs = [1, 2, 3]
+        {get}
+        get(int_to_uint(1))
+    "};
+    check_compile_error(&program, "expected {UInt where _ < 3}, found UInt");
+}
+
+/// A proven lookup into a map bound to a name, as an element of a list literal: 10 + 5. Inlining
+/// moves `m`'s definition into the element, and a type may not state it, so inlining drops what
+/// the types stated of `m` (`inline::forget_in_types`) and the check after inlining accepts the
+/// tree. Op-conversion then refuses the element, as it refuses every element constant folding
+/// does not reduce to a value (`sum([sum([1, 2]), 5])`, `sum([m[1].unwrap_or(0), 5])`): it
+/// compiles a list literal to one table.
+#[rstest::rstest]
+#[case::directly("sum([m[1]!, 5])")]
+#[case::through_a_name(indoc! {r#"
+    x = m[1]!
+    sum([x, 5])
+"#})]
+#[case::returned_by_a_function(indoc! {r#"
+    def f(k):
+        [m[1]!, k]
+    sum(f(5))
+"#})]
+#[should_panic(expected = "a list element has to be a value here")]
+fn a_proven_map_lookup_in_a_list_literal(#[case] read: &str) {
+    let program = formatdoc! {"
+        m = map([1: 10])
+        {read}"};
+    check_scalar(&program, Value::int(15));
+}
+
+/// A rejected unwrap names the domain at the key's type.
+#[test]
+fn a_rejected_unwrap_names_the_domain_at_the_key_s_type() {
+    check_compile_error(
+        indoc! {r#"
+            m = map([1:10, 2:20])
+            def get(k: Int):
+                r = m[k]
+                0 if r.is_none() else r!
+            get(3)
+        "#},
+        "expected {Int where _ in [1, 2]}, found Int",
+    );
+}
+
+/// The guard `k < 3` proves the lookup at `int_to_uint(k)` for every `k` the conversion accepts,
+/// and the conversion faults on a negative one.
+#[test]
+#[should_panic(expected = "int_to_uint applied to the negative Int -1")]
+fn a_range_guard_on_a_converted_key_leaves_the_conversion_s_fault() {
+    check_scalar(
+        indoc! {r#"
+            xs = [1, 2, 3]
+            def get(k: Int):
+                xs[int_to_uint(k)]! if k < 3 else 0
+            get(-1)
+        "#},
+        Value::int(0),
+    );
+}
+
+#[rstest::rstest]
+#[case::source_value(indoc! {r#"
+    c = [1, 1, 2]
+    g = groupby(c, \v -> v)
+    sum([sum(g[x]!) for x in c])
+"#}, 6)]
+#[case::computed_source(indoc! {r#"
+    def total(n: Int):
+        c = [n, n + 1, n]
+        g = groupby(c, \v -> v)
+        sum([sum(g[x]!) for x in c])
+    total(3)
+"#}, 16)]
+#[case::projected_key(indoc! {r#"
+    c = [(a=1,b=2), (a=2,b=3)]
+    g = groupby(c, \r -> r.a)
+    sum([sum([y.b for y in g[r.a]!]) for r in c])
+"#}, 5)]
+fn lookup_membership_proves_keys_produced_from_the_source(#[case] code: &str, #[case] sum: i64) {
+    check_scalar(code, Value::int(sum));
+}
+
+#[rstest::rstest]
+#[case::named_key(indoc! {r#"
+    k = \v -> v + 1
+    c = [1, 1, 2]
+    g = groupby(c, k)
+    sum([sum(g[k(x)]!) for x in c])
+"#})]
+#[case::key_function_consumes_a_group(indoc! {r#"
+    keep = \v -> v
+    c = [1, 1, 2]
+    g = groupby(c, keep)
+    sum([sum(keep(g[keep(x)]!)) for x in c])
+"#})]
+fn lookup_membership_keeps_a_named_key_function_in_scope(#[case] code: &str) {
+    check_scalar(code, Value::int(6));
+}
+
+#[test]
+fn lookup_membership_resolves_shadowed_key_functions() {
+    check_scalar(
+        indoc! {r#"
+            c = [1, 1, 2]
+            k = \v -> v + 1
+            g = groupby(c, k)
+
+            def total():
+                k = \v -> v - v
+                h = groupby(c, k)
+                sum([sum(h[k(x)]!) for x in c])
+
+            sum([sum(g[k(x)]!) for x in c]) * 100 + total()
+        "#},
+        Value::int(612),
+    );
+}
+
+#[test]
+fn lookup_membership_rejects_values_from_a_different_source() {
+    check_compile_error(
+        indoc! {r#"
+            c = [1, 1, 2]
+            d = [4, 4, 5]
+            g = groupby(c, \v -> v)
+            sum([sum(g[x]!) for x in d])
+        "#},
+        "not provably total",
+    );
+}
+
+#[test]
+fn lookup_membership_rejects_a_guard_that_includes_an_absent_key() {
+    check_compile_error(
+        indoc! {r#"
+            xs = [1, 2, 3]
+            def get(k: UInt):
+                xs[k]! if k <= int_to_uint(3) else 0
+            get(int_to_uint(3))
+        "#},
+        "Type mismatch",
+    );
+}
+
+#[test]
+fn lookup_membership_proves_a_literal_map_key() {
+    check_scalar("map([1:10, 2:20])[1]!", Value::int(10));
+    check_compile_error("map([1:10, 2:20])[3]!", "Type mismatch");
+}
+
+#[test]
+fn lookup_membership_proves_literal_map_keys_at_two_calls() {
+    check_scalar(
+        indoc! {r#"
+            def get(c, k):
+                c[k]!
+            a = get(map([1:10, 2:20]), 1)
+            rows = [1:30, 3:40]
+            b = get(map(rows), 1)
+            a * 10 + b
+        "#},
+        Value::int(130),
+    );
+}
+
+#[test]
+fn lookup_membership_rejects_the_call_whose_map_lacks_the_key() {
+    let report = super::helpers::compile_panic(indoc! {r#"
+        def get(c, k):
+            c[k]!
+        a = get(map([1:10, 2:20]), 1)
+        b = get(map([2:30, 3:40]), 1)
+        a + b
+    "#});
+    assert!(report.contains("[<test>:4:5]"), "{report}");
+    assert!(report.contains("where _ in [2, 3]"), "{report}");
+    assert!(!report.contains("[<test>:3:"), "{report}");
+}
+
+#[test]
+fn lookup_membership_proves_a_literal_string_map_key() {
+    check_scalar(r#"map(["a":10, "b":20])["a"]!"#, Value::int(10));
+    check_compile_error(
+        r#"map(["a":10, "b":20])["c"]!"#,
+        "so this lookup is not provably total",
+    );
+}
+
+#[test]
+fn lookup_membership_preserves_empty_and_escaped_string_keys() {
+    check_scalar(
+        indoc! {r#"
+            m = map(["": 10, "é\"\n\\": 20, "\\u{0}": 30, "\0": 40])
+            m[""]! + m["é\"\n\\"]! + m["\\u{0}"]! * 10 + m["\0"]!
+        "#},
+        Value::int(370),
+    );
+    check_compile_error(
+        r#"map(["\\u{0}": 1])["\0"]!"#,
+        "so this lookup is not provably total",
+    );
+}
+
+#[test]
+fn lookup_membership_proves_literal_string_map_keys_at_two_calls() {
+    check_scalar(
+        indoc! {r#"
+            def get(c, k):
+                c[k]!
+            a = get(map(["a":10, "b":20]), "a")
+            rows = ["a":30, "c":40]
+            b = get(map(rows), "a")
+            a * 10 + b
+        "#},
+        Value::int(130),
+    );
+}
+
+#[test]
+fn lookup_membership_rejects_the_call_whose_string_map_lacks_the_key() {
+    let report = super::helpers::compile_panic(indoc! {r#"
+        def get(c, k):
+            c[k]!
+        a = get(map(["a":10, "b":20]), "a")
+        b = get(map(["b":30, "c":40]), "a")
+        a + b
+    "#});
+    assert!(report.contains("[<test>:4:5]"), "{report}");
+    assert!(report.contains(r#"where _ in ["b", "c"]"#), "{report}");
+    assert!(!report.contains("[<test>:3:"), "{report}");
+}
+
+#[test]
+fn lookup_membership_uses_a_guard_on_a_literal_map_key() {
+    check_scalar(
+        indoc! {r#"
+            m = map([1:10, 2:20])
+            def get(k: Int):
+                m[k]! if k == 2 else 0
+            get(2)
+        "#},
+        Value::int(20),
+    );
+}
+
+#[test]
+fn lookup_membership_does_not_prove_membership_from_a_filtered_out_row() {
+    check_compile_error(
+        indoc! {r#"
+            m = map([p for p in [(1, 10), (2, 20)] if p.0 == 2])
+            m[1]!
+        "#},
+        "so this lookup is not provably total",
+    );
+}
+
+#[test]
+fn lookup_membership_does_not_use_a_guard_in_the_other_arm() {
+    check_compile_error(
+        indoc! {r#"
+            xs = [1, 2, 3]
+            def get(k: UInt):
+                0 if k < int_to_uint(3) else xs[k]!
+            get(int_to_uint(3))
+        "#},
+        "Type mismatch",
+    );
+}
+
+#[test]
+fn lookup_membership_checks_the_value_after_a_write_inside_a_guarded_arm() {
+    check_compile_error(
+        indoc! {r#"
+            xs = [1, 2, 3]
+            k := int_to_uint(1)
+            if k < int_to_uint(3):
+                k := int_to_uint(3)
+                xs[k]!
+            else:
+                0
+        "#},
+        "Type mismatch",
+    );
+}
+
+#[test]
+fn lookup_absence_proof() {
+    check_scalar(
+        indoc! {r#"
+            xs = [1, 2, 3]
+            k = int_to_uint(3)
+            r: {Option(Int) where _.is_none()} = xs[k]
+            r.is_none()
+        "#},
+        Value::Bool(true),
+    );
+}
+
+#[test]
+fn lookup_absence_rejects_present_key() {
+    check_compile_error(
+        indoc! {r#"
+            xs = [1, 2, 3]
+            k = int_to_uint(1)
+            r: {Option(Int) where _.is_none()} = xs[k]
+            r.is_none()
+        "#},
+        "Annotation mismatch",
+    );
+}
+
+#[test]
+fn lookup_membership_as_map_key() {
+    check_scalar(
+        indoc! {r#"
+        xs = [1, 2]
+        k = xs[int_to_uint(0)]
+        m = map([(k, 10) for _ in [1]])
+        m[Option::some(1)] == Option::some(10)
+    "#},
+        Value::Bool(true),
+    );
+}
+
+#[test]
+fn lookup_membership_nested_option() {
+    check_scalar(
+        indoc! {r#"
+        xs = [1, 2]
+        a = xs[int_to_uint(0)]
+        Option::some(a) == Option::some(Option::some(1))
+    "#},
+        Value::Bool(true),
+    );
+}
+
+#[test]
+fn option_identity_does_not_pin_later_record_write() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            xs := [(a=1, b=2), (a=2, b=3)]
+            old = (xs[int_to_uint(0)])!.a
+            xs := [(a=3), (a=4)]
+            out = test_sink()
+            out << old + (xs[int_to_uint(0)])!.a
+        "#},
+        "[(): 4]",
+    );
 }

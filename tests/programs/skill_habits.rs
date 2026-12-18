@@ -1,32 +1,31 @@
-//! The rows of the `cambra-coding` skill's Python-habits table, compiled and run.
+//! The rows of the `cambra-coding` skill's Python-habits table, run through the `cambra`
+//! executable.
 //!
 //! `.claude/skills/cambra-coding/references/python-habits.md` maps a Python habit to its CHL form
 //! and to the diagnostic main prints for the habit. An agent looks a diagnostic up there, so a row
 //! that quotes a reworded message, or refuses a form main now accepts, misleads it. [`ROWS`] holds
-//! a program or two per row:
+//! a program or two per row, each run as an agent runs one, `cambra <root>`:
 //!
-//! - a **refused** program commits the habit. Loading or compiling it fails with a diagnostic that
+//! - a **refused** program commits the habit. The executable refuses it with a diagnostic that
 //!   contains the text the case names, and the row's diagnostic cell quotes that same text, so the
-//!   test and the table cannot disagree. A refused program is never run, and a panic never stands
-//!   for the refusal;
-//! - a program with a **value** is written in the CHL form the row gives, and runs to that value.
+//!   test and the table cannot disagree. A panic never stands for the refusal;
+//! - a program that **writes** is written in the CHL form the row gives, and writes its result to
+//!   standard output, as the lines the case names.
 //!
 //! [`every_row_holds_on_main`] runs them all and reports every row that fails.
 //! [`every_row_is_checked`] fails when the table and [`ROWS`] list different rows, so a new row
 //! needs a case here, or an entry in [`UNCHECKED`] saying why it has none.
 
 use std::collections::BTreeSet;
-use std::panic::{self, AssertUnwindSafe};
-use std::path::Path;
+use std::fs;
+use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use cambra::ccl::context::{GlobalContext, compile_program, render_errors};
-use cambra::ccl::load::{InMemory, LoadedProgram, RootFile};
 use indoc::indoc;
 
-use super::common::tile_to_canonical;
-use super::panic_message::panic_message;
-use super::quiet_panics::quietly;
-use super::skill_examples::on_large_stack;
+use crate::it::cli::{self, RunningProgram, ScratchDir};
 
 const TABLE: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -35,17 +34,17 @@ const TABLE: &str = include_str!(concat!(
 
 /// What a case's program does on main.
 enum Expect {
-    /// Loading or compiling fails with a diagnostic containing this text.
+    /// The executable refuses the program with a diagnostic containing this text.
     Refused(&'static str),
-    /// The program's result, in the form `tile_to_canonical` renders.
-    Value(&'static str),
+    /// The program runs and writes these lines to standard output, in any order.
+    Writes(&'static [&'static str]),
 }
 
 struct Case {
     root: &'static str,
     /// The program's other modules, by module path.
     modules: &'static [(&'static str, &'static str)],
-    /// The root's file name, for a row about the file. Empty for a root held in memory.
+    /// The root's file name, for a row about the file. Empty for `main.cambra`.
     on_disk: &'static str,
     expect: Expect,
 }
@@ -59,12 +58,12 @@ const fn refused(root: &'static str, diagnostic: &'static str) -> Case {
     }
 }
 
-const fn value(root: &'static str, value: &'static str) -> Case {
+const fn writes(root: &'static str, lines: &'static [&'static str]) -> Case {
     Case {
         root,
         modules: &[],
         on_disk: "",
-        expect: Expect::Value(value),
+        expect: Expect::Writes(lines),
     }
 }
 
@@ -108,12 +107,14 @@ const ROWS: &[Row] = &[
                 "#},
                 "is type syntax: a record type `{field: T}` or a tuple type `{T, U}`; a map is constructed with `map([k: v])`",
             ),
-            value(
+            writes(
                 indoc! {r#"
+                    import std::io::stdout
+                    import std::string
                     r = (a=1, b="x")
-                    r.a
+                    stdout::writeln(string::from_int(r.a))
                 "#},
-                "1",
+                &["1"],
             ),
         ],
     ),
@@ -127,12 +128,14 @@ const ROWS: &[Row] = &[
                 "},
                 "Expected a function, found {",
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     t = (1, 2)
-                    t.0
+                    stdout::writeln(string::from_int(t.0))
                 "},
-                "1",
+                &["1"],
             ),
         ],
     ),
@@ -144,7 +147,7 @@ const ROWS: &[Row] = &[
                     s = "abc"
                     s[0]
                 "#},
-                "Expected a function, found {String where",
+                "No Indexable instance for Indexable::values: operand 1 is String",
             ),
             refused(
                 indoc! {r#"
@@ -153,13 +156,14 @@ const ROWS: &[Row] = &[
                 "#},
                 "found ':', expected binary operator, comparison operator, boolean operator, postfix operation, 'if', '<<', '->', '=>'",
             ),
-            value(
+            writes(
                 indoc! {r#"
+                    import std::io::stdout
                     import std::string
                     s = "abc"
-                    string::slice(s, 0, 1) + string::slice(s, 1, 3) + string::slice(s, -2, string::len(s))
+                    stdout::writeln(string::slice(s, 0, 1) + string::slice(s, 1, 3) + string::slice(s, -2, string::len(s)))
                 "#},
-                "\"abcbc\"",
+                &["abcbc"],
             ),
         ],
     ),
@@ -173,21 +177,24 @@ const ROWS: &[Row] = &[
                 "},
                 "Unbound variable: 'true'",
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r#"
+                    import std::io::stdout
                     x = True
-                    x
-                "},
-                "true",
+                    stdout::writeln("true" if x else "false")
+                "#},
+                &["true"],
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     x: Option(Int) = Option::none
                     match x:
-                        case Option::some(v): v
-                        case Option::none: 0
+                        case Option::some(v): stdout::writeln(string::from_int(v))
+                        case Option::none: stdout::writeln(string::from_int(0))
                 "},
-                "0",
+                &["0"],
             ),
         ],
     ),
@@ -215,16 +222,38 @@ const ROWS: &[Row] = &[
                 "},
                 "unrecognized token",
             ),
-            value("7 // 2\n", "3"),
-            value(
-                indoc! {"
-                    import std::math
-                    math::mod(7, 2)
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
+                    stdout::writeln(string::from_int(7 // 2))
                 "},
-                "1",
+                &["3"],
             ),
-            value("2 ** 3\n", "8"),
-            value("True & False | True ^ False\n", "true"),
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::math
+                    import std::string
+                    stdout::writeln(string::from_int(math::mod(7, 2)))
+                "},
+                &["1"],
+            ),
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
+                    stdout::writeln(string::from_int(2 ** 3))
+                "},
+                &["8"],
+            ),
+            writes(
+                indoc! {r#"
+                    import std::io::stdout
+                    stdout::writeln("true" if True & False | True ^ False else "false")
+                "#},
+                &["true"],
+            ),
         ],
     ),
     row(
@@ -235,12 +264,14 @@ const ROWS: &[Row] = &[
                 "max(1, 2)\n",
                 "aggregate functions require exactly one argument",
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
                     import std::math
-                    math::abs(-3) + math::max_of(1, 2) + math::min_of(4, 5)
+                    import std::string
+                    stdout::writeln(string::from_int(math::abs(-3) + math::max_of(1, 2) + math::min_of(4, 5)))
                 "},
-                "9",
+                &["9"],
             ),
         ],
     ),
@@ -262,13 +293,20 @@ const ROWS: &[Row] = &[
                 "},
                 "Unbound variable: 'str'",
             ),
-            value("\"a\" + \"b\"\n", "\"ab\""),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r#"
+                    import std::io::stdout
+                    stdout::writeln("a" + "b")
+                "#},
+                &["ab"],
+            ),
+            writes(
+                indoc! {r#"
+                    import std::io::stdout
                     import std::string
-                    string::from_int(3) + \"x\"
-                "},
-                "\"3x\"",
+                    stdout::writeln(string::from_int(3) + "x")
+                "#},
+                &["3x"],
             ),
         ],
     ),
@@ -285,27 +323,30 @@ const ROWS: &[Row] = &[
                 "},
                 "Type mismatch for Case guard: expected Bool, found Int",
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r#"
+                    import std::io::stdout
                     x = 1
                     if x != 0:
-                        1
+                        stdout::writeln("1")
                     else:
-                        2
-                "},
-                "1",
+                        stdout::writeln("2")
+                "#},
+                &["1"],
             ),
         ],
     ),
     row(
         "`y = a if c else b`",
-        &[value(
-            indoc! {"
+        &[writes(
+            indoc! {r"
+                import std::io::stdout
+                import std::string
                 c = 3 > 5
                 y = 1 if c else 2
-                y
+                stdout::writeln(string::from_int(y))
             "},
-            "2",
+            &["2"],
         )],
     ),
     row(
@@ -322,17 +363,19 @@ const ROWS: &[Row] = &[
                 "},
                 "found 'else', expected statement",
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     def pick(c):
                         if c:
                             1
                         else:
                             2
                     y = pick(3 > 5)
-                    y
+                    stdout::writeln(string::from_int(y))
                 "},
-                "2",
+                &["2"],
             ),
         ],
     ),
@@ -346,12 +389,13 @@ const ROWS: &[Row] = &[
                 "},
                 "No Equatable instance for `==`: operand 2 is String, ",
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r#"
+                    import std::io::stdout
                     s = `running
-                    s == `running
-                "},
-                "true",
+                    stdout::writeln("true" if s == `running else "false")
+                "#},
+                &["true"],
             ),
         ],
     ),
@@ -366,25 +410,28 @@ const ROWS: &[Row] = &[
                 "},
                 "parse error",
             ),
-            value(
+            writes(
                 indoc! {r#"
+                    import std::io::stdout
                     type Bill = {bill_id: String}
                     b = Bill::new(bill_id="42")
-                    b.extract().bill_id
+                    stdout::writeln(b.extract().bill_id)
                 "#},
-                "\"42\"",
+                &["42"],
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     type Shape:
                         circle(Int)
                         rect(Int, Int)
                     s = Shape::circle(2)
                     match s:
-                        case Shape::circle(r): r
-                        case Shape::rect(w, h): w * h
+                        case Shape::circle(r): stdout::writeln(string::from_int(r))
+                        case Shape::rect(w, h): stdout::writeln(string::from_int(w * h))
                 "},
-                "2",
+                &["2"],
             ),
         ],
     ),
@@ -398,12 +445,14 @@ const ROWS: &[Row] = &[
                 "},
                 "`LIMIT` is capitalized, so `LIMIT = …` declares a type alias",
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     limit = 3
-                    limit + 1
+                    stdout::writeln(string::from_int(limit + 1))
                 "},
-                "4",
+                &["4"],
             ),
         ],
     ),
@@ -417,12 +466,14 @@ const ROWS: &[Row] = &[
                 "},
                 "Annotation mismatch: annotated as List(Int), but inferred as Array(2, Int)",
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     xs: List(Int) = box([1, 2])
-                    sum(xs)
+                    stdout::writeln(string::from_int(sum(xs)))
                 "},
-                "3",
+                &["3"],
             ),
         ],
     ),
@@ -446,12 +497,14 @@ const ROWS: &[Row] = &[
                 "#},
                 "(a plain collection reached a sum — a collection becomes a sum only through `box`)",
             ),
-            value(
+            writes(
                 indoc! {r#"
+                    import std::io::stdout
+                    import std::string
                     m: Map(String, Int) = box(map(["a": 1]))
-                    m["a"].unwrap_or(0)
+                    stdout::writeln(string::from_int(m["a"].unwrap_or(0)))
                 "#},
-                "1",
+                &["1"],
             ),
         ],
     ),
@@ -465,22 +518,27 @@ const ROWS: &[Row] = &[
                 "#},
                 "Nothing determines the type of this expression",
             ),
-            value(
+            writes(
                 indoc! {r#"
+                    import std::io::stdout
+                    import std::string
                     m: Map(String, Int) = empty_map()
-                    m["a"].unwrap_or(0)
+                    stdout::writeln(string::from_int(m["a"].unwrap_or(0)))
                 "#},
-                "0",
+                &["0"],
             ),
-            value(
+            writes(
                 indoc! {r#"
+                    import std::io::stdout
+                    import std::string
                     counts: Cell(Map(String, Int)) := empty_map()
                     for x in ["a"]:
                         with begin():
                             counts[x] := 1
-                    await_final(counts)
+                    done = await_final(counts)
+                    stdout::writeln(string::from_int(done["a"].unwrap_or(0)))
                 "#},
-                "Function [ \"a\": 1 ]",
+                &["1"],
             ),
         ],
     ),
@@ -494,52 +552,34 @@ const ROWS: &[Row] = &[
                 "#},
                 "no type this module declares or reaches has a method `get`",
             ),
-            value(
+            writes(
                 indoc! {r#"
+                    import std::io::stdout
+                    import std::string
                     m = map(["a": 1])
-                    m["b"].unwrap_or(0)
+                    stdout::writeln(string::from_int(m["b"].unwrap_or(0)))
                 "#},
-                "0",
+                &["0"],
             ),
-            value(
+            writes(
                 indoc! {r#"
+                    import std::io::stdout
+                    import std::string
                     m = map(["a": 1])
                     match m["a"]:
-                        case Option::some(v): v
-                        case Option::none: 0
+                        case Option::some(v): stdout::writeln(string::from_int(v))
+                        case Option::none: stdout::writeln(string::from_int(0))
                 "#},
-                "1",
+                &["1"],
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     xs = [10, 20, 30]
-                    xs[int_to_uint(1)]!
+                    stdout::writeln(string::from_int(xs[int_to_uint(1)]!))
                 "},
-                "20",
-            ),
-        ],
-    ),
-    row(
-        "`m[k]` where `m` is a parameter",
-        &[
-            refused(
-                indoc! {r#"
-                    def look(m, k):
-                        match m[k]:
-                            case Option::some(v): v
-                            case Option::none: 0
-                    look(map(["a": 1]), "a")
-                "#},
-                "Unsupported: checked lookup `c[k]` needs the collection's type at this point",
-            ),
-            value(
-                indoc! {r#"
-                    m = map(["a": 1])
-                    def look(k):
-                        m[k].unwrap_or(0)
-                    look("a")
-                "#},
-                "1",
+                &["20"],
             ),
         ],
     ),
@@ -561,13 +601,15 @@ const ROWS: &[Row] = &[
                 "},
                 "`T => U` is a function *type*",
             ),
-            value(
-                indoc! {r#"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     f = \x -> x + 1
                     g = \ -> 3
-                    f(1) + g()
-                "#},
-                "5",
+                    stdout::writeln(string::from_int(f(1) + g()))
+                "},
+                &["5"],
             ),
         ],
     ),
@@ -582,21 +624,25 @@ const ROWS: &[Row] = &[
                 "},
                 "parse error",
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     def f(r):
                         r.a + r.b
-                    f(a=1, b=2)
+                    stdout::writeln(string::from_int(f(a=1, b=2)))
                 "},
-                "3",
+                &["3"],
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     def f(r):
                         r.a + r.b
-                    f((a=1, b=2))
+                    stdout::writeln(string::from_int(f((a=1, b=2))))
                 "},
-                "3",
+                &["3"],
             ),
         ],
     ),
@@ -622,16 +668,18 @@ const ROWS: &[Row] = &[
                 "},
                 "last statement must be a bare expression, if/else, or for/yield generator loop",
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     def f(x):
                         if x > 0:
                             1
                         else:
                             0
-                    f(1)
+                    stdout::writeln(string::from_int(f(1)))
                 "},
-                "1",
+                &["1"],
             ),
         ],
     ),
@@ -691,8 +739,10 @@ const ROWS: &[Row] = &[
                 "},
                 "this has `Transaction`, which the function type it must have does not state",
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     x: Cell(Int) := 0
                     def bump(n: Int):
                         x += n
@@ -702,12 +752,14 @@ const ROWS: &[Row] = &[
                     for i in [1]:
                         with begin():
                             apply(bump, i)
-                    await_final(x)
+                    stdout::writeln(string::from_int(await_final(x)))
                 "},
-                "1",
+                &["1"],
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     x: Cell(Int) := 0
                     def bump(n: Int):
                         x += n
@@ -717,33 +769,37 @@ const ROWS: &[Row] = &[
                     for i in [1]:
                         with begin():
                             apply(bump, i)
-                    await_final(x)
+                    stdout::writeln(string::from_int(await_final(x)))
                 "},
-                "1",
+                &["1"],
             ),
         ],
     ),
     row(
         "a generic function",
         &[
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     def first(T, a: T, b: T) => T:
                         a
-                    first(1, 2)
+                    stdout::writeln(string::from_int(first(1, 2)))
                 "},
-                "1",
+                &["1"],
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     def big(T, a: T, b: T) => T requires Orderable(T, T):
                         if a > b:
                             a
                         else:
                             b
-                    big(1, 2)
+                    stdout::writeln(string::from_int(big(1, 2)))
                 "},
-                "2",
+                &["2"],
             ),
         ],
     ),
@@ -762,15 +818,43 @@ const ROWS: &[Row] = &[
         )],
     ),
     row(
+        "a `match` with arms only for the cases that can occur",
+        &[
+            refused(
+                indoc! {"
+                    def f(o: {Option(Int) where not _.is_none()}) => Int:
+                        match o:
+                            case Option::some(v): v
+                    f(Option::some(4))
+                "},
+                "`match` over `Option` has no arm for `Option::none`",
+            ),
+            writes(
+                indoc! {"
+                    import std::io::stdout
+                    import std::string
+                    def f(o: {Option(Int) where not _.is_none()}) => Int:
+                        match o:
+                            case Option::some(v): v
+                            case Option::none: unreachable
+                    stdout::writeln(string::from_int(f(Option::some(4))))
+                "},
+                &["4"],
+            ),
+        ],
+    ),
+    row(
         "a `yield` generator with setup and several loops",
-        &[value(
-            indoc! {"
+        &[writes(
+            indoc! {r"
+                import std::io::stdout
+                import std::string
                 def gen(xs):
                     for x in xs:
                         yield x + 1
-                sum(gen([1, 2]))
+                stdout::writeln(string::from_int(sum(gen([1, 2]))))
             "},
-            "5",
+            &["5"],
         )],
     ),
     // ---- Loops and comprehensions
@@ -786,14 +870,16 @@ const ROWS: &[Row] = &[
                 "},
                 "assignment to `total` is mutation: ",
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     total := 0
                     for x in [1, 2]:
                         total += x
-                    total
+                    stdout::writeln(string::from_int(total))
                 "},
-                "3",
+                &["3"],
             ),
         ],
     ),
@@ -809,14 +895,16 @@ const ROWS: &[Row] = &[
                 "},
                 "`acc` is a mutable variable introduced inside a for-loop body, which is not supported",
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     acc := 0
                     for x in [1, 2]:
                         acc += x
-                    acc
+                    stdout::writeln(string::from_int(acc))
                 "},
-                "3",
+                &["3"],
             ),
         ],
     ),
@@ -833,54 +921,78 @@ const ROWS: &[Row] = &[
                 "#},
                 "A pattern of 2 positions takes apart a 2-tuple, but the value is Int",
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     pairs = [(1, 2), (3, 4)]
                     t := 0
                     for (a, b) in pairs:
                         t += a * b
-                    t
+                    stdout::writeln(string::from_int(t))
                 "},
-                "14",
+                &["14"],
             ),
-            value(
+            writes(
                 indoc! {r#"
+                    import std::io::stdout
+                    import std::string
                     m = map(["a": 1, "b": 2])
                     t := 0
                     for v in m:
                         t += v
-                    t
+                    stdout::writeln(string::from_int(t))
                 "#},
-                "3",
+                &["3"],
+            ),
+            writes(
+                indoc! {r#"
+                    import std::io::stdout
+                    import std::string
+                    m = map(["a": 1, "b": 2])
+                    t := 0
+                    for k in keys(m):
+                        t += m[k]!
+                    stdout::writeln(string::from_int(t))
+                "#},
+                &["3"],
             ),
         ],
     ),
     row(
         "`{k: sum(...) for k, g in groupby(...)}`",
-        &[value(
+        &[writes(
             indoc! {r#"
+                import std::io::stdout
+                import std::string
                 sales = [(region="e", amount=1), (region="w", amount=2), (region="e", amount=3)]
-                [sum([s.amount for s in g]) for g in groupby(sales, \r -> r.region)]
+                totals = [sum([s.amount for s in g]) for g in groupby(sales, \r -> r.region)]
+                for total in totals:
+                    stdout::writeln(string::from_int(total))
             "#},
-            "Function [ \"e\": 4, \"w\": 2 ]",
+            &["4", "2"],
         )],
     ),
     row(
         "`[[x] for x in xs]`",
         &[
             refused(
-                indoc! {"
+                indoc! {r#"
+                    import std::io::stdout
                     xs = [1, 2]
-                    [[x] for x in xs]
-                "},
+                    _ = [[x] for x in xs]
+                    stdout::writeln("done")
+                "#},
                 "a list element must be a constant, but this one varies with `x`",
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     xs = [1, 2]
-                    sum([p.0 + p.1 for p in [(x, 1) for x in xs]])
+                    stdout::writeln(string::from_int(sum([p.0 + p.1 for p in [(x, 1) for x in xs]])))
                 "},
-                "5",
+                &["5"],
             ),
         ],
     ),
@@ -897,20 +1009,22 @@ const ROWS: &[Row] = &[
                 "#},
                 "parse error",
             ),
-            value(
+            writes(
                 indoc! {r#"
+                    import std::io::stdout
                     m = map(["a": 1])
-                    not m["a"].is_none()
+                    stdout::writeln("true" if not m["a"].is_none() else "false")
                 "#},
-                "true",
+                &["true"],
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r#"
+                    import std::io::stdout
                     xs = [1, 2]
                     x = 1
-                    sum([1 for y in xs if y == x]) > 0
-                "},
-                "true",
+                    stdout::writeln("true" if sum([1 for y in xs if y == x]) > 0 else "false")
+                "#},
+                &["true"],
             ),
         ],
     ),
@@ -935,14 +1049,15 @@ const ROWS: &[Row] = &[
     ),
     row(
         "a loop relying on iteration order",
-        &[value(
+        &[writes(
             indoc! {r#"
+                import std::io::stdout
                 acc := ""
                 for s in ["a", "b", "c"]:
                     acc := acc + s
-                acc
+                stdout::writeln(acc)
             "#},
-            "\"abc\"",
+            &["abc"],
         )],
     ),
     // ---- State and transactions
@@ -957,14 +1072,16 @@ const ROWS: &[Row] = &[
                 "},
                 "`defer()` no longer introduces a feed",
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     out: Feed(_)
                     for x in [1, 2]:
                         out << x
-                    sum(out)
+                    stdout::writeln(string::from_int(sum(out)))
                 "},
-                "3",
+                &["3"],
             ),
         ],
     ),
@@ -980,15 +1097,17 @@ const ROWS: &[Row] = &[
                 "},
                 "this requires `Transaction` outside a `with begin():` block",
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     x: Cell(Int) := 0
                     for i in [1, 2]:
                         with begin():
                             x += i
-                    await_final(x)
+                    stdout::writeln(string::from_int(await_final(x)))
                 "},
-                "3",
+                &["3"],
             ),
         ],
     ),
@@ -1005,27 +1124,31 @@ const ROWS: &[Row] = &[
                 "},
                 "`out` goes to a parameter that borrows it; pass `&out`",
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     def emit(o, v):
                         o << v
                     out: Feed(Int)
                     emit(&out, 1)
                     emit(&out, 2)
-                    sum(out)
+                    stdout::writeln(string::from_int(sum(out)))
                 "},
-                "3",
+                &["3"],
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     def bump(c, n):
                         c += n
                     total := 0
                     for x in [1, 2]:
                         bump(&total, x)
-                    total
+                    stdout::writeln(string::from_int(total))
                 "},
-                "3",
+                &["3"],
             ),
         ],
     ),
@@ -1047,15 +1170,17 @@ const ROWS: &[Row] = &[
                             x += i
                 "},
             )]),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     run m as r
                     for i in [5]:
                         with begin():
                             r::add(i)
-                    r::total()
+                    stdout::writeln(string::from_int(r::total()))
                 "},
-                "5",
+                &["5"],
             )
             .with(&[(
                 "m",
@@ -1100,15 +1225,17 @@ const ROWS: &[Row] = &[
                 "},
                 "a `with begin():` block supports mutable writes (`x := …`, `x += …`), local bindings",
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     x: Cell(Int) := 0
                     for i in [1]:
                         with begin():
                             x += sum([j for j in [1, 2]])
-                    await_final(x)
+                    stdout::writeln(string::from_int(await_final(x)))
                 "},
-                "3",
+                &["3"],
             ),
         ],
     ),
@@ -1136,15 +1263,17 @@ const ROWS: &[Row] = &[
                         await_final(count)
                 "},
             )]),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     run counter as c
                     for i in [1, 2]:
                         with begin():
                             c::bump(i)
-                    c::total()
+                    stdout::writeln(string::from_int(c::total()))
                 "},
-                "3",
+                &["3"],
             )
             .with(&[(
                 "counter",
@@ -1174,8 +1303,10 @@ const ROWS: &[Row] = &[
                 "},
                 "Unbound variable: 'got'",
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     x: Cell(Int) := 5
                     out: Feed(_)
                     for i in [1]:
@@ -1183,9 +1314,9 @@ const ROWS: &[Row] = &[
                             x += i
                             x
                         out << v
-                    sum(out)
+                    stdout::writeln(string::from_int(sum(out)))
                 "},
-                "6",
+                &["6"],
             ),
         ],
     ),
@@ -1245,12 +1376,14 @@ const ROWS: &[Row] = &[
         "`len(xs)`, `count(xs)`",
         &[
             refused("len([1, 2])\n", "Unbound variable: 'len'"),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
+                    import std::string
                     xs = [1, 2]
-                    sum([1 for x in xs])
+                    stdout::writeln(string::from_int(sum([1 for x in xs])))
                 "},
-                "2",
+                &["2"],
             ),
         ],
     ),
@@ -1265,12 +1398,13 @@ const ROWS: &[Row] = &[
                 "no type this module declares or reaches has a method `split`",
             ),
             refused("int(\"3\")\n", "Unbound variable: 'int'"),
-            value(
+            writes(
                 indoc! {r#"
+                    import std::io::stdout
                     import std::string
-                    string::starts_with("ab", "a") and string::parse_int("12").unwrap_or(0) == 12
+                    stdout::writeln("true" if string::starts_with("ab", "a") and string::parse_int("12").unwrap_or(0) == 12 else "false")
                 "#},
-                "true",
+                &["true"],
             ),
         ],
     ),
@@ -1292,19 +1426,21 @@ const ROWS: &[Row] = &[
                 "No Multipliable instance for `*`: operand 1 is String, ",
             ),
             refused("ord(\"a\")\n", "Unbound variable: 'ord'"),
-            value(
+            writes(
                 indoc! {r#"
+                    import std::io::stdout
                     import std::string
-                    string::find("abc", "c").unwrap_or(-1)
+                    stdout::writeln(string::from_int(string::find("abc", "c").unwrap_or(-1)))
                 "#},
-                "2",
+                &["2"],
             ),
-            value(
+            writes(
                 indoc! {r#"
+                    import std::io::stdout
                     import std::string
-                    string::repeat("ab", 2)
+                    stdout::writeln(string::repeat("ab", 2))
                 "#},
-                "\"abab\"",
+                &["abab"],
             ),
         ],
     ),
@@ -1312,18 +1448,16 @@ const ROWS: &[Row] = &[
         "`base64.b64encode(s)`, `urllib.parse.quote(s)`, `html.escape(s)`, `json.dumps(s)`",
         &[
             refused(
-                indoc! {"
-                    import base64
-                    1
-                "},
-                "no module `base64`: there is no file `base64.cambra`",
+                "import base64\n",
+                "no module `base64`: there is no file",
             ),
-            value(
+            writes(
                 indoc! {r#"
+                    import std::io::stdout
                     import std::encoding
-                    encoding::base64_encode("hi")
+                    stdout::writeln(encoding::base64_encode("hi"))
                 "#},
-                "\"aGk=\"",
+                &["aGk="],
             ),
         ],
     ),
@@ -1338,12 +1472,13 @@ const ROWS: &[Row] = &[
                 "no type this module declares or reaches has a method `sha256`",
             ),
             refused("hash(\"abc\")\n", "Unbound variable: 'hash'"),
-            value(
+            writes(
                 indoc! {r#"
+                    import std::io::stdout
                     import std::hash
-                    hash::sha256_hex("abc")
+                    stdout::writeln(hash::sha256_hex("abc"))
                 "#},
-                "\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"",
+                &["ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"],
             ),
         ],
     ),
@@ -1352,12 +1487,13 @@ const ROWS: &[Row] = &[
         &[
             refused("urlsplit(\"/a?q=1\")\n", "Unbound variable: 'urlsplit'"),
             refused("parse_qs(\"q=1\")\n", "Unbound variable: 'parse_qs'"),
-            value(
+            writes(
                 indoc! {r#"
+                    import std::io::stdout
                     import std::http
-                    http::path("/a?q=1") + http::query_param("/a?q=1", "q").unwrap_or("")
+                    stdout::writeln(http::path("/a?q=1") + http::query_param("/a?q=1", "q").unwrap_or(""))
                 "#},
-                "\"/a1\"",
+                &["/a1"],
             ),
         ],
     ),
@@ -1369,26 +1505,26 @@ const ROWS: &[Row] = &[
         "`import time`, `import random`",
         &[
             refused(
-                indoc! {"
-                    import time
-                    1
-                "},
-                "no module `time`: there is no file `time.cambra`",
+                "import time\n",
+                "no module `time`: there is no file",
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r"
+                    import std::io::stdout
                     import std::time
-                    time::as_seconds(time::minutes(2))
+                    import std::string
+                    stdout::writeln(string::from_int(time::as_seconds(time::minutes(2))))
                 "},
-                "120",
+                &["120"],
             ),
-            value(
-                indoc! {"
+            writes(
+                indoc! {r#"
+                    import std::io::stdout
                     import std::random
                     x = random::next()
-                    x == x
-                "},
-                "true",
+                    stdout::writeln("true" if x == x else "false")
+                "#},
+                &["true"],
             ),
         ],
     ),
@@ -1406,11 +1542,8 @@ const ROWS: &[Row] = &[
     row(
         "`import x`",
         &[refused(
-            indoc! {"
-                import x
-                1
-            "},
-            "no module `x`: there is no file `x.cambra`",
+            "import x\n",
+            "no module `x`: there is no file",
         )],
     ),
     row(
@@ -1511,75 +1644,78 @@ fn table_rows() -> Vec<TableRow> {
         .collect()
 }
 
-fn load(case: &Case) -> Result<LoadedProgram, String> {
-    if case.on_disk.is_empty() {
-        let mut files = case
-            .modules
-            .iter()
-            .fold(InMemory::default(), |files, (path, text)| {
-                files.with(path, *text)
-            });
-        let root = RootFile {
-            path: "main.cambra".to_owned(),
-            module: None,
-            text: case.root.to_owned(),
-        };
-        return Ok(LoadedProgram::load(root, &mut files));
-    }
-    let dir = std::env::temp_dir().join(format!("cambra-skill-habits-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("a scratch directory is creatable");
-    let root: &Path = &dir.join(case.on_disk);
-    std::fs::write(root, case.root).expect("the root file is writable");
-    let loaded = LoadedProgram::read(root);
-    let _ = std::fs::remove_dir_all(&dir);
-    loaded
-}
+/// How long a case's program may run. A habit that compiles may serve HTTP, which runs until it
+/// is stopped, so a refused case whose program still runs at the deadline counts as compiled.
+const RUN_LIMIT: Duration = Duration::from_secs(60);
 
 /// What a case's program did on this build.
 enum Outcome {
-    /// Loading or compiling returned these diagnostics, rendered.
+    /// The executable refused the program, with this standard error.
     Refused(String),
-    /// The program compiled, and its case expects a refusal, so it was not run.
+    /// The program compiled, and its case expects a refusal.
     Compiled,
-    /// The program ran to this result, in canonical form.
-    Value(String),
-    /// The program failed without a diagnostic: the compiler or the interpreter panicked, the
-    /// planner refused it, or it has no result.
+    /// The program ran and exited, having written this standard output.
+    Wrote(String),
+    /// The program failed without a diagnostic: the executable panicked or did not exit.
     Failed(String),
 }
 
-/// `body`'s result, or the message it panics with.
-fn catching<T>(body: impl FnOnce() -> T) -> Result<T, String> {
-    quietly(|| panic::catch_unwind(AssertUnwindSafe(body))).map_err(|panic| panic_message(&*panic))
+/// Run `case`'s program through the executable, its root and modules written to a scratch
+/// directory.
+fn outcome(case: &Case) -> Outcome {
+    let dir = ScratchDir::new();
+    let root_name = if case.on_disk.is_empty() {
+        "main.cambra"
+    } else {
+        case.on_disk
+    };
+    let root = dir.write(root_name, case.root);
+    for (module, text) in case.modules {
+        dir.write(&format!("{module}.cambra"), text);
+    }
+    let mut command = cli::command();
+    command
+        .arg(root)
+        .stdin(Stdio::null())
+        .stdout(dir.create("stdout"))
+        .stderr(dir.create("stderr"));
+    let mut program = RunningProgram::spawn(&mut command, dir);
+    let status = exit_within(&mut program, RUN_LIMIT);
+    let read = |name: &str| fs::read_to_string(program.dir.path().join(name)).unwrap_or_default();
+    let refused = matches!(case.expect, Expect::Refused(_));
+    match status {
+        None if refused => Outcome::Compiled,
+        None => Outcome::Failed(format!("the program did not exit within {RUN_LIMIT:?}")),
+        Some(status) if status.success() && refused => Outcome::Compiled,
+        Some(status) if status.success() => Outcome::Wrote(read("stdout")),
+        // The executable exits with 1 for a program it refuses, and a panic exits with 101.
+        Some(status) if status.code() == Some(1) => Outcome::Refused(read("stderr")),
+        Some(status) => Outcome::Failed(format!("exit {status}: {}", read("stderr"))),
+    }
 }
 
-fn outcome(case: &Case) -> Outcome {
-    let loaded = match load(case) {
-        Ok(loaded) => loaded,
-        Err(message) => return Outcome::Refused(message),
-    };
-    let mut ctx = GlobalContext::default();
-    let mut compiled = match catching(|| compile_program(&mut ctx, &loaded, Box::new(|| {}))) {
-        Ok(Ok(compiled)) => compiled,
-        Ok(Err(errors)) => return Outcome::Refused(render_errors(&errors, loaded.sources())),
-        Err(panic) => return Outcome::Failed(panic),
-    };
-    // A habit that compiles is reported without running it, since a program that serves HTTP
-    // runs until it is stopped.
-    if matches!(case.expect, Expect::Refused(_)) {
-        return Outcome::Compiled;
+/// `program`'s exit status, or `None` when it is still running after `limit`.
+fn exit_within(program: &mut RunningProgram, limit: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = program.child.try_wait().expect("wait on cambra") {
+            return Some(status);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(20));
     }
-    let run = || {
-        let finished = cambra::interpreter::dispatcher::run_program(&mut compiled, 1)
-            .map_err(|refused| format!("the planner refuses the program: {refused}"))?;
-        let mut tile = finished.main.ok_or("the program has no main output")?;
-        tile.compact();
-        Ok::<_, String>(tile_to_canonical(tile))
-    };
-    match catching(run) {
-        Ok(Ok(value)) => Outcome::Value(value),
-        Ok(Err(message)) | Err(message) => Outcome::Failed(message),
-    }
+}
+
+/// Whether `stdout` holds exactly `expected`'s lines, in any order: standard output does not
+/// specify row order.
+fn wrote_lines(stdout: &str, expected: &[&str]) -> bool {
+    let mut actual: Vec<&str> = stdout.lines().collect();
+    let mut expected = expected.to_vec();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    actual == expected
 }
 
 /// The diagnostic lines of a rendered failure, for a report that fits a terminal.
@@ -1606,17 +1742,19 @@ fn failure(case: &Case, table: &TableRow) -> Option<String> {
             "the program fails without a diagnostic ({}):\n        {program}",
             brief(&message)
         )),
-        (Expect::Value(expected), Outcome::Value(actual)) if actual.trim() == *expected => None,
-        (Expect::Value(expected), Outcome::Value(actual)) => Some(format!(
-            "the CHL form gives `{}`, not `{expected}`:\n        {program}",
-            actual.trim()
+        (Expect::Writes(expected), Outcome::Wrote(actual)) if wrote_lines(&actual, expected) => {
+            None
+        }
+        (Expect::Writes(expected), Outcome::Wrote(actual)) => Some(format!(
+            "the CHL form writes {:?}, not {expected:?}:\n        {program}",
+            actual.lines().collect::<Vec<_>>()
         )),
-        (Expect::Value(_), Outcome::Refused(message)) => Some(format!(
+        (Expect::Writes(_), Outcome::Refused(message)) => Some(format!(
             "the CHL form is refused ({}):\n        {program}",
             brief(&message)
         )),
-        (Expect::Value(_), Outcome::Compiled) | (Expect::Refused(_), Outcome::Value(_)) => {
-            unreachable!("`outcome` runs a program exactly when its case expects a value")
+        (Expect::Writes(_), Outcome::Compiled) | (Expect::Refused(_), Outcome::Wrote(_)) => {
+            unreachable!("`outcome` answers `Compiled` exactly when its case expects a refusal")
         }
         (Expect::Refused(diagnostic), Outcome::Compiled) => Some(format!(
             "the habit compiles, where the row quotes `{diagnostic}`:\n        {program}"
@@ -1640,34 +1778,62 @@ fn failure(case: &Case, table: &TableRow) -> Option<String> {
     }
 }
 
+/// How many cases run at once. Each spawns the executable, which compiles `std` with its program.
+const WORKERS: usize = 2;
+
 #[test]
 fn every_row_holds_on_main() {
-    on_large_stack(|| {
-        let table = table_rows();
-        let mut failures = Vec::new();
-        for row in ROWS {
-            let Some(table_row) = table.iter().find(|table_row| table_row.habit == row.habit)
-            else {
-                // `every_row_is_checked` reports a row the table does not have.
-                continue;
-            };
-            for case in row.cases {
-                if let Some(why) = failure(case, table_row) {
-                    failures.push(format!(
-                        "python-habits.md:{} {}\n    {why}",
-                        table_row.line, row.habit
-                    ));
-                }
-            }
-        }
-        assert!(
-            failures.is_empty(),
-            "{} case(s) of `.claude/skills/cambra-coding/references/python-habits.md` do not hold \
-             on this build. Correct the row, and the case in `ROWS` with it:\n\n{}\n",
-            failures.len(),
-            failures.join("\n\n")
-        );
+    let table = table_rows();
+    // Each case with its row and the row's table entry, in table order. `every_row_is_checked`
+    // reports a row the table does not have.
+    let cases: Vec<(&Row, &TableRow, &Case)> = ROWS
+        .iter()
+        .filter_map(|row| {
+            let table_row = table
+                .iter()
+                .find(|table_row| table_row.habit == row.habit)?;
+            Some(row.cases.iter().map(move |case| (row, table_row, case)))
+        })
+        .flatten()
+        .collect();
+    let next = AtomicUsize::new(0);
+    let mut failures: Vec<(usize, String)> = thread::scope(|scope| {
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut found = Vec::new();
+                    loop {
+                        let at = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((row, table_row, case)) = cases.get(at) else {
+                            return found;
+                        };
+                        if let Some(why) = failure(case, table_row) {
+                            found.push((
+                                at,
+                                format!(
+                                    "python-habits.md:{} {}\n    {why}",
+                                    table_row.line, row.habit
+                                ),
+                            ));
+                        }
+                    }
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("a worker runs its cases"))
+            .collect()
     });
+    failures.sort_by_key(|(at, _)| *at);
+    let failures: Vec<String> = failures.into_iter().map(|(_, failure)| failure).collect();
+    assert!(
+        failures.is_empty(),
+        "{} case(s) of `.claude/skills/cambra-coding/references/python-habits.md` do not hold \
+         on this build. Correct the row, and the case in `ROWS` with it:\n\n{}\n",
+        failures.len(),
+        failures.join("\n\n")
+    );
 }
 
 #[test]

@@ -37,7 +37,7 @@ pub(super) const DEFINITIONS_PANE: &str = "pre-inference";
 ///
 /// [`PaneEntry`]: crate::inspector_model::PaneEntry
 pub(super) struct PaneProjection<'a> {
-    /// Stable machine id — the pane's declared [`PaneSpec::name`], e.g.
+    /// Stable machine id — the pane's declared [`PaneSpec::name`](crate::ccl::panes::PaneSpec::name), e.g.
     /// `"pre-inference"`, `"post-inference"`, `"post-channelize"`.
     pub(super) id: &'static str,
     /// Human-readable label for the pane header, derived from `id`.
@@ -255,7 +255,7 @@ impl<'a> InspectedProgram<'a> {
     ///
     /// The pane is named rather than positional, so inserting a pane ahead of it
     /// cannot silently change which tree resolves names. A model built over some
-    /// other single pane ([`from_parts`](Self::from_parts)) has no pre-inference
+    /// other single pane (`from_parts`, a test constructor) has no pre-inference
     /// tree and resolves nothing.
     ///
     /// See [`definitions`](super::definitions) for why the IR answers this.
@@ -279,14 +279,12 @@ mod tests {
     use crate::ccl::context::{GlobalContext, compile_program};
     use crate::ccl::load::LoadedProgram;
     use crate::ccl::provenance::Nature;
-    use crate::interpreter::Consumer;
 
     /// Compile a CHL program for inspection. Returns the whole
     /// [`CompiledProgram`] so a [`InspectedProgram`] can borrow all its projections.
     fn compile(code: &str) -> CompiledProgram {
         let mut ctx = GlobalContext::default();
-        let consumer: Box<dyn Consumer> = Box::new(|| {});
-        compile_program(&mut ctx, &LoadedProgram::test(code), consumer).expect("program compiles")
+        compile_program(&mut ctx, &LoadedProgram::test(code)).expect("program compiles")
     }
 
     /// The specialization-wrapper `Let`s that `coalesce_generalized_let`

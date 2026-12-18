@@ -142,7 +142,7 @@ describe("renderApp: degraded snapshot (failed compile)", () => {
     // the view later, after the caller has dropped it.
     const marks = root.querySelectorAll(".panel.source .cm-lintRange-error");
     expect(marks.length).toBe(failed.diagnostics.length);
-    expect(marks[0].textContent).toBe(failed.source.text.slice(0, 7));
+    expect(marks[0].textContent).toBe("1 and 2");
   });
 
   it("gives both degraded panes a copy button", () => {

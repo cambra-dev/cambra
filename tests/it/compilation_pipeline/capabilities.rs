@@ -884,11 +884,9 @@ fn a_clause_naming_no_variable_is_reported_at_the_clause() {
             n
         f(1)
     "};
-    let consumer: Box<dyn cambra::interpreter::Consumer> = Box::new(|| {});
     let Err(errors) = cambra::ccl::context::compile_program(
         &mut GlobalContext::default(),
         &cambra::ccl::load::LoadedProgram::test(code),
-        consumer,
     ) else {
         panic!("expected a compile error");
     };
@@ -1082,14 +1080,93 @@ fn an_expression_statement_that_causes_nothing_is_refused(#[case] root: &str, #[
     );
 }
 
-/// The root's last statement is the program's value, so `cambra check` keeps it, as running the
-/// program does.
+/// A program compiled for its value ends in it, so checking it keeps the root's last statement.
 #[test]
 fn a_roots_last_statement_is_its_value() {
     interface_of(indoc! {"
         x = 1
         x + 1
     "});
+}
+
+/// A program whose outputs are its sinks has no value, so `cambra check` refuses a last statement
+/// that causes nothing, as running the program does.
+#[test]
+fn a_sink_programs_last_statement_is_a_statement() {
+    let errors = check_program(
+        &mut GlobalContext::for_sinks(),
+        &program(
+            indoc! {"
+                x = 1
+                x + 1
+            "},
+            &[],
+        ),
+    )
+    .expect_err("a trailing value is refused");
+    let errors = format!("{errors:?}");
+    assert!(
+        errors.contains("this statement causes nothing and its value is discarded"),
+        "{errors}"
+    );
+}
+
+/// An `if` chain or a `match` written as a statement is an expression statement, so one that
+/// causes nothing is refused, by `cambra check` and by a compile for the program's sinks
+/// (`docs/chl-spec.md`, "4.9 Expression statement"). Each case has one: at a sink program's end,
+/// before another statement, and in a `def` body.
+#[rstest]
+#[case::trailing_if(indoc! {r#"
+    import std::io::stdout
+    stdout::writeln("start")
+    x = 3
+    if x > 2:
+        x + 1
+    else:
+        x + 2
+"#})]
+#[case::middle_if(indoc! {r#"
+    import std::io::stdout
+    x = 3
+    if x > 2:
+        x + 1
+    else:
+        x + 2
+    stdout::writeln("end")
+"#})]
+#[case::if_in_a_def(indoc! {r#"
+    import std::io::stdout
+    def report(x: Int):
+        if x > 2:
+            x + 1
+        else:
+            x + 2
+        stdout::writeln("end")
+    report(3)
+"#})]
+#[case::trailing_match(indoc! {r#"
+    import std::io::stdout
+    stdout::writeln("start")
+    x = `some(7)
+    match x:
+        case `some(v):
+            v + 1
+        case `none:
+            0
+"#})]
+fn a_statement_if_or_match_that_causes_nothing_is_refused(#[case] source: &str) {
+    let loaded = program(source, &[]);
+    let checked = check_program(&mut GlobalContext::for_sinks(), &loaded)
+        .expect_err("`cambra check` refuses the statement");
+    let compiled = cambra::ccl::context::compile_program(&mut GlobalContext::for_sinks(), &loaded)
+        .err()
+        .expect("a compile for the program's sinks refuses the statement");
+    for errors in [format!("{checked:?}"), format!("{compiled:?}")] {
+        assert!(
+            errors.contains("this statement causes nothing and its value is discarded"),
+            "{errors}"
+        );
+    }
 }
 
 /// A statement calling a function parameter does what the function each use passes does,
@@ -1618,6 +1695,46 @@ fn an_inferred_requirement_writes_what_each_use_selects(
             assert!(errors.contains(needle), "{errors}");
         }
     }
+}
+
+/// A trait call whose type no use decides does what every instance and every requirement still
+/// answering it does (`src/ccl/design/type-inference.md`, "Trait calls").
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::every_instance(
+    indoc! {"
+        instance Act(Box):
+            def act(t, n):
+                mark(n)
+        def amb(n: Int) causes only RunTransaction:
+            xs = []
+            sum([summon(Act(_))::act(x, n) for x in xs])
+    "},
+    "this has `AffectWorld`, which the definition's clause"
+)]
+#[case::every_requirement(
+    indoc! {"
+        def amb(T, a: T, n: Int) requires t: Act(T) causes only RunTransaction:
+            xs = []
+            sum([summon(Act(_))::act(x, n) for x in xs])
+    "},
+    "this has `t::Does`, which the definition's clause"
+)]
+fn an_undecided_trait_call_does_what_every_answer_does(#[case] code: &str, #[case] needle: &str) {
+    let head = indoc! {"
+        def mark(n: Int) => Int causes AffectWorld:
+            n
+        type Box = Int
+        type Pure = Int
+        trait Act(T):
+            Does <: Effect
+            def act(t: T, n: Int) => Int causes Does
+        instance Act(Pure):
+            def act(t, n):
+                n
+    "};
+    let errors = super::modules::compile_errors(&program(&format!("{head}\n{code}\n0\n"), &[]));
+    assert!(errors.contains(needle), "{errors}");
 }
 
 /// A program calling an instance whose function causes an associated effect, directly and through a
@@ -2302,8 +2419,48 @@ fn footprint_written_callback_captures_earlier_parameter(#[case] code: &str) {
         capture(1)
     sum(await_final(stock))
 "}, "this has `WriteCell(stock[k])`, which the function type it must have does not state")]
+#[case::swapped_references(indoc! {"
+    import std::txn
+    type Billing = {}
+    instance txn::Realm(Billing)
+    stock: Cell(Int, Billing) := 1
+    other: Cell(Int, Billing) := 2
+    def invoke(r: Ref(Int, Billing), q: Ref(Int, Billing), f: ((u: Int) => Int requires Transaction(Billing) causes WriteCell(*r))):
+        f(0)
+    def capture(r: Ref(Int, Billing), q: Ref(Int, Billing)):
+        def perform(u: Int) => Int requires Transaction(Billing) causes only WriteCell(*r):
+            *r := 7
+            7
+        invoke(q, r, perform)
+    with begin(Billing):
+        capture(ref(stock), ref(other))
+    await_final(stock)
+"}, "this has `WriteCell(*r)`, which the function type it must have does not state")]
 fn footprint_written_callback_captures_wrong_key(#[case] code: &str, #[case] needle: &str) {
     super::helpers::check_compile_error(code, needle);
+}
+
+#[test]
+fn footprint_written_callback_captures_earlier_reference_parameter() {
+    check_scalar(
+        indoc! {"
+            import std::txn
+            type Billing = {}
+            instance txn::Realm(Billing)
+            stock: Cell(Int, Billing) := 1
+            def invoke(r: Ref(Int, Billing), f: ((u: Int) => Int requires Transaction(Billing) causes WriteCell(*r))):
+                f(0)
+            def capture(r: Ref(Int, Billing)):
+                def perform(u: Int) => Int requires Transaction(Billing) causes only WriteCell(*r):
+                    *r := 7
+                    7
+                invoke(r, perform)
+            with begin(Billing):
+                capture(ref(stock))
+            await_final(stock)
+        "},
+        Value::int(7),
+    );
 }
 
 #[test]

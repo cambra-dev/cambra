@@ -1038,7 +1038,7 @@ mod tests {
     fn a_complete_response_is_sent_while_another_requests_headers_are_open() {
         use crate::ccl::{FieldKey, TagMap};
         use crate::interpreter::tile_operators::{
-            Breaker, InputId, SinkBreaker, column_value_to_tile,
+            Breaker, InputId, SinkConsumer, column_value_to_tile,
             test_helpers::{ConsumeInPipeline, ScriptedProducer},
         };
         use crate::interpreter::{FunctionGuard, TileGuard, Tiling};
@@ -1121,7 +1121,7 @@ mod tests {
         };
         let key = |n| Predicate::point(Value::UInt(n));
         use crate::interpreter::dispatcher::{Landing, PipelineId};
-        use crate::interpreter::sinks::{DoneNotifier, SinkConsumer};
+        use crate::interpreter::sinks::DoneNotifier;
         use crate::interpreter::{Consumer, CurryLevel, Projection};
         let tiling = Tiling::data_function(uint(), tiling);
         let (source, held) = ScriptedProducer::new(rows(payload.clone(), key(1)), tiling.clone());
@@ -1129,8 +1129,8 @@ mod tests {
         let (entry, slot) = SinkConsumer::new(sink.clone(), done.pop().unwrap());
         *slot.write().unwrap() = Some(Box::new(source));
         entry.place(PipelineId(1), tiling);
-        let breaker = SinkBreaker::new(slot, sink.clone());
-        let package = |keys: Predicate| {
+        let breaker = &entry;
+        let morsel = |keys: Predicate| {
             let headers = Projection::of_field(&tuple_field(1), Projection::Everything);
             let region = Projection::within(
                 CurryLevel::OUTERMOST,
@@ -1146,7 +1146,7 @@ mod tests {
             );
             arrival.guard
         };
-        breaker.consume_in_pipeline(InputId::ONLY, package(key(0).union(&key(1))));
+        breaker.consume_in_pipeline(InputId::ONLY, morsel(key(0).union(&key(1))));
         let mut wire = String::new();
         fast.read_to_string(&mut wire).unwrap();
         assert!(wire.ends_with("fast"), "{wire}");
@@ -1154,7 +1154,7 @@ mod tests {
         assert_eq!(breaker.input_released(InputId::ONLY).whole_keys(), key(1));
 
         *held.write().unwrap() = rows(payload, key(0).union(&key(1)));
-        breaker.consume_in_pipeline(InputId::ONLY, package(key(0)));
+        breaker.consume_in_pipeline(InputId::ONLY, morsel(key(0)));
         wire.clear();
         slow.read_to_string(&mut wire).unwrap();
         assert!(

@@ -268,6 +268,9 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
     /// node-annotation predicate handling in [`emit_node`](super::emit::emit_node).
     fn type_annotation_predicates(&mut self, ty: &mut Type) -> Result<(), LocatedInferError>;
 
+    /// Capture an exact literal collection image in a typed membership predicate.
+    fn materialize_literal_image(&mut self, _pred: &mut Expr) {}
+
     /// Run `f`, which types a refinement predicate of a written type. What the predicate requires
     /// is required wherever the type stands, and it causes nothing
     /// (`src/ccl/design/type-inference.md`, "Capabilities on every expression"). Check records
@@ -461,16 +464,19 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
         &mut self,
         recorded: &Type,
         _binder: &crate::ccl::FunBinder,
-        f: impl FnOnce(&mut Self) -> Result<R, LocatedInferError>,
+        f: impl FnOnce(
+            &mut Self,
+            &mut crate::ccl::capabilities::Capabilities,
+        ) -> Result<R, LocatedInferError>,
     ) -> Result<(R, crate::ccl::capabilities::Capabilities), LocatedInferError>
     where
         Self: Sized,
     {
-        let capabilities = match recorded {
+        let mut capabilities = match recorded {
             Type::Fun { capabilities, .. } => capabilities.clone(),
             _ => crate::ccl::capabilities::Capabilities::none(),
         };
-        Ok((f(self)?, capabilities))
+        Ok((f(self, &mut capabilities)?, capabilities))
     }
 
     /// The capabilities of the composition of `parts`, a chain whose own type is `recorded`.
@@ -512,8 +518,7 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
         0
     }
 
-    /// Settle the links minted since `start` was [`pending_effect_links`]
-    /// (Self::pending_effect_links), a definition of type `scheme` generalizing: one whose
+    /// Settle the links minted since `start` was [`pending_effect_links`](Self::pending_effect_links), a definition of type `scheme` generalizing: one whose
     /// obligation is answered is settled, one whose obligation the scheme carries is left to
     /// each use as a member of the requirement the scheme states, and any other takes what
     /// every instance still answering it does.
@@ -529,7 +534,7 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
     /// nothing by then.
     fn check_written(
         &mut self,
-        _effects: &crate::ccl::capabilities::Capabilities,
+        _effects: &mut crate::ccl::capabilities::Capabilities,
         _binder: &crate::ccl::FunBinder,
     ) -> Result<(), LocatedInferError> {
         Ok(())
@@ -543,6 +548,26 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
     /// Record that writing `name` requires `Transaction`, when it is a root
     /// cell. Check records nothing.
     fn record_cell_access(&mut self, _name: &Name) {}
+
+    /// Record a write of the cell part `region` here, of the value `value`, or a loan of it to
+    /// the call just emitted, with no value: a later read through a reference in the enclosing
+    /// function body may select another cell ([`crate::ccl::read_points::ReadPoints`]). Check
+    /// records nothing.
+    fn record_cell_write(&mut self, _region: crate::ccl::place::Footprint, _value: Option<&Expr>) {}
+
+    /// The id of a `match` or an `if` whose arms [`Self::in_arm`] runs. Check numbers none.
+    fn branching(&mut self) -> u32 {
+        0
+    }
+
+    /// Run `f` as arm `arm` of the `match` or `if` numbered `case`: a write in it precedes no
+    /// read in another of its arms. Check runs `f`.
+    fn in_arm<R>(&mut self, _case: u32, _arm: usize, f: impl FnOnce(&mut Self) -> R) -> R
+    where
+        Self: Sized,
+    {
+        f(self)
+    }
 
     /// Record what reading the mutable variable `name` as a value requires, on the node under
     /// emission, the variable's mention: `Transaction` for a transactional one, and the region
@@ -559,6 +584,17 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
 
     /// The selection taken since the matching [`Self::take_selection_from`].
     fn taken_selection(&mut self) -> Option<super::selection::Selection> {
+        None
+    }
+
+    /// What a `match` with arms `branches` binds an arm's payload to, where `scrutinee` is the
+    /// read selection its scrutinee yielded; the `match` uses any other selection whole
+    /// ([`crate::ccl::mut_read::selections::Selecting::match_payload`]). Check follows no reads.
+    fn payload_selection(
+        &mut self,
+        _scrutinee: Option<super::selection::Selection>,
+        _branches: &[crate::ccl::Branch],
+    ) -> Option<super::selection::Selection> {
         None
     }
 
@@ -898,6 +934,17 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
         at: &dyn Fn() -> String,
     ) -> Result<(Type, Type), LocatedInferError>;
 
+    /// Read an eliminated collection's domain invariantly, even when its
+    /// values type has not arrived yet.
+    fn as_data_function_at(
+        &mut self,
+        t: &Type,
+        binder: &Name,
+        at: &dyn Fn() -> String,
+    ) -> Result<(Type, Type), LocatedInferError> {
+        self.as_function_at(t, binder, at)
+    }
+
     /// Dual of [`Typing::as_function`], for a node that *provides* a function
     /// shape rather than being consumed at one. Emit records the one-way
     /// `domain ⇒ codomain <: t`, depositing the shape as a lower bound on the
@@ -1042,4 +1089,19 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
         key: &Expr,
         stamped: &Type,
     ) -> Type;
+
+    /// A lookup operand, its key or its collection, in the canonical predicate spelling its
+    /// answer's refinement holds.
+    fn lookup_operand_term(&mut self, operand: &Expr, ty: &Type) -> Expr {
+        use crate::ccl::Duplicate;
+        crate::ccl::ccl_utils::predicate_term(self.solver(), operand)
+            .duplicate()
+            .with_ty(ty.clone())
+    }
+
+    /// Check reads the complete answer, including its membership predicate, since
+    /// subsequent passes may have rewritten the recorded predicate term.
+    fn recorded_lookup_answer(&self, _stamped: &Type) -> Option<Type> {
+        None
+    }
 }

@@ -128,8 +128,8 @@ pub fn simplify(mut expr: Expr) -> Expr {
     // One [`PredMemo`] per `simplify_once` tree-walk (fresh each iteration, since
     // the previous iteration's rebuilds are this one's origins): every
     // occurrence of a shared predicate `Rc` in the tree simplifies once and
-    // stays shared. A fresh memo *per node* (the previous shape) re-shared only
-    // within a node and split the sharing across the tree.
+    // stays shared. A memo per node would re-share only within a node and split
+    // the sharing across the tree.
     loop {
         let memo = PredMemo::new();
         if !simplify_once(&mut expr, &memo).0 {
@@ -1584,29 +1584,49 @@ fn try_partial_lookup(expr: &mut Expr) -> bool {
             is_builtin(right, Builtin::LookupChecked)
                 && as_zip(left).is_some_and(|(l, _)| as_const(l).is_some())
         },
-        |left, lookup, mint_kind| {
+        |left, mut lookup, mint_kind| {
             let (const_c, keys) = into_zip(left);
             let c = into_argument(const_c);
-            // `curry(lookup?) : 𝐶 ⇒ (𝐾 ⇒ Option(𝑉))`, and applying it at `𝑐` leaves the
-            // morphism the keys compose into. Both types are read off `lookup?`'s own
-            // stamped pair type, which inference made concrete.
-            let lookup_ty = lookup.ty.clone();
-            let option_ty = lookup_ty.codomain().unwrap_or(Type::Hole);
+            let option_ty = lookup.ty.codomain().unwrap_or(Type::Hole);
             let key_ty = keys.ty.codomain().unwrap_or(Type::Hole);
-            let at_key = Type::Fun {
-                binder: crate::ccl::FunBinder::None,
-                fun_kind: mint_kind.clone(),
-                domain: Box::new(key_ty),
-                codomain: Box::new(option_ty),
-                capabilities: crate::ccl::capabilities::Capabilities::none(),
+            let at_key = if let Type::Fun {
+                binder, codomain, ..
+            } = c.ty.peel_refinements()
+                && crate::ccl::subst::is_dependent(c.ty.peel_refinements())
+                && let Type::Nominal(option, _) = option_ty.peel_refinements()
+            {
+                // Each result type reads the key supplied to that function. The original
+                // application reads its key in the caller's scope.
+                let result = |key: &Expr| {
+                    Type::option_of(
+                        option,
+                        crate::ccl::subst::discharge_at_binder(binder, key, codomain),
+                    )
+                };
+                let pair = Name::fresh("__lookup_pair");
+                let pair_ty = Type::Tuple(vec![c.ty.clone(), key_ty.clone()]);
+                let pair_key =
+                    TypedExpr::projection_of(&Expr::var(pair.clone()).with_ty(pair_ty.clone()), 1);
+                lookup.ty = Type::fun_over(pair, pair_ty, result(&pair_key), FunKind::Compute);
+                let key = Name::fresh("__lookup_key");
+                let key_read = Expr::var(key.clone()).with_ty(key_ty.clone());
+                Type::fun_over(key, key_ty, result(&key_read), mint_kind.clone())
+            } else {
+                Type::Fun {
+                    binder: crate::ccl::FunBinder::None,
+                    fun_kind: mint_kind.clone(),
+                    domain: Box::new(key_ty),
+                    codomain: Box::new(option_ty),
+                    capabilities: crate::ccl::capabilities::Capabilities::none(),
+                }
             };
             // `curry(lookup?) : ((𝐶, 𝐾) ⇒ Option(𝑉)) ⇒ (𝐶 ⇒ (𝐾 ⇒ Option(𝑉)))`, applied at
             // the collection to leave the morphism the keys compose into.
             let curry_ty = Type::fun(c.ty.clone(), at_key.clone());
+            let lookup_ty = lookup.ty.clone();
             let curry_of_lookup = Expr::apply(
                 lookup,
-                Expr::builtin(Builtin::Curry)
-                    .with_ty(Type::fun(lookup_ty.clone(), curry_ty.clone())),
+                Expr::builtin(Builtin::Curry).with_ty(Type::fun(lookup_ty, curry_ty.clone())),
             )
             .with_ty(curry_ty);
             let partial = Expr::apply(c, curry_of_lookup).with_ty(at_key);
@@ -1855,7 +1875,7 @@ fn try_product_eta(expr: &mut Expr) -> bool {
 ///
 /// Distributes a zip composition across another zip, but only when the left side
 /// is itself a zip and the right-side arms will simplify nicely after the composition.
-/// This latter property is called "simplifying" here and is defined in the `arm_is_simplifying` helper.
+/// This latter property is called "simplifying" here and is defined in the nested `is_simplifying` helper.
 ///
 /// After this rule is applied, product_beta will be able to perform further simplification.
 ///
@@ -2138,12 +2158,12 @@ fn restate_behind(f: &mut Expr, curry_ty: &Type) -> Restated {
 /// Flatten a [`TypedExprNode::Compose`] whose elements contain nested
 /// `Compose` nodes, expanding them into a single flat list.
 ///
-/// Called bottom-up by [`flatten_all`] after CCC simplification. The CCC
-/// rules produce new two-element `Compose` nodes via [`compose`]; if any of
-/// their arguments were already `Compose` nodes, the result is a nested
-/// `Compose` that this function normalizes. A morphism's type names no binder of another
-/// (`src/ccl/design/ir.md`, "Every stored type is well-scoped"), so splicing a chain in
-/// changes no type.
+/// One of [`apply_simplification_rules`]' always-safe rules, which [`simplify_once`] applies to
+/// each node after simplifying its children. Other rules build new `Compose` nodes via
+/// [`Expr::compose`]; if any of their elements were already `Compose` nodes, the result is a
+/// nested `Compose` that this function normalizes. A morphism's type names no binder of another
+/// (`src/ccl/design/ir.md`, "Every stored type is well-scoped"), so splicing a chain in changes no
+/// type.
 fn try_flatten_compose(expr: &mut Expr) -> bool {
     let TypedExprNode::Compose(elts) = &expr.node else {
         return false;

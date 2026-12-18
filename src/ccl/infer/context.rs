@@ -39,7 +39,7 @@ use super::typing::{LetScheme, MethodCallsEnd, Typing};
 use super::{coalesce_for_error, map_constrain_err};
 use crate::ccl::Duplicate;
 use crate::ccl::infer::solver::traits::{
-    Assoc, InstanceTable, MethodCall, MethodRow, StdTrait, Trait, TraitObligation,
+    Assoc, InstanceTable, MethodCall, MethodRow, StdTrait, Trait, TraitInstance, TraitObligation,
 };
 use crate::ccl::mut_read::selections::Selecting;
 use crate::ccl::ty::{KindPin, TraitRequirement};
@@ -57,6 +57,10 @@ pub(super) struct Binding {
     /// code) happens during the coalesce walk
     /// ([`specialize_use`](super::solve::specialize_use)).
     pub(super) scheme: PolyScheme,
+    /// The path of the reference-valued access the binder copies, which a region keyed by the
+    /// binder names, each dereference in it stamped with the point it reads at
+    /// ([`crate::ccl::read_points`]).
+    access_path: Option<crate::ccl::place::FootprintKey>,
     /// Whether the binder is a generalized `let`, which is what makes a `let`
     /// naming it polymorphic too ([`should_generalize`]). Recorded rather than read off
     /// `scheme`'s levels, which say what a use instantiates, not which binding the
@@ -302,7 +306,9 @@ pub(super) struct InferCtx {
     /// is appended to by other modules, so no scope's end discharges an append to it
     /// (`docs/chl-spec.md`, "Discharging requirements and effects").
     pub(super) public: HashSet<Name>,
-    pub(super) schemes_noted: Vec<(Name, crate::ccl::infer::solver::display::InferredPoly)>,
+    /// Each reported definition's type and the level it generalized at, written once inference
+    /// settles what its body does ([`Self::written_schemes`]).
+    schemes_noted: Vec<(Name, Type, Level)>,
     /// Where the demand of the edges being drawn was stated, when it is not the node
     /// under emission: a type parameter's bound or a requirement, written in a `Poly`
     /// and checked at a use ([`Typing::with_demand_at`]).
@@ -479,6 +485,9 @@ struct CapabilityFrame {
     /// leaves no body declaring one ([`InferCtx::escaping_results`]). The top level's is what
     /// a public member leaves ([`InferCtx::exported_capabilities`]).
     declares: Declared,
+    /// A function body's reads through references, and the writes that may change what they
+    /// select. The top level has none: no clause names what it reads.
+    read_points: Option<crate::ccl::read_points::ReadPoints>,
 }
 
 /// Where emission bound a mutable variable or a feed ([`InferCtx::places`]).
@@ -831,17 +840,17 @@ pub(super) struct GroupMember {
 /// ([`InferCtx::require_contribution`]), and a `let` body's type lifted past its binding
 /// ([`Typing::close_let_type`]). Recorded for every binder emission enters.
 enum ScopeExit {
-    /// A transparent `let` whose definition typed: the definition is discharged.
+    /// A transparent `let` discharges its definition or, for a failed ANF binding, its
+    /// recovery placeholder.
     Discharge(Rc<Expr>),
     /// One value over the scope, so the type keeps the name:
     ///
     /// - an opaque `let`, which carries no definiens, and whose meaning, the type it is bound
     ///   at, outlives the scope ([`InferCtx::opaque_binders`]);
+    /// - a failed source binding, which recovery retains in the tree;
     /// - a mutable variable's binder, and a `let` of a `:=` definiens: a mutable variable is
     ///   a history, the join over its seed and every write, so the definiens denotes no value
-    ///   to substitute into a type, and both are erased before any consumer of the type runs;
-    /// - a `let` whose definition did not type, or is poisoned ([`LetScheme::Poisoned`]):
-    ///   the program is already rejected.
+    ///   to substitute into a type, and both are erased before any consumer of the type runs.
     Keep,
     /// A binder taking a value per iteration or call: a lambda's parameter, a loop's or a
     /// pattern's binder, a `letrec` group member, or a chain's intermediate. The type is
@@ -885,6 +894,26 @@ impl ScopeEnv for SolverScope<'_> {
     }
     fn facts(&self) -> Vec<Expr> {
         self.facts.iter().map(Expr::clone_preserving_ids).collect()
+    }
+    fn literal_bindings(&self) -> super::solver::smt::LiteralBindings {
+        self.scope_exits
+            .iter()
+            .filter_map(|(name, exits)| {
+                let ScopeExit::Discharge(definition) = exits.last()? else {
+                    return None;
+                };
+                (self.scopes.lookup(name).is_some()
+                    && super::solver::smt::is_literal_binding(definition))
+                .then(|| (name.clone(), Rc::clone(definition)))
+            })
+            .collect()
+    }
+    fn definition(&self, name: &Name) -> Option<Rc<Expr>> {
+        self.scopes.lookup(name)?;
+        let ScopeExit::Discharge(term) = self.scope_exits.get(name)?.last()? else {
+            return None;
+        };
+        Some(Rc::clone(term))
     }
     fn is_skip_smt(&self) -> bool {
         false
@@ -965,6 +994,7 @@ impl InferCtx {
             capability_frames: vec![CapabilityFrame {
                 outer: telescope.clone(),
                 declares: Declared::default(),
+                read_points: None,
             }],
             telescope,
             opaque_binders: HashMap::new(),
@@ -1059,6 +1089,39 @@ impl InferCtx {
     /// still open is stale, so this marks the types settled before anything reads the capabilities
     /// a `try` stops. The `try`s are taken innermost first, because what reaches an outer one's
     /// body is what its inner ones let through.
+    /// Each scheme [`Typing::note_scheme`] noted, as the polymorphic type an annotation would
+    /// state. A key read through a reference names the cell it selects only once inference has
+    /// settled what the body's calls write ([`crate::ccl::read_points`]), so this runs after
+    /// [`Self::settle_catches`].
+    pub(super) fn written_schemes(
+        &mut self,
+    ) -> Vec<(Name, crate::ccl::infer::solver::display::InferredPoly)> {
+        std::mem::take(&mut self.schemes_noted)
+            .into_iter()
+            .filter_map(|(name, ty, level)| {
+                // A polymorphic annotation's parameters and requirements are the
+                // scheme's own, over the body the binding settled.
+                let written = match &ty {
+                    Type::Poly(annotated) => {
+                        poly_for_display(&mut self.solver, &annotated.body, level).map(
+                            |mut written| {
+                                let mut params = annotated.params.clone();
+                                params.append(&mut written.poly.params);
+                                written.poly.params = params;
+                                let mut requires = annotated.requires.clone();
+                                requires.append(&mut written.poly.requires);
+                                written.poly.requires = requires;
+                                written
+                            },
+                        )
+                    }
+                    ty => poly_for_display(&mut self.solver, ty, level),
+                };
+                Some((name, written?))
+            })
+            .collect()
+    }
+
     pub(super) fn settle_catches(&mut self) -> Vec<LocatedInferError> {
         crate::ccl::capabilities::capability_types_settled(&mut self.solver);
         // A call of a function no value of the definition's own flows into, such as a
@@ -1172,6 +1235,21 @@ impl InferCtx {
         self.capability_frames
             .last()
             .expect("the top level's frame stays open through emission")
+    }
+
+    /// The reads of the function body under emission; `None` at the top level.
+    fn read_points(&mut self) -> Option<&mut crate::ccl::read_points::ReadPoints> {
+        self.capability_frames
+            .last_mut()
+            .expect("the top level's frame stays open through emission")
+            .read_points
+            .as_mut()
+    }
+
+    /// The point a read through a reference standing here reads at; `None` at the top level.
+    fn read_point(&mut self) -> Option<crate::ccl::place::ReadPoint> {
+        self.read_points()
+            .map(crate::ccl::read_points::ReadPoints::point)
     }
 
     /// Enter into the root scope each root cell `tree`'s top level declares, whose history no scope ends (`docs/chl-spec.md`,
@@ -1382,23 +1460,41 @@ impl InferCtx {
     /// call's are. A function's stay latent in its type. A kind still a variable decides
     /// once it resolves.
     fn settle_by_kind(&mut self, var: &Rc<CapabilityVar>, kind: Option<&crate::ccl::ty::FunKind>) {
+        let when_data = match kind {
+            Some(crate::ccl::ty::FunKind::Data(_)) => None,
+            Some(crate::ccl::ty::FunKind::Var(kind)) => Some(Rc::clone(kind)),
+            Some(crate::ccl::ty::FunKind::Compute) | None => return,
+        };
+        // What building the collection does here, as a call's variable holds what the call
+        // does: the body's capabilities once the kind is data, and nothing while it may not be.
+        let built = CapabilityVar::fresh(&mut self.solver, self.level, var.telescope());
+        built.flows_from(
+            &mut self.solver,
+            var,
+            Filter {
+                when_data,
+                ..Filter::default()
+            },
+        );
+        // A collection is evaluated where it is built, so what its body reads when it starts is
+        // read here, and a read here after it sees what it writes.
+        let read_at = self.read_point();
+        if let Some(reads) = self.read_points() {
+            reads.call(Rc::clone(&built));
+        }
         // Each capability crossing into the node entered at it: the lambda, or the composition
         // or cast, the function is.
         let at = Some(self.current_node_id);
-        let filter = match kind {
-            Some(crate::ccl::ty::FunKind::Data(_)) => Filter {
-                at,
-                ..Filter::default()
-            },
-            Some(crate::ccl::ty::FunKind::Var(kind)) => Filter {
-                when_data: Some(Rc::clone(kind)),
-                at,
-                ..Filter::default()
-            },
-            Some(crate::ccl::ty::FunKind::Compute) | None => return,
-        };
         let node = self.node_own_capability_var();
-        node.flows_from(&mut self.solver, var, filter);
+        node.flows_from(
+            &mut self.solver,
+            &built,
+            Filter {
+                at,
+                read_at,
+                ..Filter::default()
+            },
+        );
     }
 
     /// What functions nested in public members do to the module's top-level variables,
@@ -1632,7 +1728,7 @@ impl InferCtx {
     }
 
     /// Require `Orderable` of the keys of each ordered loop whose source's positions are a
-    /// keyed collection's, `σ` of `Σ (σ : SubtypesOf(K))`, whose order is `K`'s
+    /// keyed collection's, `σ` of `Σ (σ : LosslessSubtypesOf(K))`, whose order is `K`'s
     /// (`docs/chl-spec.md`, "Ordered loops"). Emission requires it of `σ` itself, which no
     /// instance answers or refuses; the source's type is resolved only now.
     pub(super) fn order_keyed_loops(&mut self) -> Vec<LocatedInferError> {
@@ -1655,7 +1751,7 @@ impl InferCtx {
                 None => None,
             };
             let detail = match kind {
-                Some(TypeKind::SubtypesOf(key)) => {
+                Some(TypeKind::LosslessSubtypesOf(key)) => {
                     if self
                         .require_trait(
                             self.std_trait(StdTrait::Orderable),
@@ -1880,7 +1976,26 @@ impl InferCtx {
     /// `item` as a capability recorded at the current node, bound where the variable it names
     /// binds.
     fn capability(&mut self, item: Capability) -> LocatedCapability {
+        // A reference's own key names the reference path it copies
+        // ([`Self::reference_access_key`]), so a read of a place does not widen it.
+        let root_key = match item.footprint().map(|region| &region.root) {
+            Some(crate::ccl::place::FootprintRoot::Cell { key: Some(key), .. }) => {
+                Some(key.clone())
+            }
+            _ => None,
+        };
         let item = item.map_keys(&|name| self.readable_access_key(name));
+        let item = if let Some(region) = item.footprint()
+            && let Some(key) = &root_key
+        {
+            let mut region = region.clone();
+            if let crate::ccl::place::FootprintRoot::Cell { key: slot, .. } = &mut region.root {
+                *slot = key.mapped(&mut |name| Some(self.reference_access_key(name)));
+            }
+            item.with_region(region)
+        } else {
+            item
+        };
         LocatedCapability {
             at: Some(self.current_node_id),
             ..self.stated_capability(item)
@@ -1890,7 +2005,7 @@ impl InferCtx {
     /// [`Self::access_key`], or `None` where the key names the value a read of a mutable
     /// variable or a cell gave: it is no immutable value outside the statement that reads it, so
     /// the access ranges over every entry.
-    fn readable_access_key(&self, name: &Name) -> Option<crate::ccl::place::EvaluatedKey> {
+    fn readable_access_key(&self, name: &Name) -> Option<crate::ccl::place::FootprintKey> {
         let reads_a_place = (name.is_anf_temp() || name.is_mut_read())
             && matches!(
                 self.scope_exits.get(name).and_then(|exits| exits.last()),
@@ -1901,16 +2016,16 @@ impl InferCtx {
 
     /// A transparent binder of an atom denotes that atom wherever its key is read.
     /// In particular a compound write names its index before its read and replacement.
-    fn access_key(&self, name: &Name) -> crate::ccl::place::EvaluatedKey {
-        use crate::ccl::place::EvaluatedKey;
-        let mut key = EvaluatedKey::Value(name.clone());
-        while let EvaluatedKey::Value(name) = &key {
+    fn access_key(&self, name: &Name) -> crate::ccl::place::FootprintKey {
+        use crate::ccl::place::FootprintKey;
+        let mut key = FootprintKey::value(name.clone());
+        while let FootprintKey::Evaluated(crate::ccl::place::EvaluatedKey::Value(name)) = &key {
             let Some(ScopeExit::Discharge(definition)) =
                 self.scope_exits.get(name).and_then(|exits| exits.last())
             else {
                 break;
             };
-            let Some(restated) = EvaluatedKey::of(definition) else {
+            let Some(restated) = FootprintKey::of(definition) else {
                 break;
             };
             if restated == key {
@@ -1919,6 +2034,17 @@ impl InferCtx {
             key = restated;
         }
         key
+    }
+
+    fn reference_access_key(&self, name: &Name) -> crate::ccl::place::FootprintKey {
+        if let Some(path) = self
+            .scopes
+            .lookup(name)
+            .and_then(|binding| binding.access_path.as_ref())
+        {
+            return path.clone();
+        }
+        self.access_key(name)
     }
 
     /// `item`, a read or a write of a variable, as the capability of its family: `ReadCell(x)`
@@ -1978,7 +2104,11 @@ impl InferCtx {
             }
             other => other,
         };
-        LocatedCapability { item, at: None }
+        LocatedCapability {
+            item,
+            at: None,
+            entered: None,
+        }
     }
 
     /// The capability variable each parameter `set` names opened to.
@@ -2125,28 +2255,16 @@ impl InferCtx {
         if self.settle(link) {
             return;
         }
-        {
-            for instance in link.obligation.candidates() {
-                if let Some((_, own)) = instance
-                    .effect_assocs
-                    .iter()
-                    .find(|(id, _)| *id == link.assoc)
-                {
-                    let effect = self.instance_effect(own);
-                    link.target
-                        .flows_from(&mut self.solver, &effect, Filter::default());
-                }
+        for instance in link.obligation.candidates() {
+            if let Some(effect) = self.link_instance_effect(link, &instance) {
+                link.target
+                    .flows_from(&mut self.solver, &effect, Filter::default());
             }
-            for assumption in link.obligation.assumptions() {
-                if let Some((_, member)) = assumption
-                    .effect_assoc
-                    .iter()
-                    .find(|(id, _)| *id == link.assoc)
-                    && let Some(var) = self.opened_clause_params.get(&member.param.id)
-                {
-                    link.target
-                        .flows_from(&mut self.solver, var, Filter::default());
-                }
+        }
+        for requirement in link.obligation.assumptions() {
+            if let Some(effect) = self.link_requirement_effect(link, &requirement) {
+                link.target
+                    .flows_from(&mut self.solver, &effect, Filter::default());
             }
         }
     }
@@ -2176,12 +2294,7 @@ impl InferCtx {
     /// effect type, or the one a requirement in scope gives it. Whether it is settled.
     fn settle(&mut self, link: &EffectLink) -> bool {
         if let Some(instance) = link.obligation.selected_instance() {
-            if let Some((_, own)) = instance
-                .effect_assocs
-                .iter()
-                .find(|(id, _)| *id == link.assoc)
-            {
-                let effect = self.instance_effect(own);
+            if let Some(effect) = self.link_instance_effect(link, &instance) {
                 link.target
                     .flows_from(&mut self.solver, &effect, Filter::default());
             }
@@ -2190,18 +2303,41 @@ impl InferCtx {
         if let [assumption] = link.obligation.assumptions().as_slice()
             && link.obligation.candidates().is_empty()
         {
-            if let Some((_, member)) = assumption
-                .effect_assoc
-                .iter()
-                .find(|(id, _)| *id == link.assoc)
-                && let Some(var) = self.opened_clause_params.get(&member.param.id)
-            {
+            if let Some(effect) = self.link_requirement_effect(link, assumption) {
                 link.target
-                    .flows_from(&mut self.solver, var, Filter::default());
+                    .flows_from(&mut self.solver, &effect, Filter::default());
             }
             return true;
         }
         false
+    }
+
+    /// The variable `instance`'s associated effect type for `link`'s member collects on, where
+    /// the instance defines that member.
+    fn link_instance_effect(
+        &mut self,
+        link: &EffectLink,
+        instance: &TraitInstance,
+    ) -> Option<Rc<CapabilityVar>> {
+        let (_, own) = instance
+            .effect_assocs
+            .iter()
+            .find(|(id, _)| *id == link.assoc)?;
+        Some(self.instance_effect(own))
+    }
+
+    /// The opened parameter `requirement` gives `link`'s member, where the requirement is in
+    /// scope.
+    fn link_requirement_effect(
+        &self,
+        link: &EffectLink,
+        requirement: &TraitRequirement,
+    ) -> Option<Rc<CapabilityVar>> {
+        let (_, member) = requirement
+            .effect_assoc
+            .iter()
+            .find(|(id, _)| *id == link.assoc)?;
+        self.opened_clause_params.get(&member.param.id).cloned()
     }
 
     /// Record on `var` the items `written` lists, and bound it by them where a clause is
@@ -2306,22 +2442,142 @@ impl InferCtx {
         Ok(())
     }
 
+    /// The type of an immutable value naming an entry in a written clause.
+    fn written_key_type(
+        &mut self,
+        key: &crate::ccl::place::EvaluatedKey,
+        lexical_name: &impl Fn(&Name) -> Result<Name, InferError>,
+    ) -> Result<Type, LocatedInferError> {
+        use crate::ccl::place::EvaluatedKey;
+        match key {
+            EvaluatedKey::Literal(lit) => {
+                let _g = crate::ccl::provenance::enter(
+                    self.current_node_id,
+                    "infer.clause_key",
+                    crate::ccl::provenance::Nature::Machinery,
+                );
+                Ok(self.lit_singleton(lit))
+            }
+            EvaluatedKey::Value(name) => {
+                let name = lexical_name(name).map_err(|e| self.raise(e))?;
+                let ty = self.instantiate_binding(&name)?;
+                if self.places.contains_key(&name) || ty.is_place() {
+                    return Err(self.raise(InferError::Unsupported(format!(
+                        "a written capability key must name an immutable value, got `{name}`"
+                    ))));
+                }
+                Ok(ty)
+            }
+        }
+    }
+
+    /// The value selected by a written reference path in the signature's scope.
+    fn written_reference_key_type(
+        &mut self,
+        key: &crate::ccl::place::FootprintKey,
+        lexical_name: &impl Fn(&Name) -> Result<Name, InferError>,
+    ) -> Result<Type, LocatedInferError> {
+        use crate::ccl::infer::emit::{
+            PathAccess, check_projected_container, projected_entry_type, projected_field_type,
+        };
+        use crate::ccl::place::{EvaluatedKey, FootprintKey, FootprintStep};
+        let at = self.current_node_id;
+        match key {
+            FootprintKey::Evaluated(k @ EvaluatedKey::Literal(_)) => {
+                self.written_key_type(k, lexical_name)
+            }
+            FootprintKey::Evaluated(EvaluatedKey::Value(name)) => {
+                let name = lexical_name(name).map_err(|e| self.raise(e))?;
+                let ty = self.instantiate_binding(&name)?;
+                Ok(self.read_value_type(&ty))
+            }
+            FootprintKey::Project(base, step) => {
+                let ty = self.written_reference_key_type(base, lexical_name)?;
+                check_projected_container(&ty, at)?;
+                match step.as_ref() {
+                    FootprintStep::Field(field) => projected_field_type(&ty, base, field, at),
+                    FootprintStep::Index(Some(key)) => {
+                        let key_ty = self.written_key_type(key, lexical_name)?;
+                        projected_entry_type(
+                            &ty,
+                            &key_ty,
+                            base,
+                            PathAccess::Capability,
+                            false,
+                            at,
+                            self,
+                        )
+                    }
+                    FootprintStep::Index(None) => Err(self.raise(InferError::Unsupported(
+                        "a written cell capability key must identify an exact entry".into(),
+                    ))),
+                }
+            }
+            FootprintKey::Deref(value, _) => {
+                let ty = self.written_reference_key_type(value, lexical_name)?;
+                let (content, _, _) = self.written_reference_parts(&ty, value, lexical_name)?;
+                Ok(content)
+            }
+        }
+    }
+
+    /// The content, realm and addresses of `ty`, the type of `value`, a reference a written
+    /// clause dereferences.
+    fn written_reference_parts(
+        &mut self,
+        ty: &Type,
+        value: &crate::ccl::place::FootprintKey,
+        lexical_name: &impl Fn(&Name) -> Result<Name, InferError>,
+    ) -> Result<(Type, Type, Type), LocatedInferError> {
+        let resolved = super::emit::gathered_reference(&mut self.solver, ty).or_else(|| {
+            if matches!(ty.peel_refinements(), Type::Infer(_)) {
+                super::solve::resolve_var_type(&mut self.solver, ty).ok()
+            } else {
+                None
+            }
+        });
+        let ty = resolved.as_ref().unwrap_or(ty);
+        if let Some((value, realm, addresses)) = ty.reference_parts() {
+            return Ok((value.clone(), realm.clone(), addresses.clone()));
+        }
+        let shown = value
+            .mapped(&mut |name| {
+                lexical_name(name)
+                    .ok()
+                    .map(crate::ccl::place::FootprintKey::value)
+            })
+            .unwrap_or_else(|| value.clone());
+        // The clause is checked before the body, so a parameter with no annotation has no type
+        // yet.
+        let error = if matches!(ty.peel_refinements(), Type::Infer(_)) {
+            format!(
+                "`{shown}` needs a `Ref` annotation: a clause names the cell a reference names \
+                 only through a reference type its signature writes"
+            )
+        } else {
+            format!(
+                "a reference capability requires a Ref value, and `{shown}` is `{}`",
+                crate::ccl::chl_print::chl_type(ty)
+            )
+        };
+        Err(self.raise(InferError::Unsupported(error)))
+    }
+
     /// Normalize the operands of built-in requirements before recording and bounding a clause.
     fn normalize_written(
         &mut self,
         written: &crate::ccl::capabilities::Written,
     ) -> crate::ccl::capabilities::Written {
-        let restated = Capabilities::written(written.clone())
-            .restate_keys(&|name| Some(self.access_key(name)))
-            .map_regions(&|region, _| {
-                vec![
-                    region
-                        .binding()
-                        .and_then(|name| self.root_cell(name))
-                        .and_then(|cell| cell.site.as_ref())
-                        .map_or_else(|| region.clone(), |site| region.at_cell_site(site)),
-                ]
-            });
+        let mut written = written.clone();
+        written.set = written.set.map_types(&mut |ty| {
+            if matches!(ty, Type::SharedHole(_)) {
+                self.normalize_annotation(ty)
+            } else {
+                ty.clone()
+            }
+        });
+        let restated =
+            Capabilities::written(written).restate_keys(&|name| Some(self.access_key(name)));
         let Repr::Written(written) = restated.repr() else {
             unreachable!("key restatement preserves written clauses")
         };
@@ -2409,19 +2665,40 @@ impl InferCtx {
         discharge: &Subst,
     ) -> Capabilities {
         let params = binder.parameter_refs();
+        let mut reference_arguments = BTreeMap::new();
         let keys: BTreeMap<_, _> = params
             .iter()
             .filter_map(|(name, slot)| {
                 let n = name.as_ref()?;
                 let key = discharge.footprint_key(n).map(|key| match key {
-                    crate::ccl::place::EvaluatedKey::Value(n) => self.access_key(&n),
+                    crate::ccl::place::FootprintKey::Evaluated(
+                        crate::ccl::place::EvaluatedKey::Value(n),
+                    ) => {
+                        let ty = self
+                            .scopes
+                            .lookup(&n)
+                            .map(|binding| self.read_value_type(&binding.scheme.body));
+                        if let Some(ty) = ty
+                            && super::emit::gathered_reference(&mut self.solver, &ty).is_some()
+                        {
+                            reference_arguments.insert(slot.clone(), ty);
+                            self.reference_access_key(&n)
+                        } else {
+                            self.access_key(&n)
+                        }
+                    }
                     key => key,
                 });
-                Some((crate::ccl::place::EvaluatedKey::Value(slot.clone()), key))
+                Some((crate::ccl::place::FootprintKey::value(slot.clone()), key))
             })
             .collect();
         let telescope = with_parameter_references(&self.telescope, &params);
         let call = CapabilityVar::fresh(&mut self.solver, self.level, &telescope);
+        // The callee reads what it reads at its start before it writes anything.
+        let read_at = self.read_point();
+        if let Some(reads) = self.read_points() {
+            reads.call(Rc::clone(&call));
+        }
         let at = Some(self.current_node_id);
         let node = self.node_own_capability_var();
         node.flows_from(
@@ -2430,6 +2707,8 @@ impl InferCtx {
             Filter {
                 at,
                 keys: (!keys.is_empty()).then(|| Rc::new(KeyTransport::Parameters(keys))),
+                reference_arguments,
+                read_at,
                 ..Filter::default()
             },
         );
@@ -2535,6 +2814,16 @@ impl InferCtx {
         let exit = if binding.transparency == BindingTransparency::Opaque {
             self.opaque_binders.insert(name.clone(), bound_ty.clone());
             ScopeExit::Keep
+        } else if name.is_anf_temp() && (definition.is_none() || let_scheme == LetScheme::Poisoned)
+        {
+            // A dependent use during recovery can still carry the binder into its type.
+            // Transport that type across the binding with the same stand-in as the definition.
+            let _recording = crate::ccl::provenance::enter(
+                self.current_node(),
+                "infer.recovered_definition",
+                crate::ccl::provenance::Nature::Machinery,
+            );
+            ScopeExit::Discharge(Rc::new(Expr::error().with_ty(bound_ty.clone())))
         } else {
             match definition {
                 Some(definition)
@@ -2600,8 +2889,25 @@ impl InferCtx {
                 ),
             )
         };
+        // A read through a reference names the point it reads at, which decides the cell it
+        // selects (`crate::ccl::read_points`).
+        let access_path = if crate::ccl::mut_read::selections::copies(binding) {
+            definition
+                .and_then(crate::ccl::place::FootprintKey::typed_path)
+                .map(|key| match key.reads_through_reference() {
+                    true => match self.read_point() {
+                        Some(at) => key.read_at(at),
+                        None => key,
+                    },
+                    false => key,
+                })
+                .and_then(|key| key.mapped(&mut |name| Some(self.reference_access_key(name))))
+        } else {
+            None
+        };
         let entry = Binding {
             scheme,
+            access_path,
             generalized: generalize,
             defined_at: self.current_node(),
             poisoned: let_scheme == LetScheme::Poisoned,
@@ -3409,6 +3715,7 @@ impl InferCtx {
             name,
             Binding {
                 scheme: PolyScheme::poly(self.level, ty.clone()),
+                access_path: None,
                 generalized: false,
                 defined_at: self.current_node(),
                 poisoned: false,
@@ -3957,66 +4264,32 @@ impl TelescopeWalk for InferCtx {
 }
 
 impl InferCtx {
-    /// A written clause's path against the type of the cell it starts at, as a projected write
-    /// is checked: each field exists, each key has the collection's key type and names an
-    /// immutable value, and the last entry may be missing.
+    /// A written clause's path against the type `content` of the cell it starts at, as a
+    /// projected write is checked: each field exists, each key has the collection's key type
+    /// and names an immutable value, and the last entry may be missing.
     fn check_clause_path(
         &mut self,
-        name: &Name,
+        name: &str,
         region: &crate::ccl::place::Footprint,
-        references: &[(Option<&Name>, Name)],
+        content: Type,
+        lexical_name: &impl Fn(&Name) -> Result<Name, InferError>,
     ) -> Result<(), LocatedInferError> {
         use crate::ccl::infer::emit::{
             PathAccess, check_projected_container, projected_entry_type, projected_field_type,
         };
-        use crate::ccl::place::{EvaluatedKey, FootprintStep};
-        let ty = self.instantiate_binding(name)?;
-        let mut content = ty
-            .as_place()
-            .expect("a checked clause has a place root")
-            .value
-            .clone();
+        use crate::ccl::place::FootprintStep;
+        let mut content = content;
         let at = self.current_node_id;
         for (i, step) in region.path.iter().enumerate() {
             check_projected_container(&content, at)?;
             content = match step {
-                FootprintStep::Field(key) => projected_field_type(&content, name, key, at)?,
+                FootprintStep::Field(key) => projected_field_type(&content, &name, key, at)?,
                 FootprintStep::Index(Some(key)) => {
-                    let ty = match key {
-                        EvaluatedKey::Literal(lit) => {
-                            let _g = crate::ccl::provenance::enter(
-                                at,
-                                "infer.clause_key",
-                                crate::ccl::provenance::Nature::Machinery,
-                            );
-                            self.lit_singleton(lit)
-                        }
-                        EvaluatedKey::Value(key) => {
-                            let key = if key.pi_bound_index() == Some(0) {
-                                references
-                                    .iter()
-                                    .find_map(|(n, reference)| {
-                                        (reference == key).then_some(*n).flatten()
-                                    })
-                                    .ok_or_else(|| {
-                                        self.raise(InferError::Unsupported(
-                                            "a written capability key names no parameter".into(),
-                                        ))
-                                    })?
-                            } else {
-                                key
-                            };
-                            let ty = self.instantiate_binding(key)?;
-                            if self.places.contains_key(key) || ty.is_place() {
-                                return Err(self.raise(InferError::Unsupported(format!("a written capability key must name an immutable value, got `{key}`"))));
-                            }
-                            ty
-                        }
-                    };
+                    let ty = self.written_key_type(key, lexical_name)?;
                     projected_entry_type(
                         &content,
                         &ty,
-                        name,
+                        &name,
                         PathAccess::Capability,
                         i + 1 == region.path.len(),
                         at,
@@ -4440,6 +4713,18 @@ impl Typing for InferCtx {
         crate::ccl::infer::emit::emit_annotation_predicates(ty, self)
     }
 
+    fn materialize_literal_image(&mut self, predicate: &mut Expr) {
+        let scope = SolverScope {
+            scopes: &self.scopes,
+            opaque_binders: &self.opaque_binders,
+            scope_exits: &self.scope_exits,
+            facts: &self.facts,
+        };
+        super::solver::smt::materialize_literal_image(&mut self.solver, predicate, || {
+            scope.literal_bindings()
+        });
+    }
+
     fn in_written_type<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
         self.written_type_predicates += 1;
         self.predicate_root_next = true;
@@ -4519,6 +4804,16 @@ impl Typing for InferCtx {
                 }
                 self.normalize_annotation(&b)
             });
+            use crate::ccl::ty::{TypeKind, TypeParamKind};
+            let kind = match &p.kind {
+                TypeParamKind::Type(TypeKind::SubtypesOf(_)) => {
+                    TypeKind::SubtypesOf(Box::new(bound.as_ref().unwrap().clone())).into()
+                }
+                TypeParamKind::Type(TypeKind::LosslessSubtypesOf(_)) => {
+                    TypeKind::LosslessSubtypesOf(Box::new(bound.as_ref().unwrap().clone())).into()
+                }
+                kind => kind.map_children(|ty| self.normalize_annotation(ty)),
+            };
             let opened = crate::ccl::ty::TypeParam::opened_family(
                 p.param.spelling.clone(),
                 self.level,
@@ -4526,7 +4821,8 @@ impl Typing for InferCtx {
                 p.bound_at,
                 p.param.arity,
             )
-            .with_clause_except(p.param.clause_except.clone());
+            .with_clause_except(p.param.clause_except.clone())
+            .with_type_kind(kind.type_kind().cloned());
             // A parameter standing for a clause opens to a capability variable holding a capability
             // that names it rigidly, as an opened type parameter stands for itself: the body
             // is checked against what any use passes. Instantiation drops the capability, so a
@@ -4546,6 +4842,7 @@ impl Typing for InferCtx {
                             of_causes,
                         )),
                         at: None,
+                        entered: None,
                     },
                 );
                 // `E <: Effect except RunTransaction`: what each use passes for the
@@ -4576,13 +4873,10 @@ impl Typing for InferCtx {
             }
             self.opened_params
                 .push((p.param.id, Type::Param(Rc::clone(&opened))));
-            params.push(match &p.kind {
-                crate::ccl::ty::TypeKind::Family { .. } => crate::ccl::ty::PolyParam {
-                    param: opened,
-                    kind: p.kind.map_children(|t| self.normalize_annotation(t)),
-                    bound_at: p.bound_at,
-                },
-                _ => crate::ccl::ty::PolyParam::with_bound(opened, bound, p.bound_at),
+            params.push(crate::ccl::ty::PolyParam {
+                param: opened,
+                kind,
+                bound_at: p.bound_at,
             });
         }
         if let Some(e) = failed {
@@ -4744,27 +5038,41 @@ impl Typing for InferCtx {
         &mut self,
         recorded: &Type,
         binder: &crate::ccl::FunBinder,
-        f: impl FnOnce(&mut Self) -> Result<R, LocatedInferError>,
+        f: impl FnOnce(&mut Self, &mut Capabilities) -> Result<R, LocatedInferError>,
     ) -> Result<(R, Capabilities), LocatedInferError> {
         let params = binder.parameter_refs();
         let keys: BTreeMap<_, _> = params
             .iter()
             .filter_map(|(name, slot)| {
                 Some((
-                    crate::ccl::place::EvaluatedKey::Value((*name)?.clone()),
-                    Some(crate::ccl::place::EvaluatedKey::Value(slot.clone())),
+                    crate::ccl::place::FootprintKey::value((*name)?.clone()),
+                    Some(crate::ccl::place::FootprintKey::value(slot.clone())),
                 ))
             })
             .collect();
         let telescope = with_parameter_references(&self.telescope, &params);
         let var = CapabilityVar::fresh(&mut self.solver, self.level, &telescope);
+        let mut capabilities = match recorded {
+            Type::Fun { capabilities, .. } => capabilities.clone(),
+            _ => Capabilities::none(),
+        };
+        self.capability_frames.push(CapabilityFrame {
+            outer: self.telescope.clone(),
+            declares: Declared::default(),
+            read_points: Some(crate::ccl::read_points::ReadPoints::new(
+                self.current_node_id,
+            )),
+        });
+        let r = f(self, &mut capabilities);
+        let frame = self.capability_frames.pop().expect("this body's frame");
+        self.last_body_declares = frame.declares;
+        let reads = frame.read_points.map(Rc::new);
+        let r = r?;
         // A `def`'s clauses, which lowering stamps on the lambda whose body is the `def`'s:
         // what they list is the function's whatever its body does, and a clause under `only`
         // bounds what the body may add (`docs/chl-spec.md`, "Writing requirements and
         // effects").
-        if let Type::Fun { capabilities, .. } = recorded
-            && let Repr::Written(written) = capabilities.repr()
-        {
+        if let Repr::Written(written) = capabilities.repr() {
             let written = self.normalize_written(written);
             // A parameter the clause names is what the body passes on, so it flows in; at an
             // instance's function it is the instance's associated effect type, which the body
@@ -4816,14 +5124,6 @@ impl Typing for InferCtx {
             };
             self.bound_written(&var, &written, blame);
         }
-        self.capability_frames.push(CapabilityFrame {
-            outer: self.telescope.clone(),
-            declares: Declared::default(),
-        });
-        let r = f(self);
-        let frame = self.capability_frames.pop().expect("this body's frame");
-        self.last_body_declares = frame.declares;
-        let r = r?;
         // The function type retains the parameter coordinates of its keys. Its
         // capabilities include those of the body and of the parameter predicates.
         let frame = self
@@ -4838,6 +5138,7 @@ impl Typing for InferCtx {
                 &reached,
                 Filter {
                     keys: keys.clone(),
+                    read_points: reads.clone(),
                     ..Filter::default()
                 },
             );
@@ -4950,7 +5251,7 @@ impl Typing for InferCtx {
 
     fn check_written(
         &mut self,
-        capabilities: &Capabilities,
+        capabilities: &mut Capabilities,
         signature: &crate::ccl::FunBinder,
     ) -> Result<(), LocatedInferError> {
         let Repr::Written(written) = capabilities.repr() else {
@@ -4958,7 +5259,23 @@ impl Typing for InferCtx {
         };
         let mut items: Vec<Capability> = written.items().collect();
         items.reverse();
+        use crate::ccl::place::FootprintRoot;
         let references = signature.parameter_refs();
+        let lexical_name = |name: &Name| -> Result<Name, InferError> {
+            if name.pi_bound_index() == Some(0) {
+                references
+                    .iter()
+                    .find_map(|(n, reference)| (reference == name).then_some(*n).flatten().cloned())
+                    .ok_or_else(|| {
+                        InferError::Unsupported(
+                            "a written capability key names no parameter".into(),
+                        )
+                    })
+            } else {
+                Ok(name.clone())
+            }
+        };
+        let mut resolved = Vec::new();
         while let Some(item) = items.pop() {
             match &item {
                 Capability::Every(top) => items.extend(top.except.iter().rev().cloned()),
@@ -4981,35 +5298,84 @@ impl Typing for InferCtx {
                     ty: crate::ccl::chl_print::chl_type(&raised.ty),
                 }));
             }
-            let Some(name) = item.variable() else {
-                continue;
-            };
-            let binder = self.places.get(name);
-            let fits = match &item {
-                Capability::Causes(Effect::Append(_)) => binder.is_some_and(|b| b.feed && !b.sink),
-                Capability::Causes(Effect::WriteCell(_)) => {
-                    binder.is_some_and(|b| b.transaction_domain.is_some())
-                }
-                Capability::Requires(r) if *r.trait_() == Trait::read_cell() => {
-                    binder.is_some_and(|b| b.transaction_domain.is_some())
-                }
-                Capability::Causes(_) | Capability::Requires(_) => {
-                    binder.is_some_and(|b| !b.feed && b.transaction_domain.is_none())
-                }
-                Capability::Param(_) | Capability::Every(_) => {
-                    unreachable!("a parameter, `Effect` and `Context` name no variable")
-                }
-            };
-            if !fits {
-                return Err(self.raise(InferError::ClauseNamesNoVariable {
-                    item: item.to_string(),
-                    at: written.at,
-                }));
-            }
-            if let Some(region) = item.footprint()
-                && !region.path.is_empty()
+            let region = item.footprint();
+            let (name, content) = if let Some(region) = region
+                && let FootprintRoot::Cell {
+                    binding: None, key, ..
+                } = &region.root
             {
-                self.check_clause_path(name, region, &references)
+                let Some(key) = key else {
+                    return Err(self.raise(InferError::Unsupported(
+                        "a written reference capability must name a reference value".into(),
+                    )));
+                };
+                let ty = self.written_reference_key_type(key, &lexical_name)?;
+                let (value, _, addresses) =
+                    self.written_reference_parts(&ty, key, &lexical_name)?;
+                let addresses = if written.of_def {
+                    addresses
+                } else {
+                    // A written annotation still carries its source types until normalization.
+                    self.shared_holes
+                        .borrow()
+                        .iter()
+                        .find_map(|(id, ty)| (ty == &addresses).then_some(Type::SharedHole(*id)))
+                        .unwrap_or(addresses)
+                };
+                let mut typed = region.clone();
+                typed.root = FootprintRoot::Cell {
+                    binding: None,
+                    addresses: Box::new(addresses),
+                    key: Some(key.clone()),
+                };
+                resolved.push((region.clone(), typed));
+                (key.to_string(), value)
+            } else {
+                let Some(name) = item.variable() else {
+                    continue;
+                };
+                let binder = self.places.get(name);
+                let fits = match &item {
+                    Capability::Causes(Effect::Append(_)) => {
+                        binder.is_some_and(|b| b.feed && !b.sink)
+                    }
+                    Capability::Causes(Effect::WriteCell(_)) => {
+                        binder.is_some_and(|b| b.transaction_domain.is_some())
+                    }
+                    Capability::Requires(r) if *r.trait_() == Trait::read_cell() => {
+                        binder.is_some_and(|b| b.transaction_domain.is_some())
+                    }
+                    Capability::Causes(_) | Capability::Requires(_) => {
+                        binder.is_some_and(|b| !b.feed && b.transaction_domain.is_none())
+                    }
+                    Capability::Param(_) | Capability::Every(_) => {
+                        unreachable!("a parameter, `Effect` and `Context` name no variable")
+                    }
+                };
+                if !fits {
+                    return Err(self.raise(InferError::ClauseNamesNoVariable {
+                        item: item.to_string(),
+                        at: written.at,
+                    }));
+                }
+                if let Some(region) = region
+                    && let Some(site) = self.root_cell(name).and_then(|cell| cell.site.as_ref())
+                {
+                    resolved.push((region.clone(), region.at_cell_site(site)));
+                }
+                if !region.is_some_and(|p| !p.path.is_empty()) {
+                    continue;
+                }
+                let ty = self.instantiate_binding(name)?;
+                let content = ty
+                    .as_place()
+                    .expect("a checked clause has a place root")
+                    .value
+                    .clone();
+                (name.to_string(), content)
+            };
+            if let Some(region) = region {
+                self.check_clause_path(&name, region, content, &lexical_name)
                     .map_err(|mut located| {
                         located.error = InferError::WrittenClause {
                             error: Box::new(located.error),
@@ -5018,6 +5384,18 @@ impl Typing for InferCtx {
                         located
                     })?;
             }
+        }
+        if !resolved.is_empty() {
+            *capabilities = capabilities.map_regions(&|region, _| {
+                vec![
+                    resolved
+                        .iter()
+                        .find(|(from, _)| from == region)
+                        .map(|(_, to)| to)
+                        .unwrap_or(region)
+                        .clone(),
+                ]
+            });
         }
         Ok(())
     }
@@ -5061,7 +5439,7 @@ impl Typing for InferCtx {
         };
         // A written type's predicate reading a root cell makes the type one per
         // version, which needs a transaction to supply it and grants no access to the variable
-        // (`src/ccl/design/mutability-model.md`, "Types that require a transaction").
+        // (`src/ccl/design/mutability.md`, "Types that require a transaction").
         let version_only = place.transaction_domain.is_some() && self.written_type_predicates > 0;
         self.record_cell_access(name);
         if version_only {
@@ -5081,10 +5459,56 @@ impl Typing for InferCtx {
 
     fn record_reference_read(&mut self, region: crate::ccl::place::Footprint, realm: &Type) {
         self.record_capability(Capability::Requires(Requirement::transaction_in(realm)));
+        // The reference's key is the path it was read from, which only its binder's scope
+        // knows; the selection may be demanded after that scope ends, as when the read is the
+        // body's result.
+        let mut region = region;
+        if let crate::ccl::place::FootprintRoot::Cell { key: Some(key), .. } = &mut region.root
+            && let Some(path) = key.mapped(&mut |name| Some(self.reference_access_key(name)))
+        {
+            *key = path;
+        }
         if self.written_type_predicates == 0 {
             let var = self.node_own_capability_var();
             self.selection = Some(super::selection::Selection::of_reference(var, region));
         }
+    }
+
+    fn record_cell_write(&mut self, region: crate::ccl::place::Footprint, value: Option<&Expr>) {
+        if self.read_points().is_none() {
+            return;
+        }
+        // A mutable variable's own write changes no cell a reference names.
+        let item = self.of_family(Capability::Causes(Effect::Write(region)));
+        if !matches!(item, Capability::Causes(Effect::WriteCell(_))) {
+            return;
+        }
+        let Some(region) = self.capability(item).item.footprint().cloned() else {
+            return;
+        };
+        let value = value
+            .and_then(crate::ccl::place::FootprintKey::of)
+            .and_then(|key| key.mapped(&mut |name| Some(self.reference_access_key(name))));
+        if let Some(reads) = self.read_points() {
+            reads.write(region, value);
+        }
+    }
+
+    fn branching(&mut self) -> u32 {
+        self.read_points()
+            .map_or(0, crate::ccl::read_points::ReadPoints::case)
+    }
+
+    fn in_arm<R>(&mut self, case: u32, arm: usize, f: impl FnOnce(&mut Self) -> R) -> R {
+        let arm = u32::try_from(arm).expect("a case's arms fit a u32");
+        if let Some(reads) = self.read_points() {
+            reads.enter_arm(case, arm);
+        }
+        let r = f(self);
+        if let Some(reads) = self.read_points() {
+            reads.leave();
+        }
+        r
     }
 
     fn take_selection_from(&mut self, operand: NodeId) {
@@ -5093,6 +5517,14 @@ impl Typing for InferCtx {
 
     fn taken_selection(&mut self) -> Option<super::selection::Selection> {
         Selecting::selection_taken(self)
+    }
+
+    fn payload_selection(
+        &mut self,
+        scrutinee: Option<super::selection::Selection>,
+        branches: &[crate::ccl::Branch],
+    ) -> Option<super::selection::Selection> {
+        Selecting::match_payload(self, scrutinee, branches)
     }
 
     fn with_read_copy<R>(
@@ -5169,7 +5601,13 @@ impl Typing for InferCtx {
             transaction: false,
             catches: None,
         });
+        if let Some(reads) = self.read_points() {
+            reads.enter_loop();
+        }
         let r = f(self);
+        if let Some(reads) = self.read_points() {
+            reads.leave();
+        }
         self.leave_node_capabilities();
         let ordered = iterations_interact(&mut self.solver, &var, declared);
         self.effect_loops.push(EffectLoop {
@@ -5374,7 +5812,13 @@ impl Typing for InferCtx {
             transaction: true,
             catches: None,
         });
+        if let Some(reads) = self.read_points() {
+            reads.enter_transaction();
+        }
         let r = f(self);
+        if let Some(reads) = self.read_points() {
+            reads.leave();
+        }
         let var = self
             .node_capabilities
             .last()
@@ -5449,29 +5893,9 @@ impl Typing for InferCtx {
     }
 
     fn note_scheme(&mut self, name: &Name, ty: &Type) {
-        if !self.reported.contains(name) {
-            return;
-        }
-        // A polymorphic annotation's parameters and requirements are the
-        // scheme's own, over the body the binding settled.
-        let written = match ty {
-            Type::Poly(annotated) => {
-                poly_for_display(&mut self.solver, &annotated.body, self.level).map(
-                    |mut written| {
-                        let mut params = annotated.params.clone();
-                        params.append(&mut written.poly.params);
-                        written.poly.params = params;
-                        let mut requires = annotated.requires.clone();
-                        requires.append(&mut written.poly.requires);
-                        written.poly.requires = requires;
-                        written
-                    },
-                )
-            }
-            ty => poly_for_display(&mut self.solver, ty, self.level),
-        };
-        if let Some(written) = written {
-            self.schemes_noted.push((name.clone(), written));
+        if self.reported.contains(name) {
+            self.schemes_noted
+                .push((name.clone(), ty.clone(), self.level));
         }
     }
 
@@ -5680,6 +6104,22 @@ impl Typing for InferCtx {
         // and the codomain is minted where `binder` is in scope.
         let kind =
             crate::ccl::ty::FunKind::fresh_var(&mut self.solver, self.level, &self.telescope);
+        let d = self.fresh_part(&kind);
+        let c = self.scoped(binder, &d, |ctx| ctx.fresh_part(&kind));
+        let shape =
+            Type::pi_kinded_in(&mut self.solver, binder.clone(), d.clone(), c.clone(), kind);
+        self.require_sub(t, &shape, at)?;
+        Ok((d, c))
+    }
+
+    fn as_data_function_at(
+        &mut self,
+        t: &Type,
+        binder: &Name,
+        at: &dyn Fn() -> String,
+    ) -> Result<(Type, Type), LocatedInferError> {
+        let kind =
+            crate::ccl::ty::FunKind::fresh_data_at(&mut self.solver, self.level, &self.telescope);
         let d = self.fresh_part(&kind);
         let c = self.scoped(binder, &d, |ctx| ctx.fresh_part(&kind));
         let shape =
@@ -5906,6 +6346,29 @@ impl Typing for InferCtx {
         Ok(applied)
     }
 
+    fn lookup_operand_term(&mut self, operand: &Expr, ty: &Type) -> Expr {
+        // The ANF operands name terms inside the lookup, whereas its answer can
+        // flow into a collection element, whose join stands outside those
+        // binders. Transport the operand through their recorded transparent
+        // discharges, not through a read of any type bounds.
+        let mut term =
+            crate::ccl::ccl_utils::predicate_term(&mut self.solver, operand).with_ty(ty.clone());
+        for name in self.telescope.iter() {
+            if !name.is_anf_temp() || !crate::ccl::ccl_utils::is_free(name, &term) {
+                continue;
+            }
+            if let Some(ScopeExit::Discharge(discharged)) =
+                self.scope_exits.get(name).and_then(|e| e.last())
+            {
+                let subst = Subst::discharge(name.clone(), discharged.clone())
+                    .copying(crate::ccl::Ids::Kept);
+                let ty = subst.apply_type_in(&mut self.solver, &term.ty);
+                term = subst.apply_expr_in(&mut self.solver, &term).with_ty(ty);
+            }
+        }
+        term.duplicate()
+    }
+
     /// Emission computes the discharge; the operator's type is not stamped yet, so
     /// `stamped` says nothing here.
     fn keyed_value_at(
@@ -5917,7 +6380,19 @@ impl Typing for InferCtx {
     ) -> Type {
         match key_binder {
             Some(binder) => {
-                crate::ccl::subst::discharge_codomain_in(&mut self.solver, binder, key, codomain)
+                let passed = crate::ccl::ccl_utils::predicate_term(&mut self.solver, key);
+                let result = self.fresh();
+                let Type::Infer(v) = &result else {
+                    unreachable!("fresh() yields an inference variable");
+                };
+                let bound = Bound::with_subst(
+                    &mut self.solver,
+                    codomain.clone(),
+                    Subst::discharge(binder, passed),
+                );
+                enforce_bound_scope(&mut self.solver, v, "lower", &bound);
+                v.bounds_mut(&mut self.solver).lower_mut().push(bound);
+                result
             }
             None => codomain.clone(),
         }

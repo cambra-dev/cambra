@@ -287,6 +287,9 @@ why the refinement separator moved off `|`.
 one ([Reloading a nominal type](#reloading-a-nominal-type)). Its argument there is a path:
 `@RenamedFrom(Price)`, `@RenamedFrom(old_mod::Price)`, `@RenamedFrom(circ)`.
 
+**[Decided]** — `@Materialize` decorates a view `def` ([8.11 Views](#811-views)). **[Open]** — a
+decorator that declares an index by its source cell and field, and the declaration it decorates.
+
 ### 1.10 Semicolons
 
 `;` is a statement separator on a single line: `x = 1; y = 2` is two
@@ -986,9 +989,15 @@ two tuples or records must have the same shape, and every corresponding componen
 equality. A wider record is not compared only on its shared fields. A tuple orders
 lexicographically: by its first components, then, where they are equal, by its second, and so on,
 each component supporting the ordering comparators. A record does not order, since its fields have
-no order. Collection elements are not product fields, so these rules do not provide collection
-equality or order. A nominal type compares as its declaration states
+no order. A nominal type compares as its declaration states
 ([Equality and order](#equality-and-order)).
+
+Two data functions are equal when their domains have the same positions and their values at each
+position are equal. The positions' types and the corresponding value types must independently
+satisfy `Equatable`; comparison does not join them. A collection whose position type is not known,
+such as a value of type `Collection(Int)`, does not satisfy `Equatable`. Equality requires the
+domains and all corresponding values to be decided. A data function has no ordering comparators,
+and a compute function does not satisfy `Equatable`.
 
 `is` and `is not` are not operators. Membership `in` and `not in` are specified in
 [Membership expressions](#membership-expressions-decided).
@@ -1005,11 +1014,11 @@ _ in _ : forall (C, E) (e: E, c: C) => Bool requires r: Iterable(C), r::Elements
 
 - **`in` tests what iteration binds** ([4.6 `for` — iteration](#46-for--iteration)): the key of a
   `Set`, the value of an `Array`, `List` or `Collection`, and the entry `(k, v)` of a `Map` or
-  `FullMap`. Key membership in a map is `k in m.keys()`. `k in m` with `k: K` is a type error,
+  `FullMap`. Key membership in a map is `k in keys(m)`. `k in m` with `k: K` is a type error,
   since the items of `m` are `(K, V)`.
 - **The item type is `Equatable`.** A nominal item type has membership only through an
-  `Equatable` instance ([Equality and order](#equality-and-order)). A collection whose items are
-  collections has no membership test. A type with an `Iterable` instance has `in` with no further
+  `Equatable` instance ([Equality and order](#equality-and-order)). A collection-valued item
+  must itself satisfy `Equatable`. A type with an `Iterable` instance has `in` with no further
   instance.
 - **A wider `e` widens the collection.** `List`, `Set` and `Map` are covariant, so with
   `ks: List(Key)` and `Key` a refinement of `String`, `"x" in ks` is checked at `List(String)`.
@@ -1018,7 +1027,7 @@ _ in _ : forall (C, E) (e: E, c: C) => Bool requires r: Iterable(C), r::Elements
   answered once an equal item is present, and `false` requires the final collection. Over a live
   feed with no final domain, `false` may never be answered.
 - **A true key-membership guard refines the key.** Under a true `k in s`, `k` is refined to the
-  domain of `s`; under a true `k in m.keys()`, to the domain of `m`, so `m[k]!` checks there
+  domain of `s`; under a true `k in keys(m)`, to the domain of `m`, so `m[k]!` checks there
   ([Subscript and unwrap syntax [Decided]](#subscript-and-unwrap-syntax-decided)). Value
   membership in a `List` gives no index evidence.
 
@@ -1035,7 +1044,7 @@ the first form expects.
 | `i + 1 in ks` | `(i + 1) in ks` |
 | `x in a ++ b` | `x in (a ++ b)` |
 | `not k in s` | `not (k in s)`, which is `k not in s` |
-| `k in m.keys() and m[k]! > 0` | `(k in m.keys()) and (m[k]! > 0)` |
+| `k in keys(m) and m[k]! > 0` | `(k in keys(m)) and (m[k]! > 0)` |
 | `a if k in s else b` | `a if (k in s) else b` |
 | `\r -> r.key in allowed` | `\r -> (r.key in allowed)` |
 | `{String where _ in ks}` | the strings `ks` holds |
@@ -1319,16 +1328,21 @@ A missing product field is a type error. Product projection and collection looku
 `t[0]` is rejected, not interpreted as `t.0`. Projections compose, as in `r.p.1` and `t.0.b`.
 An identifier cannot begin with a digit, so named and positional field syntax do not collide.
 
+The `Indexable` trait supplies the structural `Values` collection used by a lookup.
+Every structural collection supplies itself. The key and the collection's positions must be
+comparable by `Equatable`, each at its own type; lookup does not join them at a common supertype.
+For a record key, the field sets must agree.
+
 Checked lookup `c[k]` returns `Option::some` with the value when the key is present and `Option::none`
 when absent. For a set, the value is unit. Presence can be established before the domain is final;
 absence requires the final domain. A live feed with no final domain may never answer an absent-key
-lookup.
+lookup. The checked result carries a refinement that relates `some` to membership in the
+collection's actual key domain. A proof that the key belongs to that domain also permits
+unwrapping the checked result after binding it to a name.
 
-The `!` operator can be used with lookup (as `c[k]!`) to return a non-option-wrapped value,
-requiring a proof that `k` is in the domain of `c`.  A `FullMap(K, V)` accepts a key of type `K`; a
-refined present-key domain instead requires membership in that refinement. Proven lookup does not
-define an absent-key runtime result. `!` can be used generally as a postfix operator to unwrap
-`Option` when it can be proven that it is an `Option::some`.
+`c[k]!` unwraps the `Option` returned by `c[k]`. This requires proof that `k` is in the domain of
+`c`. A `FullMap(K, V)` accepts a key of type `K`. A refined present-key domain requires membership
+in that refinement. Postfix `!` can unwrap any `Option` proven to be `Option::some`.
 
 #### Subscript and unwrap syntax [Decided]
 
@@ -1336,19 +1350,21 @@ define an absent-key runtime result. `!` can be used generally as a postfix oper
 postfix `!` takes an `Option` refined to exclude `none`:
 
 ```
-_[_] : (m: Map(K, V), k: K) => {Option(V) where _.is_none() == (k not in m.keys())}
-_!   : (o: {Option(T) where not _.is_none()}) => {T where _ == o.value()}
+_[_] : (m: Map(K, V), k: K) => {Option(V) where _.is_none() == (k not in keys(m))}
+_!   : (o: {Option(T) where not _.is_none()}) => {T where _ ≡ o.value()}
 ```
 
-`x!` calls the method `Option::value`.
+`x!` is the `match` over `x` with the arms `case Option::some(v): v` and
+`case Option::none: unreachable`, so `x` must be an `Option` that `none` did not build
+([4.10 `match` — tag dispatch](#410-match--tag-dispatch)).
 
 `Option` is a nominal type ([6.8 Nominal types and methods](#68-nominal-types-and-methods)),
 so presence is stated by a term predicate over it rather than by a subtype naming one constructor.
-`is_none` is a method of `Option` declared with it, and the predicate calls it because a nominal
-type has no `==`. A lookup into a `Set` has the same type at `Option(unit)`. A lookup into an
-`Array(n, T)` states presence as `i < n`, and a `FullMap` lookup's result is
-`{Option(V) where not _.is_none()}` for every key. **[Open]** — the predicate a `List(T)` lookup
-states presence by. An index drawn from iterating `xs` is present.
+`is_none` tests a constructor without comparing its payload. A lookup into a `Set` has the same
+type at `Option(unit)`. A lookup into an `Array(n, T)` states membership as `i < n`, and a `FullMap`
+lookup's result is `{Option(V) where not _.is_none()}` for every key. A lookup `xs[i]` into a
+`List(T)` states membership as `i in keys(xs)`, the list's own index domain, rather than all of
+`UInt`. An index drawn from iterating `xs` is present.
 
 #### Constructors state what they build
 
@@ -1360,15 +1376,15 @@ The constructors state which one built a value and what it took:
 
 ```
 Option::none    : {Option(T) where _.is_none()}
-Option::some(v) : {Option(T) where not _.is_none() and _.value() == v}
+Option::some(v) : {Option(T) where not _.is_none() and _.value() ≡ v}
 ```
 
-The payload's statement is an equality, so `Option(T)` requires `Equatable(T, T)`:
-`type Option(T) requires Equatable(T, T)`. A constructor states its declaration's `requires`
-clause, so `Option::some(v)` is a type error where `v`'s type has no `Equatable` instance. The lookup
-`c[k]` answers an `Option(V)` and requires `Equatable(V, V)` of the collection's values. `unit` is
-`Equatable`, so a lookup into a `Set` is well-typed. **[Open]** — a statement of the payload that
-requires no instance, which would lift the requirement from `Option` and from lookup.
+The same-value judgment `≡` is the compiler's notation for an identity established by
+construction. It is internal: a program cannot write it. It does not require `Equatable`:
+construction stores the argument without comparing it. `Option(T)` therefore imposes no trait
+requirement on `T`, and checked lookup does not require equality of the payload. Its key comparison
+still requires `Equatable` of the key and positions. The instance `Equatable(Option(T), Option(T))`
+requires `Equatable(T, T)` where an operation compares Options.
 
 In a refinement predicate, `Option::is_none(o)` and `Option::value(o)` name the same functions as
 `o.is_none()` and `o.value()`, and mean the same.
@@ -1377,7 +1393,7 @@ What the solver uses of a constructor's type is up to the compiler. The method `
 the payload of `o`, or `w` when `o` is `Option::none`:
 
 ```
-unwrap_or : (o: Option(T), w: T) => {T where (o.is_none() and _ == w) or (not o.is_none() and _ == o.value())}
+unwrap_or : (o: Option(T), w: T) => {T where (o.is_none() and _ ≡ w) or (not o.is_none() and _ ≡ o.value())}
 ```
 
 `c[k]!` is accepted exactly where the refinement on `c[k]` entails `not _.is_none()`: under an
@@ -1404,6 +1420,10 @@ An unpinned live feed still cannot establish absence. A provisional `Option::non
 correction would require incremental view maintenance, not an irrevocable answer.
 A timeout-based answer would depend on wall-clock timing. These alternatives do not change
 the current rule: a lookup decides absence only once the collection's domain is final.
+
+A cell's content has such a cut already: a transaction reads it at its own version. A loop that
+writes each arriving element into a cell, one transaction per element, lets a later transaction
+decide absence among the elements committed before it.
 
 ### 3.10 Lambda
 
@@ -1595,7 +1615,7 @@ elements as inputs arrive.
 > pattern in the `for` binder, as in `for k, v in m` or `for (k, v) in m`, and likewise
 > `for k, g in groupby(c, key)`. A single binder takes the whole entry rather than the group
 > ([4.6 `for` — iteration](#46-for--iteration)), so iterating the groups alone is
-> `groupby(c, key).values()`.
+> `values(groupby(c, key))`.
 >
 > `[k: v for k, v in m]` and `[e for e in m]` denote one collection. With `m: Map(K, V)`,
 > both are a collection of `{K, V}` entries over `m`'s key domain: a lookup at a key of `m` answers
@@ -2066,6 +2086,8 @@ An `if` chain produces a value when used as a block's final contributing stateme
 [assignment's right-hand side](#43-assignment-forms). In those positions it requires an `else`,
 and every branch must end in a value-producing statement. The chain's value is the selected
 branch's value. The [ternary expression](#36-ternary) provides the one-line form of this choice.
+In any other position, the chain is a nonterminal
+[expression statement](#49-expression-statement), rejected when it causes nothing.
 
 ### 4.6 `for` — iteration
 
@@ -2091,8 +2113,8 @@ A **single** target binds the whole element; a **tuple** target
 destructures it, so a map iterates entries unpacked as `for k, v in m:` (the
 north-star `storefront` rollup, §7.2). The keyed element carries its membership
 proof, so for a key from `for k, v in m` (or `for k in s`) the refinement on `m[k]` excludes
-`Option::none`, and `m[k]! : V` type-checks (§3.9). Reaching a map's keys or values as their own
-collections is `m.keys()` / `m.values()` / `m.items()` (§6.3).
+`Option::none`, and `m[k]! : V` type-checks (§3.9). A map's keys and values, as collections of
+their own, are `keys(m)` and `values(m)`, and its entries are `m.items()` (§6.3).
 
 **A loop walks its source's `Elements`.** `for x in c` places the built-in requirement `i:
 Iterable(C)` on `c`'s type `C`, iterates `summon(Iterable(_))::elements(c)`, and binds `x` to each
@@ -2318,8 +2340,11 @@ Generator functions have a separate rule for bare `return`, specified under
 
 ### 4.9 Expression statement
 
-A final expression statement supplies its block's value. A nonterminal expression statement is
-evaluated only for what it causes
+A final expression statement supplies its block's value. An `if` chain, a `match` or a `try`
+written as a statement is an expression statement too. A module's top level has no value, so
+each of its expression statements, the last included, is nonterminal
+([9.17 No trailing expressions](#917-no-trailing-expressions)). A nonterminal expression statement
+is evaluated only for what it causes
 ([6.9 Capabilities](#69-capabilities)), so one that causes
 nothing is inert and is rejected. A statement that writes a variable, appends to a feed, commits a
 transaction, causes `AffectWorld` or may raise an exception is not inert. What it requires does not
@@ -2366,6 +2391,23 @@ arms and binds no payload, since those tags can carry different payload types. I
 unique and last. A default-only match returns that arm's value without requiring a variant
 scrutinee; the scrutinee is still checked for name resolution and type correctness.
 
+An arm whose whole body is `unreachable` states that the scrutinee does not carry its tag. The
+arm is never selected, and the statement is a requirement on the scrutinee's type.
+`case _: unreachable` states it of every tag no arm before it names. At least one arm
+computes a value. `unreachable` is accepted only as the whole body of an arm:
+
+```python
+match x:
+    case `some(v):
+        v
+    case `none:
+        unreachable
+```
+
+> **Direction [Tentative] — `unreachable` as an expression.** `unreachable` would be an
+> expression of any type, accepted wherever the facts in scope entail `False`, as in
+> `xs[k]! if k < n else unreachable`.
+
 > **Direction [Decided] — matching a nominal type.** An arm may name a constructor of a nominal
 > type, `case Shape::rect(w, h):`, with one binder per declared parameter
 > ([4.3.1 Destructuring patterns](#431-destructuring-patterns),
@@ -2380,11 +2422,19 @@ scrutinee; the scrutinee is still checked for name resolution and type correctne
 > `match o`, `o` is `{Option(T) where not _.is_none() and _.value() == v}`, so `o!` is accepted
 > there. A `case _:` arm knows which constructors the arms before it name did not build the value.
 > Inside `case _:` after `case Option::none:`, `o` is `{Option(T) where not _.is_none()}`, and `o!`
-> is accepted there too. A `match` may omit an arm for a constructor that the scrutinee's refinement
-> rules out:
-> `match o: case Option::some(v): v` is complete for `o: {Option(T) where not _.is_none()}`. Which
-> facts the compiler uses to rule a constructor out is up to the compiler; a constructor it does
-> not rule out is a type error at the `match`.
+> is accepted there too.
+>
+> A `match` names every constructor of the type: a constructor no arm names, and no `case _:`
+> covers, is a type error at the `match`, even where the scrutinee's type rules it out. An arm
+> whose body is `unreachable` names its constructor and states that the constructor did not build
+> the scrutinee. The statement is a requirement on the scrutinee: its type must rule the
+> constructor out, as `{Option(T) where not _.is_none()}` rules out `none`. So a `match o:` with
+> `case Option::some(v): v` and `case Option::none: unreachable` is accepted for
+> `o: {Option(T) where not _.is_none()}` and is a type error for `o: Option(T)`. Like a refined
+> parameter's type, the requirement is checked where the scrutinee's type is known: over an
+> unannotated parameter it is the parameter's, and each call must pass a value that the constructor
+> did not build, as for `x!`. Which facts the compiler uses to prove the requirement is up to the
+> compiler; one it cannot prove is a type error, at the `match` or at the call.
 
 In a value position, including an assignment's right-hand side, every arm must produce a
 value. A statement-position match is also allowed in a loop or transaction body. An arm may
@@ -2533,10 +2583,8 @@ marked one carries its status per "How to read this document".)
   entry pairs that `map([…])` re-keys.
 - `FullMap(K, V)` — *total*-map type (§6.3): every value of `K` is a key. `K` is the finite domain
   of keys present in what built the map, and only `groupby` builds one, so a lookup always finds
-  its key. Today the proven lookup `m[k]!` answers `V`, and the key's type is its proof. Under
-  [Subscript and unwrap syntax [Decided]](#subscript-and-unwrap-syntax-decided) the checked
-  lookup `m[k]` answers `{Option(V) where not _.is_none()}`, which `!` unwraps without a proof at
-  the call.
+  its key. The checked lookup `m[k]` answers `{Option(V) where not _.is_none()}`, so `m[k]!`
+  unwraps it using the key's type as evidence.
 - `Time` — a position in the commit order (**[Tentative]**). A transaction's time is one, which
   `t::now()` answers for a transaction named `t` (**[Decided]**, §8.7).
 - `{(i: T₀), (j: T₁(i)), …}` — a tuple whose later components read the earlier ones by name
@@ -2869,12 +2917,13 @@ of a constructor into an unboxed term.
   ordering instance. Default parallel iteration and loop-carried dependencies are specified in
   [Iteration](#46-for--iteration); storage order does not establish a source-language ordering.
 - Membership `in` tests the items iteration yields, so a map's keys are tested through
-  `m.keys()` ([Membership expressions](#membership-expressions-decided)). A true key-membership
+  `keys(m)` ([Membership expressions](#membership-expressions-decided)). A true key-membership
   guard refines the key for proven access.
-- Maps iterate entries, sets keys, and arrays/lists/collections values. The methods
-  `m.keys()`, `m.values()` and `m.items()` of a `Map` or `FullMap`, and `s.keys()` of a `Set`,
-  expose lazy collection views. Numeric `sum(m)` rejects entries; `sum(m.values())` requests
-  value aggregation.
+- Maps iterate entries, sets keys, and arrays/lists/collections values. `keys(c)` and
+  `values(c)` expose the keys and the values of a collection `c`, which its `Indexable` instance
+  supplies ([Trait requirements](#trait-requirements)), and the method `m.items()` of a `Map` or
+  `FullMap` exposes its entries. Each is a lazy collection view. Numeric `sum(m)` rejects entries;
+  `sum(values(m))` requests value aggregation.
 - Arrays and lists share the `[…]` literal, chosen by annotation or usage. A set or a map is
   always built by `set([…])` or `map([…])`, since nothing re-keys a literal implicitly. The
   constructors and constant-element rule are in
@@ -2907,11 +2956,16 @@ A builtin differs from a declared nominal type in four ways:
   ([Trait requirements](#trait-requirements)). A declared type satisfies the traits its module
   declares instances of ([Declaring an instance](#declaring-an-instance)).
 - **Stated variances.** A declared type's variance is read off its constructors' parameter types,
-  and a builtin has none to read, so each is stated. `Set(K)` is covariant in `K`, and `Map(K, V)`
-  in both `K` and `V`: a map over keys below `K` is a map over keys below any supertype of `K`.
-  `FullMap(K, V)` is invariant in `K`, since its key type is its domain and a collection's domain
-  is its data. Two `FullMap`s over one key type relate key by key: `FullMap(K, V₁)` is a subtype
-  of `FullMap(K, V₂)` when, at every key `k`, `V₁` at `k` is a subtype of `V₂` at `k`.
+  and a builtin has none to read, so each is stated. The keys of a `Set(K)` or a `Map(K, V)` have
+  a type below `K` that keeps distinct keys distinct: no step from it to `K` drops a record field
+  or a tuple position. So `Map({Int where _ > 0}, V)` is a `Map(Int, V)`,
+  `` Map({`red}, V) `` is a `` Map({`red | `green}, V) ``, and `Map({x: Int, y: Int}, V)` is not a
+  `Map({x: Int}, V)`, whose keys compare without the field `y`. `Map(K, V)` is covariant in `V`.
+  A declared type holding a `Set(K)` or a `Map(K, _)` is invariant in `K`. `FullMap(K, V)` is
+  invariant in `K`, since its key type is its domain and a
+  collection's domain is its data. Two `FullMap`s over one key type relate key by key:
+  `FullMap(K, V₁)` is a subtype of `FullMap(K, V₂)` when, at every key `k`, `V₁` at `k` is a
+  subtype of `V₂` at `k`.
 
 General contextual parameters for equality and ordering belong to the planned operation
 interface, not the compiler's implemented arithmetic trait tables.
@@ -3656,10 +3710,12 @@ impl Option(T):
         match self:
             case Option::some(v):
                 v
+            case Option::none:
+                unreachable
 ```
 
 `Option::some(1).value()` is accepted, and `Option::none.value()` is a type error at the call.
-The `match` needs no arm for `none`, which the refinement rules out.
+The refinement rules out `none`, which proves the `unreachable` arm.
 
 **A method may borrow its receiver.** A `self: Mut(Price)` parameter borrows a place holding
 `Price`. An unannotated `self` that the body writes or lends infers a mutable borrow of the
@@ -4008,11 +4064,11 @@ footprints and `await_final` dependencies even when the body makes no assignment
   block, or a module's top level. At its end, `Write(x)`, `Append(x)` and `Read(x)` for each `x`
   the scope binds are dropped: every write to `x` stands inside the scope, so nothing outside it
   observes one, and every call inside the scope has a position in `x`'s history to read at.
-- **Transactional state belongs to the run.** A root cell is declared at a
-  module's top level, and declaring one in a `def` body, a loop or a block is an error. Its history
-  grows as transactions commit after the top level has run, so no scope ends it: a read of `x`
-  requires `Transaction` and `ReadCell(x)`, a write requires `Transaction` and causes `WriteCell(x)`,
-  and no construct discharges `ReadCell(x)` or `WriteCell(x)`.
+- **Transactional state belongs to the run.** A root cell is declared at a module's top level, and
+  declaring one in a `def` body, a loop or a block is an error. Its history grows as transactions
+  commit after the top level has run, so no scope ends it: a read of `x` requires `Transaction` and
+  `ReadCell(x)`, a write requires `Transaction` and causes `WriteCell(x)`, and no construct
+  discharges `ReadCell(x)` or `WriteCell(x)`.
 - **A block's transactional capabilities are its transaction's footprint.** The `ReadCell(x)` and
   `WriteCell(x)` of a `with begin():` block's body name the variables its transaction reads and
   writes, which decide the transactions it commits in an order with ([8.5 Ordering and
@@ -4025,21 +4081,25 @@ footprints and `await_final` dependencies even when the body makes no assignment
   field and entry paths. A key can name a literal, an immutable value in scope, or a function
   parameter. A call restates a parameter key at its argument. An unavailable key ranges over all
   entries. A loan of `&x.a` does not overlap a captured read or write of `x.b`, and distinct keys
-  are disjoint when the facts at the call prove them unequal.
-  A read requires the parts its uses select: a copy selects through its uses, and a copy used
-  whole, an unused copy and any other operand require the whole region. Applying a stored function
-  requires the entry it is applied at. A whole-root clause
-  covers its subregions. A written `ReadCell(x.a)` or `WriteCell(x[k])` names the same
-  region as an inferred access. A read through a reference `r` requires the cell `r` names,
-  `ReadCell(*r)`, or the part of it a projection selects, as `ReadCell(r->a)`. Writing a path
-  through a reference in a clause is **[Planned]**; until then only a top such as `ReadCell(*)`
-  states one. Paths in a clause
-  must start at a cell and select fields and entries of its value type. An entry key must
-  be a literal or the name of an immutable value, including a named function parameter.
-  Each path is checked in the scope of the signature. These regions can occur in clauses
-  on definitions, in exact function types, and in exclusions from a capability top.
-  The commit planner uses separate keys for the fields of a record cell and the positions of a
-  tuple cell. A whole-cell read or write uses a single transaction snapshot or commit across them.
+  are disjoint when the facts at the call prove them unequal. A read requires the parts its uses
+  select: a copy selects through its uses, and a copy used whole, an unused copy and any other
+  operand require the whole region. Applying a stored function requires the entry it is applied at.
+  A whole-root clause covers its subregions. A read through a reference `r` requires the cell `r`
+  names, `ReadCell(*r)`, or the part of it a projection selects, as `ReadCell(r->a)`. A dereference
+  in a path reads its reference when the function starts, or, in a function that runs
+  transactions, when the transaction reading it starts: `WriteCell(r->target->a)` names part of the
+  cell `r->target` holds then. A read through a reference after a write that can change what it
+  selects names the value that write stored, when the write stores exactly the place the read
+  reads: `r->target := o` followed by `r->target->a += 5` causes `WriteCell(o->a)`. A clause states
+  any other such read only with a top, such as `WriteCell(*)`. A written `ReadCell(x.a)`,
+  `WriteCell(x[k])`, or `WriteCell(r->cart->items[k])` names the same region as an inferred
+  access. A path starts at a cell or follows a reference value; a field or entry selects
+  part of its content, and a dereference selects the cell addressed by a `Ref`. An entry key must
+  be a literal or the name of an immutable value, including a named function parameter. Each path
+  is checked in the scope of the signature. These regions can occur in clauses on definitions, in
+  exact function types, and in exclusions from a capability top. The commit planner uses separate
+  keys for the fields of a record cell and the positions of a tuple cell. A whole-cell read or write
+  uses a single transaction snapshot or commit across them.
 - **A top reaches the variables in scope where it stands.** The direction, not yet implemented, is
   that effect tops are capture-avoiding. When a type moves under a binder that declares a place,
   by weakening or by substitution, that place's effects leave the top as an explicit `except`
@@ -4501,6 +4561,7 @@ trait requirement names one as it names these, which `std` declares and the prel
 | `Equatable` | `==`, `!=`, `in`, `not in` | 2 | none | none | `Int`, `UInt`, `String`, `Bool`, and a tuple or record whose fields are `Equatable` |
 | `Orderable` | `<`, `<=`, `>`, `>=`, `max`, `min` | 2 | none | none | `Int`, `UInt`, `String`, `Bool`, and a tuple whose components are `Orderable` |
 | `Iterable` | `for`-in, a comprehension's `for` clause | 1 | `Elements` | `elements` | every collection, as its own `Elements` |
+| `Indexable` | `c[k]`, `c[k]!` | 1 | `Values` | `values` | every collection, as its own `Values` |
 
 `max` and `min` place `Orderable(T, T)` on their element type `T`. A binary trait is satisfied by
 two operands of one listed type. A tuple or record satisfies `Equatable` only against the same
@@ -4524,6 +4585,21 @@ instance ([Equality and order](#equality-and-order)).
   `instance Iterable(Bag)` with `Elements = List(Int)` and `def elements(b): b.extract()`. An
   instance's `Elements` is a structural collection: a nominal `Elements` is an error at the
   instance.
+- **A subscript calls `Indexable`'s `values`.** `c[k]` and `c[k]!` read
+  `summon(Indexable(_))::values(c)` at `k`
+  ([3.9 Subscript and attribute access](#39-subscript-and-attribute-access)). A collection is its
+  own `Values`, and `values` returns it. An instance defines it for a nominal type:
+  `instance Indexable(Wrapped)` with `Values = List(Int)` and `def values(c): c.extract()`. An
+  instance's `Values` is a structural collection: a nominal `Values` is an error at the
+  instance. For a structural collection, `Values` and `Iterable`'s `Elements` are the same type.
+  A nominal type's instances choose them separately: `Elements` is the collection a loop walks,
+  and `Values` is the function a subscript reads.
+- **`keys` and `values` read `Indexable`.** The prelude's `values(c)` is
+  `summon(Indexable(_))::values(c)`, and `keys(c)` is the collection of the keys of `values(c)`,
+  each at itself, so `k in keys(c)` holds where `c` has a value at `k`. A key drawn from
+  iterating `keys(c)` is present in `c`, and `c[k]!` checks there. Both are generic definitions
+  of `std`, so an instance another module declares answers them only as the open question in
+  [Traits and instances across modules](#traits-and-instances-across-modules-decided) decides.
 
 - **A named requirement binds its instance.** In `def total(S, s: S) => Int requires a: Area(S)`,
   `a` is the instance each call passes, and `a::area(s)` calls its `area`
@@ -4904,10 +4980,10 @@ instance forall (T) Orderable(Two(T), Two(T)) requires Orderable(T, T), Equatabl
   it at the use, as `groupby(names, lower)` does.
 - **A nominal type opts in.** An instance names one nominal type twice, and every constructor's
   argument must compare by value where the instance's `requires` clause holds: a base type the
-  compiler compares, a product or equatable variant of such types, or a nominal type with its own
-  instance, declared above. A constructor with no parameters compares by its name alone.
-  `instance Equatable(F, F)` for `type F = Int => Int` is an error at the `instance`, since no
-  function is `Equatable`.
+  compiler compares, a product or equatable variant of such types, a nominal type with its own
+  instance, declared above, or a data function whose positions and values satisfy `Equatable`. A
+  constructor with no parameters compares by its name alone. `instance Equatable(F, F)` for
+  `type F = Int => Int` is an error at the `instance`, since no compute function is `Equatable`.
 - **An instance head omits the anonymous arguments of a nominal type.** Each omission binds an
   anonymous type variable of the instance. A comparison names one type twice, so the two
   operands share those variables. The comparison's conditions on anonymous variables are inferred
@@ -5083,10 +5159,8 @@ The north-star programs additionally assume non-aggregate built-ins —
 > two ways: `txn_kv` and `ledger_balance` write `c.restrict(\e -> …)`,
 > the north-star `storefront` writes `orders.filter(\o -> …)`, and
 > nothing decides between them — one of the two names has to go. Both
-> are written in **method** position, as is `catalog.keys()`. A method
-> call resolves among the methods of a
-> nominal type ([6.8 Nominal types and methods](#68-nominal-types-and-methods)). `Set`, `Map` and
-> `FullMap` are nominal, so `catalog.keys()` resolves; `List` and
+> are written in **method** position. A method call resolves among the methods of a
+> nominal type ([6.8 Nominal types and methods](#68-nominal-types-and-methods)). `List` and
 > `Collection` are structural, so `orders.filter(…)` on one names no
 > method, and a trait's function is read from an instance
 > ([Summoning an instance](#summoning-an-instance)).
@@ -5123,7 +5197,7 @@ what `groupby` is primarily designed to support.
 > ```
 >
 > (the north-star `storefront` `/stats` rollup). A single binder takes the whole
-> entry rather than the group (§4.6), so `for g in groupby(…).values()` is how to
+> entry rather than the group (§4.6), so `for g in values(groupby(…))` is how to
 > iterate the groups alone — which is what the unkeyed form above does today.
 
 ### 7.3 Sources
@@ -5229,7 +5303,7 @@ clock read ([7.5 Time [Decided]](#75-time-decided)).
 > **Direction.** **[Planned]**: a response map defined key by key,
 > `resps: OnceMap(server::Reqs, http::Response)` with `resps[k] = …` on every path, passed whole to
 > `respond`, which lets a handler answer from several places rather than in one comprehension
-> ([mutability-model.md, "Sinks"](../src/ccl/design/mutability-model.md#sinks)). **[Open]**: a
+> ([`OnceMap`](#oncemap)). **[Open]**: a
 > route's response type carrying a contract refinement,
 > `{http::Response where _.status() < 500}` ("never answers 500"), and a bare structured value
 > answered as a 200 carrying its serialization, as the north-star `storefront` `/stats` answers
@@ -5685,9 +5759,8 @@ is a lookup at the current position. Sequential rebinding, loop
 accumulation (§4.6), and concurrent transactions are then *one* model over
 three domains — a degenerate statement sequence, a `for` loop's iteration
 order, and the transaction commit order `Txn` — not three mechanisms. A
-**feed** (`<<`, §3.7) is the *same* kind of object under a different
-merge law (§8.4): a mutable variable is *last-write-wins*, a feed is
-*append-only*.
+**feed** (`<<`, §3.7) has no history: it is a deferred collection, an
+immutable place defined by contributions that combine without order (§8.4).
 
 ### 8.1 Mutation is explicit: the `:=` operator
 
@@ -5774,6 +5847,66 @@ with begin():
     *larger += 1
 await_final(reserve)
 ```
+
+Inside a transaction a cell's content is a `Mut(V)` place
+([6.2 Non-purity as type wrappers](#62-non-purity-as-type-wrappers)), and `*r` denotes that place
+in the statement that dereferences `r`. Two references that name one cell denote one place, so
+their reads and writes take effect in the order the statements are written. This program leaves
+30 in `x`:
+
+```python
+x: Cell(Int) := 1
+def f(r: Ref(Int), s: Ref(Int)):
+    *r := 10
+    *s := *s + 5
+    *r := *r * 2
+with begin():
+    f(ref(x), ref(x))
+await_final(x)
+```
+
+`t = *r` reads the cell's content into the value variable `t`, as `b = a` reads a mutable variable
+([8.1](#81-mutation-is-explicit-the--operator)). `t` is not a second place. After `t = *r` and
+`*r := 5`, `t` holds the value read before the write, and `t := 9` is an error.
+
+`&*r` lends the place for one call, and the loan is exclusive for that call
+([Places and values](#places-and-values)). Two references whose allocation sites are not known to
+differ, such as two `Ref(Int)` parameters, may name one cell and count as one place there.
+`add(&*r, &*s)` with two such references is an error, and so is `g(&*r)` where `g` writes through
+`s`. References formed in place from two root cells name different cells, so
+`add(&*ref(x), &*ref(y))` is accepted.
+
+#### Cells allocated at run time
+
+**[Decided]** ([mutability.md, "Cells"](../src/ccl/design/mutability.md#cells)) — a transaction
+allocates a cell that no variable names, and the program reaches it only through references:
+
+```text
+Ref::new(v: V) => Ref(V, R)                       requires Transaction(R)
+pin(r: Ref(V, R)) => Pin(V, R)                    requires Transaction(R)
+pin(r: Ref(V, R), ttl: Duration) => Pin(V, R)     requires Transaction(R)
+unpin(p: Pin(V, R))                               requires Transaction(R)
+resolve(p: Pin(V, R)) => Option(Ref(V, R))        requires Transaction(R)
+```
+
+- **`Ref::new(v)` allocates a cell holding `v`** in the realm of the enclosing transaction. The
+  allocation is part of the transaction's commit, so a reference to the cell leaves the
+  transaction only if it commits. Two allocations never conflict. The cell is read, written and
+  lent through `*` and `->`, as a root cell's reference is.
+- **`Ref` has equality and hashing, and no order.** An order would expose allocation order.
+- **An allocated cell lives while a reference to it is reachable or it is pinned.** It is reclaimed
+  after that.
+- **The type graph of cells has an edge from one allocation site to another when a value stored in
+  the first site's cells can hold a `Ref` to the second's.** A recursive type whose cycle passes
+  through no `Ref` adds no edge. A program whose type graph of cells has a cycle is an error naming
+  the cycle.
+- **A `Pin(V, R)` is a key to an allocated cell for a reference that leaves the program**, such
+  as one in a cookie. It is plain data and can be serialized. A pinned cell stays allocated until
+  `unpin(p)`, or until `ttl` has passed since the pin committed, when the system unpins it in a
+  commit of its own. `resolve(p)` returns `Option::none` where `p` names no cell, an unpinned and
+  reclaimed one included.
+
+Holding or passing a `Ref` or a `Pin` requires no transaction.
 
 #### Projected writes
 
@@ -5942,6 +6075,38 @@ for req in withdraw_reqs:
   ([8.3 Reads](#83-reads)). It reads several variables at one snapshot:
   `(a, b) = with begin(): (a, b)`.
 
+#### Retries and deadlines
+
+The engine runs a transaction again when another commit changed what it read. A program observes
+one result per transaction and never the attempts behind it. An attempt that does not commit writes
+nothing and sends no output.
+
+**[Decided]** ([mutability.md, "Transaction
+outcomes"](../src/ccl/design/mutability.md#transaction-outcomes)) — a transaction that conflicts
+repeatedly still commits, so no program needs a retry limit to terminate. `with begin(deadline=d):`
+raises `std::txn::GaveUp`, a nominal exception, when the transaction has not committed within the
+duration `d`:
+
+```python
+for req in reqs:
+    try:
+        v = with begin(deadline=time::milliseconds(50)):
+            reserve(req.sku, req.qty)
+        resps << v
+    except GaveUp:
+        resps << "unavailable"
+```
+
+- **A deadline is a duration, not an attempt count.** The number of attempts depends on the
+  engine's strategy, which a program cannot observe.
+- **A block with a deadline causes `Raise(GaveUp)` and requires `ObserveWorld`.** Whether it gives
+  up depends on load and time, as a clock reading does
+  ([Inputs from outside the program](#inputs-from-outside-the-program)).
+- **A transaction that gives up writes nothing and sends no output.** It takes a commit position,
+  as an aborted transaction does, and reload and recovery replay the outcome recorded there.
+- **A program catches `GaveUp` inside the loop body.** An exception that escapes an iteration
+  orders the iterations ([Exceptions](#exceptions)).
+
 ### 8.3 Reads
 
 - **In-context** (inside the mutating loop or transaction) — a bare reference is
@@ -6088,6 +6253,45 @@ observable:
   ([A block is also the value it computes](#a-block-is-also-the-value-it-computes)). **To gate or
   commit-order a reply, put it inside the transaction.**
 
+#### `OnceMap`
+
+**[Decided]** ([mutability.md, "Deferred
+collections"](../src/ccl/design/mutability.md#deferred-collections)) — `OnceMap(K, V)` is a second
+deferred collection. Its value is a total map `K |=> V`, defined key by key:
+
+```python
+run std::http::serve(port="8080", method="POST", path="/order") as srv
+resps: OnceMap(srv::Reqs, http::Response)
+for k, req in srv::requests:
+    v = with begin():
+        reserve(req.body.sku, req.body.qty)
+    resps[k] = to_response(v)
+srv::respond(resps)
+```
+
+- **`m[k] = v` defines the entry at `k`.** It is written with `=`, since nothing is overwritten,
+  and a `OnceMap` has no `:=`. A parameter whose entries the body defines is a `OnceMap(K, V)`
+  parameter, lent with `&` as a feed is. The definitions of a map's entries are those in its
+  declaring scope, those in a function or run it lends the map to with `&`, and those in a `def` of
+  the declaring module that captures it.
+- **Each key is defined at most once.** The compiler proves it from the program: a key distinct by
+  construction, such as the enclosing loop's position, or a key from a source that declares its
+  keys distinct. A definition it cannot prove distinct is a type error.
+- **Every key is defined.** A lookup `m[k]` has type `V`, not `Option(V)`. The compiler proves
+  totality from the declaring scope's own code: a loop over a source of the keys of `K` that
+  defines `m[k]` on every path through its body. A definition inside a function does not count
+  toward totality, because the number of calls is not known.
+- **A definition inside a `with begin():` block** happens only if its transaction commits, so it
+  does not count toward totality. The program defines the entry after the block, from the block's
+  value, as above. Every path of such a block commits; a block that may raise needs a `try`
+  around it for the definition after it to be total.
+- **No contribution removes or replaces an entry.** An entry that one transaction defines once,
+  such as an idempotent charge, is a cell holding a `Map`, written under an
+  `if id not in keys(receipts):` guard.
+- **A lookup waits for its entry.** `m[k]` completes once `k` is defined, before the rest of the
+  map is. A read of the values, such as `sum(values(m))` or a loop over the map, waits until every
+  entry is defined.
+
 ### 8.5 Ordering and concurrency
 
 > **Direction [Decided] — sequential and concurrent contexts.**
@@ -6098,12 +6302,12 @@ observable:
 > top level is `concurrent`. A function body is `sequential`. A function that requires
 > `Concurrency` takes its caller's value only inside a `with 𝑐:` block.
 > `with concurrency::sequential():` and `with concurrency::unlimited():` set it for their bodies.
-> Data dependencies still order effects, and a sequential context also orders effects that share no
-> data. `with begin():` is spelled `with txn::begin():` and sets `sequential`, so two transactions
-> juxtaposed in a sequential context commit in written order. Program start is not an event, but a
-> source can give an event at each start. An external call, a reading or a transaction requires
-> `Temporal`, which holds only where an event, such as a request reaching a source, anchors the
-> computation.
+> An iteration of a loop runs after its position exists in the collection that the loop iterates,
+> and a sequential context also orders effects that share no data. `with begin():` is spelled
+> `with txn::begin():` and sets `sequential`, so two transactions juxtaposed in a sequential context
+> commit in written order. Program start is not an event, but a source can give an event at each
+> start. An external call, a reading or a transaction requires `Temporal`, which holds only where an
+> event, such as a request reaching a source, anchors the computation.
 
 A mutable program's meaning is an *ordering story* — which effect happens
 before which. CHL states that story as a single principle:
@@ -6257,6 +6461,15 @@ or every transaction its writers run denies, the await is `x`'s initializer.
 > not only when that block writes the awaited variable itself. Reaching a
 > wrongly-refused program takes a dependency that comes back into a related
 > variable, and the refusal is a compile error, never a wrong answer.
+
+**[Decided]** ([mutability.md, "history and
+await_final"](../src/ccl/design/mutability.md#history-and-await_final)) — `history(x)` on a cell
+`x: Cell(V, R)` is a collection keyed by commit position, with one element per commit that writes
+`x`. The element at a commit's position in `R`'s commit order is the content `x` holds after that
+commit. Its elements are delivered as the commits happen, and it is complete once no transaction can
+write `x` again. `await_final(x)` is its
+last element. Both take a root cell named directly or a `Ref`, and a loop that reads either keeps
+the cell allocated. A deferred collection has no `history`: its contributions have no order.
 
 ### 8.7 Transactions as contextual parameters
 
@@ -6428,6 +6641,243 @@ succeeds, the running program holds nothing at the address, so a version without
 deletes no state.
 
 `@Discard` replaces retiring a variable by loading it into an unused binding.
+
+### 8.10 Types that read cells
+
+**[Decided]** ([mutability.md, "Versions and version-indexed
+types"](../src/ccl/design/mutability.md#versions-and-version-indexed-types)) — the rules of this
+section. A written type annotation whose predicate reads a cell is implemented, as
+[6.4 Refinement syntax](#64-refinement-syntax) states.
+
+A **version** of a realm is a committed state of its cells: their content after one commit in the
+realm's commit order. A transaction reads the version before its own place in the commit order, its
+**read version** ([8.3 Reads](#83-reads)). Inside a transaction, each cell it writes holds a
+transaction-local `Mut`: a read sees the transaction's last write to the cell, and only the final
+value commits.
+
+A type whose definition reads a cell is **version-indexed**: it is one type per version, and it is
+declared with `requires Transaction`.
+
+```python
+users: Cell(Set(Int)) := Set::empty
+type UserKey requires Transaction = {Int where _ in users}
+```
+
+`UserKey` at a version is the integers that `users` holds at that version. Inside a transaction, a
+version-indexed type is checked at the transaction's read version and at its position in the
+transaction-local `Mut` of each cell it reads, so a check after a write to `users` reads the
+written set.
+
+- **The clause names the realm of the cells the definition reads.** `requires Transaction(App)`
+  names the realm `App`, and `requires Transaction(_)` infers it. A bare `requires Transaction`
+  names the default realm. A definition reads the cells of one realm.
+- **A type's clause is exactly `Transaction`.** It supplies a version and grants no access, so
+  `type UserKey requires Transaction, ReadCell(users) = …` is an error.
+
+Every mention of a version-indexed type as the type of a value is checked at a version that
+something in scope supplies:
+
+- **A `with begin():` block checks the types in it at the block's read version and its position.**
+  `k` below is checked against `users` as the block holds it at that point:
+
+  ```python
+  with begin():
+      if 7 in users:
+          k: UserKey = 7
+  ```
+
+- **`Cell`, `Ref` and `Pin` supply every committed version to their content type.**
+  `sessions: Cell(List(UserKey)) := []` declares a cell whose content is a `List(UserKey)` at every
+  committed version. A transaction reads it at its read version and position.
+- **A type declared with `requires Transaction` checks the types in its definition where it is
+  itself checked.** In `type Session requires Transaction = {user: UserKey, at: time::Instant}`,
+  `UserKey` is checked wherever `Session` is.
+- **A function type with `requires Transaction` checks its parameter and result types where each
+  call is checked.** A call of `def owner(k: UserKey) => Int requires Transaction` inside a block
+  checks `k` against `users` as the block holds it at the call.
+- **A constructor that supplies no version inherits the requirement from its arguments.**
+  `Map(UserKey, Int)` requires a transaction. `Cell(Map(UserKey, Int))` does not, because `Cell`
+  supplies the version.
+
+The clause carries the requirement through signatures:
+
+- **A signature that mentions a version-indexed type requires `Transaction`.** `def f(k: UserKey)
+  => T:` is an error. `def f(k: UserKey) => T requires Transaction:` checks `k` where each call is
+  checked.
+- **The clause stands before `=` on a type and after the result on a function.** A declaration may
+  use both, and each clause belongs to its own abstraction:
+  `type Handler requires Transaction = (k: UserKey) => T requires Transaction`.
+- **A version-indexed type passes unapplied where the expected kind is version-indexed.** In
+  `def eg(Fam: Type requires Transaction, v: Fam) => R requires Transaction`, `Fam` is unapplied,
+  and `v: Fam` applies it, so `eg` needs its own clause. `Cell` takes its argument this way.
+
+A value leaves its transaction as plain data:
+
+- **A value leaves its transaction only through a cast to a type that mentions no version.** The
+  cast is a type ascription on the binding that receives the block's value:
+
+  ```python
+  u: Int = with begin(): pick_user()     # pick_user() => UserKey requires Transaction
+  k: Cell(UserKey) := u                  # error: an Int is not a UserKey
+  ```
+
+- **A block whose value type is version-indexed is an error without the cast.**
+- **A value with no version-free supertype cannot leave its transaction.** A function whose type
+  mentions the version is one.
+
+#### Validated keys
+
+A key whose type reads a cell is **validated**: the compiler checks it at every write that could
+leave it dangling.
+
+```python
+items: Cell(Map(Int, Item)) := Map::empty
+type ItemKey requires Transaction = {Int where _ in keys(items)}
+```
+
+- **In a cell's content type, a refinement holds at every committed version.** An `ItemKey` read
+  from a cell is in `keys(items)` at the version that the cell's last write committed.
+- **Elsewhere, a refinement holds where the transaction checks it.** A guard `if k in keys(items):`
+  refines `k` to `ItemKey` at that point of the transaction, as any guard refines.
+- **A write to a cell that a refinement reads re-checks the later uses.** After `items.remove(j)`,
+  each later use of a key `k` as an `ItemKey` requires `k != j`.
+- **A refinement reads only the cells of its own module.** A key that crosses a module boundary is
+  plain data, which a guard validates.
+
+#### Invariants over cell contents
+
+A refinement in a cell's content type is an invariant over every committed version. The cells whose
+content types mention a version-indexed type that reads a cell `d` are `d`'s **dependents**. A write
+to `d` creates an **obligation** on each dependent: the dependent's content inhabits its content
+type at the version that the write's transaction commits.
+
+```python
+type Cart requires Transaction = {lines: List(ItemKey)}
+carts: Cell(Map(Int, Cart)) := Map::empty
+
+with begin():
+    carts := map([c: Cart::new(lines=[i for i in cart.lines if i != k]) for c, cart in carts])
+    items.remove(k)            # no cart holds k: the obligation is discharged
+```
+
+- **An obligation is checked at the commit point.** Between two of its writes, a transaction may
+  hold content that violates an invariant. Writing `items.remove(k)` before `carts` above commits
+  the same content, and passes through content in which a cart holds a removed key.
+- **A covariant occurrence creates an obligation at a write that narrows the type.** A dependent
+  that holds values of the type, such as `List(ItemKey)`, is obligated by a removal from `items`.
+- **A contravariant occurrence creates an obligation at a write that widens the type.** A dependent
+  that accepts values of the type, such as a stored function taking an `ItemKey`, is obligated by
+  an insertion into `items`.
+- **An invariant occurrence creates an obligation at every write that changes the type.** A
+  dependent whose type is exactly the type, such as `FullMap(ItemKey, T)`, is obligated by any
+  insertion or removal.
+- **A write that leaves the type unchanged creates no obligation.** Overwriting the value under an
+  existing key of `items` changes no key set.
+- **The program discharges an obligation** with a compensating write, a guard such as
+  `if k not in keys(carts):`, what its own writes establish, or a lookup in an index
+  ([8.11 Views](#811-views)).
+- **An obligation that nothing discharges is a type error.** The error names the dependent and the
+  write: without the first write above, `items.remove(k)` reports "`carts` may contain `k` in
+  `lines`". The compiler never inserts a runtime check.
+- **A write through a `Ref` that may name a cell `x` counts as a write to `x` at an unknown path.**
+  The facts that separate references ([Places and values](#places-and-values)) can show that it
+  names another cell.
+
+### 8.11 Views
+
+**[Decided]** ([mutability.md, "Views"](../src/ccl/design/mutability.md#views)) — the rules of this
+section.
+
+A **view** is a function `() => V requires Transaction` whose definition reads cells:
+
+```python
+orders: Cell(Map(Int, Order)) := Map::empty
+
+def reserved() => Int requires Transaction:
+    sum([o.qty for o in values(orders)])
+
+for req in reqs:
+    with begin():
+        resps << reserved()
+```
+
+- **A call evaluates the definition at the calling transaction's read version and position.** The
+  call above reads `orders` as the transaction holds it, after the transaction's own writes before
+  the call.
+- **A view reads the cells and views of one realm.**
+- **A view admits no writes.**
+- **The refinement checker reads a view's definition.** A fact read from a view entails a fact about
+  the cells it reads, as the index below shows.
+
+`@Materialize` makes the system maintain a view's value as the cells it reads change. A definition
+whose maintenance the system cannot make incremental is an error.
+
+- **An in-transaction materialized view, `@Materialize`, is maintained inside each transaction that
+  writes one of its sources.** The maintenance writes are part of that transaction's footprint, so
+  the definition holds at every version and after each write inside a transaction:
+
+  ```python
+  @Materialize
+  def reserved() => Int requires Transaction:
+      sum([o.qty for o in values(orders)])
+  ```
+
+- **An index is an in-transaction materialized view keyed by the values of a field.** A key absent
+  from an index discharges a deletion obligation
+  ([Invariants over cell contents](#invariants-over-cell-contents)). The checker reads the index's
+  definition, so `k` absent from it entails that no cart's `lines` holds `k`:
+
+  ```python
+  @Materialize
+  def carts_by_item() => Map(ItemKey, Set(Int)) requires Transaction:
+      refs = [(i, c) for c, cart in carts for i in cart.lines]
+      [i: set([r.1 for r in g]) for i, g in groupby(refs, \r -> r.0)]
+
+  with begin():
+      if k not in keys(carts_by_item()):
+          items.remove(k)        # no cart holds k: the obligation is discharged
+  ```
+
+- **[Open]** — a declaration of an index by its source cell and field, such as
+  `@Index(carts, \c -> c.lines)`, and the declaration it decorates. The refinement checker reads
+  such an index by the rule "a key absent from the index occurs in no source entry's field" rather
+  than by its definition.
+
+A **deferred materialized view**, `@Materialize(realm=R, delay=t)`, is maintained after its sources
+commit, by commits in realm `R`. Without `realm=`, `R` is the default realm. Its `requires` clause
+names its sources' realm:
+
+```python
+type Analytics = {}
+instance std::txn::Realm(Analytics)
+
+@Materialize(realm=Analytics, delay=time::minutes(5))
+def revenue_by_sku() => Map(Sku, Int) requires Transaction:
+    [sku: sum([o.qty * o.price for o in values(orders) if o.sku == sku]) for sku in skus]
+
+for req in dashboard_reqs:
+    report = with begin(Analytics):
+        (revenue_by_sku(), source_version(revenue_by_sku))
+    dashboard_resps << render(report)
+```
+
+- **At each version `τ` of `R`, the view holds its definition applied to the sources at one
+  committed source version, `src(τ)`.** `src` is monotone: a later version of `R` never holds an
+  older source version.
+- **`delay` is a target for how far `src(τ)` trails `τ`, not a bound.** The engine schedules
+  maintenance so that each maintenance commit installs a source version committed five minutes
+  before it. Maintenance that runs long installs an older one.
+- **`source_version(v)` returns `src(τ)` at the reading transaction's read version.** It is a
+  position in the source realm's commit order. The block above returns it beside the revenue it
+  describes.
+- **A key read from a deferred materialized view is valid at `src(τ)`.** It leaves the view only
+  through a cast to its base type, and the view discharges no deletion obligation.
+- **A value crosses between realms as plain data or through a deferred materialized view.** No view
+  reads two realms.
+- **A transaction that reads a deferred materialized view and its sources sees them at different
+  versions.** When the view is in its sources' realm, a transaction there reads the sources at its
+  read version `τ` and the view at `src(τ)`. A view in a separate realm, such as `Analytics`, keeps
+  the two apart, because no transaction reads both.
 
 ---
 
@@ -6753,7 +7203,7 @@ with its top level, so no other module reaches them.
 stock: Cell(Map(String, Int)) := Map::empty
 pub def reserve(sku, qty) requires Transaction:
     …
-pub InStock = {String where _ in stock.keys()}   # intended; not supported today
+pub InStock = {String where _ in keys(stock)}   # intended; not supported today
 ```
 
 `InStock` is intended and not supported today, in one file as across modules: the compiler cannot
@@ -7027,7 +7477,7 @@ type exactly when those parts agree.
   names it and it never enters a type's identity.
 - **A declaration reaches no state and no source.** No constant reads a mutable
   variable, a feed or a source, so a value that met the declaration when built meets it for as long
-  as it lives. `InStock = {String where _ in stock.keys()}` therefore stays an alias.
+  as it lives. `InStock = {String where _ in keys(stock)}` therefore stays an alias.
 - **Type arguments compare by type equality.** A type argument may be structural: two imports
   passing `{id: String, card: String}`, one through an alias and one written out, reach one `Order`.
   A type argument compares the same whether written or inferred at the `import` or `run`.
@@ -7055,7 +7505,7 @@ value, and a public function's inferred type may carry a refinement over one:
 
 ```python
 catalog = ["tee": 25, "mug": 12]          # private
-pub SKU = {String where _ in catalog.keys()}  # public, over a private value
+pub SKU = {String where _ in keys(catalog)}  # public, over a private value
 ```
 
 An importer writes `inventory::SKU` and cannot write `inventory::catalog`. The alias's predicate was
@@ -7177,8 +7627,9 @@ declares one, and its declaration states its type. A std module can declare func
 and values that the compiler supplies by path. Only `std` declares builtin traits and instances.
 
 - **A `@Builtin` trait** holds of types beyond its instances: `Equatable` of a product whose
-  components are `Equatable`, `Orderable` of a tuple whose components are `Orderable`, and
-  `Iterable` of every structural collection, as its own `Elements`.
+  components are `Equatable` and of a collection whose position and value types are
+  `Equatable`, `Orderable` of a tuple whose components are `Orderable`, `Iterable` of every
+  structural collection as its own `Elements`, and `Indexable` as its own `Values`.
 - **A `@Builtin` instance** is for base types, and runs a primitive for each function its trait
   declares: `@Builtin instance Addable(String, String)` concatenates. Its block defines the
   trait's associated types and no function. An instance of a trait that declares no function
@@ -7300,11 +7751,16 @@ constructors
 
 ### 9.17 No trailing expressions
 
-**[Planned]** — the rules of this section.
+A module's top level is a sequence of statements. Its final expression follows the same rule as
+any other [expression statement](#49-expression-statement) and must cause an effect. To write a
+computed string, call `std::io::stdout::writeln` ([10. Sinks](#10-sinks)).
 
-A trailing value expression is an error in every module, since what a module does is its sinks. A
-script-shaped root therefore writes its result with a sink such as `std::io::stdout::writeln`
-([10. Sinks](#10-sinks)).
+A program outputs only what causes `AffectWorld`
+([Output outside the program](#output-outside-the-program)). Running a program whose top level
+causes no `AffectWorld` is an error. The top level includes the modules it runs. An empty file and
+a program that imports `std::io::stdout` without writing to it are such programs.
+[Checking the root on its own](#914-checking-a-module-on-its-own) accepts them, as it accepts a
+library module.
 
 ### 9.18 Reloading a program of modules
 
@@ -7465,11 +7921,8 @@ pub type Capped = {Int where _ <= limit}
 
 ## 10. Sinks
 
-Sinks can be declared anywhere in the program, but all external side
-effects are lifted to the boundary of the program.  The program returns
-a Record of collections that need to be bound to each sink.  That Record is
-the whole of what the program produces: the value of its trailing expression
-is discarded.
+Every program output is a sink. The compiler lifts external effects to the program boundary,
+where each sink receives its collection from the compiled output record.
 
 Sinks may observe the indices of collections passed to them if needed.
 

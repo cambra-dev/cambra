@@ -13,8 +13,8 @@ use cambra::ccl::Type;
 use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
 use cambra::ccl::load::LoadedProgram;
 use cambra::interpreter::{
-    BaseType, ColumnValue, Consumer, Extent, Predicate, TestDataSource, Tile, Value,
-    sort_function_by_domain, tuple_field,
+    BaseType, ColumnValue, Extent, Predicate, TestDataSource, Tile, Value, sort_function_by_domain,
+    tuple_field,
 };
 use indoc::indoc;
 use rstest_log::rstest;
@@ -57,10 +57,8 @@ fn test_test_source(#[case] code: &str) {
             (Value::UInt(20), Value::String("bar".into())),
         ]);
 
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     let tile = producer.run();
@@ -121,10 +119,9 @@ fn test_source_filter_nonterminal() {
         ]);
     ctx.register_source(test_source.clone());
 
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let code = "[s for s in source1() if s < 15]";
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     let mut tile = producer.run();
@@ -161,8 +158,7 @@ fn a_main_output_holds_no_row_its_filter_rejects() {
     }
     ctx.register_source(test_source.clone());
     let loaded = LoadedProgram::test("[s for s in source1() if s < 15]");
-    let mut compiled =
-        compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let main = cambra::interpreter::dispatcher::run_program(&mut compiled, 1)
         .unwrap_or_else(|why| panic!("dispatcher refused the run: {why}"))
         .main
@@ -236,11 +232,9 @@ fn test_inner_join(#[case] code: &str) {
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::from(10u64)));
 
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-
     // let mut producer = ctx.compile_program(code, consumer).unwrap_or_render("<test>", code);
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     let tile = producer.run();
@@ -435,9 +429,8 @@ fn test_incremental_join_simple(#[case] code: &str) {
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::at_or_below(Value::from(10u64)));
 
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     let tile = producer.run();
@@ -527,7 +520,7 @@ fn test_incremental_global_aggregate() {
     );
     ctx.register_source(test_source.clone());
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     // First batch: 10 + 20 = 30 accumulated so far, but source is not done.
@@ -593,7 +586,7 @@ fn an_extreme_with_no_identity_pulled_before_its_first_element(#[case] code: &st
     );
     ctx.register_source(test_source.clone());
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
     let nothing = producer.tiling().empty_tile();
 
@@ -629,7 +622,7 @@ fn an_extreme_with_no_identity_of_an_empty_source_stops() {
     );
     ctx.register_source(test_source.clone());
     let loaded = LoadedProgram::test("min(source1())");
-    let compiled = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
     test_source
         .write()
@@ -693,7 +686,7 @@ fn test_a_projection_after_a_source_is_read_from_the_source() {
             .set_yield_predicate(Predicate::True);
     }
     let map = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &map, Box::new(|| {})).unwrap_or_render(&map);
+    let compiled = compile_program(&mut ctx, &map).unwrap_or_render(&map);
     let algebra = cambra::ccl::symbolic::symbolic(&compiled.ast);
     assert!(
         algebra.contains("source(source3, 1)") && algebra.contains("source(source3, 0)"),
@@ -749,7 +742,7 @@ fn test_two_projections_of_a_source_are_read_from_the_source_together() {
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
     let map = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &map, Box::new(|| {})).unwrap_or_render(&map);
+    let compiled = compile_program(&mut ctx, &map).unwrap_or_render(&map);
     let algebra = cambra::ccl::symbolic::symbolic(&compiled.ast);
     assert!(
         algebra.contains("source(source3, [0, 2])"),
@@ -823,7 +816,7 @@ fn test_a_source_reads_the_fields_its_planned_chain_projects() {
             .unwrap_or_else(PoisonError::into_inner)
             .set_yield_predicate(Predicate::True);
         let map = LoadedProgram::test(code);
-        let compiled = compile_program(&mut ctx, &map, Box::new(|| {})).unwrap_or_render(&map);
+        let compiled = compile_program(&mut ctx, &map).unwrap_or_render(&map);
         let algebra = cambra::ccl::symbolic::symbolic(&compiled.ast);
         for read in &reads {
             assert!(algebra.contains(read), "`{code}` reads `{read}`: {algebra}");
@@ -915,7 +908,7 @@ fn test_a_source_reads_the_nested_leaves_its_planned_chain_projects() {
             .unwrap_or_else(PoisonError::into_inner)
             .set_yield_predicate(Predicate::True);
         let map = LoadedProgram::test(code);
-        let compiled = compile_program(&mut ctx, &map, Box::new(|| {})).unwrap_or_render(&map);
+        let compiled = compile_program(&mut ctx, &map).unwrap_or_render(&map);
         let algebra = cambra::ccl::symbolic::symbolic(&compiled.ast);
         for read in &reads {
             assert!(algebra.contains(read), "`{code}` reads `{read}`: {algebra}");
@@ -951,9 +944,8 @@ fn test_incremental_conditional_mutation_loop() {
     );
     ctx.register_source(test_source.clone());
 
-    let consumer: Box<dyn Consumer> = Box::new(move || {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     test_source
@@ -1002,7 +994,7 @@ fn test_incremental_tap_loop() {
     );
     ctx.register_source(test_source.clone());
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     test_source
@@ -1056,9 +1048,8 @@ fn test_incremental_mutation_loop() {
     );
     ctx.register_source(test_source.clone());
 
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     // Pull a few times between batches to verify the loop doesn't emit
@@ -1144,9 +1135,8 @@ fn test_a_source_growing_under_a_running_induction_driver_is_read_again() {
         Extent::Base(BaseType::Int),
     );
     ctx.register_source(source.clone());
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     let deliver = |rows: &[(u64, i64)]| {
@@ -1253,9 +1243,8 @@ fn test_a_source_growing_under_a_running_transaction_driver_is_read_again() {
         Extent::Base(BaseType::Int),
     );
     ctx.register_source(source.clone());
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     let deliver = |rows: &[(u64, i64)]| {
@@ -1352,9 +1341,8 @@ fn test_filtered_rows_of_a_live_transaction_source_are_released() {
         Extent::Base(BaseType::Int),
     );
     ctx.register_source(test_source.clone());
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
     let _empty = Tile::Scalar(ColumnValue::ints(vec![]));
 
@@ -1407,9 +1395,8 @@ fn test_incremental_constant_mutation_loop() {
         Extent::Base(BaseType::Int),
     );
     ctx.register_source(test_source.clone());
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
     let empty = Tile::Scalar(ColumnValue::ints(vec![]));
 
@@ -1458,9 +1445,8 @@ fn test_incremental_constant_mutation_loop_over_nothing() {
         Extent::Base(BaseType::Int),
     );
     ctx.register_source(test_source.clone());
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
     let _empty = Tile::Scalar(ColumnValue::ints(vec![]));
 
@@ -1484,9 +1470,8 @@ fn test_incremental_aggregates() {
     );
     ctx.register_source(test_source.clone());
 
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     test_source
@@ -1589,9 +1574,8 @@ fn test_source_backed_collection_component(#[case] code: &str, #[case] expected:
         .set_yield_predicate(Predicate::True);
     ctx.register_source(test_source.clone());
 
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     let mut tile = producer.run();
@@ -1614,7 +1598,7 @@ fn test_a_collection_component_grows_with_its_source(#[case] code: &str) {
     );
     ctx.register_source(test_source.clone());
     let loaded = LoadedProgram::from_text("<t>", code);
-    let compiled = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     // Each delivery runs the dispatcher to its drained boundary.
@@ -1691,7 +1675,7 @@ fn test_a_released_collection_component_is_not_redelivered(#[case] code: &str) {
     );
     ctx.register_source(test_source.clone());
     let loaded = LoadedProgram::from_text("<t>", code);
-    let compiled = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
 
     let mut pull_and_release = |rows: &[(u64, i64)]| {
@@ -1746,9 +1730,8 @@ fn released_by_dispatching_a_source(code: &str, rows: &[i64], close: bool) -> Pr
         Extent::Base(BaseType::Int),
     );
     ctx.register_source(test_source.clone());
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
     let rows: Vec<(Value, Value)> = rows
         .iter()
@@ -1785,9 +1768,8 @@ fn released_by_a_sink_over_a_live_source(code: &str, rows: &[i64]) -> Predicate 
         Extent::Base(BaseType::Int),
     );
     ctx.register_source(test_source.clone());
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
     let rows: Vec<(Value, Value)> = rows
         .iter()
@@ -1898,9 +1880,8 @@ fn read_source_in_batches(code: &str, batches: &[(&[(u64, i64)], u64)]) -> (Vec<
         Extent::Base(BaseType::Int),
     );
     ctx.register_source(source.clone());
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
     let mut each = Vec::with_capacity(batches.len());
     for (rows, upto) in batches {
@@ -1941,9 +1922,8 @@ fn run_in_batches_seeing(code: &str, batches: &[(&[(u64, i64)], u64)]) -> (Vec<T
         Extent::Base(BaseType::Int),
     );
     ctx.register_source(source.clone());
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, consumer).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
     let mut each = Vec::with_capacity(batches.len());
     for (rows, upto) in batches {
@@ -2170,7 +2150,7 @@ fn a_collection_per_row_released_as_it_is_read() {
     );
     ctx.register_source(source.clone());
     let loaded = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
     // The values the pull delivers, sorted, after which the whole tile is released.
     let mut read = |rows: &[(u64, i64)], yielded: Predicate, _until: fn(&Tile) -> bool| {
@@ -2311,7 +2291,7 @@ fn a_map_of_collections_read_from_a_source_holds_each_collection_under_its_key()
         source.set_yield_predicate(Predicate::True);
     }
     let loaded = LoadedProgram::test(code);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     crate::it::serving::dispatch_until_idle(&mut program);
     let Value::Function(rows) = out.value().expect("the map is complete") else {
         panic!("sink rows")
@@ -2366,8 +2346,7 @@ fn a_map_of_collections_correlated_two_levels_in_agrees_at_any_concurrency() {
             source.set_yield_predicate(Predicate::True);
         }
         let loaded = LoadedProgram::test(code);
-        let mut program =
-            compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+        let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
         cambra::interpreter::dispatcher::run_program_with_workers(&mut program, morsel, dop)
             .expect("the program runs");
         out.value().expect("the map is complete")
@@ -2411,4 +2390,16 @@ fn a_map_of_collections_correlated_two_levels_in_agrees_at_any_concurrency() {
             assert_eq!(run(dop, 1), whole, "{dop} workers, one-row morsels");
         }
     }
+}
+
+/// A per-group filter whose predicate runs inside the `Filter`, over a source delivered in
+/// batches: a group that grows in a later batch is filtered by its new values too.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn a_per_group_filter_over_a_batched_source() {
+    let tile = run_in_batches(
+        "sum([sum([x for x in g if x > 12]) for g in groupby(source1(), \\x -> x // 10)])",
+        &[(&[(0, 5), (1, 15)], 1), (&[(2, 13), (3, 25)], 3)],
+    );
+    assert_eq!(tile, Tile::Scalar(ColumnValue::ints(vec![53])));
 }

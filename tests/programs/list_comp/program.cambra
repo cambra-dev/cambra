@@ -1,1 +1,5 @@
-[x + 1 for x in [1, 2]]
+import std::io::stdout
+import std::string
+
+for n in [x + 1 for x in [1, 2]]:
+    stdout::writeln(string::from_int(n))

@@ -62,7 +62,7 @@
 //! exponentiation and checks the computed result against the cap afterward.
 //!
 //! **A compound constant**, including a `Let` of a tuple, a record or a variant.
-//! Substituting one copies nodes, and a copy needs minted [`NodeId`]s and a recording
+//! Substituting one copies nodes, and a copy needs minted [`NodeId`](crate::ccl::provenance::NodeId)s and a recording
 //! (`src/ccl/design/provenance.md`, "Where to open a recording"). Replacing `expr.node`
 //! with a `Lit` mints nothing and duplicates no id, which is why this pass opens no
 //! recording.
@@ -449,7 +449,7 @@ fn check_int_operation(
 
 /// Evaluate a closed scalar application with the runtime kernel and a compile-time result cap.
 pub(crate) fn eval_binop(op: BinOpKind, left: &Lit, right: &Lit) -> Result<Lit, ConstEvalError> {
-    let op = crate::scalar_ops::BinOpKind::from(op);
+    let op = crate::scalar_ops::BinOpKind::from(op.logical_form());
     use crate::scalar_ops as rt;
     use crate::view::View;
     /// One position per operand: a value repeated once.

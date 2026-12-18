@@ -1384,9 +1384,8 @@ fn list_element_errors(body: &str) -> Option<String> {
         body.trim_end()
     );
     let mut ctx = cambra::ccl::context::GlobalContext::default();
-    let consumer: Box<dyn cambra::interpreter::Consumer> = Box::new(|| {});
     let loaded = cambra::ccl::load::LoadedProgram::test(&code);
-    match cambra::ccl::context::compile_program(&mut ctx, &loaded, consumer) {
+    match cambra::ccl::context::compile_program(&mut ctx, &loaded) {
         Ok(_) => None,
         Err(errs) => Some(cambra::ccl::context::render_errors(&errs, loaded.sources())),
     }
@@ -1552,5 +1551,171 @@ fn a_generic_join_refuses_differently_filtered_arguments_at_the_call() {
             pick(1 > 0, [x for x in xs if x > 1], [x for x in xs if x > 2])
         "},
         "Collection domains have no common answer",
+    );
+}
+
+#[rstest]
+#[case::refined_record(indoc! {r#"
+    m: Map({x: Int, y: Int}, Int) = box(map([(x=1, y=2): 10]))
+    out = test_sink()
+    out << sum(m)
+"#}, "[(): 10]")]
+#[case::range(indoc! {r#"
+    m: Map(UInt, Int) = box([10, 20])
+    out = test_sink()
+    out << sum(m)
+"#}, "[(): 30]")]
+#[case::later_refinement(indoc! {r#"
+    m: Mut(Map(_, Int)) := box(map([(x=1): 10]))
+    m := box(map([(x=2): 20]))
+    out = test_sink()
+    out << sum(m)
+"#}, "[(): 20]")]
+#[case::abstract_list(indoc! {r#"
+    def as_map(xs: List(Int)):
+        m: Map(UInt, Int) = xs
+        sum(m)
+    out = test_sink()
+    out << as_map(box([10, 20]))
+"#}, "[(): 30]")]
+#[case::mixed_demands(indoc! {r#"
+    def total(xs):
+        a: List(Int) = xs
+        m: Map(UInt, Int) = xs
+        sum(a) + sum(m)
+    out = test_sink()
+    out << total(box([10, 20]))
+"#}, "[(): 60]")]
+#[case::generic_later_refinement(indoc! {r#"
+    def last(k1, k2):
+        m: Mut(Map(_, Int)) := box(map([k1: 10]))
+        m := box(map([k2: 20]))
+        sum(m)
+    out = test_sink()
+    out << last((x=1), (x=2))
+"#}, "[(): 20]")]
+#[case::variant_arm_subset(indoc! {r#"
+    m: Map({`red | `green}, Int) = box(map([`red: 10]))
+    out = test_sink()
+    out << sum(m)
+"#}, "[(): 10]")]
+#[case::variant_payloads(indoc! {r#"
+    m: Map({`a{x: Int} | `b}, Int) = box(map([`a((x=1)): 10, `b: 5]))
+    out = test_sink()
+    out << sum(m)
+"#}, "[(): 15]")]
+#[case::inferred_variant_key_with_later_write(indoc! {r#"
+    m: Mut(Map(_, Int)) := box(map([`red: 10]))
+    m := box(map([`green: 20]))
+    out = test_sink()
+    out << sum(m)
+"#}, "[(): 20]")]
+fn map_key_witness_admits_refinements(#[case] code: &str, #[case] expected: &str) {
+    check_sink(code, expected);
+}
+
+#[rstest]
+#[case::extra_field(indoc! {r#"
+    m: Map({x: Int}, Int) = box(map([(x=1, y=2): 10]))
+    sum(m)
+"#}, Some("has no field `y`"))]
+#[case::nested_extra_field(indoc! {r#"
+    m: Map({x: {a: Int}}, Int) = box(map([(x=(a=1, b=2)): 10]))
+    sum(m)
+"#}, Some("has no field `x.b`"))]
+#[case::extra_field_in_an_arm(indoc! {r#"
+    m: Map({`a{x: Int} | `b}, Int) = box(map([`a((x=1, y=2)): 10]))
+    sum(m)
+"#}, Some("has no field `a.y`"))]
+#[case::parameter(indoc! {r#"
+    def total(m: Map({x: Int}, Int)):
+        sum(m)
+    total(box(map([(x=1, y=2): 10])))
+"#}, Some("has no field `y`"))]
+#[case::inferred_key_with_later_write(indoc! {r#"
+    m: Mut(Map(_, Int)) := box(map([(x=1): 10]))
+    m := box(map([(x=1, y=2): 20]))
+    sum(m)
+"#}, None)]
+#[case::generic_inferred_key_with_later_write(indoc! {r#"
+    def last(k1, k2):
+        m: Mut(Map(_, Int)) := box(map([k1: 10]))
+        m := box(map([k2: 20]))
+        sum(m)
+    last((x=1), (x=1, y=2))
+"#}, None)]
+fn map_key_witness_rejects_width_subtyping(#[case] code: &str, #[case] note: Option<&str>) {
+    let msg = compile_panic(code);
+    assert!(
+        msg.contains("Type mismatch for collection annotation"),
+        "expected a refusal of the map key type, got: {msg}"
+    );
+    if let Some(note) = note {
+        assert!(msg.contains(note), "expected the note {note:?}, got: {msg}");
+    }
+}
+
+/// A declared type holding a `Map(K, _)` is invariant in `K`, so it does not carry a map over
+/// wider record keys to a narrower key type
+/// (`docs/chl-spec.md`, "6.3 Direction: collection types [Decided]").
+#[test]
+fn a_declared_type_holding_a_map_is_invariant_in_its_key() {
+    check_compile_error(
+        indoc! {r#"
+            type Idx(K):
+                idx(m: Map(K, Int))
+
+            def total(w: Idx({x: Int})):
+                1
+            b: Idx({x: Int, y: Int}) = Idx::idx(box(map([(x=1, y=2): 10])))
+            total(b)
+        "#},
+        "has no such field",
+    );
+}
+
+/// Not compiled yet: a map literal whose keys are records of two widths, under a key type that
+/// names the narrower one. The literal's keys join to `{x: Int}` before the key type is checked,
+/// so the key type admits them, and the two keys are one key of that type. Compilation panics
+/// instead of refusing the program at the literal's key join.
+#[test]
+fn a_map_literal_with_keys_of_two_record_widths_panics() {
+    let msg = compile_panic(indoc! {r#"
+        m: Map({x: Int}, Int) = box(map([(x=1): 10, (x=1, y=2): 20]))
+        sum(m)
+    "#});
+    assert!(
+        msg.contains("substitution dropped the type of a replaced occurrence"),
+        "{msg}"
+    );
+}
+
+/// The domain of a map literal of two keys, `{Int where _ in [1, 2]}`, refines the key type
+/// `{Int where _ > 0}`.
+#[test]
+fn a_map_literal_of_two_keys_under_a_refined_key_type() {
+    check_sink(
+        indoc! {r#"
+            m: Map({Int where _ > 0}, Int) = box(map([1: 10, 2: 20]))
+            out = test_sink()
+            out << sum(m)
+        "#},
+        "[(): 30]",
+    );
+}
+
+#[test]
+fn map_key_witness_mixed_bounded_range_demands_admit_a_shorter_range() {
+    check_sink(
+        indoc! {r#"
+            limit = int_to_uint(3)
+            def total(xs):
+                a: List(Int) = xs
+                m: Map({UInt where _ < limit}, Int) = xs
+                sum(a) + sum(m)
+            out = test_sink()
+            out << total(box([10, 20]))
+        "#},
+        "[(): 60]",
     );
 }

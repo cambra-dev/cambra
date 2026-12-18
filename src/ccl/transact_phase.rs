@@ -79,7 +79,9 @@ use crate::ccl::Duplicate;
 use crate::ccl::{
     BaseType, BinOpKind, Builtin, Expr, F_DECISION, F_TIME, F_WRITE, F_WRITE_TARGETS, FieldKey,
     Lit, LogicKind, Name, ProjKey, Type, TypedBinding, TypedExprNode, WriterSite,
-    ccl_utils::{free_names_in_value, free_reads, is_free, is_free_in_value, refresh_let_binder},
+    ccl_utils::{
+        free_names_in_value, free_reads, history_ty, is_free, is_free_in_value, refresh_let_binder,
+    },
     feed_nest::LoopFeed,
     mut_elim::{
         Declared, FeedSite, WriterParam, WriterWalk, binding, close_recurrence_group,
@@ -153,7 +155,7 @@ pub(crate) fn materialize_root_refs(mut expr: Expr) -> Expr {
 /// each position of its domain, so inference stamps the binder's value type without the
 /// refinements any one contribution carries: a mutable variable seeded at `Int@100` binds
 /// `Mut(Int, _)`, and a keyed one seeded at a concrete map binds
-/// `Mut(Σ (σ : SubtypesOf(𝐾)). (σ ⤇ 𝑉), _)`.
+/// `Mut(Σ (σ : LosslessSubtypesOf(𝐾)). (σ ⤇ 𝑉), _)`.
 fn mut_var_value_ty(mut ty: &Type) -> Type {
     while let Some(value) = ty.mut_value_type() {
         ty = value;
@@ -598,7 +600,7 @@ fn partition_keys(key_names: &[Name], sites: &[RawSite]) -> Vec<Vec<Name>> {
 /// Each folded loop's history joins `bindings` as its own single-binding
 /// induction letrec wrapped *around* the transaction letrec; its trailing final
 /// reads and feed hoists go in the shared innermost body (the same shape
-/// [`crate::ccl::mut_elim::transform_loop`] emits, so recognition handles it
+/// `mut_elim`'s `transform_loop` emits, so recognition handles it
 /// unchanged), and `acc_views` carries each cross-read accumulator's per-position
 /// value stream for the writer-source zip.
 #[derive(Default)]
@@ -1299,7 +1301,7 @@ fn flatten_begin_bodies(mut expr: Expr) -> Expr {
 /// A call the block makes reaches here inlined: where the call stood — a statement's effect
 /// (`take(q)`), a binding's definition (`left = take(q)`), or an operand (`take(1) +
 /// take(2)`) — stands the callee's body, a chain of bindings and statements ending in its
-/// value, which [`walk_block`] and the footprint scans do not walk into. Each such chain is
+/// value, which [`WriterWalk`] and the footprint scans do not walk into. Each such chain is
 /// moved onto the block's spine in evaluation order, ahead of what it stood in, which keeps
 /// the chain's value ([`hoist_onto_spine`]); a statement left holding only a value does
 /// nothing and is dropped. Two calls of one function leave two copies of its body, binding
@@ -1397,7 +1399,7 @@ fn hoist_onto_spine(e: Expr, spine: &mut Vec<SpineStep>, nested: bool) -> Expr {
                 TypedExprNode::Case {
                     scrutinee: None,
                     branches,
-                    refuted: Vec::new(),
+                    refuted: Default::default(),
                 },
             )
             .with_ty(e.ty);
@@ -1525,7 +1527,7 @@ fn acts(effect: &Expr) -> bool {
 }
 
 /// Whether the function `f` of an application is a lambda, written where it stands or
-/// projected out of a tuple of values ([`projected_element`]).
+/// projected out of a tuple of values ([`projected_element`](crate::ccl::ccl_utils::projected_element)).
 fn applies_a_lambda(f: &Expr) -> bool {
     match &f.node {
         TypedExprNode::Lambda { .. } => true,
@@ -1831,10 +1833,12 @@ fn under_path_lets(path: &Path, term: Expr) -> (Expr, Vec<(TypedBinding, Name)>)
         .iter()
         .map(|(binding, _)| (binding.name.clone(), Name::fresh_like(&binding.name)))
         .collect();
+    let renaming = renames.iter().fold(Subst::id(), |subst, (from, to)| {
+        subst.extended_rename(from, to)
+    });
+    // The copied bindings also supply names in the block's refinements.
     let rename = |mut e: Expr| {
-        for (from, to) in &renames {
-            rename_var_uses(&mut e, from, to);
-        }
+        renaming.rewrite_expr(&mut e);
         e
     };
     let mut term = rename(term);
@@ -1842,6 +1846,7 @@ fn under_path_lets(path: &Path, term: Expr) -> (Expr, Vec<(TypedBinding, Name)>)
     for ((binding, bound), (_, to)) in kept.into_iter().zip(&renames).rev() {
         let mut binding = binding.duplicate();
         binding.name = to.clone();
+        binding.ty = renaming.apply_type(&binding.ty);
         if let PathBound::BlockValue { values } = bound {
             carried.push((binding, values.clone()));
             continue;
@@ -3290,8 +3295,8 @@ pub fn check_no_induction_only_transactions(
 ///
 /// [`partition_spine`] lifts only *top-level spine* induction writes out onto the
 /// enclosing loop; a write nested inside a statement-`Case` (an `if`) stays in the
-/// block. There, the writer walk has no `write_key` for it (`allowed_writes` holds
-/// only the root cells), so its value would be folded into the env and
+/// block. There, its target is outside [`WriterWalk`]'s `allowed_writes`, which holds
+/// only the root cells, so its value would be folded into the env and
 /// **silently dropped** from the decision record — the worst failure for a DB
 /// substrate, and one a `debug_assert` alone would let through in release. Catch
 /// it here as a user-facing error before the phase runs.
@@ -4273,17 +4278,6 @@ fn collect_key_inits(expr: &Expr, keys: &[Name], out: &mut HashMap<Name, MutVarD
     expr.walk_children(|c| collect_key_inits(c, keys, out));
 }
 
-/// The commit history type of a mutable variable key — `Txn ⤇ V`. A key's history
-/// binding has this type; a variable read of the key reduces it with
-/// `final_or_default`.
-///
-/// **A collection**, for the same reason an induction history is one: the engine stores one
-/// value per commit time of the domain, and every read of it is a read at a position.
-/// `Type::fun` would declare it a compute function.
-fn history_ty(domain: &Type, value_ty: &Type) -> Type {
-    Type::data_fun(domain.clone(), value_ty.clone())
-}
-
 /// `arg ▷ func : ty`.
 fn apply_ty(arg: Expr, func: Expr, ty: Type) -> Expr {
     let mut e = Expr::apply(arg, func);
@@ -4906,7 +4900,7 @@ impl StorePlan {
 /// need — a writer's iteration source, chiefly — and *above* everything that reads its
 /// keys. Cell declarations (`x: Cell(V) := init`, always top-level) are
 /// dropped on the way past: their seeds ride `key_init` and are consumed by the history
-/// bindings, and each key is re-bound by [`StorePlan::reads`] inside its own store. The
+/// bindings ([`StorePlan::bindings`]). The
 /// lower bound is what fixes a key declared *above* a writer's source binding (`pool:
 /// Mut(…); reqs = […]; for r in reqs: …`): splicing at the key would leave `reqs` bound
 /// below the letrec, a dangling reference the strict typecheck does not catch.

@@ -1082,10 +1082,7 @@ The work that remains, one PR per item, each updating the spec and design docs i
    Its `@Builtin` request source and response Feed stay private to the embedded run module.
 5. **Hot reload.** Bundles on the control port, the run-tree diff, `@RenamedFrom` on runs,
    qualified `@LoadFrom` loads, `@Discard`.
-6. **No trailing expressions**, once an output sink exists. The compiler's own test harness keeps
-   them through a compile option the CLI does not expose, and reads the value through the `main`
-   output.
-7. **The inspector's multi-file source pane.**
+6. **The inspector's multi-file source pane.**
 
 ---
 
@@ -1104,7 +1101,7 @@ the [Implementation stack](#implementation-stack).
 - **Trait requirements in generalized types.** A requirement a body places on a generic parameter is
   part of the inferred type, so a use that fails it is rejected at the use.
 - **Refinements over mutable state.** A refinement whose predicate reads a mutable variable,
-  `{String where _ in stock.keys()}` over `stock: Cell(Map(String, Int))`, names a key set that
+  `{String where _ in keys(stock)}` over `stock: Cell(Map(String, Int))`, names a key set that
   changes with each commit. The compiler cannot name a mutable map's key set in a type today, in one
   file or several. Needed for a per-run type such as `InStock` ([chl-spec.md, "9.7 Importing
   asserts a shareable module"](chl-spec.md#97-importing-asserts-a-shareable-module)).

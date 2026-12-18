@@ -209,7 +209,7 @@ fn is_elements_call(e: &Expr) -> bool {
     matches!(
         &e.node,
         TypedExprNode::Apply { function, .. }
-            if matches!(&function.node, TypedExprNode::TraitFn { trait_, .. } if trait_.reads_collections())
+            if matches!(&function.node, TypedExprNode::TraitFn { trait_, .. } if trait_.is_std(crate::ccl::infer::solver::traits::StdTrait::Iterable))
     )
 }
 
@@ -569,7 +569,7 @@ mod tests {
     /// produces an encoding, minus the passes between that leave a
     /// comprehension alone.
     fn encoded(code: &str) -> String {
-        let mut lctx = LoweringContext::default();
+        let mut lctx = LoweringContext::for_value();
         let lowered = crate::ccl::lower::modules::lower_program(
             &crate::ccl::load::LoadedProgram::test(code),
             &mut lctx,
@@ -697,7 +697,7 @@ mod tests {
             g"#}
     )]
     fn no_binding_stands_inside_a_predicate(#[case] code: &str) {
-        let mut lctx = LoweringContext::default();
+        let mut lctx = LoweringContext::for_value();
         let lowered = crate::ccl::lower::modules::lower_program(
             &crate::ccl::load::LoadedProgram::test(code),
             &mut lctx,

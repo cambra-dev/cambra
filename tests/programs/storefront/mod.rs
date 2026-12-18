@@ -94,7 +94,7 @@
 //! `catalog` and `inventory` literals all parse now (`docs/chl-spec.md`,
 //! "3.15 Variant constructors", "6.4 Refinement syntax" and "2.4 Atoms"), so both
 //! files pin the same blocker behind them: `SKU`'s predicate
-//! `_ in catalog.keys()` parses only as far as `in`, which is no expression
+//! `_ in keys(catalog)` parses only as far as `in`, which is no expression
 //! operator.  The parser recovers past each statement, so the same run also
 //! reports the other unshipped surfaces listed above that do not parse —
 //! `static assert`, `with begin():` in value position, and the bare annotation

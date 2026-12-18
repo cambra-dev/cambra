@@ -19,12 +19,14 @@ cargo clippy --release --all-targets -- -D warnings  # Lint (release) — CI run
 ./ci.sh --fix    # Authoritative gate: fmt + ALL THREE clippy passes + doc + formal + tests + the frontend, auto-formatting first. Run when asked; GitHub CI runs the same gates on every push.
 cargo test -q --no-fail-fast      # Run all tests
 cargo test <name>  # Run a specific test by name
+cargo it <name>    # Run the tests matching <name> in cambra's library test build (unit tests and tests/it/), with the executable they spawn
 ```
 
 `cargo test --lib` builds no `cambra` executable. The tests that run the command line spawn
-`target/<profile>/cambra` (`tests/it/mod.rs`, `cli`), so under `--lib` they run the executable an
-earlier build of that profile left, which can be stale, and fail when there is none. Adding
-`--test cli` builds it.
+`target/<profile>/cambra` (`tests/it/cli.rs`), so under `--lib` they find the executable an
+earlier build of that profile left, and fail when there is none or when a source it compiles from
+changed since. Adding `--test cli` builds it: `cargo it <name>` (`.cargo/config.toml`) is
+`cargo test -p cambra --lib --test cli <name>`.
 
 The local default is `./ci.sh fast` (or a bare `cargo test <name>`), including before pushing. Run the full `./ci.sh` when asked.
 
@@ -311,10 +313,11 @@ When planning, include updates to the appropriate docs to reflect the changes; v
 and fails when one stops compiling or answering as its header says. When a change breaks one,
 update the example and its comments in the same change.
 
-`tests/programs/skill_habits.rs` runs the rows of `references/python-habits.md`. `ROWS` holds
-each row's programs. A row that quotes a diagnostic has a program that commits the habit, with
-text of the diagnostic that the row's last cell quotes. A row that quotes none has a program in
-the CHL form the row gives, with its value. The test fails when main rewords a quoted diagnostic
+`tests/programs/skill_habits.rs` runs the rows of `references/python-habits.md` through the
+`cambra` executable. `ROWS` holds each row's programs. A row that quotes a diagnostic has a program
+that commits the habit, with text of the diagnostic that the row's last cell quotes. A row that
+quotes none has a program in the CHL form the row gives, which writes its result to standard
+output, with the lines it writes. The test fails when main rewords a quoted diagnostic
 or starts accepting a habit, and names the row. Correct the row and its case in the same change.
 A new row needs a case, or an entry in `UNCHECKED` with the reason.
 

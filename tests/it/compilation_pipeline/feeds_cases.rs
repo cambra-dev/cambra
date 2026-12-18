@@ -6,7 +6,7 @@ use std::time::Duration;
 use bit_set::BitSet;
 use cambra::ccl::context::{GlobalContext, compile_program, render_errors};
 use cambra::ccl::load::LoadedProgram;
-use cambra::interpreter::{ColumnValue, Consumer, Predicate, Tile, Value};
+use cambra::interpreter::{ColumnValue, Predicate, Tile, Value};
 use rstest_log::rstest;
 
 use indoc::{formatdoc, indoc};
@@ -1536,7 +1536,7 @@ fn a_comprehension_reads_a_feed_channel_fed_outside_a_transaction() {
 /// `match`'s arms carry patterns and an `if`'s carry guards. The loop carries no
 /// accumulator, which is what leaves the per-arm channel as the only representation of
 /// this feed (`src/ccl/design/mutability.md`, "Value-selecting `Case` and conditional
-/// induction writes (partially implemented)").
+/// induction writes").
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case::match_good("good", &[0u64], &[2i64])]
@@ -1935,8 +1935,7 @@ fn scalar_define_into_defer_is_rejected() {
         x <<= 1
         x"#};
     let mut ctx = GlobalContext::default();
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
-    let result = compile_program(&mut ctx, &LoadedProgram::test(code), consumer);
+    let result = compile_program(&mut ctx, &LoadedProgram::test(code));
     assert!(
         result.is_err(),
         "a scalar defined into a feed channel must be a type error"
@@ -1956,9 +1955,8 @@ fn defer_type_errors_render_against_user_shape() {
         x << "s"
         x"#};
     let mut ctx = GlobalContext::default();
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let loaded = LoadedProgram::from_text("<defer-error-shape-test>", code);
-    let errs = match compile_program(&mut ctx, &loaded, consumer) {
+    let errs = match compile_program(&mut ctx, &loaded) {
         Ok(_) => panic!("an Int and a String fed into one defer must be a type error"),
         Err(e) => e,
     };
@@ -1986,7 +1984,7 @@ fn defer_type_errors_render_against_user_shape() {
 fn expect_feed_error(code: &str, needle: &str) {
     let mut ctx = GlobalContext::default();
     let loaded = LoadedProgram::from_text("<feed-reject-test>", code);
-    let errs = match compile_program(&mut ctx, &loaded, Box::new(|| {})) {
+    let errs = match compile_program(&mut ctx, &loaded) {
         Ok(_) => panic!("expected a compile error containing {needle:?}; program compiled"),
         Err(e) => e,
     };
@@ -3003,7 +3001,7 @@ fn a_contribution_with_no_join_is_reported_once() {
         o
     "#};
     let loaded = LoadedProgram::from_text("<no-join-once-test>", code);
-    let errs = match compile_program(&mut GlobalContext::default(), &loaded, Box::new(|| {})) {
+    let errs = match compile_program(&mut GlobalContext::default(), &loaded) {
         Ok(_) => panic!("rows whose keys vary with a `def` parameter have no join"),
         Err(e) => e,
     };
@@ -3028,7 +3026,7 @@ fn a_target_fed_from_two_places_names_the_other() {
         o
     "#};
     let sources = LoadedProgram::from_text("<two-places-test>", code);
-    let errs = match compile_program(&mut GlobalContext::default(), &sources, Box::new(|| {})) {
+    let errs = match compile_program(&mut GlobalContext::default(), &sources) {
         Ok(_) => panic!("rows keyed by a loop's position need a target fed from one place"),
         Err(e) => e,
     };

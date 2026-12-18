@@ -234,6 +234,10 @@ not supply facts about their values or verify the fragment's placement in the pr
 post-planning check verifies placement: a name that escaped its binder into a type trips
 `enforce_bound_scope`, and `assert_well_scoped` audits it in debug builds.
 
+Proven lookup keeps its option extraction through refinement erasure. The earlier type check
+establishes membership, and the runtime projects the same `some` payload that checked lookup
+supplies. See [The checked lookup's refinement](collections.md#the-checked-lookups-refinement).
+
 ---
 
 ## Lambda Elimination (`ccl/lambda_elim.rs`)
@@ -782,50 +786,62 @@ boundary and is rejected.
 | `Lit`, value-position `Tuple` or `Record` | `Constant` or `MakeRecord` |
 | `Source(name)` | `MapResultWithSource` reads the registered source using the supplied upstream input |
 
+### Collection equality
+
+Equality on operands carrying collection levels converts to the existing `MapResult` binary
+operation rather than a fused scalar program. Its kernel can decide a mismatch in a partial
+tile, and withholds an undecided row. See
+[Collection equality](../../interpreter/design-operators.md#collection-equality).
+
 ### Element-wise chains
 
 `operator_conversion::fusable_prefix` reads each `Compose` chain at every position where an input
-operator exists. `convert_lifted` reads the function a node lifts over its input's elements (`𝑓`
-in `𝑓 ▷ map`) as a chain at the lifted level, of one element when it is not a `Compose`.
+operator exists. `convert_lifted` reads the function a node lifts over its input's elements (`𝑓` in
+`𝑓 ▷ map`) as a chain at the lifted level, of one element when it is not a `Compose`.
 `fusable_prefix` takes the longest prefix that is a function of the input column built from `id`,
 projections, closed constants (a literal, or a tuple, record or variant of them), binary and unary
 scalar builtins, std primitives, `variant_wrap`, `zip`s of such chains, and `let`s whose definiens
 and body are such chains, and reads of the variables they bind. It converts the prefix to
-`MapResult(input,
-Constant(FunctionDef::Scalar(program)))` (`interpreter/scalar_expr/parse.rs`, `fuse_prefix`). The
-program is a straight-line sequence of instructions over slots. Equal instructions share a slot, so
-a value is computed once however many times the chain expresses it, and a field path is read from
-the input as one slice. The arms of a `zip` in the prefix read the same input, so the fused chain
-has no `Memo`, `FanOut`, `Zip` or intermediate pair. A `let` in the prefix reads its definiens once,
-at the rows the `let` reads, and each read of its variable reads that value whatever the variable is
-applied to. Conversion compiles an unfused `let` the same way: it fans the input to the definiens
-and the body, and reads the variable off the bound operator. So the wrap lowering puts around a
-function's result, `let __output = 𝑒 in __output`, reads as `𝑒`, and a function call inlined into a
-chain fuses with it. An unfused `let` converts its definiens as a chain, of one element when it is
-not a composition, so a definiens fuses even where its body does not. A variable the prefix does
-not bind is read from an operator outside the program, so the prefix ends before it. A prefix is
-taken only when it holds at least two operations:
-`id`, a composition, a `let` and a variable count as none, a `zip` as two, and every other element
-as one. A `zip` alone meets the count, so `(x, x)` and the one-field `(a=x)` fuse. A lone unary
-operation keeps its own conversion, since it is one operator either way. A comparison of two
-records, `==` or `!=`, is read as one comparison per field both records carry, joined by `and` or
-`or`. Each record is read from the input, a constant, or built by a `zip` in the prefix. Two
-variants built in the prefix or held as constants compare their payloads when their tags agree, so
-the program builds no union. Two variants of different tags differ at every row, and two `unit`
-values are equal at every row, so those comparisons are decided while parsing. A decided field that
-cannot change the join is left out, and one that can decides the whole comparison. A comparison
-decided as a whole, a record against a non-record, a union read from the input, and an ordering of
-records or of variants have no program, and the prefix ends before them.
+`MapResult(input, Constant(FunctionDef::Scalar(program)))` (`interpreter/scalar_expr/parse.rs`,
+`fuse_prefix`). The program is a straight-line sequence of instructions over slots. Equal
+instructions share a slot, so a value is computed once however many times the chain expresses it,
+and a field path is read from the input as one slice. The arms of a `zip` in the prefix read the
+same input, so the fused chain has no `Memo`, `FanOut`, `Zip` or intermediate pair. A `let` in the
+prefix reads its definiens once, at the rows the `let` reads, and each read of its variable reads
+that value whatever the variable is applied to. Conversion compiles an unfused `let` the same way:
+it fans the input to the definiens and the body, and reads the variable off the bound operator. So
+the wrap lowering puts around a function's result, `let __output = 𝑒 in __output`, reads as `𝑒`, and
+a function call inlined into a chain fuses with it. An unfused `let` converts its definiens as a
+chain, of one element when it is not a composition, so a definiens fuses even where its body does
+not. A variable the prefix does not bind is read from an operator outside the program, so the prefix
+ends before it. A prefix is taken only when it holds at least two operations: `id`, a composition, a
+`let` and a variable count as none, a `zip` as two, and every other element as one. A `zip` alone
+meets the count, so `(x, x)` and the one-field `(a=x)` fuse. A lone unary operation keeps its own
+conversion, since it is one operator either way. A filter's predicate has no minimum
+(`scalar_expr::fuse_predicate`). The `Filter` evaluates a fused predicate over its input's values,
+so fusing even one operation removes the `Memo`, the `FanOut` and the predicate's second stream. A
+read of a `Bool` in each element is the program of that one read. A comparison of two records, `==`
+or `!=`, is read as one comparison per field both records carry, joined by `and` or `or`. Each
+record is read from the input, a constant, or built by a `zip` in the prefix. Two variants built in
+the prefix or held as constants compare their payloads when their tags agree, so the program builds
+no union. Two variants of different tags differ at every row, and two `unit` values are equal at
+every row, so those comparisons are decided while parsing. A decided field that cannot change the
+join is left out, and one that can decides the whole comparison. A comparison decided as a whole, a
+record against a non-record, a union read from the input, and an ordering of records or of variants
+have no program, and the prefix ends before them.
 
-A ``variant_wrap(`𝑐)`` or a variant constant yields a union column with the one arm `𝑐`, which
-holds every row. An absent arm reads as an empty one, so the program builds no other arm. A union
-with an arm that holds a collection is a union of tiles, not a column, so its wrap and its
-constants stay operators. The union's extent comes from the node's codomain
-(`OpConversionContext::extent_of`), since the payload names only its own arm. No operation reads a
-union column, so the prefix ends before a `variant_project`, a `variant_is`, or a comparison that
-reads a union from the input. A primitive answering an `Option` yields a union column with the arms
-`none` and `some`. It is the prefix's result, a field or payload of a product or variant the prefix
-builds, or the input of a conditional.
+A ``variant_wrap(`𝑐)`` or a variant constant yields a union column with the one arm `𝑐`, which holds
+every row. An absent arm reads as an empty one, so the program builds no other arm. A union with an
+arm that holds a collection is a union of tiles, not a column, so its wrap and its constants stay
+operators. The union's extent comes from the node's codomain (`OpConversionContext::extent_of`),
+since the payload names only its own arm. A ``variant_is(`𝑡)`` of a union read from the input is the
+one operation that reads a union column: `Instr::Is` answers, row by row, whether the row carries
+`𝑡`, from the rows its arm lists. A test of a union that the prefix built is decided while parsing,
+since such a union holds one arm. No other operation reads a union column, so the prefix ends before
+a `variant_project` outside a conditional, or a comparison that reads a union from the input. A
+primitive answering an `Option` yields a union column with the arms `none` and `some`. It is the
+prefix's result, a field or payload of a product or variant the prefix builds, or the input of a
+conditional.
 
 The prefix ends before the first element outside that set. An aggregate, a lookup, a store read,
 a constant that is not closed, and a conditional whose arms are not proved to split the rows

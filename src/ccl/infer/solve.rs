@@ -366,9 +366,8 @@ struct PlannedSpecialization {
     key: SpecKey,
     open: Option<OpenKey>,
     instantiation: Type,
-    /// The binder it stands under, with the binders its variables entered, when it is placed
-    /// below its definition ([`CoalesceCtx::placed`]).
-    placement: Option<(Name, Vec<Name>)>,
+    /// The binder it stands under when placed below its definition ([`CoalesceCtx::placed`]).
+    placement: Option<Name>,
     /// The clone, pinned and walked by the write pass; taken by the stamp pass when it stamps it.
     clone: Option<Expr>,
     /// Each node of the clone paired with the node of the definition it copies.
@@ -393,6 +392,15 @@ enum ScopeEntry {
     /// `Loop` accumulator). Recorded purely so name lookup stops here: a use
     /// under this binder refers to it, not to an outer generalized binding.
     Shadow(Name),
+}
+
+impl ScopeEntry {
+    fn name(&self) -> &Name {
+        match self {
+            Self::Generalized(frame) => &frame.name,
+            Self::Shadow(name) => name,
+        }
+    }
 }
 
 /// Specialization state for one generalized `let`, live while its body is
@@ -535,9 +543,10 @@ struct Specialization {
     /// variables to them; `None` for one that leaves none ([`clone_key`]).
     open: Option<OpenKey>,
     /// The instantiation of the use that minted this specialization, as it stood before the
-    /// pin. A use with this same instantiation, the same variables, is a copy of that use (a
-    /// refinement predicate holds the term it refines by), so the pins answered its join, and
-    /// it shares this clone whether or not the key determines it.
+    /// pin and read through suspensions ([`use_instantiation`]). A use with this same
+    /// instantiation, the same variables, is a copy of that use (a refinement predicate holds the
+    /// term it refines by), so the pins answered its join, and it shares this clone whether or
+    /// not the key determines it.
     instantiation: Type,
     /// Whether the use that minted this specialization sits inside a refinement
     /// predicate. Debug builds only, for the assertion in [`specialize_use`].
@@ -897,18 +906,86 @@ fn payload_pin(solver: &mut Solver, payload: &Type, ctx: &mut CoalesceCtx) -> Ty
     Type::Base(payload_trait_default(solver, v))
 }
 
-/// [`position_type`], when every trait obligation on `v` accepts it.
+/// The answer from [`position_type`] if it is in scope for `v` and satisfies its trait obligations.
 fn accepted_position_type(
     solver: &mut Solver,
     v: &Rc<crate::ccl::infer_var::InferVar>,
     ctx: &mut CoalesceCtx,
 ) -> Option<Type> {
     let position = position_type(solver, v, &mut ctx.occurrences)?;
+    if crate::ccl::subst::type_free_vars(&position)
+        .iter()
+        .any(|name| !v.telescope.contains(name))
+    {
+        return None;
+    }
+    // A refinement that reads `v` is no part of a type `v` can take: the position without it.
+    let position = match position {
+        Type::Refinement(base, refinements) => {
+            let kept: crate::ccl::RefinementSet = refinements
+                .iter()
+                .filter(|r| {
+                    let alone = Type::refined_one((*base).clone(), (*r).clone());
+                    !predicates_read_below(solver, &alone, v)
+                })
+                .cloned()
+                .collect();
+            Type::refined(*base, kept)
+        }
+        other => other,
+    };
+    if matches!(position, Type::Infer(_)) || predicates_read_below(solver, &position, v) {
+        return None;
+    }
     let watches = position_obligations(solver, v);
     watches
         .iter()
         .all(|(obligation, pos)| obligation.accepts_pin(solver, *pos, &position))
         .then_some(position)
+}
+
+/// Whether a refinement predicate of `ty`, at any depth, carries in one of its nodes' types `v`
+/// or a variable below `v` through upper bounds. Pinned to such a type, `v` would bound that
+/// variable by a predicate that reads it, and coalescing the predicate would reach itself. The
+/// result of a `match` whose only arm returns its payload is such a position: the `match`
+/// states its result as the payload, `__elem ≡ 𝑠 ▷ ctor_payload(N::c)`, and that term's type is
+/// the payload's.
+fn predicates_read_below(
+    solver: &mut Solver,
+    ty: &Type,
+    v: &crate::ccl::infer_var::InferVar,
+) -> bool {
+    fn node_types(
+        e: &Expr,
+        visited: &mut std::collections::HashSet<crate::ccl::PredicateId>,
+        held: &mut Vec<Rc<crate::ccl::infer_var::InferVar>>,
+    ) {
+        e.ty.walk_infer_vars(&mut |u| held.push(Rc::clone(u)));
+        crate::ccl::ccl_utils::walk_refined_predicates(&e.ty, visited, &mut |p, visited| {
+            node_types(p, visited, held)
+        });
+        e.walk_children(|child| node_types(child, visited, held));
+    }
+    let mut held = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    crate::ccl::ccl_utils::walk_refined_predicates(ty, &mut visited, &mut |p, visited| {
+        node_types(p, visited, &mut held)
+    });
+    let mut seen = std::collections::HashSet::new();
+    while let Some(u) = held.pop() {
+        if u.uid == v.uid {
+            return true;
+        }
+        if !seen.insert(u.uid) {
+            continue;
+        }
+        let upper = Rc::clone(u.bounds(solver).upper());
+        held.extend(upper.iter().filter_map(|b| match &b.ty {
+            Type::Infer(w) => Some(Rc::clone(w)),
+            _ => None,
+        }));
+    }
+    false
 }
 
 fn has_open_variant(ty: &Type) -> bool {
@@ -1171,6 +1248,17 @@ impl OccurrenceIndex {
                     stack.push(bound_ty);
                 }
                 stack.extend(upper.iter().map(|b| b.ty.clone()));
+                // An edge `v <: 𝑤` carries `𝑤`'s watches down to `v` (`link_watches`), so the
+                // operands of the obligations watching `v` reach a `𝑤` holding `v` in a lower
+                // bound when no type of the tree holds `𝑤`.
+                let watching: Vec<_> = v
+                    .watches(solver)
+                    .iter()
+                    .map(|(o, _)| Rc::clone(o))
+                    .collect();
+                for obligation in watching {
+                    stack.extend(obligation.operands().into_iter().flatten());
+                }
             }
         }
     }
@@ -1327,7 +1415,8 @@ fn position_answer(
     let mut kinds = v.bounds(solver).type_kinds.clone();
     kinds.extend(crate::ccl::infer_var::suspended_kinds_over(solver, v));
     for k in kinds.iter() {
-        if let crate::ccl::ty::TypeKind::SubtypesOf(b) = k
+        if let crate::ccl::ty::TypeKind::SubtypesOf(b)
+        | crate::ccl::ty::TypeKind::LosslessSubtypesOf(b) = k
             && let Ok(resolved) = resolve_var_type(solver, b)
             && let Some(answer) = offer(&resolved, partial)
         {
@@ -1948,11 +2037,8 @@ pub(super) fn check_scope_valid(
     scope: &BTreeSet<Name>,
     errors: &mut Vec<LocatedInferError>,
 ) {
-    // A failed definition has no value to discharge (ScopeExit::Keep), so its name can occur
-    // in types above its `let`. It is present only in an error-bearing tree; admitting its name
-    // does not admit a successful transparent definition whose name escaped substitution. An
-    // opaque binder is bound by its function body, or by the tree's top level, as inference
-    // binds it ([`crate::ccl::infer_var::body_opaque_binders`]).
+    // Opaque binders are bound by inference at their function or tree boundary.
+    // A recovered tree can also retain names whose definitions hold a recovery placeholder.
     let mut scope = scope.clone();
     collect_kept_let_binders(expr, &mut scope);
     scope.extend(crate::ccl::infer_var::body_opaque_binders(expr));
@@ -2308,6 +2394,17 @@ fn resolve_binder_slot(
     level: Level,
     ctx: &mut CoalesceCtx,
 ) {
+    resolve_binder_slot_with(solver, slot, label, level, ctx, resolve_var_type)
+}
+
+fn resolve_binder_slot_with(
+    solver: &mut Solver,
+    slot: &mut Type,
+    label: impl Fn() -> String,
+    level: Level,
+    ctx: &mut CoalesceCtx,
+    resolve: impl FnOnce(&mut Solver, &Type) -> Result<Type, CoalesceError>,
+) {
     // The write pass specializes the uses in the slot's predicates; resolving it is the stamp
     // pass's.
     if ctx.pass == Pass::Write {
@@ -2317,7 +2414,7 @@ fn resolve_binder_slot(
     let source = slot.clone();
     let (resolved, pending) =
         crate::ccl::infer::solver::coalesce::collecting_memberships(solver, |solver| {
-            resolve_var_type(solver, slot)
+            resolve(solver, slot)
         });
     match resolved {
         Ok(ty) => *slot = ty,
@@ -2372,13 +2469,7 @@ fn decide_memberships(
             &m.witnesses,
             &ResolvingScope(&ctx.binders),
         );
-        if !admitted
-            || (refused
-                && kind
-                    .children()
-                    .iter()
-                    .any(crate::ccl::subst::type_contains_infer))
-        {
+        if !admitted || (refused && kind.children().any(crate::ccl::subst::type_contains_infer)) {
             if with_origins.is_none() {
                 let (_, again) =
                     crate::ccl::infer::solver::coalesce::collecting_memberships(solver, |solver| {
@@ -2491,10 +2582,16 @@ fn settle_open_memberships(solver: &mut Solver, ctx: &mut CoalesceCtx) {
 /// Whether `kind` bounds its members by a type that does not resolve to a closed type.
 fn bound_is_open(solver: &mut Solver, kind: &crate::ccl::ty::TypeKind) -> bool {
     match kind {
+        crate::ccl::ty::TypeKind::LosslessSubtypesOf(b) => {
+            crate::ccl::subst::type_contains_infer(b)
+        }
         crate::ccl::ty::TypeKind::SubtypesOf(b) => {
             crate::ccl::subst::type_contains_infer(b)
                 && resolve_var_type(solver, b)
                     .map_or(true, |b| crate::ccl::subst::type_contains_infer(&b))
+        }
+        crate::ccl::TypeKind::Intersection(arms) => {
+            arms.iter().any(|arm| bound_is_open(solver, arm))
         }
         _ => false,
     }
@@ -2537,10 +2634,11 @@ fn decide_suspended_memberships(solver: &mut Solver, root: NodeId, ctx: &mut Coa
             panic!("a sum over one candidate resolved to a type that is not a sum: {sum}")
         };
         let found = witnesses[0].type_kind();
+        let required = resolved_kind(solver, &m.kind, 0, ctx);
         if crate::ccl::infer::solver::constrain::contains_resolved(
             solver,
             &found,
-            &m.kind,
+            &required,
             m.witnesses.witnesses(),
             &ResolvingScope(&ctx.binders),
         ) {
@@ -2569,6 +2667,9 @@ impl crate::ccl::infer::solver::smt::ScopeEnv for ResolvingScope<'_> {
     }
     fn facts(&self) -> Vec<Expr> {
         self.0.facts()
+    }
+    fn literal_bindings(&self) -> super::solver::smt::LiteralBindings {
+        self.0.literal_bindings()
     }
     fn is_skip_smt(&self) -> bool {
         false
@@ -2617,10 +2718,9 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
     // answered by its assumptions, and each use's clone carries out its copies' answers.
     let mut instance_call = false;
     if rewrites && !ctx.discarding {
-        // `c ▷ Iterable::elements` whose obligation the collection rule answered is `c`: the
-        // collection is its own `Elements`, and `elements` the identity
+        // A call the collection rule answers is its argument
         // (`src/ccl/design/type-inference.md`, "A collection is answered off the table").
-        if let Some(collection) = elements_of_a_collection(expr) {
+        if let Some(collection) = collection_rule_argument(expr) {
             *expr = collection;
             return coalesce_node_inner(solver, expr, level, ctx);
         }
@@ -2730,6 +2830,47 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
         TypedExprNode::Cast { value, .. } => {
             coalesce_node(solver, value, level, ctx);
         }
+        TypedExprNode::Member {
+            key,
+            domain,
+            source,
+            ..
+        } => {
+            coalesce_node(solver, key, level, ctx);
+            if ctx.pass == Pass::Write
+                && let Some(source) = source
+            {
+                walk_type_predicates(solver, source, level, ctx);
+            }
+            let source = if ctx.pass == Pass::Stamp {
+                source.take()
+            } else {
+                None
+            };
+            // A member's domain is the input position of the collection's
+            // shape. Resolve at that polarity: a lookup key contributes a lower
+            // bound to it, but must not become the collection's domain.
+            resolve_binder_slot_with(
+                solver,
+                domain,
+                || "lookup key domain".to_string(),
+                level,
+                ctx,
+                |solver, domain| {
+                    // A concrete producer, unlike the demand shape, has
+                    // not acquired either proof's bounds. A parameter may
+                    // remain opaque here; its shape edge is then the read.
+                    if let Some(source) = source
+                        && let Some(actual_domain) = resolve_var_type(solver, &source)?.domain()
+                    {
+                        return Ok(actual_domain);
+                    }
+                    let shape = Type::fun(domain.clone(), Type::Base(crate::ccl::BaseType::Unit));
+                    resolve_var_type(solver, &shape)
+                        .map(|shape| shape.domain().expect("resolved function's domain"))
+                },
+            );
+        }
         TypedExprNode::BinOp { left, right, .. } => {
             coalesce_node(solver, left, level, ctx);
             coalesce_node(solver, right, level, ctx);
@@ -2818,7 +2959,7 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
                 ctx,
             );
             let binding_name = binding.name.clone();
-            ctx.binders.push_let(binding, bound_expr);
+            ctx.binders.push_let(binding, Some(bound_expr));
             with_shadows(ctx, [binding_name.clone()], |ctx| {
                 coalesce_node(solver, body, level, ctx)
             });
@@ -3035,6 +3176,8 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
                 ctx.binders.extend_facts(facts);
                 with_shadows(ctx, pattern_name.clone(), |ctx| {
                     coalesce_node(solver, &mut b.guard, level, ctx);
+                    ctx.binders
+                        .extend_facts(super::solver::smt::guard_facts(solver, &b.guard));
                     coalesce_node(solver, &mut b.body, level, ctx);
                 });
                 ctx.binders.truncate_facts(depth);
@@ -3321,8 +3464,7 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
             // has no definiens to discharge at all, so its body type lifts with
             // the binder's name still in it (`Typing::close_let_type`). Through the
             // body type: an internal `Let` transports its result without reading it.
-            // A stand-in definition (`run_with_params`) has no value to discharge, as
-            // emission kept the name over it (`ScopeExit::Keep`).
+            // A stand-in definition (`run_with_params`) has no coalesced value to substitute.
             let body_ty = body.ty.clone();
             if binding.transparency == BindingTransparency::Transparent
                 && !matches!(bound_expr.node, TypedExprNode::Error)
@@ -3687,21 +3829,26 @@ fn run_instance_primitive(expr: &mut Expr, instances: &InstanceTable) {
     }
 }
 
-/// The collection `expr` walks, when it is `c ▷ Iterable::elements` and the collection rule
-/// answers the call's obligation; the call's argument is moved out of it.
-pub(crate) fn elements_of_a_collection(expr: &mut Expr) -> Option<Expr> {
+/// Whether `function` is a trait function whose obligation the collection rule answers.
+pub(crate) fn answered_by_collection_rule(function: &Expr) -> bool {
+    matches!(
+        &function.node,
+        TypedExprNode::TraitFn { obligation, .. }
+            if obligation.get().is_some_and(|o| matches!(o.answer(), Answer::Collection))
+    )
+}
+
+/// The argument of `expr`, moved out of it, when `expr` is a call the collection rule answers.
+pub(crate) fn collection_rule_argument(expr: &mut Expr) -> Option<Expr> {
     let TypedExprNode::Apply { argument, function } = &expr.node else {
         return None;
     };
-    let TypedExprNode::TraitFn { obligation, .. } = &function.node else {
-        return None;
-    };
-    if !matches!(obligation.get()?.answer(), Answer::Collection) {
+    if !answered_by_collection_rule(function) {
         return None;
     }
     debug_assert!(
         !matches!(argument.node, TypedExprNode::Error),
-        "an `elements` call's argument is a lowered source"
+        "the argument of a call the collection rule answers is not an error"
     );
     let TypedExprNode::Apply { argument, .. } = std::mem::take(expr).node else {
         unreachable!("matched an application above")
@@ -3755,10 +3902,7 @@ fn use_instance_function(expr: &mut Expr, instance: &TraitInstance, ctx: &mut Co
     // takes the innermost copy in scope.
     let copies = |name: &Name| ctx.instances.declared_binding(name) == Some(&binding);
     let in_scope = ctx.scope.iter().rev().find_map(|entry| {
-        let name = match entry {
-            ScopeEntry::Generalized(frame) => &frame.name,
-            ScopeEntry::Shadow(name) => name,
-        };
+        let name = entry.name();
         copies(name).then(|| name.clone())
     });
     let Some(copy) = in_scope else {
@@ -3813,7 +3957,7 @@ fn use_instance_function(expr: &mut Expr, instance: &TraitInstance, ctx: &mut Co
 /// specializes here.
 ///
 /// This can't delegate the type-walk to
-/// [`walk_refined_predicates_mut`]: its per-predicate transform is
+/// [`walk_refined_predicates_mut`](crate::ccl::ccl_utils::walk_refined_predicates_mut): its per-predicate transform is
 /// `coalesce_node`, which needs `&mut CoalesceCtx` — and the memo lives *in*
 /// that ctx, so the combinator's `&mut PredMemo` and the transform's `&mut ctx`
 /// would alias. Pulling the memo out would force it through `coalesce_node`'s
@@ -4172,8 +4316,8 @@ fn types_of(arguments: &[(smol_str::SmolStr, Type)]) -> Vec<Type> {
 ///
 /// `frame_idx` identifies the generalized binding in `ctx.scope`, and `instance_call` says
 /// the use is a trait function's call [`use_instance_function`] made. Key the live
-/// instantiation before pinning; coalesce new clones in the definition's scope,
-/// not the caller's. Memo hits are not pinned again.
+/// instantiation before pinning. Coalesce each new clone in its placement's scope.
+/// A memo hit reuses the clone already pinned there.
 /// See `src/ccl/design/type-inference.md`, "Specialization scope and lifecycle".
 // `ConstrainCache` keys on `Type`, whose `Refinement` predicates carry interior
 // mutability; the solver relies on identity-by-`uid`, not the mutable payload
@@ -4213,9 +4357,10 @@ pub(super) fn specialize_use(
     // pins read from the use's context ([`clone_key`]).
     let (key, open) = clone_key(solver, &use_expr.ty, &resolved, ctx);
     // A copy of a use already specialized shares its clone: its instantiation is the same
-    // variables, so the clone's pins answered the one join around both. See
+    // variables, read through the suspensions the copying substitution minted on them
+    // ([`use_instantiation`]), so the clone's pins answered the one join around both. See
     // `src/ccl/design/type-inference.md`, "A use shares the clone its pins answer alike".
-    let instantiation = use_expr.ty.clone();
+    let instantiation = use_instantiation(solver, &use_expr.ty);
     let discarding = ctx.discarding;
     let by_key = clone_key_can_share(open.as_ref(), discarding);
     let shares = |s: &Specialization| {
@@ -4238,18 +4383,12 @@ pub(super) fn specialize_use(
     // parameter's kind at none) leaves the resolved instance reading less than it does.
     let mut read = crate::ccl::subst::type_free_vars(&resolved);
     read.extend(argument_reads(solver, &use_expr.ty));
-    let between: Vec<Name> = ctx.scope[frame_idx + 1..]
+    let below_definition = &ctx.scope[frame_idx..];
+    let placement_index = below_definition
         .iter()
-        .filter_map(|entry| match entry {
-            ScopeEntry::Shadow(n) => Some(n.clone()),
-            ScopeEntry::Generalized(_) => None,
-        })
-        .collect();
-    let placement = between
-        .iter()
-        .rposition(|n| read.contains(n))
-        .map(|innermost| (between[innermost].clone(), between[..=innermost].to_vec()));
-    if let Some((binder, _)) = &placement {
+        .rposition(|entry| read.contains(entry.name()));
+    let placement = placement_index.map(|index| below_definition[index].name().clone());
+    if let Some(binder) = &placement {
         let ScopeEntry::Generalized(frame) = &ctx.scope[frame_idx] else {
             unreachable!("lookup_generalized returns indices of Generalized entries only");
         };
@@ -4269,6 +4408,12 @@ pub(super) fn specialize_use(
             return;
         }
     }
+    let entered_binders = placement_index.map_or_else(Vec::new, |index| {
+        below_definition[..=index]
+            .iter()
+            .map(|entry| entry.name().clone())
+            .collect()
+    });
     let ScopeEntry::Generalized(frame) = &mut ctx.scope[frame_idx] else {
         unreachable!("lookup_generalized returns indices of Generalized entries only");
     };
@@ -4402,10 +4547,6 @@ pub(super) fn specialize_use(
     let mut clone = frame.def.duplicate();
     let mut origins = HashMap::new();
     copied_nodes(&frame.def, &clone, &mut origins);
-    let entered_binders = placement
-        .as_ref()
-        .map(|(_, entered)| entered.clone())
-        .unwrap_or_default();
     // A variable minted for one of the binding's own parameters has no original whose scope it
     // could inherit, so it stands where the clone does: where the definition stands, under the
     // binders the placement enters.
@@ -4716,13 +4857,8 @@ pub(super) fn specialize_use(
         );
     }
 
-    // Walk the clone re-entrantly, in the definition site's scope: every entry above the
-    // frame (including the frame itself — CCL `let` is non-recursive, so the definition
-    // cannot reference its own name and a same-named *outer* binding below the frame must
-    // stay visible) was introduced between the definition and this use and is suspended
-    // for the duration. Nested generalized `let`s inside the clone push their own frames
-    // on the truncated stack and specialize recursively. The stamp pass walks it again,
-    // in the same scope, to stamp it ([`stamp_use`]).
+    // Walk the clone in the scope where it will be spliced. The stamp pass uses the
+    // same scope ([`stamp_use`]).
     let pin_succeeded = pinned.is_ok();
     let origins = Rc::new(origins);
     let level = cutoff + 1 + raise;
@@ -4789,7 +4925,7 @@ pub(super) fn specialize_use(
         referenced: false,
         raised: Vec::new(),
     };
-    if let Some((binder, _)) = placement {
+    if let Some(binder) = placement {
         let (frame_name, occurrence, transparency, parameter_mode) = (
             frame.name.clone(),
             frame.occurrence,
@@ -4826,9 +4962,9 @@ pub(super) fn specialize_use(
     frame.specs.push(spec);
 }
 
-/// Suspend the scope entries a clone of the binding at `frame_idx` does not see, and enter the
-/// binders its placement stands under: the scope the definition stands in, where the clone is
-/// walked. Every entry above the frame was introduced between the definition and the use.
+/// Suspend the scope inside the clone's placement. A placed clone retains the specialization
+/// frames of the bindings its types can use. A definition-site clone keeps the scope of the
+/// non-recursive definition.
 ///
 /// An instance's function is the exception: a trait function's call in its body may be
 /// answered by the same instance at other types, `Area(Two(T))`'s `area` calling `Area` at
@@ -4838,20 +4974,20 @@ fn suspend_for_clone(
     ctx: &mut CoalesceCtx,
     frame_idx: usize,
     base_name: &Name,
-    placement: Option<&(Name, Vec<Name>)>,
+    placement: Option<&Name>,
 ) -> (usize, Vec<ScopeEntry>) {
-    let kept_to = if ctx.instance_functions.contains(base_name) {
+    let kept_to = if let Some(binder) = placement {
+        ctx.scope
+            .iter()
+            .rposition(|entry| entry.name() == binder)
+            .expect("the placement binder is in scope at the use")
+            + 1
+    } else if ctx.instance_functions.contains(base_name) {
         frame_idx + 1
     } else {
         frame_idx
     };
     let suspended = ctx.scope.split_off(kept_to);
-    // A placed clone stands under the binders its variables entered, so a use inside it whose
-    // instance reads one of them is placed there too.
-    if let Some((_, entered)) = placement {
-        ctx.scope
-            .extend(entered.iter().cloned().map(ScopeEntry::Shadow));
-    }
     (kept_to, suspended)
 }
 
@@ -5068,11 +5204,12 @@ fn copied_use_spec(
         frame.name,
     );
     let (let_node, name) = (frame.let_node, frame.name.clone());
+    let instantiation = use_instantiation(solver, &use_expr.ty);
     if let Some(at) = ctx
         .plan
         .specs
         .iter()
-        .position(|s| s.let_node == let_node && s.instantiation == use_expr.ty)
+        .position(|s| s.let_node == let_node && s.instantiation == instantiation)
     {
         return at;
     }
@@ -5096,6 +5233,27 @@ fn copied_use_spec(
             name,
         )
     })
+}
+
+/// The instantiation `ty` of a use carries, read through the suspensions substitutions minted
+/// on it ([`InferVar::suspended_from`](crate::ccl::infer_var::InferVar::suspended_from)). A
+/// substitution that copies a term holding the use types the copy's node by a suspension of
+/// the use's variable, so the copy carries the use's instantiation under that substitution.
+fn use_instantiation(solver: &Solver, ty: &Type) -> Type {
+    fn go(solver: &Solver, ty: &mut Type) {
+        if let Type::Infer(v) = ty {
+            let mut root = Rc::clone(v);
+            while let Some(up) = root.suspended_from(solver) {
+                root = up;
+            }
+            *ty = Type::Infer(root);
+            return;
+        }
+        ty.walk_children_mut(|child| go(solver, child));
+    }
+    let mut ty = ty.clone();
+    go(solver, &mut ty);
+    ty
 }
 
 /// Find a planned clone for a predicate copied during the read-only stamp pass.
@@ -5200,7 +5358,7 @@ fn serve_use(
         unreachable!("suspended entries were restored above the frame");
     };
     match placement {
-        Some((binder, _)) => {
+        Some(binder) => {
             let (frame_name, occurrence, transparency, parameter_mode) = (
                 frame.name.clone(),
                 frame.occurrence,
@@ -5369,6 +5527,7 @@ pub(super) fn coalesce_generalized_let(
     let Some(ScopeEntry::Generalized(mut frame)) = ctx.scope.pop() else {
         unreachable!("the binding's frame still tops the scope after a balanced body walk");
     };
+    splice_placed(solver, ctx, std::slice::from_ref(&frame.name), &mut body);
     if let Some(binding) = unchanged {
         // The definition is walked alone after its last use, as the stamp pass checks it, so
         // the uses inside it are specialized too.
@@ -6380,7 +6539,7 @@ mod tests {
 
     /// Clones `infer` makes of generalized definitions in `code`.
     fn inference_clones(code: &str) -> usize {
-        let mut lctx = crate::ccl::lower::LoweringContext::default();
+        let mut lctx = crate::ccl::lower::LoweringContext::for_value();
         let lowered = crate::ccl::lower::modules::lower_program(
             &crate::ccl::load::LoadedProgram::test(code),
             &mut lctx,
@@ -6789,7 +6948,7 @@ mod tests {
             TypedExpr::new(TypedExprNode::Case {
                 scrutinee: Some(Box::new(TypedExpr::var("m"))),
                 branches: vec![arm("a", "v"), arm("b", "w")],
-                refuted: Vec::new(),
+                refuted: Default::default(),
             }),
         );
         // The tail is what makes the widening observable, and *any* consumer that

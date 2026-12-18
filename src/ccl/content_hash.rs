@@ -194,7 +194,7 @@ fn hash_name_ref(name: &Name, env: &[&Name], free: FreeVars<'_>, state: &mut Def
 }
 
 fn hash_evaluated_key(
-    key: &Option<crate::ccl::place::EvaluatedKey>,
+    key: Option<&crate::ccl::place::EvaluatedKey>,
     env: &[&Name],
     free: FreeVars<'_>,
     state: &mut DefaultHasher,
@@ -214,6 +214,29 @@ fn hash_evaluated_key(
         Some(EvaluatedKey::Literal(lit)) => {
             2u8.hash(state);
             lit.hash(state);
+        }
+    }
+}
+
+fn hash_footprint_key(
+    key: Option<&crate::ccl::place::FootprintKey>,
+    env: &[&Name],
+    free: FreeVars<'_>,
+    state: &mut DefaultHasher,
+) {
+    use crate::ccl::place::FootprintKey;
+    match key {
+        None => 0u8.hash(state),
+        Some(FootprintKey::Evaluated(key)) => hash_evaluated_key(Some(key), env, free, state),
+        Some(FootprintKey::Project(value, step)) => {
+            3u8.hash(state);
+            hash_footprint_key(Some(value.as_ref()), env, free, state);
+            hash_footprint_path(std::slice::from_ref(step.as_ref()), env, free, state);
+        }
+        // A read point numbers the body's reads, so it is no part of what the key names.
+        Some(FootprintKey::Deref(value, _)) => {
+            4u8.hash(state);
+            hash_footprint_key(Some(value.as_ref()), env, free, state);
         }
     }
 }
@@ -238,7 +261,7 @@ fn hash_footprint_root(
         } => {
             std::mem::discriminant(root).hash(state);
             hash_type(addresses, &mut env.to_vec(), &mut Vec::new(), free, state);
-            hash_evaluated_key(key, env, free, state);
+            hash_footprint_key(key.as_ref(), env, free, state);
         }
     }
 }
@@ -255,7 +278,7 @@ fn hash_footprint_path(
         std::mem::discriminant(step).hash(state);
         match step {
             FootprintStep::Field(key) => key.hash(state),
-            FootprintStep::Index(key) => hash_evaluated_key(key, env, free, state),
+            FootprintStep::Index(key) => hash_evaluated_key(key.as_ref(), env, free, state),
         }
     }
 }
@@ -405,7 +428,7 @@ fn hash_type<'a>(
             ws.len().hash(state);
             for w in ws {
                 std::mem::discriminant(&w.type_kind()).hash(state);
-                for c in w.children() {
+                for c in w.types() {
                     hash_type(c, env, wenv, free, state);
                 }
                 wenv.push(*w.id());
@@ -625,6 +648,7 @@ fn hash_payload<'a>(
                 }
             }
         }
+        N::Member { domain, .. } => hash_type(domain, env, wenv, free, h),
         // The shape — how many generators, and how many guards each holds —
         // plus each generator's binder. The sources, guards and element are
         // children, reached by the scoped fold.
@@ -830,8 +854,8 @@ fn hash_payload<'a>(
 /// Hash one subtree under its positional binder environment and free-name policy.
 ///
 /// `for_each_scoped_item` supplies term references, key references and scoped children.
-/// Each child restores the environment depth after recursion. Record fields and
-/// disjoint-join operands are sorted locally; other children retain traversal order.
+/// Each child restores the environment depth after recursion. Children of a node with
+/// [`TypedExprNode::has_unordered_children`] are sorted; others retain traversal order.
 /// See `src/ccl/design/diffing.md`, "Scoping comes from one place".
 fn hash_rel<'a>(
     e: &'a TypedExpr,
@@ -883,7 +907,7 @@ fn hash_rel<'a>(
         // position order with the ordered nodes below.
         // A realized conditional's legs are over distinct candidates, and which leg holds a
         // row is its gate's, not its position's, so they canonicalize the same way.
-        N::DisjointJoin(_) | N::Realized { .. } => {
+        node if node.has_unordered_children() => {
             children.sort_unstable();
             children.hash(&mut h);
         }

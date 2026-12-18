@@ -3,7 +3,7 @@
 //! the calling thread. See `src/interpreter/design-dispatcher.md`, "Running a compiled program".
 
 use std::ops::ControlFlow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::{PoisonError, RwLock};
 
 use smol_str::SmolStr;
@@ -22,12 +22,12 @@ use crate::interpreter::{BaseType, DataSink, Extent};
 /// Run `program`'s pipelines through a dispatcher of `morsel_rows` on the calling thread.
 /// The breakers are the producers in the chains under its sinks' producers and its `main` output's that are pipeline
 /// breakers (`TileProducer::as_breaking`), each store a reader slot reaches, and each sink's
-/// own and the `main` output's ([`SinkBreaker`]), whose pipeline no pipeline reads. A breaker's
+/// own and the `main` output's ([`SinkConsumer`]), whose pipeline no pipeline reads. A breaker's
 /// pipeline reads the pipelines of the nearest breakers beneath it, and the consumer at the
 /// breaker's input is placed in the pipeline: the [`Entry`] there for a breaker in a chain, the
 /// sink's consumer for a sink, and the entry before the driver's consumer for the `main` output
 /// (`CompiledOutput::main_entry`). A pipeline pulls only its breaker's input, and a sink's pipeline
-/// pulls the sink's producer, so a sink receives its producer's answer one package at a time, and
+/// pulls the sink's producer, so a sink receives its producer's answer one morsel at a time, and
 /// the `main` output its answers merged at its finish ([`run_program_into`]). A sink is done once
 /// its producer is released whole; the run ends with one pull of each sink, which signals
 /// `CompiledProgram::done` once every sink is. It answers what it planned for each pipeline, in
@@ -37,7 +37,7 @@ use crate::interpreter::{BaseType, DataSink, Extent};
 /// inputs so a feedback subscription refers to the same pipeline. Each transaction writer submits its proposals through its own pipeline.
 ///
 ///
-/// [`SinkBreaker`]: crate::interpreter::tile_operators::SinkBreaker
+/// [`SinkConsumer`]: crate::interpreter::tile_operators::SinkConsumer
 ///
 /// After placement each leaf announces its decided region through its consumer. The first
 /// poll also delivers retained output and inherited completion. Each pipeline queues the
@@ -137,10 +137,10 @@ fn collect_run(
     })
 }
 
-/// [`run_program_polling`] handing `main` the answers of the `main` output (`SinkBreaker::main`):
-/// with no live source, one answer at the output pipeline's finish, its packages' answers merged
+/// [`run_program_polling`] handing `main` the answers of the `main` output (`SinkConsumer::main`):
+/// with no live source, one answer at the output pipeline's finish, its morsels' answers merged
 /// with what the producer states complete; over a live
-/// source, each package's answer as it is consumed, and at the finish the answer that states the
+/// source, each morsel's answer as it is consumed, and at the finish the answer that states the
 /// output complete. The answers add up to a terminal one. The driver of a program that reads a live
 /// source prints each delivery's part of the `main` output as it arrives. It answers what it
 /// planned for each pipeline, in pipeline order.
@@ -153,7 +153,7 @@ fn collect_run(
 ///
 /// Where [`run`] panics. In a debug build, where a run that returns has not released the `main`
 /// output's producer whole, where the pull at the output's finish answers a key or a value no
-/// package consumed, and where the answers do not add up to a terminal one.
+/// morsel consumed, and where the answers do not add up to a terminal one.
 pub fn run_program_into(
     program: &mut CompiledProgram,
     morsel_rows: usize,
@@ -161,6 +161,28 @@ pub fn run_program_into(
     on_idle: &mut dyn FnMut(),
 ) -> Result<Vec<Planned>, Refused> {
     run_into(program, morsel_rows, default_workers(), main, on_idle)
+}
+
+/// Run `program`'s sink outputs, as the `cambra` executable runs a program, until every live
+/// source yields everything, with [`default_workers`] workers. A `main` output, which only a
+/// program compiled for its value has, is not a root. `on_idle` runs as
+/// [`run_program_polling`]'s does.
+///
+/// # Errors
+///
+/// As [`run_program`]. A refused run leaves nothing placed.
+///
+/// # Panics
+///
+/// As [`run_program`].
+pub(crate) fn run_program_sinks(
+    program: &CompiledProgram,
+    morsel_rows: usize,
+    on_idle: &mut dyn FnMut(),
+) -> Result<(), Refused> {
+    let mut targets = Targets::default();
+    targets.add_sinks(program);
+    targets.run(morsel_rows, &mut Idle(on_idle)).map(|_| ())
 }
 
 /// [`run_program_into`] with `workers` workers.
@@ -193,7 +215,7 @@ fn run_into(
             targets.push((
                 slot,
                 SinkOutput::new(main.clone()),
-                TargetEntry::Main(placement),
+                TargetEntry::Main(placement, Default::default()),
             ));
         }
     }
@@ -267,7 +289,7 @@ pub trait RunObserver {
 
     /// The pass has polled its live sources and notified no pipeline yet.
     fn polled(&mut self) {}
-    /// No package or finish is claimed and incomplete, and none is claimable. `changed` says
+    /// No morsel or finish is claimed and incomplete, and none is claimable. `changed` says
     /// whether the pass notified a pipeline or closed one. `Break` ends the run here.
     fn drained(&mut self, changed: bool) -> ControlFlow<()>;
 }
@@ -313,7 +335,7 @@ impl Targets {
     }
 
     /// `program`'s `main` output, whose producer the run pulls from `slot` and hands the answers
-    /// to `sink` (`SinkBreaker::main`).
+    /// to `sink` (`SinkConsumer::main`).
     ///
     /// # Panics
     ///
@@ -328,8 +350,11 @@ impl Targets {
             .main()
             .and_then(|output| output.main_entry.clone())
             .expect("a `main` output keeps the placement of the entry before its consumer");
-        self.0
-            .push((slot, SinkOutput::new(sink), TargetEntry::Main(placement)));
+        self.0.push((
+            slot,
+            SinkOutput::new(sink),
+            TargetEntry::Main(placement, Default::default()),
+        ));
     }
 
     /// Run the pipelines under every root until `observer` breaks or every live source yields
@@ -413,45 +438,57 @@ fn run_targets(
 ) -> Result<Ended, Refused> {
     let _sinks = SinksUnplacedOnUnwind(targets);
     let mut planner = Planner::default();
-    let mut sink_breakers = Vec::new();
     let mut sink_pipelines = Vec::new();
-    for (at, (root, sink, entry)) in targets.iter().enumerate() {
-        let breaker = match entry {
-            TargetEntry::Sink(_) => {
-                crate::interpreter::tile_operators::SinkBreaker::new(root.clone(), sink.clone())
-            }
-            TargetEntry::Main(_) => {
-                crate::interpreter::tile_operators::SinkBreaker::main(root.clone(), sink.clone())
-            }
-        };
+    for (at, (root, _, _)) in targets.iter().enumerate() {
         let under = {
             let root = root.read().unwrap_or_else(PoisonError::into_inner);
             let producer = root.as_ref().expect("a root holds the producer it pulls");
             planner.pipelines_under(&**producer, "sink", None)
         };
-        let pipeline = planner.add(Located::Sink(at), format!("SinkBreaker#{at}"), under);
+        let pipeline = planner.add(Located::Sink(at), format!("SinkConsumer#{at}"), under);
         sink_pipelines.push(pipeline);
-        sink_breakers.push(Arc::new(breaker));
     }
     planner.check_direct();
     if let Some(refused) = planner.refused.take() {
         unplace(&planner.placements, targets);
         return Err(refused);
     }
+    // Choose the main sink before any delivery. Reuse it across pauses so
+    // an already delivered terminal morsel is remembered on the next pass.
+    let live = planner
+        .leaves
+        .iter()
+        .flatten()
+        .any(|(_, input)| input.external.is_some());
+    let output_subscriptions: Vec<_> = targets
+        .iter()
+        .map(|(root, sink, entry)| match entry {
+            TargetEntry::Sink(consumer) => consumer.clone(),
+            TargetEntry::Main(_, subscription) => subscription
+                .get_or_init(|| {
+                    Arc::new(crate::interpreter::sinks::SinkConsumer::main(
+                        root.clone(),
+                        sink.clone(),
+                        live,
+                    ))
+                })
+                .clone(),
+        })
+        .collect();
     for ((_, _, entry), (pipeline, breaker)) in targets
         .iter()
-        .zip(sink_pipelines.iter().zip(&sink_breakers))
+        .zip(sink_pipelines.iter().zip(&output_subscriptions))
     {
         let local = PipelineId(*pipeline);
         match entry {
             TargetEntry::Sink(consumer) => {
                 consumer.place(local, breaker.input_tiling(InputId::ONLY))
             }
-            TargetEntry::Main(placement) => placement.set(Some(local)),
+            TargetEntry::Main(placement, _) => placement.set(Some(local)),
         }
     }
     let mut reach = |pipeline: PipelineId, call: &mut Call<'_>| match &planner.located[pipeline.0] {
-        Located::Sink(sink) => call(&*sink_breakers[*sink], InputId::ONLY),
+        Located::Sink(sink) => call(&*output_subscriptions[*sink], InputId::ONLY),
         Located::Store { store, .. } => call(
             store
                 .write()
@@ -462,6 +499,7 @@ fn run_targets(
         Located::Chain(handle) => call(&**handle, InputId::ONLY),
     };
     let mut dispatcher = Dispatcher::new(planner.reads.clone(), morsel_rows);
+    dispatcher.plan_outputs(&mut reach);
     let mut planned = Vec::new();
     let mut sources: Vec<Leaf> = Vec::new();
     let mut registered = HashMap::new();
@@ -477,10 +515,22 @@ fn run_targets(
         reach(pipeline, &mut |breaker, at| {
             dispatcher.consumes_input(pipeline, breaker.input_tiling(at));
         });
+        let mut routed = false;
         for &read in &planner.reads[id] {
-            let (pusher, one) = pushing_end(&mut reach, PipelineId(read));
-            let reached = !routes_to(&pusher, &one, id).is_empty();
+            let state = &dispatcher.states[read];
+            let outputs = &dispatcher.infos[read].outputs;
+            assert!(
+                !outputs.is_empty(),
+                "a pipeline with readers publishes through at least one consumer"
+            );
+            let reached = state.progress().plan_reader(outputs, id);
+            routed |= reached;
             dispatcher.plan_route(pipeline, PipelineId(read), reached);
+        }
+        // A retained terminal output can close its feed in the opening poll,
+        // before the reader's inherited announcements have landed.
+        if routed && leaves.is_empty() && !planner.inherited.is_empty() {
+            dispatcher.take_arrivals(pipeline);
         }
         for (consumer, input) in leaves.drain(..) {
             // A fan-out exposes the same subscription along each of its reader paths.
@@ -511,7 +561,7 @@ fn run_targets(
             {
                 unplace(&planner.placements, targets);
                 return Err(Refused(format!(
-                    "a source's arrivals reach {} as a region that is no projection of its keys, which no package names",
+                    "a source's arrivals reach {} as a region that is no projection of its keys, which no morsel names",
                     planner.names[id]
                 )));
             }
@@ -550,17 +600,10 @@ fn run_targets(
         unplace(&planner.placements, targets);
         return Err(Refused("an external source must use UInt positions".into()));
     }
-    if !external.is_empty() {
-        for ((_, _, entry), breaker) in targets.iter().zip(&sink_breakers) {
-            if let TargetEntry::Main(_) = entry {
-                breaker.hand_each_package();
-            }
-        }
-    }
     order_inputs_of_ordered_breakers(&mut dispatcher, &mut reach);
     let workers = worker_pool(&mut dispatcher, workers, |p| match &planner.located[p] {
         Located::Chain(handle) => worker_breaker(handle.clone()),
-        Located::Sink(sink) => worker_breaker(sink_breakers[*sink].clone()),
+        Located::Sink(sink) => worker_breaker(output_subscriptions[*sink].clone()),
         Located::Store { store, .. } => WorkerPipeline::Store(store.clone(), InputId::ONLY),
     });
     #[cfg(test)]
@@ -656,12 +699,12 @@ fn claim_until_quiescent(
             }
         };
         match next {
-            Next::Package(package) => {
-                let pipeline = package.pipeline;
+            Next::Morsel(morsel) => {
+                let pipeline = morsel.pipeline;
                 if workers.admits(pipeline) {
-                    workers.consume_on_coordinator(dispatcher, package, &mut claim_reach);
+                    workers.consume_on_coordinator(dispatcher, morsel, &mut claim_reach);
                 } else {
-                    consume_with(dispatcher, &mut claim_reach, package);
+                    consume_with(dispatcher, &mut claim_reach, morsel);
                 }
             }
             Next::Finish { pipeline } => {
@@ -708,7 +751,7 @@ impl Drop for SinksUnplacedOnUnwind<'_> {
 }
 
 /// Unplace every entry `placements` holds and every sink consumer of `targets`: a refused run
-/// runs nothing and leaves nothing placed. An entry left placed takes a delivery as a package of a
+/// runs nothing and leaves nothing placed. An entry left placed takes a delivery as a morsel of a
 /// pipeline that no dispatcher holds instead of passing it to its inline reader
 /// (`Entry::notify`).
 fn unplace(placements: &[Vec<Placement>], targets: &[RunTarget]) {
@@ -718,7 +761,7 @@ fn unplace(placements: &[Vec<Placement>], targets: &[RunTarget]) {
     for (_, _, entry) in targets {
         match entry {
             TargetEntry::Sink(consumer) => consumer.unplace(),
-            TargetEntry::Main(placement) => placement.set(None),
+            TargetEntry::Main(placement, _) => placement.set(None),
         }
     }
 }
@@ -772,7 +815,7 @@ enum TargetEntry {
     Sink(SinkTarget),
     /// The placement of the entry before a `main` output's consumer
     /// (`CompiledOutput::main_entry`).
-    Main(Placement),
+    Main(Placement, OnceLock<SinkTarget>),
 }
 
 /// What [`run_program`] planned for one pipeline.
@@ -800,29 +843,28 @@ pub struct Planned {
     pub held: bool,
 }
 
-/// A breaker's downstream consumer and representative regions for walking its routes.
-fn pushing_end(reach: &mut Reach<'_>, pipeline: PipelineId) -> (SharedConsumer, Vec<Projection>) {
-    let mut end = None;
-    reach(pipeline, &mut |breaker, _| {
-        let producer = breaker.as_producer().unwrap_or_else(|| {
-            panic!(
-                "pipeline {} is read, so its breaker is a producer",
-                pipeline.0
-            )
-        });
-        end = Some((
-            producer.base().downstream.clone(),
-            pushes_of(producer.tiling()),
-        ));
-    });
-    let (downstream, pushed) = end.expect("a reach calls the breaker it reaches");
-    let downstream = downstream.unwrap_or_else(|| {
-        panic!(
-            "pipeline {} is read, so its breaker pushes to a consumer",
-            pipeline.0
-        )
-    });
-    (downstream, pushed)
+impl OutputProgress {
+    /// Each reader owes one feed per producer, however many domains reach it.
+    pub(super) fn plan_reader(&mut self, outputs: &[Output], reader: usize) -> bool {
+        let ports: Vec<_> = outputs
+            .iter()
+            .enumerate()
+            .filter_map(|(id, port)| {
+                (!routes_to(&port.downstream, &pushes_of(&port.tiling), reader).is_empty())
+                    .then_some(id)
+            })
+            .collect();
+        if ports.is_empty() {
+            return false;
+        }
+        let (_, waiting) = self
+            .readers
+            .iter_mut()
+            .find(|(id, _)| *id == reader)
+            .expect("each planned reader has one feed from this producer");
+        *waiting = ports;
+        true
+    }
 }
 
 /// The pushes a route walk of `output`, a breaker's output, stands for ([`routes_to`]), since a
@@ -957,9 +999,9 @@ enum Located {
     /// The shared cell owning a breaker subscription.
     Chain(BreakerHandle),
     /// The breaker of the sink, or the `main` output, of this index among the run's targets
-    /// ([`SinkBreaker`]).
+    /// ([`SinkConsumer`]).
     ///
-    /// [`SinkBreaker`]: crate::interpreter::tile_operators::SinkBreaker
+    /// [`SinkConsumer`]: crate::interpreter::tile_operators::SinkConsumer
     Sink(usize),
     /// The store that publishes the feedback snapshot for this fan-out.
     Store { fan: usize, store: StoreCell },
@@ -1271,7 +1313,7 @@ fn lands_as_morsels(
         return true;
     }
     // A subscription can map disjoint source keys to the same outer row.
-    // Two packages that touch that row could both read and release it.
+    // Two morsels that touch that row could both read and release it.
     let mut previous = Predicate::False;
     for piece in pieces {
         let Some(guard) = landed(piece) else {
@@ -1286,9 +1328,9 @@ fn lands_as_morsels(
     true
 }
 
-/// Whether packages of `breaker`'s pipeline run beside each other: the breaker consumes
+/// Whether morsels of `breaker`'s pipeline run beside each other: the breaker consumes
 /// concurrently ([`Breaker::consumes_concurrently`]) and its input is keyed by ordered keys. A
-/// package names keys at any level of the input, since every producer answers a projection at every
+/// morsel names keys at any level of the input, since every producer answers a projection at every
 /// level, widening a pull at keys it does not restate and cutting the answer after
 /// (`TileProducer::get`).
 fn consumes_at_once(breaker: &dyn Breaker) -> bool {
@@ -1351,8 +1393,7 @@ impl Leaf {
     }
 }
 
-/// An aligned reader waits for every operand. Deliver whole operands first so
-/// even a range already complete at opening can pass through one cut at a time.
+/// Deliver whole operands first so a product can pair them with each range cut.
 fn announce(leaves: &mut [Leaf], dispatcher: &Dispatcher, arrivals: &mut [Deliveries]) -> bool {
     let mut pending = Vec::new();
     let mut changed = false;
@@ -1396,25 +1437,33 @@ impl Deliveries {
 
     /// Preserve each producer's cuts, excluding overlaps and work already released.
     /// Inherited completion covers reclaimed keys, even when the input released those keys.
-    fn packages(
+    fn pending_morsels(
         &self,
         input: &Tiling,
         released: &TileGuard,
     ) -> (Vec<TileGuard>, Option<TileGuard>) {
         let mut queued = input.empty_guard();
-        let mut packages = Vec::new();
-        for region in &self.morsels {
+        let mut morsels = Vec::new();
+        // A whole operand can wake the same reader as a partitioned source.
+        // Keep the source cuts and use one whole wake for any remaining keys.
+        let whole = self.morsels.iter().find(|region| region.is_universal());
+        for region in self
+            .morsels
+            .iter()
+            .filter(|region| !region.is_universal())
+            .chain(whole)
+        {
             let fresh = guard_minus(region, &queued);
             if let Some(pending) = unreleased(&fresh, released, input) {
                 queued = queued.union(&pending);
-                packages.push(pending);
+                morsels.push(pending);
             }
         }
         let inherited = self
             .inherited
             .as_ref()
             .and_then(|g| nonempty(guard_minus(g, &queued)));
-        (packages, inherited)
+        (morsels, inherited)
     }
 }
 
@@ -1479,8 +1528,7 @@ fn poll_sources(
             at.pull_only |= pull_only;
         }
     }
-    // An inherited region can reach an aligned reader only once its other inputs have
-    // arrived. It still needs acknowledgement even if a leaf released the same keys.
+    // An inherited region needs acknowledgement even if a leaf released the same keys.
     for arrival in Landing::inherited_arrivals(dispatcher, pending) {
         let id = arrival.pipeline.0;
         arrivals[id].inherit(dispatcher.rows_named(id, &arrival.guard));
@@ -1511,7 +1559,7 @@ fn poll_sources(
             reach(pipeline, &mut |breaker, input| {
                 released = Some(breaker.input_released(input))
             });
-            let (pending, inherited) = at.packages(input, &released.unwrap());
+            let (pending, inherited) = at.pending_morsels(input, &released.unwrap());
             if let Some(guard) = inherited {
                 dispatcher.queue_for(pipeline, &guard);
             }
@@ -1559,6 +1607,282 @@ fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn output(reader: usize, tiling: Tiling) -> Output {
+        Output {
+            downstream: Arc::new(Entry::new(PipelineId(reader), tiling.clone())),
+            tiling,
+        }
+    }
+
+    fn with_outputs(reads: Vec<Vec<usize>>, ports: &[Output]) -> Dispatcher {
+        let mut dispatcher = Dispatcher::new(reads, 1);
+        dispatcher.set_outputs(0, ports.to_vec());
+        for id in 1..dispatcher.infos.len() {
+            assert!(
+                dispatcher.states[0].progress().plan_reader(ports, id),
+                "each test reader is reached by an output"
+            );
+            dispatcher.plan_route(PipelineId(id), PipelineId(0), true);
+        }
+        dispatcher
+    }
+
+    #[test]
+    fn concurrent_publications_of_the_same_region_close_after_the_last_landing() {
+        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        let rows = Tiling::data_function(
+            Extent::Base(BaseType::UInt),
+            Tiling::cells(Extent::Base(BaseType::Int)),
+        );
+        let d = with_outputs(vec![vec![], vec![0]], &[output(1, rows.clone())]);
+        let reader = PipelineId(1);
+        let source = PipelineId(0);
+        let all = rows.universal_guard();
+        let lower = keys_between(0, 4);
+        let mut delayed = d.pushes(source);
+        delayed.publish(0, &lower, |g, _| vec![g.clone()]);
+        let start = std::sync::Barrier::new(4);
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut pushes = d.pushes(source);
+                    start.wait();
+                    pushes.publish(0, &all, |g, _| vec![g.clone()]);
+                    d.land(pushes);
+                });
+            }
+        });
+        let upper = d.claim_morsel(reader).expect("the terminal suffix landed");
+        assert_eq!(upper.guard, guard_minus(&all, &lower));
+        d.acknowledge(upper);
+        assert!(d.claim_morsel(reader).is_none());
+        assert!(
+            !d.states[1].queue.is_closed(),
+            "the delayed publication still owes its prefix"
+        );
+        d.land(delayed);
+        let first = d.claim_morsel(reader).unwrap();
+        assert_eq!(first.guard, lower);
+        assert!(!d.ready_to_finish(1));
+        d.acknowledge(first);
+        assert!(d.ready_to_finish(1), "each region landed exactly once");
+    }
+
+    #[test]
+    fn outputs_close_independently_after_the_last_landing() {
+        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
+        let rows = Tiling::data_function(Extent::Base(BaseType::UInt), scalar.clone());
+        let d = with_outputs(
+            vec![vec![], vec![0], vec![0]],
+            &[output(1, rows.clone()), output(2, scalar.clone())],
+        );
+        let source = PipelineId(0);
+        let row_reader = PipelineId(1);
+        let scalar_reader = PipelineId(2);
+        let sparse = keys_between(1, 1).union(&keys_between(3, 3));
+        let mut first = d.pushes(source);
+        first.publish(0, &sparse, |g, _| vec![g.clone()]);
+        let mut last = d.pushes(source);
+        last.publish(0, &rows.universal_guard(), |g, _| vec![g.clone()]);
+        d.land(last);
+        assert!(
+            !d.states[1].queue.is_closed(),
+            "an earlier claim still owes the sparse region"
+        );
+        d.land(first);
+        assert!(
+            d.states[1].queue.is_closed(),
+            "all completed regions have landed"
+        );
+        assert!(
+            !d.states[2].queue.is_closed(),
+            "closing one output leaves its sibling open"
+        );
+        let mut seen = rows.empty_guard();
+        while let Some(m) = d.claim_morsel(row_reader) {
+            assert!(seen.intersect(&m.guard).is_empty(), "each key lands once");
+            seen = seen.union(&m.guard);
+            d.acknowledge(m);
+        }
+        assert!(
+            seen.is_universal(),
+            "the two landings cover holes and absent positions"
+        );
+        assert!(
+            d.ready_to_finish(1),
+            "the first output releases its reader before its sibling closes"
+        );
+        d.begin_finish(row_reader);
+        d.finish(d.pushes(row_reader));
+        let mut repeated = d.pushes(source);
+        repeated.publish(0, &sparse, |g, _| vec![g.clone()]);
+        repeated.publish(1, &scalar.universal_guard(), |g, _| vec![g.clone()]);
+        d.land(repeated);
+        assert!(d.claim_morsel(row_reader).is_none());
+        let value = d
+            .claim_morsel(scalar_reader)
+            .expect("the scalar reaches its own reader");
+        assert_eq!(value.guard, scalar.universal_guard());
+        d.acknowledge(value);
+        d.close(source);
+        d.begin_finish(source);
+        d.finish(d.pushes(source));
+        assert!(
+            !d.ready_to_finish(1) && d.ready_to_finish(2),
+            "finish counts each upstream pipeline once"
+        );
+    }
+
+    #[test]
+    fn released_positions_close_without_an_extra_delivery() {
+        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
+        let rows = Tiling::data_function(Extent::Base(BaseType::UInt), scalar.clone());
+        let d = with_outputs(
+            vec![vec![], vec![0], vec![0]],
+            &[output(1, rows.clone()), output(2, scalar)],
+        );
+        let mut p = d.pushes(PipelineId(0));
+        let held = keys_between(2, 3);
+        p.publish(0, &held, |g, _| vec![g.clone()]);
+        p.close_released(0, &rows);
+        assert!(!d.states[1].queue.is_closed(), "held keys remain in flight");
+        d.land(p);
+        assert!(d.states[1].queue.is_closed());
+        let mut stale = d.pushes(PipelineId(0));
+        stale.publish(0, &rows.universal_guard(), |_, _| {
+            panic!("a delayed observation never republishes released positions")
+        });
+        d.land(stale);
+        let m = d.claim_morsel(PipelineId(1)).unwrap();
+        assert_eq!(m.guard, held);
+        d.acknowledge(m);
+        assert!(d.ready_to_finish(1));
+        assert!(!d.ready_to_finish(2));
+        d.pushes(PipelineId(0))
+            .close_released(1, &Tiling::cells(Extent::Base(BaseType::Int)));
+        assert!(
+            d.ready_to_finish(2),
+            "a fully released output needs no notification"
+        );
+    }
+
+    #[test]
+    fn retained_output_leaves_room_for_inherited_work_during_startup() {
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
+        let mut d = with_outputs(vec![vec![], vec![0]], &[output(1, scalar.clone())]);
+        let reader = PipelineId(1);
+        d.take_arrivals(reader);
+        let mut opening = d.pushes(PipelineId(0));
+        opening.publish(0, &scalar.universal_guard(), |g, _| vec![g.clone()]);
+        d.land(opening);
+        assert!(d.only_arrivals_remain(reader));
+        let inherited: SharedConsumer = Arc::new(Entry::new(reader, scalar));
+        for arrival in Landing::inherited_arrivals(&d, &[(inherited, Projection::Everything)]) {
+            d.queue_for(arrival.pipeline, &arrival.guard);
+        }
+        d.close(reader);
+        for _ in 0..2 {
+            let m = d
+                .claim_morsel(reader)
+                .expect("retained and inherited deliveries both land");
+            d.acknowledge(m);
+        }
+        assert!(
+            d.ready_to_finish(1),
+            "the opening poll closed the last feed"
+        );
+    }
+
+    #[test]
+    fn an_output_cuts_a_sparse_publication_at_held_keys() {
+        let rows = Tiling::data_function(
+            Extent::Base(BaseType::UInt),
+            Tiling::cells(Extent::Base(BaseType::Int)),
+        );
+        let d = with_outputs(vec![vec![], vec![0]], &[output(1, rows.clone())]);
+        let mut pushes = d.pushes(PipelineId(0));
+        pushes.publish(0, &rows.universal_guard(), |g, n| {
+            crate::interpreter::tile_operators::cut_at_keys(
+                g,
+                [Value::UInt(0), Value::UInt(3), Value::UInt(7)],
+                n,
+                &rows,
+            )
+        });
+        d.land(pushes);
+        let mut pieces = Vec::new();
+        while let Some(m) = d.claim_morsel(PipelineId(1)) {
+            pieces.push(m.guard.clone());
+            d.acknowledge(m);
+        }
+        assert_eq!(pieces.len(), 3, "each single-row morsel holds one value");
+        assert!(
+            partition_gap(&rows.universal_guard(), &pieces).is_none(),
+            "the pieces cover even positions without a value"
+        );
+    }
+
+    #[test]
+    fn finish_closes_a_silent_output_and_a_pull_only_feed() {
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
+        let mut d = Dispatcher::new(vec![vec![], vec![0], vec![0], vec![0]], 1);
+        let source = PipelineId(0);
+        d.set_outputs(
+            0,
+            vec![output(1, scalar.clone()), output(2, scalar.clone())],
+        );
+        let state = &d.states[0];
+        let ports = &d.infos[0].outputs;
+        assert!(state.progress().plan_reader(ports, 1));
+        assert!(state.progress().plan_reader(ports, 2));
+        assert!(!state.progress().plan_reader(ports, 3));
+        let mut opening = d.pushes(source);
+        opening.publish(0, &scalar.universal_guard(), |g, _| vec![g.clone()]);
+        d.land(opening);
+        assert!(
+            d.states[1].queue.is_closed(),
+            "the delivered output closes early"
+        );
+        assert!(
+            !d.states[2].queue.is_closed(),
+            "the silent output can still publish"
+        );
+        assert!(
+            !d.states[3].queue.is_closed(),
+            "pull-only readers wait for finish"
+        );
+        d.close(source);
+        d.begin_finish(source);
+        d.finish(d.pushes(source));
+        assert!(d.ready_to_finish(2), "finish seals even a silent output");
+        assert!(d.ready_to_finish(3), "finish closes the pull-only feed");
+    }
+
+    #[test]
+    fn a_reader_of_two_outputs_waits_for_both_on_one_queue() {
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
+        let d = with_outputs(
+            vec![vec![], vec![0]],
+            &[output(1, scalar.clone()), output(1, scalar.clone())],
+        );
+        for port in 0..2 {
+            let mut pushes = d.pushes(PipelineId(0));
+            pushes.publish(port, &scalar.universal_guard(), |g, _| vec![g.clone()]);
+            d.land(pushes);
+            let m = d
+                .claim_morsel(PipelineId(1))
+                .expect("each independent publication wakes the same reader");
+            d.acknowledge(m);
+            assert_eq!(
+                d.states[1].queue.is_closed(),
+                port == 1,
+                "the only upstream pipeline owes both outputs"
+            );
+        }
+    }
 
     #[rstest::rstest]
     #[case(1)]
@@ -1615,7 +1939,7 @@ mod tests {
         let target: RunTarget = (
             Arc::new(RwLock::new(Some(producer))),
             sink.clone().into(),
-            TargetEntry::Main(placement),
+            TargetEntry::Main(placement, Default::default()),
         );
         assert!(matches!(
             run_targets(&[target], 65536, workers, &mut Idle(&mut || {})).unwrap(),
@@ -1764,6 +2088,41 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_literal_wake_preserves_the_range_morsels() {
+        use intervalsets::{Interval, IntervalSet};
+
+        let domain = Extent::uint_range(5);
+        let input =
+            Tiling::data_function(domain.clone(), Tiling::cells(Extent::Base(BaseType::Int)));
+        let id = PipelineId(0);
+        let mut dispatcher = Dispatcher::new(vec![vec![]], 2);
+        dispatcher.consumes_input(id, input.clone());
+        let consumer: SharedConsumer = Arc::new(Entry::new(id, input.clone()));
+        let mut leaves = [Extent::Base(BaseType::Int), domain].map(|extent| Leaf {
+            consumer: consumer.clone(),
+            input: SourceSubscription::ready(Arc::new(extent)),
+            notified: Projection::Nothing,
+            readers: vec![(0, false)],
+        });
+        let mut arrivals = [Deliveries::default()];
+        assert!(announce(&mut leaves, &dispatcher, &mut arrivals));
+        assert!(arrivals[0].morsels[0].is_universal());
+        // The range ends at 4, so the final cut holds only the last key.
+        let cuts = [(0, 1), (2, 3), (4, 4)].map(|(first, last)| {
+            let keys = Interval::closed(Value::UInt(first), Value::UInt(last));
+            TileGuard::Function(FunctionGuard::Domain(Predicate::intervals(
+                IntervalSet::from(keys),
+            )))
+        });
+        let (pending, _) = arrivals[0].pending_morsels(&input, &input.empty_guard());
+        assert_eq!(
+            pending, cuts,
+            "the literal leaves all three range cuts intact"
+        );
+        assert!(!pending.iter().any(TileGuard::is_universal));
+    }
+
+    #[test]
     fn static_producers_cut_before_delivery_and_widen_only_once() {
         use crate::interpreter::{
             SubscribeContext,
@@ -1827,8 +2186,8 @@ mod tests {
                     .collect()
                 };
                 assert_eq!(arrivals[0].morsels, expected);
-                let (packages, _) = arrivals[0].packages(&input, &input.empty_guard());
-                for piece in packages {
+                let (morsels, _) = arrivals[0].pending_morsels(&input, &input.empty_guard());
+                for piece in morsels {
                     dispatcher.admit(id, &piece);
                 }
                 assert_eq!(dispatcher.outstanding(id), expected.len());
@@ -1944,13 +2303,13 @@ mod tests {
         let mut second = Deliveries::default();
         second.morsels.push(keys(&[5]));
         second.inherit(keys(&[5]));
-        let mut packages = Vec::new();
+        let mut morsels = Vec::new();
         for (reader, delivery) in [(1, first), (2, second)] {
-            let (regular, inherited) = delivery.packages(&input, &input.empty_guard());
-            packages.extend(inherited.into_iter().chain(regular).map(|g| (reader, g)));
+            let (regular, inherited) = delivery.pending_morsels(&input, &input.empty_guard());
+            morsels.extend(inherited.into_iter().chain(regular).map(|g| (reader, g)));
         }
         assert_eq!(
-            packages,
+            morsels,
             [
                 (1, keys(&[0, 5, 6])),
                 (1, keys(&[1, 2])),
@@ -1977,8 +2336,7 @@ mod tests {
         "};
         let mut ctx = GlobalContext::default();
         let _sink = ctx.register_test_sink("out");
-        let _program =
-            compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {})).unwrap();
+        let _program = compile_program(&mut ctx, &LoadedProgram::test(source)).unwrap();
         let operators = ctx.take_operator_map();
         operators
             .operators()
@@ -1992,7 +2350,7 @@ mod tests {
         use crate::interpreter::{
             ColumnValue,
             tile_operators::{
-                MemoProducer, SinkBreaker, TileProducer, share_breaker,
+                MemoProducer, SinkConsumer, TileProducer, share_breaker,
                 test_helpers::{ConsumeInPipeline, ProjectionSpy, first_breaker},
             },
         };
@@ -2017,7 +2375,7 @@ mod tests {
         let reader = share_breaker(memo);
         let chain = first_breaker(&*reader).unwrap();
         let (sent, received) = mpsc::channel();
-        let output = Arc::new(SinkBreaker::new(
+        let output = Arc::new(SinkConsumer::over(
             Arc::new(RwLock::new(Some(reader))),
             Arc::new(SendTile(sent)),
         ));
@@ -2037,6 +2395,7 @@ mod tests {
                 call(&*output, InputId::ONLY);
             }
         };
+        dispatcher.plan_outputs(&mut reach);
         // An exhausted input brings no new regions and closes on the first poll.
         dispatcher.consumes_input(source, tiling.clone());
         dispatcher.consumes_input(sink, tiling);
@@ -2141,20 +2500,20 @@ mod tests {
         };
         let transition = store.write();
         let (Next::Finish { pipeline }, Some(peer_claim)) = next() else {
-            panic!("a busy seed package leaves the peer finish claimable");
+            panic!("a busy seed morsel leaves the peer finish claimable");
         };
         assert_eq!(pipeline, peer);
         drop(peer_claim);
         dispatcher.finish(dispatcher.pushes(peer));
         drop(transition);
 
-        let (Next::Package(package), Some(claim)) = next() else {
-            panic!("the seed package becomes eligible")
+        let (Next::Morsel(morsel), Some(claim)) = next() else {
+            panic!("the seed morsel becomes eligible")
         };
-        assert_eq!(package.pipeline, seed);
+        assert_eq!(morsel.pipeline, seed);
         assert!(store.try_write().is_err());
         drop(claim);
-        dispatcher.acknowledge(package);
+        dispatcher.acknowledge(morsel);
 
         let transition = store.write();
         assert!(
@@ -2186,12 +2545,9 @@ mod tests {
             crate::ccl::Type::Base(BaseType::Int),
             Extent::Base(BaseType::Int),
         ));
-        let mut program = compile_program(
-            &mut ctx,
-            &LoadedProgram::test("[x * 2 for x in nums()]"),
-            Box::new(|| {}),
-        )
-        .expect("the program compiles");
+        let mut program =
+            compile_program(&mut ctx, &LoadedProgram::test("[x * 2 for x in nums()]"))
+                .expect("the program compiles");
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = run_program_into(&mut program, usize::MAX, Arc::new(Ignored), &mut || {
                 panic!("the idle callback panics")
@@ -2249,7 +2605,6 @@ mod tests {
                 total += x
             out << total
         "}),
-            Box::new(|| {}),
         )
         .expect("the loop compiles");
         let map = ctx.take_operator_map();

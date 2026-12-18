@@ -5,7 +5,7 @@
 //! and the substituted copies must carry freshened, unique `NodeId`s —
 //! `tests/it/inspector_wire.rs` asserts the dense window that produces.
 
-use super::common::expect_scalar;
+use super::common::expect_stdout;
 
 #[test]
 fn every_guarded_write_commits() {
@@ -15,5 +15,5 @@ fn every_guarded_write_commits() {
     // terminal read of a mutable variable: a read in a transaction that does not write
     // `pool` reads at that transaction's place in the commit order (`docs/chl-spec.md`,
     // "8.3 Reads"), which the seed satisfies as well as the folded value.
-    expect_scalar(include_str!("program.cambra"), "Function [ (): 40 ]");
+    expect_stdout("txn_multi_read", &["40"]);
 }

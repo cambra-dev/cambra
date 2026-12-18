@@ -410,7 +410,7 @@ impl TileProducer for VariantWrapProducer {
                     }
                 }
                 Some(rows) => {
-                    let complete = tile.completion_at(rows);
+                    let complete = tile.complete_paths_at(rows);
                     let paths = tile.paths_at(rows);
                     let whole = paths
                         .iter()
@@ -1762,6 +1762,62 @@ mod tests {
     }
 
     #[test]
+    fn materialized_wrap_rereads_a_released_payload_as_completion_only() {
+        use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
+
+        let int = Extent::Base(BaseType::Int);
+        let tag = FieldKey::Name("Sale".into());
+        let record = Extent::Record([("qty".into(), int)].into());
+        let input =
+            Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(record.clone()));
+        let output = Tiling::data_function(
+            Extent::Base(BaseType::UInt),
+            Tiling::cells(Extent::Union(TagMap::from_arms(vec![(
+                tag.clone(),
+                record,
+            )]))),
+        );
+        let answer = |keys, quantities, stated| {
+            Tile::data_function(
+                Tile::from_uints(keys),
+                Box::new(Tile::record(
+                    [("qty".into(), Tile::from_ints(quantities))].into(),
+                )),
+                stated,
+                BitSet::new(),
+            )
+        };
+        let (source, next) =
+            ScriptedProducer::new(answer(vec![9], vec![3], Predicate::False), input);
+        let mut wrap = VariantWrapProducer {
+            level: CurryLevel::new(1),
+            base: ProducerBase::unowned(VariantWrapProducer::alloc_id(), &output),
+            input: Box::new(source),
+            tag: tag.clone(),
+        };
+        let first = wrap.read_in_pipeline(output.universal_guard());
+        assert!(!first.is_empty(), "the held payload is complete: {first:?}");
+        assert_eq!(
+            first.values_at(CurryLevel::new(1)).value_at(0),
+            Some(Value::Union {
+                tag,
+                inner: Box::new(Value::Record([("qty".into(), Value::int(3))].into())),
+            })
+        );
+        let key = Value::UInt(9);
+        let stated = Predicate::point(key.clone());
+        wrap.release(TileGuard::Function(FunctionGuard::Domain(stated.clone())));
+        *next.write().unwrap_or_else(PoisonError::into_inner) = answer(vec![], vec![], stated);
+        let again = wrap.read_in_pipeline(output.universal_guard());
+        assert!(
+            again.is_empty(),
+            "a released payload must not emit another tag: {again:?}"
+        );
+        assert!(again.completion_at(CurryLevel::OUTERMOST).contains(&key));
+        assert!(!again.complete_keys().contains(&Value::UInt(10)));
+    }
+
+    #[test]
     fn a_bare_tag_for_an_empty_collection_disappears_only_on_whole_release() {
         let some = FieldKey::Name("some".into());
         let arms = some_of_a_collection();
@@ -2775,7 +2831,7 @@ mod variant_projection_tests {
     }
 
     #[test]
-    fn disjoint_tag_packages_reach_the_sink_once_while_a_release_is_being_forwarded() {
+    fn disjoint_tag_morsels_reach_the_sink_once_while_a_release_is_being_forwarded() {
         use crate::interpreter::{
             DataSink,
             dispatcher::{Dispatcher, PipelineId, in_pipeline_for_test},
@@ -2812,20 +2868,20 @@ mod variant_projection_tests {
         });
         let slot: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(tag))));
         let (send, received) = mpsc::channel();
-        let sink = SinkBreaker::new(slot.clone(), Arc::new(Deliveries(send)));
+        let sink = SinkConsumer::over(slot.clone(), Arc::new(Deliveries(send)));
         let reader = PipelineId(0);
         let dispatcher = Dispatcher::new(vec![vec![]], 1);
         for key in [7, 6] {
-            dispatcher.notify(reader, &keys_between(key, key));
+            dispatcher.admit(reader, &keys_between(key, key));
         }
         let consume = || {
-            let package = dispatcher
-                .claim_of(reader)
+            let morsel = dispatcher
+                .claim_morsel(reader)
                 .expect("a claim for a disjoint key");
             in_pipeline_for_test(|| {
-                sink.consume_impl(InputId::ONLY, package.guard.clone());
+                sink.consume_impl(InputId::ONLY, morsel.guard.clone());
             });
-            dispatcher.acknowledge(package);
+            dispatcher.acknowledge(morsel);
         };
         std::thread::scope(|threads| {
             threads.spawn(consume);
@@ -2833,7 +2889,7 @@ mod variant_projection_tests {
                 .recv_timeout(TIMEOUT)
                 .expect("key 7 reached the input's release");
             // A widened internal pull during forwarding can still see the input's key 7.
-            // There is no second sink package for key 7.
+            // There is no second sink morsel for key 7.
             let mut during = in_pipeline_for_test(|| {
                 slot.read()
                     .unwrap()

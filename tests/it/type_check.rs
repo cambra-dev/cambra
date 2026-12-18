@@ -135,7 +135,7 @@ fn boxed_arm_dependent_filter_results_join() {
     "};
     assert_eq!(
         infer_program(code).to_string(),
-        "Σ (σ : SubtypesOf(0..3)). (σ ⤇ Int)"
+        "Σ (σ : LosslessSubtypesOf(0..3)). (σ ⤇ Int)"
     );
 }
 
@@ -255,7 +255,7 @@ fn infer_program(code: &str) -> Type {
 /// Like [`infer_program`] but with data sources pre-registered before lowering
 /// and inference. Each entry is `(source_name, element_type)`.
 fn infer_program_with_sources(code: &str, sources: &[(&str, Type)]) -> Type {
-    let mut lctx = LoweringContext::default();
+    let mut lctx = LoweringContext::for_value();
     for (name, elem_ty) in sources {
         let output_extent = match elem_ty {
             Type::Base(bt) => Extent::Base(bt.clone()),
@@ -274,7 +274,7 @@ fn infer_program_with_sources(code: &str, sources: &[(&str, Type)]) -> Type {
 
 /// Like [`infer_program`] but expects inference to fail and returns all errors.
 fn infer_program_err(code: &str) -> Vec<InferError> {
-    let mut lctx = LoweringContext::default();
+    let mut lctx = LoweringContext::for_value();
     let mut expr = lower_uniquified(code, &mut lctx);
     let mut ictx = TypeInferenceContext::with_instances(lctx.take_instances());
     infer(&mut expr, &mut ictx)
@@ -284,7 +284,7 @@ fn infer_program_err(code: &str) -> Vec<InferError> {
 
 /// Like [`infer_program_with_sources`] but expects inference to fail.
 fn infer_program_with_sources_err(code: &str, sources: &[(&str, Type)]) -> Vec<InferError> {
-    let mut lctx = LoweringContext::default();
+    let mut lctx = LoweringContext::for_value();
     for (name, elem_ty) in sources {
         let output_extent = match elem_ty {
             Type::Base(bt) => Extent::Base(bt.clone()),
@@ -568,8 +568,8 @@ fn exponentiation_rejects_an_operand_with_no_instance() {
 #[rstest]
 #[case::record_ordering("(a=1, b=2) < (a=3, b=4)", "Orderable")]
 #[case::tuple_arithmetic("(1, 2) + (3, 4)", "Addable")]
-#[case::collection_equality("[1, 2] == [3, 4]", "Equatable")]
-#[case::tuple_with_a_collection_component("(1, [1, 2]) == (1, [3, 4])", "Equatable")]
+#[case::collection_ordering("[1, 2] < [3, 4]", "Orderable")]
+#[case::compute_function_equality("(\\x -> x + 1) == (\\x -> x + 2)", "Equatable")]
 fn a_composite_satisfies_no_trait(#[case] code: &str, #[case] expected: &str) {
     let errs = infer_program_err(code);
     assert!(
@@ -652,9 +652,9 @@ fn products_are_equatable_componentwise() {
     );
 }
 
-/// `unit` is `Equatable`, since a `Set`'s checked lookup answers `Option(unit)`, and `Option(T)`
-/// requires `Equatable(T, T)`. It has no order, an out-of-table base for `Orderable`, rejected by
-/// ordinary narrowing rather than by the composite rule above.
+/// `unit` is `Equatable`, including as the payload of a compared `Option(unit)`. It has no order,
+/// an out-of-table base for `Orderable`, rejected by ordinary narrowing rather than by the
+/// composite rule above.
 #[test]
 fn a_base_outside_the_table_is_rejected() {
     assert_eq!(infer_program("() == ()").to_string(), "Bool");
@@ -1444,7 +1444,7 @@ fn a_live_use_sharing_a_dead_definitions_specialization_splices_it() {
         once = k(0)
         g(1)
     "#};
-    let mut lctx = LoweringContext::default();
+    let mut lctx = LoweringContext::for_value();
     let mut expr = lower_uniquified(code, &mut lctx);
     let mut ictx = TypeInferenceContext::with_instances(lctx.take_instances());
     infer(&mut expr, &mut ictx).expect("inference failed");
@@ -1876,7 +1876,7 @@ fn test_list_map_is_keyed_by_its_argument() {
 /// The edge is decided against: `Map` becomes a nominal builtin related only to itself
 /// (`src/ccl/design/collections.md`, "Telling `Set` and `Map` apart [Decided]"). Nothing in
 /// [`Type`] carries a nominal type yet, so the decision is not implemented. When it is, the
-/// first assertion turns into a rejection pointing at `m.values()`; the `List` assertion is not
+/// first assertion turns into a rejection pointing at `values(m)`; the `List` assertion is not
 /// interim, being the same structural arm at a positional kind, where no nominal type arises.
 ///
 /// [`test_map_consumption_is_kind_blind_interim`] pins the other route into a map's values.
@@ -1890,7 +1890,7 @@ fn test_a_map_widens_to_collection_interim() {
                     f(m)
                 g"#})
         .to_string(),
-        "(Σ (σ : SubtypesOf(Int)). (σ ⤇ Int) ⇒ Int)"
+        "(Σ (σ : LosslessSubtypesOf(Int)). (σ ⤇ Int) ⇒ Int)"
     );
     // A positional collection widens by the same arm, so the edge is kind-blind rather
     // than keyed-specific.
@@ -1918,7 +1918,7 @@ fn test_a_map_widens_to_collection_interim() {
 /// refinement and a range domain needing `UIntRange` to stop relating only by equality
 /// (`src/ccl/design/collections.md`, "Lookup: membership discharge").
 #[test]
-fn full_map_lookup_needs_no_presence_proof() {
+fn full_map_lookup_needs_no_membership_proof() {
     let f = "def f(m: FullMap(Int, Int)):\n";
     assert_eq!(
         infer_program(&indoc::formatdoc!(
@@ -1930,16 +1930,15 @@ fn full_map_lookup_needs_no_presence_proof() {
         "((Int ⤇ Int) ⇒ (Int ⤇ Int))",
         "the annotation is a data function, not a sum"
     );
-    // The lookup yields the value type outright. An `Option` here would mean the
-    // membership question was asked, which is exactly what totality removes.
+    // The lookup yields the payload, refined by the extraction, not an Option.
+    let found = infer_program(&indoc::formatdoc!(
+        r#"
+        {f}    m[1]!
+        f"#
+    ));
     assert_eq!(
-        infer_program(&indoc::formatdoc!(
-            r#"
-            {f}    m[1]!
-            f"#
-        ))
-        .to_string(),
-        "((Int ⤇ Int) ⇒ Int)"
+        found.codomain().expect("function").peel_refinements(),
+        &Type::Base(BaseType::Int)
     );
     // Total does not mean unchecked: the key still has to be a key.
     assert!(
@@ -1994,58 +1993,32 @@ fn full_map_annotations_are_satisfiable() {
     );
 }
 
-/// Source elements, key-function applications and projected source fields all lack the
-/// membership evidence required by proven lookup. This records missing functionality.
-/// See `src/ccl/design/collections.md`,
-/// "Prerequisite: the proof has to survive being consumed".
-#[test]
-fn a_key_from_the_source_does_not_yet_carry_its_key_domain() {
-    for program in [
-        indoc::indoc! {r#"
-            c = [1,1,2]
-            g = groupby(c, \v -> v)
-            sum([sum(g[x]!) for x in c])"#},
-        indoc::indoc! {r#"
-            k = \v -> v
-            c = [1,1,2]
-            g = groupby(c, k)
-            sum([sum(g[k(x)]!) for x in c])"#},
-        indoc::indoc! {r#"
-            c = [(a=1,b=2),(a=2,b=3)]
-            g = groupby(c, \r -> r.a)
-            sum([sum([y.b for y in g[r.a]!]) for r in c])"#},
-    ] {
-        let errs = infer_program_err(program);
-        assert!(
-            errs.iter()
-                .map(|e| format!("{e:?}"))
-                .any(|m| m.contains("where _ in ")),
-            "the rejection must name the present-key domain the key fails to carry, \
-             got {errs:?} for {program}"
-        );
-    }
-}
-
-/// A bare key does not establish membership in a group-by's present-key domain.
-/// A checked lookup of a group is rejected too, since a collection has no `Equatable` instance,
-/// which `Option(V)` requires of `V`. The pipeline regression is
-/// `a_group_valued_lookup_is_rejected_by_name`.
+/// A literal image can establish a group's presence for a key in that image.
 /// See `src/ccl/design/collections.md`, "Lookup: membership discharge".
 #[test]
-fn a_bare_key_lookup_on_a_groupby_is_refused() {
+fn literal_group_keys_are_proven_present() {
     for program in [
         indoc::indoc! {r#"
             g = groupby([1,1,2,2,3], \x -> x)
             sum(g(1))"#},
         indoc::indoc! {r#"
             g = groupby([1,1,2,2,3], \x -> x)
-            sum(g(9))"#},
-        indoc::indoc! {r#"
-            g = groupby([1,1,2,2,3], \x -> x)
             sum(g(1)) + sum(g(2)) + sum(g(3))"#},
         indoc::indoc! {r#"
             g = groupby([1,1,2,2,3], \x -> x)
             sum([sum(x) for x in g]) + sum(g(2))"#},
+    ] {
+        assert_eq!(infer_program(program), int(), "{program}");
+    }
+}
+
+/// A key outside the finite image cannot prove the group present.
+#[test]
+fn absent_group_keys_are_rejected() {
+    for program in [
+        indoc::indoc! {r#"
+            g = groupby([1,1,2,2,3], \x -> x)
+            sum(g(9))"#},
         indoc::indoc! {r#"
             groups = groupby([1, 2, 3], \x -> x)
             groups(0)"#},
@@ -2224,7 +2197,7 @@ fn a_set_annotation_is_a_unit_valued_map() {
         f"#})
     .to_string();
     assert!(
-        int_keyed.contains("SubtypesOf(Int)") && int_keyed.contains("⤇ Unit"),
+        int_keyed.contains("LosslessSubtypesOf(Int)") && int_keyed.contains("⤇ Unit"),
         "`Set(Int)` is a map over `Int` whose values are `unit`, got {int_keyed}"
     );
     let str_keyed = infer_program(indoc::indoc! {r#"
@@ -2233,7 +2206,7 @@ fn a_set_annotation_is_a_unit_valued_map() {
         f"#})
     .to_string();
     assert!(
-        str_keyed.contains("SubtypesOf(String)"),
+        str_keyed.contains("LosslessSubtypesOf(String)"),
         "`Set(String)` must carry its own key type, got {str_keyed}"
     );
     let elided = infer_program(indoc::indoc! {r#"
@@ -2275,7 +2248,7 @@ fn a_set_annotation_is_a_unit_valued_map() {
 /// nominal head
 /// (`src/ccl/design/collections.md`, "The collection type is declared, not read off the shape").
 /// When the operation layer lands this assertion flips to a rejection pointing at
-/// `m.values()`.
+/// `values(m)`.
 #[test]
 fn test_map_consumption_is_kind_blind_interim() {
     assert_eq!(
@@ -2284,7 +2257,7 @@ fn test_map_consumption_is_kind_blind_interim() {
                 sum(m)
             g"#})
         .to_string(),
-        "(Σ (σ : SubtypesOf(Int)). (σ ⤇ Int) ⇒ Int)"
+        "(Σ (σ : LosslessSubtypesOf(Int)). (σ ⤇ Int) ⇒ Int)"
     );
 }
 
@@ -3032,14 +3005,14 @@ fn assert_predicate_discharged(ty: &Type, binder: &str) {
 fn set_infers_deduped_keyed_unit_collection() {
     assert_eq!(
         infer_program("set([1,2,3])").to_string(),
-        "({Int | __elem ▷ ((λ __iter_record : 0..3 → __iter_record ▷ [1, 2, 3] ▷ (λ __set_key : Int → __set_key)) ▷ collection_contains)} ⤇ Unit)"
+        "({Int | __elem ▷ ([1, 2, 3] ▷ collection_contains)} ⤇ Unit)"
     );
 }
 
 /// `box(set(xs))` reaching the nominal `Set(K)` annotation. A `Set(K)` is
-/// `Σ (𝐷 : SubtypesOf(K)). 𝐷 ⤇ unit`, and entering a sum is a term — so the `box` is required
+/// `Σ (𝐷 : LosslessSubtypesOf(K)). 𝐷 ⤇ unit`, and entering a sum is a term — so the `box` is required
 /// and the annotation is then **kind containment**: this site's concrete key domain is
-/// one of the domains `SubtypesOf(K)` ranges over. That works only because the constructor
+/// one of the domains `LosslessSubtypesOf(K)` ranges over. That works only because the constructor
 /// stamps its own iteration binder with the present-key domain at lowering
 /// (`present_key_domain`): containment reads the domain's *shape*, and it runs at
 /// constraint-emission time, so a key domain that only became concrete at coalesce would
@@ -3048,14 +3021,14 @@ fn set_infers_deduped_keyed_unit_collection() {
 fn set_injects_into_nominal_set_annotation() {
     // The **bounded** form keeps the one-candidate sum the `box` built: this site's
     // concrete key domain is the sole candidate. An exact `x: Set(Int)` binds `x` at the
-    // annotation instead and gives back the abstract `SubtypesOf` sum, as
+    // annotation instead and gives back the abstract `LosslessSubtypesOf` sum, as
     // [`map_injects_into_nominal_map_annotation`] shows.
     assert_eq!(
         infer_program(indoc::indoc! {r#"
             x <: Set(Int) = box(set([1,2,3]))
             x"#})
         .to_string(),
-        "Σ (σ : [{Int | __elem ▷ ((λ __iter_record : 0..3 → __iter_record ▷ [1, 2, 3] ▷ (λ __set_key : Int → __set_key)) ▷ collection_contains)}]). (σ ⤇ Unit)"
+        "Σ (σ : [{Int | __elem ▷ ([1, 2, 3] ▷ collection_contains)}]). (σ ⤇ Unit)"
     );
     // The **key type** flows too: it is a kind *parameter*, so the edge relates it
     // rather than ignoring it — and it survives the `box`, which reaches the annotation
@@ -3077,15 +3050,14 @@ fn set_injects_into_nominal_set_annotation() {
     );
 }
 
-/// `map(kvs)` infers `{K | __elem ▷ (𝑚 ▷ collection_contains)} ⤇ V` — this site's key
-/// domain, each key mapped to its entry's second component. The key morphism is `.0`,
-/// where `set`'s is the identity, and that is the whole difference in the type: both
-/// constructors are one re-keying shape at two collapses ([`lower_rekeyed`]).
+/// A map's key domain is the image of the first component of each entry, and its codomain comes
+/// from the second component. For literal rows the membership predicate holds the projected keys
+/// as a list.
 #[test]
 fn map_infers_a_key_domain_over_the_value() {
     assert_eq!(
         infer_program("map([(1, 10), (2, 20)])").to_string(),
-        "({Int | __elem ▷ ((λ __iter_record : 0..2 → __iter_record ▷ [(1, 10), (2, 20)] ▷ (λ __map_kv : (Int, Int) → __map_kv.0)) ▷ collection_contains)} ⤇ Int)"
+        "({Int | __elem ▷ ([1, 2] ▷ collection_contains)} ⤇ Int)"
     );
 }
 
@@ -3100,7 +3072,7 @@ fn map_injects_into_nominal_map_annotation() {
             x: Map(Int, Int) = box(map([(1, 10), (2, 20)]))
             x"#})
         .to_string(),
-        "Σ (σ : SubtypesOf(Int)). (σ ⤇ Int)"
+        "Σ (σ : LosslessSubtypesOf(Int)). (σ ⤇ Int)"
     );
     assert!(
         !infer_program_err(indoc::indoc! {r#"
@@ -3421,7 +3393,7 @@ fn test_filtered_comprehension_has_refinement_on_domain() {
 /// errors — `compile_program` panics on them — so a rule that types a program
 /// must also survive its own re-run in Check mode.
 fn infer_and_check(code: &str) -> Type {
-    let mut lctx = LoweringContext::default();
+    let mut lctx = LoweringContext::for_value();
     let mut expr = lower_uniquified(code.trim(), &mut lctx);
     let mut ictx = TypeInferenceContext::with_instances(lctx.take_instances());
     let ty = infer(&mut expr, &mut ictx).expect("inference failed");
@@ -3665,7 +3637,8 @@ fn arms_passed_as_parameters_are_reported_with_their_own_domains() {
 
 /// Consumed arms under one filter are one domain, and join: written inline, bound by `let`, or
 /// passed as a definition's parameters. Each comprehension over `xs` reads one shared
-/// A-normalization temp, so the two filters are one predicate.
+/// A-normalization temp, so the two filters are one predicate. Two `Indexable::values` reads of
+/// `xs` share one temp in the same way.
 #[rstest]
 #[case::inline(indoc! {"
     xs = [1, 2, 3]
@@ -3684,6 +3657,13 @@ fn arms_passed_as_parameters_are_reported_with_their_own_domains() {
         sum(a if c else b)
     xs = [1, 2, 3]
     f(1 > 0, [x for x in xs if x > 1], [x for x in xs if x > 1])
+"})]
+#[case::values(indoc! {"
+    xs = [1, 2, 3]
+    c = 1 > 0
+    a = [x for x in summon(Indexable(_))::values(xs) if x > 1]
+    b = [x for x in summon(Indexable(_))::values(xs) if x > 1]
+    sum(a if c else b)
 "})]
 fn consumed_arms_with_one_filter_join(#[case] code: &str) {
     assert_eq!(infer_program(code), int());
@@ -4400,7 +4380,7 @@ mod binder_slot_records_the_bound_at_type {
             });
             expr.walk_children(|c| find(c, name, out));
         }
-        let mut lctx = LoweringContext::default();
+        let mut lctx = LoweringContext::for_value();
         let mut expr = lower_uniquified(code, &mut lctx);
         infer(
             &mut expr,
@@ -4541,7 +4521,7 @@ mod binder_slot_records_the_bound_at_type {
             expr.walk_children(|child| surviving(child, visited, out));
         }
 
-        let mut lctx = LoweringContext::default();
+        let mut lctx = LoweringContext::for_value();
         let mut expr =
             lower_uniquified("[sum(g) for g in groupby([1, 1, 2], \\x -> x)]", &mut lctx);
         infer(
@@ -4873,7 +4853,7 @@ mod annotation_kinds {
     #[test]
     fn exact_param_collapses_specializations() {
         fn clones(code: &str) -> usize {
-            let mut lctx = LoweringContext::default();
+            let mut lctx = LoweringContext::for_value();
             let mut expr = lower_uniquified(code, &mut lctx);
             infer(
                 &mut expr,
@@ -6170,7 +6150,7 @@ fn no_sum_quantifies_an_index() {
         expr.walk_children(|c| walk(c, out));
     }
 
-    let mut lctx = LoweringContext::default();
+    let mut lctx = LoweringContext::for_value();
     let mut expr = lower_uniquified(
         indoc::indoc! {r#"
 
@@ -6367,7 +6347,9 @@ fn a_checked_lookup_is_not_an_application() {
     let m = "m = map([(1, 10), (2, 20)])\n";
     // A key that is certainly absent still type-checks: presence is not a typing question.
     assert_eq!(
-        infer_program(&format!("{m}m[9]")).to_string(),
+        infer_program(&format!("{m}m[9]"))
+            .peel_refinements()
+            .to_string(),
         "Option(Int)"
     );
     // The proven form is the pair to it, and it still demands the membership its domain
@@ -6384,37 +6366,23 @@ fn a_checked_lookup_is_not_an_application() {
     );
 }
 
-/// Inference substitutes the lookup key into the group's dependent predicate. The answer, a
-/// group, has no `Equatable` instance, which `Option(V)` requires of `V`, so the lookup is
-/// rejected, and the rejection names the group's type at the key
-/// (`a_group_valued_lookup_is_rejected_by_name`).
+/// The option's collection payload retains the group's dependent predicate at the lookup key.
 #[test]
 fn a_key_dependent_lookup_discharges_the_key_binder() {
-    // The group-by's collection is bound to an A-normalization temp, which a diagnostic spells
-    // as the term it names, as compilation does.
-    let mut lctx = LoweringContext::default();
-    let mut expr = lower_uniquified(
-        indoc::indoc! {r#"
-            g = groupby([1, 2, 3], \x -> x)
-            g[1]"#},
-        &mut lctx,
-    );
-    let mut ictx = TypeInferenceContext::with_instances(lctx.take_instances());
-    let errs = infer(&mut expr, &mut ictx).expect_err("expected inference error");
-    let temps = anf::temp_respelling(&expr, cambra::ccl::Ids::Fresh);
-    // The run closed what its errors hold, so the respelling reads no variable of it.
-    let solver = &mut cambra::ccl::infer::solver::Closed::default();
-    let errs: Vec<String> = errs
-        .into_iter()
-        .map(|mut e| {
-            e.respell(solver, &temps);
-            format!("{:?}", e.error)
-        })
-        .collect();
+    let ty = infer_program(indoc::indoc! {r#"
+        g = groupby([1, 2, 3], \x -> x)
+        g[1]
+    "#});
+    let payload = ty
+        .option_payload()
+        .expect("a checked lookup answers Option");
+    let domain = payload.domain().expect("the option carries a collection");
     assert!(
-        errs.iter()
-            .any(|m| m.contains("Equatable") && m.contains("[1, 2, 3][_]! == 1}")),
-        "the group's predicate must name the key it was looked up at, got {errs:?}"
+        domain.refinements().iter().any(|r| {
+            matches!(&r.predicate.node, TypedExprNode::BinOp { right, .. }
+                if matches!(&right.node, TypedExprNode::Lit(lit) if *lit == Lit::int(1)))
+        }),
+        "the group's predicate must read the literal lookup key: {domain:?}"
     );
 }
 
@@ -6428,14 +6396,7 @@ fn checked_lookup_boundaries() {
             indoc::indoc! {r#"
                 xs = [10, 20, 30]
                 xs[0]"#},
-            "a range domain has no membership refinement",
-        ),
-        (
-            indoc::indoc! {r#"
-                def f(m <: Map(Int, Int)):
-                    m[1]
-                f"#},
-            "a bounded parameter is unresolved where the relaxation runs",
+            "a list's keys are UInt",
         ),
         (
             indoc::indoc! {r#"
@@ -6449,18 +6410,25 @@ fn checked_lookup_boundaries() {
             "expected a rejection: {why}"
         );
     }
-    // The exact form binds `m` at `Map(Int, Int)` itself, so the relaxation has a domain
-    // to strip the token from and the lookup answers `Option(Int)`.
-    assert_eq!(
-        infer_program(indoc::indoc! {r#"
+    for program in [
+        indoc::indoc! {r#"
             def f(m: Map(Int, Int)):
                 m[1]
-            f"#})
-        .codomain()
-        .expect("f is a function")
-        .to_string(),
-        "Option(Int)"
-    );
+            f(box(map([1: 10])))"#},
+        indoc::indoc! {r#"
+            def f(m <: Map(Int, Int)):
+                m[1]
+            f(box(map([1: 10])))"#},
+    ] {
+        assert_eq!(
+            infer_program(program)
+                .option_payload()
+                .expect("checked lookup returns an Option")
+                .peel_refinements(),
+            &int(),
+            "{program}"
+        );
+    }
 }
 /// A `Set(K)` is `Map(K, unit)`, so its checked lookup answers `Option(unit)` —
 /// membership as a value, which is what `k in s` will be built on. The set half of the
@@ -6472,6 +6440,7 @@ fn checked_lookup_on_a_set_is_membership_as_a_value() {
         infer_program(indoc::indoc! {r#"
             s = set([1, 2, 3])
             s[1]"#})
+        .peel_refinements()
         .to_string(),
         "Option(Unit)"
     );
@@ -6500,6 +6469,7 @@ fn a_product_keys_a_collection() {
             m = map([((1, 2), 10), ((3, 4), 20)])
             m[(1, 2)]
         "#})
+        .peel_refinements()
         .to_string(),
         "Option(Int)"
     );
@@ -6508,6 +6478,7 @@ fn a_product_keys_a_collection() {
             m = map([((a=1, b=2), 10), ((a=3, b=4), 20)])
             m[(a=1, b=2)]
         "#})
+        .peel_refinements()
         .to_string(),
         "Option(Int)"
     );
@@ -6516,6 +6487,7 @@ fn a_product_keys_a_collection() {
             s = set([(1, 2), (3, 4)])
             s[(1, 2)]
         "#})
+        .peel_refinements()
         .to_string(),
         "Option(Unit)"
     );
@@ -6536,7 +6508,7 @@ fn a_product_keys_a_collection() {
     "#});
     assert!(
         errs.iter().any(|e| format!("{e:?}").contains(
-            "operand 2 is {{Int where _ == 1}, {Int where _ == 2}, {Int where _ == 3}}, but the \
+            "operand 1 is {{Int where _ == 1}, {Int where _ == 2}, {Int where _ == 3}}, but the \
              only type accepted there is {Int, Int}"
         )),
         "a 3-tuple key must not reach a pair-keyed map, got {errs:?}"
@@ -6551,6 +6523,7 @@ fn checked_lookup_on_a_map_answers_an_option_of_the_value() {
         infer_program(indoc::indoc! {r#"
             m = map([(1, 10), (2, 20)])
             m[1]"#})
+        .peel_refinements()
         .to_string(),
         "Option(Int)"
     );
@@ -6645,4 +6618,197 @@ fn an_unrelated_defect_of_the_same_content_is_reported() {
         .filter(|e| matches!(e, InferError::UnresolvedPartial { at, .. } if at == "r"))
         .count();
     assert!(at_r > 0, "`r`'s own conflict must be reported: {errs:?}");
+}
+
+#[rstest]
+#[case::plain("[1, 2] == [1, 2, 3]")]
+#[case::nested("[[1, 2], [3, 4]] == [[1, 2], [3, 4]]")]
+#[case::product("(1, [1, 2]) == (1, [3, 4])")]
+#[case::boxed("box([1, 2]) == box([1, 2, 3])")]
+#[case::generic(indoc::indoc! {r#"
+    def equal(a, b):
+        a == b
+    equal([1, 2], [3, 4])
+"#})]
+#[case::abstract_list(indoc::indoc! {r#"
+    def equal(a: List(Int), b: List(Int)):
+        a == b
+    equal(box([1, 2]), box([3, 4, 5]))
+"#})]
+#[case::abstract_map(indoc::indoc! {r#"
+    def equal(a: Map(Int, Int), b: Map(Int, Int)):
+        a == b
+    equal(box(map([1: 10])), box(map([2: 20])))
+"#})]
+fn collection_equality_types(#[case] program: &str) {
+    assert_eq!(
+        infer_program(program).peel_refinements().to_string(),
+        "Bool"
+    );
+}
+
+/// A rejection names the collections and the part of theirs that fails `Equatable`.
+#[rstest]
+#[case::value_types(
+    "[1] == [\"a\"]",
+    "the values of Array(1, Int) and the values of Array(1, String) are not comparable"
+)]
+#[case::positions(
+    "[1] == map([1: 1])",
+    "the positions of Array(1, Int) and the positions of Int |=> Int are not comparable"
+)]
+#[case::record_value_width(
+    "[(x=1)] == [(x=1, y=2)]",
+    "the values of Array(1, {x: Int}) and the values of Array(1, {x: Int, y: Int}) are not \
+     comparable"
+)]
+#[case::record_key_width(
+    "map([(x=1): 1]) == map([(x=1, y=2): 1])",
+    "the positions of {x: Int} |=> Int and the positions of {x: Int, y: Int} |=> Int are not \
+     comparable"
+)]
+#[case::not_collection("[1] == 1", "operand 2 is Int")]
+#[case::not_collection_reverse("1 == [1]", "operand 2 is Array(1, ")]
+#[case::record_mix("[1] == (x=1)", "operand 2 is {x: ")]
+#[case::record_mix_reverse("(x=1) == [1]", "operand 2 is Array(1, ")]
+#[case::unknown_positions(
+    indoc::indoc! {r#"
+        def equal(a: Collection(Int), b: Collection(Int)):
+            a == b
+        equal(box([1]), box([2]))
+    "#},
+    "the positions of Collection(Int) are not known to be comparable"
+)]
+fn collection_equality_rejects_incompatible_types(#[case] program: &str, #[case] expected: &str) {
+    let errors = infer_program_err(program);
+    assert!(
+        errors
+            .iter()
+            .map(|e| format!("{e:?}"))
+            .any(|e| e.contains("No Equatable instance for `==`") && e.contains(expected)),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn lookup_membership_type_preserves_actual_domain() {
+    let ty = infer_program(indoc! {r#"
+        xs = [1, 2, 3]
+        xs[int_to_uint(1)]
+    "#});
+    let member = ty
+        .refinements()
+        .iter()
+        .find_map(crate::ccl::nominal::membership_judgment)
+        .expect("lookup states membership equivalence");
+    let TypedExprNode::Member { domain, .. } = &member.node else {
+        unreachable!()
+    };
+    assert_eq!(*domain, Type::UIntRange(3));
+}
+
+#[test]
+fn lookup_membership_unwrap_preserves_the_domain() {
+    let ty = infer_program(indoc! {r#"
+        xs = [1, 2, 3]
+        answer = xs[int_to_uint(1)]
+        (answer, answer!)
+    "#});
+    let Type::Tuple(ts) = ty.peel_refinements() else {
+        panic!("expected tuple: {ty}")
+    };
+    let member = ts[0]
+        .refinements()
+        .iter()
+        .find_map(crate::ccl::nominal::membership_judgment)
+        .expect("lookup states membership equivalence");
+    let TypedExprNode::Member { domain, .. } = &member.node else {
+        unreachable!()
+    };
+    assert_eq!(*domain, Type::UIntRange(3));
+}
+
+#[test]
+fn lookup_membership_does_not_treat_an_abstract_list_as_total() {
+    assert!(
+        !infer_program_err(indoc! {r#"
+        def f(xs: List(Int)):
+            (xs[int_to_uint(0)])!
+        f
+    "#})
+        .is_empty()
+    );
+}
+
+#[test]
+fn lookup_membership_full_map_has_a_total_domain() {
+    let ty = infer_program(indoc! {r#"
+        def f(m: FullMap(Int, Int)):
+            (m[1])!
+        f
+    "#});
+    assert_eq!(
+        ty.codomain().expect("function").peel_refinements(),
+        &Type::Base(BaseType::Int)
+    );
+}
+
+#[test]
+fn lookup_absence_preserves_actual_domain() {
+    let ty = infer_program(indoc! {r#"
+        xs = [1, 2, 3]
+        k = int_to_uint(3)
+        answer = xs[k]
+        none: {Option(Int) where _.is_none()} = answer
+        (answer, none)
+    "#});
+    let Type::Tuple(ts) = ty.peel_refinements() else {
+        panic!("expected tuple: {ty}")
+    };
+    let member = ts[0]
+        .refinements()
+        .iter()
+        .find_map(crate::ccl::nominal::membership_judgment)
+        .expect("lookup states membership equivalence");
+    let TypedExprNode::Member { domain, .. } = &member.node else {
+        unreachable!()
+    };
+    assert_eq!(*domain, Type::UIntRange(3));
+}
+
+#[test]
+fn lookup_absence_cannot_narrow_an_abstract_list() {
+    assert!(
+        !infer_program_err(indoc! {r#"
+        def f(xs: List(Int)):
+            r: {Option(Int) where _.is_none()} = xs[int_to_uint(0)]
+            r
+        f
+    "#})
+        .is_empty()
+    );
+}
+
+#[test]
+fn lookup_membership_inside_list_elements_stays_in_scope() {
+    let ty = infer_program(indoc! {r#"
+        xs = [1, 2]
+        a = xs[int_to_uint(0)]
+        rs = [a]
+        rs[int_to_uint(0)]
+    "#});
+    assert!(ty.option_payload().and_then(Type::option_payload).is_some());
+}
+
+#[test]
+fn lookup_absence_refuses_a_later_present_domain() {
+    assert!(
+        !infer_program_err(indoc! {r#"
+        def f(xs):
+            r: {Option(Int) where _.is_none()} = xs[int_to_uint(0)]
+            r
+        f([1, 2])
+    "#})
+        .is_empty()
+    );
 }

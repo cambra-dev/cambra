@@ -93,7 +93,7 @@ fn dropping_a_program_releases_its_sinks(#[case] code: &str) {
     let mut ctx = GlobalContext::default();
     let _sink = ctx.register_test_sink("out");
     let loaded = LoadedProgram::test(code);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     run_program(&mut program, 1).expect("the program dispatches");
     assert!(program.done.try_recv().is_ok(), "the program finishes");
     let consumers = sink_consumers(&program);
@@ -112,8 +112,7 @@ fn dropping_a_live_program_releases_its_sinks() {
         for i in [1, 2]:
             out << i
     "});
-    let mut live =
-        LiveProgram::start(&mut ctx, &loaded, &|| Box::new(|| {})).unwrap_or_render(&loaded);
+    let mut live = LiveProgram::start(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let ended = live
         .run(1, &|_| Arc::new(IgnoreMain), &mut Capped(0))
         .expect("the program dispatches");

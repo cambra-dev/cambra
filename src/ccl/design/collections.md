@@ -35,10 +35,16 @@ The annotation forms lower through `lower_type_application` in `lower/stmts.rs`:
 |---|---|---|
 | `Array(n, T)` | `UIntRange(n) ⤇ T` | A statically written length. `n` must be a non-negative integer literal representable as `usize`. |
 | `List(T)` | `Σ (D : UIntRanges). D ⤇ T` | Some unsigned index range; the annotation does not name its length. |
-| `Set(K)` | `Σ (D : SubtypesOf(K)). D ⤇ unit` | A subset of key type `K`, with unit values. |
-| `Map(K, V)` | `Σ (D : SubtypesOf(K)). D ⤇ V` | A subset of key type `K` with values of type `V`. |
+| `Set(K)` | `Σ (D : LosslessSubtypesOf(K)). D ⤇ unit` | A refinement of key type `K`, with unit values. |
+| `Map(K, V)` | `Σ (D : LosslessSubtypesOf(K)). D ⤇ V` | A refinement of key type `K` with values of type `V`. |
 | `FullMap(K, V)` | `K ⤇ V` | The domain is `K` itself, not a sum witness. |
 | `Collection(T)` | `Σ (D : Type). D ⤇ T` | An abstract domain without a narrower kind restriction. |
+
+A map's domain is below its key type by a lossless edge, one with no step that drops a record field
+or a tuple position, so keys distinct in the domain stay distinct in the key type
+([Lossless edges](type-inference.md#lossless-edges)). The domain can have fewer variant arms, a
+range `0..𝑛` where the key type has `UInt`, and refinement predicates the key type lacks. A
+comparison of keys still requires an `Equatable` instance.
 
 `Array` and `FullMap` have explicit domains. The other four are sums. Introducing a sum
 requires a term such as `box`; a subtype constraint does not insert one. For example,
@@ -118,7 +124,7 @@ things carry its uses to the pin:
   ([A group-by's collection is bound once](#a-group-bys-collection-is-bound-once)), and every
   copy reads the one binding the pin decides.
 - **The annotation's key type.** A `Set(𝐾)` or `Map(𝐾, 𝑉)` annotation meets the boxed key domain as
-  a membership in `SubtypesOf(𝐾)`, recorded on the key variable without a bound. The type of a
+  a membership in `LosslessSubtypesOf(𝐾)`, recorded on the key variable without a bound. The type of a
   position reads that membership as a demand
   ([The type of a position](type-inference.md#the-type-of-a-position)), so the element takes `𝐾`.
   A mutable variable's annotation reaches it the same way.
@@ -137,7 +143,7 @@ component that no value reaches the same way. With no use, the element is unit, 
 ### `empty_map()` [Interim]
 
 `empty_map()` constructs a keyed sum without deriving a type from entries:
-`Σ (σ : SubtypesOf(𝐾)). σ ⤇ 𝑉`. A `Map(𝐾, 𝑉)` annotation fixes its parameters. A `Set(𝐾)`
+`Σ (σ : LosslessSubtypesOf(𝐾)). σ ⤇ 𝑉`. A `Map(𝐾, 𝑉)` annotation fixes its parameters. A `Set(𝐾)`
 annotation also works because `Set(𝐾)` is represented as `Map(𝐾, unit)`.
 
 ```python
@@ -145,7 +151,7 @@ cart: Cell(Map(String, Int)) := empty_map()
 ```
 
 The builtin introduces the sum directly, without `box`. Boxing an empty list retains its
-`UIntRanges` candidate domain rather than introducing a keyed `SubtypesOf(𝐾)` domain; see
+`UIntRanges` candidate domain rather than introducing a keyed `LosslessSubtypesOf(𝐾)` domain; see
 [Only a term builds a sum](type-inference.md#only-a-term-builds-a-sum). Bare and let-bound
 unannotated `empty_map()` calls leave unresolved parameters and are rejected.
 Keyed writes check the key and value against the collection's existing types; they do not
@@ -168,14 +174,10 @@ drop the third. `a_map_entry_is_a_pair` pins the refusal of widths 1 and 3.
 
 The requirement belongs to `map`'s own type, as the parameter annotation
 `entries: _ |=> {K, V}`. A `def` states it today: `def mk(kvs: _ |=> {_, _}): map(kvs)` refuses a
-3-wide entry at the call. `map` cannot be declared that way yet, for two reasons:
+3-wide entry at the call. `map` cannot be declared that way yet: its result type has no CHL
+spelling. The key domain is a membership predicate over `entries ≫ .0`, and CHL has no `in`.
 
-- Its result type has no CHL spelling. The key domain is a membership predicate over
-  `entries ≫ .0`, and CHL has no `in`.
-- `m[k]` on a map a `def` returns is unsupported: "Reaching a collection through a *parameter*
-  is not supported yet".
-
-Once both hold, `map` is a `@Builtin def` in `std` with that signature
+Once it has one, `map` is a `@Builtin def` in `std` with that signature
 ([9.16 The std root](../../../docs/chl-spec.md#916-the-std-root), the builtins in the prelude), and
 lowering declares nothing.
 
@@ -204,13 +206,13 @@ because it iterates entries as `Map` does, which a structural `(𝑘: 𝐾) ⤇ 
 The three questions the decision answers:
 
 - **The nominal constructor remains around the sum.** `Map(𝐾, 𝑉)` wraps
-  `Σ (𝐷 : SubtypesOf(𝐾)). 𝐷 ⤇ 𝑉`, `Set(𝐾)` wraps `Σ (𝐷 : SubtypesOf(𝐾)). 𝐷 ⤇ unit`, and
+  `Σ (𝐷 : LosslessSubtypesOf(𝐾)). 𝐷 ⤇ 𝑉`, `Set(𝐾)` wraps `Σ (𝐷 : LosslessSubtypesOf(𝐾)). 𝐷 ⤇ unit`, and
   `FullMap(𝐾, 𝑉)` wraps `(𝑘: 𝐾) ⤇ 𝑉`. Inference resolves the builtin's operations on the
   name, and the first implementation erases it once they are resolved. Erasure is
   [open in the spec](../../../docs/chl-spec.md#a-nominal-type-is-opaque).
 - **`Map(𝐾, 𝑉) <: Collection(𝑉)` does not hold**, and no edge leads from `Set` or `FullMap` to a
   structural type. A nominal type is related only to itself, so reaching a `Collection` takes
-  the method `keys`, `values` or `items`, and `sum(m)` is rejected at the missing edge.
+  `keys(m)`, `values(m)` or the method `items`, and `sum(m)` is rejected at the missing edge.
 - **Variance is read off the wrapped representation**, as a declared type's is read off its
   constructors' parameter types.
 
@@ -241,8 +243,8 @@ This is an explicit-domain function, the `FullMap` representation, rather than a
 the group-by's type. A `Map(_, _)` annotation holds it boxed, a sum over the key domain, and a
 consumer iterates the groups through the sum (`a_keyed_annotation_compiles_and_runs`).
 
-A checked lookup substitutes its key into the dependent group type during inference.
-The streamed collection-valued answer is rejected later at operator conversion; see
+A checked lookup substitutes its key into the dependent group type. The partial application of
+lookup binds the query key in its result type, where the group's domain reads it. See
 [The checked lookup](#the-checked-lookup-𝑐𝑘).
 
 ### A group-by's collection is bound once
@@ -336,9 +338,8 @@ Producer-bearing domains expose two limitations:
   The [SMT fallback](type-inference.md#semantic-entailment-as-a-fallback) does not supply
   collection-membership axioms or a general producer-identity proof.
 
-Naming the producer makes a membership-introduction rule expressible; it does not mean that
-applying its key morphism already proves membership. The current rejection is recorded under
-[Prerequisite](#prerequisite-the-proof-has-to-survive-being-consumed).
+The producer's input position supplies the witness for
+[membership from a source position](#membership-from-a-source-position).
 
 ### Constructor lowering: runtime `groupby` now, constant-folding later
 
@@ -416,23 +417,43 @@ trait tables. General contextual-parameter/typeclass resolution remains future w
 - Ordering would come from positional domains or an explicit ordering instance, rather than
   the incidental storage order of keyed data. Loop-carried dependencies and collection order
   remain distinct questions.
-- The methods `keys`, `values` and `items` of `Map` and `FullMap`, and `keys` of `Set`, would
-  expose lazy views without copying collection data. The nominal `Map` has no edge to
-  `Collection(V)` ([Telling `Set` and `Map` apart](#telling-set-and-map-apart-decided)), so these
-  views are the only route to one, and `sum(m)` is an error where `sum(m.values())` is not.
+- `keys(c)` and `values(c)` ([The `Indexable` trait](#the-indexable-trait)) and the method
+  `items` of `Map` and `FullMap` would expose lazy views without copying collection data. The
+  nominal `Map` has no edge to `Collection(V)`
+  ([Telling `Set` and `Map` apart](#telling-set-and-map-apart-decided)), so these views are the
+  only route to one, and `sum(m)` is an error where `sum(values(m))` is not.
   Current value iteration permits `sum(m)` when the values support summation.
 
 The suggested re-pairing of an existing keyed domain is a representation plan, not an implemented
 runtime-free conversion API. No surface view constructor should be inferred from these names.
 
+### The `Indexable` trait
+
+`Indexable(C)` associates the key-to-value function of a collection as `Values`.
+`summon(Indexable(_))::values(c)` returns a structural collection unchanged or reads the
+function supplied by a declared instance. The result is a structural collection.
+[The collection rule](type-inference.md#a-collection-is-answered-off-the-table) relates the
+operand to the associated type without resolving it during emission.
+
+Both subscript forms first read the collection's `Values`. The checked result's
+refinement names the actual keys, not just their comparison type.
+
+`std` reaches the trait through two prelude functions. `values(c)` calls
+`summon(Indexable(_))::values(c)`. `keys(c)` is `@Builtin`, and lowering gives it the body
+`c ▷ Indexable::values ▷ unbox ▷ map_domain` (`keys_body` in `lower/stmts.rs`). `unbox` reads a
+boxed collection's witness as a loop reads its source. `map_domain` keeps a collection's domain and
+maps each key to itself, with the scheme `∀𝑑 𝑣. ((𝑘: 𝑑) ⤇ 𝑣) ⇒ (𝑑 ⤇ 𝑑)`. A data domain is
+invariant, so the scheme gives the result the collection's own domain, and a key drawn from
+iterating `keys(c)` is a key of `c`.
+
 ## Lookup: membership discharge
 
-The proven lookup `c[k]!` lowers as function application. It requires the key type to be below
-the collection's domain. `c[k]` is checked lookup: it requires a compatible key type but decides
-presence at runtime and returns `Option`. The
+The proven lookup `c[k]!` lowers as a checked lookup followed by ordinary Option extraction.
+It requires a proof that the key is a member. `c[k]` requires a compatible key type and decides
+membership at runtime, returning `Option`. The
 [CHL reference](../../../docs/chl-spec.md#39-subscript-and-attribute-access) owns the spellings.
 
-A `FullMap(K, V)` parameter with a key of type `K` satisfies ordinary application.
+A `FullMap(K, V)` parameter with a key of type `K` supplies that proof.
 That typing rule does not construct a value at such a domain. A concrete keyed domain requires
 its own membership evidence; a known source element does not currently acquire it automatically.
 A list's proven lookup accepts a `UInt` key whose refinement entails the range bound, such as
@@ -444,68 +465,174 @@ A list's proven lookup accepts a `UInt` key whose refinement entails the range b
 Lowering emits `(c, k) ▷ lookup?`. `emit_apply` intercepts that builtin application and uses
 `emit_lookup_checked` rather than the ordinary collection-application rule:
 
-1. `keyed_access_types` obtains the domain, optional key binder and codomain. For a sum,
-   its first witness must have kind `SubtypesOf(K)`; the sum is instantiated at `K`.
-   A concrete function supplies its own domain.
-2. `Typing::keyed_value_at` substitutes the key term into a dependent codomain.
-3. `keyed_access_value` constrains the key below the domain's base, peeling refinements. The
-   base of a range `0..𝑛` is `UInt`, so a list's checked lookup at a key outside the range types
-   and answers `none`.
-4. The rule returns `Option` of the value type and stamps the builtin with the concrete
-   pair-to-Option function type.
+1. Read the `Values` type through the values term. A sum's witnesses are projected through
+   that term; the actual domain is not replaced with a kind bound.
+2. `Typing::as_data_function_at` states a data-function shape even when the values' type is
+   still unresolved. `Typing::keyed_value_at` substitutes the key term into the dependent
+   codomain.
+3. The compiler's structural key comparison requirement, `__LookupKey`, waits on the values
+   type. Each arriving data function supplies the comparison types of its positions.
+   A `UIntRanges` witness supplies `UInt`; a `LosslessSubtypesOf(K)` witness supplies the
+   comparison type of `K`. An enumerated kind supplies each distinct comparison type
+   separately. The requirement states `Equatable(K, P)` of the key at its own type `K` and each
+   such position comparison type `P`. It neither joins them nor bounds the key by a particular
+   set of present positions.
+4. The rule returns `Option(V)` refined by the membership judgment below and stamps the
+   builtin with its full function type. It imposes no equality requirement on the payload.
 
-The key constraint is directional. Joining the lookup key and collection keys at a common
-supertype would admit a wrong-base key by widening instead of rejecting it.
+A structural bound may deliver the values type after emission, including for an unannotated
+parameter or a bounded parameter. The comparison rule must not read or pin a variable's
+current lower bounds. The key's comparison type removes refinements without removing record
+fields; comparing keys of different widths therefore does not silently project them to their
+common fields. A tuple is a product, not a collection lookup target.
 
-An exact `Map(K, V)` parameter exposes a usable type at emission. A bounded parameter can
-still be unresolved there and is rejected; binding the collection locally or giving the
-parameter an exact annotation can avoid that boundary. `checked_lookup_boundaries` also
-covers tuple targets and range domains. A tuple is a product, not a collection lookup target.
+Emission computes the dependent result once. Later type checks recover the answer from the
+stamped operator type rather than substituting again into its predicates. A second discharge
+could produce a different embedded term.
 
-Emission computes the dependent result once. Later type checks recover the payload from the
-stamped operator type rather than substituting again into predicates that planning may have
-converted to point-free form. A second discharge could produce a different embedded term.
+#### The checked lookup's refinement
+
+For the actual, projected domain `D` of `c` and the lookup key `k`, inference states
+
+```
+{Option(V) | (k : D) == not __elem.is_none()}
+```
+
+Here `k : D` is a proof-only `Member` term. Its domain is a type slot: the demand for the
+values' function shape supplies that slot through the graph. It does not read the current
+lower bounds of the collection. The key term is transported through the recorded discharges
+of A-normalization temporaries, so a result can leave the operand's scope or become the
+element type of a larger collection.
+
+When a consumer demands that the answer excludes `none`, the refinement deficit rule can
+use an already available proof, such as a matching constructor arm. Otherwise it checks
+whether the key is in `D` under the lexical facts at the demand site, including an enclosing
+arm's guard. It can also prove membership through `type(k) <: D`, which can infer a parameter's
+key bound.
+
+A deferred requirement keeps the key and the demand site's proof scope. It watches the
+collection's domain equations and checks each actual domain they supply, in either arrival
+order. Only the key can receive inferred bounds from this check. If a delivered domain refines
+an open base, the predicate can constrain the key immediately. Settlement then checks
+membership over the joined base and key types, as later passes will read them.
+A delivered domain with any other open component remains unsupported.
+
+Membership in a domain that is a key morphism's image is proven by two rules,
+[Membership from a source position](#membership-from-a-source-position) and
+[Membership in an enumerated image](#membership-in-an-enumerated-image).
+
+A demand that the answer is `none` states that every actual position differs from the
+queried key: `D <: {K | __elem != k}`, where `K` is the domain's comparison shape.
+Absence still records an upper edge with the lexical facts at the demand site. The SMT
+encoder decides encodable disjointness, not arbitrary membership predicates.
+
+Coalescing reads the actual eliminated values type to stamp the member's domain, rather
+than materializing the upper or lower proof demands as the collection's keys. Where a
+parameter is still opaque, the demand shape supplies its input position. In particular,
+a positive proof cannot replace a range by the queried key's singleton, and a negative
+proof does not stamp an extra exclusion onto that range.
+
+`Option::value` is an ordinary method call, including after binding the result of a lookup to
+a name. Inlining checks the same membership precondition. Both checked and proven lookup use the
+same option tile at runtime.
+
+#### Which guards supply a fact
+
+A guard supplies a fact to its own arm's body when a type may state it and it reads no mutable
+variable (`smt::guard_facts`). A type may state names, literals, tuples, lists, records,
+constructor applications, operators, projections, and applications of `ctor_is`, `ctor_payload`,
+`box`, `int_to_uint` and the checked lookup (`smt::type_may_state`). A `match` arm supplies its arm facts instead
+([Arm facts](type-inference.md#arm-facts)).
+
+These prove `c[k]!` in the arm they guard:
+
+- a comparison bounding the key, alone or in a conjunction: `xs[k]! if k < int_to_uint(3) else 0`,
+  `m[k]! if k == 2 else 0`;
+- a name bound to such a comparison: `ok = k < int_to_uint(3)` then `xs[k]! if ok else 0`;
+- a comparison of the `Int` a key is converted from: `xs[int_to_uint(k)]! if k < 3 else 0`;
+- a `match` on the lookup's result: `case Option::some(_): r!`.
+
+These supply no fact:
+
+- An earlier guard's negation. An `elif` or `else` arm holds only its own guard, so
+  `0 if k >= int_to_uint(3) else xs[k]!` proves nothing.
+- A method call. In a guard, `r.is_none()` is a call to the method's function, so
+  `r! if not r.is_none() else 0` and `xs[k]! if not xs[k].is_none() else 0` prove nothing. A
+  refinement predicate reads the same call as `ctor_is(Option::none)`
+  ([A constructed value states its constructor and payload](nominal-types.md#a-constructed-value-states-its-constructor-and-payload)).
+- A guard that reads a mutable variable.
 
 #### Runtime readiness and answer shape
 
-`CheckedLookup` accepts either separate collection/key sources or paired rows. It searches
-a streamed collection's domain for each key. A present key can yield `some(value)` before the
-whole collection terminates. A missing key yields `none` only when the collection tile is
-terminal; otherwise the operator emits no answer for that key yet.
+`CheckedLookup` searches the domain for each key. A present key supplies `some` with the
+selected codomain tile. A missing key supplies `none` once the domain states that position
+complete. An undecided key contributes no answer.
 
-An empty nonterminal tile is not proof of absence. A bare live domain can therefore leave a
-missing key unanswered indefinitely. A materialized `Value::Function` differs: its binding
-list is complete once that value arrives, so absence can be answered immediately without waiting
-for an enclosing stream to terminate. Transactional map reads can supply this materialized form.
+The `some` arm keeps the layout of the value it reads. A collection payload supplies a
+function tile, a record supplies a tile per field, and a variant supplies a tile per arm.
+The tag can arrive while the payload is still growing. A boxed input supplies its selected
+binding in the layout of the binding's value type.
 
-The two compilation shapes are:
+A checked lookup compiles in one of two shapes:
 
 - A shared collection independent of the key iteration. `simplify` turns
   `⟨const(c), g⟩ ≫ lookup?` into `g ≫ (c ▷ curry(lookup?))` so the collection is read
-  as a separate source instead of broadcast into every key row.
-- Paired collection/key rows. A materialized map cell can vary by row; a streamed collection
-  leg is searched as a shared tile. Runtime keys retain their own domain positions when only
-  some rows have answers.
+  as a separate source.
+- Paired collection/key rows. A row can supply its own collection as a tiled run or a
+  boxed map. Answers keep the input rows' domain positions.
 
-`reject_unanswerable_lookup_collection` accepts a one-level streamed function with a scalar
-codomain, or a scalar containing one materialized function value. A streamed group-by has a
-collection-valued codomain, so its checked lookup fails conversion even though inference
-can type the dependent Option result. Materialized maps are not subject to that same
-streamed-scalar-codomain restriction.
-
-Runtime details and release behavior belong to `interpreter/tile_operators/lookup.rs`.
+[Checked lookup](../../interpreter/design-operators.md#checked-lookup) states the runtime operator
+and its releases.
 The collection docs do not promise query completion from an Option result type alone.
 
-### Prerequisite: the proof has to survive being consumed
+### Membership from a source position
 
-A key produced by a collection's key morphism should support membership in that producer's image.
-The current compiler does not implement that introduction rule. The regression
-`a_key_from_the_source_does_not_yet_carry_its_key_domain` rejects direct source elements,
-applications of the key function and projected source fields. This is missing functionality,
-not a decision that such keys must remain unusable.
+A position in the input domain of a key morphism witnesses membership of the key it produces. The
+key domain is the image `𝐼` of a source read through the key morphism, over the source's domain
+`𝐷`. A key `𝑘` is a member of `𝐼` when all three hold (`smt::image_contains_at_a_read`):
+
+- the scope holds a fact `𝑥 ≡ 𝑝 ▷ 𝑠` for a name `𝑥` that `𝑘` reads;
+- the domain of `𝑠` is `𝐷`;
+- `𝑘`, with `𝑝 ▷ 𝑠` in place of `𝑥`, equals `𝑝 ▷ 𝐼`.
+
+Inference and inlining record the fact `𝑥 ≡ 𝑝 ▷ 𝑠` between an immediately applied lambda's value
+parameter and its argument. In a comprehension, that argument is the collection read at the
+iteration position.
+
+The two sides of the equality are equal when their normal forms are the same term modulo type
+slots, with A-normalization temporaries and literal bindings replaced by their definitions. With
+`g = groupby(c, \v -> v * 2)` and `x` drawn from `c`, `g[x * 2]!` is proven and `g[2 * x]!` is
+not. They are also equal when both enumerate
+([Membership in an enumerated image](#membership-in-an-enumerated-image)) to the same literal at
+every position.
+
+A key morphism can call a generalized function binding, as `groupby(c, k)` calls `k`. The group's
+payload type then holds a predicate that calls `k`, and a specialization placed under a binder keeps
+`k`'s specialization frame in scope
+([A specialization stands where its types are in scope](type-inference.md#a-specialization-stands-where-its-types-are-in-scope)).
 
 A key whose type names a sum's witness through the sum's value is a member by its type; see
 [Projecting a sum's witness](#projecting-a-sums-witness).
+
+### Membership in an enumerated image
+
+An image enumerates when it is a literal list, a literal list composed with projections
+(`ps ≫ .a`), or a one-parameter lambda that reads a literal list at its parameter and projects the
+element (`smt::literal_image`). A projected list must keep its own domain `0..𝑛`. The enumeration
+is the projected elements in position order.
+
+When an image enumerates to integer, Boolean or string literals, inference stores them as a literal
+list in the membership predicate (`smt::materialize_literal_image`). The SMT encoder states
+membership in that list as a disjunction of equalities. Membership in the key domain of
+`map([1:10, 2:20])` is equality to `1` or `2`. The domain carries the evidence through a function
+argument, and each specialization checks the membership demand against the domain of its own
+argument.
+
+No other image enumerates. A literal key is not proven a member of the image of a comprehension
+that builds its elements (`map([(k, 1) for k in [1, 2, 3]])`), of a filtered comprehension, or of a
+key morphism that computes rather than projects (`groupby(ps, \p -> p.a + 0)`). Such an image
+proves membership only from a source position. Two images that do not enumerate can still be
+compared by structural predicate equality.
 
 ## Projecting a sum's witness
 
@@ -630,7 +757,7 @@ carries its leg's tag.
 Every other sum is materialized: its `box` stays, and the value carries its keys. `box` is the
 identity at runtime, since a collection carries its own domain, so a sum over one candidate
 compiles to the operators its collection does. This supports `List(𝑇)` over `UIntRanges` and
-`Map(𝐾, 𝑉)` over `SubtypesOf(𝐾)`: `extent_of` supplies a key bound, not an enumeration.
+`Map(𝐾, 𝑉)` over `LosslessSubtypesOf(𝐾)`: `extent_of` supplies a key bound, not an enumeration.
 Iteration planning places an `iterate` beneath a standing `box`, and beneath `unbox(box(𝑥))`,
 since an applied function's argument is a stream of its own (`planning::iterate::under_box`).
 
@@ -742,7 +869,7 @@ predicates as well (`read_the_arm_instead` and `instantiate_witness_in_types` in
 `src/ccl/planning/conditionals.rs`).
 
 An arm typed `List(Int)` carries its domain in its value. A result over `UIntRanges` or
-`SubtypesOf(𝐾)` can use `unbox` and the arm's domain projection. The result type supplies the
+`LosslessSubtypesOf(𝐾)` can use `unbox` and the arm's domain projection. The result type supplies the
 extent bound, and [checking the legs](type-inference.md#a-realized-conditional-is-typed-as-its-sum)
 checks the projected domain for membership. For `Enumerated`, each candidate needs a leg with
 a known domain. A nested conditional without such a domain stays for operator conversion.

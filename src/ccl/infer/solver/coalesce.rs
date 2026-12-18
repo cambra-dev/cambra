@@ -548,7 +548,7 @@ fn coalesce_type_kind(
             let mut out: Vec<Type> = Vec::new();
             for c in candidates {
                 let t = coalesce_compact_go(solver, c, polarity, scope)?;
-                if !out.contains(&t) {
+                if !out.iter().any(|held| held.same_with_witnesses(&t)) {
                     out.push(t);
                 }
             }
@@ -562,12 +562,39 @@ fn coalesce_type_kind(
             out.sort_by_cached_key(|t| t.to_string());
             Ok(crate::ccl::ty::TypeKind::Enumerated(out))
         }
+        CompactTypeKind::LosslessSubtypesOf(bound) => {
+            Ok(crate::ccl::ty::TypeKind::LosslessSubtypesOf(Box::new(
+                coalesce_compact_go(solver, bound, polarity, scope)?,
+            )))
+        }
+        CompactTypeKind::LosslessSupertypesOf(bound) => {
+            Ok(crate::ccl::ty::TypeKind::LosslessSupertypesOf(Box::new(
+                coalesce_compact_go(solver, bound, polarity, scope)?,
+            )))
+        }
         CompactTypeKind::SubtypesOf(bound) => Ok(crate::ccl::ty::TypeKind::SubtypesOf(Box::new(
             coalesce_compact_go(solver, bound, polarity, scope)?,
         ))),
+        compound @ (CompactTypeKind::Union(_) | CompactTypeKind::Intersection(_)) => {
+            let (connective, arms) = compound.connective().unwrap();
+            let arms = arms
+                .iter()
+                .map(|arm| coalesce_type_kind(solver, arm, polarity, scope))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(crate::ccl::ty::TypeKind::combine(connective, arms))
+        }
         CompactTypeKind::UIntRanges => Ok(crate::ccl::ty::TypeKind::UIntRanges),
         CompactTypeKind::Type => Ok(crate::ccl::ty::TypeKind::Type),
     }
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn coalesce_witness_kind(
+    solver: &mut Solver,
+    kind: &super::compact::CompactTypeKind,
+    polarity: bool,
+) -> Result<crate::ccl::ty::TypeKind, CoalesceError> {
+    coalesce_type_kind(solver, kind, polarity, &[])
 }
 
 /// Settle a scalar position where `UInt` and ranges meet, by `0..𝑚 <: 0..𝑛 <: UInt` for
@@ -1023,7 +1050,7 @@ fn polarity_word(polarity: bool) -> &'static str {
 /// order by name (BTreeMap iterates in key order, so output is stable).
 /// Payloads coalesce at the same polarity as the outer (covariant depth).
 ///
-/// The [`Openness`] rides through unchanged. It reaches here only from a
+/// The [`Openness`](crate::ccl::ty::Openness) rides through unchanged. It reaches here only from a
 /// *demand* — the arm set of a `match` with a `case _:` — which is what makes a
 /// diagnostic naming that demand render it as the partial arm set it is
 /// (``{`a{Int} | …}``) rather than as an exact sum the scrutinee failed to be.

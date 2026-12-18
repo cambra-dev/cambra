@@ -1,19 +1,12 @@
 //! Group sales records by region and report the per-region total —
 //! the canonical "group by + per-group aggregate" shape.
 //!
-//! The projecting inner comprehension
-//! `[sum([s.amount for s in g]) for g in groupby(sales, \r -> r.region)]`
-//! reaches operator conversion only through the exponential-eta rule in
-//! `src/ccl/simplify.rs`: λ-elimination closes `s.amount` over both the group
-//! and the element and re-splits it with `curry`, which operator conversion has
-//! no arm for.
+//! Each group becomes a record of its region and its total, built by two inner
+//! comprehensions over the group, and a loop writes one line per record.
 
-use super::common::expect_scalar;
+use super::common::expect_stdout;
 
 #[test]
 fn groupby_rollup() {
-    expect_scalar(
-        include_str!("program.cambra"),
-        r#"Function [ "east": 200, "south": 75, "west": 300 ]"#,
-    );
+    expect_stdout("groupby_rollup", &["east: 200", "south: 75", "west: 300"]);
 }

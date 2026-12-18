@@ -5,9 +5,9 @@
 //! their cases (`dumped("udf_closure")` in `web/src/`), so a change to how its
 //! literals or operators reach the wire shows there.
 
-use super::common::expect_scalar;
+use super::common::expect_stdout;
 
 #[test]
 fn udf_closure() {
-    expect_scalar(include_str!("program.cambra"), "13");
+    expect_stdout("udf_closure", &["13"]);
 }

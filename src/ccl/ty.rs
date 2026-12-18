@@ -475,23 +475,6 @@ impl FunKind {
         !matches!(self.resolved_in(vars), KindPin::Compute)
     }
 
-    /// Whether a function of this kind may be **a sum** — its slot is filled, or its
-    /// variable has not yet been narrowed away from one.
-    ///
-    /// `Data(None)` answers `false`: a plain collection and a sum are two of the three
-    /// concrete kinds, and neither is below the other, so a phase that forms a sum from a
-    /// plain collection is performing an edge `constrain_fun_kind` refuses.
-    pub fn admits_sum(&self, solver: &Solver) -> bool {
-        match self {
-            FunKind::Compute => false,
-            FunKind::Data(slot) => slot.is_some(),
-            // **Unpinned is not a licence.** Nothing determined this kind, so it is not
-            // known to be data at all, let alone a sum; admitting one here wraps a function
-            // whose kind no value ever settled.
-            FunKind::Var(v) => matches!(v.resolved_in(solver), KindPin::Data | KindPin::Sum(_)),
-        }
-    }
-
     /// How many binders a function of this kind is over, where anything has said.
     pub fn arity(&self, vars: &dyn Vars) -> Option<usize> {
         self.resolved_in(vars).arity()
@@ -2164,6 +2147,8 @@ pub struct TypeParam {
     /// ([`PolyParam::bound`]), normalized at its level. A declared parameter's kind is
     /// its [`PolyParam::kind`], where the passes before inference rewrite it.
     pub bound: Option<Type>,
+    /// The classifier of a parameter used outside its declaration.
+    pub(crate) type_kind: Option<Rc<TypeKind>>,
     /// For an opened parameter, where its bound was written: the secondary label of a
     /// use that fails it.
     pub bound_at: Option<chl_parser::ast::Span>,
@@ -2232,6 +2217,7 @@ impl TypeParam {
             spelling: spelling.into(),
             opened_at: None,
             bound: None,
+            type_kind: None,
             bound_at,
             generalized: false,
             arity: 0,
@@ -2260,6 +2246,7 @@ impl TypeParam {
             spelling: spelling.into(),
             opened_at: None,
             bound,
+            type_kind: None,
             bound_at: None,
             generalized: true,
             arity,
@@ -2277,6 +2264,7 @@ impl TypeParam {
             spelling: spelling.into(),
             opened_at: None,
             bound: None,
+            type_kind: None,
             bound_at: None,
             generalized: false,
             arity,
@@ -2310,6 +2298,7 @@ impl TypeParam {
             spelling: spelling.into(),
             opened_at: Some(level),
             bound,
+            type_kind: None,
             bound_at,
             generalized: false,
             arity,
@@ -2334,6 +2323,7 @@ impl TypeParam {
             spelling: self.spelling.clone(),
             opened_at: self.opened_at,
             bound: self.bound.clone(),
+            type_kind: self.type_kind.clone(),
             bound_at: self.bound_at,
             generalized: self.generalized,
             arity: self.arity,
@@ -2341,6 +2331,13 @@ impl TypeParam {
             bound_hole: self.bound_hole,
             anonymous: self.anonymous,
         })
+    }
+
+    pub(crate) fn with_type_kind(mut self: Rc<Self>, kind: Option<TypeKind>) -> Rc<Self> {
+        Rc::get_mut(&mut self)
+            .expect("a parameter being introduced has one owner")
+            .type_kind = kind.map(Rc::new);
+        self
     }
 
     /// The level an opened parameter sits at.
@@ -2943,9 +2940,9 @@ pub struct PolyParam {
     /// annotations of the definition the `Poly` annotates name.
     pub param: Rc<TypeParam>,
     /// [`TypeKind::Type`], [`TypeKind::SubtypesOf`] for a bounded parameter, or
-    /// [`TypeKind::Family`] for a family parameter; lowering writes no other
+    /// [`TypeParamKind::Family`] for a family parameter; lowering writes no other
     /// (`docs/chl-spec.md`, "Kinds and bounds").
-    pub kind: TypeKind,
+    pub kind: TypeParamKind,
     /// Where the bound was written.
     pub bound_at: Option<chl_parser::ast::Span>,
 }
@@ -2972,26 +2969,18 @@ impl PolyParam {
     ) -> PolyParam {
         PolyParam {
             param,
-            kind: bound.map_or(TypeKind::Type, |b| TypeKind::SubtypesOf(Box::new(b))),
+            kind: bound
+                .map_or(TypeKind::Type, |b| TypeKind::SubtypesOf(Box::new(b)))
+                .into(),
             bound_at,
         }
     }
 
-    /// The upper bound the parameter's kind gives it: `𝐵` for `SubtypesOf(𝐵)`, and
-    /// none for `Type`.
-    ///
-    /// # Panics
-    ///
-    /// On any other kind, which lowering refuses.
+    /// The principal bound directly stated by the parameter's kind.
     pub fn bound(&self) -> Option<&Type> {
-        match &self.kind {
-            TypeKind::Type | TypeKind::Family { .. } => None,
-            TypeKind::SubtypesOf(bound) => Some(bound),
-            other => panic!(
-                "type parameter `{}` has kind {other}, which lowering refuses: a type \
-                 parameter's kind is `Type`, `SubtypesOf` or a family's",
-                self.param.spelling
-            ),
+        match self.kind.type_kind()? {
+            TypeKind::SubtypesOf(bound) | TypeKind::LosslessSubtypesOf(bound) => Some(bound),
+            _ => None,
         }
     }
 }
@@ -3131,44 +3120,258 @@ impl fmt::Debug for Witness {
     }
 }
 
-/// A **classifier of types** — which types it admits.
+/// A **classifier of types**: which types it admits. Its leaves carry either written or
+/// compacted types.
 ///
-/// It classifies a Σ's type-witness ([`Witness`]) and a declared type parameter
-/// ([`PolyParam::kind`]). Since a Σ's witness is a data function's domain, every type a
-/// witness's kind classifies happens to be a domain. That is a fact about current usage, not
-/// part of the notion: nothing in the membership judgment (`constrain::admits`) is
-/// domain-specific. A family parameter's kind, [`Family`](TypeKind::Family), classifies
-/// families rather than types, and no witness ranges over it.
-///
-/// Note the direction: a kind admits many types and a type is admitted by many kinds, so
-/// there is no "kind of a type" to read off. What a type determines is the *minimal* kind
-/// containing it, the singleton [`Enumerated`](TypeKind::Enumerated).
+/// It classifies a Σ's type-witness ([`Witness`]) and a declared type parameter. A kind admits
+/// many types and a type is admitted by many kinds, so no kind is read off a type. The least kind
+/// admitting a type is the singleton [`Enumerated`](TypeKind::Enumerated).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum TypeKind {
+pub enum TypeKind<T = Type> {
     /// Finitely many types, named one by one.
-    Enumerated(Vec<Type>),
-    /// Every **`UIntRange`**, which is the kind a `List`'s domain has. Not a finite
-    /// candidate set (there is one range per length), and not a down-set of any
-    /// single range either: the down-set of a large range would admit *sparse*
-    /// subsets, whereas membership here is exactly "is a `Type::UIntRange`", i.e. a
-    /// dense prefix. That distinction is load-bearing — it is what stops a
-    /// *filtered* range `{0..k | p}` (a `Refinement`, not a `UIntRange`) passing
-    /// as a `List`, which would supply a length witness for a domain that has holes.
+    Enumerated(Vec<T>),
+    /// Every `UIntRange`, the kind of a `List`'s domain. Membership is being a
+    /// `Type::UIntRange`, a dense prefix, and not being below some range. A filtered range
+    /// `{0..𝑘 | 𝑝}` is a refinement with holes, and admitting it would give a length witness to
+    /// a domain with holes.
     UIntRanges,
-    /// Every type **below** a given one — the kind a `Map(K, V)`'s witness is summed
-    /// over, written `SubtypesOf(K)`.
-    SubtypesOf(Box<Type>),
-    /// **Every** type — the kind a `Collection(T)`'s witness is summed over. It names no
-    /// candidates, so nothing reads an extent off it. Named for the standard
-    /// dependent-type-theory reading (the type of types) rather than for a subtyping ⊤:
-    /// it is the top of the *kind* order, and says nothing about values.
+    /// Every type below the bound, the bound included.
+    SubtypesOf(Box<T>),
+    /// Every type below the bound by a lossless edge: the kind of a `Map` or `Set` key domain.
+    /// An edge is lossless when no step of it forgets part of a value, so that two values
+    /// distinct below stay distinct above. Two steps forget: the record rule where the lower
+    /// record has a field the upper one lacks, and the open-tuple rules where the lower tuple
+    /// has a position the upper one does not list. Every other step, a variant with fewer arms
+    /// included, keeps values distinct (`src/ccl/design/type-inference.md`, "Lossless edges").
+    LosslessSubtypesOf(Box<T>),
+    /// Every type above the bound by a lossless edge. A lossless edge to a variable records it
+    /// there, where the variable is the upper side.
+    LosslessSupertypesOf(Box<T>),
+    /// Every type, the kind of a `Collection`'s domain. It names no candidates, so nothing reads
+    /// an extent off it.
     Type,
-    /// A family's kind, `K => Type`: a type for each value of the index types, which a family
-    /// parameter's [`PolyParam::kind`] states (`docs/chl-spec.md`, "Family parameters"). Its
-    /// `types` are the `indices` index types, then the bound on the family's values where it
-    /// states one, `requires forall (k: K) V(k) <: U` ([`TypeKind::family_bound`]). All are children, as
-    /// `SubtypesOf`'s key is.
-    Family { types: Vec<Type>, indices: usize },
+    /// Every type that some operand admits.
+    Union(Vec<Self>),
+    /// Every type that every operand admits.
+    Intersection(Vec<Self>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KindConnective {
+    Union,
+    Intersection,
+}
+
+type KindChildren<'a, T> =
+    itertools::Either<std::slice::Iter<'a, T>, Box<dyn Iterator<Item = &'a T> + 'a>>;
+type KindChildrenMut<'a, T> =
+    itertools::Either<std::slice::IterMut<'a, T>, Box<dyn Iterator<Item = &'a mut T> + 'a>>;
+
+impl<T> TypeKind<T> {
+    /// The types held as candidates and bounds, in tree order: every type inside the kind,
+    /// which substitution, freshening, extrusion and structural comparison reach.
+    ///
+    /// Only an `Enumerated` kind's children are candidates, matched by value. Any other child is
+    /// a bound, which states the types the kind admits: `SubtypesOf(𝐾)` admits every type below
+    /// `𝐾`. Matching a bound as a candidate would admit the bound alone, and skipping it as a
+    /// child would leave it out of substitution, freshening, extrusion and structural comparison.
+    pub fn children(&self) -> KindChildren<'_, T> {
+        use itertools::Either::{Left, Right};
+        match self {
+            Self::Enumerated(types) => Left(types.iter()),
+            Self::SubtypesOf(ty)
+            | Self::LosslessSubtypesOf(ty)
+            | Self::LosslessSupertypesOf(ty) => Left(std::slice::from_ref(&**ty).iter()),
+            Self::Type | Self::UIntRanges => Left([].iter()),
+            Self::Union(arms) | Self::Intersection(arms) => {
+                Right(Box::new(arms.iter().flat_map(Self::children)))
+            }
+        }
+    }
+
+    pub fn children_mut(&mut self) -> KindChildrenMut<'_, T> {
+        use itertools::Either::{Left, Right};
+        match self {
+            Self::Enumerated(types) => Left(types.iter_mut()),
+            Self::SubtypesOf(ty)
+            | Self::LosslessSubtypesOf(ty)
+            | Self::LosslessSupertypesOf(ty) => Left(std::slice::from_mut(&mut **ty).iter_mut()),
+            Self::Type | Self::UIntRanges => Left([].iter_mut()),
+            Self::Union(arms) | Self::Intersection(arms) => {
+                Right(Box::new(arms.iter_mut().flat_map(Self::children_mut)))
+            }
+        }
+    }
+
+    pub fn map_children<U>(&self, mut f: impl FnMut(&T) -> U) -> TypeKind<U> {
+        self.try_map_children(&mut |t| Ok::<U, std::convert::Infallible>(f(t)))
+            .unwrap()
+    }
+
+    pub(crate) fn try_map_children<U, E>(
+        &self,
+        f: &mut impl FnMut(&T) -> Result<U, E>,
+    ) -> Result<TypeKind<U>, E> {
+        Ok(match self {
+            Self::Enumerated(types) => {
+                TypeKind::Enumerated(types.iter().map(f).collect::<Result<_, _>>()?)
+            }
+            Self::SubtypesOf(ty) => TypeKind::SubtypesOf(Box::new(f(ty)?)),
+            Self::LosslessSubtypesOf(ty) => TypeKind::LosslessSubtypesOf(Box::new(f(ty)?)),
+            Self::LosslessSupertypesOf(ty) => TypeKind::LosslessSupertypesOf(Box::new(f(ty)?)),
+            Self::Type => TypeKind::Type,
+            Self::UIntRanges => TypeKind::UIntRanges,
+            Self::Union(arms) => TypeKind::Union(
+                arms.iter()
+                    .map(|arm| arm.try_map_children(f))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Self::Intersection(arms) => TypeKind::Intersection(
+                arms.iter()
+                    .map(|arm| arm.try_map_children(f))
+                    .collect::<Result<_, _>>()?,
+            ),
+        })
+    }
+
+    pub(crate) fn connective(&self) -> Option<(KindConnective, &[Self])> {
+        match self {
+            Self::Union(arms) => Some((KindConnective::Union, arms)),
+            Self::Intersection(arms) => Some((KindConnective::Intersection, arms)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn combine_by(
+        connective: KindConnective,
+        arms: impl IntoIterator<Item = Self>,
+        equivalent: impl Fn(&Self, &Self) -> bool,
+    ) -> Self {
+        let mut terms = Vec::new();
+        for arm in arms {
+            match (connective, arm) {
+                (KindConnective::Union, Self::Union(arms))
+                | (KindConnective::Intersection, Self::Intersection(arms)) => terms.extend(arms),
+                (_, arm) => terms.push(arm),
+            }
+        }
+        let mut kept = Vec::new();
+        for term in terms {
+            match (connective, &term) {
+                (KindConnective::Union, Self::Type) => return Self::Type,
+                (KindConnective::Intersection, Self::Enumerated(ds)) if ds.is_empty() => {
+                    return term;
+                }
+                (KindConnective::Intersection, Self::Type) => continue,
+                (KindConnective::Union, Self::Enumerated(ds)) if ds.is_empty() => continue,
+                _ => {}
+            }
+            if !kept.iter().any(|old| equivalent(old, &term)) {
+                kept.push(term);
+            }
+        }
+        match (connective, kept.len()) {
+            (KindConnective::Union, 0) => Self::Enumerated(Vec::new()),
+            (KindConnective::Intersection, 0) => Self::Type,
+            (_, 1) => kept.pop().unwrap(),
+            (KindConnective::Union, _) => Self::Union(kept),
+            (KindConnective::Intersection, _) => Self::Intersection(kept),
+        }
+    }
+}
+
+/// The kind of a declared parameter. A family supplies a type at each value of its indices.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TypeParamKind {
+    Type(TypeKind),
+    Family {
+        domains: Vec<Type>,
+        bound: Option<Box<Type>>,
+    },
+}
+
+impl TypeParamKind {
+    pub fn family(domains: Vec<Type>, bound: Option<Type>) -> Self {
+        Self::Family {
+            domains,
+            bound: bound.map(Box::new),
+        }
+    }
+
+    pub fn family_domains(&self) -> Option<&[Type]> {
+        match self {
+            Self::Family { domains, .. } => Some(domains),
+            Self::Type(_) => None,
+        }
+    }
+
+    pub fn family_bound(&self) -> Option<&Type> {
+        match self {
+            Self::Family { bound, .. } => bound.as_deref(),
+            Self::Type(_) => None,
+        }
+    }
+
+    pub fn children(&self) -> impl Iterator<Item = &Type> {
+        use itertools::Either::{Left, Right};
+        match self {
+            Self::Type(kind) => Left(kind.children()),
+            Self::Family { domains, bound } => Right(domains.iter().chain(bound.as_deref())),
+        }
+    }
+
+    pub fn children_mut(&mut self) -> impl Iterator<Item = &mut Type> {
+        use itertools::Either::{Left, Right};
+        match self {
+            Self::Type(kind) => Left(kind.children_mut()),
+            Self::Family { domains, bound } => {
+                Right(domains.iter_mut().chain(bound.as_deref_mut()))
+            }
+        }
+    }
+
+    pub fn map_children(&self, mut f: impl FnMut(&Type) -> Type) -> Self {
+        match self {
+            Self::Type(kind) => Self::Type(kind.map_children(f)),
+            Self::Family { domains, bound } => Self::Family {
+                domains: domains.iter().map(&mut f).collect(),
+                bound: bound.as_deref().map(f).map(Box::new),
+            },
+        }
+    }
+
+    pub fn type_kind(&self) -> Option<&TypeKind> {
+        match self {
+            Self::Type(kind) => Some(kind),
+            Self::Family { .. } => None,
+        }
+    }
+}
+
+impl From<TypeKind> for TypeParamKind {
+    fn from(kind: TypeKind) -> Self {
+        Self::Type(kind)
+    }
+}
+
+impl fmt::Display for TypeParamKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Type(kind) => kind.fmt(f),
+            Self::Family { domains, bound } => {
+                let values = bound
+                    .as_deref()
+                    .map_or_else(|| "Type".to_string(), |b| format!("SubtypesOf({b})"));
+                match domains.as_slice() {
+                    [one] => write!(f, "{one} => {values}"),
+                    many => {
+                        let ds: Vec<_> = many.iter().map(ToString::to_string).collect();
+                        write!(f, "{{{}}} => {values}", ds.join(", "))
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The name of `Option`'s constructor of a present value, `Option::some`.
@@ -3191,106 +3394,130 @@ impl fmt::Display for TypeKind {
                 write!(f, "[{}]", cs.join(", "))
             }
             TypeKind::SubtypesOf(k) => write!(f, "SubtypesOf({k})"),
+            TypeKind::LosslessSubtypesOf(k) => write!(f, "LosslessSubtypesOf({k})"),
+            TypeKind::LosslessSupertypesOf(k) => write!(f, "LosslessSupertypesOf({k})"),
+            TypeKind::Union(arms) | TypeKind::Intersection(arms) => {
+                let separator = if matches!(self, TypeKind::Union(_)) {
+                    " ∨ "
+                } else {
+                    " ∧ "
+                };
+                let operands: Vec<_> = arms.iter().map(ToString::to_string).collect();
+                write!(f, "({})", operands.join(separator))
+            }
             TypeKind::UIntRanges => write!(f, "UIntRanges"),
             TypeKind::Type => write!(f, "Type"),
-            TypeKind::Family { .. } => {
-                let domains = self.family_domains().unwrap_or_default();
-                let values = self
-                    .family_bound()
-                    .map_or_else(|| "Type".to_string(), |b| format!("SubtypesOf({b})"));
-                match domains {
-                    [one] => write!(f, "{one} => {values}"),
-                    many => {
-                        let ds: Vec<_> = many.iter().map(|t| t.to_string()).collect();
-                        write!(f, "{{{}}} => {values}", ds.join(", "))
-                    }
-                }
-            }
         }
     }
 }
 
-impl TypeKind {}
-
 impl TypeKind {
-    /// The types this kind carries as **children** — every `Type` inside it, which
-    /// substitution, freshening, extrusion and structural comparison must reach.
-    ///
-    /// A *superset* of an [`Enumerated`](Self::Enumerated) kind's candidates, and the
-    /// distinction is not cosmetic. Candidates are the kind's *members*, compared by value
-    /// and placed in the type lattice. A kind that names no members may still be
-    /// **parameterized** by a type that is not one of them: a parameter is a child to be
-    /// traversed and never a member to be matched, and conflating the two silently drops
-    /// such a type from every traversal. [`SubtypesOf`](Self::SubtypesOf) is
-    /// the standing example: its members are the types below its key type, not the key
-    /// type itself, so the key is a child to be traversed and never a member to be matched.
-    /// Reading it as a member would put it in the lattice; skipping it as a child would
-    /// drop it from substitution, freshening, extrusion and structural comparison.
-    pub fn children(&self) -> &[Type] {
-        match self {
-            // A variable carries kinds, never types, so a type traversal finds nothing.
-            TypeKind::Enumerated(domains) => domains,
-            // The **parameter**, not a domain: traversals must reach it, and the domain
-            // lattice must never match against it.
-            TypeKind::SubtypesOf(k) => std::slice::from_ref(k),
-            TypeKind::Family { types, .. } => types,
-            TypeKind::UIntRanges | TypeKind::Type => &[],
-        }
+    pub(crate) fn same_classifier(&self, other: &Self) -> bool {
+        self.same_classifier_in(other, &mut Vec::new())
     }
 
-    /// Mutable analog of [`children`](Self::children).
-    pub fn children_mut(&mut self) -> &mut [Type] {
-        match self {
-            TypeKind::Enumerated(domains) => domains,
-            TypeKind::SubtypesOf(k) => std::slice::from_mut(k),
-            TypeKind::Family { types, .. } => types,
-            TypeKind::UIntRanges | TypeKind::Type => &mut [],
+    fn same_classifier_in(&self, other: &Self, scope: &mut Vec<(WitnessId, WitnessId)>) -> bool {
+        use itertools::{EitherOrBoth::Both, Itertools};
+        if std::mem::discriminant(self) != std::mem::discriminant(other) {
+            return false;
         }
+        if let (Some((_, left)), Some((_, right))) = (self.connective(), other.connective()) {
+            return left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(a, b)| a.same_classifier_in(b, scope));
+        }
+        self.children()
+            .zip_longest(other.children())
+            .all(|pair| matches!(pair, Both(a, b) if a.same_type_in(b, scope)))
     }
 
-    /// Rebuild with `f` applied to each child (see [`children`](Self::children)),
-    /// preserving which kind this is. A kind with no children is returned unchanged,
-    /// which is why traversals need no per-kind arm of their own.
-    pub fn map_children(&self, mut f: impl FnMut(&Type) -> Type) -> TypeKind {
-        match self {
-            TypeKind::Enumerated(domains) => {
-                TypeKind::Enumerated(domains.iter().map(&mut f).collect())
-            }
-            TypeKind::SubtypesOf(k) => TypeKind::SubtypesOf(Box::new(f(k))),
-            TypeKind::Family { types, indices } => TypeKind::Family {
-                types: types.iter().map(&mut f).collect(),
-                indices: *indices,
-            },
-            TypeKind::UIntRanges | TypeKind::Type => self.clone(),
+    pub fn combine(connective: KindConnective, arms: Vec<Self>) -> Self {
+        let mut kind = Self::combine_by(connective, arms, Self::same_classifier);
+        if let Self::Union(arms) | Self::Intersection(arms) = &mut kind {
+            arms.sort_by(cmp_kind_for_term);
         }
-    }
-
-    /// A family's kind, over `domains`, with `bound` on its values where it states one.
-    pub fn family(domains: Vec<Type>, bound: Option<Type>) -> TypeKind {
-        let indices = domains.len();
-        let mut types = domains;
-        types.extend(bound);
-        TypeKind::Family { types, indices }
-    }
-
-    /// A family's index types, or `None` for any other kind.
-    pub fn family_domains(&self) -> Option<&[Type]> {
-        match self {
-            TypeKind::Family { types, indices } => Some(&types[..*indices]),
-            _ => None,
-        }
-    }
-
-    /// The bound a family's kind states on its values, `U` in `forall (k: K) V(k) <: U`.
-    pub fn family_bound(&self) -> Option<&Type> {
-        match self {
-            TypeKind::Family { types, indices } => types.get(*indices),
-            _ => None,
-        }
+        kind
     }
 }
 
 impl Type {
+    /// Compare Σ binders by their position in scope and free witnesses by identity.
+    pub(crate) fn same_with_witnesses(&self, other: &Self) -> bool {
+        self.same_type_in(other, &mut Vec::new())
+    }
+
+    fn same_type_in(&self, other: &Self, scope: &mut Vec<(WitnessId, WitnessId)>) -> bool {
+        if let (Type::WitnessRef(a), Type::WitnessRef(b)) = (self, other) {
+            let left = scope.iter().rposition(|(id, _)| id == a);
+            let right = scope.iter().rposition(|(_, id)| id == b);
+            return match (left, right) {
+                (None, None) => a == b,
+                _ => left == right,
+            };
+        }
+        if let (
+            Type::Fun {
+                binder: lb,
+                fun_kind: FunKind::Data(Some(lw)),
+                domain: ld,
+                codomain: lc,
+                capabilities: lcap,
+            },
+            Type::Fun {
+                binder: rb,
+                fun_kind: FunKind::Data(Some(rw)),
+                domain: rd,
+                codomain: rc,
+                capabilities: rcap,
+            },
+        ) = (self, other)
+        {
+            if lb != rb || lcap != rcap || lw.len() != rw.len() {
+                return false;
+            }
+            let outer = scope.len();
+            let kinds_equal = lw.iter().zip(rw.iter()).all(|(a, b)| {
+                let same = a.range.same_classifier_in(&b.range, scope);
+                scope.push((*a.id(), *b.id()));
+                same
+            });
+            let equal = kinds_equal && ld.same_type_in(rd, scope) && lc.same_type_in(rc, scope);
+            scope.truncate(outer);
+            return equal;
+        }
+        let reads_witness = |ty: &Type| {
+            matches!(
+                ty,
+                Type::WitnessRef(_)
+                    | Type::Fun {
+                        fun_kind: FunKind::Data(Some(_)),
+                        ..
+                    }
+            )
+        };
+        if !self.holds_type(&reads_witness) && !other.holds_type(&reads_witness) {
+            return self == other;
+        }
+        let mut left = self.clone();
+        let mut right = other.clone();
+        left.walk_children_mut(|ty| *ty = Type::Hole);
+        right.walk_children_mut(|ty| *ty = Type::Hole);
+        if left != right {
+            return false;
+        }
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        self.walk_children(|ty| left.push(ty));
+        other.walk_children(|ty| right.push(ty));
+        left.len() == right.len()
+            && left
+                .into_iter()
+                .zip(right)
+                .all(|(a, b)| a.same_type_in(b, scope))
+    }
+
     /// `Σ (𝑤: kind). 𝑤 ⤇ codomain` — the shape every data-function sum has: a **new**
     /// witness, riding the function that binds it ([`FunKind::Data`]'s slot), and a domain
     /// that is the reference to it.
@@ -3402,8 +3629,12 @@ impl Type {
     /// Every Σ rule is stated in terms of this: subtyping is
     /// `∀ 𝑑 ∈ 𝐾₀. ∃ 𝑒 ∈ 𝐾₁. 𝐵₀[𝑑] <: 𝐵₁[𝑒]` and elimination is `∀ 𝑑 ∈ 𝐾. 𝐵[𝑑] <: 𝑈`
     /// (`src/ccl/design/type-inference.md`, "How a sum flows through the solver").
+    ///
+    /// A refined sum instantiates under its refinement: `{Σ (σ : 𝐾). 𝐵 | 𝑝}[𝑑]` is
+    /// `{𝐵[𝑑] | 𝑝[𝑑]}`. A boxed collection's type is one, so a candidate keyed by boxed lists
+    /// carries one in its domain.
     pub fn instantiate_sum_in(&self, vars: &mut dyn Vars, candidate: &Type) -> Type {
-        let Some([first, ..]) = self.sum() else {
+        let Some([first, ..]) = self.peel_refinements().sum() else {
             unreachable!("instantiate_sum on a type that is not a sum: {self}")
         };
         let binder = *first.id();
@@ -3465,34 +3696,14 @@ impl Witness {
         }
     }
 
-    /// A binder and what it ranges over — the one place a [`Witness`] is formed, so the
-    /// invariant a candidate list rests on is stated once rather than at each constructor.
-    fn formed(id: WitnessId, range: Rc<TypeKind>) -> Witness {
-        // **A candidate is a domain, never itself a Σ.** Nested conditionals flatten into
-        // one candidate list at the slot the outer sum binds
-        // (`src/ccl/design/type-inference.md`, "Materialization"), which is what lets
-        // realization enumerate the list and lets kind containment compare two lists
-        // memberwise. A sum among the candidates binds a second witness one level down,
-        // where neither of those reads it.
-        if let TypeKind::Enumerated(domains) = &*range {
-            for d in domains {
-                assert!(
-                    d.witness_kind().is_none(),
-                    "a candidate domain is never itself a Σ: {d}"
-                );
-            }
-        }
-        Witness { id, range }
-    }
-
     /// The binder a written sum introduces — the only origination, and it happens where a
     /// sum is *built* ([`Type::sum_over`]) or where a kind variable picks its names
     /// ([`FunKindVar::binder_ids`]). A binder minted anywhere else is a second name for
     /// something that already had one.
     pub(crate) fn mint(type_kind: TypeKind) -> Witness {
-        Witness::formed(
+        Self::with_id(
             WitnessId(crate::ccl::infer_var::fresh_witness_binder_id()),
-            Rc::new(type_kind),
+            type_kind,
         )
     }
 
@@ -3505,13 +3716,16 @@ impl Witness {
         binder: crate::ccl::infer_var::WitnessBinderId,
         type_kind: TypeKind,
     ) -> Witness {
-        Witness::formed(WitnessId(binder), Rc::new(type_kind))
+        Self::with_id(WitnessId(binder), type_kind)
     }
 
-    /// A binder re-formed from an id already in circulation and what it ranges over — for a
-    /// rename, which carries the binder to another id without changing what it stands for.
+    /// A binder with a supplied ID and classifier. Candidate types can bind their own
+    /// witnesses, as happens when a collection's keys are boxed lists.
     pub fn with_id(id: WitnessId, type_kind: TypeKind) -> Witness {
-        Witness::formed(id, Rc::new(type_kind))
+        Witness {
+            id,
+            range: Rc::new(type_kind),
+        }
     }
 
     /// **Which binder this is.** The whole of identity; a caller that needs a name matches
@@ -3526,32 +3740,28 @@ impl Witness {
         (*self.range).clone()
     }
 
-    /// The type children this binder carries, **borrowed** — for a walk whose lifetime ties
-    /// what it collects to the type it is walking. A settled binder's kind is written, so
-    /// there is something to borrow; an unsettled one's lives on its kind variable.
-    pub fn children(&self) -> &[Type] {
-        self.range.children()
-    }
-
     /// The type children this binder carries — its kind's candidates and bounds.
-    pub fn types(&self) -> &[Type] {
+    pub fn types(&self) -> impl Iterator<Item = &Type> {
         self.range.children()
     }
 
     /// Mutable analog of [`types`](Self::types). Copy-on-write through the `Rc`, which keeps
     /// the identity: a binder whose candidates were rewritten is the same binder.
-    pub fn types_mut(&mut self) -> &mut [Type] {
+    pub fn types_mut(&mut self) -> impl Iterator<Item = &mut Type> {
         Rc::make_mut(&mut self.range).children_mut()
     }
 
     /// This binder under another name, ranging over the same thing — an α-conversion.
     pub fn renamed(&self, id: WitnessId) -> Witness {
-        Witness::formed(id, Rc::clone(&self.range))
+        Witness {
+            id,
+            range: Rc::clone(&self.range),
+        }
     }
 
     /// This binder with `f` applied to each of its kind's children.
     pub fn map_types(&self, f: impl FnMut(&Type) -> Type) -> Witness {
-        Witness::formed(self.id, Rc::new(self.range.map_children(f)))
+        Self::with_id(self.id, self.range.map_children(f))
     }
 }
 
@@ -4014,8 +4224,8 @@ fn fmt_type(
                         n => format!("{}({})", p.param.spelling, vec!["_"; n].join(", ")),
                     };
                     match &p.kind {
-                        TypeKind::Type => name,
-                        TypeKind::SubtypesOf(bound) => format!(
+                        TypeParamKind::Type(TypeKind::Type) => name,
+                        TypeParamKind::Type(TypeKind::SubtypesOf(bound)) => format!(
                             "{name} <: {}{}",
                             at(ctx, bound, binders),
                             ctx.except_text(&p.param.clause_except)
@@ -4347,7 +4557,7 @@ impl Type {
     /// The constructor's inverse, for a rule that recovers an answer it recorded earlier
     /// rather than recomputing it.
     pub fn option_payload(&self) -> Option<&Self> {
-        match self {
+        match self.peel_refinements() {
             Type::Nominal(decl, args) if decl.is_option() => args.first(),
             _ => None,
         }
@@ -5205,12 +5415,12 @@ impl Type {
         Type::sum_over(TypeKind::UIntRanges, None, elem)
     }
 
-    /// The type of a **map**: the dependent sum `Σ (𝜎 : SubtypesOf(key)). 𝜎 ⤇ value`.
+    /// The type of a **map**: the dependent sum `Σ (𝜎 : LosslessSubtypesOf(key)). 𝜎 ⤇ value`.
     ///
     /// Its domain is whichever set of keys the map turned out to hold, and the kind bounds
     /// that set by a type rather than naming its members — so a map keyed by a refined `Int`
     /// satisfies a demand for one keyed by `Int`, and not conversely
-    /// ([`TypeKind::SubtypesOf`]). Contrast [`list_of`](Self::list_of), whose
+    /// ([`TypeKind::LosslessSubtypesOf`]). Contrast [`list_of`](Self::list_of), whose
     /// [`UIntRanges`](TypeKind::UIntRanges) takes no parameter, and a conditional collection,
     /// whose candidates are named.
     ///
@@ -5225,7 +5435,7 @@ impl Type {
     /// `𝜎 ⤇ 𝑉` either way.
     pub fn map_of(key: Type, value: Type) -> Self {
         Type::sum_over(
-            TypeKind::SubtypesOf(Box::new(key)),
+            TypeKind::LosslessSubtypesOf(Box::new(key)),
             Some(crate::ccl::Name::fresh("__map_k")),
             value,
         )
@@ -5809,19 +6019,6 @@ impl Type {
                 }
             }
         }
-    }
-
-    /// Fold `f` left-to-right over the direct child [`Type`]s, starting
-    /// from `init`.  Mirrors [`TypedExpr::fold_children`].
-    pub fn fold_children<T>(&self, init: T, mut f: impl FnMut(T, &Type) -> T) -> T {
-        let mut acc = Some(init);
-        self.walk_children(|t| {
-            let v = acc
-                .take()
-                .expect("Type::fold_children: closure invoked re-entrantly");
-            acc = Some(f(v, t));
-        });
-        acc.expect("Type::fold_children: walk_children dropped accumulator")
     }
 
     /// Return `true` if `f` returns `true` for any direct child [`Type`]. Mirrors
@@ -6715,7 +6912,7 @@ pub(crate) fn cmp_type_for_term(a: &Type, b: &Type) -> std::cmp::Ordering {
                 first_unequal(a.params.iter().zip(&b.params).map(|(x, y)| {
                     x.param
                         .cmp(&y.param)
-                        .then_with(|| cmp_kind_for_term(&x.kind, &y.kind))
+                        .then_with(|| cmp_param_kind_for_term(&x.kind, &y.kind))
                 }))
             })
             .then_with(|| a.requires.len().cmp(&b.requires.len()))
@@ -6767,24 +6964,45 @@ fn cmp_kind_for_term(a: &TypeKind, b: &TypeKind) -> std::cmp::Ordering {
         Enumerated(_) => 0,
         UIntRanges => 1,
         SubtypesOf(_) => 2,
-        Type => 3,
-        Family { .. } => 4,
+        LosslessSubtypesOf(_) => 3,
+        Type => 4,
+        Union(_) => 5,
+        Intersection(_) => 6,
+        LosslessSupertypesOf(_) => 7,
     };
     match (a, b) {
         (Enumerated(a), Enumerated(b)) => cmp_type_lists_for_term(a, b),
         (UIntRanges, UIntRanges) | (Type, Type) => Equal,
-        (SubtypesOf(a), SubtypesOf(b)) => cmp_type_for_term(a, b),
+        (Union(a), Union(b)) | (Intersection(a), Intersection(b)) => a
+            .len()
+            .cmp(&b.len())
+            .then_with(|| first_unequal(a.iter().zip(b).map(|(a, b)| cmp_kind_for_term(a, b)))),
+        (SubtypesOf(a), SubtypesOf(b))
+        | (LosslessSubtypesOf(a), LosslessSubtypesOf(b))
+        | (LosslessSupertypesOf(a), LosslessSupertypesOf(b)) => cmp_type_for_term(a, b),
+        _ => rank(a).cmp(&rank(b)),
+    }
+}
+
+fn cmp_param_kind_for_term(a: &TypeParamKind, b: &TypeParamKind) -> std::cmp::Ordering {
+    use TypeParamKind::{Family, Type};
+    match (a, b) {
+        (Type(a), Type(b)) => cmp_kind_for_term(a, b),
         (
             Family {
-                types: a,
-                indices: ai,
+                domains: a,
+                bound: ab,
             },
             Family {
-                types: b,
-                indices: bi,
+                domains: b,
+                bound: bb,
             },
-        ) => ai.cmp(bi).then_with(|| cmp_type_lists_for_term(a, b)),
-        _ => rank(a).cmp(&rank(b)),
+        ) => cmp_type_lists_for_term(a, b).then_with(|| match (ab, bb) {
+            (Some(a), Some(b)) => cmp_type_for_term(a, b),
+            _ => ab.is_some().cmp(&bb.is_some()),
+        }),
+        (Type(_), Family { .. }) => std::cmp::Ordering::Less,
+        (Family { .. }, Type(_)) => std::cmp::Ordering::Greater,
     }
 }
 
@@ -7215,6 +7433,7 @@ fn shape_rank(node: &TypedExprNode) -> u8 {
         N::Transact { .. } => 43,
         N::LetType { .. } => 44,
         N::Run { .. } => 45,
+        N::Member { .. } => 46,
     }
 }
 
@@ -7410,6 +7629,18 @@ fn cmp_term_modulo_ty_slots_go(
         ) => cmp_term_modulo_ty_slots_go(v1, v2, pairs)
             .then_with(|| cmp_cast_target_predicates(t1, t2, pairs)),
         (
+            N::Member {
+                key: k1,
+                domain: d1,
+                ..
+            },
+            N::Member {
+                key: k2,
+                domain: d2,
+                ..
+            },
+        ) => cmp_term_modulo_ty_slots_go(k1, k2, pairs).then_with(|| cmp_type_for_term(d1, d2)),
+        (
             N::BinOp {
                 left: l1,
                 op: o1,
@@ -7423,7 +7654,8 @@ fn cmp_term_modulo_ty_slots_go(
                 ..
             },
         ) => o1
-            .cmp(o2)
+            .logical_form()
+            .cmp(&o2.logical_form())
             .then_with(|| cmp_term_modulo_ty_slots_go(l1, l2, pairs))
             .then_with(|| cmp_term_modulo_ty_slots_go(r1, r2, pairs)),
         (N::UnaryOp(k1, e1, _), N::UnaryOp(k2, e2, _)) => k1
@@ -7561,7 +7793,8 @@ fn cmp_term_modulo_ty_slots_go(
                 refuted: r2,
             },
         ) => cmp_optional_terms(s1.as_deref(), s2.as_deref(), pairs)
-            .then_with(|| r1.cmp(r2))
+            .then_with(|| r1.tags.cmp(&r2.tags))
+            .then_with(|| r1.by_unwrap.cmp(&r2.by_unwrap))
             .then_with(|| br1.len().cmp(&br2.len()))
             .then_with(|| {
                 first_unequal(br1.iter().zip(br2).map(|(x, y)| {
@@ -7761,7 +7994,7 @@ fn hash_term_modulo_ty_slots<H: std::hash::Hasher>(
             None => name.hash(state),
         },
         TypedExprNode::Builtin(b) => b.hash(state),
-        TypedExprNode::BinOp { op, .. } => op.hash(state),
+        TypedExprNode::BinOp { op, .. } => op.logical_form().hash(state),
         TypedExprNode::UnaryOp(kind, ..) => kind.hash(state),
         TypedExprNode::Aggregate { kind, .. } => kind.hash(state),
         TypedExprNode::VariantCtor { tag, .. } => tag.hash(state),
@@ -8713,6 +8946,22 @@ mod tests {
             refinement_hash(a),
             refinement_hash(b),
             "equal refinements must hash alike (Eq/Hash contract)",
+        );
+    }
+
+    #[test]
+    fn same_value_and_equality_state_the_same_restriction() {
+        use crate::ccl::{BinOpKind, CompareKind};
+        let predicate = |kind| {
+            TypedExpr::binop(
+                TypedExpr::var(Name::elem()),
+                BinOpKind::Compare(kind),
+                TypedExpr::lit(Lit::int(3)),
+            )
+        };
+        assert_same_restriction(
+            &predicate(CompareKind::SameValue),
+            &predicate(CompareKind::Equals),
         );
     }
 

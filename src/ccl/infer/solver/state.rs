@@ -335,9 +335,8 @@ pub struct Solver {
     /// ([`crate::ccl::subst::check_dropped_entries`]).
     #[cfg(debug_assertions)]
     pub(crate) dropped: crate::ccl::subst::Dropped,
-    /// Every obligation holding an answer from a quantified assumption about a bounded family
-    /// ([`crate::ccl::infer::solver::traits::Held`]), which
-    /// [`crate::ccl::infer::solver::traits::settle_held_answers`] deposits.
+    /// Obligations waiting for all contributions before
+    /// [`crate::ccl::infer::solver::traits::settle_held_answers`] can check them.
     pub(crate) held_answers: Vec<Rc<crate::ccl::infer::solver::traits::TraitObligation>>,
     /// While an edge sets bounds aside ([`Self::set_aside_bounds`]), each variable's bounds as
     /// they stood before the edge first wrote them.
@@ -394,7 +393,7 @@ impl dyn Vars + '_ {
         self.run().expect(REACHED_FROM_CLOSED)
     }
 
-    /// [`Self::solver`], for recording.
+    /// `solver`, for recording.
     #[track_caller]
     pub(crate) fn solver_mut(&mut self) -> &mut Solver {
         self.run_mut().expect(REACHED_FROM_CLOSED)
@@ -611,7 +610,7 @@ impl Solver {
     /// bound compares the types of the exceptions it takes away and of an ordering
     /// requirement's positions; on ordering requirements, since a bound admits a requirement
     /// that is satisfied; and on the run's record of capabilities, whether its exceptions'
-    /// types are settled say ([`crate::ccl::capabilities::exceptions_settled`]).
+    /// types are settled say ([`crate::ccl::capabilities::capability_types_settled`]).
     pub(crate) fn capability_revision(&self) -> CapabilityRevision {
         CapabilityRevision {
             infer: self.revisions.infer,

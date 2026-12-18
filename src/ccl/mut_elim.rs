@@ -271,7 +271,7 @@ fn writes_a_root_cell(e: &Expr) -> bool {
 /// Whether evaluating `e` causes an effect `target` picks out on a variable `e` does not bind
 /// itself ([`Expr::capabilities`]). A write to a mutable variable `e` declares, or a feed to a
 /// feed it binds, is `e`'s own and reaches nothing past it.
-fn causes_past(
+pub(crate) fn causes_past(
     e: &Expr,
     target: impl Fn(&crate::ccl::capabilities::Effect) -> Option<&Name>,
 ) -> bool {
@@ -284,14 +284,7 @@ fn causes_past(
     if targets.is_empty() {
         return false;
     }
-    fn bound(e: &Expr, names: &mut HashSet<Name>) {
-        e.walk_binders(|b| {
-            names.insert(b.name.clone());
-        });
-        e.walk_children(|c| bound(c, names));
-    }
-    let mut own = HashSet::new();
-    bound(e, &mut own);
+    let own = e.all_bound_names();
     targets.iter().any(|x| !own.contains(x))
 }
 
@@ -1510,7 +1503,7 @@ fn normalize_bare_write(
 ///
 /// Runs after inference, so it stamps the types it builds and the CHECK-mode `typecheck`
 /// behind it validates them: the reconcile there is `derived <: recorded`, and the derived
-/// `Σ (σ : [𝑋]). σ ⤇ 𝑉` sits below the stated `Σ (𝐷 : SubtypesOf(𝐾)). 𝐷 ⤇ 𝑉` by kind
+/// `Σ (σ : [𝑋]). σ ⤇ 𝑉` sits below the stated `Σ (𝐷 : LosslessSubtypesOf(𝐾)). 𝐷 ⤇ 𝑉` by kind
 /// containment.
 ///
 /// A sum inside a product is restated where it sits. A record or tuple value type holding a
@@ -4217,7 +4210,7 @@ impl<'a> WriterWalk<'a> {
             let mut merged = Expr::new(TypedExprNode::Case {
                 scrutinee: None,
                 branches,
-                refuted: Vec::new(),
+                refuted: Default::default(),
             });
             // The variable's value type, as the write set states it: a refinement every value
             // of the variable carries holds of the merge, where the join of the arms' own
@@ -4251,7 +4244,7 @@ impl<'a> WriterWalk<'a> {
             Expr::new(TypedExprNode::Case {
                 scrutinee: None,
                 branches,
-                refuted: Vec::new(),
+                refuted: Default::default(),
             })
             .with_ty(ty),
         )
@@ -4422,7 +4415,7 @@ impl<'a> WriterWalk<'a> {
         let merged = Expr::new(TypedExprNode::Case {
             scrutinee: None,
             branches,
-            refuted: Vec::new(),
+            refuted: Default::default(),
         })
         .with_ty(tuple_ty.clone());
         let merge = binding(Name::fresh("__merge"), tuple_ty.clone());
@@ -4694,7 +4687,7 @@ fn gated_feed(fire: Expr, feed: Expr) -> Expr {
                 body: unit,
             },
         ],
-        refuted: Vec::new(),
+        refuted: Default::default(),
     });
     case.ty = unit_ty;
     case
@@ -4851,7 +4844,7 @@ fn conjoin_path(pi: &Expr, path: &Expr) -> Expr {
                 body: bool_lit(false),
             },
         ],
-        refuted: Vec::new(),
+        refuted: Default::default(),
     })
     .with_ty(Type::Base(BaseType::Bool))
 }

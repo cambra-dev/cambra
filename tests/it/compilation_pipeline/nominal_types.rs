@@ -2996,6 +2996,57 @@ fn options_compare_by_value() {
     );
 }
 
+/// An `Option` built in a collection literal's element. Inlining moves the payload's binding into
+/// the element and discharges it in every type that names it, where a type may state the payload
+/// (`box` of a list literal), and drops what those types state of it where a type may not (an
+/// aggregate, a comprehension), as the check after inlining derives
+/// (`src/ccl/design/nominal-types.md`, "A constructed value states its constructor and payload").
+#[rstest]
+#[case::boxed_list("sum([1 for x in [Option::some(box([1]))]])")]
+#[case::aggregate("sum([1 for x in [Option::some(sum([1, 2]))]])")]
+#[case::boxed_comprehension("sum([1 for x in [Option::some(box([y * 2 for y in [1, 2]]))]])")]
+#[case::map_value("sum([1 for k in map([1: Option::some(box([1]))])])")]
+#[case::bound_payload(indoc! {r#"
+    b = box([1])
+    sum([1 for x in [Option::some(b)]])
+"#})]
+#[case::bound_aggregate(indoc! {r#"
+    t = sum([1, 2])
+    sum([1 for x in [Option::some(t)]])
+"#})]
+#[case::aggregate_read_outside_the_list(indoc! {r#"
+    t = sum([1, 2])
+    sum([1 for x in [Option::some(t)] if t > 0])
+"#})]
+#[case::payload_also_iterated(indoc! {r#"
+    b = box([1])
+    sum([1 for x in [Option::some(b)]]) * sum([1 for y in b])
+"#})]
+fn an_option_built_in_a_collection_literal(#[case] code: &str) {
+    check_scalar(code, Value::int(1));
+}
+
+/// An `Option` of a boxed list reads through an annotation on a second binding. The declaration of
+/// `Option(T)` requires nothing of `T` (`stdlib/src/std.cambra`).
+#[rstest]
+#[case::unwrap(indoc! {r#"
+    y = Option::some(box([1, 2]))
+    z: Option(List(Int)) = y
+    sum(y!)
+"#})]
+#[case::matched(indoc! {r#"
+    def first(o):
+        match o:
+            case Option::some(v): v
+            case Option::none: box([7])
+    y = Option::some(box([1, 2]))
+    z: Option(List(Int)) = y
+    sum(first(y))
+"#})]
+fn an_option_of_a_boxed_list_read_through_an_annotation(#[case] code: &str) {
+    check_scalar(code, Value::int(3));
+}
+
 /// A module's own `Option` shadows the prelude's name, and a checked lookup still answers
 /// `std`'s (`docs/chl-spec.md`, "9.16 The std root").
 #[test]
@@ -3292,5 +3343,70 @@ fn a_chain_of_extracts_on_a_deeply_nested_value() {
         start.elapsed() < std::time::Duration::from_secs(30),
         "compiling took {:?}",
         start.elapsed()
+    );
+}
+
+/// The declaration can hold a value without an equality instance.
+#[test]
+fn option_identity_without_equality() {
+    check_scalar(
+        indoc! {r#"
+            type Opaque = Int
+            o = Option::some(Opaque::new(4))
+            Opaque::extract(o!)
+        "#},
+        Value::int(4),
+    );
+}
+
+/// An actual comparison still owes the instance's requirement.
+#[test]
+fn option_identity_does_not_supply_equality() {
+    check_compile_error(
+        indoc! {r#"
+            type Opaque = Int
+            o = Option::some(Opaque::new(4))
+            o == o
+        "#},
+        "No Equatable instance",
+    );
+}
+
+#[test]
+fn option_identity_lookup_with_opaque_payload() {
+    check_scalar(
+        indoc! {r#"
+            type Opaque = Int
+            xs = [Opaque::new(4)]
+            o = xs[int_to_uint(0)]
+            Opaque::extract(o!)
+        "#},
+        Value::int(4),
+    );
+}
+
+#[test]
+fn option_identity_unwrap_or_without_equality() {
+    check_scalar(
+        indoc! {r#"
+            type Opaque = Int
+            def get(o: Option(Opaque)) => Int:
+                Opaque::extract(o.unwrap_or(Opaque::new(9)))
+            (get(Option::none), get(Option::some(Opaque::new(4))))
+        "#},
+        make_tuple(&[Value::int(9), Value::int(4)]),
+    );
+}
+
+#[test]
+fn option_identity_checked_result_comparison_requires_equality() {
+    check_compile_error(
+        indoc! {r#"
+            type Opaque = Int
+            xs = [Opaque::new(4)]
+            o = xs[int_to_uint(0)]
+            o == o
+        "#},
+        "No Equatable instance",
     );
 }

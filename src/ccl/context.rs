@@ -10,6 +10,7 @@ use crate::ccl::infer::solver::Closed;
 use crate::ccl::lower::ResolvedName;
 use smol_str::SmolStr;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::IsTerminal;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::PoisonError;
@@ -31,7 +32,7 @@ use crate::{
         },
         inline, lambda_elim,
         lower::{
-            LoweredRoute, LoweringContext, LoweringError,
+            LoweredRoute, LoweringContext, LoweringError, ProgramOutput,
             modules::{InferredArgument, ModuleCheck, RunSites, lower_for_check, lower_program},
         },
         mut_elim, mut_read, opaque_output,
@@ -46,7 +47,7 @@ use crate::{
         transact_phase, uniquify,
     },
     interpreter::{
-        Consumer, DataSink, SourceRegistry, SubscribeContext,
+        DataSink, SourceRegistry, SubscribeContext,
         http_server::SharedHttpServer,
         operator_conversion::{
             ConversionError, OpConversionContext, OperatorMap, convert_outputs_to_operators,
@@ -152,6 +153,16 @@ pub enum CompileError {
 }
 
 impl CompileError {
+    /// The refusal to run a program whose root file spans `file` and which causes no
+    /// `AffectWorld` ([`InferError::NoOutput`]).
+    fn no_output(file: Span) -> Self {
+        CompileError::Infer {
+            error: InferError::NoOutput,
+            span: file,
+            related: Vec::new(),
+        }
+    }
+
     /// The error's own message, with no span or stage: what the terminal report
     /// labels its span with.
     pub fn message(&self) -> String {
@@ -221,9 +232,10 @@ impl CompileError {
         String::from_utf8_lossy(&buf).into_owned()
     }
 
-    /// Print this single error to stderr, in colour, against `sources`.
+    /// Print this single error to stderr against `sources`, in colour when stderr is a terminal.
     pub fn eprint(&self, sources: &SourceMap) {
-        let Rendering { report, detail } = self.rendering(sources, true);
+        let color = std::io::stderr().is_terminal();
+        let Rendering { report, detail } = self.rendering(sources, color);
         report
             .eprint(sources)
             .expect("ariadne eprint should not fail on stderr");
@@ -832,7 +844,7 @@ fn enclosing(tree: &Expr, node: NodeId) -> Option<Vec<NodeId>> {
 /// ```ignore
 /// use cambra::ccl::context::{compile_program, CompileResultExt};
 /// let program = LoadedProgram::test(code);
-/// let compiled = compile_program(&mut ctx, &program, consumer)
+/// let compiled = compile_program(&mut ctx, &program)
 ///     .unwrap_or_render(&program);
 /// ```
 pub trait CompileResultExt<T> {
@@ -884,6 +896,9 @@ struct HttpRoute {
 /// second listener on the same address.
 #[derive(Default)]
 pub struct SourceSinkRegistry {
+    /// What the program outputs, which every compilation's [`LoweringContext`] takes from here
+    /// ([`Self::seed_lowering_context`]).
+    program_output: ProgramOutput,
     /// Every open source, by the name `Source(name)` resolves against.
     sources: HashMap<String, crate::ccl::SourceDefinition>,
     /// The host-registered sources exposed as unqualified calls.
@@ -1019,6 +1034,7 @@ impl SourceSinkRegistry {
     /// route already open binds it and one naming anything else opens it.
     fn seed_lowering_context(&self) -> LoweringContext {
         let mut lowering = LoweringContext::default();
+        lowering.program_output = self.program_output;
         lowering.adopt_sources_and_sinks(
             self.sources.iter().map(|(n, s)| (n.clone(), s.clone())),
             self.named_sources.iter().cloned(),
@@ -1105,14 +1121,31 @@ pub struct GlobalContext {
 }
 
 impl GlobalContext {
-    /// Create a context with no open sources or sinks.
+    /// A context with no open sources or sinks, whose programs output only through their
+    /// sinks, as the `cambra` executable runs them ([`ProgramOutput::Sinks`]).
+    pub(crate) fn for_sinks() -> Self {
+        Self::with_output(ProgramOutput::Sinks)
+    }
+
+    /// A context with no open sources or sinks, whose programs are compiled for their value,
+    /// which a test reads ([`ProgramOutput::Value`]). A shipped build has only
+    /// [`Self::for_sinks`].
+    #[cfg(any(test, feature = "test-helpers", feature = "compiler-scaling"))]
     pub fn new() -> Self {
+        Self::with_output(ProgramOutput::Value)
+    }
+
+    fn with_output(program_output: ProgramOutput) -> Self {
+        let sources_and_sinks = SourceSinkRegistry {
+            program_output,
+            ..SourceSinkRegistry::default()
+        };
         Self {
-            lowering: LoweringContext::default(),
+            lowering: sources_and_sinks.seed_lowering_context(),
             inference: TypeInferenceContext::for_program(),
             conversion: OpConversionContext::new(),
             subscribe: SubscribeContext::new(),
-            sources_and_sinks: SourceSinkRegistry::default(),
+            sources_and_sinks,
         }
     }
 
@@ -1124,11 +1157,14 @@ impl GlobalContext {
     /// route registered — see [`compile_to_in`].
     fn scratch(lowering: LoweringContext) -> Self {
         Self {
+            sources_and_sinks: SourceSinkRegistry {
+                program_output: lowering.program_output,
+                ..SourceSinkRegistry::default()
+            },
             lowering,
             inference: TypeInferenceContext::for_program(),
             conversion: OpConversionContext::new(),
             subscribe: SubscribeContext::new(),
-            sources_and_sinks: SourceSinkRegistry::default(),
         }
     }
 
@@ -1166,7 +1202,8 @@ impl GlobalContext {
     /// Offer `predecessor`'s operators to the next compilation, in a fresh
     /// conversion context.
     ///
-    /// Call once the reloaded branch's graph has been torn down. Each operator
+    /// Call before dropping the reloaded branch's outputs. Opening handover first
+    /// keeps pending replies and reader guards until replacements subscribe. Each operator
     /// the map holds is offered by the node it was built from
     /// ([`OperatorMap::handover`]). Every fan the map holds is reopened, which
     /// drops its dead slots and resets its `inspect` bookkeeping; its live slots
@@ -1320,6 +1357,7 @@ impl GlobalContext {
     }
 }
 
+#[cfg(any(test, feature = "test-helpers", feature = "compiler-scaling"))]
 impl Default for GlobalContext {
     fn default() -> Self {
         Self::new()
@@ -1328,19 +1366,17 @@ impl Default for GlobalContext {
 
 /// The compiled output for one of the program's outputs.
 ///
-/// A program has zero or one `main` outputs plus zero or more sink outputs.
-/// The `main` output carries the program's primary output (the value of its
-/// trailing expression for pure programs); sink outputs correspond to
-/// externally-managed [`DataSink`](crate::interpreter::DataSink)s such as
-/// an HTTP route's response Feed.
+/// A program's outputs are its sinks: each corresponds to an externally-managed
+/// [`DataSink`](crate::interpreter::DataSink), such as an HTTP route's response Feed or
+/// standard output. A program a test compiles for its value (`ProgramOutput::Value`) that binds
+/// no sink has one `main` output instead, carrying its last statement's value.
 pub struct CompiledOutput {
-    /// Output name.  `"main"` for the program's primary output; otherwise the
-    /// name of a registered sink binding.
+    /// Output name: the name of a registered sink binding, or `"main"` for a program's value.
     pub name: String,
     /// The compiled tile operator producing this output's collection.
     pub op: Arc<dyn TileOperator>,
     /// `Some` for `main` outputs — the producer the caller drives via
-    /// [`TileProducer::get`] to consume primary-output values.  `None` for
+    /// [`TileProducer::get`] to consume the program's value.  `None` for
     /// sink outputs, whose producer is owned by the [`SinkConsumer`].
     pub producer: Option<Box<dyn TileProducer>>,
     /// `Some` for sink outputs — the [`SinkConsumer`] subscribed to the
@@ -1357,7 +1393,7 @@ pub struct CompiledOutput {
 impl CompiledOutput {
     /// Returns `true` if this is the program's `main` (primary) output.
     pub fn is_main(&self) -> bool {
-        self.name == "main"
+        self.main_entry.is_some()
     }
 }
 
@@ -1750,7 +1786,7 @@ const PROVENANCE_ENV: &str = "CAMBRA_PROVENANCE";
 /// Names the [`ProvenanceAudit`] span to open, e.g. `full`.
 const PROVENANCE_AUDIT_ENV: &str = "CAMBRA_PROVENANCE_AUDIT";
 
-/// Gates [`MaterializedPanes::gated_pane_pairs`]'s leak classes on **every**
+/// Gates [`MaterializedPanes::gated_pane_pairs`](crate::ccl::panes::MaterializedPanes::gated_pane_pairs)'s leak classes on **every**
 /// compile, making the gate's corpus whatever the caller compiles: on by default in a debug
 /// test build, off there with `=0`, and on in any other build with `=1`.
 const PROVENANCE_GATE_ENV: &str = "CAMBRA_PROVENANCE_GATE";
@@ -2094,9 +2130,9 @@ fn can_infer_after_lowering(errors: &[CompileError], contained: bool) -> bool {
 /// The compiler frontend: source in, a CCL tree at `stop`'s output out.
 ///
 /// Owns the phase sequence and its checks. [`compile_program`] runs through
-/// [`Phase::Planning`] before operator conversion; [`compile_to`] stops at the requested
-/// output. A stopped tree has passed only the checks reached before that stop; a later
-/// phase can still reject it. See `src/ccl/design/diffing.md`, "Which phase to diff".
+/// [`Phase::Planning`] before operator conversion; [`SourceSinkRegistry::compile_to`] stops at
+/// the requested output. A stopped tree has passed only the checks reached before that stop; a
+/// later phase can still reject it. See `src/ccl/design/diffing.md`, "Which phase to diff".
 ///
 /// `capture` names the phase outputs to retain as panes; `record` selects
 /// whether the run installs the provenance table and opens the per-phase
@@ -2134,11 +2170,19 @@ fn run_frontend(
     // user sees the whole file underlined rather than lowering's catch-all 0..0
     // fallback. (The catch-all stays in place for a caller that lowers without
     // this check.)
+    // A program run for its sinks gets the refusal of one that causes nothing (`run_passes`).
     if module.body.is_empty() {
-        errors.push(CompileError::Lower(LoweringError::unsupported(
-            Span::new(root, 0, code.len()),
-            "empty program: file contains no top-level statements",
-        )));
+        let file = Span::new(root, 0, code.len());
+        errors.push(
+            if ctx.sources_and_sinks.program_output == ProgramOutput::Sinks {
+                CompileError::no_output(file)
+            } else {
+                CompileError::Lower(LoweringError::unsupported(
+                    file,
+                    "empty program: file contains no top-level statements",
+                ))
+            },
+        );
         return Err(errors);
     }
 
@@ -3394,6 +3438,19 @@ fn run_passes(
     if !inert.is_empty() {
         return Err(blame.infer(inert, &expr));
     }
+    // A program run for its sinks outputs only what causes `AffectWorld`, so one whose top level
+    // causes none would run and output nothing (`docs/chl-spec.md`, "9.17 No trailing
+    // expressions"). The root's capabilities include those of the modules it runs, which linking
+    // inlined into it.
+    if ctx.sources_and_sinks.program_output == ProgramOutput::Sinks
+        && !expr
+            .capabilities
+            .set()
+            .causes
+            .contains(&crate::ccl::capabilities::Effect::AffectWorld)
+    {
+        return Err(vec![CompileError::no_output(blame.program)]);
+    }
 
     // Give each named read its position back, now that inference has run and no
     // refinement needs a binder to mention (`crate::ccl::mut_read::unbind`).
@@ -3732,7 +3789,9 @@ fn run_passes(
 /// Only checks reached before the stop have run: `Lower` can return a tree that inference
 /// rejects. Capture boundaries do not each run a consistency check. A stop beyond the
 /// frontend returns its final planned tree, not an operator graph. See
-/// `src/ccl/design/diffing.md`, "Which phase to diff" for the phase contracts.
+/// `src/ccl/design/diffing.md`, "Which phase to diff" for the phase contracts. The program is
+/// compiled for its value ([`GlobalContext::new`]).
+#[cfg(any(test, feature = "test-helpers", feature = "compiler-scaling"))]
 pub fn compile_to(program: &LoadedProgram, phase: Phase) -> Result<Expr, Vec<CompileError>> {
     compile_to_in(GlobalContext::new().lowering, program, phase)
 }
@@ -3745,7 +3804,7 @@ pub fn compile_to(program: &LoadedProgram, phase: Phase) -> Result<Expr, Vec<Com
 /// registries are thrown away on return. So nothing here binds a port, registers
 /// a route, or mutates the live compilation contexts, which is what makes it safe
 /// to answer a diff query about a *running* program: the naive alternative —
-/// [`compile_to`]'s fresh [`GlobalContext`] — would try to bind a port the
+/// the free function `compile_to`'s fresh [`GlobalContext`] — would try to bind a port the
 /// running program already holds and fail.
 fn compile_to_in(
     lowering: LoweringContext,
@@ -3762,22 +3821,19 @@ fn compile_to_in(
 /// Returns a [`CompiledProgram`] whose `outputs` vector contains one entry
 /// per "output" of the program:
 ///
-/// - **Pure programs** (no sinks): a single `("main", op)` entry whose
-///   producer is subscribed to `main_consumer`, behind an unplaced
+/// - **Test expression programs**: a single `("main", op)` entry whose
+///   producer is subscribed behind an unplaced
 ///   [`Entry`](crate::interpreter::dispatcher::Entry) that a dispatched run
 ///   places (`CompiledOutput::main_entry`).  The caller drives the main
 ///   loop by repeatedly calling [`TileProducer::get`] on that producer.
 /// - **Sink programs** (e.g. an HTTP route): one entry per sink name of the
 ///   trailing `Record{…}`, each wired to a [`SinkConsumer`] that dispatches
-///   to the registered [`DataSink`](crate::interpreter::DataSink).  For
-///   sink-only programs the supplied `main_consumer` is dropped before
-///   returning.
+///   to the registered [`DataSink`](crate::interpreter::DataSink).
 pub fn compile_program(
     ctx: &mut GlobalContext,
     program: &LoadedProgram,
-    main_consumer: Box<dyn Consumer>,
 ) -> Result<CompiledProgram, Vec<CompileError>> {
-    compile_version(ctx, program, main_consumer, None, &HashSet::new())
+    compile_version(ctx, program, None, &HashSet::new())
 }
 
 /// Compile `program` as the version replacing `previous`, keeping whichever of the
@@ -3796,17 +3852,15 @@ pub fn compile_program(
 pub fn compile_replacement(
     ctx: &mut GlobalContext,
     program: &LoadedProgram,
-    main_consumer: Box<dyn Consumer>,
     previous: &Expr,
     bound_elsewhere: &HashSet<String>,
 ) -> Result<CompiledProgram, Vec<CompileError>> {
-    compile_version(ctx, program, main_consumer, Some(previous), bound_elsewhere)
+    compile_version(ctx, program, Some(previous), bound_elsewhere)
 }
 
 fn compile_version(
     ctx: &mut GlobalContext,
     program: &LoadedProgram,
-    main_consumer: Box<dyn Consumer>,
     previous: Option<&Expr>,
     bound_elsewhere: &HashSet<String>,
 ) -> Result<CompiledProgram, Vec<CompileError>> {
@@ -3861,11 +3915,10 @@ fn compile_version(
     let table_session =
         table_session.unwrap_or_else(|| unreachable!("a recording run installs the table"));
 
-    // Compile to one operator per program output.  Pure programs (no sinks) end
-    // up at this point with a bare expression at the tail of the `Let*` chain
-    // rather than a trailing `Record`, so a single `("main", op)` entry is
-    // synthesised for them and the rest of the function operates uniformly on
-    // `Vec<(name, op)>`.
+    // Compile to one operator per program output. A program a test compiles for its value
+    // (`ProgramOutput::Value`) that binds no sink ends in a bare expression at the tail of the
+    // `Let*` chain rather than a trailing `Record`, so a single `("main", op)` entry is
+    // synthesised for it and the rest of the function operates uniformly on `Vec<(name, op)>`.
     // Assign every mutable variable its identity before anything is built from the
     // tree, so a store is built under the identity `state_conflicts` checked this
     // version against. Both conversion entries below need it.
@@ -3892,10 +3945,16 @@ fn compile_version(
     // case an operator subscribes while being built, and closed once every
     // output has subscribed.
     ctx.subscribe_context().begin_source_producers();
+    let returns_value = sink_bindings_registry.is_empty()
+        && ctx.sources_and_sinks.program_output != ProgramOutput::Sinks;
     let per_field_ops = recorded(provenance_capture_enabled(), Phase::Convert, || {
-        if sink_bindings_registry.is_empty() {
+        if returns_value {
             convert_to_operators(&join_planned, ctx.conversion_ctx())
                 .map(|op| vec![(SmolStr::new_inline("main"), op)])
+        } else if sink_bindings_registry.is_empty() {
+            // `AffectWorld` is caused only by a contribution to a feed a sink binds, so a program
+            // that binds none causes none, which `run_passes` refuses.
+            unreachable!("a program run for its sinks binds at least one")
         } else {
             convert_outputs_to_operators(&join_planned, ctx.conversion_ctx())
         }
@@ -3915,22 +3974,18 @@ fn compile_version(
     let operator_graph = boundary_session.into_graph(&per_field_ops);
     assert_graph_invariants(&operator_graph);
 
-    let sink_count = per_field_ops
-        .iter()
-        .filter(|(name, _)| name != "main")
-        .count();
+    let sink_count = if returns_value {
+        0
+    } else {
+        per_field_ops.len()
+    };
     let (mut notifiers, done_rx) = DoneNotifier::create(sink_count);
 
-    let mut main_consumer = Some(main_consumer);
     let mut outputs = Vec::with_capacity(per_field_ops.len());
     for (name, op) in per_field_ops {
         let name = name.to_string();
         let universal = op.tiling().universal_guard();
-        if name == "main" {
-            // Subscribe the user-supplied consumer to drive the main output.
-            let _main_consumer = main_consumer
-                .take()
-                .expect("multiple `main` outputs in the program's trailing record");
+        if returns_value {
             let (entry, placement) =
                 crate::interpreter::dispatcher::Entry::unplaced(op.tiling().clone());
             let producer =
@@ -4138,8 +4193,7 @@ mod tests {
     /// care about which errors surface.
     fn compile_err(program: &LoadedProgram) -> Vec<CompileError> {
         let mut ctx = GlobalContext::default();
-        let consumer: Box<dyn Consumer> = Box::new(|| {});
-        match compile_program(&mut ctx, program, consumer) {
+        match compile_program(&mut ctx, program) {
             Ok(_) => panic!("expected compile error, got success"),
             Err(errs) => errs,
         }
@@ -4148,8 +4202,7 @@ mod tests {
     /// Driver for the canary below: compile and unwrap.
     fn compile_ok(code: &str) -> CompiledProgram {
         let mut ctx = GlobalContext::default();
-        let consumer: Box<dyn Consumer> = Box::new(|| {});
-        compile_program(&mut ctx, &LoadedProgram::test(code), consumer).expect("compiles")
+        compile_program(&mut ctx, &LoadedProgram::test(code)).expect("compiles")
     }
 
     /// Lowering's own recording overhead, measured rather than gated.

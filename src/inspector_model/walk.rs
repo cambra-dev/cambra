@@ -9,7 +9,7 @@ use crate::ccl::{Expr, TypedExprNode, source_projection_label};
 use std::collections::HashSet;
 
 /// Every refinement predicate riding one of `expr`'s own type slots, once each,
-/// in [`TypedExpr::walk_type_slots`] order.
+/// in [`TypedExpr::walk_type_slots`](crate::ccl::TypedExpr::walk_type_slots) order.
 ///
 /// **Provisional.** How a refinement reaches the consumer is not settled. A
 /// predicate ships as a child subtree marked `predicate`, and the wire says
@@ -30,9 +30,9 @@ use std::collections::HashSet;
 ///
 /// # One child per predicate
 ///
-/// A node's type slots overlap: [`TypedExpr::walk_type_slots`] yields a
+/// A node's type slots overlap: [`TypedExpr::walk_type_slots`](crate::ccl::TypedExpr::walk_type_slots) yields a
 /// [`Lambda`](TypedExprNode::Lambda)'s own type and its binder's type, and for a
-/// lambda those are the same [`Type`], so a slot-order walk reaches each of that
+/// lambda those are the same [`Type`](crate::ccl::Type), so a slot-order walk reaches each of that
 /// type's predicates once per slot. The repeats name one node — the pane's node
 /// table holds a shared predicate once — so a second child naming it asserts
 /// nothing the first does not. Predicates are therefore deduplicated by
@@ -70,6 +70,7 @@ pub(super) fn node_label(node: &TypedExprNode) -> String {
         Builtin(b) => format!("Builtin({b})"),
         Apply { .. } => "Apply".to_string(),
         Cast { .. } => "Cast".to_string(),
+        Member { .. } => "Member".to_string(),
         BinOp { op, .. } => format!("BinOp({op:?})"),
         UnaryOp(op, ..) => format!("UnaryOp({op:?})"),
         Lambda { params, .. } => format!(

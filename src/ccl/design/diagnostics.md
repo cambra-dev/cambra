@@ -119,11 +119,24 @@ holds.
   The two differ only in the function's kind, so the types inside a predicate are resolved when the
   error is raised (`coalesce_for_error`), while their variables still hold their bounds. An
   application of a function whose type names no kind is `‹not printable yet›`.
+- **A trait function is written as the call a program writes.** `Indexable`'s `values` is the
+  prelude's `values(c)`, and another trait's function is `summon(T(_))::f(x)`, with one `_` per
+  operand of `T`.
+- **Key membership is written through `keys`.** A checked lookup's refinement is
+  `_.is_none() == (k not in keys(xs))` (`docs/chl-spec.md`, "Subscript and unwrap syntax
+  [Decided]"), and the first witness of a sum projected through a value `xs` is the key type
+  `{UInt where _ in keys(xs)}`, its base the witness kind's key type. `keys` takes the collection
+  the lookup read, which the `Member` node carries for printing only (`TypedExprNode::Member`).
 - **A sum over named alternatives is a `Box`** of each alternative, as `box` built it
   ([chl-spec.md, "7.4 `box`"](../../../docs/chl-spec.md#74-box)).
 - **A refinement is written with `where`**, its predicate in CHL. A literal's type is its
   singleton, `{Int where _ == 5}`. Two refinements of one type are two `where`s, since a refinement
-  holding `p and q` is a different refinement from the two.
+  holding `p and q` is a different refinement from the two. A same-value judgment
+  (`CompareKind::SameValue`) is written `≡`, the compiler's notation for an identity a construction
+  establishes, which no program writes (`docs/chl-spec.md`, "Constructors state what they build").
+  The rejection of `x: {Int where _ == 5} = Option::some(1).unwrap_or(2)` names
+  `not Option::some(1).is_none() and _ ≡ Option::some(1).value()`
+  (`an_option_violating_a_predicate_written_with_its_methods`).
 - **A point-free predicate is read at its argument.** `λ` elimination writes `_ == 1` as
   `__elem ▷ ((id, 1 ▷ const) ▷ zip ≫ eq)`, and `Printer::point` reads the combinators back to
   `_ == 1`. `nand`, `nor` and `xnor` are written as negations, `not (p and q)`, and
@@ -142,7 +155,7 @@ holds.
   | an inference variable, numbered within the message so its occurrences read as one type (`chl_print::Writer`) | `‹?1›` |
   | a reference to a function parameter or collection key bound outside the written type | `‹outer argument›` |
   | a sum's witness read inside the sum's values | `‹outer keys›` |
-  | the witness projected through a value `c` | `‹the keys of c›` |
+  | a later witness projected through a value `c` | `‹the keys of c›` |
   | a dependent tuple's read of an earlier component | `‹position 0›`, inside the tuple `{𝐴, 𝐵}` |
   | a demand admitting arms it does not list | ``{`a{Int} \| ‹more arms›}`` |
   | anything else: a channel domain, a positional variant, a sum of several witnesses | `‹not printable yet›` |

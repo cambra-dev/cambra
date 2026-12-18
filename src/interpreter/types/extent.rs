@@ -87,12 +87,23 @@ impl PartialEq for Extent {
 
 impl Eq for Extent {}
 
-pub struct NotifyOrSubscribeResult {
-    pub notify: bool,
-    pub subscribe: bool,
-}
-
 impl Extent {
+    /// Checks the underlying extent. A source supplies its element type under a
+    /// read lock that drops before the check descends into any fields.
+    pub(crate) fn check_element(&self, check: impl FnOnce(&Self) -> bool) -> bool {
+        match self {
+            Self::DataSourceDomain(source) => {
+                let element = source
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .element_extent();
+                check(&element)
+            }
+            Self::Restricted { base, .. } => check(base),
+            other => check(other),
+        }
+    }
+
     /// The iteration region whose presence or absence is decided by every source it reads.
     pub(crate) fn complete_region(&self) -> Predicate {
         match self {
@@ -138,39 +149,6 @@ impl Extent {
             Extent::Record(fields) => fields.values().any(Extent::holds_a_collection),
             Extent::Union(arms) => arms.values().any(Extent::holds_a_collection),
             _ => false,
-        }
-    }
-
-    /// When subscribing to this extent as an iteration, returns whether to immediately
-    /// notify true and whether to add the iterating variable to the scheduler.
-    pub fn subscribe_to_iteration_action(&self) -> NotifyOrSubscribeResult {
-        NotifyOrSubscribeResult {
-            notify: self.iteration_is_ready(),
-            // Subscribing is reaching a source: the scheduling loop polls a source
-            // for notifications, and what it wakes is whatever registered against
-            // that same set.
-            subscribe: self.reads_a_source(),
-        }
-    }
-
-    /// Whether iterating this extent can notify immediately, because every
-    /// element is available from the start of the program.
-    ///
-    /// A compound extent is ready when every part of it is: a cross-product
-    /// still growing in one field is still growing, and so is a union with one
-    /// unfinished arm. An extent that cannot be iterated is not ready either.
-    fn iteration_is_ready(&self) -> bool {
-        match self {
-            // A source's elements arrive over the life of the program.
-            Extent::DataSourceDomain(..) => false,
-            // Literal range extents are fully ready immediately.
-            Extent::UIntRange(..) => true,
-            Extent::Record(fields) => fields.values().all(Extent::iteration_is_ready),
-            Extent::Union(arms) => arms.values().all(Extent::iteration_is_ready),
-            // Restricted extents behave like their base, which also sets up the
-            // restriction producer so it can compute correlation vectors at runtime.
-            Extent::Restricted { base, .. } => base.iteration_is_ready(),
-            Extent::Base(_) | Extent::Function { .. } => false,
         }
     }
 
@@ -323,8 +301,18 @@ impl Restriction {
 /// Receives a full [`Tile`] so the implementation can apply its own
 /// domain/codomain extraction and deduplication logic.
 pub trait DataSink: Send + Sync {
-    /// Deliver the live rows of a package.
+    /// Receives the live rows of a morsel. Calls on the same sink can overlap and arrive
+    /// out of key order.
     fn process(&self, tile: &Tile);
+
+    /// Reconciles the remaining terminal statement after all morsel callbacks return.
+    /// A sink buffering the whole answer may now publish it.
+    /// A streaming caller supplies `None` if it already delivered a terminal morsel.
+    fn finish(&self, rest: Option<&Tile>) {
+        if let Some(tile) = rest {
+            self.process(tile);
+        }
+    }
 
     /// Read and consume complete outer rows, retaining all fields of unfinished rows.
     fn consumes_whole_rows(&self) -> bool {
@@ -385,7 +373,7 @@ pub trait DataSourceDomainExtentImpl: Send + Sync {
     /// A source pushes each morsel separately, so the pipeline reading it takes them in parallel,
     /// or in key order where it is ordered. The default answers `region` whole, which every source
     /// but the test source (`TestDataSource`) does: the HTTP and stdin sources queue each arrival
-    /// as one package.
+    /// as one morsel.
     fn morsels(&self, region: &Predicate, _rows: usize) -> Vec<Predicate> {
         vec![region.clone()]
     }

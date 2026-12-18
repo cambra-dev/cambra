@@ -4,6 +4,7 @@
 //! Execution proceeds via the tile producer/consumer protocol using guards and tilings.
 
 mod binop;
+mod collection_equality;
 pub mod commit_operator;
 pub mod dispatcher;
 pub mod http_server;
@@ -61,17 +62,6 @@ use std::sync::{Arc, Weak};
 /// is not walked. A delivery that reaches a reader the walk of its pipeline did not reach fails
 /// the run (`src/interpreter/design-dispatcher.md`, "Running a compiled program").
 pub trait Consumer: Send + Sync {
-    /// The writer whose attempt decisions this direct store subscription reads, if any.
-    fn attempt_writer(&self) -> Option<usize> {
-        None
-    }
-
-    /// The transaction store key whose closure completes this direct subscription of the store,
-    /// if any.
-    fn completion_key(&self) -> Option<&Value> {
-        None
-    }
-
     /// Record an announced region and deliver it toward its dispatcher entries.
     ///
     /// It takes `&self`, so delivery takes no lock on the consumer: state it records sits behind
@@ -100,10 +90,6 @@ impl<C: Consumer + ?Sized> Consumer for Weak<C> {
 
 /// A boxed consumer is one, so it can be shared as a [`SharedConsumer`].
 impl Consumer for Box<dyn Consumer> {
-    fn completion_key(&self) -> Option<&Value> {
-        (**self).completion_key()
-    }
-
     fn notify(&self, region: &Projection, landing: &mut dispatcher::Landing<'_>) {
         (**self).notify(region, landing)
     }

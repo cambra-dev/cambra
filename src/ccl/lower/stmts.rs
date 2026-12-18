@@ -25,8 +25,9 @@ use crate::{
     },
 };
 
-/// [`lower_stmts_recovering`] for a module other than the root, which has no final value:
-/// every statement wraps the next, and the last wraps
+/// [`lower_stmts_recovering`] for a module with no final value: one other than the root, or the
+/// root of a program that outputs through its sinks ([`ProgramOutput::Sinks`]). Every statement
+/// wraps the next, and the last wraps
 /// [`MODULE_BODY`](super::modules::MODULE_BODY), the placeholder for the code below a run of
 /// the module.
 pub(super) fn lower_chain_recovering(
@@ -295,9 +296,9 @@ pub(super) fn lower_stmts_recovering(
 /// place, with the sinks the root declares, `sinks`, registered and every
 /// program's sink read at its tail. `stmts` are the root's statements.
 ///
-/// The final expression is wrapped so the program ends in
-/// `ExprStmt(<body>, Record{sink: Var(sink), …})`, built from the sink-bound
-/// names in sorted order for determinism. A run's sink is read through the
+/// The sink output record replaces the unit tail of an executable program. In a test with
+/// sinks, the record follows the last expression. The sink-bound names are sorted for
+/// determinism. A run's sink is read through the
 /// binder its chain minted, since its key is qualified by the run path
 /// ([`LoweringContext::sink_reads`]).
 pub(super) fn finish_program(
@@ -318,28 +319,32 @@ pub(super) fn finish_program(
             ctx.required_definitions.insert(name.clone());
         }
         ctx.sink_reads
-            .insert(sink.key.clone(), (name, sink.label.clone()));
+            .insert(sink.key.clone(), (name, sink.label.clone(), sink.name_span));
     }
 
     // The node, its output `Var`s, and the tail `ExprStmt` are program-owned
-    // plumbing with no owning statement; they carry the whole-program span.
+    // plumbing with no owning statement; they carry the whole-program span. Each label
+    // resolves to where its sink's declaration writes the name it spells.
     let program_span = stmts[0].span.join(stmts[stmts.len() - 1].span);
     let mut sink_names: Vec<String> = ctx.sink_bindings.keys().cloned().collect();
     sink_names.sort();
     let outs = sink_names
         .iter()
         .map(|n| {
-            let (name, label) = ctx.sink_reads.get(n).cloned().unwrap_or_else(|| {
-                let name = Name::raw(n.as_str());
-                let label = name.field_key();
-                (name, label)
-            });
+            let (name, label, label_occurrence) = match ctx.sink_reads.get(n).cloned() {
+                Some((name, label, named)) => (name, label, ctx.occurrence_at(named)),
+                None => {
+                    let name = Name::raw(n.as_str());
+                    let label = name.field_key();
+                    (name, label, Occurrence::mint())
+                }
+            };
             let var = ctx.tag_machinery(Expr::var(name), program_span, "lower.sink_outputs");
-            (label, var)
+            RecordEntry::new(label, label_occurrence, var)
         })
         .collect::<Vec<_>>();
     let outputs = ctx.tag_machinery(
-        Expr::new(TypedExprNode::Record(RecordEntry::minted(outs))),
+        Expr::new(TypedExprNode::Record(outs)),
         program_span,
         "lower.sink_outputs",
     );
@@ -349,97 +354,34 @@ pub(super) fn finish_program(
     (body, errors)
 }
 
-/// Walk to the innermost continuation below the program's `Let`, `MutDecl`, `DefGroup`,
-/// `ExprStmt` and `LetType` nodes and wrap it with `ExprStmt(current_tail, outputs)`.
-///
-/// Recurses through each of them: a for-loop in the middle
-/// of the program produces an `ExprStmt(effect, continuation)` where the
-/// continuation may contain further `Let` bindings from later
-/// statements.  Stopping at the first `ExprStmt` would place the outputs `Record`
-/// outside those inner bindings, making its names unbound.
-///
-/// The `ExprStmt` node "drives the feed": [`crate::ccl::channelize`] collapses
-/// it to its body once it has extracted all `Feed` nodes, leaving a clean
-/// `Let* Record{…}` shape that `compile_program` compiles one output at a
-/// time.
+/// Attach the sink record within the scope of every top-level binding. A test's final
+/// expression can contribute rows before channelization discards its value. A program whose
+/// outputs are its sinks is a chain ending in the unit, which the record replaces.
 fn append_outputs_at_tail(
-    expr: Expr,
+    mut expr: Expr,
     outputs: Expr,
     program_span: Span,
     ctx: &mut LoweringContext,
 ) -> Expr {
-    match expr.node {
-        TypedExprNode::Let {
-            binding,
-            bound_expr,
-            body,
-        } => {
-            let new_body = append_outputs_at_tail(*body, outputs, program_span, ctx);
-            Expr {
-                node: TypedExprNode::Let {
-                    binding,
-                    bound_expr,
-                    body: Box::new(new_body),
-                },
-                ..expr
-            }
-        }
-        TypedExprNode::MutDecl {
-            storage,
-            binding,
-            init,
-            body,
-        } => {
-            let new_body = append_outputs_at_tail(*body, outputs, program_span, ctx);
-            Expr {
-                node: TypedExprNode::MutDecl {
-                    storage,
-                    binding,
-                    init,
-                    body: Box::new(new_body),
-                },
-                ..expr
-            }
-        }
-        TypedExprNode::DefGroup { bindings, body } => {
-            let new_body = append_outputs_at_tail(*body, outputs, program_span, ctx);
-            Expr {
-                node: TypedExprNode::DefGroup {
-                    bindings,
-                    body: Box::new(new_body),
-                },
-                ..expr
-            }
-        }
-        TypedExprNode::ExprStmt { expr: effect, body } => {
-            let new_body = append_outputs_at_tail(*body, outputs, program_span, ctx);
-            Expr {
-                node: TypedExprNode::ExprStmt {
-                    expr: effect,
-                    body: Box::new(new_body),
-                },
-                ..expr
-            }
-        }
-        // A type alias declared above a sink holds the sink's binding in its body.
-        TypedExprNode::LetType { name, ty, body } => {
-            let new_body = append_outputs_at_tail(*body, outputs, program_span, ctx);
-            Expr {
-                node: TypedExprNode::LetType {
-                    name,
-                    ty,
-                    body: Box::new(new_body),
-                },
-                ..expr
-            }
-        }
-        // Terminal continuation: wrap with ExprStmt so simplify can drop it.
-        _ => ctx.tag_machinery(
-            Expr::expr_stmt(expr, outputs),
+    let mut tail = &mut expr;
+    while modules::spine_body(tail).is_some() {
+        tail = modules::spine_body_mut(tail).expect("the node is on the module spine");
+    }
+    if ctx.program_output == ProgramOutput::Sinks {
+        assert!(
+            matches!(tail.node, TypedExprNode::Lit(Lit::Unit)),
+            "a program whose outputs are its sinks ends in the unit, so its record replaces no value"
+        );
+        *tail = outputs;
+    } else {
+        let written = std::mem::take(tail);
+        *tail = ctx.tag_machinery(
+            Expr::expr_stmt(written, outputs),
             program_span,
             "lower.sink_outputs",
-        ),
+        );
     }
+    expr
 }
 
 /// Lower a nonempty block with the lexical names in `outer_bindings` available to it.
@@ -1289,17 +1231,24 @@ pub(super) fn lower_middle_stmt(
             let mut scope = outer_bindings.clone();
             collect_stmt_names(preceding, &mut scope);
             let effect = lower_if(stmt.span, branches, None, true, &scope, ctx)?;
-            Ok(ctx.tag_machinery(Expr::expr_stmt(effect, body), stmt.span, "lower.stmt_seq"))
+            Ok(ctx.tag_machinery(
+                Expr::expr_stmt(effect, body),
+                stmt.span,
+                EXPRESSION_STATEMENT,
+            ))
         }
+        // Each of these is an expression whose value nothing reads, so an expression statement,
+        // except the last statement of a root compiled for its value.
         ChlStmt::Expr { .. }
         | ChlStmt::If { .. }
         | ChlStmt::Match { .. }
         | ChlStmt::Raise(_)
         | ChlStmt::Try { .. } => {
             let effect = lower_final_stmt(stmt, preceding, outer_bindings, ctx)?;
-            let label = match stmt.node {
-                ChlStmt::Expr { .. } if ctx.root_value != Some(stmt.span) => EXPRESSION_STATEMENT,
-                _ => "lower.stmt_seq",
+            let label = if ctx.root_value == Some(stmt.span) {
+                "lower.stmt_seq"
+            } else {
+                EXPRESSION_STATEMENT
             };
             Ok(ctx.tag_machinery(Expr::expr_stmt(effect, body), stmt.span, label))
         }
@@ -2503,7 +2452,7 @@ pub(super) fn declare_type_params(
             ctx.type_params_in_scope.push(name.to_string());
             declared.push(crate::ccl::ty::PolyParam {
                 param,
-                kind: crate::ccl::ty::TypeKind::family(domains, None),
+                kind: crate::ccl::ty::TypeParamKind::family(domains, None),
                 bound_at: None,
             });
             continue;
@@ -2539,7 +2488,7 @@ pub(super) fn declare_type_params(
         ctx.type_params_in_scope.push(name.to_string());
         declared.push(crate::ccl::ty::PolyParam {
             param,
-            kind,
+            kind: kind.into(),
             bound_at: tp.annotation.as_ref().map(|a| match a {
                 KindAnnotation::Kind(k) | KindAnnotation::Bound(k) => k.span,
             }),
@@ -2641,10 +2590,24 @@ fn with_written_clauses(
     }
     let written = clauses::lower_clauses(requires, causes, clauses::Site::Type, at, ctx)?
         .expect("a function type's clauses are always stated");
-    debug_assert!(
-        matches!(ty, Type::Fun { .. }),
-        "clauses annotate a function"
-    );
+    let mut ty = ty;
+    let Type::Fun { domain, .. } = &mut ty else {
+        unreachable!("clauses annotate a function")
+    };
+    // The signature's reference address slots also type its written regions.
+    if written.set.has_reference_regions() {
+        fn shared_addresses(ty: &mut Type, ctx: &mut LoweringContext) {
+            if let Type::Nominal(decl, args) = ty
+                && decl.is_reference()
+                && let [_, _, addresses] = args.as_mut_slice()
+                && *addresses == Type::Hole
+            {
+                *addresses = ctx.fresh_shared_hole();
+            }
+            ty.walk_children_mut(|child| shared_addresses(child, ctx));
+        }
+        shared_addresses(domain, ctx);
+    }
     let capabilities =
         crate::ccl::capabilities::Capabilities::written(written).close_written_keys(params);
     Ok(ty.with_capabilities(capabilities))
@@ -2932,7 +2895,8 @@ fn lower_requirement_item(
                         kind: crate::ccl::ty::TypeKind::SubtypesOf(Box::new(Type::Nominal(
                             bound,
                             Vec::new(),
-                        ))),
+                        )))
+                        .into(),
                         bound_at: None,
                     });
                     ctx.clause_params.insert(param.id, p.of_causes);
@@ -2988,7 +2952,7 @@ fn lower_requirement_item(
                     );
                     members.push(crate::ccl::ty::PolyParam {
                         param: Rc::clone(&param),
-                        kind: crate::ccl::ty::TypeKind::Type,
+                        kind: crate::ccl::ty::TypeKind::Type.into(),
                         bound_at: None,
                     });
                     stated.assoc.push((assoc, Type::Param(param)));
@@ -3088,7 +3052,7 @@ fn lower_requirement_item(
                 .iter_mut()
                 .find(|d| d.param.id == param.id)
                 .expect("the member is still declared");
-            slot.kind = crate::ccl::ty::TypeKind::SubtypesOf(Box::new(ty));
+            slot.kind = crate::ccl::ty::TypeKind::SubtypesOf(Box::new(ty)).into();
             slot.bound_at = Some(bound.span);
             Ok(())
         }
@@ -3109,7 +3073,7 @@ fn lower_requirement_item(
 /// every value of the binders (`docs/chl-spec.md`, "Family parameters").
 ///
 /// - `V(k) <: U` bounds the values of a family parameter of the definition, which the
-///   parameter's kind records ([`crate::ccl::ty::TypeKind::family`]).
+///   parameter's kind records ([`crate::ccl::ty::TypeParamKind::family`]).
 /// - A trait requirement, `i: Iterable(V(k))`, is a [`TraitRequirement`] whose `binders` are
 ///   the `forall`'s. Each associated type it gives a parameter is a member **family**
 ///   parameter, a type for each value of the binders, applied to them, `i::Elements(k)`.
@@ -3298,7 +3262,7 @@ fn lower_quantified_trait(
         );
         members.push(crate::ccl::ty::PolyParam {
             param: Rc::clone(&param),
-            kind: crate::ccl::ty::TypeKind::family(domains.clone(), None),
+            kind: crate::ccl::ty::TypeParamKind::family(domains.clone(), None),
             bound_at: None,
         });
         stated.assoc.push((
@@ -3322,7 +3286,7 @@ fn lower_quantified_trait(
             .iter_mut()
             .find(|m| m.param.id == param.id)
             .expect("the member was just declared");
-        slot.kind = crate::ccl::ty::TypeKind::family(
+        slot.kind = crate::ccl::ty::TypeParamKind::family(
             domains.clone(),
             Some(Type::family(
                 &mut Closed::default(),
@@ -3454,7 +3418,7 @@ fn bound_quantified_member(
         .map(|(n, t)| (Name::raw(n.node.clone()), t.clone()))
         .collect();
     let domains: Vec<Type> = binders.iter().map(|(_, t)| t.clone()).collect();
-    slot.kind = crate::ccl::ty::TypeKind::family(
+    slot.kind = crate::ccl::ty::TypeParamKind::family(
         domains,
         Some(Type::family(&mut Closed::default(), binders, lowered)),
     );
@@ -3576,7 +3540,7 @@ fn bound_family_value(
     }
     let bound = lower_type_expr(sup, ctx)?;
     refuse_reading_binders(scope, &bound, sup.span)?;
-    members[at].kind = crate::ccl::ty::TypeKind::family(
+    members[at].kind = crate::ccl::ty::TypeParamKind::family(
         domains,
         Some(Type::family(&mut Closed::default(), applied_to, bound)),
     );
@@ -3653,7 +3617,7 @@ pub(super) fn lower_trait_type(
 ///
 /// The domain of `_ |=> 𝑉` stays a hole. That function admits a sum, whose domain is its
 /// witness, and a parameter of the definition instantiated with a witness would name it
-/// outside its sum (`docs/chl-spec.md`, "6.3 Direction: collection types [Decided]").
+/// outside its sum (`docs/chl-spec.md`, "6.3 Direction: collection types \[Decided\]").
 fn holes_to_params(
     ty: &Type,
     bounded: &crate::ccl::ty::TypeParam,
@@ -3684,7 +3648,7 @@ fn holes_to_params(
             let param = crate::ccl::ty::TypeParam::bound_hole(spelling.as_str());
             fresh.push(crate::ccl::ty::PolyParam {
                 param: Rc::clone(&param),
-                kind: crate::ccl::ty::TypeKind::Type,
+                kind: crate::ccl::ty::TypeKind::Type.into(),
                 bound_at: None,
             });
             return Type::Param(param);
@@ -3725,7 +3689,7 @@ fn bound_members_by_their_trait(
             .iter()
             .position(|d| d.param.id == member.id)
             .expect("the bounded member is still declared");
-        members[i].kind = TypeKind::SubtypesOf(Box::new(bound));
+        members[i].kind = TypeKind::SubtypesOf(Box::new(bound)).into();
     }
 }
 
@@ -3796,8 +3760,7 @@ pub(super) fn check_pending_requirements(ctx: &mut LoweringContext) -> Vec<Lower
 /// types it fixes unify with the requirement's, so some types are an instance of both, and each
 /// associated type `below` bounds, read at the types that unification gives the head's
 /// variables, may be below its bound ([`traits::may_be_below`]). The collection rule is a
-/// candidate beside the rows ([`Trait::structural_rule_admits`]), and makes the operand its own
-/// `Elements`.
+/// candidate beside the rows ([`Trait::structural_rule_admits`]), and associates its operand.
 ///
 /// [`Trait::structural_rule_admits`]: crate::ccl::infer::solver::traits::Trait::structural_rule_admits
 fn requirement_satisfiable(
@@ -3807,12 +3770,17 @@ fn requirement_satisfiable(
     below: &[(crate::ccl::infer::solver::traits::Assoc, Type)],
     instances: &crate::ccl::infer::solver::traits::InstanceTable,
 ) -> bool {
-    use crate::ccl::infer::solver::traits::{
-        Assoc, ITERABLE_ELEMENTS_ASSOC, apply_unifier, unifier,
-    };
+    use crate::ccl::infer::solver::traits::{apply_unifier, unifier};
+    if assoc.is_empty()
+        && below.is_empty()
+        && let Some(holds) = by_comparison_rule(trait_, args, instances)
+    {
+        return holds;
+    }
     let by_rule = trait_.structural_rule_admits(args, assoc)
         && below.iter().all(|(name, bound)| {
-            *name != Assoc::Declared(ITERABLE_ELEMENTS_ASSOC.into())
+            !trait_.reads_collections()
+                || *name != trait_.collection_assoc()
                 || traits::may_be_below(&args[0], bound)
         });
     by_rule
@@ -3832,6 +3800,75 @@ fn requirement_satisfiable(
                 })
             })
         })
+}
+
+/// Whether a comparison rule can satisfy the requirement `trait_(args)`, where one reads
+/// them: a product by its components, paired by field, and two collections by their entries
+/// ([`expand_requirement`]). A type parameter beside a product or a collection is one that a
+/// use can instantiate at a comparable one. `None` where no comparison rule reads `args`.
+fn by_comparison_rule(
+    trait_: &crate::ccl::infer::solver::traits::Trait,
+    args: &[Type],
+    instances: &crate::ccl::infer::solver::traits::InstanceTable,
+) -> Option<bool> {
+    use crate::ccl::infer::solver::Solver;
+    use crate::ccl::infer::solver::traits::{
+        collection_comparison_holds, collection_comparison_views, product_components,
+        product_fields, product_shape,
+    };
+    let is_param = |a: &Type| matches!(a, Type::Param(_));
+    let is_collection = |a: &Type| matches!(a.peel_refinements(), Type::Fun { .. });
+    if trait_.compares_collections() && args.iter().any(is_collection) {
+        let [left, right] = args else {
+            return Some(false);
+        };
+        let mut solver = Solver::new();
+        let mut comparable =
+            |c: &Type| is_param(c) || collection_comparison_views(&mut solver, c).is_some();
+        if !comparable(left) || !comparable(right) {
+            return Some(false);
+        }
+        if is_param(left) || is_param(right) {
+            return Some(true);
+        }
+        return Some(collection_comparison_holds(
+            &mut solver,
+            left,
+            right,
+            &mut |_, a, b| {
+                requirement_satisfiable(trait_, &[a.clone(), b.clone()], &[], &[], instances)
+            },
+        ));
+    }
+    if trait_.is_structural() && args.iter().any(is_product) {
+        let products: Vec<&Type> = args.iter().filter(|a| is_product(a)).collect();
+        if !args.iter().all(|a| is_product(a) || is_param(a))
+            || !products.iter().all(|a| trait_.admits_product(a))
+        {
+            return Some(false);
+        }
+        let shape = product_shape(products[0]);
+        if products.iter().any(|a| product_shape(a) != shape) {
+            return Some(false);
+        }
+        if args.iter().any(is_param) {
+            return Some(true);
+        }
+        return Some(shape.iter().all(|field| {
+            let at_field: Vec<Type> = args
+                .iter()
+                .map(|a| {
+                    let i = product_fields(a)
+                        .iter()
+                        .position(|f| f == field)
+                        .expect("every operand has the shape's fields");
+                    product_components(a)[i].clone()
+                })
+                .collect();
+            requirement_satisfiable(trait_, &at_field, &[], &[], instances)
+        }));
+    }
+    None
 }
 
 /// The error for a requirement no instance satisfies, at `span`.
@@ -3861,6 +3898,56 @@ fn expand_requirement(
     out: &mut Vec<Rc<crate::ccl::ty::TraitRequirement>>,
 ) -> Result<(), LoweringError> {
     let unsatisfiable = |args: &[Type]| unsatisfiable_requirement(&trait_, args, span);
+    if trait_.compares_collections()
+        && args
+            .iter()
+            .any(|a| matches!(a.peel_refinements(), Type::Fun { .. }))
+    {
+        use crate::ccl::infer::solver::{Solver, traits::collection_comparison_views};
+        let [left, right] = args.as_slice() else {
+            return Err(unsatisfiable(&args));
+        };
+        let mut solver = Solver::new();
+        if let (Some(mut left), Some(_)) = (
+            collection_comparison_views(&mut solver, left),
+            collection_comparison_views(&mut solver, right),
+        ) {
+            while let Some(a) = left.next(&mut solver) {
+                let mut right = collection_comparison_views(&mut solver, right)
+                    .expect("the operand's comparison view exists");
+                while let Some(b) = right.next(&mut solver) {
+                    expand_requirement(
+                        trait_.clone(),
+                        vec![a.clone(), b],
+                        Vec::new(),
+                        span,
+                        check.reborrow(),
+                        out,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+        // Like a product against a parameter, a collection against a parameter can be
+        // satisfied at a use where that parameter denotes a comparable collection.
+        let possible = |collection: &Type, parameter: &Type, solver: &mut Solver| {
+            matches!(parameter, Type::Param(p) if !mentions_param(collection, &[p.id]))
+                && collection_comparison_views(solver, collection).is_some()
+        };
+        if possible(left, right, &mut solver) || possible(right, left, &mut solver) {
+            out.push(Rc::new(crate::ccl::ty::TraitRequirement {
+                trait_,
+                args,
+                terms: Vec::new(),
+                effect_assoc: Vec::new(),
+                assoc,
+                binders: Vec::new(),
+                at: Some(span),
+            }));
+            return Ok(());
+        }
+        return Err(unsatisfiable(&args));
+    }
     if trait_.is_structural() && args.iter().any(is_product) {
         if !args.iter().all(|a| trait_.admits_product(a)) {
             return Err(unsatisfiable(&args));
@@ -4923,6 +5010,7 @@ fn describe_type_form(e: &ChlExpr) -> &'static str {
         ChlExpr::Feed { .. } => "a feed",
         ChlExpr::Borrow(_) => "a borrow",
         ChlExpr::Block(_) => "a block",
+        ChlExpr::Unreachable => "`unreachable`",
         // `Error` is a parser recovery placeholder, which the caller surfaces
         // through `ParseResult::errors` before this message is ever read.
         ChlExpr::Error => "a malformed expression",
@@ -5628,7 +5716,9 @@ fn application_may_satisfy(
         };
         let member = stated.params.iter().find(|m| m.param.id == id)?;
         match &member.kind {
-            crate::ccl::ty::TypeKind::SubtypesOf(bound) => Some(at_args(bound)),
+            crate::ccl::ty::TypeParamKind::Type(crate::ccl::ty::TypeKind::SubtypesOf(bound)) => {
+                Some(at_args(bound))
+            }
             kind => match kind.family_bound()? {
                 Type::Family { body, .. } => Some(at_args(body)),
                 constant => Some(at_args(constant)),
@@ -6156,8 +6246,8 @@ fn lower_type_application(
             };
             Ok(Type::list_of(lower_type_expr(elem, ctx)?))
         }
-        // `Map(K, V)` = `Σ (𝐷 : SubtypesOf(K)). 𝐷 ⤇ V` — a sum over the kind of every key
-        // domain on `K` (`Type::map_of`, `src/ccl/design/collections.md`, "The six
+        // `Map(K, V)` = `Σ (𝐷 : LosslessSubtypesOf(K)). 𝐷 ⤇ V` — a sum over every key domain that
+        // refines `K` (`Type::map_of`, `src/ccl/design/collections.md`, "The six
         // collection types").
         "Map" => {
             let [k, v] = args else {
@@ -6344,6 +6434,12 @@ pub(super) fn lower_match_over(
             ),
         ));
     }
+    if arms.iter().all(is_unreachable_arm) {
+        return Err(LoweringError::unsupported(
+            match_span,
+            "every arm of this `match` is `unreachable`, so it has no arm that computes a value",
+        ));
+    }
     let scrutinee_expr = lower_expr(scrutinee, ctx)?;
     // Retain the scrutinee for type checking without requiring it to be a variant.
     // Channelization removes this sequence after inference.
@@ -6352,9 +6448,55 @@ pub(super) fn lower_match_over(
         return Ok(ctx.tag_image(Expr::expr_stmt(scrutinee_expr, body), match_span));
     }
     let mut branches = Vec::with_capacity(arms.len());
+    // The constructors the arms name, and the tags of those an `unreachable` arm states did not
+    // build the scrutinee. The `Case` records the stated ones, and inference proves each or
+    // requires it of the scrutinee's type (`src/ccl/design/type-inference.md`, "Unreachable
+    // arms").
+    let mut named: Vec<SmolStr> = Vec::new();
+    let mut refuted: Vec<crate::ccl::Label> = Vec::new();
     for arm in arms {
+        if is_unreachable_arm(arm) {
+            match (&arm.pattern, &nominal) {
+                (Some(ArmPattern::Constructor(pattern)), Some(decl)) => {
+                    let (pattern, _, _) = nominal::constructor_arm_pattern(decl, pattern, ctx);
+                    let PatternHead::Constructor { ctor, .. } = &pattern.head else {
+                        unreachable!("a constructor arm's pattern names a constructor")
+                    };
+                    named.push(ctor.clone());
+                    refuted.push(decl.tag(ctor));
+                }
+                // `case _: unreachable` states it of every constructor no arm before it names.
+                (None, Some(decl)) => refuted.extend(
+                    decl.body()
+                        .ctors
+                        .iter()
+                        .filter(|c| !named.contains(&c.name))
+                        .map(|c| decl.tag(&c.name)),
+                ),
+                // Over a variant with no `case _:`, the tags the arms name are the scrutinee's
+                // (`emit_case`), so an arm left out states what an `unreachable` arm does.
+                (Some(ArmPattern::Tag(_)), None) if defaults == 0 => {}
+                // Beside `case _:`, the arms leave the scrutinee's variant open, and an open
+                // variant has no spelling for a tag it lacks.
+                (Some(ArmPattern::Tag(_)), None) => {
+                    return Err(LoweringError::internal(
+                        match_span,
+                        "an `unreachable` tag arm beside `case _:` is not yet supported: the \
+                         default arm would take the tag",
+                    ));
+                }
+                (None, None) => {}
+                (Some(ArmPattern::Constructor(_)), None) | (Some(ArmPattern::Tag(_)), Some(_)) => {
+                    unreachable!("a `match`'s arms name constructors of one nominal type or tags")
+                }
+            }
+            continue;
+        }
         if let (Some(ArmPattern::Constructor(pattern)), Some(decl)) = (&arm.pattern, &nominal) {
             let (pattern, _, binds) = nominal::constructor_arm_pattern(decl, pattern, ctx);
+            if let PatternHead::Constructor { ctor, .. } = &pattern.head {
+                named.push(ctor.clone());
+            }
             // Every name the arm binds shadows an outer one in its body, as a tag arm's
             // binder does: the payload's, which is the parameter's own name for a
             // constructor of one parameter, and each projected parameter's.
@@ -6439,10 +6581,20 @@ pub(super) fn lower_match_over(
         Expr::new(TypedExprNode::Case {
             scrutinee: Some(Box::new(scrutinee_expr)),
             branches,
-            refuted: Vec::new(),
+            refuted: crate::ccl::Refuted {
+                tags: refuted,
+                by_unwrap: false,
+            },
         }),
         match_span,
     ))
+}
+
+/// Whether `arm`'s whole body is `unreachable` (`docs/chl-spec.md`, "4.10 `match` — tag
+/// dispatch").
+fn is_unreachable_arm(arm: &MatchArm) -> bool {
+    matches!(arm.body.as_slice(), [stmt]
+        if matches!(&stmt.node, ChlStmt::Expr(e) if matches!(e.node, ChlExpr::Unreachable)))
 }
 
 /// The first tag or constructor appearing on more than one arm, if any: a tag by its
@@ -6536,7 +6688,7 @@ pub(super) fn lower_if(
         Expr::new(TypedExprNode::Case {
             scrutinee: None,
             branches: out_branches,
-            refuted: Vec::new(),
+            refuted: Default::default(),
         }),
         if_span,
     ))
@@ -6604,6 +6756,9 @@ fn builtin_body(
     let module = builtin_module(at, is_top_level, ctx)?;
     if let Some(StdioBuiltin::Lines) = StdioBuiltin::supplied_by(&module, name) {
         return lines_body(at, params, output, ctx);
+    }
+    if (module.as_str(), name) == KEYS_DEF {
+        return keys_body(at, params, output, ctx);
     }
     if let Some(kind) = ReadingKind::supplied_by(&module, name) {
         if let Some(param) = params.first() {
@@ -6677,6 +6832,38 @@ fn builtin_body(
         "lower.builtin_def",
     );
     Ok(ctx.tag_image(Expr::apply(argument, function), at))
+}
+
+/// The std module and the name of the `@Builtin def` that takes a collection's keys.
+const KEYS_DEF: (&str, &str) = ("std", "keys");
+
+/// The body of `std::keys`, declared at `at`: the keys of its one parameter's key-to-value
+/// function, `c ▷ Indexable::values`, each at itself ([`Builtin::MapDomain`]). A sum's keys are
+/// its witness's, which the function carries, so the body reads the function through `unbox`, as
+/// a loop reads its source. The result's key type is the collection's, which a written type
+/// cannot name, so the declaration writes none.
+fn keys_body(
+    at: Span,
+    params: &[Param],
+    output: Option<&Spanned<ChlExpr>>,
+    ctx: &mut LoweringContext,
+) -> Result<Expr, LoweringError> {
+    let ([param], None) = (params, output) else {
+        return Err(LoweringError::unsupported(
+            at,
+            "`std::keys` takes one parameter and writes no result type",
+        ));
+    };
+    let read = ctx.tag_machinery(
+        Expr::var(param.name.as_str().to_string()),
+        param.name_span,
+        "lower.builtin_def",
+    );
+    let values = indexable_values(read, at, ctx);
+    let unbox = ctx.tag_machinery(Expr::builtin(Builtin::Unbox), at, "lower.builtin_def");
+    let unboxed = ctx.tag_machinery(Expr::apply(values, unbox), at, "lower.builtin_def");
+    let map_domain = ctx.tag_machinery(Expr::builtin(Builtin::MapDomain), at, "lower.builtin_def");
+    Ok(ctx.tag_image(Expr::apply(unboxed, map_domain), at))
 }
 
 /// The nominal type `ty` names where it is the single-constructor form `type N = R` of a module

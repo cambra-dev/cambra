@@ -1124,7 +1124,7 @@ fn guard_beneath_keys(guard: &TileGuard, keys: &Predicate, depth: usize) -> Tile
 }
 
 /// The shape of the collection levels, record fields and variant arms `guards` name, as a tiling
-/// whose extents are placeholders, for a difference that reads leaves ([`Leaves`]) where no tiling
+/// whose extents are placeholders, for a difference that names part of some values ([`Projection::names_part_of_values`]) where no tiling
 /// is at hand. A record guard closed over its tiling lists every field, so the fields read off one
 /// are the record's. `None` where two guards disagree on the shape at some step.
 pub(crate) fn skeleton(guards: &[&TileGuard]) -> Option<Tiling> {
@@ -1479,10 +1479,9 @@ impl Tile {
     /// keys above them that an admitted path runs through; and state complete only the region
     /// the predicate names.
     ///
-    /// A statement beneath `level` is cut to the paths kept. A statement above it keeps the keys
-    /// every path beneath which `keys` admits, and the rest of what it said is stated at
-    /// `level`, cut to `keys`: completeness closes downward, so a key stated complete states
-    /// every path beneath it.
+    /// A statement beneath `level` is cut to the paths kept. Above `level`, each collection
+    /// keeps the keys selected whole and passes completion down to the next level for keys
+    /// selected in part. A partial read of a row can still select whole groups within it.
     ///
     /// # Panics
     ///
@@ -1907,12 +1906,7 @@ impl Tile {
                         let mask: Vec<bool> = if matches!(field, Tile::Union(_)) {
                             // The tagged column is packed. Cut each payload using its original
                             // row path, then put the selection back at the record's positions.
-                            let paths: Vec<_> = rows
-                                .iter()
-                                .enumerate()
-                                .filter(|(row, _)| !missing.contains(*row))
-                                .map(|(_, path)| path.clone())
-                                .collect();
+                            let paths = super::tile::pack(rows, Some(missing));
                             let whole = part.map_or_else(
                                 || whole.clone(),
                                 |g| whole.union(&super::guard::whole_rows(g)),
@@ -2253,8 +2247,8 @@ fn dense_interval(
 
 /// Cut what `tile` and the levels beneath it state to the paths of `level` that `keys` admits
 /// ([`Tile::restrict_to_paths`]). `tile` is `depth` levels in. `whole` holds, per level above
-/// `level`, the keys every path beneath which `keys` admits ([`whole_above`]). `beneath` is what
-/// the levels above `tile` stated of paths at `level`, cut to `keys`.
+/// `level`, the keys every path beneath which `keys` admits ([`whole_above`]). `beneath` carries
+/// completion inherited from partially selected ancestors down to `depth`.
 fn cut_statements(
     tile: &mut Tile,
     depth: usize,
@@ -2271,17 +2265,15 @@ fn cut_statements(
         } => {
             let (stated, below) = match depth.cmp(&level) {
                 std::cmp::Ordering::Less => {
-                    let partly = domain_predicate
-                        .minus(&whole[depth])
-                        .descend(level - depth)
-                        .intersect(keys);
+                    let complete = domain_predicate.union(&beneath);
                     (
-                        domain_predicate.intersect(&whole[depth]),
-                        beneath.union(&partly),
+                        complete.intersect(&whole[depth]),
+                        complete.minus(&whole[depth]).descend(1),
                     )
                 }
                 std::cmp::Ordering::Equal => (
-                    within_paths(domain_predicate, keys, level, depth).union(&beneath),
+                    within_paths(domain_predicate, keys, level, depth)
+                        .union(&beneath.intersect(keys)),
                     Predicate::False,
                 ),
                 std::cmp::Ordering::Greater => (
@@ -3486,6 +3478,46 @@ mod tests {
         for whole in [Projection::Everything, Projection::Nothing] {
             assert_eq!(whole.restated_by(&Restates::Outermost), whole);
         }
+    }
+
+    #[test]
+    fn closing_a_row_keeps_whole_groups_in_a_partial_member_read() {
+        let tiling = Tiling::data_function(Extent::uint_range(2), nested_tiling());
+        let mut tile = tiling.empty_tile();
+        let group = under(key(0), key(1));
+        let member = under(under(key(0), key(2)), key(0));
+        let keys = group.descend(1).union(&member);
+        let groups = CurryLevel::new(1);
+        let members = CurryLevel::new(2);
+        let Tile::DataFunction {
+            domain_predicate, ..
+        } = tile.values_at_mut(groups)
+        else {
+            unreachable!()
+        };
+        *domain_predicate = group.clone();
+        let before = tile.restricted_to_paths(members, &keys);
+        let mut closed = tiling.empty_tile();
+        let Tile::DataFunction {
+            domain_predicate, ..
+        } = &mut closed
+        else {
+            unreachable!()
+        };
+        *domain_predicate = key(0);
+        tile.merge(closed);
+        let after = tile.restricted_to_paths(members, &keys);
+        assert_eq!(before.completion_at(groups), group);
+        assert_eq!(
+            after.completion_at(groups),
+            group,
+            "closing the parent preserves the complete group and leaves the partial group open"
+        );
+        assert_eq!(
+            after.completion_at(members),
+            keys,
+            "the read states exactly the requested members"
+        );
     }
 
     /// A key every path beneath which a projection at level 2 admits keeps the outermost

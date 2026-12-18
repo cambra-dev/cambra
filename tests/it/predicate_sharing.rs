@@ -27,7 +27,7 @@ use std::rc::Rc;
 
 /// Lower `code` and return the tree at inference's input with its program's instances.
 fn lower_source(code: &str) -> (Expr, TypeInferenceContext) {
-    let mut lctx = LoweringContext::default();
+    let mut lctx = LoweringContext::for_value();
     let expr = crate::ccl::lower::modules::lower_program(&LoadedProgram::test(code), &mut lctx)
         .value
         .expect("lowering should succeed");
@@ -146,11 +146,9 @@ fn assert_no_split(code: &str) {
 #[test]
 fn a_cast_target_does_not_carry_its_value_s_refinements() {
     let mut ctx = GlobalContext::default();
-    let consumer: Box<dyn cambra::interpreter::Consumer> = Box::new(|| {});
     let compiled = compile_program(
         &mut ctx,
         &LoadedProgram::test("[a for a in [b for b in [1, 2, 3, 4] if b < 3] if a < 2]"),
-        consumer,
     )
     .expect("the nested filter compiles");
 

@@ -81,7 +81,7 @@ revenue_route::respond(revenue_resps)
 
 The comprehension is not an embedded query DSL, and `orders` is not a list — it's the stream of requests hitting `/order`. The planner notices the equality predicate and lowers the cross product to a keyed hash-join. And note what `/revenue` returns: a bare `sum` over the order stream would denote *total* revenue — a value that exists only once the stream closes — so the handler instead pins the aggregate to its transaction's time, making "revenue to date" a well-defined read at any moment. The pinned view is materializable: the runtime is free to maintain the join-and-sum incrementally as orders arrive rather than rescanning the feed per request.
 
-The ingest half of this program runs today, and so does the batch form of the query — swap the endpoint for an order list and the join-plus-`sum` runs end to end (`import std::io::stdin` then `["> " + line for line in stdin::lines()]` is likewise a complete streaming program). The `/revenue` handler is written in the decided-but-still-landing part of the language — transactional reads over feeds with time-pinned aggregates; the [program ledger](docs/demo-programs.md) pins this exact shape (`txn_kv`) and tracks its blockers. The direction ([spec](docs/chl-spec.md)) is the full storefront this example is trimmed from: concurrent handlers over transactional state, promotion budgets as time-pinned views just like this one, and invariants like non-negative inventory discharged by the refinement type system (deleting the guard that maintains them is a type error) — decided and specified, not yet running.
+The ingest half of this program runs today, and so does the batch form of the query — swap the endpoint for an order list and the join-plus-`sum` runs end to end (a `for` loop over `stdin::lines()` that writes each line with `stdout::writeln` is likewise a complete streaming program). The `/revenue` handler is written in the decided-but-still-landing part of the language — transactional reads over feeds with time-pinned aggregates; the [program ledger](docs/demo-programs.md) pins this exact shape (`txn_kv`) and tracks its blockers. The direction ([spec](docs/chl-spec.md)) is the full storefront this example is trimmed from: concurrent handlers over transactional state, promotion budgets as time-pinned views just like this one, and invariants like non-negative inventory discharged by the refinement type system (deleting the guard that maintains them is a type error) — decided and specified, not yet running.
 
 ## Reading map
 
@@ -102,10 +102,10 @@ Requires:
 
 The type checker decides refinement subtyping queries with [Z3](https://github.com/Z3Prover/z3),
 linked into the compiler. Running the compiler needs no external solver. The `z3-sys` crate builds
-Z3 from its bundled source with cmake on the first build of each Cargo profile. That adds about 4.5
-minutes to the build on an Apple M5 Pro and about 23 minutes on GitHub's 4-core `ubuntu-latest`
-runner. Cargo builds Z3 again after `cargo clean`, a Rust toolchain change, or a change to the
-profile settings Z3 builds with.
+Z3 from its bundled source with cmake on the first build of each Cargo profile in a target
+directory. That adds about 4.5 minutes to the build on an Apple M5 Pro and about 23 minutes on
+GitHub's 4-core `ubuntu-latest` runner. Cargo builds Z3 again after `cargo clean`, a Rust
+toolchain change, or a change to the profile settings Z3 builds with.
 
 On macOS, install the Xcode command-line tools for the compiler and cmake from Homebrew:
 
@@ -122,6 +122,22 @@ sudo apt install cmake g++
 
 Older releases package a cmake older than 3.26; install a newer one from
 [Kitware's APT repository](https://apt.kitware.com/) or with `pip install cmake`.
+
+Each clone or worktree of the repository has its own target directory, so each builds Z3 again.
+[ccache](https://ccache.dev/) shares the compiled objects between them. Install it
+(`brew install ccache`, or `sudo apt install ccache`) and add to `~/.cargo/config.toml`:
+
+```toml
+[env]
+CMAKE_C_COMPILER_LAUNCHER = "ccache"
+CMAKE_CXX_COMPILER_LAUNCHER = "ccache"
+# A directory that holds your clones and worktrees. Cargo does not expand `~`.
+CCACHE_BASEDIR = "/Users/you"
+```
+
+`z3-src` passes the launchers to cmake. ccache rewrites the absolute paths under `CCACHE_BASEDIR`
+relative to the build directory, so clones and worktrees at the same depth below it share their
+objects, and Z3 then builds in seconds.
 
 ```bash
 cargo build          # build
@@ -143,7 +159,7 @@ To keep it on, export the variable, or set `debug = "full"` under `[profile.dev]
 Run a program:
 
 ```bash
-cargo run -- tests/programs/filter_and_aggregate/program.cambra
+cargo run -- stdlib/tests/io.cambra
 ```
 
 ### Inspector
@@ -153,15 +169,24 @@ The inspector serves the source alongside one IR tree pane per compiler stage, c
 Pass `--inspect-only` to compile a program and serve that view without running it:
 
 ```bash
-cargo run -- --inspect-only tests/programs/polymorphic/program.cambra
+cargo run -- --inspect-only stdlib/tests/io.cambra
 ```
 
 `--inspect-only` is exclusive with the flags that run a program (`--inspect`, `--control`): one answers what the program *is*, the other what a run of it *does*.
 
-Pass `--inspect` to run the program and additionally stream the values flowing through its operators over `GET /api/live`:
+Pass `--inspect` to run the program and additionally stream the values flowing through its operators over `GET /api/live`.
+Save this program as `echo.cambra` to inspect a live stdin stream.
+
+```python
+import std::io::stdout
+import std::io::stdin
+
+for line in stdin::lines():
+    stdout::writeln(line)
+```
 
 ```bash
-printf 'hello\nworld\n' | cargo run -- --inspect tests/programs/streaming_echo/program.cambra
+printf 'hello\nworld\n' | cargo run -- --inspect echo.cambra
 ```
 
 The browser's `Values` pane draws them: choose “inspect data” on a source or an operator to watch what it holds. The page holds `/api/live` open while it is loaded, so that is when values are recorded.
@@ -173,7 +198,8 @@ Both default to port 8080 (`--inspect=9090` to change it; `--inspect=0` lets the
 Pass `--control` to let a running program be diffed against, and replaced by, a new version of its source. Both endpoints take the new source as the query string or the request body:
 
 ```bash
-cargo run -- --control tests/programs/http_greeter/program.cambra
+sed 's/{PORT}/8080/g' tests/programs/http_greeter/program.cambra > /tmp/greeter.cambra
+cargo run -- --control /tmp/greeter.cambra
 
 # in another terminal, with the edited program in v2.cambra:
 curl --data-binary @v2.cambra localhost:8081/diff

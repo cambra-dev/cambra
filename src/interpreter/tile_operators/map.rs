@@ -11,8 +11,8 @@ use crate::interpreter::operator_graph::value;
 use crate::interpreter::{FieldPath, tuple_field};
 use crate::{
     interpreter::{
-        ColumnValue, Consumer, DataSourceDomainExtentImpl, Extent, Projection, SubscribeContext,
-        Value, shared_consumer,
+        ColumnValue, Consumer, DataSourceDomainExtentImpl, Extent, FunctionDef, Projection,
+        SubscribeContext, Value, shared_consumer,
     },
     pretty_graph::Inspection,
     pretty_tree::InspectNode,
@@ -289,28 +289,16 @@ impl TileOperator for MapResult {
                 self.function.tiling()
             );
         }
-        // A row of the result exists once the input has delivered it and the function operand
-        // has (`AlignedInputs`): the input is arm 0 and the function arm 1. In a lookup at its
-        // rows' own keys the operand's region names the rows whose key it holds; outside one the
-        // operand is read at every key, so a region of it names every row.
-        use crate::interpreter::notifications::{AlignedInputs, InputRows};
-        let aligned = AlignedInputs::new(looked_up_at_keys.unwrap_or(CurryLevel::OUTERMOST), 2);
+        // An operand looked up at the row's own key names that row. A change
+        // to an operand read whole can affect every row.
         let function_producer = self.function.clone().subscribe(
             self.function.tiling().universal_guard(),
             match looked_up_at_keys {
                 Some(at) => crate::interpreter::notifications::restating(
                     Box::new(move |region| keys_looked_up(region, at)),
-                    aligned.consumer(
-                        1,
-                        InputRows::Keys,
-                        forwarding_consumer_keeping_keys(&shared),
-                    ),
-                ),
-                None => aligned.consumer(
-                    1,
-                    InputRows::Whole,
                     forwarding_consumer_keeping_keys(&shared),
                 ),
+                None => forwarding_consumer(&shared),
             },
             cx,
         );
@@ -324,16 +312,10 @@ impl TileOperator for MapResult {
         let input_consumer = match keeps_keys {
             // The function computes each value anew from the input's value there, so a part of
             // that value names the rows holding it (`whole_values_at`).
-            true => crate::interpreter::notifications::whole_values_at(aligned.consumer(
-                0,
-                InputRows::Keys,
-                forwarding_consumer_keeping_keys(&shared),
-            )),
-            false => aligned.consumer(
-                0,
-                InputRows::Whole,
+            true => crate::interpreter::notifications::whole_values_at(
                 forwarding_consumer_keeping_keys(&shared),
             ),
+            false => forwarding_consumer(&shared),
         };
         let input_producer =
             self.input
@@ -430,6 +412,8 @@ impl MapResultProducer {
         let complete = input_tile.completion_at(innermost);
         let mut applied = gather_applied(f_groups, &groups);
         applied.map_level_predicates(&mut |depth, _| complete.descend(depth + 1));
+        // A plain assignment, not `Tile::replace_values_at`: the applied values state the
+        // input's completion, so a key they complete is one the input states already.
         *input_tile.values_at_mut(self.level) = applied;
         input_tile
     }
@@ -488,10 +472,12 @@ impl MapResultProducer {
         };
         let mut function_tile = self.function.get(function_guard);
         function_tile.compact();
+        if matches!(&function_tile, Tile::Scalar(values) if values.is_empty()) {
+            return empty_beneath_live_rows(&input_tile, self.level, self.tiling());
+        }
         // The keys the function has settled: the keys it states complete, absent ones included,
-        // and the held keys whose values are complete (`Tile::complete_keys`). A held value can
-        // be complete without its key being stated: a held scalar, or a value whose parts
-        // arrived in separate deliveries, none of which states the key.
+        // and the held keys whose values are complete by their own shape (`Tile::complete_keys`).
+        // The value can complete a key even when no statement names it.
         let answered = match &function_tile {
             Tile::DataFunction { .. } => function_tile.complete_key_set(),
             _ => CompleteKeys::nothing(),
@@ -724,6 +710,8 @@ impl MapResultProducer {
                 }
             }
             input_tile.unfollow_values_at(self.level);
+            // A plain assignment, not `Tile::replace_values_at`: the gathered values state no
+            // more than the input's completion.
             *input_tile.values_at_mut(self.level) = gathered;
             return input_tile;
         }
@@ -739,6 +727,40 @@ impl MapResultProducer {
             },
             _ => None,
         };
+        if let Some(FunctionDef::BinOp(crate::interpreter::BinOpKind::Compare(
+            op @ (crate::interpreter::CompareKind::Equals
+            | crate::interpreter::CompareKind::NotEquals),
+        ))) = kernel
+            && input_tile.values_at(level).holds_a_level()
+        {
+            input_tile
+                .values_at_mut(level)
+                .retain_declared_fields(f_domain_extent);
+            let answers = crate::interpreter::collection_equality::compare_rows(&input_tile, level);
+            let keep: Vec<bool> = answers.iter().map(Option::is_some).collect();
+            if let Some(above) = level.enclosing() {
+                let paths = input_tile.row_paths_at(level.index());
+                let complete = input_tile.completion_at(above);
+                let withheld: Vec<&[Value]> = paths
+                    .iter()
+                    .zip(&keep)
+                    .filter(|(path, keep)| !**keep && !complete.contains_path(path))
+                    .map(|(path, _)| path.as_slice())
+                    .collect();
+                input_tile.withhold(above, &keep, &withheld);
+            }
+            input_tile.unfollow_values_at(level);
+            let equals = *op == crate::interpreter::CompareKind::Equals;
+            *input_tile.values_at_mut(level) = Tile::Scalar(ColumnValue::Bools(
+                answers
+                    .into_iter()
+                    .flatten()
+                    .map(|answer| answer == equals)
+                    .collect(),
+            ));
+            input_tile.state_held_values_complete();
+            return input_tile;
+        }
         if let Some(keep) = kernel.and_then(|f| f.input_selection(input_tile.values_at(level))) {
             retain_readable_arguments(&mut input_tile, level, &keep);
         }
@@ -791,6 +813,8 @@ impl MapResultProducer {
                 "one kernel result per selected row"
             );
         }
+        // A plain assignment, not `Tile::replace_values_at`: the kernel's statements are cut
+        // to the rows the input states complete.
         *input_tile.values_at_mut(level) = result;
         input_tile
     }
@@ -1020,28 +1044,15 @@ impl TileOperator for MapResultToConst {
                 );
                 (constant, input)
             }
-            // Both sides' regions name the result's rows, the constant's widened to every row, and
-            // a row exists once both have delivered, so each side's delivery is passed on under
-            // the rows the other delivered ([`AlignedInputs`](crate::interpreter::notifications::AlignedInputs)).
             false => {
-                use crate::interpreter::notifications::{AlignedInputs, InputRows};
-                let aligned = AlignedInputs::new(CurryLevel::OUTERMOST, 2);
                 let constant = self.constant.clone().subscribe(
                     self.constant.tiling().universal_guard(),
-                    aligned.consumer(
-                        1,
-                        InputRows::Whole,
-                        forwarding_consumer_keeping_keys(&shared),
-                    ),
+                    forwarding_consumer(&shared),
                     cx,
                 );
                 let input = crate::interpreter::notifications::through_values(
                     self.level,
-                    aligned.consumer(
-                        0,
-                        InputRows::Keys,
-                        forwarding_consumer_keeping_keys(&shared),
-                    ),
+                    forwarding_consumer_keeping_keys(&shared),
                 );
                 (constant, input)
             }
@@ -1073,61 +1084,45 @@ struct MapResultToConstProducer {
     level: CurryLevel,
 }
 
-impl MapResultToConstProducer {
-    /// No rows, stating what `input` states except beneath the paths holding a live row.
-    ///
-    /// Each output value is the input's value at its path paired with the constant, so a
-    /// path the input calls complete is complete here once the constant is terminal. A path
-    /// holding no live row depends on nothing else: a filtered row never reaches the output
-    /// and a missing one never arrives. A path holding a live row gains that row once the
-    /// constant is terminal, so until then no level calls it complete
-    /// (`src/interpreter/design-operators.md`, "The completeness contract").
-    fn empty_beneath_live_rows(&self, input: &Tile) -> Tile {
-        let mut out = self.tiling().empty_tile();
-        for level in (0..self.level.index()).map(CurryLevel::new) {
-            let (
-                Tile::DataFunction {
-                    domain_predicate: stated,
-                    ..
-                },
-                Tile::DataFunction {
-                    domain_predicate: out_stated,
-                    ..
-                },
-            ) = (input.values_at(level), out.values_at_mut(level))
-            else {
-                unreachable!("MapResultToConst keeps its input's collection levels")
-            };
-            *out_stated = stated.clone();
-        }
-        self.open_live_rows(&Self::live_paths(input, self.level), &mut out);
-        out
+/// A missing scalar operand leaves every held row open. A key the input
+/// has ruled out remains absent regardless of the operand.
+fn empty_beneath_live_rows(input: &Tile, level: CurryLevel, tiling: &Tiling) -> Tile {
+    let mut out = tiling.empty_tile();
+    for at in (0..level.index()).map(CurryLevel::new) {
+        let (
+            Tile::DataFunction {
+                domain_predicate: stated,
+                ..
+            },
+            Tile::DataFunction {
+                domain_predicate: out_stated,
+                ..
+            },
+        ) = (input.values_at(at), out.values_at_mut(at))
+        else {
+            unreachable!("a map preserves the collection levels above its arguments")
+        };
+        *out_stated = stated.clone();
     }
+    open_live_rows(&live_paths(input, level), &mut out);
+    out
+}
 
-    /// The path of every row of `input`, which holds no deleted rows, at each level above
-    /// `level`, as one predicate per level.
-    fn live_paths(input: &Tile, level: CurryLevel) -> Vec<Predicate> {
-        debug_assert!(
-            !input.holds_deleted_rows(),
-            "the input is compacted before its rows are read: {input:?}"
-        );
-        (0..level.index())
-            .map(|depth| input.paths_predicate(CurryLevel::new(depth)))
-            .collect()
-    }
+/// The path of every row of `input`, which holds no deleted rows, at each level above
+/// `level`, as one predicate per level.
+fn live_paths(input: &Tile, level: CurryLevel) -> Vec<Predicate> {
+    debug_assert!(
+        !input.holds_deleted_rows(),
+        "the input is compacted before its rows are read: {input:?}"
+    );
+    (0..level.index())
+        .map(|depth| input.paths_predicate(CurryLevel::new(depth)))
+        .collect()
+}
 
-    /// Leave every path in `live` (one predicate per level above `self.level`) out of what
-    /// `out`'s levels call complete. The levels the output shares with the input are the ones
-    /// above `self.level`, since the constant replaces or pairs with what sits there; a
-    /// collection constant adds levels of its own beneath those, and nothing in the input
-    /// names them.
-    fn open_live_rows(&self, live: &[Predicate], out: &mut Tile) {
-        for (depth, held) in live.iter().enumerate() {
-            if *held != Predicate::False {
-                out.unstate_at(CurryLevel::new(depth), held);
-            }
-        }
-    }
+/// Each live path has a live ancestor at every level above it.
+fn open_live_rows(live: &[Predicate], out: &mut Tile) {
+    out.unstate_down(live);
 }
 
 impl TileProducer for MapResultToConstProducer {
@@ -1172,7 +1167,7 @@ impl TileProducer for MapResultToConstProducer {
 
     /// The input shares the output's levels down to `level`, and beneath them the output
     /// holds the constant too, so only a release naming a whole value there reaches the
-    /// input ([`through_shared_levels`]): the output is rebuilt from the input's rows on
+    /// input ([`through_shared_levels`](crate::interpreter::tiling::through_shared_levels)): the output is rebuilt from the input's rows on
     /// every pull, and a row the input gave back could not be rebuilt for what of it is still
     /// held here.
     fn release_impl(&self, obsolete_guard: TileGuard) {
@@ -1222,7 +1217,7 @@ impl MapResultToConstProducer {
         // The data-collection fan-out is lazy the same way (an emptied restrict is never
         // iterated); this brings the scalar form in line.
         if input_tile.is_data_function() && input_tile.is_empty() {
-            return self.empty_beneath_live_rows(&input_tile);
+            return empty_beneath_live_rows(&input_tile, self.level, self.tiling());
         }
 
         let streams = c_tiling.is_data_function();
@@ -1241,15 +1236,14 @@ impl MapResultToConstProducer {
         //
         // A **collection** constant fabricates nothing by streaming: it states which of its
         // keys are complete, so each row is handed what it holds so far, and a row is complete
-        // only once the constant is ([`Self::open_live_rows`]).
+        // only once the constant is ([`open_live_rows`]).
         if !constant_tile.is_terminal() && !streams {
             return match input_tile.is_data_function() {
-                true => self.empty_beneath_live_rows(&input_tile),
+                true => empty_beneath_live_rows(&input_tile, self.level, self.tiling()),
                 false => self.tiling().empty_tile(),
             };
         }
-        let growing =
-            (!constant_tile.is_terminal()).then(|| Self::live_paths(&input_tile, self.level));
+        let growing = (!constant_tile.is_terminal()).then(|| live_paths(&input_tile, self.level));
 
         let mode = self.mode;
         // A collection constant repeated down a column states each copy's completeness without
@@ -1266,14 +1260,19 @@ impl MapResultToConstProducer {
             const_tile
                 .qualify_under_rows(&std::cell::LazyCell::new(|| output.paths_predicate(level)));
         }
-        *output.values_at_mut(self.level) = match mode {
-            MapResultToConstMode::Replace => const_tile,
-            MapResultToConstMode::ZipLeft => Tile::tuple(vec![const_tile, values]),
-            MapResultToConstMode::ZipRight => Tile::tuple(vec![values, const_tile]),
-        };
+        // Opening a live row also reopens its descendants. Placing the new values
+        // afterward preserves the completion they supply.
         if let Some(live) = &growing {
-            self.open_live_rows(live, &mut output);
+            open_live_rows(live, &mut output);
         }
+        output.replace_values_at(
+            self.level,
+            match mode {
+                MapResultToConstMode::Replace => const_tile,
+                MapResultToConstMode::ZipLeft => Tile::tuple(vec![const_tile, values]),
+                MapResultToConstMode::ZipRight => Tile::tuple(vec![values, const_tile]),
+            },
+        );
         // Each row is rebuilt from the input and the constant on every pull, so what a
         // consumer has released beneath a row still open comes back unless it is left out.
         output.remove_guarded(self.obsolete_guard().clone());
@@ -1747,7 +1746,7 @@ impl TileProducer for MapResultWithSourceProducer {
                 input_tile.paths_predicate(level)
             }));
         }
-        *input_tile.values_at_mut(values_at) = values;
+        input_tile.replace_values_at(values_at, values);
         drop(source);
         // What the accumulated release frees grows with the keys the input settles, so a pull that
         // settles more applies the release again, as the next release would. A producer released
@@ -1895,6 +1894,64 @@ mod tests {
             level: CurryLevel::new(level),
         };
         map.read_in_pipeline(output.universal_guard())
+    }
+
+    #[test]
+    fn collection_equality_decides_only_ready_rows() {
+        let rows = Predicate::point(Value::UInt(0));
+        let groups = |values| {
+            Tile::grouped(
+                vec![0, 1, 2],
+                Tile::uints_from_rows([0, 0, 0]),
+                Box::new(Tile::from_ints(values)),
+                Predicate::True.qualified_by(&rows, 0),
+                BitSet::new(),
+            )
+        };
+        let pairs = Tile::tuple(vec![groups(vec![1, 2, 3]), groups(vec![1, 2, 4])]);
+        let input = Tile::data_function(
+            Tile::uints_from_rows([0, 1, 2]),
+            Box::new(pairs),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let uint = Extent::Base(BaseType::UInt);
+        let group = Tiling::data_function(uint.clone(), Tiling::cells(Extent::Base(BaseType::Int)));
+        let pair = Tiling::tuple(&[group.clone(), group]);
+        let boolean = Extent::Base(BaseType::Bool);
+        let function_tiling = Tiling::cells(Extent::Function {
+            domain: Box::new(pair.extent()),
+            codomain: Box::new(boolean.clone()),
+        });
+        let function = Tile::single(Value::ComputableFunction(FunctionDef::BinOp(
+            crate::interpreter::BinOpKind::Compare(crate::interpreter::CompareKind::Equals),
+        )));
+        let output = Tiling::data_function(uint.clone(), Tiling::cells(boolean));
+        let out = read_test_map(
+            input,
+            Tiling::data_function(uint, pair),
+            function,
+            function_tiling,
+            &output,
+            1,
+        );
+        let Tile::DataFunction {
+            domain,
+            codomain,
+            domain_predicate,
+            ..
+        } = out
+        else {
+            panic!("a stream of Boolean results");
+        };
+        assert_eq!(*domain, Tile::uints_from_rows([0, 2]));
+        assert_eq!(
+            *codomain,
+            Tile::Scalar(ColumnValue::Bools(vec![true, false]))
+        );
+        assert!(domain_predicate.contains(&Value::UInt(0)));
+        assert!(!domain_predicate.contains(&Value::UInt(1)));
+        assert!(domain_predicate.contains(&Value::UInt(2)));
     }
 
     #[test]
@@ -2342,9 +2399,8 @@ mod tests {
             let guard = map.tiling().universal_guard();
             let mut reader =
                 map.subscribe(guard.clone(), Box::new(log), &mut SubscribeContext::new());
-            notify_input(&f_push, &Projection::Everything);
-            for _ in 0..2 {
-                notify_input(&x_push, &Projection::Everything);
+            for input in [&f_push, &x_push, &x_push] {
+                notify_input(input, &Projection::Everything);
                 assert_eq!(
                     std::mem::take(&mut *seen.write().unwrap()),
                     [Projection::Everything]
@@ -3466,6 +3522,93 @@ mod tests {
         assert!(out.is_empty(), "no argument, no result: {out:?}");
     }
 
+    /// A complete collection constant beneath a held key the input leaves unstated completes
+    /// the key, and the answer states it.
+    #[test]
+    fn a_complete_collection_constant_states_the_keys_it_replaces_beneath() {
+        let uint = Extent::Base(BaseType::UInt);
+        let in_tiling =
+            Tiling::data_function(uint.clone(), Tiling::cells(Extent::Base(BaseType::Int)));
+        let c_tiling =
+            Tiling::data_function(uint.clone(), Tiling::cells(Extent::Base(BaseType::Int)));
+        let out_tiling = Tiling::data_function(uint, c_tiling.clone());
+        let input = Tile::data_function(
+            Tile::from_uints(vec![0, 1]),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2]))),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let constant = Tile::data_function(
+            Tile::from_uints(vec![5]),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![3]))),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let mut producer = MapResultToConstProducer {
+            base: ProducerBase::unowned(MapResultToConstProducer::alloc_id(), &out_tiling),
+            input: Box::new(TestTileProducer::new(input, in_tiling)),
+            constant: Box::new(TestTileProducer::new(constant, c_tiling)),
+            mode: MapResultToConstMode::Replace,
+            level: CurryLevel::new(1),
+        };
+        let out = producer.read_in_pipeline(producer.tiling().universal_guard());
+        let stated = out.completion_at(CurryLevel::OUTERMOST);
+        for key in [0, 1] {
+            assert!(
+                stated.contains_path(&[Value::UInt(key)]),
+                "key {key} holds the complete constant: {out:?}"
+            );
+        }
+    }
+
+    /// Each row receiving the Boolean-keyed constant is complete once both keys hold values.
+    #[rstest::rstest]
+    fn a_bool_constant_states_its_rows_once_its_keys_cover_the_domain(
+        #[values(false, true)] both_keys: bool,
+    ) {
+        let uint = Extent::Base(BaseType::UInt);
+        let boolean = Extent::Base(BaseType::Bool);
+        let in_tiling =
+            Tiling::data_function(uint.clone(), Tiling::cells(Extent::Base(BaseType::Int)));
+        let c_tiling = Tiling::data_function(boolean, Tiling::cells(Extent::Base(BaseType::Int)));
+        let out_tiling = Tiling::data_function(uint, c_tiling.clone());
+        let input = Tile::data_function(
+            Tile::from_uints(vec![0, 1]),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2]))),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let keys = if both_keys {
+            vec![true, false]
+        } else {
+            vec![true]
+        };
+        let values = Tile::from_ints(vec![1; keys.len()]);
+        let constant = Tile::data_function(
+            Tile::Scalar(ColumnValue::Bools(keys)),
+            Box::new(values),
+            Predicate::point(Value::Bool(true)),
+            BitSet::new(),
+        );
+        assert_eq!(constant.is_terminal(), both_keys, "{constant:?}");
+        let mut producer = MapResultToConstProducer {
+            base: ProducerBase::unowned(MapResultToConstProducer::alloc_id(), &out_tiling),
+            input: Box::new(TestTileProducer::new(input, in_tiling)),
+            constant: Box::new(TestTileProducer::new(constant, c_tiling)),
+            mode: MapResultToConstMode::Replace,
+            level: CurryLevel::new(1),
+        };
+        let out = producer.read_in_pipeline(producer.tiling().universal_guard());
+        let stated = out.completion_at(CurryLevel::OUTERMOST);
+        for key in [0, 1] {
+            assert_eq!(
+                stated.contains_path(&[Value::UInt(key)]),
+                both_keys,
+                "row {key}: {out:?}"
+            );
+        }
+    }
+
     /// While its constant is not terminal, `MapResultToConst` emits no rows and states what
     /// its input states except beneath the rows it holds live: it neither takes back a
     /// filtered key it called complete nor claims the live key it has not emitted.
@@ -4094,7 +4237,6 @@ mod projection_tests {
             NotifyingOp, RegionLog, notify_input,
         };
         let morsel = Projection::of(&keys_between(2, 4)).expect("keys");
-        // One consumer notifies once between pulls, so each operand gets a subscription.
         let notified = |through_input: bool| {
             let (table_tile, table_tiling) = table();
             let positions = Tiling::data_function(
@@ -4121,7 +4263,10 @@ mod projection_tests {
                 (&input_consumer, &function_consumer)
             };
             notify_input(first, &Projection::Everything);
-            assert!(regions.read().unwrap().is_empty());
+            assert_eq!(
+                std::mem::take(&mut *regions.write().unwrap()),
+                [Projection::Everything]
+            );
             notify_input(operand, &morsel);
             let seen = regions.write().unwrap_or_else(PoisonError::into_inner);
             seen.clone()
@@ -4167,7 +4312,10 @@ mod projection_tests {
             &mut SubscribeContext::new(),
         );
         notify_input(&function_consumer, &Projection::Everything);
-        assert!(regions.read().unwrap().is_empty());
+        assert_eq!(
+            std::mem::take(&mut *regions.write().unwrap()),
+            [Projection::Everything]
+        );
         notify_input(
             &input_consumer,
             &Projection::of(&keys_between(2, 4)).expect("keys"),
@@ -4201,7 +4349,10 @@ mod projection_tests {
             &mut SubscribeContext::new(),
         );
         notify_input(&function_consumer, &Projection::Everything);
-        assert!(regions.read().unwrap().is_empty());
+        assert_eq!(
+            std::mem::take(&mut *regions.write().unwrap()),
+            [Projection::Everything]
+        );
         notify_input(
             &input_consumer,
             &Projection::of(&keys_between(2, 4)).expect("keys"),

@@ -27,7 +27,7 @@
 //! # The frontend is a sibling directory, not a crate
 //!
 //! `web/` is the TypeScript frontend and its build; the bundle
-//! it produces is embedded by [`serve`]. It is a JS project rather than a
+//! it produces is embedded by [`mod@serve`]. It is a JS project rather than a
 //! workspace member because the Rust half of the inspector is this module.
 
 pub mod live;
@@ -44,7 +44,7 @@ use crate::inspector_model::InspectedProgram;
 /// Build the `/api/snapshot` payload for a compiled program and serialize it to
 /// a JSON string.
 ///
-/// This is the build-then-serialize entry [`serve`] calls per
+/// This is the build-then-serialize entry [`serve()`] calls per
 /// request. `name` becomes the payload's `source.name` (the program's display
 /// name). Serialization is infallible for this payload (it is plain data — no
 /// maps with non-string keys, no custom errors), so a failure is a bug; we
@@ -77,7 +77,6 @@ mod tests {
     use crate::ccl::context::{GlobalContext, compile_program};
     use crate::ccl::load::LoadedProgram;
 
-    use crate::interpreter::Consumer;
     use indoc::indoc;
     use serde_json::Value;
 
@@ -91,9 +90,8 @@ mod tests {
     /// Compile `code` and parse its `/api/snapshot` JSON back to a `Value`.
     fn snapshot_value(code: &str, name: &str) -> Value {
         let mut ctx = GlobalContext::default();
-        let consumer: Box<dyn Consumer> = Box::new(|| {});
-        let compiled = compile_program(&mut ctx, &LoadedProgram::test(code), consumer)
-            .expect("program compiles");
+        let compiled =
+            compile_program(&mut ctx, &LoadedProgram::test(code)).expect("program compiles");
         serde_json::from_str(&snapshot_json(&compiled, name)).expect("payload is valid JSON")
     }
 
@@ -250,9 +248,8 @@ mod tests {
             a
         "#};
         let mut ctx = GlobalContext::default();
-        let consumer: Box<dyn Consumer> = Box::new(|| {});
-        let compiled = compile_program(&mut ctx, &LoadedProgram::test(code), consumer)
-            .expect("program compiles");
+        let compiled =
+            compile_program(&mut ctx, &LoadedProgram::test(code)).expect("program compiles");
 
         let json = snapshot_json(&compiled, "poly.chl");
         let v: Value = serde_json::from_str(&json).expect("payload is valid JSON");
@@ -292,9 +289,8 @@ mod tests {
             a + b
         "#};
         let mut ctx = GlobalContext::default();
-        let consumer: Box<dyn Consumer> = Box::new(|| {});
-        let compiled = compile_program(&mut ctx, &LoadedProgram::test(code), consumer)
-            .expect("program compiles");
+        let compiled =
+            compile_program(&mut ctx, &LoadedProgram::test(code)).expect("program compiles");
 
         let json = snapshot_json(&compiled, "udf.chl");
         let v: Value = serde_json::from_str(&json).expect("payload is valid JSON");
@@ -351,9 +347,8 @@ mod tests {
             a ^+ b
         "#};
         let mut ctx = GlobalContext::default();
-        let consumer: Box<dyn Consumer> = Box::new(|| {});
-        let compiled = compile_program(&mut ctx, &LoadedProgram::test(code), consumer)
-            .expect("program compiles");
+        let compiled =
+            compile_program(&mut ctx, &LoadedProgram::test(code)).expect("program compiles");
 
         let json = snapshot_json(&compiled, "udf.chl");
         let v: Value = serde_json::from_str(&json).expect("payload is valid JSON");

@@ -370,9 +370,10 @@ names its head binds in the same way. An unreadable sub-expression fails its enc
 with `ParseHole`, and the statement stands in whole. This prevents a partially read value from
 contributing constraints ([parser recovery](../../../chl-parser/design-chl-parser.md#threading-partial-asts-through-to-lowering)).
 A failed last statement leaves the placeholder as the block's value, which emission types as a
-fresh variable. The scope check admits names retained by failed definitions, as it admits
-opaque binders: neither has a usable definition to discharge (`ScopeExit::Keep`). Each contained
-error carries its own placeholder mark, retained through copying and diagnostic merging. When every
+fresh variable. Emission discharges a failed ANF binding to a recovery placeholder when
+a dependent type leaves its scope. The scope check also admits names retained in the recovered
+tree by failed definitions. Each contained error carries its own placeholder mark, retained through
+copying and diagnostic merging. When every
 lowering error is marked, the passes reach the earlier of the requested output and inference past
 parse, loading and lowering errors, and inference's errors are added to theirs. An undetermined type
 is not reported, as in a run that starts over.
@@ -955,18 +956,21 @@ as the variable's position as well as the suspension's, and an occurrence is rec
 
 A bare variable and an open variant demand are not answers. The first answer that resolves fully
 wins; with none, the first answer with an unresolved position inside it does, which is what an upper
-bound to a partly known shape gives. Where the variable's trait obligations watch it, an answer that
-is not a base they accept, a product or a function among them, is not used
-(`accepted_position_type`): the site's fallback applies, and the conflict between the variable's
-reads and its context is reported where the two meet. An unobservable constructor argument
-constrained only by an open variant demand first looks for a closed type at its position. With none,
-the arms in the demand give a closed candidate, which the pin checks against its bounds. A variable
-met again while its own answer is being computed contributes nothing, which ends the recursion at a
-cycle. Each variable's answer is computed once per question, and a variable met again, through
-another holder or at another position of the same one, reuses it, unless the answer was computed
-while a cycle through a variable still being asked about was cut short: that answer is computed
-again on each path that meets it. Each upper bound is resolved as its own position, for the reason
-[The collapse happens at the position](#the-collapse-happens-at-the-position) gives.
+bound to a partly known shape gives. Where trait obligations watch the variable, the answer is used
+only if each of them accepts it (`accepted_position_type`). An obligation accepts a base among its
+candidates' types at that position, a product or a variant its comparison rule can still take, and a
+collection its structural rule can still take. A comparison also requires the components or the
+entries to compare by value (`TraitObligation::accepts_pin`). Where an obligation refuses the
+answer, the site's fallback applies, and the conflict between the variable's reads and its context
+is reported where the two meet. An unobservable constructor argument constrained only by an open
+variant demand first looks for a closed type at its position. With none, the arms in the demand give
+a closed candidate, which the pin checks against its bounds. A variable met again while its own
+answer is being computed contributes nothing, which ends the recursion at a cycle. Each variable's
+answer is computed once per question, and a variable met again, through another holder or at another
+position of the same one, reuses it, unless the answer was computed while a cycle through a variable
+still being asked about was cut short: that answer is computed again on each path that meets it.
+Each upper bound is resolved as its own position, for the reason [The collapse happens at the
+position](#the-collapse-happens-at-the-position) gives.
 
 The second kind covers every join. A conditional's branches, a list literal's elements and a
 polymorphic call's arguments each record their types as lower bounds on one variable. The recursion
@@ -984,13 +988,16 @@ The solver records a lower bound only on the variable that receives it, so `𝛼
 occurring in `𝑉`'s bound. Lower bounds are pushed from several places in the solver and in
 freshening, so the occurrence is indexed where it is read. `OccurrenceIndex` takes each walk's tree
 as roots, its node types and binder slots, and the first question after that sweeps the bounds
-reachable from them. Each variable occurring in a lower bound is indexed under the variable holding
-that bound and the position, with the bound's substitution applied. A variable is swept once, so a
-lower bound recorded on it afterwards is not indexed. The bounds this misses are the ones
-`specialize_use` adds when it pins a clone to its use: the use's variables were swept with the
-program's tree, and a clone variable occurring in a bound they receive then is not found through
-that occurrence. Such a variable's answer comes from its other occurrences and its upper bounds, or,
-with none, from the site's fallback, and the pin is still checked by `constrain_subtype`.
+reachable from them. An edge `𝛼 <: 𝑉` carries the watches of `𝑉` down to `𝛼` (`link_watches`). The
+sweep also visits the operands of the trait obligations watching each variable it reaches, so it
+finds a `𝑉` that is such an operand when no type of the tree holds `𝑉`. Each variable occurring in a
+lower bound is indexed under the variable holding that bound and the position, with the bound's
+substitution applied. A variable is swept once, so a lower bound recorded on it afterwards is not
+indexed. The bounds this misses are the ones `specialize_use` adds when it pins a clone to its use:
+the use's variables were swept with the program's tree, and a clone variable occurring in a bound
+they receive then is not found through that occurrence. Such a variable's answer comes from its
+other occurrences and its upper bounds, or, with none, from the site's fallback, and the pin is
+still checked by `constrain_subtype`.
 
 ##### When the pins run
 
@@ -1194,10 +1201,11 @@ Freshening reaches node types, binder slots, refinement-predicate slots, and sub
 on copied bound edges. It must not leave the clone's quantified interior variables attached to the
 original definition's inference state.
 
-The re-entrant clone walk suspends entries at and above the definition's frame. A binder introduced
-between definition and use cannot capture the clone's references. The frame itself is suspended
-because CCL lets are non-recursive; a same-named outer binding remains visible to the definition.
-Nested generalized bindings push their own frames during the clone's walk.
+A clone placed at the definition is walked in the definition's scope. The walk suspends the
+non-recursive binding's frame and every entry inside it. Nested generalized bindings push their
+own frames during the clone's walk. A clone placed
+[under a binder](#a-specialization-stands-where-its-types-are-in-scope) is walked in the scope that
+binder introduces.
 
 `Name::mono` carries the source binding and a fresh uid. When the enclosing body finishes,
 `coalesce_generalized_let` rebuilds it as a chain of referenced specializations. Each layer
@@ -1227,15 +1235,16 @@ definition does. `specialize_use` places it under the innermost binder between t
 the use that the resolved instance or an argument reaching it reads (`argument_reads`). The pin
 gives the clone each argument's type, so an argument whose candidates meet its parameter's kind at
 none, which leaves the resolved instance reading less, still places the clone where its membership
-is decided. Its variables stand where the definition's did, with every binder from the definition to
-that one entered (`FreshenCache::entered_binders`), and the walk of the clone sees those binders as
-in scope, so a use inside the clone that reads one of them is placed there too. A variable the clone
+is decided. Its variables stand where the definition's did, extended through the placement binder
+(`FreshenCache::entered_binders`). The clone walk retains the scope entries through that binder,
+including the specialization frames for functions called from held predicates. A variable the clone
 mints for one of the definition's own type parameters has no original to inherit a scope from. It
 stands in the scope emission recorded for the definition (`InferCtx::definition_scopes`), with
 the same binders entered (`FreshenCache::param_telescope`). The clone is recorded on
-`CoalesceCtx::placed` with its binder. The walk leaving the binder's body splices the clones placed
-under it around that body (`splice_placed`), outermost first in the order they were made, so a clone
-that a later one calls encloses it. Uses under the same binder share a placed clone by the rules a
+`CoalesceCtx::placed` with its binder. The walk leaving the binder's body splices the placed clones
+around that body (`splice_placed`). A generalized binding's own specializations enclose the placed
+clones that use them. Placed clones enclose one another in creation order, with the clone a later
+one calls enclosing it. Uses under the same binder share a placed clone by the rules a
 definition-site clone is shared by. A binder whose scope is not one body, a `match` pattern's or a
 `letrec`'s, takes no placed clone: placing one there panics. A use whose instance reads no such
 binder is specialized at the definition.
@@ -1525,10 +1534,14 @@ A copy of a use takes the clone of the use it copies, whether or not the key det
 clone. A refinement predicate holds the term it refines by, so a call in a group-by key or a
 filter occurs once in the tree and once more in each type the predicate rides. Every occurrence
 carries the same instantiation variables, so one join surrounds them all, and the pins of the
-clone minted for the first occurrence already answer it. `specialize_use` records each clone's
-instantiation (`Specialization::instantiation`) and gives a use whose instantiation equals a
-recorded one that clone. Specializing each occurrence separately would pin every clone into the
-same variables, and each later key and compaction would walk all the earlier clones.
+clone minted for the first occurrence already answer it. A substitution that copies a predicate
+types the copy's nodes by suspensions of those variables
+([A substitution reaching a variable suspends on it](#a-substitution-reaching-a-variable-suspends-on-it)).
+So an occurrence's instantiation is read with each variable replaced by the variable it is a
+suspension of (`use_instantiation`). `specialize_use` records each clone's instantiation read that
+way (`Specialization::instantiation`) and gives a use whose instantiation equals a recorded one
+that clone. Specializing each occurrence separately would pin every clone into the same variables,
+and each later key and compaction would walk all the earlier clones.
 
 Equal instantiations identify copies only because inference instantiates each use with fresh
 variables. Two uses in the tree itself are distinct uses, so `specialize_use` asserts in debug
@@ -2171,14 +2184,14 @@ at the run's first query, and runs each script between a `push` and a `pop`, so 
 another's declarations. A query has a fixed Z3 resource limit (`:rlimit`) and answers `unknown` past
 it. Running the compiler needs no external solver.
 
-The expression encoder accepts integer and boolean literals, scalar variables and projected
-fields, unary negation and boolean negation, addition and subtraction, multiplication with a
-literal factor, comparisons, boolean connectives, and `(𝑎, 𝑏) ▷ int_eq_uint`, which encodes as
-`𝑎 = 𝑏`. Supported sorts include `Int`, `UInt`, `UIntRange`, and `Bool`; every one of the three
-integer types encodes as SMT `Int`. The unsigned sorts assert `0 ≤ x ≤ 2⁶⁴ − 1` for `UInt` and
-`0 ≤ x < n` for `UIntRange(n)`. A named string sort does not provide string-literal or
-concatenation encoding. Other function applications, nonlinear
-multiplication, floor division, and exponentiation are outside this fragment.
+The expression encoder accepts integer, Boolean and string literals, scalar variables and
+projected fields, unary negation and Boolean negation, addition and subtraction, multiplication
+with a literal factor, comparisons, Boolean connectives, and `(𝑎, 𝑏) ▷ int_eq_uint`, which encodes
+as `𝑎 = 𝑏`. The three integer types encode as SMT `Int`. The unsigned sorts assert
+`0 ≤ x ≤ 2⁶⁴ − 1` for `UInt` and `0 ≤ x < n` for `UIntRange(n)`. String predicates support
+equality and disequality. Each string literal encodes as two hexadecimal digits per UTF-8 byte, so
+equal encodings denote equal string values. Function applications outside the encoded fragment,
+nonlinear multiplication, floor division and exponentiation remain unsupported.
 
 A refined `UInt`, or a refined range `0..𝑚` with `𝑚 > 𝑛`, against a `0..𝑛` base asks
 `smt_sub_at` instead, which declares the subject at the producer's base and adds its membership in
@@ -2204,7 +2217,9 @@ as a plain mismatch, without the solver's reason.
 
 ##### A product is reached through its fields
 
-SMT scalar constants are keyed by `Path`: a root name and a sequence of projections.
+SMT scalar constants are keyed by `Path`: a root and a sequence of projections. A root is a name
+or a checked lookup
+([A checked lookup is an uninterpreted value](#a-checked-lookup-is-an-uninterpreted-value)).
 A product has no scalar sort, so declaring a tuple or record root creates no constant.
 Reading `x.b` declares the scalar leaf at that path; another read of `x.b` reuses it.
 
@@ -2257,10 +2272,27 @@ call is inlined. A constructor term reads the same way: `N::c(𝑎) ▷ ctor_pay
 
 A comparison whose operands encode at two SMT sorts, a `String` and an `Int`, has no encoding.
 
+##### A checked lookup is an uninterpreted value
+
+A type may state a checked lookup `(𝑐, 𝑘) ▷ lookup?` when it may state `𝑐` and `𝑘`
+(`smt::type_may_state`). When neither operand reads a refinement's element, it roots paths (`Root::Lookup`): an uninterpreted
+function of the collection and the key. Structurally equal lookups in one query are one root. The
+root's type is the lookup's own, so the query assumes the lookup's membership refinement
+`(𝑘 : 𝐷) == not __elem.is_none()` of it, and the arm facts of a `match` over the lookup read that
+refinement. A lookup that reads an element denotes a different value under each subject, and roots
+no path.
+
+A transaction inlines a binding whose type names another value (`mut_elim::keeps`), so the
+scrutinee of `match o` becomes the lookup that `o` bound. The post-transaction check proves that
+match's coverage through this root.
+
 ##### An unsolved variable is an uninterpreted sort
 
-A path whose type is an unsolved inference variable `?𝑛` encodes at an uninterpreted sort, one
-per variable (`Sort::Uninterpreted`), which the query declares with `declare-sort`. A value of
+A path whose type is an unsolved inference variable `?𝑛` encodes at one uninterpreted sort that
+every unsolved variable shares (`Sort::Uninterpreted`), which the query declares with
+`declare-sort`. Values of two unsolved types meet where the program compares them at a common
+supertype. `r != s` over two `Ref(Int)` parameters compares their allocation sites, whose types are
+two variables until the function generalizes, so the guard is a fact about one sort. A value of
 that sort has equality and no other operation. A term that orders it, computes with it or uses it as
 a proposition has no encoding, and so does a comparison of it with a value of another sort.
 `x == x` holds at `?𝑛`. `_.value() == 3` about an `Option(?𝑛)` has no encoding, since `3` is an
@@ -2727,7 +2759,8 @@ for two binders. Every binding site inference sees binds a name that no other si
 - A term placed at more than one position is copied with fresh names for the binders it introduces
   (`scope::freshen_bound_names`). Lowering's `MintedTerm::copy`, a comprehension's filter nest,
   inlining's copy of a function at each use, and a substitution's discharge at each occurrence it
-  replaces copy this way.
+  replaces copy this way. A discharge that keeps ids (`Ids::Kept`) keeps the names too: its source
+  and copy never both stay in one tree, so the copy is the term's one position.
 - A run copies its module's statement chain. The copy renames the binders each definition
   introduces (`scope::freshen_definitions`), and the run's uniquify scope renames the chain's own
   binders.
@@ -2964,9 +2997,11 @@ are specified under [Native bound edges and closure](#native-bound-edges-and-clo
 A substitution `σ` applied to an inference variable `𝛼` denotes `𝛼[σ]`: whatever `𝛼` resolves to,
 with `σ` applied. `Subst::apply_type` cannot compute that while `𝛼` is unresolved, so it returns a
 variable standing for it. The variable `𝛽` carries `𝛼` under `σ` as both its lower and its upper
-bound (`Bound::suspended_on`), so compaction applies `σ` to `𝛼`'s content as it walks to it, the
-way it applies an edge's substitution. `𝛽`'s telescope is `𝛼`'s with `σ`'s domain removed and the
-names `σ`'s range reads added, and it shares `𝛼`'s kind.
+bound (`Bound::suspended_on`). Compaction applies `σ` to `𝛼`'s content when it follows that edge.
+Both polarities share the initial bound list. Freshening preserves that sharing, and a
+write to either polarity acquires its own list. A substitution's copies share their binder map
+until a copy changes an entry. `𝛽`'s telescope is `𝛼`'s with `σ`'s domain removed and the names
+`σ`'s range reads added. It shares `𝛼`'s kind.
 
 `𝛽` is recorded on `𝛼`, so a later application of the same `σ` finds it, only when a write mints it:
 recording a constraint. A read, a compaction or a materialization (`Solver::read`), keeps the
@@ -2976,12 +3011,10 @@ suspensions it mints for the rest of the outermost read, so a walk that meets `�
 A constraint entered during a read opens a write scope (`Solver::write`), suspending the read's
 private map. It records its own suspensions on their variables.
 
-A substitution whose binder half names no binder in `𝛼`'s telescope, and which has no witness half,
-leaves `𝛼` unchanged. `𝛼` resolves to types naming its telescope's binders and nothing else
-([The invariant](#the-invariant)), so the binder half acts on none of them. A telescope does not
-list witnesses, so a witness half always suspends. The bound keeps `σ` whole: other bounds have
-their witness half applied when they are stored (`Bound::with_subst`), and here that application is
-`𝛼[σ]` again.
+The suspension first restricts the binder half of `σ` to `𝛼`'s telescope. Substitutions that
+differ only outside that scope share the same suspension. A substitution with no entry that
+acts on `𝛼` leaves it unchanged ([The invariant](#the-invariant)). The suspension keeps the
+witness half on its bounds. Applying it when storing the bounds would suspend on `𝛼` again.
 
 A substitution crossing into a refinement's predicate passes under the refinement's element binder,
 where every element reference it acts on or puts in place is one refinement further out
@@ -3494,9 +3527,9 @@ the bound's holder does not count, and polarity is relative to the polarity the 
 at. A set's element type joined over the comprehension's key stands in the set's data domain, and
 its refinements are dropped as at any positive position.
 
-- On a sum's candidate, the candidate widens to `SubtypesOf` what remains and the candidates' kinds
+- On a sum's candidate, the candidate widens to `LosslessSubtypesOf` what remains and the candidates' kinds
   join. A row `box([v for v in xs if v > r])` fed from a loop over `r` contributes
-  `Σ (σ : SubtypesOf(0..3)). σ ⤇ Int`.
+  `Σ (σ : LosslessSubtypesOf(0..3)). σ ⤇ Int`.
 - In a data function's domain, or a function's whose kind is not known to be compute
   (`FunKind::has_data_domain`), there is no join: each value has its own keys. Compaction records
   a `JoinViolation` and coalescing reports `NoJoinOverBinder`.
@@ -3826,12 +3859,48 @@ A type kind classifies types, rather than function provenance or witness identit
 | --- | --- | --- |
 | `Enumerated` | A finite list of candidate types | `box` and joins of boxed collections |
 | `UIntRanges` | Unrefined `UIntRange` types | `List` domains |
-| `SubtypesOf(𝑇)` | Types below `𝑇` | `Map` and `Set` key domains |
+| `SubtypesOf(𝑇)` | Types below `𝑇` | Ordinary subtype bounds |
+| `LosslessSubtypesOf(𝑇)` | Types below `𝑇` by a lossless edge | `Map` and `Set` key domains |
+| `LosslessSupertypesOf(𝑇)` | Types above `𝑇` by a lossless edge | A lossless edge's upper variable |
 | `Type` | All types | `Collection` domains |
+| Kind union | Types admitted by any operand | Combined offers |
+| Kind intersection | Types admitted by every operand | Combined demands |
 
-Containment is defined in [Type kind containment](#type-kind-containment). Compaction combines
-kinds using the lattice described in [Kind merges](#kind-merges). These are separate operations:
-containment may record constraints, whereas compact merging combines existing contributions.
+Written and compacted kinds use the same tree. Each leaf contains types of the corresponding
+representation. A parameter kind can classify type families. The family kind has separate index
+types and a bound on the values the family supplies.
+
+[Type kind containment](#type-kind-containment) decides implications between classifiers.
+[Kind merges](#kind-merges) describes how compaction combines the contributions.
+
+#### Lossless edges
+
+A subtype edge is lossless when none of its steps forgets part of a value, so two values distinct
+below the edge stay distinct above it. Two steps forget: the record rule where the lower record has
+a field the upper one lacks, and the open-tuple rules where the lower tuple has a position the
+upper one does not list. Every other step keeps values distinct, including a variant with fewer
+arms, a dropped refinement, `0..𝑚 <: 0..𝑛` and `0..𝑛 <: UInt`. A collection identifies its keys by
+equality, and only a forgetting step changes which keys are equal. A `Map(𝐾, 𝑉)` or `Set(𝐾)` key
+domain is therefore a member of `LosslessSubtypesOf(𝐾)`.
+
+`constrain_go` walks a lossless edge with `ConstrainCache::lossless` set. The record and open-tuple
+arms refuse a forgetting step with `ConstrainError::Forgets`, and the membership that walked the
+edge reports it as the kind refusing the type. A kind premise inside the edge is a judgment of its
+own and resets the flag. A lossless edge reaching a variable records a kind on it and relates
+ordinarily from there (`lossless_at_variable`): a lower variable takes `LosslessSubtypesOf` of the
+upper side, and an upper variable takes `LosslessSupertypesOf` of the lower side. Materialization
+decides each kind against the variable's resolution.
+
+An unannotated key type resolves to the join of the domains that reach it. Contributions
+`` {`red} `` and `` {`green} `` resolve it to `` {`red | `green} ``, which both reach losslessly.
+Contributions `{x: Int}` and `{x: Int, y: Int}` resolve it to `{x: Int}`, which the second reaches
+only by forgetting `y`, so the second contribution is refused
+(`map_key_witness_rejects_width_subtyping`).
+
+The Lean model states the relation as `LosslessSubtyping` in `formal/CclFormal/TypeKind.lean`: a
+`Subtyping` edge that `forgetsNothing` accepts. `forgetsNothing` pairs the two sides as `Subtyping`
+does. It is reflexive and transitive, so containment of two `LosslessSubtypesOf` kinds is the
+lossless edge between their bounds (`losslessKind_containment`).
 
 #### Membership is decided at materialization
 
@@ -3854,14 +3923,18 @@ judged whole: equality compares its coalesced predicate, and subtyping reads its
 resolution kept for no tree, such as a display or a specialization key, decides none. A position
 that materializes as a variable has no membership to decide, and the kind stays on the variable.
 
-A kind whose bound is still open records its membership before any check reads it. The membership
-`𝑑 ∈ SubtypesOf(𝐵)` is the edge `𝑑 <: 𝐵`, and where `𝐵` is an annotation hole (`g: Map(_, _) =
-box(…)`) that edge is the only bound determining it. At the end of the write pass
+A kind whose bound names an unresolved variable records its membership before any check reads
+it. The membership `𝑑 ∈ SubtypesOf(𝐵)` is the edge `𝑑 <: 𝐵`, and where `𝐵` is an annotation hole
+(`g: Map(_, _) = box(…)`) that edge is the only bound determining it. At the end of the write pass
 ([Coalescing in two passes](#coalescing-in-two-passes)), `settle_open_memberships` in
 `infer/solve.rs` materializes each variable carrying a kind whose bound does not resolve to a closed
 type. It records `𝑑 <: 𝐵` for each membership the materialization collects whose bound is still
 open. A recording can open another, so the sweep repeats until one records nothing. A check at
 materialization reads the kind's bound resolved, and records nothing on the graph.
+
+A membership in `LosslessSubtypesOf(𝐵)` draws a lossless edge to `𝐵`
+([Lossless edges](#lossless-edges)). Each contributing domain draws the edge even where earlier
+contributions already give `𝐵` a candidate type.
 
 An edge that reads the candidate's variable through a substitution records the kind on the
 suspension standing for it there
@@ -3915,6 +3988,12 @@ equate the type with every candidate.
 An edge's substitution acts before the arms compare: a reference it discharges is the domain the
 discharge put there, and a projection under it is the projection of the substituted term. Two
 projections through different binders that each discharge to one term are then one projection.
+
+A compound classifier query reads a singleton witness head after the edge's substitution when
+both contexts agree on its declaration and the prefix that declaration reads. The lookup follows
+earlier singleton witnesses and keeps the filters on the read. For example, under `σ : [0..5]`,
+the candidate in `[σ] ∧ SubtypesOf(0..8)` is a dense range. A filtered read of that candidate
+retains its filter in candidate equality and range membership.
 
 A reference must remain under a binder that classifies it. A sum binds its witnesses within its
 own type and nowhere else, so a node's type names only witnesses its own sums bind
@@ -4099,30 +4178,64 @@ its wire representation.
 
 The kind operations have separate coverage:
 `differential_admits_vs_lean_model` compares `admits_resolved`, and
-`differential_type_kind_merge_vs_lean_model` compares `CompactTypeKind::merge_kinds`.
+`differential_type_kind_merge_vs_lean_model` compares `CompactTypeKind::merge_kinds`, including
+merges with an operand naming an unresolved variable, compared after the variable resolves.
+`differential_finite_kind_queries_vs_lean_model` checks containment and comparison types for
+classifiers with finite covers.
+`differential_dense_range_kind_queries_vs_lean_model` checks containment for a source guarded
+by `UIntRanges`. `differential_bound_kind_containment_vs_lean_model` checks each containment the
+solver accepts for a source of `SubtypesOf`, `LosslessSubtypesOf` and `LosslessSupertypesOf` bounds, at
+concrete probes. `differential_scoped_witness_equality_vs_lean_model` checks lexical witness
+comparison on products and sums over concrete classifiers.
 `formal/CclFormal/TypeKindIsALattice.lean` proves laws for the model's kind order.
 These do not establish the Rust sum rule's binder correspondence or domain/codomain premises.
 
 ##### Type kind containment
 
-`𝐾₀ <: 𝐾₁` means that every type classified by `𝐾₀` is classified by `𝐾₁`.
-`constrain_type_kinds` implements this matrix:
+`𝐾₀ <: 𝐾₁` holds when every type classified by `𝐾₀` is classified by `𝐾₁`.
+An enumeration compares candidate types with corresponding bound witnesses. `UIntRanges`
+admits each dense range type, including the empty range. The empty enumeration admits zero types.
+Candidate comparison pairs each binder where it is introduced. Its classifier is compared
+under the earlier binders. References outside the compared binders retain their identity.
+A filtered read of a witness applies the refinement to its finite candidates or uses a refined
+bound for an open-ended classifier.
 
-| sub \ sup | `Enumerated(sups)` | `UIntRanges` | `SubtypesOf(𝑏)` | `Type` |
-| --- | --- | --- | --- | --- |
-| `Enumerated(subs)` | Every candidate equals a member of `sups` | Check each candidate | Draw `𝑑 <: 𝑏` per candidate | Accept |
-| `UIntRanges` | Reject | Accept | Reject | Accept |
-| `SubtypesOf(𝑎)` | Reject | Reject | Draw `𝑎 <: 𝑏` | Accept |
-| `Type` | Reject | Reject | Reject | Accept |
+The solver checks for a type that satisfies the source and fails the target. It visits one
+conjunction of admissions and exclusions at a time. A finite enumeration bounds the candidates
+to test. A dense range requirement lets the solver intersect and subtract sets of possible
+lengths. Subtype bounds contribute structural requirements on the same candidate. A record below
+`{x: Int}` and `{y: Int}` must supply both fields.
 
-Enumerated membership uses type equality. In particular, a refined domain is a different
-candidate from its unrefined base. `UIntRanges` tests the whole candidate and refuses
-a refinement over a range, because that domain may have holes.
+A containment premise that directly implies a subtype edge records that edge during inference.
+A union membership whose other arms are refuted solves the remaining arm.
+A closed query can be undecided where the solver has no rule for the remaining premises.
+`constrain_type_kinds` refuses an undecided query as a mismatch. A query in `Membership::Check`
+mode is the exception when its source or target is a union, an intersection or `LosslessSupertypesOf`
+and names an unresolved variable: the check abstains and accepts it, as an unresolved membership
+does in that mode.
 
-`SubtypesOf` membership of a resolved candidate is a subtype edge, so an unresolved
-`Map(_, 𝑉)` key parameter receives its domains as lower bounds. An unresolved candidate is
-decided where it materializes
-([Membership is decided at materialization](#membership-is-decided-at-materialization)).
+A lossless edge keeps a type's shape: the comparison types of its scalars, the field names of each
+record and the width of each tuple. `LosslessSubtypesOf(𝑇)` and `LosslessSupertypesOf(𝑇)` fix the
+shape of each admitted type to the shape of `𝑇`, and a conjunction fixing two shapes is empty.
+Lossless edges compose, so an admission `LosslessSubtypesOf(𝑅)` refutes an exclusion
+`LosslessSubtypesOf(𝑇)` when `𝑅` is lossless below `𝑇`, and dually for `LosslessSupertypesOf`.
+
+##### Comparison types
+
+A type's comparison type is the type its values are compared at as keys. It drops refinement
+predicates at every depth, reads a range `0..𝑛` as `UInt`, and keeps record field names, tuple
+widths and variant arms, with fields and arms in sorted order (`Query::comparison_type` in
+`infer/solver/type_kinds.rs`, `comparisonType` in `formal/CclFormal/TypeKind.lean`).
+
+A classifier's comparison type is one every member's values embed in, each value staying
+distinct (`kind_comparison_type` in `infer/solver/constrain.rs`). It is derived from the
+conjunctions of the classifier. An enumeration contributes every candidate the other requirements
+in its conjunction could admit, and the candidates must share one comparison type. Every member of
+`LosslessSubtypesOf(𝑇)` embeds in the comparison type of `𝑇`. Generalized domains carry the
+classifier of their original domains, which can establish their comparison type even when their
+declaration has no principal subtype bound. Extent conversion bounds a sum's domain by its
+classifier's comparison type when one exists. A classifier that reads an earlier witness uses the
+comparison type derived in that witness's scope.
 
 ### The domain join needs `box`
 
@@ -4308,23 +4421,17 @@ Treating either as a candidate set would introduce alternatives that no value su
 
 #### Kind merges
 
-`CompactTypeKind::merge` supports mixed kinds as well as equal constructors. Its
-polarity is the enclosing function's: the set of permitted witnesses widens with the
-collection type. `Type` absorbs joins and is the identity for meets.
+`CompactTypeKind::merge` joins kinds by union and meets them by intersection.
+The polarity is the enclosing function's. A kind is a classifier of witness
+types, and the set of permitted witnesses widens with the collection type.
+`Type` absorbs joins and is the identity for meets. The empty enumeration has
+the dual behavior.
 
-| Pair | Join | Meet |
-| --- | --- | --- |
-| Two enumerations | Union | Intersection |
-| Enumeration and `UIntRanges` | `UIntRanges` if every candidate denotes a range; otherwise `Type` | Keep range candidates |
-| Two `SubtypesOf` kinds | Merge parameters positively | Merge parameters negatively |
-| Enumeration and `SubtypesOf(𝑇)` | `SubtypesOf` the join of `𝑇` and the candidates | Keep candidates known below `𝑇` |
-| `UIntRanges` and `SubtypesOf(𝑇)` | `Type` | The singleton `𝑇` if it denotes a range; otherwise empty |
-
-Meet membership uses the compact representation's `is_below` relation. It is incomplete
-with respect to subtyping, so an uncertain candidate is omitted rather than admitted.
-An unresolved bound parameter with no shape contributes an empty kind at a meet. A
-conflicting parameter remains reportable as a materialization error when retained; the
-membership rows do not interpret multiple shapes as a valid type.
+An enumeration of dense range candidates can join `UIntRanges` directly.
+Other mixed kinds retain their operands until membership is checked.
+`UIntRanges ∧ LosslessSubtypesOf(0..3)` admits the dense prefixes from `0..0` through
+`0..3`. An open operand remains part of the kind, so an undecided bound does not
+discard a witness.
 
 #### Materialization
 
@@ -4350,9 +4457,11 @@ Data-domain disagreement is retained separately from function-kind disagreement.
 Materialization reports `DomainJoinConflict` for incompatible domains and `KindConflict`
 for incompatible function kinds. A single surviving sum preserves its binder IDs.
 
-Nested joins of boxed conditionals flatten their enumerated candidates. A candidate is a
-domain, not itself a sum; `Witness::formed` asserts this. This does not permit nested
-introduction through `box(box(xs))`, since the outer call requires a plain collection.
+Nested joins of boxed conditionals flatten the alternatives of the binder for that collection.
+A candidate is the type of a domain, which can itself be a sum. For a boxed map with list keys,
+the outer witness selects the key type. Each key carries its own list witness within that
+type. Opening the outer sum preserves the key type's binders. `box(box(xs))` introduces no nested
+sum, since the input to `box` is a plain collection.
 
 #### Which `Case` a site realizes, and what a leg instantiates
 
@@ -4371,10 +4480,15 @@ the leg's types are replaced too. This can free references whose binders were in
 copies, so the leg instantiates both the site's witness and every newly free witness with
 the chosen domain. Other sums in the leg keep their own binders.
 
-A leg is the sum's body at its candidate, a plain collection, so realization also erases each arm's
-`box` whose sum has one candidate and instantiates every single-candidate sum in the arm's types
-(`discharge_determined_witnesses`). It does not descend into refinement predicates for this;
-realization replaces conditional predicate copies separately.
+A leg is the sum's body at its candidate, a plain collection. Realization therefore erases each
+`box` with a one-candidate sum that introduces the arm's keys, and instantiates each one-candidate
+sum that types those keys (`discharge_determined_witnesses`). The arm holds its keys. A child of a
+term holding keys holds keys too, except in three positions, which hold values: a list literal's
+elements, a composition's stages after its source, and the argument of `const`. A value keeps its
+`box` and its sum, because the leg's value type is the site's, and the site's type states them. The
+keys of a map are values of the list it is grouped from, so a `box` in a key stays too. Realization
+does not descend into refinement predicates for this; it replaces conditional predicate copies
+separately.
 
 #### A realized conditional is typed as its sum
 
@@ -4385,7 +4499,7 @@ the leg's domain is a candidate `𝑑 ∈ 𝐾` further refined by its gate, and
 of `𝑑 ⤇ 𝑉` over that domain (`check_realized`). A sum over several witnesses has a leg per
 combination of their candidates, and every candidate has at least one leg.
 
-For a sum over `UIntRanges` or `SubtypesOf(𝐾)`, a leg instantiates the sum's body at its own
+For a sum over a described kind, a leg instantiates the sum's body at its own
 domain. The domain before the branch condition must belong to the type kind. The condition is
 constant in the element, so it selects the whole domain or the empty collection.
 
@@ -4881,7 +4995,7 @@ and not a judgement that such types are incomparable.
 
 The compiler's rows mirror the interpreter's primitives (`apply_binop_column`, in
 `src/interpreter/binop.rs`), so a program inference accepts is one the interpreter can run.
-`Equatable` has a `Unit` row, which `Option(Unit)` requires (`nominal-types.md`,
+`Equatable` has a `Unit` row, which the comparison of `Option(Unit)` uses (`nominal-types.md`,
 [A constructed value states its constructor and payload](nominal-types.md#a-constructed-value-states-its-constructor-and-payload)),
 and `Orderable` has none. There is no cross-base row, since `Int` and `UInt` never join.
 
@@ -5030,18 +5144,14 @@ from concrete operands with the join a `case`'s arms take (`join_resolved_types`
 
 ### A collection is answered off the table
 
-`Iterable(𝐶)` holds of a structural collection, whose `Elements` is the collection itself. A loop's
-source `𝑐` lowers to `𝑐 ▷ Iterable::elements` (`lower_loop_source`), and over a data function, a
-sum, or a feed that call returns its argument. No row states it, so it is a **collection
-rule**: a candidate beside the rows, whose state an obligation records (`CollectionRule`). Only a
-trait with a collection reading has the rule (`Trait::reads_collections`), and only `Iterable` has
-one.
+`Iterable(𝐶)` and `Indexable(𝐶)` hold of a structural collection. Its `Elements` and `Values`
+are the collection itself. The calls `𝑐 ▷ Iterable::elements` and `𝑐 ▷ Indexable::values`
+return `𝑐` when the collection rule answers. No instance row states this rule. The obligation
+records it beside the rows, for a trait whose `Trait::reads_collections` holds.
 
-- **The first collection applies it.** A contribution that is a function or an append history
-  clears the rows and relates the operand's variable to `Elements` (`narrow_collection`). Later
-  contributions reach `Elements` along that edge. A contribution is delivered without the edge
-  substitutions it was recorded under, so a copy of it would name a dependent source's discharged
-  binder free: a group-by's group names its key binder.
+- **The first collection applies the rule.** `narrow_structural` relates the operand's variable to
+  the associated type. Later contributions reach that type along the edge. Copying a contribution
+  would lose the substitutions recorded on its edge: a group-by's group names its key binder.
 - **A base or a nominal type rules it out**, as it rules out the comparison rule. A collection
   arriving after either is rejected, and a base or a nominal type arriving after a collection is
   rejected.
@@ -5056,9 +5166,9 @@ one.
 - **The requirement sweep skips the obligation** while the rule may answer, as it skips one the
   comparison rule answered: the rule accepts every collection, which an intersection of bases cannot
   state.
-- **Coalescing removes the call.** `𝑐 ▷ Iterable::elements` whose obligation the rule answers is
-  replaced by `𝑐` before any other rule reads it, in the tree and in each predicate copy
-  (`elements_of_a_collection`; [A call reads its obligation's
+- **Coalescing removes the call.** An application answered by the collection rule is replaced by
+  its argument before any other rule reads it, in the tree and in each predicate copy
+  (`collection_rule_argument`; [A call reads its obligation's
   answer](#a-call-reads-its-obligations-answer)). A message's predicate copy drops it the same way,
   so a diagnostic spells the source as the program does. A call a declared instance answers is
   replaced by that instance's function, as any trait function's is ([Trait
@@ -5071,6 +5181,44 @@ domain and the comprehension's
 The call's type is a variable, so the annotation names its own binder. A dependent source's
 codomain reads the source's binder, and the annotation's codomain variable is minted in the scope
 of the binder it names, which the codomain edge renames the source's to.
+
+### Collection equality reads two independent comparison types
+
+`Equatable` admits two data functions when their respective position types and value types
+satisfy `Equatable`. The collection rule waits for data-function shapes at both operand
+positions. Each contribution supplies a pair of [comparison types](#comparison-types) for its
+positions and its values. A witness kind supplies the comparison types of each admissible
+alternative. The obligation compares the two pairs componentwise, through ordinary trait
+obligations. It does not draw a subtype edge between the collections' actual domains.
+
+Function kinds remain part of this comparison view: a nested data function must remain a data
+function. A compute function cannot answer the structural rule. The product and base rules
+remain disjoint from the collection rule. An explicit requirement over two collection types
+decomposes through the same pairs.
+
+A nominal instance with a repeated type parameter compares the type arguments with bound
+witness ids aligned (`Type::same_with_witnesses`). The kinds and free witness
+references still have to agree.
+
+### A lookup compares the positions at their own types
+
+The checked-lookup rule emits the compiler-internal structural requirement
+`__LookupKey(Values, K)`. It watches the first operand for data functions, including
+structural upper bounds, by the same delivery route as the collection rule. A function kind
+variable is not a concrete position kind. When a data function arrives, the structural rule
+reads each distinct [comparison type](#comparison-types) permitted by its domain and witness
+kinds. The same classifier query supplies the comparison type for extent conversion. It tests
+every conjunction on a single candidate. Lookup forms one comparison requirement per comparison
+type the query reports.
+
+A comparison type removes refinements, not product fields. Every member of
+`LosslessSubtypesOf(𝐵)` embeds in the comparison type of `𝐵`; a `UIntRanges` witness has the
+comparison type `UInt`. For enumerated alternatives the rule checks each comparison type, rather
+than joining the alternatives.
+The resulting `Equatable(K, P)` requirements have independent operands and use ordinary
+trait delivery. Later arrivals can require additional comparisons, so a successful first
+contribution does not settle every possible position type. No requirement bounds `K` by the
+actual domain: that is evidence of membership, not compatibility.
 
 ### Refinements are transparent
 
@@ -5089,15 +5237,19 @@ A contribution arriving at a position is one of six things, and each has its own
 | contribution | example | outcome |
 |---|---|---|
 | a **base** or a **nominal type** | `Int`, `Two(Int)` | narrows the candidate set by its head, and by a nominal type's arguments where the instances differ below it ([An instance's arguments](#an-instances-arguments)) |
-| **not determined yet** | a variable, a hole, a `Feed` place whose payload arrives separately, to every trait but `Iterable` | nothing to say |
+| **not determined yet** | a variable, a hole, a `Feed` place whose payload arrives separately | nothing to say |
 | a **product** | a tuple, a record | answered componentwise by a structural trait, rejected by every other ([A product is answered off the table](#a-product-is-answered-off-the-table)) |
-| a **collection** | a function, a sum; a feed, to `Iterable` | answered by `Iterable` as itself, rejected by every other trait ([A collection is answered off the table](#a-collection-is-answered-off-the-table)) |
+| a **collection** | a function, a sum, a read of a feed | answered as itself by `Iterable` or `Indexable`; for `Equatable`, compared through positions and values ([A collection is answered off the table](#a-collection-is-answered-off-the-table)) |
 | **determined, and none of these** | a variant | rejected — no instance accepts it ([What the tables hold](#what-the-tables-hold)) |
 | a **type parameter** | `T` in `def f(T, x: T)` | answered by a `requires` assumption naming it; otherwise its bound is offered in its place, and with no bound, `MissingRequirement` ([type-parameters.md, "Obligations under assumptions"](type-parameters.md#obligations-under-assumptions)) |
 
-A variant's rejection, and a collection's by every trait but `Iterable`, is not silence, because "no
-base here" is true of both it and the second row. A collection that merely failed to narrow would
-leave `[1, 2] == [3, 4]` well-typed: a comparison has no associated position to strand, so nothing
+A trait reads a feed only through a read of it, whose type is the feed's read view, a data
+function. A feed is therefore a collection to `Iterable` and to `Indexable`, and a `Feed` place
+passed as a handle determines nothing to any trait.
+
+A variant's rejection, and a collection's by every other trait, is not silence, because "no base
+here" is true of both it and the second row. A collection that merely failed to narrow would leave
+`[1, 2] < [3, 4]` well-typed: a comparison has no associated position to strand, so nothing
 downstream would object either.
 
 A position that stays in the second row for the whole program — nothing ever determines it — is not a rejection either. Its obligation simply never narrows, and the variable is reported as unresolved rather than as a missing instance.
@@ -5311,7 +5463,7 @@ The answer is one of these:
 
 Coalescing carries out an instance and the collection rule, before anything reads the node:
 
-- `𝑐 ▷ Iterable::elements` that the collection rule answers is `𝑐`.
+- `𝑐 ▷ Iterable::elements` and `𝑐 ▷ Indexable::values` that the collection rule answers are `𝑐`.
 - A trait function's call or an operator that a declared instance answers becomes a use of the
   instance's function ([Trait functions](#trait-functions),
   [An operator's instance](#an-operators-instance)).
@@ -5720,10 +5872,15 @@ directly or through a call, is refused at the node it entered the top level at
 refused as an inert statement is (`InferCtx::does_nothing`, `InferError::EmptyTransaction`); a
 statement inside such a block is not reported again.
 
-**Statements.** An expression statement a program writes before its block's last statement gets a
-capability variable of its own around its expression's, which keeps every capability, the enclosing
-function's own variables' included, as every node's does (`Typing::statement`; lowering labels each
-one `lower::EXPRESSION_STATEMENT`, which `lower::marked_nodes` reads). A parameter's capability is
+**Statements.** An expression statement whose value nothing reads gets a capability variable of its
+own around its expression's. That is one written before its block's last statement, or one at a
+module's top level, the last included, since a module has no value (`docs/chl-spec.md`, "9.17 No
+trailing expressions"). An `if` chain, a `match` or a `try` written as a statement is an expression
+statement too (`docs/chl-spec.md`, "4.9 Expression statement"). The root of a program a test compiles for its value is the exception: its
+last statement is that value (`LoweringContext::root_value`). The variable keeps every capability,
+the enclosing function's own variables' included, as every node's does (`Typing::statement`;
+lowering labels each such statement `lower::EXPRESSION_STATEMENT`, which `lower::marked_nodes`
+reads). A parameter's capability is
 bound by its function: it reaches the statement's variable and no type of that function. A statement
 whose variable causes nothing is inert (`InferError::InertStatement`), unless it reaches an open
 input each use adds to (`CapabilityVar::open_to_each_use`, `InferCtx::does_nothing`). An open input
@@ -5876,7 +6033,7 @@ refuses anything it causes (`Blame::Predicate`). A parameter's predicate is a ch
 and its variable reaches the function's type beside the body's, since each call supplies what the
 parameter types read (`Typing::function_body`). A predicate's read of a root cell
 records `Transaction` and no `ReadCell`: the type is one per version, a transaction supplies the
-version, and the type grants no access to the variable (`src/ccl/design/mutability-model.md`,
+version, and the type grants no access to the variable (`src/ccl/design/mutability.md`,
 "Types that require a transaction"). A read of an induction variable records `Read(x)`, so the type
 stands at a position of the variable's history, as a read in the body does. A comprehension's
 filter is not a written type: it runs, so its read is a read.
@@ -5947,8 +6104,9 @@ A transaction's footprint is the union of the regions named by its read requirem
 effects, including capabilities held by tops. A writer's footprint is the footprint of the
 transactions it runs. `place::Footprint` is the operand of both access families. Its root is a
 storage binding or a reference address type and an optional key. Its path selects fields and
-collection entries. `EvaluatedKey` names a literal or an immutable
-evaluated value, including a parameter in a function's capability type. An unknown key ranges
+collection entries. An entry key is an `EvaluatedKey`: a literal or an immutable evaluated value,
+including a parameter in a function's capability type. A reference root's key is a `FootprintKey`:
+an evaluated key, or a path of field, entry and dereference steps from one. An unknown key ranges
 over all entries or, on a reference root, all addresses in its type.
 
 The address type is an ordinary inferred type operand. Freshening and materialization of
@@ -5985,7 +6143,12 @@ A constraint's capability edge carries the two substitutions its sides are read 
 edge's bound does (`KeyTransport::Edge`). A key crossing it is first expressed in the two sides'
 common frame, then restated at a formal of the receiving variable whose actual is that same key
 (a value name or literal) (`Subst::read_key_back`). If no such formal exists, the key must denote
-the same value in the receiving scope.
+the same value in the receiving scope. Both transports restate a reference key one part at a
+time, so a path through a formal's actual reads as the same path through the formal. Before the
+body's edge restates a key at the parameters, it restates each dereference the body read at one of
+its read points (`Filter::read_points`). After a call's edge restates a key at the arguments, it
+stamps each dereference with no read point with the call's (`Filter::read_at`)
+([A path through a reference reads it when the function starts](mutability.md#a-path-through-a-reference-reads-it-when-the-function-starts)).
 The compaction substitution summary includes the key names the capability graph reads, so it
 retains discharges on a returning function's type even when no refinement predicate reads
 the parameter. A composition that cannot express its component's parameter-relative key
@@ -6008,8 +6171,8 @@ records, on its mention, the regions its uses select as emission reaches them: p
 projections, lookups and applications at a key, through any `let` copying the value
 (`src/ccl/design/mutability.md`, "A read requires the parts its uses select"). Several uses
 contribute the union of their regions. An ordinary value operand, a place declared from the value,
-a type naming a copy and an unused copy take the region reached there whole. An unknown index
-retains a wildcard.
+a type naming a copy outside a membership proposition's domain, and an unused copy take the region
+reached there whole. An unknown index retains a wildcard.
 
 A whole-place clause covers its subregions; two regions overlap if their roots agree and
 their paths may reach the same part. `CapabilitySet::states` checks coverage, and
@@ -6128,25 +6291,31 @@ not a write-through place; this does not relax the restriction on writable argum
 #### Arm facts
 
 An arm of a `match` naming the constructors of a nominal type `N` knows which constructor built
-the value it matched. For a scrutinee `𝑠` that is a term (`smt::is_term`), the arm
+the value it matched. For a scrutinee `𝑠` that a type may state (`smt::type_may_state`), the arm
 `case N::c(𝑣):` holds two **arm facts** (`nominal::arm_facts`): `𝑠 ▷ ctor_is(N::c)`, and
-`(𝑠 ▷ ctor_payload(N::c)) == 𝑣` when `c` takes an argument. A default arm `case _:` holds
+`(𝑠 ▷ ctor_payload(N::c)) ≡ 𝑣` when `c` takes an argument. A default arm `case _:` holds
 `not (𝑠 ▷ ctor_is(N::c))` for each constructor `c` that an arm before it names
 (`nominal::default_arm_facts`). A `match` arm has no guard, so an arm before the default one
-rejects exactly the values its constructor did not build. A scrutinee that is no term cannot be
-restated without copying a program into a type, and its arms hold none. Passes after inference
-read each arm's facts off the typed `Case` (`nominal::typed_case_facts`). The term grammar is
-closed under substitution, so a scrutinee that a `let`'s discharge or an inlined call rewrites,
-`o` to `Option::some(r)`, keeps its facts.
+rejects exactly the values its constructor did not build. A scrutinee that a type may not state
+cannot be restated without copying a program into a type, and its arms hold none. Passes after
+inference read each arm's facts off the typed `Case` (`nominal::typed_case_facts`). The grammar is
+closed under substituting an expression in it for a name, so a scrutinee that a `let`'s discharge
+or an inlined call rewrites to such an expression, `o` to `Option::some(r)`, keeps its facts.
 
 The facts hold in `Γ` while the arm is typed and checked. Emission and the post-inference checks
 add them through `Typing::assuming`, coalescing through `ResolvingScope`, and inlining through
 `BinderScope::assuming` ([The scope a query runs in](#the-scope-a-query-runs-in)).
 
+A guard that a type may state and that reads no mutable variable supplies its own fact to the
+arm's body (`smt::guard_facts`). For example, the body of `xs[k]! if k < int_to_uint(3) else 0`
+can use the upper bound on `k` when proving membership in the lookup domain. The fact is scoped to
+the body, and a later arm does not hold its negation. `collections.md`, "Which guards supply a fact" lists
+the shapes a lookup's unwrap can use.
+
 A scrutinee that is a name is also narrowed. Inside the arm, emission types each read of the name
 at its type refined by the arm facts, with the name read as `__elem` (`Typing::narrowing`). The
 narrowing links a query about the read's value to the facts. In
-`match o: case Option::some(v): o!`, the domain refinement of `Option::value`,
+`match o: case Option::some(v): o!; case Option::none: 0`, the domain refinement of `Option::value`,
 `not (__elem ▷ ctor_is(Option::none))`, holds of the read of `o`. A scrutinee read through a
 projection, `𝑝.0`, narrows nothing. A refinement of `𝑝`'s type would ride the projection's recorded
 domain, and a call inlined later replaces `𝑝` with a term whose type a check derives without the
@@ -6155,39 +6324,67 @@ refinement.
 A `match` over a term, of a type whose values state their constructor
 (`nominal::states_constructors`, `Option` alone), states what its arms compute. Its result is
 refined by the disjunction over
-its arms of each arm's facts and `__elem == body`, the pattern's binder read as the payload it
+its arms of each arm's facts and `__elem ≡ body`, the pattern's binder read as the payload it
 binds (`derived_case_refinement`). `Option::unwrap_or` is
 `match 𝑝.0 { Option::some(𝑣) → 𝑣; Option::none → 𝑝.1 }`, and its result is refined by
-`(𝑝.0 ▷ ctor_is(Option::some) and __elem == 𝑝.0 ▷ ctor_payload(Option::some)) or
-(𝑝.0 ▷ ctor_is(Option::none) and __elem == 𝑝.1)`. A default arm contributes its arm facts, the
-negation of each tag an arm before it names. A `match` with an arm whose body is not a term (`smt::is_term`) states nothing
-of its result: copying an arbitrary body into a type would copy a program into it. An arm that
-writes or feeds is no term, so the refinement stays off the `match`es the mutability phases rewrite
-into guards (`tag_case_to_guard_case`), whose re-derived type would lack it. The term grammar is
-closed under substituting a term for a name, so inlining does not change whether a `match` states
-its result.
+`(𝑝.0 ▷ ctor_is(Option::some) and __elem ≡ 𝑝.0 ▷ ctor_payload(Option::some)) or
+(𝑝.0 ▷ ctor_is(Option::none) and __elem ≡ 𝑝.1)`. A default arm contributes its arm facts, the
+negation of each tag an arm before it names. A `match` with an arm whose body a type may not
+state (`smt::type_may_state`) states nothing of its result: copying an arbitrary body into a type
+would copy a program into it. A type may not state an arm that writes or feeds, so the refinement
+stays off the `match`es the mutability phases rewrite into guards (`tag_case_to_guard_case`), whose
+re-derived type would lack it. The grammar is closed under substituting an expression in it for a
+name, so such a substitution does not change whether a `match` states its result. Inlining that
+moves a definiens outside the grammar into the list elements that read its binder drops each
+refinement of a value that reads the binder outside a list literal (`inline::forget_in_types`), so
+the type a `match` recorded agrees with the one the check after inlining derives.
 
 #### Unreachable arms
 
-A `match` naming the constructors of `N` may omit a constructor that the scrutinee's refinement
-rules out. Lowering checks only that the arms name constructors of one type. Inference checks
-coverage. With no default arm, each constructor `c` that no arm names must be refuted
-(`Typing::refutes`): `Γ`, with the fact `𝑠 ▷ ctor_is(N::c)` added, entails `false`. A constructor
-that is not refuted is `InferError::UnhandledConstructors`. A scrutinee that is no term refutes
-nothing, so its `match` names every constructor.
+A `match` over the constructors of `N` handles each constructor with an arm that names it, with
+`case _:`, or with an arm whose whole body is `unreachable`. With none of the three, inference
+raises `InferError::UnhandledConstructors` at the `match`, even where the scrutinee's type rules
+the constructor out. An `unreachable` arm states that its constructor did not build the scrutinee;
+`case _: unreachable` states it of every constructor no other arm names.
 
-`match o: case Option::some(v): v` is exhaustive for `o : {Option(T) where not _.is_none()}`. It
-is rejected for `o : Option({Int where False})`: the payload's refinement holds only under the
-`some` tag ([A nominal value is reached through its tag and payloads](#a-nominal-value-is-reached-through-its-tag-and-payloads)),
-so nothing rules `none` out.
+Lowering (`lower_match_over`) drops each `unreachable` arm and records the tags of the constructors
+it states in the `Case`'s `refuted` set. It refuses a `match` whose arms are all `unreachable`, and
+`lower_expr` refuses `unreachable` anywhere but as an arm's whole body. Over a variant with no
+`case _:`, `emit_case` constrains the scrutinee to the variant of the tags the arms name, so an
+`unreachable` tag arm is dropped and records nothing. Beside `case _:` that variant is open, which
+has no spelling for a tag the scrutinee lacks, so lowering refuses an `unreachable` tag arm there as
+an internal error.
 
-The omitted arm stays omitted. Lambda elimination's fan-out builds one leg per arm, and the
-scrutinee holds no value with the omitted tag, so the legs still cover every value it holds.
+Inference (`emit_nominal_scrutinee`) keeps each recorded constructor `c` in one of two ways:
 
-Inference records the tag of each refuted constructor in the `Case`'s `refuted` set. Passes after
+- **Refuted** (`Typing::refutes`): `Γ`, with the fact `𝑠 ▷ ctor_is(N::c)` added, entails `false`.
+  A guard or an enclosing arm can refute a constructor that the scrutinee's type does not.
+- **Required** of the scrutinee's type otherwise: the edge
+  `𝑇 <: {N(𝑎) where not (_ ▷ ctor_is(N::c))}` for the scrutinee's type `𝑇`, one conjunct per
+  constructor kept this way. It is the edge a refined parameter's argument takes, so where `𝑇` is a
+  variable the requirement is a bound like any other. Over an unannotated parameter it reaches each
+  call, as the requirement of `Option::value`'s `self` does for `x!`. A scrutinee that a type may
+  not state refutes nothing, so all its recorded constructors are required.
+
+Only a type whose values state their constructor (`nominal::states_constructors`, `std`'s
+`Option` alone) takes the requirement: no other type's values carry a refinement that later passes
+read. For any other type, a recorded constructor that is not refuted is
+`InferError::UnprovenUnreachableArms`.
+
+`match o: case Option::some(v): v; case Option::none: unreachable` is accepted for
+`o : {Option(T) where not _.is_none()}`. For an annotated `o : Option({Int where False})` the
+requirement is refused at the `match`: the payload's refinement holds only under the `some` tag
+([A nominal value is reached through its tag and payloads](#a-nominal-value-is-reached-through-its-tag-and-payloads)),
+so `Option({Int where False})` is not below `{Option({Int where False}) where not _.is_none()}`.
+
+The `Case` holds no branch for a recorded constructor. Lambda elimination's fan-out builds one leg
+per branch, and the scrutinee holds no value with a recorded tag, so the legs still cover every
+value it holds.
+
+After inference the `refuted` set holds the tags inference kept, refuted or required. Passes after
 inference read the set in place of the proof. A `RefinementBlind` check decides no refinement, so
-it accepts an omitted constructor only when the set records its tag. Lambda elimination's coverage
-assertion requires each tag of the scrutinee to have an arm or to be in the set.
+it accepts a constructor with no branch only when the set records its tag. Lambda elimination's
+coverage assertion requires each tag of the scrutinee to have a branch or to be in the set.
 
 #### An unobservable arm payload is pinned to what its uses require
 
@@ -6198,7 +6395,7 @@ reads the lower side alone.
 
 `payload_pin` chooses the payload's type:
 
-1. The type of its position, from `position_type`.
+1. The type of its position, from `position_type`, if its names are in the payload's scope.
 2. Otherwise, the first type in instance-table order that every trait obligation on the payload
    accepts at that position.
 3. With no obligations, `Unit`. An empty intersection of obligations also gives `Unit`, and the
@@ -6390,7 +6587,7 @@ filter_against(`pair((0, 1)))
 
 The first arm's domain is refined by `p`, so inference reports `NoJoinOverBinder` naming `p`.
 Wrapping each arm in `box` makes each arm a sum, whose candidate widens to
-`SubtypesOf(0..3)`, and the `match` types as `Σ (σ : SubtypesOf(0..3)). σ ⤇ Int`
+`LosslessSubtypesOf(0..3)`, and the `match` types as `Σ (σ : LosslessSubtypesOf(0..3)). σ ⤇ Int`
 (`tests/it/type_check.rs`, `boxed_arm_dependent_filter_results_join`). Accepting the plain
 collections needs the dependency expressed in terms of values available outside the arm.
 

@@ -1,3 +1,6 @@
+import std::io::stdout
+
 import std::io::stdin
 
-["> " + line for line in stdin::lines()]
+for line in ["> " + line for line in stdin::lines()]:
+    stdout::writeln(line)

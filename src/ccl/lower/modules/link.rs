@@ -488,12 +488,21 @@ pub(super) fn resolve_owners(
             ),
         };
         // A member the module declares, spelled alone, has the home of the run it is a
-        // member of.
-        names
-            .iter()
-            .find(|(spelling, _)| spelling.split_first().is_some_and(|(_, r)| r.is_empty()))
-            .and_then(|(_, binder)| binder.home().cloned())
-            .map(Owner::Home)
+        // member of. A `use` name of an import is spelled alone too, and has its shared
+        // import's home ([`use_names`]), so it says nothing about the run.
+        let mut homes = names.iter().filter_map(|(spelling, binder)| {
+            let alone = spelling.split_first().is_some_and(|(_, r)| r.is_empty());
+            match binder.home() {
+                Some(home @ Home::Run(_)) if alone => Some(home),
+                _ => None,
+            }
+        });
+        let home = homes.next()?.clone();
+        debug_assert!(
+            homes.all(|other| *other == home),
+            "every member a run declares has the run's home, `{home}`"
+        );
+        Some(Owner::Home(home))
     });
 }
 
@@ -1274,7 +1283,9 @@ impl<'a> ProgramLowering<'a> {
         ctx.root_value = self
             .program
             .root()
-            .filter(|root| root.file == file)
+            .filter(|root| {
+                root.file == file && ctx.program_output != crate::ccl::lower::ProgramOutput::Sinks
+            })
             .and_then(|root| root.body.last())
             .map(|last| last.span);
         let lowered = lower_module_body(ast, ctx);
@@ -1861,7 +1872,8 @@ impl<'a> ProgramLowering<'a> {
             if sink.required {
                 ctx.required_definitions.insert(name.clone());
             }
-            ctx.sink_reads.insert(sink.key, (name.clone(), sink.label));
+            ctx.sink_reads
+                .insert(sink.key, (name.clone(), sink.label, sink.name_span));
         }
         Some(Created {
             chain: uniquified,

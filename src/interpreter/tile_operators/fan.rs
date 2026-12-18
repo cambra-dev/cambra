@@ -301,40 +301,22 @@ impl TileOperator for Zip {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        // Beneath rows each arm is one field of the pair, so a region of an arm names that field
-        // of the rows it reaches and nothing of another arm's. At the
-        // outermost level the pair is one record, whose regions widen.
-        let beneath_rows = self.level != CurryLevel::OUTERMOST;
-        let shared = shared_consumer(match beneath_rows {
-            true => consumer,
-            false => crate::interpreter::notifications::through_values(self.level, consumer),
-        });
-        // The arms share the rows' keys, beneath rows and at the outermost level alike, and a
-        // row exists once every arm has delivered it (`AlignedInputs`).
-        let rows = self
-            .level
-            .enclosing()
-            .filter(|_| beneath_rows)
-            .unwrap_or(CurryLevel::OUTERMOST);
-        let aligned =
-            crate::interpreter::notifications::AlignedInputs::new(rows, self.inputs.len());
-        let keys = crate::interpreter::notifications::InputRows::Keys;
+        // An arm can change whether the row exists. Read the pair at that row,
+        // even when the change names only an item inside one of its fields.
+        let shared = shared_consumer(consumer);
         let inputs = self
             .inputs
             .iter()
-            .zip(&self.names)
-            .enumerate()
-            // Every arm is pulled at the projection: the arms share the pair's keys.
-            .map(|(arm, (input, name))| {
-                let forward = forwarding_consumer_keeping_keys(&shared);
-                let notifications = if beneath_rows {
-                    aligned.zip_field(arm, name.clone(), forward)
-                } else {
-                    aligned.consumer(arm, keys, forward)
-                };
+            .map(|input| {
+                let rows = crate::interpreter::notifications::through_values(
+                    self.level,
+                    crate::interpreter::notifications::whole_values_at(
+                        forwarding_consumer_keeping_keys(&shared),
+                    ),
+                );
                 input
                     .clone()
-                    .subscribe(input.tiling().universal_guard(), notifications, cx)
+                    .subscribe(input.tiling().universal_guard(), rows, cx)
             })
             .collect();
         Box::new(ZipProducer {
@@ -637,12 +619,8 @@ impl ZipProducer {
                 // column), filter every tile down to it, and only then build
                 // the combined codomain record.
                 //
-                // We separately intersect the inputs' `domain_predicate`s for
-                // the *output* tile's predicate — that's purely forward-
-                // looking finality, not what governs which rows to keep,
-                // because a non-terminal input (e.g. an incremental data
-                // source) carries `domain_predicate: False` alongside
-                // fully-valid concrete rows.
+                // Presence decides which rows to keep. Completion decides what the pair
+                // can promise about them, even after their values have been released.
                 let (presence, arm_keys) = if let Some(rows) = flat_rows {
                     (rows.paired, rows.arm_keys)
                 } else {
@@ -694,6 +672,9 @@ impl ZipProducer {
                 };
                 let intersect_pred = tiles
                     .iter()
+                    // A held collection can prove a key complete even when the arm's
+                    // outer statement omits it. Forward that evidence to readers of completion_at.
+                    // A scalar arm can give back its cell while the pair is still open.
                     .map(|tile| {
                         if tile.values_at(CurryLevel::new(1)).holds_a_level() {
                             tile.complete_keys()
@@ -709,17 +690,26 @@ impl ZipProducer {
                 // intersection, then drop those rows).
                 let rows_level = self.level.enclosing().expect("a pair stands beneath a row");
                 let mut filtered_tiles: Vec<Tile> = Vec::with_capacity(tiles.len());
-                // A pair is complete where every arm's key is: each level above the pair
-                // states the meet of the arms' statements, not the skeleton arm's alone,
-                // which calls a row complete that another arm is still filling.
+                // A completed parent covers every child beneath it. Intersecting only
+                // the arms' statements at the child level can make the pair withdraw
+                // completion when one arm starts stating it at the parent level.
                 let mut standing: Vec<Predicate> = Vec::new();
                 for (arm, mut filtered) in tiles.into_iter().enumerate() {
-                    for depth in 1..self.level.index() {
-                        let stated = filtered.values_at(CurryLevel::new(depth)).level_statement();
-                        match standing.get_mut(depth - 1) {
-                            Some(meet) => *meet = meet.intersect(&stated),
-                            None => standing.push(stated),
-                        }
+                    if rows_level != CurryLevel::OUTERMOST {
+                        // The outermost level takes `intersect_pred` below. Only the levels
+                        // between it and the pair need an entry in `standing`.
+                        let mut depth = 0usize;
+                        let mut meet = |complete: Predicate| {
+                            if depth > 0 {
+                                match standing.get_mut(depth - 1) {
+                                    Some(prior) => *prior = prior.intersect(&complete),
+                                    None => standing.push(complete),
+                                }
+                            }
+                            depth += 1;
+                        };
+                        let last = filtered.completions_through(rows_level, &mut meet);
+                        meet(last);
                     }
                     if let Some(keys) = arm_keys.get(arm) {
                         let to_remove = keys.minus(&presence);
@@ -902,13 +892,7 @@ impl ZipProducer {
                     .iter()
                     .any(|i| i.tiling().values_at(self.level).holds_a_level())
                 {
-                    let Tile::DataFunction {
-                        domain_predicate, ..
-                    } = out.values_at(rows_level)
-                    else {
-                        unreachable!("the pair stands beneath a collection")
-                    };
-                    let vouched = paired.union(domain_predicate);
+                    let vouched = paired.union(&out.completion_at(rows_level));
                     qualify_beneath(out.values_at_mut(self.level), &vouched);
                 }
                 out
@@ -1781,9 +1765,10 @@ mod tests {
     #[rstest::rstest]
     #[case::row_close(true)]
     #[case::remaining_history_keys(false)]
-    fn zip_announces_the_first_match_then_reads_only_the_new_history_item(
+    fn zip_wakes_on_either_arm_and_matches_the_row_on_pull(
         #[case] closes_row: bool,
         #[values(true, false)] orders_first: bool,
+        #[values(true, false)] item_only: bool,
     ) {
         use crate::interpreter::tile_operators::test_helpers::{
             ConsumeInPipeline, NotifyingOp, RegionLog, notify_input,
@@ -1852,13 +1837,18 @@ mod tests {
             notify_input(&name_push, &row);
         };
         if orders_first {
-            deliver_orders();
-            assert!(pop().is_empty());
-            deliver_name();
+            deliver_orders()
         } else {
-            deliver_name();
-            assert!(pop().is_empty());
-            deliver_orders();
+            deliver_name()
+        }
+        assert_eq!(pop(), vec![row.clone()]);
+        consume(&mut memo, &row);
+        let early = memo.read_in_pipeline(row.guard(&ty));
+        assert!(early.to_guard().is_empty());
+        if orders_first {
+            deliver_name()
+        } else {
+            deliver_orders()
         }
         assert_eq!(pop(), vec![row.clone()]);
         consume(&mut memo, &row);
@@ -1880,10 +1870,15 @@ mod tests {
             point(7),
             Projection::of_field("history", Projection::admitting(point(3))),
         );
-        assert_eq!(pop(), vec![item.clone()]);
-        consume(&mut memo, &item);
-        assert!(name_reads.read().unwrap().is_empty());
-        assert_eq!(*history_reads.read().unwrap(), [order(3).guard(&orders_ty)]);
+        assert_eq!(pop(), vec![row.clone()]);
+        if item_only {
+            // A reader interested only in order 3 can still request just that item.
+            consume(&mut memo, &item);
+            assert!(name_reads.read().unwrap().is_empty());
+            assert_eq!(*history_reads.read().unwrap(), [order(3).guard(&orders_ty)]);
+        } else {
+            consume(&mut memo, &row);
+        }
         let answer = memo.read_in_pipeline(item.guard(&ty));
         assert_eq!(answer.to_guard(), item.guard(&ty));
         let Tile::Record { fields, .. } = answer.deepest_values() else {
@@ -3116,6 +3111,48 @@ mod tests {
     }
 
     #[test]
+    fn zip_states_a_pair_completed_by_held_collections_only() {
+        let uint = Extent::Base(BaseType::UInt);
+        let collection = |values| Tiling::data_function(uint.clone(), values);
+        let items = collection(Tiling::Scalar(uint.clone()));
+        let arm = |whole: Predicate| -> Box<dyn TileProducer> {
+            let tile = Tile::data_function(
+                Tile::from_uints(vec![0, 1]),
+                Box::new(Tile::grouped(
+                    vec![0, 1],
+                    Tile::from_uints(vec![5, 5]),
+                    Box::new(Tile::from_uints(vec![7, 8])),
+                    Predicate::qualified(whole, Predicate::True),
+                    BitSet::new(),
+                )),
+                Predicate::False,
+                BitSet::new(),
+            );
+            assert!(tile.level_statement().is_false());
+            assert!(tile.complete_keys().contains(&Value::UInt(0)));
+            Box::new(QuietSpy::new(tile, collection(items.clone())).0)
+        };
+        let pair_type = collection(Tiling::Record(
+            [
+                (tuple_field(0), items.clone()),
+                (tuple_field(1), items.clone()),
+            ]
+            .into(),
+        ));
+        let mut zip = ZipProducer {
+            base: ProducerBase::unowned(ZipProducer::alloc_id(), &pair_type),
+            names: vec![tuple_field(0), tuple_field(1)],
+            inputs: vec![arm(Predicate::True), arm(Predicate::point(Value::UInt(0)))],
+            level: CurryLevel::new(1),
+            state: Mutex::new(ZipState::new(2)),
+        };
+        let out = zip.read_in_pipeline(pair_type.universal_guard());
+        let stated = out.completion_at(CurryLevel::OUTERMOST);
+        assert!(stated.contains(&Value::UInt(0)), "{out:?}");
+        assert!(!stated.contains(&Value::UInt(1)), "{out:?}");
+    }
+
+    #[test]
     fn qualified_statements_in_both_zip_arms_stay_under_the_matched_parent_paths() {
         let uint = Extent::Base(BaseType::UInt);
         let collection = |values| Tiling::data_function(uint.clone(), values);
@@ -4098,6 +4135,78 @@ mod tests {
             **codomain,
             Tile::Scalar(ColumnValue::ints(vec![30, 31])),
             "the other arm's values are paired at their rows"
+        );
+    }
+
+    #[rstest::rstest]
+    fn zip_keeps_a_child_complete_when_one_arm_finishes_its_parent(#[values(2, 3)] levels: usize) {
+        let uint = || Extent::Base(BaseType::UInt);
+        let int = || Tiling::cells(Extent::Base(BaseType::Int));
+        let nested =
+            |values| (0..levels).fold(values, |inner, _| Tiling::data_function(uint(), inner));
+        let arm = nested(int());
+        let output = nested(Tiling::Record(HashMap::from([
+            (tuple_field(0), int()),
+            (tuple_field(1), int()),
+        ])));
+        let path = [Value::UInt(0), Value::UInt(7)];
+        let child = Predicate::exactly(&path);
+        let tile = |outer, inner| {
+            let values = (2..levels).fold(Tile::Scalar(ColumnValue::ints(vec![5])), |values, _| {
+                Tile::grouped(
+                    vec![0],
+                    Tile::from_uints(vec![1]),
+                    Box::new(values),
+                    Predicate::False,
+                    BitSet::new(),
+                )
+            });
+            Tile::data_function(
+                Tile::from_uints(vec![0]),
+                Box::new(Tile::grouped(
+                    vec![0],
+                    Tile::from_uints(vec![7]),
+                    Box::new(values),
+                    inner,
+                    BitSet::new(),
+                )),
+                outer,
+                BitSet::new(),
+            )
+        };
+        let left = Arc::new(RwLock::new(tile(Predicate::False, child.clone())));
+        let right = Arc::new(RwLock::new(tile(Predicate::False, child)));
+        let scripted = |tile| -> Box<dyn TileProducer> {
+            Box::new(Scripted {
+                base: ProducerBase::unowned(Scripted::alloc_id(), &arm),
+                tile,
+                withheld: Arc::default(),
+            })
+        };
+        let mut zip = ZipProducer {
+            base: ProducerBase::unowned(ZipProducer::alloc_id(), &output),
+            names: vec![tuple_field(0), tuple_field(1)],
+            inputs: vec![scripted(Arc::clone(&left)), scripted(right)],
+            level: CurryLevel::new(levels),
+            state: Mutex::new(ZipState::new(2)),
+        };
+        let mut complete = || {
+            zip.read_in_pipeline(output.universal_guard())
+                .completion_at(CurryLevel::new(1))
+        };
+        assert!(
+            complete().contains_path(&path),
+            "both arms state the child complete"
+        );
+        *left.write().unwrap() = tile(Predicate::point(Value::UInt(0)), Predicate::False);
+        let after = complete();
+        assert!(
+            after.contains_path(&path),
+            "the parent's completion includes the previously completed child"
+        );
+        assert!(
+            !after.contains_path(&[Value::UInt(0), Value::UInt(8)]),
+            "the other arm still leaves siblings open"
         );
     }
 

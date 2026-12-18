@@ -1,4 +1,8 @@
+import std::io::stdout
+import std::string
+
 acc := 0
 for i in [1, 2, 3, 4, 5]:
     acc := acc + i
-acc
+
+stdout::writeln(string::from_int(acc))

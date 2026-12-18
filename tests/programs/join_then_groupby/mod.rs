@@ -14,9 +14,9 @@
 //! survive (100 + 50 + 200 + 75). `14` is the group-by: `x // 2` buckets
 //! `[2,3]` and `[4,5]`, summing to 5 and 9.
 
-use super::common::expect_scalar;
+use super::common::expect_stdout;
 
 #[test]
 fn join_then_groupby() {
-    expect_scalar(include_str!("program.cambra"), "439");
+    expect_stdout("join_then_groupby", &["439"]);
 }

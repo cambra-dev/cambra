@@ -30,6 +30,8 @@ pub(crate) struct Selection {
     /// Whether the read is through a reference, whose region is a cell's rather than a
     /// variable's.
     through_reference: bool,
+    /// Whether the selection is a checked lookup's `Option`, holding the entry `region` names.
+    in_option: bool,
 }
 
 impl Selection {
@@ -38,6 +40,7 @@ impl Selection {
             var,
             region: name.clone().into(),
             through_reference: false,
+            in_option: false,
         }
     }
 
@@ -46,6 +49,7 @@ impl Selection {
             var,
             region,
             through_reference: true,
+            in_option: false,
         }
     }
 
@@ -61,10 +65,18 @@ impl Selection {
 impl Selected for Selection {
     fn select(&mut self, step: &Step<'_>) {
         self.region.path.push(match step {
-            Step::Same => return,
+            Step::Same | Step::Collection(_) => return,
             Step::Field(key) => FootprintStep::Field((*key).clone()),
             Step::Entry(key) | Step::Checked(key) => FootprintStep::Index(EvaluatedKey::of(key)),
         });
+        self.in_option = matches!(step, Step::Checked(_));
+    }
+
+    fn option_payload(&self) -> Option<Self> {
+        self.in_option.then(|| Self {
+            in_option: false,
+            ..self.clone()
+        })
     }
 }
 

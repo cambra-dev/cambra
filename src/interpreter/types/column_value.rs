@@ -270,6 +270,19 @@ impl Tile {
                     }
                 });
             }
+            (
+                Tile::DataFunction { codomain, .. },
+                Extent::Function {
+                    codomain: value, ..
+                },
+            ) => {
+                codomain.retain_declared_fields(value);
+            }
+            (Tile::Scalar(ColumnValue::Variants(values)), Extent::Function { .. }) => {
+                for value in values {
+                    value.retain_declared_fields(extent);
+                }
+            }
             (Tile::Union(arms), Extent::Union(fields)) => {
                 for (tag, arm) in arms.iter_mut() {
                     if let Some(payload) = fields.get(tag) {
@@ -582,15 +595,7 @@ impl Tile {
     /// data. `DataSourceDomain` extents are resolved to their element extent
     /// before comparison.
     pub fn is_compatible_with_extent(&self, extent: &Extent) -> bool {
-        let extent = match extent {
-            Extent::DataSourceDomain(source) => source
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .element_extent(),
-            Extent::Restricted { base, .. } => *base.clone(),
-            other => other.clone(),
-        };
-        match (self, extent) {
+        extent.check_element(|element| match (self, element) {
             (Tile::Scalar(ColumnValue::Units(_)), Extent::Base(BaseType::Unit)) => true,
             (Tile::Scalar(ColumnValue::Bools(_)), Extent::Base(BaseType::Bool)) => true,
             (Tile::Scalar(ColumnValue::Ints(_)), Extent::Base(BaseType::Int)) => true,
@@ -616,7 +621,7 @@ impl Tile {
             // Variants is the fallback used for Union, unknown, etc.
             (Tile::Scalar(ColumnValue::Variants(_)), _) => true,
             _ => false,
-        }
+        })
     }
 
     /// Return `true` if this column is a single scalar value that can broadcast.

@@ -1214,6 +1214,10 @@ impl MapAggregateState {
                 *domain_predicate = stated.predicate.clone();
             }
         }
+        // States each enclosing key whose value the level beneath states complete
+        // (`Tile::state_held_complete`): a group settles at its own level, and no statement names
+        // the key above it.
+        out.state_held_complete();
         projection.apply(out, tiling)
     }
 }
@@ -1449,7 +1453,7 @@ impl MapAggregateProducer {
         self.input.release(released);
         if let Some((pushes, delta)) = publication {
             let held = held_after_release(delta, &self.obsolete_guard(), self.tiling());
-            pushes.push_region(self, &held, |new, rows| self.morsels(new, rows));
+            pushes.publish(0, &held, |new, rows| self.morsels(new, rows));
         }
     }
 }
@@ -1669,25 +1673,25 @@ mod tests {
             AggregateKind::Sum,
         );
         let (source, reader) = (PipelineId(0), PipelineId(1));
-        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 32);
         sums.base_mut()
             .pushing_to(Arc::new(Entry::new(reader, output.clone())));
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 32).with_source(&sums);
         let mut pushes = dispatcher.pushes(source);
         sums.consume_for_dispatch(InputId::ONLY, input_tiling.universal_guard(), &mut pushes);
         dispatcher.land(pushes);
-        let package = dispatcher
-            .claim_of(reader)
+        let morsel = dispatcher
+            .claim_morsel(reader)
             .expect("the inner group was published");
         let group = |g: u64| [Value::UInt(0), Value::UInt(g)];
-        for held in [&sums.complete(), &package.guard] {
+        for held in [&sums.complete(), &morsel.guard] {
             assert!(held.covers_path(&group(0)), "group 0 is settled: {held:?}");
             assert!(
                 !held.covers_path(&group(1)),
                 "group 1 is still folding: {held:?}"
             );
         }
-        dispatcher.acknowledge(package);
-        assert!(dispatcher.claim_of(reader).is_none());
+        dispatcher.acknowledge(morsel);
+        assert!(dispatcher.claim_morsel(reader).is_none());
     }
 
     /// A group whose elements two answers state complete in parts is complete once the parts
@@ -1735,33 +1739,30 @@ mod tests {
         sums.base_mut()
             .pushing_to(Arc::new(Entry::new(reader, output.clone())));
         let chain: BreakerHandle = Arc::new(sums);
-        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 32);
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 32).with_source(&*chain);
         let consume = |region| {
             dispatcher.queue_for(source, &paths_guard(Predicate::qualified(point(0), region)));
-            let package = dispatcher.claim_of(source).expect("input package");
+            let morsel = dispatcher.claim_morsel(source).expect("input morsel");
             crate::interpreter::dispatcher::consume(
                 &dispatcher,
                 std::slice::from_ref(&chain),
-                package,
+                morsel,
             );
         };
         consume(through_two.clone());
         assert!(
-            dispatcher.claim_of(reader).is_none(),
+            dispatcher.claim_morsel(reader).is_none(),
             "the partial sum stays private"
         );
         consume(Predicate::True.minus(&through_two));
-        let package = dispatcher
-            .claim_of(reader)
+        let morsel = dispatcher
+            .claim_morsel(reader)
             .expect("the last claim publishes group 0");
-        assert_eq!(
-            package.guard,
-            Projection::admitting(point(0)).guard(&output)
-        );
-        let answer = chain.get(package.guard.clone());
-        dispatcher.acknowledge(package);
+        assert_eq!(morsel.guard, Projection::admitting(point(0)).guard(&output));
+        let answer = chain.get(morsel.guard.clone());
+        dispatcher.acknowledge(morsel);
         assert!(
-            dispatcher.claim_of(reader).is_none(),
+            dispatcher.claim_morsel(reader).is_none(),
             "one announcement for group 0"
         );
         let Tile::DataFunction {
@@ -2230,6 +2231,10 @@ mod tests {
         let Tile::Aggregation { terminal, .. } = out.values_at(CurryLevel::new(2)) else {
             panic!("the fold sits beneath two levels, got {out:?}")
         };
+        assert!(
+            out.level_statement().contains(&Value::UInt(0)),
+            "key 0's one group settles, so the answer states key 0: {out:?}"
+        );
         assert_eq!(
             terminal.as_slice(),
             &[true],
@@ -3611,6 +3616,66 @@ mod aggregate_consuming_tests {
     }
 
     #[test]
+    fn redundant_wakes_during_a_flat_union_pull_fold_each_row_once() {
+        use crate::interpreter::dispatcher::{Next, consume, finish_pipeline};
+        use crate::interpreter::tile_operators::test_helpers::{NotifyingOp, int_column};
+        use std::sync::{Mutex, mpsc};
+        use std::time::Duration;
+        for late in [false, true] {
+            let (left, _) = NotifyingOp::new(int_column(vec![3], Predicate::True), ints());
+            let (mut right, _, cell, _) =
+                NotifyingOp::scripted(int_column(vec![], Predicate::False), ints());
+            let (captured, blocked) = mpsc::channel();
+            let (resume, permit) = mpsc::channel();
+            right.after_snapshot = Some(Arc::new(Mutex::new(Some(Box::new(move || {
+                captured.send(()).unwrap();
+                permit.recv_timeout(Duration::from_secs(10)).unwrap();
+            })))));
+            let union = Arc::new(UnionOperator::new_flat(
+                vec![Arc::new(left), Arc::new(right)],
+                Extent::Base(BaseType::Int),
+            ));
+            let guard = ints().universal_guard();
+            let input =
+                union.subscribe(guard.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+            let sum = Arc::new(AggregateProducer::new(
+                ProducerBase::unowned(AggregateProducer::alloc_id(), &sum_tiling()),
+                input,
+            ));
+            let breakers: [BreakerHandle; 1] = [sum.clone()];
+            let d = Dispatcher::new(vec![vec![]], usize::MAX);
+            let id = PipelineId(0);
+            d.admit(id, &guard);
+            std::thread::scope(|scope| {
+                scope.spawn(|| consume(&d, &breakers, d.claim_morsel(id).unwrap()));
+                blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+                *cell.write().unwrap() =
+                    int_column(if late { vec![5] } else { vec![] }, Predicate::True);
+                d.admit(id, &guard);
+                d.admit(id, &guard);
+                d.close(id);
+                assert!(
+                    matches!(d.try_claim(None), Next::Wait(_)),
+                    "overlapping wakes wait for release and acknowledgement"
+                );
+                resume.send(()).unwrap();
+            });
+            assert_eq!(held(&sum), (3, false));
+            for _ in 0..2 {
+                consume(
+                    &d,
+                    &breakers,
+                    d.claim_morsel(id)
+                        .expect("a queued wake survives the older pull"),
+                );
+                assert_eq!(held(&sum), (if late { 8 } else { 3 }, true));
+            }
+            finish_pipeline(&d, &breakers, id);
+            assert!(matches!(d.try_claim(None), Next::Done));
+        }
+    }
+
+    #[test]
     fn a_sum_pipeline_stays_open_when_the_upper_morsel_arrives_first() {
         use crate::interpreter::dispatcher::{Next, consume, finish_pipeline};
         use crate::interpreter::tile_operators::growing::source_of;
@@ -3621,9 +3686,11 @@ mod aggregate_consuming_tests {
         let dispatcher = Dispatcher::new(vec![vec![]], usize::MAX);
         let pipeline = PipelineId(0);
         let deliver = |guard: &TileGuard| {
-            dispatcher.notify(pipeline, guard);
-            let package = dispatcher.claim_of(pipeline).expect("the delivered morsel");
-            consume(&dispatcher, &breakers, package);
+            dispatcher.admit(pipeline, guard);
+            let morsel = dispatcher
+                .claim_morsel(pipeline)
+                .expect("the delivered morsel");
+            consume(&dispatcher, &breakers, morsel);
         };
 
         let lower = keys_between(0, 4);
@@ -3724,12 +3791,12 @@ mod aggregate_consuming_tests {
         aggregate.consume_in_pipeline(InputId::ONLY, keys_between(0, 4));
         aggregate.release(sum_tiling().universal_guard());
         push_to(&mut aggregate, &[1]);
-        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX);
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX).with_source(&aggregate);
         dispatcher.finish_by_hand(PipelineId(0), |pushes| {
             aggregate.finish(InputId::ONLY, pushes)
         });
         assert!(
-            dispatcher.pop().is_none(),
+            dispatcher.claim_any_morsel().is_none(),
             "a released output pushes nothing"
         );
     }
@@ -3760,7 +3827,7 @@ mod aggregate_consuming_tests {
 
     /// A breaker placed in a pipeline answers a pull before its first consume with the fold of
     /// nothing, not terminal, and pulls its input nothing, as in a dispatched run before its first
-    /// package.
+    /// morsel.
     #[test]
     fn a_consuming_aggregate_pulled_before_its_first_consume_pulls_nothing() {
         let source = source(0..10);

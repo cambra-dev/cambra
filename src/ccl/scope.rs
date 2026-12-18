@@ -357,6 +357,7 @@ where
             // `target` is a type; its refinement predicate is reached by the
             // caller's type walk, not here (see the module docs).
             N::Cast { value, .. } => open(f, value),
+            N::Member { key, .. } => open(f, key),
             N::BinOp { left, right, .. } => {
                 open(f, left);
                 open(f, right);
@@ -736,7 +737,7 @@ pub(crate) fn assert_binders_unique(e: &TypedExpr) {
         held: &mut std::collections::HashSet<*const TypedExpr>,
     ) {
         let mut own = Vec::new();
-        each_bound_name(e, |n| {
+        e.walk_bound_names(|n| {
             if !own.contains(n) {
                 own.push(n.clone());
             }
@@ -787,10 +788,14 @@ pub(crate) fn assert_binders_unique(e: &TypedExpr) {
 /// `ids` choosing whether the rebuild keeps its ids, and the rebuilt copy renames the binders it
 /// introduces in turn.
 pub(crate) fn freshen_bound_names(e: &mut TypedExpr, ids: crate::ccl::Ids) {
+    freshen_bound_names_recorded(e, ids);
+}
+
+pub(crate) fn freshen_bound_names_recorded(e: &mut TypedExpr, ids: crate::ccl::Ids) -> Renames {
     let mut fresh = Renames::new();
     collect_bound_names(e, &mut fresh);
     if fresh.is_empty() {
-        return;
+        return fresh;
     }
     let read_from_outside = crate::ccl::free_names::names(e, crate::ccl::free_names::VALUE_READS);
     let escaped: Renames = fresh
@@ -799,6 +804,7 @@ pub(crate) fn freshen_bound_names(e: &mut TypedExpr, ids: crate::ccl::Ids) {
         .map(|(from, to)| (from.clone(), to.clone()))
         .collect();
     rename(e, Some(&fresh), Renames::new(), &escaped, ids);
+    fresh
 }
 
 /// Rename each binder `renames` maps, at every site `e` binds it, and retarget each reference
@@ -882,7 +888,7 @@ pub(crate) fn bound_names(e: &TypedExpr) -> Vec<Name> {
 /// The binders `e`'s own nodes introduce, each mapped to what `to` gives it. Held terms are
 /// not entered.
 fn collect_bound_names_by(e: &TypedExpr, renames: &mut Renames, to: &dyn Fn(&Name) -> Name) {
-    each_bound_name(e, |n| {
+    e.walk_bound_names(|n| {
         renames.entry(n.clone()).or_insert_with(|| to(n));
     });
     e.walk_children(|c| collect_bound_names_by(c, renames, to));
@@ -892,7 +898,7 @@ fn collect_bound_names_by(e: &TypedExpr, renames: &mut Renames, to: &dyn Fn(&Nam
 /// entered: each is a binding site of its own.
 fn collect_bound_names(e: &TypedExpr, renames: &mut Renames) {
     let mut own = Vec::new();
-    each_bound_name(e, |n| {
+    e.walk_bound_names(|n| {
         if !own.contains(n) {
             own.push(n.clone());
         }
@@ -927,15 +933,6 @@ fn rename(
         held_names: HashMap::new(),
     };
     renamer.term(e)
-}
-
-/// Each name `e`'s own node binds: its binders, and a `For`'s position, which binds in the body
-/// with no binder of its own.
-fn each_bound_name(e: &TypedExpr, mut f: impl FnMut(&Name)) {
-    e.walk_binders(|b| f(&b.name));
-    if let TypedExprNode::For { position, .. } = &e.node {
-        f(position);
-    }
 }
 
 /// Binder renames: each name to its new name.
@@ -993,7 +990,7 @@ impl Renamer<'_> {
     /// Rename `e` under the binders in scope; whether anything changed.
     fn term(&mut self, e: &mut TypedExpr) -> bool {
         let mut local = Renames::new();
-        each_bound_name(e, |n| {
+        e.walk_bound_names(|n| {
             let to = match self.fresh {
                 Some(fresh) => fresh[n].clone(),
                 None => n.clone(),
@@ -1210,7 +1207,9 @@ fn rename_capability_names(
     }
     let renamed = |n: &Name| slots.get(n).cloned().unwrap_or_else(|| n.clone());
     *capabilities = capabilities.mapped(&|n: &Name| Some(renamed(n).into()), &|n: &Name| {
-        Some(crate::ccl::place::EvaluatedKey::Value(renamed(n)))
+        Some(crate::ccl::place::FootprintKey::Evaluated(
+            crate::ccl::place::EvaluatedKey::Value(renamed(n)),
+        ))
     });
     true
 }
@@ -1267,6 +1266,7 @@ where
         | N::Error
         | N::Apply { .. }
         | N::Cast { .. }
+        | N::Member { .. }
         | N::BinOp { .. }
         | N::UnaryOp(..)
         | N::Aggregate { .. }
@@ -1349,6 +1349,12 @@ mod tests {
             node(N::Cast {
                 value: Box::new(var("v")),
                 target: Type::Hole,
+            }),
+            node(N::Member {
+                key: Box::new(var("k")),
+                collection: Some(Rc::new(var("c"))),
+                domain: Type::Hole,
+                source: None,
             }),
             comprehension_two_guarded_generators(),
             TypedExpr::binop(
@@ -1532,7 +1538,7 @@ mod tests {
                     body: var("b1"),
                 },
             ],
-            refuted: Vec::new(),
+            refuted: Default::default(),
         })
     }
 
@@ -1580,6 +1586,7 @@ mod tests {
         N::Builtin(_) => "Builtin",
         N::Apply { .. } => "Apply",
         N::Cast { .. } => "Cast",
+        N::Member { .. } => "Member",
         N::Comprehension { .. } => "Comprehension",
         N::BinOp { .. } => "BinOp",
         N::UnaryOp(..) => "UnaryOp",

@@ -1,3 +1,6 @@
+import std::io::stdout
+import std::string
+
 # One program, both planning recognizers. The two-source comprehension with an
 # `u.id == o.user_id` guard is what `planning/join.rs` rewrites into a keyed
 # lookup; the `groupby` is what `planning/groupby.rs` rewrites into its
@@ -26,4 +29,4 @@ joined = sum([
 
 grouped = sum([sum(x) for x in groupby([2, 3, 4, 5], \x -> x // 2)])
 
-joined + grouped
+stdout::writeln(string::from_int(joined + grouped))

@@ -160,7 +160,7 @@ pub(crate) fn materialize_ref_accesses(mut expr: Expr) -> Result<Expr, Located<S
                 Expr::var(&payload.name).with_ty(payload.ty.clone()),
             )),
             branches,
-            refuted: Vec::new(),
+            refuted: Default::default(),
         })
         .with_ty(term.ty.clone());
         let operand = operand.clone_preserving_ids();
@@ -185,7 +185,7 @@ pub(crate) fn materialize_ref_accesses(mut expr: Expr) -> Result<Expr, Located<S
                 guard: Expr::lit(Lit::Bool(true)).with_ty(Type::Base(BaseType::Bool)),
                 body: dispatch,
             }],
-            refuted: Vec::new(),
+            refuted: Default::default(),
         };
         term.node = if writing {
             Node::ExprStmt {

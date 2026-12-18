@@ -594,7 +594,14 @@ fn arm_choices(
         let (arm, dom) = match arm_domain(&b.body.ty) {
             Some(dom) => (discharge_determined_witnesses(b.body), dom),
             None => match &kind {
-                Some(TypeKind::UIntRanges | TypeKind::SubtypesOf(_)) => unboxed_arm(b.body)?,
+                Some(
+                    TypeKind::UIntRanges
+                    | TypeKind::SubtypesOf(_)
+                    | TypeKind::LosslessSubtypesOf(_)
+                    | TypeKind::LosslessSupertypesOf(_)
+                    | TypeKind::Union(_)
+                    | TypeKind::Intersection(_),
+                ) => unboxed_arm(b.body)?,
                 _ => return None,
             },
         };
@@ -625,7 +632,12 @@ fn unboxed_arm(arm: Expr) -> Option<(Expr, Type)> {
     Some((unboxed, dom))
 }
 
-/// An arm with every **determined** witness discharged — the term *and* the types.
+/// An arm with every **determined** witness of its keys discharged — the term *and* the types.
+///
+/// Only the positions holding the arm's keys are discharged ([`walk_key_children`]). A value the
+/// arm holds keeps its `box` and its sum, because the leg's value type is the site's, which
+/// states them (`src/ccl/design/type-inference.md`, "Which `Case` a site realizes, and what a leg
+/// instantiates").
 ///
 /// [`erase_determined_boxes`] alone is the term half, and only where the arm *is* the introduction.
 /// A `box` interior to the arm — anything with a mapping body, where the introduction becomes a
@@ -647,7 +659,7 @@ fn discharge_determined_witnesses(arm: Expr) -> Expr {
         expr: &mut Expr,
         erased: &mut std::collections::HashMap<crate::ccl::ty::WitnessId, Type>,
     ) {
-        expr.walk_children_mut(|child| go(child, erased));
+        walk_key_children_mut(expr, |child| go(child, erased));
         let (unboxed, _) = erase_determined_boxes(
             std::mem::replace(expr, Expr::lit(crate::ccl::Lit::Unit)),
             erased,
@@ -664,8 +676,13 @@ fn discharge_determined_witnesses(arm: Expr) -> Expr {
     arm
 }
 
-/// Instantiate every **determined** sum in `expr`'s types — one whose witness ranges over a
+/// Instantiate every **determined** sum typing the keys of `expr` — one whose witness ranges over a
 /// single candidate, so the candidate is the domain and the binder quantifies nothing.
+///
+/// The sums are read off the types of the terms holding keys ([`walk_key_children`]): each sum
+/// heading such a type, and the sum a projected domain names. A sum nested in a codomain or in a
+/// domain's components stays. It types values, or keys that are values of the list a map is
+/// grouped from.
 ///
 /// Erasing the `box` above is not enough to reach them. A consumer of a sum is a sum over
 /// its *own* binder ([`crate::ccl::ty::FunKindVar::binder_ids`]), related to the
@@ -693,20 +710,120 @@ fn collapse_determined_sums(expr: &mut Expr) {
         }
         // A projection names its witness through the term it holds, whose type binds it under
         // the id that term was typed with, so the witness is gathered from there.
-        if let Type::WitnessProjection(p) = &ty {
+        let keys = ty.peel_refinements().domain();
+        if let Some(Type::WitnessProjection(p)) = keys.as_ref().map(Type::peel_refinements) {
             gather(&p.term, out);
         }
-        ty.walk_children(|child| gather_type(child, out));
     }
 
     fn gather(expr: &Expr, out: &mut std::collections::HashMap<crate::ccl::ty::WitnessId, Type>) {
-        expr.walk_type_slots(|ty| gather_type(ty, out));
-        expr.walk_children(|child| gather(child, out));
+        gather_type(&expr.ty, out);
+        walk_key_children(expr, |child| gather(child, out));
     }
     let mut determined = std::collections::HashMap::new();
     gather(expr, &mut determined);
     if !determined.is_empty() {
         instantiate_erased_witnesses(expr, &determined, &PredMemo::new(), false);
+    }
+}
+
+/// Which children of a node hold its keys, as opposed to values the node holds.
+enum KeyChildren {
+    /// Every child, if the node has any.
+    All,
+    /// No child: the node's children are its values.
+    None,
+    /// A composition's source. The stages after it map each value.
+    ComposeSource,
+}
+
+/// The children of `node` that hold its keys.
+///
+/// A list literal's elements are its values, and so is the argument of `const`, which every key
+/// holds. Every other node passes keys through its children: a call's arguments, a constructor's
+/// payload read back by an eliminator, and a binding's definiens can each hold the keys of the
+/// node.
+fn key_children(node: &TypedExprNode) -> KeyChildren {
+    use TypedExprNode as N;
+    match node {
+        N::List(_) => KeyChildren::None,
+        N::Compose(_) => KeyChildren::ComposeSource,
+        N::Apply { function, .. } if matches!(function.node, N::Builtin(Builtin::Const)) => {
+            KeyChildren::None
+        }
+        N::Apply { .. }
+        | N::Borrow(_)
+        | N::Lit(_)
+        | N::Var(_)
+        | N::Builtin(_)
+        | N::Cast { .. }
+        | N::Member { .. }
+        | N::Comprehension { .. }
+        | N::BinOp { .. }
+        | N::UnaryOp(..)
+        | N::Lambda { .. }
+        | N::Aggregate { .. }
+        | N::Let { .. }
+        | N::Run { .. }
+        | N::LetType { .. }
+        | N::Case { .. }
+        | N::Raise { .. }
+        | N::Try { .. }
+        | N::Method { .. }
+        | N::TraitFn { .. }
+        | N::VariantCtor { .. }
+        | N::NominalCtor { .. }
+        | N::Transact { .. }
+        | N::LetRec { .. }
+        | N::DefGroup { .. }
+        | N::For { .. }
+        | N::MutDecl { .. }
+        | N::MutWrite { .. }
+        | N::Tuple(_)
+        | N::Arguments(_)
+        | N::Proj(_)
+        | N::Record(_)
+        | N::Source(..)
+        | N::LoadFrom(_)
+        | N::Reading(_)
+        | N::Copair(_)
+        | N::DisjointJoin(_)
+        | N::Realized { .. }
+        | N::ExprStmt { .. }
+        | N::Feed { .. }
+        | N::Define { .. }
+        | N::Defer
+        | N::Abstract
+        | N::Begin { .. }
+        | N::Error => KeyChildren::All,
+    }
+}
+
+/// Call `f` on each child of `expr` that holds keys of `expr` ([`key_children`]).
+fn walk_key_children(expr: &Expr, mut f: impl FnMut(&Expr)) {
+    match (key_children(&expr.node), &expr.node) {
+        (KeyChildren::All, _) => expr.walk_children(f),
+        (KeyChildren::None, _) => {}
+        (KeyChildren::ComposeSource, TypedExprNode::Compose(stages)) => {
+            if let Some(source) = stages.first() {
+                f(source);
+            }
+        }
+        (KeyChildren::ComposeSource, _) => unreachable!("only a composition has a source"),
+    }
+}
+
+/// [`walk_key_children`], mutably.
+fn walk_key_children_mut(expr: &mut Expr, mut f: impl FnMut(&mut Expr)) {
+    match (key_children(&expr.node), &mut expr.node) {
+        (KeyChildren::All, _) => expr.walk_children_mut(f),
+        (KeyChildren::None, _) => {}
+        (KeyChildren::ComposeSource, TypedExprNode::Compose(stages)) => {
+            if let Some(source) = stages.first_mut() {
+                f(source);
+            }
+        }
+        (KeyChildren::ComposeSource, _) => unreachable!("only a composition has a source"),
     }
 }
 
@@ -928,6 +1045,10 @@ fn erase_determined_boxes(
         Some(
             crate::ccl::ty::TypeKind::UIntRanges
                 | crate::ccl::ty::TypeKind::SubtypesOf(_)
+                | crate::ccl::ty::TypeKind::LosslessSubtypesOf(_)
+                | crate::ccl::ty::TypeKind::LosslessSupertypesOf(_)
+                | crate::ccl::ty::TypeKind::Union(_)
+                | crate::ccl::ty::TypeKind::Intersection(_)
                 | crate::ccl::ty::TypeKind::Type
         )
     );
@@ -980,7 +1101,7 @@ mod tests {
                     body: Expr::new(TypedExprNode::Var(Name::from("zs"))).with_ty(coll.clone()),
                 },
             ],
-            refuted: Vec::new(),
+            refuted: Default::default(),
         })
         .with_ty(coll.clone());
         let ty = Type::refined_one(

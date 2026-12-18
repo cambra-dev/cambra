@@ -1,12 +1,9 @@
 //! SQL-style INNER JOIN over two record lists — pair each user with their
 //! orders by user-id, projecting customer name and order total.
 
-use super::common::expect_scalar;
+use super::common::expect_stdout;
 
 #[test]
 fn inner_join() {
-    expect_scalar(
-        include_str!("program.cambra"),
-        r#"Function [ {customer: "alice", total: 50}, {customer: "alice", total: 100}, {customer: "bob", total: 75} ]"#,
-    );
+    expect_stdout("inner_join", &["alice: 50", "alice: 100", "bob: 75"]);
 }

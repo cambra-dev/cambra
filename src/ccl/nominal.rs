@@ -137,6 +137,83 @@ pub fn ctor_is(
     )
 }
 
+/// The checked answer is present exactly when the key inhabits the actual domain.
+/// Keep this as a proof term, not an eagerly evaluated test of inference bounds.
+pub fn lookup_checked_refinement(
+    key: crate::ccl::TypedExpr,
+    collection: crate::ccl::TypedExpr,
+    domain: Type,
+    source: Type,
+    option: &Rc<NominalDecl>,
+    payload: &Type,
+) -> Refinement {
+    use crate::ccl::{BinOpKind, CompareKind, TypedExpr, TypedExprNode, UnaryOpKind};
+    let bool_ty = Type::Base(BaseType::Bool);
+    let member = TypedExpr::new(TypedExprNode::Member {
+        key: Box::new(key),
+        collection: Some(Rc::new(collection)),
+        domain,
+        source: Some(source),
+    })
+    .with_ty(bool_ty.clone());
+    let elem = TypedExpr::var(Name::elem()).with_ty(Type::option_of(option, payload.clone()));
+    let ctor = CtorRef {
+        decl: option.clone(),
+        ctor: crate::ccl::ty::V_NONE.name().into(),
+    };
+    let is_none = ctor_is(elem, &ctor, std::slice::from_ref(payload));
+    let present = TypedExpr::unary(UnaryOpKind::Not, is_none).with_ty(bool_ty.clone());
+    Refinement::born(Rc::new(
+        TypedExpr::binop(member, BinOpKind::Compare(CompareKind::Equals), present).with_ty(bool_ty),
+    ))
+}
+
+/// Recognize the exact compiler-generated membership equivalence.
+pub fn membership_judgment(r: &Refinement) -> Option<&crate::ccl::TypedExpr> {
+    use crate::ccl::{BinOpKind, CompareKind, TypedExprNode};
+    let TypedExprNode::BinOp {
+        left, op, right, ..
+    } = &r.predicate.node
+    else {
+        return None;
+    };
+    if op.unrefined() != BinOpKind::Compare(CompareKind::Equals) {
+        return None;
+    }
+    [
+        (left.as_ref(), right.as_ref()),
+        (right.as_ref(), left.as_ref()),
+    ]
+    .into_iter()
+    .find_map(|(member, present)| {
+        (matches!(member.node, TypedExprNode::Member { .. }) && excludes_none(present))
+            .then_some(member)
+    })
+}
+
+/// The refinement demanded by extracting an Option's payload.
+pub fn excludes_none(e: &crate::ccl::TypedExpr) -> bool {
+    use crate::ccl::{TypedExprNode, UnaryOpKind};
+    let TypedExprNode::UnaryOp(op, inner, _) = &e.node else {
+        return false;
+    };
+    if op.unrefined() != UnaryOpKind::Not {
+        return false;
+    }
+    tests_elem_is_none(inner)
+}
+
+/// The refinement that the answer was built by Option::none.
+pub(crate) fn tests_elem_is_none(e: &crate::ccl::TypedExpr) -> bool {
+    use crate::ccl::{Builtin, TypedExprNode};
+    let TypedExprNode::Apply { function, argument } = &e.node else {
+        return false;
+    };
+    matches!(&argument.node, TypedExprNode::Var(n) if *n == Name::elem())
+        && matches!(&function.node, TypedExprNode::Builtin(Builtin::CtorIs(c))
+            if c.decl.is_option() && c.ctor == crate::ccl::ty::V_NONE.name())
+}
+
 /// `value ▷ ctor_payload(N::c)`: the payload of `value`, an `N(args)` built by `ctor`
 /// ([`crate::ccl::Builtin::CtorPayload`]).
 pub fn ctor_payload(
@@ -173,15 +250,18 @@ fn observe(
 }
 
 /// The refinements of the `N(args)` that `ctor` builds from `argument`:
-/// `__elem ▷ ctor_is(N::c)`, and `(__elem ▷ ctor_payload(N::c)) == argument` for a constructor
+/// `__elem ▷ ctor_is(N::c)`, and `(__elem ▷ ctor_payload(N::c)) ≡ argument` for a constructor
 /// that takes an argument (`docs/chl-spec.md`, "Constructors state what they build").
 ///
-/// The argument is stated only where it is a term ([`is_term`]), as [`arm_facts`] states the
-/// scrutinee: any other argument would copy a program into the type. Of a term the refinement
-/// encoding cannot read, it drops what it cannot read, as it drops any assumption outside its
-/// fragment.
+/// The argument is stated only where a type may state it ([`type_may_state`]), as [`arm_facts`]
+/// states the scrutinee: any other argument would copy a program into the type. Where inlining
+/// moves an argument a type may not state into a list element, it drops the statement from the
+/// types that named the argument's binder (`inline::forget_in_types`), so they agree with the
+/// type the check after inlining derives from the payload it finds. Of an argument the
+/// refinement encoding cannot read, such as `box([1])`, it drops what it cannot read, as it drops
+/// any assumption outside its fragment.
 ///
-/// [`is_term`]: crate::ccl::infer::solver::smt::is_term
+/// [`type_may_state`]: crate::ccl::infer::solver::smt::type_may_state
 pub fn ctor_refinements(
     solver: &mut Solver,
     ctor: &CtorRef,
@@ -198,11 +278,11 @@ pub fn ctor_refinements(
         .decl
         .ctor(&ctor.ctor)
         .is_some_and(|c| !c.params.is_empty());
-    if takes_argument && crate::ccl::infer::solver::smt::is_term(&argument) {
+    if takes_argument && crate::ccl::infer::solver::smt::type_may_state(&argument) {
         refinements.push(born(
             TypedExpr::binop(
                 ctor_payload(solver, elem(), ctor, args),
-                BinOpKind::Compare(CompareKind::Equals),
+                BinOpKind::Compare(CompareKind::SameValue),
                 argument,
             )
             .with_ty(Type::Base(BaseType::Bool)),
@@ -225,15 +305,15 @@ pub fn states_constructors(decl: &NominalDecl) -> bool {
 
 /// What an arm of a `match` over `scrutinee`, a value of `decl` at `args`, knows of the
 /// value it matched: that `ctor` built it, `scrutinee ▷ ctor_is(N::c)`, and that its payload is
-/// what the arm binds, `(scrutinee ▷ ctor_payload(N::c)) == 𝑣` for `payload`'s binder `𝑣`
+/// what the arm binds, `(scrutinee ▷ ctor_payload(N::c)) ≡ 𝑣` for `payload`'s binder `𝑣`
 /// (`src/ccl/design/type-inference.md`, "Arm facts").
 ///
-/// `None` when `scrutinee` is not a term ([`is_term`]): a fact restates the scrutinee, and only a
-/// term can be restated without copying a program into a type. The grammar is closed under
-/// substitution, so a scrutinee that a `let`'s discharge or an inlined call rewrites keeps its
-/// facts.
+/// `None` when a type may not state `scrutinee` ([`type_may_state`]): a fact restates the
+/// scrutinee, and only what a type may state can be restated without copying a program into a
+/// type. The grammar is closed under substituting an expression in it for a name, so a scrutinee
+/// that a `let`'s discharge or an inlined call rewrites to such an expression keeps its facts.
 ///
-/// [`is_term`]: crate::ccl::infer::solver::smt::is_term
+/// [`type_may_state`]: crate::ccl::infer::solver::smt::type_may_state
 pub fn arm_facts(
     vars: &mut dyn Vars,
     scrutinee: &crate::ccl::TypedExpr,
@@ -243,7 +323,7 @@ pub fn arm_facts(
     payload: Option<&crate::ccl::TypedBinding>,
 ) -> Option<Vec<crate::ccl::TypedExpr>> {
     use crate::ccl::{BinOpKind, CompareKind, TypedExpr};
-    if !crate::ccl::infer::solver::smt::is_term(scrutinee) {
+    if !crate::ccl::infer::solver::smt::type_may_state(scrutinee) {
         return None;
     }
     let ctor = CtorRef {
@@ -258,7 +338,7 @@ pub fn arm_facts(
         facts.push(
             TypedExpr::binop(
                 ctor_payload(vars, read(), &ctor, args),
-                BinOpKind::Compare(CompareKind::Equals),
+                BinOpKind::Compare(CompareKind::SameValue),
                 bound,
             )
             .with_ty(Type::Base(BaseType::Bool)),
@@ -272,7 +352,7 @@ pub fn arm_facts(
 /// ctor_is(N::c))` for each `c` in `named`, the constructors the arms before it name
 /// (`src/ccl/design/type-inference.md`, "Arm facts").
 ///
-/// `None` when `scrutinee` is not a term, as for [`arm_facts`]. A `match` arm has no guard, so an
+/// `None` when a type may not state `scrutinee`, as for [`arm_facts`]. A `match` arm has no guard, so an
 /// arm before the default one rejects only the values its constructor did not build.
 pub fn default_arm_facts(
     vars: &mut dyn Vars,
@@ -1559,9 +1639,8 @@ impl<'a, V> IntoIterator for &'a DeclMap<V> {
 ///
 /// A compute function's domain is contravariant, a data function's is invariant
 /// (`src/ccl/design/type-inference.md`, "Data domains are invariant"), and a codomain is
-/// covariant. A `SubtypesOf` kind is ordered by its bound covariantly
-/// (`constrain_type_kinds`), and a listed candidate is matched by equality, so it is
-/// invariant. A history is invariant in both children ([`Type::History`]).
+/// covariant. A data function's witnesses report their kinds through [`kind_occurrences`]. A
+/// history is invariant in both children ([`Type::History`]).
 fn occurrences(
     vars: &mut dyn Vars,
     ty: &Type,
@@ -1588,16 +1667,7 @@ fn occurrences(
         } => {
             if let FunKind::Data(Some(witnesses)) = fun_kind {
                 for w in witnesses.iter() {
-                    match &w.type_kind() {
-                        TypeKind::SubtypesOf(bound) => occurrences(vars, bound, at, f),
-                        TypeKind::Enumerated(candidates) => candidates
-                            .iter()
-                            .for_each(|c| occurrences(vars, c, Variance::Invariant, f)),
-                        TypeKind::UIntRanges | TypeKind::Type => {}
-                        TypeKind::Family { .. } => unreachable!(
-                            "a family's kind is a family parameter's, and no witness ranges over it"
-                        ),
-                    }
+                    kind_occurrences(vars, &w.type_kind(), at, f);
                 }
             }
             let domain_variance = if fun_kind.resolved_in(vars).is_data() {
@@ -1619,6 +1689,38 @@ fn occurrences(
             }
         }
         _ => ty.walk_children(|child| occurrences(vars, child, at, f)),
+    }
+}
+
+/// Report each type parameter occurring in `kind`, a witness's kind at variance `at`.
+///
+/// A `SubtypesOf` kind is ordered by its bound covariantly (`constrain_type_kinds`). A
+/// `LosslessSubtypesOf` or `LosslessSupertypesOf` kind is ordered by a lossless edge between its
+/// bounds, which an edge to a supertype of the bound need not be (a record with fewer fields), so
+/// the bound is invariant. A listed candidate is matched by equality, so it is invariant too. A
+/// union or an intersection reports each operand at `at`.
+fn kind_occurrences(
+    vars: &mut dyn Vars,
+    kind: &TypeKind,
+    at: Variance,
+    f: &mut dyn FnMut(TypeParamId, Variance),
+) {
+    match kind {
+        TypeKind::SubtypesOf(bound) => occurrences(vars, bound, at, f),
+        TypeKind::LosslessSubtypesOf(bound) | TypeKind::LosslessSupertypesOf(bound) => {
+            occurrences(vars, bound, Variance::Invariant, f)
+        }
+        TypeKind::Enumerated(candidates) => {
+            for candidate in candidates {
+                occurrences(vars, candidate, Variance::Invariant, f);
+            }
+        }
+        TypeKind::Union(arms) | TypeKind::Intersection(arms) => {
+            for arm in arms {
+                kind_occurrences(vars, arm, at, f);
+            }
+        }
+        TypeKind::UIntRanges | TypeKind::Type => {}
     }
 }
 

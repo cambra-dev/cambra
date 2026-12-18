@@ -79,7 +79,7 @@ struct Parser<'t> {
     /// How many operations the chain read so far. The identity, a composition of others, a `let`
     /// and a variable count as none, a `zip` as two whatever its arity, and every other element
     /// as one. A prefix is taken only when it reads two or more ([`fuse_prefix`]), so a `zip`
-    /// alone is taken.
+    /// alone is taken. A filter's predicate has no minimum ([`fuse_predicate`]).
     ops: usize,
     /// How many `Tag` arms the parse opened, which numbers their payload placeholders.
     placeholders: usize,
@@ -448,6 +448,21 @@ impl<'t> Parser<'t> {
                 let extent = op.output_extent(&operand);
                 Some(Val::Slot(self.emit(Instr::Un(op, a)), extent))
             }
+            // A union read from the input is tested row by row. One the chain built holds a single
+            // arm, so the test is decided while parsing.
+            TypedExprNode::Builtin(Builtin::VariantIs(tag)) => match cur {
+                Val::Read(path, extent @ Extent::Union(_)) if is_plain(&extent) => {
+                    let tag = tag.clone();
+                    Some(Val::Slot(
+                        self.emit(Instr::Is { tag, path }),
+                        Extent::Base(BaseType::Bool),
+                    ))
+                }
+                Val::Wrap(built, _, _) => {
+                    Self::constant(Value::Bool(built == *tag), Extent::Base(BaseType::Bool))
+                }
+                _ => None,
+            },
             // The union's arms come from the node's codomain, since the payload names only `tag`.
             // A union with an arm that holds a collection is a union of tiles
             // (`Tiling::from_extent`), not a column, so its wrap keeps the `VariantWrap` operator.
@@ -577,9 +592,43 @@ pub fn fuse_prefix(
     input: &Extent,
     extent_of: &dyn Fn(&Type) -> Option<Extent>,
 ) -> Option<Fused> {
+    fuse(chain, input, extent_of, false)
+}
+
+/// [`fuse_prefix`] for a filter's predicate, which the `Filter` evaluates over its input's values.
+/// A prefix of any number of operations is eligible. A prefix that reads a column of the input
+/// with a view is the program of that one read.
+pub fn fuse_predicate(
+    chain: &[Expr],
+    input: &Extent,
+    extent_of: &dyn Fn(&Type) -> Option<Extent>,
+) -> Option<Fused> {
+    fuse(chain, input, extent_of, true)
+}
+
+fn fuse(
+    chain: &[Expr],
+    input: &Extent,
+    extent_of: &dyn Fn(&Type) -> Option<Extent>,
+    predicate: bool,
+) -> Option<Fused> {
     if !is_plain(input) {
         return None;
     }
+    // A program computes its result, except that a predicate's program may be one read.
+    let builds_its_result = |program: &ScalarProgram| {
+        program.constructors_build_only_the_result()
+            || predicate
+                && matches!(program.instrs.last(), Some(Instr::Input { .. }))
+                && program.constructors_are_placed()
+    };
+    // A predicate that reads one column with a view is the program of that one `Input`.
+    let end = |parser: &mut Parser, v: &Val| match v {
+        Val::Read(path, extent) if predicate && has_view(extent) => {
+            Val::Slot(parser.input(path), extent.clone())
+        }
+        _ => v.clone(),
+    };
     let mut parser = Parser::new(extent_of);
     let mut cur = Val::Read(Vec::new(), input.clone());
     // The chosen prefix: how many elements it consumes, how many instructions it holds before
@@ -590,18 +639,19 @@ pub fn fuse_prefix(
             break;
         };
         cur = next;
-        if parser.ops >= 2 {
+        if predicate || parser.ops >= 2 {
             // Probing a product output emits instructions that later elements must not read.
             // Discard them now and rebuild the output only for the chosen prefix.
             let len = parser.instrs.len();
+            let root = end(&mut parser, &cur);
             // A `Case` that constructs is emitted while its element is read, not while the output
             // is probed, so a prefix whose output does not read it would hold an unread
             // constructor.
-            if parser.root_of(&cur).is_some() {
+            if parser.root_of(&root).is_some() {
                 let probed = ScalarProgram {
                     instrs: std::mem::take(&mut parser.instrs),
                 };
-                if probed.constructors_build_only_the_result() {
+                if builds_its_result(&probed) {
                     best = Some((k + 1, len, cur.clone()));
                 }
                 parser.instrs = probed.instrs;
@@ -612,6 +662,7 @@ pub fn fuse_prefix(
     let (consumed, len, root) = best?;
     // Instructions past the prefix belong to an element the parse then abandoned.
     parser.truncate(len);
+    let root = end(&mut parser, &root);
     let (_, codomain) = parser
         .root_of(&root)
         .expect("the root is read from the state it was chosen in");
@@ -619,7 +670,7 @@ pub fn fuse_prefix(
         instrs: parser.instrs,
     };
     debug_assert!(
-        program.constructors_build_only_the_result(),
+        builds_its_result(&program),
         "a constructor is the last instruction or a field or payload of a later one, and no \
          operation reads one; got {program}"
     );

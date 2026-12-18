@@ -24,7 +24,7 @@ use smol_str::SmolStr;
 
 use super::*;
 use crate::ccl::infer::solver::traits::{
-    Assoc, DeclaredAt, Implementation, InstanceHead, InstanceTable, ProductReading, Signature,
+    Assoc, BuiltinReading, DeclaredAt, Implementation, InstanceHead, InstanceTable, Signature,
     StdTrait, StructuralReading, Supplier, Trait, TraitDecl, TraitFunction, TraitInstance,
     compares_by_value_given, entailed, replace_params, unify_all,
 };
@@ -500,7 +500,7 @@ fn declare_trait(decl: &ChlTraitDecl, ctx: &mut LoweringContext) -> Result<Trait
         .labels
         .as_ref()
         .map_or_else(Vec::new, |path| path.segments().to_vec());
-    let (products, reads_collections) = builtin_trait_reading(decl, ctx)?;
+    let reading = builtin_trait_reading(decl, ctx)?;
     let prelude_shadowed = crate::ccl::load::prelude_name(&module, &name.node)
         .is_some_and(|bound| ctx.prelude_names_declared.contains(&bound));
     Ok(Trait::declared(TraitDecl {
@@ -516,8 +516,11 @@ fn declare_trait(decl: &ChlTraitDecl, ctx: &mut LoweringContext) -> Result<Trait
         functions,
         requires,
         named,
-        products,
-        structural_reading: reads_collections.then_some(StructuralReading::CollectionElements),
+        products: reading.products,
+        collections: reading.collections,
+        structural_reading: reading
+            .collection_rule
+            .then_some(StructuralReading::Collection),
         method: false,
         prelude_shadowed,
     }))
@@ -576,19 +579,18 @@ fn builtin_outside_std(at: Span) -> LoweringError {
     )
 }
 
-/// What the compiler answers the trait `decl` with beyond its instances: the products that
-/// satisfy it by their components and whether a structural collection does as itself. A
-/// trait does so exactly when it is `@Builtin` ([`StdTrait::builtin_reading`]).
+/// What the compiler answers the trait `decl` with beyond its instances. A trait has such a
+/// reading exactly when it is `@Builtin` ([`StdTrait::builtin_reading`]).
 fn builtin_trait_reading(
     decl: &ChlTraitDecl,
     ctx: &LoweringContext,
-) -> Result<(ProductReading, bool), LoweringError> {
+) -> Result<BuiltinReading, LoweringError> {
     let named = lowering_std(ctx)
         .then(|| StdTrait::named(&decl.name.node))
         .flatten();
     let reading = named.and_then(StdTrait::builtin_reading);
     match (decl.builtin, reading) {
-        (None, None) => Ok((ProductReading::None, false)),
+        (None, None) => Ok(BuiltinReading::NONE),
         (Some(_), Some(reading)) => Ok(reading),
         (Some(at), None) if !lowering_std(ctx) => Err(builtin_outside_std(at)),
         (Some(at), None) => Err(LoweringError::internal(
@@ -611,7 +613,7 @@ fn builtin_trait_reading(
 /// Make every data-function type in `ty` whose funkind is a hole a plain collection. An
 /// instance's associated type is one type at every use, and a funkind hole is a fresh kind per
 /// use, which a sum could pin after inference has read the instance
-/// (`docs/chl-spec.md`, "6.3 Direction: collection types [Decided]").
+/// (`docs/chl-spec.md`, "6.3 Direction: collection types \[Decided\]").
 fn close_kind_holes(ty: &mut Type) {
     if let Type::Fun { fun_kind, .. } = ty
         && matches!(fun_kind, crate::ccl::FunKind::Var(v) if v.is_hole())
@@ -1168,16 +1170,17 @@ fn declare_instance(
                 ),
             ));
         }
-        // A loop walks its source through one `elements` call to a structural collection,
-        // so a nominal `Elements` would need a second instance's `elements` after it
+        // A trait with the collection rule associates a structural collection. A nominal
+        // associated type would need another instance of the trait to reach one
         // (`docs/chl-spec.md`, "Trait requirements").
-        if trait_.is_std(StdTrait::Iterable) && matches!(ty, Type::Nominal(..)) {
+        if trait_.reads_collections() && matches!(ty, Type::Nominal(..)) {
             return Err(LoweringError::unsupported(
                 a.value.span,
                 format!(
-                    "`Elements = {ty}` in `instance {}` is a nominal type, and an `Elements` that \
+                    "`{assoc_name} = {ty}` in `instance {}` is a nominal type, and an `{assoc_name}` that \
                      is not a structural collection is not supported yet",
-                    head_spelling(&trait_, &operands)
+                    head_spelling(&trait_, &operands),
+                    assoc_name = a.name
                 ),
             ));
         }
@@ -2001,7 +2004,7 @@ fn lower_instance_def(
         ctx.type_params_in_scope.push(n.to_string());
         declared.push(PolyParam {
             param: Rc::clone(p),
-            kind: TypeKind::Type,
+            kind: TypeKind::Type.into(),
             bound_at: None,
         });
         spans.push(None);
@@ -2057,7 +2060,7 @@ fn lower_instance_def(
     };
     declared.extend(own.iter().map(|p| PolyParam {
         param: Rc::clone(p),
-        kind: TypeKind::Type,
+        kind: TypeKind::Type.into(),
         bound_at: None,
     }));
     // The trait's signature at the instance's types.
@@ -2371,6 +2374,16 @@ impl LoweringContext {
         std::mem::take(&mut self.instances)
     }
 
+    /// The trait `std` declares as `named`: the module's own declaration while `std` lowers, and
+    /// the recorded one in every module after it ([`Self::declare_std_traits`]).
+    pub(super) fn std_trait(&self, named: StdTrait) -> Trait {
+        self.traits
+            .iter()
+            .find(|t| t.is_std(named))
+            .cloned()
+            .unwrap_or_else(|| self.instances.std_trait(named))
+    }
+
     /// Record each trait `std` declares that the compiler names, once `std` has lowered: the
     /// module's own traits are `ctx.traits` until the next module begins.
     pub(super) fn declare_std_traits(&mut self) {
@@ -2422,7 +2435,7 @@ impl LoweringContext {
 /// of a program of one literal).
 #[cfg(test)]
 pub fn std_instances() -> InstanceTable {
-    let mut ctx = LoweringContext::default();
+    let mut ctx = LoweringContext::for_value();
     let program = crate::ccl::load::LoadedProgram::test("1");
     modules::lower_program(&program, &mut ctx)
         .into_result()

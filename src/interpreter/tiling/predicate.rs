@@ -8,7 +8,6 @@ use record_trie::{Op, RecordTrie};
 use smol_str::SmolStr;
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::sync::PoisonError;
 
 use bit_set::BitSet;
 use intervalsets::{
@@ -762,8 +761,14 @@ impl Predicate {
             | (_, Predicate::Record(RecordPredicate::Indexed(trie))) => {
                 trie.apply(self, other, Op::Minus)
             }
+            // A single point minus an interval set is a membership test.
+            // intervalsets takes quadratic time to subtract many disjoint runs.
             (Predicate::Intervals(a), Predicate::Intervals(b)) => {
-                Predicate::intervals(a.difference(b))
+                match self.single_interval_value() {
+                    Some(key) if holds(b, key) => Predicate::False,
+                    Some(_) => self.clone(),
+                    None => Predicate::intervals(a.difference(b)),
+                }
             }
             // U ∖ Intervals(s): everything not in s — representable as the complement.
             (s, Predicate::Intervals(i)) if s.is_true() => Predicate::intervals(i.complement()),
@@ -1226,8 +1231,7 @@ impl Predicate {
         }
     }
 
-    /// The exact bounds of a single closed UInt interval, including a single key.
-    pub(crate) fn as_uint_range(&self) -> Option<std::ops::RangeInclusive<u64>> {
+    fn closed_interval_bounds(&self) -> Option<(&Value, &Value)> {
         let Self::Intervals(set) = self else {
             return None;
         };
@@ -1235,10 +1239,19 @@ impl Predicate {
             return None;
         };
         let (left, right) = (run.left()?, run.right()?);
-        match (left.value(), right.value()) {
-            (Value::UInt(first), Value::UInt(last)) if left.is_closed() && right.is_closed() => {
-                Some(*first..=*last)
-            }
+        (left.is_closed() && right.is_closed()).then(|| (left.value(), right.value()))
+    }
+
+    /// The only admitted scalar when this is a closed point interval.
+    pub(crate) fn single_interval_value(&self) -> Option<&Value> {
+        let (left, right) = self.closed_interval_bounds()?;
+        (left == right).then_some(left)
+    }
+
+    /// The exact bounds of a single closed UInt interval, including a single key.
+    pub(crate) fn as_uint_range(&self) -> Option<std::ops::RangeInclusive<u64>> {
+        match self.closed_interval_bounds()? {
+            (Value::UInt(first), Value::UInt(last)) => Some(*first..=*last),
             _ => None,
         }
     }
@@ -1342,9 +1355,19 @@ impl Predicate {
     /// united. A whole child domain closes its enclosing row, so a reader uniting statements made
     /// at the level beneath reads them there.
     pub(crate) fn rows_whole_beneath(&self) -> Predicate {
+        self.rows_whole_beneath_in(None)
+    }
+
+    /// [`rows_whole_beneath`](Self::rows_whole_beneath) where the level beneath has the domain
+    /// `extent`: a row is whole where the keys stated for it cover `extent`
+    /// ([`covers_extent`](Self::covers_extent)), which over a finite extent need not be `True`.
+    /// A row is whole only where some key of it is stated: `False` covers an empty extent, and
+    /// a statement of nothing closes no row.
+    pub(crate) fn rows_whole_beneath_in(&self, extent: Option<&Extent>) -> Predicate {
+        let covers = |keys: &Predicate| !keys.is_false() && keys.covers_extent(extent);
         // Unqualified child keys count toward the completion of every row.
         let shared_keys = self.unqualified_arms();
-        if shared_keys.is_true() {
+        if covers(&shared_keys) {
             return Predicate::True;
         }
         let qualified: Vec<(&Predicate, &Predicate)> = self
@@ -1361,18 +1384,33 @@ impl Predicate {
                 .filter(|(row, here)| {
                     let mut keys = here.union(&shared_keys);
                     for (covering, more) in &qualified {
-                        if keys.is_true() {
+                        if covers(&keys) {
                             break;
                         }
                         if !std::ptr::eq(*covering, *row) && covering.subsumes(row) {
                             keys = keys.union(more);
                         }
                     }
-                    keys.is_true()
+                    covers(&keys)
                 })
                 .map(|(row, _)| (*row).clone())
                 .collect(),
         )
+    }
+
+    /// Whether this predicate states every key of a domain whose extent is `extent`. `True`
+    /// covers every extent. A predicate covers a `UIntRange` where it subsumes each run
+    /// ([`covers_positions`](Self::covers_positions)), and `Unit` where an unqualified arm holds
+    /// `unit`. It covers any other extent, or no extent, only as `True`.
+    pub(crate) fn covers_extent(&self, extent: Option<&Extent>) -> bool {
+        if self.is_true() {
+            return true;
+        }
+        match extent {
+            Some(Extent::UIntRange(positions)) => self.covers_positions(positions),
+            Some(Extent::Base(BaseType::Unit)) => self.unqualified_arms().contains(&Value::Unit),
+            _ => false,
+        }
     }
 
     /// Whether this predicate admits every position of `positions`, a set of `UInt` positions
@@ -1619,7 +1657,7 @@ impl Predicate {
     /// claims has levels this one does not. [`is_applicable_over`](Self::is_applicable_over) is the
     /// form that carries them.
     pub fn is_applicable_to(&self, extent: &Extent) -> bool {
-        self.is_applicable_over(std::slice::from_ref(extent))
+        self.is_applicable_over(&[extent])
     }
 
     /// [`is_applicable_to`](Self::is_applicable_to) over the levels a path runs through,
@@ -1629,7 +1667,7 @@ impl Predicate {
     /// enclosing path is checked against that path's extents, so a component read
     /// against the wrong level is refused here rather than at the value that trips over
     /// it. Every other arm describes the innermost level alone.
-    pub fn is_applicable_over(&self, extents: &[Extent]) -> bool {
+    pub fn is_applicable_over(&self, extents: &[&Extent]) -> bool {
         match self {
             Predicate::Qualified { enclosing, here } => {
                 let Some((own, above)) = extents.split_last() else {
@@ -1637,26 +1675,17 @@ impl Predicate {
                 };
                 !above.is_empty()
                     && enclosing.is_applicable_over(above)
-                    && here.is_applicable_over(std::slice::from_ref(own))
+                    && here.is_applicable_to(own)
             }
             // An arm may name an enclosing path, so the levels go down whole.
             Predicate::Or(arms) => arms.iter().all(|p| p.is_applicable_over(extents)),
-            innermost => extents
-                .last()
-                .is_some_and(|extent| innermost.applies_to_level(extent)),
+            innermost => extents.last().is_some_and(|extent| {
+                extent.check_element(|element| innermost.applies_to_level(element))
+            }),
         }
     }
 
     fn applies_to_level(&self, extent: &Extent) -> bool {
-        // Resolve transparent extent wrappers before matching.
-        let extent = match extent {
-            Extent::DataSourceDomain(src) => src
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .element_extent(),
-            Extent::Restricted { base, .. } => *base.clone(),
-            other => other.clone(),
-        };
         match self {
             Predicate::True | Predicate::False => true,
             Predicate::Intervals(s) => {
@@ -1668,15 +1697,15 @@ impl Predicate {
                 else {
                     return true;
                 };
-                value_is_of_extent(sample, &extent)
+                value_is_of_extent(sample, extent)
             }
-            Predicate::Record(record) => record.applicable(&extent),
+            Predicate::Record(record) => record.applicable(extent),
             // Handled by `is_applicable_over`, which carries the levels these two need.
             Predicate::Qualified { .. } | Predicate::Or(_) => {
                 unreachable!("a path-shaped predicate is checked over its levels")
             }
             // Union: each per-variant predicate must be applicable to its variant extent.
-            Predicate::Union { tags, .. } => match &extent {
+            Predicate::Union { tags, .. } => match extent {
                 // Width subtyping: the predicate may name fewer tags than the extent
                 // declares, and `rest` covers the others, but every tag it does name must
                 // match that tag's extent.
@@ -1732,14 +1761,41 @@ fn is_whole(set: &IntervalSet<Value>, range: Option<&Interval<Value>>) -> bool {
 /// because predicates over a single-valued type are always `True`/`False` — no interval
 /// set is ever created for a Unit column.
 fn value_is_of_extent(v: &Value, extent: &Extent) -> bool {
-    matches!(
-        (v, extent),
+    // Records and unions have their own predicate representations. A materialized
+    // collection key is one value in the position order, so it takes an interval.
+    match (v, extent) {
+        (Value::Function(bindings), Extent::Function { domain, codomain }) => bindings
+            .iter()
+            .all(|b| value_shape(&b.input, domain) && value_shape(&b.output, codomain)),
         (Value::Int(_), Extent::Base(BaseType::Int))
-            | (Value::UInt(_), Extent::Base(BaseType::UInt))
-            | (Value::UInt(_), Extent::UIntRange(_))
-            | (Value::Bool(_), Extent::Base(BaseType::Bool))
-            | (Value::String(_), Extent::Base(BaseType::String))
-    )
+        | (Value::UInt(_), Extent::Base(BaseType::UInt))
+        | (Value::UInt(_), Extent::UIntRange(_))
+        | (Value::Bool(_), Extent::Base(BaseType::Bool))
+        | (Value::String(_), Extent::Base(BaseType::String)) => true,
+        _ => false,
+    }
+}
+
+/// The shape of a value held inside a collection key.
+fn value_shape(v: &Value, extent: &Extent) -> bool {
+    match (v, extent) {
+        (Value::Unit, Extent::Base(BaseType::Unit)) => true,
+        (Value::Record(fields), Extent::Record(types)) => {
+            fields.len() == types.len()
+                && fields.iter().all(|(name, value)| {
+                    types
+                        .get(name)
+                        .is_some_and(|extent| value_shape(value, extent))
+                })
+        }
+        (Value::Union { tag, inner }, Extent::Union(arms)) => arms
+            .get(tag)
+            .is_some_and(|extent| value_shape(inner, extent)),
+        (v, extent @ (Extent::Restricted { .. } | Extent::DataSourceDomain(_))) => {
+            extent.check_element(|element| value_shape(v, element))
+        }
+        _ => value_is_of_extent(v, extent),
+    }
 }
 
 /// Converts a slice of values into a `Predicate::Intervals` with adjacent discrete values merged
@@ -2065,6 +2121,72 @@ mod tests {
             short.rows_whole_beneath().is_false(),
             "key 3 of row 1 is not stated"
         );
+    }
+
+    /// Over the extent `0..3`, a row whose positions `0..=2` are stated is whole without a `True`
+    /// statement. Two arms state row 0 whole together when one arm's rows `≤ 1` subsume the
+    /// other's row `0`. A row stated through position 1 is not whole. With no extent, only `True`
+    /// closes a row. Over the empty extent `0..0`, a statement of nothing closes no row.
+    #[test]
+    fn a_row_stated_through_its_extent_is_whole() {
+        let uint = |n: u64| Value::UInt(n);
+        let extent = range(3);
+        let whole_row =
+            Predicate::qualified(Predicate::point(uint(0)), Predicate::at_or_below(uint(2)));
+        assert_eq!(
+            whole_row.rows_whole_beneath_in(Some(&extent)),
+            Predicate::point(uint(0))
+        );
+        assert!(
+            whole_row.rows_whole_beneath().is_false(),
+            "with no extent, positions past 2 are not stated"
+        );
+        let in_parts = Predicate::Or(vec![
+            Predicate::qualified(Predicate::point(uint(0)), Predicate::at_or_below(uint(0))),
+            Predicate::qualified(
+                Predicate::at_or_below(uint(1)),
+                Predicate::at_or_below(uint(2)).minus(&Predicate::at_or_below(uint(0))),
+            ),
+        ]);
+        assert_eq!(
+            in_parts.rows_whole_beneath_in(Some(&extent)),
+            Predicate::point(uint(0)),
+            "row 1's position 0 is not stated"
+        );
+        let short =
+            Predicate::qualified(Predicate::point(uint(0)), Predicate::at_or_below(uint(1)));
+        assert!(
+            short.rows_whole_beneath_in(Some(&extent)).is_false(),
+            "position 2 of row 0 is not stated"
+        );
+        assert!(
+            Predicate::False
+                .rows_whole_beneath_in(Some(&range(0)))
+                .is_false(),
+            "nothing is stated"
+        );
+        assert_eq!(
+            Predicate::at_or_below(uint(2)).rows_whole_beneath_in(Some(&extent)),
+            Predicate::True,
+            "unqualified positions covering the extent close every row"
+        );
+    }
+
+    /// A statement covers a finite extent where it holds each of its keys, and covers any other
+    /// extent only as `True`.
+    #[test]
+    fn a_statement_covers_an_extent_where_it_holds_every_key() {
+        let uint = |n: u64| Value::UInt(n);
+        let through_two = Predicate::at_or_below(uint(2));
+        assert!(through_two.covers_extent(Some(&range(3))));
+        assert!(!through_two.covers_extent(Some(&range(4))));
+        assert!(!through_two.covers_extent(None));
+        assert!(!through_two.covers_extent(Some(&Extent::Base(BaseType::UInt))));
+        assert!(Predicate::point(Value::Unit).covers_extent(Some(&Extent::Base(BaseType::Unit))));
+        assert!(Predicate::True.covers_extent(None));
+        let unbounded = Extent::UIntRange(Interval::unbounded().into());
+        assert!(Predicate::True.covers_extent(Some(&unbounded)));
+        assert!(!through_two.covers_extent(Some(&unbounded)));
     }
 
     /// A region is a prefix exactly where it equals every position through its last: `{0, 2}`
@@ -2668,7 +2790,7 @@ mod tests {
             !box_.is_applicable_to(&range(2)),
             "it names an enclosing level the domain does not have"
         );
-        assert!(box_.is_applicable_over(&[range(2), range(2)]));
+        assert!(box_.is_applicable_over(&[&range(2), &range(2)]));
     }
 
     /// The half of the check that a predicate over one level cannot make: whether the
@@ -2677,7 +2799,7 @@ mod tests {
     fn a_qualified_predicates_enclosing_is_checked_against_the_level_above() {
         let box_ = Predicate::qualified(only(1), only(0));
         assert!(
-            !box_.is_applicable_over(&[bool_ext(), range(2)]),
+            !box_.is_applicable_over(&[&bool_ext(), &range(2)]),
             "the enclosing component is a key, not a boolean"
         );
     }
@@ -3931,6 +4053,32 @@ mod tests {
             Predicate::False
         );
         assert_eq!(Predicate::False.minus(&Predicate::True), Predicate::False);
+    }
+
+    #[test]
+    fn minus_single_string_key_respects_open_bounds_and_gaps() {
+        let key = |s: &str| Value::String(s.into());
+        let closed = Predicate::intervals(IntervalSet::new(vec![
+            Interval::closed_open(key("b"), key("d")),
+            Interval::open_closed(key("f"), key("h")),
+        ]));
+        for s in ["b", "c", "g", "h"] {
+            assert_eq!(Predicate::point(key(s)).minus(&closed), Predicate::False);
+        }
+        for s in ["a", "d", "e", "f", "i"] {
+            let point = Predicate::point(key(s));
+            assert_eq!(point.minus(&closed), point);
+        }
+    }
+
+    #[test]
+    fn minus_closed_parents_keeps_only_the_new_memo_path() {
+        let parents =
+            Predicate::from_column_value(&Tile::from_uints((0..256).step_by(2).collect()));
+        let path = |parent| Predicate::qualified(only(parent), only(7));
+        let closed = parents.descend(1);
+        assert!(path(254).minus(&closed).is_false());
+        assert_eq!(path(253).minus(&closed), path(253));
     }
 
     #[test]

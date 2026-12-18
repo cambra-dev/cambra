@@ -1,6 +1,6 @@
 //! Compiled programs run end to end through `crate::interpreter::dispatcher::run_program`: the
 //! dispatcher drives every pipeline breaker in the sink's producer chain on one thread, and the
-//! sink's own pipeline pulls its producer one package at a time. Each answer is checked against
+//! sink's own pipeline pulls its producer one morsel at a time. Each answer is checked against
 //! a fixed expected value.
 
 use crate::interpreter::TestDataSource;
@@ -47,7 +47,7 @@ fn dispatched_with(
         .map(|name| ctx.register_test_sink(*name))
         .collect();
     let loaded = LoadedProgram::test(source);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &loaded)
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     // The operators stay alive through the run: the map holds the fan-outs the chains share.
     let _operators = ctx.take_operator_map();
@@ -210,7 +210,7 @@ fn operator_graph(source: &str, live: bool) -> crate::interpreter::operator_grap
     }
     let _sink = ctx.register_test_sink("out");
     let loaded = LoadedProgram::test(source);
-    compile_program(&mut ctx, &loaded, Box::new(|| {}))
+    compile_program(&mut ctx, &loaded)
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"))
         .operator_graph
 }
@@ -484,7 +484,7 @@ fn a_sink_reads_the_pushes_of_a_values_output_memo() {
         out = test_sink()
         out << 1 + 2
     "};
-    answers(source, "3", &["Memo", "SinkBreaker"]);
+    answers(source, "3", &["Memo", "SinkConsumer"]);
     let (_, planned) = dispatched(source, 1);
     let sink = sink_of(&planned);
     assert!(sink.held, "{sink:?}");
@@ -498,7 +498,7 @@ fn a_sink_of_a_collection() {
         xs = [1, 2, 3]
         out << [x + 1 for x in xs]
     "};
-    answers(source, "Function [ 2, 3, 4 ]", &["Memo", "SinkBreaker"]);
+    answers(source, "Function [ 2, 3, 4 ]", &["Memo", "SinkConsumer"]);
     let (_, planned) = dispatched(source, 1);
     let sink = sink_of(&planned);
     assert!(sink.held, "{sink:?}");
@@ -519,7 +519,7 @@ fn two_sinks_each_run_as_a_pipeline_of_their_own() {
         assert_eq!(values, vec![Value::int(6), Value::int(3)], "{planned:?}");
         let sinks = planned
             .iter()
-            .filter(|plan| plan.name.starts_with("SinkBreaker"))
+            .filter(|plan| plan.name.starts_with("SinkConsumer"))
             .count();
         assert_eq!(sinks, 2, "{planned:?}");
     }
@@ -529,7 +529,7 @@ fn two_sinks_each_run_as_a_pipeline_of_their_own() {
 fn sink_of(planned: &[Planned]) -> &Planned {
     let [sink] = planned
         .iter()
-        .filter(|plan| plan.name.starts_with("SinkBreaker"))
+        .filter(|plan| plan.name.starts_with("SinkConsumer"))
         .collect::<Vec<_>>()[..]
     else {
         panic!("one sink pipeline: {planned:?}")
@@ -550,7 +550,7 @@ fn a_loop_over_a_literal() {
             out << total
         "},
         "6",
-        &["InductionDriver", "SinkBreaker"],
+        &["InductionDriver", "SinkConsumer"],
     );
 }
 
@@ -565,7 +565,7 @@ fn a_guarded_loop() {
                 total += x
         out << total
     "};
-    answers(source, "5", &["InductionDriver", "SinkBreaker"]);
+    answers(source, "5", &["InductionDriver", "SinkConsumer"]);
     let (_, planned) = dispatched(source, 1);
     let kinds = |planned: &[Planned], kind: &str| {
         planned
@@ -636,7 +636,7 @@ fn a_guarded_loop() {
     out << total
 "}, "0")]
 fn a_loop_over_a_filtered_list(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["InductionDriver", "SinkBreaker"]);
+    answers(source, expected, &["InductionDriver", "SinkConsumer"]);
 }
 
 /// Both keys use the same constructor. Consuming the first prefix leaves the second key open.
@@ -667,7 +667,7 @@ fn a_loop_over_a_let_bound_list() {
             total += x
         out << total
     "};
-    answers(source, "6", &["Memo", "InductionDriver", "SinkBreaker"]);
+    answers(source, "6", &["Memo", "InductionDriver", "SinkConsumer"]);
 }
 
 /// A loop's total and a sum both feed the sink.
@@ -683,7 +683,7 @@ fn a_loop_beside_a_sum() {
             out << total + sum(ys)
         "},
         "15",
-        &["InductionDriver", "Aggregate", "SinkBreaker"],
+        &["InductionDriver", "Aggregate", "SinkConsumer"],
     );
 }
 
@@ -698,7 +698,7 @@ fn a_nested_reader_waits_for_inputs() {
                 total += x * y
         out << total
     "};
-    answers(source, "18", &["InductionDriver", "SinkBreaker"]);
+    answers(source, "18", &["InductionDriver", "SinkConsumer"]);
     let (_, planned) = dispatched(source, 1);
     let inner = &planned;
     assert!(
@@ -718,7 +718,7 @@ fn a_nested_loop() {
                 total += x * y
         out << total
     "};
-    answers(source, "18", &["InductionDriver", "SinkBreaker"]);
+    answers(source, "18", &["InductionDriver", "SinkConsumer"]);
     let (_, planned) = dispatched(source, 1);
     assert!(
         planned
@@ -745,7 +745,7 @@ fn two_loops_in_sequence() {
             out << b
         "},
         "9",
-        &["InductionDriver", "SinkBreaker"],
+        &["InductionDriver", "SinkConsumer"],
     );
 }
 
@@ -765,7 +765,7 @@ fn a_nested_loop_seeded_from_the_outer_position() {
             out << total
         "},
         "15",
-        &["InductionDriver", "SinkBreaker"],
+        &["InductionDriver", "SinkConsumer"],
     );
 }
 
@@ -828,7 +828,7 @@ fn a_nested_loop_seeded_from_the_outer_position() {
     out << total
 "}, "54")]
 fn a_nested_loop_answers(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["InductionDriver", "SinkBreaker"]);
+    answers(source, expected, &["InductionDriver", "SinkConsumer"]);
 }
 
 /// Both decisions in the first inner row are idle. Its final read must still
@@ -847,8 +847,7 @@ fn a_guarded_inner_loop_closes_an_idle_row_with_parallel_workers() {
     for rows in [1, 3, usize::MAX] {
         let mut ctx = GlobalContext::default();
         let sink = ctx.register_test_sink("out");
-        let mut program =
-            compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {})).unwrap();
+        let mut program = compile_program(&mut ctx, &LoadedProgram::test(source)).unwrap();
         let _operators = ctx.take_operator_map();
         crate::interpreter::dispatcher::run_program_with_workers(&mut program, rows, 4).unwrap();
         let value = sink.value().unwrap();
@@ -876,8 +875,7 @@ fn a_grouped_inner_loop_remembers_the_gap_before_its_first_key() {
     for workers in [1, 4] {
         let mut ctx = GlobalContext::default();
         let sink = ctx.register_test_sink("out");
-        let mut program =
-            compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {})).unwrap();
+        let mut program = compile_program(&mut ctx, &LoadedProgram::test(source)).unwrap();
         let _operators = ctx.take_operator_map();
         crate::interpreter::dispatcher::run_program_with_workers(&mut program, 1, workers).unwrap();
         let value = sink.value().unwrap();
@@ -901,7 +899,7 @@ fn a_loop_nested_twice_over_nested_collections() {
             out << acc
         "},
         "36",
-        &["InductionDriver", "SinkBreaker"],
+        &["InductionDriver", "SinkConsumer"],
     );
 }
 
@@ -920,7 +918,7 @@ fn a_loop_nested_twice() {
             out << total
         "},
         "27",
-        &["InductionDriver", "SinkBreaker"],
+        &["InductionDriver", "SinkConsumer"],
     );
 }
 
@@ -945,7 +943,7 @@ fn a_loop_nested_twice() {
     out << total
 "}, "24")]
 fn a_nested_loop_aggregating_a_map_of_its_position(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["InductionDriver", "SinkBreaker"]);
+    answers(source, expected, &["InductionDriver", "SinkConsumer"]);
 }
 
 /// A nested loop with a condition in its body, on the inner and on the outer position, plans a
@@ -970,7 +968,7 @@ fn a_nested_loop_aggregating_a_map_of_its_position(#[case] source: &str, #[case]
     out << total
 "}, "3")]
 fn a_nested_loop_with_a_condition(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["InductionDriver", "SinkBreaker"]);
+    answers(source, expected, &["InductionDriver", "SinkConsumer"]);
 }
 
 /// Nested-loop bodies of the shapes the cases name: each plans a loop scope.
@@ -1067,7 +1065,7 @@ fn a_nested_loop_with_a_condition(#[case] source: &str, #[case] expected: &str) 
     out << total
 "}, "54")]
 fn a_nested_loop_body_reading(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["InductionDriver", "SinkBreaker"]);
+    answers(source, expected, &["InductionDriver", "SinkConsumer"]);
 }
 
 /// A loop nested over the rows of a list, the inner source being the outer element, so each
@@ -1090,7 +1088,7 @@ fn a_nested_loop_body_reading(#[case] source: &str, #[case] expected: &str) {
     out << acc
 "}, "28")]
 fn a_loop_nested_over_rows(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["InductionDriver", "SinkBreaker"]);
+    answers(source, expected, &["InductionDriver", "SinkConsumer"]);
 }
 
 /// A condition on the inner position of a loop nested over rows. Its body selects a field of the
@@ -1116,7 +1114,7 @@ fn a_loop_nested_over_rows(#[case] source: &str, #[case] expected: &str) {
     out << acc
 "}, "30")]
 fn a_condition_in_a_loop_nested_over_rows(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["InductionDriver", "SinkBreaker"]);
+    answers(source, expected, &["InductionDriver", "SinkConsumer"]);
 }
 
 /// A function with a loop called from a comprehension keeps one store per enclosing row.
@@ -1156,7 +1154,7 @@ fn a_store_per_row_of_a_comprehension(
 ) {
     let loaded = LoadedProgram::test(source);
     let mut ctx = GlobalContext::default();
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &loaded)
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     let run = run_program(&mut program, rows).unwrap_or_else(|refused| panic!("{refused}"));
@@ -1183,7 +1181,6 @@ fn compiling_a_program_does_not_execute_its_sinks() {
     let mut program = compile_program(
         &mut ctx,
         &LoadedProgram::test("out = test_sink()\nout << 3\n"),
-        Box::new(|| {}),
     )
     .unwrap();
     assert!(matches!(
@@ -1220,7 +1217,7 @@ fn compiling_a_program_does_not_execute_its_sinks() {
     out << acc
 "}, "27")]
 fn a_map_in_the_first_of_two_inner_loops(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["InductionDriver", "SinkBreaker"]);
+    answers(source, expected, &["InductionDriver", "SinkConsumer"]);
 }
 
 /// A transaction store of one writer is the breaker of a pipeline of its own; its input is the
@@ -1264,7 +1261,7 @@ fn a_map_in_the_first_of_two_inner_loops(#[case] source: &str, #[case] expected:
     out << await_final(pool)
 "}, "100")]
 fn a_transaction(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["Commit", "SinkBreaker"]);
+    answers(source, expected, &["Commit", "SinkConsumer"]);
 }
 
 /// A transaction store whose seed reads a pipeline: a sum, and the final value of another
@@ -1294,7 +1291,7 @@ fn a_transaction(#[case] source: &str, #[case] expected: &str) {
     out << await_final(b)
 "}, "100")]
 fn a_transaction_seeded_from_a_pipeline(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["Commit", "SinkBreaker"]);
+    answers(source, expected, &["Commit", "SinkConsumer"]);
 }
 
 /// A transaction store of several writers is the breaker of one pipeline per writer, each
@@ -1416,7 +1413,7 @@ fn a_transaction_seeded_from_a_pipeline(#[case] source: &str, #[case] expected: 
     out << await_final(pool)
 "}, "64")]
 fn a_transaction_store_of_several_writers(#[case] source: &str, #[case] expected: &str) {
-    answers(source, expected, &["Commit", "SinkBreaker"]);
+    answers(source, expected, &["Commit", "SinkConsumer"]);
     let (_, planned) = dispatched(source, 1);
     let writers = source.matches("with begin()").count();
     let stores = source.matches(": Cell(").count();
@@ -1561,7 +1558,7 @@ fn two_ready_writers_over_sources_of_different_lengths(#[values(1, 2, usize::MAX
     let mut ctx = GlobalContext::default();
     let sinks = [ctx.register_test_sink("a"), ctx.register_test_sink("b")];
     let loaded = LoadedProgram::test(source);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &loaded)
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     run_program(&mut program, rows).unwrap_or_else(|refused| panic!("{refused}"));
@@ -1999,7 +1996,7 @@ fn a_live_product_writer_beside_an_independent_ready_writer(
                 out << pool
     "};
     let loaded = LoadedProgram::test(text);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {})).unwrap();
+    let mut program = compile_program(&mut ctx, &loaded).unwrap();
     let _operators = ctx.take_operator_map();
     let deliver = |side: usize, key: u64, value: i64| {
         let mut source = feeds[side].write().unwrap_or_else(PoisonError::into_inner);
@@ -2098,7 +2095,7 @@ fn a_ready_writer_commits_beside_an_idle_sibling_and_the_last_to_finish_settles_
                 out << pool
         settled << await_final(pool)
     "};
-    let mut program = compile_program(&mut ctx, &LoadedProgram::test(text), Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &LoadedProgram::test(text))
         .unwrap_or_else(|errors| panic!("{text} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     let mut idle = 0;
@@ -2168,7 +2165,7 @@ fn interleaved_live_writers_keep_every_withdrawal(#[values(1, usize::MAX)] rows:
                 out << pool
         settled << await_final(pool)
     "};
-    let mut program = compile_program(&mut ctx, &LoadedProgram::test(text), Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &LoadedProgram::test(text))
         .unwrap_or_else(|errors| panic!("{text} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     // (source, key, amount), in delivery order: writer 1 takes 10, 20, 30 and 40, writer 2 takes
@@ -2396,7 +2393,7 @@ fn a_transaction_over_a_let_bound_list() {
             out << await_final(pool)
         "},
         "40",
-        &["Memo", "Commit", "SinkBreaker"],
+        &["Memo", "Commit", "SinkConsumer"],
     );
 }
 
@@ -2415,7 +2412,7 @@ fn a_guarded_loop_over_a_let_bound_list() {
             out << total
         "},
         "5",
-        &["Memo", "InductionDriver", "SinkBreaker"],
+        &["Memo", "InductionDriver", "SinkConsumer"],
     );
 }
 
@@ -2435,7 +2432,7 @@ fn a_sink_fed_from_two_sites(#[values(1, usize::MAX)] rows: usize) {
     let mut ctx = GlobalContext::default();
     let sink = ctx.register_test_sink("out");
     let loaded = LoadedProgram::test(source);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &loaded)
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     run_program(&mut program, rows).unwrap_or_else(|refused| panic!("{refused}"));
@@ -2500,7 +2497,7 @@ fn dispatched_live_observed_on(
     ctx.register_source(feed.clone());
     let sink = ctx.register_test_sink("out");
     let loaded = LoadedProgram::test(source);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &loaded)
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     let root = program
@@ -2608,7 +2605,7 @@ fn a_drained_boundary_comes_while_a_busy_source_still_has_a_backlog() {
         busy << [line for line in stdin::lines()]
         served << [x * 10 for x in source1()]
     "};
-    let program = compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {}))
+    let program = compile_program(&mut ctx, &LoadedProgram::test(source))
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let mut targets = Targets::default();
     targets.add_sinks(&program);
@@ -2673,7 +2670,7 @@ fn with_absent_keys() -> Vec<Batch> {
 
 /// Three deliveries of `source1`, one key each: key 0 with it complete; key 2 with only keys
 /// through 1 complete, so key 1 never arrives and the drive holds key 2 past the delivery's
-/// package; then key 3 and the rest. Each valued one more than the key.
+/// morsel; then key 3 and the rest. Each valued one more than the key.
 /// Keys 1 and 2 delivered while only key 0 is complete, then the rest: two items ahead of their
 /// completion, which a transaction's drive finishes one after the other.
 fn with_two_items_ahead_of_their_completion() -> Vec<Batch> {
@@ -2841,9 +2838,7 @@ fn a_transaction_over_a_source_yielding_out_of_order(#[values(1, usize::MAX)] ro
     assert_eq!(value, Value::int(85));
 }
 
-/// A live source's replies are re-keyed by item in any order (`KeyOrder::of_items` answers `Any`
-/// for a source's positions), so a key that arrives after a later one commits after it, and its
-/// reply holds the pool after both.
+/// A live source can deliver items in either order. The tap states only the keys it has decided.
 #[rstest_log::rstest]
 fn a_transaction_with_replies_over_a_source_yielding_out_of_order(
     #[values(1, usize::MAX)] rows: usize,
@@ -3346,8 +3341,8 @@ fn a_cartesian_product_of_two_live_sources(
         out = test_sink()
         out << sum([x * y for x in source1() for y in source2()])
     "};
-    let mut program = compile_program(&mut ctx, &LoadedProgram::test(text), Box::new(|| {}))
-        .expect("the product compiles");
+    let mut program =
+        compile_program(&mut ctx, &LoadedProgram::test(text)).expect("the product compiles");
     let _operators = ctx.take_operator_map();
     let mut stages = vec![(vec![1], false, vec![10], false)];
     if together {
@@ -3501,8 +3496,7 @@ fn a_loop_over_two_open_product_dimensions(
             total += pair.0 * pair.1
             out << total
     "};
-    let mut program =
-        compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {})).unwrap();
+    let mut program = compile_program(&mut ctx, &LoadedProgram::test(source)).unwrap();
     a.write()
         .unwrap_or_else(PoisonError::into_inner)
         .add_data(&[
@@ -3598,7 +3592,6 @@ fn a_flat_driver_wakes_when_its_seed_arrives(#[values(1, usize::MAX)] rows: usiz
             total += x
             out << total
     "}),
-        Box::new(|| {}),
     )
     .unwrap();
     {
@@ -3686,8 +3679,7 @@ fn a_store_can_receive_its_seed_after_its_source_closes(
     let items = feed("source1");
     let seed = feed("source2");
     let sink = ctx.register_test_sink("out");
-    let mut program =
-        compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {})).unwrap();
+    let mut program = compile_program(&mut ctx, &LoadedProgram::test(source)).unwrap();
     {
         let mut items = items.write().unwrap_or_else(PoisonError::into_inner);
         if singleton {
@@ -3819,7 +3811,7 @@ fn dispatched_live_main(source: &str, rows: usize, batches: Vec<Batch>) -> LiveM
     );
     ctx.register_source(feed.clone());
     let loaded = LoadedProgram::test(source);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &loaded)
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     let mut batches = batches.into_iter();
@@ -3999,7 +3991,7 @@ fn a_run_paused_at_every_boundary_answers_each_arrival_once(
         crate::interpreter::Extent::Base(crate::interpreter::BaseType::Int),
     );
     ctx.register_source(feed.clone());
-    let mut program = compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &LoadedProgram::test(source))
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     let producer = program
@@ -4057,7 +4049,7 @@ fn one_key_batches_then_empty(batches: u64) -> Vec<Batch> {
     all
 }
 
-/// Main-output packages produce the expected values and a terminal completion statement.
+/// Main-output morsels produce the expected values and a terminal completion statement.
 #[rstest_log::rstest]
 #[case::a_map("[x * 10 for x in source1()]", "[u0: 10, u1: 20, u2: 30]")]
 #[case::a_filter_dropping_a_key("[x for x in source1() if x != 2]", "[u0: 1, u2: 3]")]
@@ -4130,7 +4122,7 @@ fn a_map_over_a_live_source_at_main(
     assert!(
         planned
             .iter()
-            .any(|plan| plan.external_inputs > 0 && plan.name.starts_with("SinkBreaker")),
+            .any(|plan| plan.external_inputs > 0 && plan.name.starts_with("SinkConsumer")),
         "the `main` output's pipeline is notified of each delivery: {planned:?}"
     );
 }
@@ -4188,7 +4180,7 @@ fn a_filter_over_a_live_source_reading_a_sum(
     assert!(
         planned.iter().any(|plan| plan.external_inputs > 0
             && plan.held
-            && plan.name.starts_with("SinkBreaker")),
+            && plan.name.starts_with("SinkConsumer")),
         "the `main` output's pipeline takes arrivals and holds them until their inputs complete: {planned:?}"
     );
 }
@@ -4215,7 +4207,7 @@ fn readers_over_a_live_pipeline_wait_for_inputs(#[values(1, usize::MAX)] rows: u
     assert_eq!(
         planned
             .iter()
-            .filter(|plan| plan.held && !plan.name.starts_with("SinkBreaker"))
+            .filter(|plan| plan.held && !plan.name.starts_with("SinkConsumer"))
             .count(),
         3,
         "the two memos and the sum hold their rows until their inputs complete: {planned:?}"
@@ -4649,7 +4641,7 @@ fn a_parked_writer_finishes_while_an_unrelated_live_source_stays_open(
         settled << await_final(pool)
         other << sum(source2())
     "};
-    let mut program = compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &LoadedProgram::test(source))
         .expect("two independent sinks compile");
     let _operators = ctx.take_operator_map();
     deliver_one(&feeds[0], 0, 7);
@@ -4708,8 +4700,7 @@ fn closing_a_key_without_a_new_commit_notifies_its_readers() {
         final_b << await_final(b)
         reply_sum << sum(replies)
     "};
-    let mut program =
-        compile_program(&mut ctx, &LoadedProgram::test(code), Box::new(|| {})).unwrap();
+    let mut program = compile_program(&mut ctx, &LoadedProgram::test(code)).unwrap();
     deliver_one(&feeds[0], 0, 3);
     deliver_one(&feeds[1], 0, 100);
     let close = |i: usize| {
@@ -4847,7 +4838,7 @@ fn a_stale_retry_waits_for_a_dependency_its_first_attempt_did_not_read(
                     pool := pool - sum(source1())
         settled << await_final(pool)
     "};
-    let mut program = compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &LoadedProgram::test(source))
         .expect("two conditional writers compile");
     let _operators = ctx.take_operator_map();
     let root = program
@@ -5116,7 +5107,7 @@ fn a_store_over_a_live_source_reading_a_sum_of_another(
     ctx.register_source(second.clone());
     let sink = ctx.register_test_sink("out");
     let loaded = LoadedProgram::test(source);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &loaded)
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     let entries = |keys: std::ops::Range<u64>| {
@@ -5221,7 +5212,7 @@ fn a_transaction_takes_each_delivery_once_its_seed_is_final(#[values(1, usize::M
     ctx.register_source(seed.clone());
     let sink = ctx.register_test_sink("out");
     let loaded = LoadedProgram::test(source);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &loaded)
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     let entries = |keys: std::ops::Range<u64>| {
@@ -5322,7 +5313,7 @@ fn a_loop_seeded_from_a_static_store_takes_each_delivery(#[values(1, usize::MAX)
     ctx.register_source(items.clone());
     let sink = ctx.register_test_sink("out");
     let loaded = LoadedProgram::test(source);
-    let mut program = compile_program(&mut ctx, &loaded, Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &loaded)
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     let entries = |keys: std::ops::Range<u64>| {
@@ -5447,7 +5438,7 @@ fn a_reader_of_two_pipelines_decided_apart(
     ctx.register_source(list.clone());
     ctx.register_source(summed.clone());
     let sink = ctx.register_test_sink("out");
-    let mut program = compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {}))
+    let mut program = compile_program(&mut ctx, &LoadedProgram::test(source))
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
     let entries = |keys: std::ops::Range<u64>| {
@@ -5857,7 +5848,7 @@ fn a_sink_over_live_tuple_rows_writes_each_delivery_before_the_source_closes(
 }
 
 /// A loop over a map literal inside another loop: the inner loop's `MapAggregate` reads a
-/// `MapResult` chain whose inner `MapResult` restates the outermost keys only. Its packages
+/// `MapResult` chain whose inner `MapResult` restates the outermost keys only. Its morsels
 /// name the inner level, and a pull of the chain there pulls that `MapResult` at its outermost
 /// keys and cuts the answer (`TileProducer::get`), so each number of workers answers what one
 /// worker answers.
@@ -5872,8 +5863,7 @@ fn a_fold_over_a_chain_refusing_its_inner_level_answers_at_each_dop() {
     let written = |workers: usize| {
         let mut ctx = GlobalContext::default();
         let sink = ctx.register_test_sink("out");
-        let mut program =
-            compile_program(&mut ctx, &LoadedProgram::test(source), Box::new(|| {})).unwrap();
+        let mut program = compile_program(&mut ctx, &LoadedProgram::test(source)).unwrap();
         let _operators = ctx.take_operator_map();
         crate::interpreter::dispatcher::run_program_with_workers(&mut program, 1, workers)
             .unwrap_or_else(|refused| panic!("{source} dispatches: {refused:?}"));
@@ -5888,4 +5878,294 @@ fn a_fold_over_a_chain_refusing_its_inner_level_answers_at_each_dop() {
     for workers in [2, 4] {
         assert_eq!(written(workers), one, "{workers} workers");
     }
+}
+
+/// With no later commit to wake the store, a filtered item still completes
+/// its position. An unfired conditional tap also decides the committed item.
+#[rstest_log::rstest]
+fn reply_ports_publish_exact_holes_without_another_commit(
+    #[values(1, 4)] workers: usize,
+    #[values(1, 64)] rows: usize,
+) {
+    use crate::interpreter::Predicate;
+    let source = indoc! {"
+        out = test_sink()
+        pool: Cell(Int) := 100
+        for r in [x for x in source1() if x > 0]:
+            with begin():
+                pool := pool - r
+                if r > 1:
+                    out << pool
+    "};
+    let point = |k| Predicate::point(Value::UInt(k));
+    let entry = |k, x| (Value::UInt(k), Value::int(x));
+    let first = point(0).union(&point(2));
+    let second = first.union(&point(5));
+    let third = second.union(&point(3));
+    let batches = vec![
+        (vec![entry(0, 30), entry(2, 50)], first.clone()),
+        (vec![entry(5, 1)], second.clone()),
+        (vec![entry(3, 0)], third.clone()),
+        (vec![], Predicate::True),
+    ];
+    let mut expected = [first, second, third].into_iter();
+    let (answer, _) = dispatched_live_observed_on(source, rows, workers, batches, |sink, root| {
+        let root = root.read().unwrap();
+        let delivered = root.as_ref().unwrap().obsolete_guard().whole_keys();
+        let want = expected.next().unwrap();
+        assert!(
+            want.minus(&delivered).is_false() && delivered.minus(&want).is_false(),
+            "a live reply completes exactly the decided source items, including absent keys: {delivered:?} vs {want:?}"
+        );
+        assert_eq!(
+            keyed_ints(&sink.written_so_far().unwrap()),
+            [(0, 70), (2, 20)]
+        );
+    });
+    assert!(expected.next().is_none());
+    assert_eq!(keyed_ints(&answer), [(0, 70), (2, 20)]);
+}
+
+#[rstest_log::rstest]
+fn reply_ports_share_feedback_and_external_reads(#[values(1, 64)] rows: usize) {
+    let source = indoc! {"
+        out = test_sink()
+        first: Feed(_)
+        pool: Cell(Int) := 0
+        for x in [10,20,30]:
+            y = with begin():
+                pool += x
+                x
+            first << y
+            with begin():
+                pool += y
+        out << (sum(first), await_final(pool))
+    "};
+    assert_eq!(dispatched(source, rows).0.to_string(), "{60, 120}");
+}
+
+#[test]
+fn reply_ports_keep_a_reply_only_stores_source_in_the_graph() {
+    let source = indoc! {"
+        out = test_sink()
+        pool: Cell(Int) := 100
+        for r in source1():
+            with begin():
+                pool := pool - r
+                out << pool
+    "};
+    let graph = operator_graph(source, true);
+    assert!(graph.nodes().iter().any(|node| matches!(
+        node,
+        crate::interpreter::operator_graph::GraphNode::Operator {
+            kind: "CommitOperator",
+            ..
+        }
+    )));
+    assert!(crate::interpreter::operator_graph::source_nodes(&graph).contains_key("source1"));
+}
+
+#[rstest_log::rstest]
+fn reply_ports_keep_equal_offsets_on_live_concatenation_distinct(#[values(1, 4)] workers: usize) {
+    use crate::interpreter::{Predicate, SinkReadError};
+    let mut ctx = GlobalContext::default();
+    let feeds = live_int_sources(&mut ctx, &["source1", "source2"]);
+    let sink = ctx.register_test_sink("out");
+    let source = indoc! {"
+        out = test_sink()
+        sum_cell: Cell(Int) := 0
+        for r in source1() ++ source2():
+            with begin():
+                sum_cell += r
+                out << r
+    "};
+    let mut program = compile_program(&mut ctx, &LoadedProgram::test(source)).unwrap();
+    let root = program
+        .outputs
+        .iter()
+        .find(|o| o.name == "out")
+        .unwrap()
+        .sink_consumer
+        .as_ref()
+        .unwrap()
+        .producer_slot()
+        .clone();
+    let key = |tag, offset| Value::Union {
+        tag: crate::ccl::FieldKey::Index(tag),
+        inner: Box::new(Value::UInt(offset)),
+    };
+    let deliver = |branch: usize, offset, amount| {
+        let mut feed = feeds[branch].write().unwrap();
+        feed.add_data(&[(Value::UInt(offset), Value::int(amount))]);
+        feed.set_yield_predicate(Predicate::point(Value::UInt(offset)));
+    };
+    deliver(1, 2, 70);
+    let mut phase = 0;
+    crate::interpreter::dispatcher::run_program_polling_with_workers(&mut program,1,workers,&mut || {
+        assert_eq!(sink.value(),Err(SinkReadError::Incomplete));
+        let mut expected = Predicate::point(key(1,2));
+        if phase==1 { expected=expected.union(&Predicate::point(key(0,2))); }
+        let delivered=root.read().unwrap().as_ref().unwrap().obsolete_guard().whole_keys();
+        assert!(expected.minus(&delivered).is_false() && delivered.minus(&expected).is_false(),
+            "a tagged source position decides neither an earlier gap nor its opposite arm: {delivered:?} vs {expected:?}");
+        let reply=sink.written_so_far().unwrap();
+        let replies=reply.as_function();
+        assert_eq!(replies.len(),phase+1);
+        assert!(replies.iter().any(|b|b.input==key(1,2)&&b.output==Value::int(70)));
+        if phase==0 {deliver(0,2,20);} else {
+            assert!(replies.iter().any(|b|b.input==key(0,2)&&b.output==Value::int(20)));
+            for feed in &feeds {feed.write().unwrap().set_yield_predicate(Predicate::True);}
+        }
+        phase+=1;
+    }).unwrap();
+    assert_eq!(phase, 2);
+    assert_eq!(sink.value().unwrap().as_function().len(), 2);
+}
+
+/// Only the writer that reads the missing seed waits. Both item sources have already closed
+/// when the seed arrives, so only the store can wake the waiting driver.
+#[rstest_log::rstest]
+fn transaction_writers_wait_only_for_their_own_seeds(
+    #[values(1, 4)] workers: usize,
+    #[values(1, usize::MAX)] rows: usize,
+    #[values(false, true)] delay_a: bool,
+) {
+    let mut ctx = GlobalContext::default();
+    let feeds = live_int_sources(&mut ctx, &["source1", "source2", "source3"]);
+    let commits = ctx.register_test_sink("out");
+    let settled = ctx.register_test_sink("settled");
+    let text = indoc! {"
+        out = test_sink()
+        settled = test_sink()
+        a: Cell(Int) := sum(source1())
+        b: Cell(Int) := sum(source2())
+        c: Cell(Int) := sum(source3())
+        for x in [1]:
+            with begin():
+                b := b + a + x
+                out << b
+        for y in [2]:
+            with begin():
+                b := b + c + y
+                out << b
+        settled << await_final(b)
+    "};
+    let mut program = compile_program(&mut ctx, &LoadedProgram::test(text))
+        .unwrap_or_else(|errors| panic!("{text} compiles: {errors:?}"));
+    let _operators = ctx.take_operator_map();
+    let seed = |index: usize| {
+        let mut feed = feeds[index].write().unwrap_or_else(PoisonError::into_inner);
+        feed.add_data(&[(Value::UInt(0), Value::int([10, 100, 20][index]))]);
+        feed.set_yield_predicate(crate::interpreter::Predicate::True);
+    };
+    let (early, late, first) = if delay_a { (2, 0, 122) } else { (0, 2, 111) };
+    seed(early);
+    let mut idle = 0;
+    crate::interpreter::dispatcher::run_program_polling_with_workers(
+        &mut program,
+        rows,
+        workers,
+        &mut || {
+            match idle {
+                0 => {
+                    assert!(
+                        commits
+                            .written_so_far()
+                            .ok()
+                            .is_none_or(|value| value.as_function().is_empty()),
+                        "both writers need b: {:?}",
+                        commits.written_so_far()
+                    );
+                    seed(1);
+                }
+                1 => {
+                    let written = commits.written_so_far().expect("the seeded writer commits");
+                    assert_eq!(single_value(&written), Value::int(first));
+                    assert!(
+                        settled.written_so_far().is_err(),
+                        "b still has a pending writer"
+                    );
+                    seed(late);
+                }
+                _ => panic!("the final seed wakes the writer with a buffered item"),
+            }
+            idle += 1;
+        },
+    )
+    .unwrap();
+    assert_eq!(idle, 2);
+    assert_eq!(single_value(&settled.value().unwrap()), Value::int(133));
+}
+
+#[rstest_log::rstest]
+#[case::blind_write(indoc! {"
+    out = test_sink()
+    target: Cell(Int) := sum(source1())
+    for x in [7]:
+        with begin():
+            target := x
+            out << x
+"}, 7)]
+#[case::record(indoc! {"
+    out = test_sink()
+    stock: Cell({a: Int, b: Int}) := (a=10, b=sum(source1()))
+    for x in [1]:
+        with begin():
+            stock.a := stock.a + x
+            out << stock.a
+"}, 11)]
+#[case::tuple(indoc! {"
+    out = test_sink()
+    stock: Cell({Int, Int}) := (10, sum(source1()))
+    for x in [1]:
+        with begin():
+            stock.0 := stock.0 + x
+            out << stock.0
+"}, 11)]
+#[case::write_only_target(indoc! {"
+    out = test_sink()
+    a: Cell(Int) := 10
+    b: Cell(Int) := sum(source1())
+    for x in [1]:
+        with begin():
+            b := a + x
+            out << a + x
+"}, 11)]
+fn a_transaction_waits_for_each_whole_cell_it_touches(
+    #[case] text: &str,
+    #[case] expected: i64,
+    #[values(1, 4)] workers: usize,
+) {
+    let mut ctx = GlobalContext::default();
+    let feeds = live_int_sources(&mut ctx, &["source1"]);
+    let commits = ctx.register_test_sink("out");
+    let mut program = compile_program(&mut ctx, &LoadedProgram::test(text))
+        .unwrap_or_else(|errors| panic!("{text} compiles: {errors:?}"));
+    let _operators = ctx.take_operator_map();
+    let mut closed = false;
+    crate::interpreter::dispatcher::run_program_polling_with_workers(
+        &mut program,
+        1,
+        workers,
+        &mut || {
+            assert!(!closed, "the final seed wakes the writer");
+            assert!(
+                commits
+                    .written_so_far()
+                    .ok()
+                    .is_none_or(|value| value.as_function().is_empty()),
+                "no transaction commits before all cells it reads or writes are initialized"
+            );
+            let mut feed = feeds[0].write().unwrap_or_else(PoisonError::into_inner);
+            feed.add_data(&[(Value::UInt(0), Value::int(100))]);
+            feed.set_yield_predicate(crate::interpreter::Predicate::True);
+            closed = true;
+        },
+    )
+    .unwrap();
+    assert!(closed);
+    assert_eq!(
+        single_value(&commits.value().unwrap()),
+        Value::int(expected)
+    );
 }

@@ -1254,18 +1254,10 @@ fn a_record_equality_in_a_refinement_predicate_is_not_discharged() {
     )
 }
 
-/// A refinement in a `Map` key type that no key satisfies, reported by the plain annotation and
-/// by the `Mut` form.
-///
-/// Neither program is well-typed today: a literal key carries `__elem == "a"`, and a
-/// refinement is discharged by matching the predicate rather than by proving it, so
-/// `__elem != ""` is not satisfied. The plain annotation is an `Annotation mismatch`
-/// against the whole `Σ`, which names the annotation the program wrote. The mutable one
-/// boxes the map, so the key domain is a candidate of the box's binder, and the report is
-/// that candidate's membership in the annotated kind, decided where the position
-/// materializes.
+/// The written `Map` annotation expects a dependent sum. An unboxed map has its exact key
+/// domain, so the mismatch names the whole annotation.
 #[test]
-fn a_refined_map_key_no_key_satisfies() {
+fn an_unboxed_map_is_rejected_by_a_refined_map_annotation() {
     check_compile_error(
         indoc::indoc! {r#"
 
@@ -1277,14 +1269,20 @@ fn a_refined_map_key_no_key_satisfies() {
 }
 
 #[test]
-fn a_refined_map_key_in_a_mut_annotation_is_reported() {
-    check_compile_error(
-        indoc::indoc! {r#"
-
+fn a_mut_map_checks_its_string_key_refinement() {
+    check_scalar(
+        indoc! {r#"
             m: Mut(Map({String where _ != ""}, Int)) := box(map([("a", 1), ("z", 2)]))
+            m["a"].unwrap_or(0)
+        "#},
+        Value::int(1),
+    );
+    check_compile_error(
+        indoc! {r#"
+            m: Mut(Map({String where _ != ""}, Int)) := box(map([("", 1), ("z", 2)]))
             m
             "#},
-        r#"Type mismatch for collection annotation: expected Map({String where _ != ""}, _), found {String where _ in ["a", "z"]}"#,
+        r#"Type mismatch for collection annotation: expected Map({String where _ != ""}, _), found {String where _ in ["", "z"]}"#,
     )
 }
 
@@ -2136,7 +2134,7 @@ fn collection_contains_of_an_inferred_pi_typed_collection() {
         c = [x ^+ 1 for x in xs]
         c
     "#};
-    let mut lctx = LoweringContext::default();
+    let mut lctx = LoweringContext::for_value();
     let program = crate::ccl::lower::modules::lower_program(
         &crate::ccl::load::LoadedProgram::test(code),
         &mut lctx,
@@ -2657,8 +2655,9 @@ fn a_data_function_type_admits_both_collections(#[case] code: &str, #[case] expe
 /// A definition returning a lambda whose filter reads the lambda's parameter, and the
 /// definition's own where it does. The comprehension's elements carry the filter, which reads
 /// the source `xs`; resolving the type of `xs`'s elements meets that same filter again, so the
-/// resolution reads itself. Each case returns its sum once that resolution stays inside `xs`'s
-/// own type.
+/// resolution reads itself. A position type that reads the variable it resolves is not accepted
+/// (`accepted_position_type`), and nothing else determines the elements' type. Each case returns
+/// its sum once that resolution stays inside `xs`'s own type.
 #[rstest]
 #[timeout(std::time::Duration::from_secs(10))]
 #[case::once(indoc! {"
@@ -2676,9 +2675,9 @@ fn a_data_function_type_admits_both_collections(#[case] code: &str, #[case] expe
         \\xs -> [y + k for y in xs if y > 1]
     sum(mk(1)([1, 2, 3]))
 "}, 7)]
-// Pinned on the failure rather than ignored, so the case reports when the resolution stops
-// reading itself.
-#[should_panic(expected = "predicate resolution repeated inside its own type slots")]
+// Pinned on the failure rather than ignored, so the case reports once something determines the
+// elements' type.
+#[should_panic(expected = "Nothing determines the type of this expression")]
 fn a_returned_lambda_filtering_its_parameter(#[case] code: &str, #[case] expected: i64) {
     check_scalar(code, Value::int(expected));
 }
@@ -2968,7 +2967,7 @@ fn an_option_meets_a_predicate_written_with_its_methods(
         x: {Int where _ == 5} = Option::some(1).unwrap_or(2)
         x
     "},
-    "not Option::some(1).is_none() and _ == Option::some(1).value()",
+    "not Option::some(1).is_none() and _ ≡ Option::some(1).value()",
 )]
 fn an_option_violating_a_predicate_written_with_its_methods(
     #[case] code: &str,
@@ -2979,7 +2978,7 @@ fn an_option_violating_a_predicate_written_with_its_methods(
 
 /// `unwrap_or` of an `Option::some` whose payload is computed. The result's refinement reads
 /// `Option::some(a + 1)`, which `lambda_elim` rewrites to `Option::some((a, 1) ▷ add)`; the
-/// constructor rule still reads `__elem ▷ ctor_payload(Option::some) == (a, 1) ▷ add` off it, so
+/// constructor rule still reads `__elem ▷ ctor_payload(Option::some) ≡ (a, 1) ▷ add` off it, so
 /// the re-derived type matches the recorded one.
 #[test]
 fn unwrap_or_of_some_of_a_computed_value() {
@@ -3140,8 +3139,7 @@ fn a_payload_outside_the_encoding(#[case] code: &str) {
     check_scalar(code, Value::Bool(false));
 }
 
-/// `Option(T)` requires `Equatable(T, T)`, which a constructor states, so `Option::some` of a
-/// payload with no `Equatable` instance is rejected where it is called.
+/// Construction and constructor tests impose no equality requirement on the payload.
 #[rstest]
 #[case::list("Option::some([1, 2]).is_none()")]
 #[case::nominal(indoc! {"
@@ -3149,11 +3147,11 @@ fn a_payload_outside_the_encoding(#[case] code: &str) {
         w(Int)
     Option::some(W::w(1)).is_none()
 "})]
-fn a_payload_with_no_equatable_instance(#[case] code: &str) {
-    check_compile_error(code, "No Equatable instance for this call");
+fn option_identity_constructor_test_without_equality(#[case] code: &str) {
+    check_scalar(code, Value::Bool(false));
 }
 
-/// `unit` is `Equatable`, which `Option(unit)`, a `Set`'s checked lookup, requires.
+/// `unit` is `Equatable`, including when it is compared as an Option payload.
 #[test]
 fn unit_equals_unit() {
     check_scalar("() == ()", Value::Bool(true));
@@ -3197,10 +3195,55 @@ fn unwrap_in_the_arm_that_matched_some(#[case] code: &str) {
     check_scalar(code, Value::int(4));
 }
 
-/// A `match` needs no arm for a constructor the scrutinee's refinement rules out.
+/// An `unreachable` arm whose constructor the scrutinee's refinement rules out is proven, and so
+/// is `case _: unreachable` over the constructors no arm before it names.
+#[rstest]
+#[case::named(indoc! {"
+    def f(o: {Option(Int) where not _.is_none()}) => Int:
+        match o:
+            case Option::some(v):
+                v
+            case Option::none:
+                unreachable
+    f(Option::some(4))
+"})]
+#[case::default_arm(indoc! {"
+    def f(o: {Option(Int) where not _.is_none()}) => Int:
+        match o:
+            case Option::some(v):
+                v
+            case _:
+                unreachable
+    f(Option::some(4))
+"})]
+fn an_unreachable_arm_the_refinement_proves(#[case] code: &str) {
+    check_scalar(code, Value::int(4));
+}
+
+/// A statement-position `match` in a loop body takes an `unreachable` arm as a valued one does.
 #[test]
-fn an_arm_the_refinement_rules_out_is_omitted() {
+fn an_unreachable_arm_in_a_loop_body() {
     check_scalar(
+        indoc! {"
+            def f(o: {Option(Int) where not _.is_none()}) => Int:
+                total := 0
+                for x in [1, 2]:
+                    match o:
+                        case Option::some(v):
+                            total += v + x
+                        case Option::none:
+                            unreachable
+                total
+            f(Option::some(4))
+        "},
+        Value::int(11),
+    );
+}
+
+/// A `match` names every constructor, even one the scrutinee's refinement rules out.
+#[test]
+fn a_match_with_no_arm_for_a_constructor_is_refused() {
+    check_compile_error(
         indoc! {"
             def f(o: {Option(Int) where not _.is_none()}) => Int:
                 match o:
@@ -3208,17 +3251,22 @@ fn an_arm_the_refinement_rules_out_is_omitted() {
                         v
             f(Option::some(4))
         "},
-        Value::int(4),
+        "`match` over `Option` has no arm for `Option::none`",
     );
 }
 
-/// An arm nothing rules out is required.
+/// An `unreachable` arm nothing proves is required of the scrutinee. An annotated parameter's type
+/// is the annotation, so the requirement is refused at the `match`, which the message names with
+/// what its arm states. An unwrap `o!` writes no arm, and its message names the read
+/// (`list_lookup_rejected`).
 #[rstest]
 #[case::unrefined(indoc! {"
     def f(o: Option(Int)) => Int:
         match o:
             case Option::some(v):
                 v
+            case Option::none:
+                unreachable
     f(Option::some(4))
 "})]
 // What the payload's type states holds only of a value `some` built, so it does not rule `none`
@@ -3228,10 +3276,183 @@ fn an_arm_the_refinement_rules_out_is_omitted() {
         match o:
             case Option::some(v):
                 v
+            case Option::none:
+                unreachable
     f(Option::none)
 "})]
-fn an_arm_nothing_rules_out_is_required(#[case] code: &str) {
-    check_compile_error(code, "has no arm for `Option::none`");
+fn an_unreachable_arm_nothing_proves_is_required(#[case] code: &str) {
+    check_compile_error(
+        code,
+        "Type mismatch for the `match` over `Option`, which states that `Option::none` did not \
+         build the matched value, and nothing in scope proves it: expected {Option(",
+    );
+}
+
+/// The requirement an `unreachable` `some` arm states prints as the `is_none` it means.
+#[test]
+fn an_unreachable_some_arm_requires_is_none() {
+    check_compile_error(
+        indoc! {"
+            def f(o: Option(Int)) => Int:
+                match o:
+                    case Option::some(_):
+                        unreachable
+                    case Option::none:
+                        0
+            f(Option::none)
+        "},
+        "expected {Option(Int) where _.is_none()}, found Option(Int)",
+    );
+}
+
+/// An `unreachable` arm for `Option::none` over an unannotated parameter requires the parameter
+/// not to be `none`, as `x!` does, so the requirement reaches each call.
+#[test]
+fn an_unreachable_arm_is_required_of_each_call() {
+    check_scalar(
+        indoc! {"
+            def f(x):
+                match x:
+                    case Option::some(v):
+                        v
+                    case Option::none:
+                        unreachable
+            f(Option::some(1)) + f(Option::some(2))
+        "},
+        Value::int(3),
+    );
+}
+
+/// A call passing the constructor an `unreachable` arm names is refused at the call.
+#[test]
+fn an_unreachable_arm_refuses_a_call_with_its_constructor() {
+    check_compile_error(
+        indoc! {"
+            def f(x):
+                match x:
+                    case Option::some(v):
+                        v
+                    case Option::none:
+                        unreachable
+            f(Option::some(1)) + f(Option::none)
+        "},
+        "Type mismatch for this call: expected {Option(",
+    );
+}
+
+/// Over a type whose values do not state their constructor, an `unreachable` arm is proven by the
+/// facts in scope: here the enclosing arm's.
+#[test]
+fn an_enclosing_arm_proves_an_unreachable_arm() {
+    check_scalar(
+        indoc! {"
+            type Shape:
+                circle(Int)
+                square(Int)
+            def f(s: Shape) => Int:
+                match s:
+                    case Shape::circle(r):
+                        match s:
+                            case Shape::circle(q):
+                                q + r
+                            case Shape::square(_):
+                                unreachable
+                    case Shape::square(w):
+                        w
+            f(Shape::circle(2)) + f(Shape::square(5))
+        "},
+        Value::int(9),
+    );
+}
+
+/// Over a type whose values do not state their constructor, nothing outside the facts in scope can
+/// carry an `unreachable` arm's requirement, so one they do not prove is refused at the `match`.
+#[test]
+fn an_unreachable_arm_no_fact_proves_is_refused() {
+    check_compile_error(
+        indoc! {"
+            type Shape:
+                circle(Int)
+                square(Int)
+            def f(s: Shape) => Int:
+                match s:
+                    case Shape::circle(r):
+                        r
+                    case Shape::square(_):
+                        unreachable
+            f(Shape::circle(2))
+        "},
+        "`match` over `Shape` states that `Shape::square` did not build the matched value, and \
+         nothing in scope proves it",
+    );
+}
+
+/// `unreachable` stands only as an arm's whole body, and at least one arm computes the value.
+#[rstest]
+#[case::in_an_expression(
+    indoc! {"
+        def f(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v):
+                    v
+                case Option::none:
+                    1 + unreachable
+        f(Option::some(4))
+    "},
+    "`unreachable` is accepted only as the whole body of a `match` arm"
+)]
+#[case::every_arm(
+    indoc! {"
+        def f(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v):
+                    unreachable
+                case Option::none:
+                    unreachable
+        f(Option::some(4))
+    "},
+    "every arm of this `match` is `unreachable`"
+)]
+fn unreachable_outside_an_arm_body_is_refused(#[case] code: &str, #[case] needle: &str) {
+    check_compile_error(code, needle);
+}
+
+/// Over a variant with no `case _:`, an `unreachable` tag arm narrows the tags the scrutinee may
+/// carry, as an arm left out does.
+#[test]
+fn an_unreachable_tag_arm_narrows_the_scrutinee() {
+    check_scalar(
+        indoc! {"
+            def f(x) => Int:
+                match x:
+                    case `a(v):
+                        v
+                    case `b:
+                        unreachable
+            f(`a(3))
+        "},
+        Value::int(3),
+    );
+}
+
+/// Beside `case _:` the arms leave the scrutinee's variant open, which has no spelling for a tag it
+/// lacks, so an `unreachable` tag arm there is refused.
+#[test]
+fn an_unreachable_tag_arm_beside_a_default_arm_is_refused() {
+    check_compile_error(
+        indoc! {"
+            def f(x) => Int:
+                match x:
+                    case `a(v):
+                        v
+                    case `b:
+                        unreachable
+                    case _:
+                        0
+            f(`a(3))
+        "},
+        "an `unreachable` tag arm beside `case _:` is not yet supported",
+    );
 }
 
 /// A predicate's `.is_none()` and `.value()` resolve by the receiver's type, so another type's

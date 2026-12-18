@@ -10,7 +10,8 @@
 # Other sessions write to the same jj repo concurrently, so "the default working copy was not
 # touched" is checked through the op log rather than by comparing before/after state: every
 # operation this test issued must either carry --ignore-working-copy or target the scout
-# directory.
+# directory. The exception is `workspace add`, which jj cannot run with --ignore-working-copy; it
+# snapshots the default workspace only.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -46,8 +47,8 @@ base="$("${JJ[@]}" log -r 'main@origin' --no-graph -T 'commit_id')"
 got_dir="$("${WSH}" add scout 2> /dev/null)"
 
 check "add prints the workspace dir" test "${got_dir}" = "${DIR}"
-check "workspace simplify-scout is registered" \
-  bash -c "\"\$@\" workspace list -T 'name ++ \"\n\"' | grep -qx simplify-scout" _ "${JJ[@]}"
+listed="$("${JJ[@]}" workspace list -T 'name ++ "\n"')"
+check "workspace simplify-scout is registered" grep -qx simplify-scout <<< "${listed}"
 
 parents="$("${JJ[@]}" log -r 'parents(simplify-scout@)' --no-graph -T 'commit_id ++ "\n"')"
 check "scout @ has exactly one parent, main@origin (${base:0:12})" test "${parents}" = "${base}"
@@ -75,12 +76,12 @@ check "the scout commit is no longer visible" test "${hidden}" = "true"
 # --- The default working copy was never snapshotted by this test. ---------------------------
 # Ours: anything naming a simplify workspace, or issued with `-R <repo>` (other sessions run jj
 # from inside a workspace, not with -R). An op of ours is clean if it skipped the working copy or
-# ran inside the scout directory. The `workspace add` op records no args (the command exits with
-# the error workspace.sh tolerates), so only `new`, `forget` and `abandon` are checkable here.
+# ran inside the scout directory. The one exception is `workspace add`, which jj cannot run with
+# --ignore-working-copy (see workspace.sh); it only snapshots the default workspace.
 ours="$("${JJ[@]}" op log --no-graph -T 'id ++ "\t" ++ attributes ++ "\n"' \
   | awk -F'\t' -v stop="${start_op}" '$1 == stop { exit } { print $2 }' \
   | grep -E -- "simplify|-R ${REPO} " || true)"
-offenders="$(grep -vE -- "--ignore-working-copy|-R ${DIR}( |$)" <<< "${ours}" || true)"
+offenders="$(grep -vE -- "--ignore-working-copy|-R ${DIR}( |$)|workspace add --name simplify-" <<< "${ours}" || true)"
 n_ours="$(grep -c . <<< "${ours}" || true)"
 check "this test issued ${n_ours} jj op(s), all clear of the default working copy" \
   test -z "${offenders}"

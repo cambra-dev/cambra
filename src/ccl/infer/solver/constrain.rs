@@ -96,6 +96,16 @@ pub enum ConstrainError {
         /// The lhs record/tuple that should have contained the key.
         in_type: Type,
     },
+    /// A lossless edge has a step that forgets part of a value: `key` is a field or position of
+    /// `in_type`, the lower side, that the upper side does not list
+    /// (`src/ccl/design/type-inference.md`, "Lossless edges"). Only a lossless edge raises it,
+    /// and the membership that walked the edge reports it as the kind refusing the type.
+    Forgets {
+        /// The field or position the upper side lacks.
+        key: FieldKey,
+        /// The lower record or tuple.
+        in_type: Type,
+    },
     /// A variant-on-variant constraint had a tag in lhs that rhs did
     /// not accept. The dual of [`Self::MissingField`]: variant width-
     /// subtyping inverts records, so rhs's tag set must be a *super*set
@@ -227,6 +237,16 @@ pub enum ConstrainError {
         /// `Orderable` of its positions.
         operator: crate::ccl::provenance::NodeId,
     },
+    /// A part of two compared collections satisfies no instance of the comparison's trait:
+    /// their positions, or their values (`docs/chl-spec.md`, "Equality and order"). One
+    /// collection alone is one whose positions are not known.
+    CollectionsNotComparable {
+        trait_: Trait,
+        part: super::traits::CollectionPart,
+        collections: Vec<Type>,
+        /// The node whose obligation refused it.
+        operator: crate::ccl::provenance::NodeId,
+    },
     /// A method call failed once its receiver's type arrived: the type's method is one the
     /// call cannot reach (its binding is not in scope at the call, is still being emitted,
     /// or declares another number of parameters, [`super::traits::MethodRow`]), or a second
@@ -328,6 +348,15 @@ pub struct ConstrainCache {
     /// Whether a lower bound arriving at a variable is checked against its guarded bounds. A
     /// pin's is not ([`Self::without_guarded_checks`]).
     checks_guarded: bool,
+    /// A kind query uses failed subtype premises as evidence. Keep track of the premises
+    /// that fail because this walk could not decide them.
+    undecided_kind_probe: Option<bool>,
+    /// Whether the edge being walked is lossless: no step of it may forget part of a value
+    /// (`src/ccl/design/type-inference.md`, "Lossless edges"). The record rule refuses a lower
+    /// field the upper record lacks, and the open-tuple rules a lower position the upper tuple
+    /// does not list. A variable on either side takes the edge as a kind and relates
+    /// ordinarily ([`lossless_at_variable`]).
+    lossless: bool,
 }
 
 /// The derivation a [`ConstrainCache`] serves: what the solver is doing when it
@@ -382,6 +411,8 @@ impl ConstrainCache {
             extruded: HashMap::new(),
             relates_capabilities: true,
             checks_guarded: true,
+            undecided_kind_probe: None,
+            lossless: false,
         }
     }
 
@@ -503,6 +534,21 @@ impl ConstrainCache {
         out
     }
 
+    /// Run `f` with [`lossless`](Self::lossless) set to `lossless`, restoring it after. The walk
+    /// gets an edge memo of its own: the memo answers a revisited edge as walked, and an edge
+    /// walked in the other mode may hold in that mode alone.
+    fn with_lossless<R>(&mut self, lossless: bool, f: impl FnOnce(&mut Self) -> R) -> R {
+        if self.lossless == lossless {
+            return f(self);
+        }
+        let edges = std::mem::take(&mut self.edges);
+        self.lossless = lossless;
+        let out = f(self);
+        self.lossless = !lossless;
+        self.edges = edges;
+        out
+    }
+
     /// Run `f` with [`in_data_domains`](Self::in_data_domains) set when `both_data`, restoring
     /// it after.
     fn within_data_domains<R>(&mut self, both_data: bool, f: impl FnOnce(&mut Self) -> R) -> R {
@@ -517,6 +563,12 @@ impl ConstrainCache {
     /// [`Derivation::RefinementBlind`], outside the domains of two data functions.
     fn refinement_blind(&self) -> bool {
         self.derivation == Derivation::RefinementBlind && !self.in_data_domains
+    }
+
+    fn undecided(&mut self) {
+        if let Some(undecided) = &mut self.undecided_kind_probe {
+            *undecided = true;
+        }
     }
 
     /// Run `f` with the two sides traded, for a descent that relates them the other way
@@ -624,6 +676,19 @@ impl ScopeEnv for ComponentScope<'_> {
     }
     fn is_skip_smt(&self) -> bool {
         self.outer.is_skip_smt()
+    }
+    fn literal_bindings(&self) -> super::smt::LiteralBindings {
+        let mut bindings = self.outer.literal_bindings();
+        for (name, _) in &self.components {
+            bindings.remove(name);
+        }
+        bindings
+    }
+    fn definition(&self, name: &Name) -> Option<Rc<crate::ccl::TypedExpr>> {
+        if self.components.iter().any(|(binder, _)| binder == name) {
+            return None;
+        }
+        self.outer.definition(name)
     }
 }
 
@@ -871,7 +936,14 @@ fn constrain_capabilities(
                 ..Filter::default()
             };
             for item in set.items() {
-                if let Some(item) = filter.pass(solver, &LocatedCapability { item, at: None }) {
+                if let Some(item) = filter.pass(
+                    solver,
+                    &LocatedCapability {
+                        item,
+                        at: None,
+                        entered: None,
+                    },
+                ) {
                     v1.record(solver, item);
                 }
             }
@@ -1375,8 +1447,179 @@ fn colliding_domains(err: &ConstrainError) -> Option<Vec<Type>> {
 pub(super) enum Membership {
     /// Record the requirement on the variable, for materialization to decide.
     Solve,
-    /// Abstain: a resolved position is being checked, and a part still open says nothing.
+    /// Abstain where a materialization still has an open part.
     Check,
+}
+
+fn kind_probe_cache(cache: &ConstrainCache) -> ConstrainCache {
+    let mut probe = ConstrainCache::for_derivation(cache.derivation);
+    probe.codomain_binders = cache.codomain_binders.clone();
+    probe.lctx = cache.lctx.clone();
+    probe.rctx = cache.rctx.clone();
+    probe.in_data_domains = cache.in_data_domains;
+    probe.relates_capabilities = false;
+    probe.undecided_kind_probe = Some(false);
+    probe
+}
+
+fn kind_is_open(kind: &TypeKind) -> bool {
+    kind.children().any(crate::ccl::subst::type_contains_infer)
+}
+
+/// Whether `a <: b`, and with `lossless` whether the edge forgets nothing: `None` where an open
+/// part or an undecided premise leaves it unanswered.
+fn check_kind_subtype(
+    solver: &mut Solver,
+    a: &Type,
+    b: &Type,
+    lossless: bool,
+    cache: &ConstrainCache,
+    scope: &dyn ScopeEnv,
+) -> Option<bool> {
+    if a.same_with_witnesses(b) {
+        return Some(true);
+    }
+    let open = |ty: &Type| {
+        crate::ccl::subst::type_contains_infer(ty)
+            || ty.holds_type(&|ty| {
+                matches!(
+                    ty,
+                    Type::Fun {
+                        fun_kind: FunKind::Var(_),
+                        ..
+                    }
+                )
+            })
+    };
+    if open(a) || open(b) {
+        return None;
+    }
+    let mut proof = kind_probe_cache(cache);
+    proof.lossless = lossless;
+    let id = Subst::id();
+    match constrain_go(solver, a, b, &id, &id, &mut proof, scope) {
+        Ok(()) => Some(true),
+        Err(
+            ConstrainError::Mismatch { .. }
+            | ConstrainError::MissingField { .. }
+            | ConstrainError::Forgets { .. }
+            | ConstrainError::ExtraTag { .. }
+            | ConstrainError::DataDomainMismatch { .. }
+            | ConstrainError::KindMismatch { .. }
+            | ConstrainError::NotOfKind { .. },
+        ) if proof.undecided_kind_probe == Some(false)
+            && !super::type_kinds::undecided_type(a)
+            && !super::type_kinds::undecided_type(b) =>
+        {
+            Some(false)
+        }
+        Err(_) => None,
+    }
+}
+
+/// The comparison type a closed classifier establishes for its members.
+pub(crate) fn kind_comparison_type(
+    kind: &TypeKind,
+    witnesses: &[crate::ccl::Witness],
+) -> super::type_kinds::ComparisonType {
+    let mut solver = Solver::new();
+    let cache = ConstrainCache::for_derivation(Derivation::PostPass);
+    // Extent conversion can disqualify a candidate only on evidence independent of
+    // the lexical refinement scope. The query retains candidates with unanswered premises.
+    let mut below = |solver: &mut Solver, a: &Type, b: &Type, lossless: bool| {
+        check_kind_subtype(solver, a, b, lossless, &cache, &SkipSmtScope)
+    };
+    super::type_kinds::Query::new(&mut solver, &mut below).kind_comparison_type_in(kind, witnesses)
+}
+
+pub(super) fn kind_comparison_choices(
+    solver: &mut Solver,
+    kind: &TypeKind,
+    witnesses: &[crate::ccl::Witness],
+) -> Option<Vec<Type>> {
+    let cache = ConstrainCache::for_derivation(Derivation::PostPass);
+    let mut below = |solver: &mut Solver, a: &Type, b: &Type, lossless: bool| {
+        check_kind_subtype(solver, a, b, lossless, &cache, &SkipSmtScope)
+    };
+    super::type_kinds::Query::new(solver, &mut below).comparison_choices_in(kind, witnesses)
+}
+
+/// The comparison type of a type, with its domain witnesses read in their scope.
+pub(crate) fn comparison_type(solver: &mut Solver, ty: &Type) -> Type {
+    let cache = ConstrainCache::for_derivation(Derivation::PostPass);
+    let mut below = |solver: &mut Solver, a: &Type, b: &Type, lossless: bool| {
+        check_kind_subtype(solver, a, b, lossless, &cache, &SkipSmtScope)
+    };
+    super::type_kinds::Query::new(solver, &mut below).comparison_type(ty)
+}
+
+/// The comparison type of a settled kind, for the differential oracle.
+#[cfg(any(test, feature = "test-helpers"))]
+pub fn kind_comparison_type_for_oracle(kind: &TypeKind) -> Option<Type> {
+    match kind_comparison_type(kind, &[]) {
+        super::type_kinds::ComparisonType::Uniform(ty) => Some(ty),
+        _ => None,
+    }
+}
+
+fn check_kind_containment(
+    solver: &mut Solver,
+    sub: &TypeKind,
+    sup: &TypeKind,
+    sl: &Subst,
+    sr: &Subst,
+    cache: &ConstrainCache,
+    scope: &dyn ScopeEnv,
+) -> Option<bool> {
+    let mut apply = |kind: &TypeKind, subst: &Subst| {
+        kind.map_children(|ty| {
+            let ty = subst.apply_type_in(solver, ty);
+            read_singleton_witness(ty, cache.lctx.witnesses(), cache.rctx.witnesses())
+        })
+    };
+    let (sub, sup) = (apply(sub, sl), apply(sup, sr));
+    let mut below = |solver: &mut Solver, a: &Type, b: &Type, lossless: bool| {
+        check_kind_subtype(solver, a, b, lossless, cache, scope)
+    };
+    super::type_kinds::Query::new(solver, &mut below).contains(&sub, &sup)
+}
+
+/// Read a determined witness head in the comparison frame, retaining its filters.
+/// The two contexts must agree on its declaration and the prefix its candidate can read.
+fn read_singleton_witness(
+    ty: Type,
+    lhs: &[crate::ccl::Witness],
+    rhs: &[crate::ccl::Witness],
+) -> Type {
+    let Type::WitnessRef(id) = ty.peel_refinements() else {
+        return ty;
+    };
+    let Some(left) = lhs.iter().rposition(|w| w.id() == id) else {
+        return ty;
+    };
+    if rhs.iter().rposition(|w| w.id() == id) != Some(left) {
+        return ty;
+    }
+    let Some(candidate) = lhs[left].sole_candidate() else {
+        return ty;
+    };
+    if !lhs[..=left]
+        .iter()
+        .zip(&rhs[..=left])
+        .all(|(l, r)| l.id() == r.id() && l.type_kind().same_classifier(&r.type_kind()))
+    {
+        return ty;
+    }
+    let candidate = read_singleton_witness(candidate, &lhs[..left], &rhs[..left]);
+    // A still-symbolic head can name a declaration outside the prefix we just read.
+    // Leave the original expression in place so later tests use its lexical context.
+    if matches!(candidate.peel_refinements(), Type::WitnessRef(_)) {
+        return ty;
+    }
+    match ty {
+        Type::Refinement(_, filters) => Type::refined(candidate, filters),
+        _ => candidate,
+    }
 }
 
 /// Check containment of two stated witness kinds: every member of `sub` is admitted by `sup`
@@ -1398,11 +1641,19 @@ fn constrain_type_kinds(
     scope: &dyn ScopeEnv,
     mode: Membership,
 ) -> Result<(), ConstrainError> {
-    let mut mismatch = || mismatch(solver, lhs, rhs, sl, sr);
+    // A kind premise met inside a lossless edge is a judgment of its own.
+    if cache.lossless {
+        return cache.with_lossless(false, |cache| {
+            constrain_type_kinds(solver, sub, sup, sl, sr, lhs, rhs, cache, scope, mode)
+        });
+    }
+    if matches!(sub, TypeKind::Union(_) | TypeKind::Intersection(_))
+        && sub.same_classifier(sup)
+        && sl == sr
+    {
+        return Ok(());
+    }
     match (sub, sup) {
-        (TypeKind::Family { .. }, _) | (_, TypeKind::Family { .. }) => {
-            unreachable!("a family's kind is a family parameter's, and no witness ranges over it")
-        }
         // The universe admits every domain, so nothing is left to ask.
         (_, TypeKind::Type) => Ok(()),
         // Candidates are members, so containment is membership, once per member.
@@ -1412,10 +1663,51 @@ fn constrain_type_kinds(
             }
             Ok(())
         }
-        // **Two bounds are ordered by their bounds.** Every domain below `a` is below `b`
-        // exactly when `a <: b`, which is one ordinary covariant edge — and the edge is
-        // what determines an unannotated `b`.
-        (TypeKind::SubtypesOf(a), TypeKind::SubtypesOf(b)) => {
+        (TypeKind::Union(arms), _) => {
+            for arm in arms {
+                constrain_type_kinds(solver, arm, sup, sl, sr, lhs, rhs, cache, scope, mode)?;
+            }
+            Ok(())
+        }
+        (_, TypeKind::Intersection(arms)) => {
+            for arm in arms {
+                constrain_type_kinds(solver, sub, arm, sl, sr, lhs, rhs, cache, scope, mode)?;
+            }
+            Ok(())
+        }
+        (_, TypeKind::Union(_) | TypeKind::LosslessSupertypesOf(_))
+        | (TypeKind::Intersection(_) | TypeKind::LosslessSupertypesOf(_), _) => {
+            match check_kind_containment(solver, sub, sup, sl, sr, cache, scope) {
+                Some(true) => Ok(()),
+                None if mode == Membership::Check && (kind_is_open(sub) || kind_is_open(sup)) => {
+                    Ok(())
+                }
+                answer => {
+                    if answer.is_none() {
+                        cache.undecided();
+                    }
+                    Err(mismatch(solver, lhs, rhs, sl, sr))
+                }
+            }
+        }
+        // **Two bounds are ordered by their bounds.** Every domain lossless below `a` is
+        // lossless below `b` exactly when `a` is, since lossless edges compose and `a` is its
+        // own member. The edge is what determines an unannotated `b`.
+        (TypeKind::LosslessSubtypesOf(a), TypeKind::LosslessSubtypesOf(b)) => {
+            lossless_edge(solver, a, b, sl, sr, cache, scope, mode)
+        }
+        (TypeKind::UIntRanges, TypeKind::LosslessSubtypesOf(b)) => lossless_edge(
+            solver,
+            &Type::Base(BaseType::UInt),
+            b,
+            sl,
+            sr,
+            cache,
+            scope,
+            mode,
+        ),
+        (TypeKind::LosslessSubtypesOf(a), TypeKind::SubtypesOf(b))
+        | (TypeKind::SubtypesOf(a), TypeKind::SubtypesOf(b)) => {
             if mode == Membership::Check
                 && (crate::ccl::subst::type_contains_infer(a)
                     || crate::ccl::subst::type_contains_infer(b))
@@ -1424,12 +1716,28 @@ fn constrain_type_kinds(
             }
             constrain_go(solver, a, b, sl, sr, cache, scope)
         }
+        (TypeKind::UIntRanges, TypeKind::SubtypesOf(b)) => {
+            if mode == Membership::Check && crate::ccl::subst::type_contains_infer(b) {
+                return Ok(());
+            }
+            constrain_go(solver, &Type::Base(BaseType::UInt), b, sl, sr, cache, scope)
+        }
         (TypeKind::UIntRanges, TypeKind::UIntRanges) => Ok(()),
-        // A kind that names no members offers none to place in the kind above it, so nothing
-        // relates it upward: the universe, every `UIntRange`, and every type below a key
-        // type name three incomparable sets, and none of them sits inside a set of named
-        // candidates.
-        (TypeKind::Type | TypeKind::UIntRanges | TypeKind::SubtypesOf(_), _) => Err(mismatch()),
+        (
+            TypeKind::Type
+            | TypeKind::UIntRanges
+            | TypeKind::SubtypesOf(_)
+            | TypeKind::LosslessSubtypesOf(_),
+            _,
+        ) => match check_kind_containment(solver, sub, sup, sl, sr, cache, scope) {
+            Some(true) => Ok(()),
+            answer => {
+                if answer.is_none() {
+                    cache.undecided();
+                }
+                Err(mismatch(solver, lhs, rhs, sl, sr))
+            }
+        },
     }
 }
 
@@ -1463,16 +1771,28 @@ fn admits(
     scope: &dyn ScopeEnv,
     mode: Membership,
 ) -> Result<(), ConstrainError> {
+    if cache.lossless {
+        return cache.with_lossless(false, |cache| {
+            admits(solver, d, k, sl, sr, lhs, rhs, cache, scope, mode)
+        });
+    }
     let not_of_kind = || ConstrainError::NotOfKind {
         found: d.clone(),
         type_kind: k.clone(),
     };
     // Each side is read in its own frame, through the edge's substitutions: two candidates
     // spelling a binder each side names differently are one candidate.
+    if let TypeKind::Intersection(arms) = k {
+        for arm in arms {
+            admits(solver, d, arm, sl, sr, lhs, rhs, cache, scope, mode)?;
+        }
+        return Ok(());
+    }
     let mut listed = |k: &TypeKind| match k {
         TypeKind::Enumerated(sups) => {
             let d = sl.apply_type_in(solver, d);
-            sups.iter().any(|s| sr.apply_type_in(solver, s) == d)
+            sups.iter()
+                .any(|s| sr.apply_type_in(solver, s).same_with_witnesses(&d))
         }
         _ => false,
     };
@@ -1493,27 +1813,14 @@ fn admits(
             } else {
                 k.map_children(|t| sr.apply_type_in(solver, t))
             };
-            let recorded = {
-                let b = held.bounds_mut(solver);
-                let fresh = !b.type_kinds.contains(&k);
-                if fresh {
-                    b.type_kinds.push(k.clone());
-                }
-                fresh
-            };
-            // A suspension stands at no tree position, so no materialization collects what is
-            // recorded on it: the coalesce pass decides it on the suspension itself.
-            if recorded && !Rc::ptr_eq(&held, v) {
-                crate::ccl::infer_var::record_suspended_membership(
-                    solver,
-                    crate::ccl::infer_var::SuspendedMembership {
-                        var: held,
-                        kind: k,
-                        witnesses: cache.lctx.clone(),
-                        origin: cache.origins.0,
-                    },
-                );
-            }
+            record_kind_membership(
+                solver,
+                &held,
+                !Rc::ptr_eq(&held, v),
+                k,
+                &cache.lctx,
+                cache.origins.0,
+            );
             return Ok(());
         }
         _ if listed(k) => return Ok(()),
@@ -1534,9 +1841,9 @@ fn admits(
         Type::WitnessRef(w) => cache.lctx.type_kind_of(w),
         _ => None,
     };
-    if let Some(range) = range {
-        if filtered && matches!(k, TypeKind::UIntRanges) {
-            return Err(not_of_kind());
+    if let Some(mut range) = range {
+        if filtered {
+            range = filtered_witness_kind(range, d.refinements());
         }
         return constrain_type_kinds(solver, &range, k, sl, sr, lhs, rhs, cache, scope, mode);
     }
@@ -1545,22 +1852,206 @@ fn admits(
     // materialized position, predicates included, so what is left open is a variable.
     let open = mode == Membership::Check
         && (crate::ccl::subst::type_contains_infer(d)
-            || k.children()
-                .iter()
-                .any(crate::ccl::subst::type_contains_infer));
+            || k.children().any(crate::ccl::subst::type_contains_infer));
     match k {
-        TypeKind::Family { .. } => {
-            unreachable!("a family's kind is a family parameter's, and no witness ranges over it")
+        TypeKind::Union(arms) => {
+            let enumerated = TypeKind::Enumerated(vec![d.clone()]);
+            match check_kind_containment(solver, &enumerated, k, sl, sr, cache, scope) {
+                Some(true) => Ok(()),
+                None if open => Ok(()),
+                None => {
+                    if mode == Membership::Solve {
+                        let mut possible = arms.iter().filter(|arm| {
+                            check_kind_containment(solver, &enumerated, arm, sl, sr, cache, scope)
+                                != Some(false)
+                        });
+                        if let (Some(only), None) = (possible.next(), possible.next()) {
+                            return admits(solver, d, only, sl, sr, lhs, rhs, cache, scope, mode);
+                        }
+                    }
+                    cache.undecided();
+                    Err(not_of_kind())
+                }
+                Some(false) => Err(not_of_kind()),
+            }
         }
+        TypeKind::Intersection(_) => unreachable!("intersections have been checked"),
         TypeKind::Type => Ok(()),
         // A barrier variable is a head nothing has resolved yet, so it abstains.
         TypeKind::UIntRanges => match d {
-            Type::UIntRange(_) | Type::Hole | Type::SharedHole(_) | Type::BarrierHole(_) => Ok(()),
+            Type::UIntRange(_) => Ok(()),
+            Type::Hole | Type::SharedHole(_) | Type::BarrierHole(_) => Ok(()),
             _ => Err(not_of_kind()),
         },
+        TypeKind::LosslessSubtypesOf(b) => lossless_edge(solver, d, b, sl, sr, cache, scope, mode),
+        // The edge runs from the bound to `d`, so the sides swap.
+        TypeKind::LosslessSupertypesOf(t) => cache
+            .swapped(|cache| lossless_edge(solver, t, d, sr, sl, cache, scope, mode))
+            .map_err(|err| match err {
+                ConstrainError::NotOfKind {
+                    type_kind: TypeKind::LosslessSubtypesOf(_),
+                    ..
+                } => not_of_kind(),
+                err => err,
+            }),
         TypeKind::SubtypesOf(_) | TypeKind::Enumerated(_) if open => Ok(()),
         TypeKind::SubtypesOf(b) => constrain_go(solver, d, b, sl, sr, cache, scope),
         TypeKind::Enumerated(_) => Err(mismatch(solver, lhs, rhs, sl, sr)),
+    }
+}
+
+/// A classifier covering the domains obtained by refining the witness at this read.
+fn filtered_witness_kind(kind: TypeKind, refinements: &[Refinement]) -> TypeKind {
+    let refine = |ty| Type::refined(ty, refinements.iter().cloned().collect());
+    match kind {
+        TypeKind::Enumerated(ds) => TypeKind::Enumerated(ds.into_iter().map(refine).collect()),
+        TypeKind::UIntRanges => {
+            TypeKind::LosslessSubtypesOf(Box::new(refine(Type::Base(BaseType::UInt))))
+        }
+        TypeKind::SubtypesOf(bound) => TypeKind::SubtypesOf(Box::new(refine(*bound))),
+        TypeKind::LosslessSubtypesOf(bound) => {
+            TypeKind::LosslessSubtypesOf(Box::new(refine(*bound)))
+        }
+        TypeKind::Union(parts) => TypeKind::Union(
+            parts
+                .into_iter()
+                .map(|part| filtered_witness_kind(part, refinements))
+                .collect(),
+        ),
+        TypeKind::Intersection(parts) => TypeKind::Intersection(
+            parts
+                .into_iter()
+                .map(|part| filtered_witness_kind(part, refinements))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn record_kind_membership(
+    solver: &mut Solver,
+    var: &Rc<InferVar>,
+    suspended: bool,
+    kind: TypeKind,
+    witnesses: &crate::ccl::ty::WitnessContext,
+    origin: Option<Origin>,
+) {
+    let bounds = var.bounds_mut(solver);
+    if bounds
+        .type_kinds
+        .iter()
+        .any(|held| held.same_classifier(&kind))
+    {
+        return;
+    }
+    bounds.type_kinds.push(kind.clone());
+    if suspended {
+        crate::ccl::infer_var::record_suspended_membership(
+            solver,
+            crate::ccl::infer_var::SuspendedMembership {
+                var: Rc::clone(var),
+                kind,
+                witnesses: witnesses.clone(),
+                origin,
+            },
+        );
+    }
+}
+
+/// The lossless edge `𝑑 ≤ₗ 𝑏`: `𝑑 <: 𝑏` with no step that forgets part of a value
+/// (`src/ccl/design/type-inference.md`, "Lossless edges"). A refusal is `𝑑` not being of
+/// `LosslessSubtypesOf(𝑏)`. A check abstains where either side is open, and a proof refuses
+/// there.
+#[allow(clippy::too_many_arguments)]
+fn lossless_edge(
+    solver: &mut Solver,
+    d: &Type,
+    b: &Type,
+    sl: &Subst,
+    sr: &Subst,
+    cache: &mut ConstrainCache,
+    scope: &dyn ScopeEnv,
+    mode: Membership,
+) -> Result<(), ConstrainError> {
+    let refused = || ConstrainError::NotOfKind {
+        found: d.clone(),
+        type_kind: TypeKind::LosslessSubtypesOf(Box::new(b.clone())),
+    };
+    if mode == Membership::Check
+        && (crate::ccl::subst::type_contains_infer(&sl.apply_type_in(solver, d))
+            || crate::ccl::subst::type_contains_infer(&sr.apply_type_in(solver, b)))
+    {
+        return Ok(());
+    }
+    cache
+        .with_lossless(true, |cache| {
+            constrain_go(solver, d, b, sl, sr, cache, scope)
+        })
+        .map_err(|err| match err {
+            ConstrainError::Forgets { .. } => refused(),
+            err => err,
+        })
+}
+
+/// A lossless edge reaching a variable: the variable takes the edge's other side as a kind, a
+/// lower variable `LosslessSubtypesOf` the upper side and an upper variable
+/// `LosslessSupertypesOf` the lower side. Materialization decides each against the variable's
+/// resolution. The edge itself then relates as an ordinary one, since the bounds a variable
+/// closes over are plain edges.
+fn lossless_at_variable(
+    solver: &mut Solver,
+    lhs: &Type,
+    rhs: &Type,
+    sl: &Subst,
+    sr: &Subst,
+    cache: &ConstrainCache,
+) {
+    // A side is read through its own substitution: the variable recorded on is the one that
+    // stands for it there, and the kind's bound is the other side as that side reads it.
+    let mut record = |var: &Rc<InferVar>,
+                      own: &Subst,
+                      other: (&Type, &Subst),
+                      kind: fn(Box<Type>) -> TypeKind,
+                      witnesses: &crate::ccl::ty::WitnessContext,
+                      origin: Option<Origin>| {
+        let held = match own.apply_type_in(solver, &Type::Infer(Rc::clone(var))) {
+            Type::Infer(held) => held,
+            _ => Rc::clone(var),
+        };
+        let bound = if other.1.is_id() {
+            other.0.clone()
+        } else {
+            other.1.apply_type_in(solver, other.0)
+        };
+        let suspended = !Rc::ptr_eq(&held, var);
+        record_kind_membership(
+            solver,
+            &held,
+            suspended,
+            kind(Box::new(bound)),
+            witnesses,
+            origin,
+        );
+    };
+    if let Type::Infer(var) = lhs {
+        record(
+            var,
+            sl,
+            (rhs, sr),
+            TypeKind::LosslessSubtypesOf,
+            &cache.lctx,
+            cache.origins.0,
+        );
+    }
+    if let Type::Infer(var) = rhs {
+        record(
+            var,
+            sr,
+            (lhs, sl),
+            TypeKind::LosslessSupertypesOf,
+            &cache.rctx,
+            cache.origins.1,
+        );
     }
 }
 
@@ -1576,7 +2067,7 @@ pub fn admits_resolved(
     scope: &dyn ScopeEnv,
 ) -> bool {
     let mut cache = ConstrainCache::for_derivation(Derivation::PostPass);
-    cache.lctx = cache.lctx.extended(in_scope);
+    cache.seed_context(&crate::ccl::ty::WitnessContext::default().extended(in_scope));
     let id = Subst::id();
     #[cfg(debug_assertions)]
     let before = solver.capability_revision();
@@ -1613,7 +2104,7 @@ pub fn settle_open_membership(
     scope: &dyn ScopeEnv,
 ) -> bool {
     let mut cache = ConstrainCache::for_derivation(Derivation::PostPass);
-    cache.lctx = cache.lctx.extended(in_scope);
+    cache.seed_context(&crate::ccl::ty::WitnessContext::default().extended(in_scope));
     let id = Subst::id();
     admits(
         solver,
@@ -1665,7 +2156,7 @@ pub fn contains_resolved(
     scope: &dyn ScopeEnv,
 ) -> bool {
     let mut cache = ConstrainCache::for_derivation(Derivation::PostPass);
-    cache.lctx = cache.lctx.extended(in_scope);
+    cache.seed_context(&crate::ccl::ty::WitnessContext::default().extended(in_scope));
     let id = Subst::id();
     let t = Type::Hole;
     #[cfg(debug_assertions)]
@@ -1900,7 +2391,7 @@ fn constrain_go_impl(
     // The trivial-equality short-circuit is only sound when the edge carries
     // no transformation — under non-identity morphisms `lhs` and `rhs` live
     // in different contexts even when structurally equal.
-    if sl.is_id() && sr.is_id() && lhs == rhs {
+    if sl.is_id() && sr.is_id() && lhs == rhs && lhs.same_with_witnesses(rhs) {
         return Ok(());
     }
 
@@ -1934,6 +2425,14 @@ fn constrain_go_impl(
         // is read back into it (`src/ccl/design/type-inference.md`, "A run closes what it
         // hands back").
         (Type::Undetermined(_), _) | (_, Type::Undetermined(_)) => Ok(()),
+        // A lossless edge reaching a variable leaves the variable a kind, and relates
+        // ordinarily from there ([`lossless_at_variable`]).
+        (Type::Infer(_), _) | (_, Type::Infer(_)) if cache.lossless => {
+            lossless_at_variable(solver, lhs, rhs, sl, sr, cache);
+            cache.with_lossless(false, |cache| {
+                constrain_go_impl(solver, lhs, rhs, sl, sr, cache, scope)
+            })
+        }
         // Leaf types match by structural equality.
         (Type::Base(a), Type::Base(b)) if a == b => Ok(()),
         // `0..𝑛` is the `UInt`s below `𝑛`, so a range is below every range that includes it and
@@ -2256,7 +2755,8 @@ fn constrain_go_impl(
                             ConstrainError::NotProven { .. }
                             | ConstrainError::NotOfKind { .. }
                             | ConstrainError::ParamReadsBinder { .. }
-                            | ConstrainError::NoTraitInstance { .. } => Err(err),
+                            | ConstrainError::NoTraitInstance { .. }
+                            | ConstrainError::CollectionsNotComparable { .. } => Err(err),
                             _ if matches!(&**d0, Type::Infer(_))
                                 && matches!(&**d1, Type::Infer(_))
                                 && let Some(domains) = colliding_domains(&err) =>
@@ -2343,6 +2843,12 @@ fn constrain_go_impl(
                     in_type: lhs.clone(),
                 });
             }
+            if cache.lossless && a.len() > b.len() {
+                return Err(ConstrainError::Forgets {
+                    key: FieldKey::Index(b.len()),
+                    in_type: lhs.clone(),
+                });
+            }
             let names: Vec<Name> = a
                 .iter()
                 .map(|(n, _)| n.clone().unwrap_or_else(|| Name::fresh("__component")))
@@ -2363,6 +2869,12 @@ fn constrain_go_impl(
             Ok(())
         }
         (Type::Tuple(a) | Type::OpenTuple(a), Type::OpenTuple(b)) => {
+            if cache.lossless && a.len() > b.len() {
+                return Err(ConstrainError::Forgets {
+                    key: FieldKey::Index(b.len()),
+                    in_type: lhs.clone(),
+                });
+            }
             for (i, t1) in b.iter().enumerate() {
                 match a.get(i) {
                     Some(t0) => constrain_go(solver, t0, t1, sl, sr, cache, scope)?,
@@ -2508,7 +3020,8 @@ fn constrain_go_impl(
             constrain_go(solver, &a_opened, &b_opened, &aligned, sr, cache, scope)
         }
 
-        // Record: named width-subtyping. rhs's fields must all appear in lhs.
+        // Record: named width-subtyping. rhs's fields must all appear in lhs. A lossless edge
+        // forgets none of lhs's fields.
         (Type::Record(a), Type::Record(b)) => {
             for (name, t1) in b {
                 match a.iter().find(|(n, _)| n == name) {
@@ -2520,6 +3033,14 @@ fn constrain_go_impl(
                         });
                     }
                 }
+            }
+            if cache.lossless
+                && let Some((name, _)) = a.iter().find(|(n, _)| !b.iter().any(|(m, _)| m == n))
+            {
+                return Err(ConstrainError::Forgets {
+                    key: FieldKey::Name(name.clone()),
+                    in_type: lhs.clone(),
+                });
             }
             Ok(())
         }
@@ -2785,7 +3306,17 @@ fn constrain_go_impl(
             };
             // A collection above a watched operand answers a trait that reads collections,
             // and a nominal type above a receiver answers a method call.
-            notify_upper(solver, lv, rhs, cache)?;
+            if !lv.watches(solver).is_empty() {
+                let into = edge_into_holder(solver, sr, sl);
+                if into.is_id() {
+                    notify_upper(solver, lv, rhs, cache)?;
+                } else {
+                    let at = into
+                        .copying(crate::ccl::Ids::Kept)
+                        .apply_type_in(solver, rhs);
+                    notify_upper(solver, lv, &at, cache)?;
+                }
+            }
             // **No join here.** A variable's lower bounds are joined where every other
             // join is: at compaction, off these same bounds. Assembling one here as well
             // would compute it twice, by two rules, and — because this arm runs again on
@@ -2807,7 +3338,7 @@ fn constrain_go_impl(
             // this arm run, which is precisely what a `let` RHS breaks.
             if let Type::Infer(rv) = rhs {
                 let into = edge_into_holder(solver, sl, sr);
-                link_watches(solver, lv, rv, &into, cache)?;
+                link_watches(solver, lhs, rv, &into, cache)?;
             }
             let mut not_compiled = DeferredNotCompiled::default();
             for low in lows.iter() {
@@ -2914,32 +3445,33 @@ fn constrain_go_impl(
             // land the concrete type here. The one path that bypasses the closure is
             // `extrude`, which seeds a proxy's bounds by direct writes; it copies the
             // watch list instead.
-            // A family application's terms are read where the variable stands, so the edge's
-            // substitution on its side reaches them before it is delivered.
-            if let Type::FamilyApp(_) = lhs.peel_refinements() {
+            // Watches read a contribution in their operand's frame.
+            if !rv.watches(solver).is_empty() {
                 let into = edge_into_holder(solver, sl, sr);
-                let at = into
-                    .copying(crate::ccl::Ids::Kept)
-                    .apply_type_in(solver, lhs);
-                notify_lower(solver, rv, &at, cache)?;
-            } else {
-                notify_lower(solver, rv, lhs, cache)?;
+                if into.is_id() {
+                    notify_lower(solver, rv, lhs, cache)?;
+                } else {
+                    let at = into
+                        .copying(crate::ccl::Ids::Kept)
+                        .apply_type_in(solver, lhs);
+                    notify_lower(solver, rv, &at, cache)?;
+                }
             }
             match lhs {
                 Type::Infer(barrier) if barrier.is_barrier() => {
-                    link_barrier_watches(solver, barrier, rv, cache)?
+                    link_barrier_watches(solver, lhs, rv, cache)?
                 }
-                Type::Infer(lv) => {
+                Type::Infer(_) => {
                     let into = edge_into_holder(solver, sl, sr);
-                    link_watches(solver, lv, rv, &into, cache)?
+                    link_watches(solver, lhs, rv, &into, cache)?
                 }
                 // A refinement offers what its base does, so the watch follows the edge down to
                 // a refined variable as to a bare one: a map loop's positions are its key
                 // variable refined by membership.
                 Type::Refinement(inner, _) => {
-                    if let Type::Infer(lv) = &**inner {
+                    if matches!(&**inner, Type::Infer(_)) {
                         let into = edge_into_holder(solver, sl, sr);
-                        link_watches(solver, lv, rv, &into, cache)?;
+                        link_watches(solver, lhs, rv, &into, cache)?;
                     }
                 }
                 // A barrier variable's lowers are not closed against `rv`'s uppers, and
@@ -3254,6 +3786,126 @@ fn constrain_refined(
     {
         return Ok(());
     }
+    // A checked answer's membership proof requires key <: actual domain. The
+    // key is not a contribution to the collection's domain equation.
+    if !deficit.is_empty()
+        && !range_demand
+        && let Some(member) = lrefs_in_ambient
+            .iter()
+            .find_map(crate::ccl::nominal::membership_judgment)
+        && rrefs_in_ambient
+            .iter()
+            .filter(|r| !lrefs_in_ambient.contains(r) && !guard.contains(r))
+            .all(|r| crate::ccl::nominal::excludes_none(&r.predicate))
+    {
+        // A branch can already state that this particular option is
+        // present, even for an abstract domain. Prefer that proof over
+        // adding a restriction to the key.
+        if !scope.is_skip_smt() && (!guard.is_empty() || !scope.facts().is_empty()) && {
+            let answer = super::smt::smt_sub_guarded(
+                solver,
+                lbase,
+                &lrefs_in_ambient,
+                guard,
+                &rrefs_in_ambient,
+                scope,
+            );
+            entailed(solver, answer, lhs, rhs, sl, sr, cache)?
+        } {
+            return constrain_go(solver, lbase, rbase, sl, sr, cache, scope);
+        }
+        let crate::ccl::TypedExprNode::Member {
+            key,
+            domain,
+            source,
+            ..
+        } = &member.node
+        else {
+            unreachable!("membership_judgment answers a Member")
+        };
+        let id = Subst::id();
+        if let (Some(_), Type::Infer(v)) = (source, domain) {
+            let proof = super::smt::MembershipProof::capture(solver, key, scope);
+            let proof_key = Type::Infer(InferVar::fresh_in(solver, v.level(solver), &v.telescope));
+            let obligation = super::traits::TraitObligation::lookup_membership(
+                key.node_id(),
+                cache.origins.1.unwrap_or(Origin::Node(key.node_id())),
+                Some(proof),
+            );
+            obligation.watch(solver, &proof_key, 1);
+            constrain_go(solver, &key.ty, &proof_key, &id, &id, cache, scope)?;
+            obligation.watch_lookup_domain(solver, v, cache)?;
+        } else if scope.facts().is_empty()
+            || !super::smt::proves_membership(solver, key, domain, scope).map_err(|why| {
+                ConstrainError::NotProven {
+                    lhs: Box::new(sl.apply_type_in(solver, lhs)),
+                    rhs: Box::new(sr.apply_type_in(solver, rhs)),
+                    why: Box::new(why),
+                }
+            })?
+        {
+            constrain_go(solver, &key.ty, domain, &id, &id, cache, scope)?;
+        }
+        return constrain_go(solver, lbase, rbase, sl, sr, cache, scope);
+    }
+    // Absence: every actual position must differ from the queried key.
+    // State that as an upper edge on the domain's variable, without resolving it.
+    if !deficit.is_empty()
+        && !range_demand
+        && let Some(member) = lrefs_in_ambient
+            .iter()
+            .find_map(crate::ccl::nominal::membership_judgment)
+        && rrefs_in_ambient
+            .iter()
+            .filter(|r| !lrefs_in_ambient.contains(r) && !guard.contains(r))
+            .all(|r| crate::ccl::nominal::tests_elem_is_none(&r.predicate))
+        && let crate::ccl::TypedExprNode::Member { key, domain, .. } = &member.node
+        && crate::ccl::subst::free_elem_indices(key).is_empty()
+    {
+        if !scope.is_skip_smt() && (!guard.is_empty() || !scope.facts().is_empty()) && {
+            let answer = super::smt::smt_sub_guarded(
+                solver,
+                lbase,
+                &lrefs_in_ambient,
+                guard,
+                &rrefs_in_ambient,
+                scope,
+            );
+            entailed(solver, answer, lhs, rhs, sl, sr, cache)?
+        } {
+            return constrain_go(solver, lbase, rbase, sl, sr, cache, scope);
+        }
+        use crate::ccl::{BinOpKind, CompareKind, Expr};
+        let base = match domain.peel_refinements() {
+            Type::Infer(v) => {
+                Type::Infer(InferVar::fresh_in(solver, v.level(solver), &v.telescope))
+            }
+            Type::UIntRange(_) => Type::Base(BaseType::UInt),
+            base => base.clone(),
+        };
+        let _g = crate::ccl::provenance::enter(
+            key.node_id(),
+            "infer.lookup_absence",
+            crate::ccl::provenance::Nature::Machinery,
+        );
+        let predicate = Expr::binop(
+            Expr::var(Name::elem()).with_ty(base.clone()),
+            BinOpKind::Compare(CompareKind::NotEquals),
+            key.as_ref().duplicate(),
+        )
+        .with_ty(Type::Base(BaseType::Bool));
+        let target = Type::refined_one(base, Refinement::born(Rc::new(predicate)));
+        constrain_go(
+            solver,
+            domain,
+            &target,
+            &Subst::id(),
+            &Subst::id(),
+            cache,
+            scope,
+        )?;
+        return constrain_go(solver, lbase, rbase, sl, sr, cache, scope);
+    }
     if deficit.is_empty() && !range_demand {
         // lhs's explicit layers already supply every refinement rhs requires.
         constrain_go(solver, lbase, rbase, sl, sr, cache, scope)
@@ -3276,6 +3928,7 @@ fn constrain_refined(
             .collect();
         record_guarded_upper(solver, lv, &guard, rhs, sl, sr, cache, scope)
     } else if scope.is_skip_smt() {
+        cache.undecided();
         Err(mismatch(solver, lhs, rhs, sl, sr))
     } else if range_demand {
         // Both bases are leaves, so the entailment is the whole edge.
@@ -3287,7 +3940,7 @@ fn constrain_refined(
             &rrefs_in_ambient,
             scope,
         );
-        if entailed(solver, answer, lhs, rhs, sl, sr)? {
+        if entailed(solver, answer, lhs, rhs, sl, sr, cache)? {
             Ok(())
         } else {
             Err(mismatch(solver, lhs, rhs, sl, sr))
@@ -3301,7 +3954,7 @@ fn constrain_refined(
             &rrefs_in_ambient,
             scope,
         );
-        if entailed(solver, answer, lhs, rhs, sl, sr)? {
+        if entailed(solver, answer, lhs, rhs, sl, sr, cache)? {
             constrain_go(solver, lbase, rbase, sl, sr, cache, scope)
         } else {
             Err(mismatch(solver, lhs, rhs, sl, sr))
@@ -3470,10 +4123,15 @@ fn entailed(
     rhs: &Type,
     sl: &Subst,
     sr: &Subst,
+    cache: &mut ConstrainCache,
 ) -> Result<bool, ConstrainError> {
     match answer {
         Entailment::Proven => Ok(true),
-        Entailment::Refuted | Entailment::Unreadable => Ok(false),
+        Entailment::Refuted => Ok(false),
+        Entailment::Unreadable => {
+            cache.undecided();
+            Ok(false)
+        }
         Entailment::NotProven(why) => Err(ConstrainError::NotProven {
             lhs: Box::new(sl.apply_type_in(solver, lhs)),
             rhs: Box::new(sr.apply_type_in(solver, rhs)),
@@ -4852,6 +5510,33 @@ mod tests {
     }
 
     #[test]
+    fn kind_containment_keeps_candidates_with_an_unanswered_subtype_premise() {
+        let int = Type::Base(BaseType::Int);
+        let filtered = crate::ccl::ccl_utils::refine_with_bare(
+            int.clone(),
+            &TypedExpr::var(Name::fresh("predicate")).with_ty(Type::Base(BaseType::Bool)),
+        );
+        let sub = TypeKind::Intersection(vec![
+            TypeKind::Enumerated(vec![int]),
+            TypeKind::SubtypesOf(Box::new(filtered)),
+        ]);
+        let sup = TypeKind::Enumerated(Vec::new());
+        let id = Subst::id();
+        assert_eq!(
+            check_kind_containment(
+                &mut Solver::new(),
+                &sub,
+                &sup,
+                &id,
+                &id,
+                &ConstrainCache::new(),
+                &SkipSmtScope,
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn an_unproven_edge_reports_the_substituted_sides() {
         use crate::ccl::ty::{FamilyApp, TypeParam};
         let solver = &mut Solver::new();
@@ -4862,8 +5547,16 @@ mod tests {
         let sl = Subst::discharge("n", TypedExpr::lit(Lit::int(1)));
         let sr = Subst::discharge("n", TypedExpr::lit(Lit::int(2)));
         let answer = Entailment::NotProven(Undecided::ResourceLimit);
-        let error = entailed(solver, answer, &ty, &ty, &sl, &sr)
-            .expect_err("an unanswered query is not proven");
+        let error = entailed(
+            solver,
+            answer,
+            &ty,
+            &ty,
+            &sl,
+            &sr,
+            &mut ConstrainCache::new(),
+        )
+        .expect_err("an unanswered query is not proven");
         let ConstrainError::NotProven { lhs, rhs, .. } = error else {
             panic!("expected a not-proven edge, got {error:?}");
         };

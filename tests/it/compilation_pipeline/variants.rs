@@ -26,7 +26,6 @@ use rstest_log::rstest;
 
 use cambra::ccl::FieldKey;
 use cambra::ccl::context::{GlobalContext, compile_program};
-use cambra::interpreter::Consumer;
 
 use super::helpers::*;
 
@@ -747,15 +746,13 @@ fn test_match_with_only_a_default_arm(#[case] code: &str, #[case] expected: Valu
 #[test]
 fn test_default_only_match_still_types_its_scrutinee() {
     let mut ctx = GlobalContext::default();
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     assert!(
         compile_program(
             &mut ctx,
             &LoadedProgram::test(indoc::indoc! {r#"
                 match nope:
                     case _:
-                        0"#}),
-            consumer
+                        0"#})
         )
         .is_err(),
         "an unbound scrutinee is an error even when no arm reads it"
@@ -1173,9 +1170,8 @@ fn test_bounded_variant_annotation(#[case] code: &str, #[case] expected: Value) 
 )]
 fn test_variant_type_rejections(#[case] code: &str) {
     let mut ctx = GlobalContext::default();
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     assert!(
-        compile_program(&mut ctx, &LoadedProgram::test(code), consumer).is_err(),
+        compile_program(&mut ctx, &LoadedProgram::test(code)).is_err(),
         "expected a diagnostic for `{code}`"
     );
 }
@@ -1226,9 +1222,8 @@ fn test_variant_type_rejections(#[case] code: &str) {
 )]
 fn test_a_named_payload_is_not_optional(#[case] code: &str) {
     let mut ctx = GlobalContext::default();
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     assert!(
-        compile_program(&mut ctx, &LoadedProgram::test(code), consumer).is_err(),
+        compile_program(&mut ctx, &LoadedProgram::test(code)).is_err(),
         "expected a diagnostic for `{code}`"
     );
 }
@@ -1308,9 +1303,8 @@ fn test_empty_payload_arm_matches_a_payload_less_tag(#[case] code: &str, #[case]
 )]
 fn test_match_arm_payload_misuse_is_rejected(#[case] code: &str) {
     let mut ctx = GlobalContext::default();
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     assert!(
-        compile_program(&mut ctx, &LoadedProgram::test(code), consumer).is_err(),
+        compile_program(&mut ctx, &LoadedProgram::test(code)).is_err(),
         "expected a diagnostic for `{code}`"
     );
 }
@@ -1671,9 +1665,8 @@ fn test_one_arm_variant_type(#[case] code: &str, #[case] expected: Value) {
     x"#})]
 fn test_one_arm_variant_type_rejections(#[case] code: &str) {
     let mut ctx = GlobalContext::default();
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     assert!(
-        compile_program(&mut ctx, &LoadedProgram::test(code), consumer).is_err(),
+        compile_program(&mut ctx, &LoadedProgram::test(code)).is_err(),
         "expected a diagnostic for `{code}`"
     );
 }
@@ -1690,7 +1683,6 @@ fn test_one_arm_variant_type_rejections(#[case] code: &str) {
 #[test]
 fn test_open_demand_describes_further_arms_in_a_diagnostic() {
     let mut ctx = GlobalContext::default();
-    let consumer: Box<dyn Consumer> = Box::new(|| {});
     let code = indoc! {"
         x = True
         match x:
@@ -1699,7 +1691,7 @@ fn test_open_demand_describes_further_arms_in_a_diagnostic() {
             case _:
                 99
     "};
-    let Err(errs) = compile_program(&mut ctx, &LoadedProgram::test(code), consumer) else {
+    let Err(errs) = compile_program(&mut ctx, &LoadedProgram::test(code)) else {
         panic!("a Bool is not a variant, so the scrutinee constraint must fail");
     };
     let err = format!("{errs:?}");
@@ -2131,7 +2123,7 @@ fn a_collection_payload_per_row_is_one_variant_per_row() {
 /// the store reads its seed and each decision once the payload is complete, as one value
 /// (`src/interpreter/design-operators.md`, "A variant's payload stays a tile"). The written
 /// payload is a list over its own positions, where the declared `List(Int)` bounds them. The
-/// type is the module's own: `Option(List(Int))` requires `Equatable` of a list, which it has not.
+/// type is the module's own `Held`.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case::overwritten(
