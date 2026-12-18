@@ -75,6 +75,17 @@ pub(crate) fn among<'a>(
     e: &Expr,
     reads: Reads,
 ) -> BTreeSet<Name> {
+    among_with_pending(candidates, e, reads, None)
+}
+
+type Pending<'a> = &'a dyn Fn(&crate::ccl::infer_var::InferVar) -> BTreeSet<Name>;
+
+pub(crate) fn among_with_pending<'a>(
+    candidates: impl IntoIterator<Item = &'a Name>,
+    e: &Expr,
+    reads: Reads,
+    pending: Option<Pending<'_>>,
+) -> BTreeSet<Name> {
     let mut memo = BTreeMap::new();
     let mut walk = Walk {
         ask: Ask::Among {
@@ -82,6 +93,7 @@ pub(crate) fn among<'a>(
             out: BTreeSet::new(),
         },
         reads,
+        pending,
         memo: &mut memo,
     };
     walk.expr(e);
@@ -129,6 +141,7 @@ enum Ask {
 }
 
 struct Walk<'m> {
+    pending: Option<Pending<'m>>,
     ask: Ask,
     reads: Reads,
     /// Each held term's free names relative to the term itself, for [`Ask::All`].
@@ -143,6 +156,7 @@ impl<'m> Walk<'m> {
                 out: BTreeSet::new(),
             },
             reads,
+            pending: None,
             memo,
         }
     }
@@ -160,6 +174,7 @@ impl<'m> Walk<'m> {
                 counted: BTreeSet::new(),
             },
             reads,
+            pending: None,
             memo,
         }
     }
@@ -257,6 +272,19 @@ impl<'m> Walk<'m> {
         if self.reads.types {
             // A binder does not bind in its own type, so a slot is read in the scope around the
             // node, unless a binder of the node scopes over it (a [`ScopedItem::TypeSlot`]).
+            // A membership judgment consumes its source's domain. A pending
+            // elimination on an ordinary type annotation can disappear when
+            // the variable resolves to a plain collection.
+            if let Some(pending) = self.pending
+                && let TypedExprNode::Member {
+                    source: Some(Type::Infer(v)),
+                    ..
+                } = &e.node
+            {
+                for name in pending(v) {
+                    self.read(&name);
+                }
+            }
             e.walk_ambient_type_slots(|ty| self.ty(ty));
         }
         // A `VarRef` is a `Var`'s name, a write's target or a borrow's root. Reads mode counts
@@ -398,6 +426,7 @@ impl<'m> Walk<'m> {
                     Some(names) => Rc::clone(names),
                     None => {
                         let mut walk = Walk::all(self.reads, self.memo);
+                        walk.pending = self.pending;
                         walk.expr(term);
                         let names = Rc::new(walk.into_names());
                         self.memo.insert(id, Rc::clone(&names));
@@ -430,6 +459,37 @@ fn is_written(target: &Name, shift: u32, name: &Name) -> bool {
 mod tests {
     use super::*;
     use crate::ccl::{BaseType, BinOpKind, CompareKind, Occurrence, TypedExpr};
+
+    #[test]
+    fn a_nested_membership_depends_only_on_free_sources() {
+        use crate::ccl::infer_var::{InferVar, Telescope};
+        let solver = &mut crate::ccl::infer::solver::Solver::new();
+        let source = Type::Infer(InferVar::fresh_in(solver, 0, &Telescope::empty()));
+        let check = |binder: &str| {
+            let member = TypedExpr::new(TypedExprNode::Member {
+                key: Box::new(TypedExpr::var(Name::elem())),
+                domain: Type::Base(BaseType::Int),
+                collection: None,
+                source: Some(source.clone()),
+            })
+            .with_ty(Type::Base(BaseType::Bool));
+
+            let expr = TypedExpr::let_bind(
+                Name::raw(binder),
+                Occurrence::mint(),
+                TypedExpr::var("input"),
+                member,
+            );
+            among_with_pending(
+                [&Name::raw("xs")],
+                &expr,
+                EVERY_READ,
+                Some(&|_| BTreeSet::from([Name::raw("xs")])),
+            )
+        };
+        assert_eq!(check("other"), BTreeSet::from([Name::raw("xs")]));
+        assert!(check("xs").is_empty());
+    }
 
     fn int() -> Type {
         Type::Base(BaseType::Int)

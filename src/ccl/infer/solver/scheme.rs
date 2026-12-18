@@ -2476,9 +2476,10 @@ impl Copied for Type {
 
         // Snapshot bounds before recursing — the recursion may touch
         // other variables but must not see partially-mutated state.
-        let (lows, ups, kinds) = {
+        let (suspension, lows, ups, kinds) = {
             let s = original.bounds(solver);
             (
+                s.suspension,
                 Rc::clone(s.lower()),
                 Rc::clone(s.upper()),
                 s.type_kinds.clone(),
@@ -2544,6 +2545,7 @@ impl Copied for Type {
             .collect();
         let s = copy.bounds_mut(solver);
         s.set_bound_lists(new_lows, new_ups);
+        s.suspension = suspension;
         s.type_kinds = new_kinds;
         s.guarded_upper = new_guarded;
         // A suspension's kinds are decided on it, and so on its copy

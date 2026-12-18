@@ -504,6 +504,12 @@ lower bounds of the collection. The key term is transported through the recorded
 of A-normalization temporaries, so a result can leave the operand's scope or become the
 element type of a larger collection.
 
+When a transaction feeds a checked lookup, its key domain may still be unknown at the join.
+The pending elimination on the source type records which collection supplies the keys.
+The join includes reads of that collection when it checks which names leave scope.
+For example, a feed of `m[0]` from different snapshots of a map of integers carries
+`Option(Int)`. Each lookup retains its membership refinement within its own snapshot.
+
 When a consumer demands that the answer excludes `none`, the refinement deficit rule can
 use an already available proof, such as a matching constructor arm. Otherwise it checks
 whether the key is in `D` under the lexical facts at the demand site, including an enclosing

@@ -467,6 +467,10 @@ impl Bound {
 /// *visit*, and visits outnumber edges by orders of magnitude.
 #[derive(Debug, Clone)]
 pub struct InferBounds {
+    /// A substitution installs its defining bound first on both sides. Constraints
+    /// append bounds. An instance copies the definition along with the bound lists,
+    /// even though it starts with an empty suspension cache.
+    pub(crate) suspension: bool,
     lower: Rc<Vec<Bound>>,
     upper: Rc<Vec<Bound>>,
     /// **Kinding** constraints — `α :: 𝐾`, the kinds whatever this variable resolves
@@ -523,6 +527,7 @@ thread_local! {
 impl Default for InferBounds {
     fn default() -> Self {
         NO_BOUNDS.with(|empty| InferBounds {
+            suspension: false,
             lower: Rc::clone(empty),
             upper: Rc::clone(empty),
             type_kinds: Vec::new(),
@@ -532,6 +537,11 @@ impl Default for InferBounds {
 }
 
 impl InferBounds {
+    /// The defining edge of a suspension, including one copied from a scheme.
+    pub(crate) fn suspension_bound(&self) -> Option<&Bound> {
+        self.suspension.then(|| &self.lower[0])
+    }
+
     /// The lower bounds — `L <: α`, unioned at positive (output) positions.
     ///
     /// Handed out as the `Rc` itself: a walk clones it to read the list outside

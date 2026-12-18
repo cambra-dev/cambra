@@ -1047,6 +1047,10 @@ mod tests {
         let rename = Subst::rename(x, Name::raw("y"));
         solver.set_aside_bounds();
         let held = rename.apply_type_in(solver, &ty);
+        let Type::Infer(h) = &held else {
+            unreachable!()
+        };
+        assert!(h.bounds(solver).suspension_bound().is_some());
         v.bounds_mut(solver)
             .lower_mut()
             .push(Bound::conc(Type::Base(BaseType::Int)));
@@ -1056,9 +1060,11 @@ mod tests {
             assert_ne!(solver.capability_revision(), after);
             assert!(v.bounds(solver).lower().is_empty());
             assert!(v.suspensions(solver).is_empty());
+            assert!(h.bounds(solver).suspension_bound().is_none());
             assert_ne!(rename.apply_type_in(solver, &ty), held);
         });
         assert_ne!(solver.capability_revision(), after);
+        assert!(h.bounds(solver).suspension_bound().is_some());
         assert_eq!(v.bounds(solver).lower().len(), 1);
         assert_eq!(rename.apply_type_in(solver, &ty), held);
 
