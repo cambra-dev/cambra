@@ -460,7 +460,7 @@ impl TileProducer for CheckedLookupProducer {
         result
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn local_obsolete_guard(&self) -> TileGuard {
         let positions = match &self.source {
             ProducerSource::Split { keys, .. } => keys,
             ProducerSource::Paired(pairs) => pairs,
@@ -888,7 +888,7 @@ impl TileProducer for LookupProducer {
         tile
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn local_obsolete_guard(&self) -> TileGuard {
         released_over_keys(self, &*self.input, self.level.index())
     }
     fn forward_release(&self, guard: TileGuard) {

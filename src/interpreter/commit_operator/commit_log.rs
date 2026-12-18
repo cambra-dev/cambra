@@ -37,6 +37,9 @@ impl CommitLog {
         };
         Position::new(Value::UInt(t))
     }
+    pub(super) fn reclaimed_before(&self) -> u64 {
+        self.first_tick
+    }
     pub(super) fn positions(
         &self,
     ) -> impl DoubleEndedIterator<Item = Position> + ExactSizeIterator + '_ {
@@ -91,11 +94,19 @@ impl CommitLog {
     pub(super) fn latest(&self, key: &Value) -> Option<&Position> {
         self.latest.get(key)
     }
-    pub(super) fn iter<'a>(
+    pub(super) fn from<'a>(
         &'a self,
         key: &'a Value,
-    ) -> impl DoubleEndedIterator<Item = (u64, &'a Change)> {
-        self.through(key, u64::MAX)
+        skip: usize,
+    ) -> impl Iterator<Item = (u64, &'a Change)> {
+        self.commits
+            .range(skip..)
+            .enumerate()
+            .filter_map(move |(i, w)| {
+                w.iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| (self.first_tick + (skip + i) as u64, v))
+            })
     }
     pub(super) fn through<'a>(
         &'a self,

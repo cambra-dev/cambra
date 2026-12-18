@@ -1558,3 +1558,38 @@ The model's consequences:
   [The durability condition](#the-durability-condition) needs only `𝐹(𝑂ᵣ) ≤ 𝐹(𝑂ₖ)` for each finite
   map `𝑂ₖ` the run reaches later, which monotonicity for a fixed reload history and recovery
   catch-up give.
+
+### Subscription release and atomic capture
+
+Each breaker copies its state and exact consumed regions under the same local
+reservation. The copy keeps holes, including out-of-order Sum inputs. An
+abandoned Sum can release all its input while its accumulator still represents
+only the keys it folded. Encoding starts once the reservations are released.
+
+A shared reader suppresses issued rows on its own subscription. Physical
+reclamation follows the intersection of releases from all readers. A repeated
+release can still translate a newly arrived row in Converse. Its input guard
+must be durable before those rows can disappear. Recovery then needs the input
+guard alone, even if it cannot recover the mapping from retained values.
+The guarantee is per region. A durable translated release is restored
+before the first pull. A missing mapping for a new row, a slow reader or
+a pending checkpoint can still delay reclamation. There is no fixed row
+bound while a reader or storage can lag arbitrarily far behind.
+
+### Retained output at startup
+
+A crash can leave a body operator holding a result its reader has yet to
+consume. After input release replay, startup announces the retained complete
+region to the reader before the first claim. A finite loop needs no new
+source event to restart the body. The plan subtracts what it announced
+from later publications.
+
+### Durable versions
+
+A compiled version shares one boundary across its outputs. Once recovery
+succeeds, the boundary protects the version and other versions sharing
+its operators. Reload, branch creation and a direct predecessor offer
+must check before reopening an operator or tearing down a branch.
+A read-only diff may still report exact missing rows. For an open stream
+whose terminal release erased a gap, a previous prefix cannot establish
+the final position. A diff that needs that position fails.
