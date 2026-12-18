@@ -681,9 +681,9 @@ term like any other.
 
 Planning runs one list of phases, `PlanningPhase`: conditional realization, group-by recognition,
 correlated filters, `simplify`, correlated pairing, constant folding, the iteration walk, predicate
-compilation (`compile_refinement_predicates`), per-group filters, and a last `simplify`. The
-program runs every phase (`run`). A term lifted into the tree during one of them runs, where it is
-lifted, the phases the tree ran before it, since those phases do not rewrite inside a predicate
+compilation (`compile_refinement_predicates`), per-group filters, and a last `simplify`.
+The program runs every phase, then projection pruning and the strength rewrite pass. A lifted
+term runs the phases the tree ran before it, since those phases do not rewrite inside a predicate
 while the term sits in one; the tree runs every later phase on it. Whether the lifting phase also
 runs at the lift depends on the order its walk rewrites in (`PlanningPhase::reaches_its_lifts`):
 
@@ -813,6 +813,65 @@ whose leaf type mentions a type parameter, as a group does, is not paired under 
 its parameter would be the source's where the body names its own. A composition over a dependent
 source makes the bodies of the strengths over its values generalized ([A generator over a dependent
 source composes with its source](#a-generator-over-a-dependent-source-composes-with-its-source)).
+
+### Strength pushdown
+
+After projection pruning, strength pushdown moves eligible computations before the strength that
+pairs the enclosing row with each collection value. Pure, non-dependent scalar prefixes can move
+when they read one side of the pair and leave the collection keys intact. The scalar rule admits
+comparisons, Boolean operations, and arithmetic. Pushdown relies on error masks to discard faults
+on rows eliminated by pairing. Until those masks land, earlier evaluation can expose a runtime
+fault even when pairing produces no rows. For example, `min` over strings faults on an empty
+group because there is no greatest string to seed the accumulator.
+
+If the body factors as `𝑏(𝑥, 𝑣) = ℎ(𝑥, 𝑞(𝑣))`, planning maps
+`𝑞` over the values of `𝐹(𝑥)` under their original keys and maps `ℎ` over the new pairs.
+For `sum([x + 1 for x in g]) + y`, `𝑞` maps the increment over the group and sums it,
+and `ℎ` adds the resulting scalar to the enclosing value. A constant collection shares the mapped fold across enclosing
+rows, including when a filter on the enclosing generator selects no rows. A filter on
+group elements travels with their map and fold. A predicate that reads the enclosing
+row needs the paired input, and a fold used inside a conditional stays in that branch.
+
+The same rule applies to the enclosing row. If the body reads each side only through
+`𝑝(𝑥)` and `𝑞(𝑣)`, the strength pairs those two results. It computes `𝑝` on its row
+input and maps `𝑞` over the values of `𝐹(𝑥)`. The source `𝐹` still receives the
+original row, so a generator over the members of `g` can enumerate them while the
+row side computes `sum(g)`. If strength already projects a part of the row, the
+outer aggregate follows that projection.
+
+By planning, transaction and mutation lowering have encoded ordered reads and writes in the
+dataflow, and channelization has routed feeds ([Discharging capabilities](type-inference.md#discharging-capabilities)).
+The moved builtin consumes the group as data under its original keys. Its producer stays in its
+original scope, so a positional input reading keeps its position and a transaction read keeps
+its dependency on the writer. Independent folds may run in either order.
+
+```text
+𝐶 ▷ const ▷ strength_over ≫ ((.1 ≫ sum, .0) ▷ zip ≫ add) ▷ map
+    ⟹  (𝐶 ≫ sum) ▷ const ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map
+```
+
+The pushdown rule in `planning/strength_rewrites/pushdown.rs` reads the head of compositions
+and the arms of eager zips. Each read of a side must reach a scalar computation or a
+key-preserving aggregate. An aggregate prefix can include group-local maps and filters.
+A scalar prefix can start with an eager zip when at least one arm projects the chosen
+side. Every arm starts with that projection or a literal constant. In `x + (y // 3)`,
+the zip that builds `(y, 3)` moves with the division. The addition still needs both sides.
+The chosen component's type must carry no free type parameters or witnesses into the new scope.
+`Sole` stays after strength because an empty accumulator emits no row, which can change the
+presence of an enclosing key when the fold moves. Identical typed prefixes share a result.
+
+A shared `𝐶 ▷ map_domain ▷ const` source pairs inner keys. If every inner-key read
+in the mapped body immediately looks up the same typed collection binding `𝐶`, pushdown
+maps the lookup over the keys before pairing. For a pure, non-dependent collection `𝐶`,
+simplification reduces `(𝐶 ▷ map_domain) ≫ 𝐶 ▷ map` to `𝐶`. The inner pushdown rule then
+works on the values.
+A raw key read or a lookup of a different collection keeps the key-based source.
+
+Operations after the chosen prefix stay in the mapped body. A plain field read, a conditional
+read, or a narrowing in the body keeps the original plan.
+Each collection keeps its key binder and function kind. The strength builtin's input and
+result share its quantifier, and each retargeted body node keeps its own. An inner source whose result
+type depends on the enclosing row keeps its original collection type.
 
 ---
 
