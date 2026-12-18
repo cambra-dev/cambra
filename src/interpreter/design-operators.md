@@ -1209,6 +1209,9 @@ the placement of the entry at an input, which a planner sets to that input's pip
 `finish` push through that producer. A sink's breaker is no producer, so its `as_producer` answers
 `None`: no pipeline reads it, and it holds, offers and pushes nothing.
 
+A breaker represents its state as bytes for recovery. `Checkpointed::checkpoint` encodes the state
+and `Checkpointed::restore` installs it in the corresponding breaker of a fresh graph.
+
 | Call | What it does |
 |---|---|
 | `consume_impl(input, guard)` | Pulls the input `input` at `guard`, a guard of the tiling the input answers, merges the answer into the breaker's state, and releases the input at the guard the answer states once it has taken delivery of the answer. The caller handles no tile. |
@@ -2008,8 +2011,9 @@ immediately before `first_tick`.
 
 Readers release a prefix up to the first tick any reader still needs. The store folds that
 prefix into the base and advances `first_tick` by the number of removed slots.
-Validation reads an observed entry by walking the retained changes backward to the last
-replacement, removal or base. Recovery rebuilds the queue from the ordered records.
+A map records the latest write tick per entry and its latest whole replacement tick.
+A replacement covers absent entries too. Reclaiming a write removes its entry tick only
+when no later write has superseded it. Recovery derives these ticks from the retained writes.
 
 Induction positions can have gaps. Each induction row records its positions and frontier
 separately.
@@ -2024,14 +2028,15 @@ changelogs hold a tick rather than an encoding of its own.
 The key space comes from the tiling, which names every key statically, so a key nothing has written
 is present with an empty changelog. Two consequences follow. A key carries its own value extent,
 where one shared codomain could only name the union of what the keys hold. And two renders of one
-store carry the same fields. Fragments must share a base tick before merging their logs.
+store carry the same fields. Fragments of one base can append their changes field by field.
+Merging fragments from different base ticks could apply a released edit twice.
 
 A key's changelog holds one cell per write. A record or collection uses a tagged cell for a
 replacement or a set of field or entry changes. A change can update a nested value. Removing a
 binding differs from replacing it with an empty collection.
 Replacements and edits use the key's existing changelog and commit positions. A snapshot folds
-the edits over the latest replacement or the base. Entry validation searches backward for the
-requested key. It folds nested changes since the last replacement, removal or base.
+the edits over the latest replacement or the base. The last edit of the requested entry and the
+last replacement of its map each invalidate a snapshot older than their commit tick.
 
 A proposal carries one write set. Each key maps to a replacement or a nested change. A fired
 reply is a replacement. The store separates replies before validation and stages them on
@@ -2048,6 +2053,8 @@ contributes no write.
 
 ### Transaction progress
 
+The driver releases the store below the oldest snapshot its retained rows and pending
+proposal still need.
 The driver retains a source item until its proposal commits. Its body and writer run when their
 inputs publish. The store validates each new proposal, releases it, and publishes the latest
 validation outcome for its writer. An outcome notification reaches the driver independently of
