@@ -2413,20 +2413,12 @@ fn an_output_is_a_reuse_boundary_exactly_when_it_reads_a_source(
     #[case] code: &str,
     #[case] boundary: bool,
 ) {
+    use super::helpers::operator_graph_over_source1;
     use cambra::interpreter::operator_graph::GraphNode;
 
-    let mut ctx = GlobalContext::default();
-    ctx.register_source(TestDataSource::new(
-        "source1",
-        Type::Base(BaseType::Int),
-        Extent::Base(BaseType::Int),
-    ));
-    let program = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &program).unwrap_or_render(&program);
-    // Nodes come in postorder, each sink after its output's root.
     let mut last = None;
     let mut under_sinks = Vec::new();
-    for node in compiled.operator_graph.nodes() {
+    for node in operator_graph_over_source1(code).nodes() {
         match node {
             GraphNode::Operator { kind, .. } => last = Some(*kind),
             GraphNode::Sink { .. } => under_sinks.push(last == Some("FanOutSlot")),

@@ -111,6 +111,10 @@ use std::{
 /// carries values, not closures, and a compute function has no data behind it to
 /// materialize.
 ///
+/// Requires [`OpConversionContext::set_var_paths`] over `expr`: which terms read a source, the
+/// identities `OpConversionContext::bind_store` builds a store under, each `@LoadFrom` value, and
+/// which terms a `@LoadFrom` reaches are read off it.
+///
 /// Currently unsupported:
 /// - Recursion
 pub fn convert_to_operators(
@@ -229,6 +233,10 @@ fn compile_let_binding(
 /// The expression must consist of zero or more `Let` bindings followed by an
 /// [`Record`](TypedExprNode::Record); any other shape returns
 /// [`ConversionError::Unsupported`].
+///
+/// Requires [`OpConversionContext::set_var_paths`] over `expr`: which terms read a source, the
+/// identities `OpConversionContext::bind_store` builds a store under, each `@LoadFrom` value, and
+/// which terms a `@LoadFrom` reaches are read off it.
 pub fn convert_outputs_to_operators(
     expr: &Expr,
     ctx: &mut OpConversionContext,
@@ -1055,6 +1063,8 @@ impl OpConversionContext {
             .reads_only_kept(term)
             .then(|| self.correspondent(term))
             .flatten();
+        // A term past the early return is unrecomputable, so an operator released in full is still
+        // the whole of what this version can have, and it is kept (`bind_let`).
         if let Some(entry) = correspondent {
             self.reuse.kept += 1;
             trace!("keeping operator for an output");
