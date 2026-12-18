@@ -4925,6 +4925,21 @@ impl Type {
         }
     }
 
+    /// The annotation of a collection a comprehension, loop or group-by walks: a data function
+    /// over `domain`, the shared hole that equates the walked domain with the walker's
+    /// (`src/ccl/design/type-inference.md`, "A shared hole naming a domain states an equation").
+    /// Named, so a collection whose element reads its key (a group-by's group) keeps that
+    /// dependence under a binder: the codomain is minted where the key is in scope.
+    pub fn walked_over(domain: Self) -> Self {
+        Type::Fun {
+            binder: FunBinder::Whole(crate::ccl::Name::fresh("__src_k")),
+            fun_kind: FunKind::Data(None),
+            domain: Box::new(domain),
+            codomain: Box::new(Type::Hole),
+            capabilities: crate::ccl::capabilities::Capabilities::none(),
+        }
+    }
+
     /// A **consumer's** collection function standing at `level`: data by construction,
     /// polymorphic in the slot ([`FunKind::fresh_data_at`]) so a plain collection and a sum
     /// satisfy it alike.
