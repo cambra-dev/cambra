@@ -47,10 +47,11 @@ pub(crate) mod ahead;
 mod change;
 mod commit_log;
 pub(crate) mod map_pages;
-use commit_log::CommitLog;
 use map_pages::{MapRoot, MapSeed};
 mod replies;
+mod store_parts;
 use crate::interpreter::types::Change;
+use commit_log::CommitLog;
 pub(crate) use replies::{TransactionReplies, WriterProgress};
 use smol_str::SmolStr;
 use std::borrow::Cow;
@@ -334,9 +335,14 @@ pub enum CommitOutcome {
     Stale,
 }
 
+/// Allocated only for engines participating in incremental checkpoints.
+#[derive(Default)]
+struct DirtyStore {
+    positions: std::collections::HashSet<Position>,
+}
+
 /// A transaction map owns one binding per input. The ordered vector exists only
 /// when a reader asks for a complete value. Induction keeps its original seed.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum CellValue {
     Whole(Value),
     Map(MapRoot),
@@ -445,27 +451,34 @@ fn ordered_map(mut value: Value) -> Value {
     }
     value
 }
+/// Only transaction stores maintain a moving base. Induction rows pay no allocation
+/// for the last write ticks or the set of cells changed since capture.
+#[derive(Default)]
+struct BaseWrites {
+    edits: HashMap<Value, std::collections::HashSet<Value>>,
+    dirty: std::collections::HashSet<Value>,
+}
 
 /// The pure serialization engine: no tiles, directly unit-testable.
 ///
 /// **Allocate-on-validate**: a tick is consumed only by a valid proposal, whatever it
 /// writes, so the timestamp domain is dense and a stale proposal leaves no trace. Validates
 /// the read set with backward validation against each key's changelog.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct CommitEngine {
+    // Track mutations only after the first durable capture.
+    dirty: Option<Box<DirtyStore>>,
     /// Each fold starts from this value. An induction row keeps its initializer.
     /// A transaction cell advances through the ticks all readers have released.
     base: HashMap<Value, CellValue>,
     history: History,
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum History {
     Transaction(Box<CommitLog>),
     Induction(InductionHistory),
 }
 
-#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Default)]
 struct InductionHistory {
     changes: HashMap<Value, BTreeMap<Position, Change>>,
     /// The decided frontier: every position `≤ decided` is decided. `None` before
@@ -553,7 +566,18 @@ impl CommitEngine {
     }
     fn install_seed(&mut self, key: Value, value: Value) {
         let cell = CellValue::transaction(value);
-
+        if self.dirty.is_some() {
+            let History::Transaction(log) = &mut self.history else {
+                unreachable!("only transaction stores install seeds")
+            };
+            let writes = &mut log.base_writes;
+            writes.dirty.insert(key.clone());
+            if let CellValue::Map(map) = &cell {
+                writes
+                    .edits
+                    .insert(key.clone(), map.keys().cloned().collect());
+            }
+        }
         let prior = self.base.insert(key, cell);
         assert!(
             prior.is_none(),
@@ -568,6 +592,7 @@ impl CommitEngine {
     /// and the first commit allocates tick `1`.
     pub fn new(init: HashMap<Value, Value>) -> Self {
         Self {
+            dirty: None,
             base: init
                 .into_iter()
                 .map(|(k, v)| (k, CellValue::transaction(v)))
@@ -598,6 +623,7 @@ impl CommitEngine {
             // The predecessor's positions are decided but this store holds no record of
             // them, so they are not its domain: a reader is offered what this store ran,
             // and the positions it inherited are ones its consumers have already taken.
+            dirty: None,
         }
     }
 
@@ -608,6 +634,7 @@ impl CommitEngine {
     /// [`seeded_at`](Self::seeded_at) instead.
     pub fn unopened() -> Self {
         Self {
+            dirty: None,
             base: HashMap::new(),
             history: History::Induction(InductionHistory::default()),
         }
@@ -651,7 +678,9 @@ impl CommitEngine {
             .checked_add(1)
             .expect("each induction decision has a successor in its row");
         h.decided_positions.push(position.clone());
-
+        if let Some(dirty) = &mut self.dirty {
+            dirty.positions.insert(position.clone());
+        }
         if let Some(w) = writes {
             debug_assert!(
                 !w.is_empty(),
@@ -837,7 +866,9 @@ impl CommitEngine {
         // Allocate-on-validate on a dense clock: the watermark is the last allocated
         // tick, so the next one follows it.
         let c = next_commit_tick(&self.watermark());
-
+        if let Some(dirty) = &mut self.dirty {
+            dirty.positions.insert(c.clone());
+        }
         self.write_at(&c, writes);
         self.debug_check();
         CommitOutcome::Committed { ts: c }
@@ -887,9 +918,21 @@ impl CommitEngine {
         );
         #[cfg(debug_assertions)]
         let before = self.folds_at(&keys, &live);
-
+        if let Some(dirty) = &mut self.dirty {
+            match &self.history {
+                History::Transaction(log) => dirty
+                    .positions
+                    .extend(log.positions().take_while(|p| p <= through)),
+                History::Induction(h) => dirty.positions.extend(
+                    h.decided_positions
+                        .iter()
+                        .take_while(|p| *p <= through)
+                        .cloned(),
+                ),
+            }
+        }
         match &mut self.history {
-            History::Transaction(log) => log.batch(through, &mut self.base),
+            History::Transaction(log) => log.batch(through, &mut self.base, self.dirty.is_some()),
             History::Induction(h) => {
                 h.decided_positions.retain(|p| p > through);
                 let earliest_live = h.decided_positions.first().cloned();
@@ -912,7 +955,17 @@ impl CommitEngine {
                             Some((position, Change::Replace(value)))
                         })
                         .flatten();
-
+                    if let Some(dirty) = &mut self.dirty {
+                        // A surviving carry may now contain a folded entry update.
+                        dirty.positions.extend(
+                            log.range(..=through)
+                                .filter(|(p, change)| {
+                                    carry_source.as_ref().is_none_or(|(carry, _)| carry != *p)
+                                        || !matches!(change, Change::Replace(_))
+                                })
+                                .map(|(p, _)| p.clone()),
+                        );
+                    }
                     log.retain(|p, _| p > through);
                     if let Some((p, v)) = carry_source {
                         log.insert(p, v);
@@ -1496,52 +1549,57 @@ impl BreakingProducer for InductionStoreProducer {
 }
 
 impl Checkpointed for InductionStoreProducer {
-    /// The engines, what the body stated complete, the position a predecessor reached, and whether
-    /// a step has rendered the store. The rendered store is not copied: restore renders it again
-    /// from the engines.
+    /// Capture the engine tree and completion together. Restore renders the
+    /// store from these parts. The compiled predecessor supplies the resume position.
     fn reserve_checkpoint(
         &self,
         mode: checkpoint::Reservation,
     ) -> Option<checkpoint::Reserved<'_>> {
-        let state = mode.lock(&self.state)?;
+        let mut state = mode.lock(&self.state)?;
         Some(Box::new(move || {
             let mut guards = Vec::new();
             self.visit_inputs_in_state(&state, &mut |_, p| guards.push(p.obsolete_guard()));
-            checkpoint::detach(
+            let mut changes = std::mem::take(&mut state.removed);
+            let header = checkpoint::detach(
                 self.name(),
                 InductionStoreCheckpoint {
-                    resumed_after: self.resumed_after.clone(),
                     complete_rows: state.complete_rows.clone(),
-                    engines: state.engines.clone(),
+                    engines: changes.shape(&mut Vec::new(), &mut state.engines),
                     opened: state.breaker.snapshot.is_some(),
 
                     #[cfg(debug_assertions)]
                     stepped_through: state.stepped_through.clone(),
                 },
                 guards,
-            )
+            );
+            changes.finish(header)
         }))
     }
 
     /// Installs the engines and, for a store a step had opened, renders it and publishes the
     /// rendering through its cyclic fan-out, as a step does, so the operators in its cycle read
     /// what the store held.
-    fn restore(&self, state: &[u8], _: &[TileGuard]) {
-        let saved = checkpoint::decode::<InductionStoreCheckpoint>(&self.name(), state);
-        // Set at construction from the compiled program, so the recompiled store holds it already.
-        assert_eq!(
-            self.resumed_after,
-            saved.resumed_after,
-            "{} restores the position its predecessor reached",
-            self.name()
-        );
+    fn restore(&self, state: &[u8], guards: &[TileGuard]) {
+        self.restore_parts(state, Vec::new(), guards)
+            .expect("a store restores all its keyed state");
+    }
+    fn restore_parts(
+        &self,
+        state: &[u8],
+        parts: Vec<(Vec<u8>, Vec<u8>)>,
+        _: &[TileGuard],
+    ) -> Result<(), String> {
+        let saved = checkpoint::try_decode::<InductionStoreCheckpoint>(&self.name(), state)?;
+        let mut restored = store_parts::Restored::read(parts, 0)?;
+        let engines = restored.shape(&mut Vec::new(), saved.engines)?;
+        restored.check()?;
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *guard;
         state.complete_rows = saved.complete_rows;
-        state.engines = saved.engines;
+        state.engines = engines;
 
         #[cfg(debug_assertions)]
         {
@@ -1557,6 +1615,7 @@ impl Checkpointed for InductionStoreProducer {
                 .publish(&tile);
             state.breaker.snapshot = Some(tile);
         }
+        Ok(())
     }
 }
 
@@ -1798,11 +1857,15 @@ impl Checkpointed for CommitProducer {
         Some(Box::new(move || {
             let mut guards = Vec::new();
             self.visit_inputs_in_state(&state, &mut |_, p| guards.push(p.obsolete_guard()));
-            checkpoint::detach(
+            let mut changes = store_parts::Changes::default();
+            for (index, tap) in self.taps.iter().enumerate() {
+                tap.detach(index, &mut changes);
+            }
+            let mut engine = state.engine.write().unwrap();
+            let header = checkpoint::detach(
                 self.name(),
                 CommitCheckpoint {
                     attempts: state.attempts.clone(),
-                    replies: self.taps.iter().map(|tap| tap.snapshot()).collect(),
                     writer_terminal: state.writer_terminal.clone(),
                     reply_progress: self
                         .writer_write_keys
@@ -1815,19 +1878,36 @@ impl Checkpointed for CommitProducer {
                                 .map(|tap| (writer, tap.progress.staged()))
                         })
                         .collect(),
-                    engine: state.engine.read().unwrap().clone(),
+                    base_count: engine.base.len(),
+                    engine: changes.engine(&[], &mut engine),
 
                     #[cfg(debug_assertions)]
                     reported_closed: state.reported_closed.clone(),
                 },
                 guards,
-            )
+            );
+            changes.finish(header)
         }))
     }
 
     /// Restores the bases and retained edits. The store publishes after release replay.
-    fn restore(&self, state: &[u8], _: &[TileGuard]) {
-        let saved = checkpoint::decode::<CommitCheckpoint>(&self.name(), state);
+    fn restore(&self, state: &[u8], guards: &[TileGuard]) {
+        self.restore_parts(state, Vec::new(), guards)
+            .expect("a store restores all its keyed state");
+    }
+    fn restore_parts(
+        &self,
+        state: &[u8],
+        parts: Vec<(Vec<u8>, Vec<u8>)>,
+        _: &[TileGuard],
+    ) -> Result<(), String> {
+        let saved = checkpoint::try_decode::<CommitCheckpoint>(&self.name(), state)?;
+        let mut restored = store_parts::Restored::read(parts, self.taps.len())?;
+        let engine = restored.transaction(saved.engine)?;
+        if engine.base.len() != saved.base_count {
+            return Err("transaction base count disagrees with the checkpoint".into());
+        }
+        restored.check()?;
         let mut guard = self
             .state
             .lock()
@@ -1843,12 +1923,7 @@ impl Checkpointed for CommitProducer {
             state.consumed.len(),
             "one closure flag per compiled writer"
         );
-        assert_eq!(
-            saved.replies.len(),
-            self.taps.len(),
-            "one collection per compiled reply tap"
-        );
-        for (tap, saved) in self.taps.iter().zip(saved.replies) {
+        for (tap, saved) in self.taps.iter().zip(restored.replies) {
             tap.restore(saved);
         }
         // Every validation consumes one proposal step, including a rejected attempt.
@@ -1871,7 +1946,7 @@ impl Checkpointed for CommitProducer {
                 .progress
                 .include(&items);
         }
-        *state.engine.write().unwrap() = saved.engine;
+        *state.engine.write().unwrap() = engine;
 
         #[cfg(debug_assertions)]
         {
@@ -1880,6 +1955,7 @@ impl Checkpointed for CommitProducer {
         // A driver can restore after the store. Its release determines the first visible tick.
         state.restore_pending = true;
         state.breaker.snapshot = None;
+        Ok(())
     }
     fn recovered(&self) {
         let mut state = self.state.lock().unwrap();
@@ -1990,7 +2066,6 @@ impl CommitProducer {
 /// **Positions are a store's own.** A composite `(enclosing, inner)` position exists only
 /// to tell a flat map which nest a position belongs to; the nesting says it instead, and a
 /// path is the row values down to a store plus a position inside it.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub enum Engines {
     /// One store's state, `None` until its seed arrives.
     ///
@@ -2010,6 +2085,10 @@ impl Engines {
     /// these engines back; behind a `FanOut` it is the meet of the slots' releases. Each store
     /// reclaims its released prefix, and each row the guard names whole leaves the tree.
     pub fn reclaim_released(&mut self, obsolete_guard: &TileGuard) {
+        self.reclaim_into(obsolete_guard, &mut store_parts::Changes::default());
+    }
+
+    fn reclaim_into(&mut self, obsolete_guard: &TileGuard, removed: &mut store_parts::Changes) {
         // A release names a region of the induction store, one arm per level ([`domain_prefix`]),
         // so the prefix each store may reclaim is its own: the positions of that store the
         // guard covers. Asked of the store's own decided positions rather than of the
@@ -2043,7 +2122,7 @@ impl Engines {
         // A row the guard names whole is released outright, not reclaimed position by
         // position: nothing under it can be asked for again, so it leaves the tree and
         // the render together.
-        self.remove_covered(obsolete_guard);
+        self.prune(obsolete_guard, removed);
     }
 
     /// The values every store in the tree holds ([`CommitEngine::held_values`]).
@@ -2201,19 +2280,37 @@ impl Engines {
     /// `FanOut` names it — the drive for each row it has finished, a per-row reduction for
     /// each row its consumer has taken.
     pub fn remove_covered(&mut self, guard: &TileGuard) {
-        fn walk(at: &mut Engines, path: &mut Vec<Value>, guard: &TileGuard) {
+        self.prune(guard, &mut store_parts::Changes::default());
+    }
+
+    fn prune(&mut self, guard: &TileGuard, removed: &mut store_parts::Changes) {
+        fn walk(
+            at: &mut Engines,
+            path: &mut Vec<Value>,
+            guard: &TileGuard,
+            removed: &mut store_parts::Changes,
+        ) {
             let Engines::Rows(rows) = at else { return };
             rows.retain_mut(|(row, below)| {
                 path.push(row.clone());
                 let covered = guard.covers_path(path);
-                if !covered {
-                    walk(below, path, guard);
+                if covered {
+                    below.for_each_store_mut(&mut |rest, engine| {
+                        if engine.dirty.is_some() {
+                            let len = path.len();
+                            path.extend_from_slice(rest);
+                            removed.forget(path, engine);
+                            path.truncate(len);
+                        }
+                    });
+                } else {
+                    walk(below, path, guard, removed);
                 }
                 path.pop();
                 !covered
             });
         }
-        walk(self, &mut Vec::new(), guard);
+        walk(self, &mut Vec::new(), guard, removed);
     }
 }
 
@@ -3116,8 +3213,8 @@ struct CommitCheckpoint {
     // The writer can have completed more items than the store has pulled.
     // All reply taps of a writer share the same published positions.
     reply_progress: Vec<(usize, Predicate)>,
-    engine: CommitEngine,
-    replies: Vec<replies::Saved>,
+    base_count: usize,
+    engine: store_parts::Frontier,
     #[cfg(debug_assertions)]
     reported_closed: std::collections::HashSet<Value>,
 }
@@ -3126,7 +3223,7 @@ struct CommitCheckpoint {
 pub(crate) fn saved_frontier(bytes: &[u8]) -> Option<Position> {
     checkpoint::decode::<CommitCheckpoint>("store", bytes)
         .engine
-        .decided_watermark()
+        .decided
 }
 
 #[cfg(test)]
@@ -3914,6 +4011,7 @@ impl TileOperator for InductionStore {
                 // its base, not a position of it. A store that resumes is decided
                 // strictly below the position it resumes at; one that starts with its
                 // source is decided nowhere.
+                removed: Default::default(),
                 engines: Engines::unopened(self.tiling()),
                 body_producer,
                 breaker: BreakerState::default(),
@@ -3927,9 +4025,8 @@ impl TileOperator for InductionStore {
 /// An [`InductionStoreProducer`]'s state as a checkpoint copies it out.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct InductionStoreCheckpoint {
-    resumed_after: Option<Position>,
     complete_rows: Vec<Predicate>,
-    engines: Engines,
+    engines: store_parts::Shape,
     /// Whether a step had rendered the store ([`BreakerState::snapshot`]).
     opened: bool,
     #[cfg(debug_assertions)]
@@ -3951,6 +4048,7 @@ pub struct InductionStoreProducer {
     state: std::sync::Mutex<InductionState>,
 }
 struct InductionState {
+    removed: store_parts::Changes,
     /// Per accumulator key, the per-row seed stream. An induction store with no rows above it has
     /// one row, the empty path, so its seed arrives there.
     seed_producers: Vec<(Value, Box<dyn TileProducer>)>,
@@ -4484,7 +4582,10 @@ impl TileProducer for InductionStoreProducer {
         // back to, including the one the drive folds at the frontier, so the GC never
         // strands the recurrence and a never-terminating loop's changelog stays at
         // O(keys) plus the slowest reader's lag.
-        state.engines.reclaim_released(&obsolete_guard);
+        let InductionState {
+            engines, removed, ..
+        } = &mut *state;
+        engines.reclaim_into(&obsolete_guard, removed);
     }
 
     fn as_induction_store(&self) -> Option<&InductionStoreProducer> {
@@ -12100,7 +12201,8 @@ mod tests {
             .engine
             .write()
             .unwrap()
-            .install_seed(key, Value::int(10));
+            .base
+            .insert(key, CellValue::Whole(Value::int(10)));
         assert!(
             decisions.complete(producer, &state).is_empty(),
             "an installed seed must wait for checkpoint coverage"
