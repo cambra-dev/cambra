@@ -4401,6 +4401,30 @@ fn build_commit_store(
             drive_resume,
         );
         driver.ordered = w.ordered;
+        let decision = w
+            .body
+            .ty
+            .codomain()
+            .expect("a transaction body yields a decision");
+        let entries = decision.product_field(&ProjKey::Field(F_ENTRY_ACCESSES));
+        if let Some((_, reads)) =
+            entries.and_then(|(_, a)| a.product_field(&ProjKey::Field(crate::ccl::F_ENTRY_READS)))
+        {
+            let writes = decision.product_field(&ProjKey::Field(crate::ccl::F_WRITES));
+            for (i, key) in w.read_keys.iter().enumerate() {
+                let field = ProjKey::Field(key.field_key());
+                // A tuple carries the ordered edits. A fired whole value can still need
+                // the entire snapshot to build its replacement.
+                let direct = matches!(
+                    writes.and_then(|(_, w)| w.product_field(&field)),
+                    Some((_, Type::Tuple(_)))
+                );
+                if (!w.write_keys.contains(key) || direct) && reads.product_field(&field).is_some()
+                {
+                    driver.share_map(i);
+                }
+            }
+        }
         let body_op = convert_at(&w.body, Some(Arc::new(driver)), CurryLevel::new(1), ctx)?;
         // A tap travels in the proposal. Once accepted the store owns its replies.
         let mut tap_fields: Vec<Label> = Vec::with_capacity(taps.len());
@@ -4450,15 +4474,7 @@ fn build_commit_store(
             value_extent.clone(),
             item_positions,
         );
-        let decision = w
-            .body
-            .ty
-            .codomain()
-            .expect("a transaction body yields a decision");
-        let entries = decision
-            .product_field(&ProjKey::Field(F_ENTRY_ACCESSES))
-            .map(|(_, ty)| ctx.extent_of(ty))
-            .transpose()?;
+        let entries = entries.map(|(_, ty)| ctx.extent_of(ty)).transpose()?;
         let writer = proposals.with_entry_accesses(entries, slots);
         set_writer(Arc::new(writer));
     }

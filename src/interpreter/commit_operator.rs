@@ -4896,9 +4896,14 @@ enum DriverKey {
     Attempt(AttemptKey),
 }
 
+enum SnapshotSlot {
+    Value(Value),
+    Root(MapRoot),
+}
+
 /// One emitted body-input row, with the key the body preserves.
 struct DriverRow {
-    snapshot: Vec<Value>,
+    snapshot: Vec<SnapshotSlot>,
     /// This row's item, as the **one-row tile** the source delivered it in. An item that
     /// holds a collection is a level here and stays one all the way to the body, which is
     /// what lets the body iterate it; materializing it into a cell would only have to be undone
@@ -4960,6 +4965,7 @@ struct DriverGroup {
 /// identifies each induction row by source position and each transaction attempt by step.
 /// A restricted induction source may skip positions.
 struct DriverWindow {
+    shared_maps: Vec<usize>,
     /// The body-input domain — the loop extent for an induction drive, the
     /// attempt key for a transactional one — for the position column.
     domain: Extent,
@@ -5035,6 +5041,7 @@ impl DriverWindow {
             read_extents,
             item,
             item_positions,
+            shared_maps: vec![],
             attempts: 0,
             highest_pushed: None,
             groups: Vec::new(),
@@ -5044,7 +5051,7 @@ impl DriverWindow {
     /// Appends a body row under its enclosing path.
     fn push(
         &mut self,
-        snapshot: Vec<Value>,
+        snapshot: Vec<SnapshotSlot>,
         item: Tile,
         enclosing: Option<Tile>,
         outer_row: Option<Path>,
@@ -5222,8 +5229,25 @@ impl DriverWindow {
             // tick, so it is opened into the level the body reads it as. The column states
             // its values whole without knowing which rows it stands under, so it is qualified
             // by the rows it does.
+            if self.shared_maps.contains(&i) {
+                let rows = self
+                    .inner_rows()
+                    .map(|r| {
+                        let SnapshotSlot::Root(root) = &r.snapshot[i] else {
+                            unreachable!("point slots carry published roots")
+                        };
+                        ChangeRow::Snapshot(root.clone())
+                    })
+                    .collect();
+                return Tile::Scalar(ColumnValue::Changes(ChangeColumn { rows }));
+            }
             let mut column = stored_value_tile(
-                self.inner_rows().map(|r| r.snapshot[i].clone()).collect(),
+                self.inner_rows()
+                    .map(|r| match &r.snapshot[i] {
+                        SnapshotSlot::Value(v) => v.clone(),
+                        _ => unreachable!("ordinary slots carry values"),
+                    })
+                    .collect(),
                 ext,
             );
             column.qualify_under_rows(&held_rows);
@@ -6294,7 +6318,7 @@ impl InductionDriverProducer {
                     state.reseeded = Some((row.clone(), snapshot.clone()));
                 }
                 state.window.push(
-                    snapshot,
+                    snapshot.into_iter().map(SnapshotSlot::Value).collect(),
                     item.clone(),
                     enclosing,
                     row,
@@ -6409,6 +6433,7 @@ impl InductionDriverProducer {
 /// outcome for its pending item and snapshot before taking another item or retrying the same
 /// item. The writer releases validated attempt rows through its body.
 pub struct TransactDriver {
+    shared_maps: Vec<usize>,
     pub(crate) ordered: bool,
     /// These cells gate the first attempt but supply no snapshot slot.
     write_only: Vec<SmolStr>,
@@ -6545,6 +6570,17 @@ fn finished_items(statement: &Predicate) -> Predicate {
 }
 
 impl TransactDriver {
+    pub(crate) fn share_map(&mut self, i: usize) {
+        let Tiling::DataFunction { codomain, .. } = &mut self.base.tiling else {
+            unreachable!()
+        };
+        let Tiling::Record(fields) = codomain.as_mut() else {
+            unreachable!()
+        };
+        fields.insert(tuple_field(i), Tiling::Scalar(self.read_extents[i].clone()));
+        self.shared_maps.push(i);
+    }
+
     /// Each attempt key carries the step, source position and snapshot tick.
     /// The store input reads `fan.view(StoreOutput::Decisions(writer))` through a recurrence
     /// slot so a rejection wakes the driver even when the clock stands still.
@@ -6589,6 +6625,7 @@ impl TransactDriver {
             store_op,
             writer,
             ordered: false,
+            shared_maps: vec![],
             write_only: write_keys
                 .iter()
                 .filter(|key| !read_keys.contains(key))
@@ -6657,13 +6694,16 @@ impl TileOperator for TransactDriver {
                 source_news: inputs.source_news,
                 source: DecodedSource::default(),
                 // A retry takes a fresh step at the same source position.
-                window: DriverWindow::new(
-                    attempt_domain(&self.item_positions),
-                    None,
-                    self.read_extents.clone(),
-                    self.item.clone(),
-                    Some(self.item_positions.clone()),
-                ),
+                window: DriverWindow {
+                    shared_maps: self.shared_maps.clone(),
+                    ..DriverWindow::new(
+                        attempt_domain(&self.item_positions),
+                        None,
+                        self.read_extents.clone(),
+                        self.item.clone(),
+                        Some(self.item_positions.clone()),
+                    )
+                },
                 pending_attempt: None,
             }),
         })
@@ -6882,7 +6922,21 @@ impl TransactDriverProducer {
             && let Some(snap_in) = self
                 .read_keys
                 .iter()
-                .map(|key| store_value_at(&store, &frontier, key))
+                .enumerate()
+                .map(|(i, key)| {
+                    if state.window.shared_maps.contains(&i) {
+                        let base = store.store_base(&store_key_name(key)?)?;
+                        let Tile::Scalar(ColumnValue::Changes(c)) = base else {
+                            unreachable!("a shared transaction map has a published root")
+                        };
+                        let [ChangeRow::Map(map)] = c.rows.as_slice() else {
+                            unreachable!("a shared transaction map has one root per publication")
+                        };
+                        Some(SnapshotSlot::Root(map.current.clone()))
+                    } else {
+                        store_value_at(&store, &frontier, key).map(SnapshotSlot::Value)
+                    }
+                })
                 .collect::<Option<Vec<_>>>()
         {
             let pos = Position::new(path[0].clone());

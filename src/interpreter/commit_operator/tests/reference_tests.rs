@@ -333,3 +333,55 @@ fn the_oldest_pending_attempt_bounds_validation_during_a_concurrent_pull() {
     assert_eq!(root.lookup(&int(0)), Some(int(0)));
     assert_eq!(root2.lookup(&int(0)), Some(int(55)));
 }
+
+#[test]
+fn an_entry_reader_carries_the_published_root_in_its_attempt() {
+    use crate::interpreter::tile_operators::test_helpers::NotifyingOp;
+    let key = acct("map");
+    let extent = Extent::Function {
+        domain: Box::new(value_extent()),
+        codomain: Box::new(value_extent()),
+    };
+    let tiling = full_store_tiling(
+        commit_clock_domain(),
+        HashMap::from([("map".into(), Tiling::cells(extent.clone()))]),
+    );
+    let mut engine = CommitEngine::new(HashMap::from([(key.clone(), int_map(&[(1, 10)]))]));
+    let proposal = Effect {
+        snapshot: pos(0),
+        writes: HashMap::from([(key.clone(), Change::bindings(vec![(int(1), Some(int(11)))]))]),
+    };
+    assert!(matches!(
+        engine.attempt_static(&[], proposal, None),
+        CommitOutcome::Committed { .. }
+    ));
+    let published = engine.transactions().current(&key).unwrap();
+    let (store, _) = NotifyingOp::new(engine.render_full_store_tile(&tiling), tiling);
+    let mut driver = TransactDriver::new(
+        Arc::new(store),
+        0,
+        Arc::new(ItemSource::new(&[1])),
+        vec![key],
+        &[],
+        vec![extent],
+        value_extent(),
+        None,
+    );
+    driver.share_map(0);
+    let driver = Arc::new(driver);
+    let mut reader = driver.clone().subscribe(
+        driver.tiling().universal_guard(),
+        Box::new(|| {}),
+        &mut SubscribeContext::new(),
+    );
+    let attempt = advance_drive(&mut reader);
+    let (row, fields) = driver_row(&attempt, &attempt_key(0, &pos(0), &pos(1)));
+    let Tile::Scalar(ColumnValue::Changes(c)) = &fields[&tuple_field(0)] else {
+        panic!("an entry slot carries a shared map")
+    };
+    let ChangeRow::Snapshot(map) = &c.rows[row] else {
+        panic!("an entry slot carries the root at its tick")
+    };
+    assert!(map.shares_root(published));
+    assert_eq!(map.get(&int(1)), Some(&int(11)));
+}
