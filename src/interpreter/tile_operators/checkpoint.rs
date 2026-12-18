@@ -1,5 +1,5 @@
 //! The encoding of a breaker's checkpoint: [`encode`] writes what
-//! [`Checkpointed::checkpoint`](super::Checkpointed::checkpoint) copies out as bytes, and
+//! [`Checkpointed::reserve_checkpoint`](super::Checkpointed::reserve_checkpoint) copies out as bytes, and
 //! [`decode`] reads it back for
 //! [`Checkpointed::restore`](super::Checkpointed::restore). The durable run writes them
 //! to its store (`crate::interpreter::durability`).
@@ -9,7 +9,7 @@ use serde::{Serialize, de::DeserializeOwned};
 /// The version of the encoding [`encode`] writes, its first byte. A change to a checkpointed
 /// type's serialized shape changes it, and [`decode`] refuses any other. Its high bit marks a
 /// build with debug assertions, whose checkpoints hold fields a release build's do not.
-const FORMAT: u8 = 70 | if cfg!(debug_assertions) { 0x80 } else { 0 };
+const FORMAT: u8 = 71 | if cfg!(debug_assertions) { 0x80 } else { 0 };
 
 /// Encode `state`, which the breaker `breaker` copies out, as its checkpoint's bytes: the
 /// [`FORMAT`] byte, then `state` in postcard.
@@ -51,6 +51,84 @@ pub(crate) fn try_decode<T: DeserializeOwned>(breaker: &str, bytes: &[u8]) -> Re
         ));
     }
     Ok(value)
+}
+
+/// Independent captures may wait for one breaker. Groups only try locks so they never
+/// wait for a member that can call back into a held member.
+#[derive(Clone, Copy)]
+pub enum Reservation {
+    Independent,
+    Group,
+}
+impl Reservation {
+    pub(crate) fn lock<T>(
+        self,
+        mutex: &std::sync::Mutex<T>,
+    ) -> Option<std::sync::MutexGuard<'_, T>> {
+        match self {
+            Self::Independent => Some(
+                mutex
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ),
+            Self::Group => super::try_unpoison(mutex.try_lock()).ok(),
+        }
+    }
+    pub(crate) fn read<T>(
+        self,
+        lock: &std::sync::RwLock<T>,
+    ) -> Option<std::sync::RwLockReadGuard<'_, T>> {
+        match self {
+            Self::Independent => Some(
+                lock.read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ),
+            Self::Group => super::try_unpoison(lock.try_read()).ok(),
+        }
+    }
+    pub(crate) fn write<T>(
+        self,
+        lock: &std::sync::RwLock<T>,
+    ) -> Option<std::sync::RwLockWriteGuard<'_, T>> {
+        match self {
+            Self::Independent => Some(
+                lock.write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ),
+            Self::Group => super::try_unpoison(lock.try_write()).ok(),
+        }
+    }
+}
+/// A group obtains every reservation before detaching its first value.
+/// The encoded result is independent of every guard and live producer.
+pub type Reserved<'a> = Box<dyn Fn() -> Detached + 'a>;
+pub type Detached = Box<dyn FnOnce() -> (Vec<u8>, Vec<u8>) + Send>;
+
+pub fn detach<T: Serialize + Send + 'static>(
+    name: String,
+    state: T,
+    inputs: Vec<crate::interpreter::TileGuard>,
+) -> Detached {
+    Box::new(move || (encode(&name, &state), encode("input guards", &inputs)))
+}
+
+/// Borrow a store and its participating breakers without waiting on the cycle.
+/// Failure drops reservations before any member copies state. Encoding begins
+/// after all the reservations and the store borrow have been released.
+#[cfg(test)]
+pub(crate) fn detach_group(
+    store: &super::StoreCell,
+    handles: &[crate::interpreter::dispatcher::BreakerHandle],
+) -> Option<Vec<Detached>> {
+    let store = store.try_read().ok()?;
+    let members = handles
+        .iter()
+        .map(|h| &**h)
+        .chain(std::iter::once(store.as_breaking()?));
+    let reserved = members
+        .map(|p| p.reserve_checkpoint(Reservation::Group))
+        .collect::<Option<Vec<_>>>()?;
+    Some(reserved.iter().map(|copy| copy()).collect())
 }
 
 #[cfg(test)]
