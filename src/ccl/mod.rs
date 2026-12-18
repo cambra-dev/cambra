@@ -94,15 +94,6 @@ pub use ty::*;
 //   - `fresh_infer_var_id` is used by `solver`.
 pub(crate) use infer_var::fresh_infer_var_id;
 
-/// Reset all IDs allocated by ccl module counters. Test-only convenience for
-/// differential harnesses that re-run lowering + inference and need stable
-/// IDs across the runs. Not safe to call concurrently.
-#[cfg(test)]
-pub fn reset_all_id_counters() {
-    reset_infer_var_counter();
-    reset_fun_kind_var_counter();
-}
-
 /// Convenience for the [`TypedExprNode::Error`] match arm in passes that run
 /// only after the lowering-error check in
 /// [`crate::ccl::context::compile_program`] — i.e. anywhere the placeholder

@@ -79,16 +79,6 @@ pub(crate) fn next_infer_var_id() -> InferVarId {
     InferVarId(INFER_VAR_COUNTER.load(Ordering::Relaxed))
 }
 
-/// Reset the inference variable counter to zero.
-///
-/// For use in tests that need predictable `InferVarId` values in output.
-/// Not safe to call concurrently — run such tests with `--test-threads=1`
-/// or use `serial_test` if order matters.
-#[cfg(test)]
-pub fn reset_infer_var_counter() {
-    INFER_VAR_COUNTER.store(0, Ordering::Relaxed);
-}
-
 /// Polymorphism scope level. Larger = more deeply nested. We currently keep
 /// every variable at level 0 (monomorphic `let`); the field is threaded
 /// through for a future let-poly extension.

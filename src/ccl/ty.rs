@@ -1439,12 +1439,6 @@ fn same_fun_kind(solver: &Solver, a: &FunKind, b: &FunKind) -> bool {
     }
 }
 
-/// Reset the kind-variable counter to zero (test-only, for predictable output).
-#[cfg(test)]
-pub fn reset_fun_kind_var_counter() {
-    FUN_KIND_VAR_COUNTER.store(0, Ordering::Relaxed);
-}
-
 /// The [`Type::SharedHole`] id mint: one counter, so two positions carrying the
 /// same id are two positions one desugaring held to one type.
 ///
