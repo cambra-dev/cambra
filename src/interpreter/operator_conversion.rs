@@ -186,8 +186,7 @@ fn compile_let_binding(
     } = &bound_expr.node
     {
         // A **nested** `Transact`'s components all take the enclosing body's parameter, so
-        // it consumes that body's input rather than owning a source of its own: one
-        // slot feeds the `Transact`, the other carries on to the body that reads it.
+        // its components and the rest of the body share the same memoized input.
         if parameter.is_some() {
             let Some(input) = input else {
                 return Err(ConversionError::Unsupported(
@@ -200,7 +199,7 @@ fn compile_let_binding(
             // pull to its input, and this input is the enclosing drive, which every reader
             // of the `Transact` pulls once per lap.
             let fan = Arc::new(FanOut::new(Arc::new(Memo::new(input))));
-            ctx.bind_nested_store(&binding.name, bound_expr, keys, writers, fan.slot())?;
+            ctx.bind_nested_store(&binding.name, bound_expr, keys, writers, &fan)?;
             return Ok(Some(fan.slot()));
         }
         ctx.bind_store(&binding.name, bound_expr, keys, writers, domain)?;
@@ -584,7 +583,7 @@ pub struct OpConversionContext {
 pub(crate) struct OpenIteration {
     /// The curried source: one inner collection per enclosing position, which is the keys a
     /// binding from outside is spread over.
-    source: Arc<FanOut>,
+    source: Option<Arc<FanOut>>,
     /// The level the iteration adds beneath its enclosing positions, which a lifted binding is
     /// paired at ([`Product::per_row_at`]).
     paired: CurryLevel,
@@ -1140,7 +1139,7 @@ impl OpConversionContext {
         bound_expr: &Expr,
         keys: &[TransactKey],
         writers: &[WriterSite],
-        enclosing_input: Arc<dyn TileOperator>,
+        enclosing_fan: &Arc<FanOut>,
     ) -> Result<(), ConversionError> {
         let [w] = writers else {
             return Err(ConversionError::Unsupported(format!(
@@ -1156,7 +1155,7 @@ impl OpConversionContext {
         // resolves to it.
         let info = StoreReadInfo {
             site: content_hash(bound_expr),
-            ..build_nested_induction_store(keys, w, bound_expr, enclosing_input, self)?
+            ..build_nested_induction_store(keys, w, bound_expr, enclosing_fan, self)?
         };
         self.transactional_stores.insert(name.clone(), info);
         Ok(())
@@ -5507,18 +5506,12 @@ fn build_nested_induction_store(
     keys: &[TransactKey],
     w: &WriterSite,
     bound_expr: &Expr,
-    enclosing_input: Arc<dyn TileOperator>,
+    enclosing_fan: &Arc<FanOut>,
     ctx: &mut OpConversionContext,
 ) -> Result<StoreReadInfo, ConversionError> {
     let _scope = crate::ccl::provenance::converting(bound_expr.node_id());
     let runtime_key = |n: &Name| store_key(&n.field_key());
     let taps = body_tap_fields(&w.body.ty);
-    // Each fan below shares a computed input between several readers, so each sits on a
-    // `Memo`: a `FanOut` passes every slot's pull to its input, and without the cache each
-    // reader recomputes the input once per lap. None of these fans' releases is read as a
-    // drive's progress, which is what keeps a `Memo` off an iteration source.
-    let enclosing_fan = Arc::new(FanOut::new(Arc::new(Memo::new(enclosing_input))));
-
     // `ᴘ ⇒ (Pos ⥤ item)` against the enclosing positions: one inner collection per row. Both
     // source shapes planning emits converge here — a `curry_over` for an inner source the
     // enclosing position does not name, and a bare projection where the row *is* the
@@ -5538,7 +5531,18 @@ fn build_nested_induction_store(
             source_nested.tiling()
         )));
     };
-    let source_fan = Arc::new(FanOut::new(Arc::new(Memo::new(source_nested))));
+    // Only references to enclosing aligned bindings lift through this source.
+    // Otherwise the driver is its sole reader.
+    let lifts = free_names(&w.body).iter().any(|name| {
+        ctx.lookup(name)
+            .is_some_and(|binding| binding.kind == BindingKind::Aligned)
+    });
+    let (nested_source, source_fan) = if lifts {
+        let fan = Arc::new(FanOut::new(Arc::new(Memo::new(source_nested))));
+        (fan.slot(), Some(fan))
+    } else {
+        (source_nested, None)
+    };
     // Lifted reads still use the inner source at this level.
     let paired = CurryLevel::new(standing.len() + 1);
     // The driver takes the source **curried**, one inner collection per enclosing position,
@@ -5546,7 +5550,6 @@ fn build_nested_induction_store(
     // `domain_predicate` names the rows that will gain no more items, and flattening to
     // pair keys is what loses it. Without it a row is only complete once the next one
     // starts, and the next one is waiting on this one's final.
-    let nested_source = source_fan.slot();
     let pair_domain = Extent::Record(HashMap::from([
         (tuple_field(0), row_domain),
         (tuple_field(1), inner_domain),
@@ -5556,7 +5559,7 @@ fn build_nested_induction_store(
     let mut store_seed_ops: Vec<(Value, Arc<dyn TileOperator>)> = Vec::new();
     // A seed is a morphism of the enclosing parameter, one per enclosing position, so it is
     // converted at the enclosing body's own iteration and reads its bindings as they are.
-    let seeds = convert_nested_seeds(keys, &enclosing_fan, ctx);
+    let seeds = convert_nested_seeds(keys, enclosing_fan, ctx);
     let value_tys = key_value_types(bound_expr);
     for (k, seed) in keys.iter().zip(seeds?) {
         let field = k.name.field_key();
@@ -5637,7 +5640,7 @@ fn build_nested_induction_store(
     // enclosing one. A reference to such a binding is lifted rather than read through,
     // which is what the depth tells the `Var` arm.
     ctx.iterations.push(OpenIteration {
-        source: source_fan.clone(),
+        source: source_fan,
         paired,
     });
     let body = convert_lifted(&w.body, Some(Arc::new(driver)), ctx);
@@ -6009,7 +6012,14 @@ fn lift_into_iteration(
     op: Arc<dyn TileOperator>,
     open: &OpenIteration,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
-    let paired = Arc::new(Product::per_row_at(op, open.source.slot(), open.paired));
+    let paired = Arc::new(Product::per_row_at(
+        op,
+        open.source
+            .as_ref()
+            .expect("an aligned binding lifted into an iteration shares its source with the driver")
+            .slot(),
+        open.paired,
+    ));
     // The pairing adds its level at `open.paired`, so the pairs stand one level further in.
     proj_named_field(
         paired,

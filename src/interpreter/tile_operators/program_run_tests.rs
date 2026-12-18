@@ -730,6 +730,46 @@ fn a_nested_loop() {
     );
 }
 
+#[test]
+fn a_nested_driver_shares_the_enclosing_memo_and_reads_its_unshared_source_directly() {
+    use crate::interpreter::operator_graph::GraphNode;
+    let graph = operator_graph(
+        indoc! {"
+        out = test_sink()
+        total := 0
+        for line in source1():
+            for x in [1, 2, 3]:
+                total += x
+        out << total
+    "},
+        true,
+    );
+    let inputs_of = |target| {
+        graph.nodes().iter().filter_map(move |node| match node {
+            GraphNode::Operator { kind, inputs, .. } if *kind == target => Some(inputs),
+            _ => None,
+        })
+    };
+    let kind_of = |id| {
+        graph.nodes().iter().find_map(|node| match node {
+            GraphNode::Operator { id: here, kind, .. } if *here == id => Some(*kind),
+            _ => None,
+        })
+    };
+    assert!(
+        inputs_of("InductionDriver")
+            .flatten()
+            .any(|edge| kind_of(edge.subscribed) == Some("MapResultToConst")),
+        "the inner source feeds its only reader directly"
+    );
+    assert!(
+        inputs_of("Memo")
+            .flatten()
+            .all(|edge| kind_of(edge.subscribed) != Some("FanOutSlot")),
+        "no memo caches a slot of the enclosing fan"
+    );
+}
+
 /// The second loop's seed reads the first loop's store: a scope reads a scope.
 #[test]
 fn two_loops_in_sequence() {
