@@ -1669,6 +1669,10 @@ impl MapResultWithSourceProducer {
 }
 
 impl TileProducer for MapResultWithSourceProducer {
+    fn releases_source_rows(&self) -> bool {
+        true
+    }
+
     impl_producer_base!();
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
@@ -5007,6 +5011,31 @@ mod source_projection_tests {
             },
             pulled,
         )
+    }
+
+    #[test]
+    fn a_lookup_with_local_keys_still_releases_an_external_source() {
+        use crate::interpreter::{
+            durability::session::CheckpointGroup,
+            tile_operators::{fanout::MemoProducer, share_breaker},
+        };
+        let (mut lookup, _) = read_source();
+        let keys = lookup.input.tiling().clone();
+        lookup.input = share_breaker(MemoProducer::over(lookup.input, &keys));
+        let group = CheckpointGroup {
+            fan: None,
+            store: None,
+            members: vec![lookup.input.shared_breaker().unwrap().clone()],
+            pipelines: vec![0],
+        };
+        assert!(
+            group.internal(&*lookup.input),
+            "the key memo is in this cut"
+        );
+        assert!(
+            !group.internal(&lookup),
+            "the source can reclaim a value independently of the key memo"
+        );
     }
 
     #[test]
