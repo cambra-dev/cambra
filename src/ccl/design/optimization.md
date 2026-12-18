@@ -824,13 +824,13 @@ on rows eliminated by pairing. Until those masks land, earlier evaluation can ex
 fault even when pairing produces no rows. For example, `min` over strings faults on an empty
 group because there is no greatest string to seed the accumulator.
 
-If the body factors as `𝑏(𝑥, 𝑣) = ℎ(𝑥, 𝑞(𝑣))`, planning maps
-`𝑞` over the values of `𝐹(𝑥)` under their original keys and maps `ℎ` over the new pairs.
-For `sum([x + 1 for x in g]) + y`, `𝑞` maps the increment over the group and sums it,
-and `ℎ` adds the resulting scalar to the enclosing value. A constant collection shares the mapped fold across enclosing
-rows, including when a filter on the enclosing generator selects no rows. A filter on
-group elements travels with their map and fold. A predicate that reads the enclosing
-row needs the paired input, and a fold used inside a conditional stays in that branch.
+If the body factors as `𝑏(𝑥, 𝑣) = ℎ(𝑥, 𝑞(𝑣))`, planning maps `𝑞` over the values of `𝐹(𝑥)` under
+their original keys and maps `ℎ` over the new pairs. For `sum([x + 1 for x in g]) + y`, `𝑞` maps the
+increment over the group and sums it, and `ℎ` adds the resulting scalar to the enclosing value. A
+constant collection shares the mapped fold across enclosing rows, including when a filter on the
+enclosing generator selects no rows. A filter on group elements travels with their map and fold. A
+predicate that reads the enclosing row needs the paired input, and a fold used inside a conditional
+stays in that branch.
 
 The same rule applies to the enclosing row. If the body reads each side only through
 `𝑝(𝑥)` and `𝑞(𝑣)`, the strength pairs those two results. It computes `𝑝` on its row
@@ -840,7 +840,8 @@ row side computes `sum(g)`. If strength already projects a part of the row, the
 outer aggregate follows that projection.
 
 By planning, transaction and mutation lowering have encoded ordered reads and writes in the
-dataflow, and channelization has routed feeds ([Discharging capabilities](type-inference.md#discharging-capabilities)).
+dataflow, and channelization has routed feeds
+([Discharging capabilities](type-inference.md#discharging-capabilities)).
 The moved builtin consumes the group as data under its original keys. Its producer stays in its
 original scope, so a positional input reading keeps its position and a transaction read keeps
 its dependency on the writer. Independent folds may run in either order.
@@ -867,11 +868,11 @@ simplification reduces `(𝐶 ▷ map_domain) ≫ 𝐶 ▷ map` to `𝐶`. The i
 works on the values.
 A raw key read or a lookup of a different collection keeps the key-based source.
 
-Operations after the chosen prefix stay in the mapped body. A plain field read, a conditional
-read, or a narrowing in the body keeps the original plan.
-Each collection keeps its key binder and function kind. The strength builtin's input and
-result share its quantifier, and each retargeted body node keeps its own. An inner source whose result
-type depends on the enclosing row keeps its original collection type.
+Operations after the chosen prefix stay in the mapped body. A plain field read, a conditional read,
+or a narrowing in the body keeps the original plan. Each collection keeps its key binder and
+function kind. The strength builtin's input and result share its quantifier, and each retargeted
+body node keeps its own. An inner source whose result type depends on the enclosing row keeps its
+original collection type.
 
 ---
 
