@@ -16,10 +16,6 @@ use crate::interpreter::{
 };
 pub use crate::pretty_tree::{InspectNode, render, render_with_max_depth};
 
-/// Mode labels for variable subscription display.
-pub const MODE_ITERATION: &str = "iteration";
-pub const MODE_ARGUMENT: &str = "argument";
-
 // ---------------------------------------------------------------------------
 // Options
 // ---------------------------------------------------------------------------
@@ -184,11 +180,6 @@ pub fn pretty_tile_operator(op: &dyn TileOperator) -> String {
 /// Pretty-print an operator tree with custom options.
 pub fn pretty_tile_operator_with(op: &dyn TileOperator, opts: &VizOptions) -> String {
     render_with_max_depth(&op.inspect(opts), opts.max_depth)
-}
-
-/// Pretty-print a tile producer tree with default options.
-pub fn pretty_tile_producer(producer: &dyn TileProducer) -> String {
-    pretty_tile_producer_with(producer, &VizOptions::default())
 }
 
 /// Pretty-print a tile producer tree with custom options.
