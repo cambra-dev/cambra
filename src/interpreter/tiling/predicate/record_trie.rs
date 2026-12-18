@@ -314,6 +314,7 @@ enum Coordinate {
 impl Coordinate {
     fn of(value: &Value) -> Option<Self> {
         Some(match value {
+            Value::Store(_) => return None,
             Value::Unit => Self::Unit,
             Value::Bool(v) => Self::Bool(*v),
             Value::Int(v) => Self::Int(v.clone()),

@@ -375,6 +375,11 @@ pub enum Value {
         tag: FieldKey,
         inner: Box<Value>,
     },
+    #[expect(
+        private_interfaces,
+        reason = "only the interpreter constructs store rows"
+    )]
+    Store(Box<super::StoreRow>),
 }
 
 impl PartialEq for Value {
@@ -390,6 +395,7 @@ impl PartialEq for Value {
                 a == b && x == y
             }
             (Self::ComputableFunction(a), Self::ComputableFunction(b)) => a == b,
+            (Self::Store(a), Self::Store(b)) => a == b,
             (Self::Function(a), Self::Function(b)) => bindings_equal(a, b),
             _ => false,
         }
@@ -426,6 +432,7 @@ impl Hash for Value {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         std::mem::discriminant(self).hash(state);
         match self {
+            Value::Store(row) => std::mem::discriminant(row.as_ref()).hash(state),
             Value::Int(i) => i.hash(state),
             Value::UInt(i) => i.hash(state),
             Value::String(s) => s.hash(state),
@@ -551,7 +558,7 @@ impl PartialOrd for Value {
                 }
                 _ => None,
             },
-            Value::ComputableFunction(_) => None,
+            Value::Store(_) | Value::ComputableFunction(_) => None,
         }
     }
 }
@@ -566,6 +573,7 @@ fn canonical_compare(a: &Value, b: &Value) -> Ordering {
         Value::Record(_) => 5,
         Value::Union { .. } => 6,
         Value::Function(_) => 7,
+        Value::Store(_) => unreachable!("internal store rows are not collection keys"),
         Value::ComputableFunction(_) => unreachable!("compute functions are not comparable keys"),
     };
     rank(a).cmp(&rank(b)).then_with(|| match (a, b) {
@@ -763,6 +771,7 @@ impl std::fmt::Display for Position {
 impl std::fmt::Display for Value {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Value::Store(row) => write!(f, "{row:?}"),
             Value::Int(i) => write!(f, "{i}"),
             Value::UInt(i) => write!(f, "u{i}"),
             Value::String(s) => write!(f, "\"{s}\""),
@@ -863,7 +872,7 @@ impl Value {
     /// This does not state the language's Orderable trait.
     pub(crate) fn has_position_order(&self) -> bool {
         match self {
-            Self::ComputableFunction(_) => false,
+            Self::Store(_) | Self::ComputableFunction(_) => false,
             Self::Function(bindings) => bindings
                 .iter()
                 .all(|b| b.input.has_position_order() && b.output.has_position_order()),

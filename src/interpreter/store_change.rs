@@ -52,6 +52,47 @@ impl Change {
         Extent::Union(TagMap::from_arms(arms))
     }
 
+    /// The inspector and generic value readers ask for one change at a time.
+    /// Only fields affected by the change occur in the result.
+    pub(crate) fn sparse_value(&self) -> Value {
+        match self {
+            Self::Replace(v @ (Value::Function(_) | Value::Record(_) | Value::Union { .. })) => {
+                tagged(REPLACE, v.clone())
+            }
+            Self::Replace(v) => v.clone(),
+            Self::Remove => tagged(REMOVE, Value::Unit),
+            Self::Entries(entries) => tagged(
+                ENTRIES,
+                Value::Function(
+                    entries
+                        .iter()
+                        .map(|(input, edit)| FuncBinding {
+                            input: input.clone(),
+                            output: edit.sparse_value(),
+                        })
+                        .collect(),
+                ),
+            ),
+            Self::Fields(fields) => tagged(
+                FIELDS,
+                Value::Record(
+                    fields
+                        .iter()
+                        .map(|(key, edit)| {
+                            (
+                                key.clone(),
+                                Value::Function(vec![FuncBinding {
+                                    input: Value::Unit,
+                                    output: edit.sparse_value(),
+                                }]),
+                            )
+                        })
+                        .collect(),
+                ),
+            ),
+        }
+    }
+
     pub(super) fn to_tile(&self, value: &Extent) -> Value {
         self.encode_edit(value, false)
     }
