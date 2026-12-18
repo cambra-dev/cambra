@@ -26,7 +26,6 @@ pub enum SurfaceBuiltin {
     Map,
     Box,
     EmptyMap,
-    IntToUint,
     AwaitFinal,
     Begin,
     TestSink,
@@ -128,7 +127,6 @@ pub const SURFACE_BUILTINS: &[SurfaceBuiltinEntry] = {
         entry("map", B::Map, Exact(1), Function),
         entry("box", B::Box, Exact(1), Function),
         entry("empty_map", B::EmptyMap, Exact(0), Function),
-        entry("int_to_uint", B::IntToUint, Exact(1), Function),
         entry("await_final", B::AwaitFinal, Exact(1), Function),
         entry("begin", B::Begin, Exact(0), TransactionMarker),
         // Listed unconditionally. The `cambra` crate recognizes it only under `cfg(test)`,
@@ -190,7 +188,6 @@ mod tests {
             | B::Map
             | B::Box
             | B::EmptyMap
-            | B::IntToUint
             | B::AwaitFinal
             | B::Begin
             | B::TestSink
@@ -206,7 +203,6 @@ mod tests {
             B::Map,
             B::Box,
             B::EmptyMap,
-            B::IntToUint,
             B::AwaitFinal,
             B::Begin,
             B::TestSink,

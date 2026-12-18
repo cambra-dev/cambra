@@ -1142,7 +1142,7 @@ pub(crate) fn skeleton(guards: &[&TileGuard]) -> Option<Tiling> {
             }
             TileGuard::Function(FunctionGuard::Domain(_)) => match shape {
                 None => Some(Tiling::DataFunction {
-                    domain: Extent::Base(crate::interpreter::BaseType::UInt),
+                    domain: Extent::Base(crate::interpreter::BaseType::Int),
                     codomain: Box::new(placeholder()),
                 }),
                 Some(Tiling::DataFunction { .. }) => shape,
@@ -1150,7 +1150,7 @@ pub(crate) fn skeleton(guards: &[&TileGuard]) -> Option<Tiling> {
             },
             TileGuard::Function(FunctionGuard::Codomain(inner)) => match shape {
                 None => Some(Tiling::DataFunction {
-                    domain: Extent::Base(crate::interpreter::BaseType::UInt),
+                    domain: Extent::Base(crate::interpreter::BaseType::Int),
                     codomain: Box::new(merge(None, inner)?.unwrap_or_else(placeholder)),
                 }),
                 Some(Tiling::DataFunction { domain, codomain }) => {
@@ -2305,7 +2305,7 @@ mod tests {
     use super::*;
     use crate::interpreter::tile_operators::TileProducer;
     use crate::interpreter::tile_operators::test_helpers::{
-        ProjectionSpy, int_entries, ints_by_position, keys_between,
+        ProjectionSpy, indices_between, int_entries, ints_by_position,
     };
     use crate::interpreter::{BaseType, ColumnValue, Extent, Value};
     use bit_set::BitSet;
@@ -2313,8 +2313,8 @@ mod tests {
 
     fn positions(first: u64, last: u64) -> Predicate {
         Predicate::intervals(IntervalSet::from(Interval::closed(
-            Value::UInt(first),
-            Value::UInt(last),
+            Value::index(first),
+            Value::index(last),
         )))
     }
 
@@ -2381,7 +2381,7 @@ mod tests {
             Ok(Projection::Nothing)
         );
         assert_eq!(
-            Projection::of(&keys_between(1, 2)),
+            Projection::of(&indices_between(1, 2)),
             Ok(Projection::admitting(positions(1, 2)))
         );
         // `Domain(True)` is the universal guard however it is spelled.
@@ -2464,7 +2464,7 @@ mod tests {
     }
 
     fn key(k: u64) -> Predicate {
-        Predicate::point(Value::UInt(k))
+        Predicate::point(Value::index(k))
     }
 
     fn level_one(keys: Predicate) -> Projection {
@@ -2476,7 +2476,7 @@ mod tests {
 
     /// Whether `projection` names the path `path`.
     fn names(projection: &Projection, path: &[u64]) -> bool {
-        let path: Vec<Value> = path.iter().map(|k| Value::UInt(*k)).collect();
+        let path: Vec<Value> = path.iter().map(|k| Value::index(*k)).collect();
         match projection {
             part @ (Projection::Within { .. } | Projection::Or(_)) => {
                 Projection::refuse_part_of_values("names", part)
@@ -2501,10 +2501,7 @@ mod tests {
     fn a_tagged_collection_delta_lands_only_its_completed_keys() {
         let groups = FieldKey::Name("groups".into());
         let other = FieldKey::Index(0);
-        let ints = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::cells(Extent::Base(BaseType::Int)),
-        );
+        let ints = Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
         let ty = Tiling::Union(TagMap::from_arms(vec![
             (groups.clone(), ints.clone()),
             (other.clone(), ints.clone()),
@@ -2561,7 +2558,7 @@ mod tests {
         let record = Tiling::Record([("variant".into(), ty.clone())].into());
         let rows = Tiling::data_function(Extent::uint_range(16), record);
         let mut customers = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![7])),
+            Tile::from_indices([7]),
             Box::new(Tile::record([("variant".into(), tile.clone())].into())),
             Predicate::False,
             BitSet::new(),
@@ -2692,7 +2689,7 @@ mod tests {
                 key(customer),
                 Projection::of_field(
                     "history",
-                    Projection::of_path(&[Value::UInt(day), Value::UInt(item)]),
+                    Projection::of_path(&[Value::index(day), Value::index(item)]),
                 ),
             )
         };
@@ -2737,7 +2734,7 @@ mod tests {
         );
         let column = |n| Tile::Scalar(ColumnValue::ints(vec![n]));
         let row = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![7])),
+            Tile::from_indices(vec![7]),
             Box::new(Tile::record(
                 [
                     ("id".into(), column(7)),
@@ -2776,7 +2773,7 @@ mod tests {
             ]
             .into(),
         );
-        let uint = Tiling::cells(Extent::Base(BaseType::UInt));
+        let uint = Tiling::cells(Extent::UInt);
         let ty = Tiling::Record([("keep".into(), uint.clone()), ("skip".into(), uint)].into());
         let projection = Projection::of_field("keep", Projection::Everything);
         let borrowed = projection.apply(&tile, &ty);
@@ -2823,7 +2820,7 @@ mod tests {
                     "tag".into(),
                     Tiling::Union(TagMap::from_positional(vec![int.clone(); 3])),
                 ),
-                ("extra".into(), Tiling::cells(Extent::Base(BaseType::UInt))),
+                ("extra".into(), Tiling::cells(Extent::UInt)),
             ]
             .into(),
         );
@@ -2852,13 +2849,13 @@ mod tests {
 
     #[test]
     fn a_borrowed_key_read_withholds_released_rows_and_packed_record_fields() {
-        let int = Tiling::cells(Extent::Base(BaseType::UInt));
+        let int = Tiling::cells(Extent::UInt);
         let ty = Tiling::data_function(
             Extent::uint_range(16),
             Tiling::Record([("id".into(), int.clone()), ("qty".into(), int)].into()),
         );
         let input = Tile::data_function(
-            Tile::from_uints(vec![6, 8, 7, 9]),
+            Tile::from_indices([6, 8, 7, 9]),
             Box::new(Tile::record(
                 [
                     ("id".into(), Tile::from_uints(vec![6, 8, 7, 9])),
@@ -2903,7 +2900,7 @@ mod tests {
         else {
             unreachable!()
         };
-        assert_eq!(*domain, Tile::from_uints(vec![7, 9]));
+        assert_eq!(*domain, Tile::from_indices([7, 9]));
         let Tile::Record { fields, absent } = *codomain else {
             unreachable!()
         };
@@ -2933,7 +2930,7 @@ mod tests {
             },
         ]);
         let mut tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![7, 8])),
+            Tile::from_indices(vec![7, 8]),
             Box::new(Tile::record(
                 [
                     ("id".into(), column(vec![7, 8])),
@@ -2992,7 +2989,7 @@ mod tests {
             [("id".into(), scalar), ("history".into(), history.clone())].into(),
         ));
         let mut tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![7])),
+            Tile::from_indices(vec![7]),
             Box::new(Tile::record(
                 [
                     ("id".into(), Tile::Scalar(ColumnValue::ints(vec![7]))),
@@ -3008,11 +3005,14 @@ mod tests {
             key(7),
             Projection::of_field(
                 "history",
-                Projection::of_path(&[Value::UInt(3), Value::UInt(2)]),
+                Projection::of_path(&[Value::index(3), Value::index(2)]),
             ),
         );
         tile.restrict_to(&asked, &tiling);
-        assert_eq!(tile.paths_at(CurryLevel::OUTERMOST), [vec![Value::UInt(7)]]);
+        assert_eq!(
+            tile.paths_at(CurryLevel::OUTERMOST),
+            [vec![Value::index(7)]]
+        );
         assert_eq!(tile.to_guard(), asked.guard(&tiling));
         assert!(tile.within_over(&asked, &tiling).is_ok());
     }
@@ -3026,7 +3026,7 @@ mod tests {
         );
         let root = Tiling::Record([("items".into(), rows), ("total".into(), int)].into());
         let items = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Tile::from_indices(vec![0, 1]),
             Box::new(Tile::record(
                 [
                     ("a".into(), Tile::Scalar(ColumnValue::ints(vec![10, 11]))),
@@ -3207,10 +3207,10 @@ mod tests {
     /// stated complete.
     fn three_rows() -> Tile {
         Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
+            Tile::from_indices(vec![0, 1, 2]),
             Box::new(Tile::grouped(
                 vec![0, 3, 4],
-                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2, 0, 0])),
+                Tile::from_indices(vec![0, 1, 2, 0, 0]),
                 Box::new(Tile::Scalar(ColumnValue::ints(vec![10, 11, 12, 20, 30]))),
                 Predicate::True,
                 BitSet::new(),
@@ -3247,10 +3247,10 @@ mod tests {
     #[test]
     fn a_path_read_matches_filtering_in_delivery_order_including_empty_and_deleted_groups() {
         let input = Tile::data_function(
-            Tile::from_uints(vec![9, 7, 5]),
+            Tile::from_indices([9, 7, 5]),
             Box::new(Tile::grouped(
                 vec![0, 3, 6],
-                Tile::from_uints(vec![2, 4, 3, 4, 8, 2]),
+                Tile::from_indices([2, 4, 3, 4, 8, 2]),
                 Box::new(Tile::from_uints(vec![92, 94, 93, 74, 78, 72])),
                 Predicate::True,
                 [3].into_iter().collect(),
@@ -3317,7 +3317,7 @@ mod tests {
         let projection = level_one(paths.clone());
         let mut tile = three_rows();
         tile.restrict_to(&projection, &nested_tiling());
-        let path = |k: u64, j: u64| vec![Value::UInt(k), Value::UInt(j)];
+        let path = |k: u64, j: u64| vec![Value::index(k), Value::index(j)];
         assert_eq!(
             cells(&tile),
             [(path(0, 1), 11), (path(0, 2), 12), (path(1, 0), 20)]
@@ -3354,7 +3354,7 @@ mod tests {
             three_rows()
                 .within(&projection)
                 .unwrap_err()
-                .contains("[u2]"),
+                .contains("[2]"),
             "key 2 is on no admitted path"
         );
         let mut rows_0_and_1 = three_rows();
@@ -3363,7 +3363,7 @@ mod tests {
             rows_0_and_1
                 .within(&projection)
                 .unwrap_err()
-                .contains("[u0, u0]"),
+                .contains("[0, 0]"),
             "the path (0, 0) is not admitted"
         );
     }
@@ -3388,7 +3388,7 @@ mod tests {
             "a merge appends the keys it adds"
         );
         for (k, j) in [(0, 0), (0, 2), (1, 0), (2, 0)] {
-            let path = [Value::UInt(k), Value::UInt(j)];
+            let path = [Value::index(k), Value::index(j)];
             assert!(
                 outside
                     .completion_at(CurryLevel::new(1))
@@ -3527,13 +3527,13 @@ mod tests {
     fn a_key_whole_through_an_or_enclosing_keeps_its_statement() {
         // 0 ↦ {0 ↦ {0 ↦ 100}, 1 ↦ {0 ↦ 110}}, 1 ↦ {0 ↦ {0 ↦ 200}}, every level stated complete.
         let tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Tile::from_indices(vec![0, 1]),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0])),
+                Tile::from_indices(vec![0, 1, 0]),
                 Box::new(Tile::grouped(
                     vec![0, 1, 2],
-                    Tile::Scalar(ColumnValue::UInts(vec![0, 0, 0])),
+                    Tile::from_indices(vec![0, 0, 0]),
                     Box::new(Tile::Scalar(ColumnValue::ints(vec![100, 110, 200]))),
                     Predicate::True,
                     BitSet::new(),
@@ -3568,7 +3568,7 @@ mod tests {
             panic!("a collection")
         };
         assert!(
-            domain_predicate.contains(&Value::UInt(1)),
+            domain_predicate.contains(&Value::index(1)),
             "key 1 is whole in {rest:?}, and level 0 states {domain_predicate:?}"
         );
         assert_eq!(cut.within(&rest), Ok(()));
@@ -3581,7 +3581,7 @@ mod tests {
         let projection = level_one(key(0));
         let mut tile = three_rows();
         tile.restrict_to(&projection, &nested_tiling());
-        let path = |k: u64, j: u64| vec![Value::UInt(k), Value::UInt(j)];
+        let path = |k: u64, j: u64| vec![Value::index(k), Value::index(j)];
         assert_eq!(
             cells(&tile),
             [(path(0, 0), 10), (path(1, 0), 20), (path(2, 0), 30)]
@@ -3633,7 +3633,7 @@ mod tests {
             Extent::uint_range(2),
             Tiling::data_function(
                 Extent::uint_range(2),
-                Tiling::data_function(Extent::Base(BaseType::UInt), ints()),
+                Tiling::data_function(Extent::UInt, ints()),
             ),
         );
         let past_the_end =
@@ -3874,7 +3874,7 @@ mod tests {
         let values: Vec<i64> = (0..ROWS as i64).collect();
         let (spy, _, _) = ProjectionSpy::new(ints_by_position(&values, true), ints_tiling(ROWS));
         for first in (0..ROWS).step_by(MORSEL as usize) {
-            let morsel = keys_between(first, first + MORSEL - 1);
+            let morsel = indices_between(first, first + MORSEL - 1);
             assert_eq!(int_entries(&spy.get(morsel.clone())).len(), MORSEL as usize);
             spy.release(morsel);
             let history = spy
@@ -3901,18 +3901,18 @@ mod tests {
         let tiling = ints_tiling(4);
         let (mut spy, pulled, released) =
             ProjectionSpy::new(ints_by_position(&[10, 20, 30, 40], true), tiling.clone());
-        let middle = spy.read_in_pipeline(keys_between(1, 2));
+        let middle = spy.read_in_pipeline(indices_between(1, 2));
         assert_eq!(int_entries(&middle), [(1, 20), (2, 30)]);
-        spy.release(keys_between(1, 2));
+        spy.release(indices_between(1, 2));
         let rest = spy.read_in_pipeline(tiling.universal_guard());
         assert_eq!(int_entries(&rest), [(0, 10), (3, 40)]);
         assert_eq!(
             *pulled.read().unwrap_or_else(PoisonError::into_inner),
-            [keys_between(1, 2), tiling.universal_guard()]
+            [indices_between(1, 2), tiling.universal_guard()]
         );
         assert_eq!(
             *released.read().unwrap_or_else(PoisonError::into_inner),
-            [keys_between(1, 2)]
+            [indices_between(1, 2)]
         );
         // A pull that names nothing states nothing complete, which is withdrawal unless
         // the consumer released what it took.
@@ -3938,7 +3938,7 @@ mod tests {
         // Released rows are no part of the answer, so their cells lie within any projection. What
         // the tile still states complete of them lies within a projection that names them only.
         let mut released = ints_by_position(&[10, 20], false);
-        released.remove_guarded(keys_between(0, 1));
+        released.remove_guarded(indices_between(0, 1));
         assert_eq!(released.within(&admitting(0, 1)), Ok(()));
         assert!(released.within(&Projection::Nothing).is_err());
         assert!(released.within(&admitting(5, 6)).is_err());
@@ -4003,6 +4003,6 @@ mod tests {
         use crate::interpreter::tile_operators::test_helpers::TestTileProducer;
         let mut ignoring =
             TestTileProducer::new(ints_by_position(&[10, 20, 30, 40], true), ints_tiling(4));
-        ignoring.read_in_pipeline(keys_between(1, 2));
+        ignoring.read_in_pipeline(indices_between(1, 2));
     }
 }

@@ -55,7 +55,7 @@ fn test_type_annotation_forms(#[case] code: &str, #[case] expected: Value) {
 // type to name "nothing here" with (CHL spec, "6.6 The empty product is unit").
 // `pin_empty_list_element` makes it, after the constraints are in — which is what leaves
 // `empty_list_takes_its_element_type_from_the_use_site` free to name another element type.
-#[case("[]", Tile::data_function(Tile::Scalar(ColumnValue::UInts(vec![])), Box::new(Tile::Scalar(ColumnValue::Units(0))), Predicate::True, BitSet::new()))]
+#[case("[]", Tile::data_function(Tile::from_indices(vec![]), Box::new(Tile::Scalar(ColumnValue::Units(0))), Predicate::True, BitSet::new()))]
 #[case("[1, 2]", make_int_list(&[1, 2]))]
 // A `List(_)` annotation lowers the wildcard to a `Hole` element type
 // (inferred), so the annotation is accepted and unifies with the list literal.
@@ -87,7 +87,7 @@ fn test_list_literals(#[case] code: &str, #[case] expected: Tile) {
     check_tile(code, expected);
 }
 
-/// An `Array` is indexed by `UInt`, so its length is at most `u64::MAX`.
+/// An `Array` holds at most `u64::MAX` elements, the most a list holds.
 #[test]
 fn an_array_length_past_the_largest_uint_is_refused() {
     check_compile_error(
@@ -784,58 +784,6 @@ fn a_constant_past_the_fold_cap_is_computed_at_run_time() {
     check_scalar("2 ** 1000000 // 2 ** 999999", Value::int(2));
 }
 
-/// `UInt - UInt` is an `Int`: the difference of two naturals is any integer, negative where
-/// the right is larger (`std.cambra`'s `Subtractable(UInt, UInt)`).
-#[rstest]
-#[timeout(Duration::from_secs(10))]
-#[case::negative(indoc! {"
-    def diff(a: UInt, b: UInt) => Int:
-        a - b
-    diff(int_to_uint(3), int_to_uint(5))
-"}, -2)]
-#[case::per_element("sum([int_to_uint(x) - int_to_uint(10) for x in [1, 2, 3]])", -24)]
-#[case::largest_uint_round_trip(
-    "int_to_uint(18446744073709551615) - int_to_uint(0)",
-    18446744073709551615
-)]
-#[case::addition_retains_uint(
-    "sum([(int_to_uint(x) + int_to_uint(2)) - int_to_uint(3) for x in [4, 5]])",
-    7
-)]
-fn a_uint_difference_is_an_int(#[case] code: &str, #[case] expected: i128) {
-    check_scalar(code, Value::Int(Int::from(expected)));
-}
-
-/// A `UInt` sum above `u64::MAX` is no `UInt`, and `UInt` overflow is not defined
-/// (`docs/chl-spec.md`, "Partiality is not yet defined \[Open\]"), so the run stops rather than
-/// wrap.
-#[test]
-#[should_panic(expected = "`UInt` overflow: a sum above u64::MAX")]
-fn a_uint_sum_past_the_largest_uint_stops_the_run() {
-    check_scalar(
-        indoc! {"
-            def add(a: UInt, b: UInt) => UInt:
-                a + b
-            add(int_to_uint(18446744073709551615), int_to_uint(1))
-        "},
-        Value::UInt(0),
-    );
-}
-
-/// A `UInt` product above `u64::MAX` stops the run as a sum does.
-#[test]
-#[should_panic(expected = "`UInt` overflow: a product above u64::MAX")]
-fn a_uint_product_past_the_largest_uint_stops_the_run() {
-    check_scalar(
-        indoc! {"
-            def times(a: UInt, b: UInt) => UInt:
-                a * b
-            times(int_to_uint(4294967296), int_to_uint(4294967296))
-        "},
-        Value::UInt(0),
-    );
-}
-
 // ---------------------------------------------------------------------------
 // Comparisons
 // ---------------------------------------------------------------------------
@@ -912,23 +860,23 @@ fn arithmetic_and_comparison_on_computed_operands(#[case] code: &str, #[case] ex
 #[case(
     "[1, 2, 3] ++ [4, 5]",
     Tile::data_function(Tile::positional_union(&[0, 0, 0, 1, 1], vec![
-                Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
-                Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+                Tile::from_indices(vec![0, 1, 2]),
+                Tile::from_indices(vec![0, 1]),
             ]), Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 3, 4, 5]))), Predicate::over_every_tag(TagMap::from_positional(vec![Predicate::True, Predicate::True])), BitSet::new()))]
 #[case(
     "x = [1, 2]; x ++ x ++ x",
     Tile::data_function(Tile::positional_union(&[0, 0, 1, 1, 2, 2], vec![
-                Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
-                Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
-                Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+                Tile::from_indices(vec![0, 1]),
+                Tile::from_indices(vec![0, 1]),
+                Tile::from_indices(vec![0, 1]),
 
             ]), Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 1, 2, 1, 2]))), Predicate::over_every_tag(TagMap::from_positional(vec![Predicate::True, Predicate::True, Predicate::True])), BitSet::new()))]
 #[case(
     "x = [1, 2]; y = x ++ x ++ x; y",
     Tile::data_function(Tile::positional_union(&[0, 0, 1, 1, 2, 2], vec![
-                Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
-                Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
-                Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+                Tile::from_indices(vec![0, 1]),
+                Tile::from_indices(vec![0, 1]),
+                Tile::from_indices(vec![0, 1]),
 
             ]), Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 1, 2, 1, 2]))), Predicate::over_every_tag(TagMap::from_positional(vec![Predicate::True, Predicate::True, Predicate::True])), BitSet::new()))]
 #[case("sum([1] ++ [2])", Tile::Scalar(ColumnValue::ints(vec![3])))]
@@ -1561,10 +1509,28 @@ fn a_generic_join_refuses_differently_filtered_arguments_at_the_call() {
     out << sum(m)
 "#}, "[(): 10]")]
 #[case::range(indoc! {r#"
-    m: Map(UInt, Int) = box([10, 20])
+    m: Map(Int, Int) = box([10, 20])
     out = test_sink()
     out << sum(m)
 "#}, "[(): 30]")]
+#[case::a_list_or_a_map(indoc! {r#"
+    def pick(c: Bool) => Map(Int, Int):
+        box([10, 20]) if c else box(map([-1: 30]))
+    out = test_sink()
+    out << sum(pick(True)) * 100 + sum(pick(False))
+"#}, "[(): 3030]")]
+#[case::a_list_in_a_tuple(indoc! {r#"
+    m: Map(Int, Int) = box([10, 20])
+    p = (m, 1)
+    out = test_sink()
+    out << sum(p.0) + p.1
+"#}, "[(): 31]")]
+#[case::a_list_written_at_a_negative_key(indoc! {r#"
+    m: Mut(Map(Int, Int)) := box([10, 20])
+    m[-1] := 7
+    out = test_sink()
+    out << sum(m)
+"#}, "[(): 37]")]
 #[case::later_refinement(indoc! {r#"
     m: Mut(Map(_, Int)) := box(map([(x=1): 10]))
     m := box(map([(x=2): 20]))
@@ -1573,7 +1539,7 @@ fn a_generic_join_refuses_differently_filtered_arguments_at_the_call() {
 "#}, "[(): 20]")]
 #[case::abstract_list(indoc! {r#"
     def as_map(xs: List(Int)):
-        m: Map(UInt, Int) = xs
+        m: Map(Int, Int) = xs
         sum(m)
     out = test_sink()
     out << as_map(box([10, 20]))
@@ -1581,7 +1547,7 @@ fn a_generic_join_refuses_differently_filtered_arguments_at_the_call() {
 #[case::mixed_demands(indoc! {r#"
     def total(xs):
         a: List(Int) = xs
-        m: Map(UInt, Int) = xs
+        m: Map(Int, Int) = xs
         sum(a) + sum(m)
     out = test_sink()
     out << total(box([10, 20]))
@@ -1708,10 +1674,10 @@ fn a_map_literal_of_two_keys_under_a_refined_key_type() {
 fn map_key_witness_mixed_bounded_range_demands_admit_a_shorter_range() {
     check_sink(
         indoc! {r#"
-            limit = int_to_uint(3)
+            limit = 3
             def total(xs):
                 a: List(Int) = xs
-                m: Map({UInt where _ < limit}, Int) = xs
+                m: Map({Int where _ < limit}, Int) = xs
                 sum(a) + sum(m)
             out = test_sink()
             out << total(box([10, 20]))

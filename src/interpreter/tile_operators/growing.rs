@@ -7,7 +7,7 @@ use std::sync::PoisonError;
 
 use bit_set::BitSet;
 
-use super::test_helpers::{int_entries, keys_between};
+use super::test_helpers::{indices_between, int_entries};
 use super::*;
 use crate::interpreter::{BaseType, ColumnValue, Extent, FunctionGuard, Predicate, Value};
 
@@ -49,9 +49,7 @@ impl Source {
     /// it is closed or when it does not grow.
     fn statement(&self) -> Predicate {
         match self.growing && !self.closed {
-            true => Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(
-                self.rows.keys().copied().collect(),
-            ))),
+            true => Predicate::from_column_value(&Tile::from_indices(self.rows.keys().copied())),
             false => Predicate::True,
         }
     }
@@ -142,7 +140,7 @@ impl TileProducer for Input {
             .rows
             .clone();
         let mut tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(rows.keys().copied().collect())),
+            Tile::from_indices(rows.keys().copied()),
             Box::new(Tile::Scalar(ColumnValue::ints(
                 rows.values().copied().collect(),
             ))),
@@ -193,7 +191,7 @@ pub(crate) enum Region {
 impl Region {
     pub(crate) fn guard(self) -> TileGuard {
         match self {
-            Keys(first, last) => keys_between(first, last),
+            Keys(first, last) => indices_between(first, last),
             All => ints().universal_guard(),
         }
     }
@@ -225,7 +223,7 @@ pub(crate) fn same_region(a: &Predicate, b: &Predicate) -> bool {
 pub(crate) fn keys_of(guard: &TileGuard) -> BTreeSet<u64> {
     let predicate = predicate(guard);
     (0..KEYS)
-        .filter(|key| predicate.contains(&Value::UInt(*key)))
+        .filter(|key| predicate.contains(&Value::index(*key)))
         .collect()
 }
 
@@ -238,7 +236,7 @@ pub(crate) fn rows_of(keys: impl IntoIterator<Item = u64>) -> Vec<(u64, i64)> {
 }
 
 pub(crate) fn keys_predicate(first: u64, last: u64) -> Predicate {
-    predicate(&keys_between(first, last))
+    predicate(&indices_between(first, last))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -325,9 +323,7 @@ impl Released {
 
 /// The predicate naming exactly `keys`.
 pub(crate) fn points(keys: impl IntoIterator<Item = u64>) -> Predicate {
-    Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(
-        keys.into_iter().collect(),
-    )))
+    Predicate::from_column_value(&Tile::from_indices(keys))
 }
 
 /// A model of a growing [`Input`]: the rows it holds, whether it is closed, what it has been
@@ -447,10 +443,7 @@ impl InputModel {
 pub(crate) fn nested_tiling() -> Tiling {
     Tiling::data_function(
         Extent::uint_range(KEYS),
-        Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::cells(Extent::Base(BaseType::Int)),
-        ),
+        Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int))),
     )
 }
 
@@ -549,7 +542,7 @@ impl TileProducer for NestedInput {
         };
         drop(source);
         let mut tile = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(keys)),
+            Tile::from_indices(keys),
             Box::new(Tile::grouped(
                 starts,
                 Tile::Scalar(ColumnValue::UInts(inner)),

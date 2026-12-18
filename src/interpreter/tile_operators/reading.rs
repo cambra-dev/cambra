@@ -23,14 +23,20 @@ use crate::interpreter::{BaseType, ColumnValue, Consumer, Extent, Value, fields_
 /// the copies are one evaluation: each asks for the positions its operand carries, so they agree
 /// whichever rows each evaluates them at and whichever asks first.
 ///
-/// A position is held until no reader can ask for it again: until every reader has released
-/// every key whose first components are the position's ([`Extensions`]).
+/// A position is held until no reader can ask for it again. A reader whose rows are the loops'
+/// positions asks for a position until it has released every key whose first components are the
+/// position's ([`Extensions`]). A reader whose rows are a transaction driver's attempts asks for
+/// a position until the driver has finished the position's item, since a retried attempt reads
+/// what the first read (`docs/chl-spec.md`, "Inputs from outside the program").
 #[derive(Debug)]
 pub struct ReadingSource {
     kind: ReadingKind,
     /// The value taken at each position, by the position's [`components`].
     values: HashMap<Vec<Value>, i64>,
-    /// Each reader, by the index [`Self::join`] gave it.
+    /// The item of each position a reader of attempts evaluated: the source position of the
+    /// item the attempt ran for.
+    items: HashMap<Vec<Value>, Value>,
+    /// Each reader, by the index [`Self::join`] or [`Self::join_attempts`] gave it.
     readers: Vec<Reader>,
 }
 
@@ -44,20 +50,29 @@ struct Reader {
     row: Option<Vec<Value>>,
     /// Its producer is gone, and it asks for nothing more.
     gone: bool,
+    /// For a reader whose rows are a transaction driver's attempts, the items the driver has
+    /// finished, by their source positions. `None` for a reader whose rows are the loops'
+    /// positions.
+    finished: Option<Predicate>,
 }
 
 impl Reader {
-    /// Whether this reader asks for `position` again.
-    fn asks_for(&self, position: &[Value]) -> bool {
-        if self.gone {
+    /// Whether this reader asks for `position` again. `items` holds the item of each position a
+    /// reader of attempts evaluated.
+    fn asks_for(&self, position: &[Value], items: &HashMap<Vec<Value>, Value>) -> bool {
+        if self.gone || self.released.as_ref().is_some_and(TileGuard::is_universal) {
             return false;
+        }
+        // An attempt's row is the attempt, which no position is a key of. A position no attempt
+        // has evaluated is held until one evaluates it or the reader is gone.
+        if let Some(finished) = &self.finished {
+            return items
+                .get(position)
+                .is_none_or(|item| !finished.contains(item));
         }
         let Some(released) = &self.released else {
             return true;
         };
-        if released.is_universal() {
-            return false;
-        }
         match &self.row {
             Some(row) => !Extensions::of(row, position).covered_by(released),
             None => true,
@@ -70,6 +85,7 @@ impl ReadingSource {
         Self {
             kind,
             values: HashMap::new(),
+            items: HashMap::new(),
             readers: Vec::new(),
         }
     }
@@ -78,9 +94,19 @@ impl ReadingSource {
         self.kind
     }
 
-    /// A new reader, which has released nothing.
+    /// A new reader whose rows are the loops' positions, which has released nothing.
     fn join(&mut self) -> usize {
         self.readers.push(Reader::default());
+        self.readers.len() - 1
+    }
+
+    /// A new reader whose rows are a transaction driver's attempts, whose driver has finished no
+    /// item.
+    fn join_attempts(&mut self) -> usize {
+        self.readers.push(Reader {
+            finished: Some(Predicate::False),
+            ..Reader::default()
+        });
         self.readers.len() - 1
     }
 
@@ -104,6 +130,37 @@ impl ReadingSource {
         *self.values.entry(position).or_insert_with(|| take(kind))
     }
 
+    /// The value at `position`, a position's [`components`], which `reader`, a reader of a
+    /// transaction driver's attempts, evaluates for an attempt at the item whose source position
+    /// is `item`: the value already recorded there, or a new one.
+    ///
+    /// The transaction stands in one loop, the outermost, so the position begins with the item's.
+    fn at_attempt(&mut self, reader: usize, position: Vec<Value>, item: Value) -> i64 {
+        assert!(
+            self.readers[reader].finished.is_some(),
+            "reader {reader} of `{}` reads a loop's positions, not attempts",
+            self.kind,
+        );
+        let mut leading = Vec::new();
+        components(&item, &mut leading);
+        assert!(
+            position.starts_with(&leading),
+            "a reading of `{}` at the position {position:?} is evaluated for the item {item:?}, \
+             whose position does not begin it",
+            self.kind,
+        );
+        self.items.insert(position.clone(), item);
+        let kind = self.kind;
+        *self.values.entry(position).or_insert_with(|| take(kind))
+    }
+
+    /// Record that `reader`'s driver has finished the items `finished`, and drop every position
+    /// no reader asks for.
+    fn finish(&mut self, reader: usize, finished: Predicate) {
+        self.readers[reader].finished = Some(finished);
+        self.forget();
+    }
+
     /// Record what `reader` has released so far, and drop every position no reader asks for.
     fn release(&mut self, reader: usize, released: TileGuard) {
         self.readers[reader].released = Some(released);
@@ -118,9 +175,12 @@ impl ReadingSource {
 
     /// Drop the value at every position no reader asks for again.
     fn forget(&mut self) {
-        let readers = &self.readers;
+        let (readers, items) = (&self.readers, &self.items);
         self.values
-            .retain(|position, _| readers.iter().any(|r| r.asks_for(position)));
+            .retain(|position, _| readers.iter().any(|r| r.asks_for(position, items)));
+        let values = &self.values;
+        self.items
+            .retain(|position, _| values.contains_key(position));
     }
 }
 
@@ -137,6 +197,23 @@ fn components(value: &Value, out: &mut Vec<Value>) {
         Value::Union { inner, .. } => components(inner, out),
         other => out.push(other.clone()),
     }
+}
+
+/// The outermost of the positions `operand` holds, an operand of a reading at `level`:
+/// `ObserveWorld` elimination gives a reading under one loop that loop's position, and under
+/// several the tuple of their positions, outermost first (`src/ccl/observe_world.rs`).
+fn outermost_position(operand: Value, level: CurryLevel) -> Value {
+    if level == CurryLevel::new(1) {
+        return operand;
+    }
+    let Value::Record(mut positions) = operand else {
+        unreachable!(
+            "a reading under several loops takes the tuple of their positions, got {operand:?}"
+        );
+    };
+    positions
+        .remove(&crate::interpreter::tuple_field(0))
+        .expect("a tuple of positions holds the outermost first")
 }
 
 /// The keys of a reader's rows whose components begin with one position's: the whole keys of the
@@ -298,7 +375,8 @@ fn epoch_nanoseconds(sample: SystemTime) -> i64 {
 ///
 /// The values come from the call path's [`ReadingSource`], which every copy of the call reads.
 /// The keys above each value say which rows a release covers, and so when the source may forget
-/// a position.
+/// a position. In a transaction writer's body the outermost keys are the driver's attempts
+/// instead, and the driver's finished items say when ([`Readings::in_attempts`]).
 pub struct Readings {
     /// Output tiling: an `Int`, or `input`'s tiling with an `Int` at `level`.
     base: OperatorBase,
@@ -307,6 +385,9 @@ pub struct Readings {
     source: Arc<RwLock<ReadingSource>>,
     /// The level whose values the reading replaces.
     level: CurryLevel,
+    /// In a transaction writer's body, the items the driver has finished
+    /// ([`Finished`](crate::interpreter::commit_operator::Finished)).
+    finished: Option<std::sync::Arc<dyn TileOperator>>,
 }
 
 impl Readings {
@@ -317,6 +398,7 @@ impl Readings {
             input: None,
             source,
             level: CurryLevel::OUTERMOST,
+            finished: None,
         }
     }
 
@@ -336,6 +418,25 @@ impl Readings {
             input: Some(input),
             source,
             level,
+            finished: None,
+        }
+    }
+
+    /// The reading at the position of each of `input`'s values at `level`, in a transaction
+    /// writer's body: `input`'s outermost keys are the driver's attempts, and each position
+    /// begins with the source position of the attempt's item. `finished` is the items the
+    /// driver has finished ([`Finished`](crate::interpreter::commit_operator::Finished)). The
+    /// source keeps a position until its item is finished, since a retried attempt asks for it
+    /// again.
+    pub fn in_attempts(
+        input: std::sync::Arc<dyn TileOperator>,
+        source: Arc<RwLock<ReadingSource>>,
+        level: CurryLevel,
+        finished: std::sync::Arc<dyn TileOperator>,
+    ) -> Self {
+        Self {
+            finished: Some(finished),
+            ..Self::at(input, source, level)
         }
     }
 }
@@ -347,6 +448,9 @@ impl TileOperator for Readings {
         if let Some(input) = &self.input {
             visit(value("input", &**input));
         }
+        if let Some(finished) = &self.finished {
+            visit(value("finished", &**finished));
+        }
     }
 
     fn subscribe(
@@ -355,11 +459,20 @@ impl TileOperator for Readings {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        let reader = self
-            .source
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .join();
+        let reader = {
+            let mut source = self.source.write().unwrap_or_else(PoisonError::into_inner);
+            match self.finished {
+                Some(_) => source.join_attempts(),
+                None => source.join(),
+            }
+        };
+        // The finished items change no value this operator emits: they say only which positions
+        // the source may forget, and each pull reads them. So their notifications wake nothing.
+        let finished = self.finished.as_ref().map(|finished| {
+            finished
+                .clone()
+                .subscribe(finished.tiling().universal_guard(), Box::new(|| {}), cx)
+        });
         let mut base = ProducerBase::new(
             ReadingsProducer::alloc_id(),
             self.tiling(),
@@ -384,6 +497,7 @@ impl TileOperator for Readings {
             source: Arc::clone(&self.source),
             reader,
             level: self.level,
+            finished,
         })
     }
 }
@@ -395,6 +509,8 @@ struct ReadingsProducer {
     /// This producer's index among the source's readers.
     reader: usize,
     level: CurryLevel,
+    /// In a transaction writer's body, the driver's finished items.
+    finished: Option<Box<dyn TileProducer>>,
 }
 
 impl Drop for ReadingsProducer {
@@ -412,6 +528,9 @@ impl TileProducer for ReadingsProducer {
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         if let Some(input) = &self.input {
             visit("input", &**input);
+        }
+        if let Some(finished) = &self.finished {
+            visit("finished", &**finished);
         }
     }
 
@@ -458,11 +577,27 @@ impl TileProducer for ReadingsProducer {
                 if deleted.contains(row) {
                     return 0;
                 }
+                let operand = operands.index_at(row);
                 let mut position = Vec::new();
-                components(&operands.index_at(row), &mut position);
-                source.at(self.reader, position, path)
+                components(&operand, &mut position);
+                match self.finished {
+                    Some(_) => {
+                        let item = outermost_position(operand, self.level);
+                        source.at_attempt(self.reader, position, item)
+                    }
+                    None => source.at(self.reader, position, path),
+                }
             })
             .collect();
+        if let Some(finished) = &self.finished {
+            let Tile::DataFunction {
+                domain_predicate, ..
+            } = finished.get(finished.tiling().universal_guard())
+            else {
+                unreachable!("a driver's finished items are a collection over its source");
+            };
+            source.finish(self.reader, domain_predicate);
+        }
         let slot = output.values_at_mut(self.level);
         assert_eq!(
             slot.rows(),
@@ -522,6 +657,27 @@ mod tests {
             (crate::interpreter::tuple_field(0), Value::UInt(outer)),
             (crate::interpreter::tuple_field(1), Value::UInt(inner)),
         ]))
+    }
+
+    /// A reader of attempts keeps a position while its item's attempt may be retried, its rows
+    /// released or not, and drops it once the driver finishes the item.
+    #[test]
+    fn a_reader_of_attempts_keeps_a_position_until_its_item_is_finished() {
+        let mut source = ReadingSource::new(ReadingKind::Random);
+        let reader = source.join_attempts();
+        let item = Value::index(2);
+        let first = source.at_attempt(reader, vec![item.clone()], item.clone());
+        source.release(reader, exactly(&[Value::UInt(0)]));
+        assert_eq!(
+            source.at_attempt(reader, vec![item.clone()], item.clone()),
+            first,
+            "a retried attempt reads what the first read"
+        );
+        source.finish(reader, Predicate::point(Value::index(1)));
+        assert_eq!(source.values.len(), 1, "item 2 is not finished");
+        source.finish(reader, Predicate::at_or_below(Value::index(2)));
+        assert!(source.values.is_empty());
+        assert!(source.items.is_empty());
     }
 
     /// A position is dropped once every reader has released it, and kept while one has not.

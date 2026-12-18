@@ -1428,7 +1428,7 @@ impl CommitProducer {
         let end = bounds
             .as_ref()
             .map_or(n, |r| r.end().saturating_add(1).min(n));
-        for writer in (first..end).filter(|k| keys.contains(&Value::UInt(*k))) {
+        for writer in (first..end).filter(|k| keys.contains(&Value::index(*k))) {
             let writer = usize::try_from(writer).expect("a writer index fits usize");
             if let Some((_, output)) = state.finished.iter().find(|(k, _)| *k == writer) {
                 let keys = output
@@ -2268,7 +2268,7 @@ pub fn store_row(store: &Tile, row: usize, rows: usize) -> Tile {
 
 /// The commit clock as a store domain: the `Txn` sequencing order, a `UInt` counter.
 pub fn commit_clock_domain() -> Extent {
-    Extent::Base(BaseType::UInt)
+    Extent::UInt
 }
 
 /// The changelog of store key `key`: the commit ticks that wrote it, ascending, against
@@ -2300,17 +2300,14 @@ pub fn proposal_stream_tiling(
     item_positions: &Extent,
 ) -> Tiling {
     let fields = HashMap::from([
-        (
-            SmolStr::from(F_SNAP),
-            Tiling::cells(Extent::Base(BaseType::UInt)),
-        ),
+        (SmolStr::from(F_SNAP), Tiling::cells(Extent::UInt)),
         (
             F_WRITES.runtime_key(),
             Tiling::cells(map_extent(key_extent, value_extent)),
         ),
         (SmolStr::from(F_POS), Tiling::cells(item_positions.clone())),
     ]);
-    Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::Record(fields))
+    Tiling::data_function(Extent::UInt, Tiling::Record(fields))
 }
 
 /// The keys of one declared cell, each with its initializer or its subscription.
@@ -2528,7 +2525,7 @@ impl TileOperator for CommitOperator {
                 let (entry, placement) = crate::interpreter::dispatcher::Entry::unplaced(
                     proposal_input_tiling(self.writer_inputs.len()),
                 );
-                let key = Projection::admitting(Predicate::point(Value::UInt(uint_of_row(k))));
+                let key = Projection::admitting(Predicate::point(Value::index(uint_of_row(k))));
                 let consumer = crate::interpreter::notifications::restating(
                     Box::new(move |_| key.clone()),
                     Box::new(entry),
@@ -3682,6 +3679,7 @@ impl InductionStoreProducer {
             else {
                 unreachable!("the enclosing row selects an induction store")
             };
+            let levels = path_levels(self.tiling());
             let prefix = Predicate::qualified(
                 Predicate::exactly(&row),
                 Predicate::at_or_below_in(inner.value().clone(), domain),
@@ -3691,6 +3689,17 @@ impl InductionStoreProducer {
                 .last_mut()
                 .expect("a store has positions");
             *positions = positions.union(&prefix);
+            // The release names every row before this one whole at each level above, rows
+            // before the first key included, because the drive is sequential and has run them
+            // all ([`Self::decided_path`]). The body can then omit them, so they are complete
+            // here for the same reason.
+            for (level, key) in row.iter().enumerate() {
+                let earlier = Predicate::qualified(
+                    Predicate::exactly(&row[..level]),
+                    Predicate::below_in(key.clone(), &levels[level]),
+                );
+                state.complete_rows[level] = state.complete_rows[level].union(&earlier);
+            }
         }
         // Reclaim the decisions just consumed. This release travels back through
         // the body to the driver, which compacts its emitted window and releases
@@ -4972,10 +4981,34 @@ impl DriverWindow {
     /// under each enclosing position before the path's, at every level, then the positions under
     /// the path's own row up to its own.
     fn path_prefix(&self, rows: &[Value], position: &Value, inclusive: bool) -> Predicate {
-        let own = match inclusive {
-            true => Predicate::at_or_below_in(position.clone(), &self.domain),
-            false => Predicate::below_in(position.clone(), &self.domain),
-        };
+        self.prefix_of_paths(rows, position, inclusive, |_, bound| bound)
+    }
+
+    /// The paths of [`path_prefix`](Self::path_prefix) that the domains hold: a range's
+    /// domain holds only its positions ([`Predicate::of_extent`]), so no other path of it can
+    /// arrive.
+    fn held_path_prefix(&self, rows: &[Value], position: &Value, inclusive: bool) -> Predicate {
+        self.prefix_of_paths(rows, position, inclusive, |domain, bound| {
+            bound.intersect(&Predicate::of_extent(domain))
+        })
+    }
+
+    /// [`path_prefix`](Self::path_prefix), with `bound` taking each level's region of the keys
+    /// before the path's and the domain they are of.
+    fn prefix_of_paths(
+        &self,
+        rows: &[Value],
+        position: &Value,
+        inclusive: bool,
+        bound: impl Fn(&Extent, Predicate) -> Predicate,
+    ) -> Predicate {
+        let own = bound(
+            &self.domain,
+            match inclusive {
+                true => Predicate::at_or_below_in(position.clone(), &self.domain),
+                false => Predicate::below_in(position.clone(), &self.domain),
+            },
+        );
         (0..rows.len())
             .map(|level| {
                 let row_domain = &self
@@ -4985,7 +5018,10 @@ impl DriverWindow {
                     .rows[level];
                 let earlier = Predicate::qualified(
                     Predicate::exactly(&rows[..level]),
-                    Predicate::below_in(rows[level].clone(), row_domain),
+                    bound(
+                        row_domain,
+                        Predicate::below_in(rows[level].clone(), row_domain),
+                    ),
                 );
                 earlier.descend(rows.len() - level)
             })
@@ -5056,7 +5092,7 @@ impl DriverWindow {
                                 .clone()
                         })
                         .collect(),
-                    &Extent::Base(BaseType::UInt),
+                    &Extent::UInt,
                 ),
             );
 
@@ -6084,7 +6120,7 @@ impl InductionDriverProducer {
                 let (rows, at) = pos
                     .split_position()
                     .unwrap_or_else(|| unreachable!("a delivered path names a position"));
-                !settled.subsumes(&state.window.path_prefix(rows, at, false))
+                !settled.subsumes(&state.window.held_path_prefix(rows, at, false))
             };
             let snapshot: Option<Vec<Value>> = self
                 .read_keys
@@ -6205,7 +6241,7 @@ impl InductionDriverProducer {
                 let (rows, at) = p
                     .split_position()
                     .unwrap_or_else(|| unreachable!("a source path names a position"));
-                settled.subsumes(&state.window.path_prefix(rows, at, true))
+                settled.subsumes(&state.window.held_path_prefix(rows, at, true))
             })
             .cloned();
         self.reclaim_consumed(state, frontier.as_ref(), read_through, done);
@@ -6309,7 +6345,7 @@ impl TransactDriver {
         let item_positions = item_positions.clone();
         Self {
             base: OperatorBase::new(body_input_tiling(
-                &Extent::Base(BaseType::UInt),
+                &Extent::UInt,
                 None,
                 &read_extents,
                 item.clone(),
@@ -6386,7 +6422,7 @@ impl TileOperator for TransactDriver {
                 // A transaction driver's body-input domain is its own attempt counter, not
                 // its source's positions: a retried item takes a fresh attempt position.
                 window: DriverWindow::new(
-                    Extent::Base(BaseType::UInt),
+                    Extent::UInt,
                     None,
                     self.read_extents.clone(),
                     self.item.clone(),
@@ -6844,7 +6880,7 @@ fn body_input_tiling(
     if let Some(extent) = item_positions {
         fields.insert(
             SmolStr::new_static(F_ATTEMPT_SNAPSHOT),
-            Tiling::cells(Extent::Base(BaseType::UInt)),
+            Tiling::cells(Extent::UInt),
         );
 
         fields.insert(
@@ -7481,7 +7517,7 @@ impl TransactWriterProducer {
                         .iter()
                         .map(|p| p.snapshot.value().clone())
                         .collect(),
-                    &Extent::Base(BaseType::UInt),
+                    &Extent::UInt,
                 ),
             ),
             (
@@ -8038,10 +8074,10 @@ mod tests {
         crate::interpreter::tile_operators::test_helpers::drive_of(&**cell.read())
     }
 
-    /// Step the driver and store through `positions`: open the store with
+    /// Step the driver and store through `positions` of `domain`: open the store with
     /// a consume at no position, then at each position consume the drive, which emits it into the
     /// body once the store has decided the position before, and then the store.
-    fn step_induction(fan: &Arc<FanOut>, positions: std::ops::Range<u64>) {
+    fn step_induction(fan: &Arc<FanOut>, domain: &Extent, positions: std::ops::Range<u64>) {
         let none = fan
             .store()
             .expect("the store is subscribed")
@@ -8053,9 +8089,9 @@ mod tests {
         consume_input(fan, 0, none);
         let drive = drive_of(fan);
         for position in positions {
-            let guard = TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(
-                position,
-            ))));
+            let guard = TileGuard::Function(FunctionGuard::Domain(Predicate::point(
+                domain.position(position),
+            )));
             drive.consume_in_pipeline(InputId::ONLY, guard.clone());
             consume_input(fan, 0, guard);
         }
@@ -8352,6 +8388,11 @@ mod tests {
     /// clock — an iteration position or a commit tick.
     fn pos(n: u64) -> Position {
         Position::new(Value::UInt(n))
+    }
+
+    /// The position of a loop over a list: its index.
+    fn index_pos(n: u64) -> Position {
+        Position::new(Value::index(n))
     }
 
     /// A store key: the variable's name tagged over the data key it holds
@@ -8737,7 +8778,7 @@ mod tests {
 
     #[test]
     fn nested_store_completion_preserves_each_rows_frontier() {
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let tiling = nested_store_tiling(uint.clone(), uint, store_values(&["acc"]));
         let mut engines = Engines::unopened(&tiling);
         for (row, at) in [(0, 10), (1, 3)] {
@@ -8787,7 +8828,7 @@ mod tests {
     /// strictly below that row's frontier, and nothing of a row the store states complete.
     #[test]
     fn current_values_release_names_each_running_row_below_its_frontier_at_any_depth() {
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let tiling = Tiling::data_function(
             uint(),
             nested_store_tiling(uint(), uint(), store_values(&["acc"])),
@@ -9012,11 +9053,22 @@ mod tests {
     }
 
     impl ItemSource {
+        /// The items at a source's positions from 0.
         fn new(items: &[i64]) -> Self {
-            let tiling =
-                Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(value_extent()));
+            Self::over(Extent::UInt, items)
+        }
+
+        /// The items of a list.
+        fn list(items: &[i64]) -> Self {
+            Self::over(Extent::uint_range(items.len() as u64), items)
+        }
+
+        fn over(domain: Extent, items: &[i64]) -> Self {
+            let keys = (0..items.len() as u64)
+                .map(|at| domain.position(at))
+                .collect();
             let tile = Tile::data_function(
-                Tile::uints_from_rows(0..items.len()),
+                Tile::from_values(keys, &domain),
                 Box::new(Tile::from_values(
                     items.iter().map(|n| int(*n)).collect(),
                     &value_extent(),
@@ -9024,6 +9076,7 @@ mod tests {
                 Predicate::True,
                 BitSet::new(),
             );
+            let tiling = Tiling::data_function(domain, Tiling::cells(value_extent()));
             Self { tiling, tile }
         }
     }
@@ -9059,8 +9112,7 @@ mod tests {
 
     impl FilteredLiveSource {
         fn new(items: &[i64]) -> Self {
-            let tiling =
-                Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(value_extent()));
+            let tiling = Tiling::data_function(Extent::UInt, Tiling::cells(value_extent()));
             let tile = Tile::data_function(
                 Tile::uints_from_rows(0..items.len()),
                 Box::new(Tile::from_values(
@@ -9135,7 +9187,7 @@ mod tests {
             vec![(acc.clone(), Arc::new(Constant::new(int(0), value_extent())))],
             vec![acc.clone()],
             Vec::new(),
-            full_store_tiling(Extent::Base(BaseType::UInt), store_values(&["acc"])),
+            full_store_tiling(Extent::UInt, store_values(&["acc"])),
             None,
         );
         let set_body = store.body_input_setter();
@@ -9150,7 +9202,7 @@ mod tests {
             vec![acc.clone()],
             vec![value_extent()],
             value_extent(),
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             None,
         );
         set_body(Arc::new(AddIfBody::new(Arc::new(driver), i64::MIN, "acc")));
@@ -9158,7 +9210,7 @@ mod tests {
         let guard = op.tiling().universal_guard();
         let mut cx = SubscribeContext::new();
         let _producer = op.clone().subscribe(guard, Box::new(|| {}), &mut cx);
-        step_induction(&fan, 0..2);
+        step_induction(&fan, &Extent::UInt, 0..2);
         let both = |g: &TileGuard| (0..2).all(|p| g.covers_path(&[Value::UInt(p)]));
         assert!(
             released
@@ -9282,7 +9334,7 @@ mod tests {
         let released = body.released();
         let (seed, _) = NotifyingOp::new(
             Tile::data_function(
-                Tile::from_uints(vec![0, 1]),
+                Tile::from_indices(vec![0, 1]),
                 Box::new(Tile::from_ints(vec![0, 0])),
                 Predicate::True,
                 BitSet::new(),
@@ -9306,10 +9358,10 @@ mod tests {
         );
         let row = |positions: Vec<u64>, values: Vec<Value>, stated: Predicate| {
             Tile::data_function(
-                Tile::from_uints(vec![0]),
+                Tile::from_indices(vec![0]),
                 Box::new(Tile::grouped(
                     vec![0],
-                    Tile::from_uints(positions),
+                    Tile::from_indices(positions),
                     Box::new(Tile::from_values(values, &decisions)),
                     stated,
                     BitSet::new(),
@@ -9318,7 +9370,7 @@ mod tests {
                 BitSet::new(),
             )
         };
-        let row_0 = Predicate::point(Value::UInt(0));
+        let row_0 = Predicate::point(Value::index(0));
         let pull = |tile: Tile| {
             *current.write().unwrap() = tile;
             let arrived = fan
@@ -9338,20 +9390,22 @@ mod tests {
                 decision_value("acc", Some(int(1))),
                 decision_value("acc", Some(int(2))),
             ],
-            Predicate::qualified(row_0.clone(), Predicate::at_or_below(Value::UInt(1))),
+            Predicate::qualified(row_0.clone(), Predicate::at_or_below(Value::index(1))),
         ));
-        assert!(
-            first.completion_at(CurryLevel::new(0)).is_false(),
+        // The rows before row 0 hold nothing, so the store states them complete.
+        assert_eq!(
+            first.completion_at(CurryLevel::new(0)),
+            Predicate::below(Value::index(0)),
             "row 0 has stated positions 0 and 1 of 0..3: {first:?}"
         );
         let second = pull(row(
             Vec::new(),
             Vec::new(),
-            Predicate::qualified(row_0.clone(), Predicate::point(Value::UInt(2))),
+            Predicate::qualified(row_0.clone(), Predicate::point(Value::index(2))),
         ));
         assert_eq!(
             second.completion_at(CurryLevel::new(0)),
-            row_0,
+            Predicate::at_or_below(Value::index(0)),
             "row 0 is complete and row 1 is open: {second:?}"
         );
         assert!(
@@ -9359,7 +9413,7 @@ mod tests {
                 .read()
                 .unwrap()
                 .iter()
-                .any(|guard| guard.covers_path(&[Value::UInt(0)])),
+                .any(|guard| guard.covers_path(&[Value::index(0)])),
             "row 0 is released whole: {:?}",
             released.read().unwrap()
         );
@@ -9387,11 +9441,12 @@ mod tests {
 
     impl AddIfBody {
         fn new(input: Arc<dyn TileOperator>, threshold: i64, key: &str) -> Self {
-            // The decision record, one column of records.
-            let tiling = Tiling::data_function(
-                Extent::Base(BaseType::UInt),
-                Tiling::cells(decision_extent(key)),
-            );
+            // The decision record, one column of records, keyed as the drive it reads is.
+            let domain = input
+                .tiling()
+                .domain_extent()
+                .expect("a body reads a drive's collection");
+            let tiling = Tiling::data_function(domain, Tiling::cells(decision_extent(key)));
             Self {
                 input,
                 tiling,
@@ -9546,7 +9601,7 @@ mod tests {
         assert_eq!(store_current(&tile, &acc).map(|(_, v)| v), Some(int(7)));
         assert_eq!(
             tile.store_change_positions(),
-            vec![pos(2), pos(3)],
+            vec![index_pos(2), index_pos(3)],
             "the two firing positions (items 3, 4); the rest carry, and the init is the \
              store's seed rather than a change"
         );
@@ -9565,7 +9620,7 @@ mod tests {
         );
         assert_eq!(
             tile.store_change_positions(),
-            vec![pos(0), pos(1), pos(2)],
+            vec![index_pos(0), index_pos(1), index_pos(2)],
             "every committing position (a dense changelog), with the init held as the \
              store's seed rather than a change"
         );
@@ -9596,7 +9651,7 @@ mod tests {
         let before = store.read().state_info().values;
         // A reader consumed loop positions ≤ 1.
         producer.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::at_or_below(Value::UInt(1)),
+            Predicate::at_or_below(Value::index(1)),
         )));
 
         let bounded = producer.read_in_pipeline(producer.tiling().universal_guard());
@@ -9736,7 +9791,7 @@ mod tests {
             };
             (0..domain.len())
                 .map(|i| match (domain.index_at(i), col.index_at(i)) {
-                    (Value::UInt(p), Value::Int(v)) => (p, v.to_i64().unwrap()),
+                    (p @ Value::Int(_), Value::Int(v)) => (p.as_position(), v.to_i64().unwrap()),
                     other => panic!("unexpected dense read entry {other:?}"),
                 })
                 .collect()
@@ -9750,7 +9805,7 @@ mod tests {
         // Release the leading position, then re-read. The carry source (tick 1)
         // must survive so positions 1, 2 still fold to 5 — not the seed 0.
         producer.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::at_or_below(Value::UInt(0)),
+            Predicate::at_or_below(Value::index(0)),
         )));
         let after = read_values(&mut producer);
         for (p, v) in [(1u64, 5i64), (2, 5), (3, 14)] {
@@ -9808,7 +9863,7 @@ mod tests {
         let points = |at: &[u64]| {
             TileGuard::Function(FunctionGuard::Domain(Predicate::union_all(
                 at.iter()
-                    .map(|&p| Predicate::point(Value::UInt(p)))
+                    .map(|&p| Predicate::point(Value::index(p)))
                     .collect(),
             )))
         };
@@ -9820,7 +9875,7 @@ mod tests {
             };
             (0..domain.len())
                 .map(|i| match domain.index_at(i) {
-                    Value::UInt(p) => p,
+                    p @ Value::Int(_) => p.as_position(),
                     other => panic!("a position, got {other:?}"),
                 })
                 .collect()
@@ -9922,7 +9977,7 @@ mod tests {
         assert_eq!(dense_values(&tile), vec![5, 5, 5, 14]);
 
         producer.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::at_or_below(Value::UInt(0)),
+            Predicate::at_or_below(Value::index(0)),
         )));
         let tile = producer.read_in_pipeline(producer.tiling().universal_guard());
         assert_eq!(
@@ -9932,7 +9987,7 @@ mod tests {
         );
 
         producer.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::at_or_below(Value::UInt(2)),
+            Predicate::at_or_below(Value::index(2)),
         )));
         let tile = producer.read_in_pipeline(producer.tiling().universal_guard());
         assert_eq!(dense_values(&tile), vec![14]);
@@ -10532,7 +10587,7 @@ mod tests {
             );
             let key = Value::Union {
                 tag: FieldKey::Name(site.into()),
-                inner: Box::new(Value::UInt(item.unsigned_abs() - 1)),
+                inner: Box::new(Value::index(item.unsigned_abs() - 1)),
             };
             expected_replies.insert(key, value);
         }
@@ -10931,7 +10986,7 @@ mod tests {
         let cell = store.fan.store().unwrap();
         let producer = cell.write();
         let producer = producer.as_transaction_store().unwrap();
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let keys = Extent::Union(TagMap::from_arms(vec![(
             FieldKey::Name(Label::new("n")),
             Extent::Base(BaseType::Unit),
@@ -11108,7 +11163,7 @@ mod tests {
             BitSet::new(),
         );
         let extent = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             Tiling::Record(HashMap::from([(
                 Label::new("x").runtime_key(),
                 Tiling::cells(value_extent()),
@@ -11487,7 +11542,7 @@ mod tests {
             Vec::new(),
             Extent::Base(BaseType::Unit),
             value_extent(),
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
         ));
         let mut writer = writer.clone().subscribe(
             writer.tiling().universal_guard(),
@@ -11564,7 +11619,7 @@ mod tests {
             Vec::new(),
             Extent::Base(BaseType::Unit),
             value_extent(),
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
         ));
         let mut writer = writer.clone().subscribe(
             writer.tiling().universal_guard(),
@@ -12282,10 +12337,8 @@ mod tests {
     /// A collection-valued final read keeps projected completeness bounded and released keys absent.
     #[test]
     fn a_final_collection_read_projects_and_releases_its_keys() {
-        let value_tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::cells(Extent::Base(BaseType::Int)),
-        );
+        let value_tiling =
+            Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
         let value = Tile::data_function(
             Tile::from_uints(vec![0, 1, 2]),
             Box::new(Tile::from_ints(vec![10, 20, 30])),
@@ -12411,7 +12464,7 @@ mod tests {
     /// publications.
     #[test]
     fn a_per_row_current_slot_inherits_the_release_its_publications_widened() {
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let tiling = nested_store_tiling(uint(), uint(), store_values(&["acc"]));
         let mut engines = Engines::unopened(&tiling);
         let step = |engines: &mut Engines, p: u64| {
@@ -12494,7 +12547,7 @@ mod tests {
     /// every position, so its peak grows with 𝑛.
     #[test]
     fn a_per_row_current_slot_bounds_a_running_store_at_every_publication() {
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let tiling = nested_store_tiling(uint(), uint(), store_values(&["acc"]));
         let rows = [Value::UInt(0), Value::UInt(1)];
         // The values the store holds after each publication.
@@ -13267,7 +13320,7 @@ mod tests {
     #[test]
     fn a_nested_drive_stays_in_a_row_until_it_is_complete() {
         let acc = acct("acc");
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let pair_extent = Extent::Record(HashMap::from([
             (tuple_field(0), uint.clone()),
             (tuple_field(1), uint.clone()),
@@ -13387,7 +13440,7 @@ mod tests {
     #[test]
     fn a_nested_drive_leaves_a_row_stated_through_its_last_position() {
         let acc = acct("acc");
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let positions = Extent::uint_range(2);
         let pair_extent = Extent::Record(HashMap::from([
             (tuple_field(0), uint.clone()),
@@ -13396,7 +13449,7 @@ mod tests {
         let pair = |r: u64, p: u64| {
             Value::Record(HashMap::from([
                 (tuple_field(0), Value::UInt(r)),
-                (tuple_field(1), Value::UInt(p)),
+                (tuple_field(1), Value::index(p)),
             ]))
         };
         let row_0 = Predicate::point(Value::UInt(0));
@@ -13405,9 +13458,9 @@ mod tests {
             Tile::from_uints(vec![0, 1]),
             Box::new(Tile::grouped(
                 vec![0, 2],
-                Tile::from_uints(vec![0, 1, 0]),
+                Tile::from_indices(vec![0, 1, 0]),
                 Box::new(Tile::from_ints(vec![1, 2, 10])),
-                Predicate::qualified(row_0.clone(), Predicate::at_or_below(Value::UInt(1))),
+                Predicate::qualified(row_0.clone(), Predicate::at_or_below(Value::index(1))),
                 BitSet::new(),
             )),
             Predicate::False,
@@ -13476,21 +13529,24 @@ mod tests {
         for position in 0..2 {
             let paths = emitted(&consume_nested_drive_and_read(&mut producer));
             assert!(
-                paths.contains(&vec![Value::UInt(0), Value::UInt(position)]),
+                paths.contains(&vec![Value::UInt(0), Value::index(position)]),
                 "the drive emits position {position} of row 0: {paths:?}"
             );
             engines
                 .store_at(&[Value::UInt(0)], &mut || {
                     CommitEngine::seeded_at(None, HashMap::from([(acc.clone(), int(0))]))
                 })
-                .step(pos(position), Some(HashMap::from([(acc.clone(), int(1))])));
+                .step(
+                    Position::new(Value::index(position)),
+                    Some(HashMap::from([(acc.clone(), int(1))])),
+                );
             *store
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = render(&engines);
         }
         let paths = emitted(&consume_nested_drive_and_read(&mut producer));
         assert!(
-            paths.contains(&vec![Value::UInt(1), Value::UInt(0)]),
+            paths.contains(&vec![Value::UInt(1), Value::index(0)]),
             "the drive enters row 1 once row 0 is stated through its last position: {paths:?}"
         );
     }
@@ -13501,7 +13557,7 @@ mod tests {
     #[test]
     fn a_nested_drive_waits_for_a_reseed_still_arriving() {
         let acc = acct("acc");
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let pair_extent = Extent::Record(HashMap::from([
             (tuple_field(0), uint.clone()),
             (tuple_field(1), uint.clone()),
@@ -13693,7 +13749,7 @@ mod tests {
         let fan = Arc::new(FanOut::new_cyclic(Arc::new(store)));
         let driver = InductionDriver::new(
             fan.slot(),
-            Arc::new(ItemSource::new(&items)),
+            Arc::new(ItemSource::list(&items)),
             None,
             vec![Arc::new(Constant::new(int(0), value_extent()))],
             vec![acc.clone()],
@@ -13707,7 +13763,11 @@ mod tests {
         let guard = op.tiling().universal_guard();
         let mut cx = SubscribeContext::new();
         let producer = op.clone().subscribe(guard, Box::new(|| {}), &mut cx);
-        step_induction(&fan, 0..items.len() as u64);
+        step_induction(
+            &fan,
+            &Extent::uint_range(uint_of_row(items.len())),
+            0..items.len() as u64,
+        );
         let gets_at_open = *gets
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -13743,8 +13803,8 @@ mod tests {
         use crate::interpreter::tile_operators::test_helpers::NotifyingOp;
         use crate::interpreter::tiling::KeysFollow;
         let tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(value_extent())),
+            Extent::UInt,
+            Tiling::data_function(Extent::UInt, Tiling::cells(value_extent())),
         );
         let seed = |inner: Predicate, follow: KeysFollow| {
             Tile::data_function(
@@ -13875,11 +13935,11 @@ mod tests {
         };
         assert_eq!(
             store_decided_positions(decided, 0),
-            vec![pos(0), pos(1), pos(2), pos(3)]
+            vec![index_pos(0), index_pos(1), index_pos(2), index_pos(3)]
         );
         // The drive has released through the frontier; this reader releases 0 and 2.
         producer.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::from_column_value(&Tile::from_uints(vec![0, 2])),
+            Predicate::from_column_value(&Tile::from_indices(vec![0, 2])),
         )));
 
         let tile = producer.read_in_pipeline(producer.tiling().universal_guard());
@@ -13888,7 +13948,7 @@ mod tests {
         };
         let now = store_decided_positions(decided, 0);
         assert!(
-            now.contains(&pos(1)),
+            now.contains(&index_pos(1)),
             "position 1 was never released by this reader but left the domain: {now:?}"
         );
     }

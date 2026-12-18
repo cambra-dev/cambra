@@ -1248,10 +1248,13 @@ impl Predicate {
         (left == right).then_some(left)
     }
 
-    /// The exact bounds of a single closed UInt interval, including a single key.
+    /// The exact bounds of a single closed interval of `UInt`s or of list indices, including a
+    /// single key. A list index is an `Int` from 0 up, so an interval of `Int`s reaching below 0
+    /// has none.
     pub(crate) fn as_uint_range(&self) -> Option<std::ops::RangeInclusive<u64>> {
         match self.closed_interval_bounds()? {
             (Value::UInt(first), Value::UInt(last)) => Some(*first..=*last),
+            (Value::Int(first), Value::Int(last)) => Some(first.to_u64()?..=last.to_u64()?),
             _ => None,
         }
     }
@@ -1399,7 +1402,7 @@ impl Predicate {
     }
 
     /// Whether this predicate states every key of a domain whose extent is `extent`. `True`
-    /// covers every extent. A predicate covers a `UIntRange` where it subsumes each run
+    /// covers every extent. A predicate covers a `UIntRange` where it subsumes its positions
     /// ([`covers_positions`](Self::covers_positions)), and `Unit` where an unqualified arm holds
     /// `unit`. It covers any other extent, or no extent, only as `True`.
     pub(crate) fn covers_extent(&self, extent: Option<&Extent>) -> bool {
@@ -1413,28 +1416,34 @@ impl Predicate {
         }
     }
 
-    /// Whether this predicate admits every position of `positions`, a set of `UInt` positions
-    /// whose every run is bounded: the region states every key of a domain whose extent is
-    /// `positions` (`Extent::UIntRange`), though it is not `True`.
+    /// The region holding exactly the list indices `positions`, the keys of a domain whose
+    /// extent is `positions` (`Extent::UIntRange`).
+    pub fn of_positions(positions: &IntervalSet<u64>) -> Predicate {
+        Predicate::intervals(IntervalSet::from_iter(positions.intervals().iter().map(
+            |run| {
+                let first = Value::index(run.lval().copied().unwrap_or(0));
+                match run.rval() {
+                    Some(last) => Interval::closed(first, Value::index(*last)),
+                    None => Interval::closed_unbound(first),
+                }
+            },
+        )))
+    }
+
+    /// The region of the keys the scalar domain `extent` holds: a range's positions
+    /// ([`of_positions`](Self::of_positions)), and every key of any other domain.
+    pub(crate) fn of_extent(extent: &Extent) -> Predicate {
+        match extent {
+            Extent::UIntRange(positions) => Predicate::of_positions(positions),
+            _ => Predicate::True,
+        }
+    }
+
+    /// Whether this predicate admits every position of `positions`, a set of list indices: the
+    /// region states every key of a domain whose extent is `positions` (`Extent::UIntRange`),
+    /// though it need not be `True`, since such a domain holds no `Int` below 0.
     pub fn covers_positions(&self, positions: &IntervalSet<u64>) -> bool {
-        positions.intervals().iter().all(|run| {
-            let (Some(first), Some(last)) = (run.left(), run.right()) else {
-                return false;
-            };
-            let first = *first.value() + u64::from(!first.is_closed());
-            let Some(last) = last.value().checked_sub(u64::from(!last.is_closed())) else {
-                return true;
-            };
-            if first > last {
-                return true;
-            }
-            let through = Predicate::at_or_below(Value::UInt(last));
-            let run = match first.checked_sub(1) {
-                Some(before) => through.minus(&Predicate::at_or_below(Value::UInt(before))),
-                None => through,
-            };
-            self.subsumes(&run)
-        })
+        self.subsumes(&Predicate::of_positions(positions))
     }
 
     /// Everything ordered at or below `v`: the watermark a prefix release names.
@@ -1767,9 +1776,8 @@ fn value_is_of_extent(v: &Value, extent: &Extent) -> bool {
         (Value::Function(bindings), Extent::Function { domain, codomain }) => bindings
             .iter()
             .all(|b| value_shape(&b.input, domain) && value_shape(&b.output, codomain)),
-        (Value::Int(_), Extent::Base(BaseType::Int))
-        | (Value::UInt(_), Extent::Base(BaseType::UInt))
-        | (Value::UInt(_), Extent::UIntRange(_))
+        (Value::Int(_), Extent::Base(BaseType::Int) | Extent::UIntRange(_))
+        | (Value::UInt(_), Extent::UInt)
         | (Value::Bool(_), Extent::Base(BaseType::Bool))
         | (Value::String(_), Extent::Base(BaseType::String)) => true,
         _ => false,
@@ -1992,7 +2000,8 @@ pub fn sort_function_by_domain(tile: Tile) -> Tile {
 
     fn record_cv_to_extent(fields: &HashMap<SmolStr, Tile>) -> Extent {
         Extent::Record(transform_hashmap_values(fields, |cv| match cv {
-            Tile::Scalar(ColumnValue::UInts(_)) => Extent::Base(BaseType::UInt),
+            Tile::Scalar(ColumnValue::UInts(_)) => Extent::UInt,
+            Tile::Scalar(ColumnValue::Ints(_)) => Extent::Base(BaseType::Int),
             Tile::Record { fields: inner, .. } => record_cv_to_extent(inner),
             _ => todo!(),
         }))
@@ -2129,7 +2138,7 @@ mod tests {
     /// closes a row. Over the empty extent `0..0`, a statement of nothing closes no row.
     #[test]
     fn a_row_stated_through_its_extent_is_whole() {
-        let uint = |n: u64| Value::UInt(n);
+        let uint = |n: u64| Value::index(n);
         let extent = range(3);
         let whole_row =
             Predicate::qualified(Predicate::point(uint(0)), Predicate::at_or_below(uint(2)));
@@ -2172,28 +2181,30 @@ mod tests {
         );
     }
 
-    /// A statement covers a finite extent where it holds each of its keys, and covers any other
-    /// extent only as `True`.
+    /// A statement covers a list's extent where it holds each of its indices, bounded or not, and
+    /// covers any other extent only as `True`.
     #[test]
     fn a_statement_covers_an_extent_where_it_holds_every_key() {
-        let uint = |n: u64| Value::UInt(n);
-        let through_two = Predicate::at_or_below(uint(2));
+        let through_two = Predicate::at_or_below(Value::index(2));
         assert!(through_two.covers_extent(Some(&range(3))));
         assert!(!through_two.covers_extent(Some(&range(4))));
         assert!(!through_two.covers_extent(None));
-        assert!(!through_two.covers_extent(Some(&Extent::Base(BaseType::UInt))));
+        assert!(!Predicate::at_or_below(Value::UInt(2)).covers_extent(Some(&Extent::UInt)));
         assert!(Predicate::point(Value::Unit).covers_extent(Some(&Extent::Base(BaseType::Unit))));
         assert!(Predicate::True.covers_extent(None));
         let unbounded = Extent::UIntRange(Interval::unbounded().into());
         assert!(Predicate::True.covers_extent(Some(&unbounded)));
         assert!(!through_two.covers_extent(Some(&unbounded)));
+        let from_zero = Predicate::True.minus(&Predicate::below(Value::index(0)));
+        assert!(from_zero.covers_extent(Some(&Extent::all_indices())));
+        assert!(!from_zero.covers_extent(Some(&Extent::Base(BaseType::Int))));
     }
 
     /// A region is a prefix exactly where it equals every position through its last: `{0, 2}`
     /// is not one, and neither is a point above an empty start.
     #[test]
     fn a_region_is_a_prefix_only_where_it_holds_every_position_through_its_last() {
-        let extent = Extent::Base(crate::interpreter::BaseType::UInt);
+        let extent = Extent::UInt;
         let uint = |n: u64| Value::UInt(n);
         let through = |pred: Predicate| match pred.as_prefix_in(Some(&extent)) {
             Some(Prefix::Through(last)) => Some(last.into_value()),
@@ -2470,10 +2481,7 @@ mod tests {
     /// none after, which is what a loop over a concatenation releases as it runs.
     #[test]
     fn a_union_key_prefix_takes_the_tags_before_it_whole() {
-        let domain = Extent::Union(TagMap::from_positional(vec![
-            Extent::Base(BaseType::UInt);
-            3
-        ]));
+        let domain = Extent::Union(TagMap::from_positional(vec![Extent::UInt; 3]));
         let upto = Predicate::at_or_below_in(tagged_uint(1, 2), &domain);
         let below = Predicate::below_in(tagged_uint(1, 2), &domain);
         for (key, in_upto, in_below) in [
@@ -2495,12 +2503,9 @@ mod tests {
         let domain = Extent::Record(HashMap::from([
             (
                 tuple_field(0),
-                Extent::Union(TagMap::from_positional(vec![
-                    Extent::Base(BaseType::UInt);
-                    3
-                ])),
+                Extent::Union(TagMap::from_positional(vec![Extent::UInt; 3])),
             ),
-            (tuple_field(1), Extent::Base(BaseType::UInt)),
+            (tuple_field(1), Extent::UInt),
         ]));
         let pair = |a: Value, b: u64| {
             Value::Record(HashMap::from([(tuple_field(0), a), (tuple_field(1), u(b))]))
@@ -2785,7 +2790,8 @@ mod tests {
 
     #[test]
     fn a_qualified_predicate_is_not_applicable_to_a_single_level() {
-        let box_ = Predicate::qualified(only(1), only(0));
+        let index = |k| Predicate::point(Value::index(k));
+        let box_ = Predicate::qualified(index(1), index(0));
         assert!(
             !box_.is_applicable_to(&range(2)),
             "it names an enclosing level the domain does not have"
@@ -2797,7 +2803,8 @@ mod tests {
     /// enclosing component belongs to the level above.
     #[test]
     fn a_qualified_predicates_enclosing_is_checked_against_the_level_above() {
-        let box_ = Predicate::qualified(only(1), only(0));
+        let index = |k| Predicate::point(Value::index(k));
+        let box_ = Predicate::qualified(index(1), index(0));
         assert!(
             !box_.is_applicable_over(&[&bool_ext(), &range(2)]),
             "the enclosing component is a key, not a boolean"
@@ -3008,8 +3015,8 @@ mod tests {
         assert!(!prefix.contains(&pair(1, 1)));
         assert!(!Predicate::below(pair(1, 0)).contains(&pair(1, 0)));
         let extent = Extent::Record(HashMap::from([
-            ("_0".into(), Extent::Base(BaseType::UInt)),
-            ("_1".into(), Extent::Base(BaseType::UInt)),
+            ("_0".into(), Extent::UInt),
+            ("_1".into(), Extent::UInt),
         ]));
         assert!(prefix.is_applicable_to(&extent));
     }
@@ -3039,8 +3046,8 @@ mod tests {
     #[test]
     fn an_interval_over_record_values_is_not_applicable() {
         let extent = Extent::Record(HashMap::from([
-            ("_0".into(), Extent::Base(BaseType::UInt)),
-            ("_1".into(), Extent::Base(BaseType::UInt)),
+            ("_0".into(), Extent::UInt),
+            ("_1".into(), Extent::UInt),
         ]));
         let over_records =
             Predicate::Intervals(IntervalSet::new(vec![Interval::unbound_closed(pair(1, 0))]));
@@ -4272,7 +4279,7 @@ mod tests {
     // ── Predicate::is_applicable_to ───────────────────────────────────────────
 
     fn uint_ext() -> Extent {
-        Extent::Base(BaseType::UInt)
+        Extent::UInt
     }
 
     fn str_ext() -> Extent {
@@ -4346,7 +4353,7 @@ mod tests {
 
     #[test]
     fn applicable_at_or_below_uint_to_uint_range_extent() {
-        assert!(Predicate::at_or_below(Value::UInt(3)).is_applicable_to(&range(10)));
+        assert!(Predicate::at_or_below(Value::index(3)).is_applicable_to(&range(10)));
     }
 
     #[test]
@@ -4387,8 +4394,11 @@ mod tests {
     }
 
     #[test]
-    fn applicable_uint_intervals_to_uint_range_extent() {
-        assert!(uint_intervals(&[0, 1]).is_applicable_to(&range(4)));
+    fn a_range_extent_takes_list_indices_and_not_uints() {
+        assert!(
+            Predicate::from_column_value(&Tile::from_indices([0, 1])).is_applicable_to(&range(4))
+        );
+        assert!(!uint_intervals(&[0, 1]).is_applicable_to(&range(4)));
     }
 
     #[test]

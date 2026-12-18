@@ -57,7 +57,7 @@ impl TileProducer for BreakerReader {
 mod tests {
     use super::*;
     use crate::interpreter::tile_operators::test_helpers::{
-        ConsumeInPipeline, TestTileProducer, keys_between, two_levels_of_ints,
+        ConsumeInPipeline, TestTileProducer, indices_between, two_levels_of_ints,
     };
 
     #[cfg(debug_assertions)]
@@ -78,7 +78,7 @@ mod tests {
                 self.input
                     .get(
                         CurryLevel::new(1).wrap_guard(TileGuard::Function(FunctionGuard::Domain(
-                            Predicate::point(Value::UInt(0)),
+                            Predicate::point(Value::index(0)),
                         ))),
                     )
             }
@@ -92,7 +92,7 @@ mod tests {
             input: reader,
         };
         consumer.get(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::point(Value::UInt(0)),
+            Predicate::point(Value::index(0)),
         )));
     }
 
@@ -112,7 +112,7 @@ mod tests {
         handle.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
         assert_eq!(reader.get(tiling.universal_guard()), tile);
         // The plan can release the subscription directly. Its reader sees that release too.
-        let first = keys_between(0, 0);
+        let first = indices_between(0, 0);
         handle.release(first.clone());
         assert_eq!(reader.obsolete_guard(), first);
         reader.release(tiling.universal_guard());

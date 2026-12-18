@@ -31,7 +31,7 @@ pub(super) fn cut_extent(domain: &Extent, keys: &Predicate, rows: usize) -> Vec<
         Predicate::True => range,
         Predicate::Intervals(held) => {
             // An unbounded end of a run of keys is the first or last `u64`.
-            let Some(held) = closed_runs(held, uint_position, Some((0, u128::from(u64::MAX))))
+            let Some(held) = closed_runs(held, index_position, Some((0, u128::from(u64::MAX))))
             else {
                 return vec![keys.clone()];
             };
@@ -39,7 +39,7 @@ pub(super) fn cut_extent(domain: &Extent, keys: &Predicate, rows: usize) -> Vec<
         }
         _ => return vec![keys.clone()],
     };
-    cut_runs(keys, domain, runs, rows as u128, uint_key)
+    cut_runs(keys, domain, runs, rows as u128, index_key)
 }
 
 /// The positions both `a` and `b` hold, each a list of closed runs in ascending order.
@@ -59,14 +59,28 @@ fn intersect_runs(a: &[(u128, u128)], b: &[(u128, u128)]) -> Vec<(u128, u128)> {
     both
 }
 
-/// Split finite outer UInt intervals by position. A publisher that cannot estimate how many
-/// positions hold data can bound the number of morsels created for a sparse region.
-pub(super) fn cut_positions(guard: &TileGuard, rows: usize, max_pieces: usize) -> Vec<TileGuard> {
+/// Split finite outer intervals of `UInt`s or of list indices by position. A publisher that
+/// cannot estimate how many positions hold data can bound the number of morsels created for a
+/// sparse region.
+///
+/// `domain` is the domain of the guard's keys. A region of `Int`s is cut by position only where
+/// the domain is a range (`Extent::UIntRange`), whose keys are dense.
+pub(super) fn cut_positions(
+    guard: &TileGuard,
+    domain: Option<&Extent>,
+    rows: usize,
+    max_pieces: usize,
+) -> Vec<TileGuard> {
     let TileGuard::Function(FunctionGuard::Domain(region @ Predicate::Intervals(held))) = guard
     else {
         return vec![guard.clone()];
     };
-    let Some(runs) = closed_runs(held, uint_position, None) else {
+    // A position reader answers `None` for a key it does not read, which leaves the region whole.
+    let (domain, (position, key)): (_, PositionReader) = match domain {
+        Some(Extent::UIntRange(_)) => (Extent::all_indices(), (index_position, index_key)),
+        _ => (Extent::UInt, (uint_position, uint_key)),
+    };
+    let Some(runs) = closed_runs(held, position, None) else {
         return vec![guard.clone()];
     };
     let positions: u128 = runs
@@ -74,16 +88,10 @@ pub(super) fn cut_positions(guard: &TileGuard, rows: usize, max_pieces: usize) -
         .map(|&(first, last)| (last + 1).saturating_sub(first))
         .sum();
     let stride = (rows as u128).max(positions.div_ceil(max_pieces as u128));
-    cut_runs(
-        region,
-        &Extent::Base(crate::interpreter::BaseType::UInt),
-        runs,
-        stride,
-        uint_key,
-    )
-    .into_iter()
-    .map(|keys| TileGuard::Function(FunctionGuard::Domain(keys)))
-    .collect()
+    cut_runs(region, &domain, runs, stride, key)
+        .into_iter()
+        .map(|keys| TileGuard::Function(FunctionGuard::Domain(keys)))
+        .collect()
 }
 
 /// The runs of `runs` as closed `(first, last)` pairs of positions, in ascending order. `at` reads
@@ -113,6 +121,9 @@ fn closed_runs<T: intervalsets::numeric::Domain>(
 }
 
 /// `value`'s position, where it is a `Value::UInt`.
+/// Reads a key's position, and builds the key at a position.
+type PositionReader = (fn(&Value) -> Option<u128>, fn(u128) -> Value);
+
 fn uint_position(value: &Value) -> Option<u128> {
     match value {
         Value::UInt(at) => Some(u128::from(*at)),
@@ -122,6 +133,18 @@ fn uint_position(value: &Value) -> Option<u128> {
 
 fn uint_key(position: u128) -> Value {
     Value::UInt(u64::try_from(position).expect("a cut lies within its unsigned range"))
+}
+
+/// `value`'s position, where it is a list index.
+fn index_position(value: &Value) -> Option<u128> {
+    match value {
+        Value::Int(at) => at.to_u64().map(u128::from),
+        _ => None,
+    }
+}
+
+fn index_key(position: u128) -> Value {
+    Value::index(u64::try_from(position).expect("a cut lies within its unsigned range"))
 }
 
 #[cfg(test)]
@@ -164,13 +187,13 @@ mod tests {
     fn bounded_cuts_preserve_gaps_and_limit_morsels_across_the_full_uint_range() {
         use crate::interpreter::tile_operators::test_helpers::keys_between;
         let region = keys_between(2, 4).union(&keys_between(100, 103));
-        let pieces = cut_positions(&region, 4, 64);
+        let pieces = cut_positions(&region, Some(&Extent::UInt), 4, 64);
         assert_eq!(pieces.len(), 2);
         assert_eq!(partition_gap(&region, &pieces), None);
         assert_eq!(pieces[1], keys_between(101, 103));
 
         let region = keys_between(0, u64::MAX);
-        let pieces = cut_positions(&region, 1, 64);
+        let pieces = cut_positions(&region, Some(&Extent::UInt), 1, 64);
         assert_eq!(pieces.len(), 64);
         assert_eq!(partition_gap(&region, &pieces), None);
     }
@@ -182,7 +205,7 @@ mod tests {
             Interval::closed(8, 9),
         ]));
         for rows in [1, 2, 3, 5, usize::MAX] {
-            let keys = [8, 4, 2, 9, 3, 8].map(Value::UInt);
+            let keys = [8, 4, 2, 9, 3, 8].map(Value::index);
             let held = crate::interpreter::tile_operators::cut_region_at_keys(
                 &Predicate::True,
                 keys,
@@ -202,8 +225,8 @@ mod tests {
         );
         let region = TileGuard::Function(FunctionGuard::Domain(Predicate::Intervals(
             IntervalSet::new(vec![
-                Interval::closed(Value::UInt(2), Value::UInt(4)),
-                Interval::closed(Value::UInt(8), Value::UInt(20)),
+                Interval::closed(Value::index(2), Value::index(4)),
+                Interval::closed(Value::index(8), Value::index(20)),
             ]),
         )));
         let morsels = range_morsels(&input, &region, 2);
@@ -215,7 +238,7 @@ mod tests {
                     panic!("a morsel of keys")
                 };
                 (0..=9)
-                    .filter(|key| keys.contains(&Value::UInt(*key)))
+                    .filter(|key| keys.contains(&Value::index(*key)))
                     .collect()
             })
             .collect();
@@ -235,8 +258,8 @@ mod tests {
         let TileGuard::Function(FunctionGuard::Domain(second)) = &morsels[1] else {
             panic!("a morsel of keys")
         };
-        assert!(second.contains(&Value::UInt(1 << 63)));
-        assert!(!second.contains(&Value::UInt((1 << 63) - 1)));
+        assert!(second.contains(&Value::index(1 << 63)));
+        assert!(!second.contains(&Value::index((1 << 63) - 1)));
     }
 
     /// A range of several runs is cut every `rows` positions counted across the runs: positions
@@ -258,7 +281,7 @@ mod tests {
                 };
                 [0, 1, 2, 3, 6, 7, 8]
                     .into_iter()
-                    .filter(|key| keys.contains(&Value::UInt(*key)))
+                    .filter(|key| keys.contains(&Value::index(*key)))
                     .collect()
             })
             .collect();

@@ -4,6 +4,7 @@ use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
 use std::sync::PoisonError;
 mod cartesian;
 
+use crate::int::Int;
 use cartesian::CartesianIteration;
 
 use bit_set::BitSet;
@@ -22,20 +23,22 @@ use crate::interpreter::{
     notifications::shared_consumer,
 };
 
-/// Produces a function tile whose domain and codomain both equal `extent`.
+/// Produces a function tile keyed by `extent` whose values are its keys.
 ///
-/// Used to enumerate all values in an extent: the resulting tile maps each
-/// element to itself (`identity`)
+/// Used to enumerate all values in an extent: the resulting tile maps each element to itself
+/// (`identity`). The values take the extent of the keys read as values ([`Extent::as_values`]),
+/// which is `Int` for a list index.
 pub struct IterateExtent {
     /// The extent to iterate over.
     pub extent: Extent,
-    /// The tiling — always the one-level `extent → extent`.
+    /// The tiling — always the one-level `extent → extent`, its values read as values
+    /// ([`Extent::as_values`]).
     base: OperatorBase,
 }
 
 impl IterateExtent {
     pub fn new(extent: Extent) -> Self {
-        let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent.clone()));
+        let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent.as_values()));
         Self {
             base: OperatorBase::new(tiling),
             extent,
@@ -117,19 +120,22 @@ enum Iteration {
     Cartesian(Arc<RwLock<CartesianIteration>>),
 }
 
-/// Convert a `IntervalSet<Value::UInt>` values into an
-/// `IntervalSet<u64>`, preserving bound types.
+/// The positions of the list indices in `intervals`, a region of a range's domain. The region
+/// ranges over every `Int`, and the part below 0 holds no position.
 ///
 /// Discrete `Value` intervals are normalised to closed form by `intervalsets`,
 /// so the resulting `u64` intervals are also closed.
 fn predicate_intervals_to_u64(intervals: &IntervalSet<Value>) -> IntervalSet<u64> {
-    IntervalSet::from_iter(intervals.intervals().iter().map(|iv| {
-        // Left-unbounded intervals (e.g. (-∞, 3]) are clamped to [0, r] since
-        // UIntRange indices are always non-negative.
-        let left: u64 = iv.lval().map_or(0, |v| v.as_uint());
+    let zero = Int::from(0);
+    IntervalSet::from_iter(intervals.intervals().iter().filter_map(|iv| {
+        let left: u64 = iv
+            .lval()
+            .filter(|l| *l.as_int() > zero)
+            .map_or(0, Value::as_position);
         match iv.rval() {
-            Some(r) => Interval::closed(left, r.as_uint()),
-            None => Interval::closed_unbound(left),
+            Some(r) if *r.as_int() < zero => None,
+            Some(r) => Some(Interval::closed(left, r.as_position())),
+            None => Some(Interval::closed_unbound(left)),
         }
     }))
 }
@@ -250,7 +256,7 @@ fn iterate_extent(extent: &Extent, producer: &str) -> Tile {
                     left..=right
                 })
                 .collect();
-            Tile::from_uints(values)
+            Tile::from_indices(values)
         }
         Extent::DataSourceDomain(source_impl) => source_impl
             .write()
@@ -397,11 +403,11 @@ impl TileProducer for IterateExtentProducer {
             ) => Extent::UIntRange(remaining.intersection(&predicate_intervals_to_u64(admitted))),
             (extent, _) => extent.clone(),
         };
-        let values = iterate_extent(&extent, &self.name());
+        let keys = iterate_extent(&extent, &self.name());
         let domain_predicate = extent.complete_region();
         let mut tile = Tile::data_function(
-            values.clone(),
-            Box::new(values),
+            keys.clone(),
+            Box::new(keys),
             domain_predicate,
             BitSet::new(),
         );
@@ -436,7 +442,7 @@ impl TileProducer for IterateExtentProducer {
 mod tests {
     use super::*;
     use crate::interpreter::RecordPredicate;
-    use crate::interpreter::{BaseType, ColumnValue, Extent, Value, tuple_field};
+    use crate::interpreter::{BaseType, Extent, Value, tuple_field};
     use intervalsets::MaybeEmpty;
     use intervalsets::ops::Contains;
 
@@ -446,8 +452,8 @@ mod tests {
     ) {
         let source = crate::interpreter::TestDataSource::new(
             "retirement",
-            crate::ccl::Type::Base(BaseType::UInt),
-            Extent::Base(BaseType::UInt),
+            crate::ccl::Type::Base(BaseType::Int),
+            Extent::Base(BaseType::Int),
         );
         source
             .write()
@@ -569,7 +575,7 @@ mod tests {
     #[test]
     fn release_extent_at_or_below_releases_prefix() {
         let mut extent = Extent::uint_range(10); // [0, 9]
-        release_extent(&mut extent, &Predicate::at_or_below(Value::UInt(4)), "");
+        release_extent(&mut extent, &Predicate::at_or_below(Value::index(4)), "");
         let s = uint_range_set(&extent);
         for i in 0..=4u64 {
             assert!(!s.contains(&i), "{i} should be released");
@@ -583,7 +589,7 @@ mod tests {
     #[test]
     fn release_extent_bounded_intervals_predicate() {
         // Release {2, 3} ∪ {7} from [0, 9].
-        let p = Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![2, 3, 7])));
+        let p = Predicate::from_column_value(&Tile::from_indices(vec![2, 3, 7]));
         let mut extent = Extent::uint_range(10);
         release_extent(&mut extent, &p, "");
         let s = uint_range_set(&extent);
@@ -600,7 +606,7 @@ mod tests {
     #[test]
     fn release_extent_right_unbounded_intervals_predicate() {
         // Everything not at or below 4: [5, +∞).
-        let p = Predicate::True.minus(&Predicate::at_or_below(Value::UInt(4)));
+        let p = Predicate::True.minus(&Predicate::at_or_below(Value::index(4)));
         let mut extent = Extent::uint_range(10); // [0, 9]
         release_extent(&mut extent, &p, "");
         let s = uint_range_set(&extent);
@@ -616,9 +622,8 @@ mod tests {
     /// extent: `[0, 3] ∪ {7}`.
     #[test]
     fn release_extent_prefix_and_point_predicate() {
-        let p = Predicate::at_or_below(Value::UInt(3)).union(&Predicate::from_column_value(
-            &Tile::Scalar(ColumnValue::UInts(vec![7])),
-        ));
+        let p = Predicate::at_or_below(Value::index(3))
+            .union(&Predicate::from_column_value(&Tile::from_indices(vec![7])));
 
         let mut extent = Extent::uint_range(10); // [0, 9]
         release_extent(&mut extent, &p, "");
@@ -643,7 +648,7 @@ mod tests {
             let to_remove = IntervalSet::from(Interval::closed(1u64, 3u64));
             *set = set.difference(&to_remove);
         }
-        let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent.clone()));
+        let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent.as_values()));
         let mut producer = IterateExtentProducer {
             base: ProducerBase::unowned(0, &tiling),
             _retirements: Vec::new(),
@@ -653,10 +658,7 @@ mod tests {
         let Tile::DataFunction { domain, .. } = tile else {
             panic!()
         };
-        let Tile::Scalar(ColumnValue::UInts(vals)) = *domain else {
-            panic!()
-        };
-        assert_eq!(vals, vec![0, 4]);
+        assert_eq!(*domain, Tile::from_indices([0, 4]));
     }
 
     #[test]
@@ -664,7 +666,7 @@ mod tests {
         // A record is decided where every field is decided.
         let extent = Extent::Record(
             [
-                (tuple_field(0), Extent::Base(BaseType::UInt)),
+                (tuple_field(0), Extent::UInt),
                 (tuple_field(1), Extent::Base(BaseType::Int)),
             ]
             .into_iter()
@@ -712,11 +714,11 @@ mod tests {
 #[cfg(test)]
 mod projection_tests {
     use super::*;
-    use crate::interpreter::tile_operators::test_helpers::keys_between;
+    use crate::interpreter::tile_operators::test_helpers::{indices_between, keys_between};
     use crate::interpreter::{DataSourceDomainExtentImpl, test_source::TestDataSource};
 
     fn head(extent: Extent) -> IterateExtentProducer {
-        let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent.clone()));
+        let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent.as_values()));
         IterateExtentProducer {
             base: ProducerBase::unowned(0, &tiling),
             _retirements: Vec::new(),
@@ -729,10 +731,7 @@ mod projection_tests {
         let Tile::DataFunction { domain, .. } = tile else {
             panic!("a collection of positions, got {tile:?}")
         };
-        let Tile::Scalar(ColumnValue::UInts(keys)) = domain.as_ref() else {
-            panic!("unexpected key type")
-        };
-        let mut keys = keys.clone();
+        let mut keys = test_helpers::key_positions(domain);
         keys.sort_unstable();
         keys
     }
@@ -747,8 +746,8 @@ mod projection_tests {
         domain_predicate.clone()
     }
 
-    fn between(first: u64, last: u64) -> Predicate {
-        let TileGuard::Function(FunctionGuard::Domain(keys)) = keys_between(first, last) else {
+    fn keys_of(morsel: TileGuard) -> Predicate {
+        let TileGuard::Function(FunctionGuard::Domain(keys)) = morsel else {
             unreachable!("a morsel is a domain guard")
         };
         keys
@@ -761,16 +760,16 @@ mod projection_tests {
         let mut head = head(Extent::uint_range(10));
         let mut seen = Vec::new();
         for (first, last) in [(0, 3), (4, 7), (8, 9)] {
-            let morsel = head.read_in_pipeline(keys_between(first, last));
+            let morsel = head.read_in_pipeline(indices_between(first, last));
             assert_eq!(positions(&morsel), (first..=last).collect::<Vec<_>>());
             assert_eq!(
                 completeness(&morsel),
-                between(first, last),
+                keys_of(indices_between(first, last)),
                 "a morsel is complete over its own interval"
             );
             seen.extend(positions(&morsel));
             // The next morsel is pulled after this one is released.
-            head.release(keys_between(first, last));
+            head.release(indices_between(first, last));
         }
         assert_eq!(seen, (0..10).collect::<Vec<_>>());
     }
@@ -780,16 +779,16 @@ mod projection_tests {
     #[test]
     fn a_morsel_past_the_end_holds_what_the_range_holds() {
         let mut head = head(Extent::uint_range(10));
-        let morsel = head.read_in_pipeline(keys_between(8, 20));
+        let morsel = head.read_in_pipeline(indices_between(8, 20));
         assert_eq!(positions(&morsel), [8, 9]);
-        assert_eq!(completeness(&morsel), between(8, 20));
+        assert_eq!(completeness(&morsel), keys_of(indices_between(8, 20)));
     }
 
     #[test]
     fn a_released_morsel_is_not_answered_again() {
         let mut head = head(Extent::uint_range(10));
-        head.read_in_pipeline(keys_between(0, 3));
-        head.release(keys_between(0, 3));
+        head.read_in_pipeline(indices_between(0, 3));
+        head.release(indices_between(0, 3));
         let rest = head.read_in_pipeline(head.tiling().universal_guard());
         assert_eq!(positions(&rest), (4..10).collect::<Vec<_>>());
     }
@@ -803,7 +802,7 @@ mod projection_tests {
             .base()
             .release_record()
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = keys_between(0, 3);
+            .unwrap_or_else(PoisonError::into_inner) = indices_between(0, 3);
         let answer = head.get(head.tiling().universal_guard());
         let Tile::DataFunction {
             domain, deleted, ..
@@ -811,15 +810,11 @@ mod projection_tests {
         else {
             panic!("a collection of positions, got {answer:?}")
         };
-        let Tile::Scalar(ColumnValue::UInts(keys)) = domain.as_ref() else {
-            panic!("unexpected key type")
-        };
-        let mut live: Vec<u64> = (0..keys.len())
+        let live: std::collections::BTreeSet<_> = (0..domain.len())
             .filter(|at| !deleted.contains(*at))
-            .map(|at| keys[at])
+            .map(|at| domain.index_at(at).as_int().clone())
             .collect();
-        live.sort_unstable();
-        assert_eq!(live, (4..10).collect::<Vec<_>>());
+        assert_eq!(live, (4..10).map(Int::from).collect());
     }
 
     #[test]
@@ -886,13 +881,13 @@ mod projection_tests {
 
         let inside = head.read_in_pipeline(keys_between(1, 2));
         assert_eq!(positions(&inside), [1, 2]);
-        assert_eq!(completeness(&inside), between(1, 2));
+        assert_eq!(completeness(&inside), keys_of(keys_between(1, 2)));
         head.release(keys_between(1, 2));
 
         // Positions 5 to 9 have not arrived, so the morsel is complete over 3 and 4 only.
         let straddling = head.read_in_pipeline(keys_between(3, 9));
         assert_eq!(positions(&straddling), [3, 4]);
-        assert_eq!(completeness(&straddling), between(3, 4));
+        assert_eq!(completeness(&straddling), keys_of(keys_between(3, 4)));
     }
 
     /// A cross product's keys are records, which the projection cuts by field.
@@ -909,7 +904,7 @@ mod projection_tests {
         let mut head = head(extent);
         let first_a = Predicate::record(
             [
-                (SmolStr::new("a"), Predicate::point(Value::UInt(0))),
+                (SmolStr::new("a"), Predicate::point(Value::index(0))),
                 (SmolStr::new("b"), Predicate::True),
             ]
             .into_iter()

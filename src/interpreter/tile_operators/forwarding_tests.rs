@@ -407,7 +407,7 @@ fn a_lookup_of_a_stream_carries_no_region_between_notifications() {
 /// One key has no keys to project.
 #[test]
 fn a_lookup_of_one_key_sends_everything_for_any_region() {
-    let one_key = || lookup(Tiling::cells(Extent::Base(BaseType::UInt)));
+    let one_key = || lookup(Tiling::cells(Extent::UInt));
     assert_widens(&one_key, 1);
 }
 
@@ -420,13 +420,13 @@ fn paired_lookup() -> Built {
                 (
                     crate::interpreter::tuple_field(0),
                     Tiling::cells(Extent::Function {
-                        domain: Box::new(Extent::Base(BaseType::UInt)),
+                        domain: Box::new(Extent::UInt),
                         codomain: Box::new(int()),
                     }),
                 ),
                 (
                     crate::interpreter::tuple_field(1),
-                    Tiling::cells(Extent::Base(BaseType::UInt)),
+                    Tiling::cells(Extent::UInt),
                 ),
             ]
             .into_iter()
@@ -1015,13 +1015,13 @@ fn zip_names_the_row_of_an_inherited_arm_region() {
     let (log, seen) = RegionLog::new();
     let guard = zip.tiling().universal_guard();
     let _reader = zip.subscribe(guard, Box::new(log), &mut SubscribeContext::new());
-    let row = Predicate::point(Value::UInt(7));
+    let row = Predicate::point(Value::index(7));
     let field = Projection::within(
         CurryLevel::OUTERMOST,
         row.clone(),
         Projection::of_field("x", Projection::Everything),
     );
-    let item = Projection::of_path(&[Value::UInt(7), Value::UInt(3)]);
+    let item = Projection::of_path(&[Value::index(7), Value::index(3)]);
     let dispatcher = Dispatcher::new(vec![vec![]], usize::MAX);
     Landing::inherited_arrivals(
         &dispatcher,
@@ -1120,14 +1120,14 @@ fn a_scalar_filter_rejects_multiple_predicates() {
 
 #[test]
 fn a_late_mask_keeps_the_children_of_an_unanswered_row() {
-    use super::test_helpers::{ReadInPipeline as _, int_column};
+    use super::test_helpers::{ReadInPipeline as _, int_list_column};
     use crate::interpreter::{ColumnValue, FunctionDef, UnaryOpKind};
 
     let boolean = Extent::Base(BaseType::Bool);
     let stream = Tiling::data_function(boolean.clone(), ints());
     let tile = Tile::data_function(
         Tile::Scalar(ColumnValue::Bools(vec![false])),
-        Box::new(int_column(vec![3], Predicate::True)),
+        Box::new(int_list_column(vec![3], Predicate::True)),
         Predicate::True,
         Default::default(),
     );
@@ -1147,7 +1147,7 @@ fn a_late_mask_keeps_the_children_of_an_unanswered_row() {
     assert!(
         !early
             .to_guard()
-            .covers_path(&[Value::Bool(false), Value::UInt(3)]),
+            .covers_path(&[Value::Bool(false), Value::index(3)]),
         "a pending mask keeps the row's children live"
     );
     reader.release(early.to_guard());
@@ -1161,7 +1161,7 @@ fn a_late_mask_keeps_the_children_of_an_unanswered_row() {
 
 #[test]
 fn a_level_one_filter_preserves_children_until_the_mask_arrives() {
-    use super::test_helpers::{ReadInPipeline as _, int_column};
+    use super::test_helpers::{ReadInPipeline as _, int_list_column};
     use crate::interpreter::ColumnValue;
 
     let nested = |values| {
@@ -1172,14 +1172,14 @@ fn a_level_one_filter_preserves_children_until_the_mask_arrives() {
     };
     let row = |key, values| {
         Tile::data_function(
-            Tile::from_uints(vec![key]),
+            Tile::from_indices(vec![key]),
             Box::new(values),
             Predicate::True,
             Default::default(),
         )
     };
     let stream = nested(ints());
-    let tile = row(1, row(2, int_column(vec![3], Predicate::True)));
+    let tile = row(1, row(2, int_list_column(vec![3], Predicate::True)));
     let (data, input) = NotifyingOp::new(tile.clone(), stream.clone());
     let mask = nested(Tiling::cells(Extent::Base(BaseType::Bool)));
     let (predicate, notify, value, _) = NotifyingOp::scripted(mask.empty_tile(), mask);
@@ -1191,7 +1191,7 @@ fn a_level_one_filter_preserves_children_until_the_mask_arrives() {
 
     notify_input(&input, &Projection::Everything);
     let early = reader.read_in_pipeline(guard.clone()).to_guard();
-    let path = |k| [Value::UInt(1), Value::UInt(k), Value::UInt(3)];
+    let path = |k| [Value::index(1), Value::index(k), Value::index(3)];
     assert!(
         !early.covers_path(&path(2)),
         "a pending mask keeps the nested value live"

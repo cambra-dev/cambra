@@ -350,6 +350,13 @@ impl std::fmt::Display for FunctionDef {
     }
 }
 
+/// The position of the list index `i`. Inference applies a range-domain collection only at values
+/// it proved inside the range, so `i` is at least 0.
+pub(crate) fn list_index(i: &Int) -> u64 {
+    i.to_u64()
+        .unwrap_or_else(|| panic!("a list index is in `0..`, and {i} is not"))
+}
+
 /// Values in CCL
 #[derive(Clone)]
 pub enum Value {
@@ -769,7 +776,7 @@ impl std::fmt::Display for Value {
             Value::Bool(b) => write!(f, "{b}"),
             Value::Unit => write!(f, "()"),
             Value::Function(bindings) => {
-                // If inputs are exactly u0..uN, omit them for readability.
+                // A list's bindings, keyed by the indices 0..n, omit their keys.
                 let is_list = bindings_are_list(bindings);
                 let binding_strs: Vec<String> = bindings
                     .iter()
@@ -922,6 +929,46 @@ impl Value {
         Value::UInt(uint_of_row(row))
     }
 
+    /// The list index `at`: an `Int`.
+    pub fn index(at: u64) -> Self {
+        Value::Int(Int::from(at))
+    }
+
+    /// The position of this list index.
+    ///
+    /// # Panics
+    ///
+    /// Where this is no `Int` in `0..` ([`list_index`]).
+    pub fn as_position(&self) -> u64 {
+        list_index(self.as_int())
+    }
+
+    /// The list index of `row`: a list's key at that row.
+    pub fn index_from_row(row: RowIndex) -> Self {
+        Value::index(uint_of_row(row))
+    }
+
+    /// Whether a collection whose keys have the extent `key_extent` can hold this value as a key.
+    /// A list holds only the indices from 0, so a checked lookup at a negative `Int` answers
+    /// `none` at once.
+    pub fn is_key_of(&self, key_extent: &Extent) -> bool {
+        match (self, key_extent) {
+            (value, Extent::Restricted { base, .. }) => value.is_key_of(base),
+            (Value::Int(at), Extent::UIntRange(_)) => !at.is_negative(),
+            (Value::Record(fields), Extent::Record(extents)) => {
+                fields.iter().all(|(name, field)| {
+                    extents
+                        .get(name)
+                        .is_none_or(|extent| field.is_key_of(extent))
+                })
+            }
+            (Value::Union { tag, inner }, Extent::Union(arms)) => {
+                arms.get(tag).is_none_or(|extent| inner.is_key_of(extent))
+            }
+            _ => true,
+        }
+    }
+
     pub fn as_uint(&self) -> u64 {
         match self {
             Value::UInt(i) => *i,
@@ -1005,6 +1052,41 @@ mod tests {
     use crate::interpreter::BaseType;
     use std::collections::HashMap;
 
+    /// No key of a range's domain is a negative `Int`, in a record's fields and a variant's
+    /// payload too, and off a range every `Int` is a key.
+    #[test]
+    fn a_negative_int_is_no_list_index() {
+        use crate::ccl::{FieldKey, TagMap};
+        let indices = Extent::all_indices();
+        let ints = Extent::Base(BaseType::Int);
+        assert!(Value::int(2).is_key_of(&indices));
+        assert!(!Value::int(-1).is_key_of(&indices));
+        assert!(!Value::int(-1).is_key_of(&Extent::restricted(indices.clone())));
+        assert!(Value::int(-1).is_key_of(&ints));
+
+        let pair = Extent::Record(HashMap::from([
+            ("i".into(), indices.clone()),
+            ("n".into(), ints),
+        ]));
+        let record = |i: Value| {
+            Value::Record(HashMap::from([
+                ("i".into(), i),
+                ("n".into(), Value::int(-1)),
+            ]))
+        };
+        assert!(record(Value::int(1)).is_key_of(&pair));
+        assert!(!record(Value::int(-1)).is_key_of(&pair));
+
+        let at = FieldKey::Name("at".into());
+        let arms = Extent::Union(TagMap::from_arms(vec![(at.clone(), indices)]));
+        let variant = |inner| Value::Union {
+            tag: at.clone(),
+            inner: Box::new(inner),
+        };
+        assert!(variant(Value::int(3)).is_key_of(&arms));
+        assert!(!variant(Value::int(-3)).is_key_of(&arms));
+    }
+
     /// `_1` and `_01` spell one position, so name breaks the tie, and the result is the same in
     /// either input order. `_2` before `_10` shows that position still orders first.
     #[test]
@@ -1059,14 +1141,14 @@ mod tests {
 
     #[test]
     fn test_value_display_function_positional() {
-        // Inputs are u0, u1, u2 — should be omitted.
+        // A list's indices are omitted.
         let f = Value::Function(vec![
             FuncBinding {
-                input: Value::UInt(0),
+                input: Value::index(0),
                 output: Value::String("a".into()),
             },
             FuncBinding {
-                input: Value::UInt(1),
+                input: Value::index(1),
                 output: Value::String("b".into()),
             },
         ]);
@@ -1075,7 +1157,7 @@ mod tests {
 
     #[test]
     fn test_value_display_function_non_positional() {
-        // Inputs are not u0..uN — should be shown explicitly.
+        // Keys that are not a list's indices are shown.
         let f = Value::Function(vec![
             FuncBinding {
                 input: Value::String("x -> z".into()),
@@ -1091,18 +1173,18 @@ mod tests {
 
     #[test]
     fn test_value_display_function_gap_in_indices() {
-        // u0, u2 — not contiguous, so inputs should be shown.
+        // Indices 0 and 2 leave a gap, so the keys are shown.
         let f = Value::Function(vec![
             FuncBinding {
-                input: Value::UInt(0),
+                input: Value::index(0),
                 output: Value::int(10),
             },
             FuncBinding {
-                input: Value::UInt(2),
+                input: Value::index(2),
                 output: Value::int(20),
             },
         ]);
-        assert_eq!(f.to_string(), "Function [ u0: 10, u2: 20 ]");
+        assert_eq!(f.to_string(), "Function [ 0: 10, 2: 20 ]");
     }
 
     fn collection(bindings: impl IntoIterator<Item = (Value, Value)>) -> Value {
@@ -1124,15 +1206,15 @@ mod tests {
         };
         let nested = collection([
             (
-                Value::UInt(1),
+                Value::index(1),
                 collection([
-                    (Value::UInt(1), Value::int(4)),
-                    (Value::UInt(0), Value::int(3)),
+                    (Value::index(1), Value::int(4)),
+                    (Value::index(0), Value::int(3)),
                 ]),
             ),
             (
-                Value::UInt(0),
-                collection([(Value::UInt(0), Value::int(2))]),
+                Value::index(0),
+                collection([(Value::index(0), Value::int(2))]),
             ),
         ]);
         assert_eq!(
@@ -1248,7 +1330,7 @@ mod tests {
             (tuple_field(2), int_lists(&[&[7], &[8, 9]])),
         ]));
         let list = Extent::Function {
-            domain: Box::new(Extent::Base(BaseType::UInt)),
+            domain: Box::new(Extent::UInt),
             codomain: Box::new(Extent::Base(BaseType::Int)),
         };
         let Tile::DataFunction {

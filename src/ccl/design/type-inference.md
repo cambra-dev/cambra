@@ -605,7 +605,7 @@ polymorphic scheme.
 | --- | --- |
 | No concrete shape | The retained arena variable, if available; otherwise a fresh `Type::Infer` placeholder |
 | One compatible shape | The corresponding concrete type, with materialized children |
-| `UInt` and ranges `0..𝑛` | The greatest at a positive position and the least at a negative one, since `0..𝑚 <: 0..𝑛 <: UInt` for `𝑚 ≤ 𝑛` |
+| `Int` and ranges `0..𝑛` | The greatest at a positive position and the least at a negative one, since `0..𝑚 <: 0..𝑛 <: Int` for `𝑚 ≤ 𝑛` |
 | Distinct incompatible shapes, such as `Int` and `String` | `IncompatibleBounds` |
 | A tagged variant shape | `Type::Variant`, retaining its tags rather than treating them as an untagged collision |
 
@@ -2082,7 +2082,7 @@ deposited lower bound, on the base the instance settles, rather than wrapping th
 a refinement around a variable is dropped where the variable resolves, so a mutable variable's
 write would lose it, and a `let` chain's discharge reads it off the bound. A scheme-typed operator
 (`and`, `or`, `not`) refines its scheme's result base where `emit_binop` or `emit_unary` types the
-node. `RefinementTemplate::predicate` states the operation only of an `Int`, `UInt` or `Bool`
+node. `RefinementTemplate::predicate` states the operation only of an `Int` or `Bool`
 result. These refinements do not establish that arbitrary arithmetic predicates are inferred. Any
 proposed richer rule must remain valid as operand bounds accumulate: a refinement inferred from
 only one lower-bound contribution can become too strong after another arrives. Recurrences also
@@ -2144,8 +2144,9 @@ equality does not itself prove implication between different terms.
 `constrain_go` transports both sides' predicates into the ambient binder frame before comparison.
 It computes the consumer predicates missing from the producer, then takes one of these paths:
 
-1. With no deficit, constrain the peeled base types. A `UInt` producer base against a `0..𝑛`
-   consumer base skips this path: the range's bound is a demand no refinement layer records.
+1. With no deficit, constrain the peeled base types. An `Int` producer base, or a range wider
+   than the consumer's, against a `0..𝑛` consumer base skips this path: the range's bound is a
+   demand no refinement layer records.
 2. If the producer base is an inference variable, constrain it against the consumer base, and
    record the edge as written, a guarded bound checked against each of the variable's lower
    bounds; see [A variable base takes a guarded bound](#a-variable-base-takes-a-guarded-bound).
@@ -2186,18 +2187,17 @@ it. Running the compiler needs no external solver.
 
 The expression encoder accepts integer, Boolean and string literals, scalar variables and
 projected fields, unary negation and Boolean negation, addition and subtraction, multiplication
-with a literal factor, comparisons, Boolean connectives, and `(𝑎, 𝑏) ▷ int_eq_uint`, which encodes
-as `𝑎 = 𝑏`. The three integer types encode as SMT `Int`. The unsigned sorts assert
-`0 ≤ x ≤ 2⁶⁴ − 1` for `UInt` and `0 ≤ x < n` for `UIntRange(n)`. String predicates support
-equality and disequality. Each string literal encodes as two hexadecimal digits per UTF-8 byte, so
-equal encodings denote equal string values. Function applications outside the encoded fragment,
-nonlinear multiplication, floor division and exponentiation remain unsupported.
+with a literal factor, comparisons and Boolean connectives. Both integer sorts, `Int` and
+`UIntRange`, encode as SMT `Int`, and `UIntRange(n)` asserts `0 ≤ x < n`. String predicates
+support equality and disequality. Each string literal encodes as two hexadecimal digits per UTF-8
+byte, so equal encodings denote equal string values. Function applications outside the encoded
+fragment, nonlinear multiplication, floor division and exponentiation remain unsupported.
 
-A refined `UInt`, or a refined range `0..𝑚` with `𝑚 > 𝑛`, against a `0..𝑛` base asks
+A refined `Int`, or a refined range `0..𝑚` with `𝑚 > 𝑛`, against a `0..𝑛` base asks
 `smt_sub_at` instead, which declares the subject at the producer's base and adds its membership in
-the consumer's base, `0 ≤ __elem < 𝑛`, to the goal. `{UInt | (1, __elem) ▷ int_eq_uint} <: 0..3`
-holds and the same type at `3` does not. When the entailment holds the edge holds: the two bases
-are leaves, and `0..𝑚 <: 0..𝑛` for `𝑚 ≤ 𝑛` and `0..𝑛 <: UInt` are structural rules of
+the consumer's base, `0 ≤ __elem < 𝑛`, to the goal. `{Int | __elem == 1} <: 0..3` holds and the
+same type at `3` or `-1` does not. When the entailment holds the edge holds: the two bases are
+leaves, and `0..𝑚 <: 0..𝑛` for `𝑚 ≤ 𝑛` and `0..𝑛 <: Int` are structural rules of
 `constrain_go`.
 
 An unsupported predicate makes the query `Unreadable`. The subtype deficit rule treats that
@@ -2243,8 +2243,8 @@ through two kinds of path key (`Key` in `src/ccl/infer/solver/smt.rs`):
   `𝑜 ▷ ctor_is(N::c)` encodes as `𝑜.#tag == 𝑖` for `c` at position `𝑖`. The range states that each
   value has exactly one constructor.
 - `𝑜.c` is the payload that `c` took, at the declaration's payload type:
-  `𝑜 ▷ ctor_payload(N::c)`. A record payload, a nested nominal value or a `UInt` payload is then a
-  path like any other.
+  `𝑜 ▷ ctor_payload(N::c)`. A record payload or a nested nominal value is then a path like any
+  other.
 
 What a payload's type states holds only of a value its constructor built. Each assumption along a
 path through `𝑜.c`, and the sort constraint of a constant on such a path, is assumed under
@@ -3879,7 +3879,7 @@ A subtype edge is lossless when none of its steps forgets part of a value, so tw
 below the edge stay distinct above it. Two steps forget: the record rule where the lower record has
 a field the upper one lacks, and the open-tuple rules where the lower tuple has a position the
 upper one does not list. Every other step keeps values distinct, including a variant with fewer
-arms, a dropped refinement, `0..𝑚 <: 0..𝑛` and `0..𝑛 <: UInt`. A collection identifies its keys by
+arms, a dropped refinement, `0..𝑚 <: 0..𝑛` and `0..𝑛 <: Int`. A collection identifies its keys by
 equality, and only a forgetting step changes which keys are equal. A `Map(𝐾, 𝑉)` or `Set(𝐾)` key
 domain is therefore a member of `LosslessSubtypesOf(𝐾)`.
 
@@ -4223,19 +4223,23 @@ Lossless edges compose, so an admission `LosslessSubtypesOf(𝑅)` refutes an ex
 ##### Comparison types
 
 A type's comparison type is the type its values are compared at as keys. It drops refinement
-predicates at every depth, reads a range `0..𝑛` as `UInt`, and keeps record field names, tuple
+predicates at every depth, reads a range `0..𝑛` as `Int`, and keeps record field names, tuple
 widths and variant arms, with fields and arms in sorted order (`Query::comparison_type` in
 `infer/solver/type_kinds.rs`, `comparisonType` in `formal/CclFormal/TypeKind.lean`).
 
 A classifier's comparison type is one every member's values embed in, each value staying
-distinct (`kind_comparison_type` in `infer/solver/constrain.rs`). It is derived from the
+distinct (`Query::kind_comparison_type` in `infer/solver/type_kinds.rs`). It is derived from the
 conjunctions of the classifier. An enumeration contributes every candidate the other requirements
 in its conjunction could admit, and the candidates must share one comparison type. Every member of
 `LosslessSubtypesOf(𝑇)` embeds in the comparison type of `𝑇`. Generalized domains carry the
 classifier of their original domains, which can establish their comparison type even when their
-declaration has no principal subtype bound. Extent conversion bounds a sum's domain by its
-classifier's comparison type when one exists. A classifier that reads an earlier witness uses the
+declaration has no principal subtype bound. A classifier that reads an earlier witness uses the
 comparison type derived in that witness's scope.
+
+Extent conversion bounds a sum's domain by its classifier's key type when one exists: the
+comparison type with each range read as one representative range rather than as `Int`
+(`kind_key_type` in `infer/solver/constrain.rs`). The interpreter holds a list's keys as indices,
+apart from `Int`s, so its domain extent bounds each such range by every index, `0..`, at any depth.
 
 ### The domain join needs `box`
 
@@ -4956,8 +4960,7 @@ concatenation and `Addable(Int, Int ⇝ Int)` is integer addition. Each compiler
 `@Builtin instance` of `std`, which lowering gives a primitive for each function its trait
 declares (`InstanceBody`, from `StdTrait::primitive`), and an operator a compiler row answers runs that
 primitive ([An operator's instance](#an-operators-instance)), so `+` on strings is `Concat` once
-coalescing has chosen the row. A primitive is one operation at every base its rows accept: `Add`
-at `Int` and at `UInt` is one primitive, and the interpreter runs it at the operand column's
+coalescing has chosen the row. The interpreter runs a primitive at the operand column's
 representation (`apply_binop_column`, in `src/interpreter/binop.rs`).
 
 A comparison associates no function because it is by value: two values are equal when they are
@@ -4997,7 +5000,7 @@ The compiler's rows mirror the interpreter's primitives (`apply_binop_column`, i
 `src/interpreter/binop.rs`), so a program inference accepts is one the interpreter can run.
 `Equatable` has a `Unit` row, which the comparison of `Option(Unit)` uses (`nominal-types.md`,
 [A constructed value states its constructor and payload](nominal-types.md#a-constructed-value-states-its-constructor-and-payload)),
-and `Orderable` has none. There is no cross-base row, since `Int` and `UInt` never join.
+and `Orderable` has none.
 
 A nominal head names no one type, so the requirement sweep deposits nothing for
 it ([Requirements are read together, once](#requirements-are-read-together-once)), and a pin never
@@ -5213,7 +5216,7 @@ type the query reports.
 
 A comparison type removes refinements, not product fields. Every member of
 `LosslessSubtypesOf(𝐵)` embeds in the comparison type of `𝐵`; a `UIntRanges` witness has the
-comparison type `UInt`. For enumerated alternatives the rule checks each comparison type, rather
+comparison type `Int`. For enumerated alternatives the rule checks each comparison type, rather
 than joining the alternatives.
 The resulting `Equatable(K, P)` requirements have independent operands and use ordinary
 trait delivery. Later arrivals can require additional comparisons, so a successful first
@@ -5911,7 +5914,7 @@ the ordinary trait solver to require `Orderable(𝑃, 𝑃)`. An orderable posit
 requirement whose capabilities remain abstract. An abstract condition that cannot be discharged
 stays in the inferred contract; a fully written contract must retain it. A keyed collection's
 positions are ordered by the key bound of its source's witness, and an index ranging over
-`UIntRanges` has `UInt`'s order. A refusal names the effect and source at the loop.
+`UIntRanges` has `Int`'s order. A refusal names the effect and source at the loop.
 
 Loops whose ordering capabilities are already known during emission also place the ordinary
 `Orderable` obligation immediately. That obligation participates in the existing type-variable
@@ -6295,8 +6298,8 @@ add them through `Typing::assuming`, coalescing through `ResolvingScope`, and in
 `BinderScope::assuming` ([The scope a query runs in](#the-scope-a-query-runs-in)).
 
 A guard that a type may state and that reads no mutable variable supplies its own fact to the
-arm's body (`smt::guard_facts`). For example, the body of `xs[k]! if k < int_to_uint(3) else 0`
-can use the upper bound on `k` when proving membership in the lookup domain. The fact is scoped to
+arm's body (`smt::guard_facts`). For example, the body of `xs[k]! if 0 <= k and k < 3 else 0`
+can use the bounds on `k` when proving membership in the lookup domain. The fact is scoped to
 the body, and a later arm does not hold its negation. `collections.md`, "Which guards supply a fact" lists
 the shapes a lookup's unwrap can use.
 

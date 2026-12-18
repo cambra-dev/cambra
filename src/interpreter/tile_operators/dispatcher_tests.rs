@@ -15,7 +15,7 @@ use super::growing::{
     Input, KEYS, NestedInput, ReadsBreaker, Rng, Shared, entries, ints, keys_predicate,
     nested_tiling, predicate, rows_of, same_region, source, value,
 };
-use super::test_helpers::{breaker_with_readers, keys_between, push_to};
+use super::test_helpers::{breaker_with_readers, indices_between, keys_between, push_to};
 use super::*;
 use crate::ccl::AggregateKind;
 use crate::interpreter::dispatcher::consume as hand_over;
@@ -287,7 +287,7 @@ fn an_aggregate_folds_what_the_memo_below_it_pushed() {
 fn a_partly_released_breaker_pushes_only_what_is_left() {
     let memo = memo_over_rows(0..6, &[1]);
     memo.consume_impl(InputId::ONLY, ints().universal_guard());
-    memo.release(keys_between(2, 3));
+    memo.release(indices_between(2, 3));
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&*memo);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
     let morsel = dispatcher
@@ -306,7 +306,7 @@ fn a_partly_released_breaker_pushes_only_what_is_left() {
 #[test]
 fn a_breaker_read_by_several_pipelines_pushes_to_each() {
     let (low, high) = (
-        keys_between(0, 1),
+        indices_between(0, 1),
         TileGuard::Function(FunctionGuard::Domain(
             Predicate::True.minus(&keys_predicate(0, 1)),
         )),
@@ -347,7 +347,7 @@ fn a_pipeline_reading_one_pipeline_twice_is_refused() {
 /// The two halves of the integers' keys, held by two breakers.
 fn halves() -> (TileGuard, TileGuard) {
     (
-        keys_between(0, 1),
+        indices_between(0, 1),
         TileGuard::Function(FunctionGuard::Domain(
             Predicate::True.minus(&keys_predicate(0, 1)),
         )),
@@ -431,7 +431,7 @@ fn a_reader_takes_nothing_before_the_pipeline_it_follows_is_quiescent() {
 /// pipeline 2 consumes it before any pipeline finishes.
 #[test]
 fn the_lowest_pipelines_morsel_goes_first_and_finishing_waits_for_an_empty_queue() {
-    let (left, right) = (keys_between(0, 1), keys_between(2, 3));
+    let (left, right) = (indices_between(0, 1), indices_between(2, 3));
     let breakers: Vec<BreakerHandle> = vec![
         breaker_with_readers(Scripted::holding(left.clone()), &[2]),
         Arc::new(Scripted::holding(right)),
@@ -526,7 +526,7 @@ fn a_source_pipeline_finishes_after_its_input_released_what_was_queued() {
     let Next::Morsel(morsel) = dispatcher.try_claim(None) else {
         panic!("a started source hands out its morsel")
     };
-    memo.consume_impl(InputId::ONLY, keys_between(0, 3));
+    memo.consume_impl(InputId::ONLY, indices_between(0, 3));
     dispatcher.acknowledge(morsel);
     finish_pipeline(&dispatcher, &[memo], PipelineId(0));
 }
@@ -570,7 +570,7 @@ fn finish_row_released_through(path: Vec<Value>) {
     ));
     let breakers: Vec<BreakerHandle> = vec![breaker];
     let dispatcher = Dispatcher::new(vec![vec![]], UNBOUNDED);
-    dispatcher.admit(PipelineId(0), &keys_between(0, 0));
+    dispatcher.admit(PipelineId(0), &indices_between(0, 0));
     dispatcher.close(PipelineId(0));
     let Next::Morsel(morsel) = dispatcher.try_claim(None) else {
         panic!("a notified source hands out its morsel")
@@ -583,7 +583,7 @@ fn finish_row_released_through(path: Vec<Value>) {
 /// past it name no position of the row's range.
 #[test]
 fn a_pipeline_finishes_once_its_input_released_a_row_through_its_last_position() {
-    finish_row_released_through(vec![Value::UInt(0), Value::UInt(2)]);
+    finish_row_released_through(vec![Value::index(0), Value::index(2)]);
 }
 
 /// An input that released a row short of its last position has not released the row.
@@ -594,7 +594,7 @@ fn a_pipeline_finishes_once_its_input_released_a_row_through_its_last_position()
                 acknowledged"
 )]
 fn a_pipeline_does_not_finish_while_its_input_holds_a_position_of_a_row_it_consumed() {
-    finish_row_released_through(vec![Value::UInt(0), Value::UInt(1)]);
+    finish_row_released_through(vec![Value::index(0), Value::index(1)]);
 }
 
 /// A reader whose breaker acknowledges its morsel while its input has not released it, the
@@ -667,7 +667,7 @@ fn consumed_by(events: &[Event], pipeline: usize) -> Vec<TileGuard> {
 /// The keys of `keys` a morsel names.
 fn named(morsel: &TileGuard, keys: impl IntoIterator<Item = u64>) -> BTreeSet<u64> {
     keys.into_iter()
-        .filter(|key| predicate(morsel).contains(&Value::UInt(*key)))
+        .filter(|key| predicate(morsel).contains(&Value::index(*key)))
         .collect()
 }
 
@@ -864,8 +864,8 @@ fn a_source_over_a_range_starts_with_morsels_of_rows_positions() {
 fn a_memos_morsels_partition_its_final_guard_and_leave_out_released_keys() {
     let memo = MemoProducer::over(Box::new(Input::over(&source(SPARSE))), &ints());
     memo.consume_impl(InputId::ONLY, ints().universal_guard());
-    memo.release(keys_between(3, 3));
-    memo.release(keys_between(8, 8));
+    memo.release(indices_between(3, 3));
+    memo.release(indices_between(8, 8));
     let guard = memo.final_guard();
     let morsels = memo.morsels(&guard, 2);
     assert_eq!(partition_gap(&guard, &morsels), None);
@@ -893,7 +893,7 @@ fn a_memos_morsels_partition_its_final_guard_and_leave_out_released_keys() {
 fn a_partly_released_source_pushes_morsels_over_what_is_left() {
     let memo = memo_over_rows(0..6, &[1]);
     memo.consume_impl(InputId::ONLY, ints().universal_guard());
-    memo.release(keys_between(2, 3));
+    memo.release(indices_between(2, 3));
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 2).with_source(&*memo);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
     let mut morsels = Vec::new();
@@ -938,7 +938,7 @@ fn random_morsel_sizes_partition_and_answer_the_same() {
         let memo = MemoProducer::over(Box::new(Input::over(&source_rows(&keys))), &ints());
         memo.consume_impl(InputId::ONLY, ints().universal_guard());
         for key in &released {
-            memo.release(keys_between(*key, *key));
+            memo.release(indices_between(*key, *key));
         }
         let guard = memo.final_guard();
         let morsels = memo.morsels(&guard, rows);
@@ -969,7 +969,7 @@ fn random_morsel_sizes_partition_and_answer_the_same() {
 #[cfg(debug_assertions)]
 #[should_panic(expected = "the morsels of a pushed guard partition it")]
 fn overlapping_morsels_are_refused() {
-    let cut = vec![keys_between(0, 5), ints().universal_guard()];
+    let cut = vec![indices_between(0, 5), ints().universal_guard()];
     let mut breaker = Scripted::cutting(ints().universal_guard(), cut);
     push_to(&mut breaker, &[1]);
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1).with_source(&breaker);
@@ -1017,7 +1017,7 @@ fn a_final_guard_pushed_twice_is_pushed_once() {
 fn a_guard_naming_part_of_what_is_held_is_cut_at_the_keys_it_names() {
     let memo = MemoProducer::over(Box::new(Input::over(&source(0..8))), &ints());
     memo.consume_impl(InputId::ONLY, ints().universal_guard());
-    let guard = keys_between(3, 6);
+    let guard = indices_between(3, 6);
     let morsels = memo.morsels(&guard, 2);
     assert_eq!(partition_gap(&guard, &morsels), None);
     let rows: Vec<_> = morsels.iter().map(|m| named(m, 0..8)).collect();
@@ -1073,7 +1073,7 @@ fn read_after_finish(events: &[Event], pipeline: usize, reader: usize) -> bool {
 fn ordered_reader() -> (Dispatcher, Vec<BreakerHandle>) {
     let high = Predicate::True.minus(&keys_predicate(0, 1));
     let (low, high) = (
-        keys_between(0, 1),
+        indices_between(0, 1),
         TileGuard::Function(FunctionGuard::Domain(high)),
     );
     let scripted = Scripted::cutting(ints().universal_guard(), vec![low, high]);
@@ -1137,7 +1137,7 @@ fn an_ordered_pipeline_consumes_its_morsels_in_queue_order() {
         dispatcher.into_events(),
         vec![
             finished(0),
-            consume(1, keys_between(0, 1)),
+            consume(1, indices_between(0, 1)),
             consume(1, high)
         ]
     );
@@ -1231,7 +1231,7 @@ fn drain(dispatcher: &Dispatcher, pipeline: usize) -> Vec<TileGuard> {
 fn admission_preserves_the_sources_cuts_across_runs() {
     let dispatcher = Dispatcher::new(vec![vec![]], 1);
     let region = keys_between(0, 2).union(&keys_between(10, 12));
-    for piece in morsels::cut_positions(&region, 2, 64) {
+    for piece in morsels::cut_positions(&region, Some(&Extent::UInt), 2, 64) {
         dispatcher.admit(PipelineId(0), &piece);
     }
     let guards: Vec<_> = drain(&dispatcher, 0);
@@ -1262,17 +1262,17 @@ fn a_complete_source_waits_for_its_feed_to_close() {
         Scripted::holding(ints().universal_guard()),
         &[],
     )];
-    dispatcher.admit(source, &keys_between(0, 0));
+    dispatcher.admit(source, &indices_between(0, 0));
     let morsel = dispatcher
         .claim_morsel(source)
         .expect("the first delivery is queued");
     hand_over(&dispatcher, &breakers, morsel);
     assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
     assert!(matches!(
-        dispatcher.try_admit(source, &keys_between(1, 1)),
+        dispatcher.try_admit(source, &indices_between(1, 1)),
         Admission::Queued
     ));
-    assert_eq!(drain(&dispatcher, source.0), vec![keys_between(1, 1)]);
+    assert_eq!(drain(&dispatcher, source.0), vec![indices_between(1, 1)]);
     assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
     dispatcher.close(source);
     let Next::Finish { pipeline } = dispatcher.try_claim(None) else {
@@ -1292,7 +1292,7 @@ fn a_complete_source_waits_for_its_feed_to_close() {
 fn a_source_notified_after_its_close_is_refused() {
     let dispatcher = Dispatcher::new(vec![vec![]], 2);
     dispatcher.close(PipelineId(0));
-    dispatcher.admit(PipelineId(0), &keys_between(0, 1));
+    dispatcher.admit(PipelineId(0), &indices_between(0, 1));
 }
 
 /// A pipeline that reads another is queued what that one pushes, not notified.
@@ -1300,7 +1300,7 @@ fn a_source_notified_after_its_close_is_refused() {
 #[should_panic(expected = "pipeline 1 is queued arrivals only as a source")]
 fn a_reader_notified_is_refused() {
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 2);
-    dispatcher.admit(PipelineId(1), &keys_between(0, 1));
+    dispatcher.admit(PipelineId(1), &indices_between(0, 1));
 }
 
 /// A source closes once.
@@ -1319,16 +1319,16 @@ fn a_limited_source_takes_a_notify_below_its_limit() {
     let mut dispatcher = Dispatcher::new(vec![vec![]], 1);
     dispatcher.limit(PipelineId(0), 2);
     assert!(matches!(
-        dispatcher.try_admit(PipelineId(0), &keys_between(0, 0)),
+        dispatcher.try_admit(PipelineId(0), &indices_between(0, 0)),
         Admission::Queued
     ));
     assert!(matches!(
-        dispatcher.try_admit(PipelineId(0), &keys_between(1, 1)),
+        dispatcher.try_admit(PipelineId(0), &indices_between(1, 1)),
         Admission::Queued
     ));
     assert!(
         matches!(
-            dispatcher.try_admit(PipelineId(0), &keys_between(2, 2)),
+            dispatcher.try_admit(PipelineId(0), &indices_between(2, 2)),
             Admission::Full
         ),
         "two morsels are outstanding"
@@ -1336,14 +1336,14 @@ fn a_limited_source_takes_a_notify_below_its_limit() {
     let morsel = dispatcher.claim_morsel(PipelineId(0)).expect("a morsel");
     assert!(
         matches!(
-            dispatcher.try_admit(PipelineId(0), &keys_between(2, 2)),
+            dispatcher.try_admit(PipelineId(0), &indices_between(2, 2)),
             Admission::Full
         ),
         "a claimed morsel is outstanding until it is acknowledged"
     );
     dispatcher.acknowledge(morsel);
     assert!(matches!(
-        dispatcher.try_admit(PipelineId(0), &keys_between(2, 2)),
+        dispatcher.try_admit(PipelineId(0), &indices_between(2, 2)),
         Admission::Queued
     ));
     assert_eq!(dispatcher.outstanding(PipelineId(0)), 2);
@@ -1355,7 +1355,7 @@ fn one_producer_morsel_uses_one_credit() {
     let mut dispatcher = Dispatcher::new(vec![vec![]], 1);
     dispatcher.limit(PipelineId(0), 1);
     assert!(matches!(
-        dispatcher.try_admit(PipelineId(0), &keys_between(0, 3)),
+        dispatcher.try_admit(PipelineId(0), &indices_between(0, 3)),
         Admission::Queued
     ));
     assert!(matches!(
@@ -1363,7 +1363,7 @@ fn one_producer_morsel_uses_one_credit() {
         Admission::Queued
     ));
     assert_eq!(dispatcher.outstanding(PipelineId(0)), 1);
-    assert_eq!(drain(&dispatcher, 0), vec![keys_between(0, 3)]);
+    assert_eq!(drain(&dispatcher, 0), vec![indices_between(0, 3)]);
 }
 
 /// A reader is queued what is pushed to it, which no limit holds back.
@@ -1380,7 +1380,7 @@ fn a_push_reserved_after_the_finish_is_refused() {
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).scripted();
     dispatcher.finish_by_hand(PipelineId(0), |_| {});
     let mut pushes = dispatcher.pushes(PipelineId(0));
-    pushes.push(&keys_between(0, 1), |guard, _| vec![guard.clone()]);
+    pushes.push(&indices_between(0, 1), |guard, _| vec![guard.clone()]);
     dispatcher.land(pushes);
 }
 
@@ -1390,7 +1390,7 @@ fn a_push_reserved_after_the_finish_is_refused() {
 fn pushes_dropped_with_morsels_are_refused() {
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).scripted();
     let mut pushes = dispatcher.pushes(PipelineId(0));
-    pushes.push(&keys_between(0, 1), |guard, _| vec![guard.clone()]);
+    pushes.push(&indices_between(0, 1), |guard, _| vec![guard.clone()]);
     drop(pushes);
 }
 
@@ -1442,14 +1442,13 @@ fn gated_entry(input: &Tiling) -> SharedConsumer {
     shared_consumer(Box::new(entry))
 }
 
-/// The tiling of a collection keyed by a tagged union of `UInt` keys under tags `0` and `1`.
+/// The tiling of a collection keyed by a tagged union of list indices under tags `0` and `1`.
 fn keyed_by_two_tags() -> Tiling {
     use crate::ccl::{FieldKey, TagMap};
-    let uint = || Extent::Base(BaseType::UInt);
     Tiling::data_function(
         Extent::Union(TagMap::from_arms(vec![
-            (FieldKey::Index(0), uint()),
-            (FieldKey::Index(1), uint()),
+            (FieldKey::Index(0), Extent::all_indices()),
+            (FieldKey::Index(1), Extent::all_indices()),
         ])),
         Tiling::cells(Extent::Base(BaseType::Int)),
     )
@@ -1545,7 +1544,7 @@ impl Consumer for Paths {
 fn walk(consumer: &dyn Consumer) -> Vec<crate::interpreter::dispatcher::Route> {
     let mut landing = crate::interpreter::dispatcher::Landing::route();
     consumer.notify(
-        &Projection::admitting(Predicate::point(Value::UInt(0))),
+        &Projection::admitting(Predicate::point(Value::index(0))),
         &mut landing,
     );
     landing.routes()
@@ -1569,7 +1568,7 @@ fn a_route_walk_and_a_probe_record_whether_each_path_keeps_its_keys() {
     assert_eq!(reached, [PipelineId(1), PipelineId(1)]);
     let mut landing = crate::interpreter::dispatcher::Landing::probe(PipelineId(0));
     paths.notify(
-        &Projection::admitting(Predicate::point(Value::UInt(0))),
+        &Projection::admitting(Predicate::point(Value::index(0))),
         &mut landing,
     );
     let widened: Vec<bool> = landing
@@ -1607,7 +1606,7 @@ fn a_push_that_re_enters_its_chain_fails_the_run() {
     let shared = shared_consumer(Box::new(Cycle(back.clone())));
     *back.write().unwrap_or_else(PoisonError::into_inner) =
         Some(forwarding_consumer_keeping_keys(&shared).into());
-    let mut scripted = Scripted::cutting(keys_between(0, 1), vec![keys_between(0, 1)]);
+    let mut scripted = Scripted::cutting(indices_between(0, 1), vec![indices_between(0, 1)]);
     let path = forwarding_consumer_keeping_keys(&shared);
     scripted.base_mut().pushing_to(Arc::new(Boxed(path)));
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&scripted);
@@ -1622,7 +1621,7 @@ fn a_push_that_re_enters_its_chain_fails_the_run() {
 fn a_push_reaches_every_slot_of_a_fan_out() {
     use super::test_helpers::NotifyingOp;
     let (low, high) = (
-        keys_between(0, 1),
+        indices_between(0, 1),
         TileGuard::Function(FunctionGuard::Domain(
             Predicate::True.minus(&keys_predicate(0, 1)),
         )),
@@ -1696,7 +1695,7 @@ fn planned_through(consumer: Box<dyn Consumer>, held: TileGuard) -> Dispatcher {
     let consumer: SharedConsumer = Arc::new(Boxed(consumer));
     let mut landing = Landing::route();
     consumer.notify(
-        &Projection::admitting(Predicate::point(Value::UInt(0))),
+        &Projection::admitting(Predicate::point(Value::index(0))),
         &mut landing,
     );
     let reached = landing
@@ -1720,11 +1719,11 @@ fn a_push_lands_along_the_route_its_planner_walked() {
     let shared = gated_entry(&ints());
     let dispatcher = planned_through(
         forwarding_consumer_keeping_keys(&shared),
-        keys_between(0, 1),
+        indices_between(0, 1),
     );
     assert_eq!(
         dispatcher.claim_any_morsel().map(|morsel| morsel.guard),
-        Some(keys_between(0, 1))
+        Some(indices_between(0, 1))
     );
 }
 
@@ -1740,6 +1739,6 @@ fn a_push_along_a_route_its_planner_did_not_walk_fails_the_run() {
     let shared = gated_entry(&ints());
     planned_through(
         Box::new(HiddenFromWalks(forwarding_consumer_keeping_keys(&shared))),
-        keys_between(0, 1),
+        indices_between(0, 1),
     );
 }

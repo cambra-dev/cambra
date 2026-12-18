@@ -435,7 +435,6 @@ fn rebinding_a_built_in_type_name_is_rejected() {
 fn builtin_type_names_are_refused() {
     let base = [
         BaseType::Int,
-        BaseType::UInt,
         BaseType::String,
         BaseType::Bool,
         BaseType::Unit,

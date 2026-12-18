@@ -15,7 +15,7 @@
 #     def bucket(value: Int, n: {Int where _ > 0}) => Int:
 #         math::mod(value, n)
 #
-# Status: implemented (docs/chl-spec.md, "7.10 Math").
+# Status: implemented (docs/chl-spec.md, "7.9 Math").
 
 # Returns `n` without its sign: `abs(-3)` is `3`.
 @Builtin

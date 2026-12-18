@@ -1148,7 +1148,7 @@ mod tests {
     fn a_pull_past_a_rows_last_position_answers_it_complete() {
         let positions = Extent::uint_range(3);
         let arm_tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             Tiling::data_function(
                 positions.clone(),
                 Tiling::cells(Extent::Base(BaseType::Int)),
@@ -1159,7 +1159,7 @@ mod tests {
                 Tile::Scalar(ColumnValue::UInts(vec![0])),
                 Box::new(Tile::grouped(
                     vec![0],
-                    Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2])),
+                    Tile::from_indices(vec![0, 1, 2]),
                     Box::new(Tile::Scalar(ColumnValue::ints(values))),
                     Predicate::True,
                     BitSet::new(),
@@ -1179,14 +1179,14 @@ mod tests {
         };
         let past_the_end = Predicate::qualified(
             Predicate::point(Value::UInt(0)),
-            Predicate::True.minus(&Predicate::at_or_below(Value::UInt(2))),
+            Predicate::True.minus(&Predicate::at_or_below(Value::index(2))),
         );
         let guard = Projection::keys_at(CurryLevel::new(1), past_the_end).guard(&arm_tiling);
         let answer = union.read_in_pipeline(guard);
         assert!(
             answer
                 .completion_at(CurryLevel::new(1))
-                .contains_path(&[Value::UInt(0), Value::UInt(3)]),
+                .contains_path(&[Value::UInt(0), Value::index(3)]),
             "{answer:?}"
         );
     }
@@ -1212,7 +1212,7 @@ mod tests {
             }
         }
 
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let inner = Tiling::data_function(uint.clone(), Tiling::cells(uint.clone()));
         let arm_tiling = Tiling::data_function(uint.clone(), inner.clone());
         let tile = Tile::data_function(
@@ -1399,7 +1399,7 @@ mod tests {
 
     fn function_with_codomain(codomain: Extent) -> std::sync::Arc<dyn TileOperator> {
         std::sync::Arc::new(TilingOnly(Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             Tiling::cells(codomain),
         )))
     }
@@ -1505,7 +1505,7 @@ mod tests {
     #[should_panic(expected = "arms with differing codomains merge into one column")]
     fn differing_non_scalar_codomains_are_rejected_at_construction() {
         let nested = std::sync::Arc::new(TilingOnly(Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             int_function_tiling(),
         ))) as std::sync::Arc<dyn TileOperator>;
         let _ = UnionOperator::new(
@@ -1539,7 +1539,7 @@ mod tests {
     #[test]
     fn arms_that_lay_out_a_nested_record_differently_merge_into_one_column() {
         let tiles = std::sync::Arc::new(TilingOnly(Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             nested_record_of_tiles(),
         ))) as std::sync::Arc<dyn TileOperator>;
         let op = UnionOperator::new(
@@ -1562,10 +1562,8 @@ mod tests {
                 Tiling::Record(HashMap::from([("c".into(), int_function_tiling())])),
             ),
         ]));
-        let arm = std::sync::Arc::new(TilingOnly(Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            holding,
-        ))) as std::sync::Arc<dyn TileOperator>;
+        let arm = std::sync::Arc::new(TilingOnly(Tiling::data_function(Extent::UInt, holding)))
+            as std::sync::Arc<dyn TileOperator>;
         let _ = UnionOperator::new(
             vec![function_with_codomain(nested_record()), arm],
             nested_record(),
@@ -1577,7 +1575,7 @@ mod tests {
     fn flat_merge_restates_a_nested_record_of_tiles_as_a_column() {
         let ints = |v: &[i64]| Tile::Scalar(ColumnValue::ints(v.to_vec()));
         let column = Tile::data_function(
-            Tile::from_uints(vec![0]),
+            Tile::from_indices(vec![0]),
             Box::new(Tile::record(HashMap::from([
                 ("a".into(), ints(&[1])),
                 (
@@ -1592,7 +1590,7 @@ mod tests {
             BitSet::new(),
         );
         let tiles = Tile::data_function(
-            Tile::from_uints(vec![1]),
+            Tile::from_indices(vec![1]),
             Box::new(Tile::record(HashMap::from([
                 ("a".into(), ints(&[4])),
                 (
@@ -1633,7 +1631,7 @@ mod tests {
     /// fed element stream, as a tag fan-out or a first-match value-`Case` produces.
     fn flat_arm(pairs: &[(u64, i64)]) -> Tile {
         Tile::data_function(
-            Tile::from_uints(pairs.iter().map(|(k, _)| *k).collect()),
+            Tile::from_indices(pairs.iter().map(|(k, _)| *k)),
             Box::new(Tile::Scalar(ColumnValue::ints(
                 pairs.iter().map(|(_, v)| *v).collect(),
             ))),
@@ -1656,14 +1654,14 @@ mod tests {
     fn a_flat_merge_over_a_declared_domain_keys_arms_over_different_domains() {
         let op = UnionOperator::new_flat_over(
             vec![uint_range_arm(2), uint_range_arm(3)],
-            Some(Extent::Base(BaseType::UInt)),
+            Some(Extent::all_indices()),
             Extent::Base(BaseType::Int),
             CurryLevel::OUTERMOST,
         );
         assert_eq!(
             *op.tiling(),
             Tiling::data_function(
-                Extent::Base(BaseType::UInt),
+                Extent::all_indices(),
                 Tiling::Scalar(Extent::Base(BaseType::Int)),
             )
         );
@@ -1696,7 +1694,7 @@ mod tests {
         else {
             panic!("flat merge yields a Function");
         };
-        assert_eq!(domain, Box::new(Tile::from_uints(vec![0, 1, 2, 3])));
+        assert_eq!(domain, Box::new(Tile::from_indices(vec![0, 1, 2, 3])));
         assert_eq!(
             *codomain,
             Tile::Scalar(ColumnValue::ints(vec![10, 20, 30, 40]))
@@ -1712,7 +1710,7 @@ mod tests {
     fn flat_merge_reassembles_coproduct_keyed_arms() {
         let key = |tag: usize, inner: u64| Value::Union {
             tag: FieldKey::Index(tag),
-            inner: Box::new(Value::UInt(inner)),
+            inner: Box::new(Value::index(inner)),
         };
         let arm = |pairs: Vec<(Value, i64)>| {
             Tile::data_function(
@@ -1771,7 +1769,7 @@ mod tests {
     /// Left unchecked it is silent, since the sort just leaves the duplicates
     /// adjacent and a column one row too long flows on downstream.
     #[test]
-    #[should_panic(expected = "domain key u1 is claimed by more than one arm")]
+    #[should_panic(expected = "domain key 1 is claimed by more than one arm")]
     fn flat_merge_rejects_arms_that_claim_one_position_twice() {
         let _ = flat_merge(
             vec![flat_arm(&[(0, 10), (1, 20)]), flat_arm(&[(1, 99)])],
@@ -2208,7 +2206,7 @@ mod tests {
     #[test]
     fn flat_merge_states_beneath_each_key_what_its_own_arm_does() {
         use bit_set::BitSet;
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let arm = |key: u64, inner: u64, inner_pred: Predicate, outer: Predicate| {
             Tile::data_function(
                 Tile::Scalar(ColumnValue::UInts(vec![key])),
@@ -2254,7 +2252,7 @@ mod tests {
     #[test]
     fn flat_merge_keeps_the_paths_beneath_a_key_its_arm_states() {
         use bit_set::BitSet;
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let arm = |key: u64, inner: u64, outer: Predicate| {
             Tile::data_function(
                 Tile::Scalar(ColumnValue::UInts(vec![key])),
@@ -2297,7 +2295,7 @@ mod tests {
     fn a_tagged_union_restates_nested_completion_under_its_site_tag() {
         use crate::interpreter::tile_operators::test_helpers::TestTileProducer;
 
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let tag = FieldKey::Name("site".into());
         let nested = Tiling::data_function(uint.clone(), Tiling::cells(uint.clone()));
         let input_tiling = Tiling::data_function(uint.clone(), nested.clone());
@@ -2356,7 +2354,7 @@ mod tests {
         let value_tiling = Tiling::from_extent(&Extent::Union(extents));
         let arm = |key, value| {
             Tile::data_function(
-                Tile::Scalar(ColumnValue::UInts(vec![key])),
+                Tile::from_indices(vec![key]),
                 Box::new(value),
                 Predicate::True,
                 BitSet::new(),
@@ -2368,7 +2366,7 @@ mod tests {
         )]));
         let payload = Tile::grouped(
             vec![0],
-            Tile::Scalar(ColumnValue::UInts(vec![0])),
+            Tile::from_indices(vec![0]),
             Box::new(Tile::Scalar(ColumnValue::ints(vec![7]))),
             Predicate::True,
             BitSet::new(),
@@ -2398,7 +2396,7 @@ mod tests {
     #[test]
     fn a_standing_row_one_arm_completes_stays_open_until_every_arm_does() {
         use crate::interpreter::tile_operators::test_helpers::TestTileProducer;
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let tiling = Tiling::data_function(
             uint(),
             Tiling::data_function(
@@ -2466,7 +2464,7 @@ mod tests {
     #[test]
     fn a_missing_union_group_is_complete_only_where_its_arm_closes_the_parent() {
         use crate::interpreter::tile_operators::test_helpers::TestTileProducer;
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let tiling = Tiling::data_function(
             uint(),
             Tiling::data_function(uint(), Tiling::cells(Extent::Base(BaseType::Int))),
@@ -2544,8 +2542,8 @@ mod tests {
 mod projection_tests {
     use super::*;
     use crate::interpreter::tile_operators::test_helpers::{
-        GuardLog, ProjectionSpy, ScriptedOp, ScriptedProducer, assert_conforms, int_column,
-        int_entries, keys_between,
+        GuardLog, ProjectionSpy, ScriptedOp, ScriptedProducer, assert_conforms, indices_between,
+        int_entries, int_list_column,
     };
     use crate::interpreter::{BaseType, ColumnValue, Extent};
 
@@ -2566,7 +2564,7 @@ mod projection_tests {
         let keys: Vec<u64> = keys.collect();
         let values = keys.iter().map(|&key| value(key)).collect();
         let tile = Tile::data_function(
-            Tile::from_uints(keys),
+            Tile::from_indices(keys),
             Box::new(Tile::Scalar(ColumnValue::ints(values))),
             Predicate::True,
             BitSet::new(),
@@ -2606,15 +2604,15 @@ mod projection_tests {
     #[test]
     fn a_morsel_of_merged_branches_pulls_each_branch_at_the_morsel() {
         let (mut union, even_pulled, odd_pulled) = merged_branches(true);
-        let morsel = union.read_in_pipeline(keys_between(2, 5));
+        let morsel = union.read_in_pipeline(indices_between(2, 5));
         assert_eq!(int_entries(&morsel), vec![(2, 20), (3, 3), (4, 40), (5, 5)]);
         assert_eq!(
             *even_pulled.read().unwrap_or_else(PoisonError::into_inner),
-            vec![keys_between(2, 5)]
+            vec![indices_between(2, 5)]
         );
         assert_eq!(
             *odd_pulled.read().unwrap_or_else(PoisonError::into_inner),
-            vec![keys_between(2, 5)]
+            vec![indices_between(2, 5)]
         );
     }
 
@@ -2623,19 +2621,23 @@ mod projection_tests {
     #[test]
     fn successive_morsels_of_merged_branches_are_disjoint() {
         let (mut union, even_pulled, _) = merged_branches(true);
-        union.read_in_pipeline(keys_between(0, 3));
-        union.release(keys_between(0, 3));
-        let next = union.read_in_pipeline(keys_between(4, 7));
+        union.read_in_pipeline(indices_between(0, 3));
+        union.release(indices_between(0, 3));
+        let next = union.read_in_pipeline(indices_between(4, 7));
         assert_eq!(int_entries(&next), vec![(4, 40), (5, 5), (6, 60), (7, 7)]);
         assert_eq!(
             even_pulled.read().unwrap_or_else(PoisonError::into_inner)[1],
-            keys_between(4, 7)
+            indices_between(4, 7)
         );
     }
 
     #[test]
     fn the_morsels_together_are_the_whole_pull() {
-        for guard in [keys_between(0, 3), keys_between(2, 5), keys_between(5, 5)] {
+        for guard in [
+            indices_between(0, 3),
+            indices_between(2, 5),
+            indices_between(5, 5),
+        ] {
             assert_conforms(|| Box::new(merged_branches(true).0), guard);
         }
     }
@@ -2645,16 +2647,16 @@ mod projection_tests {
     #[test]
     fn a_morsel_after_every_arm_is_released_states_completeness_over_the_morsel() {
         let (mut union, _, _) = merged_branches(true);
-        union.read_in_pipeline(keys_between(0, 3));
+        union.read_in_pipeline(indices_between(0, 3));
         union.release(stream_tiling().universal_guard());
-        let next = union.read_in_pipeline(keys_between(4, 7));
+        let next = union.read_in_pipeline(indices_between(4, 7));
         let Tile::DataFunction {
             domain_predicate, ..
         } = &next
         else {
             panic!("a collection, got {next:?}")
         };
-        let TileGuard::Function(FunctionGuard::Domain(asked)) = keys_between(4, 7) else {
+        let TileGuard::Function(FunctionGuard::Domain(asked)) = indices_between(4, 7) else {
             unreachable!("keys_between names a key region")
         };
         assert_eq!(*domain_predicate, asked);
@@ -2664,15 +2666,17 @@ mod projection_tests {
     /// Only 5 and 7 remain open until the odd arm supplies them on the next pull.
     #[test]
     fn an_arm_that_grows_after_the_ask_is_merged_on_the_next_pull() {
-        let TileGuard::Function(FunctionGuard::Domain(through_3)) = keys_between(0, 3) else {
+        let TileGuard::Function(FunctionGuard::Domain(through_3)) = indices_between(0, 3) else {
             unreachable!("keys_between names a key region")
         };
         let (even, _) = ScriptedProducer::new(
-            int_column(vec![0, 2, 4, 6], Predicate::True),
+            int_list_column(vec![0, 2, 4, 6], Predicate::True),
             stream_tiling(),
         );
-        let (odd, odd_cell) =
-            ScriptedProducer::new(int_column(vec![1, 3], through_3.clone()), stream_tiling());
+        let (odd, odd_cell) = ScriptedProducer::new(
+            int_list_column(vec![1, 3], through_3.clone()),
+            stream_tiling(),
+        );
         let mut union = UnionProducer {
             base: ProducerBase::unowned(UnionProducer::alloc_id(), &stream_tiling()),
             level: CurryLevel::OUTERMOST,
@@ -2681,7 +2685,7 @@ mod projection_tests {
             flat: true,
         };
 
-        let first = union.read_in_pipeline(keys_between(0, 7));
+        let first = union.read_in_pipeline(indices_between(0, 7));
         assert_eq!(
             int_entries(&first),
             vec![(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (6, 6)]
@@ -2697,14 +2701,14 @@ mod projection_tests {
         assert_eq!(
             *domain_predicate,
             through_3
-                .union(&Predicate::point(Value::UInt(4)))
-                .union(&Predicate::point(Value::UInt(6))),
+                .union(&Predicate::point(Value::index(4)))
+                .union(&Predicate::point(Value::index(6))),
             "the even arm settles its complete rows while the odd arm can still supply 5 and 7"
         );
 
         *odd_cell.write().unwrap_or_else(PoisonError::into_inner) =
-            int_column(vec![1, 3, 5, 7], Predicate::True);
-        let second = union.read_in_pipeline(keys_between(0, 7));
+            int_list_column(vec![1, 3, 5, 7], Predicate::True);
+        let second = union.read_in_pipeline(indices_between(0, 7));
         assert_eq!(
             int_entries(&second),
             (0..8).map(|k| (k, k as i64)).collect::<Vec<_>>()
@@ -2715,7 +2719,7 @@ mod projection_tests {
         else {
             panic!("a collection, got {second:?}")
         };
-        let TileGuard::Function(FunctionGuard::Domain(asked)) = keys_between(0, 7) else {
+        let TileGuard::Function(FunctionGuard::Domain(asked)) = indices_between(0, 7) else {
             unreachable!("keys_between names a key region")
         };
         assert_eq!(
@@ -2729,12 +2733,12 @@ mod projection_tests {
     /// often the union is pulled while an arm is still delivering.
     #[test]
     fn a_union_pulled_repeatedly_delivers_each_row_once() {
-        let TileGuard::Function(FunctionGuard::Domain(through_3)) = keys_between(0, 3) else {
+        let TileGuard::Function(FunctionGuard::Domain(through_3)) = indices_between(0, 3) else {
             unreachable!("keys_between names a key region")
         };
-        let (mut union, odd_cell) = scripted_union(int_column(vec![1, 3], through_3.clone()));
+        let (mut union, odd_cell) = scripted_union(int_list_column(vec![1, 3], through_3.clone()));
 
-        let first = union.read_in_pipeline(keys_between(0, ROWS - 1));
+        let first = union.read_in_pipeline(indices_between(0, ROWS - 1));
         assert_eq!(
             int_entries(&first),
             vec![(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (6, 6)]
@@ -2743,23 +2747,23 @@ mod projection_tests {
 
         // Nothing new has arrived, so nothing comes back, and the statement is still the odd
         // arm's decided prefix.
-        let idle = union.read_in_pipeline(keys_between(0, ROWS - 1));
+        let idle = union.read_in_pipeline(indices_between(0, ROWS - 1));
         assert!(int_entries(&idle).is_empty());
         assert_eq!(stated(&idle), through_3);
 
         // The odd arm delivers some of what is left without finishing: row 5 arrives, the
         // range stays open, and row 5 is the only row delivered.
         *odd_cell.write().unwrap_or_else(PoisonError::into_inner) =
-            int_column(vec![1, 3, 5], Predicate::exactly(&[Value::UInt(5)]));
-        let partial = union.read_in_pipeline(keys_between(0, ROWS - 1));
+            int_list_column(vec![1, 3, 5], Predicate::exactly(&[Value::index(5)]));
+        let partial = union.read_in_pipeline(indices_between(0, ROWS - 1));
         assert_eq!(int_entries(&partial), vec![(5, 5)]);
         union.release(partial.to_guard());
 
         *odd_cell.write().unwrap_or_else(PoisonError::into_inner) =
-            int_column(vec![1, 3, 5, 7], Predicate::True);
-        let last = union.read_in_pipeline(keys_between(0, ROWS - 1));
+            int_list_column(vec![1, 3, 5, 7], Predicate::True);
+        let last = union.read_in_pipeline(indices_between(0, ROWS - 1));
         assert_eq!(int_entries(&last), vec![(7, 7)]);
-        let TileGuard::Function(FunctionGuard::Domain(asked)) = keys_between(0, ROWS - 1) else {
+        let TileGuard::Function(FunctionGuard::Domain(asked)) = indices_between(0, ROWS - 1) else {
             unreachable!("keys_between names a key region")
         };
         assert_eq!(stated(&last), asked, "both arms have decided the whole ask");
@@ -2772,12 +2776,13 @@ mod projection_tests {
             NotifyingOp, RegionLog, notify_input,
         };
         for (first_present, second_present) in [(true, false), (false, true), (false, false)] {
-            let key = Predicate::point(Value::UInt(5));
+            let key = Predicate::point(Value::index(5));
             let region = Projection::keys_at(CurryLevel::OUTERMOST, key.clone());
             let first_keys = if first_present { vec![5] } else { vec![] };
-            let (left, a) = NotifyingOp::new(int_column(first_keys, key.clone()), stream_tiling());
+            let (left, a) =
+                NotifyingOp::new(int_list_column(first_keys, key.clone()), stream_tiling());
             let (right, b, cell, _) =
-                NotifyingOp::scripted(int_column(vec![], Predicate::False), stream_tiling());
+                NotifyingOp::scripted(int_list_column(vec![], Predicate::False), stream_tiling());
             let union = Arc::new(UnionOperator::new_flat(
                 vec![Arc::new(left), Arc::new(right)],
                 Extent::Base(BaseType::Int),
@@ -2789,7 +2794,7 @@ mod projection_tests {
             };
             let (mask, m) = NotifyingOp::new(
                 Tile::data_function(
-                    Tile::from_uints(mask_keys.clone()),
+                    Tile::from_indices(mask_keys.clone()),
                     Box::new(Tile::Scalar(ColumnValue::Bools(vec![
                         true;
                         mask_keys.len()
@@ -2816,27 +2821,28 @@ mod projection_tests {
             );
             notify_input(&a, &region);
             assert_eq!(*arrivals.read().unwrap(), vec![region.clone()]);
-            let first = reader.read_in_pipeline(keys_between(5, 5));
+            let first = reader.read_in_pipeline(indices_between(5, 5));
             assert_eq!(
                 int_entries(&first),
                 if first_present { vec![(5, 5)] } else { vec![] }
             );
             assert_eq!(
-                first.level_statement().contains(&Value::UInt(5)),
+                first.level_statement().contains(&Value::index(5)),
                 first_present
             );
             let release = first.to_guard();
-            assert_eq!(release.subsumes(&keys_between(5, 5)), first_present);
+            assert_eq!(release.subsumes(&indices_between(5, 5)), first_present);
             reader.release(release);
-            *cell.write().unwrap() = int_column(if second_present { vec![5] } else { vec![] }, key);
+            *cell.write().unwrap() =
+                int_list_column(if second_present { vec![5] } else { vec![] }, key);
             notify_input(&b, &region);
             assert_eq!(*arrivals.read().unwrap(), vec![region.clone(), region]);
-            let second = reader.read_in_pipeline(keys_between(5, 5));
+            let second = reader.read_in_pipeline(indices_between(5, 5));
             assert_eq!(
                 int_entries(&second),
                 if second_present { vec![(5, 5)] } else { vec![] }
             );
-            assert!(second.to_guard().subsumes(&keys_between(5, 5)));
+            assert!(second.to_guard().subsumes(&indices_between(5, 5)));
         }
     }
 
@@ -2844,7 +2850,7 @@ mod projection_tests {
     /// holds `[0, 2, 4, 6]` and the odd arm `odd`, each with its own statement.
     fn scripted_union(odd: Tile) -> (Box<dyn TileProducer>, Arc<RwLock<Tile>>) {
         let (even, _) = ScriptedOp::new(
-            int_column(vec![0, 2, 4, 6], Predicate::True),
+            int_list_column(vec![0, 2, 4, 6], Predicate::True),
             stream_tiling(),
         );
         let (odd, odd_cell) = ScriptedOp::new(odd, stream_tiling());
@@ -2866,8 +2872,8 @@ mod projection_tests {
     #[test]
     #[should_panic(expected = "claimed by more than one arm")]
     fn arms_that_deliver_one_key_in_the_same_pull_are_rejected() {
-        let (mut union, _) = scripted_union(int_column(vec![1, 3, 6], Predicate::True));
-        union.read_in_pipeline(keys_between(0, ROWS - 1));
+        let (mut union, _) = scripted_union(int_list_column(vec![1, 3, 6], Predicate::True));
+        union.read_in_pipeline(indices_between(0, ROWS - 1));
     }
 
     /// An arm that delivers a key a sibling delivered earlier, after the consumer released it,
@@ -2880,8 +2886,8 @@ mod projection_tests {
     /// a contract.
     #[test]
     fn a_key_a_sibling_already_delivered_is_dropped_from_the_arm_after_release() {
-        let (mut union, odd_cell) = scripted_union(int_column(vec![1, 3], Predicate::True));
-        let first = union.read_in_pipeline(keys_between(0, ROWS - 1));
+        let (mut union, odd_cell) = scripted_union(int_list_column(vec![1, 3], Predicate::True));
+        let first = union.read_in_pipeline(indices_between(0, ROWS - 1));
         assert_eq!(
             int_entries(&first),
             vec![(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (6, 6)]
@@ -2890,12 +2896,12 @@ mod projection_tests {
 
         // The odd arm now holds key 6 with a value of its own, which the even arm delivered
         // as 6 in the first pull.
-        let mut tile = int_column(vec![1, 3, 6], Predicate::True);
+        let mut tile = int_list_column(vec![1, 3, 6], Predicate::True);
         if let Tile::DataFunction { codomain, .. } = &mut tile {
             **codomain = Tile::Scalar(ColumnValue::ints(vec![1, 3, 600]));
         }
         *odd_cell.write().unwrap_or_else(PoisonError::into_inner) = tile;
-        let second = union.read_in_pipeline(keys_between(0, ROWS - 1));
+        let second = union.read_in_pipeline(indices_between(0, ROWS - 1));
         assert!(
             int_entries(&second).is_empty(),
             "neither the odd arm's 6 nor anything released comes back"
@@ -2925,6 +2931,6 @@ mod projection_tests {
     #[should_panic(expected = "keys its rows by arm")]
     fn a_tagged_union_rejects_a_key_projection() {
         let (mut union, _, _) = merged_branches(false);
-        union.read_in_pipeline(keys_between(0, 3));
+        union.read_in_pipeline(indices_between(0, 3));
     }
 }

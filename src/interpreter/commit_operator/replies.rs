@@ -13,7 +13,7 @@ pub(crate) struct Finished {
 impl Finished {
     pub(crate) fn new(domain: Extent) -> Arc<Self> {
         Arc::new(Self {
-            base: OperatorBase::new(read_tiling(domain, &Extent::Base(BaseType::UInt))),
+            base: OperatorBase::new(read_tiling(domain, &Extent::UInt)),
             complete: Mutex::new(Predicate::False),
         })
     }
@@ -248,7 +248,7 @@ impl TileProducer for ReplyReader {
             && keys.end() - keys.start() < uint_of_row(state.rows.len())
         {
             keys.filter_map(|k| {
-                let key = Value::UInt(k);
+                let key = self.tap.positions.position(k);
                 let value = state.rows.get(&key)?;
                 complete.contains(&key).then(|| (key, value.clone()))
             })
@@ -284,12 +284,7 @@ impl TileProducer for ReplyReader {
 mod tests {
     use super::*;
     fn tap() -> Arc<TransactionReplies> {
-        TransactionReplies::new(
-            Value::Unit,
-            Extent::Base(BaseType::UInt),
-            Extent::Base(BaseType::UInt),
-            Default::default(),
-        )
+        TransactionReplies::new(Value::Unit, Extent::UInt, Extent::UInt, Default::default())
     }
     fn rows(keys: Predicate) -> TileGuard {
         TileGuard::Function(FunctionGuard::Domain(keys))
@@ -362,7 +357,7 @@ mod tests {
 
     #[test]
     fn nested_read_keeps_the_requested_child_of_a_partial_row() {
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let tap = TransactionReplies::new(
             Value::Unit,
             uint.clone(),
@@ -586,7 +581,7 @@ mod tests {
         use crate::interpreter::tile_operators::{Constant, SlotReader, Version};
         let owner = Arc::new(FanOut::new(Arc::new(Constant::new(
             Value::UInt(0),
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
         ))));
         let tap = tap();
         let base = tap.fan();

@@ -131,7 +131,7 @@ fn a_filtered_collection_keeps_the_keys_of_its_survivors() {
     "#});
     assert_eq!(
         format!("{}", v.expect("a value")),
-        "Function [ (): Function [ u2: 3, u3: 4 ] ]"
+        "Function [ (): Function [ 2: 3, 3: 4 ] ]"
     );
 }
 
@@ -536,8 +536,8 @@ fn a_sink_accumulates_across_two_deliveries() {
 
     assert_eq!(
         format!("{}", sink.value().expect("a value")),
-        "Function [ 10, 20 ]",
-        "both deliveries are in the accumulated value"
+        "Function [ u0: 10, u1: 20 ]",
+        "both deliveries are in the accumulated value, keyed by the source's positions"
     );
 }
 

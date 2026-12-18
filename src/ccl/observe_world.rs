@@ -245,7 +245,7 @@ fn holds_reading(e: &Expr) -> bool {
 }
 
 /// Whether `e` holds a reading this pass gave an operand, outside its type slots.
-fn holds_bound_reading(e: &Expr) -> bool {
+pub(crate) fn holds_bound_reading(e: &Expr) -> bool {
     if matches!(e.node, TypedExprNode::Builtin(Builtin::Reading(_))) {
         return true;
     }

@@ -184,7 +184,7 @@ mod tests {
             )
         };
         let output = Tiling::cells(Extent::Function {
-            domain: Box::new(Extent::Base(BaseType::UInt)),
+            domain: Box::new(Extent::UInt),
             codomain: Box::new(Extent::Base(BaseType::Int)),
         });
         assert!(materialize_ready(input(false), CurryLevel::OUTERMOST, &output).is_empty());
@@ -213,9 +213,9 @@ mod tests {
             BitSet::new(),
         );
         let output = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             Tiling::cells(Extent::Function {
-                domain: Box::new(Extent::Base(BaseType::UInt)),
+                domain: Box::new(Extent::UInt),
                 codomain: Box::new(Extent::Base(BaseType::Int)),
             }),
         );

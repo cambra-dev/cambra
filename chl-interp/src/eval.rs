@@ -420,7 +420,7 @@ impl Traits {
                 }
                 _ => Tells::Yes,
             },
-            (TypePattern::Base(b), Value::Int(_)) => tell(b == "Int" || b == "UInt"),
+            (TypePattern::Base(b), Value::Int(_)) => tell(b == "Int"),
             (TypePattern::Base(b), Value::Str(_)) => tell(b == "String"),
             (TypePattern::Base(b), Value::Bool(_)) => tell(b == "Bool"),
             (TypePattern::Base(b), Value::Unit) => tell(b == "Unit"),
@@ -3584,7 +3584,6 @@ impl Interp {
             Some(
                 SurfaceBuiltin::Set
                 | SurfaceBuiltin::EmptyMap
-                | SurfaceBuiltin::IntToUint
                 | SurfaceBuiltin::Begin
                 | SurfaceBuiltin::TestSink,
             )

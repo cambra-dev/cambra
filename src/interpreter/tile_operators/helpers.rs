@@ -248,31 +248,36 @@ pub(crate) fn restate_value_reads(
 ///   through the table.
 /// - A one-level [`Tile::DataFunction`]: a point-lookup table keyed by domain value.
 ///
+/// `keys` is the function's domain: a collection's keys, at which the input is looked up.
+/// `argument_extent` is the input's own extent, cut to the fields
+/// `keys` declares ([`Extent::declared_by`]), which a computed function reads it at.
 /// `output_extent` types the output column for the bindings-table case and for an empty
 /// scalar; it is unused for `ComputableFunction`, which determines its own output type, and
 /// for a collection, whose values carry their own.
 pub(crate) fn apply_selected_function_tile(
     function_tile: Tile,
     mut input: Tile,
-    input_extent: &Extent,
+    keys: &Extent,
+    argument_extent: &Extent,
     output_extent: &Extent,
 ) -> Tile {
     match function_tile {
         func @ Tile::Scalar(_) => match func.as_single() {
-            Some(Value::ComputableFunction(f)) => f.apply_selected_at(input, input_extent),
+            Some(Value::ComputableFunction(f)) => f.apply_selected_at(input, argument_extent),
             Some(Value::Function(bindings)) => {
                 if bindings_are_list(&bindings) {
-                    // Inputs are sequential u0, u1, … so input holds raw indices.
+                    // The bindings' inputs are the list indices 0, 1, …, so the input holds
+                    // positions in the table.
                     let table = Tile::from_values(
                         bindings.into_iter().map(|b| b.output).collect(),
                         output_extent,
                     );
                     input.transform_by_list(table)
                 } else {
-                    let (keys, values) = bindings.into_iter().map(|b| (b.input, b.output)).unzip();
-                    let keys = Tile::from_values(keys, input_extent);
+                    let (bound, values) = bindings.into_iter().map(|b| (b.input, b.output)).unzip();
+                    let bound = Tile::from_values(bound, keys);
                     let values = Tile::from_values(values, output_extent);
-                    input.transform_by_map(keys, values)
+                    input.transform_by_map(bound, values)
                 }
             }
             None => Tile::from_values(Vec::new(), output_extent),
@@ -617,6 +622,7 @@ mod tests {
                 function,
                 scalar_tile_to_column_value(input),
                 &domain,
+                &domain,
                 &int
             ),
             Tile::Scalar(ColumnValue::ints(vec![3, 1]))
@@ -666,7 +672,7 @@ mod tests {
     /// of lists.
     #[test]
     fn open_collections_opens_every_level() {
-        let list = function(Extent::Base(BaseType::UInt), Extent::Base(BaseType::Int));
+        let list = function(Extent::UInt, Extent::Base(BaseType::Int));
         let extent = function(Extent::Base(BaseType::String), list);
         let cells = Tile::Scalar(ColumnValue::Variants(vec![
             map_value(vec![

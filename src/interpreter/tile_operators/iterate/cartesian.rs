@@ -506,7 +506,7 @@ mod tests {
                     let Value::Record(pair) = domain.index_at(i) else {
                         panic!("expected a pair");
                     };
-                    (pair["a"].as_uint(), pair["b"].as_uint())
+                    (pair["a"].as_uint(), pair["b"].as_position())
                 })
                 .collect();
             pairs.sort_unstable();
@@ -520,7 +520,7 @@ mod tests {
         let batch = |b| {
             Predicate::from_column_value(&Tile::record(HashMap::from([
                 ("a".into(), Tile::from_uints(vec![0, 1])),
-                ("b".into(), Tile::from_uints(b)),
+                ("b".into(), Tile::from_indices(b)),
             ])))
         };
         let arms = vec![batch(vec![0, 1]), batch(vec![2, 3])];
@@ -555,7 +555,8 @@ mod tests {
         add(&a, &[0, 1, 2], prefix(2));
         let mut p = head(Extent::DataSourceDomain(a.runtime()), Extent::uint_range(3));
         assert_eq!(rows(&mut *p), 9);
-        let guard = product(prefix(1), prefix(0)).union(&product(prefix(0), prefix(1)));
+        let index_prefix = |last| Predicate::at_or_below(Value::index(last));
+        let guard = product(prefix(1), index_prefix(0)).union(&product(prefix(0), index_prefix(1)));
         let mut tile = p.read_in_pipeline(guard.clone());
         tile.compact();
         let Tile::DataFunction { domain, .. } = tile else {
@@ -665,7 +666,7 @@ mod tests {
         assert_eq!(domain.len(), 2);
         assert!(domain_predicate.contains(&Value::Record(HashMap::from([
             ("a".into(), Value::UInt(0)),
-            ("b".into(), Value::UInt(0)),
+            ("b".into(), Value::index(0)),
         ]))));
     }
 

@@ -459,7 +459,7 @@ mod tests {
                 growing::{Input, KEYS, NestedInput, source},
                 guard_covers, map_aggregate_over,
                 test_helpers::{
-                    ProjectionSpy, int_entries, keys_between, paths_guard, two_levels_of_ints,
+                    ProjectionSpy, indices_between, int_entries, paths_guard, two_levels_of_ints,
                 },
             },
             types::BaseType,
@@ -487,7 +487,7 @@ mod tests {
         let empty_close = matches!(target, TestBreaker::NestedMemoClosingEmpty) || ancestors;
         let releasing = matches!(target, TestBreaker::NestedMemoReleasing) || empty_close;
         let nested = matches!(target, TestBreaker::NestedMemo) || releasing;
-        let point = |key| Predicate::point(Value::UInt(key));
+        let point = |key| Predicate::point(Value::index(key));
         let claim = |key| {
             if record {
                 let part = if key == 0 {
@@ -508,7 +508,7 @@ mod tests {
                 if ancestors {
                     crate::interpreter::CurryLevel::new(2).wrap_guard(TileGuard::Function(
                         FunctionGuard::Domain(Predicate::qualified(
-                            Predicate::exactly(&[Value::UInt(0), Value::UInt(0)]),
+                            Predicate::exactly(&[Value::index(0), Value::index(0)]),
                             inner,
                         )),
                     ))
@@ -516,7 +516,7 @@ mod tests {
                     paths_guard(Predicate::qualified(point(0), inner))
                 }
             } else {
-                keys_between(key, key)
+                indices_between(key, key)
             }
         };
         let (entered, pulling) = mpsc::channel();
@@ -542,7 +542,7 @@ mod tests {
                     };
                     **codomain = Tile::grouped(
                         vec![0, 1],
-                        Tile::Scalar(ColumnValue::UInts(vec![0, 0])),
+                        Tile::from_indices(vec![0, 0]),
                         codomain.clone(),
                         Predicate::True,
                         Default::default(),
@@ -684,7 +684,7 @@ mod tests {
                 );
                 assert!(fields[field(1 - key)].is_empty());
             } else if nested {
-                let row = keys_between(0, 0);
+                let row = indices_between(0, 0);
                 let closing_claim = if releasing { 1 } else { 0 };
                 let expected = if key == closing_claim {
                     guard_minus(&row, &claim(1 - key))
@@ -696,7 +696,7 @@ mod tests {
                         && guard_covers(&morsel.guard, &expected)
                 );
                 assert_eq!(guard_covers(&memo.complete(), &row), key == 0 || releasing);
-                assert!(!guard_covers(&memo.complete(), &keys_between(1, 1)));
+                assert!(!guard_covers(&memo.complete(), &indices_between(1, 1)));
                 let values = if key == 0 {
                     vec![0, 1]
                 } else if empty_close {
@@ -727,7 +727,7 @@ mod tests {
             else {
                 panic!("grouped sums")
             };
-            assert_eq!(domain.index_at(0), Value::UInt(key));
+            assert_eq!(domain.index_at(0), Value::index(key));
             let Tile::Aggregation {
                 accumulator,
                 terminal,
@@ -814,7 +814,7 @@ mod tests {
         if nested {
             while let Next::Morsel(morsel) = dispatcher.try_claim(Some(reader)) {
                 assert!(
-                    morsel.guard.intersect(&keys_between(0, 0)).is_empty(),
+                    morsel.guard.intersect(&indices_between(0, 0)).is_empty(),
                     "finish must not publish any of row 0 again: {:?}",
                     morsel.guard
                 );
@@ -845,7 +845,7 @@ mod tests {
             MemoProducer,
             growing::{Input, source},
             share_breaker,
-            test_helpers::{int_entries, keys_between},
+            test_helpers::{indices_between, int_entries},
         };
 
         let (source_id, reader_id) = (PipelineId(0), PipelineId(1));
@@ -853,7 +853,7 @@ mod tests {
         let (resume, released) = mpsc::channel();
         let input = PausedInput {
             inner: Box::new(Input::over(&source(0..2))),
-            paused: keys_between(1, 1),
+            paused: indices_between(1, 1),
             pause_on_release: false,
             entered,
             resume: Mutex::new(released),
@@ -877,7 +877,7 @@ mod tests {
             .with_source(&**reader.shared_breaker().unwrap());
         dispatcher.order(source_id);
         for key in 0..2 {
-            dispatcher.queue_for(source_id, &keys_between(key, key));
+            dispatcher.queue_for(source_id, &indices_between(key, key));
         }
         let consume = || {
             let claim = dispatcher.claim_morsel(source_id).unwrap();
@@ -929,7 +929,7 @@ mod tests {
             .into(),
         );
         let row = Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![7])),
+            Tile::from_indices(vec![7]),
             Box::new(record),
             Predicate::False,
             Default::default(),
@@ -937,7 +937,7 @@ mod tests {
         let field = |name| {
             Projection::within(
                 CurryLevel::OUTERMOST,
-                Predicate::point(Value::UInt(7)),
+                Predicate::point(Value::index(7)),
                 Projection::of_field(name, Projection::Everything),
             )
             .guard(&tiling)
@@ -964,7 +964,10 @@ mod tests {
         let (first, second, remaining) =
             deliver_sibling_morsels(&customers, &tiling, [field(2), field(4)], on_release);
         for (tile, item, value) in [(first, 4, 74), (second, 2, 72)] {
-            assert_eq!(tile.paths_at(CurryLevel::OUTERMOST), [vec![Value::UInt(7)]]);
+            assert_eq!(
+                tile.paths_at(CurryLevel::OUTERMOST),
+                [vec![Value::index(7)]]
+            );
             let Tile::Record { fields, .. } = tile.deepest_values() else {
                 panic!("expected customer record")
             };
@@ -972,7 +975,7 @@ mod tests {
             assert_eq!(fields["profile"].cell_count(), 0);
             assert_eq!(
                 fields["history"].paths_at(CurryLevel::new(1)),
-                [vec![Value::UInt(3), Value::UInt(item)]]
+                [vec![Value::index(3), Value::index(item)]]
             );
             assert_eq!(
                 fields["history"].deepest_values(),
@@ -994,7 +997,7 @@ mod tests {
         let tiling = customer_tiling();
         let profile = Projection::within(
             CurryLevel::OUTERMOST,
-            Predicate::point(Value::UInt(7)),
+            Predicate::point(Value::index(7)),
             Projection::of_field("profile", Projection::Everything),
         )
         .guard(&tiling);
@@ -1028,7 +1031,7 @@ mod tests {
         let tiling = customer_tiling();
         let customer_eight = Projection::within(
             CurryLevel::OUTERMOST,
-            Predicate::point(Value::UInt(8)),
+            Predicate::point(Value::index(8)),
             Projection::of_field(
                 "profile",
                 Projection::of_field("rank", Projection::Everything),
@@ -1098,7 +1101,7 @@ mod tests {
         );
         let rows = Tile::grouped(
             vec![0],
-            Tile::Scalar(ColumnValue::UInts(vec![7, 8])),
+            Tile::from_indices(vec![7, 8]),
             Box::new(Tile::record(
                 [
                     ("account".into(), accounts),
@@ -1125,7 +1128,7 @@ mod tests {
         use crate::interpreter::CurryLevel;
         Projection::within(
             CurryLevel::OUTERMOST,
-            Predicate::point(Value::UInt(row)),
+            Predicate::point(Value::index(row)),
             Projection::of_field(name, Projection::Everything),
         )
         .guard(tiling)
@@ -1218,7 +1221,7 @@ mod tests {
         let group = |starts, keys, values| {
             Tile::grouped(
                 starts,
-                Tile::Scalar(ColumnValue::UInts(keys)),
+                Tile::from_indices(keys),
                 Box::new(values),
                 Predicate::False,
                 Default::default(),
@@ -1300,10 +1303,10 @@ mod tests {
         use crate::interpreter::CurryLevel;
         Projection::within(
             CurryLevel::OUTERMOST,
-            Predicate::point(Value::UInt(7)),
+            Predicate::point(Value::index(7)),
             Projection::of_field(
                 "history",
-                Projection::of_path(&[Value::UInt(3), Value::UInt(item)]),
+                Projection::of_path(&[Value::index(3), Value::index(item)]),
             ),
         )
         .guard(tiling)
@@ -1313,7 +1316,7 @@ mod tests {
     fn a_whole_customer_read_serializes_with_each_history_item() {
         use super::*;
         let tiling = customer_tiling();
-        let whole = Projection::admitting(Predicate::point(Value::UInt(7))).guard(&tiling);
+        let whole = Projection::admitting(Predicate::point(Value::index(7))).guard(&tiling);
         let two = customer_history_item(&tiling, 2);
         let four = customer_history_item(&tiling, 4);
         let queue = Queue::new();
@@ -1493,14 +1496,14 @@ mod tests {
         use crate::interpreter::tile_operators::{
             MemoProducer,
             growing::{Input, growing_source, ints},
-            test_helpers::{keys_between, push_to},
+            test_helpers::{indices_between, push_to},
         };
 
         let source = growing_source([0, 2, 4]);
         let mut memo = MemoProducer::over(Box::new(Input::over(&source)), &ints());
         push_to(&mut memo, &[1]);
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 2).with_source(&memo);
-        let requested = keys_between(0, 5);
+        let requested = indices_between(0, 5);
         let consume = |guard| {
             let mut pushes = dispatcher.pushes(PipelineId(0));
             memo.consume_for_dispatch(InputId::ONLY, guard, &mut pushes);
@@ -1512,7 +1515,7 @@ mod tests {
             }
             received
         };
-        let point = |k| keys_between(k, k);
+        let point = |k| indices_between(k, k);
         assert_eq!(
             consume(requested.clone()),
             vec![point(0).union(&point(2)), point(4)]
@@ -1523,7 +1526,7 @@ mod tests {
         assert_eq!(consume(requested.clone()), vec![absent]);
         // Completing the remaining positions closes the whole finite collection.
         let rest = guard_minus(&ints().universal_guard(), &requested);
-        assert_eq!(consume(keys_between(6, 11)), vec![rest]);
+        assert_eq!(consume(indices_between(6, 11)), vec![rest]);
     }
 
     /// The first handler holds its schedule and its store until a distinct worker enters the

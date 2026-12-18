@@ -251,10 +251,13 @@ impl ScalarProgram {
                     let operand = shapes.get(*operand as usize)?.view()?;
                     super::unaryop_result_column(*op, &operand)
                 }
+                // The result's column is the operator's alone; each operand still has to read
+                // as a column.
                 Instr::Bin(op, a, b) => {
-                    let left = shapes.get(*a as usize)?.view()?;
-                    shapes.get(*b as usize)?.view()?;
-                    super::binop_result_column(*op, &left)
+                    for operand in [a, b] {
+                        shapes.get(*operand as usize)?.view()?;
+                    }
+                    super::binop_result_column(*op)
                 }
                 Instr::Prim(p, args) => {
                     for arg in args {
@@ -381,7 +384,7 @@ fn value_extent(value: &Value) -> Option<Extent> {
     Some(match value {
         Value::Unit => Extent::Base(BaseType::Unit),
         Value::Int(_) => Extent::Base(BaseType::Int),
-        Value::UInt(_) => Extent::Base(BaseType::UInt),
+        Value::UInt(_) => Extent::UInt,
         Value::String(_) => Extent::Base(BaseType::String),
         Value::Bool(_) => Extent::Base(BaseType::Bool),
         Value::Record(fields) => Extent::Record(

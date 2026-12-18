@@ -1327,20 +1327,6 @@ f(1)
     )
 }
 
-/// Test the UInt trait instance of ^+. Currently pins the fact that a
-/// numeric literal can only be inferred as an Int.
-#[test]
-fn refined_add_uint_row() {
-    check_compile_error(
-        indoc! {r#"
-def f(p) => {UInt where _ == p + p}:
-    p ^+ p
-f(1)
-        "#},
-        "Type mismatch for this call: expected UInt, found Int",
-    )
-}
-
 /// Type error messages show the original code the user wrote, despite
 /// the pre-inference ANF phase.
 #[test]
@@ -1689,7 +1675,7 @@ ys = [x ^+ i for i in [1,2,3] if i > 1]
 ys
     "#},
     Tile::data_function(
-        Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
+        Tile::from_indices(vec![1, 2]),
         Box::new(Tile::Scalar(ColumnValue::ints(vec![5, 6]))),
         Predicate::True,
         BitSet::new(),
@@ -1702,9 +1688,9 @@ ys = [[x ^+ j for j in [1,2]] for i in [1,2] if i > 1]
 ys
     "#},
     Tile::data_function(
-        Tile::Scalar(ColumnValue::UInts(vec![1])),
+        Tile::from_indices(vec![1]),
         Box::new(Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+            Tile::from_indices(vec![0, 1]),
             Box::new(Tile::Scalar(ColumnValue::ints(vec![4, 5]))),
             Predicate::True,
             BitSet::new(),
@@ -1730,7 +1716,7 @@ ys = [i for i in xs if i > 1]
 ys
         "#},
         Tile::data_function(
-            Tile::Scalar(ColumnValue::UInts(vec![1, 2])),
+            Tile::from_indices(vec![1, 2]),
             Box::new(Tile::Scalar(ColumnValue::ints(vec![2, 3]))),
             Predicate::True,
             BitSet::new(),
@@ -1750,14 +1736,8 @@ ys
         "#},
         Tile::data_function(
             Tile::record(HashMap::from([
-                (
-                    "_0".into(),
-                    Tile::Scalar(ColumnValue::UInts(vec![0, 0, 1, 1])),
-                ),
-                (
-                    "_1".into(),
-                    Tile::Scalar(ColumnValue::UInts(vec![0, 1, 0, 1])),
-                ),
+                ("_0".into(), Tile::from_indices(vec![0, 0, 1, 1])),
+                ("_1".into(), Tile::from_indices(vec![0, 1, 0, 1])),
             ])),
             Box::new(Tile::Scalar(ColumnValue::ints(vec![9, 10, 10, 11]))),
             Predicate::record(HashMap::from([
@@ -2772,7 +2752,7 @@ fn a_written_domain_admits_a_plain_collection(#[case] code: &str, #[case] expect
             sum(a) + sum(b)
         both([1, 2], [3, 4, 5])
     "},
-    "Type mismatch for this call: expected {UInt where _ < 2}, found {UInt where _ < 3}",
+    "Type mismatch for this call: expected {Int where _ >= 0 and _ < 2}, found {Int where _ >= 0 and _ < 3}",
 )]
 #[case::a_sum_in_a_nominal_type(
     indoc! {"

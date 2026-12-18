@@ -76,6 +76,9 @@ pub(super) struct Query<'a> {
     solver: &'a mut Solver,
     below: &'a mut SubtypeCheck<'a>,
     witness_comparison_types: Vec<(WitnessId, Type)>,
+    /// The comparison type of a range: `Int`, or a representative range where the query is
+    /// for how keys are held ([`Self::reading_ranges_as`]).
+    ranges_as: Type,
 }
 
 impl<'a> Query<'a> {
@@ -84,7 +87,13 @@ impl<'a> Query<'a> {
             solver,
             below,
             witness_comparison_types: Vec::new(),
+            ranges_as: Type::Base(BaseType::Int),
         }
+    }
+
+    /// This query, with every range compared at `ranges_as` rather than at `Int`.
+    pub(super) fn reading_ranges_as(self, ranges_as: Type) -> Self {
+        Self { ranges_as, ..self }
     }
 }
 
@@ -182,7 +191,7 @@ impl Query<'_> {
                 return if self.range_lengths(tests).0.is_empty() {
                     ControlFlow::Continue(())
                 } else {
-                    visit(Type::Base(BaseType::UInt))
+                    visit(self.ranges_as.clone())
                 };
             }
             match self.fixed_comparison_type(tests) {
@@ -332,6 +341,14 @@ impl Query<'_> {
     /// shape, and every member of `SubtypesOf(𝐵)`, for a scalar `𝐵`, has `𝐵`'s comparison type. A
     /// fixed record shape conflicts with an upper bound requiring a field the record lacks.
     fn shapes_conflict(&mut self, tests: &[Test<'_>]) -> bool {
+        // Emptiness is the comparison types', where a range is an `Int`.
+        let ranges_as = std::mem::replace(&mut self.ranges_as, Type::Base(BaseType::Int));
+        let conflict = self.shapes_conflict_at_int(tests);
+        self.ranges_as = ranges_as;
+        conflict
+    }
+
+    fn shapes_conflict_at_int(&mut self, tests: &[Test<'_>]) -> bool {
         let mut held: Vec<Type> = Vec::new();
         for test in tests.iter().filter(|test| test.positive) {
             let ty = match test.kind {
@@ -375,7 +392,7 @@ impl Query<'_> {
             let ty = match test.kind {
                 TypeKind::LosslessSubtypesOf(bound) => self.comparison_type(bound),
                 TypeKind::SubtypesOf(bound) => match self.comparison_type(bound) {
-                    ty @ Type::Base(_) => ty,
+                    ty @ (Type::Base(_) | Type::UIntRange(_)) => ty,
                     _ => continue,
                 },
                 _ => continue,
@@ -401,7 +418,7 @@ impl Query<'_> {
 
     fn comparison_type_unsorted(&mut self, ty: &Type) -> Type {
         match ty.peel_refinements() {
-            Type::UIntRange(_) => Type::Base(BaseType::UInt),
+            Type::UIntRange(_) => self.ranges_as.clone(),
             ty @ (Type::Param(_) | Type::FamilyApp(_)) => {
                 let param = match ty {
                     Type::Param(param) => param,
@@ -529,7 +546,7 @@ impl Query<'_> {
                 TypeKind::SubtypesOf(bound) | TypeKind::LosslessSubtypesOf(bound) => match &**bound
                 {
                     Type::UIntRange(n) => Some(IntervalSet::from(Interval::closed(0, *n))),
-                    Type::Base(BaseType::UInt) => {
+                    Type::Base(BaseType::Int) => {
                         Some(IntervalSet::from(Interval::closed(0, u64::MAX)))
                     }
                     Type::Base(_) => Some(IntervalSet::empty()),
@@ -774,7 +791,7 @@ mod tests {
         assert_eq!(
             got,
             crate::interpreter::Extent::Function {
-                domain: Box::new(crate::interpreter::Extent::Base(BaseType::UInt)),
+                domain: Box::new(crate::interpreter::Extent::all_indices()),
                 codomain: Box::new(crate::interpreter::Extent::Base(BaseType::Int)),
             }
         );
@@ -785,11 +802,11 @@ mod tests {
         use crate::ccl::{BinOpKind, CompareKind, Lit, Name, TypedExpr};
         let list = Type::list_of(Type::Base(BaseType::Int));
         let witnesses = list.sum().unwrap();
-        let uint = Type::Base(BaseType::UInt);
+        let int = Type::Base(BaseType::Int);
         let predicate = TypedExpr::binop(
-            TypedExpr::var(Name::elem()).with_ty(uint.clone()),
+            TypedExpr::var(Name::elem()).with_ty(int.clone()),
             BinOpKind::Compare(CompareKind::NotEquals),
-            TypedExpr::lit(Lit::int(1)).with_ty(uint),
+            TypedExpr::lit(Lit::int(1)).with_ty(int),
         )
         .with_ty(Type::Base(BaseType::Bool));
         let filtered = crate::ccl::ccl_utils::refine_with_bare(

@@ -16,9 +16,9 @@ specifies how the collection constructors use them.
 
 ## Index range notation
 
-`Type::UIntRange(n)` renders as `0..n`: the unsigned indices from zero up to, but not including,
-`n`. The empty domain is `0..0`, and the domain holding only zero is `0..1`. The rendering has no
-brackets, so a range domain never reads as a list literal: `0..3 ⤇ Int` is a collection of three
+`Type::UIntRange(n)` renders as `0..n`: the integers from zero up to, but not including, `n`. The
+empty domain is `0..0`, and the domain holding only zero is `0..1`. The rendering has no brackets,
+so a range domain never reads as a list literal: `0..3 ⤇ Int` is a collection of three
 integers, and `[0, 3]` is a two-element list. These are rendered types, not CHL expressions; a
 source annotation writes `Array(n, T)` for a collection over `0..n`.
 
@@ -34,7 +34,7 @@ The annotation forms lower through `lower_type_application` in `lower/stmts.rs`:
 | Annotation | CCL representation | Domain information |
 |---|---|---|
 | `Array(n, T)` | `UIntRange(n) ⤇ T` | A statically written length. `n` must be a non-negative integer literal representable as `usize`. |
-| `List(T)` | `Σ (D : UIntRanges). D ⤇ T` | Some unsigned index range; the annotation does not name its length. |
+| `List(T)` | `Σ (D : UIntRanges). D ⤇ T` | Some index range; the annotation does not name its length. |
 | `Set(K)` | `Σ (D : LosslessSubtypesOf(K)). D ⤇ unit` | A refinement of key type `K`, with unit values. |
 | `Map(K, V)` | `Σ (D : LosslessSubtypesOf(K)). D ⤇ V` | A refinement of key type `K` with values of type `V`. |
 | `FullMap(K, V)` | `K ⤇ V` | The domain is `K` itself, not a sum witness. |
@@ -43,7 +43,7 @@ The annotation forms lower through `lower_type_application` in `lower/stmts.rs`:
 A map's domain is below its key type by a lossless edge, one with no step that drops a record field
 or a tuple position, so keys distinct in the domain stay distinct in the key type
 ([Lossless edges](type-inference.md#lossless-edges)). The domain can have fewer variant arms, a
-range `0..𝑛` where the key type has `UInt`, and refinement predicates the key type lacks. A
+range `0..𝑛` where the key type has `Int`, and refinement predicates the key type lacks. A
 comparison of keys still requires an `Equatable` instance.
 
 `Array` and `FullMap` have explicit domains. The other four are sums. Introducing a sum
@@ -456,8 +456,8 @@ membership at runtime, returning `Option`. The
 A `FullMap(K, V)` parameter with a key of type `K` supplies that proof.
 That typing rule does not construct a value at such a domain. A concrete keyed domain requires
 its own membership evidence; a known source element does not currently acquire it automatically.
-A list's proven lookup accepts a `UInt` key whose refinement entails the range bound, such as
-`xs[int_to_uint(1)]!` over `0..3` (see
+A list's proven lookup accepts an `Int` key whose refinement entails the range bound, such as
+`xs[1]!` over `0..3` (see
 [Semantic entailment as a fallback](type-inference.md#semantic-entailment-as-a-fallback)).
 
 ### The checked lookup `𝑐[𝑘]`
@@ -472,7 +472,9 @@ Lowering emits `(c, k) ▷ lookup?`. `emit_apply` intercepts that builtin applic
    codomain.
 3. The compiler's structural key comparison requirement, `__LookupKey`, waits on the values
    type. Each arriving data function supplies the comparison types of its positions.
-   A `UIntRanges` witness supplies `UInt`; a `LosslessSubtypesOf(K)` witness supplies the
+   A `UIntRanges` witness supplies `Int`, so a list's checked lookup at a key outside the
+   range, negative or past the end, types and answers `none`; a `LosslessSubtypesOf(K)`
+   witness supplies the
    comparison type of `K`. An enumerated kind supplies each distinct comparison type
    separately. The requirement states `Equatable(K, P)` of the key at its own type `K` and each
    such position comparison type `P`. It neither joins them nor bounds the key by a particular
@@ -541,21 +543,20 @@ same option tile at runtime.
 A guard supplies a fact to its own arm's body when a type may state it and it reads no mutable
 variable (`smt::guard_facts`). A type may state names, literals, tuples, lists, records,
 constructor applications, operators, projections, and applications of `ctor_is`, `ctor_payload`,
-`box`, `int_to_uint` and the checked lookup (`smt::type_may_state`). A `match` arm supplies its arm facts instead
+`box` and the checked lookup (`smt::type_may_state`). A `match` arm supplies its arm facts instead
 ([Arm facts](type-inference.md#arm-facts)).
 
 These prove `c[k]!` in the arm they guard:
 
-- a comparison bounding the key, alone or in a conjunction: `xs[k]! if k < int_to_uint(3) else 0`,
+- a comparison bounding the key, alone or in a conjunction: `xs[k]! if 0 <= k and k < 3 else 0`,
   `m[k]! if k == 2 else 0`;
-- a name bound to such a comparison: `ok = k < int_to_uint(3)` then `xs[k]! if ok else 0`;
-- a comparison of the `Int` a key is converted from: `xs[int_to_uint(k)]! if k < 3 else 0`;
+- a name bound to such a comparison: `ok = 0 <= k and k < 3` then `xs[k]! if ok else 0`;
 - a `match` on the lookup's result: `case Option::some(_): r!`.
 
 These supply no fact:
 
 - An earlier guard's negation. An `elif` or `else` arm holds only its own guard, so
-  `0 if k >= int_to_uint(3) else xs[k]!` proves nothing.
+  `0 if k < 0 or k >= 3 else xs[k]!` proves nothing.
 - A method call. In a guard, `r.is_none()` is a call to the method's function, so
   `r! if not r.is_none() else 0` and `xs[k]! if not xs[k].is_none() else 0` prove nothing. A
   refinement predicate reads the same call as `ctor_is(Option::none)`
@@ -567,6 +568,10 @@ These supply no fact:
 `CheckedLookup` searches the domain for each key. A present key supplies `some` with the
 selected codomain tile. A missing key supplies `none` once the domain states that position
 complete. An undecided key contributes no answer.
+
+A list's keys are the `Int`s from 0 (`src/interpreter/design-operators.md`, "List indices as
+keys and as values"). A list holds no negative key, so a negative key answers `none` at once,
+whatever the collection has delivered.
 
 The `some` arm keeps the layout of the value it reads. A collection payload supplies a
 function tile, a record supplies a tile per field, and a variant supplies a tile per arm.

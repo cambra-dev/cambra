@@ -5692,7 +5692,7 @@ mod tests {
         let empty = two_level_uint_int(vec![], vec![], vec![], vec![], Predicate::False);
         use crate::ccl::BaseType;
         use crate::interpreter::Extent;
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let out = Tiling::data_function(
             uint.clone(),
             Tiling::data_function(uint, Tiling::cells(Extent::Base(BaseType::Int))),
@@ -5950,7 +5950,7 @@ mod tests {
             outer_pred,
             BitSet::new(),
         );
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let tiling = Tiling::data_function(
             Extent::Union(TagMap::from_positional(vec![uint.clone(), uint.clone()])),
             Tiling::data_function(uint, Tiling::cells(Extent::Base(BaseType::Int))),
@@ -9189,7 +9189,7 @@ mod tests {
     fn a_cut_keeping_part_of_a_stated_group_states_only_the_paths_kept() {
         use crate::ccl::BaseType;
         use crate::interpreter::Projection;
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let tiling = Tiling::data_function(
             uint.clone(),
             Tiling::data_function(uint, Tiling::cells(Extent::Base(BaseType::Int))),
@@ -9396,10 +9396,16 @@ mod tests {
 
     // ── Tile::merge stating rows whole by parts ───────────────────────────────
 
-    /// Key 0 holding `{k: 1, items: [item ↦ item]}`, with `items` stating `items_stated` beneath
-    /// key 0 and nothing stated at the outermost level. A part read through `items` alone carries
-    /// no `k`.
-    pub(super) fn part_of_row_zero(item: u64, items_stated: Predicate, with_k: bool) -> Tile {
+    /// Key `row`, the one key of its column, holding `{k: 1, items: [item ↦ item]}`, with `items`
+    /// stating `items_stated` beneath `row` and nothing stated at the outermost level. A part read
+    /// through `items` alone carries no `k`.
+    pub(super) fn part_of_row_zero(
+        row: Tile,
+        item: u64,
+        items_stated: Predicate,
+        with_k: bool,
+    ) -> Tile {
+        let row_key = Predicate::from_column_value(&row);
         let k = match with_k {
             true => Tile::Scalar(ColumnValue::ints(vec![1])),
             false => Tile::Scalar(ColumnValue::ints(vec![])),
@@ -9409,7 +9415,7 @@ mod tests {
             false => [("k".into(), BitSet::from_iter([0]))].into(),
         };
         Tile::data_function(
-            Tile::from_uints(vec![0]),
+            row,
             Box::new(Tile::Record {
                 fields: [
                     ("k".into(), k),
@@ -9419,7 +9425,7 @@ mod tests {
                             vec![0],
                             Tile::from_uints(vec![item]),
                             Box::new(Tile::Scalar(ColumnValue::ints(vec![item as i64]))),
-                            Predicate::qualified(Predicate::point(Value::UInt(0)), items_stated),
+                            Predicate::qualified(row_key, items_stated),
                             BitSet::new(),
                         ),
                     ),
@@ -9451,13 +9457,18 @@ mod tests {
     fn merging_the_parts_of_a_row_preserves_completion_across_release(
         #[values(false, true)] gap: bool,
     ) {
-        let mut merged = part_of_row_zero(0, Predicate::point(Value::UInt(0)), true);
+        let mut merged = part_of_row_zero(
+            Tile::from_uints(vec![0]),
+            0,
+            Predicate::point(Value::UInt(0)),
+            true,
+        );
         let rest = match gap {
             false => Predicate::True.minus(&Predicate::point(Value::UInt(0))),
             // Item 1 is held, so it is complete; item 2 is neither held nor stated.
             true => Predicate::True.minus(&Predicate::at_or_below(Value::UInt(2))),
         };
-        merged.merge(part_of_row_zero(1, rest, false));
+        merged.merge(part_of_row_zero(Tile::from_uints(vec![0]), 1, rest, false));
         assert_eq!(is_complete(&merged, 0), !gap);
         // Release the scalar field while the enclosing key and its collection remain live.
         merged.remove_guarded(release_k_only());
@@ -9475,7 +9486,7 @@ mod tests {
     /// statement.
     #[test]
     fn a_row_completed_by_its_last_field_stays_complete_after_release() {
-        let mut merged = part_of_row_zero(0, Predicate::True, false);
+        let mut merged = part_of_row_zero(Tile::from_uints(vec![0]), 0, Predicate::True, false);
         merged.merge(Tile::data_function(
             Tile::from_uints(vec![0]),
             Box::new(Tile::record(
