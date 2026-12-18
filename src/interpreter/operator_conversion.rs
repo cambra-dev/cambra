@@ -2817,14 +2817,34 @@ fn convert_impl_inner(
             ))
         }
 
-        TypedExprNode::Apply { function, argument } if is_applied_flatten_domain(function) => {
+        TypedExprNode::Apply { function, argument }
+            if let TypedExprNode::Apply {
+                function: head,
+                argument: indices,
+            } = &function.node
+                && as_builtin(head) == Some(Builtin::FlattenDomain) =>
+        {
             expect_no_input(input, "flatten_domain")?;
-            convert_flatten_domain(function, argument, ctx)
+            let indices = extract_usize_list(indices)?;
+            Ok(Arc::new(FlattenTupleDomain::new(
+                convert_impl(argument, None, ctx)?,
+                indices,
+            )))
         }
 
-        TypedExprNode::Apply { function, argument } if is_applied_permute_domain(function) => {
+        TypedExprNode::Apply { function, argument }
+            if let TypedExprNode::Apply {
+                function: head,
+                argument: permutation,
+            } = &function.node
+                && as_builtin(head) == Some(Builtin::PermuteDomain) =>
+        {
             expect_no_input(input, "permute_domain")?;
-            convert_permute_domain(function, argument, ctx)
+            let permutation = extract_usize_list(permutation)?;
+            Ok(Arc::new(PermuteRecordDomain::new(
+                convert_impl(argument, None, ctx)?,
+                permutation,
+            )))
         }
 
         // A **partially applied** checked lookup: `𝑐 ▷ curry(lookup?)` is the morphism "look a
@@ -6651,14 +6671,6 @@ fn is_const(expr: &Expr) -> Option<&Expr> {
     None
 }
 
-fn is_applied_permute_domain(expr: &Expr) -> bool {
-    if let TypedExprNode::Apply { function, .. } = &expr.node {
-        as_builtin(function) == Some(Builtin::PermuteDomain)
-    } else {
-        false
-    }
-}
-
 fn extract_usize_list(expr: &Expr) -> Result<Vec<usize>, ConversionError> {
     let TypedExprNode::List(list) = &expr.node else {
         return Err(ConversionError::Unsupported(
@@ -6680,58 +6692,6 @@ fn extract_usize_list(expr: &Expr) -> Result<Vec<usize>, ConversionError> {
                 })
         })
         .collect::<Result<Vec<_>, _>>()
-}
-
-fn convert_permute_domain(
-    function: &Expr,
-    argument: &Expr,
-    ctx: &mut OpConversionContext,
-) -> Result<Arc<dyn TileOperator>, ConversionError> {
-    let TypedExprNode::Apply {
-        function: inner_func,
-        argument: inner_arg,
-    } = &function.node
-    else {
-        unreachable!();
-    };
-    assert_eq!(as_builtin(inner_func), Some(Builtin::PermuteDomain));
-
-    let permutation = extract_usize_list(inner_arg)?;
-
-    Ok(Arc::new(PermuteRecordDomain::new(
-        convert_impl(argument, None, ctx)?,
-        permutation,
-    )))
-}
-
-fn is_applied_flatten_domain(expr: &Expr) -> bool {
-    if let TypedExprNode::Apply { function, .. } = &expr.node {
-        as_builtin(function) == Some(Builtin::FlattenDomain)
-    } else {
-        false
-    }
-}
-
-fn convert_flatten_domain(
-    function: &Expr,
-    argument: &Expr,
-    ctx: &mut OpConversionContext,
-) -> Result<Arc<dyn TileOperator>, ConversionError> {
-    let TypedExprNode::Apply {
-        function: inner_func,
-        argument: inner_arg,
-    } = &function.node
-    else {
-        unreachable!();
-    };
-    assert_eq!(as_builtin(inner_func), Some(Builtin::FlattenDomain));
-
-    let flatten_indices = extract_usize_list(inner_arg)?;
-
-    Ok(Arc::new(FlattenTupleDomain::new(
-        convert_impl(argument, None, ctx)?,
-        flatten_indices,
-    )))
 }
 
 /// Whether `tiling` is a variant's: a union column, or a union of arm tiles where a payload holds
