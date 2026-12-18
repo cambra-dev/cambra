@@ -1937,13 +1937,16 @@ fn feeds_into(expr: &Expr, channel: &Name, out: &mut Vec<NodeId>) {
     expr.walk_children(|child| feeds_into(child, channel, out));
 }
 
-/// Destructure a loop source's collection read view.
+/// Destructure a loop source's collection read view into its domain and item type. A loop
+/// over a feed holds the channel, typed `Feed` until `channelize`, whose read view is the
+/// collection the channel assembles to. `transact_phase` reads its writer sources through
+/// this too.
 pub(crate) fn fun_parts(ty: &Type) -> (Type, Type) {
     match source_fun(ty) {
         Type::Fun {
             domain, codomain, ..
         } => (*domain, *codomain),
-        other => panic!("letrec phase: loop source is not a function: {other}"),
+        other => panic!("a loop source is not a function: {other}"),
     }
 }
 

@@ -1518,6 +1518,182 @@ fn a_comprehension_reads_a_feed_channel_fed_outside_a_transaction() {
     );
 }
 
+/// A `for` loop over a feed iterates the feed's collection (`docs/chl-spec.md`, "8.4 Deferred
+/// collections"), so a transaction in its body commits once per element: `done` counts the two
+/// lines.
+#[test]
+fn a_loop_over_a_feed_writes_a_cell() {
+    check_scalar(
+        indoc! {r#"
+            jobs: Feed(String)
+            for line in ["a", "b"]:
+                jobs << line
+            done: Cell(Int) := 0
+            for job in jobs:
+                with begin():
+                    done += 1
+            await_final(done)
+        "#},
+        Value::int(2),
+    );
+}
+
+/// Each transaction of a loop over a feed reads the element it runs for. The feed holds `3` and
+/// `4` unless a case says otherwise.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+// 3 + 4.
+#[case::adds_the_element(indoc! {"
+    jobs: Feed(Int)
+    for n in [3, 4]:
+        jobs << n
+    total: Cell(Int) := 0
+    for job in jobs:
+        with begin():
+            total += job
+    await_final(total)
+"}, 7)]
+// The feed holds 3, 4 and 3, so the map ends `{0: 0, 3: 30, 4: 40}`: 0 + 30 + 40.
+#[case::writes_the_element_as_a_key(indoc! {"
+    jobs: Feed(Int)
+    for n in [3, 4, 3]:
+        jobs << n
+    m: Cell(Map(Int, Int)) := box(map([(0, 0)]))
+    for job in jobs:
+        with begin():
+            m[job] := job * 10
+    sum(await_final(m))
+"}, 70)]
+// Only the transaction for 4 runs.
+#[case::under_a_condition_on_the_element(indoc! {"
+    jobs: Feed(Int)
+    for n in [3, 4]:
+        jobs << n
+    total: Cell(Int) := 0
+    for job in jobs:
+        if job > 3:
+            with begin():
+                total += job
+    await_final(total)
+"}, 4)]
+// The transactions read `seen` at 1 and at 2: 1 + 2.
+#[case::reads_an_accumulator_of_the_loop(indoc! {"
+    jobs: Feed(Int)
+    for n in [3, 4]:
+        jobs << n
+    total: Cell(Int) := 0
+    seen := 0
+    for job in jobs:
+        seen += 1
+        with begin():
+            total += seen
+    await_final(total)
+"}, 3)]
+// The first loop adds 3 + 4 and the second 30 + 40: 7 + 70.
+#[case::two_loops_over_one_feed(indoc! {"
+    jobs: Feed(Int)
+    for n in [3, 4]:
+        jobs << n
+    total: Cell(Int) := 0
+    for job in jobs:
+        with begin():
+            total += job
+    for job in jobs:
+        with begin():
+            total += job * 10
+    await_final(total)
+"}, 77)]
+// The feeding transactions commit `made` twice and the reading ones add 3 + 4: 7 * 10 + 2.
+#[case::fed_in_transactions_of_another_cell(indoc! {"
+    jobs: Feed(Int)
+    made: Cell(Int) := 0
+    for n in [3, 4]:
+        with begin():
+            made += 1
+            jobs << n
+    total: Cell(Int) := 0
+    for job in jobs:
+        with begin():
+            total += job
+    await_final(total) * 10 + await_final(made)
+"}, 72)]
+fn a_loop_over_a_feed_reads_its_element_in_a_transaction(
+    #[case] code: &str,
+    #[case] expected: i64,
+) {
+    check_scalar(code, Value::int(expected));
+}
+
+/// A block in value position in a loop over a feed has a value per element: 3 * 2 and 4 * 2. The
+/// write to `seen` makes the block a transaction, since a block that mentions no cell runs where it
+/// stands.
+#[test]
+fn a_block_value_in_a_loop_over_a_feed() {
+    check_sink(
+        indoc! {"
+            jobs: Feed(Int)
+            for n in [3, 4]:
+                jobs << n
+            seen: Cell(Int) := 0
+            out = test_sink()
+            for job in jobs:
+                doubled = with begin():
+                    seen := seen + 1
+                    job * 2
+                out << doubled
+        "},
+        "[6, 8]",
+    );
+}
+
+/// A loop over a feed fed from a source commits a transaction per element. `source1()` delivers
+/// 1, 2 and 3 one at a time and then closes: 1 + 2 + 3.
+#[test]
+fn a_loop_over_a_feed_fed_from_a_source_writes_a_cell() {
+    let (_, result) = peak_held_values_and_result(
+        indoc! {"
+            jobs: Feed(Int)
+            for x in source1():
+                jobs << x
+            total: Cell(Int) := 0
+            for job in jobs:
+                with begin():
+                    total += job
+            await_final(total)
+        "},
+        3,
+    );
+    assert_eq!(result, Tile::Scalar(ColumnValue::ints(vec![6])));
+}
+
+/// BUG: a loop over a feed whose elements are appended inside transactions writing the same cell
+/// fails in op-conversion. Both loops' transactions share one store, and the reading writer's
+/// source is the feed's channel, so the channel reads the store's tap `__to_jobs_0`. `channelize`
+/// binds the channel at the feed's declaration, above the store's `letrec` that binds the tap, and
+/// op-conversion meets the tap as an unbound variable. The feeding transactions add 100 twice and
+/// the reading ones 3 + 4, so the answer is `207`. Iterating a comprehension over the feed,
+/// `for job in [j for j in jobs]:`, fails the same way.
+/// Remove `should_panic` when fixed; the assertion then checks the language result.
+#[test]
+#[should_panic(expected = "unrecognised Var(__to_jobs")]
+fn bug_a_loop_over_a_feed_fed_in_transactions_of_the_same_cell() {
+    check_scalar(
+        indoc! {"
+            jobs: Feed(Int)
+            total: Cell(Int) := 0
+            for n in [3, 4]:
+                with begin():
+                    total += 100
+                    jobs << n
+            for job in jobs:
+                with begin():
+                    total += job
+            await_final(total)
+        "},
+        Value::int(207),
+    );
+}
+
 /// Two deferred collections fed from **complementary arms** of one conditional, in a
 /// loop with no accumulator. The `Case` fans out once per defer: each pass extracts its
 /// own arms into refined-source channels and leaves the sibling's arms standing
