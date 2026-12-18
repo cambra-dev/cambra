@@ -2403,3 +2403,26 @@ fn a_per_group_filter_over_a_batched_source() {
     );
     assert_eq!(tile, Tile::Scalar(ColumnValue::ints(vec![53])));
 }
+
+/// An output reading a source is a reuse boundary, a fan-out slot a reload hands its operator on
+/// through, and an output reading none is converted bare: a rebuild of it reproduces what it held.
+#[rstest]
+#[case::reads_a_source("[x + 1 for x in source1()]", true)]
+#[case::reads_no_source("[x + 1 for x in [1, 2]]", false)]
+fn an_output_is_a_reuse_boundary_exactly_when_it_reads_a_source(
+    #[case] code: &str,
+    #[case] boundary: bool,
+) {
+    use super::helpers::operator_graph_over_source1;
+    use cambra::interpreter::operator_graph::GraphNode;
+
+    let mut last = None;
+    let mut under_sinks = Vec::new();
+    for node in operator_graph_over_source1(code).nodes() {
+        match node {
+            GraphNode::Operator { kind, .. } => last = Some(*kind),
+            GraphNode::Sink { .. } => under_sinks.push(last == Some("FanOutSlot")),
+        }
+    }
+    assert_eq!(under_sinks, [boundary], "{code}");
+}

@@ -47,12 +47,12 @@ use super::panic_message::panic_message;
 // Helpers — CCL pipeline path
 // ---------------------------------------------------------------------------
 
-/// The kinds of the operators `code` compiles to, in graph order, with `source1` registered as a
-/// source of `Int`s: what a test of a program's shape reads, such as whether an element-wise chain
-/// became one map.
-pub(crate) fn operator_kinds_over_source1(code: &str) -> Vec<&'static str> {
+/// The operator graph `code` compiles to, with `source1` registered as a source of `Int`s. Its
+/// nodes come in postorder, each sink after its output's root.
+pub(crate) fn operator_graph_over_source1(
+    code: &str,
+) -> cambra::interpreter::operator_graph::OperatorGraph {
     use cambra::ccl::Type;
-    use cambra::interpreter::operator_graph::GraphNode;
     use cambra::interpreter::{BaseType, Extent, TestDataSource};
 
     let mut ctx = GlobalContext::default();
@@ -62,12 +62,21 @@ pub(crate) fn operator_kinds_over_source1(code: &str) -> Vec<&'static str> {
         Extent::Base(BaseType::Int),
     ));
     let program = LoadedProgram::test(code);
-    let compiled = compile_program(&mut ctx, &program).unwrap_or_render(&program);
-    // Nodes come in postorder, each sink after its output's root. An output reading a source
-    // is a reuse boundary, a fan-out slot a reload hands its operator on through, which is no
-    // part of the chain the output computes and is left out.
+    compile_program(&mut ctx, &program)
+        .unwrap_or_render(&program)
+        .operator_graph
+}
+
+/// The kinds of the operators `code` compiles to, in graph order, with `source1` registered as a
+/// source of `Int`s: what a test of a program's shape reads, such as whether an element-wise chain
+/// became one map.
+pub(crate) fn operator_kinds_over_source1(code: &str) -> Vec<&'static str> {
+    use cambra::interpreter::operator_graph::GraphNode;
+
+    // An output reading a source is a reuse boundary, a fan-out slot a reload hands its operator
+    // on through, which is no part of the chain the output computes and is left out.
     let mut kinds = Vec::new();
-    for node in compiled.operator_graph.nodes() {
+    for node in operator_graph_over_source1(code).nodes() {
         match node {
             GraphNode::Operator { kind, .. } => kinds.push(*kind),
             GraphNode::Sink { .. } => {
