@@ -18,22 +18,19 @@ pub(super) fn rewrite_pair(site: provenance::NodeId, strength: &mut Expr, map: &
         "planning.strength_rewrites.pushdown",
         provenance::Nature::Machinery,
     );
-    let mut changed = false;
-    if let Some((source, body)) = pair_collection_values(strength, map)
-        && let Some((pushed, residual)) = factor(&source, &body, Side::Inner)
-    {
-        *strength = pushed;
-        *map = residual;
-        changed = true;
-    }
     for side in [Side::Inner, Side::Outer] {
-        if let Some((pushed, residual)) = factor(strength, map, side) {
+        let lookup = match side {
+            Side::Inner => pair_collection_values(strength, map)
+                .and_then(|(source, body)| factor(&source, &body, side)),
+            Side::Outer => None,
+        };
+        if let Some((pushed, residual)) = lookup.or_else(|| factor(strength, map, side)) {
             *strength = pushed;
             *map = residual;
-            changed = true;
+            return true;
         }
     }
-    changed
+    false
 }
 
 /// Each node keeps its own quantified parameters. Only the closed result of a
@@ -713,11 +710,13 @@ mod tests {
     use crate::ccl::{ArithmeticKind, BaseType, CompareKind, FunKind};
 
     #[rstest::rstest]
-    #[case::same_collection(Some("xs"), true)]
-    #[case::different_collection(Some("other"), false)]
-    #[case::raw_key(None, false)]
+    #[case::same_collection(Some("xs"), false, true)]
+    #[case::different_collection(Some("other"), false, false)]
+    #[case::raw_key(None, false, false)]
+    #[case::outer_after_inner(None, true, true)]
     fn shared_collection_pushdown_checks_every_inner_key_read(
         #[case] second_lookup: Option<&str>,
+        #[case] outer_work: bool,
         #[case] expected: bool,
     ) {
         use crate::ccl::Name;
@@ -739,17 +738,45 @@ mod tests {
             let neg = Expr::builtin(Builtin::Neg).with_ty(fun_ty(int_ty(), int_ty()));
             Expr::compose(vec![key(), lookup, neg]).with_ty(fun_ty(input, int_ty()))
         };
-        let second = second_lookup.map_or_else(key, read);
+        let second = if outer_work {
+            let pair = strengthened.codomain().unwrap();
+            let outer = Expr::proj_index(0).with_ty(fun_ty(pair.clone(), int_ty()));
+            let neg = Expr::builtin(Builtin::Neg).with_ty(fun_ty(int_ty(), int_ty()));
+            Expr::compose(vec![outer, neg]).with_ty(fun_ty(pair, int_ty()))
+        } else {
+            second_lookup.map_or_else(key, read)
+        };
         let body = zip_pair(read("xs"), second, &FunKind::Compute);
         let output = data_fun_ty(keys, body.ty.codomain().unwrap());
         let map = apply_primitive(body, Builtin::Map, fun_ty(strengthened, output.clone()));
         let mut term = Expr::compose(vec![strength, map]).with_ty(fun_ty(int_ty(), output));
         let before = symbolic(&term);
 
+        if outer_work {
+            let mut first_visit = term.duplicate();
+            let id = first_visit.node_id();
+            let Node::Compose(steps) = &mut first_visit.node else {
+                unreachable!()
+            };
+            let [strength, map] = steps.as_mut_slice() else {
+                unreachable!()
+            };
+            assert!(rewrite_pair(id, strength, map));
+            assert_eq!(
+                symbolic(&first_visit),
+                "(xs ≫ neg) ▷ const ▷ strength_over ≫ (.1, .0 ≫ neg) ▷ zip ▷ map"
+            );
+        }
+
         run(&mut term);
 
         let after = symbolic(&term);
-        if expected {
+        if outer_work {
+            assert_eq!(
+                after,
+                "((xs ≫ neg) ▷ const, neg) ▷ strength_over ≫ (.1, .0) ▷ zip ▷ map"
+            );
+        } else if expected {
             assert_eq!(
                 after,
                 "(xs ≫ neg) ▷ const ▷ strength_over ≫ (.1, .1) ▷ zip ▷ map"
