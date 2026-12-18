@@ -2045,6 +2045,17 @@ pub trait Checkpointed: TileProducer {
         Ok(())
     }
 
+    /// The recurrence fan whose store and induction driver must checkpoint the same decisions.
+    fn induction_recurrence(&self) -> Option<usize> {
+        None
+    }
+
+    /// Discharge whole enclosing rows after every external reader of a nested induction
+    /// has released them.
+    fn settle_recovered_rows(&self, _: &Projection) {
+        unreachable!("only a nested induction driver receives its store's settled rows")
+    }
+
     /// Reconstructs attempt rows from the engine in the same atomic checkpoint.
     fn restore_attempts(&self, _: &crate::interpreter::commit_operator::CommitEngine) {}
 

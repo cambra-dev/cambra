@@ -5108,6 +5108,7 @@ mod source_projection_tests {
         lookup.input = share_breaker(MemoProducer::over(lookup.input, &keys));
         let group = CheckpointGroup {
             fan: None,
+            settle: false,
             store: None,
             members: vec![lookup.input.shared_breaker().unwrap().clone()],
             pipelines: vec![0],

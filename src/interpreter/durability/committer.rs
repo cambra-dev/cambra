@@ -399,25 +399,37 @@ impl Queue {
     }
 }
 
-impl CheckpointCommitter {
-    pub(crate) fn on_failure(&self, fail: Box<dyn Fn(String) + Send>) {
-        self.subscribe_run(Box::new(move |event| {
-            if let Err(reason) = event {
-                fail(reason)
-            }
-        }));
+/// A run must release its dispatcher on the caller's thread. The final progress
+/// callback can still hold the dispatcher, session and database after waking
+/// the caller. Detaching under the delivery lock lets that callback return
+/// before the caller drops its own references, including on pause or failure.
+#[must_use]
+pub(crate) struct RunSubscription<'a>(&'a CheckpointCommitter);
+
+impl Drop for RunSubscription<'_> {
+    fn drop(&mut self) {
+        let retired = self.0.state.queue().progress.take();
+        drop(retired);
     }
-    pub(super) fn subscribe_run(&self, mut deliver: Progress) {
+}
+
+impl CheckpointCommitter {
+    pub(crate) fn subscribe_run(&self, mut deliver: Progress) -> RunSubscription<'_> {
         let mut queue = self.state.queue();
+        assert!(
+            queue.progress.is_none(),
+            "only one dispatcher can subscribe to a durable run at a time"
+        );
         if let Some(error) = queue.refusal() {
             deliver(Err(format!("the durable run stopped: {error}")));
-            return;
+        } else {
+            queue.busy = queue.settling();
+            if queue.busy {
+                deliver(Ok(true));
+            }
+            queue.progress = Some(deliver);
         }
-        queue.busy = queue.settling();
-        if queue.busy {
-            deliver(Ok(true));
-        }
-        queue.progress = Some(deliver);
+        RunSubscription(self)
     }
 
     pub(crate) fn subscribe(&self, batch: Arc<Written>, deliver: Delivery) {
@@ -1552,6 +1564,51 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn detaching_run_progress_releases_the_callback_before_the_next_run() {
+        let writer = CheckpointCommitter::new(Arc::new(MemoryStorage::default()));
+        writer.open(7).unwrap();
+        use std::sync::mpsc::{RecvTimeoutError, TryRecvError, channel};
+        use std::time::Duration;
+        let timeout = Duration::from_secs(5);
+        let (send, receive) = channel();
+        let (release, held) = channel();
+        let subscription = writer.subscribe_run(Box::new(move |edge| {
+            let retiring = edge == Ok(false);
+            send.send(edge).unwrap();
+            if retiring {
+                held.recv_timeout(timeout)
+                    .expect("the test releases the retiring callback");
+            }
+        }));
+        writer.write(FILE, record(0, 1)).unwrap();
+        assert_eq!(receive.recv_timeout(timeout).unwrap(), Ok(true));
+        assert_eq!(receive.recv_timeout(timeout).unwrap(), Ok(false));
+        std::thread::scope(|scope| {
+            let (start, started) = channel();
+            let (done, detached) = channel();
+            scope.spawn(move || {
+                start.send(()).unwrap();
+                drop(subscription);
+                done.send(()).unwrap();
+            });
+            started.recv_timeout(timeout).unwrap();
+            let early = detached.recv_timeout(Duration::from_millis(20));
+            release.send(()).unwrap();
+            assert_eq!(
+                early,
+                Err(RecvTimeoutError::Timeout),
+                "a run must retain its dispatcher until the final progress callback returns"
+            );
+            detached.recv_timeout(timeout).unwrap();
+        });
+        assert!(
+            matches!(receive.try_recv(), Err(TryRecvError::Disconnected)),
+            "the outgoing dispatcher must release its callback before returning"
+        );
+        let _next = writer.subscribe_run(Box::new(|_| panic!("the next run starts idle")));
+    }
+
+    #[test]
     fn run_progress_covers_a_followup_write_and_the_last_pass() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let writer = Arc::new(CheckpointCommitter::new(Arc::new(MemoryStorage::default())));
@@ -1570,7 +1627,7 @@ pub(super) mod tests {
             }
         }));
         let (send, receive) = std::sync::mpsc::channel();
-        writer.subscribe_run(Box::new(move |edge| send.send(edge).unwrap()));
+        let _subscription = writer.subscribe_run(Box::new(move |edge| send.send(edge).unwrap()));
         writer.write(FILE, record(0, 1)).unwrap();
         let next = || {
             receive
@@ -1596,7 +1653,7 @@ pub(super) mod tests {
         writer.write(FILE, record(0, 1)).unwrap();
         committing(&writer);
         let (send, receive) = std::sync::mpsc::channel();
-        writer.subscribe_run(Box::new(move |edge| send.send(edge).unwrap()));
+        let _subscription = writer.subscribe_run(Box::new(move |edge| send.send(edge).unwrap()));
         assert_eq!(receive.try_recv().unwrap(), Ok(true));
         drop(release);
         assert_eq!(
@@ -1690,7 +1747,8 @@ pub(super) mod tests {
         let writer = CheckpointCommitter::in_memory();
         writer.open(7).unwrap();
         let (send, events) = std::sync::mpsc::channel();
-        writer.subscribe_run(Box::new(move |result| send.send(result).unwrap()));
+        let _subscription =
+            writer.subscribe_run(Box::new(move |result| send.send(result).unwrap()));
         let written = writer.write(FILE, record(0, 1)).unwrap();
         {
             let mut queue = writer.state.queue();
