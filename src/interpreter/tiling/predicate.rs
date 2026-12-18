@@ -1259,6 +1259,13 @@ impl Predicate {
         }
     }
 
+    /// The endpoints of one closed range of stream positions or list indices.
+    /// Checkpoint keys preserve the numeric order within each representation.
+    pub(crate) fn position_bounds(&self) -> Option<(&Value, &Value)> {
+        self.as_uint_range()?;
+        self.closed_interval_bounds()
+    }
+
     /// The `v` this is [`at_or_below`](Self::at_or_below), where it is one — the watermark
     /// a prefix release or a store's frontier names.
     pub fn as_at_or_below(&self) -> Option<Value> {
