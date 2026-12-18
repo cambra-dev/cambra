@@ -187,6 +187,22 @@ pub(crate) fn run_program_sinks(
     targets.run(morsel_rows, &mut Idle(on_idle)).map(|_| ())
 }
 
+/// The CLI owns its graph until exit. Every output uses the ordinary sink subscription.
+pub(crate) fn run_durable_cli(
+    program: &CompiledProgram,
+    rows: usize,
+    directory: &std::path::Path,
+    identity: u64,
+) -> Result<(), Refused> {
+    let mut targets = Targets::default();
+    targets.add_sinks(program);
+    crate::interpreter::durability::redb_storage::create_directory(directory)
+        .map_err(|e| Refused::Subscription(e.to_string()))?;
+    let mut run = targets.checkpointed(directory.join("run.redb"), identity)?;
+    run.run(rows, default_workers(), &mut Idle(&mut sleep_when_idle))
+        .map(drop)
+}
+
 /// [`run_program_into`] with `workers` workers.
 fn run_into(
     program: &mut CompiledProgram,
@@ -400,57 +416,136 @@ impl DurableTargets {
         if matches!(ended, Ended::Done(_)) {
             complete_sinks(targets)?;
         }
-        self.storage
-            .writer
-            .wait_for_releases()
-            .map_err(|e| Refused::Subscription(e.to_string()))?;
+        // A pause flushes held deliveries after the last claim. A completed
+        // run has already covered the terminal records under finish claims.
+        if matches!(ended, Ended::Paused(_)) {
+            self.storage
+                .writer
+                .wait_for_releases()
+                .map_err(|e| Refused::Subscription(e.to_string()))?;
+        }
         self.failed = false;
         Ok(ended)
     }
 }
 
 impl Planner {
+    /// A transaction owns the chains leading back to it without crossing another store.
+    fn transaction_cycle(&self, id: usize) -> Vec<bool> {
+        let mut up = vec![false; self.reads.len()];
+        let mut work = vec![id];
+        while let Some(i) = work.pop() {
+            if up[i] || (i != id && !matches!(self.located[i], Located::Chain(_))) {
+                continue;
+            }
+            up[i] = true;
+            work.extend(self.reads[i].iter().copied());
+        }
+        let mut cycle = vec![false; self.reads.len()];
+        cycle[id] = true;
+        loop {
+            let mut changed = false;
+            for (i, deps) in self.reads.iter().enumerate() {
+                if up[i] && !cycle[i] && deps.iter().any(|d| cycle[*d]) {
+                    cycle[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        cycle
+    }
+
     fn checkpoint_groups(&self) -> Vec<crate::interpreter::durability::session::CheckpointGroup> {
         use crate::interpreter::durability::session::CheckpointGroup;
-        // A store owns the chains on paths that lead back to it. Do not
-        // cross another store when looking for its loop body.
-        let mut assigned = vec![false; self.reads.len()];
-        let mut groups = Vec::new();
+        // A nested loop can separate an outer driver from its own store.
+        // For each induction store, walk from the sinks without crossing it.
+        // A chain that disappears on this walk is enclosed on every path.
+        // Stores are registered before their inputs, so the last enclosing
+        // store is the innermost. The driver's own recurrence takes precedence.
+        let mut enclosing = vec![None; self.reads.len()];
+        let mut induction = HashMap::new();
         for (id, location) in self.located.iter().enumerate() {
-            let Located::Store { store, fan } = location else {
+            let Located::Store { fan, store } = location else {
                 continue;
             };
-            let mut up = vec![false; assigned.len()];
-            let mut work = vec![id];
-            while let Some(i) = work.pop() {
-                if up[i] || (i != id && !matches!(self.located[i], Located::Chain(_))) {
+            if store.read().as_induction_store().is_none() {
+                continue;
+            }
+            let mut bypass = vec![false; self.reads.len()];
+            let mut stack: Vec<_> = self
+                .located
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| matches!(l, Located::Sink(_)).then_some(i))
+                .collect();
+            while let Some(i) = stack.pop() {
+                if i == id || std::mem::replace(&mut bypass[i], true) {
                     continue;
                 }
-                up[i] = true;
-                work.extend(self.reads[i].iter().copied());
+                stack.extend(self.reads[i].iter().copied());
             }
-            let mut cycle = vec![false; assigned.len()];
-            cycle[id] = true;
-            loop {
-                let mut changed = false;
-                for (i, deps) in self.reads.iter().enumerate() {
-                    if up[i] && !cycle[i] && deps.iter().any(|d| cycle[*d]) {
-                        cycle[i] = true;
-                        changed = true;
-                    }
-                }
-                if !changed {
-                    break;
+            for (i, &skip) in bypass.iter().enumerate() {
+                if !skip {
+                    enclosing[i] = Some(id);
                 }
             }
+            assert!(
+                induction.insert(*fan, bypass).is_none(),
+                "one recurrence fan identifies exactly one induction store"
+            );
+        }
+        let drivers: Vec<_> = self
+            .located
+            .iter()
+            .map(|l| match l {
+                Located::Chain(h) => h.induction_recurrence(),
+                _ => None,
+            })
+            .collect();
+        let mut assigned = vec![false; self.reads.len()];
+        let mut groups = Vec::new();
+        // A transaction result can seed a loop. Bind each transaction
+        // cycle before assigning chains enclosed by the consuming loop.
+        let mut stores: Vec<_> = self
+            .located
+            .iter()
+            .enumerate()
+            .filter_map(|(id, l)| match l {
+                Located::Store { fan, store } => Some((id, *fan, store)),
+                _ => None,
+            })
+            .collect();
+        stores.sort_by_key(|(_, fan, _)| induction.contains_key(fan));
+        for (id, fan, store) in stores {
+            let cycle = (!induction.contains_key(&fan)).then(|| self.transaction_cycle(id));
             let mut group = CheckpointGroup {
-                fan: Some(*fan),
+                fan: Some(fan),
                 store: Some(store.clone()),
                 members: vec![],
                 pipelines: vec![id],
+                settle: induction.get(&fan).is_some_and(|bypass| {
+                    let mut found = false;
+                    for (i, reader) in drivers.iter().enumerate() {
+                        if *reader == Some(fan) {
+                            if bypass[i] {
+                                return false;
+                            }
+                            found = true;
+                        }
+                    }
+                    found
+                }),
             };
-            for (i, inside) in cycle.into_iter().enumerate() {
-                if inside
+            for (i, driver) in drivers.iter().enumerate() {
+                let belongs = match (driver, &cycle) {
+                    (Some(own), _) => *own == fan,
+                    (None, Some(members)) => members[i],
+                    (None, None) => enclosing[i] == Some(id),
+                };
+                if belongs
                     && !assigned[i]
                     && let Located::Chain(member) = &self.located[i]
                 {
@@ -465,9 +560,14 @@ impl Planner {
             if !assigned[i]
                 && let Located::Chain(member) = l
             {
+                assert!(
+                    drivers[i].is_none(),
+                    "each induction driver checkpoints with its own recurrence store"
+                );
                 groups.push(CheckpointGroup {
                     fan: None,
                     store: None,
+                    settle: false,
                     members: vec![member.clone()],
                     pipelines: vec![i],
                 });
@@ -827,6 +927,9 @@ fn run_bound(
             subscriptions.push((PipelineId(id), input));
         }
     }
+    // A live source may need another poll while a write is in flight.
+    // Once the last source closes, an outstanding write prevents a false stall.
+    let pending = Arc::new(AtomicBool::new(false));
     let dispatcher = Arc::new(dispatcher);
     for (id, input) in subscriptions {
         let entry = Entry::new(id, input.tiling.clone());
@@ -851,15 +954,36 @@ fn run_bound(
             }
         }));
     }
-    if let Some(session) = &dispatcher.checkpoints {
+    let _run_subscription = dispatcher.checkpoints.as_ref().map(|session| {
         let target = Arc::downgrade(&dispatcher);
-        session.writer.on_failure(Box::new(move |reason| {
-            if let Some(dispatcher) = target.upgrade() {
-                let _ = dispatcher.subscription_failure.set(reason);
-                dispatcher.fail();
+        let input = pending.clone();
+        session.writer.subscribe_run(Box::new(move |event| {
+            let Some(dispatcher) = target.upgrade() else {
+                return;
+            };
+            match event {
+                Err(reason) => {
+                    let _ = dispatcher.subscription_failure.set(reason);
+                    dispatcher.fail();
+                }
+                Ok(true) => {
+                    dispatcher.unfinished.fetch_add(1, Ordering::AcqRel);
+                    assert!(
+                        !input.swap(true, Ordering::AcqRel),
+                        "a run input opens once per busy interval"
+                    );
+                }
+                Ok(false) => {
+                    let before = dispatcher.unfinished.fetch_sub(1, Ordering::AcqRel);
+                    assert!(
+                        before > 0 && input.swap(false, Ordering::AcqRel),
+                        "only an outstanding run input can finish"
+                    );
+                    dispatcher.advance();
+                }
             }
-        }));
-    }
+        }))
+    });
     // Finish the first poll before a worker can release any of the opening snapshots.
     let changed = in_a_run(|| {
         poll_sources(
@@ -886,6 +1010,7 @@ fn run_bound(
                     &mut sources,
                     observer,
                     changed,
+                    &pending,
                 )
             })
         }));
@@ -948,6 +1073,7 @@ fn claim_until_quiescent(
     dispatcher: &Dispatcher,
     reach: &mut Reach<'_>,
     workers: &WorkerPool,
+    pending: Option<&AtomicBool>,
 ) -> Claimed {
     loop {
         let (next, (mut reserved, _activity)) = workers.next(dispatcher, None, &|_| true);
@@ -980,6 +1106,7 @@ fn claim_until_quiescent(
                     .subscriptions
                     .iter()
                     .any(|p| p.load(Ordering::Acquire))
+                    && !pending.is_some_and(|p| p.load(Ordering::Acquire))
                     && workers.drained(dispatcher, &generation)
                 {
                     return Claimed::Quiescent;
@@ -1853,9 +1980,15 @@ fn drive(
     leaves: &mut Vec<Leaf>,
     observer: &mut dyn RunObserver,
     mut changed: bool,
+    pending: &AtomicBool,
 ) -> bool {
     loop {
-        match claim_until_quiescent(dispatcher, reach, workers) {
+        match claim_until_quiescent(
+            dispatcher,
+            reach,
+            workers,
+            leaves.is_empty().then_some(pending),
+        ) {
             Claimed::Done => return true,
             Claimed::Failed => return false,
             Claimed::Quiescent => assert!(
@@ -1878,6 +2011,71 @@ fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case::main("[1, 2, 3]")]
+    #[case::named(indoc::indoc! {"
+        out = test_sink()
+        out << [1, 2, 3]
+    "})]
+    fn terminal_storage_failure_prevents_completion(
+        #[case] source: &str,
+        #[values(1, 4)] workers: usize,
+    ) {
+        use crate::ccl::{
+            context::{GlobalContext, compile_program},
+            load::LoadedProgram,
+        };
+        use crate::interpreter::durability::{
+            committer::{CheckpointCommitter, CheckpointStorage},
+            records::{Batch, CheckpointError, CheckpointKey, Partition},
+        };
+        use crate::interpreter::tile_operators::checkpoint;
+        struct FailTerminal;
+        impl CheckpointStorage for FailTerminal {
+            fn open(&self, _: u64) -> Result<HashMap<CheckpointKey, Vec<u8>>, CheckpointError> {
+                Ok(HashMap::new())
+            }
+            fn commit(&self, _: Partition, batches: Vec<Batch>) -> Result<(), CheckpointError> {
+                for (key, value) in batches.into_iter().flat_map(|b| b.writes) {
+                    if let (CheckpointKey::Sink(_), Some(bytes)) = (key, value) {
+                        let (_, terminal): (TileGuard, bool) = checkpoint::decode("sink", &bytes);
+                        if terminal {
+                            return Err(CheckpointError::Storage("refused terminal output".into()));
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+        let mut ctx = GlobalContext::default();
+        let _sink = ctx.register_test_sink("out");
+        let mut program = compile_program(&mut ctx, &LoadedProgram::test(source)).unwrap();
+        let mut targets = Targets::default();
+        targets.add_sinks(&program);
+        if let Some(producer) = program.main_mut().and_then(|o| o.producer.take()) {
+            targets.add_main(
+                &program,
+                Arc::new(RwLock::new(Some(producer))),
+                Arc::new(Collected::default()),
+            );
+        }
+        let mut durable = targets
+            .bind(
+                Arc::new(CheckpointCommitter::new(Arc::new(FailTerminal))),
+                1,
+            )
+            .unwrap();
+        let result = durable.run(1, workers, &mut Idle(&mut || {}));
+        assert!(
+            matches!(result,Err(Refused::Subscription(ref msg)) if msg.contains("refused terminal output")),
+            "a terminal storage error must reach the run even after the last finish"
+        );
+        assert!(
+            program.done.try_recv().is_err(),
+            "a refused terminal checkpoint must not signal sink completion"
+        );
+    }
 
     fn output(reader: usize, tiling: Tiling) -> Output {
         Output {
@@ -2759,7 +2957,8 @@ mod tests {
                 &workers,
                 &mut leaves,
                 &mut observer,
-                changed
+                changed,
+                &AtomicBool::new(false)
             )));
             WorkerPool::join(handles);
         });
@@ -2961,6 +3160,149 @@ mod tests {
                     "{} {role} must retire with its attempt even if the conditional branch has not consumed it", member.name());
             });
         }
+    }
+
+    #[test]
+    fn transaction_seed_keeps_both_writers_and_drivers_with_the_commit_store() {
+        use crate::ccl::{
+            context::{GlobalContext, compile_program},
+            load::LoadedProgram,
+        };
+        let source = indoc::indoc! {"
+            pool: Cell(Int) := 100
+            for x in [1, 2, 3]:
+                with begin():
+                    pool := pool - x
+            for x in [4, 5, 6]:
+                with begin():
+                    pool := pool - x
+            total := await_final(pool)
+            for x in [1, 2, 3]:
+                total += x
+            total
+        "};
+        let mut ctx = GlobalContext::default();
+        let program = compile_program(&mut ctx, &LoadedProgram::test(source)).unwrap();
+        let mut planner = Planner::default();
+        let root = program.main().unwrap().producer.as_ref().unwrap();
+        let under = planner.pipelines_under(&**root, "sink", None);
+        planner.add(Located::Sink(0), "main".into(), under);
+        let groups = planner.checkpoint_groups();
+        let transaction = groups
+            .iter()
+            .find(|g| {
+                g.store
+                    .as_ref()
+                    .is_some_and(|s| s.read().as_transaction_store().is_some())
+            })
+            .expect("the loop seed reads a transaction store");
+        assert!(
+            groups.iter().any(|g| g
+                .store
+                .as_ref()
+                .is_some_and(|s| s.read().as_induction_store().is_some())),
+            "the transaction result supplies a loop seed"
+        );
+        let induction = groups
+            .iter()
+            .find(|g| {
+                g.store
+                    .as_ref()
+                    .is_some_and(|s| s.read().as_induction_store().is_some())
+            })
+            .unwrap();
+        let mut boundaries = Vec::new();
+        for member in &induction.members {
+            member.visit_input_producers(&mut |role, input| {
+                if !induction.internal(input) && transaction.internal(input) {
+                    boundaries.push((member.name(), role.to_owned()));
+                }
+            });
+        }
+        induction
+            .store
+            .as_ref()
+            .unwrap()
+            .read()
+            .visit_input_producers(&mut |role, input| {
+                if !induction.internal(input) && transaction.internal(input) {
+                    boundaries.push(("store".to_owned(), role.to_owned()));
+                }
+            });
+        assert!(
+            !boundaries.is_empty(),
+            "the transaction result crosses the loop checkpoint boundary"
+        );
+        for name in ["TransactDriver", "TransactWriter"] {
+            let count = transaction
+                .pipelines
+                .iter()
+                .filter(|&&id| planner.names[id].starts_with(name))
+                .count();
+            assert_eq!(
+                count, 2,
+                "both {name} pipelines must checkpoint with their commit store"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_drivers_checkpoint_with_their_own_recurrence_even_across_a_bypass() {
+        use crate::ccl::{
+            context::{GlobalContext, compile_program},
+            load::LoadedProgram,
+        };
+        let source = indoc::indoc! {"
+            total := 0
+            for a in [1, 2]:
+                for b in [1, 2, 3]:
+                    for c in [1, 2]:
+                        total += a * b * c
+            total
+        "};
+        let mut ctx = GlobalContext::default();
+        let program = compile_program(&mut ctx, &LoadedProgram::test(source)).unwrap();
+        let mut planner = Planner::default();
+        let root = program.main().unwrap().producer.as_ref().unwrap();
+        let under = planner.pipelines_under(&**root, "sink", None);
+        planner.add(Located::Sink(0), "main".into(), under);
+        let mut paths = Vec::new();
+        for group in planner.checkpoint_groups() {
+            for (driver, index) in group
+                .members
+                .iter()
+                .zip(&group.pipelines[usize::from(group.store.is_some())..])
+            {
+                if let Some(fan) = driver.induction_recurrence() {
+                    assert!(
+                        matches!(planner.located[group.pipelines[0]],Located::Store{fan:id,..} if id==fan),
+                        "each driver and its own recurrence store share one atomic cut"
+                    );
+                    paths.push((*index, fan));
+                }
+            }
+        }
+        assert_eq!(
+            paths.len(),
+            3,
+            "each nested loop has one driver and one store"
+        );
+        let (driver, fan) = paths[0];
+        let main = planner.reads.len() - 1;
+        planner.reads[main].push(driver);
+        let groups = planner.checkpoint_groups();
+        let group = groups
+            .iter()
+            .find(|g| g.pipelines.contains(&driver))
+            .unwrap();
+        assert!(
+            !group.settle,
+            "a driver path outside the store prevents external-only settlement"
+        );
+        assert!(
+            matches!(planner.located[group.pipelines[0]],Located::Store{fan:id,..} if id==fan),
+            "a bypass never moves a driver to another checkpoint group"
+        );
     }
 
     #[test]
