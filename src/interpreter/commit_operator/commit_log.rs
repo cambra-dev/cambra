@@ -4,10 +4,24 @@ use std::collections::VecDeque;
 
 #[derive(Default)]
 pub(super) struct CommitLog {
-    pub(super) base_writes: BaseWrites,
+    pub(super) cells: HashMap<Value, CellHistory>,
     first_tick: u64,
     pub(super) commits: VecDeque<Vec<(Value, Change)>>,
-    pub(super) latest: HashMap<Value, Position>,
+}
+
+/// A cell can have a write in the base and a newer one in the queue.
+/// Map versions track conflicts independently of which writes remain queued.
+#[derive(Default)]
+pub(super) struct CellHistory {
+    pub(super) base: Option<Position>,
+    retained: Option<Position>,
+    map: Option<Box<Versions>>,
+}
+
+#[derive(Default)]
+struct Versions {
+    entries: HashMap<Value, u64>,
+    replacement: u64,
 }
 
 impl CommitLog {
@@ -41,13 +55,39 @@ impl CommitLog {
             self.first_tick + self.commits.len() as u64,
             "every successful transaction advances the dense clock once"
         );
-        for (key, _) in &writes {
-            self.latest.insert(key.clone(), p.clone());
+        for (key, change) in &writes {
+            let cell = self.cells.entry(key.clone()).or_default();
+            cell.retained = Some(p.clone());
+            match change {
+                Change::Entries(edits) => {
+                    let versions = cell.map.get_or_insert_default();
+                    for input in edits.keys() {
+                        versions.entries.insert(input.clone(), t);
+                    }
+                }
+                Change::Replace(Value::Function(_)) => {
+                    // The replacement covers every input, including absent entries.
+                    cell.map = Some(Box::new(Versions {
+                        replacement: t,
+                        ..Versions::default()
+                    }));
+                }
+                _ => {}
+            }
         }
         self.commits.push_back(writes);
     }
-    pub(super) fn latest(&self, key: &Value) -> Option<&Position> {
-        self.latest.get(key)
+    pub(super) fn changed_keys(&self) -> impl Iterator<Item = &Value> {
+        self.cells
+            .iter()
+            .filter_map(|(k, c)| c.retained.as_ref().map(|_| k))
+    }
+    pub(super) fn latest_write(&self, key: &Value) -> Option<&Position> {
+        let cell = self.cells.get(key)?;
+        cell.retained.as_ref().or(cell.base.as_ref())
+    }
+    fn versions(&self, key: &Value) -> Option<&Versions> {
+        self.cells.get(key)?.map.as_deref()
     }
     pub(super) fn iter<'a>(
         &'a self,
@@ -72,6 +112,21 @@ impl CommitLog {
                     .map(|(_, v)| (self.first_tick + i as u64, v))
             })
     }
+    /// Every retained write advances its version, including a removal or an
+    /// assignment of the same value. A replacement also covers absent keys.
+    pub(super) fn changed_since(&self, key: &Value, input: &Value, snapshot: u64) -> bool {
+        if snapshot < self.first_tick.saturating_sub(1) {
+            // No live attempt can release past its snapshot. Reject a stale
+            // external proposal if its evidence has already been reclaimed.
+            return true;
+        }
+        self.versions(key).is_some_and(|map| {
+            map.replacement > snapshot
+                || map.entries.get(input).is_some_and(|&tick| tick > snapshot)
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn lookup(
         &self,
         e: &CommitEngine,
@@ -87,7 +142,6 @@ impl CommitLog {
     }
 
     pub(super) fn release(&mut self, through: &Position, base: &mut HashMap<Value, CellValue>) {
-        let writes = &mut self.base_writes;
         while self.first_tick <= through.value().as_uint() {
             let row = self
                 .commits
@@ -99,17 +153,29 @@ impl CommitLog {
                 .expect("the next tick fits the commit clock");
             for (key, change) in row {
                 let p = Position::new(Value::UInt(tick));
-                if self.latest.get(&key) == Some(&p) {
-                    self.latest.remove(&key);
+                let cell = self
+                    .cells
+                    .get_mut(&key)
+                    .expect("a queued write has cell history");
+                if cell.retained.as_ref() == Some(&p) {
+                    cell.retained = None;
                 }
-                writes.ticks.insert(key.clone(), p);
+                cell.base = Some(p);
 
                 match change {
                     Change::Entries(edits) => {
                         let Some(CellValue::Map(map)) = base.get_mut(&key) else {
                             panic!("an entry edit has a map base")
                         };
+                        let versions = cell
+                            .map
+                            .as_mut()
+                            .expect("a committed map edit has versions");
                         for (input, edit) in edits {
+                            // A later retained write can already own this entry's version.
+                            if versions.entries.get(&input) == Some(&tick) {
+                                versions.entries.remove(&input);
+                            }
                             let old = map.remove(&input);
                             if !matches!(edit, Change::Remove) {
                                 map.insert(
