@@ -1440,9 +1440,16 @@ fn subsumes_at(guard: Option<&TileGuard>, other: &TileGuard, above: &[Predicate]
         TileGuard::Function(FunctionGuard::Domain(keys)) => {
             let needed = beyond(keys, above);
             whole.subsumes(&needed)
-                || matches!(parts.codomain.as_ref(),
-                Some(TileGuard::Function(FunctionGuard::Domain(children)))
-                if children.subsumes(&needed.minus(&whole).descend(1)))
+                || parts.codomain.as_ref().is_some_and(|inner| {
+                    // A deeper arm for another row can share this level with the
+                    // child ranges that together cover the missing parent keys.
+                    let children = match inner {
+                        TileGuard::Function(FunctionGuard::Domain(children)) => children,
+                        TileGuard::Or(_) => &Parts::of(Some(inner)).domain,
+                        _ => return false,
+                    };
+                    children.subsumes(&needed.minus(&whole).descend(1))
+                })
         }
         TileGuard::Function(FunctionGuard::Codomain(inner)) => {
             let mut deeper = above.to_vec();
@@ -1919,6 +1926,18 @@ mod tests {
             )));
             assert!(guard.subsumes(&domain(keys(&[1]))));
             assert!(!guard.subsumes(&domain(keys(&[2]))));
+        }
+
+        #[test]
+        fn a_grandchild_in_another_row_preserves_coverage_by_child_ranges() {
+            let low = Predicate::at_or_below(Value::UInt(1));
+            let high = Predicate::True.minus(&low);
+            let ranges = Predicate::qualified(keys(&[0, 1]), high).union(&under(&[0], low));
+            let children = codomain(domain(ranges));
+            let grandchild = codomain(codomain(domain(under(&[1, 0], keys(&[0])))));
+            let guard = children.union(&grandchild);
+            assert!(guard.subsumes(&domain(keys(&[0]))));
+            assert!(!guard.subsumes(&domain(keys(&[1]))));
         }
 
         /// Two domain guards compare as their predicates.
