@@ -548,6 +548,12 @@ pub struct LoweringContext {
     /// and reuse the per-port server.
     pub(super) shared_servers: HashMap<u16, Arc<SharedHttpServer>>,
 
+    /// The embedding host's standard output, where the program has a host
+    /// ([`GlobalContext::hosted`](crate::ccl::context::GlobalContext::hosted)). A port this pass
+    /// opens is then a detached server, which the host delivers requests to, in place of a
+    /// listener on a socket, and `std::io::stdout` binds this sink in place of the process's.
+    pub(super) host_stdout: Option<Arc<dyn DataSink>>,
+
     /// Every HTTP route this context knows: those seeded from the
     /// registry and those this pass opened, by the route's source name.
     ///
@@ -1144,6 +1150,12 @@ impl LoweringContext {
         std::mem::take(&mut self.shared_servers).into_iter()
     }
 
+    /// Open each port as a detached server, which binds no socket, and bind standard output to
+    /// `stdout`.
+    pub fn serve_through_host(&mut self, stdout: Arc<dyn DataSink>) {
+        self.host_stdout = Some(stdout);
+    }
+
     /// Answer against the endpoints this context already holds, opening none.
     pub fn inherit_endpoints_only(&mut self) {
         self.endpoints = Endpoints::Inherited;
@@ -1252,7 +1264,10 @@ impl LoweringContext {
                     feed,
                     feed,
                     *span,
-                    Ok(Arc::new(crate::interpreter::StdoutSink) as Arc<dyn DataSink>),
+                    Ok(self
+                        .host_stdout
+                        .clone()
+                        .unwrap_or_else(|| Arc::new(crate::interpreter::StdoutSink))),
                 ),
                 #[cfg(test)]
                 DeclaredSink::Test {

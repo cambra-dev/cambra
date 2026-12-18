@@ -175,6 +175,8 @@ pub fn run_program_into(
 /// # Panics
 ///
 /// As [`run_program`].
+// The command line is its only caller, and the browser build leaves that out (`src/lib.rs`).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn run_program_sinks(
     program: &CompiledProgram,
     morsel_rows: usize,

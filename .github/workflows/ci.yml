@@ -157,6 +157,16 @@ jobs:
         if: success() || failure()
         run: ./ci.sh clippy_oracle
 
+      - name: Clippy (wasm)
+        # The library for `wasm32-unknown-unknown`, the build the guide's pages run. No
+        # native pass compiles its `cfg(target_arch = "wasm32")` items (`ci.sh`,
+        # `ci_clippy_wasm`). The target is added in the checkout, so it lands on the
+        # toolchain `rust-toolchain.toml` pins.
+        if: success() || failure()
+        run: |
+          rustup target add wasm32-unknown-unknown
+          ./ci.sh clippy_wasm
+
       - name: Doc
         # Builds rustdoc with broken intra-doc links denied, which is what makes
         # a `[`identifier`]` reference in a doc comment a checkable citation

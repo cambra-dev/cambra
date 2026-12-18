@@ -95,3 +95,16 @@ fn a_bound_collection_keeps_its_map_domain() {
         sort_function_by_domain(make_int_list(&[9, 12]))
     );
 }
+
+/// BUG: an unbound function called in two keys of a `map` literal fails a debug assertion in
+/// inference. A build without debug assertions reports the diagnostic, as one unbound call
+/// elsewhere does in every build.
+/// Remove `should_panic` when fixed; the test then checks the diagnostic in every build.
+#[test]
+#[cfg_attr(debug_assertions, should_panic(expected = "outside its telescope"))]
+fn bug_an_unbound_call_in_two_map_keys() {
+    check_compile_error(
+        r#"map([len([1, 2]): "two", len([7]): "one"])"#,
+        "Unbound variable: 'len'",
+    );
+}

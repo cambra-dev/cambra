@@ -2339,3 +2339,19 @@ fn a_filtered_generator_reading_a_constant(
     assert!(planned.contains(planned_site), "{planned}");
     assert!(!planned.contains(absent), "{planned}");
 }
+
+/// BUG: a field that does not exist, read from the second generator of a join, panics in
+/// substitution. The same misspelling over one generator is the diagnostic `No field`.
+/// Remove `should_panic` when fixed; the test then checks the diagnostic.
+#[test]
+#[should_panic(expected = "substitution dropped the type of a replaced occurrence")]
+fn bug_a_missing_field_on_a_joins_second_generator() {
+    check_compile_error(
+        indoc! {r#"
+            orders = [(sku="espresso", qty=2), (sku="latte", qty=1), (sku="espresso", qty=3)]
+            prices = [(sku="espresso", price=3), (sku="latte", price=5)]
+            sum([p.price * o.quantity for p in prices for o in orders if p.sku == o.sku])
+        "#},
+        "No field",
+    );
+}

@@ -12,18 +12,35 @@ ci_fmt() {
 # targets regardless. That extra target-checking is why `ci_fast` drops
 # `--all-targets` for the local iteration loop (it is kept here so the full gate
 # still lints test code).
-ci_clippy() { cargo clippy -p cambra -p chl-int -p chl-parser -p chl-interp -p cambra-lsp --all-targets -- -D warnings; }
+ci_clippy() { cargo clippy -p cambra -p chl-int -p chl-parser -p chl-interp -p cambra-lsp -p cambra-guide-check --all-targets -- -D warnings; }
 # Same lint, in release. The debug checks never compile the test target in
 # release, so a `#[cfg(debug_assertions)]`-gated item referenced by ungated code
 # (e.g. a test calling a debug-only fn) only breaks here. `-- -D warnings` is
 # scoped to our crate, not deps.
-ci_clippy_release() { cargo clippy -p cambra -p chl-int -p chl-parser -p chl-interp -p cambra-lsp --release --all-targets --features cambra/compiler-scaling -- -D warnings; }
+ci_clippy_release() { cargo clippy -p cambra -p chl-int -p chl-parser -p chl-interp -p cambra-lsp -p cambra-guide-check --release --all-targets --features cambra/compiler-scaling -- -D warnings; }
 # The library with `test-helpers` on, and the differential oracle, the one target that turns
 # it on. The passes above compile the library without features, as a consumer builds it, and
 # under `cfg(test)`, as the suite does; neither turns the feature on, and the oracle is
 # `test = false`, which `--all-targets` leaves out. `ci_formal` builds this configuration
 # but lints nothing. A configuration nothing compiles is a configuration that rots.
 ci_clippy_oracle() { cargo clippy -p cambra --features test-helpers --lib --test differential_oracle -- -D warnings; }
+# The library for `wasm32-unknown-unknown`, which the guide's pages run (`guide/wasm/`). A
+# `cfg(target_arch = "wasm32")` item is one no native pass compiles: `src/wasm_api.rs`, the
+# imported solver in `smt.rs`, the detached port. Same argument as `ci_clippy_oracle`. Skips
+# loudly with no `wasm32-unknown-unknown` target installed; fails instead under CI.
+ci_clippy_wasm() {
+  local installed
+  installed="$(rustup target list --installed 2>/dev/null)" || installed=""
+  if ! grep -qx wasm32-unknown-unknown <<<"${installed}"; then
+    if [[ -n "${CI:-}" ]]; then
+      echo "ci_clippy_wasm: no wasm32-unknown-unknown target under CI" >&2
+      return 1
+    fi
+    echo "ci_clippy_wasm: no wasm32-unknown-unknown target — the WebAssembly configuration not linted" >&2
+    return 0
+  fi
+  cargo clippy -p cambra -p cambra-guide-check --lib --target wasm32-unknown-unknown -- -D warnings
+}
 # `CAMBRA_REFINEMENT_ORDER` (read at runtime, in debug and test builds) sets the physical
 # order refinement sets are built in: `forward` (unset), `reverse`, or `random:<seed>`, which
 # draws one order per compiled program from the seed (`src/ccl/ty.rs`, `refinement_order`).
@@ -42,7 +59,7 @@ ci_clippy_oracle() { cargo clippy -p cambra --features test-helpers --lib --test
 # `--no-fail-fast` because the suite is many binaries: without it the first failing binary
 # ends the run and the rest never execute, so a red run reports the failure it found plus
 # an unknown number it did not look for.
-ci_test() { .github/scripts/order-followup/order_followup.py cargo test -p cambra -p chl-int -p chl-parser -p chl-interp -p cambra-lsp -q --no-fail-fast; }
+ci_test() { .github/scripts/order-followup/order_followup.py cargo test -p cambra -p chl-int -p chl-parser -p chl-interp -p cambra-lsp -p cambra-guide-check -q --no-fail-fast; }
 # The suite with `debug_assertions` off, which no other gate runs: `ci_test`
 # runs it on, and `ci_clippy_release` lints that configuration without running
 # it. A check compiled out here and nowhere else makes two compilers, and the
@@ -51,7 +68,7 @@ ci_test() { .github/scripts/order-followup/order_followup.py cargo test -p cambr
 # there, and a debug-only path that mints a `NodeId` shifts every id after it.
 # Behavior that depends on *optimization* is out of scope: `profile.no-assertions`
 # optimizes as `profile.dev` does.
-ci_test_no_assertions() { .github/scripts/order-followup/order_followup.py cargo test -p cambra -p chl-int -p chl-parser -p chl-interp -p cambra-lsp -q --no-fail-fast --profile no-assertions; }
+ci_test_no_assertions() { .github/scripts/order-followup/order_followup.py cargo test -p cambra -p chl-int -p chl-parser -p chl-interp -p cambra-lsp -p cambra-guide-check -q --no-fail-fast --profile no-assertions; }
 # The formal model (`formal/`): building it is what elaborates every theorem,
 # evaluates every `#guard`, and checks every headline result's axiom list
 # (`CclFormal/Axioms.lean`) in the Lean development, and the differential tests
@@ -170,7 +187,7 @@ ci_vscode() {
 # documents, so without them a broken link in a private item's doc goes unseen.
 ci_doc() {
   RUSTDOCFLAGS="-A warnings -D rustdoc::broken_intra_doc_links" \
-    cargo doc -p cambra -p chl-int -p chl-parser -p chl-interp -p cambra-lsp --no-deps \
+    cargo doc -p cambra -p chl-int -p chl-parser -p chl-interp -p cambra-lsp -p cambra-guide-check --no-deps \
     --document-private-items
 }
 # The frontend's correctness checks: typecheck and vitest. `ci_web` and
@@ -311,6 +328,41 @@ ci_compiler_scaling() {
     --output "${target}/compiler-scaling.tsv"
 }
 
+# The guide (`guide/`) through the build its pages load: the compiler as WebAssembly, under
+# Node, over every chapter, then the site's typecheck, tests and build. `cargo test guide`
+# plays the same chapters natively and is part of `ci_test`. Not part of `ci_all`: the
+# WebAssembly build is a second release build of the compiler. Skips loudly with no `node` or
+# no wasm32 target; fails instead under CI.
+ci_guide() {
+  local missing=""
+  command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 || missing="${missing} node"
+  local installed
+  installed="$(rustup target list --installed 2>/dev/null)" || installed=""
+  grep -qx wasm32-unknown-unknown <<<"${installed}" || missing="${missing} wasm32-unknown-unknown"
+  if [[ -n "${missing}" ]]; then
+    if [[ -n "${CI:-}" ]]; then
+      echo "ci_guide: missing${missing} under CI" >&2
+      return 1
+    fi
+    echo "ci_guide: missing${missing} — the guide's WebAssembly build not checked" >&2
+    return 0
+  fi
+  # The site's packages come first: they hold Z3 for WebAssembly, which the build copies beside
+  # the module and the Node test loads.
+  (
+    cd guide/site || exit 1
+    [[ -d node_modules/z3-solver ]] || npm ci --prefer-offline --no-audit
+  ) || return 1
+  guide/wasm/build.sh || return 1
+  node guide/wasm/test.mjs || return 1
+  (
+    cd guide/site || exit 1
+    npm run typecheck || exit 1
+    npm test || exit 1
+    npm run build || exit 1
+  )
+}
+
 # Fast inner-loop gate for local iteration: format, lint (debug, lib+bins only),
 # the frontend's typecheck and tests, and the Rust suite. Skips the phases whose
 # cost is compile-bound and rarely relevant mid-iteration — the release clippy
@@ -333,7 +385,7 @@ ci_fast() {
   ci_fmt || failed=1
   # Lib+bins only (no --all-targets) — see the comment on `ci_clippy`.
   # shellcheck disable=SC2310
-  { cargo clippy -p cambra -p chl-int -p chl-parser -p chl-interp -p cambra-lsp -- -D warnings; } || failed=1
+  { cargo clippy -p cambra -p chl-int -p chl-parser -p chl-interp -p cambra-lsp -p cambra-guide-check -- -D warnings; } || failed=1
   # shellcheck disable=SC2310
   ci_test || failed=1
   # After `ci_test`: the frontend's tests dump the gallery programs through the
@@ -370,6 +422,9 @@ ci_all() {
   # shellcheck disable=SC2310
   # intentional: || captures failure without exiting
   ci_clippy_oracle || failed="${failed} clippy_oracle"
+  # shellcheck disable=SC2310
+  # intentional: || captures failure without exiting
+  ci_clippy_wasm || failed="${failed} clippy_wasm"
   # shellcheck disable=SC2310
   # intentional: || captures failure without exiting
   ci_doc || failed="${failed} doc"

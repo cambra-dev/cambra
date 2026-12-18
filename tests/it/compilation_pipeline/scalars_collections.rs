@@ -699,6 +699,44 @@ fn bug_comprehension_exponent_loses_its_bound() {
     check_scalar("sum([2 ** x for x in [1, 2, 3]])", Value::int(14));
 }
 
+/// BUG: two different literals that each meet a refinement reach it as their join, bare `Int`.
+/// Inference accepts each program, since every literal satisfies `_ >= 0`, and the
+/// post-inference consistency check then rejects the joined type. Equal literals (`box([5, 5])`)
+/// run, and a negative one is a diagnostic. This is the defect
+/// `bug_comprehension_exponent_loses_its_bound` pins, reached through an annotation, a
+/// conditional and a nominal type's constructor.
+/// Remove `should_panic` when fixed; each case then checks the language result.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::annotated_list(
+    indoc! {r#"
+        xs: List({Int where _ >= 0}) = box([5, 2])
+        sum(xs)
+    "#},
+    7
+)]
+#[case::conditional_argument(
+    indoc! {r#"
+        def f(c: {Int where _ >= 0}) => Int:
+            c
+
+        x = 450 if True else 305
+        f(x)
+    "#},
+    450
+)]
+#[case::constructor_in_a_comprehension(
+    indoc! {r#"
+        type Cents = {Int where _ >= 0}
+        sum([Cents::new(c).extract() for c in [450, 305]])
+    "#},
+    755
+)]
+#[should_panic(expected = "post-inference produced an invalid tree: [Type mismatch")]
+fn bug_joined_literals_lose_the_bound_each_one_meets(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
 /// A negative element is rejected as a type error, not an internal invariant failure.
 #[test]
 fn a_negative_comprehension_element_is_rejected_as_an_exponent() {

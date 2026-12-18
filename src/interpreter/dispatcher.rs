@@ -38,6 +38,7 @@ use crate::interpreter::{
 mod plan;
 mod workers;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use plan::run_program_sinks;
 pub use plan::{
     Ended, Planned, Refused, Run, RunObserver, Targets, run_program, run_program_into,

@@ -1,6 +1,6 @@
 use indoc::indoc;
 
-use super::helpers::{check_compile_error, check_scalar};
+use super::helpers::{check_compile_error, check_scalar, run_pipeline};
 
 use cambra::interpreter::Value;
 
@@ -353,4 +353,31 @@ fn a_checked_lookup_with_collection_values_requires_payload_equality() {
         "#},
         "No Equatable instance",
     );
+}
+
+/// BUG: a comprehension whose guard is a checked lookup in a map panics after planning, when the
+/// comprehension is the result. The same guard under an aggregate,
+/// `sum([1 for s in skus if prices[s].is_none()])`, answers `1`. The result here is `["scone"]`.
+/// Remove `should_panic` when fixed, and assert the result.
+#[test]
+#[should_panic(expected = "post-planning produced an invalid tree: [Type mismatch")]
+fn bug_a_comprehension_filtered_by_a_map_lookup() {
+    run_pipeline(indoc! {r#"
+        prices = map(["latte": 5])
+        skus = ["latte", "scone"]
+        [s for s in skus if prices[s].is_none()]
+    "#});
+}
+
+/// BUG: the guard of `bug_a_comprehension_filtered_by_a_map_lookup` written with `unwrap_or`,
+/// over a list of records, panics in scope freshening. The result is `["scone"]`.
+/// Remove `should_panic` when fixed, and assert the result.
+#[test]
+#[should_panic(expected = "freshening a copied term requires one binding site for each name")]
+fn bug_a_comprehension_filtered_by_a_map_lookups_default() {
+    run_pipeline(indoc! {r#"
+        prices = map(["latte": 5])
+        cart = [(sku="latte", qty=1), (sku="scone", qty=2)]
+        [c.sku for c in cart if prices[c.sku].unwrap_or(0) == 0]
+    "#});
 }
