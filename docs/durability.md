@@ -1733,3 +1733,16 @@ are sorted recursively. Stream positions and nonnegative `Int` keys that fit in
 range covers paths with a common prefix and the same final tag. Other keys
 use equality and explicit deletions. Restore rejects unknown owners and
 orphaned keyed records before replaying releases.
+
+### Grouped aggregates
+
+A grouped aggregate keeps one part per group path. An empty parent has its
+own marker because an absent parent and a present parent with no children
+can have identical input releases. The first capture reads every group.
+Later captures take the changed paths and look up their current values
+under the state lock. A path that disappeared becomes a point deletion.
+
+The header keeps the completion evidence for each level and the progress
+of the folded elements. It omits the group predicate only if the levels
+reconstruct it exactly. A fully settled fold records a finished marker.
+The compiled tiling supplies its depth on recovery.
