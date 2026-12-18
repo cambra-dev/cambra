@@ -693,6 +693,48 @@ impl<'a> Drop for SubscribingInnerGuard<'a> {
     }
 }
 
+/// Readers of an input whose uses are known only after conversion. A converted
+/// arm can discard its input, so only edges the resulting operators retain count.
+/// Store outputs and named reload slots have their own sharing protocols.
+pub(crate) struct InputReaders {
+    input: Arc<dyn TileOperator>,
+    readers: Vec<Weak<OperatorSlot>>,
+}
+
+impl InputReaders {
+    pub(crate) fn new(input: Arc<dyn TileOperator>) -> Self {
+        Self {
+            input,
+            readers: Vec::new(),
+        }
+    }
+
+    pub(crate) fn reader(&mut self) -> Arc<dyn TileOperator> {
+        let reader = OperatorSlot::with_shape(self.input.clone());
+        self.readers.push(Arc::downgrade(&reader));
+        reader
+    }
+
+    /// The first two live edges establish sharing. A lone reader subscribes directly.
+    pub(crate) fn finish(self) {
+        let mut live = self
+            .readers
+            .into_iter()
+            .filter_map(|r| r.upgrade())
+            .peekable();
+        let Some(first) = live.next() else { return };
+        let fan = live
+            .peek()
+            .map(|_| FanOut::new(Arc::new(Memo::new(self.input.clone()))));
+        for reader in std::iter::once(first).chain(live) {
+            let op = fan
+                .as_ref()
+                .map_or_else(|| self.input.clone(), FanOut::slot);
+            reader.wire(op);
+        }
+    }
+}
+
 /// Allows for creating multiple TileOperators that all point to the same
 /// underlying operator.  Call [`FanOut::slot`] to get additional handles;
 /// subscribing to any handle will reuse the same inner producer.
@@ -701,7 +743,7 @@ pub struct FanOut {
     publisher: Option<Publisher>,
     // shared-state-ok: the fan-out's own input operator, shared with the slots
     // that are views of this one operator. It holds an *operator*, not values
-    // passed between operators — the same reason `CycleSlot` is legitimate.
+    // passed between operators — the same reason `OperatorSlot` is legitimate.
     input: Arc<dyn TileOperator>,
     tiling: Tiling,
     /// All mutable shared state.  Created eagerly so that slots produced by
@@ -2637,6 +2679,48 @@ mod tests {
         let options = VizOptions::default();
         let tree = store.inspect_diagnostic(&mut Inspection::diagnostic(&options));
         assert!(crate::pretty_tree::render(&tree).contains("TestTile"));
+    }
+
+    #[test]
+    fn discarded_arms_leave_one_reader_direct() {
+        let input = Arc::new(Constant::new(Value::int(7), Extent::Base(BaseType::Int)));
+        let mut readers = InputReaders::new(input.clone());
+        let discarded = readers.reader();
+        let kept = readers.reader();
+        drop(discarded);
+        drop(readers.reader());
+        readers.finish();
+        assert_eq!(kept.operator_id(), input.operator_id());
+        assert_eq!(kept.kind(), input.kind());
+        let mut cx = SubscribeContext::new();
+        let producer = kept.subscribe(input.tiling().universal_guard(), Box::new(|| {}), &mut cx);
+        assert_eq!(
+            producer.get(input.tiling().universal_guard()).value_at(0),
+            Some(Value::int(7))
+        );
+    }
+
+    #[test]
+    fn all_retained_readers_share_one_memo_through_distinct_slots() {
+        let input = Arc::new(Constant::new(Value::int(7), Extent::Base(BaseType::Int)));
+        let mut readers = InputReaders::new(input);
+        let first = readers.reader();
+        drop(readers.reader());
+        let second = readers.reader();
+        let third = readers.reader();
+        readers.finish();
+        let mut slots = std::collections::HashSet::new();
+        let mut memos = std::collections::HashSet::new();
+        for edge in [first, second, third] {
+            assert_eq!(edge.kind(), "FanOutSlot");
+            slots.insert(edge.operator_id().unwrap());
+            edge.visit_inputs(&mut |input| {
+                assert_eq!(input.target.kind(), "Memo");
+                memos.insert(input.target.operator_id().unwrap());
+            });
+        }
+        assert_eq!(slots.len(), 3);
+        assert_eq!(memos.len(), 1);
     }
 
     #[test]
