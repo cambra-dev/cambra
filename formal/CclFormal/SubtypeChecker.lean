@@ -27,7 +27,7 @@ def subtypeCheck (lhs rhs : Ty) : Bool :=
   match lhs, rhs with
   | .base a, .base b => a == b
   | .uintRange a, .uintRange b => decide (a ≤ b)
-  | .uintRange _, .base .uint => true
+  | .uintRange _, .base .int => true
   | .dataSource a, .dataSource b => a == b
   | .txn, .txn => true
   | .fn _ k0 d0 c0, .fn _ k1 d1 c1 =>
@@ -125,10 +125,9 @@ the checker refusing to build is the cheapest regression net for the rules' shap
 #guard subtypeCheck (.uintRange 3) (.uintRange 4) = true
 #guard subtypeCheck (.uintRange 4) (.uintRange 3) = false
 #guard subtypeCheck (.uintRange 3) (.uintRange 3) = true
-/- Every range is below `UInt`, and `UInt` is below no range. -/
-#guard subtypeCheck (.uintRange 3) (.base .uint) = true
-#guard subtypeCheck (.base .uint) (.uintRange 3) = false
-#guard subtypeCheck (.uintRange 3) (.base .int) = false
+/- Every range is below `Int`, and `Int` is below no range. -/
+#guard subtypeCheck (.uintRange 3) (.base .int) = true
+#guard subtypeCheck (.base .int) (.uintRange 3) = false
 
 /- Record width: more fields flow to fewer, never the reverse. -/
 #guard subtypeCheck

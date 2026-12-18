@@ -301,7 +301,7 @@ fn emit_node_inner(
             } else if let crate::ccl::Builtin::Primitive(_) = b {
                 // A primitive's stamped type is the one its `@Builtin def` writes, so its
                 // predicates are typed as a written annotation's. The compiler builds every other
-                // stamped type with its predicates already typed, as `int_to_uint_type` does.
+                // stamped type with its predicates already typed.
                 let mut ty = expr.ty.clone();
                 ctx.type_annotation_predicates(&mut ty)?;
                 ctx.normalize_annotation(&ty)

@@ -595,7 +595,7 @@ fn run_targets(
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .element_extent()
-            != Extent::Base(BaseType::UInt)
+            != Extent::UInt
     }) {
         unplace(&planner.placements, targets);
         return Err(Refused("an external source must use UInt positions".into()));
@@ -891,12 +891,13 @@ pub(super) fn pushes_of(output: &Tiling) -> Vec<Projection> {
         Some(match extent {
             Extent::Base(base) => vec![match base {
                 BaseType::Int => Value::Int(Int::ZERO),
-                BaseType::UInt => Value::UInt(0),
                 BaseType::String => Value::String(SmolStr::default()),
                 BaseType::Bool => Value::Bool(false),
                 BaseType::Unit => Value::Unit,
             }],
-            Extent::UIntRange(_) | Extent::DataSourceDomain(_) => vec![Value::UInt(0)],
+            Extent::UInt | Extent::UIntRange(_) | Extent::DataSourceDomain(_) => {
+                vec![Value::UInt(0)]
+            }
             Extent::Record(fields) => {
                 let mut record = HashMap::new();
                 for (name, extent) in fields {
@@ -1631,10 +1632,7 @@ mod tests {
     #[test]
     fn concurrent_publications_of_the_same_region_close_after_the_last_landing() {
         use crate::interpreter::tile_operators::test_helpers::keys_between;
-        let rows = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::cells(Extent::Base(BaseType::Int)),
-        );
+        let rows = Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
         let d = with_outputs(vec![vec![], vec![0]], &[output(1, rows.clone())]);
         let reader = PipelineId(1);
         let source = PipelineId(0);
@@ -1673,7 +1671,7 @@ mod tests {
     fn outputs_close_independently_after_the_last_landing() {
         use crate::interpreter::tile_operators::test_helpers::keys_between;
         let scalar = Tiling::cells(Extent::Base(BaseType::Int));
-        let rows = Tiling::data_function(Extent::Base(BaseType::UInt), scalar.clone());
+        let rows = Tiling::data_function(Extent::UInt, scalar.clone());
         let d = with_outputs(
             vec![vec![], vec![0], vec![0]],
             &[output(1, rows.clone()), output(2, scalar.clone())],
@@ -1739,7 +1737,7 @@ mod tests {
     fn released_positions_close_without_an_extra_delivery() {
         use crate::interpreter::tile_operators::test_helpers::keys_between;
         let scalar = Tiling::cells(Extent::Base(BaseType::Int));
-        let rows = Tiling::data_function(Extent::Base(BaseType::UInt), scalar.clone());
+        let rows = Tiling::data_function(Extent::UInt, scalar.clone());
         let d = with_outputs(
             vec![vec![], vec![0], vec![0]],
             &[output(1, rows.clone()), output(2, scalar)],
@@ -1798,10 +1796,7 @@ mod tests {
 
     #[test]
     fn an_output_cuts_a_sparse_publication_at_held_keys() {
-        let rows = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::cells(Extent::Base(BaseType::Int)),
-        );
+        let rows = Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
         let d = with_outputs(vec![vec![], vec![0]], &[output(1, rows.clone())]);
         let mut pushes = d.pushes(PipelineId(0));
         pushes.publish(0, &rows.universal_guard(), |g, n| {
@@ -1895,7 +1890,7 @@ mod tests {
 
         let int = Extent::Base(BaseType::Int);
         let pair = Tiling::tuple(&[Tiling::cells(int.clone()), Tiling::cells(int.clone())]);
-        let tiling = Tiling::data_function(Extent::Base(BaseType::UInt), pair.clone());
+        let tiling = Tiling::data_function(Extent::UInt, pair.clone());
         let data = Tile::data_function(
             Tile::from_uints(vec![7, 8]),
             Box::new(Tile::tuple(vec![

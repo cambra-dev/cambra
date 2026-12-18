@@ -1642,7 +1642,7 @@ fn test_conditional_collection_heterogeneous_domains_rejected() {
     // to combine the two, so a diagnostic that reports the position names a domain the
     // program never wrote.
     assert!(
-        rendered.contains("{UInt where _ < 3}") && rendered.contains("Source(mysrc)"),
+        rendered.contains("{Int where _ >= 0 and _ < 3}") && rendered.contains("Source(mysrc)"),
         "expected both conflicting domains named, got:\n{rendered}"
     );
 }
@@ -2674,7 +2674,7 @@ fn test_source_list_comp_element_type() {
     );
 }
 
-/// A `List(_)` annotation is a value-witness Σ (`Σ n:UInt. {i | i < n} ⤇ V`).
+/// A `List(_)` annotation is a value-witness Σ (`Σ n. {Int where _ >= 0 and _ < n} ⤇ V`).
 /// Injecting a concrete collection into it tests **membership in the witness's type kind** —
 /// does the injecting domain realize the length witness (is it a range)? — which is a
 /// predicate on a shape, not a subtype constraint. When the injecting collection is
@@ -6279,12 +6279,10 @@ fn total_subscript_demands_a_provable_index() {
 /// `[…]` means **collection lookup only**, and `.0` / `.name` mean projection — disjoint
 /// spellings, so lowering never has to guess which operation a subscript was.
 ///
-/// The **proven** form does not type-check for a range domain: an `Array(3, 𝑇)`'s domain is
-/// the range `0..3`, which relates only by equality, so no integer carries the membership
-/// proof a total lookup needs and there is no refinement for the checked form to relax
-/// either (`src/ccl/design/collections.md`, "Lookup: membership discharge"). What this pins
-/// is that the *rejection* is uniform — `xs[0]`, `xs[i]` and `xs(0)` are one operation and
-/// fail alike — so none of them is quietly reinterpreted as projection.
+/// An `Array(3, 𝑇)`'s domain is the range `0..3`. A proven lookup at an `Int` key whose
+/// refinement entails the range bound answers `𝑇` (`src/ccl/design/collections.md`, "Lookup:
+/// membership discharge"). `xs[0]!`, `xs[i]!` and `xs(0)` are one operation and type alike,
+/// so none of them is reinterpreted as projection.
 #[test]
 fn subscript_is_lookup_and_dot_is_projection() {
     // Projection: both keys, on the shapes that have them.
@@ -6318,8 +6316,8 @@ fn subscript_is_lookup_and_dot_is_projection() {
         "a tuple has no domain to look up in"
     );
 
-    // BUG: these valid lookups should have type Int and evaluate to 10. All three spellings
-    // fail the same undischarged-membership edge. Replace rejection with success when fixed.
+    // A key a range lookup proves inside the range has the list's value type, whichever of
+    // the three spellings applies it.
     for program in [
         indoc::indoc! {r#"
             xs = [10, 20, 30]
@@ -6332,9 +6330,10 @@ fn subscript_is_lookup_and_dot_is_projection() {
             xs = [10, 20, 30]
             xs(0)"#},
     ] {
-        assert!(
-            !infer_program_err(program).is_empty(),
-            "BUG pin: valid range lookup now succeeds; replace this rejection assertion: {program}"
+        assert_eq!(
+            infer_program(program).peel_refinements(),
+            &Type::Base(BaseType::Int),
+            "a range lookup at a key inside the range: {program}"
         );
     }
 }
@@ -6386,31 +6385,23 @@ fn a_key_dependent_lookup_discharges_the_key_binder() {
     );
 }
 
-/// Range domains and tuple targets are rejected. A bounded parameter remains unresolved
-/// at emission, whereas the exact Map annotation exposes its keyed type.
+/// Tuple targets are rejected. A list's key is an `Int`, the base of its range, so a key inside
+/// or outside the range types and the lookup answers an option, as a map's does under the exact
+/// annotation and under a bound.
 /// See `src/ccl/design/collections.md`, "The checked lookup `𝑐[𝑘]`".
 #[test]
 fn checked_lookup_boundaries() {
-    for (program, why) in [
-        (
-            indoc::indoc! {r#"
-                xs = [10, 20, 30]
-                xs[0]"#},
-            "a list's keys are UInt",
-        ),
-        (
-            indoc::indoc! {r#"
+    assert!(
+        !infer_program_err(indoc::indoc! {r#"
             t = (1, "a")
-            t[0]"#},
-            "a tuple is not a finite function",
-        ),
-    ] {
-        assert!(
-            !infer_program_err(program).is_empty(),
-            "expected a rejection: {why}"
-        );
-    }
+            t[0]"#})
+        .is_empty(),
+        "expected a rejection: a tuple is not a finite function"
+    );
     for program in [
+        indoc::indoc! {r#"
+            xs = [10, 20, 30]
+            xs[0]"#},
         indoc::indoc! {r#"
             def f(m: Map(Int, Int)):
                 m[1]
@@ -6654,8 +6645,8 @@ fn collection_equality_types(#[case] program: &str) {
     "the values of Array(1, Int) and the values of Array(1, String) are not comparable"
 )]
 #[case::positions(
-    "[1] == map([1: 1])",
-    "the positions of Array(1, Int) and the positions of Int |=> Int are not comparable"
+    "[1] == map([\"a\": 1])",
+    "the positions of Array(1, Int) and the positions of String |=> Int are not comparable"
 )]
 #[case::record_value_width(
     "[(x=1)] == [(x=1, y=2)]",
@@ -6694,7 +6685,7 @@ fn collection_equality_rejects_incompatible_types(#[case] program: &str, #[case]
 fn lookup_membership_type_preserves_actual_domain() {
     let ty = infer_program(indoc! {r#"
         xs = [1, 2, 3]
-        xs[int_to_uint(1)]
+        xs[1]
     "#});
     let member = ty
         .refinements()
@@ -6711,7 +6702,7 @@ fn lookup_membership_type_preserves_actual_domain() {
 fn lookup_membership_unwrap_preserves_the_domain() {
     let ty = infer_program(indoc! {r#"
         xs = [1, 2, 3]
-        answer = xs[int_to_uint(1)]
+        answer = xs[1]
         (answer, answer!)
     "#});
     let Type::Tuple(ts) = ty.peel_refinements() else {
@@ -6733,7 +6724,7 @@ fn lookup_membership_does_not_treat_an_abstract_list_as_total() {
     assert!(
         !infer_program_err(indoc! {r#"
         def f(xs: List(Int)):
-            (xs[int_to_uint(0)])!
+            (xs[0])!
         f
     "#})
         .is_empty()
@@ -6757,7 +6748,7 @@ fn lookup_membership_full_map_has_a_total_domain() {
 fn lookup_absence_preserves_actual_domain() {
     let ty = infer_program(indoc! {r#"
         xs = [1, 2, 3]
-        k = int_to_uint(3)
+        k = 3
         answer = xs[k]
         none: {Option(Int) where _.is_none()} = answer
         (answer, none)
@@ -6781,7 +6772,7 @@ fn lookup_absence_cannot_narrow_an_abstract_list() {
     assert!(
         !infer_program_err(indoc! {r#"
         def f(xs: List(Int)):
-            r: {Option(Int) where _.is_none()} = xs[int_to_uint(0)]
+            r: {Option(Int) where _.is_none()} = xs[0]
             r
         f
     "#})
@@ -6793,9 +6784,9 @@ fn lookup_absence_cannot_narrow_an_abstract_list() {
 fn lookup_membership_inside_list_elements_stays_in_scope() {
     let ty = infer_program(indoc! {r#"
         xs = [1, 2]
-        a = xs[int_to_uint(0)]
+        a = xs[0]
         rs = [a]
-        rs[int_to_uint(0)]
+        rs[0]
     "#});
     assert!(ty.option_payload().and_then(Type::option_payload).is_some());
 }
@@ -6805,7 +6796,7 @@ fn lookup_absence_refuses_a_later_present_domain() {
     assert!(
         !infer_program_err(indoc! {r#"
         def f(xs):
-            r: {Option(Int) where _.is_none()} = xs[int_to_uint(0)]
+            r: {Option(Int) where _.is_none()} = xs[0]
             r
         f([1, 2])
     "#})

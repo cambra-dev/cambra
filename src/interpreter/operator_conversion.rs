@@ -1940,7 +1940,7 @@ the compilation declined outlives it here"
                     })
                     .collect::<Result<HashMap<_, _>, ConversionError>>()?,
             )),
-            other => self.extent_of(other),
+            other => self.key_extent_of(other),
         }
     }
 
@@ -1961,11 +1961,11 @@ the compilation declined outlives it here"
         witnesses: &[crate::ccl::Witness],
         ty: &Type,
     ) -> Result<Extent, ConversionError> {
-        use crate::ccl::infer::solver::{
-            constrain::kind_comparison_type, type_kinds::ComparisonType,
-        };
-        match kind_comparison_type(kind, witnesses) {
-            ComparisonType::Uniform(comparison) => self.extent_of(&comparison),
+        use crate::ccl::infer::solver::{constrain::kind_key_type, type_kinds::ComparisonType};
+        match kind_key_type(kind, witnesses) {
+            // A range in the key type is a representative, and a list's length is the value's,
+            // so each bounds its keys by every index, `0..`.
+            ComparisonType::Uniform(key) => Ok(every_range_widened(self.key_extent_of(&key)?)),
             ComparisonType::Empty => Err(ConversionError::TypeError(format!(
                 "a sum has no admitted domain: {ty}"
             ))),
@@ -1984,7 +1984,13 @@ the compilation declined outlives it here"
     /// never produce empty, unsubscribed [`crate::interpreter::Restriction`] objects that would
     /// panic when iterated.
     pub fn extent_of(&self, ty: &Type) -> Result<Extent, ConversionError> {
-        self.extent_in(ty, DependentTuples::Refuse)
+        self.extent_in(ty, DependentTuples::Refuse, Role::Value)
+    }
+
+    /// [`Self::extent_of`] for a collection's keys of type `ty`: a domain, where a range's
+    /// keys are list indices held as `UInt`s ([`Role::Key`]).
+    pub fn key_extent_of(&self, ty: &Type) -> Result<Extent, ConversionError> {
+        self.extent_in(ty, DependentTuples::Refuse, Role::Key)
     }
 
     /// [`Self::extent_of`] for zip fusion's prefix check, which compares the extent a fused
@@ -1994,11 +2000,17 @@ the compilation declined outlives it here"
     /// `WitnessProjection` arm of [`Self::extent_in`]). So a dependent tuple is bounded as a
     /// tuple is, component by component.
     fn bound_of(&self, ty: &Type) -> Result<Extent, ConversionError> {
-        self.extent_in(ty, DependentTuples::Bound)
+        self.extent_in(ty, DependentTuples::Bound, Role::Value)
     }
 
-    /// [`Self::extent_of`], with a dependent tuple treated as `tuples` says.
-    fn extent_in(&self, ty: &Type, tuples: DependentTuples) -> Result<Extent, ConversionError> {
+    /// [`Self::extent_of`], with a dependent tuple treated as `tuples` says, for a type standing
+    /// in `role`.
+    fn extent_in(
+        &self,
+        ty: &Type,
+        tuples: DependentTuples,
+        role: Role,
+    ) -> Result<Extent, ConversionError> {
         // A generalized parameter stands for a domain chosen per use, below its bound, and a family
         // for one chosen per use and per value of what it is applied to: the values either
         // ranges over are the bound's (`src/ccl/design/type-parameters.md`, "Generalized types").
@@ -2009,13 +2021,13 @@ the compilation declined outlives it here"
                     p.spelling
                 ))
             })?;
-            return self.extent_in(bound, tuples);
+            return self.extent_in(bound, tuples, role);
         }
         match ty {
             // Strip refinements at every level — Filter handles them instead.
-            Type::Refinement(inner, _) => self.extent_in(inner, tuples),
+            Type::Refinement(inner, _) => self.extent_in(inner, tuples, role),
             // A nominal value is held as its representation (`Type::structure`).
-            Type::Nominal(..) => self.extent_in(&ty.structure(), tuples),
+            Type::Nominal(..) => self.extent_in(&ty.structure(), tuples, role),
             // Look up the runtime impl and wrap it in DataSourceDomain.
             Type::DataSource(name) => self
                 .sources
@@ -2027,7 +2039,7 @@ the compilation declined outlives it here"
                 let fields: Result<HashMap<SmolStr, Extent>, _> = ts
                     .iter()
                     .enumerate()
-                    .map(|(i, t)| Ok((tuple_field(i), self.extent_in(t, tuples)?)))
+                    .map(|(i, t)| Ok((tuple_field(i), self.extent_in(t, tuples, role)?)))
                     .collect();
                 Ok(Extent::record(fields?))
             }
@@ -2036,7 +2048,7 @@ the compilation declined outlives it here"
                     let fields: Result<HashMap<SmolStr, Extent>, _> = cs
                         .iter()
                         .enumerate()
-                        .map(|(i, (_, t))| Ok((tuple_field(i), self.extent_in(t, tuples)?)))
+                        .map(|(i, (_, t))| Ok((tuple_field(i), self.extent_in(t, tuples, role)?)))
                         .collect();
                     Ok(Extent::record(fields?))
                 }
@@ -2051,7 +2063,7 @@ the compilation declined outlives it here"
             Type::Record(named) => {
                 let fields: Result<HashMap<SmolStr, Extent>, _> = named
                     .iter()
-                    .map(|(name, t)| Ok((name.runtime_key(), self.extent_in(t, tuples)?)))
+                    .map(|(name, t)| Ok((name.runtime_key(), self.extent_in(t, tuples, role)?)))
                     .collect();
                 Ok(Extent::record(fields?))
             }
@@ -2065,15 +2077,15 @@ the compilation declined outlives it here"
                 ..
             } if ty.witness_kind().is_some() => Ok(Extent::Function {
                 domain: Box::new(self.sum_domain_extent(domain, fun_kind.witnesses(), ty)?),
-                codomain: Box::new(self.extent_in(codomain, tuples)?),
+                codomain: Box::new(self.extent_in(codomain, tuples, Role::Value)?),
             }),
             Type::Fun {
                 domain: a,
                 codomain: b,
                 ..
             } => Ok(Extent::Function {
-                domain: Box::new(self.extent_in(a, tuples)?),
-                codomain: Box::new(self.extent_in(b, tuples)?),
+                domain: Box::new(self.extent_in(a, tuples, Role::Key)?),
+                codomain: Box::new(self.extent_in(b, tuples, Role::Value)?),
             }),
             // Tagged sum — at runtime `UnionOperator` already
             // discriminates by tag position, so the tags carry no
@@ -2085,20 +2097,25 @@ the compilation declined outlives it here"
             Type::Variant(tags, _) => {
                 let mut arms = Vec::with_capacity(tags.len());
                 for (k, t) in tags {
-                    arms.push((k.clone(), self.extent_in(t, tuples)?));
+                    arms.push((k.clone(), self.extent_in(t, tuples, role)?));
                 }
                 Ok(Extent::Union(TagMap::from_arms(arms)))
             }
             // A generalized type is stored as its body is, each parameter as its bound.
-            Type::Poly(p) if p.is_generalized() => self.extent_in(&p.body, tuples),
+            Type::Poly(p) if p.is_generalized() => self.extent_in(&p.body, tuples, role),
             // Leaf types — no refinements possible, handle inline.
             Type::Base(b) => Ok(Extent::Base(b.clone())),
-            Type::UIntRange(n) => Ok(Extent::uint_range(*n)),
-            // A `Txn` domain enumerates as UInt commit ticks (the prototype's
-            // `CommitTime`); its positions are minted at runtime, like a data
+            // A range's keys are list indices, the runtime's `UInt`s, and its values are `Int`s:
+            // a range type sits under `Int`.
+            Type::UIntRange(n) => Ok(match role {
+                Role::Key => Extent::uint_range(*n),
+                Role::Value => Extent::Base(BaseType::Int),
+            }),
+            // A `Txn` domain enumerates as commit ticks, the runtime's own counter (the
+            // prototype's `CommitTime`); its positions are minted at runtime, like a data
             // source's. `transact_phase` emits `Mut(V, Txn)` stores, so this is a
             // live path — a transactional store's history domain converts here.
-            Type::Txn(_) => Ok(Extent::Base(BaseType::UInt)),
+            Type::Txn(_) => Ok(Extent::UInt),
             // A **bare witness reference**, rejected by name rather than through the catch-all
             // below. A sum converts through [`Self::witness_domain_extent`], which reads the
             // bound off the binder; reaching here instead means the reference stands at a
@@ -2132,6 +2149,41 @@ the compilation declined outlives it here"
                  or rejected this type before compilation"
             ))),
         }
+    }
+}
+
+/// Where a type stands, which decides how a range converts: a collection's keys, or a value.
+///
+/// A list's keys are held as the runtime's `UInt` indices, so the guards and releases over them
+/// keep the clamp at 0 that the value type gives ([`Extent::UInt`]). A value of a range type is
+/// an `Int`. The operators that read keys as values, or look values up as keys, convert between
+/// the two (`src/interpreter/design-operators.md`, "List indices as keys and as values").
+#[derive(Clone, Copy)]
+enum Role {
+    Key,
+    Value,
+}
+
+/// `extent` with every range in it widened to every list index, `0..`.
+fn every_range_widened(extent: Extent) -> Extent {
+    match extent {
+        Extent::UIntRange(_) => Extent::all_indices(),
+        Extent::Function { domain, codomain } => Extent::Function {
+            domain: Box::new(every_range_widened(*domain)),
+            codomain: Box::new(every_range_widened(*codomain)),
+        },
+        Extent::Record(fields) => Extent::Record(
+            fields
+                .into_iter()
+                .map(|(name, field)| (name, every_range_widened(field)))
+                .collect(),
+        ),
+        Extent::Union(arms) => Extent::Union(arms.map(|_, arm| every_range_widened(arm.clone()))),
+        Extent::Restricted { base, restriction } => Extent::Restricted {
+            base: Box::new(every_range_widened(*base)),
+            restriction,
+        },
+        extent @ (Extent::Base(_) | Extent::UInt | Extent::DataSourceDomain(_)) => extent,
     }
 }
 
@@ -2615,7 +2667,7 @@ fn convert_impl_inner(
                     predicate.ty
                 ))
             })?;
-            let extent = ctx.extent_of(&domain_ty)?;
+            let extent = ctx.key_extent_of(&domain_ty)?;
             let pred_input: Arc<dyn TileOperator> = Arc::new(IterateExtent::new(extent));
             if is_trivially_true_predicate(predicate) {
                 return Ok(pred_input);
@@ -3268,7 +3320,19 @@ fn convert_impl_inner(
                 // position and call path.
                 Builtin::Reading(reading) => {
                     let source = ctx.reading_source(reading);
-                    Ok(Arc::new(Readings::at(input, source, ctx.level())))
+                    let positions = expr.ty.domain().ok_or_else(|| {
+                        ConversionError::TypeError(format!(
+                            "a reading node must have a function type, got {}",
+                            expr.ty
+                        ))
+                    })?;
+                    let positions = ctx.key_extent_of(&positions)?;
+                    Ok(Arc::new(Readings::at(
+                        input,
+                        source,
+                        ctx.level(),
+                        positions,
+                    )))
                 }
                 // `variant_is(c)` — the total tag test. Same scrutinee shapes as
                 // `variant_project(c)`, but every key of the domain is answered,
@@ -3795,8 +3859,8 @@ fn extent_shapes_agree(got: &Extent, want: &Extent) -> bool {
         (Extent::Restricted { base, .. }, w) => extent_shapes_agree(base, w),
         (g, Extent::Restricted { base, .. }) => extent_shapes_agree(g, base),
         (
-            Extent::UIntRange(_) | Extent::DataSourceDomain(_) | Extent::Base(BaseType::UInt),
-            Extent::UIntRange(_) | Extent::DataSourceDomain(_) | Extent::Base(BaseType::UInt),
+            Extent::UIntRange(_) | Extent::DataSourceDomain(_) | Extent::UInt,
+            Extent::UIntRange(_) | Extent::DataSourceDomain(_) | Extent::UInt,
         ) => true,
         (Extent::Base(a), Extent::Base(b)) => a == b,
         (
@@ -4258,9 +4322,10 @@ fn build_commit_store(
                 ConversionError::TypeError("a transaction writer has an item domain".into())
             })?;
             let payload = ctx.extent_of(tap_ty)?;
+            // The item domain's positions are keys: a list's are its indices.
             reply_taps.push(TransactionReplies::new(
                 store_key(field),
-                ctx.extent_of(&domain)?,
+                ctx.key_extent_of(&domain)?,
                 payload.clone(),
                 progress.clone(),
             ));
@@ -5761,7 +5826,7 @@ resolves to the other's value",
             w.source.ty
         ))
     })?;
-    let induction_extent = ctx.extent_of(&strip_refinements(&raw_domain))?;
+    let induction_extent = ctx.key_extent_of(&strip_refinements(&raw_domain))?;
     // Where this store's recurrence starts, which is wherever its source still
     // offers positions. A source this version keeps has passed some of them
     // already; a freshly-built iteration over a data source resumes after the
@@ -6069,8 +6134,10 @@ fn apply_binop(
     op: InterpreterBinOp,
     level: CurryLevel,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
-    let record_extent = value_extent_at(input.tiling(), level);
-    let out_extent = binop_output_extent(op, &field_extent_of(&record_extent, &tuple_field(0))?);
+    // The output's extent is the operator's alone, and the input still has to be an operand
+    // pair.
+    field_extent_of(&value_extent_at(input.tiling(), level), &tuple_field(0))?;
+    let out_extent = binop_output_extent(op);
     Ok(map_function(
         input,
         FunctionDef::BinOp(op),
@@ -6443,7 +6510,6 @@ fn builtin_to_unaryop(b: Builtin) -> Option<UnaryOpKind> {
     Some(match b {
         Builtin::Neg => UnaryOpKind::Neg,
         Builtin::NotFn => UnaryOpKind::Not,
-        Builtin::IntToUint => UnaryOpKind::IntToUint,
         _ => return None,
     })
 }
@@ -6453,7 +6519,6 @@ fn unaryop_output_extent(op: &UnaryOpKind) -> Extent {
     match op {
         UnaryOpKind::Neg => Extent::Base(BaseType::Int),
         UnaryOpKind::Not => Extent::Base(BaseType::Bool),
-        UnaryOpKind::IntToUint => Extent::Base(BaseType::UInt),
     }
 }
 
@@ -7170,8 +7235,7 @@ mod variant_ctor_tests {
             Predicate::True,
             BitSet::new(),
         );
-        let stream_tiling =
-            Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(stream_extent));
+        let stream_tiling = Tiling::data_function(Extent::UInt, Tiling::cells(stream_extent));
         let stream_op: Arc<dyn TileOperator> = Arc::new(FixedStreamOp {
             tile: stream_tile,
             tiling: stream_tiling,
@@ -7297,10 +7361,7 @@ mod variant_ctor_tests {
                 Predicate::True,
                 BitSet::new(),
             ),
-            tiling: Tiling::data_function(
-                Extent::Base(BaseType::UInt),
-                Tiling::cells(Extent::Base(BaseType::Int)),
-            ),
+            tiling: Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int))),
         });
 
         let mut ctx = OpConversionContext::new();

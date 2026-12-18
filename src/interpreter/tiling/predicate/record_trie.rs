@@ -1407,10 +1407,7 @@ mod tests {
         }
         assert!(remaining.minus(&b).is_false());
         let tag_zero = a.minus(&batch(&[1, 3], &[1, 0]));
-        let site = Extent::Record(HashMap::from([(
-            "site".into(),
-            Extent::Base(BaseType::UInt),
-        )]));
+        let site = Extent::Record(HashMap::from([("site".into(), Extent::UInt)]));
         let narrowed = Extent::Record(HashMap::from([
             (
                 "customer".into(),
@@ -1495,15 +1492,15 @@ mod tests {
             for item in [
                 Extent::Base(BaseType::Bool),
                 Extent::Base(BaseType::Int),
-                Extent::Base(BaseType::UInt),
+                Extent::UInt,
                 Extent::Base(BaseType::String),
                 Extent::uint_range_interval(5, 10),
-                Extent::restricted(Extent::Base(BaseType::UInt)),
+                Extent::restricted(Extent::UInt),
                 Extent::DataSourceDomain(source.runtime()),
             ] {
                 let expected = Predicate::point(kind.sample()).is_applicable_to(&item);
                 let extent = Extent::record(HashMap::from([
-                    ("step".into(), Extent::Base(BaseType::UInt)),
+                    ("step".into(), Extent::UInt),
                     ("item".into(), item),
                 ]));
                 assert_eq!(

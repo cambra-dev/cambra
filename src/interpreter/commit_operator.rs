@@ -2268,7 +2268,7 @@ pub fn store_row(store: &Tile, row: usize, rows: usize) -> Tile {
 
 /// The commit clock as a store domain: the `Txn` sequencing order, a `UInt` counter.
 pub fn commit_clock_domain() -> Extent {
-    Extent::Base(BaseType::UInt)
+    Extent::UInt
 }
 
 /// The changelog of store key `key`: the commit ticks that wrote it, ascending, against
@@ -2300,17 +2300,14 @@ pub fn proposal_stream_tiling(
     item_positions: &Extent,
 ) -> Tiling {
     let fields = HashMap::from([
-        (
-            SmolStr::from(F_SNAP),
-            Tiling::cells(Extent::Base(BaseType::UInt)),
-        ),
+        (SmolStr::from(F_SNAP), Tiling::cells(Extent::UInt)),
         (
             F_WRITES.runtime_key(),
             Tiling::cells(map_extent(key_extent, value_extent)),
         ),
         (SmolStr::from(F_POS), Tiling::cells(item_positions.clone())),
     ]);
-    Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::Record(fields))
+    Tiling::data_function(Extent::UInt, Tiling::Record(fields))
 }
 
 /// The keys of one declared cell, each with its initializer or its subscription.
@@ -5056,7 +5053,7 @@ impl DriverWindow {
                                 .clone()
                         })
                         .collect(),
-                    &Extent::Base(BaseType::UInt),
+                    &Extent::UInt,
                 ),
             );
 
@@ -6309,7 +6306,7 @@ impl TransactDriver {
         let item_positions = item_positions.clone();
         Self {
             base: OperatorBase::new(body_input_tiling(
-                &Extent::Base(BaseType::UInt),
+                &Extent::UInt,
                 None,
                 &read_extents,
                 item.clone(),
@@ -6386,7 +6383,7 @@ impl TileOperator for TransactDriver {
                 // A transaction driver's body-input domain is its own attempt counter, not
                 // its source's positions: a retried item takes a fresh attempt position.
                 window: DriverWindow::new(
-                    Extent::Base(BaseType::UInt),
+                    Extent::UInt,
                     None,
                     self.read_extents.clone(),
                     self.item.clone(),
@@ -6844,7 +6841,7 @@ fn body_input_tiling(
     if let Some(extent) = item_positions {
         fields.insert(
             SmolStr::new_static(F_ATTEMPT_SNAPSHOT),
-            Tiling::cells(Extent::Base(BaseType::UInt)),
+            Tiling::cells(Extent::UInt),
         );
 
         fields.insert(
@@ -7481,7 +7478,7 @@ impl TransactWriterProducer {
                         .iter()
                         .map(|p| p.snapshot.value().clone())
                         .collect(),
-                    &Extent::Base(BaseType::UInt),
+                    &Extent::UInt,
                 ),
             ),
             (
@@ -8737,7 +8734,7 @@ mod tests {
 
     #[test]
     fn nested_store_completion_preserves_each_rows_frontier() {
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let tiling = nested_store_tiling(uint.clone(), uint, store_values(&["acc"]));
         let mut engines = Engines::unopened(&tiling);
         for (row, at) in [(0, 10), (1, 3)] {
@@ -8787,7 +8784,7 @@ mod tests {
     /// strictly below that row's frontier, and nothing of a row the store states complete.
     #[test]
     fn current_values_release_names_each_running_row_below_its_frontier_at_any_depth() {
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let tiling = Tiling::data_function(
             uint(),
             nested_store_tiling(uint(), uint(), store_values(&["acc"])),
@@ -9013,8 +9010,7 @@ mod tests {
 
     impl ItemSource {
         fn new(items: &[i64]) -> Self {
-            let tiling =
-                Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(value_extent()));
+            let tiling = Tiling::data_function(Extent::UInt, Tiling::cells(value_extent()));
             let tile = Tile::data_function(
                 Tile::uints_from_rows(0..items.len()),
                 Box::new(Tile::from_values(
@@ -9059,8 +9055,7 @@ mod tests {
 
     impl FilteredLiveSource {
         fn new(items: &[i64]) -> Self {
-            let tiling =
-                Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(value_extent()));
+            let tiling = Tiling::data_function(Extent::UInt, Tiling::cells(value_extent()));
             let tile = Tile::data_function(
                 Tile::uints_from_rows(0..items.len()),
                 Box::new(Tile::from_values(
@@ -9135,7 +9130,7 @@ mod tests {
             vec![(acc.clone(), Arc::new(Constant::new(int(0), value_extent())))],
             vec![acc.clone()],
             Vec::new(),
-            full_store_tiling(Extent::Base(BaseType::UInt), store_values(&["acc"])),
+            full_store_tiling(Extent::UInt, store_values(&["acc"])),
             None,
         );
         let set_body = store.body_input_setter();
@@ -9150,7 +9145,7 @@ mod tests {
             vec![acc.clone()],
             vec![value_extent()],
             value_extent(),
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             None,
         );
         set_body(Arc::new(AddIfBody::new(Arc::new(driver), i64::MIN, "acc")));
@@ -9388,10 +9383,7 @@ mod tests {
     impl AddIfBody {
         fn new(input: Arc<dyn TileOperator>, threshold: i64, key: &str) -> Self {
             // The decision record, one column of records.
-            let tiling = Tiling::data_function(
-                Extent::Base(BaseType::UInt),
-                Tiling::cells(decision_extent(key)),
-            );
+            let tiling = Tiling::data_function(Extent::UInt, Tiling::cells(decision_extent(key)));
             Self {
                 input,
                 tiling,
@@ -10931,7 +10923,7 @@ mod tests {
         let cell = store.fan.store().unwrap();
         let producer = cell.write();
         let producer = producer.as_transaction_store().unwrap();
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let keys = Extent::Union(TagMap::from_arms(vec![(
             FieldKey::Name(Label::new("n")),
             Extent::Base(BaseType::Unit),
@@ -11108,7 +11100,7 @@ mod tests {
             BitSet::new(),
         );
         let extent = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             Tiling::Record(HashMap::from([(
                 Label::new("x").runtime_key(),
                 Tiling::cells(value_extent()),
@@ -11487,7 +11479,7 @@ mod tests {
             Vec::new(),
             Extent::Base(BaseType::Unit),
             value_extent(),
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
         ));
         let mut writer = writer.clone().subscribe(
             writer.tiling().universal_guard(),
@@ -11564,7 +11556,7 @@ mod tests {
             Vec::new(),
             Extent::Base(BaseType::Unit),
             value_extent(),
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
         ));
         let mut writer = writer.clone().subscribe(
             writer.tiling().universal_guard(),
@@ -12282,10 +12274,8 @@ mod tests {
     /// A collection-valued final read keeps projected completeness bounded and released keys absent.
     #[test]
     fn a_final_collection_read_projects_and_releases_its_keys() {
-        let value_tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::cells(Extent::Base(BaseType::Int)),
-        );
+        let value_tiling =
+            Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
         let value = Tile::data_function(
             Tile::from_uints(vec![0, 1, 2]),
             Box::new(Tile::from_ints(vec![10, 20, 30])),
@@ -12411,7 +12401,7 @@ mod tests {
     /// publications.
     #[test]
     fn a_per_row_current_slot_inherits_the_release_its_publications_widened() {
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let tiling = nested_store_tiling(uint(), uint(), store_values(&["acc"]));
         let mut engines = Engines::unopened(&tiling);
         let step = |engines: &mut Engines, p: u64| {
@@ -12494,7 +12484,7 @@ mod tests {
     /// every position, so its peak grows with 𝑛.
     #[test]
     fn a_per_row_current_slot_bounds_a_running_store_at_every_publication() {
-        let uint = || Extent::Base(BaseType::UInt);
+        let uint = || Extent::UInt;
         let tiling = nested_store_tiling(uint(), uint(), store_values(&["acc"]));
         let rows = [Value::UInt(0), Value::UInt(1)];
         // The values the store holds after each publication.
@@ -13267,7 +13257,7 @@ mod tests {
     #[test]
     fn a_nested_drive_stays_in_a_row_until_it_is_complete() {
         let acc = acct("acc");
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let pair_extent = Extent::Record(HashMap::from([
             (tuple_field(0), uint.clone()),
             (tuple_field(1), uint.clone()),
@@ -13387,7 +13377,7 @@ mod tests {
     #[test]
     fn a_nested_drive_leaves_a_row_stated_through_its_last_position() {
         let acc = acct("acc");
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let positions = Extent::uint_range(2);
         let pair_extent = Extent::Record(HashMap::from([
             (tuple_field(0), uint.clone()),
@@ -13501,7 +13491,7 @@ mod tests {
     #[test]
     fn a_nested_drive_waits_for_a_reseed_still_arriving() {
         let acc = acct("acc");
-        let uint = Extent::Base(BaseType::UInt);
+        let uint = Extent::UInt;
         let pair_extent = Extent::Record(HashMap::from([
             (tuple_field(0), uint.clone()),
             (tuple_field(1), uint.clone()),
@@ -13743,8 +13733,8 @@ mod tests {
         use crate::interpreter::tile_operators::test_helpers::NotifyingOp;
         use crate::interpreter::tiling::KeysFollow;
         let tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(value_extent())),
+            Extent::UInt,
+            Tiling::data_function(Extent::UInt, Tiling::cells(value_extent())),
         );
         let seed = |inner: Predicate, follow: KeysFollow| {
             Tile::data_function(

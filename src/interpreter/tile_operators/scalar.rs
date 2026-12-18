@@ -1328,7 +1328,7 @@ mod tests {
         let keys = Tile::from_uints((0..column.len() as u64).collect());
         FixedOp {
             tile: Tile::data_function(keys, Box::new(column), Predicate::True, BitSet::new()),
-            tiling: Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(extent)),
+            tiling: Tiling::data_function(Extent::UInt, Tiling::cells(extent)),
         }
     }
 
@@ -1542,7 +1542,7 @@ mod tests {
             BitSet::new(),
         );
         let union_stream_tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             Tiling::cells(Extent::Union(TagMap::from_positional(vec![
                 Extent::Base(BaseType::Int),
                 Extent::Base(BaseType::Unit),
@@ -1560,10 +1560,7 @@ mod tests {
         );
         assert_eq!(
             vp.tiling(),
-            &Tiling::data_function(
-                Extent::Base(BaseType::UInt),
-                Tiling::Scalar(Extent::Base(BaseType::Int))
-            )
+            &Tiling::data_function(Extent::UInt, Tiling::Scalar(Extent::Base(BaseType::Int)))
         );
 
         // The outer element stream (e.g. `x.time`) over the *same* keys.
@@ -1573,10 +1570,8 @@ mod tests {
             Predicate::True,
             BitSet::new(),
         );
-        let outer_tiling = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
-            Tiling::cells(Extent::Base(BaseType::Int)),
-        );
+        let outer_tiling =
+            Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
 
         // ⟨outer, x.decision ≫ variant_project(`commit)⟩ — the Zip joins
         // the full outer collection with the tag-restricted payload on shared keys.
@@ -1706,8 +1701,7 @@ mod tests {
         let tag = FieldKey::Name("Sale".into());
         let int = Extent::Base(BaseType::Int);
         let record = Extent::Record([("sku".into(), int.clone()), ("qty".into(), int)].into());
-        let input_tiling =
-            Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(record.clone()));
+        let input_tiling = Tiling::data_function(Extent::UInt, Tiling::cells(record.clone()));
         let tile = Tile::data_function(
             Tile::from_uints(vec![8, 9]),
             Box::new(Tile::Record {
@@ -1768,10 +1762,9 @@ mod tests {
         let int = Extent::Base(BaseType::Int);
         let tag = FieldKey::Name("Sale".into());
         let record = Extent::Record([("qty".into(), int)].into());
-        let input =
-            Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(record.clone()));
+        let input = Tiling::data_function(Extent::UInt, Tiling::cells(record.clone()));
         let output = Tiling::data_function(
-            Extent::Base(BaseType::UInt),
+            Extent::UInt,
             Tiling::cells(Extent::Union(TagMap::from_arms(vec![(
                 tag.clone(),
                 record,
@@ -2604,10 +2597,8 @@ mod variant_projection_tests {
                 unreachable!("decisions are a stream")
             };
             // The output domain `VariantProject::new` builds over a bare union.
-            let out = Tiling::data_function(
-                Extent::Base(BaseType::UInt),
-                Tiling::cells(Extent::Base(BaseType::Int)),
-            );
+            let out =
+                Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
             let (scrutinee, pulled, released) = ProjectionSpy::new(*codomain, bare_tiling.clone());
             (
                 VariantProjectProducer {

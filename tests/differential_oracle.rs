@@ -806,7 +806,7 @@ fn differential_coalesce_vs_lean_model() {
         for b in &bounds[1..] {
             acc = CompactType::merge_bounds(solver, pol, acc, b.clone());
         }
-        // Materialized at the merge's polarity: a join and a meet settle a chain of `UInt` and
+        // Materialized at the merge's polarity: a join and a meet settle a chain of `Int` and
         // ranges at opposite ends.
         let (Some(ct), Some(got)) = (
             cty_json(&acc),
@@ -949,11 +949,10 @@ fn differential_dependent_witness_membership_vs_lean_model() {
     let mut solver = Solver::new();
     let mut cases = Vec::new();
     let int = Type::Base(BaseType::Int);
-    let uint = Type::Base(BaseType::UInt);
     let filter = TypedExpr::binop(
-        TypedExpr::var(Name::elem()).with_ty(uint.clone()),
+        TypedExpr::var(Name::elem()).with_ty(int.clone()),
         BinOpKind::Compare(CompareKind::NotEquals),
-        TypedExpr::lit(Lit::int(1)).with_ty(uint),
+        TypedExpr::lit(Lit::int(1)).with_ty(int.clone()),
     )
     .with_ty(Type::Base(BaseType::Bool));
     for n in 0..16 {
@@ -1322,7 +1321,6 @@ fn differential_finite_kind_queries_vs_lean_model() {
     let mut solver = Solver::new();
     let mut rng = Rng::new(24301);
     let types = [
-        Type::Base(BaseType::UInt),
         Type::Base(BaseType::Int),
         Type::Base(BaseType::String),
         Type::UIntRange(0),
@@ -1406,7 +1404,7 @@ fn differential_dense_range_kind_queries_vs_lean_model() {
             2 => TypeKind::SubtypesOf(Box::new(Type::UIntRange(length(rng)))),
             3 => TypeKind::LosslessSubtypesOf(Box::new(Type::UIntRange(length(rng)))),
             4 => TypeKind::LosslessSupertypesOf(Box::new(Type::Base(BaseType::Int))),
-            5 => TypeKind::LosslessSupertypesOf(Box::new(Type::Base(BaseType::UInt))),
+            5 => TypeKind::LosslessSupertypesOf(Box::new(Type::Base(BaseType::String))),
             _ => TypeKind::Enumerated(
                 (0..rng.below(5))
                     .map(|_| Type::UIntRange(length(rng)))
@@ -1516,7 +1514,6 @@ fn differential_bound_kind_containment_vs_lean_model() {
     let pool = [
         int.clone(),
         string.clone(),
-        Type::Base(BaseType::UInt),
         Type::UIntRange(3),
         record(vec![("a", int.clone())]),
         record(vec![("a", int.clone()), ("b", int.clone())]),
@@ -1713,16 +1710,15 @@ fn compact_witness_kind(solver: &mut Solver, kind: &TypeKind) -> CompactTypeKind
 fn type_kind_merge_cases(seed: u64, n: usize) -> Vec<String> {
     let solver = &mut Solver::new();
     let mut rng = Rng::new(seed);
-    let uint = Type::Base(BaseType::UInt);
+    let int = Type::Base(BaseType::Int);
     let r3 = Type::UIntRange(3);
     let mut probes: Vec<Type> = (0..7).map(Type::UIntRange).collect();
     probes.extend([
-        uint.clone(),
-        Type::Base(BaseType::Int),
+        int.clone(),
         Type::Base(BaseType::Bool),
-        Type::Record(vec![("key".into(), uint.clone())]),
+        Type::Record(vec![("key".into(), int.clone())]),
         Type::Record(vec![
-            ("key".into(), uint.clone()),
+            ("key".into(), int.clone()),
             ("value".into(), Type::Base(BaseType::Int)),
         ]),
     ]);
@@ -1768,11 +1764,11 @@ fn type_kind_merge_cases(seed: u64, n: usize) -> Vec<String> {
         &compact(TypeKind::LosslessSubtypesOf(Box::new(r3.clone()))),
     );
     record(false, &ranges, &compact(TypeKind::SubtypesOf(Box::new(r3))));
-    let singleton = compact(TypeKind::Enumerated(vec![uint.clone()]));
-    let all_uint = compact(TypeKind::LosslessSubtypesOf(Box::new(uint)));
+    let singleton = compact(TypeKind::Enumerated(vec![int.clone()]));
+    let all_int = compact(TypeKind::LosslessSubtypesOf(Box::new(int)));
     let left = record(true, &ranges, &singleton);
-    record(true, &left, &all_uint);
-    let right = record(true, &singleton, &all_uint);
+    record(true, &left, &all_int);
+    let right = record(true, &singleton, &all_int);
     record(true, &ranges, &right);
     for _ in 0..n.div_ceil(3) {
         let pol = rng.chance(1, 2);

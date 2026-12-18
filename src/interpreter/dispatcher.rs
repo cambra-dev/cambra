@@ -764,10 +764,8 @@ impl Dispatcher {
             if readers.is_empty() {
                 continue;
             }
-            let tiling = Tiling::data_function(
-                Extent::Base(BaseType::UInt),
-                Tiling::cells(Extent::Base(BaseType::Int)),
-            );
+            let tiling =
+                Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
             let downstream =
                 crate::interpreter::tile_operators::test_helpers::entries(readers, &tiling);
             self.set_outputs(id, vec![Output { tiling, downstream }]);

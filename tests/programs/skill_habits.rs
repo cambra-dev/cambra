@@ -577,7 +577,7 @@ const ROWS: &[Row] = &[
                     import std::io::stdout
                     import std::string
                     xs = [10, 20, 30]
-                    stdout::writeln(string::from_int(xs[int_to_uint(1)]!))
+                    stdout::writeln(string::from_int(xs[1]!))
                 "},
                 &["20"],
             ),

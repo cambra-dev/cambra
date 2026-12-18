@@ -285,7 +285,7 @@ mod tests {
             terminal: vec![true; 1],
         };
         let store = crate::interpreter::commit_operator::full_store_tiling(
-            crate::interpreter::Extent::Base(crate::interpreter::BaseType::UInt),
+            crate::interpreter::Extent::UInt,
             std::collections::HashMap::new(),
         )
         .empty_tile();

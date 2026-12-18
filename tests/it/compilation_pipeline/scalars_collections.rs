@@ -87,7 +87,7 @@ fn test_list_literals(#[case] code: &str, #[case] expected: Tile) {
     check_tile(code, expected);
 }
 
-/// An `Array` is indexed by `UInt`, so its length is at most `u64::MAX`.
+/// An `Array` holds at most `u64::MAX` elements, the most a list holds.
 #[test]
 fn an_array_length_past_the_largest_uint_is_refused() {
     check_compile_error(
@@ -782,58 +782,6 @@ fn a_literal_past_i64_compares_by_value(#[case] code: &str, #[case] expected: bo
 #[timeout(Duration::from_secs(10))]
 fn a_constant_past_the_fold_cap_is_computed_at_run_time() {
     check_scalar("2 ** 1000000 // 2 ** 999999", Value::int(2));
-}
-
-/// `UInt - UInt` is an `Int`: the difference of two naturals is any integer, negative where
-/// the right is larger (`std.cambra`'s `Subtractable(UInt, UInt)`).
-#[rstest]
-#[timeout(Duration::from_secs(10))]
-#[case::negative(indoc! {"
-    def diff(a: UInt, b: UInt) => Int:
-        a - b
-    diff(int_to_uint(3), int_to_uint(5))
-"}, -2)]
-#[case::per_element("sum([int_to_uint(x) - int_to_uint(10) for x in [1, 2, 3]])", -24)]
-#[case::largest_uint_round_trip(
-    "int_to_uint(18446744073709551615) - int_to_uint(0)",
-    18446744073709551615
-)]
-#[case::addition_retains_uint(
-    "sum([(int_to_uint(x) + int_to_uint(2)) - int_to_uint(3) for x in [4, 5]])",
-    7
-)]
-fn a_uint_difference_is_an_int(#[case] code: &str, #[case] expected: i128) {
-    check_scalar(code, Value::Int(Int::from(expected)));
-}
-
-/// A `UInt` sum above `u64::MAX` is no `UInt`, and `UInt` overflow is not defined
-/// (`docs/chl-spec.md`, "Partiality is not yet defined \[Open\]"), so the run stops rather than
-/// wrap.
-#[test]
-#[should_panic(expected = "`UInt` overflow: a sum above u64::MAX")]
-fn a_uint_sum_past_the_largest_uint_stops_the_run() {
-    check_scalar(
-        indoc! {"
-            def add(a: UInt, b: UInt) => UInt:
-                a + b
-            add(int_to_uint(18446744073709551615), int_to_uint(1))
-        "},
-        Value::UInt(0),
-    );
-}
-
-/// A `UInt` product above `u64::MAX` stops the run as a sum does.
-#[test]
-#[should_panic(expected = "`UInt` overflow: a product above u64::MAX")]
-fn a_uint_product_past_the_largest_uint_stops_the_run() {
-    check_scalar(
-        indoc! {"
-            def times(a: UInt, b: UInt) => UInt:
-                a * b
-            times(int_to_uint(4294967296), int_to_uint(4294967296))
-        "},
-        Value::UInt(0),
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1561,7 +1509,7 @@ fn a_generic_join_refuses_differently_filtered_arguments_at_the_call() {
     out << sum(m)
 "#}, "[(): 10]")]
 #[case::range(indoc! {r#"
-    m: Map(UInt, Int) = box([10, 20])
+    m: Map(Int, Int) = box([10, 20])
     out = test_sink()
     out << sum(m)
 "#}, "[(): 30]")]
@@ -1573,7 +1521,7 @@ fn a_generic_join_refuses_differently_filtered_arguments_at_the_call() {
 "#}, "[(): 20]")]
 #[case::abstract_list(indoc! {r#"
     def as_map(xs: List(Int)):
-        m: Map(UInt, Int) = xs
+        m: Map(Int, Int) = xs
         sum(m)
     out = test_sink()
     out << as_map(box([10, 20]))
@@ -1581,7 +1529,7 @@ fn a_generic_join_refuses_differently_filtered_arguments_at_the_call() {
 #[case::mixed_demands(indoc! {r#"
     def total(xs):
         a: List(Int) = xs
-        m: Map(UInt, Int) = xs
+        m: Map(Int, Int) = xs
         sum(a) + sum(m)
     out = test_sink()
     out << total(box([10, 20]))
@@ -1708,10 +1656,10 @@ fn a_map_literal_of_two_keys_under_a_refined_key_type() {
 fn map_key_witness_mixed_bounded_range_demands_admit_a_shorter_range() {
     check_sink(
         indoc! {r#"
-            limit = int_to_uint(3)
+            limit = 3
             def total(xs):
                 a: List(Int) = xs
-                m: Map({UInt where _ < limit}, Int) = xs
+                m: Map({Int where _ < limit}, Int) = xs
                 sum(a) + sum(m)
             out = test_sink()
             out << total(box([10, 20]))
