@@ -86,6 +86,9 @@ impl MapRoot {
             .flat_map(|b| b.iter())
             .flat_map(|p| p.iter())
     }
+    pub(super) fn keys(&self) -> impl Iterator<Item = &Value> {
+        self.iter().map(|(k, _)| k)
+    }
     fn path(&self, k: &Value) -> (usize, usize) {
         let mut h = DefaultHasher::new();
         k.hash(&mut h);
