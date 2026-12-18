@@ -185,6 +185,9 @@ struct Queue {
     /// When a thread runs the after-commit pass again with no commit, where the last pass left
     /// work.
     again_at: Option<Instant>,
+    /// Only groups that failed a nonblocking reservation have an input here.
+    retry_inputs: BTreeMap<CheckpointFile, Delivery>,
+    retry_at: Option<Instant>,
     /// The bytes of every record written, committed or not.
     #[cfg(test)]
     written: usize,
@@ -274,6 +277,12 @@ impl Queue {
         }
     }
 
+    /// A concurrent pass owns the deadline until it releases the callback.
+    /// Idle threads sleep on its completion instead of an expired timeout.
+    fn pass_deadline(&self) -> Option<Instant> {
+        self.again_at.filter(|_| self.forwarding.is_none())
+    }
+
     fn closing(&self) -> bool {
         matches!(self.lifecycle, Lifecycle::Closing)
     }
@@ -318,6 +327,7 @@ impl Queue {
         self.committing()
             || self.forwarding.is_some()
             || self.again_at.is_some()
+            || self.retry_at.is_some()
             || (self.refusal().is_none()
                 && self
                     .lanes
@@ -372,6 +382,10 @@ impl Queue {
                 deliver(Err(failure.clone()));
             }
         }
+        self.retry_at = None;
+        for (_, deliver) in std::mem::take(&mut self.retry_inputs) {
+            deliver(Err(failure.clone()));
+        }
         self.again_at = None;
         self.pass_due = false;
         for lane in self.lanes.values_mut() {
@@ -405,6 +419,10 @@ impl CheckpointCommitter {
             deliver(Err(reason));
             return;
         }
+        queue.retry_inputs.remove(&batch.file);
+        if queue.retry_inputs.is_empty() {
+            queue.retry_at = None;
+        }
         let lane = queue
             .lanes
             .get_mut(&batch.partition)
@@ -415,6 +433,9 @@ impl CheckpointCommitter {
         let at = lane.listeners.partition_point(|(w, _)| w.seq <= batch.seq);
         lane.listeners.insert(at, (batch, deliver));
         lane.deliver_prefix();
+        // A late subscription can cancel the last retry after the commit
+        // itself has finished. No later callback has to arrive.
+        queue.retire_work();
         drop(queue);
         self.state.work_available.notify_all();
     }
@@ -425,6 +446,20 @@ impl CheckpointCommitter {
             q.again_at.get_or_insert_with(Instant::now);
             self.state.work_available.notify_all();
         }
+    }
+    /// Deliver an ordinary retry input after the current group reservation unwinds.
+    /// No continuous stream of commits can postpone the oldest request.
+    pub(crate) fn retry_input(&self, file: CheckpointFile, deliver: Delivery) {
+        let mut q = self.state.queue();
+        if let Some(error) = q.refusal() {
+            deliver(Err(error));
+            return;
+        }
+        q.begin_work();
+        q.retry_inputs.insert(file, deliver);
+        q.retry_at
+            .get_or_insert_with(|| Instant::now() + PASS_AGAIN);
+        self.state.work_available.notify_all();
     }
     pub(super) fn schedule_retry(&self, file: CheckpointFile, failure_only: Delivery) {
         let mut q = self.state.queue();
@@ -468,6 +503,8 @@ impl CheckpointCommitter {
                 forwarding: None,
                 pass_due: false,
                 again_at: None,
+                retry_inputs: Default::default(),
+                retry_at: None,
                 #[cfg(test)]
                 written: 0,
             }),
@@ -903,6 +940,13 @@ impl CheckpointCommitterState {
                 let mut queue = self.queue();
                 let file = loop {
                     let now = Instant::now();
+                    if queue.retry_at.is_some_and(|at| at <= now) && queue.refusal().is_none() {
+                        queue.retry_at = None;
+                        for (_, deliver) in std::mem::take(&mut queue.retry_inputs) {
+                            deliver(Ok(()));
+                        }
+                        queue.retire_work();
+                    }
                     let ready = queue
                         .lanes
                         .iter()
@@ -921,10 +965,10 @@ impl CheckpointCommitterState {
                     // Numbered single-worker crashes replay the same steps for
                     // each file prefix. A timer racing the observer can reclaim
                     // a row at a different step on the next replay.
-                    let retry = queue.again_at;
+                    let retry = queue.pass_deadline();
                     #[cfg(test)]
                     let retry = retry.filter(|_| !queue.step_commits || queue.closing());
-                    if queue.forwarding.is_none() && retry.is_some_and(|again| now >= again) {
+                    if retry.is_some_and(|again| now >= again) {
                         queue.again_at = None;
                         queue.forwarding = Some(std::thread::current().id());
                         drop(queue);
@@ -943,7 +987,7 @@ impl CheckpointCommitterState {
                         .filter_map(|lane| lane.oldest)
                         .min()
                         .map(|oldest| oldest + COMMIT_INTERVAL);
-                    let due = [commit_due, retry]
+                    let due = [commit_due, retry, queue.retry_at]
                         .into_iter()
                         .flatten()
                         .min()
@@ -1155,7 +1199,7 @@ impl CheckpointCommitter {
     pub(super) fn take_deliveries(&self) -> Deliveries {
         std::mem::take(&mut *self.state.delivered.lock().unwrap())
     }
-    pub(super) fn write_for(
+    pub(crate) fn write_for(
         &self,
         file: CheckpointFile,
         batch: Batch,
@@ -1616,6 +1660,65 @@ pub(super) mod tests {
             passes.load(Ordering::SeqCst) == 3 && !writer.settling()
         });
         assert!(written.durable());
+    }
+
+    #[test]
+    fn a_late_subscription_retires_the_last_retry() {
+        let writer = CheckpointCommitter::in_memory();
+        writer.open(7).unwrap();
+        let (send, events) = std::sync::mpsc::channel();
+        writer.subscribe_run(Box::new(move |result| send.send(result).unwrap()));
+        let written = writer.write(FILE, record(0, 1)).unwrap();
+        {
+            let mut queue = writer.state.queue();
+            queue.retry_inputs.insert(
+                FILE,
+                Box::new(|_| panic!("the completed capture cancels its retry")),
+            );
+            queue.retry_at = Some(Instant::now() + std::time::Duration::from_secs(60));
+        }
+        writer.flush();
+        assert_eq!(events.try_recv(), Ok(Ok(true)));
+        assert!(
+            events.try_recv().is_err(),
+            "the pending retry keeps the run active"
+        );
+        writer.subscribe(written, Box::new(|result| result.unwrap()));
+        assert_eq!(
+            events.try_recv(),
+            Ok(Ok(false)),
+            "canceling the last retry retires the run without another commit"
+        );
+    }
+
+    #[test]
+    fn a_running_pass_owns_the_expired_deadline_while_a_group_can_still_retry() {
+        let writer = CheckpointCommitter::in_memory();
+        writer.open(7).unwrap();
+        let (entered, take) = std::sync::mpsc::channel();
+        let resume = Arc::new(std::sync::Barrier::new(2));
+        let next = resume.clone();
+        let first = std::sync::atomic::AtomicBool::new(true);
+        writer.after_commit(Box::new(move || {
+            if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                entered.send(()).unwrap();
+                next.wait();
+            }
+            false
+        }));
+        writer.schedule_pass();
+        take.recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        writer.schedule_pass();
+        let deadline = writer.state.queue().pass_deadline();
+        let (retry, receive) = std::sync::mpsc::channel();
+        writer.retry_input(FILE, Box::new(move |result| retry.send(result).unwrap()));
+        let delivered = receive.recv_timeout(std::time::Duration::from_secs(5));
+        resume.wait();
+        assert!(deadline.is_none(), "an active pass owns the retry deadline");
+        delivered
+            .expect("a deferred input does not wait for the gate pass")
+            .unwrap();
     }
 
     #[test]

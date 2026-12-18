@@ -49,6 +49,8 @@ use crate::interpreter::{BaseType, DataSink, Extent};
 /// sink left placed: subscriptions whose arrivals cannot be routed to
 /// a supported input projection; incompatible direct shared reads; a breaker with no consuming
 /// mode; or a store refused by [`Planner::store_pipeline`].
+/// A failing subscription can also end a run after it has delivered output.
+/// Restart from durable storage with a fresh graph after such a failure.
 ///
 /// # Panics
 ///
@@ -453,6 +455,17 @@ fn run_targets(
         unplace(&planner.placements, targets);
         return Err(refused);
     }
+    for located in &planner.located {
+        if let Located::Store { store, .. } = located
+            && let Some(reason) = store
+                .read()
+                .as_transaction_store()
+                .and_then(|tx| tx.checkpoint_failure())
+        {
+            unplace(&planner.placements, targets);
+            return Err(Refused::Subscription(reason));
+        }
+    }
     // Choose the main sink before any delivery. Reuse it across pauses so
     // an already delivered terminal morsel is remembered on the next pass.
     let live = planner
@@ -560,7 +573,7 @@ fn run_targets(
                     .any(|a| Projection::of(&a.guard).is_err())
             {
                 unplace(&planner.placements, targets);
-                return Err(Refused(format!(
+                return Err(Refused::Plan(format!(
                     "a source's arrivals reach {} as a region that is no projection of its keys, which no morsel names",
                     planner.names[id]
                 )));
@@ -598,7 +611,9 @@ fn run_targets(
             != Extent::Base(BaseType::UInt)
     }) {
         unplace(&planner.placements, targets);
-        return Err(Refused("an external source must use UInt positions".into()));
+        return Err(Refused::Plan(
+            "an external source must use UInt positions".into(),
+        ));
     }
     order_inputs_of_ordered_breakers(&mut dispatcher, &mut reach);
     let workers = worker_pool(&mut dispatcher, workers, |p| match &planner.located[p] {
@@ -608,6 +623,45 @@ fn run_targets(
     });
     #[cfg(test)]
     observer.configure_dispatcher(&mut dispatcher);
+    let mut subscriptions = Vec::new();
+    for (id, located) in planner.located.iter().enumerate() {
+        if let Located::Store { store, .. } = located
+            && let Some(input) = store
+                .read()
+                .as_transaction_store()
+                .and_then(|tx| tx.checkpoint_input())
+        {
+            dispatcher.states[id]
+                .unfinished
+                .fetch_add(1, Ordering::AcqRel);
+            dispatcher.subscriptions.push(input.pending.clone());
+            subscriptions.push((PipelineId(id), input));
+        }
+    }
+    let dispatcher = Arc::new(dispatcher);
+    for (id, input) in subscriptions {
+        let entry = Entry::new(id, input.tiling.clone());
+        let target = Arc::downgrade(&dispatcher);
+        input.subscribe(Box::new(move |event| {
+            let Some(dispatcher) = target.upgrade() else {
+                return;
+            };
+            match event {
+                Err(reason) => {
+                    let _ = dispatcher.subscription_failure.set(reason);
+                    dispatcher.fail();
+                }
+                Ok(None) => dispatcher.count_toward_close(id.0),
+                Ok(Some(region)) => {
+                    let mut landing = Landing::subscription(&dispatcher);
+                    entry.notify(&region, &mut landing);
+                    for arrival in landing.arrivals() {
+                        dispatcher.queue_for(arrival.pipeline, &arrival.guard);
+                    }
+                }
+            }
+        }));
+    }
     // Finish the first poll before a worker can release any of the opening snapshots.
     let changed = in_a_run(|| {
         poll_sources(
@@ -643,7 +697,7 @@ fn run_targets(
         WorkerPool::join(threads);
         let done = coordinator.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
         assert!(
-            !dispatcher.has_failed(),
+            !dispatcher.has_failed() || dispatcher.subscription_failure.get().is_some(),
             "a run fails only by a panic, which the coordinator or a worker resumes"
         );
         done
@@ -651,6 +705,10 @@ fn run_targets(
     #[cfg(test)]
     workers.report(&mut planned);
     drop(workers);
+    if let Some(reason) = dispatcher.subscription_failure.get() {
+        unplace(&planner.placements, targets);
+        return Err(Refused::Subscription(reason.clone()));
+    }
     Ok(match done {
         true => Ended::Done(planned),
         false => {
@@ -716,7 +774,12 @@ fn claim_until_quiescent(
                 }
             }
             Next::Wait(generation) => {
-                if workers.drained(dispatcher, &generation) {
+                if !dispatcher
+                    .subscriptions
+                    .iter()
+                    .any(|p| p.load(Ordering::Acquire))
+                    && workers.drained(dispatcher, &generation)
+                {
                     return Claimed::Quiescent;
                 }
                 dispatcher.wait(generation);
@@ -750,8 +813,8 @@ impl Drop for SinksUnplacedOnUnwind<'_> {
     }
 }
 
-/// Unplace every entry `placements` holds and every sink consumer of `targets`: a refused run
-/// runs nothing and leaves nothing placed. An entry left placed takes a delivery as a morsel of a
+/// Unplace every entry in `placements` and every sink consumer of `targets`.
+/// An entry left placed takes a delivery as a morsel of a
 /// pipeline that no dispatcher holds instead of passing it to its inline reader
 /// (`Entry::notify`).
 fn unplace(placements: &[Vec<Placement>], targets: &[RunTarget]) {
@@ -766,13 +829,19 @@ fn unplace(placements: &[Vec<Placement>], targets: &[RunTarget]) {
     }
 }
 
-/// Why the planner refuses a program before any pipeline runs.
+/// A planning error prevents execution. A subscription failure ends a run that may have delivered output.
 #[derive(Debug)]
-pub struct Refused(String);
+pub enum Refused {
+    Plan(String),
+    Subscription(String),
+}
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        match self {
+            Self::Plan(reason) => f.write_str(reason),
+            Self::Subscription(reason) => write!(f, "input subscription failed: {reason}"),
+        }
     }
 }
 
@@ -1078,7 +1147,7 @@ impl Beneath {
 impl Planner {
     /// Refuse the program for `why`, where nothing refused it before.
     fn refuse(&mut self, why: String) {
-        self.refused.get_or_insert(Refused(why));
+        self.refused.get_or_insert(Refused::Plan(why));
     }
 
     fn remember_inherited(
@@ -1279,7 +1348,7 @@ impl Planner {
                 .count()
                 != 1
             {
-                self.refused.get_or_insert(Refused(format!(
+                self.refused.get_or_insert(Refused::Plan(format!(
                     "{} reads {} directly, which another pipeline reads too; only a fan-out slot \
                      keeps one reader's release from removing what another still reads",
                     self.names[reader], self.names[read]
