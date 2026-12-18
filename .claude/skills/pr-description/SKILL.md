@@ -73,11 +73,11 @@ example is that text before and after. The diff carries the signature; what a pr
 is what the diff does not carry. Both halves come from the author's runs at the base and at the
 head, or from a test the diff changes. The drafter builds and runs nothing, and composes neither
 half from the code or a format string. Where a half of a program's behaviour or output was not
-handed over, write `before: not captured` in its place and do not infer it. A change to tooling or a
-gate, whose base lacked the check, says in one sentence what the base did not check. A change that
-alters no program's behaviour and no output says so in one sentence and shows no example. An
-internal `panic!` or assertion message the change rewords is not output and needs no run: quote it
-before and after from the diff, in a fenced block.
+handed over, write `before: not captured` or `after: not captured` in its place and do not infer it.
+A change to tooling or a gate, whose base lacked the check, says in one sentence what the base did
+not check. A change that alters no program's behaviour and no output says so in one sentence and
+shows no example. An internal `panic!` or assertion message the change rewords is not output and
+needs no run: quote it before and after from the diff, in a fenced block.
 
 **The description is a review guide.** Order sections the way the change should be read: the core
 mechanism of the change first, then its consequences, then test coverage and docs changes. One idea
@@ -169,9 +169,11 @@ the commit message, so it earns the extra passes:
 3. **Check against the diff.** Re-verify every name, count, and list, and check every quoted
    message, example output and measured number against what the author handed over. None of them is
    a name, a count, or a list, and each goes stale the moment the code behind it changes, so the
-   author re-runs them after a change to that code; the drafter does not. A compression pass
-   introduces factual errors more readily than a draft does — an over-cut description that says a
-   pass is affected when the diff exempts it is worse than a long one.
+   author re-runs them after a change to that code; the drafter does not. A draft that carries
+   `not captured` is not posted: the author runs the missing half and puts its output in place of
+   the marker. A compression pass introduces factual errors more readily than a draft does — an
+   over-cut description that says a pass is affected when the diff exempts it is worse than a long
+   one.
 
 ## Posting and updating
 
