@@ -45,6 +45,7 @@
 //! | Apply-zip | `⟨x, ⟨F, G⟩ ≫ zip⟩ ≫ apply` | `⟨⟨x, F⟩ ≫ apply, ⟨x, G⟩ ≫ apply⟩` | ✗ (duplicates `x`) |
 //! | Apply-constant-valued | `⟨x, h ≫ const⟩ ≫ apply` | `h` | ✗ (drops `x`) |
 //! | Product eta | `⟨f ≫ .0, f ≫ .1⟩` | `f` | ✗ (collapses) |
+//! | Map-domain lookup | `xs ▷ map_domain ≫ xs` | `xs` | ✓ |
 //! | Flatten compose | `Compose([…, Compose([…]), …])` | `Compose([…flat…])` | ✓ |
 //! | Zip distribute | `⟨f0, f1⟩ ≫ ⟨g, h⟩` (if g,h will simplify), zips of any arity | `⟨⟨f0, f1⟩ ≫ g, ⟨f0, f1⟩ ≫ h⟩` | ✗ (restructures) |
 //! | Uncurry of a nest | `(s ≫ curry(g)) ▷ uncurry(n)` and the forms in [`try_uncurry_curried`] | `⟨⟨.0 ≫ s, .1⟩, .2, …⟩ ≫ (g ▷ uncurry(n − 1))` | ✗ (drops structure) |
@@ -271,6 +272,12 @@ fn apply_simplification_rules(expr: &mut Expr, contains_iteration: bool) -> bool
         "simplify.map_domain_of_iteration",
         expr,
         try_map_domain_of_iteration,
+    );
+    changed |= simplify_map_domain_lookup(expr);
+    changed |= ruled_keeping_iteration(
+        "simplify.constant_strength_source",
+        expr,
+        try_constant_strength_source,
     );
     // Rules that may discard or restructure sub-expressions.  Equationally
     // valid only on pure CCC morphisms, so they must not touch a sub-tree
@@ -1221,6 +1228,101 @@ fn try_map_domain_of_iteration(expr: &mut Expr) -> bool {
     true
 }
 
+/// A constant source accepts the outer part as its input because its collection
+/// is independent of that input. The outer part must preserve the outer keys.
+fn try_constant_strength_source(expr: &mut Expr) -> bool {
+    let TypedExprNode::Apply { argument, function } = &expr.node else {
+        return false;
+    };
+    if !is_builtin(function, Builtin::StrengthOver) {
+        return false;
+    }
+    let TypedExprNode::Tuple(operands) = &argument.node else {
+        return false;
+    };
+    let [source, part] = operands.as_slice() else {
+        return false;
+    };
+    let Some(collection) = as_const(source) else {
+        return false;
+    };
+    let (Some(input), Some(part_value), Some(keys), Some(values), Some(kind)) = (
+        expr.ty.domain(),
+        part.ty.codomain(),
+        collection.ty.domain(),
+        collection.ty.codomain(),
+        expr.ty.fun_kind().cloned(),
+    ) else {
+        return false;
+    };
+    let pairs = Type::fun_like(
+        &collection.ty,
+        keys,
+        Type::Tuple(vec![part_value.clone(), values]),
+    );
+    if !collection.ty.is_collection()
+        || expr.ty != Type::fun_like(&expr.ty, input.clone(), pairs)
+        || source.ty != Type::fun(input.clone(), collection.ty.clone())
+        || part.ty != Type::fun(input, part_value.clone())
+        || !preserves_domain(part)
+        || holds_iteration(part)
+    {
+        return false;
+    }
+
+    let original = take(expr);
+    let TypedExprNode::Apply { argument, .. } = original.node else {
+        unreachable!()
+    };
+    let TypedExprNode::Tuple(mut operands) = argument.node else {
+        unreachable!()
+    };
+    let part = operands.pop().unwrap();
+    let collection = into_argument(operands.pop().unwrap());
+    let source_ty = Type::fun(part_value, collection.ty.clone());
+    let source = apply_primitive(collection, Builtin::Const, source_ty);
+    *expr = Expr::compose(vec![part, strength_over(source, &kind)]).with_ty(original.ty);
+    expr.user_annotation = original.user_annotation;
+    try_flatten_compose(expr);
+    true
+}
+
+/// Mapping a pure, non-dependent collection over its own keys reconstructs it.
+/// Both occurrences must reference the same typed binding.
+fn simplify_map_domain_lookup(expr: &mut Expr) -> bool {
+    ruled_keeping_iteration("simplify.map_domain_lookup", expr, |expr| {
+        try_pairwise_in_compose(
+            expr,
+            |keys, lookup| {
+                let TypedExprNode::Apply {
+                    argument: collection,
+                    function: map_domain,
+                } = &keys.node
+                else {
+                    return false;
+                };
+                let (TypedExprNode::Var(name), TypedExprNode::Var(read)) =
+                    (&collection.node, &lookup.node)
+                else {
+                    return false;
+                };
+                is_builtin(map_domain, Builtin::MapDomain)
+                    && name == read
+                    && lookup.ty == collection.ty
+                    && matches!(collection.ty.peel_refinements(),
+                        Type::Fun { fun_kind: FunKind::Data(..), capabilities, .. }
+                        if *capabilities == crate::ccl::capabilities::Capabilities::none())
+                    && !crate::ccl::subst::is_dependent(&collection.ty)
+                    && collection
+                        .ty
+                        .domain()
+                        .is_some_and(|key| keys.ty == Type::data_fun(key.clone(), key))
+            },
+            |_, lookup, _| vec![lookup],
+        )
+    })
+}
+
 /// Const reduce: `f ≫ g ▷ const  ⟹  g ▷ const` (with updated type)
 ///
 /// When composing with a lifted constant, the constant discards its input and
@@ -2019,7 +2121,13 @@ fn try_zip_distribute_compose(expr: &mut Expr) -> bool {
         |left, right| {
             // Match: left is a zip, right is a zip with simplifying arms
             // But don't match if both arms are just id (which would create unnecessary complexity)
-            as_zip_arms(left).is_some() && is_simplifying_zip(right)
+            // The new arm chains need the two morphism types in the same frame.
+            // A generalized arm can bind a parameter the left zip reads free.
+            matches!(left.ty, Type::Fun { .. })
+                && as_zip_arms(left).is_some()
+                && is_simplifying_zip(right)
+                && as_zip_arms(right)
+                    .is_some_and(|arms| arms.iter().all(|arm| matches!(arm.ty, Type::Fun { .. })))
         },
         |left, right, mint_kind| {
             // Each distributed arm is the chain `left ≫ arm`, typed by the rule for chains
@@ -2027,12 +2135,7 @@ fn try_zip_distribute_compose(expr: &mut Expr) -> bool {
             // `try_pairwise_in_compose`).
             let arm_chain = |left: Expr, arm: Expr| {
                 let elts = vec![left, arm];
-                let ty = match (&elts[0].ty, &elts[1].ty) {
-                    (Type::Fun { .. }, Type::Fun { .. }) => {
-                        crate::ccl::ccl_utils::chain_type(&elts, mint_kind.clone())
-                    }
-                    _ => Type::Hole,
-                };
+                let ty = crate::ccl::ccl_utils::chain_type(&elts, mint_kind.clone());
                 Expr::compose(elts).with_ty(ty)
             };
             // Distribution places `left` on every leg of the zip.
@@ -2906,6 +3009,44 @@ mod tests {
         chain.extend(steps);
         let values = chain.last().unwrap().ty.codomain().unwrap();
         Expr::compose(chain).with_ty(Type::data_fun(positions(), values))
+    }
+
+    #[test]
+    fn constant_strength_keeps_a_narrowing_outer_part() {
+        let collection = iteration();
+        let source = typed_const(collection, int_ty());
+        let predicate = apply_primitive(
+            Expr::lit(Lit::Bool(false)).with_ty(Type::Base(BaseType::Bool)),
+            Builtin::Const,
+            fun_ty(int_ty(), Type::Base(BaseType::Bool)),
+        );
+        let part = apply_primitive(predicate, Builtin::FilterValues, fun_ty(int_ty(), int_ty()));
+        let term = crate::ccl::lambda_elim::strength_over_part(source, part, &FunKind::Compute);
+        let before = term.duplicate();
+
+        assert_eq!(simplify(term), before);
+    }
+
+    #[rstest::rstest]
+    #[case::same_binding("xs", positions(), positions(), true)]
+    #[case::different_binding("other", positions(), positions(), false)]
+    #[case::different_typed_view("xs", positions(), int_ty(), false)]
+    #[case::narrowed_keys("xs", Type::UIntRange(2), positions(), false)]
+    fn map_domain_lookup_requires_the_same_collection(
+        #[case] lookup: &str,
+        #[case] key_domain: Type,
+        #[case] lookup_values: Type,
+        #[case] collapses: bool,
+    ) {
+        let collection = Type::data_fun(positions(), positions());
+        let xs = var("xs").with_ty(collection);
+        let keys = map_domain_of(xs.duplicate(), key_domain.clone());
+        let lookup = var(lookup).with_ty(Type::data_fun(positions(), lookup_values.clone()));
+        let mapped = Type::data_fun(key_domain, lookup_values);
+        let term = Expr::compose(vec![keys, lookup]).with_ty(mapped);
+        let expected = if collapses { xs } else { term.duplicate() };
+
+        assert_eq!(simplify(term), expected);
     }
 
     /// A bare iteration is its own key collection: its values already are its keys.

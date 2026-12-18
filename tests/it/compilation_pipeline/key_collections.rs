@@ -75,7 +75,7 @@ fn a_correlated_inner_source_keys_by_the_iteration(
 }
 
 /// When the body looks up every inner key in the same bound collection, strength pairs the
-/// collection's values by looking up its keys before strength.
+/// collection's values directly.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 fn strength_pairs_the_values_of_a_bound_collection() {
@@ -87,7 +87,7 @@ fn strength_pairs_the_values_of_a_bound_collection() {
         term,
         indoc! {"
             let xs : (0..3 ⤇ Int) = iterate ≫ [1, 2, 3]
-            in iterate ≫ [1, 2] ≫ (xs ▷ map_domain ≫ xs) ▷ const ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map ≫ sum"}
+            in iterate ≫ [1, 2] ≫ xs ▷ const ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map ≫ sum"}
         .trim_end()
     );
     assert_eq!(
