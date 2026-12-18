@@ -7122,13 +7122,32 @@ impl TileOperator for TransactDriver {
 /// A [`TransactDriverProducer`]'s state as a checkpoint copies it out.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct TransactDriverCheckpoint {
-    /// Validation can release the attempt row before the driver reads its outcome.
-    /// Keep the source item through that interval so a retry needs no new delivery.
-    pending_item: Option<Tile>,
-    complete: Predicate,
     attempts: u64,
     rows: Vec<DriverRow>,
-    pending_attempt: Option<(Position, Position)>,
+    pending: PendingAttempt,
+    progress: AttemptProgress,
+}
+
+/// Validation can release the newest row before the driver reads its outcome.
+/// A retry still needs the original item while the source is offline.
+#[derive(serde::Serialize, serde::Deserialize)]
+enum PendingAttempt {
+    None,
+    Retained,
+    Released {
+        item: Position,
+        tick: u64,
+        value: Box<Tile>,
+    },
+}
+
+/// The attempt count supplies the step prefix. A terminal source can settle absent
+/// items outside its release, and an acknowledgment can advance the release alone.
+#[derive(serde::Serialize, serde::Deserialize)]
+enum AttemptProgress {
+    Released,
+    Items(Predicate),
+    Exhausted,
 }
 
 struct TransactDriverProducer {
@@ -7512,14 +7531,45 @@ impl Checkpointed for TransactDriverProducer {
         Some(Box::new(move || {
             let mut guards = Vec::new();
             self.visit_inputs_in_state(&state, &mut |_, p| guards.push(p.obsolete_guard()));
+            let pending = match &state.pending_attempt {
+                None => PendingAttempt::None,
+                Some((item, tick)) => {
+                    let latest = state.window.attempt_rows().last().filter(|row| {
+                        decision_position(Some(row.attempt().step)) == state.window.attempts
+                    });
+                    if let Some(row) = latest {
+                        debug_assert!(
+                            &row.attempt().item == item
+                                && row.attempt().tick == tick.value().as_uint(),
+                            "the latest retained attempt names the pending item and snapshot"
+                        );
+                        PendingAttempt::Retained
+                    } else {
+                        PendingAttempt::Released {
+                            item: item.clone(),
+                            tick: tick.value().as_uint(),
+                            value: Box::new(
+                                state.source.items[&one_component(item.clone())].clone(),
+                            ),
+                        }
+                    }
+                }
+            };
+            let progress = if state.rendered.level_statement().is_true() {
+                AttemptProgress::Exhausted
+            } else {
+                let items = finished_items(&state.past);
+                if items == guards[1].whole_keys() {
+                    AttemptProgress::Released
+                } else {
+                    AttemptProgress::Items(items)
+                }
+            };
             checkpoint::detach(
                 self.name(),
                 TransactDriverCheckpoint {
-                    pending_item: state
-                        .pending_attempt
-                        .as_ref()
-                        .map(|(item, _)| state.source.items[&one_component(item.clone())].clone()),
-                    complete: state.rendered.level_statement(),
+                    pending,
+                    progress,
                     attempts: state.window.attempts,
                     rows: {
                         let mut rows = state.window.attempt_rows().to_vec();
@@ -7528,36 +7578,50 @@ impl Checkpointed for TransactDriverProducer {
                         }
                         rows
                     },
-                    pending_attempt: state.pending_attempt.clone(),
                 },
                 guards,
             )
         }))
     }
 
-    fn restore(&self, state: &[u8], _: &[TileGuard]) {
+    fn restore(&self, state: &[u8], guards: &[TileGuard]) {
         let saved = checkpoint::decode::<TransactDriverCheckpoint>(&self.name(), state);
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.source = DecodedSource::default();
-        if let Some((item, _)) = &saved.pending_attempt {
+        let pending = match saved.pending {
+            PendingAttempt::None => None,
+            PendingAttempt::Retained => {
+                let row = saved
+                    .rows
+                    .last()
+                    .expect("a retained pending attempt has a row");
+                let key = row.attempt();
+                assert_eq!(
+                    decision_position(Some(key.step)),
+                    saved.attempts,
+                    "the retained pending attempt is the latest issued step"
+                );
+                Some((key.item.clone(), key.tick, row.item.clone()))
+            }
+            PendingAttempt::Released { item, tick, value } => Some((item, tick, *value)),
+        };
+        state.pending_attempt = pending.map(|(item, tick, value)| {
             let path = one_component(item.clone());
             state.source.held.insert(path.clone());
-            state.source.items.insert(
-                path,
-                saved
-                    .pending_item
-                    .expect("a pending attempt retains its source item"),
-            );
-        }
-        // A live source need not repeat gaps that the driver already released.
-        // Only items covered at every step and snapshot can never be attempted.
-        state.past = for_items(finished_items(&saved.complete));
+            state.source.items.insert(path, value);
+            (item, Position::new(Value::UInt(tick)))
+        });
         state.window.attempts = saved.attempts;
         state.window.rows = DriverRows::Flat(saved.rows);
-        state.pending_attempt = saved.pending_attempt;
+        state.past = match saved.progress {
+            AttemptProgress::Released => for_items(guards[1].whole_keys()),
+            AttemptProgress::Items(items) => for_items(items),
+            AttemptProgress::Exhausted => Predicate::True,
+        };
+        let complete = state.window.emitted_prefix().union(&state.past);
         if let Some(read) = state.store_producer.snapshot_read() {
             if let Some((_, tick)) = &state.pending_attempt {
                 read.retain(tick.value().as_uint());
@@ -7573,7 +7637,7 @@ impl Checkpointed for TransactDriverProducer {
         else {
             unreachable!()
         };
-        *domain_predicate = saved.complete;
+        *domain_predicate = complete;
     }
 
     fn restore_attempts(&self, engine: &CommitEngine) {
@@ -8267,7 +8331,6 @@ impl TileOperator for TransactWriter {
             entry_access_extent: self.entry_access_extent.clone(),
             state: std::sync::Mutex::new(TransactionWriterState {
                 body_producer,
-                last_decided_step: None,
                 complete: Predicate::False,
                 emitted: Vec::new(),
             }),
@@ -8290,7 +8353,6 @@ struct InFlightProposal {
 /// A [`TransactWriterProducer`]'s state as a checkpoint copies it out.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct TransactWriterCheckpoint {
-    last_decided_step: Option<u64>,
     complete: Predicate,
     emitted: Vec<InFlightProposal>,
 }
@@ -8309,8 +8371,6 @@ struct TransactWriterProducer {
 }
 struct TransactionWriterState {
     body_producer: Box<dyn TileProducer>,
-    /// The last step that produced a proposal. A pending decision can still be read again.
-    last_decided_step: Option<u64>,
     /// Attempt keys whose proposals are decided, including keys without a row.
     complete: Predicate,
     emitted: Vec<InFlightProposal>,
@@ -8461,9 +8521,9 @@ impl Breaker for TransactWriterProducer {
         if let Some((_, Some(through))) = &newest {
             self.release_attempts_through(state, *through);
         }
-        // A pending decision can be read again. A retry gets a fresh step.
+        // A proposal settles its entire step even after release. A retry has a fresh step.
         if let Some((attempt, _)) = newest
-            && Some(attempt.step) != state.last_decided_step
+            && !state.complete.contains(&attempt.value())
         {
             let step = attempt.step;
             // Every decision proposes, a deny and a grant that writes nothing included: a
@@ -8480,7 +8540,6 @@ impl Breaker for TransactWriterProducer {
                     state.emitted.is_empty(),
                     "a new attempt follows the release of its previous proposal"
                 );
-                state.last_decided_step = Some(step);
                 // Only one proposal can occupy a step. Validation releases the entire
                 // prefix, so the body may never wake us for its other, absent keys.
                 complete = complete.union(&attempt_prefix(step));
@@ -8535,7 +8594,7 @@ impl BreakingProducer for TransactWriterProducer {
 }
 
 impl Checkpointed for TransactWriterProducer {
-    /// The proposals the store still holds, the last decision and the exact attempt domain.
+    /// The proposals the store still holds and the exact attempt domain.
     fn reserve_checkpoint(
         &self,
         mode: checkpoint::Reservation,
@@ -8547,7 +8606,6 @@ impl Checkpointed for TransactWriterProducer {
             checkpoint::detach(
                 self.name(),
                 TransactWriterCheckpoint {
-                    last_decided_step: state.last_decided_step,
                     complete: state.complete.clone(),
                     emitted: state.emitted.clone(),
                 },
@@ -8562,7 +8620,6 @@ impl Checkpointed for TransactWriterProducer {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.last_decided_step = saved.last_decided_step;
         state.complete = saved.complete;
         state.emitted = saved.emitted;
     }
@@ -13012,6 +13069,86 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    fn a_pending_attempt_recovers_its_item_and_completion(
+        #[values(false, true)] released: bool,
+        #[values(false, true)] terminal: bool,
+    ) {
+        use crate::interpreter::tile_operators::test_helpers::NotifyingOp;
+        let make = |source: ItemSource| {
+            let tiling = store_tiling(&["pool"]);
+            let engine = CommitEngine::new(balances(&[("pool", 100)]));
+            let (store, _) = NotifyingOp::new(engine.render_full_store_tile(&tiling), tiling);
+            let driver = Arc::new(TransactDriver::new(
+                Arc::new(store),
+                0,
+                Arc::new(source),
+                vec![acct("pool")],
+                &[],
+                vec![value_extent()],
+                value_extent(),
+                None,
+            ));
+            driver.clone().subscribe(
+                driver.tiling().universal_guard(),
+                Box::new(|| {}),
+                &mut SubscribeContext::new(),
+            )
+        };
+        let mut source = ItemSource::new(&[42]);
+        if !terminal {
+            source.tile = Tile::data_function(
+                Tile::from_uints(vec![0]),
+                Box::new(Tile::from_values(vec![int(42)], &value_extent())),
+                Predicate::at_or_below(Value::UInt(1)),
+                BitSet::new(),
+            );
+        }
+        let mut reader = make(source);
+        let before = advance_drive(&mut reader).level_statement();
+        if released {
+            reader.release(TileGuard::Function(FunctionGuard::Domain(attempt_prefix(
+                0,
+            ))));
+        }
+        let cut = capture_drive(&**reader.shared_breaker().unwrap());
+        let guards: Vec<TileGuard> = checkpoint::decode("input guards", &cut.guards);
+        let saved: TransactDriverCheckpoint = checkpoint::decode("driver", &cut.state);
+        assert_eq!(
+            matches!(saved.pending, PendingAttempt::Retained),
+            !released,
+            "only a live attempt supplies its pending item from the window"
+        );
+        assert_eq!(
+            matches!(saved.progress, AttemptProgress::Released),
+            !terminal,
+            "the live gap matches the release while terminal absences extend beyond it"
+        );
+        let mut offline = ItemSource::new(&[]);
+        offline.tile = offline.tiling.empty_tile();
+        let mut fresh = make(offline);
+        let drive = fresh.shared_breaker().unwrap().clone();
+        drive.restore(&cut.state, &guards);
+        drive.recovered();
+        assert_eq!(
+            advance_drive(&mut fresh).level_statement(),
+            before,
+            "an offline source preserves the attempt prefix and all completed gaps"
+        );
+        let again: TransactDriverCheckpoint =
+            checkpoint::decode("driver", &capture_drive(&*drive).state);
+        let item = match again.pending {
+            PendingAttempt::Retained => &again.rows.last().unwrap().item,
+            PendingAttempt::Released { ref value, .. } => value.as_ref(),
+            PendingAttempt::None => panic!("a pending attempt survives until its outcome"),
+        };
+        assert_eq!(
+            item,
+            &Tile::from_values(vec![int(42)], &value_extent()),
+            "an offline retry keeps the original item"
+        );
+    }
+
     /// The driver retries an item at each new frontier after a rejection. Releasing superseded
     /// rows keeps the window within [`MAX_LIVE_ATTEMPTS`]. The final validation releases the
     /// newest row and the committed outcome finishes the item and the drive.
@@ -13285,9 +13422,24 @@ mod tests {
             "a proposal settles every key at the step that validation releases"
         );
         assert!(!complete.is_true());
+        pull();
+        let saved: TransactWriterCheckpoint =
+            checkpoint::decode("writer", &capture_drive(&*breaker).state);
+        assert_eq!(
+            saved.emitted.len(),
+            1,
+            "a repeated body delivery proposes only once"
+        );
         writer.release(TileGuard::Function(FunctionGuard::Domain(attempt_prefix(
             0,
         ))));
+        pull();
+        let saved: TransactWriterCheckpoint =
+            checkpoint::decode("writer", &capture_drive(&*breaker).state);
+        assert!(
+            saved.emitted.is_empty(),
+            "a released step cannot propose again"
+        );
         *snapshot.write().unwrap() = body.empty_tile();
         pull();
         assert!(breaker.complete().whole_keys().contains(&attempt.value()));

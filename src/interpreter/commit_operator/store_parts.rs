@@ -963,7 +963,6 @@ mod tests {
             }
         };
         let writer = TransactWriterCheckpoint {
-            last_decided_step: Some(0),
             complete: attempt_prefix(0),
             emitted: vec![proposal(0)],
         };
@@ -1655,7 +1654,6 @@ mod tests {
             commit(&mut engine, HashMap::from([(map.clone(), initial.clone())]));
             commit(&mut engine, HashMap::new());
             let pending = TransactWriterCheckpoint {
-                last_decided_step: Some(0),
                 complete: attempt_prefix(0),
                 emitted: vec![InFlightProposal {
                     writes: HashMap::new(),

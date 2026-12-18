@@ -1001,6 +1001,14 @@ value. The driver pairs that value with each position when it renders the body i
 the last position drops the value. The path survives until the enclosing row is released.
 Flat induction drivers store their retained rows directly. A transaction driver saves its
 retained attempts and the next step number, which survives the release of every attempt.
+The newest row supplies the pending item and snapshot. If validation has already released
+that row, the driver saves the item and snapshot separately so a retry can run offline.
+
+The next step number determines the completed attempt prefix. The source release supplies
+the items complete at every step and snapshot when it matches the driver's statement.
+A closed source can settle absent items outside the release. A commit can advance the
+release before the driver states the item complete. In either case the driver records
+the item predicate separately. An exhausted driver records a completion marker.
 
 The last body row normally names both the emission cursor and the released source prefix.
 A reload or a replayed decision can advance the cursor without a body row. A filter can move
@@ -1835,7 +1843,9 @@ its writer outcomes and engine changes. Independent readers release a
 whole reply through their shared fan-out. A later capture deletes that
 part. On restart the saved downstream releases also reclaim any reply
 whose deletion was pending. The writer saves the attempt keys its body has
-decided. It may have advanced since the store last pulled its proposals.
+decided. A proposal settles its entire step, so the writer recognizes a repeated delivery
+even after validation releases the proposal. A retry has a fresh step. The writer may have
+advanced since the store last pulled its proposals.
 The store therefore saves the source positions it has decided once per
 writer with replies. All taps of that writer recover the same positions,
 including items for which no tap fired.
