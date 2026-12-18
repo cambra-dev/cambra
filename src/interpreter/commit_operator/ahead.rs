@@ -441,7 +441,11 @@ impl CommitProducer {
         );
         (
             self.checkpoint.get().unwrap().peak.load(Ordering::Relaxed),
-            s.consumed.iter().sum(),
+            s.attempts
+                .iter()
+                .flatten()
+                .map(|a| decision_position(Some(a.step)))
+                .sum(),
             s.engine.read().unwrap().held_values(),
             self.checkpoint
                 .get()

@@ -197,12 +197,17 @@ fn compare(expected: Tile, recovered: Tile) {
 struct Trace {
     root: ProducerSlot,
     cuts: Arc<Mutex<Vec<Cut>>>,
+    pause: bool,
 }
 impl RunObserver for Trace {
     fn configure_dispatcher(&mut self, dispatcher: &mut Dispatcher) {
         let root = self.root.clone();
         let cuts = self.cuts.clone();
-        cuts.lock().unwrap().push(capture(&root, &[]));
+        let mut initial = cuts.lock().unwrap();
+        if initial.is_empty() {
+            initial.push(capture(&root, &[]));
+        }
+        drop(initial);
         dispatcher.after_morsel = Some(Arc::new(move || {
             let mut cuts = cuts.lock().unwrap();
             let next = capture(&root, &cuts.last().unwrap().parts);
@@ -210,7 +215,11 @@ impl RunObserver for Trace {
         }));
     }
     fn drained(&mut self, _: bool) -> std::ops::ControlFlow<()> {
-        std::ops::ControlFlow::Continue(())
+        if self.pause {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
     }
 }
 
@@ -264,6 +273,7 @@ fn reply_cuts(#[values(false, true)] tagged: bool, #[values(false, true)] confli
     let mut targets = Targets::default();
     targets.add_sinks(&program);
     let mut trace = Trace {
+        pause: false,
         root: root.clone(),
         cuts: Default::default(),
     };
@@ -277,6 +287,13 @@ fn reply_cuts(#[values(false, true)] tagged: bool, #[values(false, true)] confli
     targets.run_with_workers(1, 1, &mut trace).unwrap();
     let mut cuts = trace.cuts.lock().unwrap();
     let last = capture(&root, &cuts.last().unwrap().parts);
+    let guards: Vec<TileGuard> =
+        checkpoint::decode("store input releases", &last.parts.last().unwrap().1);
+    let writers = 1 + usize::from(conflict);
+    assert!(
+        guards[..writers].iter().all(TileGuard::is_universal),
+        "the final store pull releases every writer whole"
+    );
     cuts.push(last);
     let mut crash_indices = vec![cuts.len() - 1];
     let mut stale = 0;
@@ -469,8 +486,8 @@ fn filtered_progress_on_an_open_source_survives_without_a_tick(#[values(false, t
             source.add_data(&[(key, Value::int(value))]);
             source.set_yield_predicate(decided.clone());
         }
-        targets.run_with_workers(1, 1, &mut PauseAtOnce).unwrap();
         let cut = if let Some(writer) = &gated {
+            targets.run_with_workers(1, 1, &mut PauseAtOnce).unwrap();
             // The bound committer owns the delta stream. A second capture
             // would drain pending deletions without writing them to its file.
             let stored = writer.crashed().open(1127).unwrap();
@@ -487,7 +504,51 @@ fn filtered_progress_on_an_open_source_survives_without_a_tick(#[values(false, t
                 sink_release: reader.obsolete_guard(),
             }
         } else {
-            let cut = capture(&root, &previous_parts);
+            let mut trace = Trace {
+                root: root.clone(),
+                cuts: Arc::new(Mutex::new(vec![capture(&root, &previous_parts)])),
+                pause: true,
+            };
+            targets.run_with_workers(1, 1, &mut trace).unwrap();
+            let cuts = trace.cuts.lock().unwrap();
+            if value == 0 {
+                // Both cuts have the same validated steps. Only the second store
+                // publication includes the filtered item, which has no proposal.
+                let pair = cuts
+                    .windows(2)
+                    .find(|pair| {
+                        !pair[0]
+                            .answer
+                            .level_statement()
+                            .contains(&Value::UInt(offset))
+                            && pair[1]
+                                .answer
+                                .level_statement()
+                                .contains(&Value::UInt(offset))
+                    })
+                    .expect("one store pull publishes the filtered gap");
+                let releases = |cut: &Cut| {
+                    checkpoint::decode::<Vec<TileGuard>>(
+                        "store input releases",
+                        &cut.parts.last().unwrap().1,
+                    )
+                };
+                assert_eq!(
+                    releases(&pair[0]),
+                    releases(&pair[1]),
+                    "filtered progress consumes no proposal"
+                );
+                for cut in pair {
+                    let (_program, _feeds, _sink, fresh) = build();
+                    install(&fresh, &cut.parts, cut.sink_release.clone());
+                    let restored = fresh.read().unwrap();
+                    compare(
+                        cut.answer.clone(),
+                        at_reply(&**restored.as_ref().unwrap(), &mut |p| read(p)),
+                    );
+                }
+            }
+            let cut = capture(&root, &cuts.last().unwrap().parts);
             previous_parts = cut.parts.clone();
             cut
         };
