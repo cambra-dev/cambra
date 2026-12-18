@@ -11,6 +11,19 @@ use super::records::{BREAKER, CheckpointId, Manifest, SINK, SOURCE, TRANSLATION}
 use super::records::{Batch, CheckpointError, CheckpointFile, CheckpointKey, Partition};
 use redb::ReadableTableMetadata;
 
+/// Sync parent directories too. A previous attempt may have created an
+/// ancestor and stopped before syncing its entry in its own parent.
+pub(crate) fn create_directory(path: &Path) -> Result<(), CheckpointError> {
+    std::fs::create_dir_all(path).map_err(storage)?;
+    let absolute = path.canonicalize().map_err(storage)?;
+    for parent in absolute.ancestors().skip(1) {
+        std::fs::File::open(parent)
+            .and_then(|f| f.sync_all())
+            .map_err(storage)?;
+    }
+    Ok(())
+}
+
 const KEYED: u8 = 3;
 type RecordKey<'a> = (CheckpointId, u8, &'a [u8]);
 const ENTITIES: TableDefinition<CheckpointId, &[u8]> = TableDefinition::new("entities");
