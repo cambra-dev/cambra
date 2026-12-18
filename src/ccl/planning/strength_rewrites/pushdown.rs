@@ -1050,6 +1050,13 @@ mod tests {
         assert_eq!(term, traced);
         crate::ccl::planning::std_checker().check(&term).unwrap();
 
+        let cleaned = crate::ccl::simplify::simplify(term.duplicate());
+        assert_eq!(
+            symbolic(&cleaned),
+            "(xs ≫ neg ≫ ys) ▷ const ▷ strength_over ≫ .1 ▷ map"
+        );
+        crate::ccl::planning::std_checker().check(&cleaned).unwrap();
+
         let list = |values: &[i64]| {
             let keys = Type::UIntRange(values.len().try_into().unwrap());
             let ty = data_fun_ty(keys.clone(), int_ty());
@@ -1096,6 +1103,7 @@ mod tests {
             assert!(before.is_terminal());
             assert!(after.is_terminal());
             assert_eq!(before, after);
+            assert_eq!(evaluate(list(&[4, 5]), cleaned.duplicate(), keys), after);
             assert_eq!(
                 evaluate(list(&[4, 5]), before_lookup.duplicate(), keys),
                 after
