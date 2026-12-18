@@ -999,7 +999,8 @@ row must be absent. A pending source item would have stopped the driver from com
 A nested driver stores one enclosing path per group. Its live positions share one enclosing
 value. The driver pairs that value with each position when it renders the body input. Releasing
 the last position drops the value. The path survives until the enclosing row is released.
-Flat loops and transaction attempts have no enclosing path or value.
+Flat induction drivers store their retained rows directly. A transaction driver saves its
+retained attempts and the next step number, which survives the release of every attempt.
 
 The last body row normally names both the emission cursor and the released source prefix.
 A reload or a replayed decision can advance the cursor without a body row. A filter can move

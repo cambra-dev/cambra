@@ -5267,8 +5267,8 @@ impl DriverRow {
 
     /// The path this row stands at in the drive's output: the rows above it, then its
     /// position.
-    fn path(&self, outer_row: Option<&Path>) -> Vec<Value> {
-        let mut path: Vec<Value> = outer_row.map_or(Vec::new(), |p| p.to_vec());
+    fn path(&self, outer_row: &[Value]) -> Vec<Value> {
+        let mut path = outer_row.to_vec();
         path.push(match &self.key {
             DriverKey::Induction(pos) => pos.value().clone(),
             DriverKey::Attempt(key) => key.value(),
@@ -5281,11 +5281,10 @@ impl DriverRow {
 /// and the enclosing row they are under.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct DriverGroup {
-    /// The outer row's path, one component per level above the positions; `None` for a
-    /// window whose positions have no rows above them.
-    outer_row: Option<Path>,
+    /// One key per enclosing level.
+    outer_row: Path,
     /// The enclosing value shared by this group's live positions. An empty group retains
-    /// only its path. Transaction attempts and flat induction rows have no enclosing value.
+    /// only its path.
     enclosing: Option<Box<Tile>>,
     /// The rows of positions under it, ascending. Empty once a release has named them all
     /// while the outer row is still live.
@@ -5330,54 +5329,31 @@ struct DriverWindow {
     /// enclosing position, so the check is per row and the window's own contents cannot say
     /// which row that is — compaction empties them.
     highest_pushed: Option<(Option<Path>, Position)>,
-    /// The live inner rows, grouped under the outer row each sits under, in ascending order. A
-    /// group stays until a release names its outer row whole, which is later than the release
-    /// of its last position: its key is in what the window renders, and the drive has called
-    /// it complete, so a window that kept only the inner rows would drop a key it still owes.
-    /// A window with no rows above its positions has the one group of inner rows under no
-    /// outer row.
-    groups: Vec<DriverGroup>,
+    rows: DriverRows,
 }
 
-/// What a [`DriverWindow`] has done, for a checkpoint: the fields a drive's steps change. The
-/// compiled fields stay the new graph's, since an [`Extent`] among them can hold a data source's
-/// handle. The groups contain the rows still held after the latest acknowledgement.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct DriverWindowProgress {
-    attempts: u64,
-    highest_pushed: Option<(Option<Path>, Position)>,
-    groups: Vec<DriverGroup>,
+/// A flat drive has no enclosing keys to retain after its positions are released.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+enum DriverRows {
+    Flat(Vec<DriverRow>),
+    Nested(Vec<DriverGroup>),
 }
 
 impl DriverWindow {
-    /// What the window has done ([`DriverWindowProgress`]).
-    fn progress(&self) -> DriverWindowProgress {
-        DriverWindowProgress {
-            attempts: self.attempts,
-            highest_pushed: self.highest_pushed.clone(),
-            groups: self.groups.clone(),
-        }
-    }
-
-    /// Continue from `progress`, which [`progress`](Self::progress) copied out of the window at
-    /// the same node of a graph compiled from the same text.
-    fn resume(&mut self, progress: DriverWindowProgress) {
-        self.attempts = progress.attempts;
-        self.highest_pushed = progress.highest_pushed;
-        self.groups = progress.groups;
-    }
-    /// Each live group holds its enclosing value once.
     fn held_values(&self) -> usize {
-        self.groups
-            .iter()
-            .map(|g| {
-                g.enclosing.as_deref().map_or(0, Tile::cell_count)
-                    + g.inner_rows
-                        .iter()
-                        .map(|r| r.snapshot.len() + r.item.cell_count())
-                        .sum::<usize>()
-            })
-            .sum()
+        let enclosing = match &self.rows {
+            DriverRows::Flat(_) => 0,
+            DriverRows::Nested(groups) => groups
+                .iter()
+                .filter_map(|g| g.enclosing.as_deref())
+                .map(Tile::cell_count)
+                .sum(),
+        };
+        enclosing
+            + self
+                .inner_rows()
+                .map(|r| r.snapshot.len() + r.item.cell_count())
+                .sum::<usize>()
     }
 
     /// How many collection levels stand above the positions, and 0 for a drive whose rows
@@ -5387,20 +5363,29 @@ impl DriverWindow {
         self.nested.as_ref().map_or(0, |n| n.rows.len())
     }
 
-    /// The live inner rows, in ascending order.
-    fn inner_rows(&self) -> impl DoubleEndedIterator<Item = &DriverRow> {
-        self.grouped_rows().map(|(_, row)| row)
+    /// The path above a flat position is empty.
+    fn rows_with_path(&self) -> impl Iterator<Item = (&[Value], &DriverRow)> {
+        match &self.rows {
+            DriverRows::Flat(rows) => {
+                itertools::Either::Left(rows.iter().map(|row| (&[][..], row)))
+            }
+            DriverRows::Nested(groups) => itertools::Either::Right(groups.iter().flat_map(|g| {
+                g.inner_rows
+                    .iter()
+                    .map(move |row| (g.outer_row.as_ref(), row))
+            })),
+        }
     }
 
-    fn grouped_rows(&self) -> impl DoubleEndedIterator<Item = (&DriverGroup, &DriverRow)> {
-        self.groups
-            .iter()
-            .flat_map(|group| group.inner_rows.iter().map(move |row| (group, row)))
+    fn inner_rows(&self) -> impl Iterator<Item = &DriverRow> {
+        self.rows_with_path().map(|(_, row)| row)
     }
 
-    /// How many inner rows are live.
-    fn inner_row_count(&self) -> usize {
-        self.groups.iter().map(|g| g.inner_rows.len()).sum()
+    fn attempt_rows(&self) -> &[DriverRow] {
+        let DriverRows::Flat(rows) = &self.rows else {
+            unreachable!("transaction attempts form a flat window")
+        };
+        rows
     }
 
     fn new(
@@ -5411,6 +5396,11 @@ impl DriverWindow {
         item_positions: Option<Extent>,
     ) -> Self {
         Self {
+            rows: if nested.is_some() {
+                DriverRows::Nested(Vec::new())
+            } else {
+                DriverRows::Flat(Vec::new())
+            },
             domain,
             nested,
             read_extents,
@@ -5419,7 +5409,6 @@ impl DriverWindow {
             shared_maps: vec![],
             attempts: 0,
             highest_pushed: None,
-            groups: Vec::new(),
         }
     }
 
@@ -5455,75 +5444,56 @@ impl DriverWindow {
                 self.attempts = decision_position(Some(attempt.step));
             }
         }
-        debug_assert_eq!(
-            enclosing.is_some(),
-            self.nested.is_some(),
-            "a nested writer's body takes its enclosing parameter at every row, and a \
-             top-level one at none"
-        );
-        debug_assert_eq!(
-            outer_row.is_some(),
-            self.nested.is_some(),
-            "a nested writer's inner rows each name the outer row they belong to"
-        );
-        if self.groups.last().is_none_or(|g| g.outer_row != outer_row) {
-            self.groups.push(DriverGroup {
-                outer_row,
-                enclosing: None,
-                inner_rows: Vec::new(),
-            });
-        }
-        let group = self.groups.last_mut().expect("a group was just ensured");
-        if group.inner_rows.is_empty() {
-            group.enclosing = enclosing.map(Box::new);
-        } else {
-            debug_assert_eq!(
-                group.enclosing.as_deref(),
-                enclosing.as_ref(),
-                "all positions of an induction row share one enclosing value"
-            );
-        }
-        group.inner_rows.push(DriverRow {
+        let row = DriverRow {
             snapshot,
             item,
             key,
-        });
+        };
+        match (&mut self.rows, outer_row, enclosing) {
+            (DriverRows::Flat(rows), None, None) => rows.push(row),
+            (DriverRows::Nested(groups), Some(outer_row), Some(value)) => {
+                if groups.last().is_none_or(|g| g.outer_row != outer_row) {
+                    groups.push(DriverGroup {
+                        outer_row,
+                        enclosing: None,
+                        inner_rows: Vec::new(),
+                    });
+                }
+                let group = groups.last_mut().expect("a group was just ensured");
+                if group.inner_rows.is_empty() {
+                    group.enclosing = Some(Box::new(value));
+                } else {
+                    debug_assert_eq!(
+                        group.enclosing.as_deref(),
+                        Some(&value),
+                        "all positions of an induction row share one enclosing value"
+                    );
+                }
+                group.inner_rows.push(row);
+            }
+            _ => unreachable!("only a nested position has an enclosing path and value"),
+        }
     }
 
-    /// Drop the rows a release names: whole rows of a level by `Domain`, and within
-    /// whatever survives, the positions named by `Codomain`.
-    ///
-    /// The two arms are the shape `to_guard` emits for a collection of collections, and
-    /// the only shape the guard algebra admits — a `Domain` and a `Codomain` cannot be
-    /// intersected into one region. A window whose rows are its positions is the one-level
-    /// case: the guard names positions and the paths it is read against are one component
-    /// long. No cursor is needed to stop a reclaimed row coming back: the drive only ever
-    /// moves forward, so a row it has passed is never pushed again.
+    /// A flat release names keys directly. Nested releases may also remove whole groups.
     fn reclaim(&mut self, guard: &TileGuard) {
-        match guard {
-            TileGuard::Or(arms) => {
-                for arm in arms {
-                    self.reclaim(arm);
+        match &mut self.rows {
+            DriverRows::Flat(rows) => rows.retain(|row| !match &row.key {
+                DriverKey::Induction(pos) => guard.covers_path(std::slice::from_ref(pos.value())),
+                DriverKey::Attempt(attempt) => guard.covers_path(&[attempt.value()]),
+            }),
+            DriverRows::Nested(groups) => groups.retain_mut(|group| {
+                if guard.covers_path(&group.outer_row) {
+                    return false;
                 }
-            }
-            // A row is named by its whole path — the rows it sits under, then its own
-            // position — so the guard is read there rather than at one component of it.
-            g => {
-                self.groups.retain(|group| {
-                    group
-                        .outer_row
-                        .as_ref()
-                        .is_none_or(|outer_row| !g.covers_path(outer_row))
-                });
-                for group in &mut self.groups {
-                    group
-                        .inner_rows
-                        .retain(|r| !g.covers_path(&r.path(group.outer_row.as_ref())));
-                    if group.inner_rows.is_empty() {
-                        group.enclosing = None;
-                    }
+                group
+                    .inner_rows
+                    .retain(|r| !guard.covers_path(&r.path(&group.outer_row)));
+                if group.inner_rows.is_empty() {
+                    group.enclosing = None;
                 }
-            }
+                true
+            }),
         }
     }
 
@@ -5595,8 +5565,8 @@ impl DriverWindow {
         // one position at a time, so its statements are qualified by that position's path as
         // the column stacks them ([`Predicate::beneath`]).
         let items = column_of_rows(
-            self.grouped_rows().map(|(g, r)| {
-                let path = std::cell::LazyCell::new(|| r.path(g.outer_row.as_ref()));
+            self.rows_with_path().map(|(path, r)| {
+                let path = std::cell::LazyCell::new(|| r.path(path));
                 let mut item = r.item.clone();
                 item.map_level_predicates(&mut |depth, pred| pred.beneath(&path, depth));
                 item
@@ -5607,8 +5577,8 @@ impl DriverWindow {
         // keys ([`stored_value_tile`]) can be stating anything about.
         let held_rows = std::cell::LazyCell::new(|| {
             Predicate::union_all(
-                self.grouped_rows()
-                    .map(|(g, r)| Predicate::exactly(&r.path(g.outer_row.as_ref())))
+                self.rows_with_path()
+                    .map(|(path, r)| Predicate::exactly(&r.path(path)))
                     .collect(),
             )
         });
@@ -5653,32 +5623,6 @@ impl DriverWindow {
                 .collect();
             Tile::from_values(positions, &self.domain)
         };
-        let codomain = match &self.nested {
-            None => slots,
-            Some(n) => {
-                let values = column_of_rows(
-                    self.grouped_rows().map(|(group, row)| {
-                        let mut value = group
-                            .enclosing
-                            .as_deref()
-                            .expect("a live nested group holds its enclosing value")
-                            .clone();
-                        let path = row.path(group.outer_row.as_ref());
-                        value.map_level_predicates(&mut |depth, pred| pred.beneath(&path, depth));
-                        value
-                    }),
-                    &n.param,
-                );
-                let pair = Tile::record(HashMap::from([
-                    (tuple_field(0), values),
-                    (tuple_field(1), domain.clone()),
-                ]));
-                Tile::record(HashMap::from([
-                    (tuple_field(0), pair),
-                    (tuple_field(1), slots),
-                ]))
-            }
-        };
         // A row is final once it is emitted: it was built from one `(item, frontier)` pair,
         // and a retry at a moved frontier is a fresh position. `push` asserts that by
         // checking each key against a cursor that survives compaction. Reporting the
@@ -5695,14 +5639,36 @@ impl DriverWindow {
         } else {
             self.emitted_prefix().union(read_past)
         };
-        let Some(nested) = &self.nested else {
-            return Tile::data_function(
-                domain,
-                Box::new(codomain),
-                complete_positions,
-                BitSet::new(),
-            );
+        let DriverRows::Nested(groups) = &self.rows else {
+            return Tile::data_function(domain, Box::new(slots), complete_positions, BitSet::new());
         };
+        let nested = self
+            .nested
+            .as_ref()
+            .expect("nested rows have an enclosing tiling");
+        let values = column_of_rows(
+            groups.iter().flat_map(|group| {
+                group.inner_rows.iter().map(move |row| {
+                    let mut value = group
+                        .enclosing
+                        .as_deref()
+                        .expect("a live nested group holds its enclosing value")
+                        .clone();
+                    let path = row.path(&group.outer_row);
+                    value.map_level_predicates(&mut |depth, pred| pred.beneath(&path, depth));
+                    value
+                })
+            }),
+            &nested.param,
+        );
+        let pair = Tile::record(HashMap::from([
+            (tuple_field(0), values),
+            (tuple_field(1), domain.clone()),
+        ]));
+        let codomain = Tile::record(HashMap::from([
+            (tuple_field(0), pair),
+            (tuple_field(1), slots),
+        ]));
         // One run per level above the positions, contiguous because the drive is
         // sequential — order-dependent logic is what an induction store exists for, so there
         // is nothing to reorder. A level's key begins a new run wherever the path down to it
@@ -5718,11 +5684,8 @@ impl DriverWindow {
         // A group stands until a release names its outer row whole, so an outer row whose
         // inner rows are all released is a key with no position under it.
         let mut at = 0;
-        for group in &self.groups {
-            let path = group
-                .outer_row
-                .as_ref()
-                .expect("a nested inner row names the outer row it sits under");
+        for group in groups {
+            let path = &group.outer_row;
             for d in 0..depth {
                 if prev.is_some_and(|q| q[..=d] == path[..=d]) {
                     continue;
@@ -6139,7 +6102,7 @@ struct InductionDriverCheckpoint {
     // Reload and replay can advance the cursor without pushing a body row.
     highest_pushed: Option<Path>,
     skipped_through: Option<Path>,
-    groups: Vec<DriverGroup>,
+    rows: DriverRows,
     // Filtered positions can move the source release past the last emitted row.
     released_ahead: Option<Path>,
     // The window supplies the values. Its retained rows cannot prove which absent
@@ -6515,7 +6478,7 @@ impl Checkpointed for InductionDriverProducer {
                     .filter(|p| Some(*p) != highest_pushed.as_ref())
                     .cloned(),
                 highest_pushed,
-                groups: state.window.groups.clone(),
+                rows: state.window.rows.clone(),
                 released_ahead: state
                     .source_released_through
                     .as_ref()
@@ -6537,7 +6500,12 @@ impl Checkpointed for InductionDriverProducer {
             unreachable!("the induction driver subscribes to the store and source")
         };
         state.decided_through = saved.decided_through;
-        state.window.groups = saved.groups;
+        assert_eq!(
+            matches!(&saved.rows, DriverRows::Nested(_)),
+            state.window.nested.is_some(),
+            "a restored induction window has the compiled loop's nesting"
+        );
+        state.window.rows = saved.rows;
         state.window.highest_pushed = saved.highest_pushed.as_ref().map(|path| {
             let (rows, pos) = path
                 .split_position()
@@ -7158,7 +7126,8 @@ struct TransactDriverCheckpoint {
     /// Keep the source item through that interval so a retry needs no new delivery.
     pending_item: Option<Tile>,
     complete: Predicate,
-    window: DriverWindowProgress,
+    attempts: u64,
+    rows: Vec<DriverRow>,
     pending_attempt: Option<(Position, Position)>,
 }
 
@@ -7192,7 +7161,8 @@ impl TransactionDriverState {
     // An earlier attempt can still have readers after validation has moved on.
     fn history_tick(&self) -> Option<u64> {
         self.window
-            .inner_rows()
+            .attempt_rows()
+            .iter()
             .map(|r| r.attempt().tick)
             .chain(
                 self.pending_attempt
@@ -7234,25 +7204,19 @@ impl TransactDriverProducer {
     /// writer can reclaim rows older than the newest attempt because they name the same item.
     /// Both a lone driver and one behind a fan-out keep the window within [`MAX_LIVE_ATTEMPTS`].
     fn debug_assert_window_invariants(&self, state: &TransactionDriverState) {
+        let rows = state.window.attempt_rows();
         debug_assert!(
-            state
-                .window
-                .inner_rows()
-                .zip(state.window.inner_rows().skip(1))
-                .all(|(a, b)| a.attempt().item == b.attempt().item),
+            rows.windows(2)
+                .all(|pair| pair[0].attempt().item == pair[1].attempt().item),
             "the driver's live window spans more than one item: {:?}",
-            state
-                .window
-                .inner_rows()
-                .map(|r| &r.attempt().item)
-                .collect::<Vec<_>>(),
+            rows.iter().map(|r| &r.attempt().item).collect::<Vec<_>>(),
         );
         debug_assert!(
-            state.window.inner_row_count() <= MAX_LIVE_ATTEMPTS,
+            rows.len() <= MAX_LIVE_ATTEMPTS,
             "the driver's live window holds {} attempts (bound {MAX_LIVE_ATTEMPTS}) — a \
              superseded row is not being reclaimed, so a contended item costs O(retries) \
              rows retained and O(retries²) body rows evaluated",
-            state.window.inner_row_count()
+            rows.len()
         );
     }
 }
@@ -7459,7 +7423,7 @@ impl TransactDriverProducer {
             state.source.terminal || state.source_producer.obsolete_guard().is_universal();
         let exhausted = source_complete && next_item.is_none() && state.pending_attempt.is_none();
         debug_assert!(
-            !exhausted || state.window.inner_row_count() == 0,
+            !exhausted || state.window.attempt_rows().is_empty(),
             "the last validation releases the last attempt before the drive closes"
         );
         // Terminal once every item has finished. This is the writer's completeness signal
@@ -7556,14 +7520,13 @@ impl Checkpointed for TransactDriverProducer {
                         .as_ref()
                         .map(|(item, _)| state.source.items[&one_component(item.clone())].clone()),
                     complete: state.rendered.level_statement(),
-                    window: {
-                        let mut saved = state.window.progress();
-                        for group in &mut saved.groups {
-                            for row in &mut group.inner_rows {
-                                row.snapshot.retain(|v| matches!(v, SnapshotSlot::Value(_)));
-                            }
+                    attempts: state.window.attempts,
+                    rows: {
+                        let mut rows = state.window.attempt_rows().to_vec();
+                        for row in &mut rows {
+                            row.snapshot.retain(|v| matches!(v, SnapshotSlot::Value(_)));
                         }
-                        saved
+                        rows
                     },
                     pending_attempt: state.pending_attempt.clone(),
                 },
@@ -7592,7 +7555,8 @@ impl Checkpointed for TransactDriverProducer {
         // A live source need not repeat gaps that the driver already released.
         // Only items covered at every step and snapshot can never be attempted.
         state.past = for_items(finished_items(&saved.complete));
-        state.window.resume(saved.window);
+        state.window.attempts = saved.attempts;
+        state.window.rows = DriverRows::Flat(saved.rows);
         state.pending_attempt = saved.pending_attempt;
         if let Some(read) = state.store_producer.snapshot_read() {
             if let Some((_, tick)) = &state.pending_attempt {
@@ -7619,25 +7583,26 @@ impl Checkpointed for TransactDriverProducer {
             return;
         }
         let log = engine.transactions();
-        for group in &mut window.groups {
-            for row in &mut group.inner_rows {
-                let tick = row.attempt().tick;
-                assert!(
-                    log.reclaimed_before().saturating_sub(1) <= tick
-                        && tick <= log.watermark().value().as_uint(),
-                    "retained map history covers the original attempt tick"
-                );
-                for &slot in &window.shared_maps {
-                    let key = &self.read_keys[slot];
-                    let CellValue::Map(base) = &engine.base[key] else {
-                        unreachable!("a shared root reads a map")
-                    };
-                    let mut map = base.clone();
-                    for (_, change) in log.through(key, tick) {
-                        map.apply(change);
-                    }
-                    row.snapshot.insert(slot, SnapshotSlot::Root(map));
+        let DriverRows::Flat(rows) = &mut window.rows else {
+            unreachable!("transaction attempts form a flat window")
+        };
+        for row in rows {
+            let tick = row.attempt().tick;
+            assert!(
+                log.reclaimed_before().saturating_sub(1) <= tick
+                    && tick <= log.watermark().value().as_uint(),
+                "retained map history covers the original attempt tick"
+            );
+            for &slot in &window.shared_maps {
+                let key = &self.read_keys[slot];
+                let CellValue::Map(base) = &engine.base[key] else {
+                    unreachable!("a shared root reads a map")
+                };
+                let mut map = base.clone();
+                for (_, change) in log.through(key, tick) {
+                    map.apply(change);
                 }
+                row.snapshot.insert(slot, SnapshotSlot::Root(map));
             }
         }
     }
@@ -7655,7 +7620,7 @@ impl Checkpointed for TransactDriverProducer {
                 .snapshot_read()
                 .expect("a map driver has a snapshot slot");
             read.enable_history();
-            if window.inner_row_count() == 0 {
+            if window.attempt_rows().is_empty() {
                 return;
             }
         }
@@ -15118,6 +15083,76 @@ mod tests {
     }
 
     #[test]
+    fn a_flat_window_keeps_absolute_positions_and_completion_after_reclamation() {
+        let mut window = DriverWindow::new(
+            Extent::Base(BaseType::UInt),
+            None,
+            vec![],
+            Tiling::cells(value_extent()),
+            None,
+        );
+        for key in [2, 5, 8] {
+            window.push(
+                vec![],
+                Tile::from_ints(vec![1]),
+                None,
+                None,
+                DriverKey::Induction(pos(key)),
+            );
+        }
+        let release =
+            |key| TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(key))));
+        window.reclaim(&TileGuard::Or(vec![release(2), release(8)]));
+        let rendered = window.render(false, &[], &Predicate::False);
+        assert_eq!(
+            rendered.paths_at(CurryLevel::OUTERMOST),
+            vec![vec![Value::UInt(5)]]
+        );
+        window.reclaim(&release(5));
+        assert_eq!(window.held_values(), 0);
+        let empty = window.render(false, &[], &Predicate::False);
+        assert_eq!(
+            empty.level_statement(),
+            Predicate::at_or_below(Value::UInt(8)),
+            "reclaiming every row preserves the emitted prefix"
+        );
+    }
+
+    #[test]
+    fn releasing_one_attempt_preserves_the_retry_of_the_same_item() {
+        let uint = Extent::Base(BaseType::UInt);
+        let mut window = DriverWindow::new(
+            attempt_domain(&uint),
+            None,
+            vec![],
+            Tiling::cells(value_extent()),
+            Some(uint),
+        );
+        for step in 0..2 {
+            window.push(
+                vec![],
+                Tile::from_ints(vec![1]),
+                None,
+                None,
+                DriverKey::Attempt(AttemptKey {
+                    step,
+                    item: pos(7),
+                    tick: step + 10,
+                }),
+            );
+        }
+        window.reclaim(&TileGuard::Function(FunctionGuard::Domain(attempt_prefix(
+            0,
+        ))));
+        assert_eq!(window.attempt_rows().len(), 1);
+        let rendered = window.render(false, &[], &Predicate::False);
+        assert_eq!(
+            newest_body_position(&rendered),
+            Some(attempt_key(1, &pos(7), &pos(11)))
+        );
+    }
+
+    #[test]
     fn a_nested_window_keeps_one_enclosing_value_until_its_last_position_leaves() {
         let uint = Extent::Base(BaseType::UInt);
         let mut window = DriverWindow::new(
@@ -15147,8 +15182,8 @@ mod tests {
             5,
             "three items share two enclosing values"
         );
-        let bytes = checkpoint::encode("groups", &window.groups);
-        window.groups = checkpoint::decode("groups", &bytes);
+        let bytes = checkpoint::encode("groups", &window.rows);
+        window.rows = checkpoint::decode("groups", &bytes);
         let render = |window: &DriverWindow| {
             let tile = window.render(false, &[Predicate::False], &Predicate::False);
             let Tile::Record { fields, .. } = tile.values_at(CurryLevel::new(2)) else {
@@ -15173,7 +15208,10 @@ mod tests {
             }
         }
         assert_eq!(
-            window.groups.len(),
+            match &window.rows {
+                DriverRows::Nested(groups) => groups.len(),
+                _ => unreachable!(),
+            },
             2,
             "an empty group still owes its outer key"
         );
