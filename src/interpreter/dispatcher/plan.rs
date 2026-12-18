@@ -196,9 +196,14 @@ pub(crate) fn run_durable_cli(
 ) -> Result<(), Refused> {
     let mut targets = Targets::default();
     targets.add_sinks(program);
-    crate::interpreter::durability::redb_storage::create_directory(directory)
-        .map_err(|e| Refused::Subscription(e.to_string()))?;
-    let mut run = targets.checkpointed(directory.join("run.redb"), identity)?;
+    use crate::interpreter::durability::{
+        committer::CheckpointCommitter, redb_storage::directory::Directory,
+    };
+    let storage = Directory::create(directory).map_err(|e| Refused::Subscription(e.to_string()))?;
+    let mut run = targets.bind(
+        Arc::new(CheckpointCommitter::new(Arc::new(storage))),
+        identity,
+    )?;
     run.run(rows, default_workers(), &mut Idle(&mut sleep_when_idle))
         .map(drop)
 }
