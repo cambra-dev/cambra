@@ -11,6 +11,9 @@ struct Fixture {
 }
 impl Fixture {
     fn new(n: i64) -> Self {
+        Self::with_slots(n, false)
+    }
+    fn with_slots(n: i64, mixed: bool) -> Self {
         let map = acct("map");
         let extent = Extent::Function {
             domain: Box::new(value_extent()),
@@ -24,10 +27,26 @@ impl Fixture {
                 })
                 .collect(),
         );
+        let mut seeds = HashMap::from([(map.clone(), initial)]);
+        let mut tilings = HashMap::from([("map".into(), Tiling::cells(extent.clone()))]);
+        let mut reads = vec![map.clone()];
+        if mixed {
+            seeds.insert(acct("scalar"), int(17));
+            seeds.insert(
+                acct("other"),
+                Value::Function(vec![crate::interpreter::FuncBinding {
+                    input: int(0),
+                    output: int(23),
+                }]),
+            );
+            tilings.insert("scalar".into(), Tiling::cells(value_extent()));
+            tilings.insert("other".into(), Tiling::cells(extent.clone()));
+            reads.extend([acct("scalar"), acct("other")]);
+        }
         let store = Arc::new(CommitOperator::new(
-            HashMap::from([(map.clone(), initial)]),
-            HashMap::from([("map".into(), Tiling::cells(extent.clone()))]),
-            vec![vec![map.clone()], vec![]],
+            seeds,
+            tilings,
+            vec![reads, vec![]],
             vec![vec![], vec![map.clone()]],
         ));
         let writers = [
@@ -612,6 +631,102 @@ fn the_live_suffix_matches_fully_reclaimed_map_and_scalar_cells() {
             }
         }
     }
+}
+
+#[test]
+fn the_driver_checkpoint_names_a_snapshot_without_copying_its_root() {
+    fn capture(size: i64) -> usize {
+        let f = Fixture::with_slots(size, true);
+        let subscribe = || {
+            let mut driver = TransactDriver::new(
+                f._fan
+                    .view(StoreView::Decisions(0))
+                    .current_recurrence_slot(),
+                0,
+                Arc::new(ItemSource::new(&[1])),
+                vec![f.map.clone(), acct("scalar"), acct("other")],
+                &[],
+                vec![f.extent.clone(), value_extent(), f.extent.clone()],
+                value_extent(),
+                None,
+            );
+            driver.share_map(0);
+            driver.share_map(2);
+            let driver = Arc::new(driver);
+            driver.clone().subscribe(
+                driver.tiling().universal_guard(),
+                Box::new(|| {}),
+                &mut SubscribeContext::new(),
+            )
+        };
+        let mut reader = subscribe();
+        f.put(10);
+        f.publish();
+        reader.visit_chain_inputs(&mut |_, p| p.as_breaking().unwrap().recovered());
+        advance_drive(&mut reader);
+        f.put(50);
+        f.publish();
+        let mut later = subscribe();
+        later.visit_chain_inputs(&mut |_, p| p.as_breaking().unwrap().recovered());
+        advance_drive(&mut later);
+        f.put(90);
+        f.publish();
+        let mut total = 0;
+        for (driver, tick, expected) in [(&reader, 1, 10), (&later, 2, 50)] {
+            let mut saved = None;
+            driver.visit_chain_inputs(&mut |_, p| {
+                let mut reserve = p
+                    .as_breaking()
+                    .unwrap()
+                    .reserve_checkpoint(checkpoint::Reservation::Independent)
+                    .unwrap();
+                saved = Some(reserve());
+            });
+            let (bytes, guards) = saved.unwrap()().whole();
+            let restored = subscribe();
+            restored.visit_chain_inputs(&mut |_, p| {
+                let b = p.as_breaking().unwrap();
+                b.restore(
+                    &bytes,
+                    &checkpoint::decode::<Vec<TileGuard>>("guards", &guards),
+                );
+                {
+                    let store = f.cell.read();
+                    let state = store.as_transaction_store().unwrap().state.lock().unwrap();
+                    b.restore_attempts(&state.engine.read().unwrap());
+                }
+                b.recovered();
+            });
+            let tile = crate::interpreter::dispatcher::read_for_test(
+                &*restored,
+                restored.tiling().universal_guard(),
+            );
+            let (row, fields) = driver_row(&tile, &attempt_key(0, &pos(0), &pos(tick)));
+            let Some(column) = fields[&tuple_field(0)].store_row(row) else {
+                panic!("the first parameter holds shared roots")
+            };
+            let StoreRow::Snapshot(root) = column else {
+                panic!("the restored attempt has a snapshot")
+            };
+            assert_eq!(
+                root.get(&int(0)),
+                Some(&int(expected)),
+                "each driver reads the shared entry at its own tick"
+            );
+            assert_eq!(fields[&tuple_field(1)].value_at(row), Some(int(17)));
+            let Some(StoreRow::Snapshot(other)) = fields[&tuple_field(2)].store_row(row) else {
+                panic!("the third slot holds the second root")
+            };
+            assert_eq!(other.get(&int(0)), Some(&int(23)));
+            total += bytes.len();
+        }
+        total
+    }
+    assert_eq!(
+        capture(2),
+        capture(4096),
+        "the number of map entries does not affect the driver record size"
+    );
 }
 
 // A single worker runs every operator on the calling thread, so the counter sees
