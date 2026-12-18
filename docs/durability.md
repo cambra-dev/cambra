@@ -1607,3 +1607,24 @@ must check before reopening an operator or tearing down a branch.
 A read-only diff may still report exact missing rows. For an open stream
 whose terminal release erased a gap, a previous prefix cannot establish
 the final position. A diff that needs that position fails.
+
+### Opening checkpoint storage
+
+The redb backend maps every logical group to one physical commit lane. One
+immediate transaction applies the queued batches in order. A failure is
+terminal for this committer. Restart opens the last durable transaction.
+The immutable entity table identifies breakers, sinks, translations and
+sources by kind and graph position. Recovery checks the entire table before
+using the records. The current reader loads all records eagerly, so the
+recovered state must fit in memory. Recovery assumes the same executable
+and CHL program. Library callers must reproduce the numeric declaration
+IDs assigned to constructors. Compiling another program first can change
+those IDs. Recompiling on another thread in the same process can also
+assign a new ID because constructor parameter types have thread-local
+identities. The CLI starts a fresh process for each invocation.
+
+Program upgrades and schema migration are outside this contract. Supporting
+them would require stable constructor and field identities, rules for
+payload changes and a way to preserve ordering in collection keys. A
+migration would also need to translate predicates, intervals, completion
+and release guards, then rebuild or translate derived operator state.
