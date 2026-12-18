@@ -2,7 +2,7 @@
 use super::compose;
 use crate::ccl::ccl_utils::{apply_primitive, is_builtin};
 use crate::ccl::generalize::{body as quantified_body, free_params, regeneralized};
-use crate::ccl::lambda_elim::typed_tuple;
+use crate::ccl::lambda_elim::{strength_over, typed_tuple};
 use crate::ccl::provenance;
 use crate::ccl::subst::is_dependent;
 use crate::ccl::{
@@ -18,6 +18,13 @@ pub(super) fn rewrite_pair(site: provenance::NodeId, strength: &mut Expr, map: &
         provenance::Nature::Machinery,
     );
     let mut changed = false;
+    if let Some((source, body)) = pair_collection_values(strength, map)
+        && let Some((pushed, residual)) = factor(&source, &body, Side::Inner)
+    {
+        *strength = pushed;
+        *map = residual;
+        changed = true;
+    }
     for side in [Side::Inner, Side::Outer] {
         if let Some((pushed, residual)) = factor(strength, map, side) {
             *strength = pushed;
@@ -110,10 +117,10 @@ fn zip_arms(argument: &Expr) -> Option<ZipArms<'_>> {
     }
 }
 
-fn rebuild_zip(
-    argument: &Expr,
+fn rebuild_zip<'a>(
+    argument: &'a Expr,
     ty: Type,
-    mut rewrite: impl FnMut(&Expr) -> Option<Expr>,
+    mut rewrite: impl FnMut(&'a Expr) -> Option<Expr>,
 ) -> Option<Expr> {
     let args = match zip_arms(argument)? {
         ZipArms::Tuple(arms) => typed_tuple(arms.iter().map(rewrite).collect::<Option<_>>()?),
@@ -392,9 +399,88 @@ impl<'a> Reads<'a> {
     }
 }
 
+/// Pair a named collection's values when the mapped body only uses its inner key to look up that
+/// collection. Keeping the same collection preserves the keys the existing `map_domain` supplies.
+fn pair_collection_values(strength: &Expr, map: &Expr) -> Option<(Expr, Expr)> {
+    let Node::Apply {
+        argument: source,
+        function,
+    } = &strength.node
+    else {
+        return None;
+    };
+    if !is_builtin(function, Builtin::StrengthOver) {
+        return None;
+    }
+    let Node::Apply {
+        argument: keys,
+        function,
+    } = &source.node
+    else {
+        return None;
+    };
+    if !is_builtin(function, Builtin::Const) {
+        return None;
+    }
+    let Node::Apply {
+        argument: collection,
+        function,
+    } = &keys.node
+    else {
+        return None;
+    };
+    let Node::Var(name) = &collection.node else {
+        return None;
+    };
+    if !is_builtin(function, Builtin::MapDomain)
+        || !collection.ty.is_collection()
+        || !is_pure_non_dependent(collection)
+        || collection.ty.domain()? != keys.ty.domain()?
+    {
+        return None;
+    }
+    let Node::Apply {
+        argument: body,
+        function,
+    } = &map.node
+    else {
+        return None;
+    };
+    if !is_builtin(function, Builtin::Map)
+        || is_dependent(quantified_body(&map.ty))
+        || crate::ccl::simplify::narrows_keys(body)
+    {
+        return None;
+    }
+
+    let value = collection.ty.codomain()?;
+    let body = residual(body, Side::Inner, &value, &|steps| {
+        let [key, lookup, tail @ ..] = steps else {
+            return None;
+        };
+        (Side::Inner.reads(key)
+            && matches!(&lookup.node, Node::Var(read) if read == name)
+            && lookup.ty == collection.ty)
+            .then_some((None, tail))
+    })?;
+    let source_ty = yielding(&source.ty, collection.ty.clone())?;
+    let source = apply_primitive(collection.as_ref().duplicate(), Builtin::Const, source_ty);
+    let strength = strength_over(source, strength.ty.fun_kind()?);
+    let mut map_ty = map.ty.clone();
+    crate::ccl::planning::set_domain_ty(&mut map_ty, &strength.ty.codomain()?);
+    Some((strength, apply_primitive(body, Builtin::Map, map_ty)))
+}
+
+type PairedRead<'a> = (Option<(usize, Type)>, &'a [Expr]);
+
 /// Rebuild the eager reads on the new pair. An unsupported read abandons the candidate
 /// before either of the original chain elements is replaced.
-fn residual(e: &Expr, reads: &Reads, value: &Type) -> Option<Expr> {
+fn residual<'a>(
+    e: &'a Expr,
+    side: Side,
+    value: &Type,
+    select: &impl Fn(&'a [Expr]) -> Option<PairedRead<'a>>,
+) -> Option<Expr> {
     let ty = quantified_body(&e.ty);
     if is_dependent(ty)
         || matches!(
@@ -407,30 +493,27 @@ fn residual(e: &Expr, reads: &Reads, value: &Type) -> Option<Expr> {
     {
         return None;
     }
-    let domain = reads.side.replace(&ty.domain()?, value)?;
+    let domain = side.replace(&ty.domain()?, value)?;
     let retyped = regeneralized(&e.ty, Type::fun_like(ty, domain.clone(), ty.codomain()?));
     match &e.node {
-        Node::Proj(ProjKey::Index(i @ (0 | 1))) if *i != reads.side.index() => {
+        Node::Proj(ProjKey::Index(i @ (0 | 1))) if *i != side.index() => {
             Some(e.duplicate().with_ty(retyped))
         }
         Node::Compose(steps) => {
             let (head, rest) = steps.split_first()?;
-            let selected = Read::split(reads.side, steps)
-                .and_then(|(read, tail)| Some((read, tail, reads.position(read)?)));
-            let (head, tail) = if let Some((read, tail, position)) = selected {
+            let (head, tail) = if let Some((projection, tail)) = select(steps) {
                 let field_ty = quantified_body(&head.ty);
                 if is_dependent(field_ty) {
                     return None;
                 }
-                let field_domain = reads.side.replace(&field_ty.domain()?, value)?;
-                let field = Expr::proj_index(reads.side.index()).with_ty(regeneralized(
+                let field_domain = side.replace(&field_ty.domain()?, value)?;
+                let field = Expr::proj_index(side.index()).with_ty(regeneralized(
                     &head.ty,
                     Type::fun_like(field_ty, field_domain, value.clone()),
                 ));
-                let leaf = read.steps().last()?.ty.codomain()?;
-                let project = match reads.chains.len() {
-                    1 => field,
-                    _ => Expr::compose(vec![
+                let project = match projection {
+                    None => field,
+                    Some((position, leaf)) => Expr::compose(vec![
                         field,
                         Expr::proj_index(position).with_ty(Type::fun(value.clone(), leaf.clone())),
                     ])
@@ -438,7 +521,7 @@ fn residual(e: &Expr, reads: &Reads, value: &Type) -> Option<Expr> {
                 };
                 (project, tail)
             } else {
-                (residual(head, reads, value)?, rest)
+                (residual(head, side, value, select)?, rest)
             };
             if tail.is_empty() {
                 return Some(head.with_ty(retyped));
@@ -449,7 +532,7 @@ fn residual(e: &Expr, reads: &Reads, value: &Type) -> Option<Expr> {
             ))
         }
         Node::Apply { argument, function } if is_builtin(function, Builtin::Zip) => {
-            rebuild_zip(argument, retyped, |arm| residual(arm, reads, value))
+            rebuild_zip(argument, retyped, |arm| residual(arm, side, value, select))
         }
         Node::Apply { argument, function } if is_builtin(function, Builtin::Const) => Some(
             apply_primitive(argument.as_ref().duplicate(), Builtin::Const, retyped),
@@ -532,7 +615,16 @@ fn factor(strength: &Expr, map: &Expr, side: Side) -> Option<(Expr, Expr)> {
     if !free_params(&value).is_empty() || crate::ccl::ty::has_free_witness_ref(&value, &[]) {
         return None;
     }
-    let body = residual(body, &reads, &value)?;
+    let body = residual(body, side, &value, &|steps| {
+        let (read, tail) = Read::split(side, steps)?;
+        let position = reads.position(read)?;
+        let projection = if reads.chains.len() == 1 {
+            None
+        } else {
+            Some((position, read.steps().last()?.ty.codomain()?))
+        };
+        Some((projection, tail))
+    })?;
     let signature = quantified_body(&builtin.ty);
     let operand_ty = signature.domain()?;
     let (source, source_ty, part) = match (&argument.node, &operand_ty) {
@@ -604,10 +696,56 @@ fn factor(strength: &Expr, map: &Expr, side: Side) -> Option<(Expr, Expr)> {
 mod tests {
     use super::super::run;
     use super::*;
-    use crate::ccl::lambda_elim::strength_over;
     use crate::ccl::planning::test_helpers::{data_fun_ty, fun_ty, int_ty, tuple_ty};
     use crate::ccl::symbolic::symbolic;
     use crate::ccl::{ArithmeticKind, BaseType, CompareKind, FunKind};
+
+    #[rstest::rstest]
+    #[case::same_collection(Some("xs"), true)]
+    #[case::different_collection(Some("other"), false)]
+    #[case::raw_key(None, false)]
+    fn shared_collection_pushdown_checks_every_inner_key_read(
+        #[case] second_lookup: Option<&str>,
+        #[case] expected: bool,
+    ) {
+        use crate::ccl::Name;
+        use crate::ccl::lambda_elim::zip_pair;
+
+        let keys = Type::UIntRange(3);
+        let collection = data_fun_ty(keys.clone(), int_ty());
+        let xs = Expr::var(Name::from("xs")).with_ty(collection.clone());
+        let key_set = data_fun_ty(keys.clone(), keys.clone());
+        let domain = apply_primitive(xs, Builtin::MapDomain, key_set.clone());
+        let source = apply_primitive(domain, Builtin::Const, fun_ty(int_ty(), key_set));
+        let strength = strength_over(source, &FunKind::Compute);
+        let strengthened = strength.ty.codomain().unwrap();
+        let key =
+            || Expr::proj_index(1).with_ty(fun_ty(strengthened.codomain().unwrap(), keys.clone()));
+        let read = |name| {
+            let input = key().ty.domain().unwrap();
+            let lookup = Expr::var(Name::from(name)).with_ty(collection.clone());
+            let neg = Expr::builtin(Builtin::Neg).with_ty(fun_ty(int_ty(), int_ty()));
+            Expr::compose(vec![key(), lookup, neg]).with_ty(fun_ty(input, int_ty()))
+        };
+        let second = second_lookup.map_or_else(key, read);
+        let body = zip_pair(read("xs"), second, &FunKind::Compute);
+        let output = data_fun_ty(keys, body.ty.codomain().unwrap());
+        let map = apply_primitive(body, Builtin::Map, fun_ty(strengthened, output.clone()));
+        let mut term = Expr::compose(vec![strength, map]).with_ty(fun_ty(int_ty(), output));
+        let before = symbolic(&term);
+
+        run(&mut term);
+
+        let after = symbolic(&term);
+        if expected {
+            assert_eq!(
+                after,
+                "(xs ≫ neg) ▷ const ▷ strength_over ≫ (.1, .1) ▷ zip ▷ map"
+            );
+        } else {
+            assert_eq!(after, before);
+        }
+    }
 
     #[rstest::rstest]
     #[case::comparison(

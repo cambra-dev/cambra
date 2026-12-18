@@ -2507,8 +2507,22 @@ fn a_generator_over_a_dependent_collection_composes_with_it(
     assert_eq!(planned.matches("converse").count(), converses, "{planned}");
 }
 
-#[test]
-fn division_of_an_outer_value_moves_before_strength() {
+#[rstest]
+#[case::outer(
+    "[sum([x + (y // 3) for x in xs]) for y in ys]",
+    "floor_div) ▷ strength_over ≫ ((.1 ≫ xs, .0) ▷ zip ≫ add) ▷ map",
+    "Function [ (): Function [ 10, 14 ] ]"
+)]
+#[case::inner(
+    "[sum([(x // 2) + y for x in xs]) for y in ys]",
+    "(xs ≫ (id, 2 ▷ const) ▷ zip ≫ floor_div) ▷ const ▷ strength_over",
+    "Function [ (): Function [ 9, 17 ] ]"
+)]
+fn one_sided_division_moves_before_strength(
+    #[case] expression: &str,
+    #[case] placement: &str,
+    #[case] expected: &str,
+) {
     use cambra::ccl::context::{CompileResultExt, compile_program};
     use cambra::ccl::load::LoadedProgram;
     use cambra::ccl::symbolic::symbolic;
@@ -2529,24 +2543,18 @@ fn division_of_an_outer_value_moves_before_strength() {
         ctx.register_source(source);
     }
     let sink = ctx.register_test_sink("out");
-    let loaded = LoadedProgram::test(indoc! {"
+    let loaded = LoadedProgram::test(formatdoc! {"
         out = test_sink()
         xs = source1()
         ys = source2()
-        out << [sum([x + (y // 3) for x in xs]) for y in ys]
+        out << {expression}
     "});
     let mut program = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let plan = symbolic(&program.ast);
-    assert!(
-        plan.contains("floor_div) ▷ strength_over ≫ ((.1 ≫ xs, .0) ▷ zip ≫ add) ▷ map"),
-        "{plan}"
-    );
+    assert!(plan.contains(placement), "{plan}");
     assert_eq!(plan.matches("floor_div").count(), 1, "{plan}");
     run_program(&mut program, 1).unwrap();
-    assert_eq!(
-        sink.value().unwrap().to_string(),
-        "Function [ (): Function [ 10, 14 ] ]"
-    );
+    assert_eq!(sink.value().unwrap().to_string(), expected);
 }
 
 /// Both sides project an amount from their group elements before pairing the sums.

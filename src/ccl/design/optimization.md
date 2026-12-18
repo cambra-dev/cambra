@@ -855,6 +855,12 @@ the zip that builds `(y, 3)` moves with the division. The addition still needs b
 The chosen component's type must carry no free type parameters or witnesses into the new scope.
 `Sole` stays after strength because an empty accumulator emits no row, which can change the
 presence of an enclosing key when the fold moves. Identical typed prefixes share a result.
+
+A shared `𝐶 ▷ map_domain ▷ const` source pairs inner keys. If every inner-key read
+in the mapped body immediately looks up the same typed collection binding `𝐶`, planning
+can pair the values from `𝐶` under the original keys and apply the inner pushdown rule.
+A raw key read or a lookup of a different collection keeps the key-based source.
+
 Operations after the chosen prefix stay in the mapped body. A plain field read, a conditional
 read, or a narrowing in the body keeps the original plan.
 Each collection keeps its key binder and function kind. The strength builtin's input and
