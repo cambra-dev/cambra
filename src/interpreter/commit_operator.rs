@@ -43,6 +43,7 @@
 use crate::interpreter::tile_operators::test_helpers::ConsumeInPipeline as _;
 use crate::interpreter::types::StoreRow;
 use bit_set::BitSet;
+pub(crate) mod ahead;
 mod change;
 mod commit_log;
 pub(crate) mod map_pages;
@@ -1593,7 +1594,8 @@ fn proposal_input_tiling(writers: usize) -> Tiling {
 }
 
 /// Seed and writer deliveries wake the store. Every validation releases its proposal step
-/// and publishes the attempt's outcome.
+/// immediately. A checkpointed store publishes the attempt's outcome when its
+/// storage subscription covers that decision.
 impl Breaker for CommitProducer {
     /// Commits are decided in transaction order.
     fn consumes_concurrently(&self) -> bool {
@@ -1601,7 +1603,9 @@ impl Breaker for CommitProducer {
     }
 
     fn input_tiling(&self, _: InputId) -> Tiling {
-        proposal_input_tiling(self.writer_placements.len())
+        proposal_input_tiling(
+            self.writer_placements.len() + usize::from(self.checkpoint.get().is_some()),
+        )
     }
 
     fn input_released(&self, _: InputId) -> TileGuard {
@@ -1610,9 +1614,15 @@ impl Breaker for CommitProducer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.breaker.terminal() {
-            proposal_input_tiling(self.writer_placements.len()).universal_guard()
+            proposal_input_tiling(
+                self.writer_placements.len() + usize::from(self.checkpoint.get().is_some()),
+            )
+            .universal_guard()
         } else {
-            proposal_input_tiling(self.writer_placements.len()).empty_guard()
+            proposal_input_tiling(
+                self.writer_placements.len() + usize::from(self.checkpoint.get().is_some()),
+            )
+            .empty_guard()
         }
     }
 
@@ -1629,7 +1639,11 @@ impl Breaker for CommitProducer {
     }
 
     fn consume_impl(&self, _: InputId, guard: TileGuard) {
-        self.validate_ready(&guard);
+        if let Some(group) = self.checkpoint.get() {
+            group.consume(self, &guard);
+        } else {
+            self.validate_ready(&guard);
+        }
     }
 }
 
@@ -1663,16 +1677,23 @@ impl StoreView {
 
     fn complete(&self, store: &CommitProducer, state: &CommitState) -> TileGuard {
         let tiling = self.tiling(store.tiling());
-        let Some(Tile::Store {
-            closures, attempts, ..
-        }) = &state.breaker.snapshot
+        let Some(
+            snapshot @ Tile::Store {
+                closures, attempts, ..
+            },
+        ) = &state.breaker.snapshot
         else {
             return tiling.empty_guard();
         };
         let end = closures.at(0);
+        // Availability follows the covered prefix, even when a later
+        // seed or replacement has already been validated.
+        let published_seed = |key: &Value| {
+            store_key_name(key).is_some_and(|name| snapshot.store_base(&name).is_some())
+        };
         match self {
-            Self::Decisions(writer) if !end.terminal && !state.writer_terminal[*writer] => {
-                if !store.ready(*writer, &state.engine.read().unwrap().base) {
+            Self::Decisions(writer) if !end.terminal && !state.published_terminal[*writer] => {
+                if !store.ready(*writer, published_seed) {
                     return tiling.empty_guard();
                 }
                 // Zero makes the initial snapshot available. Each proposal step
@@ -1841,6 +1862,7 @@ impl Checkpointed for CommitProducer {
         }
         state.attempts = saved.attempts;
         state.writer_terminal = saved.writer_terminal;
+        state.published_terminal.clone_from(&state.writer_terminal);
         for (writer, items) in saved.reply_progress {
             self.taps
                 .iter()
@@ -1894,39 +1916,54 @@ impl CommitProducer {
     /// At startup, decision position zero and the first attempt in
     /// [`TransactDriverProducer::advance`] require the same cells. The driver reads
     /// each snapshot value and checks the seeds of its write-only targets separately.
-    fn ready<T>(&self, writer: usize, seed: &HashMap<Value, T>) -> bool {
+    fn ready(&self, writer: usize, seeded: impl Fn(&Value) -> bool) -> bool {
         self.writer_reads[writer]
             .iter()
             .chain(&self.writer_write_keys[writer])
-            .all(|key| seed.contains_key(key) || self.taps.iter().any(|tap| &tap.key == key))
+            .all(|key| seeded(key) || self.taps.iter().any(|tap| &tap.key == key))
     }
 
     /// Validate each new proposal once, against the snapshot its writer actually read.
-    fn validate_ready(&self, guard: &TileGuard) {
+    fn validate_ready(&self, guard: &TileGuard) -> bool {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut changed = state.breaker.snapshot.is_none() && state.unpublished.is_empty();
+        let before = state.engine.read().unwrap().base.len();
         state.install_seeds();
-        let TileGuard::Function(FunctionGuard::Domain(keys)) = guard else {
-            unreachable!("the store's input guard names writer indices")
-        };
-        let n = uint_of_row(state.writer_producers.len());
-        let bounds = keys.as_uint_range();
-        let first = bounds.as_ref().map_or(0, |r| *r.start());
-        let end = bounds
-            .as_ref()
-            .map_or(n, |r| r.end().saturating_add(1).min(n));
-        for writer in (first..end).filter(|k| keys.contains(&Value::UInt(*k))) {
-            let writer = usize::try_from(writer).expect("a writer index fits usize");
-            let decisions = self.take(&mut state, writer);
-            if !decisions.is_empty() {
-                self.commit_ready(&mut state, writer, decisions);
+        changed |= state.engine.read().unwrap().base.len() != before;
+        {
+            let TileGuard::Function(FunctionGuard::Domain(keys)) = guard else {
+                unreachable!("the store's input guard names writer indices")
+            };
+            let n = uint_of_row(state.writer_producers.len());
+            let bounds = keys.as_uint_range();
+            let first = bounds.as_ref().map_or(0, |r| *r.start());
+            let end = bounds
+                .as_ref()
+                .map_or(n, |r| r.end().saturating_add(1).min(n));
+            for writer in (first..end).filter(|k| keys.contains(&Value::UInt(*k))) {
+                let writer = usize::try_from(writer).expect("a writer index fits usize");
+                let old = state.writer_terminal[writer];
+                let decisions = self.take(&mut state, writer, &mut changed);
+                changed |= !decisions.is_empty() || old != state.writer_terminal[writer];
+                if !decisions.is_empty() {
+                    self.commit_ready(&mut state, writer, decisions);
+                }
             }
+            if self.checkpoint.get().is_some() {
+                return changed;
+            }
+            let tile = self.render_store(&mut state);
+            let current = &mut *state;
+            current
+                .published_terminal
+                .clone_from(&current.writer_terminal);
+            state.breaker.publish(tile);
+            self.publish_replies(&state);
+            changed
         }
-        let tile = self.render_store(&mut state);
-        state.breaker.publish(tile);
-        self.publish_replies(&state);
     }
 
     fn complete_in_state(&self, state: &CommitState) -> TileGuard {
@@ -3018,6 +3055,7 @@ impl TileOperator for CommitOperator {
             None => base.leaf(consumer),
         };
         let producer = CommitProducer {
+            checkpoint: Default::default(),
             taps: self.taps.clone(),
             outputs: self.outputs.clone(),
             base,
@@ -3032,6 +3070,11 @@ impl TileOperator for CommitOperator {
                 writer_producers,
                 consumed: vec![0; n],
                 writer_terminal: vec![false; n],
+                published_terminal: vec![false; n],
+                dirty: false,
+                #[cfg(test)]
+                dirty_since: None,
+                unpublished: Default::default(),
                 attempts: vec![None; n],
                 engine: std::sync::Arc::new(std::sync::RwLock::new(CommitEngine::new(
                     self.seed.clone(),
@@ -3043,7 +3086,9 @@ impl TileOperator for CommitOperator {
             }),
         };
         // A writer with no cell dependencies needs no seed delivery to start.
-        if self.seed_ops.is_empty() || (0..n).any(|writer| producer.ready(writer, &self.seed)) {
+        if self.seed_ops.is_empty()
+            || (0..n).any(|writer| producer.ready(writer, |key| self.seed.contains_key(key)))
+        {
             let mut state = producer
                 .state
                 .lock()
@@ -3079,12 +3124,20 @@ struct CommitCheckpoint {
 }
 
 #[cfg(test)]
+pub(crate) fn saved_frontier(bytes: &[u8]) -> Option<Position> {
+    checkpoint::decode::<CommitCheckpoint>("store", bytes)
+        .engine
+        .decided_watermark()
+}
+
+#[cfg(test)]
 pub(crate) fn saved_attempts(bytes: &[u8]) -> Vec<Option<crate::interpreter::StoreAttempt>> {
     checkpoint::decode::<CommitCheckpoint>("store", bytes).attempts
 }
 
 #[doc(hidden)]
 pub struct CommitProducer {
+    checkpoint: std::sync::OnceLock<ahead::Group>,
     /// Per writer in the same slot order the driver uses to capture its snapshot.
     writer_reads: Vec<Vec<Value>>,
     taps: Vec<std::sync::Arc<TransactionReplies>>,
@@ -3176,6 +3229,11 @@ struct CommitState {
     /// Per writer, whether its proposal stream is terminal (the writer has
     /// finished all its transactions). Store completion also requires all seeds.
     writer_terminal: Vec<bool>,
+    published_terminal: Vec<bool>,
+    dirty: bool,
+    #[cfg(test)]
+    dirty_since: Option<std::time::Instant>,
+    unpublished: std::collections::VecDeque<ahead::Prefix>,
     attempts: Vec<Option<crate::interpreter::StoreAttempt>>,
     /// The projections of each cell stay subscribed until all of them have a value.
     seed_producers: Vec<CellSeed<Box<dyn TileProducer>>>,
@@ -3365,7 +3423,12 @@ impl CommitProducer {
 impl CommitProducer {
     /// Pull writer `k`, and answer the proposals it holds that the store has neither attempted
     /// nor taken, with the step of each and the source position of its item.
-    fn new_proposals(&self, state: &mut CommitState, k: usize) -> Vec<ReadyProposal> {
+    fn new_proposals(
+        &self,
+        state: &mut CommitState,
+        k: usize,
+        changed: &mut bool,
+    ) -> Vec<ReadyProposal> {
         let guard = state.writer_producers[k].tiling().universal_guard();
         let tile = state.writer_producers[k].get(guard);
         let Tile::DataFunction {
@@ -3388,7 +3451,7 @@ impl CommitProducer {
             .find(|tap| self.writer_write_keys[k].contains(&tap.key))
             && !state.writer_terminal[k]
         {
-            tap.progress.include(&finished_items(&domain_predicate));
+            *changed |= tap.progress.include(&finished_items(&domain_predicate));
         }
         // The optional column carries the map entries the writer observed.
         let Tile::Record { mut fields, absent } = *codomain else {
@@ -3536,8 +3599,8 @@ impl CommitProducer {
     /// Pull writer `k` and answer each decision it brings that the store has not attempted, with
     /// its proposal step and its item's position, in step order. The store validates the writer's
     /// static reads even when the write set is empty. The take releases nothing.
-    fn take(&self, state: &mut CommitState, k: usize) -> Vec<ReadyProposal> {
-        self.new_proposals(state, k)
+    fn take(&self, state: &mut CommitState, k: usize, changed: &mut bool) -> Vec<ReadyProposal> {
+        self.new_proposals(state, k, changed)
             .into_iter()
             .inspect(|ready| {
                 debug_assert!(
@@ -3558,7 +3621,7 @@ impl CommitProducer {
     /// Record every validation outcome and release its proposal step.
     fn commit_ready(&self, state: &mut CommitState, k: usize, decisions: Vec<ReadyProposal>) {
         debug_assert!(
-            self.ready(k, &state.engine.read().unwrap().base),
+            self.ready(k, |key| state.engine.read().unwrap().base.contains_key(key)),
             "a proposal requires every cell its writer reads or writes to be initialized"
         );
         #[cfg(debug_assertions)]
@@ -6978,6 +7041,13 @@ impl TransactDriverProducer {
         state
             .source_producer
             .release(TileGuard::Function(FunctionGuard::Domain(region)));
+        // A live source can go silent after an absent key or the last ack.
+        // Exhaustion on a closed source already notifies the store.
+        if !state.source.terminal
+            && let Some(gate) = state.source_producer.base().release_gate.get()
+        {
+            gate.request_checkpoint();
+        }
     }
 
     /// The live window contains attempts for at most one source item. Validation releases
@@ -7075,9 +7145,7 @@ impl TransactDriverProducer {
             };
             let gaps = complete.minus(&pending).minus(&released);
             if !gaps.is_false() {
-                state
-                    .source_producer
-                    .release(TileGuard::Function(FunctionGuard::Domain(gaps)));
+                self.release_source_region(state, gaps);
                 if !state.source.terminal {
                     state.past = for_items(state.source_producer.obsolete_guard().whole_keys());
                 }
@@ -11753,6 +11821,7 @@ mod tests {
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX).with_source(producer);
         let mut state = producer.state.lock().unwrap();
         state.writer_terminal[0] = false;
+        state.published_terminal[0] = false;
         let mut tile = state.breaker.offer();
         let Tile::Store {
             closures, attempts, ..
@@ -11969,6 +12038,79 @@ mod tests {
         assert_eq!(morsel.pipeline, PipelineId(2));
         dispatcher.acknowledge(morsel);
         assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
+    }
+
+    #[test]
+    fn duplicate_wake_while_the_first_terminal_checkpoint_is_pending() {
+        use crate::interpreter::durability::{bind_transactions, committer::CheckpointCommitter};
+        let (store, _reader, _) = finished_counter();
+        let cell = store.fan.store().unwrap();
+        let writer = Arc::new(CheckpointCommitter::in_memory());
+        writer.open(1127).unwrap();
+        writer.commit_at_steps();
+        bind_transactions(writer.clone(), &[(cell.clone(), vec![])]);
+        let reader = cell.read();
+        let tx = reader.as_transaction_store().unwrap();
+        // Keep a finished engine but hold back its first publication.
+        tx.state.lock().unwrap().breaker.snapshot = None;
+        tx.checkpoint_input().unwrap().subscribe(Box::new(|result| {
+            result.unwrap();
+        }));
+        let group = tx.checkpoint.get().unwrap();
+        let wake = proposal_input_tiling(1).empty_guard();
+        group.consume(tx, &wake);
+        group.consume(tx, &wake);
+        {
+            let state = tx.state.lock().unwrap();
+            assert_eq!(
+                state.unpublished.len(),
+                1,
+                "the terminal prefix is submitted once"
+            );
+            assert!(
+                !state.dirty,
+                "a duplicate wake cannot create work after the terminal prefix"
+            );
+        }
+        writer.flush();
+        group.consume(
+            tx,
+            &TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(1)))),
+        );
+        assert!(
+            tx.state.lock().unwrap().breaker.terminal(),
+            "coverage publishes the last outstanding prefix"
+        );
+    }
+
+    #[test]
+    fn only_a_published_seed_wakes_its_writer() {
+        let (store, _reader, _) = finished_counter();
+        let cell = store.fan.store().unwrap();
+        let producer = cell.write();
+        let producer = producer.as_transaction_store().unwrap();
+        let mut state = producer.state.lock().unwrap();
+        let key = producer.writer_reads[0][0].clone();
+        let decisions = StoreView::Decisions(0);
+        *state.engine.write().unwrap() = CommitEngine::new(HashMap::new());
+        state.writer_terminal.fill(false);
+        state.published_terminal.fill(false);
+        state.attempts.fill(None);
+        state.breaker.snapshot = Some(producer.render_store(&mut state));
+        state
+            .engine
+            .write()
+            .unwrap()
+            .install_seed(key, Value::int(10));
+        assert!(
+            decisions.complete(producer, &state).is_empty(),
+            "an installed seed must wait for checkpoint coverage"
+        );
+        state.breaker.snapshot = Some(producer.render_store(&mut state));
+        assert!(
+            !decisions.complete(producer, &state).is_empty(),
+            "a covered seed publishes availability without a tick"
+        );
     }
 
     #[test]
