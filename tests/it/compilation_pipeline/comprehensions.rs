@@ -2175,10 +2175,6 @@ fn a_strength_pairs_the_fields_its_body_reads(
     r"[[r.n for r in g if r.f.ok] for g in groupby([(n=x, f=(ok=x > 2)) for x in source1()], \r -> r.n // 2)]",
     16
 )]
-#[case::per_group_aggregate(
-    r"[[sum([x + y for x in g if x > 2]) for g in groupby([1,2,3,4,5,6], \x -> x // 2)] for y in [10, 20]]",
-    43
-)]
 fn an_element_wise_filter_predicate_runs_inside_the_filter(
     #[case] code: &str,
     #[case] operators: usize,
@@ -2190,6 +2186,36 @@ fn an_element_wise_filter_predicate_runs_inside_the_filter(
         1,
         "{kinds:?}"
     );
+}
+
+#[test]
+fn an_element_wise_filter_inside_a_group_aggregate_keeps_one_input() {
+    use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
+    use cambra::ccl::load::LoadedProgram;
+    use cambra::interpreter::operator_graph::{EdgeRole, GraphNode};
+
+    let program = LoadedProgram::test(
+        r"[[sum([x + y for x in g if x > 2]) for g in groupby([1,2,3,4,5,6], \x -> x // 2)] for y in [10, 20]]",
+    );
+    let compiled =
+        compile_program(&mut GlobalContext::default(), &program).unwrap_or_render(&program);
+    let inputs: Vec<_> = compiled
+        .operator_graph
+        .nodes()
+        .iter()
+        .filter_map(|node| match node {
+            GraphNode::Operator {
+                kind: "Filter",
+                inputs,
+                ..
+            } => Some(inputs.as_slice()),
+            _ => None,
+        })
+        .collect();
+    let [[input]] = inputs.as_slice() else {
+        panic!("one Filter with one input, got {inputs:?}");
+    };
+    assert_eq!(input.role, EdgeRole::Named("input"));
 }
 
 /// The values a filter keeps, per group and per group beneath an outer loop, with a fused
