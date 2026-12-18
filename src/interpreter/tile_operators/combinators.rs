@@ -2205,12 +2205,8 @@ impl TileOperator for Product {
             .enclosing()
             .unwrap_or_else(|| unreachable!("the paired level is beneath a row"));
         let empty_level = self.tiling().values_at(level).empty_at_no_rows();
-        // A pair exists once its row has reached the outer side and the pair the inner side, so
-        // each side's delta is restated as the pairs it completes with what the other side has
-        // delivered (`notifications::Delivered`): a row reaching the outer side names only the
-        // pairs the inner side already holds under it.
         use crate::interpreter::notifications::{
-            PairingSide, Partners, nothing_delivered, pairing,
+            PairingSide, Partners, nothing_delivered, pairing, product_rows,
         };
         let delivered = nothing_delivered();
         let paired = CurryLevel::new(level.index() + 1);
@@ -2220,8 +2216,7 @@ impl TileOperator for Product {
         };
         let outer = self.outer.clone().subscribe(
             self.outer.tiling().universal_guard(),
-            pairing(
-                PairingSide::Rows(partners),
+            product_rows(
                 paired,
                 delivered.clone(),
                 forwarding_consumer_keeping_keys(&shared),
@@ -4487,6 +4482,10 @@ mod tests {
                 notify_input(
                     &notify_rows,
                     &Projection::of_path(std::slice::from_ref(&row)),
+                );
+                assert_eq!(
+                    std::mem::take(&mut *received.write().unwrap()),
+                    [Projection::of_path(std::slice::from_ref(&row))]
                 );
                 let mut inner_path = vec![Value::UInt(1); depth];
                 let mut pair_path = vec![row];
