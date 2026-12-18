@@ -4193,7 +4193,7 @@ fn build_zip_source(
     // The extended source is the source: a collection, at whatever kind `source`
     // states. `Expr::lambda` stamps `Compute`, and the writer source is the one slot
     // planning asserts is swept.
-    lam.ty = Type::fun_like(&source.ty, dom, new_item_ty.clone());
+    lam.ty = Type::fun_like(&source.ty.read_view(), dom, new_item_ty.clone());
     (lam, new_item_ty)
 }
 
