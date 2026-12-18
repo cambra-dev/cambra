@@ -673,3 +673,20 @@ fn a_nested_callback_contract_retains_each_loops_condition() {
     check_program(&mut GlobalContext::default(), &program(&code, &[]))
         .unwrap_or_else(|errors| panic!("{errors:?}\n{interface}"));
 }
+
+#[test]
+fn boxing_a_record_keyed_map_allows_an_ordered_loop_at_the_call() {
+    let total = indoc! {"
+        def total(m):
+            t := 0
+            for v in m:
+                t := v
+            t + 0
+    "};
+    let map = "map([(a=1): 10, (a=2): 20])";
+    check_scalar(&format!("{total}total(box({map}))"), Value::int(20));
+    check_compile_error(
+        &format!("{total}total({map})"),
+        "positions of type `{a: Int}`, which have no order",
+    );
+}

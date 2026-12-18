@@ -34,6 +34,7 @@ use crate::util::ScopeStack;
 use super::emit::emit_node;
 use super::schemes::OperatorSchemes;
 use super::solve::value_type;
+use super::solver::scheme::DefinitionScope;
 use super::typing::{LetScheme, MethodCallsEnd, Typing};
 use super::{coalesce_for_error, map_constrain_err};
 use crate::ccl::Duplicate;
@@ -343,7 +344,7 @@ pub(super) struct InferCtx {
     pub(super) bound_at_annotation: HashSet<Name>,
     /// The scope each generalized binding's definition stands in, which the coalesce walk's
     /// specializations of it stand in too ([`FreshenCache::param_telescope`](super::solver::scheme::FreshenCache::param_telescope)).
-    pub(super) definition_telescopes: HashMap<Name, Telescope>,
+    pub(super) definition_scopes: HashMap<Name, DefinitionScope>,
     /// The errors emission recovered from ([`Typing::recover`]), in the order it
     /// raised them, which is source order.
     pub(super) errors: Vec<LocatedInferError>,
@@ -1000,7 +1001,7 @@ impl InferCtx {
             facts: Vec::new(),
             narrowed: Vec::new(),
             bound_at_annotation: HashSet::new(),
-            definition_telescopes: HashMap::new(),
+            definition_scopes: HashMap::new(),
             scope_exits: HashMap::new(),
             parameter_groups: HashMap::new(),
             varies_with: HashMap::new(),
@@ -2856,10 +2857,6 @@ impl InferCtx {
         {
             self.bound_at_annotation.insert(name.clone());
         }
-        if generalize {
-            self.definition_telescopes
-                .insert(name.clone(), self.telescope.clone());
-        }
         let scheme = if generalize {
             // Polymorphic: generalize at the outer level. Each `Var` use
             // instantiates a fresh copy; the coalesce walk then specializes
@@ -2871,9 +2868,12 @@ impl InferCtx {
                 Some(Type::Poly(poly)) => poly.requires.clone(),
                 _ => Vec::new(),
             };
-            PolyScheme::poly(self.level, bound_ty.clone())
+            let scheme = PolyScheme::poly(self.level, bound_ty.clone())
                 .with_requires(requires)
-                .defined_in(&self.telescope)
+                .defined_in(&self.telescope);
+            self.definition_scopes
+                .insert(name.clone(), scheme.definition_scope());
+            scheme
         } else {
             // Monomorphic: one type, shared by every use, so `instantiate` freshens
             // nothing — uses stay as `Var` references and share the binding's
