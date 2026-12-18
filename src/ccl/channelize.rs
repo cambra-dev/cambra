@@ -2814,10 +2814,9 @@ fn emit_cluster_letrec(inner: Expr, group: Vec<(TypedBinding, Expr)>) -> Expr {
     cluster
 }
 
-/// Collect every defer-target name referenced by a `Feed`/`Define`
-/// node in `expr` and not bound inside `expr`, respecting every binder
-/// [`for_each_scoped_item`](crate::ccl::scope::for_each_scoped_item) reports,
-/// returned in deterministic (sorted) order.
+/// The defer targets that a `Feed`/`Define` in `expr` names and no binder inside `expr` binds,
+/// sorted. The binders are the ones
+/// [`for_each_scoped_item`](crate::ccl::scope::for_each_scoped_item) reports.
 ///
 /// [`loop_contributions`] takes a feed-only loop's contributions one deferred collection
 /// at a time, in this order.
