@@ -242,6 +242,28 @@ fn refinement() {
     )
 }
 
+/// A string argument meets a parameter's refinement by its value: `"a"` is not `""`, and `"b"`
+/// is not `"a"`.
+#[test]
+fn a_string_argument_meets_a_refinement_by_its_value() {
+    check_scalar(
+        indoc::indoc! {r#"
+            def f(s: {String where _ != ""}) => Int:
+                1
+            f("a")
+        "#},
+        Value::int(1),
+    );
+    check_compile_error(
+        indoc::indoc! {r#"
+            def f(s: {String where _ == "a"}) => Int:
+                1
+            f("b")
+        "#},
+        r#"expected {String where _ == "a"}, found {String where _ == "b"}"#,
+    );
+}
+
 #[test]
 fn output_annotation_base() {
     check_scalar(

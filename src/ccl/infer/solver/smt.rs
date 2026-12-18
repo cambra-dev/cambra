@@ -3043,6 +3043,62 @@ mod tests {
         );
     }
 
+    /// `__elem <op> text` as a refinement over `String`.
+    fn str_cmp(op: CompareKind, text: &str) -> Refinement {
+        let string = Type::Base(BaseType::String);
+        Refinement::born(Rc::new(
+            TypedExpr::binop(
+                TypedExpr::var(Name::elem()).with_ty(string.clone()),
+                BinOpKind::Compare(op),
+                TypedExpr::lit(Lit::String(text.into())).with_ty(string),
+            )
+            .with_ty(Type::Base(BaseType::Bool)),
+        ))
+    }
+
+    /// A string literal encodes by its bytes, so equality between strings is decided. A quote, a
+    /// backslash and a character outside ASCII each stand for themselves: `"\\u{62}"` is six
+    /// characters, not `"b"`.
+    #[test]
+    fn a_string_literal_decides_equality() {
+        let solver = &mut Solver::new();
+        let string = Type::Base(BaseType::String);
+        let entails = |solver: &mut Solver, lhs: Refinement, rhs: Refinement| {
+            try_sub(solver, &string, &[lhs], &[rhs], &NoScope).unwrap()
+        };
+        for text in ["a", "\"", "\\u{62}", "é", "😀"] {
+            let equals = str_cmp(CompareKind::Equals, text);
+            assert!(
+                entails(solver, equals.clone(), str_cmp(CompareKind::NotEquals, "")),
+                "{text:?} is not empty"
+            );
+            assert!(
+                !entails(solver, equals, str_cmp(CompareKind::Equals, "b")),
+                "{text:?} is not \"b\""
+            );
+        }
+    }
+
+    /// A `String` has equality alone: a term ordering one has no encoding.
+    #[test]
+    fn a_string_has_equality_alone() {
+        let solver = &mut Solver::new();
+        let string = Type::Base(BaseType::String);
+        let less = str_cmp(CompareKind::Less, "b");
+        let err = try_sub(
+            solver,
+            &string,
+            std::slice::from_ref(&less),
+            std::slice::from_ref(&less),
+            &NoScope,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, SmtError::Encoding { .. }),
+            "expected an encoding error, got: {err:?}"
+        );
+    }
+
     /// `__elem ⊙ x`, both at the unsolved variable `var`.
     fn unsolved_cmp(var: &Type, op: CompareKind) -> Refinement {
         Refinement::born(Rc::new(
