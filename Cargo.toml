@@ -59,6 +59,7 @@ easy-smt = "0.3.2"
 indoc = "1.0"
 log = "0.4.29"
 env_logger = "0.11.9"
+indexmap = "2"
 tiny_http = { package = "teeny-http", version = "0.12.1" }
 bit-set = "0.8.0"
 # Decides refinement-entailment queries in process (`src/ccl/infer/solver/smt.rs`) with Z3
