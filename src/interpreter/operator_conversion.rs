@@ -4207,6 +4207,10 @@ fn build_commit_store(
             value_extents.push(extent);
         }
     }
+    let mut value_extents: Vec<_> = value_extents
+        .iter()
+        .map(crate::interpreter::types::Change::extent)
+        .collect();
     let value_extent = match value_extents.len() {
         0 => Extent::Base(BaseType::Unit),
         1 => value_extents.pop().expect("len == 1"),
@@ -4438,6 +4442,14 @@ fn build_commit_store(
             );
             tap_fields.push(field);
         }
+        let slots = keys_map
+            .values()
+            .filter(|info| {
+                read_keys[writer].contains(&info.runtime_key)
+                    || write_keys.contains(&info.runtime_key)
+            })
+            .map(|info| (info.runtime_key.clone(), info.value_extent.clone()))
+            .collect();
         let proposals = CommitWriter::new(
             body_op,
             write_keys,
@@ -4446,14 +4458,16 @@ fn build_commit_store(
             value_extent.clone(),
             item_positions,
         );
-        let entries = match w.body.ty.codomain() {
-            Some(ty) => ty
-                .product_field(&ProjKey::Field(F_ENTRY_ACCESSES))
-                .map(|(_, ty)| ctx.extent_of(ty))
-                .transpose()?,
-            None => None,
-        };
-        let writer = proposals.with_entry_accesses(entries, &read_keys[writer], &read_extents);
+        let decision = w
+            .body
+            .ty
+            .codomain()
+            .expect("a transaction body yields a decision");
+        let entries = decision
+            .product_field(&ProjKey::Field(F_ENTRY_ACCESSES))
+            .map(|(_, ty)| ctx.extent_of(ty))
+            .transpose()?;
+        let writer = proposals.with_entry_accesses(entries, slots);
         set_writer(Arc::new(writer));
     }
 

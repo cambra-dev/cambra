@@ -3569,6 +3569,8 @@ pub(crate) struct WriterWalk<'a> {
     // Each projected root collects one gated edit per source write. These
     // branch-local values leave the writer in the decision, never as replies.
     edit_slots: HashMap<Name, Name>,
+    /// A later statement also reads the value produced by these assignments.
+    read_back: HashSet<Name>,
     /// What each name the walk resolves holds where it stands.
     env: HashMap<Name, Expr>,
     /// The variables written on some paths that the block does not read, so no snapshot stands
@@ -3649,21 +3651,21 @@ fn edit_path(path: &[crate::ccl::place::Projection], value: Expr) -> Expr {
 
 impl<'a> WriterWalk<'a> {
     pub(crate) fn transaction(&mut self, block: Expr, kept: &mut Vec<Kept>) {
-        // A later read needs the applied value. Choose one representation
-        // per root, using the existing value expression for these roots.
-        let mut roots = projected_roots(&block);
+        // A read after a write needs its applied value inside the block.
+        // The proposal still carries only the assignments that fired.
+        let roots = projected_roots(&block);
         fn visit(e: &Expr, written: &mut HashSet<Name>, roots: &mut HashSet<Name>) {
             if let TypedExprNode::Var(name) = &e.node
                 && written.contains(name)
             {
-                roots.remove(name);
+                roots.insert(name.clone());
             }
             e.walk_children(&mut |c| visit(c, written, roots));
             if let TypedExprNode::MutWrite { place, .. } = &e.node {
                 written.insert(place.binding_name().clone());
             }
         }
-        visit(&block, &mut HashSet::new(), &mut roots);
+        visit(&block, &mut HashSet::new(), &mut self.read_back);
         for root in self
             .writes
             .iter()
@@ -3684,7 +3686,7 @@ impl<'a> WriterWalk<'a> {
         mut value: Expr,
         site: StmtSite,
         kept: &mut Vec<Kept>,
-    ) {
+    ) -> (Place, Expr) {
         let name = place.binding_name().clone();
         let mut bind = |operand: &mut Expr| {
             let mut reads = Vec::new();
@@ -3729,9 +3731,10 @@ impl<'a> WriterWalk<'a> {
                 Projection::Index(_) => {}
             }
         }
-        let edit = edit_path(&place.path, value);
+        let edit = edit_path(&place.path, value.duplicate());
         let row = edit.ty.clone();
         self.feed(slot, FeedValue::new(edit, row), site, 0, None);
+        (place, value)
     }
 
     pub(crate) fn new(
@@ -3743,6 +3746,7 @@ impl<'a> WriterWalk<'a> {
     ) -> Self {
         WriterWalk {
             edit_slots: HashMap::new(),
+            read_back: HashSet::new(),
             env,
             held_as_taps: HashSet::new(),
             written: Vec::new(),
@@ -3877,13 +3881,20 @@ impl<'a> WriterWalk<'a> {
                             "writer walk: a write to `{name}`, which the writer's write set \
                              does not hold, would be dropped from the decision"
                         );
-                        if let Some(slot) = self.edit_slots.get(name).cloned() {
-                            self.feed_edit(slot, place, *value, site, kept);
-                            return self.walk_chain(*body, kept);
-                        }
+                        let (place, value) = if let Some(slot) = self.edit_slots.get(name).cloned()
+                        {
+                            let read_back = self.read_back.contains(name);
+                            let operands = self.feed_edit(slot, place, *value, site, kept);
+                            if !read_back {
+                                return self.walk_chain(*body, kept);
+                            }
+                            operands
+                        } else {
+                            (place, *value)
+                        };
                         let (name, name_occurrence, value) = resolve_write(
                             place,
-                            *value,
+                            value,
                             |name| self.env[name].duplicate(),
                             |expr| {
                                 Subst::discharge_env_in_place(
@@ -4936,8 +4947,8 @@ fn copy_into_inner_writers(e: &mut Expr, scope: &mut Vec<Kept>, in_history: bool
     e.walk_children_mut(|c| copy_into_inner_writers(c, scope, in_history));
 }
 
-/// Each planned map has its original bindings in the entry observations.
-/// Other projected roots retain the base in their own decision slot.
+/// The store applies projected changes to its committed base. Only the guarded
+/// assignments travel in the decision slot. Observations travel separately.
 pub(crate) fn lower_executable_writes(tree: &mut Expr) -> Result<(), String> {
     tree.fold_children_mut(Ok(()), |result, child| {
         result.and_then(|()| lower_executable_writes(child))
@@ -4949,13 +4960,7 @@ pub(crate) fn lower_executable_writes(tree: &mut Expr) -> Result<(), String> {
         if !has_places(&writer.body) {
             continue;
         }
-        let decision = writer.body.ty.codomain();
-        let maps = decision
-            .as_ref()
-            .and_then(|ty| ty.product_field(&ProjKey::Field(crate::ccl::F_ENTRY_ACCESSES)))
-            .and_then(|(_, ty)| ty.product_field(&ProjKey::Field(crate::ccl::F_ENTRY_WRITES)))
-            .map(|(_, ty)| ty);
-        if select_writes(&mut writer.body, false, maps).is_none() || has_places(&writer.body) {
+        if select_writes(&mut writer.body, false).is_none() || has_places(&writer.body) {
             return Err(format!(
                 "expected a projected assignment in the writer decision, got {}",
                 symbolic(&writer.body)
@@ -4968,17 +4973,17 @@ pub(crate) fn lower_executable_writes(tree: &mut Expr) -> Result<(), String> {
 fn has_places(expr: &Expr) -> bool {
     matches!(expr.node, TypedExprNode::Builtin(Builtin::PlaceWrites)) || expr.any_child(has_places)
 }
-fn select_writes(expr: &mut Expr, writes: bool, maps: Option<&Type>) -> Option<()> {
+fn select_writes(expr: &mut Expr, writes: bool) -> Option<()> {
     use crate::ccl::F_WRITES;
     let domain = expr.ty.domain();
     match &mut expr.node {
         TypedExprNode::Let { body, .. } => {
-            select_writes(body, writes, maps)?;
+            select_writes(body, writes)?;
             expr.ty = body.ty.clone();
         }
         TypedExprNode::Compose(steps) => {
             let last = steps.last_mut()?;
-            select_writes(last, writes, maps)?;
+            select_writes(last, writes)?;
             expr.ty = Type::fun_like(&expr.ty, domain?, last.ty.codomain()?);
         }
         TypedExprNode::Apply { argument, function }
@@ -4987,7 +4992,7 @@ fn select_writes(expr: &mut Expr, writes: bool, maps: Option<&Type>) -> Option<(
                 TypedExprNode::Builtin(Builtin::Zip | Builtin::Const)
             ) =>
         {
-            select_writes(argument, writes, maps)?;
+            select_writes(argument, writes)?;
             let result = if matches!(function.node, TypedExprNode::Builtin(Builtin::Zip)) {
                 let Type::Record(fields) = &argument.ty else {
                     return None;
@@ -5007,13 +5012,9 @@ fn select_writes(expr: &mut Expr, writes: bool, maps: Option<&Type>) -> Option<(
         TypedExprNode::Record(fields) => {
             for field in fields.iter_mut() {
                 if !writes && field.label == F_WRITES {
-                    select_writes(&mut field.value, true, maps)?;
+                    select_writes(&mut field.value, true)?;
                 } else if writes && has_places(&field.value) {
-                    let sparse = maps.is_some_and(|ty| {
-                        ty.product_field(&ProjKey::Field(field.label.clone()))
-                            .is_some()
-                    });
-                    select_packet(&mut field.value, sparse)?;
+                    select_packet(&mut field.value)?;
                 }
             }
             expr.ty = Type::record(
@@ -5030,7 +5031,7 @@ fn select_writes(expr: &mut Expr, writes: bool, maps: Option<&Type>) -> Option<(
 
 // A constant slot applies the marker directly. A row-dependent slot
 // composes the zipped snapshot and assignments with the same marker.
-fn select_packet(slot: &mut Expr, sparse: bool) -> Option<()> {
+fn select_packet(slot: &mut Expr) -> Option<()> {
     let input = match &mut slot.node {
         TypedExprNode::Compose(steps) => {
             let [zip, marker] = steps.as_mut_slice() else {
@@ -5048,10 +5049,6 @@ fn select_packet(slot: &mut Expr, sparse: bool) -> Option<()> {
         }
         _ => return None,
     };
-    if !sparse {
-        *slot = std::mem::take(input);
-        return Some(());
-    }
     let pair = match &mut input.node {
         TypedExprNode::Apply { argument, function }
             if matches!(function.node, TypedExprNode::Builtin(Builtin::Zip)) =>

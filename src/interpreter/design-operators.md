@@ -1388,10 +1388,9 @@ keeps the proposal tied to its original snapshot even if a sibling commits while
 The body reads the captured values. Each writer input identifies a fixed read footprint from
 `WriterSite::read_keys`. Waiting for a cell at startup adds no read to this footprint.
 
-The proposal carries `writes`. A writer with a map entry plan also sends `entry_accesses`.
-Its observations record the value or absence of each entry read and each candidate of a fired
-write. Its edits record the bindings to put or remove. A fired write can have no edits. An idle
-write carries no candidate and contributes no edits.
+The proposal carries replacements and edits in `writes`. When the writer has an entry read plan,
+`entry_accesses` records the value or absence of each entry read and each candidate of a fired
+write. A fired write can have no edits. An idle write carries no candidate and contributes no edits.
 
 At a decided position with no item, the drive completes every step and snapshot tick. The body
 passes that completion to the writer, which withholds any attempt still waiting for a decision.
@@ -1932,7 +1931,7 @@ its keys. The operator validates proposals and serializes commits on the store's
   The body alone wakes the writer. For each planned map entry the body carries the key
   and a checked lookup in the attempt's original snapshot. A missing entry is an observation.
   When a map write fires, the writer validates all its candidate keys, even those on branches
-  that did not fire. Only changed bindings enter the edit. Validation releases the attempt
+  that did not fire. Only executed assignments enter a direct edit. Validation releases the attempt
   through the body. The driver advances the source item on a committed outcome.
 
 - **`StoreFinalRead` / `StoreFinalReadProducer`** — the **settled read** of a store key: the key's carried value at the position its own writers finish, or the store's seed if nothing wrote it, in the tiling of `V` (`Tiling::from_extent`), so a collection-valued key arrives as a level, as every store read hands it out. Two terms reduce to it, differing in what mints them rather than in what they sample: a surface `await_final` on a `Txn` key, and `final_read`, an induction accumulator's trailing read. It samples through `store_current` at the store's closure, so it is neither a reduction nor a projection of the history, and needs no seed operand. Empty (and so non-terminal) until the store reports the key settled — `closed_keys.contains(key) || terminal`, so it settles once every writer that can write the key has drained rather than waiting on a store-mate's. It reads the store whole and cuts the settled value and its completeness to the requested output keys. Without enclosing rows, a partial output release hides those keys while retaining the store slot. A universal release retires it and releases the store slot; other readers hold their own guards through the fan, which the fan intersects, so the store still reclaims a version only once all of them have released it.
@@ -1978,16 +1977,16 @@ is present with an empty changelog. Two consequences follow. A key carries its o
 where one shared codomain could only name the union of what the keys hold. And two renders of one
 store carry the same fields, which is what lets `merge` append them field by field.
 
-A key's changelog holds one scalar cell per write. A collection-valued key uses a tagged cell
-that holds either a replacement or entry edits. An entry edit sets or removes a binding.
+A key's changelog holds one cell per write. A record or collection uses a tagged cell for a
+replacement or a set of field or entry changes. A change can update a nested value. Removing a
+binding differs from replacing it with an empty collection.
 Replacements and edits use the key's existing changelog and commit positions. A snapshot folds
 the edits over the latest replacement or the seed. Entry validation searches backward for the
-requested key and ends at the first edit of that entry, a replacement, or the seed.
+requested key. It folds nested changes since the last replacement, removal or seed.
 
-A proposal encodes whole writes and fired taps in one `map_to_value` cell. Each map with
-planned entry edits has its own field in `entry_accesses`. The store appends the edits and
-replacements at the same tick. The latest write tick and each entry's current value survive
-reclamation of the original snapshot.
+A proposal carries one write set. Each key maps to a replacement or a nested change. A fired
+reply is a replacement. The store separates replies before validation and stages them on
+success. The optional `entry_accesses` field carries observations alone.
 
 ### The decision record
 
@@ -1995,9 +1994,8 @@ A writer body returns one **decision record** per transaction, `{writes: {𝑘: 
 
 For a projected variable the executable decision can instead carry a tuple of assignments
 in source order. Each assignment has its own fired or idle tag. The writer combines the
-fired paths against the original bindings for a planned map. Other projected variables
-carry their original base beside the assignments. The proposal carries the resulting entry edits
-or whole replacement. An entirely idle tuple contributes no write.
+fired paths in source order. The proposal carries their changes. An entirely idle tuple
+contributes no write.
 
 ### Transaction progress
 
@@ -2450,12 +2448,12 @@ and runs the slices together, so that slot's tiling is the source's own (`source
 `column_of_rows`). Deriving it from the item's extent instead reads a record of columns as one
 column of records, which is a store read's rule and not a source's.
 
-A keyed write's `insert` gathers the previous entries and the written entry into a new level
-(`FunctionDef::apply_tile`). The writer compares that collection with its attempt row and sends
-the edits in candidate order (`StoreChange::between_entries`). The store records them in the
-[per-key changelog](#one-changelog-per-key). The body and driver still materialize the collection.
-Keeping entries as a level beneath the writer's inputs and outputs would let a keyed write read
-only the entries it touches (`TODO(store-key-levels)`).
+A projected assignment such as `accounts[i].tax := n` sends the index, field and value to the
+store. The store applies that change at the commit position. When a later statement reads the
+updated map, the body computes it from the same operands. The writer still forwards each
+assignment that fired, even if it leaves the value unchanged.
+The driver still materializes the map when it reads the
+snapshot (`TODO(store-key-levels)`).
 
 **A per-row collection is complete as soon as its row arrives.** A map value carries its own
 keys, so nothing waits on a domain closing to know the group is whole. A producer opening one

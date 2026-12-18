@@ -2,14 +2,95 @@
 use crate::interpreter::{FuncBinding, Value};
 use indexmap::IndexMap;
 use smol_str::SmolStr;
+use std::borrow::Cow;
 
+#[derive(Clone, Debug)]
 pub(crate) enum Change {
+    Remove,
     Replace(Value),
     Fields(IndexMap<SmolStr, Change>),
     Entries(IndexMap<Value, Change>),
 }
 
 impl Change {
+    pub(in crate::interpreter) fn bindings(bindings: Vec<(Value, Option<Value>)>) -> Self {
+        Self::Entries(
+            bindings
+                .into_iter()
+                .map(|(key, value)| (key, value.map_or(Self::Remove, Self::Replace)))
+                .collect(),
+        )
+    }
+
+    /// A lookup needs only the edits to its entry since its last replacement or removal.
+    pub(in crate::interpreter) fn lookup<'a>(
+        changes: impl Iterator<Item = &'a Self>,
+        seed: Option<&Value>,
+        key: &Value,
+    ) -> Option<Value> {
+        let mut pending = Vec::new();
+        let mut base = seed;
+        for change in changes {
+            match change {
+                Self::Replace(map) => {
+                    base = Some(map);
+                    break;
+                }
+                Self::Entries(edits) => match edits.get(key) {
+                    None => continue,
+                    Some(Self::Remove) => {
+                        base = None;
+                        break;
+                    }
+                    Some(edit) => {
+                        pending.push(Cow::Borrowed(edit));
+                        if matches!(edit, Self::Replace(_)) {
+                            break;
+                        }
+                    }
+                },
+                _ => unreachable!("a map history contains replacements and entry edits"),
+            }
+        }
+        Self::fold(pending.into_iter(), || {
+            base.and_then(|map| map_entry(map, key)).cloned()
+        })
+    }
+
+    /// Read newest first up to the first replacement. Only its later edits
+    /// contribute to the value.
+    pub(in crate::interpreter) fn fold<'a>(
+        changes: impl Iterator<Item = Cow<'a, Self>>,
+        seed: impl FnOnce() -> Option<Value>,
+    ) -> Option<Value> {
+        let mut pending = Vec::new();
+        let mut replacement = None;
+        for change in changes {
+            match change {
+                Cow::Owned(Self::Replace(value)) => {
+                    replacement = Some(value);
+                    break;
+                }
+                Cow::Borrowed(Self::Replace(value)) => {
+                    replacement = Some(value.clone());
+                    break;
+                }
+                change => pending.push(change),
+            }
+        }
+        pending
+            .into_iter()
+            .rev()
+            .fold(replacement.or_else(seed), |value, change| {
+                Some(
+                    change
+                        .into_owned()
+                        .apply(value)
+                        .expect("a committed edit has a compatible base"),
+                )
+            })
+    }
+
     /// Apply to an owned base. Only a replacement can create an absent entry.
     pub(crate) fn apply(self, base: Option<Value>) -> Result<Value, &'static str> {
         match (self, base) {
@@ -22,6 +103,13 @@ impl Change {
                 Ok(Value::Record(fields))
             }
             (Self::Entries(mut edits), Some(Value::Function(mut rows))) => {
+                if edits.values().any(|edit| matches!(edit, Self::Remove)) {
+                    rows.retain(|row| !matches!(edits.get(&row.input), Some(Self::Remove)));
+                    edits.retain(|_, edit| !matches!(edit, Self::Remove));
+                    if edits.is_empty() {
+                        return Ok(Value::Function(rows));
+                    }
+                }
                 if edits.len() == 1 {
                     let (input, edit) = edits.pop().unwrap();
                     if let Some(row) = rows.iter_mut().find(|row| row.input == input) {
@@ -69,6 +157,8 @@ impl Change {
     /// Compose in execution order. Replacing a parent discards earlier child writes.
     pub(crate) fn compose(self, later: Self) -> Result<Self, &'static str> {
         match (self, later) {
+            (_, Self::Remove) => Ok(Self::Remove),
+            (Self::Remove, _) => Err("reinsertion after removal needs a separate ordered change"),
             (_, replacement @ Self::Replace(_)) => Ok(replacement),
             (Self::Replace(value), edit) => edit.apply(Some(value)).map(Self::Replace),
             (Self::Fields(mut first), Self::Fields(second)) => {
@@ -98,9 +188,24 @@ fn merge<K: Eq + std::hash::Hash>(
     Ok(())
 }
 
+fn entry<'a>(bindings: &'a [FuncBinding], key: &Value) -> Option<&'a Value> {
+    bindings
+        .iter()
+        .find(|binding| binding.input == *key)
+        .map(|binding| &binding.output)
+}
+
+pub(in crate::interpreter) fn map_entry<'a>(map: &'a Value, key: &Value) -> Option<&'a Value> {
+    match map {
+        Value::Function(bindings) => entry(bindings, key),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn direct_path_keeps_existing_positions_and_appends_in_first_write_order() {
@@ -126,5 +231,48 @@ mod tests {
             pairs,
             [(2, 8), (3, 9), (1, 7)].map(|(k, v)| (Value::int(k), Value::int(v)))
         );
+    }
+
+    #[test]
+    fn lookup_folds_only_the_selected_entry_since_its_last_replacement() {
+        let k = Value::int(42);
+        let put = |key, edit| Change::Entries([(Value::int(key), edit)].into());
+        let row = |v| {
+            Value::Record(HashMap::from([
+                ("a".into(), Value::int(v)),
+                ("b".into(), Value::int(v)),
+            ]))
+        };
+        let patch = |field: &str, v| {
+            put(
+                42,
+                Change::Fields([(field.into(), Change::Replace(Value::int(v)))].into()),
+            )
+        };
+        let seed = Value::Function(vec![FuncBinding {
+            input: k.clone(),
+            output: row(8),
+        }]);
+        let log = [
+            put(7, Change::Replace(row(9))),
+            put(42, Change::Replace(row(0))),
+            patch("a", 1),
+            put(9, Change::Replace(row(2))),
+            patch("b", 3),
+            put(42, Change::Remove),
+            put(42, Change::Replace(row(4))),
+            patch("a", 5),
+            Change::Replace(Value::Function(vec![])),
+            put(42, Change::Replace(row(6))),
+        ];
+        for end in 0..=log.len() {
+            let changes = log[..end].iter().rev();
+            let map =
+                Change::fold(changes.clone().map(Cow::Borrowed), || Some(seed.clone())).unwrap();
+            assert_eq!(
+                Change::lookup(changes, Some(&seed), &k).as_ref(),
+                map_entry(&map, &k)
+            );
+        }
     }
 }

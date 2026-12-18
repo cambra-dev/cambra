@@ -11,6 +11,8 @@ mod tile_rows;
 mod value;
 
 pub(crate) use change::Change;
+#[cfg(any(test, debug_assertions))]
+pub(super) use change::map_entry;
 pub use column_value::*;
 pub use column_view::*;
 pub use extent::*;
