@@ -300,7 +300,16 @@ impl<'a> RowCollection<'a> {
     fn answer(&self, row: usize, path: &[Value], key: Value, layout: &Tiling) -> Answer {
         match self {
             Self::Boxed { cells, per_row } => {
-                match cells.value_at(if *per_row { row } else { 0 }) {
+                let index = if *per_row { row } else { 0 };
+                if let Some(crate::interpreter::types::StoreRow::Snapshot(map)) =
+                    cells.store_row(index)
+                {
+                    return map
+                        .get(&key)
+                        .cloned()
+                        .map_or(Answer::Absent, Answer::Stored);
+                }
+                match cells.value_at(index) {
                     Some(Value::Function(bindings)) => bindings
                         .into_iter()
                         .find(|b| b.input == key)
@@ -2080,7 +2089,10 @@ impl CheckedLookup {
         map.lookup(key).map_or_else(none, some_of)
     }
     pub(crate) fn at_materialized_row(tile: &Tile, key: &Value) -> Value {
-        let Tile::DataFunction { domain, codomain, .. } = tile else {
+        let Tile::DataFunction {
+            domain, codomain, ..
+        } = tile
+        else {
             panic!("a materialized map has a tiled domain")
         };
         (0..domain.rows())

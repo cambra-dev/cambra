@@ -1260,6 +1260,18 @@ fn a_map_in_the_first_of_two_inner_loops(#[case] source: &str, #[case] expected:
             pool := pool - r
     out << await_final(pool)
 "}, "100")]
+#[case::increment_an_existing_and_a_missing_entry(indoc! {"
+    def or_zero(o: Option(Int)) => Int:
+        match o:
+            case Option::some(v): v
+            case Option::none: 0
+    out = test_sink()
+    m: Cell(Map(Int, Int)) := box(map([(1, 10), (3, 100)]))
+    for k in [1, 2, 1, 2]:
+        with begin():
+            m[k] := or_zero(m[k]) + 1
+    out << sum(await_final(m))
+"}, "114")]
 fn a_transaction(#[case] source: &str, #[case] expected: &str) {
     answers(source, expected, &["Commit", "SinkConsumer"]);
 }

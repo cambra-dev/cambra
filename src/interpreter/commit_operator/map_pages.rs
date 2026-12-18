@@ -48,6 +48,9 @@ impl FromIterator<(Value, Value)> for MapRoot {
     }
 }
 impl MapRoot {
+    pub(crate) fn value(&self) -> Value {
+        ordered_map(Value::Function(self.clone().into()))
+    }
     #[cfg(test)]
     pub(super) fn shares_root(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.branches, &other.branches)
@@ -78,7 +81,7 @@ impl MapRoot {
         let mask = self.branches.len() - 1;
         (bits as usize & mask, (bits >> 32) as usize & mask)
     }
-    pub(super) fn get(&self, k: &Value) -> Option<&Value> {
+    pub(crate) fn get(&self, k: &Value) -> Option<&Value> {
         let (i, j) = self.path(k);
         self.branches[i][j].get(k)
     }
@@ -143,6 +146,6 @@ pub(crate) struct MapSeed {
 }
 impl MapSeed {
     pub(crate) fn value(&self) -> Value {
-        ordered_map(Value::Function(self.base.clone().into()))
+        self.base.value()
     }
 }
