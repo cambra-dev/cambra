@@ -990,6 +990,23 @@ domino effect. The induction loop, `InductionDriver` and `InductionStore` throug
 `FanOut`, has no observation point to hold its steps, and checkpoints before each release inside
 the loop ([Open questions](#open-questions)).
 
+An induction driver checkpoints the rows its readers still hold and the completion statement
+at each level of its output. Recovery renders those rows again and applies the readers' restored
+releases. The statements preserve completed empty rows and gaps after the rows that proved them
+have been reclaimed. In a flat loop, a position the driver has completed beyond its last body
+row must be absent. A pending source item would have stopped the driver from completing it.
+
+The last body row normally names both the emission cursor and the released source prefix.
+A reload or a replayed decision can advance the cursor without a body row. A filter can move
+the release past the cursor. The checkpoint records each difference and the last store decision
+the driver observed, since the store may have reclaimed the row that supplied it.
+
+Recovery intersects source completion with the saved source release, including any prefix the
+driver inherited on reload. The source must restate completion outside that region. A single
+interval or a statement of all or no keys fits in the checkpoint as it stands. For more complex
+statements, capture also takes the intersection before encoding, so a sparse pending suffix
+does not add an interval per item to the checkpoint.
+
 At a reload, the runtime appends the reload's entry to the observation log, and each term the reload
 pairs persists its state at its boundary guard, in the same write as the entry or before it. The
 boundary guard covers what the term holds and what its consumers have released to it, so the write

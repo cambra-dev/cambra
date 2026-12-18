@@ -6192,13 +6192,47 @@ impl DecodedSource {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct InductionDriverCheckpoint {
     decided_through: Option<Path>,
-    window: DriverWindowProgress,
-    emitted_through: Option<Path>,
-    source_released_through: Option<Path>,
+    // Reload and replay can advance the cursor without pushing a body row.
+    highest_pushed: Option<Path>,
+    skipped_through: Option<Path>,
+    groups: Vec<DriverGroup>,
+    // Filtered positions can move the source release past the last emitted row.
+    released_ahead: Option<Path>,
     source_fully_released: bool,
     source_complete: Vec<Predicate>,
-    source_absent: Predicate,
-    rendered: Tile,
+    // The window supplies the values. Its retained rows cannot prove which absent
+    // positions or empty enclosing rows the body has already seen as complete.
+    statements: Vec<Predicate>,
+}
+
+impl InductionDriverCheckpoint {
+    // A single interval already takes bounded space. A fragmented statement can
+    // otherwise record a separate interval for every pending source item.
+    fn compact_source(&self) -> bool {
+        self.source_complete.iter().all(|p| match p {
+            Predicate::True | Predicate::False => true,
+            Predicate::Intervals(set) => set.intervals().len() == 1,
+            _ => false,
+        })
+    }
+
+    fn retain_released(&mut self, guards: &[TileGuard], levels: &[Extent]) {
+        let [_, source, ..] = guards else {
+            unreachable!("the induction driver subscribes to the store and source")
+        };
+        // A reloaded driver inherits its predecessor's prefix without issuing
+        // that release on its own subscription.
+        let mut released = source.clone();
+        if let Some(through) = self
+            .released_ahead
+            .as_ref()
+            .or(self.skipped_through.as_ref())
+            .or(self.highest_pushed.as_ref())
+        {
+            released = released.union(&domain_prefix_over(through.to_vec(), levels));
+        }
+        retain_released_completion(&mut self.source_complete, &released);
+    }
 }
 
 struct InductionDriverProducer {
@@ -6540,10 +6574,8 @@ impl Checkpointed for InductionDriverProducer {
         state.source_fully_released |= keys.is_true();
     }
 
-    /// The window of emitted rows, the cursors over the source, what the source called complete
-    /// and absent, and the last rendering. The decoded source is a cache of input the drive has
-    /// not released. A drive compiled again reads its source whole at its first step, since
-    /// its source subscription starts with the whole input pending.
+    /// The window holds each live value once. Its statements survive compaction.
+    /// The source restates unreleased positions on the first pull after recovery.
     fn reserve_checkpoint(
         &self,
         mode: checkpoint::Reservation,
@@ -6552,37 +6584,95 @@ impl Checkpointed for InductionDriverProducer {
         Some(Box::new(move || {
             let mut guards = Vec::new();
             self.visit_inputs_in_state(&state, &mut |_, p| guards.push(p.obsolete_guard()));
-            checkpoint::detach(
-                self.name(),
-                InductionDriverCheckpoint {
-                    decided_through: state.decided_through.clone(),
-                    window: state.window.progress(),
-                    emitted_through: state.emitted_through.clone(),
-                    source_released_through: state.source_released_through.clone(),
-                    source_fully_released: state.source_fully_released,
-                    source_complete: state.source_complete.clone(),
-                    source_absent: state.source_absent.clone(),
-                    rendered: state.rendered.clone(),
+            let highest_pushed = state.window.highest_pushed.as_ref().map(|(row, pos)| {
+                row.as_ref().map_or_else(
+                    || one_component(pos.clone()),
+                    |r| r.then(pos.value().clone()),
+                )
+            });
+            assert!(
+                highest_pushed <= state.emitted_through
+                    && state.emitted_through <= state.source_released_through,
+                "every pushed position is emitted and every emitted position has been released to the source"
+            );
+            let mut saved = InductionDriverCheckpoint {
+                decided_through: state.decided_through.clone(),
+                skipped_through: state
+                    .emitted_through
+                    .as_ref()
+                    .filter(|p| Some(*p) != highest_pushed.as_ref())
+                    .cloned(),
+                highest_pushed,
+                groups: state.window.groups.clone(),
+                released_ahead: state
+                    .source_released_through
+                    .as_ref()
+                    .filter(|p| Some(*p) > state.emitted_through.as_ref())
+                    .cloned(),
+                source_fully_released: state.source_fully_released,
+                source_complete: if state.source_fully_released {
+                    Vec::new()
+                } else {
+                    state.source_complete.clone()
                 },
-                guards,
-            )
+                statements: state.rendered.chain_statements(),
+            };
+            let name = self.name();
+            if saved.compact_source() {
+                return checkpoint::detach(name, saved, guards);
+            }
+            let levels = path_levels(state.source_producer.tiling());
+            Box::new(move || {
+                saved.retain_released(&guards, &levels);
+                checkpoint::detach(name, saved, guards)()
+            })
         }))
     }
 
-    fn restore(&self, state: &[u8], _: &[TileGuard]) {
-        let saved = checkpoint::decode::<InductionDriverCheckpoint>(&self.name(), state);
+    fn restore(&self, state: &[u8], guards: &[TileGuard]) {
+        let mut saved = checkpoint::decode::<InductionDriverCheckpoint>(&self.name(), state);
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !saved.source_complete.is_empty() {
+            saved.retain_released(guards, &path_levels(state.source_producer.tiling()));
+        }
         state.decided_through = saved.decided_through;
-        state.window.resume(saved.window);
-        state.emitted_through = saved.emitted_through;
-        state.source_released_through = saved.source_released_through;
+        state.window.groups = saved.groups;
+        state.window.highest_pushed = saved.highest_pushed.as_ref().map(|path| {
+            let (rows, pos) = path
+                .split_position()
+                .expect("a pushed path names a position");
+            (
+                (!rows.is_empty()).then(|| Path::from(rows.to_vec())),
+                Position::new(pos.clone()),
+            )
+        });
+        state.emitted_through = saved.skipped_through.or(saved.highest_pushed);
+        state.source_released_through = saved
+            .released_ahead
+            .or_else(|| state.emitted_through.clone());
         state.source_fully_released = saved.source_fully_released;
         state.source_complete = saved.source_complete;
-        state.source_absent = saved.source_absent;
-        state.rendered = saved.rendered;
+        let (positions, rows) = saved
+            .statements
+            .split_last()
+            .expect("an induction output has a position level");
+        assert_eq!(
+            rows.len(),
+            state.window.levels_above(),
+            "a restored driver has one statement per enclosing level"
+        );
+        // On a flat input, a completed key beyond the emission cursor is a gap.
+        // Earlier gaps are already covered by the emitted prefix. Nested sources
+        // carry row completion separately and never publish flat gaps.
+        state.source_absent = if rows.is_empty() && !state.source_fully_released {
+            positions.minus(&state.window.emitted_prefix())
+        } else {
+            Predicate::False
+        };
+        state.rendered = state.window.render(false, rows, positions);
     }
 
     fn recovered(&self) {
@@ -6590,14 +6680,7 @@ impl Checkpointed for InductionDriverProducer {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut released = state.source_producer.obsolete_guard();
-        // A flat drive over an advanced stream inherits the prefix consumed by its
-        // predecessor. The new source subscription has issued no release for that prefix.
-        if let Some(through) = &state.source_released_through {
-            let levels = path_levels(state.source_producer.tiling());
-            released = released.union(&domain_prefix_over(through.to_vec(), &levels));
-        }
-        retain_released_completion(&mut state.source_complete, &released);
+        state.rendered.remove_guarded(self.obsolete_guard());
     }
 }
 
@@ -10467,11 +10550,9 @@ mod tests {
         }
     }
 
-    /// The induction driver releases the rows a filter removed once it reads past them, as
-    /// the transaction driver does: no decision is emitted for one, so no store release ever
-    /// reaches it. Over a live source filtered to nothing, it releases both rows.
-    #[test]
-    fn induction_driver_releases_filtered_rows_it_reads_past() {
+    fn induction_reader(
+        source: impl TileOperator + 'static,
+    ) -> (Arc<FanOut>, Box<dyn TileProducer>) {
         let acc = acct("acc");
         let store = InductionStore::new(
             vec![(acc.clone(), Arc::new(Constant::new(int(0), value_extent())))],
@@ -10482,8 +10563,6 @@ mod tests {
         );
         let set_body = store.body_input_setter();
         let fan = Arc::new(FanOut::new_cyclic(Arc::new(store)));
-        let source = FilteredLiveSource::new(&[10, 20]);
-        let released = source.released.clone();
         let driver = InductionDriver::new(
             fan.slot(),
             Arc::new(source),
@@ -10498,8 +10577,108 @@ mod tests {
         let op = fan.slot();
         let guard = op.tiling().universal_guard();
         let mut cx = SubscribeContext::new();
-        let _producer = op.clone().subscribe(guard, Box::new(|| {}), &mut cx);
+        let producer = op.clone().subscribe(guard, Box::new(|| {}), &mut cx);
+        (fan, producer)
+    }
+
+    fn capture_drive(drive: &dyn BreakingProducer) -> checkpoint::Snapshot {
+        let detached = {
+            let mut reserve = drive
+                .reserve_checkpoint(checkpoint::Reservation::Independent)
+                .unwrap();
+            reserve()
+        };
+        detached()
+    }
+
+    #[rstest::rstest]
+    fn induction_recovery_rebuilds_an_outstanding_row_and_its_gaps_without_source_input(
+        #[values(false, true)] scattered: bool,
+    ) {
+        // Position 0 is in flight, 1 is absent, 2 is pending and 3 is unknown.
+        let mut complete = Predicate::at_or_below(Value::UInt(2));
+        if scattered {
+            complete = complete.union(&Predicate::point(Value::UInt(4)));
+        }
+        let mut source = ItemSource::new(&[10, 20]);
+        source.tile = Tile::data_function(
+            Tile::from_uints(vec![0, 2]),
+            Box::new(Tile::from_values(vec![int(10), int(20)], &value_extent())),
+            complete,
+            BitSet::new(),
+        );
+        let (fan, _reader) = induction_reader(source);
+        step_induction(&fan, 0..0);
+        let drive = drive_of(&fan);
+        drive.consume_in_pipeline(
+            InputId::ONLY,
+            drive.input_tiling(InputId::ONLY).universal_guard(),
+        );
+        let before = drive.get_impl(drive.tiling().universal_guard());
+        let checkpoint = capture_drive(&*drive);
+        let guards: Vec<TileGuard> = checkpoint::decode("input guards", &checkpoint.guards);
+        let saved: InductionDriverCheckpoint = checkpoint::decode("driver", &checkpoint.state);
+        assert!(
+            saved.source_complete[0].contains(&Value::UInt(0)),
+            "the released source position stays complete"
+        );
+        assert_eq!(
+            saved.source_complete[0].contains(&Value::UInt(2)),
+            !scattered,
+            "capture clips only fragmented completion before recovery"
+        );
+        assert!(
+            saved.skipped_through.is_none() && saved.released_ahead.is_none(),
+            "a single cursor covers the pushed, emitted and released prefix"
+        );
+        let mut offline = ItemSource::new(&[]);
+        offline.tile = offline.tiling.empty_tile();
+        let (fresh, _restored_reader) = induction_reader(offline);
+        step_induction(&fresh, 0..0);
+        let target = drive_of(&fresh);
+        target.restore(&checkpoint.state, &guards);
+        target.recovered();
+        let after = target.get_impl(target.tiling().universal_guard());
+        assert_eq!(
+            before, after,
+            "recovery reproduces the outstanding row and its exact completion"
+        );
+        target.consume_in_pipeline(
+            InputId::ONLY,
+            target.input_tiling(InputId::ONLY).universal_guard(),
+        );
+        let statement = target
+            .get_impl(target.tiling().universal_guard())
+            .level_statement();
+        for i in 0..5 {
+            assert_eq!(
+                statement.contains(&Value::UInt(i)),
+                matches!(i, 0 | 1) || (scattered && i == 4),
+                "the emitted position and only proven gaps are complete at {i}"
+            );
+        }
+    }
+
+    /// The induction driver releases the rows a filter removed once it reads past them, as
+    /// the transaction driver does: no decision is emitted for one, so no store release ever
+    /// reaches it. Over a live source filtered to nothing, it releases both rows.
+    #[test]
+    fn induction_driver_releases_filtered_rows_it_reads_past() {
+        let source = FilteredLiveSource::new(&[10, 20]);
+        let released = source.released.clone();
+        let (fan, _reader) = induction_reader(source);
         step_induction(&fan, 0..2);
+        let checkpoint = capture_drive(&*drive_of(&fan));
+        let saved: InductionDriverCheckpoint = checkpoint::decode("driver", &checkpoint.state);
+        assert!(
+            saved.highest_pushed.is_none() && saved.skipped_through.is_none(),
+            "a filtered source emits no body positions"
+        );
+        assert_eq!(
+            saved.released_ahead,
+            Some(position_path(&[1])),
+            "the checkpoint keeps the filtered prefix ahead of the emission cursor"
+        );
         let both = |g: &TileGuard| (0..2).all(|p| g.covers_path(&[Value::UInt(p)]));
         assert!(
             released
