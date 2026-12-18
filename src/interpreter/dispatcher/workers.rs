@@ -217,7 +217,9 @@ impl WorkerPool {
                         self.finish(dispatcher, pipeline, &mut reach_seed);
                     }
                     Next::Done | Next::Failed => break,
-                    Next::Wait(generation) => dispatcher.wait(generation),
+                    Next::Wait(generation) => {
+                        dispatcher.wait_on(generation, &dispatcher.signal.workers)
+                    }
                 }
             }
         });

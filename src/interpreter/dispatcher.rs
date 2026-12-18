@@ -514,27 +514,38 @@ struct DispatchSignal {
     /// an acknowledgement that frees an ordered pipeline's next morsel, completes a queue or
     /// returns credit to a limited source, a finish, and a failure.
     generation: AtomicU64,
-    /// How many threads sleep in [`Dispatcher::wait`]. An advance takes the `sleep` lock only when
+    /// How many threads sleep in [`Dispatcher::wait_on`]. An advance takes the `sleep` lock only when
     /// it is not zero.
     sleepers: AtomicUsize,
     // shared-state-ok: the lock a sleeping worker waits under; it guards no data.
     sleep: Mutex<()>,
     /// Signalled, under `sleep`, whenever the generation advances while a thread sleeps.
     wake: Condvar,
+    /// Pool workers share eligibility. The coordinator and credit waiters use `wake`.
+    workers: Condvar,
 }
 
 impl DispatchSignal {
-    /// Advance the generation, and wake every sleeper when there is one.
+    /// Queue arrivals and publications wake up to one pool worker per new package.
+    /// Control changes, including claim completion, wake the entire pool.
+    /// The coordinator and credit waiters see every advance.
     ///
     /// A sleeper counts itself under `sleep` before it reads the generation, and an advance writes
     /// the generation before it reads the count, all four sequentially consistent. So either the
     /// sleeper reads the new generation and does not sleep, or the advance reads its count and
-    /// takes `sleep`, which the sleeper holds until it waits on `wake`.
-    fn advance(&self) {
+    /// takes `sleep`, which the sleeper holds until it waits on its condition variable.
+    fn advance(&self, packages: usize) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         if self.sleepers.load(Ordering::SeqCst) > 0 {
             let _sleep = self.sleep.lock().unwrap_or_else(PoisonError::into_inner);
             self.wake.notify_all();
+            if packages >= self.sleepers.load(Ordering::SeqCst) {
+                self.workers.notify_all();
+            } else {
+                for _ in 0..packages {
+                    self.workers.notify_one();
+                }
+            }
         }
     }
 }
@@ -691,7 +702,7 @@ impl Dispatcher {
             "pipeline {} takes morsels before the last pipeline it reads finishes",
             reader.0
         );
-        self.advance();
+        self.signal.advance(1);
     }
 
     /// Schedule `reader` after the pipeline `read` is quiescent. Its work is supplied
@@ -968,7 +979,7 @@ impl Dispatcher {
     }
 
     fn advance(&self) {
-        self.signal.advance();
+        self.signal.advance(usize::MAX);
     }
 
     /// Queue one producer morsel unchanged, waiting for credit on a limited source.
@@ -1031,7 +1042,7 @@ impl Dispatcher {
         self.ensure(appended || queue.is_retired(), || {
             format!("pipeline {p} is queued nothing once it is closed")
         });
-        self.advance();
+        self.signal.advance(1);
         Admission::Queued
     }
 
@@ -1253,6 +1264,10 @@ impl Dispatcher {
     /// between the claim that read `generation` and this call has advanced it already, so the
     /// wait returns at once rather than missing it.
     pub fn wait(&self, generation: Generation) {
+        self.wait_on(generation, &self.signal.wake);
+    }
+
+    fn wait_on(&self, generation: Generation, wake: &Condvar) {
         let changed =
             || self.signal.generation.load(Ordering::SeqCst) != generation.0 || self.has_failed();
         if changed() {
@@ -1265,11 +1280,7 @@ impl Dispatcher {
             .unwrap_or_else(PoisonError::into_inner);
         self.signal.sleepers.fetch_add(1, Ordering::SeqCst);
         while !changed() {
-            sleep = self
-                .signal
-                .wake
-                .wait(sleep)
-                .unwrap_or_else(PoisonError::into_inner);
+            sleep = wake.wait(sleep).unwrap_or_else(PoisonError::into_inner);
         }
         self.signal.sleepers.fetch_sub(1, Ordering::SeqCst);
     }
@@ -1363,11 +1374,11 @@ impl Dispatcher {
             ),
             || format!("pipeline {p} lands its pushes before it finishes"),
         );
-        self.land_in(p, &pending);
-        self.advance();
+        let packages = self.land_in(p, &pending);
+        self.signal.advance(packages);
     }
 
-    fn land_in(&self, pipeline: usize, pending: &[Push]) {
+    fn land_in(&self, pipeline: usize, pending: &[Push]) -> usize {
         let mut landing = Landing::push(self, PipelineId(pipeline));
         let state = &self.states[pipeline];
         for Push { port, morsels } in pending {
@@ -1380,8 +1391,13 @@ impl Dispatcher {
                 });
                 crate::interpreter::notifications::notify_shared(target, &projection, &mut landing);
             }
-            state.progress().landed(*port, self);
+            let mut progress = state.progress();
+            progress.landed(*port, self);
+            if progress.ports[*port].drained() {
+                landing.packages = usize::MAX;
+            }
         }
+        landing.packages
     }
 
     /// Land the final publications and close only feeds still open. A reader
@@ -1759,6 +1775,7 @@ pub struct Landing<'d> {
     /// Per shared consumer this landing has notified, by address, the region it passed on
     /// ([`unjoined`](Self::unjoined)).
     joined: Vec<(usize, Projection)>,
+    packages: usize,
 }
 
 /// What a [`Landing`] does with the regions that reach an [`Entry`].
@@ -1794,6 +1811,7 @@ impl<'d> Landing<'d> {
             target,
             from,
             joined: Vec::new(),
+            packages: 0,
         }
     }
 
@@ -1919,10 +1937,13 @@ impl<'d> Landing<'d> {
             )
         });
         let queue = &dispatcher.states[r];
-        dispatcher.ensure(
-            queue.queue.append(guard) || queue.queue.is_retired(),
-            || format!("pipeline {r} receives morsels before the last pipeline it reads finishes"),
-        );
+        let appended = queue.queue.append(guard);
+        if appended && !guard.is_empty() {
+            self.packages = self.packages.saturating_add(1);
+        }
+        dispatcher.ensure(appended || queue.queue.is_retired(), || {
+            format!("pipeline {r} receives morsels before the last pipeline it reads finishes")
+        });
     }
 
     /// Fail the run: the push re-entered a consumer it is passing through, so its chain is a
