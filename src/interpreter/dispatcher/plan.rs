@@ -339,7 +339,8 @@ struct Binding {
 }
 impl Targets {
     /// Use a fresh graph for a single checkpoint file. The caller supplies a stable
-    /// program identity and replayable sources. Live source admission is separate.
+    /// program identity. Stdin and HTTP persist their numbered input before publication.
+    /// Other sources must reproduce the same values at the same positions.
     ///
     /// # Errors
     /// Returns the storage error or a mismatched program identity.
@@ -631,11 +632,14 @@ fn run_bound(
     }
     // Choose the main sink before any delivery. Reuse it across pauses so
     // an already delivered terminal morsel is remembered on the next pass.
-    let live = planner
+    let inputs: Vec<_> = planner
         .leaves
         .iter()
         .flatten()
-        .any(|(_, input)| input.external.is_some());
+        .filter_map(|(_, input)| input.external.as_ref())
+        .flat_map(|external| external.handles.iter().cloned())
+        .collect();
+    let live = !inputs.is_empty();
     let output_subscriptions: Vec<_> = targets
         .iter()
         .map(|(root, sink, entry)| match entry {
@@ -659,6 +663,7 @@ fn run_bound(
                 storage.records.take().expect("a run restores once"),
                 planner.checkpoint_groups(),
                 &output_subscriptions,
+                &inputs,
                 planner.located.len(),
             );
             match prepared {

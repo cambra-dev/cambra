@@ -11,6 +11,7 @@
               unused"
 )]
 
+pub(crate) mod admission;
 pub(crate) mod committer;
 mod gate;
 pub(crate) mod records;
