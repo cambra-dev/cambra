@@ -17,7 +17,6 @@ use crate::{
         tile_operators::Tile,
         value_probe::{
             ProbeSlot, ProbeTable, ROWS_PER_READING, SourceWindow, render_source_window,
-            window_tail,
         },
     },
     live_program::{LiveProgram, MAIN_BRANCH},
@@ -484,10 +483,9 @@ impl Inspection {
 
     /// The last [`ROWS_PER_READING`] keys of each source's retained window,
     /// read on the thread that owns the graph: the handles are `Rc`, and
-    /// `retained_window`/`get` are `&self`, so sampling releases nothing.
+    /// `retained_sample`/`get` are `&self`, so sampling releases nothing.
     ///
-    /// Only the tail is fetched, so a pass costs the same however much a source
-    /// retains: a program accumulating every stdin line keeps its whole input.
+    /// Fetch only the tail, even when a slow reader pins a long history.
     ///
     /// The sources's handles are the sources the program reads: a handle is
     /// registered when an `IterateExtent` over the source is subscribed. Every
@@ -501,14 +499,13 @@ impl Inspection {
                 let source = handle
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let window = source.retained_window()?;
-                let keys =
-                    Tile::from_uints(window_tail(window.clone(), ROWS_PER_READING).collect());
+                let (count, tail) = source.retained_sample(ROWS_PER_READING)?;
+                let keys = Tile::from_uints(tail);
                 let values = source.get(keys.clone());
                 Some(render_source_window(
                     self.source_node_ids.get(name).cloned().unwrap_or_default(),
                     name,
-                    crate::interpreter::row_index(window.end - window.start),
+                    count,
                     &keys,
                     &values,
                 ))

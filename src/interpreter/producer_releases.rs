@@ -17,6 +17,8 @@ use crate::interpreter::tiling::Predicate;
 struct ReleaseRecords {
     /// What each producer has released, accumulated by union across its releases.
     per_producer: HashMap<String, Predicate>,
+    // Nested source lookups translate some releases only on a pull.
+    deferred: HashSet<String>,
     /// What a producer registering from now on is recorded as having already
     /// released.
     ///
@@ -31,6 +33,7 @@ impl Default for ReleaseRecords {
     fn default() -> Self {
         Self {
             per_producer: HashMap::new(),
+            deferred: HashSet::new(),
             on_registration: Predicate::False,
         }
     }
@@ -53,6 +56,7 @@ impl ReleaseRecords {
     /// producer stopped, forever.
     pub(crate) fn retire(&mut self, producer: &str) {
         self.per_producer.remove(producer);
+        self.deferred.remove(producer);
     }
 
     /// What `producer` has released, or `None` for one that has never released.
@@ -171,6 +175,30 @@ impl ProducerReleases {
             .unwrap_or_else(PoisonError::into_inner)
             .of(producer)
             .cloned()
+    }
+    pub(crate) fn needs_pull(&self, reader: String) {
+        let mut records = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            records.per_producer.contains_key(&reader),
+            "a deferred lookup has a registered source reader"
+        );
+        records.deferred.insert(reader);
+    }
+
+    /// Check only immediately replayable evidence at startup. Every actual
+    /// deletion still uses the agreement of all registered readers.
+    pub(crate) fn agreed_before_pull(&self) -> Predicate {
+        let records = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        if records.deferred.is_empty() {
+            return records.agreed();
+        }
+        records
+            .per_producer
+            .iter()
+            .filter(|(name, _)| !records.deferred.contains(*name))
+            .fold(Predicate::True, |result, (_, guard)| {
+                result.intersect(guard)
+            })
     }
     pub(crate) fn agreed(&self) -> Predicate {
         self.0
