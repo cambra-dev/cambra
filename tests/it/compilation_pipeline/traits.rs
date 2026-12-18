@@ -3050,3 +3050,26 @@ fn a_trait_accepting_no_record_refuses_a_record_parameter_at_the_definition(
     "};
     check_compile_error(&program, message);
 }
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "trait narrowing missed a bound: operand 0 of Addable")]
+fn adding_ports_from_options_misses_an_integer_bound() {
+    check_scalar(
+        indoc! {"
+        defaults = (port=80, host=7)
+        other = (port=80, host=9)
+        def port(o):
+            match o:
+                case Option::some(r):
+                    r.port
+                case Option::none:
+                    0
+        def same(d, s):
+            x = port(d) + port(s)
+            x if d == s else 0
+        same(Option::some(defaults), Option::some(other))
+    "},
+        Value::int(0),
+    );
+}
