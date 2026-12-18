@@ -73,7 +73,7 @@ record is whole. A reader takes each row once. A store steps only the positions 
 decided and leaves the rest of a morsel unreleased.
 
 A pipeline consumes one breaker input, and an entry lands regions of its own input's tiling. A
-breaker with several inputs, as an induction driver with a seed, has entries of an input its pipeline
+breaker with several inputs, as an induction store with a seed, has entries of an input its pipeline
 does not consume. A chain between an entry and its breaker can reshape the input, as a zip makes a
 record of its arms. A region of a tiling other than the consumed input's names every row of the
 consumed input (`rows_named_in`). The planner records each pipeline's consumed input
@@ -133,9 +133,9 @@ The binary runs every program through the dispatcher, including under `--inspect
 `CAMBRA_MORSEL_ROWS` selects a positive morsel size, defaulting to 65,536. Compilation builds the
 graph without executing sinks. A planning refusal reports an error before execution.
 
-An induction driver reads each accumulator's seed directly for its first position. Its store reads
-the same seeds on separate subscriptions. Transaction drivers sample the committed store. The store publishes each reply
-under its original source position when its transaction commits.
+Induction and transaction drivers subscribe to a decision view of their store. Position zero
+announces the initial snapshot. Each iteration or transaction attempt advances the view once,
+including carries and rejected attempts. A transaction reply retains its source position.
 
 A transaction driver subscribes to its source and to the store. A source change exposes new
 items. The store supplies the first snapshot once the cells the writer reads or writes have
@@ -401,14 +401,20 @@ when all writers of that key are done and closes the store when all writers are 
 ## Induction pipelines
 
 The driver, body breakers and induction store run as pipelines in the same graph.
-The driver subscribes to the source, the store and the seed for each accumulator it reads.
-A nested driver also subscribes to its enclosing parameters. The store subscribes to its seeds
-and the body's decisions. The planner registers the store before walking its inputs so the
-driver's recurrence slot resolves to the same store pipeline.
+The driver subscribes to its source and to `StoreView::Decisions(0)` on its store. A nested
+driver also subscribes to the enclosing parameter. The store subscribes to its seeds and the
+body's decisions. The planner registers the store before walking its inputs so the driver's
+recurrence slot resolves to the same store pipeline.
 
-The source subscription announces preexisting positions and completion, including completion
-of an empty source. A flat store opens on delivery of its seed, even while the first body
-decision waits for input.
+The source announces existing positions and completion, including completion of an empty
+source. Each row opens when all its seeds are available. The decision view preserves the
+enclosing path and numbers iterations within that row. For source keys 10 and 50 in row 3,
+the seed announces (3, 0) and the two iterations announce (3, 1) and (3, 2). The store records
+the decisions at (3, 10) and (3, 50). The driver reads the store frontier on each delivery.
+
+Reclamation leaves the iteration count unchanged. Recovery must start a new dispatcher with
+no prior announcements. Each restored row must start at decision zero with its restored
+accumulator values. The store frontier and the driver's cursor must retain their source keys.
 
 On a delivery the driver considers the smallest available position beyond its cursor.
 It can emit that position when every earlier path is decided by the source, the previous
@@ -424,8 +430,8 @@ that suffix and lets the driver enter row 1 while A stays live.
 
 The store publishes its tile's decided positions and enclosing row completions. A final-value
 reader wakes on a change within its row and reads the value once the store closes that row.
-A driver reads the frontier on each delivery. Once a complete source has supplied its last position, the driver
-can publish complete output and the body can deliver its last decision.
+Once a complete source has supplied its last position, the driver can publish complete output
+and the body can deliver its last decision.
 
 ## One finish per pipeline
 
