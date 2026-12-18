@@ -990,6 +990,12 @@ domino effect. The induction loop, `InductionDriver` and `InductionStore` throug
 `FanOut`, has no observation point to hold its steps, and checkpoints before each release inside
 the loop ([Open questions](#open-questions)).
 
+An induction driver checkpoints the rows its readers still hold and the completion statement
+at each level of its output. Recovery renders those rows again and applies the readers' restored
+releases. The statements preserve completed empty rows and gaps after the rows that proved them
+have been reclaimed. In a flat loop, a position the driver has completed beyond its emission
+cursor must be absent. A pending source item would have stopped the driver from completing it.
+
 A nested driver stores one enclosing path per group. Its live positions share one enclosing
 value. The driver pairs that value with each position when it renders the body input. Releasing
 the last position drops the value. The path survives until the enclosing row is released.
@@ -1003,6 +1009,18 @@ the items complete at every step and snapshot when it matches the driver's state
 A closed source can settle absent items outside the release. A commit can advance the
 release before the driver states the item complete. In either case the driver records
 the item predicate separately. An exhausted driver records a completion marker.
+
+The checkpoint saves the last position pushed. It saves the emission cursor when it differs
+from that position and the source release cursor when it leads the emission cursor. A reload
+or a replayed decision can advance the emission cursor without a body row. A filter can move
+the release past the cursor. The checkpoint also stores the last decision the driver observed,
+since the store may have reclaimed the row that supplied it.
+
+Recovery derives the driver's source progress from its release. The driver releases emitted
+items, filtered gaps and whole rows with no pending items. A universal release ends the drive
+even if the source stays offline. A replacement driver inherits a consumed prefix without
+releasing it again on its new subscription, so recovery includes the saved cursor's prefix
+when reconstructing completed keys. The source must restate completion outside this region.
 
 At a reload, the runtime appends the reload's entry to the observation log, and each term the reload
 pairs persists its state at its boundary guard, in the same write as the entry or before it. The
@@ -1833,3 +1851,40 @@ advanced since the store last pulled its proposals.
 The store therefore saves the source positions it has decided once per
 writer with replies. All taps of that writer recover the same positions,
 including items for which no tap fired.
+
+### Starting and resuming a CLI run
+
+Run `cambra --durable DIR program.cambra` again after a crash. The CLI
+checks a digest of the executable, checkpoint format and loaded source
+texts in load order. It runs one program without inspection or control.
+The program sends its output to explicit sinks, just as in an ordinary CLI run.
+The process needs read access to the checkpoint directory and its
+ancestors so that it can sync directory entries after creation or a
+previous interrupted attempt.
+A restart recovers admitted stdin and HTTP rows before accepting more
+input. An HTTP connection cannot survive a restart.
+
+The committer reports work from the first pending write through the
+last release callback and any writes it schedules. A finite run with no
+work and no open input still detects a stalled graph. Live sources can
+continue polling while storage works. A pause separately flushes held
+deliveries. A sink writes its terminal record during its finish claim.
+A named sink signals completion after that record commits. A crash
+between printing to stdout and committing the release can repeat output.
+
+### Nested induction recovery
+
+Each driver checkpoints with its own recurrence store even when the path
+between them crosses another store. A transaction that supplies a loop
+seed retains its own drivers and writers. The innermost enclosing induction
+store owns the remaining body chains that every path reaches through it.
+
+After replay, a driver keeps source completion only for the whole keys
+covered by its source release at each depth. It can skip a decision ahead
+of its cursor only when all readers released the entire skipped interval.
+If every path from a driver to an output goes through its store, recovery
+intersects the external readers' releases and settles rows whose complete
+history they all released. A bypass disables that shortcut. Settling the
+body can discharge another loop, so recovery repeats the walk until no
+row advances. Reclamation still requires every reader, including the
+recurrence. Changed guards are checkpointed even without another claim.
