@@ -82,6 +82,7 @@ mod union;
 
 pub(crate) use crate::interpreter::sinks::SinkConsumer;
 pub use aggregate::*;
+pub use checkpoint::{Detached, Reservation, Reserved};
 pub use combinators::*;
 pub use extract_final::*;
 pub use fan::*;
@@ -1031,6 +1032,12 @@ pub(crate) struct RecordedAnswer {
 
 /// Identity, output shape, release state and notification/probe handles for a producer.
 pub struct ProducerBase {
+    // shared-state-ok: a compiled root identifies its version for handover checks only.
+    pub(crate) version: OnceLock<Arc<VersionBoundary>>,
+    // shared-state-ok: this subscription delays physical release until its consumer commits.
+    pub(crate) release_gate: OnceLock<Arc<crate::interpreter::durability::ReleaseGate>>,
+    // shared-state-ok: only an independent breaker schedules a checkpoint after reclamation.
+    pub(crate) reclaimed: OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Instance-unique ID, allocated by [`TileProducer::alloc_id`].
     pub id: usize,
     /// The operator that built this producer. `None` for an unprobed forwarding reader
@@ -1069,6 +1076,16 @@ pub struct ProducerBase {
 }
 
 impl ProducerBase {
+    fn cut_issued(&self, held: Option<TileGuard>, result: &mut Tile) {
+        if let Some(held) = held.filter(|g| !g.is_empty()) {
+            let fields = held.released_fields(&self.tiling);
+            result.drop_guarded(held);
+            if let Some(cells) = fields {
+                result.remove_guarded(cells);
+            }
+        }
+    }
+
     /// Only a subscriber that owns releases allocates their guard and lock.
     fn release_record(&self) -> &RwLock<TileGuard> {
         self.local_release
@@ -1127,7 +1144,10 @@ impl ProducerBase {
             node_id: owner.operator_id(),
             probes: cx.probes().clone(),
             tiling: tiling.clone(),
+            version: OnceLock::new(),
             local_release: OnceLock::new(),
+            release_gate: OnceLock::new(),
+            reclaimed: OnceLock::new(),
             #[cfg(debug_assertions)]
             authorized_release: RwLock::new(tiling.empty_guard()),
 
@@ -1172,7 +1192,10 @@ impl ProducerBase {
             node_id: None,
             probes: ProbeSlot::default(),
             tiling: tiling.clone(),
+            version: OnceLock::new(),
             local_release: OnceLock::new(),
+            release_gate: OnceLock::new(),
+            reclaimed: OnceLock::new(),
             #[cfg(debug_assertions)]
             authorized_release: RwLock::new(tiling.empty_guard()),
 
@@ -1997,18 +2020,18 @@ pub trait BreakingProducer: TileProducer + Breaker + Checkpointed {
 
 /// A breaker's state as bytes that a breaker of a graph compiled again from the same text installs.
 pub trait Checkpointed: TileProducer {
-    /// The breaker's state encoded as bytes ([`checkpoint::encode`]): what a recovered breaker
-    /// needs to answer every region its readers have not released, and nothing a run rebuilds.
-    /// It can be taken where a loop's or a transaction's request is open. It holds no handle on
-    /// an operator or a data source, so it carries nothing of the graph it came from into another.
-    fn checkpoint(&self) -> Vec<u8>;
+    /// Keep a local cut reserved until every member of its group is available.
+    fn reserve_checkpoint(&self, mode: Reservation) -> Option<Reserved<'_>>;
 
-    /// Install `state`, which [`checkpoint`](Self::checkpoint) copied out of the breaker at the
+    /// Install `state`, which [`reserve_checkpoint`](Self::reserve_checkpoint) copied out of the breaker at the
     /// same position of a graph compiled from the same text, into this breaker, which has run
     /// nothing. It releases none of its inputs. A store publishes its rendering through its cyclic
     /// fan-out, as a step does, and the release that publication sends the store waits until the
     /// store is no longer borrowed.
-    fn restore(&self, state: &[u8]);
+    fn restore(&self, state: &[u8], released: &[TileGuard]);
+
+    /// Reconstructs attempt rows from the engine in the same atomic checkpoint.
+    fn restore_attempts(&self, _: &crate::interpreter::commit_operator::CommitEngine) {}
 
     /// Rebuild derived progress after all input releases have been replayed,
     /// before the recovered graph can be read.
@@ -2185,6 +2208,11 @@ pub trait TileProducer: Send + Sync {
         vec![guard.clone()]
     }
 
+    /// An input whose released keys depend on values learned by pulling.
+    fn translated_input(&self) -> Option<Arc<dyn TileProducer>> {
+        None
+    }
+
     /// Whether a bare union subscription can retire this region inside one payload.
     fn accepts_arm_release(&self, _tag: &crate::ccl::FieldKey, _payload: &TileGuard) -> bool {
         false
@@ -2201,7 +2229,12 @@ pub trait TileProducer: Send + Sync {
         &self.base().tiling
     }
 
-    /// Return the instance-unique numeric ID assigned at construction.
+    /// Numeric IDs are allocated independently by each producer type.
+    fn subscription_id(&self) -> (&'static str, usize) {
+        (std::any::type_name::<Self>(), self.producer_id())
+    }
+
+    /// Return the numeric ID assigned at construction within this producer type.
     fn producer_id(&self) -> usize {
         self.base().id
     }
@@ -2260,6 +2293,14 @@ pub trait TileProducer: Send + Sync {
     /// Returns the current obsolete guard for this producer. The producer will
     /// never return any more data in the guarded region via `get`.
     fn obsolete_guard(&self) -> TileGuard {
+        self.base()
+            .release_gate
+            .get()
+            .map_or_else(|| self.local_obsolete_guard(), |g| g.issued())
+    }
+
+    /// The physical release may lag the consumer's declaration until a checkpoint commits.
+    fn local_obsolete_guard(&self) -> TileGuard {
         self.base().recorded_release()
     }
 
@@ -2338,7 +2379,9 @@ pub trait TileProducer: Send + Sync {
                 .answers_recorded
                 .load(std::sync::atomic::Ordering::SeqCst)
         });
+        let held = self.base().release_gate.get().map(|g| g.issued());
         let mut result = read(projection_guard);
+        self.base().cut_issued(held, &mut result);
         // A forwarded release is already reflected in the input tile. Only local
         // releases can require removing fields from a newly assembled record here.
         if let Some(record) = self.base().local_release.get() {
@@ -2513,7 +2556,15 @@ pub trait TileProducer: Send + Sync {
         if !self.answers_from_state() {
             self.base().authorize_release(&guard);
         }
-        self.forward_release(guard);
+        if let Some(gate) = self.base().release_gate.get() {
+            assert!(
+                guard.check_from(self.tiling()),
+                "a subscription releases its own input coordinates"
+            );
+            gate.issue(&guard, self.tiling());
+        } else {
+            self.deliver_release(guard);
+        }
         #[cfg(debug_assertions)]
         if !self.answers_from_state() {
             // Another worker can authorize a release while this one is forwarding.
@@ -2528,6 +2579,13 @@ pub trait TileProducer: Send + Sync {
                 "{} reported {reported:?} beyond authorized {allowed:?}",
                 self.name()
             );
+        }
+    }
+
+    fn deliver_release(&self, guard: TileGuard) {
+        self.forward_release(guard);
+        if let Some(reclaimed) = self.base().reclaimed.get() {
+            reclaimed()
         }
     }
 
@@ -3959,7 +4017,7 @@ mod tests {
                 unreachable!()
             }
             fn forward_release(&self, _: TileGuard) {}
-            fn obsolete_guard(&self) -> TileGuard {
+            fn local_obsolete_guard(&self) -> TileGuard {
                 self.tiling().universal_guard()
             }
             fn release_impl(&self, _: TileGuard) {

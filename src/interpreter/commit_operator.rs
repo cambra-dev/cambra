@@ -71,7 +71,7 @@ use crate::interpreter::{
 
 use crate::interpreter::operator_conversion::{store_key, store_key_name};
 use crate::interpreter::operator_graph::{EdgeRole, InputEdgeSpec, value, value_keyed, value_late};
-use crate::interpreter::tile_operators::InputId;
+use crate::interpreter::tile_operators::{InputId, checkpoint};
 use crate::interpreter::tile_operators::{
     OperatorBase, ProducerStateInfo, column_of_rows, impl_operator_base, impl_producer_base,
     stored_value_tile, with_values_at,
@@ -546,7 +546,7 @@ impl CommitEngine {
     #[cfg(test)]
     fn records<'a>(&'a self, key: &'a Value) -> BTreeMap<Position, &'a Change> {
         self.transactions()
-            .iter(key)
+            .through(key, u64::MAX)
             .map(|(t, c)| (Position::new(Value::UInt(t)), c))
             .collect()
     }
@@ -946,7 +946,7 @@ impl CommitEngine {
     /// engine has never written is present with an empty changelog. That is what a fold
     /// needs to distinguish "written nothing yet" from "not a key of this store".
     pub fn render_full_store_tile(&self, tiling: &Tiling) -> Tile {
-        store_tile(&[(Vec::new(), self)], tiling, false)
+        store_tile(&[(Vec::new(), self)], tiling, false, None)
     }
 
     /// The decided frontier as a predicate: the watermark, or `False` for an induction
@@ -1028,6 +1028,7 @@ fn render_engines_level(
             &[(above.to_vec(), engine.as_ref().unwrap_or(&unopened))],
             tiling,
             terminal && engine.is_some(),
+            None,
         );
     };
     let Engines::Rows(rows) = engines else {
@@ -1103,7 +1104,7 @@ fn render_engines_level(
         .collect();
     Tile::data_function(
         Tile::from_values(rows.iter().map(|(row, _)| row.clone()).collect(), enclosing),
-        Box::new(store_tile(&per_row, store_tiling, terminal)),
+        Box::new(store_tile(&per_row, store_tiling, terminal, None)),
         level_complete.clone(),
         BitSet::new(),
     )
@@ -1120,7 +1121,12 @@ fn render_engines_level(
 /// The key space comes from `tiling` rather than from the commits, so a key no engine has
 /// written is present with an empty changelog. That is what a fold needs to distinguish
 /// "written nothing yet" from "not a key of this store".
-fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal: bool) -> Tile {
+fn store_tile(
+    engines: &[(Vec<Value>, &CommitEngine)],
+    tiling: &Tiling,
+    terminal: bool,
+    live: Option<&LiveBase>,
+) -> Tile {
     let Tiling::Store { codomain, .. } = tiling else {
         unreachable!("a store renders to its store tiling");
     };
@@ -1156,6 +1162,12 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
             })
             .collect::<Predicate>(),
     };
+    let skip = live.map_or(0, |base| {
+        let [(_, engine)] = engines else {
+            unreachable!("a live base belongs to a single transaction engine")
+        };
+        (base.next - engine.transactions().reclaimed_before()) as usize
+    });
     let mut base_fields = HashMap::with_capacity(logs.len());
     let state = logs
         .into_iter()
@@ -1171,7 +1183,7 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
             for (_, engine) in engines {
                 starts.push(positions.len());
                 if let History::Transaction(log) = &engine.history {
-                    for (t, v) in log.iter(&runtime) {
+                    for (t, v) in log.from(&runtime, skip) {
                         positions.push(Value::UInt(t));
                         written.push(v);
                     }
@@ -1195,7 +1207,9 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
             // column carries no keys of its own to disagree with.
             if let [(_, engine)] = engines
                 && let History::Transaction(log) = &engine.history
-                && let Some(CellValue::Map(base)) = engine.base.get(&runtime)
+                && let Some(CellValue::Map(base)) = live
+                    .and_then(|b| b.values.get(&runtime))
+                    .or_else(|| engine.base.get(&runtime))
             {
                 let current = log.current(&runtime).unwrap_or(base);
                 let published = MapSeed {
@@ -1206,7 +1220,11 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
             } else {
                 let bases: Vec<Value> = engines
                     .iter()
-                    .filter_map(|(_, engine)| engine.base.get(&runtime).map(CellValue::materialize))
+                    .filter_map(|(_, engine)| {
+                        live.and_then(|b| b.values.get(&runtime))
+                            .or_else(|| engine.base.get(&runtime))
+                            .map(CellValue::materialize)
+                    })
                     .collect();
                 assert!(
                     bases.is_empty() || bases.len() == engines.len(),
@@ -1243,7 +1261,10 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
         .collect();
     let decided: Vec<Vec<Position>> = engines
         .iter()
-        .map(|(_, engine)| engine.positions().collect())
+        .map(|(_, engine)| match &engine.history {
+            History::Transaction(log) => log.positions().skip(skip).collect(),
+            History::Induction(_) => engine.positions().collect(),
+        })
         .collect();
     Tile::Store {
         state: Box::new(Tile::record(state)),
@@ -1253,6 +1274,7 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
                 log.cells
                     .values()
                     .filter_map(|cell| cell.base.as_ref())
+                    .chain(live.and_then(|b| b.last.as_ref()))
                     .max()
                     .cloned()
                     .unwrap_or_else(commit_clock_start),
@@ -1476,32 +1498,35 @@ impl Checkpointed for InductionStoreProducer {
     /// The engines, what the body stated complete, the position a predecessor reached, and whether
     /// a step has rendered the store. The rendered store is not copied: restore renders it again
     /// from the engines.
-    fn checkpoint(&self) -> Vec<u8> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::interpreter::tile_operators::checkpoint::encode(
-            &self.name(),
-            &InductionStoreCheckpoint {
-                resumed_after: self.resumed_after.clone(),
-                complete_rows: state.complete_rows.clone(),
-                engines: state.engines.clone(),
-                opened: state.breaker.snapshot.is_some(),
+    fn reserve_checkpoint(
+        &self,
+        mode: checkpoint::Reservation,
+    ) -> Option<checkpoint::Reserved<'_>> {
+        let state = mode.lock(&self.state)?;
+        Some(Box::new(move || {
+            let mut guards = Vec::new();
+            self.visit_inputs_in_state(&state, &mut |_, p| guards.push(p.obsolete_guard()));
+            checkpoint::detach(
+                self.name(),
+                InductionStoreCheckpoint {
+                    resumed_after: self.resumed_after.clone(),
+                    complete_rows: state.complete_rows.clone(),
+                    engines: state.engines.clone(),
+                    opened: state.breaker.snapshot.is_some(),
 
-                #[cfg(debug_assertions)]
-                stepped_through: state.stepped_through.clone(),
-            },
-        )
+                    #[cfg(debug_assertions)]
+                    stepped_through: state.stepped_through.clone(),
+                },
+                guards,
+            )
+        }))
     }
 
     /// Installs the engines and, for a store a step had opened, renders it and publishes the
     /// rendering through its cyclic fan-out, as a step does, so the operators in its cycle read
     /// what the store held.
-    fn restore(&self, state: &[u8]) {
-        let saved = crate::interpreter::tile_operators::checkpoint::decode::<
-            InductionStoreCheckpoint,
-        >(&self.name(), state);
+    fn restore(&self, state: &[u8], _: &[TileGuard]) {
+        let saved = checkpoint::decode::<InductionStoreCheckpoint>(&self.name(), state);
         // Set at construction from the compiled program, so the recompiled store holds it already.
         assert_eq!(
             self.resumed_after,
@@ -1744,42 +1769,44 @@ impl BreakingProducer for CommitProducer {
 
 impl Checkpointed for CommitProducer {
     /// The engine, its replies and the last outcome and terminal flag of each writer.
-    fn checkpoint(&self) -> Vec<u8> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::interpreter::tile_operators::checkpoint::encode(
-            &self.name(),
-            &CommitCheckpoint {
-                attempts: state.attempts.clone(),
-                replies: self.taps.iter().map(|tap| tap.snapshot()).collect(),
-                writer_terminal: state.writer_terminal.clone(),
-                reply_progress: self
-                    .writer_write_keys
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(writer, keys)| {
-                        self.taps
-                            .iter()
-                            .find(|tap| keys.contains(&tap.key))
-                            .map(|tap| (writer, tap.progress.staged()))
-                    })
-                    .collect(),
-                engine: state.engine.read().unwrap().clone(),
+    fn reserve_checkpoint(
+        &self,
+        mode: checkpoint::Reservation,
+    ) -> Option<checkpoint::Reserved<'_>> {
+        let state = mode.lock(&self.state)?;
+        Some(Box::new(move || {
+            let mut guards = Vec::new();
+            self.visit_inputs_in_state(&state, &mut |_, p| guards.push(p.obsolete_guard()));
+            checkpoint::detach(
+                self.name(),
+                CommitCheckpoint {
+                    attempts: state.attempts.clone(),
+                    replies: self.taps.iter().map(|tap| tap.snapshot()).collect(),
+                    writer_terminal: state.writer_terminal.clone(),
+                    reply_progress: self
+                        .writer_write_keys
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(writer, keys)| {
+                            self.taps
+                                .iter()
+                                .find(|tap| keys.contains(&tap.key))
+                                .map(|tap| (writer, tap.progress.staged()))
+                        })
+                        .collect(),
+                    engine: state.engine.read().unwrap().clone(),
 
-                #[cfg(debug_assertions)]
-                reported_closed: state.reported_closed.clone(),
-            },
-        )
+                    #[cfg(debug_assertions)]
+                    reported_closed: state.reported_closed.clone(),
+                },
+                guards,
+            )
+        }))
     }
 
-    /// Publishes the recovered cell bases and retained changes through the cyclic fan-out.
-    fn restore(&self, state: &[u8]) {
-        let saved = crate::interpreter::tile_operators::checkpoint::decode::<CommitCheckpoint>(
-            &self.name(),
-            state,
-        );
+    /// Restores the bases and retained edits. The store publishes after release replay.
+    fn restore(&self, state: &[u8], _: &[TileGuard]) {
+        let saved = checkpoint::decode::<CommitCheckpoint>(&self.name(), state);
         let mut guard = self
             .state
             .lock()
@@ -1828,10 +1855,20 @@ impl Checkpointed for CommitProducer {
         {
             state.reported_closed = saved.reported_closed;
         }
-        state.breaker.snapshot = Some(self.render_store(state));
+        // A driver can restore after the store. Its release determines the first visible tick.
+        state.restore_pending = true;
+        state.breaker.snapshot = None;
     }
     fn recovered(&self) {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        if std::mem::take(&mut state.restore_pending) {
+            if let Some(cycle) = &state.breaker.cycle {
+                let released = cycle.restored_release();
+                let CommitState { live, engine, .. } = &mut *state;
+                live.advance(&engine.read().unwrap(), &released);
+            }
+            state.breaker.snapshot = Some(self.render_store(&mut state));
+        }
         if let (Some(cycle), Some(tile)) = (&state.breaker.cycle, &state.breaker.snapshot) {
             cycle.publish(tile);
         }
@@ -1839,6 +1876,19 @@ impl Checkpointed for CommitProducer {
     }
 }
 impl CommitProducer {
+    /// The group restores every member before it replays any input release.
+    #[cfg(test)]
+    pub(crate) fn restore_attempt_rows(
+        &self,
+        members: &[crate::interpreter::dispatcher::BreakerHandle],
+    ) {
+        let state = self.state.lock().unwrap();
+        let engine = state.engine.read().unwrap();
+        for member in members {
+            member.restore_attempts(&engine);
+        }
+    }
+
     /// Whether every cell that `writer` reads or writes has its seed. A reply tap needs no seed.
     ///
     /// At startup, decision position zero and the first attempt in
@@ -2977,6 +3027,8 @@ impl TileOperator for CommitOperator {
             writer_write_keys: self.writer_write_keys.clone(),
             completion_keys: self.completion_keys.clone(),
             state: std::sync::Mutex::new(CommitState {
+                live: LiveBase::default(),
+                restore_pending: false,
                 writer_producers,
                 consumed: vec![0; n],
                 writer_terminal: vec![false; n],
@@ -3026,6 +3078,11 @@ struct CommitCheckpoint {
     reported_closed: std::collections::HashSet<Value>,
 }
 
+#[cfg(test)]
+pub(crate) fn saved_attempts(bytes: &[u8]) -> Vec<Option<crate::interpreter::StoreAttempt>> {
+    checkpoint::decode::<CommitCheckpoint>("store", bytes).attempts
+}
+
 #[doc(hidden)]
 pub struct CommitProducer {
     /// Per writer in the same slot order the driver uses to capture its snapshot.
@@ -3056,7 +3113,63 @@ impl MapReference {
     }
 }
 
+/// The tile starts at the first tick a reader still needs. Only cells changed between
+/// the durable base and that tick need another value. No edit log is copied.
+#[derive(Default)]
+struct LiveBase {
+    next: u64,
+    last: Option<Position>,
+    values: HashMap<Value, CellValue>,
+}
+impl LiveBase {
+    fn advance(&mut self, engine: &CommitEngine, released: &Predicate) {
+        let log = engine.transactions();
+        let first = log.reclaimed_before();
+        if self.next <= first {
+            self.next = first;
+            self.last = None;
+            self.values.clear();
+        }
+        let offset = (self.next - first) as usize;
+        for row in log.commits.range(offset..) {
+            if !released.contains(&Value::UInt(self.next)) {
+                break;
+            }
+            for (key, edit) in row {
+                self.last = Some(Position::new(Value::UInt(self.next)));
+                let value = match edit {
+                    Change::Replace(value) => CellValue::transaction(value.clone()),
+                    Change::Entries(_) => {
+                        let Some(CellValue::Map(root)) =
+                            self.values.get(key).or_else(|| engine.base.get(key))
+                        else {
+                            unreachable!("an entry edit has a map base")
+                        };
+                        let mut next = root.clone();
+                        next.apply(edit);
+                        CellValue::Map(next)
+                    }
+                    _ => {
+                        let old = self
+                            .values
+                            .get(key)
+                            .or_else(|| engine.base.get(key))
+                            .map(CellValue::value);
+                        CellValue::Whole(
+                            edit.clone().apply(old).expect("a nested edit has a parent"),
+                        )
+                    }
+                };
+                self.values.insert(key.clone(), value);
+            }
+            self.next += 1;
+        }
+    }
+}
+
 struct CommitState {
+    live: LiveBase,
+    restore_pending: bool,
     writer_producers: Vec<Box<dyn TileProducer>>,
     /// Per writer, how many proposal-stream steps have already been processed.
     consumed: Vec<u64>,
@@ -3210,15 +3323,24 @@ impl TileProducer for CommitProducer {
                  got {other:?}"
             ),
         };
+        let retained = state
+            .breaker
+            .cycle
+            .as_ref()
+            .and_then(|cycle| cycle.retained_tick());
         let mut engine = state.engine.write().unwrap();
         let through = engine
             .transactions()
             .positions()
-            .take_while(|tick| pred.contains(tick.value()))
+            .take_while(|tick| {
+                retained.is_none_or(|limit| tick.value().as_uint() <= limit)
+                    && pred.contains(tick.value())
+            })
             .last();
         if let Some(through) = through {
             engine.gc_released_prefix(&through);
         }
+        state.live.advance(&engine, pred);
     }
 
     fn as_transaction_store(&self) -> Option<&CommitProducer> {
@@ -3359,11 +3481,12 @@ impl CommitProducer {
     /// A final value needs a current value and the end of every writer of the cell.
     /// The store also waits for seeds needed to reconstruct earlier ticks.
     fn render_store(&self, state: &mut CommitState) -> Tile {
-        let mut store = state
-            .engine
-            .read()
-            .unwrap()
-            .render_full_store_tile(self.tiling());
+        let mut store = {
+            let engine = state.engine.read().unwrap();
+            let live =
+                (state.live.next > engine.transactions().reclaimed_before()).then_some(&state.live);
+            store_tile(&[(Vec::new(), &engine)], self.tiling(), false, live)
+        };
         let keys = store
             .store_keys()
             .map(|name| store_key(&Label::from_runtime_key(name)))
@@ -6190,30 +6313,33 @@ impl Checkpointed for InductionDriverProducer {
     /// and absent, and the last rendering. The decoded source is a cache of input the drive has
     /// not released. A drive compiled again reads its source whole at its first step, since
     /// its source subscription starts with the whole input pending.
-    fn checkpoint(&self) -> Vec<u8> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::interpreter::tile_operators::checkpoint::encode(
-            &self.name(),
-            &InductionDriverCheckpoint {
-                decided_through: state.decided_through.clone(),
-                window: state.window.progress(),
-                emitted_through: state.emitted_through.clone(),
-                source_released_through: state.source_released_through.clone(),
-                source_fully_released: state.source_fully_released,
-                source_complete: state.source_complete.clone(),
-                source_absent: state.source_absent.clone(),
-                rendered: state.rendered.clone(),
-            },
-        )
+    fn reserve_checkpoint(
+        &self,
+        mode: checkpoint::Reservation,
+    ) -> Option<checkpoint::Reserved<'_>> {
+        let state = mode.lock(&self.state)?;
+        Some(Box::new(move || {
+            let mut guards = Vec::new();
+            self.visit_inputs_in_state(&state, &mut |_, p| guards.push(p.obsolete_guard()));
+            checkpoint::detach(
+                self.name(),
+                InductionDriverCheckpoint {
+                    decided_through: state.decided_through.clone(),
+                    window: state.window.progress(),
+                    emitted_through: state.emitted_through.clone(),
+                    source_released_through: state.source_released_through.clone(),
+                    source_fully_released: state.source_fully_released,
+                    source_complete: state.source_complete.clone(),
+                    source_absent: state.source_absent.clone(),
+                    rendered: state.rendered.clone(),
+                },
+                guards,
+            )
+        }))
     }
 
-    fn restore(&self, state: &[u8]) {
-        let saved = crate::interpreter::tile_operators::checkpoint::decode::<
-            InductionDriverCheckpoint,
-        >(&self.name(), state);
+    fn restore(&self, state: &[u8], _: &[TileGuard]) {
+        let saved = checkpoint::decode::<InductionDriverCheckpoint>(&self.name(), state);
         let mut state = self
             .state
             .lock()
@@ -6640,6 +6766,10 @@ fn finished_items(statement: &Predicate) -> Predicate {
 
 impl TransactDriver {
     pub(crate) fn share_map(&mut self, i: usize) {
+        assert!(
+            self.shared_maps.last().is_none_or(|&slot| slot < i),
+            "shared map slots follow parameter order so recovery can insert each root at its original index"
+        );
         let Tiling::DataFunction { codomain, .. } = &mut self.base.tiling else {
             unreachable!()
         };
@@ -6785,7 +6915,7 @@ struct TransactDriverCheckpoint {
     /// Validation can release the attempt row before the driver reads its outcome.
     /// Keep the source item through that interval so a retry needs no new delivery.
     pending_item: Option<Tile>,
-    rendered: Tile,
+    complete: Predicate,
     window: DriverWindowProgress,
     pending_attempt: Option<(Position, Position)>,
 }
@@ -6814,6 +6944,21 @@ struct TransactionDriverState {
     window: DriverWindow,
     /// The source item and snapshot of the attempt awaiting an outcome.
     pending_attempt: Option<(Position, Position)>,
+}
+
+impl TransactionDriverState {
+    // An earlier attempt can still have readers after validation has moved on.
+    fn history_tick(&self) -> Option<u64> {
+        self.window
+            .inner_rows()
+            .map(|r| r.attempt().tick)
+            .chain(
+                self.pending_attempt
+                    .iter()
+                    .map(|(_, tick)| tick.value().as_uint()),
+            )
+            .min()
+    }
 }
 
 /// A driver holds at most the pending attempt and one earlier row. A body can defer its
@@ -7044,6 +7189,9 @@ impl TransactDriverProducer {
             state.pending_attempt = Some((pos, frontier));
         }
         if let Some(read) = read {
+            if !state.window.shared_maps.is_empty() {
+                read.retain_history(state.history_tick());
+            }
             read.pending(
                 state
                     .pending_attempt
@@ -7143,31 +7291,42 @@ impl BreakingProducer for TransactDriverProducer {
 }
 
 impl Checkpointed for TransactDriverProducer {
-    /// The pending item and snapshot survive validation even after the writer releases the
-    /// attempt. The source supplies all other unreleased items on the next subscription.
-    fn checkpoint(&self) -> Vec<u8> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::interpreter::tile_operators::checkpoint::encode(
-            &self.name(),
-            &TransactDriverCheckpoint {
-                pending_item: state
-                    .pending_attempt
-                    .as_ref()
-                    .map(|(item, _)| state.source.items[&one_component(item.clone())].clone()),
-                rendered: state.rendered.clone(),
-                window: state.window.progress(),
-                pending_attempt: state.pending_attempt.clone(),
-            },
-        )
+    /// The pending item and its snapshot tick survive validation even after the writer
+    /// releases the attempt. The store supplies shared map roots at that tick.
+    fn reserve_checkpoint(
+        &self,
+        mode: checkpoint::Reservation,
+    ) -> Option<checkpoint::Reserved<'_>> {
+        let state = mode.lock(&self.state)?;
+        Some(Box::new(move || {
+            let mut guards = Vec::new();
+            self.visit_inputs_in_state(&state, &mut |_, p| guards.push(p.obsolete_guard()));
+            checkpoint::detach(
+                self.name(),
+                TransactDriverCheckpoint {
+                    pending_item: state
+                        .pending_attempt
+                        .as_ref()
+                        .map(|(item, _)| state.source.items[&one_component(item.clone())].clone()),
+                    complete: state.rendered.level_statement(),
+                    window: {
+                        let mut saved = state.window.progress();
+                        for group in &mut saved.groups {
+                            for row in &mut group.inner_rows {
+                                row.snapshot.retain(|v| matches!(v, SnapshotSlot::Value(_)));
+                            }
+                        }
+                        saved
+                    },
+                    pending_attempt: state.pending_attempt.clone(),
+                },
+                guards,
+            )
+        }))
     }
 
-    fn restore(&self, state: &[u8]) {
-        let saved = crate::interpreter::tile_operators::checkpoint::decode::<
-            TransactDriverCheckpoint,
-        >(&self.name(), state);
+    fn restore(&self, state: &[u8], _: &[TileGuard]) {
+        let saved = checkpoint::decode::<TransactDriverCheckpoint>(&self.name(), state);
         let mut state = self
             .state
             .lock()
@@ -7185,20 +7344,83 @@ impl Checkpointed for TransactDriverProducer {
         }
         // A live source need not repeat gaps that the driver already released.
         // Only items covered at every step and snapshot can never be attempted.
-        state.past = match &saved.rendered {
-            Tile::DataFunction {
-                domain_predicate, ..
-            } => for_items(finished_items(domain_predicate)),
-            _ => Predicate::False,
-        };
-        state.rendered = saved.rendered;
+        state.past = for_items(finished_items(&saved.complete));
         state.window.resume(saved.window);
         state.pending_attempt = saved.pending_attempt;
-        if let Some((_, tick)) = &state.pending_attempt
-            && let Some(read) = state.store_producer.snapshot_read()
-        {
-            read.retain(tick.value().as_uint());
+        if let Some(read) = state.store_producer.snapshot_read() {
+            if let Some((_, tick)) = &state.pending_attempt {
+                read.retain(tick.value().as_uint());
+            }
+            if !state.window.shared_maps.is_empty() {
+                read.enable_history();
+                read.retain_history(state.history_tick());
+            }
         }
+        let Tile::DataFunction {
+            domain_predicate, ..
+        } = &mut state.rendered
+        else {
+            unreachable!()
+        };
+        *domain_predicate = saved.complete;
+    }
+
+    fn restore_attempts(&self, engine: &CommitEngine) {
+        let mut state = self.state.lock().unwrap();
+        let window = &mut state.window;
+        if window.shared_maps.is_empty() {
+            return;
+        }
+        let log = engine.transactions();
+        for group in &mut window.groups {
+            for row in &mut group.inner_rows {
+                let tick = row.attempt().tick;
+                assert!(
+                    log.reclaimed_before().saturating_sub(1) <= tick
+                        && tick <= log.watermark().value().as_uint(),
+                    "retained map history covers the original attempt tick"
+                );
+                for &slot in &window.shared_maps {
+                    let key = &self.read_keys[slot];
+                    let CellValue::Map(base) = &engine.base[key] else {
+                        unreachable!("a shared root reads a map")
+                    };
+                    let mut map = base.clone();
+                    for (_, change) in log.through(key, tick) {
+                        map.apply(change);
+                    }
+                    row.snapshot.insert(slot, SnapshotSlot::Root(map));
+                }
+            }
+        }
+    }
+    fn recovered(&self) {
+        let mut state = self.state.lock().unwrap();
+        let TransactionDriverState {
+            window,
+            store_producer,
+            rendered,
+            past,
+            ..
+        } = &mut *state;
+        if !window.shared_maps.is_empty() {
+            let read = store_producer
+                .snapshot_read()
+                .expect("a map driver has a snapshot slot");
+            read.enable_history();
+            if window.inner_row_count() == 0 {
+                return;
+            }
+        }
+        let complete = rendered.level_statement();
+        *rendered = window.render(complete.is_true(), &[], past);
+        if let Tile::DataFunction {
+            domain_predicate, ..
+        } = rendered
+        {
+            *domain_predicate = complete;
+        }
+        rendered.remove_guarded(self.obsolete_guard().clone());
     }
 }
 
@@ -7271,6 +7493,11 @@ impl TileProducer for TransactDriverProducer {
         // A release reclaims an attempt row. The store's published outcome determines
         // whether its source item can also be released.
         state.window.reclaim(&obsolete_guard);
+        if !state.window.shared_maps.is_empty()
+            && let Some(read) = state.store_producer.snapshot_read()
+        {
+            read.retain_history(state.history_tick());
+        }
         self.debug_assert_window_invariants(state);
     }
 }
@@ -8091,25 +8318,28 @@ impl BreakingProducer for TransactWriterProducer {
 
 impl Checkpointed for TransactWriterProducer {
     /// The proposals the store still holds, the last decision and the exact attempt domain.
-    fn checkpoint(&self) -> Vec<u8> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::interpreter::tile_operators::checkpoint::encode(
-            &self.name(),
-            &TransactWriterCheckpoint {
-                last_decided_step: state.last_decided_step,
-                complete: state.complete.clone(),
-                emitted: state.emitted.clone(),
-            },
-        )
+    fn reserve_checkpoint(
+        &self,
+        mode: checkpoint::Reservation,
+    ) -> Option<checkpoint::Reserved<'_>> {
+        let state = mode.lock(&self.state)?;
+        Some(Box::new(move || {
+            let mut guards = Vec::new();
+            self.visit_inputs_in_state(&state, &mut |_, p| guards.push(p.obsolete_guard()));
+            checkpoint::detach(
+                self.name(),
+                TransactWriterCheckpoint {
+                    last_decided_step: state.last_decided_step,
+                    complete: state.complete.clone(),
+                    emitted: state.emitted.clone(),
+                },
+                guards,
+            )
+        }))
     }
 
-    fn restore(&self, state: &[u8]) {
-        let saved = crate::interpreter::tile_operators::checkpoint::decode::<
-            TransactWriterCheckpoint,
-        >(&self.name(), state);
+    fn restore(&self, state: &[u8], _: &[TileGuard]) {
+        let saved = checkpoint::decode::<TransactWriterCheckpoint>(&self.name(), state);
         let mut state = self
             .state
             .lock()
@@ -9251,6 +9481,142 @@ mod tests {
         );
     }
 
+    /// Writer zero holds the opening map while writer one changes a sibling entry.
+    /// Each batch publishes a new frontier. The last release has no later publication
+    /// to help it reclaim the history.
+    #[rstest]
+    fn a_silent_transaction_validates_after_full_reclamation(#[values(false, true)] gated: bool) {
+        use crate::interpreter::durability::ReleaseGate;
+        let map = acct("map");
+        let extent = Extent::Function {
+            domain: Box::new(Extent::Base(BaseType::Int)),
+            codomain: Box::new(Extent::Base(BaseType::Int)),
+        };
+        let store = Arc::new(CommitOperator::new(
+            HashMap::from([(map.clone(), int_map(&[(1, 10), (2, 20)]))]),
+            HashMap::from([("map".into(), Tiling::cells(extent.clone()))]),
+            vec![vec![map.clone()], vec![]],
+            vec![vec![], vec![map.clone()]],
+        ));
+        let writers = [
+            Arc::new(ItemSource::new(&[])),
+            Arc::new(ItemSource::new(&[])),
+        ];
+        for (writer, source) in writers.iter().enumerate() {
+            store.writer_input_setter(writer)(source.clone());
+        }
+        let fan = Arc::new(FanOut::new_cyclic(store));
+        let driver = Arc::new(TransactDriver::new(
+            fan.view(StoreView::Decisions(0)).current_recurrence_slot(),
+            0,
+            Arc::new(ItemSource::new(&[1])),
+            vec![map.clone()],
+            &[],
+            vec![extent],
+            value_extent(),
+            None,
+        ));
+        let mut cx = SubscribeContext::new();
+        let mut reader =
+            driver
+                .clone()
+                .subscribe(driver.tiling().universal_guard(), Box::new(|| {}), &mut cx);
+        let _other = fan
+            .view(StoreView::Decisions(1))
+            .current_recurrence_slot()
+            .subscribe(fan.tiling().universal_guard(), Box::new(|| {}), &mut cx);
+        let drive = reader.shared_breaker().unwrap().clone();
+        if gated {
+            drive.visit_input_producers(&mut |name, input| {
+                if name == "store" {
+                    let gate = Arc::new(ReleaseGate::new(input.obsolete_guard()));
+                    gate.subscribe();
+                    assert!(input.base().release_gate.set(gate).is_ok());
+                }
+            });
+        }
+        let first = advance_drive(&mut reader);
+        assert_eq!(
+            newest_body_position(&first),
+            Some(attempt_key(0, &pos(0), &pos(0)))
+        );
+        let cell = fan.store().unwrap();
+        let history = || {
+            let borrow = cell.read();
+            let state = borrow.as_transaction_store().unwrap().state.lock().unwrap();
+            let guard = state.engine.read().unwrap();
+            let engine = &*guard;
+            let tick = engine.watermark().value().as_uint();
+            let log = engine.transactions();
+            assert_eq!(log.lookup(engine, &map, &int(2), tick), Some(int(4096)));
+            let retained = log.commits.len();
+            if retained > 0 {
+                assert_eq!(log.lookup(engine, &map, &int(2), 0), Some(int(20)));
+            }
+            retained
+        };
+        for batch in 0..16 {
+            let borrow = cell.write();
+            let producer = borrow.as_transaction_store().unwrap();
+            let mut state = producer.state.lock().unwrap();
+            for value in 1..=256 {
+                let edit = Change::bindings(vec![(int(2), Some(int(batch * 256 + value)))]);
+                let p = Effect {
+                    snapshot: state.engine.read().unwrap().watermark(),
+                    writes: HashMap::from([(map.clone(), edit)]),
+                };
+                assert!(matches!(
+                    state.engine.write().unwrap().attempt_static(&[], p, None),
+                    CommitOutcome::Committed { .. }
+                ));
+            }
+            let tile = producer.render_store(&mut state);
+            state.breaker.publish(tile);
+        }
+        assert_eq!(history(), 0, "a silent body releases the entire log");
+        reader.release(TileGuard::Function(FunctionGuard::Domain(attempt_prefix(
+            0,
+        ))));
+        assert_eq!(history(), 0, "validation uses the independent entry ticks");
+        {
+            let borrow = cell.write();
+            let producer = borrow.as_transaction_store().unwrap();
+            let mut state = producer.state.lock().unwrap();
+            let reads = HashMap::from([(map.clone(), vec![(int(1), Some(int(10)))])]);
+            let p = Effect {
+                snapshot: pos(0),
+                writes: HashMap::new(),
+            };
+            assert_eq!(
+                state.engine.write().unwrap().attempt_static(
+                    std::slice::from_ref(&map),
+                    p,
+                    Some(reads)
+                ),
+                CommitOutcome::Committed { ts: pos(4097) }
+            );
+            let mut tile = producer.render_store(&mut state);
+            set_test_outcome(&mut tile, 0, 0, true);
+            state.breaker.publish(tile);
+        }
+        assert!(advance_drive(&mut reader).is_terminal());
+        if gated {
+            assert_eq!(history(), 0, "the checkpoint retains its own attempt");
+            drive.visit_input_producers(&mut |name, input| {
+                if name == "store" {
+                    let gate = input.base().release_gate.get().unwrap();
+                    gate.cover(&gate.issued());
+                    input.deliver_release(gate.advance().unwrap());
+                }
+            });
+        }
+        assert_eq!(
+            history(),
+            0,
+            "the final release catches up without another publication"
+        );
+    }
+
     #[test]
     fn entry_versions_detect_equal_writes_aba_and_replacements_covering_absence() {
         let map = acct("map");
@@ -9681,7 +10047,8 @@ mod tests {
             (of(&logs["acc"]), of(decided), of(frontier))
         };
 
-        let (changelog, decided, frontier) = statement(&super::store_tile(&rows, &tiling, false));
+        let (changelog, decided, frontier) =
+            statement(&super::store_tile(&rows, &tiling, false, None));
         for pred in [&changelog, &decided] {
             assert!(pred.contains_path(&[Value::UInt(0), Value::UInt(2)]));
             assert!(pred.contains_path(&[Value::UInt(1), Value::UInt(0)]));
@@ -9692,7 +10059,8 @@ mod tests {
         }
         assert_eq!(frontier, Predicate::False);
 
-        let (changelog, decided, frontier) = statement(&super::store_tile(&rows, &tiling, true));
+        let (changelog, decided, frontier) =
+            statement(&super::store_tile(&rows, &tiling, true, None));
         assert_eq!(
             (changelog, decided, frontier),
             (Predicate::True, Predicate::True, Predicate::True),
@@ -11927,14 +12295,47 @@ mod tests {
         };
         let mut reader = subscribe();
         let attempt = advance_drive(&mut reader);
-        let (row, fields) = driver_row(&attempt, &attempt_key(0, &pos(0), &pos(0)));
-        assert_eq!(
-            in_order(&materialized_row(
-                fields[&tuple_field(0)].select_rows(&[row])
-            )),
-            in_order(&seed.in_key_order())
+        let captured = |tile: &Tile| {
+            let key = attempt_key(0, &pos(0), &pos(0));
+            let (row, fields) = driver_row(tile, &key);
+            (
+                materialized_row(fields[&tuple_field(0)].select_rows(&[row])),
+                Value::UInt(
+                    newest_attempt(tile)
+                        .expect("the driver retains its attempt")
+                        .0
+                        .tick,
+                ),
+            )
+        };
+        assert_eq!(captured(&attempt), (seed.in_key_order(), Value::UInt(0)));
+        let mut detached = None;
+        reader.visit_chain_inputs(&mut |_, p| {
+            let b = p.as_breaking().unwrap();
+            let reserve = b
+                .reserve_checkpoint(checkpoint::Reservation::Independent)
+                .unwrap();
+            detached = Some(reserve());
+        });
+        let (bytes, guards) = detached.unwrap()();
+        let restored = subscribe();
+        restored.visit_chain_inputs(&mut |_, p| {
+            let b = p.as_breaking().unwrap();
+            b.restore(
+                &bytes,
+                &checkpoint::decode::<Vec<TileGuard>>("guards", &guards),
+            );
+            b.recovered();
+        });
+        let recovered = crate::interpreter::dispatcher::read_for_test(
+            &*restored,
+            restored.tiling().universal_guard(),
         );
-
+        assert_eq!(
+            captured(&recovered),
+            captured(&attempt),
+            "recovery preserves the body value and original snapshot together"
+        );
         assert!(matches!(
             engine.attempt_static(
                 &[key],

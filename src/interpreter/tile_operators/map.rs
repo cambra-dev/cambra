@@ -862,7 +862,7 @@ impl TileProducer for MapResultProducer {
         out
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn local_obsolete_guard(&self) -> TileGuard {
         if self.level == CurryLevel::OUTERMOST {
             return self.base.recorded_release();
         }
@@ -914,8 +914,8 @@ impl TileProducer for MapResultProducer {
         // pull mapping over an emptied function; never releasing it strands whatever
         // produces it, and a function operand is not always a small `Constant` (a
         // UDF's materialized table lives here too).
-        let retired =
-            done || (self.level != CurryLevel::OUTERMOST && self.obsolete_guard().is_universal());
+        let retired = done
+            || (self.level != CurryLevel::OUTERMOST && self.local_obsolete_guard().is_universal());
         if retired {
             if !done && self.base.local_release.get().is_some() {
                 self.input.release(input.universal_guard());
@@ -1275,7 +1275,7 @@ impl MapResultToConstProducer {
         );
         // Each row is rebuilt from the input and the constant on every pull, so what a
         // consumer has released beneath a row still open comes back unless it is left out.
-        output.remove_guarded(self.obsolete_guard().clone());
+        output.remove_guarded(self.local_obsolete_guard().clone());
         output
     }
 }
@@ -1599,7 +1599,7 @@ impl MapResultWithSourceProducer {
         let Some(held) = &mut *held else {
             return everywhere;
         };
-        let released = &self.obsolete_guard();
+        let released = &self.local_obsolete_guard();
         let freed = everywhere.union(&held.releasable(released, remainder));
         held.reclaim(released);
         freed
@@ -1610,7 +1610,7 @@ impl MapResultWithSourceProducer {
     /// The accumulated release in the input's coordinates.
     fn released_input_region(&self) -> TileGuard {
         crate::interpreter::tiling::through_shared_levels(
-            self.obsolete_guard(),
+            self.local_obsolete_guard(),
             self.input.tiling().levels(),
             self.input.tiling(),
         )
@@ -1702,7 +1702,7 @@ impl TileProducer for MapResultWithSourceProducer {
         // Another claim can release a source row while the input is being pulled. Read the
         // accumulated release with the source pinned, then look up only the surviving rows.
         let source = self.source.read().unwrap_or_else(PoisonError::into_inner);
-        let obsolete = self.obsolete_guard();
+        let obsolete = self.local_obsolete_guard();
         if !obsolete.is_empty() {
             let input = self.input.tiling();
             input_tile.remove_guarded(crate::interpreter::tiling::through_shared_levels(
@@ -1733,7 +1733,7 @@ impl TileProducer for MapResultWithSourceProducer {
                     true
                 }
             };
-            held.as_mut().unwrap().reclaim(&self.obsolete_guard());
+            held.as_mut().unwrap().reclaim(&self.local_obsolete_guard());
         }
         let values_at = CurryLevel::values_of(self.input.tiling());
         let keys = input_tile.values_at_mut(values_at).take();
@@ -1751,7 +1751,7 @@ impl TileProducer for MapResultWithSourceProducer {
         // What the accumulated release frees grows with the keys the input settles, so a pull that
         // settles more applies the release again, as the next release would. A producer released
         // before it read anything frees its rows here.
-        if settled_grew && !self.obsolete_guard().is_empty() {
+        if settled_grew && !self.local_obsolete_guard().is_empty() {
             self.release_source_rows(&self.released_input_region());
         }
         input_tile
