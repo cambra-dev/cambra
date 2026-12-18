@@ -159,14 +159,15 @@ pub fn run(expr: Expr, instances: &Rc<InstanceTable>, mode: CheckMode) -> Result
             &mut PlanningCtx::of(FragmentChecker::new(Rc::clone(instances), mode)),
         )
     })?;
-    // Projection pruning runs on the planned program, after the final `simplify`
+    // Projection pruning runs on the planned program, after planning cleanup
     // ([`PlanningPhase::Cleanup`]). Every phase matches a source in the shape it has when the
     // source is read whole, and pruning retypes the source from the record to the leaves its
     // chain reads, and pairs each strength with only what its mapped body reads. It follows the
     // point-free chain heads planning leaves, so it needs the identities and nested compositions
-    // the last `simplify` removes.
+    // cleanup removes.
     projection_pruning::run(&mut expr);
     strength_rewrites::run(&mut expr);
+    expr = simplify(expr);
     realize_same_values(&mut expr, instances);
     Ok(expr)
 }

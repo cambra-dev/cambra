@@ -706,11 +706,12 @@ term like any other.
 
 Planning runs one list of phases, `PlanningPhase`: conditional realization, group-by recognition,
 correlated filters, `simplify`, correlated pairing, constant folding, the iteration walk, predicate
-compilation (`compile_refinement_predicates`), per-group filters, and a last `simplify`.
-The program runs every phase, then projection pruning and the strength rewrite pass. A lifted
-term runs the phases the tree ran before it, since those phases do not rewrite inside a predicate
-while the term sits in one; the tree runs every later phase on it. Whether the lifting phase also
-runs at the lift depends on the order its walk rewrites in (`PlanningPhase::reaches_its_lifts`):
+compilation (`compile_refinement_predicates`), per-group filters, and cleanup with `simplify`.
+The program runs every phase, then projection pruning, strength rewriting, and simplification.
+When planning lifts a term out of a predicate, it runs the earlier phases on it as a freestanding
+term. The tree runs every later phase on it. Simplification also visits terms still held in
+predicates. Whether the lifting phase runs at the lift depends on the order of its walk
+(`PlanningPhase::reaches_its_lifts`):
 
 - A top-down phase rewrites a node and then descends into what it built, so its own walk reaches
   the term. Realization's gates, a group-by key, a correlated pair's filter, and a dependent
@@ -721,8 +722,8 @@ runs at the lift depends on the order its walk rewrites in (`PlanningPhase::reac
   hash join's keys and residual predicates, and the per-group filter phase lifts a filter's value
   predicate.
 
-So each phase runs once on a lifted term, and `plan_lifted(term, lifted_during, witnesses)` reads
-the phases off `lifted_during`. The walk does not treat a lifted term's root as an iteration site:
+`plan_lifted(term, lifted_during, witnesses)` uses `lifted_during` to decide which phases to
+run at the lift. The walk does not treat a lifted term's root as an iteration site:
 a consumer applies the term per element. A hash join plans its keys and residual predicates once
 the join is built: the join typechecks each piece as it builds it, against neighbours that state
 their predicates bare, and a planned term states its own compiled. It plans them against a copy of
@@ -801,9 +802,9 @@ The new head 𝑓₀′ takes the leaf (one path) or the tuple of leaves (severa
 path becomes the projection of its position, or `id` for one path. A head that is then the
 identity on what the source yields is dropped: the projection itself, and the zip of `.0 … .𝑛−1`
 in order. The reader fetches only the leaves ([`source(𝑆, paths)`](ir.md#source-injection)).
-The pass follows the final `simplify` so every projection it sees is the planned one. No
-`simplify` rule introduces a projected source, so every rewrite before the pass matches a
-source read whole.
+Projection pruning follows planning cleanup, which flattens compositions and exposes the
+planned projections. Every rewrite before pruning matches a source read whole, because
+simplification does not introduce a projected source.
 
 ### A strength pairs only what its body reads
 
@@ -891,6 +892,12 @@ pushdown pairs values from `(𝐶 ▷ map_domain ≫ 𝐶) ▷ const`. This eval
 on the shared source while keeping its keys. When the walk revisits the rebuilt pair, its
 inner side already holds values. A raw key read or a lookup of a different collection rules
 out moving these lookups together.
+
+After strength rewriting, the simplifier reduces `𝐶 ▷ map_domain ≫ 𝐶` to `𝐶` when
+the same pure, non-dependent typed collection binding supplies the complete key set and lookup.
+It also rewrites `(𝐶 ▷ const, p) ▷ strength_over` to `p ≫ 𝐶 ▷ const ▷ strength_over` when the
+outer computation `p` preserves its keys. The constant source can accept the new input type
+because it ignores the input value.
 
 Inner factoring can move a lookup at the start of the entire mapped body. It requires a pure,
 non-dependent source and lookup collection. When the body starts with `.1 ≫ 𝐿`, the type of the

@@ -27,8 +27,7 @@ pub(super) fn run(expr: &mut Expr) {
     }
 }
 
-/// Join flat operands in evaluation order. The final simplification makes existing
-/// chains flat, and construction here keeps new chains flat.
+/// Join operands in evaluation order, keeping the flat chains that planning cleanup produced.
 fn compose(operands: impl IntoIterator<Item = Expr>, ty: Type) -> Expr {
     let mut steps = Vec::new();
     for operand in operands {
