@@ -866,6 +866,10 @@ pushdown pairs values directly with `𝐶 ▷ const`. The two sources have the s
 pushdown rule then works on the values. A raw key read or a lookup of a different collection
 keeps the key-based source.
 
+The simplifier also reduces `(𝐶 ▷ map_domain) ≫ 𝐶 ▷ map` to `𝐶` wherever the same typed
+collection binding supplies the complete key set and the lookup. The collection must be pure and
+non-dependent.
+
 Operations after the chosen prefix stay in the mapped body. A plain field read, a conditional
 read, or a narrowing in the body keeps the original plan.
 Each collection keeps its key binder and function kind. The strength builtin's input and

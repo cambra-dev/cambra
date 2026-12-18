@@ -741,7 +741,7 @@ fn factor(strength: &Expr, map: &Expr, side: Side) -> Option<(Expr, Expr)> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::run;
+    use super::super::push_down as run;
     use super::*;
     use crate::ccl::lambda_elim::strength_over;
     use crate::ccl::planning::test_helpers::{data_fun_ty, fun_ty, int_ty, tuple_ty};
