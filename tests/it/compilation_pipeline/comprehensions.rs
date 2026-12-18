@@ -14,6 +14,45 @@ use rstest_log::rstest;
 use super::helpers::*;
 
 #[test]
+fn projecting_away_the_outer_value_exposes_a_constant_inner_list() {
+    let code = "ys = [1, 2, 3]\nsum([sum([(x, y).1 for y in ys]) for x in [4, 5]])";
+    check_scalar(code, Value::int(12));
+    let kinds = operator_kinds_over_source1(code);
+    assert!(!kinds.contains(&"Product"), "{kinds:?}");
+}
+
+#[test]
+fn an_independent_filter_preserves_the_existing_inner_domain() {
+    let code = indoc! {"
+        ys = [v for v in [1, 2, 3] if v > 1]
+        sum([sum([(x, y).1 for y in ys if y < 3]) for x in [1, 2]])
+    "};
+    check_scalar(code, Value::int(4));
+    let kinds = operator_kinds_over_source1(code);
+    assert!(!kinds.contains(&"Product"), "{kinds:?}");
+}
+
+/// The domain keeps 2 and 3. The conditional maps 2 to 10 on both rows.
+#[test]
+fn an_inner_gate_survives_a_different_filter_on_the_same_key() {
+    check_scalar(
+        indoc! {"
+            ys = [1, 2, 3]
+            sum([sum([(x, y).1 if y > 2 else 10 for y in ys if y > 1]) for x in [1, 2]])
+        "},
+        Value::int(26),
+    );
+}
+
+#[test]
+fn projecting_away_the_outer_value_preserves_the_inner_filter() {
+    check_scalar(
+        "sum([sum([(x, y).1 for y in [1, 2, 3] if x > 4]) for x in [4, 5]])",
+        Value::int(6),
+    );
+}
+
+#[test]
 fn nested_conditional_does_not_capture_a_sibling_arms_division() {
     check_scalar(
         "sum([10 // x if x > 1 else (10 // x if x != 0 else 0) for x in [2, 1, 0]])",
