@@ -5254,14 +5254,6 @@ struct DriverRow {
     /// what lets the body iterate it; materializing it into a cell would only have to be undone
     /// by [`render`](DriverWindow::render).
     item: Tile,
-    /// The enclosing parameter this row's body reads beside its slots, for a **nested**
-    /// writer; `None` for a top-level one, whose body takes the slots alone. A tile for
-    /// the same reason `item` is.
-    enclosing: Option<Tile>,
-    /// The **outer row** this position sits under, for a nested writer: one component per
-    /// level above it, outermost first. Levels rather than components of the position,
-    /// which is what keeps a position a plain value of its own domain.
-    outer_row: Option<Path>,
     key: DriverKey,
 }
 
@@ -5275,8 +5267,8 @@ impl DriverRow {
 
     /// The path this row stands at in the drive's output: the rows above it, then its
     /// position.
-    fn path(&self) -> Vec<Value> {
-        let mut path: Vec<Value> = self.outer_row.as_ref().map_or(Vec::new(), |p| p.to_vec());
+    fn path(&self, outer_row: Option<&Path>) -> Vec<Value> {
+        let mut path: Vec<Value> = outer_row.map_or(Vec::new(), |p| p.to_vec());
         path.push(match &self.key {
             DriverKey::Induction(pos) => pos.value().clone(),
             DriverKey::Attempt(key) => key.value(),
@@ -5292,6 +5284,9 @@ struct DriverGroup {
     /// The outer row's path, one component per level above the positions; `None` for a
     /// window whose positions have no rows above them.
     outer_row: Option<Path>,
+    /// The enclosing value shared by this group's live positions. An empty group retains
+    /// only its path. Transaction attempts and flat induction rows have no enclosing value.
+    enclosing: Option<Box<Tile>>,
     /// The rows of positions under it, ascending. Empty once a release has named them all
     /// while the outer row is still live.
     inner_rows: Vec<DriverRow>,
@@ -5371,14 +5366,16 @@ impl DriverWindow {
         self.highest_pushed = progress.highest_pushed;
         self.groups = progress.groups;
     }
-    /// The values the window holds: each live row's snapshot, item and enclosing
-    /// parameter.
+    /// Each live group holds its enclosing value once.
     fn held_values(&self) -> usize {
-        self.inner_rows()
-            .map(|r| {
-                r.snapshot.len()
-                    + r.item.cell_count()
-                    + r.enclosing.as_ref().map_or(0, Tile::cell_count)
+        self.groups
+            .iter()
+            .map(|g| {
+                g.enclosing.as_deref().map_or(0, Tile::cell_count)
+                    + g.inner_rows
+                        .iter()
+                        .map(|r| r.snapshot.len() + r.item.cell_count())
+                        .sum::<usize>()
             })
             .sum()
     }
@@ -5392,7 +5389,13 @@ impl DriverWindow {
 
     /// The live inner rows, in ascending order.
     fn inner_rows(&self) -> impl DoubleEndedIterator<Item = &DriverRow> {
-        self.groups.iter().flat_map(|g| g.inner_rows.iter())
+        self.grouped_rows().map(|(_, row)| row)
+    }
+
+    fn grouped_rows(&self) -> impl DoubleEndedIterator<Item = (&DriverGroup, &DriverRow)> {
+        self.groups
+            .iter()
+            .flat_map(|group| group.inner_rows.iter().map(move |row| (group, row)))
     }
 
     /// How many inner rows are live.
@@ -5452,12 +5455,6 @@ impl DriverWindow {
                 self.attempts = decision_position(Some(attempt.step));
             }
         }
-        if self.groups.last().is_none_or(|g| g.outer_row != outer_row) {
-            self.groups.push(DriverGroup {
-                outer_row: outer_row.clone(),
-                inner_rows: Vec::new(),
-            });
-        }
         debug_assert_eq!(
             enclosing.is_some(),
             self.nested.is_some(),
@@ -5469,12 +5466,26 @@ impl DriverWindow {
             self.nested.is_some(),
             "a nested writer's inner rows each name the outer row they belong to"
         );
+        if self.groups.last().is_none_or(|g| g.outer_row != outer_row) {
+            self.groups.push(DriverGroup {
+                outer_row,
+                enclosing: None,
+                inner_rows: Vec::new(),
+            });
+        }
         let group = self.groups.last_mut().expect("a group was just ensured");
+        if group.inner_rows.is_empty() {
+            group.enclosing = enclosing.map(Box::new);
+        } else {
+            debug_assert_eq!(
+                group.enclosing.as_deref(),
+                enclosing.as_ref(),
+                "all positions of an induction row share one enclosing value"
+            );
+        }
         group.inner_rows.push(DriverRow {
             snapshot,
             item,
-            enclosing,
-            outer_row,
             key,
         });
     }
@@ -5505,7 +5516,12 @@ impl DriverWindow {
                         .is_none_or(|outer_row| !g.covers_path(outer_row))
                 });
                 for group in &mut self.groups {
-                    group.inner_rows.retain(|r| !g.covers_path(&r.path()));
+                    group
+                        .inner_rows
+                        .retain(|r| !g.covers_path(&r.path(group.outer_row.as_ref())));
+                    if group.inner_rows.is_empty() {
+                        group.enclosing = None;
+                    }
                 }
             }
         }
@@ -5579,8 +5595,8 @@ impl DriverWindow {
         // one position at a time, so its statements are qualified by that position's path as
         // the column stacks them ([`Predicate::beneath`]).
         let items = column_of_rows(
-            self.inner_rows().map(|r| {
-                let path = std::cell::LazyCell::new(|| r.path());
+            self.grouped_rows().map(|(g, r)| {
+                let path = std::cell::LazyCell::new(|| r.path(g.outer_row.as_ref()));
                 let mut item = r.item.clone();
                 item.map_level_predicates(&mut |depth, pred| pred.beneath(&path, depth));
                 item
@@ -5591,8 +5607,8 @@ impl DriverWindow {
         // keys ([`stored_value_tile`]) can be stating anything about.
         let held_rows = std::cell::LazyCell::new(|| {
             Predicate::union_all(
-                self.inner_rows()
-                    .map(|r| Predicate::exactly(&r.path()))
+                self.grouped_rows()
+                    .map(|(g, r)| Predicate::exactly(&r.path(g.outer_row.as_ref())))
                     .collect(),
             )
         });
@@ -5623,29 +5639,6 @@ impl DriverWindow {
             column
         });
         let slots = Tile::record(fields);
-        let codomain = match &self.nested {
-            None => slots,
-            Some(n) => Tile::record(HashMap::from([
-                (
-                    tuple_field(0),
-                    column_of_rows(
-                        self.inner_rows().map(|r| {
-                            let mut enclosing = r
-                                .enclosing
-                                .clone()
-                                .expect("a nested row carries its enclosing parameter");
-                            let path = r.path();
-                            enclosing.map_level_predicates(&mut |depth, pred| {
-                                pred.beneath(&path, depth)
-                            });
-                            enclosing
-                        }),
-                        &n.param,
-                    ),
-                ),
-                (tuple_field(1), slots),
-            ])),
-        };
         let domain = if let Some(items) = &self.item_positions {
             AttemptKey::columns(self.inner_rows().map(DriverRow::attempt), items)
         } else {
@@ -5659,6 +5652,32 @@ impl DriverWindow {
                 })
                 .collect();
             Tile::from_values(positions, &self.domain)
+        };
+        let codomain = match &self.nested {
+            None => slots,
+            Some(n) => {
+                let values = column_of_rows(
+                    self.grouped_rows().map(|(group, row)| {
+                        let mut value = group
+                            .enclosing
+                            .as_deref()
+                            .expect("a live nested group holds its enclosing value")
+                            .clone();
+                        let path = row.path(group.outer_row.as_ref());
+                        value.map_level_predicates(&mut |depth, pred| pred.beneath(&path, depth));
+                        value
+                    }),
+                    &n.param,
+                );
+                let pair = Tile::record(HashMap::from([
+                    (tuple_field(0), values),
+                    (tuple_field(1), domain.clone()),
+                ]));
+                Tile::record(HashMap::from([
+                    (tuple_field(0), pair),
+                    (tuple_field(1), slots),
+                ]))
+            }
         };
         // A row is final once it is emitted: it was built from one `(item, frontier)` pair,
         // and a retry at a moved frontier is a fresh position. `push` asserts that by
@@ -5842,7 +5861,7 @@ pub struct NestedDrive<T> {
 ///
 /// - Each enclosing row starts with its store's seed and carries within that row.
 /// - The nested body takes `((ᴘ, Pos), slots)`. The driver pairs the enclosing
-///   parameter with the selected position when it emits that position.
+///   parameter with the position column when it renders the window.
 ///
 /// Over `for x in [1,2,3]: for y in [1,2]: total += x*y` each enclosing position's seed
 /// equals the previous position's final, since the enclosing writer writes back exactly that.
@@ -5942,13 +5961,7 @@ impl InductionDriver {
         let nested = NestedDrive {
             body: NestedBody {
                 rows: [standing.as_slice(), std::slice::from_ref(&rows)].concat(),
-                param: Tiling::Record(HashMap::from([
-                    (
-                        tuple_field(0),
-                        source_item_tiling(enclosing_op.tiling(), standing.len() + 1),
-                    ),
-                    (tuple_field(1), Tiling::cells(inner.clone())),
-                ])),
+                param: source_item_tiling(enclosing_op.tiling(), standing.len() + 1),
             },
             enclosing: enclosing_op,
         };
@@ -6734,15 +6747,7 @@ impl InductionDriverProducer {
                     decode_source_paths(&tile, levels_above)
                         .into_iter()
                         .find(|(path, _)| &path[..] == rows)
-                        .map(|(_, param)| {
-                            Some(Tile::record(HashMap::from([
-                                (tuple_field(0), param),
-                                (
-                                    tuple_field(1),
-                                    Tile::from_values(vec![at.clone()], &state.window.domain),
-                                ),
-                            ])))
-                        })
+                        .map(|(_, param)| Some(param))
                 }
             };
             if !waits
@@ -7768,7 +7773,7 @@ fn body_input_tiling(
     let slots = Tiling::Record(fields);
     let per_position = Tiling::data_function(
         domain.clone(),
-        wrap_enclosing_tiling(nested.map(|n| &n.param), slots),
+        wrap_enclosing_tiling(nested.map(|n| &n.param), domain, slots),
     );
     match nested {
         None => per_position,
@@ -7792,7 +7797,7 @@ pub struct NestedBody {
     /// before it **stands above** — levels the induction store sits under and leaves standing,
     /// which a nest deeper than two has. Depth lives in this list's length and nowhere in the code that walks it.
     pub rows: Vec<Extent>,
-    /// The enclosing parameter `(ᴘ, Pos)` the body takes beside its slots.
+    /// The enclosing value `ᴘ` paired with each inner position when the window renders.
     pub param: Tiling,
 }
 
@@ -7801,11 +7806,17 @@ pub struct NestedBody {
 /// parameter elimination gave it keeps the enclosing pair, so nothing is rewritten and
 /// each level's body is exactly what the level above produced. This is that wrap, and
 /// `None` is the top-level case.
-fn wrap_enclosing_tiling(enclosing: Option<&Tiling>, slots: Tiling) -> Tiling {
+fn wrap_enclosing_tiling(enclosing: Option<&Tiling>, domain: &Extent, slots: Tiling) -> Tiling {
     match enclosing {
         None => slots,
         Some(param) => Tiling::Record(HashMap::from([
-            (tuple_field(0), param.clone()),
+            (
+                tuple_field(0),
+                Tiling::Record(HashMap::from([
+                    (tuple_field(0), param.clone()),
+                    (tuple_field(1), Tiling::cells(domain.clone())),
+                ])),
+            ),
             (tuple_field(1), slots),
         ])),
     }
@@ -15104,6 +15115,74 @@ mod tests {
         let positions = unissued_positions(delivered.iter(), None);
         let folded = rows_without_pending_positions(0, &positions);
         assert!(row_folded(&folded, &[0]) && !row_folded(&folded, &[1]));
+    }
+
+    #[test]
+    fn a_nested_window_keeps_one_enclosing_value_until_its_last_position_leaves() {
+        let uint = Extent::Base(BaseType::UInt);
+        let mut window = DriverWindow::new(
+            uint.clone(),
+            Some(NestedBody {
+                rows: vec![uint],
+                param: Tiling::cells(value_extent()),
+            }),
+            vec![],
+            Tiling::cells(value_extent()),
+            None,
+        );
+        let push = |window: &mut DriverWindow, row, at, value| {
+            window.push(
+                vec![],
+                Tile::from_ints(vec![1]),
+                Some(Tile::from_ints(vec![value])),
+                Some(position_path(&[row])),
+                DriverKey::Induction(pos(at)),
+            );
+        };
+        push(&mut window, 0, 2, 10);
+        push(&mut window, 0, 5, 10);
+        push(&mut window, 1, 2, 20);
+        assert_eq!(
+            window.held_values(),
+            5,
+            "three items share two enclosing values"
+        );
+        let bytes = checkpoint::encode("groups", &window.groups);
+        window.groups = checkpoint::decode("groups", &bytes);
+        let render = |window: &DriverWindow| {
+            let tile = window.render(false, &[Predicate::False], &Predicate::False);
+            let Tile::Record { fields, .. } = tile.values_at(CurryLevel::new(2)) else {
+                panic!("a nested body pairs the enclosing parameter with its slots")
+            };
+            fields[&tuple_field(0)].clone()
+        };
+        let pair = |values, positions| {
+            Tile::record(HashMap::from([
+                (tuple_field(0), Tile::from_ints(values)),
+                (tuple_field(1), Tile::from_uints(positions)),
+            ]))
+        };
+        assert_eq!(render(&window), pair(vec![10, 10, 20], vec![2, 5, 2]));
+        for at in [2, 5] {
+            let key = Predicate::exactly(&position_path(&[0, at]));
+            window.reclaim(
+                &CurryLevel::new(1).wrap_guard(TileGuard::Function(FunctionGuard::Domain(key))),
+            );
+            if at == 2 {
+                assert_eq!(render(&window), pair(vec![10, 20], vec![5, 2]));
+            }
+        }
+        assert_eq!(
+            window.groups.len(),
+            2,
+            "an empty group still owes its outer key"
+        );
+        assert_eq!(
+            window.held_values(),
+            2,
+            "only the second group holds values"
+        );
+        assert_eq!(render(&window), pair(vec![20], vec![2]));
     }
 
     /// A nested drive stays in a row until the source calls it complete: a position the row

@@ -996,6 +996,11 @@ releases. The statements preserve completed empty rows and gaps after the rows t
 have been reclaimed. In a flat loop, a position the driver has completed beyond its last body
 row must be absent. A pending source item would have stopped the driver from completing it.
 
+A nested driver stores one enclosing path per group. Its live positions share one enclosing
+value. The driver pairs that value with each position when it renders the body input. Releasing
+the last position drops the value. The path survives until the enclosing row is released.
+Flat loops and transaction attempts have no enclosing path or value.
+
 The last body row normally names both the emission cursor and the released source prefix.
 A reload or a replayed decision can advance the cursor without a body row. A filter can move
 the release past the cursor. The checkpoint records each difference and the last store decision
