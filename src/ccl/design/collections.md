@@ -504,6 +504,11 @@ lower bounds of the collection. The key term is transported through the recorded
 of A-normalization temporaries, so a result can leave the operand's scope or become the
 element type of a larger collection.
 
+When a transaction feeds a checked lookup, its key domain may still be unknown at the join.
+The domain can later project a witness through the transaction’s local read. The join counts
+that read among the names the answer depends on, so a feed carrying answers from different
+snapshots keeps the option type without promising membership in one snapshot’s keys.
+
 When a consumer demands that the answer excludes `none`, the refinement deficit rule can
 use an already available proof, such as a matching constructor arm. Otherwise it checks
 whether the key is in `D` under the lexical facts at the demand site, including an enclosing

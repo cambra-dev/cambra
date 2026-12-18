@@ -4205,6 +4205,26 @@ mod tests {
         compile_program(&mut ctx, &LoadedProgram::test(code)).expect("compiles")
     }
 
+    #[test]
+    fn a_checked_lookup_can_leave_its_transaction_through_a_feed() {
+        let program = LoadedProgram::test(indoc::indoc! {"
+            out = test_sink()
+            m: Cell(Map(Int, Int)) := box(map([(0, 10), (1, 11)]))
+            for x in [1, 2]:
+                with begin():
+                    if x == 1:
+                        m[0] := 10
+                    else:
+                        m[1] := 11
+                    out << m[0]
+        "});
+        let mut ctx = GlobalContext::default();
+        ctx.register_test_sink("out");
+        ctx.sources_and_sinks()
+            .compile_to(&program, Phase::Infer)
+            .expect("the feed's type is independent of the transaction's snapshot");
+    }
+
     /// Lowering's own recording overhead, measured rather than gated.
     ///
     /// The lowering session installs in every build, recording at leaf grain

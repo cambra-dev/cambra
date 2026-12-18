@@ -3937,10 +3937,27 @@ fn compact_go_inner(
                 // reported; a term at the key does not answer it, since a parameter is not
                 // the key. Data domains and polarity are counted from the bound whose values
                 // are joined ([`CompactState::join_entries`]).
-                if subst_acc.joins_refinement(r) {
+                let scope = subst_acc.shadow(&Name::elem());
+                let mut joined = scope.joined_over_in(&r.predicate);
+                // A checked lookup can still be waiting for its domain. A witness projection
+                // through a local read then names that read only after the join has run.
+                if let Some(member) = crate::ccl::nominal::membership_judgment(r)
+                    && let crate::ccl::TypedExprNode::Member {
+                        collection: Some(collection),
+                        source: Some(_),
+                        ..
+                    } = &member.node
+                    && let Some(read) = crate::ccl::nominal::indexable_values_argument(collection)
+                    && let crate::ccl::TypedExprNode::Var(name) = &read.node
+                    && (name.is_anf_temp() || name.is_mut_read())
+                    && scope.unkeyed_joined_binders().any(|n| n == name)
+                    && !joined.contains(name)
+                {
+                    joined.push(name.clone());
+                }
+                if !joined.is_empty() {
                     st.impure += 1;
                 }
-                let joined = subst_acc.joined_over_in(&r.predicate);
                 let entries = || {
                     joined
                         .iter()
@@ -3950,21 +3967,21 @@ fn compact_go_inner(
                     && entries().any(|(_, depth)| st.data_domain_depth > depth);
                 let negative = entries().any(|(entered_pol, _)| pol != entered_pol);
                 let at_key = in_data_domain
-                    && subst_acc.joins_refinement(r)
-                    && !subst_acc.joins_unkeyed_refinement(r);
-                if !at_key && subst_acc.joins_refinement(r) {
+                    && !joined.is_empty()
+                    && !scope
+                        .unkeyed_joined_binders()
+                        .any(|name| joined.contains(name));
+                if !at_key && !joined.is_empty() {
                     let violation = match &mut st.candidate_widened {
                         Some(widened) => {
                             *widened = true;
                             None
                         }
                         None if in_data_domain => {
-                            Some((subst_acc.joined_in(&r.predicate), JoinedPosition::Keys))
+                            joined.retain(|name| scope.unkeyed_joined_binders().any(|n| n == name));
+                            Some((joined, JoinedPosition::Keys))
                         }
-                        None if negative => Some((
-                            subst_acc.joined_over_in(&r.predicate),
-                            JoinedPosition::Parameter,
-                        )),
+                        None if negative => Some((joined, JoinedPosition::Parameter)),
                         None => None,
                     };
                     if let Some((binders, position)) = violation {

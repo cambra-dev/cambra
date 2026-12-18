@@ -609,7 +609,8 @@ pub enum TypedExprNode {
         /// The key-to-value function whose keys `domain` describes, `𝑐 ▷ Indexable::values`
         /// for a lookup of `𝑐`, so a diagnostic prints the judgment as `key in keys(𝑐)`.
         ///
-        /// Only diagnostics read it. It is no child of the node: a pass neither rewrites nor
+        /// Before the domain settles, a join checks which local reads the collection names.
+        /// Afterward only diagnostics read it. A pass neither rewrites nor
         /// scope-checks it, so after a substitution it still names the collection the lookup
         /// read where it was typed. A rebuild shares it, as a type shares
         /// [`WitnessProjection::term`](crate::ccl::WitnessProjection), so no pass mints or
