@@ -68,7 +68,11 @@ const DEFAULT_MORSEL_ROWS: usize = 1 << 16;
 /// # Panics
 ///
 /// Where [`MORSEL_ROWS_VAR`] is set to anything but a positive count.
-fn run_dispatched(ctx: &mut GlobalContext, loaded: &LoadedProgram) -> Result<(), ()> {
+fn run_dispatched(
+    ctx: &mut GlobalContext,
+    loaded: &LoadedProgram,
+    durable: Option<&Path>,
+) -> Result<(), ()> {
     let rows = morsel_rows();
     let program = match compile_program(ctx, loaded) {
         Ok(program) => program,
@@ -77,14 +81,80 @@ fn run_dispatched(ctx: &mut GlobalContext, loaded: &LoadedProgram) -> Result<(),
             return Err(());
         }
     };
-    let mut idle = || thread::sleep(Duration::from_millis(1));
-    let result = dispatcher::run_program_sinks(&program, rows, &mut idle);
+    let result = if let Some(directory) = durable {
+        let identity = durable_identity(loaded)
+            .map_err(|why| eprintln!("error: reading executable: {why}"))?;
+        if let Some(points) = abort_after_points() {
+            #[cfg(debug_assertions)]
+            crate::interpreter::durability::abort_point::arm(points);
+            #[cfg(not(debug_assertions))]
+            {
+                eprintln!("error: {ABORT_AFTER_POINTS_VAR}={points} requires debug assertions");
+                return Err(());
+            }
+        }
+        dispatcher::run_durable_cli(&program, rows, directory, identity)
+    } else {
+        dispatcher::run_program_sinks(&program, rows, &mut || {
+            thread::sleep(Duration::from_millis(1))
+        })
+    };
     if let Err(refused) = result {
         eprintln!("error: {refused}");
         return Err(());
     }
     Ok(())
 }
+
+/// A checkpoint directory belongs to one executable and one loaded program. Moving a
+/// binary or a program file without changing its bytes preserves its identity.
+fn durable_identity(loaded: &LoadedProgram) -> std::io::Result<u64> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(std::env::current_exe()?)?;
+    let mut digest = Sha256::new();
+    digest.update([crate::interpreter::tile_operators::checkpoint::FORMAT]);
+    let sources = loaded.sources();
+    digest.update((sources.files().count() as u64).to_be_bytes());
+    for file in sources.files() {
+        let text = sources.text(file);
+        digest.update((text.len() as u64).to_be_bytes());
+        digest.update(text.as_bytes());
+    }
+    let mut bytes = vec![0; 128 * 1024];
+    loop {
+        let n = file.read(&mut bytes)?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&bytes[..n]);
+    }
+    Ok(u64::from_be_bytes(
+        digest.finalize()[..8].try_into().unwrap(),
+    ))
+}
+
+/// The abort point at which a durable run aborts its process, as a crash does:
+/// [`ABORT_AFTER_POINTS_VAR`], for exercising recovery
+/// (`crate::interpreter::durability::abort_point` says what an abort point is). Only a build with
+/// debug assertions carries the abort hook.
+///
+/// # Panics
+///
+/// Where [`ABORT_AFTER_POINTS_VAR`] is set to anything but a positive count.
+fn abort_after_points() -> Option<usize> {
+    std::env::var(ABORT_AFTER_POINTS_VAR).ok().map(|points| {
+        points
+            .parse::<usize>()
+            .ok()
+            .filter(|points| *points > 0)
+            .unwrap_or_else(|| panic!("{ABORT_AFTER_POINTS_VAR} is a positive count: {points}"))
+    })
+}
+
+/// The environment variable that makes a durable run abort after that many abort points
+/// ([`abort_after_points`]).
+const ABORT_AFTER_POINTS_VAR: &str = "CAMBRA_ABORT_AFTER_POINTS";
 
 /// The rows a producer targets per morsel: [`MORSEL_ROWS_VAR`], or
 /// [`DEFAULT_MORSEL_ROWS`] where it is unset.
@@ -597,7 +667,12 @@ pub fn main() {
     let mut inspect_only_port: Option<u16> = None;
     let mut dump_snapshot = false;
 
-    for arg in &args[1..] {
+    let mut durable: Option<String> = None;
+
+    let usage = "Usage: cambra [[--inspect[=PORT]] [--control[=PORT]] | --durable[=]DIR \
+| --inspect-only[=PORT] | --dump-snapshot] <input_file>\n       cambra check <input_file>\n       cambra --lsp";
+    let mut rest = args[1..].iter();
+    while let Some(arg) = rest.next() {
         if arg == "--inspect" {
             inspect_port = Some(DEFAULT_INSPECT_PORT);
         } else if let Some(port_str) = arg.strip_prefix("--inspect=") {
@@ -612,13 +687,27 @@ pub fn main() {
             inspect_only_port = Some(port_str.parse().expect("Invalid port for --inspect-only"));
         } else if arg == "--dump-snapshot" {
             dump_snapshot = true;
+        } else if let Some(path) = arg.strip_prefix("--durable=") {
+            if path.is_empty() {
+                eprintln!("{usage}");
+                std::process::exit(1);
+            }
+            durable = Some(path.to_owned());
+        } else if arg == "--durable" {
+            let Some(path) = rest
+                .next()
+                .filter(|p| !p.is_empty() && !p.starts_with("--"))
+            else {
+                eprintln!("error: --durable names the checkpoint directory");
+                eprintln!("{usage}");
+                std::process::exit(1);
+            };
+            durable = Some(path.clone());
         } else {
             input_file = Some(arg.clone());
         }
     }
 
-    let usage = "Usage: cambra [[--inspect[=PORT]] [--control[=PORT]] \
-| --inspect-only[=PORT] | --dump-snapshot] <input_file>\n       cambra check <input_file>\n       cambra --lsp";
     let mode = match (inspect_port, control_port, inspect_only_port, dump_snapshot) {
         (None, None, Some(port), false) => Mode::InspectOnly { port },
         (None, None, None, true) => Mode::DumpSnapshot,
@@ -635,6 +724,21 @@ pub fn main() {
             std::process::exit(1);
         }
     };
+    let unserved = matches!(
+        mode,
+        Mode::Run {
+            inspect_port: None,
+            control_port: None
+        }
+    );
+    if durable.is_some() && !unserved {
+        eprintln!(
+            "error: --durable runs a program without --inspect, --control, --inspect-only \
+             or --dump-snapshot"
+        );
+        eprintln!("{usage}");
+        std::process::exit(1);
+    }
 
     let input_file = input_file.unwrap_or_else(|| {
         eprintln!("{usage}");
@@ -668,7 +772,7 @@ pub fn main() {
             let result = if served {
                 run_program(&mut ctx, &loaded, inspect_port, control_port, morsel_rows())
             } else {
-                run_dispatched(&mut ctx, &loaded)
+                run_dispatched(&mut ctx, &loaded, durable.as_deref().map(Path::new))
             };
             if result.is_err() {
                 std::process::exit(1);
