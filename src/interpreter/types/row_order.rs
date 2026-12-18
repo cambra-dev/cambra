@@ -91,6 +91,7 @@ impl<'a> Row<'a> {
             }
             Self::Column(..) => return None,
             Self::Boxed(v) => match v {
+                Value::Store(_) => return None,
                 Value::Unit => Cell::Unit,
                 Value::Bool(v) => Cell::Bool(*v),
                 Value::Int(v) => Cell::BigInt(v),
