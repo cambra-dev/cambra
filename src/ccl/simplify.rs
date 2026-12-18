@@ -273,7 +273,6 @@ fn apply_simplification_rules(expr: &mut Expr, contains_iteration: bool) -> bool
         expr,
         try_map_domain_of_iteration,
     );
-    changed |= simplify_map_domain_lookup(expr);
     // Rules that may discard or restructure sub-expressions.  Equationally
     // valid only on pure CCC morphisms, so they must not touch a sub-tree
     // containing an `iterate` source (dropping it strands the iteration — a
@@ -1204,51 +1203,6 @@ fn try_map_domain_of_iteration(expr: &mut Expr) -> bool {
         _ => *argument,
     };
     true
-}
-
-/// Mapping a pure, non-dependent collection over its own keys reconstructs it.
-/// Both occurrences must reference the same typed binding.
-pub(crate) fn simplify_map_domain_lookup(expr: &mut Expr) -> bool {
-    ruled_keeping_iteration("simplify.map_domain_lookup", expr, |expr| {
-        try_pairwise_in_compose(
-            expr,
-            |left, right| {
-                let TypedExprNode::Apply {
-                    argument: collection,
-                    function: map_domain,
-                } = &left.node
-                else {
-                    return false;
-                };
-                let TypedExprNode::Apply {
-                    argument: lookup,
-                    function: map,
-                } = &right.node
-                else {
-                    return false;
-                };
-                let (TypedExprNode::Var(name), TypedExprNode::Var(read)) =
-                    (&collection.node, &lookup.node)
-                else {
-                    return false;
-                };
-                is_builtin(map_domain, Builtin::MapDomain)
-                    && is_builtin(map, Builtin::Map)
-                    && name == read
-                    && lookup.ty == collection.ty
-                    && matches!(collection.ty.peel_refinements(),
-                        Type::Fun { fun_kind: FunKind::Data(..), capabilities, .. }
-                        if *capabilities == crate::ccl::capabilities::Capabilities::none())
-                    && !crate::ccl::subst::is_dependent(&collection.ty)
-                    && collection
-                        .ty
-                        .domain()
-                        .is_some_and(|keys| left.ty == Type::data_fun(keys.clone(), keys))
-                    && right.ty == Type::fun(left.ty.clone(), collection.ty.clone())
-            },
-            |left, _, _| vec![into_argument(left)],
-        )
-    })
 }
 
 /// Const reduce: `f ≫ g ▷ const  ⟹  g ▷ const` (with updated type)
@@ -2906,33 +2860,6 @@ mod tests {
         chain.extend(steps);
         let values = chain.last().unwrap().ty.codomain().unwrap();
         Expr::compose(chain).with_ty(Type::data_fun(positions(), values))
-    }
-
-    #[rstest::rstest]
-    #[case::same_binding("xs", positions(), positions(), true)]
-    #[case::different_binding("other", positions(), positions(), false)]
-    #[case::different_typed_view("xs", positions(), int_ty(), false)]
-    #[case::narrowed_keys("xs", Type::UIntRange(2), positions(), false)]
-    fn map_domain_lookup_requires_the_same_collection(
-        #[case] lookup: &str,
-        #[case] key_domain: Type,
-        #[case] lookup_values: Type,
-        #[case] collapses: bool,
-    ) {
-        let collection = Type::data_fun(positions(), positions());
-        let xs = var("xs").with_ty(collection);
-        let keys = map_domain_of(xs.duplicate(), key_domain.clone());
-        let lookup = var(lookup).with_ty(Type::data_fun(positions(), lookup_values.clone()));
-        let mapped = Type::data_fun(key_domain, lookup_values);
-        let map = apply_primitive(
-            lookup,
-            Builtin::Map,
-            fun_ty(keys.ty.clone(), mapped.clone()),
-        );
-        let term = Expr::compose(vec![keys, map]).with_ty(mapped);
-        let expected = if collapses { xs } else { term.duplicate() };
-
-        assert_eq!(simplify(term), expected);
     }
 
     /// A bare iteration is its own key collection: its values already are its keys.

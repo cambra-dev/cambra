@@ -4,7 +4,6 @@ use crate::ccl::ccl_utils::{apply_primitive, is_builtin};
 use crate::ccl::generalize::{body as quantified_body, free_params, regeneralized};
 use crate::ccl::lambda_elim::typed_tuple;
 use crate::ccl::provenance;
-use crate::ccl::simplify::simplify_map_domain_lookup;
 use crate::ccl::subst::is_dependent;
 use crate::ccl::{
     BinOpKind, Builtin, Duplicate, Expr, ProjKey, RecordEntry, Type, TypedExprNode as Node,
@@ -432,10 +431,11 @@ fn pair_collection_values(strength: &Expr, map: &Expr) -> Option<(Expr, Expr)> {
     let Node::Var(name) = &collection.node else {
         return None;
     };
+    let key_ty = collection.ty.domain()?;
     if !is_builtin(function, Builtin::MapDomain)
         || !collection.ty.is_collection()
         || !is_pure_non_dependent(collection)
-        || collection.ty.domain()? != keys.ty.domain()?
+        || keys.ty != Type::data_fun(key_ty.clone(), key_ty)
     {
         return None;
     }
@@ -463,18 +463,11 @@ fn pair_collection_values(strength: &Expr, map: &Expr) -> Option<(Expr, Expr)> {
             && lookup.ty == collection.ty)
             .then_some((None, tail))
     })?;
-    let map_lookup = apply_primitive(
+    let source = apply_primitive(
         collection.as_ref().duplicate(),
-        Builtin::Map,
-        Type::fun(keys.ty.clone(), collection.ty.clone()),
+        Builtin::Const,
+        yielding(&source.ty, collection.ty.clone())?,
     );
-    let collection_ty = collection.ty.clone();
-    let mut values = compose(
-        [keys.as_ref().duplicate(), map_lookup],
-        collection_ty.clone(),
-    );
-    simplify_map_domain_lookup(&mut values).then_some(())?;
-    let source = apply_primitive(values, Builtin::Const, yielding(&source.ty, collection_ty)?);
     let source_ty = source_type(source_ty, &value)?;
     let part = part.map(|(part, ty)| (part.duplicate(), ty.clone()));
     let (source, operand) = strength_argument(source, source_ty, part);

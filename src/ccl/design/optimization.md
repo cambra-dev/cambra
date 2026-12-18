@@ -860,12 +860,11 @@ The chosen component's type must carry no free type parameters or witnesses into
 `Sole` stays after strength because an empty accumulator emits no row, which can change the
 presence of an enclosing key when the fold moves. Identical typed prefixes share a result.
 
-A shared `𝐶 ▷ map_domain ▷ const` source pairs inner keys. If every inner-key read
-in the mapped body immediately looks up the same typed collection binding `𝐶`, pushdown
-maps the lookup over the keys before pairing. For a pure, non-dependent collection `𝐶`,
-simplification reduces `(𝐶 ▷ map_domain) ≫ 𝐶 ▷ map` to `𝐶`. The inner pushdown rule then
-works on the values.
-A raw key read or a lookup of a different collection keeps the key-based source.
+A shared `𝐶 ▷ map_domain ▷ const` source pairs inner keys. If every inner-key read in the mapped
+body immediately looks up the same pure, non-dependent collection binding `𝐶` at the same type,
+pushdown pairs values directly with `𝐶 ▷ const`. The two sources have the same keys. The inner
+pushdown rule then works on the values. A raw key read or a lookup of a different collection
+keeps the key-based source.
 
 Operations after the chosen prefix stay in the mapped body. A plain field read, a conditional
 read, or a narrowing in the body keeps the original plan.
