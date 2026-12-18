@@ -2608,18 +2608,10 @@ fn elim_lambda_impl(
                     result_ty.clone(),
                 ));
             }
-            match arms.len() {
-                0 => unreachable!("a value-selecting Case has at least one branch"),
-                1 => Ok(arms.pop().expect("len == 1")),
-                // A **disjoint join**, not a copairing: these arms restrict the
-                // *same* fed domain — by first-match, or by tag — so the result
-                // lands back on it rather than on a coproduct of per-arm domains.
-                // It is typed as the eliminated lambda, kind and binder alike, for the
-                // same reason every other rebuild here is: the join is that lambda's
-                // point-free form, not a new decision about what the value is. A value
-                // whose type reads `param` keeps the binder over it.
-                _ => Ok(Expr::disjoint_join(arms).with_ty(result_ty.clone())),
-            }
+            // The gates partition one input domain. Even a single arm keeps its join:
+            // a bare filter before a curried lookup denotes a domain refinement, while
+            // this gate decides whether the arm runs.
+            Ok(Expr::disjoint_join(arms).with_ty(result_ty))
         }
 
         // A **`VariantCtor` inside a lambda body** (``λ param → `cᵢ(eᵢ(param))``):
@@ -4197,6 +4189,27 @@ mod tests {
             crate::ccl::symbolic::symbolic_typed(&result)
         );
         symbolic(&result)
+    }
+
+    #[test]
+    fn a_single_conditional_arm_keeps_its_gate_inside_the_join() {
+        let boolean = Type::Base(BaseType::Bool);
+        let case = Expr::new(TypedExprNode::Case {
+            scrutinee: None,
+            branches: vec![Branch {
+                pattern: None,
+                guard: var("x").with_ty(boolean.clone()),
+                body: var("x").with_ty(boolean.clone()),
+            }],
+            refuted: Default::default(),
+        })
+        .with_ty(boolean.clone());
+        let result = run(Expr::lambda("x", Occurrence::mint(), boolean, case)).unwrap();
+        assert!(
+            matches!(&result.node, TypedExprNode::DisjointJoin(arms) if arms.len() == 1),
+            "a runtime gate stays inside its conditional: {}",
+            symbolic(&result)
+        );
     }
 
     /// The **payload-only** arm shape:
