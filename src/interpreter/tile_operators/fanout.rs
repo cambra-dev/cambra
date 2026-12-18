@@ -2190,6 +2190,12 @@ impl TileOperator for Memo {
     }
 }
 
+struct MemoCache {
+    tile: Tile,
+    dirty: Option<std::collections::HashSet<Value>>,
+    removed: Vec<(Value, Value)>,
+}
+
 pub(crate) struct MemoProducer {
     // shared-state-ok: a copy excludes the interval between mutation and forwarding
     // the input release. Mutators share this lock through forwarding and drop the state lock first.
@@ -2198,7 +2204,7 @@ pub(crate) struct MemoProducer {
     input: Box<dyn TileProducer>,
     // shared-state-ok: this producer's own state, which `get`, `consume_impl` and `release` change
     // through `&self` on any worker thread; no other operator holds it.
-    cached_tile: RwLock<Tile>,
+    cached_tile: RwLock<MemoCache>,
     // shared-state-ok: held shared by each consume while it reads the input and exclusively by a
     // release of the input, so a release waits for the consumes in flight; no other operator
     // holds it.
@@ -2213,7 +2219,11 @@ impl MemoProducer {
             releasing: RwLock::new(()),
             base,
             input,
-            cached_tile: RwLock::new(cached_tile),
+            cached_tile: RwLock::new(MemoCache {
+                tile: cached_tile,
+                dirty: None,
+                removed: Vec::new(),
+            }),
             reading_input: RwLock::new(()),
         }
     }
@@ -2232,7 +2242,7 @@ impl MemoProducer {
                 .cached_tile
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
-            projection.gather(std::borrow::Cow::Borrowed(&*cache), self.tiling())
+            projection.gather(std::borrow::Cow::Borrowed(&cache.tile), self.tiling())
         };
         projection.finish(&mut answer, self.tiling());
         answer
@@ -2330,7 +2340,12 @@ impl MemoProducer {
             }
         }
         let mut cache = locked.unwrap_or_else(write_cache);
-        let delta = cache.append(
+        if let Some(keys) = &mut cache.dirty
+            && let Tile::DataFunction { domain, .. } = &input
+        {
+            keys.extend((0..domain.len()).map(|i| domain.index_at(i)));
+        }
+        let delta = cache.tile.append(
             input,
             &projection,
             self.tiling(),
@@ -2338,15 +2353,15 @@ impl MemoProducer {
         );
 
         if let Projection::Keys { level, keys } = &projection {
-            let complete = if matches!(cache.deepest_values(), Tile::Scalar(_)) {
-                let stated = cache.completion_at(*level);
+            let complete = if matches!(cache.tile.deepest_values(), Tile::Scalar(_)) {
+                let stated = cache.tile.completion_at(*level);
                 debug_assert!(
-                    stated.subsumes(&cache.complete_paths_at(*level)),
+                    stated.subsumes(&cache.tile.complete_paths_at(*level)),
                     "a scalar memo states every held path before input release"
                 );
                 stated
             } else {
-                cache.complete_paths_at(*level)
+                cache.tile.complete_paths_at(*level)
             }
             .intersect(keys);
             released =
@@ -2432,10 +2447,11 @@ impl Breaker for MemoProducer {
         // are records.
         if let Tile::DataFunction {
             domain_predicate, ..
-        } = &mut *self
+        } = &mut self
             .cached_tile
             .write()
             .unwrap_or_else(PoisonError::into_inner)
+            .tile
         {
             *domain_predicate = Predicate::True;
         }
@@ -2443,6 +2459,10 @@ impl Breaker for MemoProducer {
     }
 
     fn finish_parallel_input(&self) {
+        let _forwarding = self
+            .releasing
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         self.input.release(self.input.tiling().universal_guard());
     }
     fn input_tiling(&self, _: InputId) -> Tiling {
@@ -2470,6 +2490,7 @@ impl BreakingProducer for MemoProducer {
             .cached_tile
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .tile
             .to_guard();
         let released = self.local_obsolete_guard();
         if released.is_empty() {
@@ -2487,27 +2508,104 @@ impl BreakingProducer for MemoProducer {
 }
 
 impl Checkpointed for MemoProducer {
-    /// The cache. A memo releases everything it merges, so nothing upstream holds what the cache
-    /// holds.
     fn reserve_checkpoint(&self, mode: Reservation) -> Option<Reserved<'_>> {
         let releasing = mode.write(&self.releasing)?;
-        let state = mode.read(&self.cached_tile)?;
+        let mut state = mode.write(&self.cached_tile)?;
         Some(Box::new(move || {
             let _held = &releasing;
-            checkpoint::detach(
-                self.name(),
-                state.clone(),
-                vec![self.input.obsolete_guard()],
-            )
+            let name = self.name();
+            let guard = self.input.obsolete_guard();
+            let MemoCache {
+                tile,
+                dirty,
+                removed,
+            } = &mut *state;
+            let Some(live) = tile.live_keys() else {
+                return checkpoint::detach(name, tile.clone(), vec![guard]);
+            };
+            let mut indices = Vec::new();
+            let mut deleted = Vec::new();
+            if let Some(mut pending) = dirty.replace(Default::default()) {
+                if !pending.is_empty() {
+                    for (i, key) in live.rev() {
+                        if pending.remove(&key) {
+                            indices.push(i);
+                        }
+                        if pending.is_empty() {
+                            break;
+                        }
+                    }
+                    indices.reverse();
+                    deleted.extend(pending);
+                }
+            } else {
+                indices.extend(live.map(|(i, _)| i));
+            }
+            let rows = (!indices.is_empty()).then(|| tile.checkpoint_rows(&indices));
+            let header = tile.statements();
+            let removed = std::mem::take(removed);
+            Box::new(move || {
+                let key = |v| checkpoint::parts::path(vec![v]);
+                let mut parts: Vec<_> = deleted.into_iter().map(|k| (key(k), None)).collect();
+                if let Some(rows) = rows {
+                    for (i, k) in rows
+                        .live_keys()
+                        .expect("a detached memo batch is a collection")
+                    {
+                        parts.push((key(k), Some(checkpoint::encode(&name, &rows.row_at(i)))));
+                    }
+                }
+                Snapshot {
+                    state: checkpoint::encode(&name, &header),
+                    guards: checkpoint::encode("input guards", std::slice::from_ref(&guard)),
+                    parts,
+                    ranges: removed
+                        .into_iter()
+                        .map(|(first, last)| key(first)..=key(last))
+                        .collect(),
+                }
+            })
         }))
     }
-
-    fn restore(&self, state: &[u8], _: &[TileGuard]) {
-        let cached = checkpoint::decode::<Tile>(&self.name(), state);
-        *self
+    fn restore(&self, state: &[u8], guards: &[TileGuard]) {
+        self.restore_parts(state, Vec::new(), guards)
+            .expect("a memo restores its own checkpoint")
+    }
+    fn restore_parts(
+        &self,
+        state: &[u8],
+        parts: Vec<(Vec<u8>, Vec<u8>)>,
+        _: &[TileGuard],
+    ) -> Result<(), String> {
+        let name = self.name();
+        let header: Tile = checkpoint::try_decode(&name, state)?;
+        let mut cache = self
             .cached_tile
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = cached;
+            .unwrap_or_else(PoisonError::into_inner);
+        if matches!(self.tiling(), Tiling::DataFunction { .. }) {
+            let rows = parts
+                .into_iter()
+                .map(|(key, value)| {
+                    let [key]: [Value; 1] = checkpoint::parts::read(&key)?
+                        .try_into()
+                        .map_err(|_| "a memo row has one key")?;
+                    Ok((key, checkpoint::try_decode(&name, &value)?))
+                })
+                .collect::<Result<Vec<(Value, Tile)>, String>>()?;
+            Tile::check_parts(self.tiling(), &header, &rows)?;
+            cache.tile = Tile::from_parts(&header, rows.into_iter().map(|(_, row)| row));
+            cache.dirty = Some(Default::default());
+        } else {
+            if !parts.is_empty() {
+                return Err("unexpected keyed rows in a scalar memo".into());
+            }
+            if !header.check_from(self.tiling()) || !validate_tile(&header) {
+                return Err("a scalar memo must match its output tiling".into());
+            }
+            cache.tile = header;
+        }
+        Ok(())
     }
 }
 
@@ -2518,7 +2616,7 @@ impl TileProducer for MemoProducer {
             .cached_tile
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        let keys = cache.live_keys().into_iter().flatten();
+        let keys = cache.tile.live_keys().into_iter().flatten();
         cut_at_keys(guard, keys.map(|(_, key)| key), rows, self.tiling())
     }
 
@@ -2527,6 +2625,7 @@ impl TileProducer for MemoProducer {
             self.cached_tile
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
+                .tile
                 .cell_count(),
         )
     }
@@ -2574,13 +2673,35 @@ impl TileProducer for MemoProducer {
             .unwrap_or_else(PoisonError::into_inner);
         // Releasing complementary fields can complete the release of their row. Apply
         // the accumulated guard so a later whole-row read cannot return its bare key.
-        let release = if matches!(guard, TileGuard::Function(FunctionGuard::Domain(_))) {
+        let applied = if matches!(guard, TileGuard::Function(FunctionGuard::Domain(_))) {
             guard.clone()
         } else {
             self.local_obsolete_guard()
         };
-        cache.remove_guarded_stated(release);
-        cache.compact();
+        let MemoCache {
+            tile,
+            dirty,
+            removed,
+        } = &mut *cache;
+        if let Some(keys) = dirty {
+            if let TileGuard::Function(FunctionGuard::Domain(p)) = &applied
+                && let Some((first, last)) = p.position_bounds()
+            {
+                removed.push((first.clone(), last.clone()));
+                keys.retain(|k| !p.contains(k));
+            } else {
+                let touched = applied.touched_keys();
+                keys.extend(
+                    tile.live_keys()
+                        .into_iter()
+                        .flatten()
+                        .map(|(_, k)| k)
+                        .filter(|k| touched.contains(k)),
+                );
+            }
+        }
+        tile.remove_guarded_stated(applied);
+        tile.compact();
         drop(cache);
         self.input.release(guard);
     }
@@ -4819,6 +4940,149 @@ mod consuming_tests {
         MemoProducer::over(Box::new(Input::over(source)), &ints())
     }
 
+    fn snapshot(memo: &MemoProducer) -> Snapshot {
+        memo.reserve_checkpoint(Reservation::Independent).unwrap()()()
+    }
+
+    #[test]
+    fn a_detached_memo_keeps_its_rows_across_a_later_range_release() {
+        let memo = memo_over(&source(0..8));
+        memo.consume_in_pipeline(InputId::ONLY, indices_between(0, 4));
+        let before = memo.reserve_checkpoint(Reservation::Independent).unwrap()();
+        memo.release(indices_between(1, 3));
+        memo.consume_in_pipeline(InputId::ONLY, indices_between(5, 7));
+        let saved = before();
+        assert_eq!(
+            saved.parts.len(),
+            5,
+            "the first snapshot owns the rows it detached"
+        );
+        let later = snapshot(&memo);
+        let key = |i| checkpoint::parts::path(vec![Value::index(i)]);
+        assert_eq!(
+            later.ranges,
+            vec![key(1)..=key(3)],
+            "a closed list index range removes exactly the covered rows"
+        );
+        assert_eq!(
+            later.parts.len(),
+            3,
+            "only the subsequent append writes row payloads"
+        );
+        let mut rows: std::collections::BTreeMap<_, _> = saved
+            .parts
+            .into_iter()
+            .map(|(k, v)| (k, v.unwrap()))
+            .collect();
+        rows.retain(|k, _| !later.ranges[0].contains(k));
+        rows.extend(later.parts.into_iter().map(|(k, v)| (k, v.unwrap())));
+        let next = memo_over(&source(0..8));
+        next.restore_parts(&later.state, rows.into_iter().rev().collect(), &[])
+            .unwrap();
+        assert_eq!(
+            entries(&next.cached_tile.read().unwrap().tile.clone().in_key_order()),
+            rows_of([0, 4, 5, 6, 7])
+        );
+        assert!(
+            snapshot(&next).parts.is_empty(),
+            "a restored cache has no new row changes"
+        );
+    }
+
+    #[test]
+    fn a_memo_finish_without_another_release_changes_only_completion() {
+        let mut memo = memo_over(&source(0..8));
+        memo.consume_in_pipeline(InputId::ONLY, indices_between(1, 2));
+        let before = snapshot(&memo);
+        push_to(&mut memo, &[1]);
+        let d = Dispatcher::new(vec![vec![], vec![0]], usize::MAX).with_source(&memo);
+        d.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
+        let after = snapshot(&memo);
+        assert!(after.parts.is_empty() && after.ranges.is_empty());
+        assert_eq!(
+            before.guards, after.guards,
+            "finish leaves the consumed region unchanged"
+        );
+        assert_ne!(
+            before.state, after.state,
+            "completion advances without new rows"
+        );
+        let header: Tile = checkpoint::decode("memo", &after.state);
+        assert!(header.level_statement().is_true());
+    }
+
+    #[test]
+    fn complementary_releases_replace_then_delete_only_the_affected_memo_row() {
+        use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
+        use crate::interpreter::{BaseType, Extent};
+        use smol_str::SmolStr;
+        use std::collections::HashMap;
+        /// Keys 0 and 1 of a collection, each with a pair of fields `a` and `b`, stated complete.
+        fn pairs() -> (Tile, Tiling) {
+            let tile = Tile::data_function(
+                Tile::Scalar(ColumnValue::UInts(vec![0, 1])),
+                Box::new(Tile::record(HashMap::from([
+                    (
+                        SmolStr::new("a"),
+                        Tile::Scalar(ColumnValue::ints(vec![1, 2])),
+                    ),
+                    (
+                        SmolStr::new("b"),
+                        Tile::Scalar(ColumnValue::ints(vec![3, 4])),
+                    ),
+                ]))),
+                Predicate::True,
+                bit_set::BitSet::new(),
+            );
+            let tiling = Tiling::data_function(
+                Extent::UInt,
+                Tiling::Record(HashMap::from([
+                    (
+                        SmolStr::new("a"),
+                        Tiling::cells(Extent::Base(BaseType::Int)),
+                    ),
+                    (
+                        SmolStr::new("b"),
+                        Tiling::cells(Extent::Base(BaseType::Int)),
+                    ),
+                ])),
+            );
+            (tile, tiling)
+        }
+
+        /// Field `name`'s cell under key 0 of the pairs, and no cell of the other field.
+        fn cell_of_key_zero(name: &str) -> TileGuard {
+            let at_zero = Predicate::qualified(Predicate::point(Value::UInt(0)), Predicate::True);
+            let field = |field: &str| {
+                let cells = match field == name {
+                    true => at_zero.clone(),
+                    false => Predicate::False,
+                };
+                (SmolStr::new(field), TileGuard::Scalar(cells))
+            };
+            TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+                HashMap::from([field("a"), field("b")]),
+            ))))
+        }
+
+        let (tile, tiling) = pairs();
+        let (input, _) = ScriptedProducer::new(tile, tiling.clone());
+        let memo = MemoProducer::over(Box::new(input), &tiling);
+        memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+        assert_eq!(snapshot(&memo).parts.len(), 2);
+        memo.release(cell_of_key_zero("a"));
+        let partial = snapshot(&memo);
+        let key = checkpoint::parts::path(vec![Value::UInt(0)]);
+        assert_eq!(partial.parts.len(), 1);
+        assert_eq!(partial.parts[0].0, key);
+        assert!(partial.parts[0].1.is_some(), "a partial row remains live");
+        memo.release(cell_of_key_zero("b"));
+        let removed = snapshot(&memo);
+        assert!(
+            removed.parts == vec![(key.clone(), None)] || removed.ranges == vec![key.clone()..=key],
+            "complementary releases remove only row zero"
+        );
+    }
     #[test]
     fn a_release_waiting_for_a_whole_read_allows_an_independent_memo_copy() {
         use std::time::{Duration, Instant};
@@ -4843,10 +5107,10 @@ mod consuming_tests {
             });
             let copy = recv.recv_timeout(Duration::from_secs(5));
             drop(reading);
-            let (_, guards) = copy
+            let guards = copy
                 .expect("a waiting release cannot hold the lock needed by an independent snapshot")(
             )
-            .whole();
+            .guards;
             let guards: Vec<TileGuard> = checkpoint::decode("memo", &guards);
             assert!(
                 guards[0].is_empty(),
@@ -4860,9 +5124,9 @@ mod consuming_tests {
     fn statement(memo: &MemoProducer) -> Predicate {
         let Tile::DataFunction {
             domain_predicate, ..
-        } = &*memo.cached_tile.read().unwrap()
+        } = &memo.cached_tile.read().unwrap().tile
         else {
-            panic!("a collection, got {:?}", memo.cached_tile)
+            panic!("the test memo caches a collection")
         };
         domain_predicate.clone()
     }
@@ -4939,7 +5203,10 @@ mod consuming_tests {
 
         memo.consume_in_pipeline(InputId::ONLY, region.guard());
 
-        assert_eq!(entries(&memo.cached_tile.read().unwrap()), rows_of(2..=5));
+        assert_eq!(
+            entries(&memo.cached_tile.read().unwrap().tile),
+            rows_of(2..=5)
+        );
         let stated = statement(&memo);
         assert!(same_region(&stated, &keys_predicate(2, 5)), "{stated:?}");
         for outside in [0, 1, 6, 9] {
@@ -4967,7 +5234,7 @@ mod consuming_tests {
             memo.consume_in_pipeline(InputId::ONLY, region.guard());
         }
         assert_eq!(
-            entries(&memo.cached_tile.read().unwrap()),
+            entries(&memo.cached_tile.read().unwrap().tile),
             rows_of([1, 2, 7, 8, 9])
         );
         let stated = statement(&memo);
@@ -4995,7 +5262,10 @@ mod consuming_tests {
         for region in [Keys(2, 5), Keys(4, 8)] {
             memo.consume_in_pipeline(InputId::ONLY, region.guard());
         }
-        assert_eq!(entries(&memo.cached_tile.read().unwrap()), rows_of(2..=8));
+        assert_eq!(
+            entries(&memo.cached_tile.read().unwrap().tile),
+            rows_of(2..=8)
+        );
         let stated = statement(&memo);
         assert!(same_region(&stated, &keys_predicate(2, 8)), "{stated:?}");
         assert_eq!(
@@ -5015,7 +5285,10 @@ mod consuming_tests {
         let source = source(0..10);
         let memo = memo_over(&source);
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
-        assert_eq!(entries(&memo.cached_tile.read().unwrap()), rows_of(0..10));
+        assert_eq!(
+            entries(&memo.cached_tile.read().unwrap().tile),
+            rows_of(0..10)
+        );
         assert!(same_region(&statement(&memo), &Predicate::True));
         assert_eq!(memo.final_guard(), ints().universal_guard());
     }
@@ -5033,7 +5306,7 @@ mod consuming_tests {
                 .pulled
                 .is_empty()
         );
-        assert!(entries(&memo.cached_tile.read().unwrap()).is_empty());
+        assert!(entries(&memo.cached_tile.read().unwrap().tile).is_empty());
     }
 
     /// A growing input states complete only the keys it holds, so the release leaves a key it
@@ -5061,7 +5334,10 @@ mod consuming_tests {
             .rows
             .insert(3, value(3));
         memo.consume_in_pipeline(InputId::ONLY, Keys(0, 5).guard());
-        assert_eq!(entries(&memo.cached_tile.read().unwrap()), rows_of(0..=5));
+        assert_eq!(
+            entries(&memo.cached_tile.read().unwrap().tile),
+            rows_of(0..=5)
+        );
         let second = predicate(
             source
                 .read()
@@ -5096,7 +5372,7 @@ mod consuming_tests {
         memo.consume_in_pipeline(InputId::ONLY, Keys(0, 3).guard());
         memo.release(Keys(0, 3).guard());
         memo.consume_in_pipeline(InputId::ONLY, Keys(0, 3).guard());
-        assert!(entries(&memo.cached_tile.read().unwrap()).is_empty());
+        assert!(entries(&memo.cached_tile.read().unwrap().tile).is_empty());
         assert!(entries(&memo.get(Keys(0, 3).guard())).is_empty());
     }
 
@@ -5124,13 +5400,13 @@ mod consuming_tests {
         let memo = memo_over(&source(0..10));
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
         let before = (
-            entries(&memo.cached_tile.read().unwrap()),
+            entries(&memo.cached_tile.read().unwrap().tile),
             memo.final_guard(),
         );
         memo.release(ints().empty_guard());
         assert_eq!(
             (
-                entries(&memo.cached_tile.read().unwrap()),
+                entries(&memo.cached_tile.read().unwrap().tile),
                 memo.final_guard()
             ),
             before
@@ -5163,7 +5439,7 @@ mod consuming_tests {
             &Predicate::True.minus(&keys_predicate(2, 3))
         ));
         assert_eq!(
-            entries(&memo.cached_tile.read().unwrap()),
+            entries(&memo.cached_tile.read().unwrap().tile),
             rows_of([0, 1, 4, 5, 6, 7, 8, 9])
         );
     }
@@ -5188,7 +5464,7 @@ mod consuming_tests {
         assert_eq!(guard, (0..KEYS).filter(|k| ![2, 3].contains(k)).collect());
         assert!(guard.contains(&9), "the row added later");
         assert_eq!(
-            entries(&memo.cached_tile.read().unwrap()),
+            entries(&memo.cached_tile.read().unwrap().tile),
             rows_of([0, 1, 4, 5, 9])
         );
     }
@@ -5200,7 +5476,7 @@ mod consuming_tests {
         let source = source([]);
         let memo = memo_over(&source);
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
-        assert!(entries(&memo.cached_tile.read().unwrap()).is_empty());
+        assert!(entries(&memo.cached_tile.read().unwrap().tile).is_empty());
         assert_eq!(memo.final_guard(), ints().universal_guard());
     }
 
@@ -5554,7 +5830,7 @@ mod consuming_tests {
         fn check(&mut self) {
             let trace = &self.trace;
             assert_eq!(
-                entries(&self.consuming.cached_tile.read().unwrap()),
+                entries(&self.consuming.cached_tile.read().unwrap().tile),
                 rows_of(self.cache.iter().copied()),
                 "{trace}: the cache"
             );
