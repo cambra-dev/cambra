@@ -631,6 +631,18 @@ impl Projection {
         }
     }
 
+    /// The whole keys this selection covers at `level`. A key above the selected level is
+    /// whole exactly when no path outside the selection runs through it.
+    pub(crate) fn whole_keys_at(&self, level: CurryLevel) -> Predicate {
+        match self {
+            Projection::Keys { level: own, keys } if level < *own => {
+                let missing = Predicate::True.minus(keys);
+                Predicate::True.minus(&through_at(&missing, *own, level))
+            }
+            selection => selection.at(level),
+        }
+    }
+
     /// The region of a tagged union that `self`, a region of the union's arm under `tag`, names:
     /// the same paths with their outermost key under the tag. The arm's
     /// [`Everything`](Self::Everything) is every key under the tag, and no key under another.

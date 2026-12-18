@@ -28,12 +28,15 @@ impl TileProducer for BreakerReader {
     fn get(&self, guard: TileGuard) -> Tile {
         #[cfg(debug_assertions)]
         pull_levels::check_input_level(pull_levels::address_of(self), || self.name(), &guard);
-        self.handle.get(guard)
+        let held = self.base().release_gate.get().map(|g| g.issued());
+        let mut tile = self.handle.get(guard);
+        self.base().cut_issued(held, &mut tile);
+        tile
     }
     fn get_impl(&self, guard: TileGuard) -> Tile {
         self.handle.get(guard)
     }
-    fn obsolete_guard(&self) -> TileGuard {
+    fn local_obsolete_guard(&self) -> TileGuard {
         self.handle.obsolete_guard()
     }
     fn forward_release(&self, guard: TileGuard) {

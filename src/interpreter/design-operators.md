@@ -2528,6 +2528,16 @@ Only the whole-value form of this update needs
 the materialized snapshot. For example, an increment that reads `m[k]` and sends a single
 edit for `k` reads the entry directly from the root.
 
+A durable driver checkpoints the attempt key and source item. For a shared map the key's
+snapshot tick identifies the root. Recovery starts with the store's base and applies the
+edits through that tick. The original attempt can finish with the source offline.
+
+The oldest snapshot still needed by a driver limits how far the store advances its durable
+base. The output tile starts at the prefix all readers have released. For example, if a driver
+still needs tick 10 and readers have released through tick 100, the store keeps edits 11–100
+for recovery. The tile includes their effects in its starting values and lists edits and
+decisions from tick 101 onward.
+
 **A per-row collection is complete as soon as its row arrives.** A map value carries its own
 keys, so nothing waits on a domain closing to know the group is whole. A producer opening one
 says so by naming the rows it delivers in its `domain_predicate`. `MapAggregate` marks each
