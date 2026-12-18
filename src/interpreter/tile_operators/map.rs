@@ -1556,10 +1556,19 @@ impl MapResultWithSourceProducer {
         // Register this producer at the source's registration point
         // (`ProducerReleases::on_registration`) before execution starts, so the source holds what
         // it has for this producer, and retire the registration when the producer is dropped.
-        let retirement = source
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .register_reader(&producer_name::<Self>(base.id));
+        let retirement = {
+            let mut reader = source.write().unwrap_or_else(PoisonError::into_inner);
+            let name = producer_name::<Self>(base.id);
+            let retirement = reader.register_reader(&name);
+            if matches!(
+                result_correlation.as_deref(),
+                Some([TilePathStep::Codomain, ..])
+            ) && let Some(input) = reader.admission()
+            {
+                input.0.needs_pull(name);
+            }
+            retirement
+        };
         Self {
             base,
             input,
@@ -3801,6 +3810,81 @@ mod tests {
         TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
             FunctionGuard::Domain(Predicate::qualified(rows, key)),
         ))))
+    }
+
+    #[rstest_log::rstest]
+    fn nested_stdin_release_reopens_before_a_pull(#[values(false, true)] deletion_committed: bool) {
+        use crate::interpreter::{
+            DataSourceDomainExtentImpl,
+            durability::{admission, committer::CheckpointCommitter},
+            stdio::{StdinDataSource, StdinMessage},
+            tile_operators::test_helpers::ProjectionSpy,
+        };
+        let mut writer = Arc::new(CheckpointCommitter::in_memory());
+        for phase in 0..2 {
+            if phase == 1 {
+                writer = Arc::new(writer.crashed());
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let src = Arc::new(RwLock::new(StdinDataSource::reading(rx)));
+            admission::reopen(src.clone(), &writer);
+            let key = Extent::DataSourceDomain(src.clone());
+            let nested = |values| {
+                Tiling::data_function(
+                    Extent::UInt,
+                    Tiling::data_function(key.clone(), Tiling::cells(values)),
+                )
+            };
+            let (input, _) = ProjectionSpy::scripted(
+                rows_holding(&[0, 1], Predicate::True, Predicate::False),
+                nested(key.clone()),
+            );
+            let output = nested(Extent::Base(BaseType::String));
+            let mut producer = MapResultWithSourceProducer::new(
+                ProducerBase::unowned(MapResultWithSourceProducer::alloc_id(), &output),
+                Box::new(input),
+                src.clone(),
+                Vec::new(),
+                Some(vec![TilePathStep::Codomain]),
+            );
+            let point = Predicate::point(Value::UInt(1));
+            {
+                let mut source = src.write().unwrap();
+                source.release("iter", Predicate::False);
+                if phase == 0 {
+                    for s in ["a", "b"] {
+                        tx.send(StdinMessage::Line(s.into())).unwrap();
+                    }
+                    source.check_for_new_data();
+                    writer.flush();
+                    assert!(source.check_for_new_data());
+                }
+                source.release("iter", point.clone());
+            }
+            producer.release(beneath_rows(both_rows(), point));
+            if phase == 1 {
+                let mut source = src.write().unwrap();
+                assert_eq!(
+                    source.retained_sample(4),
+                    if deletion_committed {
+                        Some((1, vec![0]))
+                    } else {
+                        Some((2, vec![0, 1]))
+                    },
+                    "only committed deletions can survive a crash before replay"
+                );
+                source.admission().unwrap().0.validate_retained().unwrap();
+            }
+            let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
+            assert_eq!(
+                src.read().unwrap().retained_sample(4),
+                Some((1, vec![0])),
+                "a nested release becomes effective when both outer rows settle"
+            );
+            if deletion_committed || phase == 1 {
+                writer.flush();
+            }
+        }
     }
 
     /// Both outer rows.
