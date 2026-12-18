@@ -604,6 +604,42 @@ struct Pairing {
     consumer: Box<dyn Consumer>,
 }
 
+/// A product's row input announces the enclosing rows it changes. This also names
+/// completion of rows whose inner side provides no pairs.
+pub(crate) fn product_rows(
+    at: CurryLevel,
+    delivered: SharedDelivered,
+    consumer: Box<dyn Consumer>,
+) -> Box<dyn Consumer> {
+    Box::new(ProductRows {
+        at,
+        delivered,
+        consumer,
+    })
+}
+
+struct ProductRows {
+    at: CurryLevel,
+    delivered: SharedDelivered,
+    consumer: Box<dyn Consumer>,
+}
+
+impl Consumer for ProductRows {
+    fn notify(&self, region: &Projection, landing: &mut Landing<'_>) {
+        let region = region.above(self.at).rows();
+        if landing.is_delivery() {
+            let at = self.at.enclosing().expect("a product pairs beneath rows");
+            let delta = paths_at(&region, at).expect("a product names its rows whole");
+            let mut delivered = self
+                .delivered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            delivered.rows = delivered.rows.union(&delta);
+        }
+        self.consumer.notify(&region, landing);
+    }
+}
+
 /// The inner subscription of a value-pairing product. The inner keys retain their levels
 /// beneath each row. At the last paired level, parts of a value belong to field `_1`.
 pub(crate) fn product_values(
