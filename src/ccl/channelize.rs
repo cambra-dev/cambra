@@ -615,8 +615,7 @@ fn let_chain<'e>(body: &'e Expr, defer_name: &Name) -> (Vec<(TypedBinding, Expr)
         body,
     } = &end.node
     {
-        if &binding.name == defer_name || collect_feed_target_names(bound_expr).contains(defer_name)
-        {
+        if &binding.name == defer_name || feeds_defer(bound_expr, defer_name) {
             break;
         }
         lets.push((binding.duplicate(), (**bound_expr).duplicate()));
@@ -2815,181 +2814,31 @@ fn emit_cluster_letrec(inner: Expr, group: Vec<(TypedBinding, Expr)>) -> Expr {
     cluster
 }
 
-/// Collect every defer-target name referenced by a `Feed`/`Define`
-/// node in `expr`, respecting `Let`/`Lambda` shadowing on the term
-/// spine, returned in deterministic (sorted) order.
+/// The defer targets that a `Feed`/`Define` in `expr` names and no binder inside `expr` binds,
+/// sorted. The binders are the ones
+/// [`for_each_scoped_item`](crate::ccl::scope::for_each_scoped_item) reports.
 ///
 /// [`loop_contributions`] takes a feed-only loop's contributions one deferred collection
 /// at a time, in this order.
 fn collect_feed_target_names(expr: &Expr) -> Vec<Name> {
     fn rec(expr: &Expr, bound: &mut Vec<Name>, out: &mut HashSet<Name>) {
         match &expr.node {
-            TypedExprNode::Member { .. } => {
-                unreachable!(
-                    "a Member reached channelize; it stands only in a refinement predicate"
-                )
+            TypedExprNode::Error => crate::unexpected_error_node!(),
+            TypedExprNode::Feed { name, .. } | TypedExprNode::Define { name, .. }
+                if !bound.contains(name) =>
+            {
+                out.insert(name.clone());
             }
-            TypedExprNode::Raise { .. } | TypedExprNode::Try { .. } => unreachable!(
-                "a Raise or Try reached channelize; exception elimination removes every one"
-            ),
-            TypedExprNode::Borrow(_) => unreachable!("a borrow reached channelization"),
-            TypedExprNode::Comprehension { .. } => unreachable!(
-                "a Comprehension reached channelize; the comprehension phase eliminates it"
-            ),
-            TypedExprNode::DefGroup { .. } => {
-                unreachable!("a DefGroup reached channelize; inference rewrites it into `Let`s")
-            }
-            TypedExprNode::MutDecl { .. } => {
-                unreachable!("a MutDecl reached channelize; mut_elim must have eliminated it")
-            }
-            TypedExprNode::Method { .. } | TypedExprNode::TraitFn { .. } => {
-                unreachable!("a Method or TraitFn reached channelize; inference resolves every one")
-            }
-            TypedExprNode::LetType { .. } => unreachable!("uniquify removes every `LetType`"),
-            TypedExprNode::Run { .. } => unreachable!("linking expands every `Run`"),
-            TypedExprNode::Abstract => unreachable!(
-                "the linked program holds no `Abstract`: each run binds its module's parameters"
-            ),
-            TypedExprNode::Feed {
-                name_occurrence: _,
-                name,
-                value,
-                row: _,
-                site: _,
-            }
-            | TypedExprNode::Define {
-                name_occurrence: _,
-                name,
-                value,
-            } => {
-                if !bound.iter().any(|b| b == name) {
-                    out.insert(name.clone());
-                }
-                rec(value, bound, out);
-            }
-            TypedExprNode::Let {
-                binding,
-                bound_expr,
-                body,
-            } => {
-                rec(bound_expr, bound, out);
-                bound.push(binding.name.clone());
-                rec(body, bound, out);
-                bound.pop();
-            }
-            TypedExprNode::Lambda { params, body } => {
+            _ => {}
+        }
+        crate::ccl::scope::for_each_scoped_item(expr, &mut |item| {
+            if let crate::ccl::scope::ScopedItem::Child { expr, binders } = item {
                 let base = bound.len();
-                bound.extend(params.iter().map(|p| p.name.clone()));
-                rec(body, bound, out);
+                bound.extend(binders.names().cloned());
+                rec(expr, bound, out);
                 bound.truncate(base);
             }
-            TypedExprNode::Apply { function, argument } => {
-                rec(function, bound, out);
-                rec(argument, bound, out);
-            }
-            TypedExprNode::Cast { value, .. } => rec(value, bound, out),
-            TypedExprNode::Begin { body, .. } => rec(body, bound, out),
-            TypedExprNode::BinOp { left, right, .. } => {
-                rec(left, bound, out);
-                rec(right, bound, out);
-            }
-            TypedExprNode::UnaryOp(_, inner, _) | TypedExprNode::Aggregate { input: inner, .. } => {
-                rec(inner, bound, out);
-            }
-            TypedExprNode::Tuple(elts)
-            | TypedExprNode::Arguments(elts)
-            | TypedExprNode::List(elts)
-            | TypedExprNode::Compose(elts)
-            | TypedExprNode::Copair(elts)
-            | TypedExprNode::DisjointJoin(elts)
-            | TypedExprNode::Realized { legs: elts, .. } => {
-                for e in elts {
-                    rec(e, bound, out);
-                }
-            }
-            TypedExprNode::Record(fields) => {
-                for entry in fields {
-                    rec(&entry.value, bound, out);
-                }
-            }
-            TypedExprNode::Case {
-                scrutinee,
-                branches,
-                ..
-            } => {
-                if let Some(s) = scrutinee {
-                    rec(s, bound, out);
-                }
-                for b in branches {
-                    // A structural pattern binds its payload name over the
-                    // branch's guard and body.
-                    let pushed = if let Some(p) = &b.pattern {
-                        bound.push(p.binding.name.clone());
-                        true
-                    } else {
-                        false
-                    };
-                    rec(&b.guard, bound, out);
-                    rec(&b.body, bound, out);
-                    if pushed {
-                        bound.pop();
-                    }
-                }
-            }
-            TypedExprNode::Transact { .. } => {
-                unreachable!("channelize: Transact is born by recognition, after this pass")
-            }
-            TypedExprNode::ExprStmt { expr: e, body } => {
-                rec(e, bound, out);
-                rec(body, bound, out);
-            }
-            // Every group binder shadows across all binding bodies and the
-            // letrec body (mutual recursion).
-            TypedExprNode::LetRec { bindings, body } => {
-                for (b, _) in bindings {
-                    bound.push(b.name.clone());
-                }
-                for (_, def) in bindings {
-                    rec(def, bound, out);
-                }
-                rec(body, bound, out);
-                for _ in bindings {
-                    bound.pop();
-                }
-            }
-            // Pre-phase markers: the target binder scopes the loop body; a
-            // `MutWrite` names a mutable variable, not a feed target.
-            TypedExprNode::For {
-                position,
-                target,
-                iter,
-                body,
-            } => {
-                rec(iter, bound, out);
-                bound.push((**position).clone());
-                bound.push(target.name.clone());
-                rec(body, bound, out);
-                bound.pop();
-                bound.pop();
-            }
-            TypedExprNode::MutWrite { place, value } => {
-                for key in place.operands() {
-                    rec(key, bound, out);
-                }
-                rec(value, bound, out);
-            }
-            TypedExprNode::Lit(_)
-            | TypedExprNode::Var(_)
-            | TypedExprNode::Builtin(_)
-            | TypedExprNode::Proj(_)
-            | TypedExprNode::Source(..)
-            | TypedExprNode::LoadFrom(_)
-            | TypedExprNode::Reading(_)
-            | TypedExprNode::Defer => {}
-            TypedExprNode::Error => crate::unexpected_error_node!(),
-            TypedExprNode::VariantCtor { payload, .. }
-            | TypedExprNode::NominalCtor { payload, .. } => rec(payload, bound, out),
-        }
+        });
     }
     let mut targets: HashSet<Name> = HashSet::new();
     rec(expr, &mut Vec::new(), &mut targets);
@@ -4322,6 +4171,20 @@ mod tests {
             e.walk_children(assert_spine_typed);
         }
         assert_spine_typed(&lift.expr);
+    }
+
+    /// A binder inside the walked term scopes over the feeds to its name, so they name no
+    /// target of the term.
+    #[test]
+    fn feed_targets_skip_a_collection_bound_inside() {
+        let inner = Expr::let_bind(
+            "tmp",
+            Occurrence::mint(),
+            Expr::new(TypedExprNode::Defer),
+            Expr::expr_stmt(Expr::feed("tmp", Occurrence::mint(), lit(1)), var("tmp")),
+        );
+        let expr = Expr::expr_stmt(Expr::feed("out", Occurrence::mint(), lit(2)), inner);
+        assert_eq!(collect_feed_target_names(&expr), vec![Name::from("out")]);
     }
 
     #[test]
