@@ -12,10 +12,10 @@ use super::{RowIndex, column_value::retain_vec, column_view};
 
 /// Storage for a column of integers. A new column uses machine integers while its values fit.
 /// A promoted column retains its storage through row removal until it is cleared.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct IntColumn(Repr);
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum Repr {
     Small(Vec<i64>),
     Exact(Vec<Int>),
