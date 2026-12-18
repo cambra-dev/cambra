@@ -707,8 +707,7 @@ impl Tile {
     }
 
     /// Each level's own statement down the outermost chain of collections, outermost first.
-    #[cfg(debug_assertions)]
-    fn chain_statements(&self) -> Vec<Predicate> {
+    pub(crate) fn chain_statements(&self) -> Vec<Predicate> {
         let mut statements = Vec::new();
         let mut node = self;
         while let Tile::DataFunction {
