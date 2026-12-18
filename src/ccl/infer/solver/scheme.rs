@@ -58,6 +58,24 @@ pub struct PolyScheme {
     definition_scope: Telescope,
 }
 
+/// The definition's lexical scope and the variables from which a use can determine types.
+pub(in crate::ccl::infer) struct DefinitionScope {
+    pub(in crate::ccl::infer) telescope: Telescope,
+    pub(super) level: Level,
+    pub(super) roots: Vec<Rc<InferVar>>,
+}
+
+impl DefinitionScope {
+    pub(in crate::ccl::infer) fn copied(&self, fresh: &mut FreshenCache, raise: Level) -> Self {
+        Self {
+            telescope: fresh.copied_telescope(&self.telescope),
+            level: self.level + raise,
+            // Variables shared with the enclosing scope stay below the cutoff.
+            roots: self.roots.iter().filter_map(|v| fresh.copy_of(v)).collect(),
+        }
+    }
+}
+
 /// One use's copy of a [`PolyScheme`] ([`PolyScheme::instantiate_with_params`]).
 pub struct Instance {
     /// The body, freshened.
@@ -80,6 +98,16 @@ pub struct Instance {
 }
 
 impl PolyScheme {
+    pub(in crate::ccl::infer) fn definition_scope(&self) -> DefinitionScope {
+        let mut roots = Vec::new();
+        self.body.walk_infer_vars(&mut |v| roots.push(Rc::clone(v)));
+        DefinitionScope {
+            telescope: self.definition_scope.clone(),
+            level: self.level,
+            roots,
+        }
+    }
+
     /// A monotype scheme: no quantified variables. Convenience for
     /// scalar operator types like `Bool → Bool`.
     pub fn mono(body: Type) -> Self {

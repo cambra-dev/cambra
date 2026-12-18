@@ -1231,7 +1231,7 @@ is decided. Its variables stand where the definition's did, with every binder fr
 that one entered (`FreshenCache::entered_binders`), and the walk of the clone sees those binders as
 in scope, so a use inside the clone that reads one of them is placed there too. A variable the clone
 mints for one of the definition's own type parameters has no original to inherit a scope from. It
-stands in the scope emission recorded for the definition (`InferCtx::definition_telescopes`), with
+stands in the scope emission recorded for the definition (`InferCtx::definition_scopes`), with
 the same binders entered (`FreshenCache::param_telescope`). The clone is recorded on
 `CoalesceCtx::placed` with its binder. The walk leaving the binder's body splices the clones placed
 under it around that body (`splice_placed`), outermost first in the order they were made, so a clone
@@ -2755,7 +2755,7 @@ for two binders. Every binding site inference sees binds a name that no other si
   (`FreshenCache::name_definition_binders`), and `scope::rename_binders` renames them in the
   tree. Each type slot of the clone reads a variable the clone shares with the definition as its
   suspension under the renames. What coalescing records of a binding by its name
-  (`definition_telescopes`, `bound_at_annotation`, `instance_functions`) is recorded again under
+  (`definition_scopes`, `bound_at_annotation`, `instance_functions`) is recorded again under
   the clone's name (`specialize_use`).
 - A copy shares its origin's inference variables, and a variable's telescope names the origin's
   binders. A discharge copy placed during inference is therefore well scoped only while no
@@ -5179,31 +5179,30 @@ This is the gap [Checking a definition alone](#checking-a-definition-alone) name
 
 #### An operand nothing reaches is judged by its resolution
 
-Narrowing acts on what flows into an operand, so an operand bounded only from above is offered
-nothing and its obligations stay undecided, while coalesce resolves the variable to its upper bound.
-A loop's positions are such an operand: inference sees them only as the domain of the collection the
-loop iterates, so the key type reaches the position variable as an upper bound. After the sweep,
-`deliver_resolutions` offers each watched variable with no lower bound the type it resolves to, and
-the obligation judges it as one that arrived: a record the loop's positions resolve to fails
-`Orderable` there. A variable that stays a variable is offered nothing. The pass runs after the
-sweep, whose deposits are upper bounds too, and before the emission seal, since it narrows a
-definition's obligations. It runs again over a specialization clone's variables once the pin has
-tied them to the use's types (`specialize_use`): the pin can bound an operand from above alone, and
-coalescing reads the clone's obligations' answers ([A call reads its obligation's
-answer](#a-call-reads-its-obligations-answer)).
+A definition can answer a trait requirement once if the operand has the same type at every use.
+If a call can determine the type through an argument or its expected result, each call answers
+its own copy of the requirement ([Requirements are generalized](#requirements-are-generalized)).
 
-A record upper bound is a demand on the values that reach the variable, and does not describe
-them. In `def same(d, s)`, a body that reads `d.port` gives `d` the bound `{port: 𝑇}`. The bound
-checks each call, which must pass a record with a `port` field, and a call can pass
-`(port=80, host=7)`.
+For example, in `def same(d, s)`, reading `d.port` requires a record with a `port` field. A call
+can pass `(port=80, host=7)` and `(port=80, host=9)`. At that call, `d == s` compares both fields
+and returns `false`. If the body uses `d < s` instead, the call fails because records have no order.
 
-`deliver_resolution` offers a record bound to an obligation only when the obligation's answer at
-the bound is its answer at every record with more fields. A trait that accepts no record, such as
-`Orderable`, refuses all of them, so it is offered the bound and the definition is refused whether
-or not anything calls it. A trait that can accept a record, such as `Equatable`, reads every field,
-so its answer at `{port: 𝑇}` is not its answer at `(port=80, host=7)`. It is offered nothing: the
-definition leaves the obligation undecided, and each call's specialization clone answers it at the
-record the call passes.
+The solver starts at the variables in each generalized definition's type. It follows lower and
+upper bounds and the variables that share a trait obligation, including its operands and
+associated types. It visits only variables above the scheme's level. It leaves each variable it
+reaches for the use to decide. For example, a call that supplies a collection also determines the
+type of each element in a comprehension over that collection.
+
+A variable with only an upper bound receives no value during narrowing. For example, the key type
+of a collection can reach a loop's position variable only as an upper bound. After the requirement
+sweep adds its upper bounds and before emission seals the obligations, `deliver_resolutions` offers
+each remaining watched variable with no lower bound the type it resolves to. It skips variables
+that still have no determined type.
+
+`specialize_use` runs the same check after it ties a copy of the definition to the call's types.
+The call can supply only an upper bound, and [coalescing reads the copy's
+answers](#a-call-reads-its-obligations-answer). If `outer` defines a generic `inner`, the copy of
+`outer` leaves the variables of `inner` for the calls to `inner` to decide.
 
 #### The unit is a place, not a variable
 

@@ -1812,6 +1812,7 @@ fn attempt_run(
         if let Err((error, node)) = solver::traits::deliver_resolutions(
             &mut sub_ctx.solver,
             &vars,
+            sub_ctx.definition_scopes.values(),
             &mut cache,
             |solver, ty| resolve_var_type(solver, ty).ok(),
         ) {
@@ -1881,7 +1882,7 @@ fn attempt_run(
         &mut sub_ctx.solver,
         expr,
         std::mem::take(&mut sub_ctx.bound_at_annotation),
-        std::mem::take(&mut sub_ctx.definition_telescopes),
+        std::mem::take(&mut sub_ctx.definition_scopes),
         Rc::clone(&sub_ctx.instances),
     );
     let failed = |errors| RunFailure {

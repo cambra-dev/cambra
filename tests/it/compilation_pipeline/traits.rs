@@ -3033,30 +3033,53 @@ fn equality_on_parameters_differing_in_an_unread_field(#[case] body: &str) {
     check_scalar(&format!("{records}{body}"), Value::int(0));
 }
 
-/// A trait that accepts no record refuses a parameter's record where the function is defined:
-/// the fields the body reads bound the record, and no record with more fields is accepted either.
 #[rstest]
-#[case::ordering("1 if d < s else 0", "No Orderable instance")]
-#[case::adding("d + s", "No Addable instance")]
-fn a_trait_accepting_no_record_refuses_a_record_parameter_at_the_definition(
-    #[case] body: &str,
-    #[case] message: &str,
-) {
-    let program = formatdoc! {"
+#[case::ordering("1 if d < s else 0", "No Orderable instance for this call")]
+#[case::adding("d + s", "No Addable instance for this call")]
+fn a_record_argument_is_refused_at_the_call(#[case] body: &str, #[case] message: &str) {
+    let definition = formatdoc! {"
         def f(d, s):
             x = d.port
             {body}
-        1
     "};
-    check_compile_error(&program, message);
+    check_scalar(&format!("{definition}1"), Value::int(1));
+    check_compile_error(&format!("{definition}f((port=80), (port=90))"), message);
 }
 
-#[cfg(debug_assertions)]
 #[test]
-#[should_panic(expected = "trait narrowing missed a bound: operand 0 of Addable")]
-fn adding_ports_from_options_misses_an_integer_bound() {
+fn each_call_compares_its_own_record_fields() {
     check_scalar(
         indoc! {"
+            def same(d, s):
+                d.port if d == s else 0
+            a = same((port=80), (port=80))
+            b = same((port=80, host=7), (port=80, host=9))
+            (a, b)
+        "},
+        make_tuple(&[Value::int(80), Value::int(0)]),
+    );
+}
+
+#[test]
+fn a_call_determines_the_record_type_of_a_comprehension_element() {
+    check_scalar(
+        indoc! {"
+            xs = [(port=80, host=7), (port=80, host=9)]
+            def count(d):
+                sum([r.port if r == r else 0 for r in d])
+            count(xs)
+        "},
+        Value::int(160),
+    );
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "trait narrowing missed a bound: operand 0 of Addable")
+)]
+fn adding_ports_from_options_misses_an_integer_bound() {
+    let program = indoc! {"
         defaults = (port=80, host=7)
         other = (port=80, host=9)
         def port(o):
@@ -3069,7 +3092,9 @@ fn adding_ports_from_options_misses_an_integer_bound() {
             x = port(d) + port(s)
             x if d == s else 0
         same(Option::some(defaults), Option::some(other))
-    "},
-        Value::int(0),
-    );
+    "};
+    #[cfg(debug_assertions)]
+    check_scalar(program, Value::int(0));
+    #[cfg(not(debug_assertions))]
+    check_compile_error(program, "Nothing determines the type of this expression");
 }
