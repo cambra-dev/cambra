@@ -96,7 +96,7 @@ pub(crate) use operator_slot::*;
 pub use reading::*;
 pub use reshape::*;
 pub use scalar::*;
-pub(crate) use sink_subscription::SinkOutput;
+pub(crate) use sink_subscription::{OutputState, SinkOutput};
 pub use union::*;
 
 /// Static descriptor of a computation node in the tile dataflow graph.
@@ -2645,6 +2645,12 @@ pub trait TileProducer: Send + Sync {
     /// edge and waits for access to an ordinary input.
     fn visit_chain_inputs(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         self.visit_input_producers(visit);
+    }
+
+    /// Whether this producer can reclaim source rows independently of its
+    /// input producers. A lookup can own a source reader even with local keys.
+    fn releases_source_rows(&self) -> bool {
+        false
     }
 
     /// The source to poll when this producer is a leaf of the chain.

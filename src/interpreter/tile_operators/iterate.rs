@@ -346,6 +346,12 @@ impl SourceSubscription {
 }
 
 impl TileProducer for IterateExtentProducer {
+    fn releases_source_rows(&self) -> bool {
+        self.tiling()
+            .domain_extent()
+            .is_some_and(|extent| extent.reads_a_source())
+    }
+
     fn source(&self) -> SourceSubscription {
         // Snapshot the remaining positions after a release. External handles in
         // the extent continue to report progress after placement.
