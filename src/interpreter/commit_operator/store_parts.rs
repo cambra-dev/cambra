@@ -1,5 +1,5 @@
 //! A store detaches changed positions and base entries while its group is reserved.
-//! Each capture still walks the nested shape to preserve row order and empty enclosing rows.
+//! Each enclosing row records its child count, including zero when the last child leaves.
 use super::*;
 #[cfg(test)]
 use crate::interpreter::FuncBinding;
@@ -35,7 +35,172 @@ pub(super) struct Frontier {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) enum Shape {
     Store(Option<Frontier>),
-    Rows(Vec<(Value, Shape)>),
+    Rows(usize),
+}
+
+/// The store owns one tree. Only shared access to its root escapes, so every
+/// mutation passes through the same container that detaches changed rows.
+pub(super) struct EngineTree {
+    root: Engines,
+    pending: Option<Changes>,
+}
+
+impl EngineTree {
+    pub(super) fn new(root: Engines) -> Self {
+        Self {
+            root,
+            pending: None,
+        }
+    }
+
+    pub(super) fn root(&self) -> &Engines {
+        &self.root
+    }
+
+    pub(super) fn open(&mut self, row: &[Value], seed: &mut dyn FnMut() -> CommitEngine) {
+        let pending = &mut self.pending;
+        self.root.store_at(row, &mut || {
+            if let Some(changes) = pending {
+                for depth in 1..=row.len() {
+                    changes.nodes.insert(row[..depth].to_vec(), None);
+                }
+            }
+            seed()
+        });
+    }
+
+    pub(super) fn entry<'a>(&'a mut self, row: &'a [Value]) -> Option<EngineEntry<'a>> {
+        let engine = self.root.get_mut(row)?;
+        Some(EngineEntry {
+            engine,
+            row,
+            pending: self.pending.as_mut(),
+        })
+    }
+
+    pub(super) fn reclaim(&mut self, guard: &TileGuard) {
+        self.root.reclaim_into(guard, self.pending.as_mut());
+    }
+
+    pub(super) fn capture(&mut self) -> (Shape, Changes) {
+        if matches!(self.root, Engines::Store(_)) {
+            let mut changes = Changes::default();
+            return (changes.node(&[], &mut self.root), changes);
+        }
+        let Some(mut changes) = self.pending.replace(Changes::default()) else {
+            let mut changes = Changes::default();
+            return (changes.initial(&mut Vec::new(), &mut self.root), changes);
+        };
+        let mut nodes = std::mem::take(&mut changes.nodes);
+        for (path, node) in &mut nodes {
+            *node = self
+                .root
+                .node_mut(path)
+                .map(|child| changes.node(path, child));
+        }
+        changes.nodes = nodes;
+        (changes.node(&[], &mut self.root), changes)
+    }
+}
+
+/// A replay can inspect the frontier without issuing a new decision.
+/// Only a mutable borrow adds the row to the next checkpoint.
+pub(super) struct EngineEntry<'a> {
+    engine: &'a mut CommitEngine,
+    row: &'a [Value],
+    pending: Option<&'a mut Changes>,
+}
+
+impl std::ops::Deref for EngineEntry<'_> {
+    type Target = CommitEngine;
+    fn deref(&self) -> &CommitEngine {
+        self.engine
+    }
+}
+
+impl std::ops::DerefMut for EngineEntry<'_> {
+    fn deref_mut(&mut self) -> &mut CommitEngine {
+        if let Some(changes) = self.pending.take() {
+            changes.nodes.insert(self.row.to_vec(), None);
+        }
+        self.engine
+    }
+}
+
+impl Engines {
+    pub(super) fn reclaim_into(
+        &mut self,
+        obsolete_guard: &TileGuard,
+        mut pending: Option<&mut Changes>,
+    ) {
+        // A release names a region of the induction store, one arm per level ([`domain_prefix`]),
+        // so the prefix each store may reclaim is its own: the positions of that store the
+        // guard covers. Asked of the store's own decided positions rather than of the
+        // predicate, because a qualified predicate answers about a **path** and a
+        // watermark is a value — which is why [`Predicate::max_released_position`] declines
+        // one. An induction store with no rows above it is the same walk over one store at the
+        // empty path, where the guard is unqualified and every decided position it covers is a
+        // prefix.
+        let mut at: Vec<Value> = Vec::new();
+        self.for_each_store_mut(&mut |rows, engine| {
+            at.clear();
+            at.extend_from_slice(rows);
+            at.push(Value::Unit);
+            // The reclaimable prefix ends at the first decided position the guard does not
+            // cover: one past it is still read by someone, and so is its carry source, so a
+            // position covered beyond it is not a prefix to reclaim through. The decided
+            // positions ascend, so the walk is in order.
+            let mut through: Option<Position> = None;
+            for decided in &engine.induction().decided_positions {
+                let last = at.len() - 1;
+                at[last] = decided.value().clone();
+                if !obsolete_guard.covers_path(&at) {
+                    break;
+                }
+                through = Some(decided.clone());
+            }
+            if let Some(through) = through {
+                EngineEntry {
+                    engine,
+                    row: rows,
+                    pending: pending.as_deref_mut(),
+                }
+                .gc_released_prefix(&through);
+            }
+        });
+        // A row the guard names whole is released outright, not reclaimed position by
+        // position: nothing under it can be asked for again, so it leaves the tree and
+        // the render together.
+        self.prune(obsolete_guard, pending);
+    }
+
+    pub(super) fn prune(&mut self, guard: &TileGuard, pending: Option<&mut Changes>) {
+        fn walk(
+            at: &mut Engines,
+            path: &mut Vec<Value>,
+            guard: &TileGuard,
+            mut pending: Option<&mut Changes>,
+        ) {
+            let Engines::Rows(rows) = at else { return };
+            rows.retain_mut(|(row, below)| {
+                path.push(row.clone());
+                let covered = guard.covers_path(path);
+                if covered {
+                    if let Some(changes) = pending.as_deref_mut() {
+                        changes.forget_branch(path, below);
+                        if path.len() > 1 {
+                            changes.nodes.insert(path[..path.len() - 1].to_vec(), None);
+                        }
+                    }
+                } else {
+                    walk(below, path, guard, pending.as_deref_mut());
+                }
+                path.pop();
+                !covered
+            });
+        }
+        walk(self, &mut Vec::new(), guard, pending);
+    }
 }
 
 // Each pack links to its predecessor so recovery detects gaps above the release floor.
@@ -50,6 +215,9 @@ fn deletion_key(tick: u64) -> Vec<u8> {
 
 #[derive(Default)]
 pub(super) struct Changes {
+    // Until capture, the keys name touched rows. Capture fills each value from
+    // the tree, leaving None for a row that was removed.
+    nodes: HashMap<Vec<Value>, Option<Shape>>,
     expire: Option<u64>,
     fresh: Vec<(u64, Value, Value)>,
     updates: Vec<(u64, Deletions)>,
@@ -87,6 +255,14 @@ impl Changes {
                         entry.map(|e| checkpoint::encode("map entry", &e)),
                     ));
                 }
+            }
+            for (row, node) in self.nodes {
+                let mut key = vec![Value::UInt(6)];
+                key.extend(row);
+                snapshot.parts.push((
+                    path(key),
+                    node.map(|n| checkpoint::encode("induction row", &n)),
+                ));
             }
             for (row, seed) in self.seeds {
                 let mut key = vec![Value::UInt(0)];
@@ -292,24 +468,42 @@ impl Changes {
         frontier
     }
 
-    pub(super) fn shape(&mut self, row: &mut Vec<Value>, engines: &mut Engines) -> Shape {
+    fn node(&mut self, row: &[Value], engines: &mut Engines) -> Shape {
         match engines {
             Engines::Store(engine) => Shape::Store(engine.as_mut().map(|e| self.engine(row, e))),
-            Engines::Rows(rows) => Shape::Rows(
-                rows.iter_mut()
-                    .map(|(key, child)| {
-                        row.push(key.clone());
-                        let shape = self.shape(row, child);
-                        row.pop();
-                        (key.clone(), shape)
-                    })
-                    .collect(),
-            ),
+            Engines::Rows(rows) => Shape::Rows(rows.len()),
+        }
+    }
+
+    fn initial(&mut self, row: &mut Vec<Value>, engines: &mut Engines) -> Shape {
+        if let Engines::Rows(rows) = engines {
+            for (key, child) in rows {
+                row.push(key.clone());
+                let node = self.initial(row, child);
+                self.nodes.insert(row.clone(), Some(node));
+                row.pop();
+            }
+        }
+        self.node(row, engines)
+    }
+
+    fn forget_branch(&mut self, path: &mut Vec<Value>, tree: &mut Engines) {
+        self.nodes.insert(path.clone(), None);
+        match tree {
+            Engines::Store(Some(engine)) => self.forget(path, engine),
+            Engines::Store(None) => {}
+            Engines::Rows(rows) => {
+                for (key, child) in rows {
+                    path.push(key.clone());
+                    self.forget_branch(path, child);
+                    path.pop();
+                }
+            }
         }
     }
 
     // A removed row never reopens. Include pending removals from earlier GC.
-    pub(super) fn forget(&mut self, row: &[Value], engine: &mut CommitEngine) {
+    fn forget(&mut self, row: &[Value], engine: &mut CommitEngine) {
         let Some(dirty) = engine.dirty.take() else {
             return;
         };
@@ -330,6 +524,7 @@ struct Row {
     positions: Vec<(Position, Writes)>,
 }
 pub(super) struct Restored {
+    children: HashMap<Vec<Value>, Vec<(Value, Shape)>>,
     deletions: HashMap<u64, Vec<u8>>,
     entries: HashMap<Value, HashMap<Value, SavedEntry>>,
     bases: HashMap<Value, CellBase>,
@@ -339,6 +534,7 @@ pub(super) struct Restored {
 impl Restored {
     pub(super) fn read(parts: Vec<(Vec<u8>, Vec<u8>)>, taps: usize) -> Result<Self, String> {
         let mut data = Self {
+            children: HashMap::new(),
             bases: HashMap::new(),
             deletions: HashMap::new(),
             entries: HashMap::new(),
@@ -403,6 +599,13 @@ impl Restored {
                     if data.deletions.insert(*end, bytes).is_some() {
                         return Err("duplicate deletion tick".into());
                     }
+                }
+                [Value::UInt(6), parent @ .., child] => {
+                    let node = checkpoint::try_decode("induction row", &bytes)?;
+                    data.children
+                        .entry(parent.to_vec())
+                        .or_default()
+                        .push((child.clone(), node));
                 }
                 _ => return Err("invalid store checkpoint key".into()),
             }
@@ -589,23 +792,56 @@ impl Restored {
         Ok(e)
     }
 
-    pub(super) fn shape(&mut self, row: &mut Vec<Value>, shape: Shape) -> Result<Engines, String> {
+    pub(super) fn tree(&mut self, shape: Shape, depth: usize) -> Result<EngineTree, String> {
+        let root = self.shape(&mut Vec::new(), shape, depth)?;
+        self.check()?;
+        Ok(EngineTree {
+            root,
+            pending: (depth > 0).then(Changes::default),
+        })
+    }
+
+    fn shape(
+        &mut self,
+        row: &mut Vec<Value>,
+        shape: Shape,
+        depth: usize,
+    ) -> Result<Engines, String> {
         match shape {
-            Shape::Store(f) => Ok(Engines::Store(f.map(|f| self.engine(row, f)).transpose()?)),
-            Shape::Rows(rows) => Ok(Engines::Rows(
-                rows.into_iter()
-                    .map(|(key, child)| {
-                        row.push(key.clone());
-                        let engine = self.shape(row, child)?;
-                        row.pop();
-                        Ok((key, engine))
+            Shape::Store(f) if depth == 0 => {
+                Ok(Engines::Store(f.map(|f| self.engine(row, f)).transpose()?))
+            }
+            Shape::Rows(count) if depth > 0 => {
+                let mut rows = self.children.remove(row.as_slice()).unwrap_or_default();
+                if rows.len() != count {
+                    return Err("induction row count differs from checkpoint".into());
+                }
+                // A database key orders encoded bytes. The driver visits Cambra positions.
+                let mut mixed = false;
+                rows.sort_unstable_by(|(a, _), (b, _)| {
+                    a.partial_cmp(b).unwrap_or_else(|| {
+                        mixed = true;
+                        std::cmp::Ordering::Equal
                     })
-                    .collect::<Result<_, String>>()?,
-            )),
+                });
+                if mixed || rows.windows(2).any(|p| p[0].0 == p[1].0) {
+                    return Err("mixed or duplicate induction rows".into());
+                }
+                let mut children = Vec::with_capacity(count);
+                for (key, node) in rows {
+                    row.push(key.clone());
+                    let child = self.shape(row, node, depth - 1)?;
+                    row.pop();
+                    children.push((key, child));
+                }
+                Ok(Engines::Rows(children))
+            }
+            _ => Err("induction row depth differs from the store".into()),
         }
     }
     pub(super) fn check(&self) -> Result<(), String> {
-        if self.rows.is_empty()
+        if self.children.is_empty()
+            && self.rows.is_empty()
             && self.bases.is_empty()
             && self.entries.is_empty()
             && self.deletions.is_empty()
@@ -2188,6 +2424,169 @@ mod tests {
     }
 
     #[test]
+    fn only_a_changed_row_writes_a_frontier_across_restarts() {
+        let mut tree = EngineTree::new(Engines::Rows(Vec::new()));
+        let mut parts = BTreeMap::new();
+        let mut reopen = |root, changes| {
+            apply(&mut parts, changes);
+            let mut saved = Restored::read(parts.clone().into_iter().rev().collect(), 0).unwrap();
+            saved.tree(root, 1).unwrap()
+        };
+        for key in [256, 1, 128] {
+            tree.open(&[Value::UInt(key)], &mut CommitEngine::unopened);
+        }
+        assert!(
+            tree.pending.is_none(),
+            "a tree that never checkpoints tracks no changes"
+        );
+        let (root, first) = tree.capture();
+        assert_eq!(first.nodes.len(), 3, "the first capture includes every row");
+        let mut tree = reopen(root, first);
+        let active = [Value::UInt(128)];
+        for i in [3, 5] {
+            tree.entry(&active).unwrap().step(at(i), None);
+        }
+        let (root, delta) = tree.capture();
+        assert_eq!(delta.nodes.len(), 1, "two carries update one frontier");
+        assert!(
+            delta.nodes.contains_key(active.as_slice()),
+            "the active engine owns the update"
+        );
+        let mut tree = reopen(root, delta);
+        assert_eq!(
+            tree.root().rows()[0].0,
+            Value::UInt(1),
+            "recovery orders rows by value"
+        );
+        assert_eq!(
+            tree.root().rows()[2].0,
+            Value::UInt(256),
+            "the last row has the greatest position"
+        );
+        assert_eq!(
+            tree.root().get(&active).unwrap().decided_watermark(),
+            Some(at(5)),
+            "the last carry advances the frontier"
+        );
+        assert_eq!(
+            tree.entry(&active).unwrap().decided_watermark(),
+            Some(at(5)),
+            "a replay can inspect an entry without changing it"
+        );
+        tree.open(&active, &mut || {
+            panic!("a second open keeps the existing seed")
+        });
+        tree.reclaim(&TileGuard::Function(FunctionGuard::Domain(
+            Predicate::False,
+        )));
+        let (_, idle) = tree.capture();
+        assert!(
+            idle.nodes.is_empty() && idle.stores.is_empty() && idle.seeds.is_empty(),
+            "a recovered tree stays clean until it changes"
+        );
+        let positions = Predicate::qualified(
+            Predicate::exactly(&active),
+            Predicate::point(Value::UInt(3)),
+        );
+        tree.reclaim(
+            &CurryLevel::new(1).wrap_guard(TileGuard::Function(FunctionGuard::Domain(positions))),
+        );
+        let (root, delta) = tree.capture();
+        assert_eq!(
+            delta.nodes.len(),
+            1,
+            "reclaiming a position updates its engine's first live position"
+        );
+        let tree = reopen(root, delta);
+        assert_eq!(
+            tree.root()
+                .get(&active)
+                .unwrap()
+                .induction()
+                .decided_positions,
+            vec![at(5)],
+            "only the released position leaves the restored engine"
+        );
+    }
+
+    #[test]
+    fn a_flat_engine_keeps_its_frontier_in_the_header() {
+        let mut tree = EngineTree::new(Engines::Store(None));
+        tree.open(&[], &mut CommitEngine::unopened);
+        let _ = tree.capture();
+        tree.entry(&[]).unwrap().step(at(7), None);
+        let (root, delta) = tree.capture();
+        assert!(
+            tree.pending.is_none() && delta.nodes.is_empty(),
+            "a flat engine never tracks row paths"
+        );
+        let Shape::Store(Some(frontier)) = root else {
+            panic!("a seeded flat engine has a frontier")
+        };
+        assert_eq!(
+            frontier.decided,
+            Some(at(7)),
+            "the header advances on a carry"
+        );
+        assert_eq!(delta.stores.len(), 1, "the carry has a position record");
+    }
+
+    #[test]
+    fn a_late_branch_survives_removal_of_its_last_child() {
+        let mut tree = EngineTree::new(Engines::Rows(vec![]));
+        let mut parts = BTreeMap::new();
+        let (_, first) = tree.capture();
+        apply(&mut parts, first);
+        let path = [Value::UInt(2), Value::UInt(7)];
+        tree.open(&path, &mut CommitEngine::unopened);
+        let (_, insert) = tree.capture();
+        assert_eq!(
+            insert.nodes.len(),
+            2,
+            "opening a branch persists both levels"
+        );
+        apply(&mut parts, insert);
+        tree.reclaim(
+            &CurryLevel::new(1).wrap_guard(TileGuard::Function(FunctionGuard::Domain(
+                Predicate::exactly(&path),
+            ))),
+        );
+        let (root, removal) = tree.capture();
+        apply(&mut parts, removal);
+        assert_eq!(parts.len(), 1, "only the empty parent record remains");
+        let mut restored = Restored::read(parts.into_iter().collect(), 0).unwrap();
+        let result = restored.shape(&mut vec![], root, 2).unwrap();
+        restored.check().unwrap();
+        assert!(
+            matches!(result.rows(), [(Value::UInt(2), Engines::Rows(children))] if children.is_empty()),
+            "an empty parent remains present after recovery"
+        );
+    }
+
+    #[test]
+    fn recovery_checks_the_children_of_each_induction_row() {
+        let row = (
+            path(vec![Value::UInt(6), Value::UInt(7)]),
+            checkpoint::encode("row", &Shape::Rows(0)),
+        );
+        let mut missing = Restored::read(vec![], 0).unwrap();
+        assert!(
+            missing.shape(&mut vec![], Shape::Rows(1), 2).is_err(),
+            "a parent requires every child"
+        );
+        let mut duplicate = Restored::read(vec![row.clone(), row.clone()], 0).unwrap();
+        assert!(
+            duplicate.shape(&mut vec![], Shape::Rows(2), 2).is_err(),
+            "two children cannot occupy one key"
+        );
+        let mut shallow = Restored::read(vec![row], 0).unwrap();
+        assert!(
+            shallow.shape(&mut vec![], Shape::Rows(1), 1).is_err(),
+            "the last level holds stores"
+        );
+    }
+
+    #[test]
     fn pruning_a_parent_preserves_its_sibling_and_an_empty_branch() {
         let mut tree = Engines::Rows(vec![(Value::UInt(0), Engines::Rows(Vec::new()))]);
         for parent in [1, 2] {
@@ -2199,19 +2598,17 @@ mod tests {
                 .step(at(3), None);
             }
         }
+        let mut tree = EngineTree::new(tree);
         let mut rows = BTreeMap::new();
-        let mut first = Changes::default();
-        first.shape(&mut vec![], &mut tree);
+        let (_, first) = tree.capture();
         apply(&mut rows, first);
-        let mut second = Changes::default();
-        tree.reclaim_into(
-            &TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(1)))),
-            &mut second,
-        );
-        let shape = second.shape(&mut vec![], &mut tree);
+        tree.reclaim(&TileGuard::Function(FunctionGuard::Domain(
+            Predicate::point(Value::UInt(1)),
+        )));
+        let (shape, second) = tree.capture();
         apply(&mut rows, second);
         let mut saved = Restored::read(rows.into_iter().collect(), 0).unwrap();
-        let result = saved.shape(&mut vec![], shape).unwrap();
+        let result = saved.shape(&mut vec![], shape, 2).unwrap();
         saved.check().unwrap();
         assert_eq!(
             result.rows().len(),

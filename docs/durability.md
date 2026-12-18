@@ -1765,10 +1765,10 @@ identify affected outermost keys before compaction.
 
 ### Transaction and induction stores
 
-The store reserves its group before detaching changes. The header records the decided frontier
-and first live position of each engine. A live position has a record even when it wrote nothing.
-Recovery orders positions by their Cambra values. Live transaction ticks are consecutive.
-Induction positions can have gaps.
+The store reserves its group before detaching changes. Each engine records its decided frontier
+and first live position. A live position has a record even when it wrote nothing. Recovery orders
+positions by their Cambra values. Live transaction ticks are consecutive. Induction positions
+can have gaps.
 
 Each initialized transaction variable has one base record keyed by the variable. Its first value
 comes from the initializer. The store advances these bases through the prefix every reader
@@ -1802,10 +1802,15 @@ The store materializes the base in deterministic order for a whole-map read. A b
 compares and hashes in sequence, so the hash table's iteration order must not affect the recovered
 value. An ordered CHL loop follows the order of its keys.
 
-An induction row keeps its initializer. A write below its first live position can still supply
-a value carried into a later read. The header includes the induction tree and its completion.
-Removing an enclosing row removes its descendants' seeds and positions, including any positions
-already pending deletion.
+A flat store keeps its frontier in the header. A nested induction store keeps the root child
+count and completion in the header. Each row has a record keyed by its enclosing path and its
+own key. A branch records its child count, including zero when the last child leaves. A leaf
+records the engine frontier. Recovery checks the counts and orders siblings by their Cambra keys.
+
+The first capture writes the tree. Later captures follow the paths of rows that opened, advanced
+or lost positions. Removing an enclosing row deletes its descendants' records, seeds and
+positions, including positions already pending deletion. A surviving row keeps its initializer.
+A write below its first live position can still supply a value carried into a later read.
 
 Each outstanding reply uses a separate key containing the tap index and
 the original source item. The store captures these records together with

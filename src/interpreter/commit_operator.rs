@@ -1518,7 +1518,7 @@ impl BreakingProducer for InductionStoreProducer {
         let region = if state.breaker.terminal() {
             self.tiling().universal_guard()
         } else {
-            state.engines.decision_region(&state.complete_rows)
+            state.engines.root().decision_region(&state.complete_rows)
         };
         drop(state);
         pushes.publish(first, &region, None, |delta, _| vec![delta.clone()]);
@@ -1559,12 +1559,12 @@ impl Checkpointed for InductionStoreProducer {
         Some(Box::new(move || {
             let mut guards = Vec::new();
             self.visit_inputs_in_state(&state, &mut |_, p| guards.push(p.obsolete_guard()));
-            let mut changes = std::mem::take(&mut state.removed);
+            let (engines, changes) = state.engines.capture();
             let header = checkpoint::detach(
                 self.name(),
                 InductionStoreCheckpoint {
                     complete_rows: state.complete_rows.clone(),
-                    engines: changes.shape(&mut Vec::new(), &mut state.engines),
+                    engines,
                     opened: state.breaker.snapshot.is_some(),
 
                     #[cfg(debug_assertions)]
@@ -1591,8 +1591,7 @@ impl Checkpointed for InductionStoreProducer {
     ) -> Result<(), String> {
         let saved = checkpoint::try_decode::<InductionStoreCheckpoint>(&self.name(), state)?;
         let mut restored = store_parts::Restored::read(parts, 0)?;
-        let engines = restored.shape(&mut Vec::new(), saved.engines)?;
-        restored.check()?;
+        let engines = restored.tree(saved.engines, self.tiling().levels())?;
         let mut guard = self
             .state
             .lock()
@@ -2089,44 +2088,7 @@ impl Engines {
     /// these engines back; behind a `FanOut` it is the meet of the slots' releases. Each store
     /// reclaims its released prefix, and each row the guard names whole leaves the tree.
     pub fn reclaim_released(&mut self, obsolete_guard: &TileGuard) {
-        self.reclaim_into(obsolete_guard, &mut store_parts::Changes::default());
-    }
-
-    fn reclaim_into(&mut self, obsolete_guard: &TileGuard, removed: &mut store_parts::Changes) {
-        // A release names a region of the induction store, one arm per level ([`domain_prefix`]),
-        // so the prefix each store may reclaim is its own: the positions of that store the
-        // guard covers. Asked of the store's own decided positions rather than of the
-        // predicate, because a qualified predicate answers about a **path** and a
-        // watermark is a value — which is why [`Predicate::max_released_position`] declines
-        // one. An induction store with no rows above it is the same walk over one store at the
-        // empty path, where the guard is unqualified and every decided position it covers is a
-        // prefix.
-        let mut at: Vec<Value> = Vec::new();
-        self.for_each_store_mut(&mut |rows, engine| {
-            at.clear();
-            at.extend_from_slice(rows);
-            at.push(Value::Unit);
-            // The reclaimable prefix ends at the first decided position the guard does not
-            // cover: one past it is still read by someone, and so is its carry source, so a
-            // position covered beyond it is not a prefix to reclaim through. The decided
-            // positions ascend, so the walk is in order.
-            let mut through: Option<Position> = None;
-            for decided in &engine.induction().decided_positions {
-                let last = at.len() - 1;
-                at[last] = decided.value().clone();
-                if !obsolete_guard.covers_path(&at) {
-                    break;
-                }
-                through = Some(decided.clone());
-            }
-            if let Some(through) = through {
-                engine.gc_released_prefix(&through);
-            }
-        });
-        // A row the guard names whole is released outright, not reclaimed position by
-        // position: nothing under it can be asked for again, so it leaves the tree and
-        // the render together.
-        self.prune(obsolete_guard, removed);
+        self.reclaim_into(obsolete_guard, None);
     }
 
     /// The values every store in the tree holds ([`CommitEngine::held_values`]).
@@ -2203,14 +2165,25 @@ impl Engines {
         }
     }
 
+    fn node_mut(&mut self, path: &[Value]) -> Option<&mut Self> {
+        let Some((key, rest)) = path.split_first() else {
+            return Some(self);
+        };
+        let Engines::Rows(rows) = self else {
+            return None;
+        };
+        let key = Position::new(key.clone());
+        let index = rows
+            .binary_search_by(|(row, _)| Position::new(row.clone()).cmp(&key))
+            .ok()?;
+        rows[index].1.node_mut(rest)
+    }
+
     fn get_mut(&mut self, path: &[Value]) -> Option<&mut CommitEngine> {
-        match (self, path.split_first()) {
-            (Engines::Store(engine), None) => engine.as_mut(),
-            (Engines::Rows(rows), Some((row, rest))) => {
-                rows.iter_mut().find(|(r, _)| r == row)?.1.get_mut(rest)
-            }
-            _ => None,
-        }
+        let Engines::Store(engine) = self.node_mut(path)? else {
+            return None;
+        };
+        engine.as_mut()
     }
 
     /// Each row has its own decision prefix. Whole enclosing rows stay complete
@@ -2284,37 +2257,7 @@ impl Engines {
     /// `FanOut` names it — the drive for each row it has finished, a per-row reduction for
     /// each row its consumer has taken.
     pub fn remove_covered(&mut self, guard: &TileGuard) {
-        self.prune(guard, &mut store_parts::Changes::default());
-    }
-
-    fn prune(&mut self, guard: &TileGuard, removed: &mut store_parts::Changes) {
-        fn walk(
-            at: &mut Engines,
-            path: &mut Vec<Value>,
-            guard: &TileGuard,
-            removed: &mut store_parts::Changes,
-        ) {
-            let Engines::Rows(rows) = at else { return };
-            rows.retain_mut(|(row, below)| {
-                path.push(row.clone());
-                let covered = guard.covers_path(path);
-                if covered {
-                    below.for_each_store_mut(&mut |rest, engine| {
-                        if engine.dirty.is_some() {
-                            let len = path.len();
-                            path.extend_from_slice(rest);
-                            removed.forget(path, engine);
-                            path.truncate(len);
-                        }
-                    });
-                } else {
-                    walk(below, path, guard, removed);
-                }
-                path.pop();
-                !covered
-            });
-        }
-        walk(self, &mut Vec::new(), guard, removed);
+        self.prune(guard, None);
     }
 }
 
@@ -4015,8 +3958,7 @@ impl TileOperator for InductionStore {
                 // its base, not a position of it. A store that resumes is decided
                 // strictly below the position it resumes at; one that starts with its
                 // source is decided nowhere.
-                removed: Default::default(),
-                engines: Engines::unopened(self.tiling()),
+                engines: store_parts::EngineTree::new(Engines::unopened(self.tiling())),
                 body_producer,
                 breaker: BreakerState::default(),
                 #[cfg(debug_assertions)]
@@ -4052,7 +3994,6 @@ pub struct InductionStoreProducer {
     state: std::sync::Mutex<InductionState>,
 }
 struct InductionState {
-    removed: store_parts::Changes,
     /// Per accumulator key, the per-row seed stream. An induction store with no rows above it has
     /// one row, the empty path, so its seed arrives there.
     seed_producers: Vec<(Value, Box<dyn TileProducer>)>,
@@ -4062,7 +4003,7 @@ struct InductionState {
     /// One engine per store, nested one level per collection level above it. An induction store
     /// with no rows above it is [`Engines::Store`]; a nested one is [`Engines::Rows`],
     /// each row holding its own seed and changelog rather than a share of one flat log.
-    engines: Engines,
+    engines: store_parts::EngineTree,
     body_producer: Box<dyn TileProducer>,
     /// What the store keeps to run as a pipeline breaker.
     breaker: BreakerState,
@@ -4079,12 +4020,7 @@ impl InductionStoreProducer {
     /// Every store opens here, whatever its depth: `resumed_after` is a position of the one
     /// store at the empty path, and a store under a row does not resume, so it is `None`
     /// wherever `row` names one.
-    fn open_at<'a>(
-        &self,
-        state: &'a mut InductionState,
-        row: &Path,
-        seed: &HashMap<Value, Value>,
-    ) -> &'a mut CommitEngine {
+    fn open_at(&self, state: &mut InductionState, row: &Path, seed: &HashMap<Value, Value>) {
         debug_assert!(
             row.is_empty() || self.resumed_after.is_none(),
             "an induction store with rows above it does not resume, so its rows open undecided; \
@@ -4092,7 +4028,7 @@ impl InductionStoreProducer {
             self.resumed_after
         );
         let resumed_after = self.resumed_after.clone();
-        state.engines.store_at(row, &mut || {
+        state.engines.open(row, &mut || {
             CommitEngine::seeded_at(resumed_after.clone(), seed.clone())
         })
     }
@@ -4141,7 +4077,7 @@ impl InductionStoreProducer {
                 }),
             }
         }
-        walk(&state.engines).map(Path::from)
+        walk(state.engines.root()).map(Path::from)
     }
 
     /// Each row's value before any of its positions, read from the per-key seed streams.
@@ -4210,7 +4146,7 @@ impl InductionStoreProducer {
         // The flat store opens as soon as its seed is available. Enclosing positions
         // identify nested stores, so their seeds stay keyed by row.
         let mut seeds_ready = vec![Predicate::True; self.tiling().levels()];
-        let row_seeds = match &state.engines {
+        let row_seeds = match state.engines.root() {
             Engines::Store(Some(_)) => HashMap::new(),
             _ => self.row_seeds(state, &mut seeds_ready),
         };
@@ -4222,7 +4158,7 @@ impl InductionStoreProducer {
                 producer.release(producer.tiling().universal_guard());
             }
         }
-        if matches!(state.engines, Engines::Store(None)) {
+        if matches!(state.engines.root(), Engines::Store(None)) {
             return self.render_store(state);
         }
         let body_tile = state
@@ -4231,7 +4167,7 @@ impl InductionStoreProducer {
         // The driver reads the first carry from the store. A complete seed opens
         // its row even before the body has produced its first decision.
         for (row, seed) in &row_seeds {
-            if !row.is_empty() && state.engines.get(row).is_none() {
+            if !row.is_empty() && state.engines.root().get(row).is_none() {
                 self.open_at(state, row, seed);
             }
         }
@@ -4258,7 +4194,7 @@ impl InductionStoreProducer {
                 unreachable!("a decision's path names a store and a position in it")
             };
             let (row, inner) = (Path::from(rows.to_vec()), Position::new(inner.clone()));
-            let engine = state.engines.get_mut(&row);
+            let engine = state.engines.entry(&row);
             if engine
                 .as_deref()
                 .and_then(CommitEngine::decided_watermark)
@@ -4276,7 +4212,7 @@ impl InductionStoreProducer {
                 break;
             };
             // The seed pass opens every ready row. A first carry must wait for its seed.
-            let Some(engine) = engine else {
+            let Some(mut engine) = engine else {
                 waiting_for_seed = true;
                 break;
             };
@@ -4323,7 +4259,7 @@ impl InductionStoreProducer {
         // the loop source in turn — the whole reclamation chain, on ordinary
         // edges.
         // A consuming nested store also releases its body by whole rows (below).
-        let by_rows = matches!(state.engines, Engines::Rows(_));
+        let by_rows = matches!(state.engines.root(), Engines::Rows(_));
         if let Some(decided) = self.decided_path(state)
             && Some(&decided) != started_at.as_ref()
         {
@@ -4450,7 +4386,7 @@ impl InductionStoreProducer {
         // the store has not stepped stays held. A store with rows above it releases by rows
         // instead, while consuming (above), and its drive states read-past positions only where
         // it has none.
-        if matches!(state.engines, Engines::Store(_)) {
+        if matches!(state.engines.root(), Engines::Store(_)) {
             let level = state.complete_rows.len() - 1;
             let through = self.decided_path(state);
             let empty = decided_paths(&body_tile)
@@ -4474,7 +4410,10 @@ impl InductionStoreProducer {
         // A row opens when its seeds arrive. A row without positions retains
         // its seed as its final value. Once every seed and the body are complete,
         // the engines hold everything the store still needs from the seed inputs.
-        if seeds_complete && body_tile.is_terminal() && matches!(state.engines, Engines::Rows(_)) {
+        if seeds_complete
+            && body_tile.is_terminal()
+            && matches!(state.engines.root(), Engines::Rows(_))
+        {
             for (_, producer) in &mut state.seed_producers {
                 producer.release(producer.tiling().universal_guard());
             }
@@ -4495,7 +4434,7 @@ impl InductionStoreProducer {
     /// and no value before any position. That is what it holds, and it is what the driver
     /// reads to know not to emit yet.
     fn render_store(&self, state: &InductionState) -> Tile {
-        let store = render_engines(&state.engines, self.tiling(), &state.complete_rows);
+        let store = render_engines(state.engines.root(), self.tiling(), &state.complete_rows);
         debug_assert!(
             store.check_from(self.tiling()),
             "rendered induction store tile does not match the induction store's tiling"
@@ -4530,7 +4469,7 @@ impl TileProducer for InductionStoreProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        ProducerStateInfo::holding(state.engines.held_values())
+        ProducerStateInfo::holding(state.engines.root().held_values())
     }
 
     fn answers_from_state(&self) -> bool {
@@ -4552,7 +4491,7 @@ impl TileProducer for InductionStoreProducer {
             );
         }
         let mut tile = state.breaker.offer();
-        if matches!(state.engines, Engines::Rows(_)) && !self.obsolete_guard().is_empty() {
+        if matches!(state.engines.root(), Engines::Rows(_)) && !self.obsolete_guard().is_empty() {
             tile.remove_guarded(self.obsolete_guard().clone());
         }
         tile
@@ -4586,10 +4525,7 @@ impl TileProducer for InductionStoreProducer {
         // back to, including the one the drive folds at the frontier, so the GC never
         // strands the recurrence and a never-terminating loop's changelog stays at
         // O(keys) plus the slowest reader's lag.
-        let InductionState {
-            engines, removed, ..
-        } = &mut *state;
-        engines.reclaim_into(&obsolete_guard, removed);
+        state.engines.reclaim(&obsolete_guard);
     }
 
     fn as_induction_store(&self) -> Option<&InductionStoreProducer> {
