@@ -653,9 +653,12 @@ impl TileProducer for FlattenTupleDomainProducer {
         } else {
             // Flatten beneath the standing levels, which stand unchanged: a row's group is a
             // collection in its own right, flattened as a whole tile is.
-            input_tile.map_groups(self.level, self.empty_level.clone(), &mut |_, group| {
-                flatten_level(group.into_owned(), &self.field_map)
-            })
+            input_tile.map_groups(
+                self.level,
+                self.empty_level.clone(),
+                &mut |_, group| flatten_level(group.into_owned(), &self.field_map),
+                self.input.tiling(),
+            )
         };
         flat.restrict_to(&projection, self.tiling());
         flat
@@ -1743,7 +1746,7 @@ mod projection_tests {
 
     /// The keys whose field `field` is `position`, and nothing about the others.
     fn field_is(field: usize, position: u64, fields: usize) -> TileGuard {
-        let only = Predicate::intervals(IntervalSet::from(Interval::closed(
+        let only = Predicate::intervals_held(IntervalSet::from(Interval::closed(
             Value::UInt(position),
             Value::UInt(position),
         )));

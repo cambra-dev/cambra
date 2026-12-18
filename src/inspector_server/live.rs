@@ -386,7 +386,7 @@ mod tests {
 
     fn probes_with_one_row() -> ProbeTable {
         let mut probes = ProbeTable::with_defaults();
-        probes.observe(
+        probes.observe_held(
             Some(NodeId::fresh()),
             1,
             "MapResultWithSource#1",
@@ -524,7 +524,7 @@ mod tests {
             // merely preserved insertion order would fail too.
             let ids: Vec<NodeId> = (0..6).map(|_| NodeId::fresh()).collect();
             for i in [3usize, 0, 5, 1, 4, 2] {
-                probes.observe(
+                probes.observe_held(
                     Some(ids[i]),
                     i,
                     "P#1",
@@ -750,7 +750,7 @@ mod tests {
             let (node, big) = (NodeId::fresh(), "x".repeat(4 << 20));
             for _ in 1..=FRAMES {
                 // One probe, re-read each frame, so every frame is one big row.
-                probes.observe(
+                probes.observe_held(
                     Some(node),
                     1,
                     "P#1",

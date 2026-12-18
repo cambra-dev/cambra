@@ -31,7 +31,7 @@ use crate::interpreter::tile_operators::{
     Breaker, BreakingProducer, FunctionGuard, Tiling, guard_minus, partition_gap, spelled_part,
 };
 use crate::interpreter::{
-    Consumer, Extent, Predicate, Projection, SharedConsumer, TileGuard, Value,
+    Consumer, Extent, KeyRange, Predicate, Projection, SharedConsumer, TileGuard, Value,
 };
 
 mod plan;
@@ -1548,8 +1548,8 @@ fn unreleased(rows: &TileGuard, released: &TileGuard, input: &Tiling) -> Option<
     }
     // Of a finite range of outermost positions, a region past the last names no row, nor any
     // part of a row's values beneath it.
-    let rows = match input.domain_extent() {
-        Some(Extent::UIntRange(positions)) if !rows.is_universal() => {
+    let rows = match input.domain() {
+        Some(extent @ Extent::UIntRange(positions)) if !rows.is_universal() => {
             let held = TileGuard::Function(FunctionGuard::Domain(Predicate::intervals(
                 intervalsets::IntervalSet::from_iter(positions.intervals().iter().filter_map(
                     |run| {
@@ -1559,6 +1559,7 @@ fn unreleased(rows: &TileGuard, released: &TileGuard, input: &Tiling) -> Option<
                         ))
                     },
                 )),
+                KeyRange::of(extent),
             )));
             match Projection::of(rows) {
                 Ok(

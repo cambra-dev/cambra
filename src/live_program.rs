@@ -225,11 +225,11 @@ struct MainOutput {
 
 #[cfg(any(test, feature = "test-helpers"))]
 impl DataSink for MainOutput {
-    fn process(&self, tile: &Tile) {
-        if tile.is_terminal() {
+    fn process(&self, tile: &Tile, tiling: &crate::interpreter::Tiling) {
+        if tile.is_terminal(tiling) {
             self.finished.store(true, Ordering::Relaxed);
         }
-        self.print.process(tile);
+        self.print.process(tile, tiling);
     }
 }
 

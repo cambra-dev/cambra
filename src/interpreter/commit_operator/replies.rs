@@ -84,11 +84,12 @@ impl WriterProgress {
         let mut state = self.state.lock().unwrap();
         state.complete = state.complete.union(keys);
     }
-    pub(super) fn decide(&self, item: &Position) {
+    /// `positions` is the extent `item` is a position of.
+    pub(super) fn decide(&self, item: &Position, positions: &Extent) {
         let mut state = self.state.lock().unwrap();
         state.complete = state
             .complete
-            .union(&Predicate::point(item.value().clone()));
+            .union(&Predicate::point_in(item.value().clone(), positions));
     }
     fn visible(&self) -> Predicate {
         self.state.lock().unwrap().visible.clone()
@@ -125,6 +126,10 @@ impl TransactionReplies {
             progress,
             buffer: Mutex::new(Weak::new()),
         })
+    }
+    /// Record that this tap's writer decided `item`.
+    pub(super) fn decide(&self, item: &Position) {
+        self.progress.decide(item, &self.positions);
     }
     fn buffer(&self) -> Option<ReplyBuffer> {
         self.buffer.lock().unwrap().upgrade()
@@ -267,8 +272,9 @@ impl TileProducer for ReplyReader {
             values,
             &self.tap.values,
             complete,
+            self.tiling(),
         );
-        out.remove_guarded(self.obsolete_guard());
+        out.remove_guarded(self.obsolete_guard(), self.tiling());
         out.restrict_to(&projection, self.tiling());
         out
     }
@@ -405,7 +411,7 @@ mod tests {
         let a = subscribe(&fan);
         let b = subscribe(&fan);
         for n in 0..4 {
-            tap.progress.decide(&Position::new(Value::UInt(n)));
+            tap.decide(&Position::new(Value::UInt(n)));
             tap.stage(&Position::new(Value::UInt(n)), Value::UInt(100 + n));
         }
         tap.publish(false);
@@ -465,7 +471,7 @@ mod tests {
         let stage = |n| {
             let item = Position::new(Value::UInt(n));
             tap.stage(&item, Value::UInt(n));
-            tap.progress.decide(&item);
+            tap.decide(&item);
             tap.publish(false);
         };
         let reader = subscribe(&fan);
@@ -504,7 +510,7 @@ mod tests {
         let reader = read_from(&tap);
         let pos = Position::new(Value::UInt(3));
         tap.stage(&pos, Value::UInt(9));
-        tap.progress.decide(&pos);
+        tap.decide(&pos);
         tap.publish(true);
         reader.release(item(3));
         assert_eq!(tap.held(), 0);
@@ -517,7 +523,7 @@ mod tests {
         let reader = read_from(&tap);
         let pos = Position::new(Value::UInt(5));
         tap.stage(&pos, Value::UInt(42));
-        tap.progress.decide(&pos);
+        tap.decide(&pos);
         tap.progress.include(&Predicate::point(Value::UInt(6)));
         let query = item(5).union(&item(6));
         std::thread::scope(|scope| {
@@ -525,16 +531,16 @@ mod tests {
                 for _ in 0..2 {
                     let early = reader.get_impl(query.clone());
                     assert!(
-                        early.to_guard().is_empty(),
+                        early.to_guard(&Tiling::held_by(&early)).is_empty(),
                         "a staged decision must not be releasable"
                     );
-                    reader.release(early.to_guard());
+                    reader.release(early.to_guard(&Tiling::held_by(&early)));
                 }
             });
         });
         tap.publish(false);
         let answer = reader.get_impl(query.clone());
-        assert!(answer.to_guard().subsumes(&query));
+        assert!(answer.to_guard(&Tiling::held_by(&answer)).subsumes(&query));
         let Tile::DataFunction {
             domain, codomain, ..
         } = &answer
@@ -544,7 +550,7 @@ mod tests {
         assert_eq!(domain.index_at(0), Value::UInt(5));
         assert_eq!(codomain.index_at(0), Value::UInt(42));
         assert_eq!(domain.len(), 1);
-        reader.release(answer.to_guard());
+        reader.release(answer.to_guard(&Tiling::held_by(&answer)));
         assert_eq!(tap.held(), 0);
     }
 
@@ -552,7 +558,7 @@ mod tests {
     fn a_tap_closes_without_another_fired_reply() {
         let tap = tap();
         let _reader = read_from(&tap);
-        tap.progress.decide(&Position::new(Value::UInt(3)));
+        tap.decide(&Position::new(Value::UInt(3)));
         tap.stage(&Position::new(Value::UInt(3)), Value::UInt(9));
         assert!(
             !tap.progress.visible().contains(&Value::UInt(3)),
@@ -610,7 +616,7 @@ mod tests {
         let pos = Position::new(Value::UInt(3));
         fast.release(item(3));
         tap.stage(&pos, Value::UInt(70));
-        tap.progress.decide(&pos);
+        tap.decide(&pos);
         tap.publish(false);
         external.reopen();
         drop(old);

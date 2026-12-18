@@ -106,9 +106,11 @@ impl TileProducer for MaterializeValueProducer {
             .get(materialized_rows(&projection, self.level).guard(self.input.tiling()));
         // A dropped row is stated complete or withheld, so a release of the answer reaches it
         // ([`compact_answer`]).
-        compact_answer(&mut input, || self.input.withheld_guard());
-        let mut out = materialize_ready(input, self.level, self.tiling());
-        out.remove_guarded(self.obsolete_guard());
+        compact_answer(&mut input, self.input.tiling(), || {
+            self.input.withheld_guard()
+        });
+        let mut out = materialize_ready(input, self.level, self.input.tiling(), self.tiling());
+        out.remove_guarded(self.obsolete_guard(), self.tiling());
         out.restrict_to(&projection, self.tiling());
         out
     }
@@ -123,11 +125,17 @@ impl TileProducer for MaterializeValueProducer {
     }
 }
 
-/// A row is withheld while any of its value's parts can still arrive.
-fn materialize_ready(mut input: Tile, level: CurryLevel, output: &Tiling) -> Tile {
+/// A row is withheld while any of its value's parts can still arrive. `input_tiling` is
+/// `input`'s, and `output` the tiling of the answer.
+fn materialize_ready(
+    mut input: Tile,
+    level: CurryLevel,
+    input_tiling: &Tiling,
+    output: &Tiling,
+) -> Tile {
     let extent = output.values_at(level).extent();
     let Some(above) = level.enclosing() else {
-        return if input.is_terminal() && input.has_materializable_row(0) {
+        return if input.is_terminal(input_tiling) && input.has_materializable_row(0) {
             materialize_collections(input)
         } else {
             output.empty_tile()
@@ -140,7 +148,7 @@ fn materialize_ready(mut input: Tile, level: CurryLevel, output: &Tiling) -> Til
     for row in 0..paths.len() {
         let value = input
             .group_at(level, row)
-            .and_then(materialize_complete_value);
+            .and_then(|group| materialize_complete_value(group, input_tiling.values_at(level)));
         keep.push(value.is_some());
         values.extend(value);
     }
@@ -150,16 +158,17 @@ fn materialize_ready(mut input: Tile, level: CurryLevel, output: &Tiling) -> Til
         .filter(|(path, keep)| !**keep && !complete.contains_path(path))
         .map(|(path, _)| path.as_slice())
         .collect();
-    input.withhold(above, &keep, &withheld);
+    input.withhold(above, &keep, &withheld, input_tiling);
     input.unfollow_values_at(level);
     *input.values_at_mut(level) = Tile::from_values(values, &extent);
-    input.state_held_values_complete();
+    input.state_held_values_complete(output);
     input
 }
 
-/// Read a complete one-row group whose predicates are relative to that group.
-pub(super) fn materialize_complete_value(group: Cow<'_, Tile>) -> Option<Value> {
-    (group.is_terminal() && group.has_materializable_row(0))
+/// Read a complete one-row group whose predicates are relative to that group. `tiling` is the
+/// group's.
+pub(super) fn materialize_complete_value(group: Cow<'_, Tile>, tiling: &Tiling) -> Option<Value> {
+    (group.is_terminal(tiling) && group.has_materializable_row(0))
         .then(|| materialized_row(group.into_owned()))
 }
 
@@ -187,9 +196,23 @@ mod tests {
             domain: Box::new(Extent::Base(BaseType::UInt)),
             codomain: Box::new(Extent::Base(BaseType::Int)),
         });
-        assert!(materialize_ready(input(false), CurryLevel::OUTERMOST, &output).is_empty());
+        assert!(
+            materialize_ready(
+                input(false),
+                CurryLevel::OUTERMOST,
+                &Tiling::held_by(&input(false)),
+                &output
+            )
+            .is_empty()
+        );
         assert_eq!(
-            materialize_ready(input(true), CurryLevel::OUTERMOST, &output).as_single(),
+            materialize_ready(
+                input(true),
+                CurryLevel::OUTERMOST,
+                &Tiling::held_by(&input(true)),
+                &output
+            )
+            .as_single(),
             Some(Value::Function(vec![FuncBinding {
                 input: Value::UInt(0),
                 output: Value::int(1)
@@ -219,7 +242,12 @@ mod tests {
                 codomain: Box::new(Extent::Base(BaseType::Int)),
             }),
         );
-        let out = materialize_ready(input, CurryLevel::new(1), &output);
+        let out = materialize_ready(
+            input.clone(),
+            CurryLevel::new(1),
+            &Tiling::held_by(&input),
+            &output,
+        );
         let Tile::DataFunction {
             domain,
             codomain,

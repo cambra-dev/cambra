@@ -5,6 +5,8 @@ use std::sync::PoisonError;
 struct Side {
     name: SmolStr,
     extent: Extent,
+    /// The tiling of `tile`: the extent's positions, each holding a unit.
+    tiling: Tiling,
     tile: Tile,
     released: Predicate,
     producer: String,
@@ -79,6 +81,7 @@ pub(super) fn subscribe(
                 name,
                 extent,
                 tile: tiling.empty_tile(),
+                tiling,
                 released: Predicate::False,
                 producer: format!("IterateExtent#{}:{side}", base.id),
             }
@@ -136,7 +139,7 @@ impl Consumer for CartesianSource {
 impl CartesianIteration {
     fn arrive(&mut self) {
         for side in &mut self.sides {
-            let known = side.tile.to_guard().projection("IterateExtent");
+            let known = side.tile.to_guard(&side.tiling).projection("IterateExtent");
             let known = match known {
                 part @ (Projection::Within { .. } | Projection::Or(_)) => {
                     Projection::refuse_part_of_values("CartesianIteration::read", &part)
@@ -162,12 +165,8 @@ impl CartesianIteration {
                 decided.clone(),
                 BitSet::new(),
             );
-            let tiling = Tiling::data_function(
-                side.extent.clone(),
-                Tiling::cells(Extent::Base(BaseType::Unit)),
-            );
-            tile.restrict_to(&Projection::admitting(pending), &tiling);
-            side.tile.merge(tile);
+            tile.restrict_to(&Projection::admitting(pending), &side.tiling);
+            side.tile.merge(tile, &side.tiling);
             let Tile::DataFunction {
                 domain_predicate, ..
             } = &mut side.tile
@@ -252,8 +251,10 @@ impl CartesianIteration {
         });
         for (side, freed) in self.sides.iter_mut().zip(&freed) {
             side.released = side.released.union(freed);
-            side.tile
-                .remove_guarded(TileGuard::Function(FunctionGuard::Domain(freed.clone())));
+            side.tile.remove_guarded(
+                TileGuard::Function(FunctionGuard::Domain(freed.clone())),
+                &side.tiling,
+            );
             side.tile.compact();
         }
         for hold in &self.holds {
@@ -313,7 +314,7 @@ impl CartesianIteration {
         let decided = self.decided();
         let mut tile = Tile::data_function(keys.clone(), Box::new(keys), decided, BitSet::new());
         tile.restrict_to(&guard.projection("IterateExtent"), tiling);
-        tile.remove_guarded(obsolete.clone());
+        tile.remove_guarded(obsolete.clone(), tiling);
         tile
     }
 }
@@ -483,7 +484,11 @@ mod tests {
             Extent::DataSourceDomain(b.runtime()),
         );
         assert_eq!(rows(&mut *p), 2);
-        let held = p.read_in_pipeline(p.tiling().universal_guard()).to_guard();
+        let held = p
+            .read_in_pipeline(p.tiling().universal_guard())
+            .to_guard(&Tiling::held_by(
+                &p.read_in_pipeline(p.tiling().universal_guard()),
+            ));
         let key = Value::Record(HashMap::from([
             ("a".into(), Value::UInt(1)),
             ("b".into(), Value::UInt(0)),

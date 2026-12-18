@@ -1691,7 +1691,7 @@ impl TileProducer for FanOutProducer {
                     .read()
                     .unwrap_or_else(PoisonError::into_inner)
                     .get(projection.guard(self.tiling()));
-                answer.remove_guarded(self.slot_withheld(true));
+                answer.remove_guarded(self.slot_withheld(true), self.tiling());
                 answer.restrict_to(&projection, self.tiling());
                 return answer;
             }
@@ -1750,7 +1750,10 @@ impl TileProducer for FanOutProducer {
             let domain = self.tiling().domain_extent();
             let through = |guard: &TileGuard| match guard {
                 TileGuard::Function(FunctionGuard::Domain(pred)) => {
-                    match pred.as_prefix_in(domain.as_ref()) {
+                    let domain = domain
+                        .as_ref()
+                        .expect("a release of keys is over a tiling with a domain");
+                    match pred.as_prefix_in(domain) {
                         Some(Prefix::Through(position)) => Some(position),
                         _ => None,
                     }
@@ -1971,7 +1974,7 @@ impl MemoProducer {
         });
         let mut input = self.input.get(guard.clone());
         input.retain_finished_state_fields();
-        let mut released = input.to_guard();
+        let mut released = input.to_guard(self.input.tiling());
         // A static operand can wake this memo while a variant's payload is still
         // growing. Leave cells that no projection can name with the input until
         // the whole row arrives, so a later pull can still read and release them.
@@ -2001,7 +2004,7 @@ impl MemoProducer {
         #[cfg(debug_assertions)]
         if !partial {
             let mut unreleased = input.clone();
-            unreleased.remove_guarded(released.clone());
+            unreleased.remove_guarded(released.clone(), self.input.tiling());
             unreleased.compact();
             debug_assert!(
                 !unreleased.holds_a_plain_value(),
@@ -2019,7 +2022,7 @@ impl MemoProducer {
         let locked = partial.then(write_cache);
         let obsolete = self.obsolete_guard();
         if !obsolete.is_empty() {
-            input.remove_guarded(obsolete);
+            input.remove_guarded(obsolete, self.input.tiling());
             input.compact();
             if partial {
                 input.restrict_to(&projection, self.tiling());
@@ -2029,7 +2032,9 @@ impl MemoProducer {
         let delta = cache.append(input, &projection, self.tiling(), &self.obsolete_guard());
 
         if let Projection::Keys { level, keys } = &projection {
-            let complete = cache.complete_paths_at(*level).intersect(keys);
+            let complete = cache
+                .complete_paths_at(*level, self.tiling())
+                .intersect(keys);
             released =
                 released.union(&Projection::keys_at(*level, complete).guard(self.input.tiling()));
         }
@@ -2150,7 +2155,7 @@ impl BreakingProducer for MemoProducer {
             .cached_tile
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .to_guard();
+            .to_guard(self.tiling());
         let released = self.obsolete_guard();
         if released.is_empty() {
             return stated;
@@ -2228,7 +2233,7 @@ impl TileProducer for MemoProducer {
         } else {
             self.obsolete_guard()
         };
-        cache.remove_guarded_stated(release);
+        cache.remove_guarded_stated(release, self.tiling());
         cache.compact();
         drop(cache);
         self.input.release(guard);
@@ -2299,7 +2304,7 @@ mod nested_projection_tests {
             cells(&tile),
             "a merge appends the paths it adds"
         );
-        assert!(whole.is_terminal());
+        assert!(whole.is_terminal(producer.tiling()));
     }
 
     /// Settling the last leaf closes its group and the enclosing row. An empty sibling
@@ -2381,7 +2386,7 @@ mod nested_projection_tests {
             Tiling::cells(Extent::Base(BaseType::Int)),
         );
         let mut tile = int_column(vec![1, 2], Predicate::False);
-        tile.remove_guarded(keys_between(2, 2));
+        tile.remove_guarded(keys_between(2, 2), &Tiling::held_by(&tile));
         let mut memo = MemoProducer::over(
             Box::new(TestTileProducer::new(tile, tiling.clone())),
             &tiling,
@@ -4134,7 +4139,10 @@ mod projection_tests {
     fn a_consuming_memo_pulled_before_its_first_consume_pulls_nothing() {
         let (memo, pulled, _) = memo_over_stream();
         let tile = memo.get(ints().universal_guard());
-        assert!(tile.is_empty() && !tile.is_terminal(), "{tile:?}");
+        assert!(
+            tile.is_empty() && !tile.is_terminal(memo.tiling()),
+            "{tile:?}"
+        );
         assert!(
             pulled
                 .read()
@@ -4436,7 +4444,7 @@ mod consuming_tests {
         );
         memo.consume_in_pipeline(InputId::ONLY, field("items"));
         let answer = memo.get(ty.universal_guard());
-        assert!(answer.complete_keys().contains(&key));
+        assert!(answer.complete_keys(memo.tiling()).contains(&key));
         assert!(answer.completion_at(CurryLevel::OUTERMOST).contains(&key));
         memo.release(field("k"));
         assert!(

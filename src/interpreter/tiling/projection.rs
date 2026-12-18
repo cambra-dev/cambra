@@ -665,19 +665,20 @@ impl Projection {
     }
 
     /// The projection of the one path `path`, a key per level from the outermost: the key of its
-    /// last level under the keys above it.
+    /// last level under the keys above it. `levels` holds the domains the path runs through,
+    /// outermost first ([`Predicate::exactly_in`]).
     ///
     /// # Panics
     ///
     /// For an empty path, which names no level.
-    pub fn of_path(path: &[Value]) -> Projection {
+    pub fn of_path(path: &[Value], levels: &[&Extent]) -> Projection {
         let (last, above) = path.split_last().expect("a path names a key at its level");
-        let enclosing = above.iter().fold(Predicate::True, |enclosing, key| {
-            Predicate::qualified(enclosing, Predicate::point(key.clone()))
-        });
         Projection::keys_at(
             CurryLevel::new(above.len()),
-            Predicate::qualified(enclosing, Predicate::point(last.clone())),
+            Predicate::qualified(
+                Predicate::exactly_in(above, levels),
+                Predicate::point_in(last.clone(), levels[above.len()]),
+            ),
         )
     }
 
@@ -2014,11 +2015,11 @@ impl Tile {
         }
         if matches!(projection, Projection::Keys { .. } | Projection::Everything) {
             let mut answer = projection.apply(self, tiling);
-            answer.remove_guarded(released);
+            answer.remove_guarded(released, tiling);
             return answer;
         }
         let mut answer = self.rows_for_partial_projection(projection, tiling);
-        answer.remove_guarded(released);
+        answer.remove_guarded(released, tiling);
         answer.restrict_to(projection, tiling);
         answer
     }
@@ -2312,7 +2313,7 @@ mod tests {
     use intervalsets::{Interval, IntervalSet};
 
     fn positions(first: u64, last: u64) -> Predicate {
-        Predicate::intervals(IntervalSet::from(Interval::closed(
+        Predicate::intervals_held(IntervalSet::from(Interval::closed(
             Value::UInt(first),
             Value::UInt(last),
         )))
@@ -2692,7 +2693,7 @@ mod tests {
                 key(customer),
                 Projection::of_field(
                     "history",
-                    Projection::of_path(&[Value::UInt(day), Value::UInt(item)]),
+                    Projection::of_path_held(&[Value::UInt(day), Value::UInt(item)]),
                 ),
             )
         };
@@ -2758,10 +2759,13 @@ mod tests {
         );
         let mut id = row.clone();
         id.restrict_to(&projection, &tiling);
-        assert_eq!(id.to_guard(), projection.guard(&tiling));
+        assert_eq!(
+            id.to_guard(&Tiling::held_by(&id)),
+            projection.guard(&tiling)
+        );
         let mut rest = row.clone();
-        rest.remove_guarded(id.to_guard());
-        id.merge(rest);
+        rest.remove_guarded(id.to_guard(&Tiling::held_by(&id)), &Tiling::held_by(&rest));
+        id.merge(rest, &Tiling::held_by(&id));
         assert_eq!(id, row);
     }
 
@@ -2890,7 +2894,7 @@ mod tests {
             assert_eq!(asked.apply(&input, &ty), reference);
             let actual = input.restricted_after_release(&asked, &ty, release.clone());
             let mut reference = input.clone();
-            reference.remove_guarded(release.clone());
+            reference.remove_guarded(release.clone(), &Tiling::held_by(&reference));
             reference.restrict_to(&asked, &ty);
             assert_eq!(actual, reference);
         }
@@ -2959,11 +2963,17 @@ mod tests {
         tile.restrict_to(&projection, &tiling);
         assert_eq!(answer, tile);
         assert!(tile.check_from(&tiling) && crate::interpreter::validate_tile(&tile));
-        assert_eq!(tile.to_guard(), projection.guard(&tiling));
-        remainder.remove_guarded(tile.to_guard());
+        assert_eq!(
+            tile.to_guard(&Tiling::held_by(&tile)),
+            projection.guard(&tiling)
+        );
+        remainder.remove_guarded(
+            tile.to_guard(&Tiling::held_by(&tile)),
+            &Tiling::held_by(&remainder),
+        );
         assert!(remainder.check_from(&tiling) && crate::interpreter::validate_tile(&remainder));
         assert_eq!(
-            remainder.to_guard(),
+            remainder.to_guard(&Tiling::held_by(&remainder)),
             field(8, "id").union(&field(7, "variant")).guard(&tiling)
         );
         let Tile::DataFunction { codomain, .. } = &tile else {
@@ -3008,12 +3018,12 @@ mod tests {
             key(7),
             Projection::of_field(
                 "history",
-                Projection::of_path(&[Value::UInt(3), Value::UInt(2)]),
+                Projection::of_path_held(&[Value::UInt(3), Value::UInt(2)]),
             ),
         );
         tile.restrict_to(&asked, &tiling);
         assert_eq!(tile.paths_at(CurryLevel::OUTERMOST), [vec![Value::UInt(7)]]);
-        assert_eq!(tile.to_guard(), asked.guard(&tiling));
+        assert_eq!(tile.to_guard(&Tiling::held_by(&tile)), asked.guard(&tiling));
         assert!(tile.within_over(&asked, &tiling).is_ok());
     }
 
@@ -3057,7 +3067,7 @@ mod tests {
         let row = Projection::of_field("items", Projection::admitting(key(1))).guard(&root);
         let answer = producer.get(requested.clone());
         assert_eq!(*pulled.read().unwrap(), [row]);
-        assert_eq!(answer.to_guard(), requested);
+        assert_eq!(answer.to_guard(producer.tiling()), requested);
     }
 
     /// A record of two collection fields `a` and `b`, and the field `c` of plain values.
@@ -3379,7 +3389,7 @@ mod tests {
         inside.restrict_to(&projection, &tiling);
         let mut outside = three_rows();
         outside.restrict_to(&Projection::Everything.minus(&projection), &tiling);
-        outside.merge(inside);
+        outside.merge(inside, &Tiling::held_by(&outside));
         let mut merged = cells(&outside);
         merged.sort_by(|a, b| a.0.partial_cmp(&b.0).expect("positions are ordered"));
         assert_eq!(
@@ -3505,7 +3515,7 @@ mod tests {
             unreachable!()
         };
         *domain_predicate = key(0);
-        tile.merge(closed);
+        tile.merge(closed, &tiling);
         let after = tile.restricted_to_paths(members, &keys);
         assert_eq!(before.completion_at(groups), group);
         assert_eq!(
@@ -3938,7 +3948,7 @@ mod tests {
         // Released rows are no part of the answer, so their cells lie within any projection. What
         // the tile still states complete of them lies within a projection that names them only.
         let mut released = ints_by_position(&[10, 20], false);
-        released.remove_guarded(keys_between(0, 1));
+        released.remove_guarded(keys_between(0, 1), &Tiling::held_by(&released));
         assert_eq!(released.within(&admitting(0, 1)), Ok(()));
         assert!(released.within(&Projection::Nothing).is_err());
         assert!(released.within(&admitting(5, 6)).is_err());

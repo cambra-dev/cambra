@@ -205,7 +205,7 @@ impl LiveFeed {
 struct Emitted(std::sync::Mutex<Vec<String>>);
 
 impl cambra::interpreter::DataSink for Emitted {
-    fn process(&self, tile: &Tile) {
+    fn process(&self, tile: &Tile, _tiling: &cambra::interpreter::Tiling) {
         let Tile::DataFunction { codomain, .. } = tile else {
             return;
         };

@@ -42,7 +42,7 @@ use std::{
 
 use crate::{
     ccl::provenance::NodeId,
-    interpreter::tiling::{Tile, TileGuard, running_frontier},
+    interpreter::tiling::{Tile, TileGuard, Tiling, running_frontier},
 };
 
 /// Rows kept per reading.
@@ -126,20 +126,22 @@ impl ProbeSlot {
         self.0.lock().clone()
     }
 
-    /// Take a reading of `tile` for one producer. A no-op while probing is off.
+    /// Take a reading of `tile`, whose tiling is `tiling`, for one producer. A no-op while
+    /// probing is off.
     pub(crate) fn observe_named(
         &self,
         node_id: Option<NodeId>,
         producer_id: usize,
         name: impl FnOnce() -> String,
         tile: &Tile,
+        tiling: &Tiling,
         obsolete: &TileGuard,
     ) {
         if !self.is_enabled() {
             return;
         }
         if let Some(table) = self.0.lock().as_mut() {
-            table.observe_named(node_id, producer_id, name, tile, obsolete);
+            table.observe_named(node_id, producer_id, name, tile, tiling, obsolete);
         }
     }
 
@@ -304,15 +306,16 @@ impl ProbeTable {
         self.next_flow
     }
 
-    /// Render `tile`, and the `obsolete` guard the producer held when it
-    /// returned it, as a reading of this producer's probe, evicting the probe's
-    /// oldest reading once the ring is full.
+    /// Render `tile`, whose tiling is `tiling`, and the `obsolete` guard the producer held when
+    /// it returned it, as a reading of this producer's probe, evicting the probe's oldest reading
+    /// once the ring is full.
     pub fn observe(
         &mut self,
         node_id: Option<NodeId>,
         producer_id: usize,
         producer: &str,
         tile: &Tile,
+        tiling: &Tiling,
         obsolete: &TileGuard,
     ) {
         self.observe_named(
@@ -320,6 +323,28 @@ impl ProbeTable {
             producer_id,
             || producer.to_string(),
             tile,
+            tiling,
+            obsolete,
+        );
+    }
+
+    /// [`observe`](Self::observe) over the tiling `tile` is held as
+    /// ([`Tiling::held_by`]).
+    #[cfg(test)]
+    pub(crate) fn observe_held(
+        &mut self,
+        node_id: Option<NodeId>,
+        producer_id: usize,
+        producer: &str,
+        tile: &Tile,
+        obsolete: &TileGuard,
+    ) {
+        self.observe(
+            node_id,
+            producer_id,
+            producer,
+            tile,
+            &Tiling::held_by(tile),
             obsolete,
         );
     }
@@ -333,9 +358,10 @@ impl ProbeTable {
         producer_id: usize,
         name: impl FnOnce() -> String,
         tile: &Tile,
+        tiling: &Tiling,
         obsolete: &TileGuard,
     ) {
-        let rendered = render(tile, self.rows_per_reading);
+        let rendered = render(tile, tiling, self.rows_per_reading);
         let key = (node_id, producer_id);
         let name = match self.probes.get(&key) {
             Some(probe) => {
@@ -503,8 +529,8 @@ struct Rendered {
     total: usize,
 }
 
-/// The last `limit` rows of `tile`, rendered.
-fn render(tile: &Tile, limit: usize) -> Rendered {
+/// The last `limit` rows of `tile`, whose tiling is `tiling`, rendered.
+fn render(tile: &Tile, tiling: &Tiling, limit: usize) -> Rendered {
     match tile {
         column @ Tile::Scalar(_) => {
             let total = column.len();
@@ -617,7 +643,8 @@ fn render(tile: &Tile, limit: usize) -> Rendered {
             let completeness = if closures.terminal() {
                 "True".to_string()
             } else {
-                bounded(|out| write!(out, "{:?}", running_frontier(frontier)))
+                let domain = tiling.domain().expect("a store's tiling has a domain");
+                bounded(|out| write!(out, "{:?}", running_frontier(frontier, domain)))
             };
             Rendered {
                 shape: "Store",
@@ -952,7 +979,7 @@ mod tests {
     #[test]
     fn a_reading_of_a_collection_keeps_its_keys_values_and_completeness() {
         let mut probes = ProbeTable::with_defaults();
-        probes.observe(
+        probes.observe_held(
             None,
             1,
             "MapResultWithSource#1",
@@ -988,7 +1015,7 @@ mod tests {
     #[test]
     fn a_deleted_position_is_rendered_and_marked() {
         let mut probes = ProbeTable::with_defaults();
-        probes.observe(
+        probes.observe_held(
             None,
             1,
             "Restrict#1",
@@ -1010,7 +1037,7 @@ mod tests {
     #[test]
     fn rows_survive_any_number_of_empty_readings() {
         let mut probes = ProbeTable::with_defaults();
-        probes.observe(
+        probes.observe_held(
             None,
             1,
             "Restrict#1",
@@ -1018,7 +1045,7 @@ mod tests {
             &unreleased(),
         );
         for _ in 0..64 {
-            probes.observe(
+            probes.observe_held(
                 None,
                 1,
                 "Restrict#1",
@@ -1042,7 +1069,7 @@ mod tests {
     #[test]
     fn only_a_reading_carrying_rows_counts_as_a_flow() {
         let mut probes = ProbeTable::with_defaults();
-        probes.observe(
+        probes.observe_held(
             None,
             1,
             "Restrict#1",
@@ -1051,7 +1078,7 @@ mod tests {
         );
         assert_eq!(probes.flows(), 0);
 
-        probes.observe(
+        probes.observe_held(
             None,
             1,
             "Restrict#1",
@@ -1064,7 +1091,7 @@ mod tests {
     #[test]
     fn a_reading_keeps_the_last_rows_and_counts_the_rest() {
         let mut probes = ProbeTable::new(2);
-        probes.observe(
+        probes.observe_held(
             None,
             1,
             "P#1",
@@ -1088,14 +1115,14 @@ mod tests {
     #[test]
     fn a_producer_answering_empty_on_a_second_pull_still_reads_as_its_data() {
         let mut probes = ProbeTable::with_defaults();
-        probes.observe(
+        probes.observe_held(
             None,
             1,
             "IterateExtent#1",
             &collection(&[0], &["a"], &[]),
             &unreleased(),
         );
-        probes.observe(
+        probes.observe_held(
             None,
             1,
             "IterateExtent#1",
@@ -1113,14 +1140,14 @@ mod tests {
     #[test]
     fn a_producer_answering_twice_alike_is_not_doubled() {
         let mut probes = ProbeTable::with_defaults();
-        probes.observe(
+        probes.observe_held(
             None,
             1,
             "Memo#2",
             &collection(&[0], &["a"], &[]),
             &unreleased(),
         );
-        probes.observe(
+        probes.observe_held(
             None,
             1,
             "Memo#2",
@@ -1137,8 +1164,8 @@ mod tests {
     fn one_operator_with_two_producers_keeps_them_apart() {
         let node = Some(NodeId::fresh());
         let mut probes = ProbeTable::with_defaults();
-        probes.observe(node, 1, "FanOut#1", &strings(&["left"]), &unreleased());
-        probes.observe(node, 2, "FanOut#1", &strings(&["right"]), &unreleased());
+        probes.observe_held(node, 1, "FanOut#1", &strings(&["left"]), &unreleased());
+        probes.observe_held(node, 2, "FanOut#1", &strings(&["right"]), &unreleased());
 
         assert_eq!(probes.probe_keys().count(), 2);
         assert_eq!(values(newest(&probes, node, 1)), vec!["\"left\""]);
@@ -1160,7 +1187,7 @@ mod tests {
         );
 
         let mut probes = ProbeTable::with_defaults();
-        probes.observe(None, 1, "FanIn#1", &tile, &unreleased());
+        probes.observe_held(None, 1, "FanIn#1", &tile, &unreleased());
         let reading = newest(&probes, None, 1);
         assert_eq!(values(reading), vec!["(tagged: \"> a\", text: \"a\")"]);
     }
@@ -1184,7 +1211,7 @@ mod tests {
         );
 
         let mut probes = ProbeTable::with_defaults();
-        probes.observe(None, 1, "GroupBy#1", &tile, &unreleased());
+        probes.observe_held(None, 1, "GroupBy#1", &tile, &unreleased());
         let reading = newest(&probes, None, 1);
         assert_eq!(reading.shape, "DataFunction");
         assert_eq!(
@@ -1199,7 +1226,7 @@ mod tests {
     fn a_long_value_is_cut_at_the_cell_budget() {
         let long = "x".repeat(CHARS_PER_CELL * 4);
         let mut probes = ProbeTable::with_defaults();
-        probes.observe(
+        probes.observe_held(
             None,
             1,
             "Memo#1",
@@ -1229,7 +1256,7 @@ mod tests {
             Tile::data_function(uints(&[0]), Box::new(inner), Predicate::True, BitSet::new());
 
         let mut probes = ProbeTable::with_defaults();
-        probes.observe(None, 1, "GroupBy#1", &tile, &unreleased());
+        probes.observe_held(None, 1, "GroupBy#1", &tile, &unreleased());
         let reading = newest(&probes, None, 1);
         let value = &reading.rows[0].value;
         let (shown, marker) = value.split_once('…').expect("the value was cut");
@@ -1253,7 +1280,7 @@ mod tests {
             Tile::data_function(uints(&[0]), Box::new(store), Predicate::True, BitSet::new());
 
         let mut probes = ProbeTable::with_defaults();
-        probes.observe(None, 1, "Sink#1", &tile, &unreleased());
+        probes.observe_held(None, 1, "Sink#1", &tile, &unreleased());
         let reading = newest(&probes, None, 1);
         assert_eq!(values(reading), vec!["(acc: [u0 ↦ \"a\", u2 ↦ \"b\"])"]);
     }
@@ -1289,12 +1316,12 @@ mod tests {
         // The changelog's cell tiling, as `Tiling::store_state` derives it.
         let cells = Tile::from_values(
             changes.iter().map(|c| c.to_tile(&map)).collect(),
-            &crate::interpreter::tiling::Tiling::cells(StoreChange::extent(&map)).extent(),
+            &Tiling::cells(StoreChange::extent(&map)).extent(),
         );
         let store = one_key_store("m", vec![0, 1], cells, Some(1), false);
 
         let mut probes = ProbeTable::with_defaults();
-        probes.observe(None, 1, "Commit#1", &store, &unreleased());
+        probes.observe_held(None, 1, "Commit#1", &store, &unreleased());
         let reading = newest(&probes, None, 1);
         assert_eq!(
             reading.rows[0].value,
@@ -1309,7 +1336,7 @@ mod tests {
     fn a_reading_of_a_store_keeps_each_keys_changelog_and_the_frontier_it_decided() {
         let mut probes = ProbeTable::with_defaults();
         let live = one_key_store("acc", vec![0, 1], strings(&["a", "b"]), Some(1), false);
-        probes.observe(None, 1, "Commit#1", &live, &unreleased());
+        probes.observe_held(None, 1, "Commit#1", &live, &unreleased());
 
         let reading = newest(&probes, None, 1);
         assert_eq!(reading.shape, "Store");
@@ -1323,7 +1350,7 @@ mod tests {
         );
 
         let done = one_key_store("acc", vec![0, 1], strings(&["a", "b"]), Some(1), true);
-        probes.observe(None, 1, "Commit#1", &done, &unreleased());
+        probes.observe_held(None, 1, "Commit#1", &done, &unreleased());
         let reading = newest(&probes, None, 1);
         assert_eq!(reading.completeness.as_deref(), Some("True"));
     }
@@ -1389,9 +1416,9 @@ mod tests {
     #[test]
     fn a_sequence_number_orders_every_reading() {
         let mut probes = ProbeTable::with_defaults();
-        probes.observe(None, 1, "A#1", &strings(&["x"]), &unreleased());
-        probes.observe(None, 2, "B#1", &strings(&["y"]), &unreleased());
-        probes.observe(None, 1, "A#1", &strings(&["z"]), &unreleased());
+        probes.observe_held(None, 1, "A#1", &strings(&["x"]), &unreleased());
+        probes.observe_held(None, 2, "B#1", &strings(&["y"]), &unreleased());
+        probes.observe_held(None, 1, "A#1", &strings(&["z"]), &unreleased());
 
         let flow = probes.last_flow(None, 1).expect("observed");
         assert_eq!(flow.newest.seq, 2, "the gap is B's reading");
@@ -1404,12 +1431,12 @@ mod tests {
     fn an_obsolete_guard_is_reported_only_once_something_is_released() {
         let mut probes = ProbeTable::with_defaults();
         let tile = collection(&[0], &["a"], &[]);
-        probes.observe(None, 1, "Memo#1", &tile, &unreleased());
+        probes.observe_held(None, 1, "Memo#1", &tile, &unreleased());
         assert_eq!(newest(&probes, None, 1).obsolete, None);
         let released = TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(
             Value::UInt(0),
         )));
-        probes.observe(None, 1, "Memo#1", &tile, &released);
+        probes.observe_held(None, 1, "Memo#1", &tile, &released);
 
         assert_eq!(
             newest(&probes, None, 1).obsolete,
@@ -1421,7 +1448,14 @@ mod tests {
     fn a_slot_takes_readings_only_while_enabled() {
         let slot = ProbeSlot::default();
         let tile = collection(&[0], &["a"], &[]);
-        slot.observe_named(None, 1, || "P#1".into(), &tile, &unreleased());
+        slot.observe_named(
+            None,
+            1,
+            || "P#1".into(),
+            &tile,
+            &Tiling::held_by(&tile),
+            &unreleased(),
+        );
         assert!(
             slot.with_table(|table| table.probe_keys().count())
                 .is_none(),
@@ -1429,7 +1463,14 @@ mod tests {
         );
 
         slot.enable();
-        slot.observe_named(None, 1, || "P#1".into(), &tile, &unreleased());
+        slot.observe_named(
+            None,
+            1,
+            || "P#1".into(),
+            &tile,
+            &Tiling::held_by(&tile),
+            &unreleased(),
+        );
         assert_eq!(slot.with_table(|table| table.probe_keys().count()), Some(1));
 
         slot.disable();
@@ -1455,6 +1496,7 @@ mod tests {
             1,
             || "P#1".into(),
             &collection(&[0], &["a"], &[]),
+            &Tiling::held_by(&collection(&[0], &["a"], &[])),
             &unreleased(),
         );
         let publisher = slot.clone();
@@ -1489,7 +1531,14 @@ mod tests {
         });
         let tile = collection(&[0], &["a"], &[]);
         for producer in 0..1000 {
-            slot.observe_named(None, producer, || "P".into(), &tile, &unreleased());
+            slot.observe_named(
+                None,
+                producer,
+                || "P".into(),
+                &tile,
+                &Tiling::held_by(&tile),
+                &unreleased(),
+            );
         }
         switcher
             .join()
@@ -1511,7 +1560,7 @@ mod tests {
     fn two_names_under_one_probe_key_are_refused() {
         let mut probes = ProbeTable::with_defaults();
         let tile = collection(&[0], &["a"], &[]);
-        probes.observe(None, 1, "Memo#1", &tile, &unreleased());
-        probes.observe(None, 1, "Restrict#1", &tile, &unreleased());
+        probes.observe_held(None, 1, "Memo#1", &tile, &unreleased());
+        probes.observe_held(None, 1, "Restrict#1", &tile, &unreleased());
     }
 }

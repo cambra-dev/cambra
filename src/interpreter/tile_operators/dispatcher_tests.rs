@@ -23,7 +23,7 @@ use crate::interpreter::dispatcher::{
     Admission, BreakerHandle, Dispatcher, Event, Morsel, Next, PipelineId, finish_pipeline, run,
 };
 use crate::interpreter::{
-    BaseType, ColumnValue, Extent, domain_prefix, forwarding_consumer_tagging, shared_consumer,
+    BaseType, ColumnValue, Extent, domain_prefix_held, forwarding_consumer_tagging, shared_consumer,
 };
 
 /// A morsel size larger than any held collection: every guard is one morsel.
@@ -566,7 +566,7 @@ impl TileProducer for Positions {
 fn finish_row_released_through(path: Vec<Value>) {
     let breaker = Arc::new(Scripted::releasing(
         Box::new(Positions::new()),
-        domain_prefix(path),
+        domain_prefix_held(path),
     ));
     let breakers: Vec<BreakerHandle> = vec![breaker];
     let dispatcher = Dispatcher::new(vec![vec![]], UNBOUNDED);
@@ -775,7 +775,7 @@ fn every_chain_answers_the_same_at_every_morsel_size() {
             let (_, _, breaker, tiling) = run_chain(top, rows);
             let held = breaker.final_guard();
             let answer = breaker.get(tiling.universal_guard());
-            (held, answer.to_guard(), rows_only(answer))
+            (held, answer.to_guard(breaker.tiling()), rows_only(answer))
         };
         let whole = outcome(UNBOUNDED);
         for rows in [1, 3] {

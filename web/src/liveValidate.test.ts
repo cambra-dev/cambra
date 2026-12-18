@@ -107,7 +107,7 @@ describe("the golden probe frame", () => {
     expect(f.nodes[1]?.probes.map((p) => p.producerId)).toEqual([1, 2]);
     expect(f.sources[0]?.nodeIds).toEqual([1]);
     expect(f.nodes[1]?.probes[1]?.obsolete).toBe(
-      "Function(Domain(Intervals(IntervalSet { intervals: [Interval(Finite(FullyBounded(Bound(Closed, u0), Bound(Closed, u0))))] })))",
+      "Function(Domain(Intervals { range: UInt, set: IntervalSet { intervals: [Interval(Finite(FullyBounded(Bound(Closed, u0), Bound(Closed, u0))))] } }))",
     );
   });
 });

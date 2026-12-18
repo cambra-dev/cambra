@@ -169,8 +169,13 @@ impl ConverseProducer {
                 .all(|path| path.len() == self.level.index() + 1),
             "an input row's path runs through the standing levels to its key: {paths:?}"
         );
-        let rows =
-            Predicate::union_all(paths.iter().map(|path| Predicate::exactly(path)).collect());
+        let levels = self.input.tiling().level_domains();
+        let rows = Predicate::union_all(
+            paths
+                .iter()
+                .map(|path| Predicate::exactly_in(path, &levels))
+                .collect(),
+        );
         beneath_standing(self.level, TileGuard::Function(FunctionGuard::Domain(rows)))
     }
 
@@ -190,17 +195,22 @@ impl ConverseProducer {
             return (out, held);
         }
         let mut held = Vec::new();
-        let out = input.map_groups(self.level, self.empty_level.clone(), &mut |path, group| {
-            let (out, rows) = converse_collection(group.into_owned());
-            held.extend(rows.into_iter().map(|(value, key)| {
-                let mut out = path.to_vec();
-                out.extend([value, key.clone()]);
-                let mut input = path.to_vec();
-                input.push(key);
-                (out, input)
-            }));
-            out
-        });
+        let out = input.map_groups(
+            self.level,
+            self.empty_level.clone(),
+            &mut |path, group| {
+                let (out, rows) = converse_collection(group.into_owned());
+                held.extend(rows.into_iter().map(|(value, key)| {
+                    let mut out = path.to_vec();
+                    out.extend([value, key.clone()]);
+                    let mut input = path.to_vec();
+                    input.push(key);
+                    (out, input)
+                }));
+                out
+            },
+            self.input.tiling(),
+        );
         (out, held)
     }
 
@@ -466,7 +476,7 @@ impl TileProducer for ConverseProducer {
         // the release reached `release_impl` before the row arrived.
         let released = self.obsolete_guard();
         if !released.is_empty() {
-            out.remove_guarded(released);
+            out.remove_guarded(released, self.tiling());
         }
         out.restrict_to(&projection, self.tiling());
         // A group is the input rows whose value is its key, and each input key stands beneath
@@ -910,10 +920,12 @@ impl TileProducer for UncurryProducer {
         // Pair beneath the standing levels, which stand unchanged: a row's group is a
         // curried collection in its own right, so the pairing below is the same one a
         // depth-zero `Uncurry` does to the whole tile.
-        let mut result =
-            input_tile.map_groups(self.level, self.empty_pair.clone(), &mut |_, group| {
-                pair_two_levels(group.into_owned())
-            });
+        let mut result = input_tile.map_groups(
+            self.level,
+            self.empty_pair.clone(),
+            &mut |_, group| pair_two_levels(group.into_owned()),
+            self.input.tiling(),
+        );
         result.restrict_to(&projection, self.tiling());
         result
     }
@@ -1483,7 +1495,9 @@ impl FilterProducer {
         projection: &Projection,
     ) -> Tile {
         let mut input = self.input.get(projection.guard(self.input.tiling()));
-        compact_answer(&mut input, || self.input.withheld_guard());
+        compact_answer(&mut input, self.input.tiling(), || {
+            self.input.withheld_guard()
+        });
         predicate.filter_keys(input.values_at_mut(self.level));
         input
     }
@@ -1504,7 +1518,14 @@ impl FilterProducer {
             (pred @ Tile::Scalar(_), mut input @ Tile::DataFunction { .. }) => {
                 if matches!(&pred, Tile::Scalar(values) if values.is_empty()) {
                     let paths = input.row_paths_at(self.level.index() + 1);
-                    retain_answered(&mut input, self.level, &paths, &[], &[]);
+                    retain_answered(
+                        &mut input,
+                        self.level,
+                        &paths,
+                        &[],
+                        &[],
+                        self.input.tiling(),
+                    );
                     return input;
                 }
                 let Some(Value::ComputableFunction(f)) = pred.as_single() else {
@@ -1524,7 +1545,7 @@ impl FilterProducer {
                 let mask = func_result
                     .as_bools()
                     .unwrap_or_else(|| panic!("Expected boolean mask"));
-                input.reject_keys(mask);
+                input.reject_keys(mask, self.input.tiling());
                 input
             }
             // The predicate is a collection over the input's levels down to the masked one,
@@ -1573,7 +1594,14 @@ impl FilterProducer {
                 }
                 let input_paths = input.row_paths_at(depth);
                 let pred_paths = pred.row_paths_at(depth);
-                retain_answered(&mut input, self.level, &input_paths, &pred_paths, answers);
+                retain_answered(
+                    &mut input,
+                    self.level,
+                    &input_paths,
+                    &pred_paths,
+                    answers,
+                    self.input.tiling(),
+                );
                 input
             }
             _ => panic!("Invalid Filter input tiles"),
@@ -1592,13 +1620,14 @@ impl FilterProducer {
 /// releases only by what its output hands on (`predicate_release`).
 ///
 /// Each input path looks its answer up by path, so a pull is linear in the two sides however
-/// many entries are undecided.
+/// many entries are undecided. `tiling` is the input's.
 fn retain_answered(
     input: &mut Tile,
     level: CurryLevel,
     input_paths: &[Vec<Value>],
     pred_paths: &[Vec<Value>],
     answers: &[bool],
+    tiling: &Tiling,
 ) {
     let answer_at: HashMap<&[Value], bool> = pred_paths
         .iter()
@@ -1620,7 +1649,7 @@ fn retain_answered(
             None => {}
         }
     }
-    input.withhold(level, &keep, &withheld);
+    input.withhold(level, &keep, &withheld, tiling);
 }
 
 /// What a filter's predicate no longer needs, given the release `guard` of the filter's
@@ -1771,7 +1800,7 @@ impl TileProducer for RestrictProducer {
                     domain_predicate,
                     deleted,
                 );
-                output.reject_keys(mask);
+                output.reject_keys(mask, self.tiling());
                 output
             }
             _ => panic!("Restrict: predicate must produce a DataFunction tile"),
@@ -1805,7 +1834,15 @@ impl TileProducer for RestrictProducer {
 /// far and left open, so a later tile adds to its group
 /// ([`Tile::append_open_level_beneath`]). The pairs state what the inner side states of the
 /// keys under each paired row.
-fn pair_one_level(outer: &Tile, inner: &Tile, second: Paired) -> Tile {
+///
+/// `outer_tiling` and `inner_tiling` are the two sides' tilings at the paired level.
+fn pair_one_level(
+    outer: &Tile,
+    inner: &Tile,
+    second: Paired,
+    outer_tiling: &Tiling,
+    inner_tiling: &Tiling,
+) -> Tile {
     let (
         Tile::DataFunction {
             domain: outer_keys,
@@ -1861,20 +1898,21 @@ fn pair_one_level(outer: &Tile, inner: &Tile, second: Paired) -> Tile {
     // consumer releases what a statement calls complete, so that row's pairs are released
     // before they exist and never delivered. So the level is appended open: it calls
     // complete what both sides do and nothing more.
-    let outer_complete = outer.complete_keys();
+    let outer_complete = outer.complete_keys(outer_tiling);
     if let Tile::DataFunction {
         domain_predicate, ..
     } = &mut emitted
     {
-        *domain_predicate = outer_complete.intersect(&inner.complete_keys());
+        *domain_predicate = outer_complete.intersect(&inner.complete_keys(inner_tiling));
     }
     // A pair is complete where the inner side calls its key complete under the row, by the
     // group's statement or the row's (`Tile::completion_at`), and the outer row's value is whole.
     // A scalar value is whole once its row is there. A value holding a level is whole where the
     // outer side calls its row complete. A statement about a row this side has not paired would
     // release pairs before they exist, so it is cut to the paired rows.
-    let mut rows = Predicate::from_column_value(
+    let mut rows = Predicate::from_column_value_in(
         &outer_keys.select_indices(paired.iter().copied(), paired.len()),
+        outer_tiling.level().0,
     );
     if outer_values.holds_a_level() {
         rows = rows.intersect(&outer_complete);
@@ -2200,22 +2238,37 @@ impl TileProducer for ProductProducer {
         let mut inner_parents = Vec::with_capacity(self.level.index());
         let outer_complete = outer_tile.completions_through(self.level, |p| outer_parents.push(p));
         let inner_complete = inner_tile.completions_through(self.level, |p| inner_parents.push(p));
+        let outer_tiling = self.outer.tiling().values_at(self.level);
+        let inner_tiling = self.inner.tiling().values_at(self.level);
         let mut tile = if let Some(enclosing) = self.level.enclosing() {
             let outer_parent = &outer_parents[enclosing.index()];
             let inner_parent = &inner_parents[enclosing.index()];
             let inner_rows = inner_tile.rows_by_path(enclosing);
             let outer_groups = outer_tile.values_at(self.level);
             let inner_groups = inner_tile.values_at(self.level);
-            outer_tile.regroup_paths(self.level, self.empty_level.clone(), &mut |row, path| {
-                let Some(&at) = inner_rows.get(path) else {
-                    return self.empty_level.clone();
-                };
-                let outer = outer_groups.group_under(row, path, outer_parent.contains_path(path));
-                let inner = inner_groups.group_under(at, path, inner_parent.contains_path(path));
-                pair_one_level(&outer, &inner, self.second)
-            })
+            outer_tile.regroup_paths(
+                self.level,
+                self.empty_level.clone(),
+                &mut |row, path| {
+                    let Some(&at) = inner_rows.get(path) else {
+                        return self.empty_level.clone();
+                    };
+                    let outer =
+                        outer_groups.group_under(row, path, outer_parent.contains_path(path));
+                    let inner =
+                        inner_groups.group_under(at, path, inner_parent.contains_path(path));
+                    pair_one_level(&outer, &inner, self.second, outer_tiling, inner_tiling)
+                },
+                self.outer.tiling(),
+            )
         } else {
-            pair_one_level(&outer_tile, &inner_tile, self.second)
+            pair_one_level(
+                &outer_tile,
+                &inner_tile,
+                self.second,
+                outer_tiling,
+                inner_tiling,
+            )
         };
         // A standing row is complete only where both sides are complete.
         for (depth, (outer, inner)) in outer_parents.into_iter().zip(inner_parents).enumerate() {
@@ -2237,7 +2290,7 @@ impl TileProducer for ProductProducer {
         {
             *domain_predicate = domain_predicate.union(&rows_complete);
         }
-        tile.remove_guarded(self.obsolete_guard().clone());
+        tile.remove_guarded(self.obsolete_guard().clone(), self.tiling());
         // The completeness intersected above is each side's, which a side states over the region
         // it was pulled at and the pairing restates over the product's keys, so it is cut to the
         // projection whether or not the sides were pulled at more.
@@ -2529,7 +2582,7 @@ mod correlation_tests {
 mod tests {
     use super::*;
     use crate::interpreter::tile_operators::test_helpers::TestTileProducer;
-    use crate::interpreter::{BaseType, ColumnValue, Extent, domain_prefix};
+    use crate::interpreter::{BaseType, ColumnValue, Extent, domain_prefix_held};
 
     /// Keys standing over values that are no longer a collection follow nothing: `MapDomain`
     /// states that the keys of the level whose groups it replaces with their keys do not follow,
@@ -2615,7 +2668,7 @@ mod tests {
             (tuple_field(0), Value::UInt(2)),
             (tuple_field(1), Value::UInt(0)),
         ]));
-        let released = domain_prefix(vec![Value::UInt(1), pair]);
+        let released = domain_prefix_held(vec![Value::UInt(1), pair]);
         let domain = |p: Predicate| TileGuard::Function(FunctionGuard::Domain(p));
         let codomain = |g: TileGuard| TileGuard::Function(FunctionGuard::Codomain(Box::new(g)));
         // Rows before 1 whole; under row 1, outer keys before 2 whole, and under outer key 2
@@ -2884,7 +2937,10 @@ mod tests {
             Predicate::False,
             BitSet::new(),
         );
-        assert!(input.is_terminal(), "both keys held whole: {input:?}");
+        assert!(
+            input.is_terminal(&Tiling::held_by(&input)),
+            "both keys held whole: {input:?}"
+        );
         let keep_false = Arc::new(Constant::new(
             Value::ComputableFunction(crate::interpreter::FunctionDef::UnaryOp(
                 crate::interpreter::unary_op::UnaryOpKind::Not,
@@ -2902,10 +2958,10 @@ mod tests {
             level: CurryLevel::OUTERMOST,
         };
         let mut answer = filter.read_in_pipeline(tiling.universal_guard());
-        assert!(answer.is_terminal(), "{answer:?}");
+        assert!(answer.is_terminal(filter.tiling()), "{answer:?}");
         answer.compact();
         assert!(
-            answer.is_terminal(),
+            answer.is_terminal(filter.tiling()),
             "the rejected key is stated complete, so removing it keeps the answer terminal: \
              {answer:?}"
         );
@@ -2961,12 +3017,14 @@ mod tests {
             [0].into_iter().collect(),
         );
         let paths = input.paths_at(CurryLevel::OUTERMOST);
+        let tiling = Tiling::held_by(&input);
         retain_answered(
             &mut input,
             CurryLevel::OUTERMOST,
             &paths,
             &paths[1..2],
             &[true],
+            &tiling,
         );
         assert_eq!(
             input.paths_at(CurryLevel::OUTERMOST),
@@ -4530,7 +4588,7 @@ mod tests {
         ))));
         let out = producer.read_in_pipeline(row_zero.clone());
         assert!(
-            guard_covers(&out.to_guard(), &row_zero),
+            guard_covers(&out.to_guard(producer.tiling()), &row_zero),
             "both sides state row 0 complete under every enclosing row: {out:?}"
         );
     }
@@ -4844,11 +4902,15 @@ mod filter_projection_tests {
             };
             let waiting = filter.read_in_pipeline(tiling.universal_guard());
             assert!(waiting.row_paths_at(1).is_empty());
-            assert!(waiting.complete_keys().is_false());
+            assert!(waiting.complete_keys(filter.tiling()).is_false());
             *next.write().unwrap() = input_at(false);
             let first = filter.read_in_pipeline(tiling.universal_guard());
             assert_eq!(first.row_paths_at(1), [vec![Value::UInt(1)]]);
-            assert!(!first.complete_keys().contains(&Value::UInt(0)));
+            assert!(
+                !first
+                    .complete_keys(filter.tiling())
+                    .contains(&Value::UInt(0))
+            );
             *next.write().unwrap() = input_at(true);
             let later = filter.read_in_pipeline(tiling.universal_guard());
             assert_eq!(
@@ -4973,7 +5035,7 @@ mod filter_projection_tests {
         filter.predicate = FilterPredicate::Stream(Box::new(predicate));
         let kept = filter.read_in_pipeline(keys_between(0, ROWS - 1));
         assert_eq!(int_entries(&kept), [(0, 0), (2, 20), (4, 40), (6, 60)]);
-        filter.release(kept.to_guard());
+        filter.release(kept.to_guard(filter.tiling()));
         let everything = || keys_between(0, ROWS - 1);
         assert_eq!(
             *input_released
@@ -5070,7 +5132,7 @@ mod filter_projection_tests {
             "positions 5 and 7 have not arrived, so only the input's decided prefix is complete"
         );
 
-        filter.release(first.to_guard());
+        filter.release(first.to_guard(filter.tiling()));
         *input_cell.write().unwrap_or_else(PoisonError::into_inner) =
             column(vec![4, 5, 7], from_4.clone(), value);
         *predicate_cell
@@ -5865,7 +5927,7 @@ mod uncurry_projection_tests {
         #[derive(Default)]
         struct Deliveries(Mutex<Vec<Vec<Value>>>);
         impl DataSink for Deliveries {
-            fn process(&self, tile: &Tile) {
+            fn process(&self, tile: &Tile, _tiling: &Tiling) {
                 let Tile::DataFunction { domain, .. } = tile else {
                     panic!("expected a collection of pairs")
                 };
@@ -6162,7 +6224,13 @@ mod product_projection_tests {
             Predicate::False,
             BitSet::new(),
         );
-        let paired = pair_one_level(&outer, &inner, Paired::Key);
+        let paired = pair_one_level(
+            &outer,
+            &inner,
+            Paired::Key,
+            &Tiling::held_by(&outer),
+            &Tiling::held_by(&inner),
+        );
         let Tile::DataFunction {
             domain_predicate, ..
         } = paired.values_at(CurryLevel::new(1))
@@ -6221,7 +6289,13 @@ mod product_projection_tests {
             )
         };
         let pairs_stated = |outer: Tile| {
-            let paired = pair_one_level(&outer, &inner, Paired::Key);
+            let paired = pair_one_level(
+                &outer,
+                &inner,
+                Paired::Key,
+                &Tiling::held_by(&outer),
+                &Tiling::held_by(&inner),
+            );
             let Tile::DataFunction {
                 domain_predicate, ..
             } = paired.values_at(CurryLevel::new(1))
@@ -6690,7 +6764,7 @@ mod converse_pull_tests {
         let rest = TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
             FunctionGuard::Domain(Predicate::True.minus(&Predicate::at_or_below(Value::UInt(4)))),
         ))));
-        answer.merge(converse.read_in_pipeline(rest));
+        answer.merge(converse.read_in_pipeline(rest), converse.tiling());
         let stated = answer.level_statement();
         assert!(stated.contains(&Value::int(5)), "{answer:?}");
         assert!(stated.contains(&Value::int(0)), "{answer:?}");

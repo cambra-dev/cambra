@@ -70,27 +70,7 @@ use crate::interpreter::tile_operators::{
     OperatorBase, ProducerStateInfo, column_of_rows, impl_operator_base, impl_producer_base,
     stored_value_tile, with_values_at,
 };
-use crate::interpreter::tiling::{domain_prefix_over, row_watermark, store_frontier_rows};
-
-/// The domains of `tiling`'s levels, outermost first, down to and including a store's
-/// positions: what a path through an induction store or its source runs through.
-fn path_levels(tiling: &Tiling) -> Vec<Extent> {
-    let mut levels = Vec::new();
-    let mut at = tiling;
-    loop {
-        match at {
-            Tiling::DataFunction { domain, codomain } => {
-                levels.push(domain.clone());
-                at = codomain;
-            }
-            Tiling::Store { domain, .. } => {
-                levels.push(domain.clone());
-                return levels;
-            }
-            _ => return levels,
-        }
-    }
-}
+use crate::interpreter::tiling::{domain_prefix, row_watermark, store_frontier_rows};
 
 struct Effect {
     snapshot: Position,
@@ -753,7 +733,7 @@ impl CommitEngine {
     /// engine has never written is present with an empty changelog. That is what a fold
     /// needs to distinguish "written nothing yet" from "not a key of this store".
     pub fn render_full_store_tile(&self, tiling: &Tiling) -> Tile {
-        store_tile(&[(Vec::new(), self)], tiling, false)
+        store_tile(&[(Vec::new(), self)], tiling, false, &[])
     }
 
     /// The decided frontier as a predicate: the watermark, or `False` for an induction
@@ -794,17 +774,26 @@ fn render_engines(engines: &Engines, tiling: &Tiling, complete: &[Predicate]) ->
     } else {
         complete
     };
-    render_engines_level(engines, tiling, complete, done, &[])
+    render_engines_level(
+        engines,
+        tiling,
+        complete,
+        done,
+        &[],
+        &tiling.level_domains(),
+    )
 }
 
 /// One level of [`render_engines`]'s walk, with `terminal` the whole induction store's and
-/// `above` the path of the row this level stands under.
+/// `above` the path of the row this level stands under. `levels` holds the domains of the whole
+/// tiling's levels, outermost first, which the rows' paths run through.
 fn render_engines_level(
     engines: &Engines,
     tiling: &Tiling,
     complete: &[Predicate],
     terminal: bool,
     above: &[Value],
+    levels: &[&Extent],
 ) -> Tile {
     let (level_complete, beneath) = complete.split_first().unwrap_or_else(|| {
         unreachable!("an induction store states completion at every level of its decision stream")
@@ -835,6 +824,7 @@ fn render_engines_level(
             &[(above.to_vec(), engine.as_ref().unwrap_or(&unopened))],
             tiling,
             terminal && engine.is_some(),
+            levels,
         );
     };
     let Engines::Rows(rows) = engines else {
@@ -849,7 +839,7 @@ fn render_engines_level(
         let mut merged: Option<Tile> = None;
         for (row, below) in rows {
             let path = [above, std::slice::from_ref(row)].concat();
-            let piece = render_engines_level(below, store_tiling, beneath, terminal, &path);
+            let piece = render_engines_level(below, store_tiling, beneath, terminal, &path, levels);
             starts.push(merged.as_ref().map_or(0, |t| match t {
                 Tile::DataFunction { domain, .. } => domain.len(),
                 _ => 0,
@@ -910,7 +900,7 @@ fn render_engines_level(
         .collect();
     Tile::data_function(
         Tile::from_values(rows.iter().map(|(row, _)| row.clone()).collect(), enclosing),
-        Box::new(store_tile(&per_row, store_tiling, terminal)),
+        Box::new(store_tile(&per_row, store_tiling, terminal, levels)),
         level_complete.clone(),
         BitSet::new(),
     )
@@ -927,7 +917,14 @@ fn render_engines_level(
 /// The key space comes from `tiling` rather than from the commits, so a key no engine has
 /// written is present with an empty changelog. That is what a fold needs to distinguish
 /// "written nothing yet" from "not a key of this store".
-fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal: bool) -> Tile {
+///
+/// `levels` holds the domains the engines' row paths run through, outermost first.
+fn store_tile(
+    engines: &[(Vec<Value>, &CommitEngine)],
+    tiling: &Tiling,
+    terminal: bool,
+    levels: &[&Extent],
+) -> Tile {
     let Tiling::Store { codomain, .. } = tiling else {
         unreachable!("a store renders to its store tiling");
     };
@@ -959,7 +956,10 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
         false => engines
             .iter()
             .map(|(row, engine)| {
-                Predicate::qualified(Predicate::exactly(row), engine.frontier_predicate(&domain))
+                Predicate::qualified(
+                    Predicate::exactly_in(row, levels),
+                    engine.frontier_predicate(&domain),
+                )
             })
             .collect::<Predicate>(),
     };
@@ -1097,8 +1097,11 @@ impl BreakerState {
         self.snapshot = Some(tile);
     }
 
-    fn terminal(&self) -> bool {
-        self.snapshot.as_ref().is_some_and(Tile::is_terminal)
+    /// Whether the snapshot is terminal. `tiling` is the store's own.
+    fn terminal(&self, tiling: &Tiling) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.is_terminal(tiling))
     }
 
     fn offer(&self) -> Tile {
@@ -1147,7 +1150,7 @@ impl Breaker for InductionStoreProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
         assert!(
-            state.breaker.terminal(),
+            state.breaker.terminal(self.tiling()),
             "an induction store finishes the run terminal"
         );
         drop(state_guard);
@@ -1243,7 +1246,7 @@ impl Breaker for CommitProducer {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.breaker.terminal() {
+        if state.breaker.terminal(self.tiling()) {
             proposal_input_tiling(self.writer_placements.len()).universal_guard()
         } else {
             proposal_input_tiling(self.writer_placements.len()).empty_guard()
@@ -1307,9 +1310,12 @@ impl StoreOutput {
                 // Zero makes the initial snapshot available. Each proposal step
                 // advances this prefix once, including retries with no commit tick.
                 let last = decision_position(attempts[*writer].as_ref().map(|a| a.step));
-                TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::UInt(
-                    last,
-                ))))
+                TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below_in(
+                    Value::UInt(last),
+                    tiling
+                        .domain()
+                        .expect("a writer's decisions are over the store's positions"),
+                )))
             }
             Self::Final(key) if !end.terminal && !end.closed_keys.contains(key) => {
                 tiling.empty_guard()
@@ -1452,13 +1458,18 @@ impl CommitProducer {
     }
 
     fn complete_in_state(&self, state: &CommitState) -> TileGuard {
-        if state.breaker.terminal() {
+        if state.breaker.terminal(self.tiling()) {
             return self.tiling().universal_guard();
         }
         match state.breaker.snapshot.as_ref().and_then(store_frontier) {
-            Some(watermark) => TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(
-                watermark.into_value(),
-            ))),
+            Some(watermark) => {
+                TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below_in(
+                    watermark.into_value(),
+                    self.tiling()
+                        .domain()
+                        .expect("a store's tiling names its positions"),
+                )))
+            }
             None => self.tiling().empty_guard(),
         }
     }
@@ -1696,13 +1707,15 @@ fn next_commit_tick(t: &Position) -> Position {
 /// the whole value when [`Tile::is_terminal`] holds of it. In a one-row record a released cell
 /// leaves its field's column empty, and an empty column is not terminal. An open collection would
 /// seed the store with whichever keys had arrived, which is a partial map presented as the value
-/// before any position.
-fn seed_value(tile: &Tile) -> Option<Value> {
+/// before any position. `tiling` is the tile's own.
+fn seed_value(tile: &Tile, tiling: &Tiling) -> Option<Value> {
     match tile {
         // A store or an aggregation is not something a store holds: whatever reduces it to a
         // value has not run yet.
         Tile::Aggregation { .. } | Tile::Store { .. } => None,
-        _ => tile.is_terminal().then(|| materialized_row(tile.clone())),
+        _ => tile
+            .is_terminal(tiling)
+            .then(|| materialized_row(tile.clone())),
     }
 }
 
@@ -1750,12 +1763,12 @@ pub fn store_frontier(tile: &Tile) -> Option<Position> {
 /// keeps what they released. The frontier is read off the vectorized store per row, so a
 /// publication costs one predicate arm per running row.
 pub(crate) fn current_values_release(store: &Tile, tiling: &Tiling) -> Option<TileGuard> {
-    let levels = path_levels(tiling);
+    let levels = tiling.level_domains();
     assert!(!levels.is_empty(), "a current-value slot reads a store");
     let above = levels.len() - 1;
     if above == 0 {
         return store_frontier(store)
-            .map(|frontier| domain_prefix_over(vec![frontier.into_value()], &levels));
+            .map(|frontier| domain_prefix(vec![frontier.into_value()], &levels));
     }
     let rows = CurryLevel::new(above - 1);
     let complete = store.completion_at(rows);
@@ -1780,8 +1793,8 @@ pub(crate) fn current_values_release(store: &Tile, tiling: &Tiling) -> Option<Ti
         .filter(|(_, path)| !complete.contains_path(path))
         .filter_map(|(k, path)| {
             Some(Predicate::qualified(
-                Predicate::exactly(path),
-                Predicate::below_in(row_watermark(frontier, k)?, &levels[above]),
+                Predicate::exactly_in(path, &levels),
+                Predicate::below_in(row_watermark(frontier, k)?, levels[above]),
             ))
         })
         .collect();
@@ -1951,8 +1964,10 @@ pub fn store_current(tile: &Tile, key: &Value) -> Option<(Position, Value)> {
 /// drops what such a release covers by position would otherwise drop positions below it that
 /// its consumer has not taken. A reader that cannot rely on the order keeps its exact release
 /// ([`TileGuard::whole_keys`]).
-fn released_prefix(released: &Predicate) -> ReleasedExtent {
-    match released.as_prefix_in(None) {
+///
+/// `domain` is the positions' extent.
+fn released_prefix(released: &Predicate, domain: &Extent) -> ReleasedExtent {
+    match released.as_prefix_in(domain) {
         Some(crate::interpreter::Prefix::Nothing) => ReleasedExtent::Nothing,
         Some(crate::interpreter::Prefix::Through(position)) => ReleasedExtent::Through(position),
         Some(crate::interpreter::Prefix::All) => ReleasedExtent::All,
@@ -1981,12 +1996,13 @@ pub(crate) fn read_tiling(position: Extent, value_extent: &Extent) -> Tiling {
 }
 
 /// The tile for [`read_tiling`]: one value per position, opened to match
-/// [`Tiling::from_extent`].
+/// [`Tiling::from_extent`]. `tiling` is the read's tiling.
 pub(crate) fn read_tile(
     positions: Tile,
     values: Vec<Value>,
     value_extent: &Extent,
     domain_predicate: Predicate,
+    tiling: &Tiling,
 ) -> Tile {
     let mut tile = Tile::data_function(
         positions,
@@ -1994,7 +2010,7 @@ pub(crate) fn read_tile(
         domain_predicate,
         BitSet::new(),
     );
-    tile.qualify_codomain_by_keys();
+    tile.qualify_codomain_by_keys(tiling);
     tile
 }
 
@@ -2528,7 +2544,11 @@ impl TileOperator for CommitOperator {
                 let (entry, placement) = crate::interpreter::dispatcher::Entry::unplaced(
                     proposal_input_tiling(self.writer_inputs.len()),
                 );
-                let key = Projection::admitting(Predicate::point(Value::UInt(uint_of_row(k))));
+                let writers = proposal_input_tiling(self.writer_inputs.len());
+                let key = Projection::admitting(Predicate::point_in(
+                    Value::UInt(uint_of_row(k)),
+                    writers.level().0,
+                ));
                 let consumer = crate::interpreter::notifications::restating(
                     Box::new(move |_| key.clone()),
                     Box::new(entry),
@@ -2661,7 +2681,12 @@ impl CommitState {
             // Keep each projection live until the whole cell can enter the snapshot.
             let values = cell
                 .iter()
-                .map(|(_, producer)| seed_value(&producer.get(producer.tiling().universal_guard())))
+                .map(|(_, producer)| {
+                    seed_value(
+                        &producer.get(producer.tiling().universal_guard()),
+                        producer.tiling(),
+                    )
+                })
                 .collect::<Option<Vec<_>>>();
             if let Some(values) = values {
                 for ((key, producer), value) in cell.iter_mut().zip(values) {
@@ -2877,8 +2902,13 @@ impl CommitProducer {
 
     /// Release validated proposals through step `step` of writer `k`.
     fn release_steps(&self, state: &mut CommitState, k: usize, step: u64) {
-        state.writer_producers[k].release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::at_or_below(Value::UInt(step)),
+        let producer = &state.writer_producers[k];
+        let steps = producer
+            .tiling()
+            .domain()
+            .expect("a writer's proposals are keyed by their steps");
+        producer.release(TileGuard::Function(FunctionGuard::Domain(
+            Predicate::at_or_below_in(Value::UInt(step), steps),
         )));
     }
 
@@ -3041,7 +3071,7 @@ impl CommitProducer {
                     .iter()
                     .find(|tap| self.writer_write_keys[k].contains(&tap.key))
                 {
-                    tap.progress.decide(&item);
+                    tap.decide(&item);
                 }
             }
             stale = !committed;
@@ -3149,18 +3179,21 @@ fn pair_keyed(path: &Path) -> Vec<Value> {
 /// A seed a pull does not carry is absent rather than reported: the row it would open
 /// opens on a later pull instead, which is the same thing a row the drive has not reached
 /// does.
-fn decode_row_seeds(tile: &Tile, levels_above: usize) -> Vec<(Path, Value)> {
+///
+/// `tiling` is the seed stream's own.
+fn decode_row_seeds(tile: &Tile, tiling: &Tiling, levels_above: usize) -> Vec<(Path, Value)> {
     if levels_above == 0 {
-        return seed_value(tile)
+        return seed_value(tile, tiling)
             .map(|value| (Path::default(), value))
             .into_iter()
             .collect();
     }
     // A seed holding a collection still arriving is part of a value, not one: the row opens
     // once it is whole, as it does once a missing seed arrives.
+    let values = tiling.values_at(CurryLevel::new(levels_above));
     decode_source_paths(tile, levels_above)
         .into_iter()
-        .filter_map(|(row, value)| seed_value(&value).map(|value| (row, value)))
+        .filter_map(|(row, value)| seed_value(&value, values).map(|value| (row, value)))
         .collect()
 }
 
@@ -3334,9 +3367,9 @@ impl TileOperator for InductionStore {
         )
         .breaking(consumer, placement);
         if let Some(position) = &self.resumed_after {
-            base.inherit_release(domain_prefix_over(
+            base.inherit_release(domain_prefix(
                 vec![position.value().clone()],
-                &path_levels(self.tiling()),
+                &self.tiling().level_domains(),
             ));
         }
         Box::new(InductionStoreProducer {
@@ -3433,7 +3466,7 @@ impl InductionStoreProducer {
     /// instead would claim that prefix in *every* row, including rows that have delivered
     /// nothing — and a release is a promise never to ask again.
     fn consumed_guard(&self, decided: &Path) -> TileGuard {
-        domain_prefix_over(decided.to_vec(), &path_levels(self.tiling()))
+        domain_prefix(decided.to_vec(), &self.tiling().level_domains())
     }
 
     /// Release the seed streams through `decided`, whose rows are open and so read no seed
@@ -3450,8 +3483,8 @@ impl InductionStoreProducer {
             return;
         };
         for (_, producer) in &mut state.seed_producers {
-            let levels = path_levels(producer.tiling());
-            producer.release(domain_prefix_over(row.to_vec(), &levels));
+            let levels = producer.tiling().level_domains();
+            producer.release(domain_prefix(row.to_vec(), &levels));
         }
     }
 
@@ -3510,7 +3543,7 @@ impl InductionStoreProducer {
             for (level, at) in ready.iter_mut().enumerate() {
                 *at = at.intersect(&tile.completion_at(CurryLevel::new(level)));
             }
-            for (row, value) in decode_row_seeds(&tile, levels_above) {
+            for (row, value) in decode_row_seeds(&tile, producer.tiling(), levels_above) {
                 let at = seeds.entry(row.clone()).or_default();
                 match at.get(key) {
                     Some(first) => debug_assert_eq!(
@@ -3683,7 +3716,7 @@ impl InductionStoreProducer {
                 unreachable!("the enclosing row selects an induction store")
             };
             let prefix = Predicate::qualified(
-                Predicate::exactly(&row),
+                Predicate::exactly_in(&row, &self.tiling().level_domains()),
                 Predicate::at_or_below_in(inner.value().clone(), domain),
             );
             let positions = state
@@ -3764,7 +3797,7 @@ impl InductionStoreProducer {
         // released every morsel the store consumed.
         let seeds_complete = seeds_ready.first().is_none_or(Predicate::is_true);
         if seeds_complete
-            && body_tile.is_terminal()
+            && body_tile.is_terminal(state.body_producer.tiling())
             && !state.body_producer.obsolete_guard().is_universal()
         {
             let through = self.decided_path(state);
@@ -3802,7 +3835,7 @@ impl InductionStoreProducer {
                          positions past the watermark {through:?}: {unstepped:?}"
                     );
                     let rows = unstepped.iter().fold(complete.clone(), |rows, path| {
-                        match Projection::of_path(&path[..=level]) {
+                        match Projection::of_path(&path[..=level], &self.tiling().level_domains()) {
                             Projection::Keys { keys, .. } => rows.minus(&keys),
                             other => unreachable!("a path's projection names its keys: {other:?}"),
                         }
@@ -3833,7 +3866,7 @@ impl InductionStoreProducer {
                 .filter(|path| through.as_ref().is_none_or(|decided| path > decided))
                 .fold(
                     state.complete_rows[level].clone(),
-                    |empty, path| match Projection::of_path(&path) {
+                    |empty, path| match Projection::of_path(&path, &self.tiling().level_domains()) {
                         Projection::Keys { keys, .. } => empty.minus(&keys),
                         other => unreachable!("a path's projection names its keys: {other:?}"),
                     },
@@ -3849,7 +3882,10 @@ impl InductionStoreProducer {
         // go (`release_seeds_through`); the rest go once the body is done, since a row that
         // ran no position answers from the enclosing position's default instead. The induction
         // store's own store released its seed when it opened.
-        if seeds_complete && body_tile.is_terminal() && matches!(state.engines, Engines::Rows(_)) {
+        if seeds_complete
+            && body_tile.is_terminal(state.body_producer.tiling())
+            && matches!(state.engines, Engines::Rows(_))
+        {
             for (_, producer) in &mut state.seed_producers {
                 producer.release(producer.tiling().universal_guard());
             }
@@ -3928,7 +3964,7 @@ impl TileProducer for InductionStoreProducer {
         }
         let mut tile = state.breaker.offer();
         if matches!(state.engines, Engines::Rows(_)) && !self.obsolete_guard().is_empty() {
-            tile.remove_guarded(self.obsolete_guard().clone());
+            tile.remove_guarded(self.obsolete_guard().clone(), self.tiling());
         }
         tile
     }
@@ -4170,7 +4206,7 @@ impl TileProducer for StoreFinalReadProducer {
         // store that ran no position at all, where nothing is decided either.
         let value = store_value_now(&store, &self.key);
         let mut tile = stored_value_tile(value.into_iter().collect(), &self.value_extent);
-        tile.remove_guarded(self.obsolete_guard().clone());
+        tile.remove_guarded(self.obsolete_guard().clone(), self.tiling());
         tile.restrict_to(&projection_guard.projection_for(self), self.tiling());
         tile
     }
@@ -4241,7 +4277,9 @@ impl StoreFinalReadProducer {
         let level = out.values_at_mut(rows);
         level.retain_keys(&whole);
         let mut values = stored_value_tile(answered, &self.value_extent);
-        values.qualify_under_rows(&std::cell::LazyCell::new(|| out.paths_predicate(rows)));
+        values.qualify_under_rows(&std::cell::LazyCell::new(|| {
+            out.paths_predicate(rows, self.store_producer.tiling())
+        }));
         *out.values_at_mut(CurryLevel::new(self.levels_above)) = values;
         out
     }
@@ -4422,14 +4460,17 @@ impl StoreDenseReadProducer {
         {
             *empty_pred = stored.clone();
         }
-        let mut out = store.map_groups(level, empty_level, &mut |_, group| {
-            self.read_one_level(&group)
-        });
+        let mut out = store.map_groups(
+            level,
+            empty_level,
+            &mut |_, group| self.read_one_level(&group),
+            self.tiling(),
+        );
         // The read is re-derived from the store on every pull, so what a consumer has
         // released has to come back off each time: the store keeps a position until every
         // reader is done with it, and handing one back to a reader that already took it is
         // what the release contract forbids.
-        out.remove_guarded(self.obsolete_guard().clone());
+        out.remove_guarded(self.obsolete_guard().clone(), self.tiling());
         out.compact();
         out
     }
@@ -4448,6 +4489,12 @@ impl StoreDenseReadProducer {
                  collection of stores; got {store:?}"
             )
         };
+        // The read's tiling at the level holding the stores' rows.
+        let group_tiling = self.tiling().values_at(
+            self.level
+                .unwrap_or_else(|| unreachable!("a per-row read has the store's own rows")),
+        );
+        let row_domain = group_tiling.level().0;
         let n = rows.len();
         let mut starts = Vec::with_capacity(n);
         let mut positions: Vec<Value> = Vec::new();
@@ -4494,7 +4541,7 @@ impl StoreDenseReadProducer {
                 .map(|(frontier, keys)| {
                     let rows = keys
                         .into_iter()
-                        .map(Predicate::point)
+                        .map(|key| Predicate::point_in(key, row_domain))
                         .collect::<Predicate>();
                     Predicate::qualified(
                         rows,
@@ -4516,7 +4563,7 @@ impl StoreDenseReadProducer {
         let level = CurryLevel::new(2);
         let mut values = tile.values_at_mut(level).take();
         values.qualify_under_rows(&std::cell::LazyCell::new(|| {
-            tile.paths_predicate(CurryLevel::new(1))
+            tile.paths_predicate(CurryLevel::new(1), group_tiling)
         }));
         *tile.values_at_mut(level) = values;
         tile
@@ -4628,7 +4675,7 @@ impl TileProducer for StoreDenseReadProducer {
         // (`Tile::to_guard`), and everywhere once it is terminal. A consumer may take that prefix,
         // and a `Memo` may cache it, without waiting for the loop to end, and it releases what the
         // store pushed of it.
-        let domain_predicate = match store.to_guard() {
+        let domain_predicate = match store.to_guard(self.store_producer.tiling()) {
             TileGuard::Function(FunctionGuard::Domain(decided)) => decided,
             other => unreachable!("a flat store's guard names its positions: {other:?}"),
         };
@@ -4637,9 +4684,15 @@ impl TileProducer for StoreDenseReadProducer {
             Some(keys) => domain_predicate.intersect(keys),
             None => domain_predicate,
         };
-        let mut out = read_tile(positions, values, &self.value_extent, domain_predicate);
+        let mut out = read_tile(
+            positions,
+            values,
+            &self.value_extent,
+            domain_predicate,
+            self.tiling(),
+        );
         if !matches!(obsolete, TileGuard::Function(FunctionGuard::Domain(_))) {
-            out.remove_guarded(obsolete);
+            out.remove_guarded(obsolete, self.tiling());
         }
         out.restrict_to(&projection, self.tiling());
         out
@@ -4925,12 +4978,12 @@ impl DriverWindow {
         }
     }
 
-    /// Reclaim the attempt rows covered by a release.
-    fn acknowledge(&mut self, pred: &Predicate) {
+    /// Reclaim the attempt rows covered by a release, a region of the positions `domain`.
+    fn acknowledge(&mut self, pred: &Predicate, domain: &Extent) {
         // A body that fans this input holds a `Memo`, which pulls it several times per round. A
         // released position must not re-emit, which would duplicate a domain position in that
         // `Memo`'s append-merge, so the rows the release covers leave the window here.
-        let extent = released_prefix(pred);
+        let extent = released_prefix(pred, domain);
         // Only a window with no rows above its positions acknowledges, so its inner rows are
         // the one group's.
         debug_assert!(
@@ -4959,6 +5012,16 @@ impl DriverWindow {
     /// alone would say the same of a row the drive has not reached — over a nest of two,
     /// `(0,0) (0,1) (1,0)` holds positions `0, 1, 0`, and the keys alone claim position
     /// `1` under enclosing position `1` as well.
+    /// The domains a row's path runs through, outermost first: the levels above the positions,
+    /// then the positions.
+    fn path_levels(&self) -> Vec<&Extent> {
+        self.nested
+            .iter()
+            .flat_map(|nested| &nested.rows)
+            .chain(std::iter::once(&self.domain))
+            .collect()
+    }
+
     fn emitted_prefix(&self) -> Predicate {
         let Some((row, position)) = &self.highest_pushed else {
             return Predicate::False;
@@ -4976,6 +5039,7 @@ impl DriverWindow {
             true => Predicate::at_or_below_in(position.clone(), &self.domain),
             false => Predicate::below_in(position.clone(), &self.domain),
         };
+        let levels = self.path_levels();
         (0..rows.len())
             .map(|level| {
                 let row_domain = &self
@@ -4984,13 +5048,13 @@ impl DriverWindow {
                     .expect("a window with rows above its positions is nested")
                     .rows[level];
                 let earlier = Predicate::qualified(
-                    Predicate::exactly(&rows[..level]),
+                    Predicate::exactly_in(&rows[..level], &levels),
                     Predicate::below_in(rows[level].clone(), row_domain),
                 );
                 earlier.descend(rows.len() - level)
             })
             .chain(std::iter::once(Predicate::qualified(
-                Predicate::exactly(rows),
+                Predicate::exactly_in(rows, &levels),
                 own,
             )))
             .reduce(|a, b| a.union(&b))
@@ -5007,6 +5071,7 @@ impl DriverWindow {
     /// merged, and an already-released position cannot come back to duplicate a domain
     /// position in a `Memo` in the body.
     fn render(&self, done: bool, complete_rows: &[Predicate], read_past: &Predicate) -> Tile {
+        let levels = self.path_levels();
         // Column `i` is read key `i`'s snapshot, and the item's is the rows' own slices
         // run together. Same index that names the field, so the layout stays the tiling's.
         // Each row's item is a collection stated over its own paths, taken from the source
@@ -5016,7 +5081,7 @@ impl DriverWindow {
             self.inner_rows().map(|r| {
                 let path = r.path();
                 let mut item = r.item.clone();
-                item.map_level_predicates(&mut |depth, pred| pred.beneath(&path, depth));
+                item.map_level_predicates(&mut |depth, pred| pred.beneath(&path, &levels, depth));
                 item
             }),
             &self.item,
@@ -5026,7 +5091,7 @@ impl DriverWindow {
         let held_rows = std::cell::LazyCell::new(|| {
             Predicate::union_all(
                 self.inner_rows()
-                    .map(|r| Predicate::exactly(&r.path()))
+                    .map(|r| Predicate::exactly_in(&r.path(), &levels))
                     .collect(),
             )
         });
@@ -5084,7 +5149,7 @@ impl DriverWindow {
                                 .expect("a nested row carries its enclosing parameter");
                             let path = r.path();
                             enclosing.map_level_predicates(&mut |depth, pred| {
-                                pred.beneath(&path, depth)
+                                pred.beneath(&path, &levels, depth)
                             });
                             enclosing
                         }),
@@ -5535,7 +5600,8 @@ struct DecodedSource {
 
 impl DecodedSource {
     /// What `src` holds, with `levels_above` collection levels standing above its positions.
-    fn read(src: &Tile, levels_above: usize) -> Self {
+    /// `tiling` is the source's own.
+    fn read(src: &Tile, tiling: &Tiling, levels_above: usize) -> Self {
         Self {
             items: decode_source_paths(src, levels_above + 1)
                 .into_iter()
@@ -5545,7 +5611,7 @@ impl DecodedSource {
                 .into_iter()
                 .map(Path::from)
                 .collect(),
-            terminal: src.is_terminal(),
+            terminal: src.is_terminal(tiling),
         }
     }
 
@@ -5641,7 +5707,7 @@ impl InductionDriverProducer {
         read_past: &Predicate,
     ) -> Tile {
         let mut tile = state.window.render(done, complete_rows, read_past);
-        tile.remove_guarded(self.obsolete_guard());
+        tile.remove_guarded(self.obsolete_guard(), self.tiling());
         tile
     }
 
@@ -5667,10 +5733,10 @@ impl InductionDriverProducer {
         // `FanOut`-intersected release watermark could never advance past this cycle
         // slot and the changelog would grow with the loop.
         if let Some(frontier) = frontier {
-            let levels = path_levels(state.store_producer.tiling());
+            let levels = state.store_producer.tiling().level_domains();
             state
                 .store_producer
-                .release(domain_prefix_over(frontier.to_vec(), &levels));
+                .release(domain_prefix(frontier.to_vec(), &levels));
         }
         // The source prefix this drive has consumed: what it has emitted, and the filtered
         // rows it has read past. It only ever reads the position it is about to emit and
@@ -5681,10 +5747,10 @@ impl InductionDriverProducer {
                 .as_ref()
                 .is_some_and(|r| *r >= through)
         {
-            let levels = path_levels(state.source_producer.tiling());
+            let levels = state.source_producer.tiling().level_domains();
             state
                 .source_producer
-                .release(domain_prefix_over(through.to_vec(), &levels));
+                .release(domain_prefix(through.to_vec(), &levels));
             // The enclosing parameter and the reseeds are read at positions past the cursor
             // only, so their consumed prefix goes too, and a memo over each answers every pull
             // from its whole cache, so without this each pull decodes the run so far. The
@@ -5692,14 +5758,14 @@ impl InductionDriverProducer {
             // row's first position, which the cursor has passed once it is anywhere in the
             // row, so the rows through the cursor's go.
             if let Some(nested) = state.nested.as_mut() {
-                let levels = path_levels(nested.pairs.tiling());
+                let levels = nested.pairs.tiling().level_domains();
                 nested
                     .pairs
-                    .release(domain_prefix_over(pair_keyed(&through), &levels));
+                    .release(domain_prefix(pair_keyed(&through), &levels));
                 if let Some((row, _)) = through.split_position() {
                     for reseed in &mut state.seeds {
-                        let levels = path_levels(reseed.tiling());
-                        reseed.release(domain_prefix_over(row.to_vec(), &levels));
+                        let levels = reseed.tiling().level_domains();
+                        reseed.release(domain_prefix(row.to_vec(), &levels));
                     }
                 }
             }
@@ -5871,7 +5937,7 @@ impl BreakingProducer for InductionDriverProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        state.rendered.to_guard()
+        state.rendered.to_guard(self.tiling())
     }
 }
 
@@ -5904,15 +5970,17 @@ impl InductionDriverProducer {
             let src = state
                 .source_producer
                 .get(state.source_producer.tiling().universal_guard());
-            state.source = DecodedSource::read(&src, levels_above);
+            state.source = DecodedSource::read(&src, state.source_producer.tiling(), levels_above);
             if levels_above == 0 {
                 let Tile::DataFunction { domain, .. } = &src else {
                     unreachable!("a drive's source is a collection")
                 };
-                state.source_absent = state.source_absent.union(
-                    &src.level_statement()
-                        .minus(&Predicate::from_column_value(domain)),
-                );
+                state.source_absent = state.source_absent.union(&src.level_statement().minus(
+                    &Predicate::from_column_value_in(
+                        domain,
+                        state.source_producer.tiling().level().0,
+                    ),
+                ));
             }
             // The rows of one level the source will gain no more items beneath — one of the
             // two halves of a row being answerable as a whole, `rows_without_pending_positions` below being
@@ -5989,13 +6057,16 @@ impl InductionDriverProducer {
                     .iter_mut()
                     .map(|p| {
                         let tile = p.get(p.tiling().universal_guard());
+                        let values = p.tiling().values_at(CurryLevel::new(levels_above));
                         decode_source_paths(&tile, levels_above)
                             .into_iter()
                             // A reseed holding a collection still arriving is part of a
                             // value, not one, so it is absent until it is whole, as the
                             // store's seed is: the position waits with the ones whose
                             // reseed has not arrived.
-                            .filter_map(|(path, seed)| seed_value(&seed).map(|seed| (path, seed)))
+                            .filter_map(|(path, seed)| {
+                                seed_value(&seed, values).map(|seed| (path, seed))
+                            })
                             .collect()
                     })
                     .collect(),
@@ -6099,7 +6170,7 @@ impl InductionDriverProducer {
                     }
                     None if state.first_position && state.nested.is_none() => {
                         let seed = &state.seeds[i];
-                        seed_value(&seed.get(seed.tiling().universal_guard()))
+                        seed_value(&seed.get(seed.tiling().universal_guard()), seed.tiling())
                     }
                     None => store_value_now(&store, k),
                 })
@@ -6152,10 +6223,12 @@ impl InductionDriverProducer {
         // its value, just as it does for the final position of the whole source.
         let pending_positions =
             unissued_positions(state.source.items.keys(), state.emitted_through.as_ref());
+        let source_levels = state.source_producer.tiling().level_domains();
         let complete_rows: Vec<Predicate> = (0..levels_above)
             .map(|level| {
-                source_complete_at(CurryLevel::new(level))
-                    .intersect(&rows_without_pending_positions(level, &pending_positions))
+                source_complete_at(CurryLevel::new(level)).intersect(
+                    &rows_without_pending_positions(level, &pending_positions, &source_levels),
+                )
             })
             .collect();
 
@@ -6488,7 +6561,7 @@ impl TransactDriverProducer {
             let src = state
                 .source_producer
                 .get(state.source_producer.tiling().universal_guard());
-            state.source = DecodedSource::read(&src, 0);
+            state.source = DecodedSource::read(&src, state.source_producer.tiling(), 0);
             // A level whose keys follow the level beneath is complete once that level is
             // (`src/interpreter/design-operators.md`, "Keys that follow the level beneath").
             let source_complete = match &src {
@@ -6507,11 +6580,13 @@ impl TransactDriverProducer {
                 .held
                 .retain(|path| !released.contains(&path[0]));
             // Every decided position with no delivered item is finished without an attempt.
+            let source_domain = state.source_producer.tiling().level().0.clone();
+            let source_domain = &source_domain;
             let pending = state
                 .source
                 .items
                 .keys()
-                .map(|path| Predicate::point(path[0].clone()))
+                .map(|path| Predicate::point_in(path[0].clone(), source_domain))
                 .collect::<Predicate>();
             if let Some((finished, _)) = &self.finished {
                 finished.include(&source_complete.minus(&pending));
@@ -6525,7 +6600,7 @@ impl TransactDriverProducer {
                     .source
                     .held
                     .iter()
-                    .map(|path| Predicate::point(path[0].clone()))
+                    .map(|path| Predicate::point_in(path[0].clone(), source_domain))
                     .collect::<Predicate>()
             } else {
                 source_complete
@@ -6561,7 +6636,11 @@ impl TransactDriverProducer {
                 let path = one_component(item.clone());
                 state.source.items.remove(&path);
                 state.source.held.remove(&path);
-                self.release_source_region(state, Predicate::point(item.into_value()));
+                let region = Predicate::point_in(
+                    item.into_value(),
+                    state.source_producer.tiling().level().0,
+                );
+                self.release_source_region(state, region);
             } else {
                 debug_assert!(
                     frontier.as_ref().is_some_and(|at| at > &outcome.snapshot),
@@ -6663,7 +6742,7 @@ impl TransactDriverProducer {
             finished.include(&state.source_producer.obsolete_guard().whole_keys());
         }
         let mut tile = state.window.render(done, &[], &Predicate::False);
-        tile.remove_guarded(self.obsolete_guard().clone());
+        tile.remove_guarded(self.obsolete_guard().clone(), self.tiling());
         tile.compact();
         tile
     }
@@ -6738,7 +6817,7 @@ impl BreakingProducer for TransactDriverProducer {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.rendered.to_guard()
+        state.rendered.to_guard(self.tiling())
     }
 
     fn publishes_released(&self) -> bool {
@@ -6800,7 +6879,7 @@ impl TileProducer for TransactDriverProducer {
         let mut tile = guard
             .projection(&self.name())
             .apply(&state.rendered, self.tiling());
-        tile.remove_guarded(self.obsolete_guard().clone());
+        tile.remove_guarded(self.obsolete_guard().clone(), self.tiling());
         tile.compact();
         tile
     }
@@ -6814,7 +6893,12 @@ impl TileProducer for TransactDriverProducer {
 
         // A release reclaims an attempt row. The store's published outcome determines
         // whether its source item can also be released.
-        state.window.acknowledge(&obsolete_guard.whole_keys());
+        state.window.acknowledge(
+            &obsolete_guard.whole_keys(),
+            self.tiling()
+                .domain()
+                .expect("a driver's output is keyed by its positions"),
+        );
         self.debug_assert_window_invariants(state);
     }
 }
@@ -7000,9 +7084,12 @@ fn newest_body_position(tile: &Tile) -> Option<Position> {
 ///
 /// The commit store reclaims a version once every slot behind its `FanOut` has released it.
 fn release_store_through(store: &mut dyn TileProducer, through: &Position) {
-    store.release(TileGuard::Function(FunctionGuard::Domain(
-        Predicate::at_or_below(through.value().clone()),
-    )));
+    let positions = store
+        .tiling()
+        .domain()
+        .expect("a commit store is keyed by its positions");
+    let through = Predicate::at_or_below_in(through.value().clone(), positions);
+    store.release(TileGuard::Function(FunctionGuard::Domain(through)));
 }
 
 /// Release a store's changelog through its last change strictly below `bound`, which leaves
@@ -7535,8 +7622,14 @@ impl TransactWriterProducer {
 
     /// Release validated attempt rows through both slots of the driver's fan-out.
     fn release_attempts_through(&self, state: &mut TransactionWriterState, pos: &Position) {
-        let guard = TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(
+        let attempts = state
+            .driver_producer
+            .tiling()
+            .domain()
+            .expect("a driver's output is keyed by its attempts");
+        let guard = TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below_in(
             pos.value().clone(),
+            attempts,
         )));
         state.driver_producer.release(guard.clone());
         state.body_producer.release(guard);
@@ -7641,7 +7734,7 @@ impl Breaker for TransactWriterProducer {
         let driver_tile = state
             .driver_producer
             .get(state.driver_producer.tiling().universal_guard());
-        state.driver_terminal = driver_tile.is_terminal();
+        state.driver_terminal = driver_tile.is_terminal(state.driver_producer.tiling());
         let newest = newest_body_position(&driver_tile);
         // The body can run while another writer commits. Its proposal must retain the
         // frontier captured by this attempt, never the frontier at proposal consumption.
@@ -7661,8 +7754,14 @@ impl Breaker for TransactWriterProducer {
         if let Some(pos) = &newest
             && let Some(through) = last_position_below(domain_positions(&driver_tile), pos)
         {
-            let superseded = TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(
+            let attempts = state
+                .driver_producer
+                .tiling()
+                .domain()
+                .expect("a driver's output is keyed by its attempts");
+            let superseded = TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below_in(
                 through.value().clone(),
+                attempts,
             )));
             state.driver_producer.release(superseded.clone());
             state.body_producer.release(superseded);
@@ -7690,7 +7789,7 @@ impl Breaker for TransactWriterProducer {
                         // decision-body shape is genuinely unsupported (e.g. a reply
                         // tap fed a list-/function-valued expression) — retrying would
                         // re-read the same `None`, so fail loudly.
-                        if body_tile.is_terminal() {
+                        if body_tile.is_terminal(state.body_producer.tiling()) {
                             panic!(
                                 "commit operator: decision body produced no scalar/record \
                              decision at position {pos} — unsupported decision-body tile shape"
@@ -7751,7 +7850,7 @@ impl BreakingProducer for TransactWriterProducer {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.render(&state).to_guard()
+        self.render(&state).to_guard(self.tiling())
     }
 
     fn publishes_released(&self) -> bool {
@@ -7814,7 +7913,7 @@ impl TileProducer for TransactWriterProducer {
         // window (`release_impl`), so what it names is withheld here.
         let mut tile = self.render(state);
         tile.restrict_to(&guard.projection(&self.name()), self.tiling());
-        tile.remove_guarded(self.obsolete_guard().clone());
+        tile.remove_guarded(self.obsolete_guard().clone(), self.tiling());
         tile.compact();
         tile
     }
@@ -7874,8 +7973,13 @@ fn unissued_positions<'a>(
 
 /// The rows at `level` with no undecided position under them: every row of the level less the
 /// row each undecided position lies in, named by its full prefix of enclosing rows. A row no
-/// position names is in the predicate, including every row when `undecided` is empty.
-fn rows_without_pending_positions(level: usize, undecided: &[&Path]) -> Predicate {
+/// position names is in the predicate, including every row when `undecided` is empty. `levels`
+/// holds the domains the paths run through, outermost first.
+fn rows_without_pending_positions(
+    level: usize,
+    undecided: &[&Path],
+    levels: &[&Extent],
+) -> Predicate {
     let mut rows_of_undecided: Vec<&[Value]> = undecided
         .iter()
         .map(|p| {
@@ -7892,7 +7996,7 @@ fn rows_without_pending_positions(level: usize, undecided: &[&Path]) -> Predicat
     rows_of_undecided
         .into_iter()
         .fold(Predicate::True, |folded, rows| {
-            folded.minus(&Predicate::exactly(rows))
+            folded.minus(&Predicate::exactly_in(rows, levels))
         })
 }
 
@@ -7910,6 +8014,16 @@ mod tests {
     use crate::interpreter::validate_tile;
     use rstest::rstest;
     use std::sync::Arc;
+
+    /// [`super::seed_value`] over the tiling `tile` is held as ([`Tiling::held_by`]).
+    fn seed_value(tile: &Tile) -> Option<Value> {
+        super::seed_value(tile, &Tiling::held_by(tile))
+    }
+
+    /// [`super::decode_row_seeds`] over the tiling `tile` is held as ([`Tiling::held_by`]).
+    fn decode_row_seeds(tile: &Tile, levels_above: usize) -> Vec<(Path, Value)> {
+        super::decode_row_seeds(tile, &Tiling::held_by(tile), levels_above)
+    }
     use std::sync::RwLock;
 
     struct DispatchedStore {
@@ -8295,7 +8409,11 @@ mod tests {
                 Ended::Done(_)
             ));
             fixture.assert_run_cleared();
-            assert!(progress(&fixture.store).0.is_terminal());
+            assert!(
+                progress(&fixture.store)
+                    .0
+                    .is_terminal(&Tiling::held_by(&progress(&fixture.store).0))
+            );
             let written = fixture.sink.value().unwrap();
             assert_eq!(written.as_function().len(), 1);
             assert_eq!(written.as_function()[0].output, Value::int(6));
@@ -8339,7 +8457,7 @@ mod tests {
     /// back the whole tile every time would not be an honest stand-in for one.
     fn honoring_release(tile: &Tile, released: &TileGuard) -> Tile {
         let mut t = tile.clone();
-        t.remove_guarded(released.clone());
+        t.remove_guarded(released.clone(), &Tiling::held_by(&t));
         t.compact();
         t
     }
@@ -8936,7 +9054,7 @@ mod tests {
             "only the two committing positions are changes"
         );
         assert_eq!(
-            row_frontier(frontier, 0),
+            row_frontier(frontier, 0, &Extent::Base(BaseType::UInt)),
             Predicate::at_or_below(Value::UInt(3))
         );
         assert_eq!(
@@ -8984,7 +9102,12 @@ mod tests {
             (of(&logs["acc"]), of(decided), of(frontier))
         };
 
-        let (changelog, decided, frontier) = statement(&super::store_tile(&rows, &tiling, false));
+        let (changelog, decided, frontier) = statement(&super::store_tile(
+            &rows,
+            &tiling,
+            false,
+            &[&Extent::Base(BaseType::UInt)],
+        ));
         for pred in [&changelog, &decided] {
             assert!(pred.contains_path(&[Value::UInt(0), Value::UInt(2)]));
             assert!(pred.contains_path(&[Value::UInt(1), Value::UInt(0)]));
@@ -8995,7 +9118,12 @@ mod tests {
         }
         assert_eq!(frontier, Predicate::False);
 
-        let (changelog, decided, frontier) = statement(&super::store_tile(&rows, &tiling, true));
+        let (changelog, decided, frontier) = statement(&super::store_tile(
+            &rows,
+            &tiling,
+            true,
+            &[&Extent::Base(BaseType::UInt)],
+        ));
         assert_eq!(
             (changelog, decided, frontier),
             (Predicate::True, Predicate::True, Predicate::True),
@@ -9251,11 +9379,11 @@ mod tests {
                 point.clone(),
                 BitSet::new(),
             );
-            assert!(!tile.is_terminal());
+            assert!(!tile.is_terminal(&Tiling::held_by(&tile)));
             *current.write().unwrap() = tile;
             consume_input(&fan, 0, TileGuard::Function(FunctionGuard::Domain(point)));
             let result = reader.get(reader.tiling().universal_guard());
-            assert_eq!(result.is_terminal(), index == 1);
+            assert_eq!(result.is_terminal(reader.tiling()), index == 1);
             assert_eq!(
                 store_current(&result, &acct("acc")).map(|(_, v)| v),
                 Some(int(value))
@@ -9510,7 +9638,10 @@ mod tests {
     ) -> Tile {
         fixture.run();
         let tile = producer.read_in_pipeline(producer.tiling().universal_guard());
-        assert!(tile.is_terminal(), "the dispatched fixture finishes");
+        assert!(
+            tile.is_terminal(producer.tiling()),
+            "the dispatched fixture finishes"
+        );
         tile
     }
 
@@ -9538,7 +9669,7 @@ mod tests {
         let tile = drive_induction(&[1, 2, 3, 4], 2, 0);
         assert!(validate_tile(&tile));
         assert!(
-            tile.is_terminal(),
+            tile.is_terminal(&Tiling::held_by(&tile)),
             "a complete batch source drives the store terminal"
         );
         let acc = acct("acc");
@@ -9558,7 +9689,7 @@ mod tests {
     fn induction_store_unconditional_write_e2e() {
         let tile = drive_induction(&[1, 2, 3], i64::MIN, 10);
         assert!(validate_tile(&tile));
-        assert!(tile.is_terminal());
+        assert!(tile.is_terminal(&Tiling::held_by(&tile)));
         assert_eq!(
             store_current(&tile, &acct("acc")).map(|(_, v)| v),
             Some(int(16))
@@ -10336,7 +10467,7 @@ mod tests {
             panic!("expected Store");
         };
         assert_eq!(
-            row_frontier(frontier, 0),
+            row_frontier(frontier, 0, &Extent::Base(BaseType::UInt)),
             Predicate::at_or_below(Value::UInt(2))
         );
         // The init is the store's seed, not a change. Tick 1 = {alice}; tick 2 =
@@ -10472,7 +10603,7 @@ mod tests {
         "#})
         .snapshot();
         assert!(validate_tile(&tile));
-        assert!(tile.is_terminal());
+        assert!(tile.is_terminal(&Tiling::held_by(&tile)));
         let (frontier, value) = store_at(&tile, &acct("pool")).expect("pool is decided");
         assert_eq!(frontier, pos(2), "the grant and deny each take a tick");
         assert!(
@@ -10602,7 +10733,7 @@ mod tests {
         "#})
         .snapshot();
         assert!(validate_tile(&tile));
-        assert!(tile.is_terminal());
+        assert!(tile.is_terminal(&Tiling::held_by(&tile)));
         assert_eq!(seed_of(&tile, "pool"), Some(int(100)));
         assert_eq!(
             changelog_of(&tile, "pool"),
@@ -11410,7 +11541,7 @@ mod tests {
         )));
         let rows = advance_drive(&mut driver);
         assert!(
-            rows.is_terminal(),
+            rows.is_terminal(&Tiling::held_by(&rows)),
             "the committed item finishes the drive: {rows:?}"
         );
         assert_eq!(newest_body_position(&rows), None);
@@ -11628,7 +11759,7 @@ mod tests {
         });
         let rows = rows.expect("the writer reads a drive");
         assert!(
-            rows.is_terminal(),
+            rows.is_terminal(&Tiling::held_by(&rows)),
             "the acknowledged item finishes the drive: {rows:?}"
         );
         assert_eq!(newest_body_position(&rows), None);
@@ -11769,7 +11900,7 @@ mod tests {
         fixture.run();
         for _ in 0..3 {
             let tile = reader.get(reader.tiling().universal_guard());
-            assert!(tile.is_terminal());
+            assert!(tile.is_terminal(reader.tiling()));
             assert_eq!(store_value_now(&tile, &acct("acc")), Some(int(6)));
         }
     }
@@ -11795,7 +11926,7 @@ mod tests {
             out << await_final(pool)
         "#})
         .snapshot();
-        assert!(latest.is_terminal());
+        assert!(latest.is_terminal(&Tiling::held_by(&latest)));
         let (frontier, pool) = store_at(&latest, &acct("pool")).expect("pool decided");
         assert_eq!(frontier, pos(2), "a grant and a deny, a tick each");
         assert!(
@@ -11860,7 +11991,7 @@ mod tests {
             out << await_final(pool)
         "#})
         .snapshot();
-        assert!(latest.is_terminal());
+        assert!(latest.is_terminal(&Tiling::held_by(&latest)));
         let (frontier, pool) = store_at(&latest, &acct("pool")).expect("pool decided");
         assert!(
             (0..=100).contains(&pool),
@@ -12010,7 +12141,11 @@ mod tests {
         };
         assert_eq!(cv.as_single(), Some(int(2)));
         assert!(
-            !fixture.fan.cached_tile().unwrap().is_terminal(),
+            !fixture
+                .fan
+                .cached_tile()
+                .unwrap()
+                .is_terminal(&Tiling::held_by(&fixture.fan.cached_tile().unwrap())),
             "the writer remains live"
         );
     }
@@ -12397,7 +12532,7 @@ mod tests {
             "a read and a release of nothing add nothing to the publication's release"
         );
         // A scalar the consumer has read is complete, so what it took is everything.
-        producer.release(answer.to_guard());
+        producer.release(answer.to_guard(producer.tiling()));
         assert!(
             released().last().is_some_and(TileGuard::is_universal),
             "the retired read releases the store: {:?}",
@@ -12848,7 +12983,10 @@ mod tests {
         // terminal `True`) — where an `ExtractFinal` would hang waiting for
         // termination that never comes.
         let live = skew_store(2);
-        assert!(!live.is_terminal(), "watermark store must not be terminal");
+        assert!(
+            !live.is_terminal(&Tiling::held_by(&live)),
+            "watermark store must not be terminal"
+        );
         assert_eq!(
             store_current(&live, &acct("alice")),
             Some((pos(2), int(70)))
@@ -12917,7 +13055,7 @@ mod tests {
                 Predicate::at_or_below(Value::UInt(0)),
             )
         };
-        part(7).merge(part(8));
+        part(7).merge(part(8), &Tiling::held_by(&part(7)));
     }
 
     #[test]
@@ -12929,12 +13067,15 @@ mod tests {
             &[(1, &[("alice", 9)])],
             Predicate::at_or_below(Value::UInt(1)),
         );
-        store.merge(store_tile(
-            keys,
-            &[("bob", 8)],
-            &[],
-            Predicate::at_or_below(Value::UInt(0)),
-        ));
+        store.merge(
+            store_tile(
+                keys,
+                &[("bob", 8)],
+                &[],
+                Predicate::at_or_below(Value::UInt(0)),
+            ),
+            &Tiling::held_by(&store),
+        );
         assert_eq!(store_frontier(&store), Some(pos(1)));
         assert_eq!(
             store_value_at(&store, &pos(1), &acct("alice")),
@@ -12958,7 +13099,7 @@ mod tests {
             (part("alice", 7), part("bob", 8)),
             (part("bob", 8), part("alice", 7)),
         ] {
-            left.merge(right);
+            left.merge(right, &Tiling::held_by(&left));
             assert_eq!(store_seed_value(&left, &acct("alice")), Some(int(7)));
             assert_eq!(store_seed_value(&left, &acct("bob")), Some(int(8)));
         }
@@ -12974,12 +13115,15 @@ mod tests {
             &[(1, &[("alice", 70)])],
             Predicate::at_or_below(Value::UInt(1)),
         );
-        s.merge(store_tile(
-            &["alice", "bob"],
-            &[],
-            &[(2, &[("bob", 40)])],
-            Predicate::at_or_below(Value::UInt(2)),
-        ));
+        s.merge(
+            store_tile(
+                &["alice", "bob"],
+                &[],
+                &[(2, &[("bob", 40)])],
+                Predicate::at_or_below(Value::UInt(2)),
+            ),
+            &Tiling::held_by(&s),
+        );
         // The merged changelog reads identically to a store built in one shot
         // (compared semantically — delta cells are `map_to_value` of a `HashMap`,
         // whose binding order is not significant).
@@ -13064,7 +13208,7 @@ mod tests {
         fan.run();
         let mut closing = consume_and_read(&mut leading);
         for _ in 0..MAX_CYCLE_PULLS {
-            if closing.is_terminal() {
+            if closing.is_terminal(&Tiling::held_by(&closing)) {
                 break;
             }
 
@@ -13076,13 +13220,16 @@ mod tests {
                 let _ = consume_and_read(&mut lagging);
             }
         }
-        assert!(closing.is_terminal(), "the closing reader converged");
+        assert!(
+            closing.is_terminal(&Tiling::held_by(&closing)),
+            "the closing reader converged"
+        );
 
         // The sibling now gets only what the runtime would deliver — no further pull of
         // the other reader to drive the cycle on its behalf.
         let mut lagged = consume_and_read(&mut lagging);
         for _ in 0..MAX_CYCLE_PULLS {
-            if lagged.is_terminal() {
+            if lagged.is_terminal(&Tiling::held_by(&lagged)) {
                 break;
             }
 
@@ -13131,7 +13278,10 @@ mod tests {
         let mut producer = memo.clone().subscribe(guard, Box::new(|| {}), &mut cx);
         fan.run();
         let tile = consume_and_read(&mut producer);
-        assert!(tile.is_terminal(), "the dispatched fixture finishes");
+        assert!(
+            tile.is_terminal(&Tiling::held_by(&tile)),
+            "the dispatched fixture finishes"
+        );
         let Tile::DataFunction { codomain, .. } = &tile else {
             panic!("dense read is a Function");
         };
@@ -13222,7 +13372,8 @@ mod tests {
         ];
         let positions = unissued_positions(delivered.iter(), Some(&emitted));
         assert_eq!(positions, [&position_path(&[1, 0])]);
-        let folded = rows_without_pending_positions(0, &positions);
+        let folded =
+            rows_without_pending_positions(0, &positions, &[&Extent::Base(BaseType::UInt); 2]);
         assert!(row_folded(&folded, &[0]) && !row_folded(&folded, &[1]));
     }
 
@@ -13232,9 +13383,11 @@ mod tests {
     fn a_row_with_no_position_under_it_is_folded() {
         let delivered = [position_path(&[1, 4, 0])];
         let positions = unissued_positions(delivered.iter(), None);
-        let level0 = rows_without_pending_positions(0, &positions);
+        let level0 =
+            rows_without_pending_positions(0, &positions, &[&Extent::Base(BaseType::UInt); 2]);
         assert!(row_folded(&level0, &[0]) && !row_folded(&level0, &[1]));
-        let level1 = rows_without_pending_positions(1, &positions);
+        let level1 =
+            rows_without_pending_positions(1, &positions, &[&Extent::Base(BaseType::UInt); 2]);
         assert!(
             row_folded(&level1, &[1, 3]),
             "a sibling row at the level below"
@@ -13245,9 +13398,12 @@ mod tests {
         );
         assert!(!row_folded(&level1, &[1, 4]));
         let none = unissued_positions(std::iter::empty(), None);
-        assert!(row_folded(&rows_without_pending_positions(0, &none), &[7]));
         assert!(row_folded(
-            &rows_without_pending_positions(1, &none),
+            &rows_without_pending_positions(0, &none, &[&Extent::Base(BaseType::UInt); 2]),
+            &[7]
+        ));
+        assert!(row_folded(
+            &rows_without_pending_positions(1, &none, &[&Extent::Base(BaseType::UInt); 2]),
             &[7, 7]
         ));
     }
@@ -13258,7 +13414,8 @@ mod tests {
     fn an_out_of_order_delivery_leaves_only_the_delivered_row_unfolded() {
         let delivered = [position_path(&[1, 0]), position_path(&[1, 1])];
         let positions = unissued_positions(delivered.iter(), None);
-        let folded = rows_without_pending_positions(0, &positions);
+        let folded =
+            rows_without_pending_positions(0, &positions, &[&Extent::Base(BaseType::UInt); 2]);
         assert!(row_folded(&folded, &[0]) && !row_folded(&folded, &[1]));
     }
 
@@ -13715,7 +13872,7 @@ mod tests {
             assert!(
                 producer
                     .get(producer.tiling().universal_guard())
-                    .is_terminal()
+                    .is_terminal(producer.tiling())
             );
         }
         assert_eq!(
@@ -13820,7 +13977,10 @@ mod tests {
             .cached_tile()
             .expect("a cyclic store publishes its opening snapshot");
         assert_eq!(store_value_now(&snapshot, &acct("acc")), Some(int(7)));
-        assert!(snapshot.is_terminal(), "no writer can change the seed");
+        assert!(
+            snapshot.is_terminal(&Tiling::held_by(&snapshot)),
+            "no writer can change the seed"
+        );
     }
 
     /// A commit store releases its seed stream once it has opened on it.
@@ -13843,7 +14003,10 @@ mod tests {
         );
         consume_input(&fan, 0, proposal_input_tiling(0).universal_guard());
         let last = producer.read_in_pipeline(producer.tiling().universal_guard());
-        assert!(last.is_terminal(), "a store with no writers is terminal");
+        assert!(
+            last.is_terminal(producer.tiling()),
+            "a store with no writers is terminal"
+        );
         assert_eq!(store_value_now(&last, &acc), Some(int(7)));
         assert!(
             *gets

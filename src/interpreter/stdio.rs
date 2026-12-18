@@ -210,7 +210,7 @@ impl crate::ccl::SourceType for StdinDataSource {
 pub(crate) struct StdoutSink;
 
 impl DataSink for StdoutSink {
-    fn process(&self, tile: &Tile) {
+    fn process(&self, tile: &Tile, _tiling: &crate::interpreter::Tiling) {
         let Tile::DataFunction { codomain, .. } = tile else {
             unreachable!("stdout receives a collection of strings");
         };
@@ -286,7 +286,7 @@ mod tests {
         assert_eq!(result, Tile::from_uints(vec![0, 1, 2]));
     }
 
-    /// `Predicate::at_or_below(i)` means indices `0..=i` are obsolete, so only
+    /// `Predicate::at_or_below_in(i, _)` means indices `0..=i` are obsolete, so only
     /// `(i+1)..ready_size` are returned.
     #[test]
     fn test_get_elements_at_or_below_returns_tail() {

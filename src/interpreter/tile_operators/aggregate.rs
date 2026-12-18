@@ -161,7 +161,7 @@ impl AggregateProducer {
     /// whole.
     fn fold_input(&self, guard: TileGuard) -> TileGuard {
         let mut input = self.input.get(guard);
-        let released = input.to_guard();
+        let released = input.to_guard(self.input.tiling());
         input.compact();
         let Tile::DataFunction { codomain, .. } = input else {
             panic!("Aggregate expected a collection, got {input:?}");
@@ -535,7 +535,7 @@ impl Breaker for ExtractAggregateProducer {
             return;
         }
         let input_result = self.input.get(guard);
-        let upstream_guard = input_result.to_guard();
+        let upstream_guard = input_result.to_guard(self.input.tiling());
         let value = self.extract(input_result);
         if !value.is_empty() {
             state.extracted = value;
@@ -687,7 +687,7 @@ impl TileProducer for MapExtractAggregateProducer {
                 .iter()
                 .zip(mask.iter())
                 .filter(|(_, terminal)| !**terminal)
-                .map(|(path, _)| Predicate::exactly(path))
+                .map(|(path, _)| Predicate::exactly_in(path, &self.input.tiling().level_domains()))
                 .collect(),
         );
         output.values_at_mut(keys).retain_keys(mask);
@@ -695,7 +695,9 @@ impl TileProducer for MapExtractAggregateProducer {
         // only those paths. The input's enclosing completion statements remain unchanged.
         let values = CurryLevel::new(self.input.tiling().levels());
         let mut extracted = output.values_at_mut(values).take();
-        extracted.qualify_under_rows(&std::cell::LazyCell::new(|| output.paths_predicate(keys)));
+        extracted.qualify_under_rows(&std::cell::LazyCell::new(|| {
+            output.paths_predicate(keys, self.input.tiling())
+        }));
         *output.values_at_mut(values) = extracted;
         // A key whose aggregation is not terminal is held back, not absent: no statement may
         // call it decided, so the answer is restricted to the other keys, which also cuts a
@@ -1110,7 +1112,7 @@ impl MapAggregateState {
                         element.map_level_predicates(&mut |level, stated| {
                             stated.within(element_path, level)
                         });
-                        acc.add_element(*kind, element, element_path);
+                        acc.add_element(*kind, element, element_path, &output_tiling);
                     }
                 }
                 None => acc.fold(*kind, values, start, end),
@@ -1122,7 +1124,10 @@ impl MapAggregateState {
             elements,
             complete,
         }
-        .settled(self.accumulators.keys())
+        .settled(
+            self.accumulators.keys(),
+            &group_extents.iter().collect::<Vec<_>>(),
+        )
     }
 
     pub(crate) fn release(&mut self, obsolete: &TileGuard) {
@@ -1217,7 +1222,7 @@ impl MapAggregateState {
         // States each enclosing key whose value the level beneath states complete
         // (`Tile::state_held_complete`): a group settles at its own level, and no statement names
         // the key above it.
-        out.state_held_complete();
+        out.state_held_complete(tiling);
         projection.apply(out, tiling)
     }
 }
@@ -1298,7 +1303,13 @@ impl Stated {
     /// a group's elements can be stated complete in parts across answers, and a group that will
     /// gain no element is complete at its level, as the input would state it of an answer
     /// naming the whole group.
-    fn settled<'a>(mut self, groups: impl Iterator<Item = &'a Vec<Value>>) -> Stated {
+    ///
+    /// `levels` holds the domains of the groups' levels, outermost first.
+    fn settled<'a>(
+        mut self,
+        groups: impl Iterator<Item = &'a Vec<Value>>,
+        levels: &[&Extent],
+    ) -> Stated {
         let depth = self.levels.len();
         // A level whose keys follow the level beneath is complete once the answers together
         // state the level beneath complete under every path, and every group beneath it is then
@@ -1321,7 +1332,7 @@ impl Stated {
                     );
                     !self.complete.contains_path(path) && self.elements.within(path, 0).is_true()
                 })
-                .map(|path| Predicate::exactly(path))
+                .map(|path| Predicate::exactly_in(path, levels))
                 .collect(),
         )
         // A group holding no element, as a row past the last of a finite range of rows, is
@@ -1431,13 +1442,15 @@ impl MapAggregateProducer {
             return;
         }
         let mut tile = self.input.get(guard);
-        let released = tile.to_guard();
+        let released = tile.to_guard(self.input.tiling());
         tile.compact();
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         let stated = state.fold(&tile, self.tiling(), &self.obsolete_guard());
         let before = state.stated.take();
         let after = match &before {
-            Some(before) => before.union(&stated).settled(state.accumulators.keys()),
+            Some(before) => before
+                .union(&stated)
+                .settled(state.accumulators.keys(), &self.tiling().level_domains()),
             None => stated,
         };
         let publication = pushes.filter(|p| p.has_readers()).map(|pushes| {
@@ -1521,12 +1534,12 @@ impl BreakingProducer for MapAggregateProducer {
         };
         let built = state
             .build(stated, &Projection::Everything, self.tiling())
-            .to_guard();
+            .to_guard(self.tiling());
         let folding: Vec<Predicate> = state
             .accumulators
             .keys()
             .filter(|path| !stated.complete.contains_path(path))
-            .map(|path| Predicate::exactly(path))
+            .map(|path| Predicate::exactly_in(path, &self.tiling().level_domains()))
             .collect();
         let Some(depth) = state.accumulators.keys().next().map(Vec::len) else {
             return built;
@@ -1547,7 +1560,7 @@ mod tests {
     use super::*;
     use crate::interpreter::tile_operators::test_helpers::{QuietSpy, ReleaseSpy};
     use crate::interpreter::tiling::KeysFollow;
-    use crate::interpreter::{BaseType, Extent, Predicate, Tile};
+    use crate::interpreter::{BaseType, Extent, KeyRange, Predicate, Tile};
     fn int_function(domain: Vec<u64>, values: Vec<i64>) -> Tile {
         Tile::data_function(
             Tile::from_uints(domain),
@@ -1611,7 +1624,10 @@ mod tests {
         let Tile::DataFunction { codomain, .. } = &answer else {
             panic!("a collection of sums, got {answer:?}")
         };
-        assert!(codomain.is_terminal(), "{answer:?}");
+        assert!(
+            codomain.is_terminal(&Tiling::held_by(codomain)),
+            "{answer:?}"
+        );
     }
 
     /// Beneath an enclosing level, a group still folding is left out of what the aggregate holds
@@ -1774,7 +1790,10 @@ mod tests {
             panic!("a collection of sums, got {answer:?}")
         };
         assert!(domain_predicate.contains(&Value::UInt(0)), "{answer:?}");
-        assert!(codomain.is_terminal(), "{answer:?}");
+        assert!(
+            codomain.is_terminal(&Tiling::held_by(codomain)),
+            "{answer:?}"
+        );
         let Tile::Aggregation { accumulator, .. } = &**codomain else {
             panic!("a sum")
         };
@@ -1907,12 +1926,13 @@ mod tests {
         assert_eq!(domain.len(), 2, "both keys aggregate on the consume");
 
         // Release key 1 only.
-        let key_one = TileGuard::Function(FunctionGuard::Domain(Predicate::Intervals(
-            intervalsets::IntervalSet::from(intervalsets::Interval::closed(
+        let key_one = TileGuard::Function(FunctionGuard::Domain(Predicate::Intervals {
+            range: KeyRange::Int,
+            set: intervalsets::IntervalSet::from(intervalsets::Interval::closed(
                 Value::int(1),
                 Value::int(1),
             )),
-        )));
+        }));
         producer.release(key_one.clone());
 
         // Key 1 is released at the input, by the universal release the consume already
@@ -1991,12 +2011,13 @@ mod tests {
             released.read().unwrap_or_else(PoisonError::into_inner)
         );
 
-        let key_two = TileGuard::Function(FunctionGuard::Domain(Predicate::Intervals(
-            intervalsets::IntervalSet::from(intervalsets::Interval::closed(
+        let key_two = TileGuard::Function(FunctionGuard::Domain(Predicate::Intervals {
+            range: KeyRange::Int,
+            set: intervalsets::IntervalSet::from(intervalsets::Interval::closed(
                 Value::int(2),
                 Value::int(2),
             )),
-        )));
+        }));
         producer.release(key_two.clone());
         assert!(
             released
@@ -3357,7 +3378,8 @@ mod map_extract_aggregate_projection_tests {
     fn extracted_collections_require_whole_group_releases() {
         let mut extract = extracted_collections();
         let group = keys_between(0, 0);
-        let item = Projection::of_path(&[Value::UInt(1), Value::UInt(0)]).guard(extract.tiling());
+        let item =
+            Projection::of_path_held(&[Value::UInt(1), Value::UInt(0)]).guard(extract.tiling());
         for invalid in [item.clone(), group.union(&item)] {
             let error =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| extract.release(invalid)))
@@ -3499,7 +3521,7 @@ mod map_extract_aggregate_projection_tests {
                 (Value::UInt(3), 6)
             ]
         );
-        extract.release(tile.to_guard());
+        extract.release(tile.to_guard(extract.tiling()));
         let released = extract.input.obsolete_guard();
         let TileGuard::Function(FunctionGuard::Domain(region)) = released else {
             panic!("a key region, got {released:?}")
@@ -3833,7 +3855,7 @@ mod aggregate_consuming_tests {
         let source = source(0..10);
         let aggregate = sum_over(&source);
         let tile = aggregate.get(sum_tiling().universal_guard());
-        assert!(!tile.is_terminal(), "{tile:?}");
+        assert!(!tile.is_terminal(aggregate.tiling()), "{tile:?}");
         assert!(
             source
                 .read()
@@ -4569,7 +4591,10 @@ mod map_aggregate_consuming_tests {
         let source = source(0..10);
         let sums = sums_over(&source);
         let tile = sums.get(out_tiling().universal_guard());
-        assert!(tile.is_empty() && !tile.is_terminal(), "{tile:?}");
+        assert!(
+            tile.is_empty() && !tile.is_terminal(sums.tiling()),
+            "{tile:?}"
+        );
         assert!(
             source
                 .read()
@@ -5022,7 +5047,14 @@ impl GroupAccumulator {
     /// element grown where it is the member held, merging its collections by key and keeping its
     /// plain values once delivered, and otherwise a new element, which the law accepts only as the
     /// group's first.
-    fn add_element(&mut self, kind: AggregateKind, element: Tile, member: &[Value]) {
+    /// `tiling` is the accumulator's, which a `Sole` element shares.
+    fn add_element(
+        &mut self,
+        kind: AggregateKind,
+        element: Tile,
+        member: &[Value],
+        tiling: &Tiling,
+    ) {
         let GroupAccumulator::Element {
             member: held,
             element: tile,
@@ -5031,7 +5063,7 @@ impl GroupAccumulator {
             unreachable!("only a `Sole` group over elements holding a collection takes an element")
         };
         if held.as_deref() == Some(member) {
-            Self::extend_member(tile, element);
+            Self::extend_member(tile, element, tiling);
             return;
         }
         let rows = element.rows();
@@ -5041,7 +5073,8 @@ impl GroupAccumulator {
 
     /// A delivery of the same single member can fill a field for the first time.
     /// Keep a present plain value, and merge new collection keys under that member.
-    fn extend_member(held: &mut Tile, incoming: Tile) {
+    /// `tiling` is the member's.
+    fn extend_member(held: &mut Tile, incoming: Tile, tiling: &Tiling) {
         match (held, incoming) {
             (
                 Tile::Record { fields, absent },
@@ -5057,9 +5090,11 @@ impl GroupAccumulator {
                     if value.rows() != 0 {
                         absent.remove(&name);
                     }
+                    let field = tiling.field(&name);
                     Self::extend_member(
                         fields.get_mut(&name).expect("same member record shape"),
                         value,
+                        field,
                     );
                 }
             }
@@ -5068,11 +5103,11 @@ impl GroupAccumulator {
                     let prior = held.get_mut(&tag).expect("same member variant shape");
                     assert_eq!(prior.rows, arm.rows, "a held Sole member keeps its tag");
                     if !arm.rows.is_empty() {
-                        Self::extend_member(&mut prior.tile, arm.tile);
+                        Self::extend_member(&mut prior.tile, arm.tile, tiling.arm(&tag));
                     }
                 }
             }
-            (held, value) if value.holds_a_level() => held.merge(value),
+            (held, value) if value.holds_a_level() => held.merge(value, tiling),
             (held, value) if held.rows() == 0 && value.rows() != 0 => *held = value,
             (held, value) if value.rows() != 0 => debug_assert_eq!(*held, value),
             _ => {}

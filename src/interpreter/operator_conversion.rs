@@ -1788,10 +1788,10 @@ in it has a correspondent",
                 let region = kept_fan.and_then(|(fan, reader)| {
                     let released = fan.released_by(reader)?.whole_keys();
                     let domain = fan.tiling().domain_extent();
-                    released
-                        .as_prefix_in(domain.as_ref())
-                        .is_none()
-                        .then_some(released)
+                    let domain = domain
+                        .as_ref()
+                        .expect("a loop's input is a collection of positions");
+                    released.as_prefix_in(domain).is_none().then_some(released)
                 });
                 // Where the loop will begin past. A stream index is reported as an element
                 // count; any other domain's positions have no count, so the last one released
@@ -5249,7 +5249,7 @@ impl std::fmt::Display for UnreadableInput {
 /// unsigned position carries a `u` prefix. Any other predicate is spelled by its `Debug`.
 fn positions_named(region: &Predicate) -> String {
     use intervalsets::Bounding;
-    let Predicate::Intervals(runs) = region else {
+    let Predicate::Intervals { set: runs, .. } = region else {
         return format!("{region:?}");
     };
     let named: Vec<String> = runs

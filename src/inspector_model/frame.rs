@@ -283,14 +283,14 @@ mod tests {
             Predicate::at_or_below(CellValue::UInt(1)),
             BitSet::new(),
         );
-        probes.observe(Some(node), 1, "IterateExtent#1", &partial, &released(None));
+        probes.observe_held(Some(node), 1, "IterateExtent#1", &partial, &released(None));
         let terminal = Tile::data_function(
             Tile::Scalar(ColumnValue::UInts(Vec::new())),
             Box::new(strings(&[])),
             Predicate::True,
             BitSet::new(),
         );
-        probes.observe(
+        probes.observe_held(
             Some(node),
             1,
             "IterateExtent#1",
@@ -322,8 +322,8 @@ mod tests {
             Predicate::True,
             BitSet::new(),
         );
-        probes.observe(Some(node), 1, "IterateExtent#1", &empty, &released(None));
-        probes.observe(Some(node), 1, "IterateExtent#1", &empty, &released(None));
+        probes.observe_held(Some(node), 1, "IterateExtent#1", &empty, &released(None));
+        probes.observe_held(Some(node), 1, "IterateExtent#1", &empty, &released(None));
 
         let frame = probe_frame(&probes, &[], 0, 1, true);
         assert!(
@@ -340,28 +340,28 @@ mod tests {
         let ids: Vec<NodeId> = (0..4).map(|_| NodeId::fresh()).collect();
         let mut table = ProbeTable::with_defaults();
         {
-            table.observe(
+            table.observe_held(
                 Some(ids[0]),
                 1,
                 "IterateExtent#1",
                 &collection(&["a", "b"], &[]),
                 &released(None),
             );
-            table.observe(
+            table.observe_held(
                 Some(ids[0]),
                 1,
                 "IterateExtent#1",
                 &collection(&[], &[]),
                 &released(Some(1)),
             );
-            table.observe(
+            table.observe_held(
                 Some(ids[1]),
                 1,
                 "Restrict#1",
                 &collection(&["a", "skip"], &[1]),
                 &released(None),
             );
-            table.observe(
+            table.observe_held(
                 Some(ids[1]),
                 2,
                 "Restrict#2",
@@ -371,7 +371,7 @@ mod tests {
             let mut fields = HashMap::new();
             fields.insert("text".into(), strings(&["a"]));
             fields.insert("tagged".into(), strings(&["> a"]));
-            table.observe(
+            table.observe_held(
                 Some(ids[2]),
                 1,
                 "FanIn#1",
@@ -383,7 +383,7 @@ mod tests {
                 ),
                 &released(None),
             );
-            table.observe(
+            table.observe_held(
                 Some(ids[3]),
                 1,
                 "Commit#1",
@@ -401,7 +401,7 @@ mod tests {
             );
             let long: Vec<String> = (0..ROWS_PER_READING + 2).map(|i| format!("v{i}")).collect();
             let long: Vec<&str> = long.iter().map(String::as_str).collect();
-            table.observe(
+            table.observe_held(
                 Some(ids[3]),
                 2,
                 "MapResult#1",

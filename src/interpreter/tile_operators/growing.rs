@@ -152,7 +152,7 @@ impl TileProducer for Input {
                 .statement(),
             BitSet::new(),
         );
-        tile.remove_guarded(self.obsolete_guard().clone());
+        tile.remove_guarded(self.obsolete_guard().clone(), self.tiling());
         tile.compact();
         tile.restrict_to(&guard.projection("Input"), self.tiling());
         tile
@@ -560,7 +560,7 @@ impl TileProducer for NestedInput {
             outer,
             BitSet::new(),
         );
-        tile.remove_guarded(self.obsolete_guard().clone());
+        tile.remove_guarded(self.obsolete_guard().clone(), self.tiling());
         tile.compact();
         tile.restrict_to(&guard.projection("NestedInput"), self.tiling());
         tile

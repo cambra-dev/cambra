@@ -8,7 +8,7 @@ use bit_set::BitSet;
 
 use super::curry_level::CurryLevel;
 use crate::{
-    ccl::{AggregateKind, TagMap},
+    ccl::{AggregateKind, FieldKey, TagMap},
     interpreter::{
         ColumnValue, Extent, FunctionGuard, Predicate, Tile, TileGuard, transform_hashmap_values,
         tuple_field,
@@ -186,6 +186,16 @@ impl Tiling {
         }
     }
 
+    /// The extent of this tiling's keys, where it is a collection: a data function, a store, or
+    /// a function held as a scalar. [`domain_extent`](Self::domain_extent) is the owned form.
+    pub fn domain(&self) -> Option<&Extent> {
+        match self {
+            Tiling::Scalar(Extent::Function { domain, .. }) => Some(domain),
+            Tiling::Store { domain, .. } | Tiling::DataFunction { domain, .. } => Some(domain),
+            _ => None,
+        }
+    }
+
     /// Return the domain extent if the the tiling represents a function.  This returns Some
     /// for Scalar(Function), Function, and Store.
     pub fn domain_extent(&self) -> Option<Extent> {
@@ -331,6 +341,68 @@ impl Tiling {
             Tiling::Record(fields) => fields.values().any(Tiling::holds_a_level),
             Tiling::Union(arms) => arms.values().any(Tiling::holds_a_level),
             Tiling::Scalar(_) | Tiling::Aggregation { .. } | Tiling::Store { .. } => false,
+        }
+    }
+
+    /// The tiling of the record field `name`.
+    ///
+    /// # Panics
+    ///
+    /// Where this is no record tiling with that field.
+    pub(crate) fn field(&self, name: &str) -> &Tiling {
+        match self {
+            Tiling::Record(fields) => fields
+                .get(name)
+                .unwrap_or_else(|| panic!("{self} has no field `{name}`")),
+            other => panic!("{other} is no record tiling, so it has no field `{name}`"),
+        }
+    }
+
+    /// The tiling of the union arm `tag`.
+    ///
+    /// # Panics
+    ///
+    /// Where this is no union tiling with that arm.
+    pub(crate) fn arm(&self, tag: &FieldKey) -> &Tiling {
+        match self {
+            Tiling::Union(arms) => arms
+                .get(tag)
+                .unwrap_or_else(|| panic!("{self} has no arm `{tag}`")),
+            other => panic!("{other} is no union tiling, so it has no arm `{tag}`"),
+        }
+    }
+
+    /// The key extent and the values' tiling of a collection level.
+    ///
+    /// # Panics
+    ///
+    /// Where this is no [`Tiling::DataFunction`].
+    pub(crate) fn level(&self) -> (&Extent, &Tiling) {
+        match self {
+            Tiling::DataFunction { domain, codomain } => (domain, codomain),
+            other => panic!("{other} is no collection level"),
+        }
+    }
+
+    /// The key extent of each collection level, outermost first: the domains of the chain
+    /// [`values_at`](Self::values_at) steps through, then a store's positions where the chain
+    /// ends in a store. A path of `𝑛` keys from this tiling's root runs through the first `𝑛`
+    /// ([`Predicate::exactly_in`]).
+    pub fn level_domains(&self) -> Vec<&Extent> {
+        let mut domains = Vec::new();
+        let mut node = self;
+        loop {
+            match node {
+                Tiling::DataFunction { domain, codomain } => {
+                    domains.push(domain);
+                    node = codomain;
+                }
+                Tiling::Store { domain, .. } => {
+                    domains.push(domain);
+                    return domains;
+                }
+                _ => return domains,
+            }
         }
     }
 
@@ -735,23 +807,26 @@ mod tests {
 
     #[test]
     fn empty_tile_scalar_is_empty() {
-        let tile = Tiling::cells(int()).empty_tile();
+        let tiling = Tiling::cells(int());
+        let tile = tiling.empty_tile();
         assert!(tile.is_empty());
-        assert!(!tile.is_terminal());
+        assert!(!tile.is_terminal(&tiling));
     }
 
     #[test]
     fn empty_tile_one_level_is_empty() {
-        let tile = scalar_function(int(), bool_ext()).empty_tile();
+        let tiling = scalar_function(int(), bool_ext());
+        let tile = tiling.empty_tile();
         assert!(tile.is_empty());
-        assert!(!tile.is_terminal());
+        assert!(!tile.is_terminal(&tiling));
     }
 
     #[test]
     fn empty_tile_lookup_function_is_empty() {
-        let tile = two_level(int(), bool_ext(), int()).empty_tile();
+        let tiling = two_level(int(), bool_ext(), int());
+        let tile = tiling.empty_tile();
         assert!(tile.is_empty());
-        assert!(!tile.is_terminal());
+        assert!(!tile.is_terminal(&tiling));
     }
 
     // ── Tiling Display ────────────────────────────────────────────────────────

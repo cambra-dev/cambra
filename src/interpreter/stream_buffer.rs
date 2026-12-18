@@ -15,7 +15,8 @@ use log::trace;
 use smol_str::SmolStr;
 
 use crate::interpreter::{
-    ColumnValue, Value, producer_releases::ProducerReleases, row_index, tiling::Predicate,
+    BaseType, ColumnValue, Extent, Value, producer_releases::ProducerReleases, row_index,
+    tiling::Predicate,
 };
 
 /// The most messages a channel-fed source takes in one poll
@@ -118,7 +119,10 @@ impl<T> UIntStreamBuffer<T> {
         } else if self.ready_size == 0 {
             Predicate::False
         } else {
-            Predicate::at_or_below(Value::UInt(self.ready_size - 1))
+            Predicate::at_or_below_in(
+                Value::UInt(self.ready_size - 1),
+                &Extent::Base(BaseType::UInt),
+            )
         };
         trace!("UIntStreamBuffer yielding {predicate:?}");
         predicate
@@ -166,8 +170,10 @@ impl<T> UIntStreamBuffer<T> {
         match guard {
             Predicate::True => IntervalSet::from(Interval::unbounded()),
             Predicate::False => IntervalSet::empty(),
-            Predicate::Intervals(s) if s.intervals().iter().all(Self::is_index_interval) => {
-                s.clone()
+            Predicate::Intervals { set, .. }
+                if set.intervals().iter().all(Self::is_index_interval) =>
+            {
+                set.clone()
             }
             _ => {
                 panic!("UIntStreamBuffer guard is not a subset of its UInt index extent: {guard:?}")
@@ -283,6 +289,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+    use crate::interpreter::KeyRange;
 
     fn buffer_with(n: usize) -> UIntStreamBuffer {
         let mut buf = UIntStreamBuffer::<SmolStr>::new();
@@ -295,10 +302,10 @@ mod tests {
     /// The indices `lo..=hi`, the shape a producer's accumulated released set
     /// takes once it has consumed a contiguous run.
     fn covering(lo: u64, hi: u64) -> Predicate {
-        Predicate::Intervals(IntervalSet::from(Interval::closed(
-            Value::UInt(lo),
-            Value::UInt(hi),
-        )))
+        Predicate::Intervals {
+            range: KeyRange::UInt,
+            set: IntervalSet::from(Interval::closed(Value::UInt(lo), Value::UInt(hi))),
+        }
     }
 
     /// A single producer releasing a prefix frees it, whichever of the index

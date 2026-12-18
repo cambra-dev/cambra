@@ -192,7 +192,7 @@ fn release_extent(extent: &mut Extent, pred: &Predicate, releaser: &str) {
                 *remaining = IntervalSet::from(Interval::<u64>::empty());
             }
             Predicate::False => {}
-            Predicate::Intervals(intervals) => {
+            Predicate::Intervals { set: intervals, .. } => {
                 // Subtract the released sub-intervals directly from the remaining set.
                 let to_remove = predicate_intervals_to_u64(intervals);
                 *remaining = remaining.difference(&to_remove);
@@ -324,7 +324,7 @@ impl SourceSubscription {
                 Extent::Union(arms) => {
                     Predicate::over_every_tag(arms.map(|_, extent| probe(extent)))
                 }
-                Extent::DataSourceDomain(_) => Predicate::point(Value::UInt(0)),
+                Extent::DataSourceDomain(_) => Predicate::point_in(Value::UInt(0), extent),
                 _ => Predicate::True,
             }
         }
@@ -391,7 +391,7 @@ impl TileProducer for IterateExtentProducer {
             (
                 Extent::UIntRange(remaining),
                 Projection::Keys {
-                    keys: Predicate::Intervals(admitted),
+                    keys: Predicate::Intervals { set: admitted, .. },
                     ..
                 },
             ) => Extent::UIntRange(remaining.intersection(&predicate_intervals_to_u64(admitted))),
@@ -565,7 +565,7 @@ mod tests {
         }
     }
 
-    /// `Predicate::at_or_below(v)` releases [0, v] inclusive.
+    /// `Predicate::at_or_below_in(v, _)` releases [0, v] inclusive.
     #[test]
     fn release_extent_at_or_below_releases_prefix() {
         let mut extent = Extent::uint_range(10); // [0, 9]

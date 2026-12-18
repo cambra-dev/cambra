@@ -450,7 +450,7 @@ mod tests {
         use crate::interpreter::{Predicate, Value};
         let at = CurryLevel::new(2);
         let group_path = [Value::Bool(true), Value::Bool(false)];
-        let group = Projection::of_path(&group_path);
+        let group = Projection::of_path_held(&group_path);
         let item = Projection::within(
             CurryLevel::new(1),
             Predicate::exactly(&group_path),
@@ -496,7 +496,7 @@ mod tests {
         notify_for_test(second.0, second.1);
         assert_eq!(
             *received.read().unwrap_or_else(PoisonError::into_inner),
-            [Projection::of_path(&[
+            [Projection::of_path_held(&[
                 Value::Bool(true),
                 Value::Bool(false),
                 Value::UInt(3)

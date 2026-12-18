@@ -436,7 +436,13 @@ fn restated_in(tile: Tile, tiling: &Tiling) -> Tile {
 ///
 /// Writer-body and match fan-outs reconstruct sibling decision fields in their source order.
 /// Realized sum arms use the same merge after first-match predicates select their rows.
-fn flat_merge(tiles: Vec<Tile>, domain_extent: &Extent, codomain_tiling: &Tiling) -> Tile {
+///
+/// Each arm comes with its own tiling.
+fn flat_merge(
+    arms: Vec<(Tile, &Tiling)>,
+    domain_extent: &Extent,
+    codomain_tiling: &Tiling,
+) -> Tile {
     // The arms' codomains are concatenated and then gathered in key order, rather than
     // reassembled as a list of `Value` pairs. A gather is shape-agnostic, so an arm whose
     // codomain carries a level — a collection-valued mutable variable's write — travels like
@@ -444,12 +450,12 @@ fn flat_merge(tiles: Vec<Tile>, domain_extent: &Extent, codomain_tiling: &Tiling
     let mut pairs: Vec<(Value, usize)> = Vec::new();
     let mut codomains: Option<Tile> = None;
     // Only the arm holding a row can add to it. Absence needs every arm.
-    let mut domain_predicate = tiles.iter().fold(Predicate::True, |all, arm| {
+    let mut domain_predicate = arms.iter().fold(Predicate::True, |all, (arm, _)| {
         all.intersect(&arm.level_statement())
     });
     let mut offset = 0usize;
-    for tile in tiles {
-        let complete = (!domain_predicate.is_true()).then(|| tile.complete_keys());
+    for (tile, tiling) in arms {
+        let complete = (!domain_predicate.is_true()).then(|| tile.complete_keys(tiling));
         let Tile::DataFunction {
             domain,
             codomain,
@@ -478,7 +484,10 @@ fn flat_merge(tiles: Vec<Tile>, domain_extent: &Extent, codomain_tiling: &Tiling
         // is what has no column to go in.
         let mut codomain = restated_in(*codomain, codomain_tiling);
         let held = std::cell::LazyCell::new(|| {
-            Predicate::from_column_value(&domain.select_indices(live.iter().copied(), live.len()))
+            Predicate::from_column_value_in(
+                &domain.select_indices(live.iter().copied(), live.len()),
+                tiling.level().0,
+            )
         });
         if let Some(complete) = complete {
             domain_predicate = domain_predicate.union(&held.intersect(&complete));
@@ -610,13 +619,14 @@ impl UnionProducer {
     /// flat tile the merge already knows how to handle — which is why the standing case
     /// needs no second merge, only [`Tile::regroup_beneath`]. At level zero there are no
     /// standing levels, and the whole tile goes to [`flat_merge`] directly.
-    fn merged(
-        &self,
-        mut tiles: Vec<Tile>,
-        domain_extent: &Extent,
-        codomain_tiling: &Tiling,
-    ) -> Tile {
-        tiles.retain(Tile::is_data_function);
+    fn merged(&self, tiles: Vec<Tile>, domain_extent: &Extent, codomain_tiling: &Tiling) -> Tile {
+        // Each arm with its own tiling.
+        let tiles: Vec<(Tile, &Tiling)> = tiles
+            .into_iter()
+            .zip(&self.inputs)
+            .filter(|(tile, _)| tile.is_data_function())
+            .map(|(tile, input)| (tile, input.tiling()))
+            .collect();
         if tiles.is_empty() {
             return self.tiling().empty_tile();
         }
@@ -630,10 +640,12 @@ impl UnionProducer {
         let empty_group = self.tiling().values_at(self.level).empty_tile();
         let mut standing = tiles
             .iter()
-            .map(|tile| tile.per_group(self.tiling(), self.level, &mut |_| empty_group.clone()))
+            .map(|(tile, _)| {
+                tile.per_group(self.tiling(), self.level, &mut |_| empty_group.clone())
+            })
             .reduce(|mut all, one| {
                 // The meet below accounts for every arm's share of a standing row.
-                all.merge(one);
+                all.merge(one, self.tiling());
                 all
             })
             .expect("at least one arm is a collection");
@@ -645,8 +657,8 @@ impl UnionProducer {
             // drops a statement beneath a path an enclosing level states.
             let met = tiles
                 .iter()
-                .filter(|tile| matches!(tile.values_at(depth), Tile::DataFunction { .. }))
-                .map(|tile| tile.complete_paths_at(depth))
+                .filter(|(tile, _)| matches!(tile.values_at(depth), Tile::DataFunction { .. }))
+                .map(|(tile, tiling)| tile.complete_paths_at(depth, tiling))
                 .fold(Predicate::True, |all, one| all.intersect(&one));
             if let Tile::DataFunction {
                 domain_predicate, ..
@@ -657,11 +669,12 @@ impl UnionProducer {
         }
         let arms: Vec<_> = tiles
             .iter()
-            .map(|tile| {
+            .map(|(tile, tiling)| {
                 (
                     tile.values_at(self.level),
                     tile.rows_by_path(enclosing),
-                    tile.complete_paths_at(enclosing),
+                    tile.complete_paths_at(enclosing, tiling),
+                    tiling.values_at(self.level),
                 )
             })
             .collect();
@@ -674,14 +687,16 @@ impl UnionProducer {
                 // otherwise. The arms are disjoint slices of one collection, so its keys are an
                 // absence the merge takes as none, and its statement is one the merged row's
                 // has to meet.
-                let per_arm: Vec<Tile> = arms
+                let per_arm: Vec<(Tile, &Tiling)> = arms
                     .iter()
-                    .map(|(groups, rows, complete)| {
+                    .map(|(groups, rows, complete, tiling)| {
                         let parent_complete = complete.contains_path(path);
                         if let Some(&at) = rows.get(path) {
-                            return groups.group_under(at, path, parent_complete);
+                            return (groups.group_under(at, path, parent_complete), *tiling);
                         }
-                        let mut group = empty_group.clone();
+                        // The arm's own empty group: the union's holds every arm's tags, which
+                        // this arm's tiling may not name.
+                        let mut group = tiling.empty_tile();
                         if let Tile::DataFunction {
                             domain_predicate, ..
                         } = &mut group
@@ -691,11 +706,12 @@ impl UnionProducer {
                                 false => Predicate::False,
                             };
                         }
-                        group
+                        (group, *tiling)
                     })
                     .collect();
                 flat_merge(per_arm, domain_extent, codomain_tiling)
             },
+            self.tiling(),
         )
     }
 
@@ -720,7 +736,7 @@ impl UnionProducer {
         let mut combined_deleted = BitSet::new();
         let mut domain_offset: usize = 0;
 
-        for (tile, tag) in tiles.into_iter().zip(&self.tags) {
+        for ((tile, tag), input) in tiles.into_iter().zip(&self.tags).zip(&self.inputs) {
             match tile {
                 Tile::DataFunction {
                     domain,
@@ -744,8 +760,9 @@ impl UnionProducer {
                         let held = Predicate::tagged(
                             TagMap::from_arms(vec![(
                                 tag.clone(),
-                                Predicate::from_column_value(
+                                Predicate::from_column_value_in(
                                     &domain.select_indices(live.iter().copied(), live.len()),
+                                    input.tiling().level().0,
                                 ),
                             )]),
                             false,
@@ -1055,6 +1072,16 @@ mod tests {
     use crate::interpreter::{BaseType, ColumnValue, Extent};
     use std::sync::Arc;
     use std::sync::RwLock;
+
+    /// [`flat_merge`] of `arms`, each over the tiling it is held as ([`Tiling::held_by`]).
+    fn flat_merge_held(arms: Vec<Tile>, domain_extent: &Extent, codomain_tiling: &Tiling) -> Tile {
+        let tilings: Vec<Tiling> = arms.iter().map(Tiling::held_by).collect();
+        flat_merge(
+            arms.into_iter().zip(&tilings).collect(),
+            domain_extent,
+            codomain_tiling,
+        )
+    }
 
     // ── under_arm ────────────────────────────────────────────────────────────
 
@@ -1606,7 +1633,7 @@ mod tests {
             Predicate::True,
             BitSet::new(),
         );
-        let out = flat_merge(
+        let out = flat_merge_held(
             vec![tiles, column],
             &Extent::uint_range(2),
             &Tiling::cells(nested_record()),
@@ -1685,7 +1712,7 @@ mod tests {
     /// sorted by position, whatever order the arms arrive in.
     #[test]
     fn flat_merge_reassembles_disjoint_arms_by_position() {
-        let out = flat_merge(
+        let out = flat_merge_held(
             vec![flat_arm(&[(1, 20), (3, 40)]), flat_arm(&[(0, 10), (2, 30)])],
             &Extent::uint_range(4),
             &Tiling::cells(Extent::Base(BaseType::Int)),
@@ -1728,7 +1755,7 @@ mod tests {
             )
         };
         // Arms arrive out of order and each straddles both tags.
-        let out = flat_merge(
+        let out = flat_merge_held(
             vec![
                 arm(vec![(key(0, 1), 20), (key(1, 0), 30)]),
                 arm(vec![(key(0, 0), 10), (key(1, 1), 40)]),
@@ -1773,7 +1800,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "domain key u1 is claimed by more than one arm")]
     fn flat_merge_rejects_arms_that_claim_one_position_twice() {
-        let _ = flat_merge(
+        let _ = flat_merge_held(
             vec![flat_arm(&[(0, 10), (1, 20)]), flat_arm(&[(1, 99)])],
             &Extent::uint_range(2),
             &Tiling::cells(Extent::Base(BaseType::Int)),
@@ -2115,7 +2142,7 @@ mod tests {
                 "{log:?}"
             );
         }
-        assert!(tile.is_terminal(), "{tile:?}");
+        assert!(tile.is_terminal(producer.tiling()), "{tile:?}");
     }
 
     /// A tagged pull naming an arm released whole answers nothing of it, and states it decided.
@@ -2161,7 +2188,9 @@ mod tests {
         ] {
             let (mut producer, _, _) = union_logging_pulls();
             for guard in &order {
-                let answered = producer.read_in_pipeline(guard.clone()).to_guard();
+                let answered = producer
+                    .read_in_pipeline(guard.clone())
+                    .to_guard(producer.tiling());
                 producer.release(answered);
                 assert!(producer.base().local_release.get().is_none());
             }
@@ -2225,7 +2254,7 @@ mod tests {
         };
         let a = arm(0, 7, Predicate::True, Predicate::True);
         let b = arm(1, 8, Predicate::False, Predicate::False);
-        let merged = flat_merge(
+        let merged = flat_merge_held(
             vec![a, b],
             &uint(),
             &Tiling::data_function(uint(), Tiling::cells(uint())),
@@ -2271,7 +2300,7 @@ mod tests {
         };
         let a = arm(0, 7, Predicate::point(Value::UInt(0)));
         let b = arm(1, 8, Predicate::False);
-        let merged = flat_merge(
+        let merged = flat_merge_held(
             vec![a, b],
             &uint(),
             &Tiling::data_function(uint(), Tiling::cells(uint())),
@@ -2280,7 +2309,11 @@ mod tests {
             merged.level_statement().contains(&Value::UInt(0)),
             "key 0 is arm A's alone, so A's statement of it is the merged one: {merged:?}"
         );
-        assert_eq!(merged.unstated_complete_paths(), None, "{merged:?}");
+        assert_eq!(
+            merged.unstated_complete_paths(&Tiling::held_by(&merged)),
+            None,
+            "{merged:?}"
+        );
         let beneath = merged.completion_at(CurryLevel::new(1));
         assert!(
             beneath.contains_path(&[Value::UInt(0), Value::UInt(7)])
@@ -2380,7 +2413,7 @@ mod tests {
                 tile: payload,
             },
         )]));
-        let output = flat_merge(
+        let output = flat_merge_held(
             vec![arm(0, empty), arm(1, present)],
             &Extent::uint_range(2),
             &value_tiling,
@@ -2389,7 +2422,7 @@ mod tests {
         let values = output.values_at(CurryLevel::new(1));
         assert_eq!(values.union_arm_at(0).map(|(tag, _, _)| tag), Some(&none));
         assert_eq!(values.union_arm_at(1).map(|(tag, _, _)| tag), Some(&some));
-        assert!(output.is_terminal());
+        assert!(output.is_terminal(&Tiling::held_by(&output)));
     }
 
     /// The merge of the arms' standing rows can state row 0 whole on one arm's share alone, but
@@ -2453,12 +2486,14 @@ mod tests {
         };
         let one = union_of(false);
         assert!(
-            !one.complete_keys().contains(&Value::UInt(0)),
+            !one.complete_keys(&Tiling::held_by(&one))
+                .contains(&Value::UInt(0)),
             "the second arm can still add to row 0: {one:?}"
         );
         let both = union_of(true);
         assert!(
-            both.complete_keys().contains(&Value::UInt(0)),
+            both.complete_keys(&Tiling::held_by(&both))
+                .contains(&Value::UInt(0)),
             "both arms close row 0: {both:?}"
         );
     }
@@ -2739,7 +2774,7 @@ mod projection_tests {
             int_entries(&first),
             vec![(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (6, 6)]
         );
-        union.release(first.to_guard());
+        union.release(first.to_guard(union.tiling()));
 
         // Nothing new has arrived, so nothing comes back, and the statement is still the odd
         // arm's decided prefix.
@@ -2753,7 +2788,7 @@ mod projection_tests {
             int_column(vec![1, 3, 5], Predicate::exactly(&[Value::UInt(5)]));
         let partial = union.read_in_pipeline(keys_between(0, ROWS - 1));
         assert_eq!(int_entries(&partial), vec![(5, 5)]);
-        union.release(partial.to_guard());
+        union.release(partial.to_guard(union.tiling()));
 
         *odd_cell.write().unwrap_or_else(PoisonError::into_inner) =
             int_column(vec![1, 3, 5, 7], Predicate::True);
@@ -2825,7 +2860,7 @@ mod projection_tests {
                 first.level_statement().contains(&Value::UInt(5)),
                 first_present
             );
-            let release = first.to_guard();
+            let release = first.to_guard(reader.tiling());
             assert_eq!(release.subsumes(&keys_between(5, 5)), first_present);
             reader.release(release);
             *cell.write().unwrap() = int_column(if second_present { vec![5] } else { vec![] }, key);
@@ -2836,7 +2871,11 @@ mod projection_tests {
                 int_entries(&second),
                 if second_present { vec![(5, 5)] } else { vec![] }
             );
-            assert!(second.to_guard().subsumes(&keys_between(5, 5)));
+            assert!(
+                second
+                    .to_guard(reader.tiling())
+                    .subsumes(&keys_between(5, 5))
+            );
         }
     }
 
@@ -2886,7 +2925,7 @@ mod projection_tests {
             int_entries(&first),
             vec![(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (6, 6)]
         );
-        union.release(first.to_guard());
+        union.release(first.to_guard(union.tiling()));
 
         // The odd arm now holds key 6 with a value of its own, which the even arm delivered
         // as 6 in the first pull.

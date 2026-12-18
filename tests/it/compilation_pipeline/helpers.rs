@@ -136,7 +136,7 @@ pub(crate) fn peak_held_values_and_result(
         .set_yield_predicate(Predicate::True);
     let result = runner.run();
     assert!(
-        result.is_terminal(),
+        result.is_terminal(runner.tiling()),
         "{code}: completes after source closure"
     );
     (peak, result)

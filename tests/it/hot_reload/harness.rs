@@ -1288,8 +1288,13 @@ pub(crate) fn int_value_across_a_reload_over_a_live_source(
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(Predicate::True);
     let tile = pull(&mut ctx, &mut live);
+    let tiling = live
+        .main_producer_mut(MAIN_BRANCH)
+        .expect("the branch has a main output")
+        .tiling()
+        .clone();
     assert!(
-        tile.is_terminal(),
+        tile.is_terminal(&tiling),
         "the replacement settles after its source closes"
     );
     let Tile::Scalar(ColumnValue::Ints(v)) = tile else {

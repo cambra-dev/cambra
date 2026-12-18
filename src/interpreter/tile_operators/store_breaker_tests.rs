@@ -242,8 +242,8 @@ fn a_consuming_store_pulled_before_its_first_consume_answers_nothing_final(#[cas
     let compiled = Compiled::of(source);
     compiled.breaker(|_| {});
     let before = input_pulls(&compiled);
-    let whole = compiled.store.read().tiling().universal_guard();
-    let pulled = compiled.store.write().get(whole);
-    assert!(!pulled.is_terminal(), "{pulled:?}");
+    let tiling = compiled.store.read().tiling().clone();
+    let pulled = compiled.store.write().get(tiling.universal_guard());
+    assert!(!pulled.is_terminal(&tiling), "{pulled:?}");
     assert_eq!(input_pulls(&compiled), before, "the pull steps nothing");
 }

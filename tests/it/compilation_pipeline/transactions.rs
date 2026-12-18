@@ -6658,7 +6658,7 @@ fn broadcast_off_async_source_sibling_loop() {
     // fails loudly instead of hanging.
     let mut result = producer.run();
     let mut iters = 0usize;
-    while !result.is_terminal() {
+    while !result.is_terminal(producer.tiling()) {
         iters += 1;
         assert!(iters < 1024, "async-source broadcast did not converge");
 

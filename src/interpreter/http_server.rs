@@ -497,7 +497,7 @@ impl DataSourceDomainExtentImpl for UnopenedRoute {
 pub struct UnopenedRouteSink;
 
 impl DataSink for UnopenedRouteSink {
-    fn process(&self, _tile: &Tile) {
+    fn process(&self, _tile: &Tile, _tiling: &crate::interpreter::Tiling) {
         unreachable!("a route that was never opened has no client to answer");
     }
 }
@@ -792,7 +792,7 @@ impl DataSink for HttpServerSharedState {
     /// Collects request/response pairs from the pending map while holding the
     /// lock, then releases the lock and sends each response outside of it so that
     /// HTTP I/O does not block other threads waiting on the pending map.
-    fn process(&self, tile: &Tile) {
+    fn process(&self, tile: &Tile, tiling: &crate::interpreter::Tiling) {
         debug_assert!(!tile.holds_deleted_rows(), "a sink receives only live rows");
         let Tile::DataFunction {
             domain, codomain, ..
@@ -805,7 +805,7 @@ impl DataSink for HttpServerSharedState {
             debug!("HttpServerSharedState::process: expected UInt keys, got {domain:?}");
             return;
         };
-        let complete = tile.complete_keys();
+        let complete = tile.complete_keys(tiling);
         let ready: Vec<usize> = indices
             .iter()
             .enumerate()

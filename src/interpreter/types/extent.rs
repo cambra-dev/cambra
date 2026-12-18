@@ -9,7 +9,7 @@ use std::{collections::HashMap, sync::Arc};
 use intervalsets::{Bounding, Interval, IntervalSet};
 
 use crate::ccl::TagMap;
-use crate::interpreter::{HasDifference, Predicate, Tile};
+use crate::interpreter::{HasDifference, Predicate, Tile, Tiling};
 use crate::util::fmt_record;
 
 /// An Extent represents the set of values a term can take on (its type).
@@ -302,15 +302,15 @@ impl Restriction {
 /// domain/codomain extraction and deduplication logic.
 pub trait DataSink: Send + Sync {
     /// Receives the live rows of a morsel. Calls on the same sink can overlap and arrive
-    /// out of key order.
-    fn process(&self, tile: &Tile);
+    /// out of key order. `tiling` is the tile's own: the tiling of the producer the sink reads.
+    fn process(&self, tile: &Tile, tiling: &Tiling);
 
     /// Reconciles the remaining terminal statement after all morsel callbacks return.
     /// A sink buffering the whole answer may now publish it.
     /// A streaming caller supplies `None` if it already delivered a terminal morsel.
-    fn finish(&self, rest: Option<&Tile>) {
+    fn finish(&self, rest: Option<&Tile>, tiling: &Tiling) {
         if let Some(tile) = rest {
-            self.process(tile);
+            self.process(tile, tiling);
         }
     }
 

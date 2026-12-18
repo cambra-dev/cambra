@@ -85,9 +85,9 @@ EXPECTED_EXCEPTIONS = [
     # A sink consumer's placement, which the planner writes before a run and `notify` reads. What
     # crosses it is a pipeline's index and a tiling, never a tile.
     ("src/interpreter/sinks.rs", "cell of `Option<(PipelineId, Tiling)>`"),
-    # The test sink's accumulator: a sink is a terminal consumer at the I/O boundary,
-    # and `DataSink::process` takes `&self`.
-    ("src/interpreter/test_sink.rs", "cell of `Option<Tile>`"),
+    # The test sink's accumulator and its tiling: a sink is a terminal consumer at the I/O
+    # boundary, and `DataSink::process` takes `&self`.
+    ("src/interpreter/test_sink.rs", "cell of `Option<(Tile, Tiling)>`"),
     # The shared consumers a thread is notifying, which `notify_shared` checks a notification
     # against to find re-entry. What crosses it is a consumer's address, never a tile.
     ("src/interpreter/notifications.rs", "ambient mutable state"),

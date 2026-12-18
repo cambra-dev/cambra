@@ -401,7 +401,9 @@ impl TileProducer for VariantWrapProducer {
             let held = crate::interpreter::TileRows::new(payload)
                 .whole_value_selection(Tile::has_materializable_row);
             match self.level.enclosing() {
-                None if !tile.is_terminal() || self.input.obsolete_guard().is_universal() => {
+                None if !tile.is_terminal(self.input.tiling())
+                    || self.input.obsolete_guard().is_universal() =>
+                {
                     return self.tiling().empty_tile();
                 }
                 None => {
@@ -410,7 +412,7 @@ impl TileProducer for VariantWrapProducer {
                     }
                 }
                 Some(rows) => {
-                    let complete = tile.complete_paths_at(rows);
+                    let complete = tile.complete_paths_at(rows, self.input.tiling());
                     let paths = tile.paths_at(rows);
                     let whole = paths
                         .iter()
@@ -857,9 +859,12 @@ impl VariantProjectProducer {
         if let (Some(level), Some(empty)) = (self.level, self.empty_level.as_ref())
             && level != CurryLevel::OUTERMOST
         {
-            return tile.map_groups(level, empty.clone(), &mut |_, group| {
-                self.project_level(group.into_owned())
-            });
+            return tile.map_groups(
+                level,
+                empty.clone(),
+                &mut |_, group| self.project_level(group.into_owned()),
+                self.input.tiling(),
+            );
         }
         self.project_level(tile)
     }
@@ -1060,7 +1065,8 @@ impl VariantProjectProducer {
             BitSet::new(),
         );
         if stated_over_own_rows {
-            out.qualify_codomain_by_keys();
+            let at = self.level.unwrap_or(CurryLevel::OUTERMOST);
+            out.qualify_codomain_by_keys(self.tiling().values_at(at));
         }
         out
     }
@@ -1814,7 +1820,11 @@ mod tests {
             "a released payload must not emit another tag: {again:?}"
         );
         assert!(again.completion_at(CurryLevel::OUTERMOST).contains(&key));
-        assert!(!again.complete_keys().contains(&Value::UInt(10)));
+        assert!(
+            !again
+                .complete_keys(wrap.tiling())
+                .contains(&Value::UInt(10))
+        );
     }
 
     #[test]
@@ -1869,7 +1879,10 @@ mod tests {
             growing_collection(),
             "the payload is its own level, unopened"
         );
-        assert!(!tile.is_terminal(), "the collection is still growing");
+        assert!(
+            !tile.is_terminal(producer.tiling()),
+            "the collection is still growing"
+        );
     }
 
     /// **A projection hands out an arm's level as it is.** Projecting one variant value is
@@ -2337,7 +2350,7 @@ mod variant_projection_tests {
                     tag: commit(),
                 };
                 assert_eq!(
-                    wrap.get(output.universal_guard()).is_terminal(),
+                    wrap.get(output.universal_guard()).is_terminal(&output),
                     complete,
                     "record={record}, complete={complete}"
                 );
@@ -2841,7 +2854,7 @@ mod variant_projection_tests {
 
         struct Deliveries(mpsc::Sender<Vec<(Value, Value)>>);
         impl DataSink for Deliveries {
-            fn process(&self, tile: &Tile) {
+            fn process(&self, tile: &Tile, _tiling: &Tiling) {
                 let Tile::DataFunction {
                     domain, codomain, ..
                 } = tile

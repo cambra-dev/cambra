@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use intervalsets::{Bounding, Interval, IntervalSet};
 
 use crate::ccl::TagMap;
-use crate::interpreter::{CurryLevel, Extent, Predicate, Tiling, Value};
+use crate::interpreter::{CurryLevel, Extent, KeyRange, Predicate, Tiling, Value};
 
 /// Specifies a sub-region of interest within a [`Tile`](crate::interpreter::Tile), used for
 /// demand-driven computation and incremental release.
@@ -1238,10 +1238,10 @@ fn names_no_key_of_its_level(
             })
         }
         TileGuard::Function(FunctionGuard::Domain(keys)) if depth > 0 => {
-            match tiling.domain_extent() {
-                Some(Extent::UIntRange(positions)) if !keep_row_ends => keys
-                    .intersect(&Predicate::intervals(IntervalSet::from_iter(
-                        positions.intervals().iter().map(|positions| {
+            match tiling.domain() {
+                Some(extent @ Extent::UIntRange(positions)) if !keep_row_ends => keys
+                    .intersect(&Predicate::intervals(
+                        IntervalSet::from_iter(positions.intervals().iter().map(|positions| {
                             let first = positions.lval().copied().unwrap_or(0);
                             match positions.rval() {
                                 Some(last) => {
@@ -1249,8 +1249,9 @@ fn names_no_key_of_its_level(
                                 }
                                 None => Interval::closed_unbound(Value::UInt(first)),
                             }
-                        }),
-                    )))
+                        })),
+                        KeyRange::of(extent),
+                    ))
                     .is_false(),
                 // A predicate qualified by an enclosing path answers no part per tag, and is kept.
                 Some(Extent::Union(tags)) => tags
@@ -1272,35 +1273,38 @@ pub enum FunctionGuard {
 }
 
 /// Inclusive prefix in nested-key order: whole keys before each component, including the final
-/// component's whole subtree. Each inner arm is qualified by its enclosing path.
-/// Panics on an empty path. Union keys require domains; use [`domain_prefix_over`].
-pub fn domain_prefix(path: Vec<Value>) -> TileGuard {
-    domain_prefix_over(path, &[])
-}
-
-/// [`domain_prefix`] over the domains of the levels the path runs through, outermost first,
-/// which a union key's prefix needs to name the tags before it ([`Predicate::at_or_below_in`]).
-/// A level with no domain given takes the bound its key alone spells.
-pub fn domain_prefix_over(path: Vec<Value>, levels: &[Extent]) -> TileGuard {
+/// component's whole subtree. Each inner arm is qualified by its enclosing path. `levels` holds
+/// the domains of the levels the path runs through, outermost first, one per key of `path`: a
+/// level's bound is a region of its domain ([`Predicate::at_or_below_in`]).
+///
+/// # Panics
+///
+/// On an empty path, and where `levels` holds fewer domains than `path` has keys.
+pub fn domain_prefix(path: Vec<Value>, levels: &[&Extent]) -> TileGuard {
     assert!(
         !path.is_empty(),
         "a path prefix names at least one key; an empty path is neither the empty guard \
          nor the universal one"
     );
+    assert!(
+        levels.len() >= path.len(),
+        "a path of {} keys runs through {} levels",
+        path.len(),
+        levels.len()
+    );
     let last = path.len() - 1;
     let arms = path
         .iter()
+        .zip(levels)
         .enumerate()
-        .map(|(level, key)| {
+        .map(|(level, (key, domain))| {
             // Every level but the last is bounded below its key, that key's own row being
             // only partly done; the last takes its key whole.
-            let bound = match (level == last, levels.get(level)) {
-                (true, Some(extent)) => Predicate::at_or_below_in(key.clone(), extent),
-                (false, Some(extent)) => Predicate::below_in(key.clone(), extent),
-                (true, None) => Predicate::at_or_below(key.clone()),
-                (false, None) => Predicate::below(key.clone()),
+            let bound = match level == last {
+                true => Predicate::at_or_below_in(key.clone(), domain),
+                false => Predicate::below_in(key.clone(), domain),
             };
-            let at = Predicate::qualified(Predicate::exactly(&path[..level]), bound);
+            let at = Predicate::qualified(Predicate::exactly_in(&path[..level], levels), bound);
             CurryLevel::new(level).wrap_guard(TileGuard::Function(FunctionGuard::Domain(at)))
         })
         .collect();
@@ -1581,7 +1585,7 @@ mod tests {
     use super::*;
     use crate::ccl::{AggregateKind, FieldKey, TagMap};
     use crate::interpreter::tiling::tests::*;
-    use crate::interpreter::{BaseType, ColumnValue};
+    use crate::interpreter::{BaseType, ColumnValue, domain_prefix_held};
 
     /// A store field released at some rows through an `Or` of its whole-row guards keeps every
     /// arm, as a store field released through one such guard does.
@@ -1714,7 +1718,7 @@ mod tests {
             complete = complete.union(&Predicate::at_or_below_in(key.clone(), &domain));
             complete.close_over_tags(&tiling);
             assert_eq!(complete.is_true(), last);
-            let released = domain_prefix_over(vec![key], std::slice::from_ref(&domain));
+            let released = domain_prefix(vec![key], &[&domain]);
             assert_eq!(released.closed_over(&tiling).whole_keys(), complete);
         }
     }
@@ -1740,7 +1744,7 @@ mod tests {
         let payload = complete.under_tag(&name("b")).unwrap();
         assert!(payload.contains(&Value::int(5)));
         assert!(!payload.contains(&Value::int(6)));
-        let released = domain_prefix_over(vec![key(5)], &[domain]);
+        let released = domain_prefix(vec![key(5)], &[&domain]);
         assert_eq!(released.closed_over(&tiling).whole_keys(), expected);
     }
 
@@ -2048,7 +2052,7 @@ mod tests {
     /// tail, and a later prefix absorbs the earlier one's arm beneath a row now whole.
     #[test]
     fn a_domain_prefix_names_everything_up_to_its_path() {
-        let g = domain_prefix(vec![Value::UInt(1), Value::UInt(2)]);
+        let g = domain_prefix_held(vec![Value::UInt(1), Value::UInt(2)]);
         let covers = |a: u64, b: u64| g.covers_path(&[Value::UInt(a), Value::UInt(b)]);
         assert!(
             covers(0, 0) && covers(0, 99),
@@ -2061,7 +2065,7 @@ mod tests {
         assert!(!covers(1, 3), "past the tail: {g:?}");
         assert!(!covers(2, 0), "rows after the head: {g:?}");
         // A later prefix absorbs the earlier one's arm beneath a now-whole row.
-        let later = g.union(&domain_prefix(vec![Value::UInt(2), Value::UInt(0)]));
+        let later = g.union(&domain_prefix_held(vec![Value::UInt(2), Value::UInt(0)]));
         assert_eq!(
             later,
             TileGuard::Or(vec![

@@ -8,7 +8,7 @@
           "completeness": "True",
           "dropped": 0,
           "note": null,
-          "obsolete": "Function(Domain(Intervals(IntervalSet { intervals: [Interval(Finite(FullyBounded(Bound(Closed, u0), Bound(Closed, u1))))] })))",
+          "obsolete": "Function(Domain(Intervals { range: UInt, set: IntervalSet { intervals: [Interval(Finite(FullyBounded(Bound(Closed, u0), Bound(Closed, u1))))] } }))",
           "producer": "IterateExtent#1",
           "producerId": 1,
           "rows": [
@@ -61,7 +61,7 @@
           "completeness": "True",
           "dropped": 0,
           "note": null,
-          "obsolete": "Function(Domain(Intervals(IntervalSet { intervals: [Interval(Finite(FullyBounded(Bound(Closed, u0), Bound(Closed, u0))))] })))",
+          "obsolete": "Function(Domain(Intervals { range: UInt, set: IntervalSet { intervals: [Interval(Finite(FullyBounded(Bound(Closed, u0), Bound(Closed, u0))))] } }))",
           "producer": "Restrict#2",
           "producerId": 2,
           "rows": [

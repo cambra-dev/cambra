@@ -113,10 +113,11 @@ struct MainAnswer {
     tile: Mutex<Option<Tile>>,
 }
 impl MainAnswer {
-    fn append(&self, tile: &Tile) {
+    /// `tiling` is the tile's own.
+    fn append(&self, tile: &Tile, tiling: &Tiling) {
         let mut held = self.tile.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(answer) = held.as_mut() {
-            answer.merge(tile.clone());
+            answer.merge(tile.clone(), tiling);
         } else {
             *held = Some(tile.clone());
         }
@@ -124,9 +125,9 @@ impl MainAnswer {
 
     /// Finish runs after the last morsel. The remainder closes levels without adding rows,
     /// so a retry can apply it again to the saved answer.
-    fn finish(&self, rest: Option<&Tile>, deliver: impl FnOnce(&Tile)) {
+    fn finish(&self, rest: Option<&Tile>, tiling: &Tiling, deliver: impl FnOnce(&Tile)) {
         if let Some(tile) = rest {
-            self.append(tile);
+            self.append(tile, tiling);
         }
         let answer = self
             .tile
@@ -148,13 +149,16 @@ struct FiniteMain {
     answer: MainAnswer,
 }
 impl DataSink for FiniteMain {
-    fn process(&self, tile: &Tile) {
-        self.answer.append(tile);
+    fn process(&self, tile: &Tile, tiling: &Tiling) {
+        self.answer.append(tile, tiling);
     }
-    fn finish(&self, rest: Option<&Tile>) {
-        self.answer.finish(rest, |answer| {
-            debug_assert!(answer.is_terminal(), "the merged main answer is terminal");
-            self.target.finish(Some(&answer.in_key_order()));
+    fn finish(&self, rest: Option<&Tile>, tiling: &Tiling) {
+        self.answer.finish(rest, tiling, |answer| {
+            debug_assert!(
+                answer.is_terminal(tiling),
+                "the merged main answer is terminal"
+            );
+            self.target.finish(Some(&answer.in_key_order()), tiling);
         });
     }
     fn consumes_whole_rows(&self) -> bool {
@@ -169,31 +173,32 @@ struct LiveMain {
     delivered: MainAnswer,
 }
 impl DataSink for LiveMain {
-    fn process(&self, tile: &Tile) {
-        self.target.process(tile);
+    fn process(&self, tile: &Tile, tiling: &Tiling) {
+        self.target.process(tile, tiling);
         #[cfg(debug_assertions)]
-        self.delivered.append(tile);
-        if tile.is_terminal() {
+        self.delivered.append(tile, tiling);
+        if tile.is_terminal(tiling) {
             self.sent_terminal
                 .store(true, std::sync::atomic::Ordering::Release);
         }
     }
-    fn finish(&self, rest: Option<&Tile>) {
+    fn finish(&self, rest: Option<&Tile>, tiling: &Tiling) {
         let remaining = rest.filter(|_| {
             !self
                 .sent_terminal
                 .load(std::sync::atomic::Ordering::Acquire)
         });
         #[cfg(debug_assertions)]
-        self.delivered.finish(remaining, |answer| {
+        self.delivered.finish(remaining, tiling, |answer| {
             assert!(
-                answer.is_terminal() || remaining.is_some_and(Tile::is_terminal),
+                answer.is_terminal(tiling)
+                    || remaining.is_some_and(|rest| rest.is_terminal(tiling)),
                 "live main deliveries cover the terminal answer"
             );
-            self.target.finish(remaining);
+            self.target.finish(remaining, tiling);
         });
         #[cfg(not(debug_assertions))]
-        self.target.finish(remaining);
+        self.target.finish(remaining, tiling);
     }
     fn consumes_whole_rows(&self) -> bool {
         self.target.consumes_whole_rows()
@@ -201,9 +206,10 @@ impl DataSink for LiveMain {
 }
 
 impl SinkConsumer {
-    fn deliver(&self, tile: Tile, _release: &TileGuard) {
-        let tile = live_rows(tile);
-        self.sink.target.process(&tile);
+    /// `tiling` is the tile's own.
+    fn deliver(&self, tile: Tile, tiling: &Tiling, _release: &TileGuard) {
+        let tile = live_rows(tile, tiling);
+        self.sink.target.process(&tile, tiling);
         #[cfg(debug_assertions)]
         self.sink.record(&tile, _release);
     }
@@ -245,10 +251,12 @@ impl Breaker for SinkConsumer {
         let slot = Self::reading(&self.producer);
         let producer = slot.as_ref().expect("a sink has subscribed its producer");
         let tile = producer.get(guard);
-        let release = crate::interpreter::sinks::sink_release(self.sink.target.as_ref(), &tile);
+        let tiling = producer.tiling().clone();
+        let release =
+            crate::interpreter::sinks::sink_release(self.sink.target.as_ref(), &tile, &tiling);
         let id = producer.producer_id();
         drop(slot);
-        self.deliver(tile, &release);
+        self.deliver(tile, &tiling, &release);
         self.release_delivery(id, release);
     }
 
@@ -292,7 +300,7 @@ mod tests {
     struct Counting(AtomicUsize);
 
     impl DataSink for Counting {
-        fn process(&self, _tile: &Tile) {
+        fn process(&self, _tile: &Tile, _tiling: &Tiling) {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -326,7 +334,7 @@ mod tests {
 
         struct Rendezvous(mpsc::Sender<mpsc::Sender<()>>);
         impl DataSink for Rendezvous {
-            fn process(&self, _: &Tile) {
+            fn process(&self, _: &Tile, _tiling: &Tiling) {
                 let (resume, wait) = mpsc::channel();
                 self.0.send(resume).unwrap();
                 wait.recv_timeout(Duration::from_secs(5))
@@ -341,7 +349,8 @@ mod tests {
             for key in [1, 2] {
                 let sink = &consumer;
                 scope.spawn(move || {
-                    sink.deliver(input(vec![key], Predicate::False), &keys(vec![key]))
+                    let tile = input(vec![key], Predicate::False);
+                    sink.deliver(tile.clone(), &Tiling::held_by(&tile), &keys(vec![key]))
                 });
             }
             let first = calls.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -447,7 +456,7 @@ mod tests {
     struct Recording(Mutex<Vec<Tile>>);
 
     impl DataSink for Recording {
-        fn process(&self, tile: &Tile) {
+        fn process(&self, tile: &Tile, _tiling: &Tiling) {
             self.0
                 .lock()
                 .expect("no hand-off panics")
@@ -519,7 +528,7 @@ mod tests {
                         Tile::Scalar(ColumnValue::Ints(keys)) => keys.as_small().unwrap().to_vec(),
                         _ => panic!("expected integer keys"),
                     },
-                    tile.is_terminal(),
+                    tile.is_terminal(&Tiling::held_by(tile)),
                 ),
                 other => panic!("an answer of keys: {other:?}"),
             })
@@ -600,14 +609,14 @@ mod tests {
             live: bool,
         }
         impl DataSink for Flush {
-            fn process(&self, tile: &Tile) {
-                assert!(self.live && tile.is_terminal());
+            fn process(&self, tile: &Tile, tiling: &Tiling) {
+                assert!(self.live && tile.is_terminal(tiling));
                 assert!(
                     self.slot.try_write().is_ok(),
                     "a streaming callback can borrow its producer slot"
                 );
             }
-            fn finish(&self, rest: Option<&Tile>) {
+            fn finish(&self, rest: Option<&Tile>, _tiling: &Tiling) {
                 assert!(
                     self.slot.try_write().is_ok(),
                     "a terminal callback can borrow its producer slot"
@@ -663,7 +672,9 @@ mod tests {
             finish(&consumer);
             let sent = sink.0.lock().unwrap();
             assert!(
-                sent.len() == 1 && sent[0].is_empty() && sent[0].is_terminal(),
+                sent.len() == 1
+                    && sent[0].is_empty()
+                    && sent[0].is_terminal(&Tiling::held_by(&sent[0])),
                 "an empty main has one terminal delivery"
             );
         }
@@ -673,7 +684,7 @@ mod tests {
     fn a_failed_live_callback_leaves_the_delivery_unreleased() {
         struct Refuse;
         impl DataSink for Refuse {
-            fn process(&self, _: &Tile) {
+            fn process(&self, _: &Tile, _tiling: &Tiling) {
                 panic!("the sink refused its morsel")
             }
         }
@@ -777,7 +788,7 @@ mod tests {
             panic!("expected two morsels and a terminal send: {sent:?}")
         };
         for (morsel, key) in [(first, 1), (second, 2)] {
-            assert!(!morsel.is_terminal());
+            assert!(!morsel.is_terminal(&Tiling::held_by(morsel)));
             let Tile::DataFunction {
                 domain, codomain, ..
             } = morsel
@@ -787,7 +798,7 @@ mod tests {
             assert_eq!(**domain, Tile::Scalar(ColumnValue::ints(vec![key])));
             assert_eq!(**codomain, Tile::Scalar(ColumnValue::ints(vec![100 * key])));
         }
-        assert!(last.is_terminal() && last.is_empty());
+        assert!(last.is_terminal(&Tiling::held_by(last)) && last.is_empty());
         assert!(
             !other.get(keys(vec![1])).is_empty(),
             "the other reader still holds key 1"
@@ -818,14 +829,14 @@ mod tests {
     fn sink_history_recognizes_only_the_delivered_tag_at_its_path() {
         let output = SinkOutput::new(Arc::new(Recording::default()));
         let mut group = tagged_group(10, 0, &[1]);
-        let release = group.to_guard();
+        let release = group.to_guard(&Tiling::held_by(&group));
         assert!(!release.whole_keys().contains(&Value::int(10)));
         output.record(&group, &release);
         assert!(
             !output.already_delivered(&group),
             "a remaining payload is undelivered"
         );
-        group.remove_guarded(release);
+        group.remove_guarded(release, &Tiling::held_by(&group));
         group.compact();
         group.map_level_predicates(&mut |_, _| Predicate::True);
         assert!(!group.is_empty());
@@ -839,10 +850,10 @@ mod tests {
     fn sink_history_retires_groups_as_their_outer_keys_are_released() {
         let output = SinkOutput::new(Arc::new(Recording::default()));
         let open = tagged_group(0, 0, &[1]);
-        output.record(&open, &open.to_guard());
+        output.record(&open, &open.to_guard(&Tiling::held_by(&open)));
         for key in 1..=64 {
             let group = tagged_group(key, 0, &[1]);
-            output.record(&group, &group.to_guard());
+            output.record(&group, &group.to_guard(&Tiling::held_by(&group)));
             output.record(&group, &keys(vec![key]));
             assert!(!output.already_delivered(&tagged_group(key, 0, &[])));
             assert_eq!(
@@ -908,7 +919,9 @@ mod tests {
         consumer.complete();
         let deliveries = sink.0.lock().unwrap();
         assert_eq!(deliveries.len(), 2);
-        assert!(deliveries[1].is_empty() && deliveries[1].is_terminal());
+        assert!(
+            deliveries[1].is_empty() && deliveries[1].is_terminal(&Tiling::held_by(&deliveries[1]))
+        );
     }
 
     #[cfg(debug_assertions)]

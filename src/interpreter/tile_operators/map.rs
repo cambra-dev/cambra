@@ -111,7 +111,7 @@ impl MapResult {
 /// The keys an application looks up that the function has not settled, each with the complete
 /// input paths that look it up. `lookups` pairs each input path with the key it looks up;
 /// `complete` is the input's statement over whole paths, and `answered` the function's settled
-/// keys.
+/// keys. The input paths run through levels whose domains are `levels`, outermost first.
 ///
 /// Beneath every other complete input path the looked-up key is complete in the function, so
 /// everything gathered beneath it is complete, and [`restate_gathered`] states that with one
@@ -120,6 +120,7 @@ fn incomplete_lookups(
     lookups: impl Iterator<Item = (Vec<Value>, Value)>,
     complete: &Predicate,
     answered: &CompleteKeys,
+    levels: &[&Extent],
 ) -> Vec<ValueRead> {
     // Keys in the order they first appear, so the statement is spelled the same way each time.
     let mut by_key: Vec<(Value, Vec<Predicate>)> = Vec::new();
@@ -128,7 +129,7 @@ fn incomplete_lookups(
         if !complete.contains_path(&path) || answered.contains(&key) {
             continue;
         }
-        let path = Predicate::exactly(&path);
+        let path = Predicate::exactly_in(&path, levels);
         let slot = *slots.entry(key).or_insert_with_key(|key| {
             by_key.push((key.clone(), Vec::new()));
             by_key.len() - 1
@@ -173,12 +174,14 @@ fn retain_readable_arguments(input: &mut Tile, level: CurryLevel, keep: &[bool])
 /// key path taken out of every level's statement, since the row arrives later beneath each
 /// prefix of the path and no level may call that prefix complete ([`Tile::withhold`]). An
 /// argument the function answers without holding it in `defined`, its domain, is a key the
-/// function states absent: its row is dropped and its path stays complete.
+/// function states absent: its row is dropped and its path stays complete. `tiling` is the
+/// input's own.
 fn withhold_unanswered(
     input: &mut Tile,
     level: CurryLevel,
     answered: &CompleteKeys,
     defined: &Tile,
+    tiling: &Tiling,
 ) {
     let arguments = input.values_at(level);
     // The arguments stand beneath the keys of the level above them, so their paths are the
@@ -206,7 +209,7 @@ fn withhold_unanswered(
         .filter(|&(_, &u)| u)
         .map(|(path, _)| path.as_slice())
         .collect();
-    input.withhold(innermost, &keep, &withheld);
+    input.withhold(innermost, &keep, &withheld, tiling);
 }
 
 /// The rows of a `MapResult` that a region of its collection operand names, where each row reads
@@ -400,7 +403,13 @@ impl MapResultProducer {
         for i in 0..f_domain.len() {
             f_index.entry(f_domain.index_at(i)).or_default().push(i);
         }
-        withhold_unanswered(&mut input_tile, self.level, answered, f_domain);
+        withhold_unanswered(
+            &mut input_tile,
+            self.level,
+            answered,
+            f_domain,
+            self.input.tiling(),
+        );
         // Every argument left is settled and held. An argument the function settles without
         // holding has had its row dropped by `withhold_unanswered`, so it is absent from the
         // result. `Restrict`'s rejected keys are such arguments, because [`Self::apply`] reads
@@ -444,7 +453,9 @@ impl MapResultProducer {
         // tile. `Restrict` upstream produces the same shape. Mapping a filtered row
         // could evaluate the partial expression the filter guards, so the rows are
         // dropped rather than carried ([`compact_answer`]).
-        compact_answer(&mut input_tile, || self.input.withheld_guard());
+        compact_answer(&mut input_tile, self.input.tiling(), || {
+            self.input.withheld_guard()
+        });
         // The function's deleted keys are keys it does not hold: `Restrict` marks the keys its
         // predicate rejects deleted rather than dropping them, and an argument at one of them
         // finds nothing. Every path below indexes the function's domain whole, so they go
@@ -464,7 +475,7 @@ impl MapResultProducer {
                 let arguments = input_tile.values_at(self.level);
                 Projection::keys_at(
                     CurryLevel::OUTERMOST,
-                    Predicate::from_column_value(arguments),
+                    Predicate::from_column_value_in(arguments, f_tiling.level().0),
                 )
                 .guard(&f_tiling)
             }
@@ -479,7 +490,7 @@ impl MapResultProducer {
         // and the held keys whose values are complete by their own shape (`Tile::complete_keys`).
         // The value can complete a key even when no statement names it.
         let answered = match &function_tile {
-            Tile::DataFunction { .. } => function_tile.complete_key_set(),
+            Tile::DataFunction { .. } => function_tile.complete_key_set(&f_tiling),
             _ => CompleteKeys::nothing(),
         };
 
@@ -601,7 +612,7 @@ impl MapResultProducer {
                 TileGuard::Function(FunctionGuard::Domain(p)) => p.clone(),
                 _ => Predicate::False,
             };
-            let unanswered = Predicate::from_column_value(&incomplete_domain);
+            let unanswered = Predicate::from_column_value_in(&incomplete_domain, &domain_extent);
             let complete = domain_predicate.minus(&unanswered);
             // Each group states its completeness over the function's paths, beneath the
             // function's key. Placed under output row `x`, it is restated over `x`'s paths
@@ -618,6 +629,7 @@ impl MapResultProducer {
                 }),
                 &domain_predicate,
                 &answered,
+                &[&domain_extent],
             );
             let mut applied = gather_applied(&f_groups, &groups);
             applied.map_level_predicates(&mut |depth, stated| {
@@ -655,7 +667,7 @@ impl MapResultProducer {
         if let Tile::DataFunction { domain: f_keys, .. } = &function_tile
             && input_tile.is_data_function()
         {
-            withhold_unanswered(&mut input_tile, self.level, &answered, f_keys);
+            withhold_unanswered(&mut input_tile, self.level, &answered, f_keys, &i_tiling);
         }
 
         // A function whose values hold a level under a record cannot be applied through a
@@ -747,7 +759,7 @@ impl MapResultProducer {
                     .filter(|(path, keep)| !**keep && !complete.contains_path(path))
                     .map(|(path, _)| path.as_slice())
                     .collect();
-                input_tile.withhold(above, &keep, &withheld);
+                input_tile.withhold(above, &keep, &withheld, &i_tiling);
             }
             input_tile.unfollow_values_at(level);
             let equals = *op == crate::interpreter::CompareKind::Equals;
@@ -758,7 +770,7 @@ impl MapResultProducer {
                     .map(|answer| answer == equals)
                     .collect(),
             ));
-            input_tile.state_held_values_complete();
+            input_tile.state_held_values_complete(self.tiling());
             return input_tile;
         }
         if let Some(keep) = kernel.and_then(|f| f.input_selection(input_tile.values_at(level))) {
@@ -1104,19 +1116,19 @@ fn empty_beneath_live_rows(input: &Tile, level: CurryLevel, tiling: &Tiling) -> 
         };
         *out_stated = stated.clone();
     }
-    open_live_rows(&live_paths(input, level), &mut out);
+    open_live_rows(&live_paths(input, level, tiling), &mut out);
     out
 }
 
 /// The path of every row of `input`, which holds no deleted rows, at each level above
 /// `level`, as one predicate per level.
-fn live_paths(input: &Tile, level: CurryLevel) -> Vec<Predicate> {
+fn live_paths(input: &Tile, level: CurryLevel, tiling: &Tiling) -> Vec<Predicate> {
     debug_assert!(
         !input.holds_deleted_rows(),
         "the input is compacted before its rows are read: {input:?}"
     );
     (0..level.index())
-        .map(|depth| input.paths_predicate(CurryLevel::new(depth)))
+        .map(|depth| input.paths_predicate(CurryLevel::new(depth), tiling))
         .collect()
 }
 
@@ -1206,7 +1218,9 @@ impl MapResultToConstProducer {
         let mut input_tile = self.input.get(input_guard);
         // The input's deleted rows reach no consumer, and need no release of their own
         // ([`compact_answer`]).
-        compact_answer(&mut input_tile, || self.input.withheld_guard());
+        compact_answer(&mut input_tile, self.input.tiling(), || {
+            self.input.withheld_guard()
+        });
         // **Laziness — do not evaluate an off-path arm.** In the scalar value-`Case`
         // C-form a false first-match gate empties this arm's `Units(1)` driver — the
         // `Restrict` marks the driver row *deleted* rather than dropping it. When
@@ -1237,13 +1251,14 @@ impl MapResultToConstProducer {
         // A **collection** constant fabricates nothing by streaming: it states which of its
         // keys are complete, so each row is handed what it holds so far, and a row is complete
         // only once the constant is ([`open_live_rows`]).
-        if !constant_tile.is_terminal() && !streams {
+        if !constant_tile.is_terminal(c_tiling) && !streams {
             return match input_tile.is_data_function() {
                 true => empty_beneath_live_rows(&input_tile, self.level, self.tiling()),
                 false => self.tiling().empty_tile(),
             };
         }
-        let growing = (!constant_tile.is_terminal()).then(|| live_paths(&input_tile, self.level));
+        let growing = (!constant_tile.is_terminal(c_tiling))
+            .then(|| live_paths(&input_tile, self.level, &i_tiling));
 
         let mode = self.mode;
         // A collection constant repeated down a column states each copy's completeness without
@@ -1257,8 +1272,9 @@ impl MapResultToConstProducer {
         let values = output.values_at_mut(self.level).take();
         let mut const_tile = repeat_tile(constant_tile, values.rows());
         if let Some(level) = self.level.enclosing() {
-            const_tile
-                .qualify_under_rows(&std::cell::LazyCell::new(|| output.paths_predicate(level)));
+            const_tile.qualify_under_rows(&std::cell::LazyCell::new(|| {
+                output.paths_predicate(level, &i_tiling)
+            }));
         }
         // Opening a live row also reopens its descendants. Placing the new values
         // afterward preserves the completion they supply.
@@ -1272,10 +1288,11 @@ impl MapResultToConstProducer {
                 MapResultToConstMode::ZipLeft => Tile::tuple(vec![const_tile, values]),
                 MapResultToConstMode::ZipRight => Tile::tuple(vec![values, const_tile]),
             },
+            self.tiling(),
         );
         // Each row is rebuilt from the input and the constant on every pull, so what a
         // consumer has released beneath a row still open comes back unless it is left out.
-        output.remove_guarded(self.obsolete_guard().clone());
+        output.remove_guarded(self.obsolete_guard().clone(), self.tiling());
         output
     }
 }
@@ -1465,6 +1482,14 @@ fn source_key_of(key: &Value, remainder: &[TilePathStep]) -> Value {
         })
 }
 
+/// The extent of the source keys [`source_key_of`] reads out of keys of `domain`.
+fn source_key_extent<'a>(domain: &'a Extent, remainder: &[TilePathStep]) -> &'a Extent {
+    remainder.iter().fold(domain, |extent, step| match step {
+        TilePathStep::Record(field) => crate::interpreter::tiling::field_extent(extent, field),
+        step => panic!("a correlation steps into {extent:?} by {step:?}"),
+    })
+}
+
 impl HeldBeneathKeys {
     /// What `input` holds beneath its keys, with the source's key `depth` levels beneath the
     /// outermost, or `None` for an input that holds no collection at that level.
@@ -1529,14 +1554,21 @@ impl HeldBeneathKeys {
     /// Both parts are predicates, read from `released` and what the input answered, so no
     /// candidate keys are enumerated. The settled keys include keys the source has not delivered
     /// (`src/interpreter/design-operators.md`, "Materialized source values").
-    fn releasable(&self, released: &TileGuard, remainder: &[TilePathStep]) -> Predicate {
+    /// `key_domain` is the domain of the key level.
+    fn releasable(
+        &self,
+        released: &TileGuard,
+        remainder: &[TilePathStep],
+        key_domain: &Extent,
+    ) -> Predicate {
+        let source_keys = source_key_extent(key_domain, remainder);
         let held = Predicate::union_all(
             self.key_paths
                 .iter()
                 .filter(|path| !released.covers_path(path))
                 .map(|path| {
                     let key = path.last().expect("a path through a key ends at the key");
-                    Predicate::point(source_key_of(key, remainder))
+                    Predicate::point_in(source_key_of(key, remainder), source_keys)
                 })
                 .collect(),
         );
@@ -1600,7 +1632,8 @@ impl MapResultWithSourceProducer {
             return everywhere;
         };
         let released = &self.obsolete_guard();
-        let freed = everywhere.union(&held.releasable(released, remainder));
+        let key_domain = self.input.tiling().level_domains()[held.depth];
+        let freed = everywhere.union(&held.releasable(released, remainder, key_domain));
         held.reclaim(released);
         freed
     }
@@ -1705,11 +1738,10 @@ impl TileProducer for MapResultWithSourceProducer {
         let obsolete = self.obsolete_guard();
         if !obsolete.is_empty() {
             let input = self.input.tiling();
-            input_tile.remove_guarded(crate::interpreter::tiling::through_shared_levels(
-                obsolete,
-                input.levels(),
+            input_tile.remove_guarded(
+                crate::interpreter::tiling::through_shared_levels(obsolete, input.levels(), input),
                 input,
-            ));
+            );
         }
         input_tile.compact();
         let depth = self.result_correlation.as_deref().map_or(0, |correlation| {
@@ -1743,10 +1775,10 @@ impl TileProducer for MapResultWithSourceProducer {
         );
         if let Some(level) = values_at.enclosing() {
             values.qualify_under_rows(&std::cell::LazyCell::new(|| {
-                input_tile.paths_predicate(level)
+                input_tile.paths_predicate(level, self.input.tiling())
             }));
         }
-        input_tile.replace_values_at(values_at, values);
+        input_tile.replace_values_at(values_at, values, self.tiling());
         drop(source);
         // What the accumulated release frees grows with the keys the input settles, so a pull that
         // settles more applies the release again, as the next release would. A producer released
@@ -1859,7 +1891,7 @@ mod nested_projection_tests {
             Box::new(|| {}),
             &mut SubscribeContext::new(),
         );
-        let projection = Projection::of_path(&[Value::UInt(0), Value::UInt(1)]);
+        let projection = Projection::of_path_held(&[Value::UInt(0), Value::UInt(1)]);
         let actual = producer.read_in_pipeline(projection.guard(tiling));
         let mut expected = producer.read_in_pipeline(tiling.universal_guard());
         expected.restrict_to(&projection, tiling);
@@ -1993,9 +2025,12 @@ mod tests {
             let mut release = |key, operand| {
                 let named =
                     Predicate::qualified(Predicate::point(Value::UInt(key)), Predicate::True);
-                rows.remove_guarded(TileGuard::Function(FunctionGuard::Codomain(Box::new(
-                    TileGuard::Record([(tuple_field(operand), TileGuard::Scalar(named))].into()),
-                ))));
+                rows.remove_guarded(
+                    TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+                        [(tuple_field(operand), TileGuard::Scalar(named))].into(),
+                    )))),
+                    &Tiling::held_by(&rows),
+                );
             };
             release(8, 0);
             release(8, 2);
@@ -2406,8 +2441,8 @@ mod tests {
                     [Projection::Everything]
                 );
                 let early = reader.read_in_pipeline(guard.clone());
-                assert!(early.to_guard().is_empty());
-                reader.release(early.to_guard());
+                assert!(early.to_guard(reader.tiling()).is_empty());
+                reader.release(early.to_guard(reader.tiling()));
             }
             notify_input(&y_push, &Projection::Nothing);
             assert!(seen.read().unwrap().is_empty());
@@ -2457,7 +2492,8 @@ mod tests {
         assert!(reader.base().local_release.get().is_none());
         assert!(reader.obsolete_guard().subsumes(&row));
 
-        let item = Projection::of_path(&[Value::UInt(7), Value::UInt(2)]).guard(reader.tiling());
+        let item =
+            Projection::of_path_held(&[Value::UInt(7), Value::UInt(2)]).guard(reader.tiling());
         reader.release(item);
         let mut answer = reader.read_in_pipeline(whole);
         answer.compact();
@@ -3008,12 +3044,21 @@ mod tests {
         };
         for (f, ready) in [(partial, false), (whole, true)] {
             let key = Value::UInt(5);
-            assert_eq!(f.to_guard().whole_keys().contains(&key), ready);
-            assert_eq!(f.complete_keys().contains(&key), ready);
-            assert_eq!(f.complete_key_set().contains(&key), ready);
+            assert_eq!(
+                f.to_guard(&Tiling::held_by(&f)).whole_keys().contains(&key),
+                ready
+            );
+            assert_eq!(f.complete_keys(&Tiling::held_by(&f)).contains(&key), ready);
+            assert_eq!(
+                f.complete_key_set(&Tiling::held_by(&f)).contains(&key),
+                ready
+            );
             *next.write().unwrap_or_else(PoisonError::into_inner) = f;
             let out = map.read_in_pipeline(mapping.universal_guard());
-            assert_eq!(out.complete_keys().contains(&Value::UInt(0)), ready);
+            assert_eq!(
+                out.complete_keys(map.tiling()).contains(&Value::UInt(0)),
+                ready
+            );
             let Tile::DataFunction {
                 domain, codomain, ..
             } = out
@@ -3076,7 +3121,8 @@ mod tests {
         };
         assert_eq!(domain.len(), 1, "row 0 is gathered, not withheld: {out:?}");
         assert!(
-            out.complete_keys().contains(&Value::UInt(0)),
+            out.complete_keys(&Tiling::held_by(&out))
+                .contains(&Value::UInt(0)),
             "row 0 and its value are complete: {out:?}"
         );
     }
@@ -3590,7 +3636,11 @@ mod tests {
             Predicate::point(Value::Bool(true)),
             BitSet::new(),
         );
-        assert_eq!(constant.is_terminal(), both_keys, "{constant:?}");
+        assert_eq!(
+            constant.is_terminal(&Tiling::held_by(&constant)),
+            both_keys,
+            "{constant:?}"
+        );
         let mut producer = MapResultToConstProducer {
             base: ProducerBase::unowned(MapResultToConstProducer::alloc_id(), &out_tiling),
             input: Box::new(TestTileProducer::new(input, in_tiling)),
@@ -4379,7 +4429,7 @@ mod projection_tests {
                 unreachable!("a stream is a collection")
             };
             *domain_predicate = Predicate::False;
-            input.reject_keys(&[true, false, true]);
+            input.reject_keys(&[true, false, true], &Tiling::held_by(&input));
             let (input, input_log) = ReleaseSpy::new(input, input_tiling);
             let (table, table_tiling) = table();
             let (function, _, function_log) = ProjectionSpy::new(table, table_tiling);
@@ -4862,7 +4912,7 @@ mod const_projection_tests {
                 unreachable!("a stream is a collection")
             };
             *domain_predicate = Predicate::False;
-            input.reject_keys(&[false, false, false]);
+            input.reject_keys(&[false, false, false], &Tiling::held_by(&input));
             let (input, input_log) = ReleaseSpy::new(input, int_stream_tiling());
             let (constant, constant_tiling) = seven(true);
             let (constant, constant_log) = ReleaseSpy::new(constant, constant_tiling);

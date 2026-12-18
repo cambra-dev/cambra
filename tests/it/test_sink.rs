@@ -713,7 +713,7 @@ fn a_run_that_unwinds_keeps_the_main_producer() {
 
     struct Ignored;
     impl DataSink for Ignored {
-        fn process(&self, _tile: &Tile) {}
+        fn process(&self, _tile: &Tile, _tiling: &cambra::interpreter::Tiling) {}
     }
     struct PanicsWhenDrained;
     impl RunObserver for PanicsWhenDrained {

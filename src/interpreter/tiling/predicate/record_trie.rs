@@ -7,14 +7,6 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Kind {
-    Bool,
-    Int,
-    UInt,
-    Text,
-}
-
 /// A boundary between admitted and excluded values. A string point has a
 /// distinct before and after cut, so no lexicographic successor is required.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -31,13 +23,22 @@ enum Cut {
     End,
 }
 
-impl Kind {
-    fn bounds(self) -> (Cut, Cut) {
+/// The cuts of a field whose keys range over a [`KeyRange`]. A dictionary's field cuts its slots
+/// as `UInt`s.
+impl KeyRange {
+    /// Whether the trie cuts a field of this range between neighbouring keys. A collection has no
+    /// such cut, so its field is a dictionary.
+    fn cuts(self) -> bool {
+        !matches!(self, Self::Collection)
+    }
+
+    fn cut_bounds(self) -> (Cut, Cut) {
         let start = match self {
             Self::Bool => Cut::Bool(false),
             Self::Int => Cut::BeforeInts,
             Self::UInt => Cut::UInt(0),
             Self::Text => Cut::Text(SmolStr::default(), false),
+            Self::Collection => unreachable!("a collection field is a dictionary"),
         };
         (start, Cut::End)
     }
@@ -65,6 +66,7 @@ impl Kind {
             Self::Int => Value::Int(Int::from(0)),
             Self::UInt => Value::UInt(0),
             Self::Text => Value::String(SmolStr::default()),
+            Self::Collection => unreachable!("a collection field is a dictionary"),
         }
     }
 
@@ -116,11 +118,11 @@ impl Kind {
     }
 
     fn predicate(self, lo: &Cut, end: &Cut) -> Predicate {
-        let (min, limit) = self.bounds();
+        let (min, limit) = self.cut_bounds();
         if *lo == min && *end == limit {
             return Predicate::True;
         }
-        Predicate::intervals(IntervalSet::new(vec![self.interval(lo, end)]))
+        Predicate::intervals(IntervalSet::new(vec![self.interval(lo, end)]), self)
     }
 }
 
@@ -334,11 +336,23 @@ impl Coordinate {
 /// A dense, tile-local coordinate for a field without scalar interval cuts.
 /// The original column keeps the distinction between tagged tiles and boxed variants
 /// when a consumer asks for an ordinary predicate.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 struct Dictionary {
     indices: HashMap<Value, u64>,
     values: Tile,
+    /// The field's domain, which a decoded region is a region of.
+    domain: Extent,
 }
+
+/// Two dictionaries are equal where they encode the same values in the same slots. Every
+/// dictionary of one field has that field's domain.
+impl PartialEq for Dictionary {
+    fn eq(&self, other: &Self) -> bool {
+        self.indices == other.indices && self.values == other.values
+    }
+}
+
+impl Eq for Dictionary {}
 
 impl Dictionary {
     /// Each row is a distinct whole key. A product of Unit and Bool fields is covered
@@ -350,7 +364,13 @@ impl Dictionary {
                 Tile::Record { fields, .. } => fields.values().try_fold(rows, remaining),
                 Tile::Scalar(ColumnValue::Units(_)) => Some(rows),
                 Tile::Scalar(ColumnValue::Bools(_)) if rows.is_multiple_of(2) => Some(rows / 2),
-                // Boxed columns use point intervals. Only Bools can span their domain.
+                // Boxed columns hold their keys as values. Only Units and Bools can span their
+                // domain.
+                Tile::Scalar(ColumnValue::Variants(values))
+                    if values.iter().all(|v| matches!(v, Value::Unit)) =>
+                {
+                    Some(rows)
+                }
                 Tile::Scalar(ColumnValue::Variants(values))
                     if rows.is_multiple_of(2)
                         && values.iter().all(|v| matches!(v, Value::Bool(_))) =>
@@ -388,7 +408,7 @@ impl Dictionary {
         }
     }
 
-    fn encode(column: &Tile, n: usize) -> Option<(Self, Tile)> {
+    fn encode(column: &Tile, n: usize, domain: &Extent) -> Option<(Self, Tile)> {
         let mut rows = HashMap::new();
         for row in 0..n {
             rows.entry(column.index_at(row)).or_insert(row);
@@ -406,7 +426,15 @@ impl Dictionary {
             .map(|(id, (_, value, _))| (value, id as u64))
             .collect();
         let ids = (0..n).map(|row| indices[&column.index_at(row)]).collect();
-        Some((Self { indices, values }, Tile::from_uints(ids)))
+        let domain = domain.clone();
+        Some((
+            Self {
+                indices,
+                values,
+                domain,
+            },
+            Tile::from_uints(ids),
+        ))
     }
 
     fn extend(&mut self, other: &Self) {
@@ -419,7 +447,7 @@ impl Dictionary {
         }
         let mut values = self.values.clone();
         values.append_column(other.values.clone());
-        *self = Self::encode(&values, values.len())
+        *self = Self::encode(&values, values.len(), &self.domain)
             .expect("both dictionaries have ordered keys")
             .0;
     }
@@ -432,14 +460,14 @@ impl Dictionary {
             *lo as usize..*end as usize
         });
         let len = rows.clone().count();
-        Predicate::from_column_value(&self.values.select_indices(rows, len))
+        Predicate::from_column_value_in(&self.values.select_indices(rows, len), &self.domain)
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Field {
     name: SmolStr,
-    kind: Kind,
+    range: KeyRange,
     dictionary: Option<Arc<Dictionary>>,
 }
 
@@ -447,12 +475,15 @@ impl Field {
     fn region(&self, edges: &[Edge]) -> Predicate {
         match (&self.dictionary, edges) {
             (Some(dict), _) => dict.decode(edges),
-            (None, [one]) => self.kind.predicate(&one.lo, &one.end),
-            (None, many) => Predicate::intervals(IntervalSet::new(
-                many.iter()
-                    .map(|edge| self.kind.interval(&edge.lo, &edge.end))
-                    .collect(),
-            )),
+            (None, [one]) => self.range.predicate(&one.lo, &one.end),
+            (None, many) => Predicate::intervals(
+                IntervalSet::new(
+                    many.iter()
+                        .map(|edge| self.range.interval(&edge.lo, &edge.end))
+                        .collect(),
+                ),
+                self.range,
+            ),
         }
     }
 }
@@ -494,24 +525,18 @@ impl RecordTrie {
         names
             .into_iter()
             .map(|name| {
-                let kind = arms.iter().find_map(|arm| {
+                let range = arms.iter().find_map(|arm| {
                     let Predicate::Record(RecordPredicate::Factorized(fields)) = arm else {
                         return None;
                     };
-                    let Predicate::Intervals(set) = fields.get(name)? else {
+                    let Predicate::Intervals { range, .. } = fields.get(name)? else {
                         return None;
                     };
-                    match sample(set)? {
-                        Value::Bool(_) => Some(Kind::Bool),
-                        Value::UInt(_) => Some(Kind::UInt),
-                        Value::Int(_) => Some(Kind::Int),
-                        Value::String(_) => Some(Kind::Text),
-                        _ => None,
-                    }
+                    Some(*range).filter(|range| range.cuts())
                 })?;
                 Some(Field {
                     name: name.clone(),
-                    kind,
+                    range,
                     dictionary: None,
                 })
             })
@@ -526,7 +551,7 @@ impl RecordTrie {
             return None;
         }
         for (field, peer) in Arc::make_mut(fields).iter_mut().zip(other) {
-            if field.name != peer.name || field.kind != peer.kind {
+            if field.name != peer.name || field.range != peer.range {
                 return None;
             }
             match (&mut field.dictionary, &peer.dictionary) {
@@ -549,7 +574,7 @@ impl RecordTrie {
         }
         let mut maps = Vec::new();
         for (field, src) in target.iter().zip(self.fields.iter()) {
-            if field.name != src.name || field.kind != src.kind {
+            if field.name != src.name || field.range != src.range {
                 return None;
             }
             maps.push(match (&field.dictionary, &src.dictionary) {
@@ -672,7 +697,13 @@ impl RecordTrie {
         out
     }
 
-    pub(super) fn column(fields: &HashMap<SmolStr, Tile>, n: usize) -> Option<Predicate> {
+    /// The region holding exactly the `n` record keys of the columns `fields`, each field a key of
+    /// its domain in `domains`.
+    pub(super) fn column(
+        fields: &HashMap<SmolStr, Tile>,
+        n: usize,
+        domains: &HashMap<SmolStr, Extent>,
+    ) -> Option<Predicate> {
         let names = crate::interpreter::fields_in_order(fields.keys());
         let mut schema = Vec::with_capacity(names.len());
         use std::borrow::Cow;
@@ -682,20 +713,35 @@ impl RecordTrie {
             if column.len() != n {
                 return None;
             }
-            let (kind, dictionary, column) = match column {
-                Tile::Scalar(ColumnValue::Bools(_)) => (Kind::Bool, None, Cow::Borrowed(column)),
-                Tile::Scalar(ColumnValue::Ints(_)) => (Kind::Int, None, Cow::Borrowed(column)),
-                Tile::Scalar(ColumnValue::UInts(_)) => (Kind::UInt, None, Cow::Borrowed(column)),
-                Tile::Scalar(ColumnValue::Strings(_)) => (Kind::Text, None, Cow::Borrowed(column)),
-                Tile::Record { .. } | Tile::Union(_) | Tile::Scalar(_) => {
-                    let (dictionary, ids) = Dictionary::encode(column, n)?;
-                    (Kind::UInt, Some(Arc::new(dictionary)), Cow::Owned(ids))
+            let domain = domains
+                .get(name)
+                .unwrap_or_else(|| panic!("a record key's field {name} has a domain"));
+            let cut = match column {
+                Tile::Scalar(
+                    ColumnValue::Bools(_)
+                    | ColumnValue::Ints(_)
+                    | ColumnValue::UInts(_)
+                    | ColumnValue::Strings(_),
+                ) => KeyRange::try_of(domain).filter(|range| range.cuts()),
+                _ => None,
+            };
+            let (range, dictionary, column) = match (cut, column) {
+                (Some(range), Tile::Scalar(values)) => {
+                    debug_assert!(
+                        values.is_empty() || range.holds(&column.index_at(0)),
+                        "a column of {range:?} keys holds {range:?} values: {column:?}"
+                    );
+                    (range, None, Cow::Borrowed(column))
+                }
+                (_, Tile::Record { .. } | Tile::Union(_) | Tile::Scalar(_)) => {
+                    let (dictionary, ids) = Dictionary::encode(column, n, domain)?;
+                    (KeyRange::UInt, Some(Arc::new(dictionary)), Cow::Owned(ids))
                 }
                 _ => return None,
             };
             schema.push(Field {
                 name: name.clone(),
-                kind,
+                range,
                 dictionary,
             });
             encoded.push(column);
@@ -730,11 +776,11 @@ impl RecordTrie {
             let mut edges = Vec::new();
             for run in order.chunk_by(|a, b| compare(col, *a, *b).is_eq()) {
                 let key = col.index_at(run[0]);
-                let kind = fields[0].kind;
+                let range = fields[0].range;
                 add(
                     &mut edges,
-                    kind.cut(&key, false).unwrap(),
-                    kind.cut(&key, true).unwrap(),
+                    range.cut(&key, false).unwrap(),
+                    range.cut(&key, true).unwrap(),
                     build(run, rest, &fields[1..], suffixes),
                 );
             }
@@ -791,7 +837,12 @@ impl RecordTrie {
                         let indices = (0..values.len())
                             .map(|i| (values.index_at(i), i as u64))
                             .collect();
-                        field.dictionary = Some(Arc::new(Dictionary { indices, values }));
+                        let domain = dict.domain.clone();
+                        field.dictionary = Some(Arc::new(Dictionary {
+                            indices,
+                            values,
+                            domain,
+                        }));
                     }
                 }
                 let mut compact = Self {
@@ -824,7 +875,7 @@ impl RecordTrie {
                         && dict.is_universal()
                 }
                 None => {
-                    let (lo, end) = field.kind.bounds();
+                    let (lo, end) = field.range.cut_bounds();
                     edge.lo == lo && edge.end == end
                 }
             };
@@ -879,7 +930,7 @@ impl RecordTrie {
         };
         let mut child = Node::Accept;
         for coordinate in schema.iter().rev() {
-            let kind = coordinate.kind;
+            let range = coordinate.range;
             let field = match record {
                 Some(r) => r.get(&coordinate.name)?,
                 None => &Predicate::True,
@@ -907,7 +958,7 @@ impl RecordTrie {
                 child = Node::Branch(edges.into());
                 continue;
             }
-            let (min, limit) = kind.bounds();
+            let (min, limit) = range.cut_bounds();
             let edges = match field {
                 Predicate::True => vec![Edge {
                     lo: min,
@@ -915,15 +966,16 @@ impl RecordTrie {
                     child,
                 }],
                 Predicate::False => return Some(None),
-                Predicate::Intervals(set) => {
+                Predicate::Intervals { range: held, set } => {
+                    debug_assert_eq!(*held, range, "a field's region ranges as the field");
                     let mut edges = Vec::new();
                     for iv in set.intervals() {
                         let lo = match iv.left() {
-                            Some(b) => kind.cut(b.value(), b.is_open())?,
+                            Some(b) => range.cut(b.value(), b.is_open())?,
                             None => min.clone(),
                         };
                         let end = match iv.right() {
-                            Some(b) => kind.cut(b.value(), !b.is_open())?,
+                            Some(b) => range.cut(b.value(), !b.is_open())?,
                             None => limit.clone(),
                         };
                         if lo < end {
@@ -985,7 +1037,7 @@ impl RecordTrie {
                 .get(&field.name)
                 .and_then(|v| match &field.dictionary {
                     Some(dict) => dict.indices.get(v).copied().map(Cut::UInt),
-                    None => field.kind.cut(v, false),
+                    None => field.range.cut(v, false),
                 })
             else {
                 return false;
@@ -1013,13 +1065,12 @@ impl RecordTrie {
                 fields
                     .get(&field.name)
                     .is_some_and(|e| match &field.dictionary {
-                        Some(dict) => {
-                            Predicate::from_column_value(&dict.values).is_applicable_to(e)
-                        }
+                        Some(dict) => Predicate::from_column_value_in(&dict.values, &dict.domain)
+                            .is_applicable_to(e),
                         // A scalar field needs only its type. A dictionary's UInt IDs
                         // describe its encoding, so the branch above checks its values.
                         None => e.check_element(|element| {
-                            value_is_of_extent(&field.kind.sample(), element)
+                            value_is_of_extent(&field.range.sample(), element)
                         }),
                     })
             })
@@ -1031,7 +1082,7 @@ mod tests {
     use super::*;
     fn rect(lo: u64, hi: u64, a: u64, b: u64) -> Predicate {
         let span = |x, y| {
-            Predicate::intervals(IntervalSet::new(vec![Interval::closed(
+            Predicate::intervals_held(IntervalSet::new(vec![Interval::closed(
                 Value::UInt(x),
                 Value::UInt(y),
             )]))
@@ -1443,7 +1494,7 @@ mod tests {
                 ("item".into(), v(i)),
             ]))
         };
-        let span = Predicate::intervals(IntervalSet::new(vec![Interval::open_closed(
+        let span = Predicate::intervals_held(IntervalSet::new(vec![Interval::open_closed(
             v("a"),
             v("é"),
         )]));
@@ -1474,14 +1525,14 @@ mod tests {
             crate::ccl::Type::Base(BaseType::Int),
             Extent::Base(BaseType::Int),
         );
-        for (kind, column) in [
+        for (range, column) in [
             (
-                Kind::Bool,
+                KeyRange::Bool,
                 Tile::Scalar(ColumnValue::Bools(vec![false, true])),
             ),
-            (Kind::Int, Tile::from_ints(vec![-1, 2])),
-            (Kind::UInt, Tile::from_uints(vec![7, 9])),
-            (Kind::Text, Tile::strings(&["a", "b"])),
+            (KeyRange::Int, Tile::from_ints(vec![-1, 2])),
+            (KeyRange::UInt, Tile::from_uints(vec![7, 9])),
+            (KeyRange::Text, Tile::strings(&["a", "b"])),
         ] {
             let keys = Tile::record(HashMap::from([
                 ("step".into(), Tile::from_uints(vec![0, 1])),
@@ -1501,7 +1552,7 @@ mod tests {
                 Extent::restricted(Extent::Base(BaseType::UInt)),
                 Extent::DataSourceDomain(source.runtime()),
             ] {
-                let expected = Predicate::point(kind.sample()).is_applicable_to(&item);
+                let expected = Predicate::point(range.sample()).is_applicable_to(&item);
                 let extent = Extent::record(HashMap::from([
                     ("step".into(), Extent::Base(BaseType::UInt)),
                     ("item".into(), item),
@@ -1509,7 +1560,7 @@ mod tests {
                 assert_eq!(
                     region.is_applicable_to(&extent),
                     expected,
-                    "an indexed {kind:?} field and its point agree on {extent:?}"
+                    "an indexed {range:?} field and its point agree on {extent:?}"
                 );
             }
         }
@@ -1532,7 +1583,7 @@ mod tests {
 
     #[test]
     fn native_integer_cuts_round_trip_at_the_domain_edges() {
-        let uint = Kind::UInt;
+        let uint = KeyRange::UInt;
         let max = Value::UInt(u64::MAX);
         assert_eq!(uint.cut(&max, true), Some(Cut::AfterUIntMax));
         for (lo, end, interval) in [
@@ -1550,7 +1601,7 @@ mod tests {
         ] {
             assert_eq!(uint.interval(&lo, &end), interval);
         }
-        let signed = Kind::Int;
+        let signed = KeyRange::Int;
         let beyond = Int::from(i64::MAX) + Int::from(1);
         assert_eq!(
             signed.cut(&Value::int(i64::MAX), true),
@@ -1568,7 +1619,7 @@ mod tests {
             let end = signed.cut(&v, true).unwrap();
             assert_eq!(signed.interval(&lo, &end), Interval::closed(v.clone(), v));
         }
-        assert_eq!(signed.bounds(), (Cut::BeforeInts, Cut::End));
+        assert_eq!(signed.cut_bounds(), (Cut::BeforeInts, Cut::End));
         assert_eq!(
             signed.interval(&Cut::BeforeInts, &Cut::End),
             Interval::unbounded()

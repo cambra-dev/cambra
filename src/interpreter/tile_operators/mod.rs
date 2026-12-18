@@ -602,7 +602,11 @@ fn completion_view(tile: &Tile) -> (HashMap<NodeKey, CompletionNode>, HashMap<En
                     let one = tile.select_rows(&[row]);
                     // A key's first value can arrive after the clock advances. Every
                     // value already supplied stays fixed, including a blind replacement.
-                    let terminal = one.is_terminal();
+                    // A store is terminal once its domain is closed (`Tile::is_terminal`).
+                    let Tile::Store { closures, .. } = &one else {
+                        unreachable!("a store's rows are stores")
+                    };
+                    let terminal = closures.terminal();
                     entries.insert(
                         (frontier_label.clone(), path.clone()),
                         Entry {
@@ -1077,7 +1081,7 @@ impl ProducerBase {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            tile.remove_guarded(released);
+            tile.remove_guarded(released, &self.tiling);
         }
     }
 
@@ -2101,11 +2105,14 @@ fn released_over_keys(
 /// fan-out slot takes the fan-out's shared read lock, one statement guard and one subsumption.
 /// Over the `compilation_pipeline` tests in a release build it took 1.46 ms in all of a 96 s run,
 /// a median of 1.3 µs per call with deletions.
+///
+/// `tiling` is the answer's own.
 pub(crate) fn compact_answer(
     answer: &mut Tile,
+    tiling: &Tiling,
     released: impl FnOnce() -> TileGuard,
 ) -> Option<TileGuard> {
-    let dropped = answer.deleted_keys_guard();
+    let dropped = answer.deleted_keys_guard(tiling);
     if let Some(dropped) = &dropped {
         let stated = answer.statements_guard(0);
         assert!(
@@ -2349,7 +2356,7 @@ pub trait TileProducer: Send + Sync {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
             if let Some(cells) = released.released_fields(self.tiling()) {
-                result.remove_guarded(cells);
+                result.remove_guarded(cells, self.tiling());
             }
         }
         // A duplicate scalar delivery can append cells without identifying the repeated
@@ -2463,6 +2470,7 @@ pub trait TileProducer: Send + Sync {
                 base.id,
                 || self.name(),
                 &result,
+                self.tiling(),
                 &self.obsolete_guard(),
             );
         }
@@ -2849,7 +2857,7 @@ pub(crate) mod test_helpers {
 
     /// The projection guard naming the keys `[first, last]` of the outermost collection.
     pub(crate) fn keys_between(first: u64, last: u64) -> TileGuard {
-        TileGuard::Function(FunctionGuard::Domain(Predicate::intervals(
+        TileGuard::Function(FunctionGuard::Domain(Predicate::intervals_held(
             IntervalSet::from(Interval::closed(Value::UInt(first), Value::UInt(last))),
         )))
     }
@@ -3086,7 +3094,7 @@ pub(crate) mod test_helpers {
                     action();
                 }
             }
-            tile.remove_guarded(self.obsolete_guard().clone());
+            tile.remove_guarded(self.obsolete_guard().clone(), self.tiling());
             tile.compact();
             let projection = projection_guard.projection_for(self);
             tile.restrict_to(&projection, self.tiling());
@@ -3217,7 +3225,7 @@ pub(crate) mod test_helpers {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            tile.remove_guarded(self.obsolete_guard().clone());
+            tile.remove_guarded(self.obsolete_guard().clone(), self.tiling());
             tile.compact();
             let projection = projection_guard.projection("ScriptedProducer");
             tile.restrict_to(&projection, self.tiling());
@@ -3566,7 +3574,7 @@ pub(crate) mod test_helpers {
         use crate::interpreter::{BaseType, ColumnValue, Extent, Predicate, Value};
         use bit_set::BitSet;
         let region = |first: u64, last: u64| {
-            Predicate::intervals(IntervalSet::from(Interval::closed(
+            Predicate::intervals_held(IntervalSet::from(Interval::closed(
                 Value::UInt(first),
                 Value::UInt(last),
             )))
@@ -3689,7 +3697,7 @@ pub(crate) mod test_helpers {
             }
             fn release_impl(&self, guard: TileGuard) {
                 let mut tile = self.tile.write().unwrap();
-                tile.remove_guarded(guard);
+                tile.remove_guarded(guard, self.tiling());
                 tile.compact();
             }
         }
@@ -3745,7 +3753,7 @@ pub(crate) mod test_helpers {
         };
         let (mut read, read_logs) = make();
         let answer = read.read_in_pipeline(read.tiling().universal_guard());
-        let guard = answer.to_guard();
+        let guard = answer.to_guard(read.tiling());
         read.release(guard.clone());
         let (fresh, fresh_logs) = make();
         fresh.release(guard.clone());
@@ -3868,7 +3876,7 @@ pub(crate) mod test_helpers {
 
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
             let mut tile = self.tile.clone();
-            tile.remove_guarded(self.obsolete_guard().clone());
+            tile.remove_guarded(self.obsolete_guard().clone(), self.tiling());
             tile.compact();
             tile
         }
@@ -3911,7 +3919,7 @@ mod tests {
             crate::interpreter::Predicate::False,
             bit_set::BitSet::from_iter([1]),
         );
-        super::compact_answer(&mut answer, || tiling.empty_guard());
+        super::compact_answer(&mut answer, &tiling, || tiling.empty_guard());
     }
 
     #[cfg(debug_assertions)]
@@ -4209,7 +4217,7 @@ mod tests {
 
             fn get_impl(&self, _: TileGuard) -> Tile {
                 let mut tile = int_column(vec![1], Predicate::True);
-                tile.remove_guarded(self.obsolete_guard());
+                tile.remove_guarded(self.obsolete_guard(), self.tiling());
                 tile.compact();
                 tile
             }
@@ -4582,7 +4590,7 @@ mod tests {
         use std::collections::HashMap;
 
         fn keys(first: u64, last: u64) -> Predicate {
-            Predicate::intervals(IntervalSet::from(Interval::closed(
+            Predicate::intervals_held(IntervalSet::from(Interval::closed(
                 Value::UInt(first),
                 Value::UInt(last),
             )))

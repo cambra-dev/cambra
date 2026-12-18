@@ -8,4 +8,12 @@ large-error-threshold = 152
 #
 # `NominalDecl` hashes and orders on its module path and name. Its constructors sit in a
 # `OnceCell` set once, after the head is declared, and no hash or comparison reads them.
-ignore-interior-mutability = ["cambra::ccl::ty::WitnessId", "cambra::ccl::nominal::NominalDecl"]
+#
+# A record key region's `Dictionary` compares on its slots and their values, and has no hash. Its
+# domain, an `Extent` that can hold a source's lock, takes part in no comparison. A `Value` reaches
+# one through a computable function's `case` shape, a `Tile` whose predicates can hold one.
+ignore-interior-mutability = [
+    "cambra::ccl::ty::WitnessId",
+    "cambra::ccl::nominal::NominalDecl",
+    "cambra::interpreter::tiling::predicate::record_trie::Dictionary",
+]

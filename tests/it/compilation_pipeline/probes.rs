@@ -51,11 +51,20 @@ fn every_probed_node_is_an_operator_of_the_served_graph() {
     // After the subscribe, as `/api/live` switches it: every producer already
     // holds the slot this fills.
     ctx.subscribe_context().probes().enable();
+    let tiling = compiled
+        .main_mut()
+        .and_then(|output| output.producer.as_ref())
+        .expect("the program has a main output")
+        .tiling()
+        .clone();
     let result = cambra::interpreter::dispatcher::run_program(&mut compiled, 1)
         .expect("the probe fixture dispatches")
         .main
         .expect("the program has a main output");
-    assert!(result.is_terminal(), "the fixture completes: {result:?}");
+    assert!(
+        result.is_terminal(&tiling),
+        "the fixture completes: {result:?}"
+    );
     let values @ cambra::interpreter::Tile::Scalar(_) = result else {
         panic!("the fixture produces a scalar")
     };

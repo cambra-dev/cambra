@@ -1,8 +1,10 @@
 //! The [`Predicate`] type: subset-of-an-extent descriptions used by guards, plus
 //! the column-value conversions and the function domain-sort helper.
 
+mod key_range;
 mod record;
 mod record_trie;
+pub use key_range::KeyRange;
 pub use record::RecordPredicate;
 use record_trie::{Op, RecordTrie};
 use smol_str::SmolStr;
@@ -24,6 +26,45 @@ use crate::{
         transform_hashmap_values,
     },
 };
+
+/// The range two interval sets over one domain share.
+///
+/// # Panics
+///
+/// Where they range differently: regions of two domains have no union, intersection or
+/// difference.
+fn shared_range(a: KeyRange, b: KeyRange) -> KeyRange {
+    assert_eq!(a, b, "regions of one domain share its key range");
+    a
+}
+
+/// The extent `domain`'s keys are values of: a restriction's base.
+fn key_extent(domain: &Extent) -> &Extent {
+    match domain {
+        Extent::Restricted { base, .. } => key_extent(base),
+        other => other,
+    }
+}
+
+/// The extent of field `name` of a record domain.
+pub(crate) fn field_extent<'a>(domain: &'a Extent, name: &str) -> &'a Extent {
+    match key_extent(domain) {
+        Extent::Record(fields) => fields
+            .get(name)
+            .unwrap_or_else(|| panic!("the record domain {domain:?} has no field {name}")),
+        other => panic!("a record key over the non-record domain {other:?}"),
+    }
+}
+
+/// The extent of arm `tag` of a union domain.
+pub(crate) fn arm_extent<'a>(domain: &'a Extent, tag: &FieldKey) -> &'a Extent {
+    match key_extent(domain) {
+        Extent::Union(arms) => arms
+            .get(tag)
+            .unwrap_or_else(|| panic!("the union domain {domain:?} has no tag {tag}")),
+        other => panic!("a union key over the non-union domain {other:?}"),
+    }
+}
 
 /// Whether two predicates admit the same values, whatever each is spelled as.
 pub(crate) fn same_region(a: &Predicate, b: &Predicate) -> bool {
@@ -147,8 +188,10 @@ impl<'a> Componentwise<'a> {
 }
 
 fn join(a: &Predicate, b: &Predicate) -> Option<Predicate> {
-    if let (Predicate::Intervals(a), Predicate::Intervals(b)) = (a, b) {
-        return Some(Predicate::intervals(a.union(b)));
+    if let (Predicate::Intervals { range: r, set: a }, Predicate::Intervals { range: q, set: b }) =
+        (a, b)
+    {
+        return Some(Predicate::intervals(a.union(b), shared_range(*r, *q)));
     }
     Componentwise::of(a, b)?.join()
 }
@@ -235,9 +278,13 @@ impl NormalizingUnion {
 pub enum Predicate {
     True,
     False,
-    /// An ordered scalar key's admitted values. Never built over records: a record key is
-    /// described field by field, as a [`Record`](Self::Record) or a union of them.
-    Intervals(IntervalSet<Value>),
+    /// An ordered scalar key's admitted values, canonical against `range`, the values every key
+    /// of the domain takes ([`intervals`](Self::intervals)). Never built over records: a record
+    /// key is described field by field, as a [`Record`](Self::Record) or a union of them.
+    Intervals {
+        range: KeyRange,
+        set: IntervalSet<Value>,
+    },
     /// A record key, stored as independent field regions or a correlated index.
     Record(RecordPredicate),
     /// The union of multiple predicates — admits any value accepted by any arm.
@@ -293,7 +340,7 @@ impl Predicate {
     /// Exact: a region is `Through(𝑣)` only where it equals `at_or_below_in(𝑣, extent)`, so a
     /// release of the positions `{0, 2}` is no prefix. A prefix cursor seeded from a region
     /// asserts it through this rather than widening it to the region's upper bound.
-    pub fn as_prefix_in(&self, extent: Option<&Extent>) -> Option<Prefix> {
+    pub fn as_prefix_in(&self, extent: &Extent) -> Option<Prefix> {
         match self {
             Predicate::False => Some(Prefix::Nothing),
             Predicate::True => Some(Prefix::All),
@@ -313,7 +360,7 @@ impl Predicate {
     /// position to advance past.
     pub fn max_released_position(&self) -> Option<Position> {
         match self {
-            Predicate::Intervals(iset) => iset
+            Predicate::Intervals { set, .. } => set
                 .intervals()
                 .iter()
                 .filter_map(|iv| iv.rval().cloned().map(Position::new))
@@ -648,10 +695,8 @@ impl Predicate {
             Predicate::Record(RecordPredicate::Indexed(index)) => {
                 index.is_universal().then_some(true)
             }
-            Predicate::Intervals(i) if i.is_empty() => Some(false),
-            Predicate::Intervals(i) if is_whole(i, sample(i).and_then(type_range).as_ref()) => {
-                Some(true)
-            }
+            Predicate::Intervals { set, .. } if set.is_empty() => Some(false),
+            Predicate::Intervals { range, set } if is_whole(set, &range.bounds()) => Some(true),
             // Or is true if any arm is true; false if all arms are false.
             Predicate::Or(arms) => {
                 if arms.iter().any(|p| p.as_bool() == Some(true)) {
@@ -728,9 +773,10 @@ impl Predicate {
             | (_, Predicate::Record(RecordPredicate::Indexed(trie))) => {
                 trie.apply(self, other, Op::Meet)
             }
-            (Predicate::Intervals(a), Predicate::Intervals(b)) => {
-                Predicate::intervals(a.intersection(b))
-            }
+            (
+                Predicate::Intervals { range: r, set: a },
+                Predicate::Intervals { range: q, set: b },
+            ) => Predicate::intervals(a.intersection(b), shared_range(*r, *q)),
             // Or distributes over intersect: (A | B) & C = (A & C) | (B & C).
             (Predicate::Or(arms), _) => Self::restrict_arms(arms, |a| a.intersect(other)),
             (_, Predicate::Or(arms)) => Self::restrict_arms(arms, |a| self.intersect(a)),
@@ -763,15 +809,21 @@ impl Predicate {
             }
             // A single point minus an interval set is a membership test.
             // intervalsets takes quadratic time to subtract many disjoint runs.
-            (Predicate::Intervals(a), Predicate::Intervals(b)) => {
+            (
+                Predicate::Intervals { range: r, set: a },
+                Predicate::Intervals { range: q, set: b },
+            ) => {
+                let range = shared_range(*r, *q);
                 match self.single_interval_value() {
                     Some(key) if holds(b, key) => Predicate::False,
                     Some(_) => self.clone(),
-                    None => Predicate::intervals(a.difference(b)),
+                    None => Predicate::intervals(a.difference(b), range),
                 }
             }
-            // U ∖ Intervals(s): everything not in s — representable as the complement.
-            (s, Predicate::Intervals(i)) if s.is_true() => Predicate::intervals(i.complement()),
+            // U ∖ Intervals(s): every key of the range not in s.
+            (s, Predicate::Intervals { range, set }) if s.is_true() => {
+                Predicate::intervals(set.complement(), *range)
+            }
             // Or ∖ p: distribute the subtraction over each arm.
             (Predicate::Or(arms), _) => Self::restrict_arms(arms, |a| a.minus(other)),
             (s, Predicate::Or(arms)) => {
@@ -815,7 +867,10 @@ impl Predicate {
             | (_, Predicate::Record(RecordPredicate::Indexed(trie))) => {
                 trie.apply(self, other, Op::Join)
             }
-            (Predicate::Intervals(a), Predicate::Intervals(b)) => Predicate::intervals(a.union(b)),
+            (
+                Predicate::Intervals { range: r, set: a },
+                Predicate::Intervals { range: q, set: b },
+            ) => Predicate::intervals(a.union(b), shared_range(*r, *q)),
             (Predicate::Or(left), Predicate::Or(right)) => {
                 let left_changed = left.len() < right.len();
                 Self::normalize_changes(
@@ -890,7 +945,7 @@ impl Predicate {
         match self {
             Predicate::True => true,
             Predicate::False => false,
-            Predicate::Intervals(s) => holds(s, value),
+            Predicate::Intervals { set, .. } => holds(set, value),
             Predicate::Record(record) => record.contains(value),
             Predicate::Or(arms) => arms.iter().any(|a| a.contains(value)),
             // Union: value is admitted if the per-variant predicate for its tag admits its inner value.
@@ -925,7 +980,11 @@ impl Predicate {
             (s, _) if s.is_true() => true,
             // `a` covers `b` when `b ∖ a` is empty. `has_difference` stops at the first interval of
             // `b` that `a` does not cover and builds no set.
-            (Predicate::Intervals(a), Predicate::Intervals(b)) => {
+            (
+                Predicate::Intervals { range: r, set: a },
+                Predicate::Intervals { range: q, set: b },
+            ) => {
+                let range = shared_range(*r, *q);
                 !b.has_difference(a)
                     || (a
                         .intervals()
@@ -935,7 +994,7 @@ impl Predicate {
                             !end.is_open() && matches!(end.value(), Value::UInt(u64::MAX))
                         })
                         && b.intervals().last().is_some_and(|iv| iv.right().is_none())
-                        && Predicate::intervals(b.difference(a)).is_false())
+                        && Predicate::intervals(b.difference(a), range).is_false())
             }
             // self subsumes a union iff it subsumes every arm.
             (_, Predicate::Or(arms)) => arms.iter().all(|a| self.subsumes(a)),
@@ -957,40 +1016,57 @@ impl Predicate {
         }
     }
 
-    /// Exactly `v`, and nothing else. A record is the componentwise predicate of its fields'
-    /// points, and `Unit`, the one value of its type, is everything, as
-    /// [`from_column_value`](Self::from_column_value) spells a column of it.
-    pub(crate) fn point(v: Value) -> Predicate {
+    /// Exactly `v`, a key of the domain `domain`, and nothing else. A record is the componentwise
+    /// predicate of its fields' points, and `Unit`, the one value of its type, is everything, as
+    /// [`from_column_value_in`](Self::from_column_value_in) spells a column of it.
+    pub(crate) fn point_in(v: Value, domain: &Extent) -> Predicate {
         match v {
             Value::Unit => Predicate::True,
             // One tag, with nothing under the others.
-            Value::Union { tag, inner } => Predicate::tagged(
-                TagMap::from_arms(vec![(tag, Predicate::point(*inner))]),
-                false,
-            ),
+            Value::Union { tag, inner } => {
+                let arm = Predicate::point_in(*inner, arm_extent(domain, &tag));
+                Predicate::tagged(TagMap::from_arms(vec![(tag, arm)]), false)
+            }
             Value::Record(fields) => Predicate::record(
                 fields
                     .into_iter()
-                    .map(|(name, field)| (name, Predicate::point(field)))
+                    .map(|(name, field)| {
+                        let point = Predicate::point_in(field, field_extent(domain, &name));
+                        (name, point)
+                    })
                     .collect(),
             ),
-            scalar => Predicate::intervals(IntervalSet::new(vec![Interval::closed(
-                scalar.clone(),
-                scalar,
-            )])),
+            scalar => Predicate::intervals(
+                IntervalSet::new(vec![Interval::closed(scalar.clone(), scalar)]),
+                KeyRange::of(domain),
+            ),
         }
     }
 
-    /// Exactly the node at `path`, and nothing else — one qualified component per level.
+    /// Exactly the node at `path`, and nothing else: one qualified component per level, each a
+    /// point of that level's domain. `levels` holds the domains the path runs through, outermost
+    /// first, one per key of `path` ([`Tiling::level_domains`] for a path down a tiling's chain).
     ///
     /// What a drive names when it says which enclosing row it is inside: the levels above
     /// pinned to the keys the path reaches, so a statement about that row's keys says
     /// nothing about the same keys under a sibling. The empty path is every node, there
     /// being no level to pin.
-    pub(crate) fn exactly(path: &[Value]) -> Predicate {
-        path.iter().fold(Predicate::True, |above, key| {
-            Predicate::qualified(above, Predicate::point(key.clone()))
-        })
+    ///
+    /// # Panics
+    ///
+    /// When `levels` holds fewer domains than `path` has keys.
+    pub(crate) fn exactly_in(path: &[Value], levels: &[&Extent]) -> Predicate {
+        assert!(
+            levels.len() >= path.len(),
+            "a path of {} keys runs through {} levels",
+            path.len(),
+            levels.len()
+        );
+        path.iter()
+            .zip(levels)
+            .fold(Predicate::True, |above, (key, domain)| {
+                Predicate::qualified(above, Predicate::point_in(key.clone(), domain))
+            })
     }
 
     /// This predicate, over the keys `depth` levels beneath the row at path `row`, restated
@@ -1021,9 +1097,10 @@ impl Predicate {
 
     /// This predicate, stated over the paths of the group of the row at path `row`, `depth`
     /// levels beneath it, restated over whole paths: qualified by `row`, so it says nothing
-    /// of any other row's group. The inverse of [`within`](Self::within).
-    pub(crate) fn beneath(&self, row: &[Value], depth: usize) -> Predicate {
-        self.qualified_by(&Predicate::exactly(row), depth)
+    /// of any other row's group. The inverse of [`within`](Self::within). `levels` holds the
+    /// domains `row` runs through, as [`exactly_in`](Self::exactly_in) reads them.
+    pub(crate) fn beneath(&self, row: &[Value], levels: &[&Extent], depth: usize) -> Predicate {
+        self.qualified_by(&Predicate::exactly_in(row, levels), depth)
     }
 
     /// This predicate, stated over the paths of a column of groups `depth` levels beneath its
@@ -1232,7 +1309,7 @@ impl Predicate {
     }
 
     fn closed_interval_bounds(&self) -> Option<(&Value, &Value)> {
-        let Self::Intervals(set) = self else {
+        let Self::Intervals { set, .. } = self else {
             return None;
         };
         let [run] = set.intervals().as_slice() else {
@@ -1256,17 +1333,21 @@ impl Predicate {
         }
     }
 
-    /// The `v` this is [`at_or_below`](Self::at_or_below), where it is one — the watermark
+    /// The `v` this is [`at_or_below_in`](Self::at_or_below_in), where it is one — the watermark
     /// a prefix release or a store's frontier names.
     pub fn as_at_or_below(&self) -> Option<Value> {
-        let Predicate::Intervals(iset) = self else {
+        let Predicate::Intervals { range, set } = self else {
             return None;
         };
-        let [only] = iset.intervals().as_slice() else {
+        let [only] = set.intervals().as_slice() else {
             return None;
         };
         let top = only.rval()?.clone();
-        (Predicate::at_or_below(top.clone()) == *self).then_some(top)
+        let prefix = Predicate::intervals(
+            IntervalSet::new(vec![Interval::unbound_closed(top.clone())]),
+            *range,
+        );
+        (prefix == *self).then_some(top)
     }
 
     /// This predicate, over the keys of level `above.len()`, without the regions the
@@ -1319,11 +1400,11 @@ impl Predicate {
     /// The predicate admitting exactly `set`, in canonical form.
     ///
     /// Every operation that yields an interval set answers through here, so one region has
-    /// one spelling. The set is clamped to its type's range ([`type_range`]): the crate
+    /// one spelling. The set is clamped to `range` ([`KeyRange::bounds`]): the crate
     /// does not know that a `UInt` stops at 0, and `(-∞, 3]` and `[0, 3]` spell one set of
     /// positions. Each bound is normalized, which the crate does for a finite interval and
     /// not for a half-bounded one, so a complement's `(4, ∞)` reads as `[5, ∞)`. Then the
-    /// empty set is [`Predicate::False`], a set covering its type is [`Predicate::True`],
+    /// empty set is [`Predicate::False`], a set covering its range is [`Predicate::True`],
     /// and intervals that meet, at a shared value or at adjacent discrete values, are merged.
     ///
     /// `set` holds no inverted interval, such as the `[5, 4]` that `Interval::open(4, 5)` is over
@@ -1331,20 +1412,25 @@ impl Predicate {
     /// it but not what it left unmerged: `[4, 7], [5, 4], [6, 6]` comes out `[4, 7], [6, 6]`. That
     /// set is not the canonical spelling of `[4, 7]`, and its right ends do not ascend, which
     /// `canonical_runs` debug-asserts.
-    pub(crate) fn intervals(set: IntervalSet<Value>) -> Predicate {
-        let range = sample(&set).and_then(type_range);
-        let set = match &range {
-            Some(range) => set.intersection(range),
-            None => set,
-        };
-        let set = canonical_runs(set);
+    pub(crate) fn intervals(set: IntervalSet<Value>, range: KeyRange) -> Predicate {
+        debug_assert!(
+            [set.intervals().first(), set.intervals().last()]
+                .into_iter()
+                .flatten()
+                .flat_map(|run| [run.lval(), run.rval()])
+                .flatten()
+                .all(|bound| range.holds(bound)),
+            "a set of {range:?} keys is bounded by {range:?} values: {set:?}"
+        );
+        let bounds = range.bounds();
+        let set = canonical_runs(set.intersection(&bounds));
         if set.is_empty() {
             return Predicate::False;
         }
-        if is_whole(&set, range.as_ref()) {
+        if is_whole(&set, &bounds) {
             return Predicate::True;
         }
-        Predicate::Intervals(set)
+        Predicate::Intervals { range, set }
     }
 
     /// The rows this predicate, a statement of the level beneath them, calls complete in full:
@@ -1428,28 +1514,32 @@ impl Predicate {
             if first > last {
                 return true;
             }
-            let through = Predicate::at_or_below(Value::UInt(last));
+            let at_or_below = |v: u64| {
+                Predicate::intervals(
+                    IntervalSet::new(vec![Interval::unbound_closed(Value::UInt(v))]),
+                    KeyRange::UInt,
+                )
+            };
+            let through = at_or_below(last);
             let run = match first.checked_sub(1) {
-                Some(before) => through.minus(&Predicate::at_or_below(Value::UInt(before))),
+                Some(before) => through.minus(&at_or_below(before)),
                 None => through,
             };
             self.subsumes(&run)
         })
     }
 
-    /// Everything ordered at or below `v`: the watermark a prefix release names.
+    /// Everything of the domain `extent` ordered at or below `v`: the watermark a prefix release
+    /// names.
     ///
     /// A record key is ordered lexicographically over its fields in name order, as [`Value`]'s
     /// comparison orders it, and a prefix of that order is a staircase of componentwise predicates
     /// ([`Componentwise`]), one per field: `≤ (𝑎, 𝑏)` is `{_0 < 𝑎} ∪ {_0 = 𝑎, _1 ≤ 𝑏}`. That is the
     /// construction [`domain_prefix`](super::domain_prefix) takes across levels, taken across
     /// fields.
-    pub fn at_or_below(v: Value) -> Predicate {
-        Predicate::up_to(v, true, None, None)
-    }
-
-    /// [`at_or_below`](Self::at_or_below) over the domain `extent`, which names the tags a
-    /// union key's prefix takes whole.
+    ///
+    /// The domain names the tags a union key's prefix takes whole, and the range a scalar key's
+    /// prefix is canonical against ([`KeyRange`]).
     ///
     /// A union key `𝑡(𝑣)` is ordered by its tag, then within the tag, so its prefix is every
     /// tag before `𝑡` whole, `𝑣`'s own prefix under `𝑡`, and no tag after: `≤ 1(𝑣)` over a
@@ -1457,21 +1547,16 @@ impl Predicate {
     /// since one `rest` covers every unnamed tag alike and cannot tell those before `𝑡` from
     /// those after it. A record key's fields recurse with their own domains.
     pub fn at_or_below_in(v: Value, extent: &Extent) -> Predicate {
-        Predicate::up_to(v, true, Some(extent), None)
+        Predicate::up_to(v, true, extent, None)
     }
 
-    /// [`below`](Self::below) over the domain `extent`.
-    pub(crate) fn below_in(v: Value, extent: &Extent) -> Predicate {
-        Predicate::up_to(v, false, Some(extent), None)
-    }
-
-    /// Everything ordered strictly below `v`.
+    /// Everything of the domain `extent` ordered strictly below `v`.
     ///
     /// What the keys before a path prefix's head are: the head's own key is only partly
     /// covered, so it is excluded rather than taken whole. A record is a staircase, as in
-    /// [`at_or_below`](Self::at_or_below).
-    pub(crate) fn below(v: Value) -> Predicate {
-        Predicate::up_to(v, false, None, None)
+    /// [`at_or_below_in`](Self::at_or_below_in).
+    pub(crate) fn below_in(v: Value, extent: &Extent) -> Predicate {
+        Predicate::up_to(v, false, extent, None)
     }
 
     /// `order` is the order `v`'s fields compare in, where a declaration states one: a nominal
@@ -1480,14 +1565,14 @@ impl Predicate {
     fn up_to(
         v: Value,
         inclusive: bool,
-        extent: Option<&Extent>,
+        extent: &Extent,
         order: Option<&crate::interpreter::ValueOrder>,
     ) -> Predicate {
         // A prefix of a union domain is the tags ordered before the bound's whole, part of its
         // own, and none after. One `rest` for every unnamed tag cannot spell that, so the
         // domain's tags have to be named, which takes the domain.
         if let Value::Union { tag, inner } = v {
-            let Some(Extent::Union(arms)) = extent else {
+            let Extent::Union(arms) = key_extent(extent) else {
                 panic!(
                     "a union key has no prefix spelling without its domain's tags: \
                      `{tag}({inner}) over {extent:?}"
@@ -1504,7 +1589,7 @@ impl Predicate {
                         };
                         Some((
                             t.clone(),
-                            Predicate::up_to((*inner).clone(), inclusive, Some(e), payload),
+                            Predicate::up_to((*inner).clone(), inclusive, e, payload),
                         ))
                     }
                     Ordering::Greater => None,
@@ -1524,7 +1609,7 @@ impl Predicate {
                 true => Interval::unbound_closed(v),
                 false => Interval::unbound_open(v),
             };
-            return Predicate::intervals(IntervalSet::new(vec![bound]));
+            return Predicate::intervals(IntervalSet::new(vec![bound]), KeyRange::of(extent));
         };
         let (names, orders): (Vec<&SmolStr>, Vec<Option<&crate::interpreter::ValueOrder>>) =
             match order {
@@ -1549,17 +1634,12 @@ impl Predicate {
                         .enumerate()
                         .map(|(j, name)| {
                             let field = fields[*name].clone();
+                            let domain = field_extent(extent, name);
                             let p = match j.cmp(&i) {
-                                Ordering::Less => Predicate::point(field),
-                                Ordering::Equal => Predicate::up_to(
-                                    field,
-                                    inclusive && last,
-                                    match extent {
-                                        Some(Extent::Record(fs)) => fs.get(*name),
-                                        _ => None,
-                                    },
-                                    orders[j],
-                                ),
+                                Ordering::Less => Predicate::point_in(field, domain),
+                                Ordering::Equal => {
+                                    Predicate::up_to(field, inclusive && last, domain, orders[j])
+                                }
                                 Ordering::Greater => Predicate::True,
                             };
                             ((*name).clone(), p)
@@ -1577,11 +1657,12 @@ impl Predicate {
         }
     }
 
-    /// Converts a batch of concrete domain values into the predicate admitting exactly those values.
+    /// Converts a batch of concrete keys of the domain `domain` into the predicate admitting
+    /// exactly those keys.
     ///
     /// Each scalar value becomes a point interval; records are split field-by-field. An integer
     /// column is sorted and merged as integers, since a column of keys can hold millions.
-    pub fn from_column_value(cv: &Tile) -> Predicate {
+    pub fn from_column_value_in(cv: &Tile, domain: &Extent) -> Predicate {
         match cv {
             // Unit is a single-value type; any Unit value satisfies the predicate.
             Tile::Scalar(ColumnValue::Units(len)) => {
@@ -1591,16 +1672,21 @@ impl Predicate {
                     Predicate::False
                 }
             }
-            Tile::Scalar(ColumnValue::Ints(v)) => Predicate::intervals(match v.view() {
-                crate::interpreter::IntView::Small(crate::view::View::Slice(values)) => {
-                    single_interval_set(values)
-                }
-                crate::interpreter::IntView::Exact(crate::view::View::Slice(values)) => {
-                    single_interval_set(values)
-                }
-                _ => unreachable!("an owned integer column lends a slice"),
-            }),
-            Tile::Scalar(ColumnValue::UInts(v)) => Predicate::intervals(single_interval_set(v)),
+            Tile::Scalar(ColumnValue::Ints(v)) => Predicate::intervals(
+                match v.view() {
+                    crate::interpreter::IntView::Small(crate::view::View::Slice(values)) => {
+                        single_interval_set(values)
+                    }
+                    crate::interpreter::IntView::Exact(crate::view::View::Slice(values)) => {
+                        single_interval_set(values)
+                    }
+                    _ => unreachable!("an owned integer column lends a slice"),
+                },
+                column_range(cv, domain),
+            ),
+            Tile::Scalar(ColumnValue::UInts(v)) => {
+                Predicate::intervals(single_interval_set(v), column_range(cv, domain))
+            }
             Tile::Scalar(ColumnValue::Bools(v)) => {
                 let mut vec = Vec::new();
                 if v.iter().any(|&b| b) {
@@ -1609,16 +1695,27 @@ impl Predicate {
                 if v.iter().any(|&b| !b) {
                     vec.push(false)
                 }
-                vec_to_predicate(&vec)
+                vec_to_predicate(&vec, column_range(cv, domain))
             }
-            Tile::Scalar(ColumnValue::Strings(v)) => vec_to_predicate(v),
-            Tile::Scalar(ColumnValue::Variants(v)) => vec_to_predicate(v),
+            Tile::Scalar(ColumnValue::Strings(v)) => vec_to_predicate(v, column_range(cv, domain)),
+            Tile::Scalar(ColumnValue::Variants(v)) => match KeyRange::try_of(domain) {
+                Some(_) => vec_to_predicate(v, column_range(cv, domain)),
+                // A union, record or `Unit` domain has no scalar range: each key is its point.
+                None => Predicate::union_all(
+                    v.iter()
+                        .map(|key| Predicate::point_in(key.clone(), domain))
+                        .collect(),
+                ),
+            },
             Tile::Record { fields, .. } => {
                 let len = fields.values().next().map_or(0, |cv| cv.len());
                 if len == 0 {
                     return Predicate::False;
                 }
-                RecordTrie::column(fields, len)
+                let Extent::Record(domains) = key_extent(domain) else {
+                    panic!("a record key over the non-record domain {domain:?}")
+                };
+                RecordTrie::column(fields, len, domains)
                     .expect("a key must be a complete materialized record")
             }
             // Union domains: build one predicate per variant, tracking tags separately.
@@ -1628,7 +1725,9 @@ impl Predicate {
                 }
                 // A column names only the tags it holds; the rest admit nothing.
                 Predicate::tagged(
-                    arms.map(|_, arm| Predicate::from_column_value(arm.values())),
+                    arms.map(|tag, arm| {
+                        Predicate::from_column_value_in(arm.values(), arm_extent(domain, tag))
+                    }),
                     false,
                 )
             }
@@ -1649,9 +1748,9 @@ impl Predicate {
     /// - [`Predicate::Or`] is applicable when every arm is applicable to the extent.
     ///
     /// A record extent therefore takes only per-field componentwise predicates. A prefix of its
-    /// lexicographic order is one of those too, a staircase ([`at_or_below`](Self::at_or_below)),
-    /// so an interval over record values is refused here rather than left to meet a componentwise
-    /// predicate it has no rule against.
+    /// lexicographic order is one of those too, a staircase
+    /// ([`at_or_below_in`](Self::at_or_below_in)), so an interval over record values is refused
+    /// here rather than left to meet a componentwise predicate it has no rule against.
     ///
     /// One extent, so a predicate naming an enclosing path is **not** applicable: the domain it
     /// claims has levels this one does not. [`is_applicable_over`](Self::is_applicable_over) is the
@@ -1688,16 +1787,9 @@ impl Predicate {
     fn applies_to_level(&self, extent: &Extent) -> bool {
         match self {
             Predicate::True | Predicate::False => true,
-            Predicate::Intervals(s) => {
-                // An empty interval set is semantically False — applicable everywhere.
-                let Some(sample) = s
-                    .intervals()
-                    .first()
-                    .and_then(|iv| iv.lval().or_else(|| iv.rval()))
-                else {
-                    return true;
-                };
-                value_is_of_extent(sample, extent)
+            Predicate::Intervals { range, set } => {
+                KeyRange::try_of(extent) == Some(*range)
+                    && sample(set).is_none_or(|v| value_is_of_extent(v, extent))
             }
             Predicate::Record(record) => record.applicable(extent),
             // Handled by `is_applicable_over`, which carries the levels these two need.
@@ -1718,40 +1810,34 @@ impl Predicate {
     }
 }
 
-/// The whole of `sample`'s type as an interval: closed at the type's least or greatest value
-/// where it has one, and unbounded for `Int`, which has neither. `None` for any other type,
-/// whose sets are not clamped.
+/// The range of the keys of the domain `domain` that the column `cv` holds.
 ///
-/// `Value`'s discrete [`Domain`] knows each value's neighbours but not where a type ends,
-/// so the crate reads `(-∞, 0)` over `UInt` as nonempty. Clamping every set to this range
-/// is what makes emptiness, universality, and containment exact.
-fn type_range(sample: &Value) -> Option<Interval<Value>> {
-    match sample {
-        Value::UInt(_) => Some(Interval::closed_unbound(Value::UInt(0))),
-        // `Int` has no ends.
-        Value::Int(_) => Some(Interval::unbounded()),
-        Value::Bool(_) => Some(Interval::closed(Value::Bool(false), Value::Bool(true))),
-        Value::String(_) => Some(Interval::closed_unbound(Value::String("".into()))),
-        _ => None,
-    }
+/// A column holds its keys as the range's values: `Ints` an `Int` range, `UInts` a `UInt` one.
+/// Debug builds refuse a column of other values.
+fn column_range(cv: &Tile, domain: &Extent) -> KeyRange {
+    let range = KeyRange::of(domain);
+    debug_assert!(
+        cv.is_empty() || range.holds(&cv.index_at(0)),
+        "a column of {range:?} keys holds {range:?} values: {cv:?}"
+    );
+    range
 }
 
-/// A value `set` names, from which its type is read.
+/// A value `set` names.
 fn sample(set: &IntervalSet<Value>) -> Option<&Value> {
     set.intervals()
         .iter()
         .find_map(|iv| iv.lval().or_else(|| iv.rval()))
 }
 
-/// Whether canonical `set` holds every value of its type, whose range is `range`: the
-/// range itself once clamped and normalized, or the unbounded interval for a type with no
-/// least or greatest value.
-fn is_whole(set: &IntervalSet<Value>, range: Option<&Interval<Value>>) -> bool {
-    match (set.intervals().as_slice(), range) {
-        ([only], Some(range)) => only == range,
-        ([only], None) => only.left().is_none() && only.right().is_none(),
-        _ => false,
-    }
+/// Whether canonical `set` holds every value of its range, whose bounds are `bounds`
+/// ([`KeyRange::bounds`]).
+///
+/// `Value`'s discrete [`Domain`] knows each value's neighbours but not where a range ends, so
+/// the crate reads `(-∞, 0)` over `UInt` as nonempty. Clamping every set to its range's bounds
+/// ([`Predicate::intervals`]) is what makes emptiness, universality, and containment exact.
+fn is_whole(set: &IntervalSet<Value>, bounds: &Interval<Value>) -> bool {
+    matches!(set.intervals().as_slice(), [only] if only == bounds)
 }
 
 /// Returns `true` if `v`'s runtime type is consistent with `extent`'s element type.
@@ -1804,7 +1890,7 @@ fn value_shape(v: &Value, extent: &Extent) -> bool {
 /// `IntervalSet::new` has a fast-path that skips `merge_sorted` when intervals are already sorted
 /// and non-overlapping — which point intervals always are. By sorting the values ourselves and
 /// explicitly extending runs of adjacent discrete values, we produce a minimal interval set.
-fn vec_to_predicate<T: Clone>(data: &[T]) -> Predicate
+fn vec_to_predicate<T: Clone>(data: &[T], range: KeyRange) -> Predicate
 where
     Value: From<T>,
 {
@@ -1837,7 +1923,7 @@ where
     intervals.push(Interval::closed(start, end));
 
     // Intervals are already sorted and merged, so skip the invariant check.
-    Predicate::intervals(IntervalSet::new_unchecked(intervals))
+    Predicate::intervals(IntervalSet::new_unchecked(intervals), range)
 }
 
 /// `set` with each bound normalized and the intervals that meet with no gap between them
@@ -2195,26 +2281,22 @@ mod tests {
     fn a_region_is_a_prefix_only_where_it_holds_every_position_through_its_last() {
         let extent = Extent::Base(crate::interpreter::BaseType::UInt);
         let uint = |n: u64| Value::UInt(n);
-        let through = |pred: Predicate| match pred.as_prefix_in(Some(&extent)) {
+        let through = |pred: Predicate| match pred.as_prefix_in(&extent) {
             Some(Prefix::Through(last)) => Some(last.into_value()),
             _ => None,
         };
         assert!(matches!(
-            Predicate::False.as_prefix_in(Some(&extent)),
+            Predicate::False.as_prefix_in(&extent),
             Some(Prefix::Nothing)
         ));
         assert!(matches!(
-            Predicate::True.as_prefix_in(Some(&extent)),
+            Predicate::True.as_prefix_in(&extent),
             Some(Prefix::All)
         ));
         assert_eq!(through(Predicate::at_or_below(uint(4))), Some(uint(4)));
         let holes = Predicate::point(uint(0)).union(&Predicate::point(uint(2)));
-        assert!(holes.as_prefix_in(Some(&extent)).is_none());
-        assert!(
-            Predicate::point(uint(2))
-                .as_prefix_in(Some(&extent))
-                .is_none()
-        );
+        assert!(holes.as_prefix_in(&extent).is_none());
+        assert!(Predicate::point(uint(2)).as_prefix_in(&extent).is_none());
         assert_eq!(through(Predicate::point(uint(0))), Some(uint(0)));
     }
 
@@ -2288,7 +2370,14 @@ mod tests {
         // Directly constructing Intervals(∅): from_column_value on empty input
         // produces Predicate::False, but interval arithmetic can produce Intervals(∅).
         let empty: IntervalSet<Value> = IntervalSet::new(vec![]);
-        assert_eq!(Predicate::Intervals(empty).as_bool(), Some(false));
+        assert_eq!(
+            Predicate::Intervals {
+                range: KeyRange::UInt,
+                set: empty,
+            }
+            .as_bool(),
+            Some(false)
+        );
     }
 
     // ── Predicate::is_true / is_false ─────────────────────────────────────────
@@ -2433,13 +2522,16 @@ mod tests {
     fn beneath_and_within_are_inverse() {
         let row = [u(3)];
         let flat = Predicate::at_or_below(u(1));
-        let placed = flat.beneath(&row, 0);
+        let placed = flat.beneath_held(&row, 0);
         assert!(placed.contains_path(&under(3, 1)) && !placed.contains_path(&under(2, 1)));
         assert_eq!(placed.within(&row, 0), flat);
-        assert_eq!(flat.beneath(&[u(2)], 0).within(&row, 0), Predicate::False);
+        assert_eq!(
+            flat.beneath_held(&[u(2)], 0).within(&row, 0),
+            Predicate::False
+        );
 
         let deep = Predicate::qualified(only(0), Predicate::at_or_below(u(4)));
-        let placed = deep.beneath(&row, 1);
+        let placed = deep.beneath_held(&row, 1);
         assert!(placed.contains_path(&[u(3), u(0), u(4)]));
         assert!(!placed.contains_path(&[u(2), u(0), u(4)]));
         assert!(!placed.contains_path(&[u(3), u(1), u(4)]));
@@ -2883,7 +2975,7 @@ mod tests {
     #[test]
     fn from_column_value_single_int() {
         let p = Predicate::from_column_value(&Tile::Scalar(ColumnValue::ints(vec![7])));
-        let Predicate::Intervals(s) = p else {
+        let Predicate::Intervals { set: s, .. } = p else {
             panic!("expected Intervals");
         };
         // The single point [7, 7] should contain 7 but not 6 or 8.
@@ -2895,7 +2987,7 @@ mod tests {
     #[test]
     fn from_column_value_multiple_ints_contains_all() {
         let p = Predicate::from_column_value(&Tile::Scalar(ColumnValue::ints(vec![1, 3, 5])));
-        let Predicate::Intervals(s) = p else {
+        let Predicate::Intervals { set: s, .. } = p else {
             panic!("expected Intervals");
         };
         assert!(s.contains(&Value::int(1)));
@@ -2908,7 +3000,7 @@ mod tests {
     #[test]
     fn from_column_value_uints() {
         let p = Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![0, 2])));
-        let Predicate::Intervals(s) = p else {
+        let Predicate::Intervals { set: s, .. } = p else {
             panic!("expected Intervals");
         };
         assert!(s.contains(&Value::UInt(0)));
@@ -2920,7 +3012,7 @@ mod tests {
     fn from_column_value_compact() {
         let p =
             Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![0, 1, 2, 5, 6, 7])));
-        let Predicate::Intervals(s) = p else {
+        let Predicate::Intervals { set: s, .. } = p else {
             panic!("expected Intervals");
         };
         assert_eq!(s.intervals().len(), 2, "{s:?}");
@@ -2950,7 +3042,7 @@ mod tests {
     fn from_column_value_bools_only_true() {
         let bv = vec![true; 3];
         let p = Predicate::from_column_value(&Tile::Scalar(ColumnValue::Bools(bv)));
-        let Predicate::Intervals(s) = p else {
+        let Predicate::Intervals { set: s, .. } = p else {
             panic!("expected Intervals");
         };
         assert!(s.contains(&Value::Bool(true)));
@@ -3034,16 +3126,18 @@ mod tests {
         );
     }
 
-    /// An interval over record values has no rule against a per-field region, so it is
-    /// refused where a guard is checked rather than built.
+    /// An interval over record values, which no key range holds, is refused where a guard is
+    /// checked.
     #[test]
     fn an_interval_over_record_values_is_not_applicable() {
         let extent = Extent::Record(HashMap::from([
             ("_0".into(), Extent::Base(BaseType::UInt)),
             ("_1".into(), Extent::Base(BaseType::UInt)),
         ]));
-        let over_records =
-            Predicate::Intervals(IntervalSet::new(vec![Interval::unbound_closed(pair(1, 0))]));
+        let over_records = Predicate::Intervals {
+            range: KeyRange::UInt,
+            set: IntervalSet::new(vec![Interval::unbound_closed(pair(1, 0))]),
+        };
         assert!(!over_records.is_applicable_to(&extent));
     }
 
@@ -3081,14 +3175,15 @@ mod tests {
     /// one, and a set covering the type is `True`.
     #[test]
     fn a_uint_set_has_one_spelling() {
-        let half_line = Predicate::intervals(IntervalSet::new(vec![Interval::unbound_closed(
-            Value::UInt(3),
-        )]));
+        let half_line =
+            Predicate::intervals_held(IntervalSet::new(vec![Interval::unbound_closed(
+                Value::UInt(3),
+            )]));
         assert_eq!(half_line, uint_intervals(&[0, 1, 2, 3]));
         assert_eq!(half_line, Predicate::at_or_below(Value::UInt(3)));
         assert_eq!(
             Predicate::True.minus(&half_line),
-            Predicate::intervals(IntervalSet::new(vec![Interval::closed_unbound(
+            Predicate::intervals_held(IntervalSet::new(vec![Interval::closed_unbound(
                 Value::UInt(4)
             )]))
         );
@@ -3457,7 +3552,7 @@ mod tests {
 
     /// Helper: assert that a `Predicate::Intervals` contains / does not contain a value.
     fn intervals_contains(p: &Predicate, v: Value) -> bool {
-        let Predicate::Intervals(s) = p else {
+        let Predicate::Intervals { set: s, .. } = p else {
             panic!("expected Predicate::Intervals, got {p:?}");
         };
         s.contains(&v)
@@ -3586,7 +3681,7 @@ mod tests {
         let joined = Predicate::below(u0.clone()).union(&point);
         assert_eq!(
             joined,
-            Predicate::intervals(IntervalSet::new(vec![Interval::unbound_closed(u0)]))
+            Predicate::intervals_held(IntervalSet::new(vec![Interval::unbound_closed(u0)]))
         );
     }
 
@@ -3596,11 +3691,11 @@ mod tests {
     fn union_keeps_intervals_open_on_both_sides_of_the_shared_value_apart() {
         let u5 = Value::UInt(5);
         let below = Predicate::below(u5.clone());
-        let above = Predicate::intervals(IntervalSet::new(vec![Interval::open_closed(
+        let above = Predicate::intervals_held(IntervalSet::new(vec![Interval::open_closed(
             u5,
             Value::UInt(9),
         )]));
-        let Predicate::Intervals(joined) = below.union(&above) else {
+        let Predicate::Intervals { set: joined, .. } = below.union(&above) else {
             panic!("two interval sets union to one")
         };
         assert_eq!(joined.intervals().len(), 2, "got {joined:?}");
@@ -3617,14 +3712,14 @@ mod tests {
     #[test]
     fn a_run_of_abutting_intervals_collapses_to_one() {
         let key = |v: &str| Value::String(v.into());
-        let run = Predicate::intervals(IntervalSet::new(vec![
+        let run = Predicate::intervals_held(IntervalSet::new(vec![
             Interval::unbound_open(key("b")),
             Interval::closed_open(key("b"), key("d")),
             Interval::closed(key("d"), key("f")),
         ]));
         assert_eq!(
             run,
-            Predicate::intervals(IntervalSet::new(vec![Interval::unbound_closed(key("f"))]))
+            Predicate::intervals_held(IntervalSet::new(vec![Interval::unbound_closed(key("f"))]))
         );
     }
 
@@ -3633,16 +3728,16 @@ mod tests {
     #[test]
     fn touching_integer_runs_are_one_interval() {
         let closed = |a: u64, b: u64| Interval::closed(Value::UInt(a), Value::UInt(b));
-        let touching = Predicate::intervals(IntervalSet::new(vec![
+        let touching = Predicate::intervals_held(IntervalSet::new(vec![
             closed(0, 1),
             closed(3, 4),
             closed(5, 5),
         ]));
         assert_eq!(
             touching,
-            Predicate::intervals(IntervalSet::new(vec![closed(0, 1), closed(3, 5)]))
+            Predicate::intervals_held(IntervalSet::new(vec![closed(0, 1), closed(3, 5)]))
         );
-        let Predicate::Intervals(set) = touching else {
+        let Predicate::Intervals { set, .. } = touching else {
             panic!("an interval predicate")
         };
         assert_eq!(set.intervals().len(), 2, "got {set:?}");
@@ -3659,12 +3754,12 @@ mod tests {
             2,
             "`new` keeps both: {doubled:?}"
         );
-        let canonical = Predicate::intervals(doubled);
+        let canonical = Predicate::intervals_held(doubled);
         assert_eq!(
             canonical,
-            Predicate::intervals(IntervalSet::new(vec![below()]))
+            Predicate::intervals_held(IntervalSet::new(vec![below()]))
         );
-        let Predicate::Intervals(canonical) = canonical else {
+        let Predicate::Intervals { set: canonical, .. } = canonical else {
             panic!("an interval predicate")
         };
         assert_eq!(canonical.intervals().len(), 1, "got {canonical:?}");
@@ -3675,8 +3770,8 @@ mod tests {
     #[test]
     fn minus_a_predicate_built_from_touching_runs_keeps_the_gap() {
         let closed = |a: u64, b: u64| Interval::closed(Value::UInt(a), Value::UInt(b));
-        let whole = Predicate::intervals(IntervalSet::new(vec![closed(3, 6)]));
-        let touching = Predicate::intervals(IntervalSet::new(vec![
+        let whole = Predicate::intervals_held(IntervalSet::new(vec![closed(3, 6)]));
+        let touching = Predicate::intervals_held(IntervalSet::new(vec![
             closed(0, 1),
             closed(3, 4),
             closed(5, 5),
@@ -3684,7 +3779,7 @@ mod tests {
         let rest = whole.minus(&touching);
         assert_eq!(
             rest,
-            Predicate::intervals(IntervalSet::new(vec![closed(6, 6)]))
+            Predicate::intervals_held(IntervalSet::new(vec![closed(6, 6)]))
         );
         assert!(intervals_contains(&rest, Value::UInt(6)));
     }
@@ -3708,8 +3803,8 @@ mod tests {
             let domain = key.domain(span);
             let mut rng = Lcg(seed);
             for _ in 0..20_000 {
-                let a = Predicate::intervals(random_set(&mut rng, span, key));
-                let b = Predicate::intervals(random_set(&mut rng, span, key));
+                let a = Predicate::intervals_held(random_set(&mut rng, span, key));
+                let b = Predicate::intervals_held(random_set(&mut rng, span, key));
                 let at = |p: &Predicate, v: &Value| p.contains(v);
                 let context = || format!("{key:?}: {a:?} against {b:?}");
                 for (name, got, want) in [
@@ -4013,9 +4108,10 @@ mod tests {
         let pred = record_pred(&[
             (
                 "_0",
-                Predicate::Intervals(IntervalSet::new(vec![Interval::unbound_open(Value::UInt(
-                    1,
-                ))])),
+                Predicate::Intervals {
+                    range: KeyRange::UInt,
+                    set: IntervalSet::new(vec![Interval::unbound_open(Value::UInt(1))]),
+                },
             ),
             ("_1", Predicate::True),
         ]);
@@ -4058,7 +4154,7 @@ mod tests {
     #[test]
     fn minus_single_string_key_respects_open_bounds_and_gaps() {
         let key = |s: &str| Value::String(s.into());
-        let closed = Predicate::intervals(IntervalSet::new(vec![
+        let closed = Predicate::intervals_held(IntervalSet::new(vec![
             Interval::closed_open(key("b"), key("d")),
             Interval::open_closed(key("f"), key("h")),
         ]));
@@ -4777,14 +4873,14 @@ mod tests {
         let unsigned = |v: Vec<u64>| {
             assert_eq!(
                 Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(v.clone()))),
-                vec_to_predicate(&v),
+                vec_to_predicate(&v, KeyRange::UInt),
                 "{v:?}"
             );
         };
         let signed = |v: Vec<i64>| {
             assert_eq!(
                 Predicate::from_column_value(&Tile::Scalar(ColumnValue::ints(v.clone()))),
-                vec_to_predicate(&v),
+                vec_to_predicate(&v, KeyRange::Int),
                 "{v:?}"
             );
         };

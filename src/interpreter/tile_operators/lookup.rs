@@ -297,7 +297,15 @@ impl<'a> RowCollection<'a> {
         }
     }
 
-    fn answer(&self, row: usize, path: &[Value], key: Value, layout: &Tiling) -> Answer {
+    /// `levels` holds the domains of the levels `path` runs through.
+    fn answer(
+        &self,
+        row: usize,
+        path: &[Value],
+        key: Value,
+        layout: &Tiling,
+        levels: &[&Extent],
+    ) -> Answer {
         match self {
             Self::Boxed { cells, per_row } => {
                 match cells.value_at(if *per_row { row } else { 0 }) {
@@ -341,7 +349,7 @@ impl<'a> RowCollection<'a> {
                             entry,
                             read: ValueRead {
                                 from,
-                                rows: Predicate::exactly(path),
+                                rows: Predicate::exactly_in(path, levels),
                                 complete: settled,
                             },
                         }
@@ -354,11 +362,13 @@ impl<'a> RowCollection<'a> {
         }
     }
 
-    /// Build the union over the answered rows and identify the paths still growing.
+    /// Build the union over the answered rows and identify the paths still growing. `levels`
+    /// holds the domains of the levels `paths` run through.
     fn assemble(
         &self,
         paths: &[Vec<Value>],
         arms: &TagMap<Tiling>,
+        levels: &[&Extent],
         mut key_at: impl FnMut(usize, &[Value]) -> Option<Value>,
     ) -> (Tile, Vec<bool>, Vec<bool>) {
         let some = FieldKey::Name(V_SOME);
@@ -375,8 +385,9 @@ impl<'a> RowCollection<'a> {
         let mut open_payloads = Vec::new();
         let mut answered = 0;
         for (row, path) in paths.iter().enumerate() {
-            let answer = key_at(row, path)
-                .map_or(Answer::Pending, |key| self.answer(row, path, key, layout));
+            let answer = key_at(row, path).map_or(Answer::Pending, |key| {
+                self.answer(row, path, key, layout, levels)
+            });
             let (held, open) = match answer {
                 Answer::Pending => (false, true),
                 Answer::Absent => {
@@ -395,7 +406,7 @@ impl<'a> RowCollection<'a> {
                 Answer::Stored(value) => {
                     some_rows.push(answered);
                     stored.push(value);
-                    stored_paths.push(Predicate::exactly(path));
+                    stored_paths.push(Predicate::exactly_in(path, levels));
                     (true, false)
                 }
             };
@@ -425,7 +436,7 @@ impl<'a> RowCollection<'a> {
         for (row, slot) in open_payloads {
             let mut value = payload.select_rows(&[slot]);
             value.map_level_predicates(&mut |depth, pred| pred.within(&paths[row], depth));
-            growing[row] = !value.is_terminal();
+            growing[row] = !value.is_terminal(layout);
         }
         let union = Tile::Union(TagMap::from_arms(vec![
             (
@@ -478,7 +489,7 @@ impl TileProducer for CheckedLookupProducer {
             None => Projection::Everything,
         };
         let mut answer = self.lookup(&input_projection, level);
-        answer.remove_guarded(self.obsolete_guard());
+        answer.remove_guarded(self.obsolete_guard(), self.tiling());
         answer.restrict_to(&projection, self.tiling());
         answer
     }
@@ -538,6 +549,7 @@ impl CheckedLookupProducer {
         let Tiling::Union(arms) = self.tiling().values_at(level) else {
             unreachable!("checked lookup returns options");
         };
+        let levels = self.tiling().level_domains();
         // Compact each input before positional reads: a release or a filter marks rows deleted
         // rather than removing them (`Tile::remove_guarded`, `Tile::reject_keys`), and a deleted
         // row can have released cells. A dropped row needs no release of its own
@@ -546,9 +558,11 @@ impl CheckedLookupProducer {
         let (mut input, answer, keep, growing, paths) = match &self.source {
             ProducerSource::Split { collection, keys } => {
                 let mut input = keys.get(projection.guard(keys.tiling()));
-                compact_answer(&mut input, || keys.withheld_guard());
+                compact_answer(&mut input, keys.tiling(), || keys.withheld_guard());
                 let mut coll = collection.get(collection.tiling().universal_guard());
-                compact_answer(&mut coll, || collection.withheld_guard());
+                compact_answer(&mut coll, collection.tiling(), || {
+                    collection.withheld_guard()
+                });
                 let paths = match level.enclosing() {
                     None => vec![Vec::new()],
                     Some(rows) => input.paths_at(rows),
@@ -556,12 +570,12 @@ impl CheckedLookupProducer {
                 let keys = input.values_at(level);
                 let (answer, keep, growing) =
                     RowCollection::new(&coll, None)
-                        .assemble(&paths, arms, |row, _| keys.value_at(row));
+                        .assemble(&paths, arms, &levels, |row, _| keys.value_at(row));
                 (input, answer, keep, growing, paths)
             }
             ProducerSource::Paired(pairs) => {
                 let mut input = pairs.get(projection.guard(pairs.tiling()));
-                compact_answer(&mut input, || pairs.withheld_guard());
+                compact_answer(&mut input, pairs.tiling(), || pairs.withheld_guard());
                 let Tile::DataFunction {
                     domain, codomain, ..
                 } = &input
@@ -577,15 +591,17 @@ impl CheckedLookupProducer {
                     RowCollection::new(&fields[&tuple_field(0)], Some((domain, &complete)));
                 let paths = input.paths_at(CurryLevel::OUTERMOST);
                 let keys = &fields[&tuple_field(1)];
+                let keys_tiling = pairs.tiling().level().1.field(&tuple_field(1));
                 let nested = keys.holds_a_level();
-                let (answer, keep, growing) = collection.assemble(&paths, arms, |row, path| {
-                    if !nested {
-                        return keys.value_at(row);
-                    }
-                    let group = (row < keys.rows())
-                        .then(|| keys.group_under(row, path, complete.contains_path(path)))?;
-                    materialize_complete_value(Cow::Owned(group))
-                });
+                let (answer, keep, growing) =
+                    collection.assemble(&paths, arms, &levels, |row, path| {
+                        if !nested {
+                            return keys.value_at(row);
+                        }
+                        let group = (row < keys.rows())
+                            .then(|| keys.group_under(row, path, complete.contains_path(path)))?;
+                        materialize_complete_value(Cow::Owned(group), keys_tiling)
+                    });
                 (input, answer, keep, growing, paths)
             }
         };
@@ -598,7 +614,7 @@ impl CheckedLookupProducer {
                     .filter(|(_, open)| *open)
                     .map(|(path, _)| path.as_slice())
                     .collect::<Vec<_>>();
-                input.withhold(rows, &keep, &withheld);
+                input.withhold(rows, &keep, &withheld, self.tiling());
             }
             *input.values_at_mut(level) = answer;
             input
@@ -814,7 +830,7 @@ impl TileProducer for LookupProducer {
                         rows: if rows_level.is_none() {
                             Predicate::True
                         } else {
-                            Predicate::exactly(path)
+                            Predicate::exactly_in(path, &self.input.tiling().level_domains())
                         },
                         from: entry,
                     })
@@ -844,9 +860,9 @@ impl TileProducer for LookupProducer {
                 .filter(|(_, pending)| **pending)
                 .map(|(path, _)| path.as_slice())
                 .collect();
-            tile.withhold(rows_level, &keep, &withheld);
+            tile.withhold(rows_level, &keep, &withheld, self.input.tiling());
         }
-        tile.replace_values_at(self.level, value);
+        tile.replace_values_at(self.level, value, self.tiling());
         tile.restrict_to(&projection, self.tiling());
         tile
     }
@@ -1073,7 +1089,7 @@ mod tests {
         };
         let guard = tiling.universal_guard();
         let first = lookup.read_in_pipeline(guard.clone());
-        assert!(!first.is_terminal());
+        assert!(!first.is_terminal(lookup.tiling()));
         let some = FieldKey::Name(V_SOME);
         let arm = |tile: &Tile| {
             let Tile::Union(arms) = tile.values_at(CurryLevel::new(1)) else {
@@ -1087,13 +1103,13 @@ mod tests {
             (**domain).clone()
         };
         assert_eq!(arm(&first), Tile::from_uints(vec![0, 0]));
-        lookup.release(first.to_guard());
+        lookup.release(first.to_guard(lookup.tiling()));
 
         *next.write().unwrap_or_else(PoisonError::into_inner) = snapshot(vec![10, 20], true);
         let mut second = lookup.read_in_pipeline(guard);
         second.compact();
         assert_eq!(arm(&second), Tile::from_uints(vec![1, 1]));
-        assert!(second.is_terminal());
+        assert!(second.is_terminal(lookup.tiling()));
     }
 
     #[test]
@@ -1121,7 +1137,7 @@ mod tests {
                 Tile::uints_from_rows(0..key.len()),
                 Box::new(Tile::from_ints(key)),
                 if key_complete {
-                    Predicate::True.beneath(std::slice::from_ref(&row), 0)
+                    Predicate::True.beneath_held(std::slice::from_ref(&row), 0)
                 } else {
                     Predicate::False
                 },
@@ -1200,15 +1216,15 @@ mod tests {
             snapshot(vec![1, 2], true, vec![20], false);
         let partial = lookup.read_in_pipeline(all.clone());
         assert_eq!(payload_values(&partial), Tile::from_ints(vec![20]));
-        assert!(!partial.is_terminal());
-        lookup.release(partial.to_guard());
+        assert!(!partial.is_terminal(lookup.tiling()));
+        lookup.release(partial.to_guard(lookup.tiling()));
 
         *next.write().unwrap_or_else(PoisonError::into_inner) =
             snapshot(vec![1, 2], true, vec![20, 30], true);
         let mut complete = lookup.read_in_pipeline(all);
         complete.compact();
         assert_eq!(payload_values(&complete), Tile::from_ints(vec![30]));
-        assert!(complete.is_terminal());
+        assert!(complete.is_terminal(lookup.tiling()));
     }
 
     /// A group of keys per row answers one option per key where its key sits, the grouping
@@ -1284,7 +1300,7 @@ mod tests {
             "a row the keys lack stays decided absent"
         );
         assert!(!keys.contains_path(&key(0, 1)) && !keys.contains_path(&key(1, 1)));
-        assert!(!out.is_terminal());
+        assert!(!out.is_terminal(lookup.tiling()));
     }
 
     /// A key stream `[1, 9, 2]` at positions `0, 1, 2` whose position 1 a filter rejected.
@@ -1295,7 +1311,7 @@ mod tests {
             Predicate::False,
             BitSet::new(),
         );
-        keys.reject_keys(&[true, false, true]);
+        keys.reject_keys(&[true, false, true], &Tiling::held_by(&keys));
         (
             keys,
             Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(int())),
@@ -1360,7 +1376,7 @@ mod tests {
                 Predicate::False,
                 BitSet::new(),
             );
-            pairs.reject_keys(&[true, false, true]);
+            pairs.reject_keys(&[true, false, true], &Tiling::held_by(&pairs));
             let tiling = answer_tiling(
                 &Tiling::data_function(Extent::Base(BaseType::UInt), Tiling::cells(int())),
                 option_of_int(),
@@ -1394,7 +1410,7 @@ mod tests {
             },
         };
         let out = lookup.read_in_pipeline(lookup.tiling().universal_guard());
-        let taken = out.to_guard();
+        let taken = out.to_guard(lookup.tiling());
         assert!(
             matches!(
                 &taken,
@@ -1480,7 +1496,7 @@ mod tests {
         );
         assert!(domain_predicate.contains(&Value::UInt(1)));
         assert!(!domain_predicate.contains(&Value::UInt(2)));
-        assert!(!out.is_terminal());
+        assert!(!out.is_terminal(lookup.tiling()));
     }
 
     /// Two rows, each a key and its own collection: row 0 reads `2` in `{1: 10, 2: 20}` and
@@ -1550,8 +1566,8 @@ mod tests {
             row.clone(),
             Projection::of_field(&tuple_field(0), Projection::Everything),
         );
-        input.remove_guarded(key_field.guard(&ty));
-        input.remove_guarded(Projection::admitting(row).guard(&ty));
+        input.remove_guarded(key_field.guard(&ty), lookup.input.tiling());
+        input.remove_guarded(Projection::admitting(row).guard(&ty), lookup.input.tiling());
         lookup.input = Box::new(TestTileProducer::new(input, ty));
         let answer = lookup.read_in_pipeline(lookup.tiling().universal_guard());
         assert_eq!(test_helpers::int_entries(&answer), [(1, 30)]);
@@ -1637,7 +1653,7 @@ mod tests {
             scalar_tile_to_column_value(output.deepest_values().clone()),
             Tile::Scalar(ColumnValue::ints(vec![20]))
         );
-        assert!(output.is_terminal());
+        assert!(output.is_terminal(lookup.tiling()));
     }
 
     /// An outermost lookup reads its one `(key, collection)` record whole and cuts the value
@@ -1700,7 +1716,7 @@ mod tests {
             vec![0, 1, 3, 4],
             Tile::Scalar(ColumnValue::UInts(vec![0, 0, 1, 0, 0])),
             Box::new(Tile::Scalar(ColumnValue::ints(vec![5, 6, 7, 8, 9]))),
-            Predicate::True.beneath(&[Value::UInt(0), Value::int(2)], 0),
+            Predicate::True.beneath_held(&[Value::UInt(0), Value::int(2)], 0),
             BitSet::new(),
         );
         let entries = Tile::Record {

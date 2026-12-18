@@ -201,7 +201,7 @@ impl DispatchProgram for cambra::ccl::context::CompiledProgram {
 
 struct IgnoreMain;
 impl cambra::interpreter::DataSink for IgnoreMain {
-    fn process(&self, _: &cambra::interpreter::Tile) {}
+    fn process(&self, _: &cambra::interpreter::Tile, _tiling: &cambra::interpreter::Tiling) {}
 }
 
 impl DispatchProgram for LiveProgram {
@@ -270,10 +270,10 @@ pub struct ProgramRunner {
 
 struct ObservedMain(std::sync::Mutex<Option<cambra::interpreter::Tile>>);
 impl cambra::interpreter::DataSink for ObservedMain {
-    fn process(&self, tile: &cambra::interpreter::Tile) {
+    fn process(&self, tile: &cambra::interpreter::Tile, tiling: &cambra::interpreter::Tiling) {
         let mut held = self.0.lock().unwrap();
         match held.as_mut() {
-            Some(held) => held.merge(tile.clone()),
+            Some(held) => held.merge(tile.clone(), tiling),
             None => *held = Some(tile.clone()),
         }
     }
@@ -303,7 +303,7 @@ impl ProgramRunner {
 
     pub fn discard_observed(&mut self, guard: cambra::interpreter::TileGuard) {
         if let Some(tile) = self.output.0.lock().unwrap().as_mut() {
-            tile.remove_guarded(guard);
+            tile.remove_guarded(guard, &self.tiling);
         }
     }
 

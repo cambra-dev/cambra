@@ -54,15 +54,15 @@ impl Tile {
         released: &TileGuard,
     ) -> TileGuard {
         #[cfg(test)]
-        let before = self.to_guard().union(released);
+        let before = self.to_guard(tiling).union(released);
         #[cfg(test)]
         let snapshots = CacheSnapshotCheck::enter(self);
         // A direct insertion bypasses Tile::merge. Record only this delivery's evidence.
-        incoming.state_held_complete();
+        incoming.state_held_complete(tiling);
         let delta = self.append_direct(incoming, projection, tiling, released);
         #[cfg(debug_assertions)]
         debug_assert_eq!(
-            self.unstated_complete_paths(),
+            self.unstated_complete_paths(tiling),
             None,
             "a memo reader can observe completion before release: {self:?}"
         );
@@ -70,7 +70,7 @@ impl Tile {
         {
             drop(snapshots);
             // Whole-cache reads are an independent oracle for all the direct append paths.
-            let after = self.to_guard().union(released);
+            let after = self.to_guard(tiling).union(released);
             let expected = guard_minus(&after, &before);
             assert!(
                 delta.subsumes(&expected) && expected.subsumes(&delta),
@@ -123,7 +123,7 @@ impl Tile {
             // statement so a subsequent close can subtract the keys any worker appended.
             let before = before.clone();
             if !values.is_empty() {
-                *stated = stated.union(&Predicate::from_column_value(domain));
+                *stated = stated.union(&Predicate::from_column_value_in(domain, tiling.level().0));
             }
             self.append_keys(incoming, true);
             self.close_memo_positions(tiling);
@@ -137,13 +137,13 @@ impl Tile {
             return unreleased(delta);
         }
 
-        if projection.names_part_of_values() && incoming.to_guard().is_empty() {
+        if projection.names_part_of_values() && incoming.to_guard(tiling).is_empty() {
             // A field release can leave only its enclosing key in an input answer.
             return tiling.empty_guard();
         }
 
         if let Some(nested) = NestedAppend::prepare(self, &incoming, projection, tiling) {
-            if self.can_concatenate_finished_rows(&incoming, projection) {
+            if self.can_concatenate_finished_rows(&incoming, projection, tiling) {
                 self.append_keys(incoming, true);
             } else if self.append_nested_items(&mut incoming).is_none() {
                 self.merge_part(incoming, true);
@@ -153,11 +153,11 @@ impl Tile {
             return unreleased(nested.settle(self, tiling));
         }
 
-        incoming.state_nested_memo_items();
-        let arrived = incoming.to_guard();
+        incoming.state_nested_memo_items(tiling);
+        let arrived = incoming.to_guard(tiling);
         let known = self.memo_coverage_for(&arrived, tiling).union(released);
         let nested = nested_answer(&incoming, &arrived, projection);
-        let scope = incoming.memo_scope(&arrived);
+        let scope = incoming.memo_scope(&arrived, tiling);
         self.merge_stated_part(incoming);
         if let Some(nested) = nested {
             nested.merge_into(self, tiling);
@@ -166,10 +166,10 @@ impl Tile {
         // Record that evidence before closing a finite outer domain.
         #[cfg(debug_assertions)]
         let mut reference = self.clone();
-        self.state_mixed_completion(&scope);
+        self.state_mixed_completion(&scope, tiling);
         #[cfg(debug_assertions)]
         {
-            reference.state_held_complete();
+            reference.state_held_complete(tiling);
             debug_assert_eq!(*self, reference, "mixed append missed a completed path");
         }
         self.close_memo_positions(tiling);
@@ -221,7 +221,12 @@ impl Tile {
 
     /// Whole rows whose UInt keys are disjoint from the cache can be concatenated.
     /// Check the physical keys too: an earlier partial delivery may already hold a row.
-    fn can_concatenate_finished_rows(&self, incoming: &Tile, projection: &Projection) -> bool {
+    fn can_concatenate_finished_rows(
+        &self,
+        incoming: &Tile,
+        projection: &Projection,
+        tiling: &Tiling,
+    ) -> bool {
         let (
             Self::DataFunction { domain: held, .. },
             Self::DataFunction { domain: added, .. },
@@ -237,7 +242,7 @@ impl Tile {
         };
         if level.index() != 0
             || added.is_empty()
-            || !matches!(incoming.to_guard(), TileGuard::Function(FunctionGuard::Domain(ref completed)) if completed == keys)
+            || !matches!(incoming.to_guard(tiling), TileGuard::Function(FunctionGuard::Domain(ref completed)) if completed == keys)
         {
             return false;
         }
@@ -256,16 +261,24 @@ impl Tile {
 
     /// A guard includes statements without physical rows, but can omit an open
     /// key carrying no releasable values. Either can meet a part already cached.
-    fn memo_scope(&self, arrived: &TileGuard) -> TileGuard {
+    fn memo_scope(&self, arrived: &TileGuard, tiling: &Tiling) -> TileGuard {
         match (self, arrived) {
             (Tile::Record { fields, .. }, TileGuard::Record(parts)) => TileGuard::Record(
                 fields
                     .iter()
-                    .map(|(name, field)| (name.clone(), field.memo_scope(&parts[name])))
+                    .map(|(name, field)| {
+                        (
+                            name.clone(),
+                            field.memo_scope(&parts[name], tiling.field(name)),
+                        )
+                    })
                     .collect(),
             ),
             (Tile::Union(arms), TileGuard::Union(parts)) => {
-                TileGuard::Union(arms.map(|tag, arm| arm.tile.memo_scope(parts.get(tag).unwrap())))
+                TileGuard::Union(arms.map(|tag, arm| {
+                    arm.tile
+                        .memo_scope(parts.get(tag).unwrap(), tiling.arm(tag))
+                }))
             }
             (
                 Tile::DataFunction {
@@ -277,7 +290,7 @@ impl Tile {
                 let keys = if touched.is_true() {
                     touched
                 } else {
-                    touched.union(&outer_row_keys(domain))
+                    touched.union(&outer_row_keys(domain, tiling.level().0))
                 };
                 TileGuard::Function(FunctionGuard::Domain(keys))
             }
@@ -285,16 +298,17 @@ impl Tile {
         }
     }
 
-    fn state_mixed_completion(&mut self, scope: &TileGuard) {
+    fn state_mixed_completion(&mut self, scope: &TileGuard, tiling: &Tiling) {
         match (self, scope) {
             (Tile::Record { fields, .. }, TileGuard::Record(parts)) => {
                 for (name, field) in fields {
-                    field.state_mixed_completion(&parts[name]);
+                    field.state_mixed_completion(&parts[name], tiling.field(name));
                 }
             }
             (Tile::Union(arms), TileGuard::Union(parts)) => {
                 for (tag, arm) in arms.iter_mut() {
-                    arm.tile.state_mixed_completion(parts.get(tag).unwrap());
+                    arm.tile
+                        .state_mixed_completion(parts.get(tag).unwrap(), tiling.arm(tag));
                 }
             }
             (
@@ -317,7 +331,7 @@ impl Tile {
                 if keys.is_true() {
                     #[cfg(test)]
                     MIXED_ROWS.set(MIXED_ROWS.get() + domain.len());
-                    tile.state_held_complete();
+                    tile.state_held_complete(tiling);
                     return;
                 }
                 // A merge can reorder keys. Resolve indices in the merged domain.
@@ -325,7 +339,7 @@ impl Tile {
                 #[cfg(test)]
                 MIXED_ROWS.set(MIXED_ROWS.get() + rows.len());
                 if rows.len() == domain.len() {
-                    tile.state_held_complete();
+                    tile.state_held_complete(tiling);
                     return;
                 }
                 rows.retain(|&i| !deleted.contains(i) && !stated.contains(&domain.index_at(i)));
@@ -338,7 +352,7 @@ impl Tile {
                     stated,
                     BitSet::new(),
                 );
-                selected.state_held_complete();
+                selected.state_held_complete(tiling);
                 tile.take_memo_statements(selected);
             }
             _ => {}
@@ -410,7 +424,7 @@ impl Tile {
             domain, codomain, ..
         } = self
         else {
-            return self.to_guard();
+            return self.to_guard(ty);
         };
         let touched = arrived.touched_keys();
         if touched.is_true()
@@ -419,7 +433,7 @@ impl Tile {
                 .union(&touched)
                 .covers_extent(ty.domain_extent().as_ref())
         {
-            return self.to_guard();
+            return self.to_guard(ty);
         }
         let selected = memo_rows_for(domain, &touched);
         if selected.is_empty() {
@@ -431,10 +445,10 @@ impl Tile {
             self.level_statement(),
             Default::default(),
         );
-        rows.to_guard().union(&self.statements_guard(0))
+        rows.to_guard(ty).union(&self.statements_guard(0))
     }
 
-    fn state_nested_memo_items(&mut self) {
+    fn state_nested_memo_items(&mut self, tiling: &Tiling) {
         let nested_scalars = |tile: &Tile| {
             tile.innermost_depth().is_some_and(|d| d > 0)
                 && matches!(tile.deepest_values(), Tile::Scalar(_))
@@ -444,17 +458,18 @@ impl Tile {
         } = self
             && let Tile::Record { fields, .. } = &mut **codomain
         {
+            let (key_extent, values) = tiling.level();
             let mut paths = None;
-            for field in fields.values_mut().filter(|v| nested_scalars(v)) {
+            for (name, field) in fields.iter_mut().filter(|(_, v)| nested_scalars(v)) {
                 let rows = paths.get_or_insert_with(|| {
                     (0..domain.len())
                         .map(|i| vec![domain.index_at(i)])
                         .collect::<Vec<_>>()
                 });
-                field.state_held_values_under(rows);
+                field.state_held_values_under(rows, values.field(name), &[key_extent]);
             }
         } else if nested_scalars(self) {
-            self.state_held_values_complete();
+            self.state_held_values_complete(tiling);
         }
     }
 
@@ -675,11 +690,20 @@ impl Tile {
             return None;
         }
         let runs = ItemParents::resolve(parents, added_parents)?;
+        let (parent_domain, values) = tiling.level();
+        let field_tiling = values.field(name);
         let statement = addition.level_statement();
-        let affected = runs.affected_row(&statement);
-        let arrived = existing.memo_item_delta(&runs, addition, closed_parents, affected)?;
+        let affected = runs.affected_row(&statement, parent_domain);
+        let arrived = existing.memo_item_delta(
+            &runs,
+            addition,
+            closed_parents,
+            affected,
+            field_tiling,
+            parent_domain,
+        )?;
         existing.append_item_runs(addition, &runs)?;
-        let completion = runs.completion(existing, affected, &statement);
+        let completion = runs.completion(existing, affected, &statement, parent_domain);
         let items = TileGuard::Function(FunctionGuard::Domain(arrived));
         Some(self.finish_field(tiling, name, items, completion))
     }
@@ -706,7 +730,7 @@ impl Tile {
                 OPEN_FIELD_APPENDS.set(OPEN_FIELD_APPENDS.get() + 1);
                 #[cfg(debug_assertions)]
                 debug_assert!(
-                    self.level_statement().subsumes(&self.complete_keys()),
+                    self.level_statement().subsumes(&self.complete_keys(tiling)),
                     "an open field cannot complete a new record"
                 );
                 return delta;
@@ -714,12 +738,12 @@ impl Tile {
             FieldCompletion::Closed(keys) if self.siblings_complete(name) => {
                 self.level_statement().union(&keys)
             }
-            FieldCompletion::Closed(keys) => self.complete_field_rows(&keys),
-            FieldCompletion::Check(rows) => self.complete_selected_records(rows),
+            FieldCompletion::Closed(keys) => self.complete_field_rows(&keys, tiling),
+            FieldCompletion::Check(rows) => self.complete_selected_records(rows, tiling),
         };
         #[cfg(debug_assertions)]
         {
-            let expected = self.complete_keys();
+            let expected = self.complete_keys(tiling);
             debug_assert!(
                 complete.subsumes(&expected) && expected.subsumes(&complete),
                 "incremental field completion disagrees with complete_keys: {complete:?} vs {expected:?}"
@@ -740,17 +764,20 @@ impl Tile {
         delta
     }
 
-    fn complete_field_rows(&self, keys: &Predicate) -> Predicate {
+    /// The keys whose records are complete among those `keys` names. `tiling` is the collection's
+    /// own.
+    fn complete_field_rows(&self, keys: &Predicate, tiling: &Tiling) -> Predicate {
         let Tile::DataFunction { domain, .. } = self else {
             unreachable!()
         };
         let rows = memo_rows_for(domain, keys);
-        self.complete_selected_records(rows)
+        self.complete_selected_records(rows, tiling)
     }
 
     /// Check only changed records. A released field packs its remaining values, so
-    /// select the records together with their absence masks before checking them.
-    fn complete_selected_records(&self, mut rows: Vec<usize>) -> Predicate {
+    /// select the records together with their absence masks before checking them. `tiling` is
+    /// the collection's own.
+    fn complete_selected_records(&self, mut rows: Vec<usize>, tiling: &Tiling) -> Predicate {
         let Tile::DataFunction {
             domain,
             codomain,
@@ -765,14 +792,15 @@ impl Tile {
         if rows.is_empty() {
             return stated;
         }
+        let (key_extent, values) = tiling.level();
         let paths: Vec<_> = rows.iter().map(|&row| vec![domain.index_at(row)]).collect();
-        let complete = codomain.select_rows(&rows).rows_complete(&paths);
+        let complete = codomain.select_rows(&rows).rows_complete(&paths, values);
         let closed: Vec<_> = rows
             .into_iter()
             .zip(complete)
             .filter_map(|(row, ready)| ready.then_some(row))
             .collect();
-        stated.union(&selected_outer_keys(domain, &closed))
+        stated.union(&selected_outer_keys(domain, &closed, key_extent))
     }
 
     /// A closed field finishes its records immediately if every sibling is present
@@ -900,12 +928,16 @@ impl Tile {
     }
 
     /// Compute the delta of a dense, single-assignment item column before inserting it.
+    /// `tiling` is this item collection's own, and `parent_domain` the key extent of the
+    /// parents its rows stand under.
     fn memo_item_delta(
         &self,
         runs: &ItemParents<'_>,
         addition: &Tile,
         closed_parents: &Predicate,
         affected: Option<usize>,
+        tiling: &Tiling,
+        parent_domain: &Extent,
     ) -> Option<Predicate> {
         let (parents, added_parents) = (runs.cached, runs.added);
         let Tile::DataFunction {
@@ -930,23 +962,24 @@ impl Tile {
                 .map(|i| vec![column.index_at(i)])
                 .collect::<Vec<_>>()
         };
+        let key_extent = tiling.level().0;
         let mut end = stated.minus(known).minus(&closed_parents.descend(1));
         if !end.is_false() && !domain.is_empty() {
             let held = if let Some(row) = affected {
                 let (start, stop) = self.row_run(row);
                 let keys = domain.select_indices(start..stop, stop - start);
                 Predicate::qualified(
-                    Predicate::point(parents.index_at(row)),
-                    Predicate::from_column_value(&keys),
+                    Predicate::point_in(parents.index_at(row), parent_domain),
+                    Predicate::from_column_value_in(&keys, key_extent),
                 )
             } else {
-                self.unstated_held_keys(&paths(parents))
+                self.unstated_held_keys(&paths(parents), key_extent, &[parent_domain])
             };
             end = end.minus(&held);
         }
         Some(
             addition
-                .unstated_held_keys(&paths(added_parents))
+                .unstated_held_keys(&paths(added_parents), key_extent, &[parent_domain])
                 .union(&end),
         )
     }
@@ -1053,6 +1086,10 @@ impl<'a> NestedAppend<'a> {
         if levels < 2 || !matches!(ty.deepest_values(), Tiling::Scalar(_)) {
             return None;
         }
+        // The domains a row path at each depth of the chain runs through: a projected field's
+        // rows stand under the customer keys, and the chain's own levels follow.
+        let outer: Vec<&Extent> = field.map(|_| tiling.level().0).into_iter().collect();
+        let chain_levels = ty.level_domains();
         let leaf = CurryLevel::new(levels - 1);
         let mut evidence = Vec::with_capacity(levels);
         let mut parents = rows;
@@ -1080,13 +1117,21 @@ impl<'a> NestedAppend<'a> {
                 {
                     return None;
                 }
+                let above = [outer.as_slice(), &chain_levels[..depth]].concat();
+                let key_extent = chain_levels[depth];
                 let held = match &parents {
-                    MemoRows::Outer(keys) => node.unstated_held_keys_by(
-                        keys.len(),
-                        |stated, i| stated.within(&[keys.index_at(i)], 0),
-                        |rows| selected_outer_keys(keys, rows),
-                    ),
-                    MemoRows::Paths(paths) => node.unstated_held_keys(paths),
+                    MemoRows::Outer(keys) => {
+                        let [outer_domain] = above.as_slice() else {
+                            unreachable!("outer rows are one key deep: {above:?}")
+                        };
+                        node.unstated_held_keys_by(
+                            keys.len(),
+                            |stated, i| stated.within(&[keys.index_at(i)], 0),
+                            |rows| selected_outer_keys(keys, rows, outer_domain),
+                            key_extent,
+                        )
+                    }
+                    MemoRows::Paths(paths) => node.unstated_held_keys(paths, key_extent, &above),
                 };
                 stated = stated.union(&held);
             }
@@ -1132,6 +1177,10 @@ impl<'a> NestedAppend<'a> {
             (&mut *cache, None)
         };
         let leaf = CurryLevel::new(levels.len() - 1);
+        // The domains of the paths `closed_memo_rows` names: a projected field's rows stand under
+        // the customer keys, and the chain's own levels follow.
+        let outer: Vec<&Extent> = field.map(|_| root_tiling.level().0).into_iter().collect();
+        let path_levels = [outer.as_slice(), &tiling.level_domains()].concat();
         let mut from_children = Predicate::False;
         let mut delta = Predicate::False;
         for (depth, (arrived, rows)) in levels.into_iter().enumerate().rev() {
@@ -1159,6 +1208,7 @@ impl<'a> NestedAppend<'a> {
                     &stated,
                     ext.as_ref(),
                     rows,
+                    &path_levels,
                 )
             };
             let Tile::DataFunction {
@@ -1218,12 +1268,17 @@ impl MemoRows {
         }
     }
 
-    fn keys(&self) -> Predicate {
+    /// The rows as a predicate over their paths, which run through levels whose domains are
+    /// `levels`, outermost first.
+    fn keys(&self, levels: &[&Extent]) -> Predicate {
         match self {
-            Self::Outer(keys) => outer_row_keys(keys),
-            Self::Paths(paths) => {
-                Predicate::union_all(paths.iter().map(|p| Predicate::exactly(p)).collect())
-            }
+            Self::Outer(keys) => outer_row_keys(keys, levels[0]),
+            Self::Paths(paths) => Predicate::union_all(
+                paths
+                    .iter()
+                    .map(|p| Predicate::exactly_in(p, levels))
+                    .collect(),
+            ),
         }
     }
 }
@@ -1258,7 +1313,8 @@ impl<'a> ItemParents<'a> {
 
     /// The delivery can state more than its physical rows. A single row suffices
     /// only when it also covers the entire statement.
-    fn affected_row(&self, stated: &Predicate) -> Option<usize> {
+    /// `parent_domain` is the key extent of the parents.
+    fn affected_row(&self, stated: &Predicate, parent_domain: &Extent) -> Option<usize> {
         if stated.is_false() {
             return self.single;
         }
@@ -1271,16 +1327,18 @@ impl<'a> ItemParents<'a> {
         } else {
             self.single?
         };
-        Predicate::point(self.cached.index_at(row))
+        Predicate::point_in(self.cached.index_at(row), parent_domain)
             .subsumes(scope)
             .then_some(row)
     }
 
+    /// `parent_domain` is the key extent of the parents.
     fn completion(
         &self,
         field: &Tile,
         affected: Option<usize>,
         statement: &Predicate,
+        parent_domain: &Extent,
     ) -> FieldCompletion {
         let Tile::DataFunction {
             domain,
@@ -1297,7 +1355,7 @@ impl<'a> ItemParents<'a> {
             let key = self.cached.index_at(row);
             let here = domain_predicate.within(std::slice::from_ref(&key), 0);
             if here.is_true() {
-                return FieldCompletion::Closed(Predicate::point(key));
+                return FieldCompletion::Closed(Predicate::point_in(key, parent_domain));
             }
             // No finite run of integer or string keys covers the tail beyond a prefix.
             if domain.needs_membership_statement()
@@ -1308,7 +1366,7 @@ impl<'a> ItemParents<'a> {
             return FieldCompletion::Check(vec![row]);
         }
         // Physical items and statements can name different parents.
-        let present = outer_row_keys(self.added);
+        let present = outer_row_keys(self.added, parent_domain);
         FieldCompletion::Check(
             (0..self.cached.len())
                 .filter(|&row| {
@@ -1345,38 +1403,48 @@ fn find_parent(parents: &Tile, key: &Value) -> Option<usize> {
     }
 }
 
-fn outer_row_keys(keys: &Tile) -> Predicate {
+/// The keys of the column `keys`, of the domain `domain`.
+fn outer_row_keys(keys: &Tile, domain: &Extent) -> Predicate {
     match keys {
         Tile::Scalar(ColumnValue::Ints(_) | ColumnValue::UInts(_)) => {
-            Predicate::from_column_value(keys)
+            Predicate::from_column_value_in(keys, domain)
         }
         _ => Predicate::union_all(
             (0..keys.len())
-                .map(|i| Predicate::point(keys.index_at(i)))
+                .map(|i| Predicate::point_in(keys.index_at(i), domain))
                 .collect(),
         ),
     }
 }
 
-fn selected_outer_keys(keys: &Tile, indices: &[usize]) -> Predicate {
+fn selected_outer_keys(keys: &Tile, indices: &[usize], domain: &Extent) -> Predicate {
     // All callers select each input row at most once.
     if indices.len() == keys.len() {
-        outer_row_keys(keys)
+        outer_row_keys(keys, domain)
     } else {
-        outer_row_keys(&keys.select_indices(indices.iter().copied(), indices.len()))
+        outer_row_keys(
+            &keys.select_indices(indices.iter().copied(), indices.len()),
+            domain,
+        )
     }
 }
 
-fn closed_outer_keys(keys: &Tile, closes: impl Fn(&[Value]) -> bool) -> Predicate {
+fn closed_outer_keys(keys: &Tile, closes: impl Fn(&[Value]) -> bool, domain: &Extent) -> Predicate {
     let rows: Vec<_> = (0..keys.len())
         .filter(|&i| closes(&[keys.index_at(i)]))
         .collect();
-    selected_outer_keys(keys, &rows)
+    selected_outer_keys(keys, &rows, domain)
 }
 
 /// Rows whose children now cover their extent. Usually the input identifies all
 /// candidates. A statement of absence may carry no physical rows: look those up
-/// in the cache, following only branches reached by the statement.
+/// in the cache, following only branches reached by the statement. `levels` holds the domains of
+/// the rows' paths, outermost first: the parents' domain where there are parents, then the
+/// chain's levels.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the chain, its rows and their domains are one walk's inputs"
+)]
 fn closed_memo_rows(
     chain: &Tile,
     parents: Option<&Tile>,
@@ -1385,13 +1453,14 @@ fn closed_memo_rows(
     stated: &Predicate,
     extent: Option<&Extent>,
     supplied: MemoRows,
+    levels: &[&Extent],
 ) -> Predicate {
     if changed.is_false() {
         return Predicate::False;
     }
     let level = CurryLevel::new(depth + usize::from(parents.is_some()));
     let affected = Projection::keys_at(level, changed.clone()).above(level);
-    let present = supplied.keys();
+    let present = supplied.keys(levels);
     let closes = |path: &[Value]| {
         !changed.within(path, 0).is_false() && stated.within(path, 0).covers_extent(extent)
     };
@@ -1399,14 +1468,14 @@ fn closed_memo_rows(
         == Projection::Nothing
     {
         match supplied {
-            MemoRows::Outer(keys) => return closed_outer_keys(&keys, closes),
+            MemoRows::Outer(keys) => return closed_outer_keys(&keys, closes, levels[0]),
             MemoRows::Paths(paths) => paths,
         }
     } else if level == CurryLevel::new(1) {
         let Tile::DataFunction { domain, .. } = chain else {
             unreachable!()
         };
-        return closed_outer_keys(parents.unwrap_or(domain), closes);
+        return closed_outer_keys(parents.unwrap_or(domain), closes, levels[0]);
     } else {
         let mut selected: Vec<_> = match parents {
             Some(keys) => (0..keys.len())
@@ -1438,7 +1507,7 @@ fn closed_memo_rows(
         selected.into_iter().map(|(_, path)| path).collect()
     };
     rows.retain(|path| closes(path));
-    MemoRows::Paths(rows).keys()
+    MemoRows::Paths(rows).keys(levels)
 }
 
 /// The keys a nested answer settled and the parent paths it physically carries.
@@ -1516,6 +1585,7 @@ impl NestedAnswer {
                 &stated,
                 extent.as_ref(),
                 std::mem::replace(&mut rows, MemoRows::Paths(Vec::new())),
+                &tiling.level_domains(),
             )
             .minus(&already_closed);
             if arrived.is_false() {
@@ -1559,8 +1629,9 @@ fn position_closure(tile: &Tile, tiling: &Tiling) -> Option<Predicate> {
         _ => Vec::new(),
     };
     let whole_rows = (!whole_held.is_empty()).then(|| {
-        domain_predicate.union(&Predicate::from_column_value(
+        domain_predicate.union(&Predicate::from_column_value_in(
             &domain.select_indices(whole_held.iter().copied(), whole_held.len()),
+            tiling.level().0,
         ))
     });
     if whole_rows
@@ -1604,7 +1675,10 @@ mod tests {
     #[should_panic(expected = "release requires every complete collection-valued path")]
     fn stated_release_rejects_an_unstated_complete_row() {
         let mut tile = super::super::tests::part_of_row_zero(0, Predicate::True, true);
-        tile.remove_guarded_stated(TileGuard::Function(FunctionGuard::Domain(Predicate::True)));
+        tile.remove_guarded_stated(
+            TileGuard::Function(FunctionGuard::Domain(Predicate::True)),
+            &Tiling::held_by(&tile),
+        );
     }
 
     #[test]
@@ -1615,8 +1689,15 @@ mod tests {
 
         let first = Predicate::point(Value::UInt(0));
         let mut delivery = part_of_row_zero(0, first.clone(), true);
-        delivery.merge(part_of_row_zero(1, Predicate::True.minus(&first), false));
-        assert!(delivery.complete_keys().contains(&Value::UInt(0)));
+        delivery.merge(
+            part_of_row_zero(1, Predicate::True.minus(&first), false),
+            &Tiling::held_by(&delivery),
+        );
+        assert!(
+            delivery
+                .complete_keys(&Tiling::held_by(&delivery))
+                .contains(&Value::UInt(0))
+        );
         assert!(!delivery.level_statement().contains(&Value::UInt(0)));
 
         let int = Tiling::cells(Extent::Base(BaseType::Int));
@@ -1628,7 +1709,7 @@ mod tests {
         let mut cache = ty.empty_tile();
         cache.append(delivery, &Projection::Everything, &ty, &ty.empty_guard());
         assert!(
-            cache.is_terminal(),
+            cache.is_terminal(&ty),
             "key 0 covers the entire domain: {cache:?}"
         );
     }
@@ -1745,9 +1826,9 @@ mod tests {
         parts.append_unreleased(late, &items_from_four, &ty);
         let mut whole = ty.empty_tile();
         whole.append_unreleased(row(&[0, 1, 2, 3, 4], Predicate::True, key), &whole_row, &ty);
-        assert_eq!(parts.complete_keys(), whole.complete_keys());
+        assert_eq!(parts.complete_keys(&ty), whole.complete_keys(&ty));
         assert_eq!(parts.level_statement(), whole.level_statement());
-        assert_eq!(parts.is_terminal(), finite);
+        assert_eq!(parts.is_terminal(&ty), finite);
         let release = TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
             [
                 ("k".into(), TileGuard::Scalar(Predicate::True)),
@@ -1758,15 +1839,18 @@ mod tests {
             ]
             .into(),
         ))));
-        parts.remove_guarded(release.clone());
-        whole.remove_guarded(release);
+        parts.remove_guarded(release.clone(), &Tiling::held_by(&parts));
+        whole.remove_guarded(release, &ty);
         for tile in [&mut parts, &mut whole] {
             tile.compact();
             assert_eq!(tile.paths_at(CurryLevel::OUTERMOST), [vec![Value::UInt(0)]]);
         }
         assert!(parts.level_statement().contains(&Value::UInt(0)));
         assert_eq!(parts.level_statement(), whole.level_statement());
-        let (parts_guard, whole_guard) = (parts.to_guard(), whole.to_guard());
+        let (parts_guard, whole_guard) = (
+            parts.to_guard(&Tiling::held_by(&parts)),
+            whole.to_guard(&ty),
+        );
         assert!(
             parts_guard.subsumes(&whole_guard) && whole_guard.subsumes(&parts_guard),
             "the parts release what the whole row does: {parts_guard:?} and {whole_guard:?}"
@@ -1787,13 +1871,13 @@ mod tests {
                 keys,
                 BitSet::new(),
             );
-            assert!(actual.can_concatenate_finished_rows(&row, &projection));
+            assert!(actual.can_concatenate_finished_rows(&row, &projection, &ty));
             let delta = actual.append_unreleased(row.clone(), &projection, &ty);
             // Everything takes the ordinary key-matching merge for the same delivery.
             let expected = reference.append_unreleased(row.clone(), &Projection::Everything, &ty);
             assert_eq!(delta, expected);
             assert_eq!(actual, reference);
-            assert!(!actual.can_concatenate_finished_rows(&row, &projection));
+            assert!(!actual.can_concatenate_finished_rows(&row, &projection, &ty));
         }
     }
 
@@ -1823,6 +1907,9 @@ mod tests {
         ] {
             let expected =
                 Predicate::union_all(paths.iter().map(|p| Predicate::exactly(p)).collect());
+            let levels = paths
+                .first()
+                .map_or_else(Vec::new, |path| crate::interpreter::held_levels(path));
             let rows = match paths.first().map(Vec::as_slice) {
                 Some([Value::UInt(_)]) => MemoRows::Outer(Box::new(Tile::from_uints(
                     paths.iter().map(|p| p[0].as_uint()).collect(),
@@ -1834,7 +1921,7 @@ mod tests {
                 }
                 _ => MemoRows::Paths(paths),
             };
-            assert_eq!(rows.keys(), expected);
+            assert_eq!(rows.keys(&levels.iter().collect::<Vec<_>>()), expected);
         }
     }
 
@@ -1871,7 +1958,7 @@ mod tests {
         let batch = rows(incoming, keys.clone());
         let projection = Projection::keys_at(CurryLevel::OUTERMOST, keys);
         assert_eq!(
-            cache.can_concatenate_finished_rows(&batch, &projection),
+            cache.can_concatenate_finished_rows(&batch, &projection, &Tiling::held_by(&cache)),
             disjoint
         );
     }
@@ -2007,9 +2094,9 @@ mod tests {
         let cache = ints(&[0], &[1]);
         let input = cache.clone();
         let _check = CacheSnapshotCheck::enter(&cache);
-        cache.to_guard();
-        input.to_guard();
-        cache.to_guard();
+        cache.to_guard(&Tiling::held_by(&cache));
+        input.to_guard(&Tiling::held_by(&input));
+        cache.to_guard(&Tiling::held_by(&cache));
     }
 
     #[test]
@@ -2047,7 +2134,7 @@ mod tests {
         let tiling = keyed(integer());
         let mut cache = tiling.empty_tile();
         let key = ints(&[3], &[]);
-        let held = key.to_guard();
+        let held = key.to_guard(&Tiling::held_by(&key));
         assert_eq!(
             cache.append_unreleased(key, &Projection::Everything, &tiling),
             held
@@ -2060,7 +2147,7 @@ mod tests {
             unreachable!()
         };
         *domain_predicate = Predicate::point(Value::UInt(9));
-        let expected = absent.to_guard();
+        let expected = absent.to_guard(&Tiling::held_by(&absent));
         let next = cache.append_unreleased(absent, &Projection::Everything, &tiling);
         assert_eq!(next, expected);
         assert!(next.intersect(&held).is_empty());
@@ -2156,7 +2243,7 @@ mod tests {
         assert!(!cache.level_statement().contains(&Value::UInt(4)));
         let expected = Projection::of(&day)
             .unwrap()
-            .minus(&Projection::of_path(&[Value::UInt(3), Value::UInt(0)]));
+            .minus(&Projection::of_path_held(&[Value::UInt(3), Value::UInt(0)]));
         let actual = Projection::of(&end).unwrap();
         assert_eq!(
             expected.minus(&actual),
@@ -2484,7 +2571,7 @@ mod tests {
         };
         *domain_predicate = Predicate::qualified(Predicate::point(Value::UInt(9)), Predicate::True);
         reference.merge_stated_part(close.clone());
-        reference.state_held_complete();
+        reference.state_held_complete(&Tiling::held_by(&reference));
         assert!(
             cache
                 .insert_memo_items(&mut close, &histories(), &customers_tiling(integer()))
@@ -2812,7 +2899,7 @@ mod tests {
         let tiling = customers_tiling(integer());
         let mut cache = customers(&[7, 9], &[0, 0], &[], &[]);
         let items = customers(&[9, 7], &[0, 1], &[4, 2], &[94, 72]);
-        let payload = items.to_guard();
+        let payload = items.to_guard(&Tiling::held_by(&items));
         let first = cache.append_unreleased(items, &histories(), &tiling);
         assert_eq!(Projection::of(&first), Projection::of(&payload));
 
@@ -2831,7 +2918,7 @@ mod tests {
             unreachable!()
         };
         *domain_predicate = Predicate::qualified(Predicate::point(Value::UInt(9)), Predicate::True);
-        let whole_history = close.to_guard();
+        let whole_history = close.to_guard(&Tiling::held_by(&close));
         let end = cache.append_unreleased(close.clone(), &histories(), &tiling);
         assert_eq!(cache.level_statement(), Predicate::point(Value::UInt(9)));
         let expected = guard_minus(&whole_history, &first);
@@ -2857,7 +2944,7 @@ mod tests {
         );
         assert_eq!(cache, before);
         let mut reference = before;
-        reference.merge(batch.clone());
+        reference.merge(batch.clone(), &Tiling::held_by(&reference));
         cache.append_unreleased(batch, &histories(), &customers_tiling(integer()));
         assert_eq!(cache, reference);
     }

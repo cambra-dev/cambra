@@ -1,6 +1,7 @@
 //! Position cuts for range sources and fan-out publications.
 use super::{Extent, FunctionGuard, Predicate, Source, TileGuard, Tiling, Value, cut_runs};
 use crate::interpreter::Projection;
+use crate::interpreter::tiling::KeyRange;
 use intervalsets::Bounding;
 
 /// The single-threaded driver has a tiling in place of a leaf subscription. Ask a
@@ -29,7 +30,7 @@ pub(super) fn cut_extent(domain: &Extent, keys: &Predicate, rows: usize) -> Vec<
     };
     let runs = match keys {
         Predicate::True => range,
-        Predicate::Intervals(held) => {
+        Predicate::Intervals { set: held, .. } => {
             // An unbounded end of a run of keys is the first or last `u64`.
             let Some(held) = closed_runs(held, uint_position, Some((0, u128::from(u64::MAX))))
             else {
@@ -62,7 +63,12 @@ fn intersect_runs(a: &[(u128, u128)], b: &[(u128, u128)]) -> Vec<(u128, u128)> {
 /// Split finite outer UInt intervals by position. A publisher that cannot estimate how many
 /// positions hold data can bound the number of morsels created for a sparse region.
 pub(super) fn cut_positions(guard: &TileGuard, rows: usize, max_pieces: usize) -> Vec<TileGuard> {
-    let TileGuard::Function(FunctionGuard::Domain(region @ Predicate::Intervals(held))) = guard
+    let TileGuard::Function(FunctionGuard::Domain(
+        region @ Predicate::Intervals {
+            range: KeyRange::UInt,
+            set: held,
+        },
+    )) = guard
     else {
         return vec![guard.clone()];
     };
@@ -200,12 +206,13 @@ mod tests {
             Extent::UIntRange(IntervalSet::from(Interval::closed(0, 9))),
             Tiling::cells(Extent::Base(BaseType::Int)),
         );
-        let region = TileGuard::Function(FunctionGuard::Domain(Predicate::Intervals(
-            IntervalSet::new(vec![
+        let region = TileGuard::Function(FunctionGuard::Domain(Predicate::Intervals {
+            range: KeyRange::UInt,
+            set: IntervalSet::new(vec![
                 Interval::closed(Value::UInt(2), Value::UInt(4)),
                 Interval::closed(Value::UInt(8), Value::UInt(20)),
             ]),
-        )));
+        }));
         let morsels = range_morsels(&input, &region, 2);
         assert_eq!(partition_gap(&region, &morsels), None);
         let held: Vec<Vec<u64>> = morsels

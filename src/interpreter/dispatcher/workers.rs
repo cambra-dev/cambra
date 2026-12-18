@@ -466,7 +466,7 @@ mod tests {
         };
         struct Sink(mpsc::Sender<Tile>);
         impl DataSink for Sink {
-            fn process(&self, tile: &Tile) {
+            fn process(&self, tile: &Tile, _tiling: &Tiling) {
                 self.0.send(tile.clone()).unwrap();
             }
         }
@@ -554,7 +554,7 @@ mod tests {
                             ty.values_at(crate::interpreter::CurryLevel::new(1)).clone(),
                         ),
                     );
-                    tile.remove_guarded(claim(1));
+                    tile.remove_guarded(claim(1), &Tiling::held_by(&tile));
                     tile.compact();
                     Box::new(ProjectionSpy::new(tile, ty).0)
                 }
@@ -566,7 +566,7 @@ mod tests {
                 | TestBreaker::NestedMemoClosingEmpty => {
                     let (mut tile, tiling) = two_levels_of_ints();
                     if empty_close {
-                        tile.remove_guarded(claim(1));
+                        tile.remove_guarded(claim(1), &Tiling::held_by(&tile));
                         tile.compact();
                     }
                     Box::new(ProjectionSpy::new(tile, tiling).0)
@@ -944,7 +944,7 @@ mod tests {
         };
         let (mut first, second, remaining) =
             deliver_sibling_morsels(&row, &tiling, [field("a"), field("b")], on_release);
-        first.merge(second);
+        first.merge(second, &Tiling::held_by(&first));
         assert_eq!(first, row);
         assert!(
             remaining.is_empty(),
@@ -1042,7 +1042,7 @@ mod tests {
             [customer_history_item(&tiling, 2), mixed.clone()],
             false,
         );
-        assert_eq!(first.to_guard(), mixed);
+        assert_eq!(first.to_guard(&Tiling::held_by(&first)), mixed);
         assert_eq!(
             first.cell_count(),
             6,
@@ -1185,7 +1185,7 @@ mod tests {
         assert!(first.subsumes(&state_field(&ty, 7, "account")));
         assert!(first.intersect(&sum.union(&account)).is_empty());
         let absent = in_a_run(|| memo.get(sum.clone()));
-        assert!(absent.to_guard().is_empty());
+        assert!(absent.to_guard(memo.tiling()).is_empty());
         *script.write().unwrap() = customers_with_state([true, true], [3, 11]).1;
         memo.consume_in_pipeline(InputId::ONLY, ty.universal_guard());
         let last = releases.read().unwrap().last().unwrap().clone();
@@ -1303,7 +1303,7 @@ mod tests {
             Predicate::point(Value::UInt(7)),
             Projection::of_field(
                 "history",
-                Projection::of_path(&[Value::UInt(3), Value::UInt(item)]),
+                Projection::of_path_held(&[Value::UInt(3), Value::UInt(item)]),
             ),
         )
         .guard(tiling)
@@ -1404,7 +1404,7 @@ mod tests {
         }
         struct Output(mpsc::Sender<Tile>);
         impl DataSink for Output {
-            fn process(&self, tile: &Tile) {
+            fn process(&self, tile: &Tile, _tiling: &Tiling) {
                 self.0.send(tile.clone()).unwrap();
             }
         }
@@ -1468,10 +1468,10 @@ mod tests {
             let first =
                 first.expect("the ready morsel reached the sink while its sibling was paused");
             assert_eq!(released, ready_field);
-            assert_eq!(first.to_guard(), ready_field);
+            assert_eq!(first.to_guard(&Tiling::held_by(&first)), ready_field);
             consume(sink, paused_field.clone());
             let second = tiles.recv_timeout(timeout).unwrap();
-            assert_eq!(second.to_guard(), paused_field);
+            assert_eq!(second.to_guard(&Tiling::held_by(&second)), paused_field);
             (first, second)
         });
         assert_eq!(dispatcher.outstanding(sink), 0);
@@ -1480,7 +1480,10 @@ mod tests {
         // Check physical reclamation in the original memo too. The other day and
         // customer have the same item key and must retain their cells.
         let mut expected = row.clone();
-        expected.remove_guarded(paused_field.union(&ready_field));
+        expected.remove_guarded(
+            paused_field.union(&ready_field),
+            &Tiling::held_by(&expected),
+        );
         expected.compact();
         let cached = in_a_run(|| original.get(tiling.universal_guard()));
         assert_eq!(cached, expected);

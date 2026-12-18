@@ -252,7 +252,7 @@ impl ExtractFinalProducer {
         // is the tile it is rather than a value to rebuild a column from. It has converged
         // once it is terminal, which is what `as_single` says for the scalar case.
         if yields_a_level {
-            if !default_tile.is_terminal() {
+            if !default_tile.is_terminal(&default_tiling) {
                 return None;
             }
             default.release(default_tiling.universal_guard());
@@ -408,7 +408,7 @@ impl ExtractFinalProducer {
             return false;
         }
         let mut answered = self.source.get(guard);
-        let upstream_guard = answered.to_guard();
+        let upstream_guard = answered.to_guard(self.source.tiling());
         answered.compact();
         let mut state_guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = &mut *state_guard;
@@ -418,7 +418,7 @@ impl ExtractFinalProducer {
             self.source.release(upstream_guard);
             return false;
         }
-        state.merged.merge(answered);
+        state.merged.merge(answered, self.source.tiling());
         self.keep_greatest_key(state);
         self.source.release(upstream_guard);
         self.extract_once_released(state);
@@ -450,7 +450,10 @@ impl ExtractFinalProducer {
             if let Some(greatest) = greatest.filter(|position| *position > 0) {
                 self.source
                     .release(TileGuard::Function(FunctionGuard::Domain(
-                        Predicate::at_or_below(Value::UInt(greatest - 1)),
+                        Predicate::at_or_below_in(
+                            Value::UInt(greatest - 1),
+                            self.source.tiling().level().0,
+                        ),
                     )));
             }
             return;
@@ -723,7 +726,11 @@ mod tests {
             Box::new(move || observed.set(observed.get() + 1)),
             &mut SubscribeContext::new(),
         );
-        assert!(!producer.read_in_pipeline(guard.clone()).is_terminal());
+        assert!(
+            !producer
+                .read_in_pipeline(guard.clone())
+                .is_terminal(op.tiling())
+        );
 
         ready.set(true);
         test_helpers::subscribed(&consumer).announce(&Projection::Everything);
@@ -839,7 +846,11 @@ mod tests {
             ));
             let guard = op.tiling().universal_guard();
             let mut producer = op.consumed_whole();
-            assert!(producer.read_in_pipeline(guard.clone()).is_terminal());
+            assert!(
+                producer
+                    .read_in_pipeline(guard.clone())
+                    .is_terminal(op.tiling())
+            );
             assert!(retained(&producer) > 0);
             producer.release(guard.clone());
             assert_eq!(retained(&producer), 0, "a released cache holds nothing");
@@ -863,7 +874,7 @@ mod tests {
 
             fn get_impl(&self, guard: TileGuard) -> Tile {
                 let mut tile = int_column(vec![0], Predicate::True);
-                tile.remove_guarded(self.obsolete_guard());
+                tile.remove_guarded(self.obsolete_guard(), self.tiling());
                 tile.compact();
                 tile.restrict_to(&guard.projection_for(self), self.tiling());
                 if guard == keys_between(1, 1) {
@@ -1048,7 +1059,7 @@ mod tests {
         let mut producer = op.consumed_whole();
         let tile = producer.read_in_pipeline(producer.tiling().universal_guard());
         assert!(
-            !tile.is_terminal(),
+            !tile.is_terminal(producer.tiling()),
             "a non-terminal source stays non-terminal"
         );
         assert_eq!(

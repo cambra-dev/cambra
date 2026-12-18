@@ -5,7 +5,7 @@
 use smol_str::SmolStr;
 use std::sync::Mutex;
 
-use crate::interpreter::{DataSink, FuncBinding, Tile, Value, validate_tile};
+use crate::interpreter::{DataSink, FuncBinding, Tile, Tiling, Value, validate_tile};
 
 /// Why a sink could not state what the program wrote.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,7 +53,8 @@ pub struct TestSink {
     // terminal consumer — nothing reads this back into the graph, so no value crosses it
     // between operators — and `DataSink::process` takes `&self`, so a cell is what lets a
     // sink hold what it was handed. Same category as the HTTP sink's pending map.
-    accumulated: Mutex<Option<Tile>>,
+    /// The accumulated tile, with the tiling of the last tile merged into it.
+    accumulated: Mutex<Option<(Tile, Tiling)>>,
 }
 
 impl TestSink {
@@ -61,7 +62,7 @@ impl TestSink {
     #[cfg(test)]
     pub(crate) fn written_so_far(&self) -> Result<Value, SinkReadError> {
         let guard = self.accumulated.lock().unwrap();
-        let tile = guard.as_ref().ok_or(SinkReadError::NothingWritten)?;
+        let (tile, _) = guard.as_ref().ok_or(SinkReadError::NothingWritten)?;
         if !validate_tile(tile) {
             return Err(SinkReadError::Malformed(format!("{tile:?}")));
         }
@@ -71,8 +72,8 @@ impl TestSink {
     /// What the program wrote, once it is complete.
     pub fn value(&self) -> Result<Value, SinkReadError> {
         let guard = self.accumulated.lock().unwrap();
-        let tile = guard.as_ref().ok_or(SinkReadError::NothingWritten)?;
-        if !tile.is_terminal() {
+        let (tile, tiling) = guard.as_ref().ok_or(SinkReadError::NothingWritten)?;
+        if !tile.is_terminal(tiling) {
             return Err(SinkReadError::Incomplete);
         }
         if !validate_tile(tile) {
@@ -83,7 +84,7 @@ impl TestSink {
 }
 
 impl DataSink for TestSink {
-    fn process(&self, tile: &Tile) {
+    fn process(&self, tile: &Tile, tiling: &Tiling) {
         debug_assert!(
             !tile.holds_deleted_rows(),
             "a sink is handed only live rows (`sinks::live_rows`), so no level of a tile it is \
@@ -91,8 +92,11 @@ impl DataSink for TestSink {
         );
         let mut slot = self.accumulated.lock().unwrap();
         match slot.as_mut() {
-            None => *slot = Some(tile.clone()),
-            Some(acc) => acc.merge(tile.clone()),
+            None => *slot = Some((tile.clone(), tiling.clone())),
+            Some((acc, held)) => {
+                acc.merge(tile.clone(), tiling);
+                *held = tiling.clone();
+            }
         }
     }
 }
@@ -212,7 +216,7 @@ mod tests {
 
     fn read(tile: Tile) -> Result<Value, SinkReadError> {
         let sink = TestSink::default();
-        sink.process(&tile);
+        sink.process(&tile, &Tiling::held_by(&tile));
         sink.value()
     }
 
@@ -257,7 +261,7 @@ mod tests {
             Predicate::True,
             deleted,
         );
-        TestSink::default().process(&tile);
+        TestSink::default().process(&tile, &Tiling::held_by(&tile));
     }
 
     /// A column that has not arrived is incomplete, at the top level and beneath keys that

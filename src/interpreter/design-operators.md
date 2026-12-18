@@ -105,9 +105,9 @@ the run. Equal adjacent offsets represent an empty group. The codomain has one r
 and a nested collection introduces another set of grouped runs. Records may occur between levels.
 
 `domain_predicate` states which key paths are complete, including all values below them.
-For a collection, `is_terminal()` uses the same coverage rule as `rows_complete`. A statement
+For a collection, `is_terminal` uses the same coverage rule as `rows_complete`. A statement
 can cover some keys while held complete values cover the rest. On a Boolean domain, holding
-complete values at both keys suffices. For a store, `is_terminal()` reads the completion flag,
+complete values at both keys suffices. For a store, `is_terminal` reads the completion flag,
 and for an aggregate it reads the single-row completion flag. A scalar is terminal when its column is
 nonempty; a record requires every field to be terminal. Terminality does not prevent release
 of data already consumed.
@@ -118,6 +118,11 @@ when its values can grow. Under scalar values a repeated key stays as two entrie
 [The release contract](#the-release-contract) keeps a delivery from repeating.
 `remove_guarded` releases the region named by a guard.
 `to_guard` identifies releasable data; see [The release contract](#the-release-contract).
+
+`is_terminal`, `merge`, `remove_guarded`, `to_guard` and the other operations that compare or build
+a region of a level take the tile's own tiling. The tiling holds each level's domain, which
+supplies the range of the level's regions ([Predicate](#predicate)). A tile alone does not say
+whether a statement such as `≤ 7` covers its level.
 
 `append_level` replaces the innermost collection's values with a newly constructed collection
 level. Each appended group must be whole, so its parent key becomes complete. Completion at
@@ -271,11 +276,10 @@ guards on their enclosing shared keys, so whole values pass through as key relea
 receives only partial value regions and releases no input values for them. This translation is an
 operator retention rule, not an approximation to the output region.
 
-`domain_prefix_over` constructs an inclusive nested-key prefix from one arm per path component.
-Nonfinal components select keys strictly before their bound; the final component includes its
-bound. Inner arms are qualified by the preceding path. The path must be nonempty. Domain
-extents are required for union-key bounds; `domain_prefix` supplies none and therefore cannot
-construct those prefixes.
+`domain_prefix` constructs an inclusive nested-key prefix from one arm per path component, over the
+domains of the levels the path runs through. Nonfinal components select keys strictly before their
+bound; the final component includes its bound. Inner arms are qualified by the preceding path. The
+path must be nonempty.
 
 ### Predicate
 
@@ -286,7 +290,7 @@ Tiles use predicates to state domain completeness; guards use them to select reg
 |---------|---------|
 | `True` | All values. Universal predicate; identity under `intersect`. |
 | `False` | No values. Empty predicate; annihilator under `intersect`. |
-| `Intervals(IntervalSet<Value>)` | A scalar key's admitted values, clamped to the type's range. `Predicate::at_or_below(v)` builds the prefix `≤ v`, the upper-bound streaming signal, and `Predicate::below(v)` the strict one. Never built over records. |
+| `Intervals { range, set }` | A scalar key's admitted values, clamped to `range`, the key range of the level's domain. `Predicate::at_or_below_in(v, domain)` builds the prefix `≤ v`, the upper-bound streaming signal, and `Predicate::below_in(v, domain)` the strict one. Never built over records. |
 | `Record` | Explicit field constraints form a factorized record. Materialized record keys use an interval index. |
 | `Or(arms)` | Union of the arms' regions. `flatten_or` removes nested `Or` nodes, joins two `Intervals` arms into one, joins compatible componentwise arms, and removes contained arms. When an operation keeps normalized arms, only new, clipped, or merged arms need checking. |
 | `Qualified { enclosing, here }` | Keys admitted by `here` under paths admitted by `enclosing`. See [Qualified predicates](#qualified-predicates). |
@@ -295,6 +299,20 @@ Tiles use predicates to state domain completeness; guards use them to select reg
 `intersect`, `union`, `minus`, and `subsumes` operate on predicates over the same domain.
 Incompatible predicate shapes are rejected, not converted to an approximate region.
 `subsumes(other)` means that every value admitted by `other` is admitted by the receiver.
+
+A region is canonical against its domain's **key range** (`KeyRange`, in
+`tiling/predicate/key_range.rs`): the values a scalar key of the domain takes. A region holding
+every one of them is `True`, and a complement is taken within them. `KeyRange::of` reads the range
+off the domain's extent: `UInt` for `UInt` and a `UIntRange`, `Int`, `Bool`, `Text`, and
+`Collection` for a function extent. A source's domain ranges as its keys' extent does, and a
+restricted domain as its base does. A key's value does not supply the range: the value's variant
+says how the key is held, not which values the domain takes.
+
+Every constructor of a region therefore takes the domain it is a region of: `point_in`,
+`exactly_in`, `at_or_below_in`, `below_in`, `from_column_value_in`, `domain_prefix` and
+`Projection::of_path`. A path's constructors take the domain of each level the path runs through,
+outermost first (`Tiling::level_domains`). An operation on two interval sets asserts that both carry
+one range.
 
 A `UInt` key lies between 0 and 2⁶⁴ − 1. A guard with no upper bound admits keys through
 that maximum. A finite run retains its explicit endpoint so the dispatcher can cut it into
@@ -385,8 +403,8 @@ pair, whose values are a record of the arms'.
 ### Qualified predicates
 
 `Qualified { enclosing, here }` admits a path when `enclosing` admits its prefix and `here`
-admits its last key. `enclosing` can itself be qualified. `Predicate::exactly(path)` constructs
-a singleton path with one component per level.
+admits its last key. `enclosing` can itself be qualified. `Predicate::exactly_in(path, levels)`
+constructs a singleton path with one component per level, each a point of that level's domain.
 
 An unqualified predicate admits the same key under every enclosing path. That is insufficient
 for completeness local to one parent: completing an inner key in one row must not complete
@@ -460,23 +478,23 @@ the index into disjoint products. Collection and function values have no ordered
 
 A **prefix** of a lexicographic order is a staircase of componentwise predicates: `≤ (𝑎, 𝑏)` is
 `{_0 < 𝑎} ∪ {_0 = 𝑎, _1 ≤ 𝑏}`. `domain_prefix` builds one across levels, one qualified arm per
-level, and `Predicate::at_or_below` builds one across a record key's fields. An interval is
+level, and `Predicate::at_or_below_in` builds one across a record key's fields. An interval is
 never built over record values, so a record prefix uses the field order. A level keyed
 by a nested loop's `(outer, inner)` pairs is released as a prefix, and a cartesian product's keys
 are stated per field, because its factors grow independently; the two meet under the same rules
 as any two componentwise predicates.
 
 A union key is ordered by tag, then payload. Its prefix includes every earlier tag, the
-payload prefix at the bound's tag, and no later tag. `at_or_below_in` and `below_in` require
-the domain extent to enumerate those earlier tags; `at_or_below` and `below` panic on a union
-value. Record fields recurse with their own extents. `domain_prefix_over` supplies each level's
-extent, allowing a loop over concatenated collections to release its consumed prefix.
+payload prefix at the bound's tag, and no later tag. The domain extent that `at_or_below_in` and
+`below_in` take enumerates those earlier tags. Record fields recurse with their own extents.
+`domain_prefix` takes each level's extent, so a loop over concatenated collections releases its
+consumed prefix.
 
 `subsumes` handles collective coverage by testing whether `other ∖ self` is empty when no
-individual `Or` arm suffices. `Predicate::intervals` clamps scalar intervals to the value
-type's range and normalizes their bounds, returning `False` for the empty set and `True` for
-the whole type. For example, a `UInt` interval has lower bound zero; treating `(-∞, 3]` and
-`[0, 3]` as distinct regions would give incorrect containment answers.
+individual `Or` arm suffices. `Predicate::intervals` clamps scalar intervals to the key range it
+is given and normalizes their bounds, returning `False` for the empty set and `True` for the whole
+range. For example, a `UInt` interval has lower bound zero; treating `(-∞, 3]` and `[0, 3]` as
+distinct regions would give incorrect containment answers.
 
 ### Curry levels
 
@@ -2791,7 +2809,7 @@ delivered position has been emitted, which ends the driver.
 (`pairs`) is keyed by the body's `(enclosing, position)` pairs, and the driver reads it only at
 positions past its cursor, so it releases it through `emitted_through`. The region is
 `domain_prefix` over the path with its last two components composed back into the pair, which
-`Predicate::at_or_below` spells as a staircase over the pair's fields. Each accumulator's seed is
+`Predicate::at_or_below_in` spells as a staircase over the pair's fields. Each accumulator's seed is
 keyed by the enclosing positions and read once per row: the driver reads it as the reseed at a
 row's first position, and the store reads it to open the row. The driver therefore releases the
 rows through its cursor's, and the store the rows through the path it has decided

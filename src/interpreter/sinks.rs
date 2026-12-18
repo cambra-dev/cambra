@@ -159,23 +159,24 @@ impl SinkConsumer {
             }
         }
         let _claim = Completing(&self.completed);
-        let (id, tile) = {
+        let (id, tiling, tile) = {
             let slot = self.producer.read().unwrap_or_else(PoisonError::into_inner);
             let producer = slot.as_ref().expect("a compiled sink holds its producer");
             (
                 producer.producer_id(),
+                producer.tiling().clone(),
                 terminal_at_finish(&**producer, &self.sink),
             )
         };
-        let release = sink_release(self.sink.target.as_ref(), &tile);
-        let tile = live_rows(tile);
+        let release = sink_release(self.sink.target.as_ref(), &tile, &tiling);
+        let tile = live_rows(tile, &tiling);
         if let Completion::Notify(_) = self.completion {
             assert!(
-                tile.is_terminal(),
+                tile.is_terminal(&tiling),
                 "a named sink reconciles a terminal tile"
             );
         }
-        self.sink.target.finish(Some(&tile));
+        self.sink.target.finish(Some(&tile), &tiling);
         self.release_delivery(id, release);
         if let Completion::Notify(done) = &self.completion {
             done.signal();
@@ -213,11 +214,12 @@ impl SinkConsumer {
     }
 }
 
-pub(super) fn sink_release(sink: &dyn DataSink, tile: &Tile) -> TileGuard {
+/// The release of `tile`, whose tiling is `tiling`, once `sink` has been handed it.
+pub(super) fn sink_release(sink: &dyn DataSink, tile: &Tile, tiling: &Tiling) -> TileGuard {
     if sink.consumes_whole_rows() {
-        TileGuard::Function(FunctionGuard::Domain(tile.complete_keys()))
+        TileGuard::Function(FunctionGuard::Domain(tile.complete_keys(tiling)))
     } else {
-        tile.to_guard()
+        tile.to_guard(tiling)
     }
 }
 
@@ -254,11 +256,13 @@ impl Consumer for SinkConsumer {
 /// sink reads each row it is handed. `Collected`, which `Run.main` reads in tests, would therefore
 /// collect a marked row. `TestSink` and the HTTP sink check that each tile marks no row in a debug
 /// build. The release guard is computed before compaction so it includes keys known absent.
-pub(crate) fn live_rows(mut tile: Tile) -> Tile {
-    let terminal = cfg!(debug_assertions).then(|| tile.is_terminal());
+///
+/// `tiling` is the tile's own.
+pub(crate) fn live_rows(mut tile: Tile, tiling: &Tiling) -> Tile {
+    let terminal = cfg!(debug_assertions).then(|| tile.is_terminal(tiling));
     tile.compact();
     debug_assert!(
-        terminal.is_none_or(|terminal| terminal == tile.is_terminal()),
+        terminal.is_none_or(|terminal| terminal == tile.is_terminal(tiling)),
         "removing the rows a tile marks deleted leaves whether it is terminal unchanged: \
          {tile:?}"
     );

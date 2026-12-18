@@ -56,7 +56,7 @@ impl RunObserver for Capped {
 struct IgnoreMain;
 
 impl DataSink for IgnoreMain {
-    fn process(&self, _: &Tile) {}
+    fn process(&self, _: &Tile, _tiling: &cambra::interpreter::Tiling) {}
 }
 
 fn assert_released(consumers: &[Weak<SinkConsumer>]) {

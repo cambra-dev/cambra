@@ -1021,7 +1021,7 @@ fn zip_names_the_row_of_an_inherited_arm_region() {
         row.clone(),
         Projection::of_field("x", Projection::Everything),
     );
-    let item = Projection::of_path(&[Value::UInt(7), Value::UInt(3)]);
+    let item = Projection::of_path_held(&[Value::UInt(7), Value::UInt(3)]);
     let dispatcher = Dispatcher::new(vec![vec![]], usize::MAX);
     Landing::inherited_arrivals(
         &dispatcher,
@@ -1073,7 +1073,7 @@ fn a_settled_input_waits_for_a_late_scalar_function(#[case] map: bool) {
     assert!(validate_tile(&early));
     assert!(early.is_empty());
     assert!(!early.level_statement().contains(&Value::Bool(false)));
-    reader.release(early.to_guard());
+    reader.release(early.to_guard(reader.tiling()));
     *value.write().unwrap() = Tile::single(Value::ComputableFunction(FunctionDef::UnaryOp(
         UnaryOpKind::Not,
     )));
@@ -1084,7 +1084,7 @@ fn a_settled_input_waits_for_a_late_scalar_function(#[case] map: bool) {
     );
     let final_tile = reader.read_in_pipeline(guard);
     assert!(validate_tile(&final_tile));
-    assert!(final_tile.is_terminal());
+    assert!(final_tile.is_terminal(reader.tiling()));
     assert_eq!(
         final_tile.deepest_values(),
         &Tile::Scalar(ColumnValue::Bools(vec![!map]))
@@ -1146,11 +1146,11 @@ fn a_late_mask_keeps_the_children_of_an_unanswered_row() {
     let early = reader.read_in_pipeline(guard.clone());
     assert!(
         !early
-            .to_guard()
+            .to_guard(&stream)
             .covers_path(&[Value::Bool(false), Value::UInt(3)]),
         "a pending mask keeps the row's children live"
     );
-    reader.release(early.to_guard());
+    reader.release(early.to_guard(reader.tiling()));
     *value.write().unwrap() = Tile::single(Value::ComputableFunction(FunctionDef::UnaryOp(
         UnaryOpKind::Not,
     )));
@@ -1190,7 +1190,7 @@ fn a_level_one_filter_preserves_children_until_the_mask_arrives() {
         Arc::new(op).subscribe(guard.clone(), Box::new(log), &mut SubscribeContext::new());
 
     notify_input(&input, &Projection::Everything);
-    let early = reader.read_in_pipeline(guard.clone()).to_guard();
+    let early = reader.read_in_pipeline(guard.clone()).to_guard(&stream);
     let path = |k| [Value::UInt(1), Value::UInt(k), Value::UInt(3)];
     assert!(
         !early.covers_path(&path(2)),

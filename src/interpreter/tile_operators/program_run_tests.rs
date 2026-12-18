@@ -1157,6 +1157,12 @@ fn a_store_per_row_of_a_comprehension(
     let mut program = compile_program(&mut ctx, &loaded)
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
+    let tiling = program
+        .main_mut()
+        .and_then(|output| output.producer.as_ref())
+        .expect("the program has a `main` output")
+        .tiling()
+        .clone();
     let run = run_program(&mut program, rows).unwrap_or_else(|refused| panic!("{refused}"));
     assert!(
         run.planned
@@ -1166,7 +1172,11 @@ fn a_store_per_row_of_a_comprehension(
         run.planned
     );
     let sink = crate::interpreter::TestSink::default();
-    crate::interpreter::DataSink::process(&sink, &run.main.expect("the run answers `main`"));
+    crate::interpreter::DataSink::process(
+        &sink,
+        &run.main.expect("the run answers `main`"),
+        &tiling,
+    );
     let value = sink
         .value()
         .unwrap_or_else(|error| panic!("{source}: {error:?}"));
@@ -3390,7 +3400,11 @@ fn a_cartesian_product_of_two_live_sources(
             && matches!(producer.tiling().domain_extent(), Some(Extent::Record(_)))
         {
             assert!(producer.as_breaking().is_none());
-            return Some(producer.get(producer.tiling().universal_guard()).to_guard());
+            return Some(
+                producer
+                    .get(producer.tiling().universal_guard())
+                    .to_guard(producer.tiling()),
+            );
         }
         let mut found = None;
         producer.visit_chain_inputs(&mut |_, input| {
@@ -3768,11 +3782,11 @@ struct MainAnswers {
 /// Whether the driver prints `tile`, as `pull_main` and the dispatched run's printer decide: it
 /// holds a key or a value, or it is terminal.
 fn is_printed(tile: &crate::interpreter::Tile) -> bool {
-    !tile.is_empty() || tile.is_terminal()
+    !tile.is_empty() || tile.is_terminal(&crate::interpreter::Tiling::held_by(tile))
 }
 
 impl crate::interpreter::DataSink for MainAnswers {
-    fn process(&self, tile: &crate::interpreter::Tile) {
+    fn process(&self, tile: &crate::interpreter::Tile, tiling: &crate::interpreter::Tiling) {
         if let crate::interpreter::Tile::DataFunction { domain, .. } = tile {
             self.keys
                 .fetch_add(domain.len(), std::sync::atomic::Ordering::SeqCst);
@@ -3783,7 +3797,7 @@ impl crate::interpreter::DataSink for MainAnswers {
                 .expect("no answer panics")
                 .push(tile.clone());
         }
-        self.kept.process(tile);
+        self.kept.process(tile, tiling);
     }
 }
 
@@ -4074,11 +4088,14 @@ fn the_main_output_delivers_its_complete_value(
         .printed
         .into_iter()
         .reduce(|mut held, tile| {
-            held.merge(tile);
+            held.merge(tile, &crate::interpreter::Tiling::held_by(&held));
             held
         })
         .expect("main emits");
-    assert!(merged.is_terminal(), "{source}: main completes");
+    assert!(
+        merged.is_terminal(&crate::interpreter::Tiling::held_by(&merged)),
+        "{source}: main completes"
+    );
     assert_eq!(
         rendered_in_key_order(&super::helpers::materialized_row(merged)),
         expected,

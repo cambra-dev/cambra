@@ -44,6 +44,8 @@ struct Reader {
     row: Option<Vec<Value>>,
     /// Its producer is gone, and it asks for nothing more.
     gone: bool,
+    /// The domains of the levels its rows' key paths run through, outermost first.
+    levels: Vec<Extent>,
 }
 
 impl Reader {
@@ -58,8 +60,9 @@ impl Reader {
         if released.is_universal() {
             return false;
         }
+        let levels: Vec<&Extent> = self.levels.iter().collect();
         match &self.row {
-            Some(row) => !Extensions::of(row, position).covered_by(released),
+            Some(row) => !Extensions::of(row, position, &levels).covered_by(released, &levels),
             None => true,
         }
     }
@@ -78,9 +81,13 @@ impl ReadingSource {
         self.kind
     }
 
-    /// A new reader, which has released nothing.
-    fn join(&mut self) -> usize {
-        self.readers.push(Reader::default());
+    /// A new reader, which has released nothing, whose rows' key paths run through levels whose
+    /// domains are `levels`.
+    fn join(&mut self, levels: Vec<Extent>) -> usize {
+        self.readers.push(Reader {
+            levels,
+            ..Reader::default()
+        });
         self.readers.len() - 1
     }
 
@@ -150,14 +157,20 @@ struct Extensions {
 
 impl Extensions {
     /// The keys of the rows that share `row`'s levels and begin with `position`'s components.
-    fn of(row: &[Value], position: &[Value]) -> Self {
+    /// `levels` holds the domains of `row`'s levels.
+    fn of(row: &[Value], position: &[Value], levels: &[&Extent]) -> Self {
+        assert!(
+            levels.len() >= row.len(),
+            "the row {row:?} runs through more levels than the {} whose domains are known",
+            levels.len()
+        );
         let mut rest = position;
         let mut whole = Vec::new();
-        for key in row {
+        for (key, domain) in row.iter().zip(levels) {
             if rest.is_empty() {
                 break;
             }
-            let (spelled, part) = Self::spell(key, &mut rest);
+            let (spelled, part) = Self::spell(key, &mut rest, domain);
             match part {
                 None => whole.push(spelled),
                 Some(part) => {
@@ -176,8 +189,9 @@ impl Extensions {
     }
 
     /// `key` with its leading components replaced by those `rest` holds, taking them from it,
-    /// and, where `rest` runs out inside it, the predicate of the keys sharing them.
-    fn spell(key: &Value, rest: &mut &[Value]) -> (Value, Option<Predicate>) {
+    /// and, where `rest` runs out inside it, the predicate of the keys sharing them. `domain` is
+    /// the domain of `key`.
+    fn spell(key: &Value, rest: &mut &[Value], domain: &Extent) -> (Value, Option<Predicate>) {
         match key {
             Value::Record(fields) => {
                 let mut spelled = HashMap::new();
@@ -190,11 +204,12 @@ impl Extensions {
                         parts.insert(name.clone(), Predicate::True);
                         continue;
                     }
-                    let (value, part) = Self::spell(field, rest);
+                    let field_domain = crate::interpreter::tiling::field_extent(domain, name);
+                    let (value, part) = Self::spell(field, rest, field_domain);
                     partial |= part.is_some();
                     parts.insert(
                         name.clone(),
-                        part.unwrap_or_else(|| Predicate::point(value.clone())),
+                        part.unwrap_or_else(|| Predicate::point_in(value.clone(), field_domain)),
                     );
                     spelled.insert(name.clone(), value);
                 }
@@ -204,7 +219,8 @@ impl Extensions {
                 }
             }
             Value::Union { tag, inner } => {
-                let (value, part) = Self::spell(inner, rest);
+                let arm_domain = crate::interpreter::tiling::arm_extent(domain, tag);
+                let (value, part) = Self::spell(inner, rest, arm_domain);
                 match part {
                     None => (
                         Value::Union {
@@ -230,12 +246,12 @@ impl Extensions {
         }
     }
 
-    /// Whether `released` covers every one of these keys.
-    fn covered_by(&self, released: &TileGuard) -> bool {
+    /// Whether `released` covers every one of these keys, whose levels' domains are `levels`.
+    fn covered_by(&self, released: &TileGuard, levels: &[&Extent]) -> bool {
         match &self.part {
             None if self.whole.is_empty() => released.is_universal(),
             None => released.covers_path(&self.whole),
-            Some(part) => covers_part(released, &self.whole, part, 0),
+            Some(part) => covers_part(released, &self.whole, part, 0, levels),
         }
     }
 }
@@ -243,23 +259,33 @@ impl Extensions {
 /// Whether `guard`, at `level`, covers every key at the level beneath the path `whole` that
 /// `part` admits, and every path through one. Where `guard` is a union of arms, it answers for an
 /// arm that covers them alone, and keeps a position whose keys only the arms together cover.
-fn covers_part(guard: &TileGuard, whole: &[Value], part: &Predicate, level: usize) -> bool {
+///
+/// `levels` holds the domains of the levels of `whole`.
+fn covers_part(
+    guard: &TileGuard,
+    whole: &[Value],
+    part: &Predicate,
+    level: usize,
+    levels: &[&Extent],
+) -> bool {
     match guard {
-        TileGuard::Or(arms) => arms.iter().any(|arm| covers_part(arm, whole, part, level)),
+        TileGuard::Or(arms) => arms
+            .iter()
+            .any(|arm| covers_part(arm, whole, part, level, levels)),
         TileGuard::Function(FunctionGuard::Domain(pred)) if level < whole.len() => {
             pred.contains_path(&whole[..=level])
         }
         TileGuard::Function(FunctionGuard::Domain(pred)) => pred.subsumes(&Predicate::qualified(
-            Predicate::exactly(whole),
+            Predicate::exactly_in(whole, levels),
             part.clone(),
         )),
         TileGuard::Function(FunctionGuard::Codomain(inner)) if level < whole.len() => {
-            covers_part(inner, whole, part, level + 1)
+            covers_part(inner, whole, part, level + 1, levels)
         }
         TileGuard::Function(FunctionGuard::Codomain(inner)) => inner.is_universal(),
         TileGuard::Record(fields) => fields
             .values()
-            .all(|field| covers_part(field, whole, part, level)),
+            .all(|field| covers_part(field, whole, part, level, levels)),
         TileGuard::Union(_) => {
             unreachable!("a reading's Int output has no variant payload guard")
         }
@@ -355,11 +381,12 @@ impl TileOperator for Readings {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
+        let levels = self.tiling().level_domains().into_iter().cloned().collect();
         let reader = self
             .source
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .join();
+            .join(levels);
         let mut base = ProducerBase::new(
             ReadingsProducer::alloc_id(),
             self.tiling(),
@@ -426,7 +453,7 @@ impl TileProducer for ReadingsProducer {
                 .unwrap_or_else(PoisonError::into_inner)
                 .at(self.reader, Vec::new(), &[]);
             let mut output = Tile::Scalar(ColumnValue::ints(vec![reading]));
-            output.remove_guarded(self.obsolete_guard().clone());
+            output.remove_guarded(self.obsolete_guard().clone(), self.tiling());
             return output;
         };
         let input_guard = match projection_guard {
@@ -470,7 +497,7 @@ impl TileProducer for ReadingsProducer {
             "each value of the input stands at one position"
         );
         *slot = Tile::Scalar(ColumnValue::ints(readings));
-        output.remove_guarded(self.obsolete_guard().clone());
+        output.remove_guarded(self.obsolete_guard().clone(), self.tiling());
         output
     }
 
@@ -528,7 +555,8 @@ mod tests {
     #[test]
     fn a_position_is_forgotten_once_every_reader_released_it() {
         let mut source = ReadingSource::new(ReadingKind::Random);
-        let (a, b) = (source.join(), source.join());
+        let uint = || vec![Extent::Base(BaseType::UInt)];
+        let (a, b) = (source.join(uint()), source.join(uint()));
         let one = [Value::UInt(1)];
         let two = [Value::UInt(2)];
         let kept = source.at(a, two.to_vec(), &two);
@@ -545,7 +573,8 @@ mod tests {
     #[test]
     fn a_reader_that_left_holds_nothing_back() {
         let mut source = ReadingSource::new(ReadingKind::Random);
-        let (a, b) = (source.join(), source.join());
+        let uint = || vec![Extent::Base(BaseType::UInt)];
+        let (a, b) = (source.join(uint()), source.join(uint()));
         let one = [Value::UInt(1)];
         source.at(b, one.to_vec(), &one);
         source.leave(a);
@@ -559,7 +588,7 @@ mod tests {
     #[test]
     fn rows_under_an_inner_loop_share_their_position() {
         let mut source = ReadingSource::new(ReadingKind::Random);
-        let reader = source.join();
+        let reader = source.join(crate::interpreter::held_levels(&[pair(0, 0)]));
         let outer = [Value::UInt(0)];
         let first = source.at(reader, outer.to_vec(), &[pair(0, 0)]);
         assert_eq!(source.at(reader, outer.to_vec(), &[pair(0, 1)]), first);

@@ -159,6 +159,12 @@ fn a_main_output_holds_no_row_its_filter_rejects() {
     ctx.register_source(test_source.clone());
     let loaded = LoadedProgram::test("[s for s in source1() if s < 15]");
     let mut compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
+    let tiling = compiled
+        .main_mut()
+        .and_then(|output| output.producer.as_ref())
+        .expect("the program has a main output")
+        .tiling()
+        .clone();
     let main = cambra::interpreter::dispatcher::run_program(&mut compiled, 1)
         .unwrap_or_else(|why| panic!("dispatcher refused the run: {why}"))
         .main
@@ -175,7 +181,7 @@ fn a_main_output_holds_no_row_its_filter_rejects() {
         Box::new(Tile::Scalar(ColumnValue::UInts(vec![0]))),
         "{main:?}"
     );
-    assert!(main.is_terminal(), "{main:?}");
+    assert!(main.is_terminal(&tiling), "{main:?}");
 }
 
 /// Test a join between two data sources, including incremental data addition
@@ -1690,7 +1696,7 @@ fn test_a_released_collection_component_is_not_redelivered(#[case] code: &str) {
             );
         let mut tile = producer.run();
         tile.compact();
-        producer.discard_observed(tile.to_guard());
+        producer.discard_observed(tile.to_guard(producer.tiling()));
         sort_function_by_domain(tile)
     };
 
@@ -1907,7 +1913,7 @@ fn read_source_in_batches(code: &str, batches: &[(&[(u64, i64)], u64)]) -> (Vec<
         .set_yield_predicate(Predicate::True);
     let mut tile = producer.run();
     assert!(
-        tile.is_terminal(),
+        tile.is_terminal(producer.tiling()),
         "{code}: stopped short of a terminal tile: {tile:?}"
     );
     tile.compact();
@@ -1949,7 +1955,7 @@ fn run_in_batches_seeing(code: &str, batches: &[(&[(u64, i64)], u64)]) -> (Vec<T
         .set_yield_predicate(Predicate::True);
     let mut tile = producer.run();
     assert!(
-        tile.is_terminal(),
+        tile.is_terminal(producer.tiling()),
         "{code}: stopped short of a terminal tile: {tile:?}"
     );
     tile.compact();
@@ -2153,7 +2159,9 @@ fn a_collection_per_row_released_as_it_is_read() {
     let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let mut producer = crate::it::serving::ProgramRunner::new(compiled);
     // The values the pull delivers, sorted, after which the whole tile is released.
-    let mut read = |rows: &[(u64, i64)], yielded: Predicate, _until: fn(&Tile) -> bool| {
+    let mut read = |rows: &[(u64, i64)],
+                    yielded: Predicate,
+                    _until: fn(&Tile, &cambra::interpreter::Tiling) -> bool| {
         let data: Vec<(Value, Value)> = rows
             .iter()
             .map(|(k, v)| (Value::UInt(*k), Value::int(*v)))
@@ -2168,7 +2176,7 @@ fn a_collection_per_row_released_as_it_is_read() {
             .set_yield_predicate(yielded);
         let mut tile = producer.run();
         tile.compact();
-        producer.discard_observed(tile.to_guard());
+        producer.discard_observed(tile.to_guard(producer.tiling()));
         let Tile::DataFunction { codomain, .. } = &tile else {
             panic!("a collection of rows, got {tile:?}")
         };
@@ -2180,9 +2188,9 @@ fn a_collection_per_row_released_as_it_is_read() {
         };
         let mut values = values.as_small().unwrap().to_vec();
         values.sort();
-        (values, tile.is_terminal())
+        (values, tile.is_terminal(producer.tiling()))
     };
-    let never: fn(&Tile) -> bool = |_| false;
+    let never: fn(&Tile, &cambra::interpreter::Tiling) -> bool = |_, _| false;
     assert_eq!(
         read(&[(0, 1)], Predicate::at_or_below(Value::UInt(0)), never),
         (vec![1, 2], false),

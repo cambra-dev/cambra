@@ -10,6 +10,10 @@ mod guard;
 mod interval_sets;
 mod predicate;
 mod projection;
+#[cfg(test)]
+mod test_spellings;
+#[cfg(test)]
+pub(crate) use test_spellings::{domain_prefix_held, held_levels};
 mod tile;
 mod tiling_kind;
 

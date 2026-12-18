@@ -206,7 +206,7 @@ fn key_matches_predicate(key: &Value, predicate: &Predicate) -> bool {
     match predicate {
         Predicate::True => true,
         Predicate::False => false,
-        Predicate::Intervals(_) => predicate.contains(key),
+        Predicate::Intervals { .. } => predicate.contains(key),
         _ => panic!("Unsupported predicate type in TestDataSource release: {predicate:?}"),
     }
 }

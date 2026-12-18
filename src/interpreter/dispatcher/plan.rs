@@ -418,11 +418,11 @@ impl Collected {
 }
 
 impl DataSink for Collected {
-    fn process(&self, tile: &Tile) {
+    fn process(&self, tile: &Tile, tiling: &Tiling) {
         let mut slot = self.tile.lock().unwrap_or_else(PoisonError::into_inner);
         match slot.as_mut() {
             None => *slot = Some(tile.clone()),
-            Some(merged) => merged.merge(tile.clone()),
+            Some(merged) => merged.merge(tile.clone(), tiling),
         }
     }
 }
@@ -921,6 +921,8 @@ pub(super) fn pushes_of(output: &Tiling) -> Vec<Projection> {
     }
     let mut pushes = Vec::new();
     let mut paths: Vec<Vec<Value>> = vec![Vec::new()];
+    // The domains of the levels the paths run through.
+    let mut levels: Vec<&Extent> = Vec::new();
     let mut at = output;
     loop {
         let (domain, beneath) = match at {
@@ -929,6 +931,7 @@ pub(super) fn pushes_of(output: &Tiling) -> Vec<Projection> {
             _ => break,
         };
         let Some(keys) = keys(domain) else { break };
+        levels.push(domain);
         paths = paths
             .iter()
             .flat_map(|path| {
@@ -939,12 +942,15 @@ pub(super) fn pushes_of(output: &Tiling) -> Vec<Projection> {
                 })
             })
             .collect();
-        pushes.extend(paths.iter().map(|path| Projection::of_path(path)));
+        pushes.extend(paths.iter().map(|path| Projection::of_path(path, &levels)));
         // A push of a key beneath every key above it, as a breaker pushes a row of each group.
         let level = paths[0].len() - 1;
         if level > 0 {
             pushes.extend(keys.iter().map(|key| {
-                Projection::keys_at(CurryLevel::new(level), Predicate::point(key.clone()))
+                Projection::keys_at(
+                    CurryLevel::new(level),
+                    Predicate::point_in(key.clone(), domain),
+                )
             }));
         }
         match beneath {
@@ -2110,7 +2116,7 @@ mod tests {
         // The range ends at 4, so the final cut holds only the last key.
         let cuts = [(0, 1), (2, 3), (4, 4)].map(|(first, last)| {
             let keys = Interval::closed(Value::UInt(first), Value::UInt(last));
-            TileGuard::Function(FunctionGuard::Domain(Predicate::intervals(
+            TileGuard::Function(FunctionGuard::Domain(Predicate::intervals_held(
                 IntervalSet::from(keys),
             )))
         });
@@ -2358,7 +2364,7 @@ mod tests {
 
         struct SendTile(mpsc::Sender<Tile>);
         impl DataSink for SendTile {
-            fn process(&self, tile: &Tile) {
+            fn process(&self, tile: &Tile, _tiling: &Tiling) {
                 self.0.send(tile.clone()).unwrap();
             }
         }
@@ -2536,7 +2542,7 @@ mod tests {
 
         struct Ignored;
         impl DataSink for Ignored {
-            fn process(&self, _tile: &Tile) {}
+            fn process(&self, _tile: &Tile, _tiling: &Tiling) {}
         }
 
         let mut ctx = GlobalContext::default();
