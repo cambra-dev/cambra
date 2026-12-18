@@ -166,9 +166,9 @@ impl Tiling {
             Tiling::DataFunction {
                 domain: domain.clone(),
                 codomain: Box::new(match value {
-                    Tiling::Scalar(extent) => Tiling::cells(
-                        crate::interpreter::store_change::StoreChange::extent(extent),
-                    ),
+                    Tiling::Scalar(_) | Tiling::Record(_) | Tiling::Union(_) => {
+                        Tiling::cells(crate::interpreter::types::Change::extent(&value.extent()))
+                    }
                     other => other.clone(),
                 }),
             }
