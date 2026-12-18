@@ -1001,11 +1001,11 @@ A reload or a replayed decision can advance the cursor without a body row. A fil
 the release past the cursor. The checkpoint records each difference and the last store decision
 the driver observed, since the store may have reclaimed the row that supplied it.
 
-Recovery intersects source completion with the saved source release, including any prefix the
-driver inherited on reload. The source must restate completion outside that region. A single
-interval or a statement of all or no keys fits in the checkpoint as it stands. For more complex
-statements, capture also takes the intersection before encoding, so a sparse pending suffix
-does not add an interval per item to the checkpoint.
+Recovery derives the driver's source progress from its release. The driver releases emitted
+items, filtered gaps and whole rows with no pending items. A universal release ends the drive
+even if the source stays offline. A replacement driver inherits a consumed prefix without
+releasing it again on its new subscription, so recovery includes the saved cursor's prefix
+when reconstructing completed keys. The source must restate completion outside this region.
 
 At a reload, the runtime appends the reload's entry to the observation log, and each term the reload
 pairs persists its state at its boundary guard, in the same write as the entry or before it. The
