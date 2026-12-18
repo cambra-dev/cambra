@@ -19,6 +19,16 @@ use rstest_log::rstest;
 
 use super::helpers::*;
 
+fn planned_algebra(code: &str) -> String {
+    use cambra::ccl::context::{CompileResultExt, compile_program};
+    use cambra::ccl::{load::LoadedProgram, symbolic::symbolic};
+
+    let program = LoadedProgram::test(code);
+    let compiled =
+        compile_program(&mut GlobalContext::default(), &program).unwrap_or_render(&program);
+    symbolic(&compiled.ast)
+}
+
 // ---------------------------------------------------------------------------
 // Multi-generator comprehensions / joins
 // ---------------------------------------------------------------------------
@@ -2208,14 +2218,9 @@ fn a_filtered_generator_over_a_group_pairs_the_groups_values(
     #[case] planned_site: &str,
     #[case] absent: &str,
 ) {
-    use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
-    use cambra::ccl::load::LoadedProgram;
     let result = result.replace("GROUPS", r"groupby([1, 2, 3, 4, 5, 6], \x -> x // 2)");
     check_sink(&format!("out = test_sink()\nout << {result}\n"), expected);
-    let program = LoadedProgram::test(&result);
-    let compiled =
-        compile_program(&mut GlobalContext::default(), &program).unwrap_or_render(&program);
-    let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
+    let planned = planned_algebra(&result);
     assert!(planned.contains(planned_site), "{planned}");
     assert!(!planned.contains(absent), "{planned}");
 }
@@ -2393,14 +2398,9 @@ fn a_generator_over_a_dependent_collection_composes_with_it(
     #[case] planned_site: &str,
     #[case] converses: usize,
 ) {
-    use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
-    use cambra::ccl::load::LoadedProgram;
     let result = result.replace("GROUPS", r"groupby([1, 2, 3, 4, 5, 6], \x -> x // 2)");
     check_sink(&format!("out = test_sink()\nout << {result}\n"), expected);
-    let program = LoadedProgram::test(&result);
-    let compiled =
-        compile_program(&mut GlobalContext::default(), &program).unwrap_or_render(&program);
-    let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
+    let planned = planned_algebra(&result);
     assert!(planned.contains(planned_site), "{planned}");
     assert_eq!(planned.matches("converse").count(), converses, "{planned}");
 }
@@ -2430,18 +2430,13 @@ fn nested_generators_over_one_dependent_source_keep_their_keys(#[case] code: &st
 /// dependent source composes with its source").
 #[test]
 fn a_group_by_of_each_group_under_a_filtered_generator() {
-    use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
-    use cambra::ccl::load::LoadedProgram;
     let groups = r"gs = groupby([2, 4, 6, 8], \x -> x // 2)";
     let result = r"[[[sum(h) + r.a for h in groupby(g, \x -> x // 2)] for g in gs] for r in [(a=1, b=2), (a=3, b=4)] if r.a > 0]";
     check_sink(
         &format!("out = test_sink()\n{groups}\nout << {result}\n"),
         "[(): [[1: [1: 3], 2: [2: 5], 3: [3: 7], 4: [4: 9]], [1: [1: 5], 2: [2: 7], 3: [3: 9], 4: [4: 11]]]]",
     );
-    let program = LoadedProgram::test(format!("{groups}\n{result}"));
-    let compiled =
-        compile_program(&mut GlobalContext::default(), &program).unwrap_or_render(&program);
-    let planned = cambra::ccl::symbolic::symbolic(&compiled.ast);
+    let planned = planned_algebra(&format!("{groups}\n{result}"));
     assert!(
         planned.contains("gs ▷ map_domain ▷ const ▷ strength_over"),
         "{planned}"
