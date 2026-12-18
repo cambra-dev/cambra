@@ -119,6 +119,34 @@ const ROWS: &[Row] = &[
         ],
     ),
     row(
+        r#"`{**cfg, "port": 443}`, `dataclasses.replace(cfg, port=443)`"#,
+        &[
+            refused(
+                indoc! {r#"
+                    cfg = (port=80, host="h")
+                    {**cfg, "port": 443}
+                "#},
+                "`{…}` is type syntax",
+            ),
+            refused(
+                indoc! {r#"
+                    cfg = (port=80, host="h")
+                    cfg.replacing(port=443).port
+                "#},
+                "Type mismatch for Replaces::replacing: expected {Int where _ == 80}, found {Int where _ == 443}",
+            ),
+            writes(
+                indoc! {r#"
+                    import std::io::stdout
+                    import std::string
+                    cfg: {port: Int, host: String} = (port=80, host="h")
+                    stdout::writeln(string::from_int(cfg.replacing(port=443).appending(region="eu").port))
+                "#},
+                &["443"],
+            ),
+        ],
+    ),
+    row(
         "`t[0]` on a tuple",
         &[
             refused(

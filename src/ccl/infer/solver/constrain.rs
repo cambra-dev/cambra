@@ -253,6 +253,17 @@ pub enum ConstrainError {
     /// nominal type reached a receiver the first had selected a method for. The error is
     /// the one the call would have raised had the types been known where the call stands.
     MethodCall(Box<crate::ccl::infer::InferError>),
+    /// A record copy's argument names a label the copy does not accept: one the receiver lacks,
+    /// for `replacing`, or one it has, for `appending` (`docs/chl-spec.md`, "Replacing and
+    /// appending fields").
+    RecordLabel {
+        /// The copy the call makes.
+        copy: super::traits::RecordCopy,
+        /// The argument's label that does not fit.
+        label: crate::ccl::Label,
+        /// The receiver's record, as it reached the call.
+        receiver: Type,
+    },
     /// The SMT solver answered `unknown` for a refinement edge, so the entailment is
     /// neither proven nor refuted ([`Entailment::NotProven`]).
     NotProven {

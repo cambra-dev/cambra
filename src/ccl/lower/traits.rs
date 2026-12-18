@@ -520,7 +520,8 @@ fn declare_trait(decl: &ChlTraitDecl, ctx: &mut LoweringContext) -> Result<Trait
         collections: reading.collections,
         structural_reading: reading
             .collection_rule
-            .then_some(StructuralReading::Collection),
+            .then_some(StructuralReading::Collection)
+            .or(reading.records.map(StructuralReading::Records)),
         method: false,
         prelude_shadowed,
     }))

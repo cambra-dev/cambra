@@ -1373,7 +1373,8 @@ fn check_node_rule(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedI
         // collection is a collection over that witness — so neither side names an index its
         // own type does not bind.
         // A node is the value it computes, so a recorded refinement is checked of its term
-        // (`src/ccl/design/type-inference.md`, "A check reads a term as its value").
+        // (`src/ccl/design/type-inference.md`, "A check reads a term as its value"): a record
+        // copy's fields are reads of the records it copies.
         let recorded = expr.ty.clone();
         let derived = super::emit::as_term(ctx, expr, &ty, &recorded);
         ctx.require_sub(&derived, &expr.ty, &|| {

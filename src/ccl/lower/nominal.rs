@@ -2857,6 +2857,22 @@ fn declare_one(def: &AssociatedDef, ctx: &mut LoweringContext) -> Result<(), Low
     }
     let receiver = params.first().filter(|p| p.name == "self");
     let is_method = receiver.is_some();
+    // `x.replacing(y)` and `x.appending(y)` call `std`'s traits' functions whatever `x`'s type,
+    // so a method of either name could never be called (`docs/chl-spec.md`, "Replacing and
+    // appending fields").
+    if is_method && let Some(copy) = crate::ccl::infer::solver::traits::RecordCopy::of_method(name)
+    {
+        return Err(LoweringError::unsupported(
+            span,
+            format!(
+                "`x.{0}(…)` calls `{1}::{0}`, a trait's function, whatever `x`'s type, so no type \
+                 declares a method `{0}`; an instance of `{1}` gives `{2}` one",
+                copy.function(),
+                copy.trait_().name(),
+                decl.name
+            ),
+        ));
+    }
     if let Some(annotation) = receiver.and_then(|p| p.annotation.as_ref()) {
         check_self_annotation(&decl, &arity, name, annotation, def)?;
     }
@@ -3134,6 +3150,9 @@ pub(super) fn lower_method_call(
     if matches!(receiver.node, TypedExprNode::Error) {
         return Ok(receiver);
     }
+    if let Some(copy) = crate::ccl::infer::solver::traits::RecordCopy::of_method(&method.node) {
+        return lower_record_copy(receiver, copy, method, args, span, ctx);
+    }
     // Each type declaring the method, with the parameters the method takes after `self`, and
     // the qualifier its binding is spelled through when another module declares it.
     let mut owners: Vec<(Rc<NominalDecl>, usize, Option<QualifiedNameOf>)> = ctx
@@ -3225,6 +3244,49 @@ pub(super) fn lower_method_call(
         ctx.tag_machinery(Expr::arguments(parts), span, "lower.call_tuple")
     };
     Ok(Expr::apply(argument, placeholder))
+}
+
+/// Lower `receiver.replacing(arg)` or `receiver.appending(arg)` to the call of `std`'s trait's
+/// function, `(receiver, arg) ▷ summon(Replaces(_, _))::replacing`, as an operator lowers to
+/// its trait's (`docs/chl-spec.md`, "Replacing and appending fields"). The call is no method
+/// call, so it needs no receiver's type to resolve, and generic code states its requirement.
+fn lower_record_copy(
+    receiver: Expr,
+    copy: crate::ccl::infer::solver::traits::RecordCopy,
+    method: &Spanned<SmolStr>,
+    args: &[Spanned<ChlExpr>],
+    span: Span,
+    ctx: &mut LoweringContext,
+) -> Result<Expr, LoweringError> {
+    let [arg] = args else {
+        return Err(LoweringError::unsupported(
+            method.span,
+            format!(
+                "`.{}(…)` takes one record, and this call passes {} argument{}",
+                copy.function(),
+                args.len(),
+                if args.len() == 1 { "" } else { "s" }
+            ),
+        ));
+    };
+    let trait_ = ctx.instances.std_trait(copy.trait_());
+    let function = ctx.tag_image(
+        Expr::new(TypedExprNode::TraitFn {
+            operands: (0..trait_.arity()).map(|_| Type::Hole).collect(),
+            assoc: Vec::new(),
+            trait_,
+            function: copy.function().into(),
+            obligation: crate::ccl::expr::CallObligation::default(),
+        }),
+        method.span,
+    );
+    let argument = super::exprs::lower_call_arg(arg, ctx)?;
+    let arguments = ctx.tag_machinery(
+        Expr::arguments(vec![receiver, argument]),
+        span,
+        "lower.call_tuple",
+    );
+    Ok(Expr::apply(arguments, function))
 }
 
 #[cfg(test)]
