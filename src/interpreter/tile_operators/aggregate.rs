@@ -3869,7 +3869,7 @@ mod aggregate_consuming_tests {
         });
         sum.release(sum.tiling().universal_guard());
         let abandoned = sum.reserve_checkpoint(Reservation::Independent).unwrap()();
-        let (state, guards) = abandoned();
+        let (state, guards) = abandoned().whole();
 
         let release: Vec<TileGuard> = checkpoint::decode("abandoned", &guards);
         let fold = checkpoint::decode::<FoldRecord>("abandoned", &state)
@@ -3881,7 +3881,7 @@ mod aggregate_consuming_tests {
         );
         let mut holes = false;
         for encode in copies.into_inner().unwrap() {
-            let (state, guards) = encode();
+            let (state, guards) = encode().whole();
 
             let release: Vec<TileGuard> = checkpoint::decode("live", &guards);
             let cut = checkpoint::decode::<FoldRecord>("live", &state)
