@@ -117,7 +117,6 @@ pub fn convert_to_operators(
     expr: &Expr,
     ctx: &mut OpConversionContext,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
-    [ctx.reading_a_source] = nodes_reaching(expr, [reads_a_source]);
     let op = convert_root(expr, ctx)?;
     // A pure program has one synthetic output, so its sink belongs to the
     // expression that produced it — the program root.
@@ -234,15 +233,6 @@ pub fn convert_outputs_to_operators(
     expr: &Expr,
     ctx: &mut OpConversionContext,
 ) -> Result<OutputOperators, ConversionError> {
-    [ctx.reading_a_source] = nodes_reaching(expr, [reads_a_source]);
-    convert_outputs(expr, ctx)
-}
-
-/// [`convert_outputs_to_operators`] past its walk of the whole tree.
-fn convert_outputs(
-    expr: &Expr,
-    ctx: &mut OpConversionContext,
-) -> Result<OutputOperators, ConversionError> {
     match &expr.node {
         TypedExprNode::Let {
             binding,
@@ -253,7 +243,7 @@ fn convert_outputs(
             // No surrounding iteration here — this entry point compiles a
             // `Let* Record` chain from the top — so every binding is free.
             compile_let_binding(expr.node_id(), binding, bound_expr, None, &mut scope)?;
-            convert_outputs(body, &mut scope)
+            convert_outputs_to_operators(body, &mut scope)
         }
         TypedExprNode::Record(outs) => outs
             .iter()
@@ -541,12 +531,8 @@ pub struct OpConversionContext {
     unrecomputable: HashSet<NodeId>,
     /// The source of each reading site's values ([`Self::reading_source`]).
     readings: HashMap<std::rc::Rc<crate::ccl::site::Site>, Arc<RwLock<ReadingSource>>>,
-    /// The nodes of the tree being converted whose value comes from a data source, through the
-    /// bindings between ([`nodes_reaching`]), on every compilation: an output reading one is a
-    /// reuse boundary ([`bind_output`](Self::bind_output)).
-    reading_a_source: HashSet<NodeId>,
     /// The nodes of that tree whose value comes from a `@LoadFrom`
-    /// ([`is_a_load`]). Off the same [`nodes_reaching`] walk as the field above,
+    /// ([`is_a_load`]). Off the same [`nodes_reaching`] walk as `unrecomputable`,
     /// and read where a store decides whether its seed summarizes positions.
     load_from_derived: HashSet<NodeId>,
     /// Transactional stores in scope, keyed by their `__hist` binder. A
@@ -1042,8 +1028,7 @@ impl OpConversionContext {
     /// Whether a fresh compilation of `term` reproduces the value it holds.
     ///
     /// Read off the walk [`set_var_paths`](Self::set_var_paths) runs, so the
-    /// answer is the same one the guard checked this version against. Every term
-    /// is recomputable outside a reload, since nothing has been released.
+    /// answer is the same one the guard checked this version against.
     fn recomputable(&self, term: &Expr) -> bool {
         !self.unrecomputable.contains(&term.node_id())
     }
@@ -1059,9 +1044,9 @@ impl OpConversionContext {
     /// the output's operator keeps what it holds; rebuilding it would lose the positions it had
     /// taken. No [`Memo`] is interposed: one reader, the output, pulls it.
     fn bind_output(&mut self, term: &Expr) -> Result<Arc<dyn TileOperator>, ConversionError> {
-        // A rebuild of a term that reads no source reproduces everything it held, so only one
-        // that reads a source needs the fan-out a kept operator is handed on through.
-        if !self.reading_a_source.contains(&term.node_id()) {
+        // A rebuild of a recomputable term reproduces everything it held, so only one that reads
+        // a source needs the fan-out a kept operator is handed on through.
+        if self.recomputable(term) {
             return convert_impl(term, None, self);
         }
         let _scope = crate::ccl::provenance::converting(term.node_id());
@@ -1070,12 +1055,7 @@ impl OpConversionContext {
             .reads_only_kept(term)
             .then(|| self.correspondent(term))
             .flatten();
-        let spent_but_rebuildable = correspondent
-            .as_ref()
-            .is_some_and(|e| e.fan().released_in_full() && self.recomputable(term));
-        if let Some(entry) = correspondent
-            && !spent_but_rebuildable
-        {
+        if let Some(entry) = correspondent {
             self.reuse.kept += 1;
             trace!("keeping operator for an output");
             self.keep_region(term, entry.fan());
