@@ -1206,6 +1206,83 @@ fn try_map_domain_of_iteration(expr: &mut Expr) -> bool {
     true
 }
 
+pub(crate) fn simplify_constant_strength_sources(expr: &mut Expr) {
+    visit_constant_strength_source(expr);
+}
+
+fn visit_constant_strength_source(expr: &mut Expr) -> bool {
+    let mut needs_flattening = false;
+    expr.walk_children_mut(|child| needs_flattening |= visit_constant_strength_source(child));
+    if needs_flattening {
+        ruled_keeping_iteration("simplify.flatten_compose", expr, try_flatten_compose);
+    }
+    matches!(&expr.node, TypedExprNode::Apply { function, .. } if is_builtin(function, Builtin::StrengthOver))
+        && ruled_keeping_iteration(
+            "simplify.constant_strength_source",
+            expr,
+            try_constant_strength_source,
+        )
+}
+
+/// A constant source accepts the outer part as its input because its collection
+/// is independent of that input. The outer part must preserve the outer keys.
+fn try_constant_strength_source(expr: &mut Expr) -> bool {
+    let TypedExprNode::Apply { argument, function } = &expr.node else {
+        return false;
+    };
+    if !is_builtin(function, Builtin::StrengthOver) {
+        return false;
+    }
+    let TypedExprNode::Tuple(operands) = &argument.node else {
+        return false;
+    };
+    let [source, part] = operands.as_slice() else {
+        return false;
+    };
+    let Some(collection) = as_const(source) else {
+        return false;
+    };
+    let (Some(input), Some(part_value), Some(keys), Some(values), Some(kind)) = (
+        expr.ty.domain(),
+        part.ty.codomain(),
+        collection.ty.domain(),
+        collection.ty.codomain(),
+        expr.ty.fun_kind().cloned(),
+    ) else {
+        return false;
+    };
+    let pairs = Type::fun_like(
+        &collection.ty,
+        keys,
+        Type::Tuple(vec![part_value.clone(), values]),
+    );
+    if !collection.ty.is_collection()
+        || expr.ty != Type::fun_like(&expr.ty, input.clone(), pairs)
+        || source.ty != Type::fun(input.clone(), collection.ty.clone())
+        || part.ty != Type::fun(input, part_value.clone())
+        || !preserves_domain(part)
+        || holds_iteration(part)
+    {
+        return false;
+    }
+
+    let original = take(expr);
+    let TypedExprNode::Apply { argument, .. } = original.node else {
+        unreachable!()
+    };
+    let TypedExprNode::Tuple(mut operands) = argument.node else {
+        unreachable!()
+    };
+    let part = operands.pop().unwrap();
+    let collection = into_argument(operands.pop().unwrap());
+    let source_ty = Type::fun(part_value, collection.ty.clone());
+    let source = apply_primitive(collection, Builtin::Const, source_ty);
+    *expr = Expr::compose(vec![part, strength_over(source, &kind)]).with_ty(original.ty);
+    expr.user_annotation = original.user_annotation;
+    try_flatten_compose(expr);
+    true
+}
+
 /// Mapping a pure, non-dependent collection over its own keys reconstructs it.
 /// Both occurrences must reference the same typed binding.
 pub(crate) fn simplify_map_domain_lookup(expr: &mut Expr) -> bool {
@@ -2886,6 +2963,24 @@ mod tests {
         chain.extend(steps);
         let values = chain.last().unwrap().ty.codomain().unwrap();
         Expr::compose(chain).with_ty(Type::data_fun(positions(), values))
+    }
+
+    #[test]
+    fn constant_strength_keeps_a_narrowing_outer_part() {
+        let collection = iteration();
+        let source = typed_const(collection, int_ty());
+        let predicate = apply_primitive(
+            Expr::lit(Lit::Bool(false)).with_ty(Type::Base(BaseType::Bool)),
+            Builtin::Const,
+            fun_ty(int_ty(), Type::Base(BaseType::Bool)),
+        );
+        let part = apply_primitive(predicate, Builtin::FilterValues, fun_ty(int_ty(), int_ty()));
+        let mut term = crate::ccl::lambda_elim::strength_over_part(source, part, &FunKind::Compute);
+        let before = term.duplicate();
+
+        simplify_constant_strength_sources(&mut term);
+
+        assert_eq!(term, before);
     }
 
     #[rstest::rstest]
