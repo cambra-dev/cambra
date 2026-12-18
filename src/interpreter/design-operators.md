@@ -2058,7 +2058,14 @@ entries alone can commit across edits to other entries.
 
 ### Bounding a long-lived store
 
-Two release paths keep a store that never ends from growing without bound. The writer's proposal stream is an **offset window**: validated prefixes are compacted away. The store retains one validation outcome per writer. The engine's `gc_released_prefix` reclaims released committed versions below the frontier while keeping the carry source a live position still reads — this is the load-bearing GC, because the per-consumer `FanOut` view folds the changelog whole, which makes `Tile::Store`'s `remove_guarded` a no-op (a released tick is not a deletable position).
+Each writer holds at most one proposal. Validation releases its step before the outcome lets
+the driver issue another attempt. The store keeps the latest outcome per writer and uses its
+step to recognize a repeated proposal. Once the store consumes the terminal statement, it
+releases the writer whole.
+
+The engine's `gc_released_prefix` reclaims released versions below the frontier while keeping
+the write that supplies any carry a live position still reads. The per-consumer `FanOut` view
+folds the changelog as a whole, so `Tile::Store` keeps its history until the engine reclaims it.
 
 ---
 

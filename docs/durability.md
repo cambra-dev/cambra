@@ -1837,18 +1837,25 @@ or lost positions. Removing an enclosing row deletes its descendants' records, s
 positions, including positions already pending deletion. A surviving row keeps its initializer.
 A write below its first live position can still supply a value carried into a later read.
 
-Each outstanding reply uses a separate key containing the tap index and
-the original source item. The store captures these records together with
-its writer outcomes and engine changes. Independent readers release a
-whole reply through their shared fan-out. A later capture deletes that
-part. On restart the saved downstream releases also reclaim any reply
-whose deletion was pending. The writer saves the attempt keys its body has
-decided. A proposal settles its entire step, so the writer recognizes a repeated delivery
-even after validation releases the proposal. A retry has a fresh step. The writer may have
-advanced since the store last pulled its proposals.
-The store therefore saves the source positions it has decided once per
-writer with replies. All taps of that writer recover the same positions,
-including items for which no tap fired.
+A writer saves at most one outstanding proposal. Its driver waits for validation before
+issuing the next attempt. The proposal settles its entire step, so the writer recognizes a
+repeat delivery after release. The store keeps the last outcome per writer. Its step identifies
+the last proposal validated, including a rejection that took no commit tick.
+
+After consuming a writer's terminal statement, the store releases that subscription whole.
+Recovery reads writer closure from these releases. A writer can have closed before the store
+has pulled its final statement. Each cell closes once it has its seed and all its writers have
+closed. The store as a whole waits for every seed and writer.
+
+Each outstanding reply uses a separate key containing the tap index and the original source
+item. The store captures these records with the writer outcomes and engine changes. Independent
+readers release a whole reply through their shared fan-out. A later capture deletes that part.
+On restart the saved downstream releases also reclaim any reply whose deletion was pending.
+
+A filtered item can advance reply completion without a proposal, a tick or a release by the
+store. The writer may already know the item is absent while the store has yet to pull it.
+For each open writer with replies, the store saves its nonempty set of decided positions once
+across all taps. A closed writer decides every position, including items for which no tap fired.
 
 ### Starting and resuming a CLI run
 

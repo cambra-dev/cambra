@@ -1845,7 +1845,7 @@ impl BreakingProducer for CommitProducer {
 }
 
 impl Checkpointed for CommitProducer {
-    /// The engine, its replies and the last outcome and terminal flag of each writer.
+    /// The engine, its outstanding replies and the last outcome of each writer.
     fn reserve_checkpoint(
         &self,
         mode: checkpoint::Reservation,
@@ -1863,16 +1863,18 @@ impl Checkpointed for CommitProducer {
                 self.name(),
                 CommitCheckpoint {
                     attempts: state.attempts.clone(),
-                    writer_terminal: state.writer_terminal.clone(),
                     reply_progress: self
                         .writer_write_keys
                         .iter()
                         .enumerate()
+                        .filter(|(writer, _)| !state.writer_terminal[*writer])
                         .filter_map(|(writer, keys)| {
                             self.taps
                                 .iter()
                                 .find(|tap| keys.contains(&tap.key))
-                                .map(|tap| (writer, tap.progress.staged()))
+                                .map(|tap| tap.progress.staged())
+                                .filter(|items| !items.is_false())
+                                .map(|items| (writer, items))
                         })
                         .collect(),
                     base_count: engine.base.len(),
@@ -1896,7 +1898,7 @@ impl Checkpointed for CommitProducer {
         &self,
         state: &[u8],
         parts: Vec<(Vec<u8>, Vec<u8>)>,
-        _: &[TileGuard],
+        guards: &[TileGuard],
     ) -> Result<(), String> {
         let saved = checkpoint::try_decode::<CommitCheckpoint>(&self.name(), state)?;
         let mut restored = store_parts::Restored::read(parts, self.taps.len())?;
@@ -1916,28 +1918,21 @@ impl Checkpointed for CommitProducer {
         let state = &mut *guard;
         assert_eq!(
             saved.attempts.len(),
-            state.consumed.len(),
+            state.writer_producers.len(),
             "one outcome slot per compiled writer"
         );
-        assert_eq!(
-            saved.writer_terminal.len(),
-            state.consumed.len(),
-            "one closure flag per compiled writer"
-        );
+        // Writer inputs precede the seed inputs. Only the store's final pull releases
+        // a writer whole, even when the writer itself closed before this checkpoint.
+        let writers = guards
+            .get(..state.writer_producers.len())
+            .ok_or("missing writer releases")?;
+        for (terminal, guard) in state.writer_terminal.iter_mut().zip(writers) {
+            *terminal = guard.is_universal();
+        }
         for (tap, saved) in self.taps.iter().zip(restored.replies) {
             tap.restore(saved);
         }
-        // Every validation consumes one proposal step, including a rejected attempt.
-        // Only successful validations advance the store tick.
-        for (cursor, attempt) in state.consumed.iter_mut().zip(&saved.attempts) {
-            *cursor = attempt.as_ref().map_or(0, |last| {
-                last.step
-                    .checked_add(1)
-                    .expect("the next proposal step fits the writer cursor")
-            });
-        }
         state.attempts = saved.attempts;
-        state.writer_terminal = saved.writer_terminal;
         state.published_terminal.clone_from(&state.writer_terminal);
         for (writer, items) in saved.reply_progress {
             self.taps
@@ -2021,11 +2016,17 @@ impl CommitProducer {
                 .map_or(n, |r| r.end().saturating_add(1).min(n));
             for writer in (first..end).filter(|k| keys.contains(&Value::UInt(*k))) {
                 let writer = usize::try_from(writer).expect("a writer index fits usize");
-                let old = state.writer_terminal[writer];
-                let decisions = self.take(&mut state, writer, &mut changed);
-                changed |= !decisions.is_empty() || old != state.writer_terminal[writer];
-                if !decisions.is_empty() {
-                    self.commit_ready(&mut state, writer, decisions);
+                if state.writer_terminal[writer] {
+                    continue;
+                }
+                if let Some(proposal) = self.take(&mut state, writer, &mut changed) {
+                    self.commit_ready(&mut state, writer, proposal);
+                    changed = true;
+                }
+                if state.writer_terminal[writer] {
+                    changed = true;
+                    let input = &state.writer_producers[writer];
+                    input.release(input.tiling().universal_guard());
                 }
             }
             if self.checkpoint.get().is_some() {
@@ -3109,7 +3110,6 @@ impl TileOperator for CommitOperator {
                 live: LiveBase::default(),
                 restore_pending: false,
                 writer_producers,
-                consumed: vec![0; n],
                 writer_terminal: vec![false; n],
                 published_terminal: vec![false; n],
                 dirty: false,
@@ -3154,9 +3154,8 @@ struct ReadyProposal {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CommitCheckpoint {
     attempts: Vec<Option<crate::interpreter::StoreAttempt>>,
-    writer_terminal: Vec<bool>,
-    // The writer can have completed more items than the store has pulled.
-    // All reply taps of a writer share the same published positions.
+    // A writer can settle a filtered item before the store sees it. Open writers
+    // with replies keep the positions the store has published across all their taps.
     reply_progress: Vec<(usize, Predicate)>,
     base_count: usize,
     engine: store_parts::TransactionFrontier,
@@ -3265,8 +3264,6 @@ struct CommitState {
     live: LiveBase,
     restore_pending: bool,
     writer_producers: Vec<Box<dyn TileProducer>>,
-    /// Per writer, how many proposal-stream steps have already been processed.
-    consumed: Vec<u64>,
     /// Per writer, whether its proposal stream is terminal (the writer has
     /// finished all its transactions). Store completion also requires all seeds.
     writer_terminal: Vec<bool>,
@@ -3462,14 +3459,8 @@ impl CommitProducer {
 }
 
 impl CommitProducer {
-    /// Pull writer `k`, and answer the proposals it holds that the store has neither attempted
-    /// nor taken, with the step of each and the source position of its item.
-    fn new_proposals(
-        &self,
-        state: &mut CommitState,
-        k: usize,
-        changed: &mut bool,
-    ) -> Vec<ReadyProposal> {
+    /// A writer waits for validation before it can propose another attempt.
+    fn take(&self, state: &mut CommitState, k: usize, changed: &mut bool) -> Option<ReadyProposal> {
         let guard = state.writer_producers[k].tiling().universal_guard();
         let tile = state.writer_producers[k].get(guard);
         let Tile::DataFunction {
@@ -3479,13 +3470,9 @@ impl CommitProducer {
             ..
         } = tile
         else {
-            return Vec::new();
+            return None;
         };
-        // A writer is terminal once its proposal stream is — every transaction has been
-        // emitted and (by the retry/advance protocol) committed. Monotonic: writers don't
-        // un-finish, so latch with `|=` rather than `=` (a transient non-`True` pull after
-        // terminality must not un-set it — the store's terminality gates output convergence).
-        state.writer_terminal[k] |= domain_predicate.is_true();
+        state.writer_terminal[k] = domain_predicate.is_true();
         if let Some(tap) = self
             .taps
             .iter()
@@ -3494,56 +3481,51 @@ impl CommitProducer {
         {
             *changed |= tap.progress.include(&finished_items(&domain_predicate));
         }
-        // The optional column carries the map entries the writer observed.
+        if domain.is_empty() {
+            return None;
+        }
+        assert_eq!(
+            domain.len(),
+            1,
+            "a writer has at most one outstanding proposal"
+        );
+        let AttemptKey { step, item, tick } = AttemptKey::at(&domain, 0);
+        // A release can lag validation. A rejection consumes its step without taking a tick.
+        if state.attempts[k]
+            .as_ref()
+            .is_some_and(|last| step <= last.step)
+        {
+            return None;
+        }
         let Tile::Record { mut fields, absent } = *codomain else {
             unreachable!(
-                "the proposal stream's codomain is a record of writes and optional entry accesses \
-                 (proposal_stream_tiling); got a non-Record codomain"
-            );
+                "the proposal stream carries a record of writes and optional entry accesses"
+            )
         };
         crate::interpreter::tile_operators::assert_no_absent_cells(&absent);
-
-        let mut writes = fields
-            .remove(&F_WRITES.runtime_key())
-            .expect("a proposal has a writes field");
-
-        let entries_name = F_ENTRY_ACCESSES.runtime_key();
-        let entries = fields
-            .contains_key(&entries_name)
-            .then(|| record_field(&fields, &entries_name));
-        // The proposal tile is an offset window: its domain carries the absolute step values
-        // (the writer compacts its released prefix), so read the step from the domain column
-        // and index the codomain by column position `j`. `consumed[k]` is the absolute count of
-        // steps already attempted — a step value, not a column position.
-        (0..domain.len())
-            .filter_map(|j| {
-                let AttemptKey { step, item, tick } = AttemptKey::at(&domain, j);
-                if step < state.consumed[k] {
-                    return None; // attempted on an earlier pull (below the live edge)
-                }
-                let snapshot = Position::new(Value::UInt(tick));
-                Some(ReadyProposal {
-                    step,
-                    item,
-                    proposal: {
-                        let Tile::Scalar(ColumnValue::Variants(column)) = &mut writes else {
-                            unreachable!("a nonempty proposal carries native writes")
-                        };
-                        let Value::Store(row) = &mut column[j] else {
-                            unreachable!("a proposal has a store row")
-                        };
-                        let StoreRow::Writes(changes) = row.as_mut() else {
-                            unreachable!("each proposal carries a write set")
-                        };
-                        Effect {
-                            snapshot,
-                            writes: std::mem::take(changes),
-                        }
-                    },
-                    entry_accesses: entries.map(|column| EntryDecision::decode(column.index_at(j))),
-                })
-            })
-            .collect()
+        let Some(Tile::Scalar(ColumnValue::Variants(mut column))) =
+            fields.remove(&F_WRITES.runtime_key())
+        else {
+            unreachable!("a proposal carries native writes")
+        };
+        let Value::Store(row) = &mut column[0] else {
+            unreachable!("a proposal has a store row")
+        };
+        let StoreRow::Writes(changes) = row.as_mut() else {
+            unreachable!("each proposal carries a write set")
+        };
+        let entries = F_ENTRY_ACCESSES.runtime_key();
+        Some(ReadyProposal {
+            step,
+            item,
+            proposal: Effect {
+                snapshot: Position::new(Value::UInt(tick)),
+                writes: std::mem::take(changes),
+            },
+            entry_accesses: fields
+                .contains_key(&entries)
+                .then(|| EntryDecision::decode(record_field(&fields, &entries).index_at(0))),
+        })
     }
 
     /// Release validated proposals through step `step` of writer `k`.
@@ -3637,104 +3619,74 @@ impl CommitProducer {
         store
     }
 
-    /// Pull writer `k` and answer each decision it brings that the store has not attempted, with
-    /// its proposal step and its item's position, in step order. The store validates the writer's
-    /// static reads even when the write set is empty. The take releases nothing.
-    fn take(&self, state: &mut CommitState, k: usize, changed: &mut bool) -> Vec<ReadyProposal> {
-        self.new_proposals(state, k, changed)
-            .into_iter()
-            .inspect(|ready| {
-                debug_assert!(
-                    state
-                        .engine
-                        .read()
-                        .unwrap()
-                        .decided_watermark()
-                        .as_ref()
-                        .is_some_and(|frontier| &ready.proposal.snapshot <= frontier),
-                    "a dispatched proposal reads a published snapshot, never a future frontier"
-                );
-                state.consumed[k] = decision_position(Some(ready.step));
-            })
-            .collect()
-    }
-
-    /// Record every validation outcome and release its proposal step.
-    fn commit_ready(&self, state: &mut CommitState, k: usize, decisions: Vec<ReadyProposal>) {
+    /// Validation records the outcome and releases the proposal even for an empty write set.
+    fn commit_ready(&self, state: &mut CommitState, k: usize, ready: ReadyProposal) {
         debug_assert!(
             self.ready(k, |key| state.engine.read().unwrap().base.contains_key(key)),
             "a proposal requires every cell its writer reads or writes to be initialized"
         );
-        #[cfg(debug_assertions)]
-        {
-            let mut items = std::collections::HashSet::new();
-            for ReadyProposal { item, .. } in &decisions {
-                debug_assert!(
-                    items.insert(item),
-                    "writer {k}'s attempt decides each item once: {item} is decided twice"
-                );
-            }
-        }
-        let mut stale = false;
-        for ReadyProposal {
+        let ReadyProposal {
             step,
             item,
             mut proposal,
             entry_accesses,
-        } in decisions
-        {
-            debug_assert!(
-                !stale,
-                "writer {k} submitted {item} before retrying its rejected proposal"
-            );
-            #[cfg(debug_assertions)]
-            let written: Vec<Value> = proposal.writes.keys().cloned().collect();
-            let snapshot = proposal.snapshot.clone();
-            let replies: Vec<_> = self
+        } = ready;
+        debug_assert!(
+            state
+                .engine
+                .read()
+                .unwrap()
+                .decided_watermark()
+                .as_ref()
+                .is_some_and(|frontier| &proposal.snapshot <= frontier),
+            "a dispatched proposal reads a published snapshot, never a future frontier"
+        );
+        #[cfg(debug_assertions)]
+        let written: Vec<Value> = proposal.writes.keys().cloned().collect();
+        let snapshot = proposal.snapshot.clone();
+        let replies: Vec<_> = self
+            .taps
+            .iter()
+            .filter_map(|tap| {
+                proposal.writes.remove(&tap.key).map(|change| {
+                    let Change::Replace(value) = change else {
+                        unreachable!("a reply writes one value")
+                    };
+                    (tap, value)
+                })
+            })
+            .collect();
+        let committed = matches!(
+            state.engine.write().unwrap().attempt_static(
+                &self.writer_reads[k],
+                proposal,
+                entry_accesses
+            ),
+            CommitOutcome::Committed { .. }
+        );
+        #[cfg(debug_assertions)]
+        if committed {
+            self.debug_assert_committed(state, k, &written);
+        }
+        if committed {
+            for (tap, value) in replies {
+                tap.stage(&item, value);
+            }
+            if let Some(tap) = self
                 .taps
                 .iter()
-                .filter_map(|tap| {
-                    proposal.writes.remove(&tap.key).map(|change| {
-                        let Change::Replace(value) = change else {
-                            unreachable!("a reply writes one value")
-                        };
-                        (tap, value)
-                    })
-                })
-                .collect();
-            let committed = matches!(
-                state.engine.write().unwrap().attempt_static(
-                    &self.writer_reads[k],
-                    proposal,
-                    entry_accesses
-                ),
-                CommitOutcome::Committed { .. }
-            );
-            #[cfg(debug_assertions)]
-            if committed {
-                self.debug_assert_committed(state, k, &written);
+                .find(|tap| self.writer_write_keys[k].contains(&tap.key))
+            {
+                tap.progress.decide(&item);
             }
-            if committed {
-                for (tap, value) in replies {
-                    tap.stage(&item, value);
-                }
-                if let Some(tap) = self
-                    .taps
-                    .iter()
-                    .find(|tap| self.writer_write_keys[k].contains(&tap.key))
-                {
-                    tap.progress.decide(&item);
-                }
-            }
-            stale = !committed;
-            state.attempts[k] = Some(crate::interpreter::StoreAttempt {
-                step,
-                item,
-                snapshot,
-                committed,
-            });
-            self.release_steps(state, k, step);
         }
+        state.attempts[k] = Some(crate::interpreter::StoreAttempt {
+            step,
+            item,
+            snapshot,
+            committed,
+        });
+        self.release_steps(state, k, step);
     }
 }
 
@@ -8332,7 +8284,7 @@ impl TileOperator for TransactWriter {
             state: std::sync::Mutex::new(TransactionWriterState {
                 body_producer,
                 complete: Predicate::False,
-                emitted: Vec::new(),
+                emitted: None,
             }),
         })
     }
@@ -8354,7 +8306,7 @@ struct InFlightProposal {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct TransactWriterCheckpoint {
     complete: Predicate,
-    emitted: Vec<InFlightProposal>,
+    emitted: Option<InFlightProposal>,
 }
 
 struct TransactWriterProducer {
@@ -8373,7 +8325,7 @@ struct TransactionWriterState {
     body_producer: Box<dyn TileProducer>,
     /// Attempt keys whose proposals are decided, including keys without a row.
     complete: Predicate,
-    emitted: Vec<InFlightProposal>,
+    emitted: Option<InFlightProposal>,
 }
 
 impl TransactWriterProducer {
@@ -8452,30 +8404,6 @@ impl TransactWriterProducer {
     }
 }
 
-impl TransactWriterProducer {
-    fn debug_assert_position_invariant(&self, state: &mut TransactionWriterState) {
-        // The proposal stream is append-only and consumer-indexed
-        // (`CommitProducer` reads it by position), so a live window's entries stay
-        // in emission order: each proposal is decided from a strictly later driver
-        // position than the one before. A window that ever went backwards would
-        // mean a position had shifted under the consumer's cursor. Driver positions
-        // are the ordering because they are what the writer names an attempt by —
-        // source positions identify items but do not order attempts.
-        debug_assert!(
-            state
-                .emitted
-                .windows(2)
-                .all(|w| w[0].attempt.step < w[1].attempt.step),
-            "the live proposal window is out of attempt order: {:?}",
-            state
-                .emitted
-                .iter()
-                .map(|p| p.attempt.step)
-                .collect::<Vec<_>>()
-        );
-    }
-}
-
 impl Breaker for TransactWriterProducer {
     /// A writer proposes its attempts in order.
     fn consumes_concurrently(&self) -> bool {
@@ -8536,15 +8464,15 @@ impl Breaker for TransactWriterProducer {
                 body_decision_at(&body_tile, step, &self.write_keys, &self.tap_fields)
             {
                 // The store releases the preceding proposal before publishing its outcome.
-                debug_assert!(
-                    state.emitted.is_empty(),
+                assert!(
+                    state.emitted.is_none(),
                     "a new attempt follows the release of its previous proposal"
                 );
                 // Only one proposal can occupy a step. Validation releases the entire
                 // prefix, so the body may never wake us for its other, absent keys.
                 complete = complete.union(&attempt_prefix(step));
                 // The writer holds the attempt row until validation releases its proposal.
-                state.emitted.push(self.proposal(decision, attempt));
+                state.emitted = Some(self.proposal(decision, attempt));
             } else {
                 // A visible key can still lack a decision. Only this attempt stays open.
                 complete = complete.minus(&Predicate::point(attempt.value()));
@@ -8556,7 +8484,6 @@ impl Breaker for TransactWriterProducer {
                 );
             }
         }
-        self.debug_assert_position_invariant(state);
         if !complete.subsumes(&state.complete) {
             complete = complete.union(&state.complete);
         }
@@ -8570,7 +8497,7 @@ impl Breaker for TransactWriterProducer {
         // A body can close through several disjoint statements. No single
         // arm needs to be universal when their union covers every attempt.
         state.complete = complete;
-        if state.emitted.is_empty() && state.complete.subsumes(&Predicate::True) {
+        if state.emitted.is_none() && state.complete.subsumes(&Predicate::True) {
             state.complete = Predicate::True;
             state
                 .body_producer
@@ -8594,7 +8521,7 @@ impl BreakingProducer for TransactWriterProducer {
 }
 
 impl Checkpointed for TransactWriterProducer {
-    /// The proposals the store still holds and the exact attempt domain.
+    /// The outstanding proposal and the exact attempt domain.
     fn reserve_checkpoint(
         &self,
         mode: checkpoint::Reservation,
@@ -8665,7 +8592,7 @@ impl TileProducer for TransactWriterProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        ProducerStateInfo::holding(state.emitted.iter().map(|p| p.writes.len()).sum())
+        ProducerStateInfo::holding(state.emitted.as_ref().map_or(0, |p| p.writes.len()))
     }
 
     fn get_impl(&self, guard: TileGuard) -> Tile {
@@ -8691,21 +8618,12 @@ impl TileProducer for TransactWriterProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        // Release the validated attempts' rows and compact the proposal prefix.
-        self.debug_assert_position_invariant(state);
-        //
-        // The window holds rows, so it acts on the rows the release names whole. What the
-        // release names of a row's values is withheld from the output (`get_impl`).
-        let pred = &obsolete_guard.whole_keys();
-        let drop = state
+        // A partial release hides fields on read but keeps the proposal and its body row.
+        if let Some(proposal) = state
             .emitted
-            .iter()
-            .take_while(|p| pred.contains(&p.attempt.value()))
-            .count();
-        if drop > 0 {
-            let step = state.emitted[drop - 1].attempt.step;
-            self.release_attempts_through(state, step);
-            state.emitted.drain(0..drop);
+            .take_if(|p| obsolete_guard.whole_keys().contains(&p.attempt.value()))
+        {
+            self.release_attempts_through(state, proposal.attempt.step);
         }
     }
 }
@@ -12586,13 +12504,14 @@ mod tests {
                     Change::Replace(int(1)),
                 )]))]),
             )]))),
-            Predicate::True,
+            attempt_prefix(step),
             BitSet::new(),
         );
         let (writer, _, released) = ProjectionSpy::new(proposal, tiling);
         let before = {
             let mut state = producer.state.lock().unwrap();
             state.writer_producers[0] = Box::new(writer);
+            state.writer_terminal[0] = false;
             state.engine.read().unwrap().watermark()
         };
         let proposals = proposal_input_tiling(1).universal_guard();
@@ -13425,9 +13344,8 @@ mod tests {
         pull();
         let saved: TransactWriterCheckpoint =
             checkpoint::decode("writer", &capture_drive(&*breaker).state);
-        assert_eq!(
-            saved.emitted.len(),
-            1,
+        assert!(
+            saved.emitted.is_some(),
             "a repeated body delivery proposes only once"
         );
         writer.release(TileGuard::Function(FunctionGuard::Domain(attempt_prefix(
@@ -13437,7 +13355,7 @@ mod tests {
         let saved: TransactWriterCheckpoint =
             checkpoint::decode("writer", &capture_drive(&*breaker).state);
         assert!(
-            saved.emitted.is_empty(),
+            saved.emitted.is_none(),
             "a released step cannot propose again"
         );
         *snapshot.write().unwrap() = body.empty_tile();

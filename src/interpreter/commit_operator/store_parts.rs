@@ -964,7 +964,7 @@ mod tests {
         };
         let writer = TransactWriterCheckpoint {
             complete: attempt_prefix(0),
-            emitted: vec![proposal(0)],
+            emitted: Some(proposal(0)),
         };
         commit(&mut engine, HashMap::from([(key.clone(), row(3, 4))]));
         let mut changes = Changes::default();
@@ -972,7 +972,7 @@ mod tests {
         let bytes = checkpoint::encode("pending field change", &(writer, frontier));
         let mut rows = BTreeMap::new();
         apply(&mut rows, changes);
-        let (mut writer, frontier): (TransactWriterCheckpoint, TransactionFrontier) =
+        let (writer, frontier): (TransactWriterCheckpoint, TransactionFrontier) =
             checkpoint::decode("pending field change", &bytes);
         let mut engine = Restored::read(rows.into_iter().collect(), 0)
             .unwrap()
@@ -990,7 +990,7 @@ mod tests {
             engine.attempt_static(keys, effect, None)
         };
         assert_eq!(
-            attempt(&mut engine, writer.emitted.pop().unwrap()),
+            attempt(&mut engine, writer.emitted.unwrap()),
             CommitOutcome::Stale
         );
         assert_eq!(engine.read_as_of(&at(1), &key), Some(row(3, 4)));
@@ -1655,7 +1655,7 @@ mod tests {
             commit(&mut engine, HashMap::new());
             let pending = TransactWriterCheckpoint {
                 complete: attempt_prefix(0),
-                emitted: vec![InFlightProposal {
+                emitted: Some(InFlightProposal {
                     writes: HashMap::new(),
                     entry_accesses: Some(observation(None).observations(&slots)),
                     attempt: AttemptKey {
@@ -1663,7 +1663,7 @@ mod tests {
                         item: at(7),
                         tick: engine.watermark().value().as_uint(),
                     },
-                }],
+                }),
             };
             let insertion = EntryDecision {
                 edits: HashMap::from([(
@@ -1690,7 +1690,7 @@ mod tests {
             let bytes = checkpoint::encode("pending writer", &(pending, frontier));
             let mut rows = BTreeMap::new();
             apply(&mut rows, changes);
-            let (mut writer, frontier): (TransactWriterCheckpoint, TransactionFrontier) =
+            let (writer, frontier): (TransactWriterCheckpoint, TransactionFrontier) =
                 checkpoint::decode("pending writer", &bytes);
             let mut engine = Restored::read(rows.into_iter().collect(), 0)
                 .unwrap()
@@ -1701,7 +1701,7 @@ mod tests {
                 Some(initial),
                 "the recovered snapshot includes the write before the pinned tick"
             );
-            let p = writer.emitted.pop().unwrap();
+            let p = writer.emitted.unwrap();
             let decision = p.entry_accesses.map(EntryDecision::decode);
             let result = engine.attempt_static(
                 keys,
