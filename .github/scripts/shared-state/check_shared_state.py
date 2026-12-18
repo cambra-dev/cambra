@@ -160,7 +160,8 @@ EXPECTED_EXCEPTIONS = [
     ("src/interpreter/tile_operators/aggregate.rs", "cell of `ExtractedAggregate`"),
     ("src/interpreter/tile_operators/aggregate.rs", "cell of `MapAggregateState`"),
     ("src/interpreter/tile_operators/extract_final.rs", "cell of `FinalValueState`"),
-    ("src/interpreter/tile_operators/fanout.rs", "cell of `Tile`"),
+    # The memo holds its tile and pending row changes under the same producer lock.
+    ("src/interpreter/tile_operators/fanout.rs", "cell of `MemoCache`"),
     # All reply ports of one writer publish the same exact completion.
     ("src/interpreter/commit_operator/replies.rs", "cell of `Progress`"),
     # The commit producer owns sparse rows behind one ordinary fan-out per tap.
