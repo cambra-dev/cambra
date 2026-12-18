@@ -105,3 +105,61 @@ pub(crate) fn crash(previous: &Frame, next: &Frame, stop: usize) -> Frame {
     );
     result
 }
+
+type Part = (Vec<u8>, Vec<u8>);
+
+/// Subscribe in reverse write order and advance storage one group
+/// checkpoint at a time. A commit clock cannot identify the middle batch.
+pub(crate) fn held_decisions(frames: [&[Part]; 3]) {
+    let committer = CheckpointCommitter::in_memory();
+    committer.open(1127).unwrap();
+    committer.commit_at_steps();
+    let (send, recv) = std::sync::mpsc::channel();
+    let written = frames.map(|frame| {
+        let mut batch = Batch::default();
+        for (i, (state, release)) in frame.iter().enumerate() {
+            batch
+                .writes
+                .push((CheckpointKey::State(i), Some(state.clone())));
+            batch
+                .writes
+                .push((CheckpointKey::Released(i), Some(release.clone())));
+        }
+        committer.write(CheckpointFile::Group(0), batch).unwrap()
+    });
+    for (i, batch) in written.iter().enumerate().rev() {
+        let notify = send.clone();
+        committer.subscribe(
+            batch.clone(),
+            Box::new(move |result| {
+                result.unwrap();
+                notify.send(i).unwrap();
+            }),
+        );
+    }
+    assert!(
+        recv.try_recv().is_err(),
+        "an enqueued batch alone covers no decision"
+    );
+    for (index, frame) in frames.iter().enumerate() {
+        committer.flush_first(1);
+        assert_eq!(
+            recv.try_recv().unwrap(),
+            index,
+            "only the committed prefix can notify"
+        );
+        assert!(recv.try_recv().is_err(), "a later decision stays pending");
+        let records = committer.crashed().open(1127).unwrap();
+        for (i, (state, release)) in frame.iter().enumerate() {
+            assert_eq!(records[&CheckpointKey::State(i)], *state);
+            assert_eq!(records[&CheckpointKey::Released(i)], *release);
+        }
+        for (i, handle) in written.iter().enumerate() {
+            assert_eq!(
+                handle.durable(),
+                i <= index,
+                "coverage follows batch identity"
+            );
+        }
+    }
+}
