@@ -1876,7 +1876,7 @@ impl Checkpointed for CommitProducer {
                         })
                         .collect(),
                     base_count: engine.base.len(),
-                    engine: changes.engine(&[], &mut engine),
+                    engine: changes.transaction(&mut engine),
 
                     #[cfg(debug_assertions)]
                     reported_closed: state.reported_closed.clone(),
@@ -3159,7 +3159,7 @@ struct CommitCheckpoint {
     // All reply taps of a writer share the same published positions.
     reply_progress: Vec<(usize, Predicate)>,
     base_count: usize,
-    engine: store_parts::Frontier,
+    engine: store_parts::TransactionFrontier,
     #[cfg(debug_assertions)]
     reported_closed: std::collections::HashSet<Value>,
 }

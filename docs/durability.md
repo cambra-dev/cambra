@@ -1813,6 +1813,11 @@ count in the header. Each row has a record keyed by its enclosing path and its
 own key. A branch records its child count, including zero when the last child leaves. A leaf
 records the engine frontier. Recovery checks the counts and orders siblings by their Cambra keys.
 
+An induction frontier records the last decided position and the first retained position.
+A decision can leave the accumulator unchanged. Reclamation can drop every position while
+keeping an earlier write for its carried value. Only a transaction frontier needs the
+validation floor, deletion history and map replacement ticks.
+
 The store captures its body release with the engines. Recovery reads whole rows and the
 consumed prefix of the current row from that release. A nested body can already have stated
 that later positions are empty. It restates those gaps on replay because the store has yet

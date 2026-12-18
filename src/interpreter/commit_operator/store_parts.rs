@@ -26,15 +26,22 @@ struct MapDelta {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-pub(super) struct Frontier {
+pub(super) struct TransactionFrontier {
     pub(super) decided: Option<Position>,
     first: Option<Position>,
     evidence: commit_log::Evidence,
 }
 
+/// Reclamation can remove the last decision while an earlier write still supplies a carry.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct InductionFrontier {
+    decided: Option<Position>,
+    first: Option<Position>,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) enum Shape {
-    Store(Option<Frontier>),
+    Store(Option<InductionFrontier>),
     Rows(usize),
 }
 
@@ -320,107 +327,106 @@ impl Changes {
         }
     }
 
-    pub(super) fn engine(&mut self, row: &[Value], engine: &mut CommitEngine) -> Frontier {
-        let mut frontier = Frontier {
-            decided: engine.decided_watermark(),
-            first: engine.positions().next(),
-            evidence: match &engine.history {
-                History::Transaction(log) => log.evidence(),
-                _ => Default::default(),
-            },
+    pub(super) fn transaction(&mut self, engine: &mut CommitEngine) -> TransactionFrontier {
+        let History::Transaction(log) = &mut engine.history else {
+            unreachable!("a transaction checkpoint captures a commit log")
         };
-        if let History::Transaction(log) = &mut engine.history {
-            if log.last_pack != 0 && log.floor > log.saved_floor {
-                self.expire = Some(log.floor);
-                if log.last_pack <= log.floor {
-                    log.last_pack = 0;
-                }
+        if log.last_pack != 0 && log.floor > log.saved_floor {
+            self.expire = Some(log.floor);
+            if log.last_pack <= log.floor {
+                log.last_pack = 0;
             }
-            log.saved_floor = log.floor;
-            let first = log.reclaimed_before();
-            let writes = &mut log.base_writes;
-            let mut capture = |key: &Value| {
-                let base = match &engine.base[key] {
-                    CellValue::Whole(v) => Base::Whole(v.clone()),
-                    CellValue::Map(map) => {
-                        let versions = log
-                            .cells
-                            .entry(key.clone())
-                            .or_default()
-                            .map
-                            .get_or_insert_default();
-                        let mut save = |input: Value, value: Option<Value>| {
-                            let tick = versions
-                                .last
-                                .get(&input)
-                                .copied()
-                                .filter(|t| *t < first)
-                                .unwrap_or(0);
-                            if value.is_none() && tick != 0 {
-                                self.fresh.push((tick, key.clone(), input.clone()));
-                            }
-                            (input, value.map(|value| SavedEntry { value, tick }))
-                        };
-                        let entries = match writes.edits.remove(key) {
-                            None => {
-                                let mut entries: Vec<_> = map
-                                    .iter()
-                                    .map(|(k, v)| save(k.clone(), Some(v.clone())))
-                                    .collect();
-                                for (input, t) in &versions.last {
-                                    if *t < first && map.get(input).is_none() {
-                                        entries.push(save(input.clone(), None));
-                                    }
-                                }
-                                entries
-                            }
-                            Some(keys) => keys
-                                .into_iter()
-                                .map(|k| {
-                                    let v = map.get(&k).cloned();
-                                    save(k, v)
-                                })
-                                .collect(),
-                        };
-                        self.maps.push(MapDelta {
-                            key: key.clone(),
-                            entries,
-                        });
-                        Base::Map { count: map.len() }
-                    }
-                };
-                self.bases.push((
-                    key.clone(),
-                    (log.cells.get(key).and_then(|cell| cell.base.clone()), base),
-                ));
-            };
-            if engine.dirty.is_some() {
-                for key in writes.dirty.drain() {
-                    capture(&key);
-                }
-            } else {
-                for key in engine.base.keys() {
-                    capture(key);
-                }
-            }
-            if let Some(dirty) = &mut engine.dirty {
-                for pos in dirty.positions.drain() {
-                    let writes = log.writes(&pos);
-                    self.stores.push((row.to_vec(), Some(pos), writes));
-                }
-            } else {
-                engine.dirty = Some(Box::default());
-                for pos in log.positions() {
-                    let writes = log.writes(&pos);
-                    self.stores.push((row.to_vec(), Some(pos), writes));
-                }
-            }
-            self.pack(log);
-            frontier.evidence.last_pack = log.last_pack;
-            return frontier;
         }
+        log.saved_floor = log.floor;
+        let first = log.reclaimed_before();
+        let writes = &mut log.base_writes;
+        let mut capture = |key: &Value| {
+            let base = match &engine.base[key] {
+                CellValue::Whole(v) => Base::Whole(v.clone()),
+                CellValue::Map(map) => {
+                    let versions = log
+                        .cells
+                        .entry(key.clone())
+                        .or_default()
+                        .map
+                        .get_or_insert_default();
+                    let mut save = |input: Value, value: Option<Value>| {
+                        let tick = versions
+                            .last
+                            .get(&input)
+                            .copied()
+                            .filter(|t| *t < first)
+                            .unwrap_or(0);
+                        if value.is_none() && tick != 0 {
+                            self.fresh.push((tick, key.clone(), input.clone()));
+                        }
+                        (input, value.map(|value| SavedEntry { value, tick }))
+                    };
+                    let entries = match writes.edits.remove(key) {
+                        None => {
+                            let mut entries: Vec<_> = map
+                                .iter()
+                                .map(|(k, v)| save(k.clone(), Some(v.clone())))
+                                .collect();
+                            for (input, t) in &versions.last {
+                                if *t < first && map.get(input).is_none() {
+                                    entries.push(save(input.clone(), None));
+                                }
+                            }
+                            entries
+                        }
+                        Some(keys) => keys
+                            .into_iter()
+                            .map(|k| {
+                                let v = map.get(&k).cloned();
+                                save(k, v)
+                            })
+                            .collect(),
+                    };
+                    self.maps.push(MapDelta {
+                        key: key.clone(),
+                        entries,
+                    });
+                    Base::Map { count: map.len() }
+                }
+            };
+            self.bases.push((
+                key.clone(),
+                (log.cells.get(key).and_then(|cell| cell.base.clone()), base),
+            ));
+        };
+        if engine.dirty.is_some() {
+            for key in writes.dirty.drain() {
+                capture(&key);
+            }
+        } else {
+            for key in engine.base.keys() {
+                capture(key);
+            }
+        }
+        if let Some(dirty) = &mut engine.dirty {
+            for pos in dirty.positions.drain() {
+                let writes = log.writes(&pos);
+                self.stores.push((Vec::new(), Some(pos), writes));
+            }
+        } else {
+            engine.dirty = Some(Box::default());
+            for pos in log.positions() {
+                let writes = log.writes(&pos);
+                self.stores.push((Vec::new(), Some(pos), writes));
+            }
+        }
+        self.pack(log);
+        TransactionFrontier {
+            decided: Some(log.watermark()),
+            first: log.positions().next(),
+            evidence: log.evidence(),
+        }
+    }
+
+    fn induction(&mut self, row: &[Value], engine: &mut CommitEngine) -> InductionFrontier {
         let History::Induction(h) = &engine.history else {
-            unreachable!()
+            unreachable!("an induction checkpoint captures sparse positions")
         };
         if engine.dirty.is_none() {
             self.seeds.push((
@@ -465,12 +471,15 @@ impl Changes {
                     .map(|(p, w)| (row.to_vec(), Some(p), Some(w))),
             );
         }
-        frontier
+        InductionFrontier {
+            decided: h.decided.clone(),
+            first: h.decided_positions.first().cloned(),
+        }
     }
 
     fn node(&mut self, row: &[Value], engines: &mut Engines) -> Shape {
         match engines {
-            Engines::Store(engine) => Shape::Store(engine.as_mut().map(|e| self.engine(row, e))),
+            Engines::Store(engine) => Shape::Store(engine.as_mut().map(|e| self.induction(row, e))),
             Engines::Rows(rows) => Shape::Rows(rows.len()),
         }
     }
@@ -613,7 +622,7 @@ impl Restored {
         Ok(data)
     }
 
-    pub(super) fn transaction(&mut self, f: Frontier) -> Result<CommitEngine, String> {
+    pub(super) fn transaction(&mut self, f: TransactionFrontier) -> Result<CommitEngine, String> {
         if !matches!(
             f.decided.as_ref().map(Position::value),
             Some(Value::UInt(_))
@@ -737,12 +746,12 @@ impl Restored {
         })
     }
 
-    fn engine(&mut self, row: &[Value], f: Frontier) -> Result<CommitEngine, String> {
+    fn induction(&mut self, row: &[Value], f: InductionFrontier) -> Result<CommitEngine, String> {
         let data = self.rows.remove(row).ok_or("missing engine row")?;
         Self::restore_row(data, f)
     }
 
-    fn restore_row(mut data: Row, f: Frontier) -> Result<CommitEngine, String> {
+    fn restore_row(mut data: Row, f: InductionFrontier) -> Result<CommitEngine, String> {
         // Compare decoded values fallibly before inserting any into an ordered
         // engine log. Postcard bytes do not give the logical position order.
         let mut incomparable = false;
@@ -808,9 +817,9 @@ impl Restored {
         depth: usize,
     ) -> Result<Engines, String> {
         match shape {
-            Shape::Store(f) if depth == 0 => {
-                Ok(Engines::Store(f.map(|f| self.engine(row, f)).transpose()?))
-            }
+            Shape::Store(f) if depth == 0 => Ok(Engines::Store(
+                f.map(|f| self.induction(row, f)).transpose()?,
+            )),
             Shape::Rows(count) if depth > 0 => {
                 let mut rows = self.children.remove(row.as_slice()).unwrap_or_default();
                 if rows.len() != count {
@@ -867,7 +876,7 @@ mod tests {
         let mut rows = BTreeMap::new();
         let checkpoint = |rows: &mut BTreeMap<Vec<u8>, Vec<u8>>, engine: &mut CommitEngine| {
             let mut delta = Changes::default();
-            let frontier = delta.engine(&[], engine);
+            let frontier = delta.transaction(engine);
             apply(rows, delta);
             let frontier =
                 checkpoint::decode("frontier", &checkpoint::encode("frontier", &frontier));
@@ -912,7 +921,7 @@ mod tests {
         engine.gc_released_prefix(&at(2));
         let mut rows = BTreeMap::new();
         let mut delta = Changes::default();
-        let frontier = delta.engine(&[], &mut engine);
+        let frontier = delta.transaction(&mut engine);
         apply(&mut rows, delta);
         let mut engine = Restored::read(rows.into_iter().collect(), 0)
             .unwrap()
@@ -960,11 +969,11 @@ mod tests {
         };
         commit(&mut engine, HashMap::from([(key.clone(), row(3, 4))]));
         let mut changes = Changes::default();
-        let frontier = changes.engine(&[], &mut engine);
+        let frontier = changes.transaction(&mut engine);
         let bytes = checkpoint::encode("pending field change", &(writer, frontier));
         let mut rows = BTreeMap::new();
         apply(&mut rows, changes);
-        let (mut writer, frontier): (TransactWriterCheckpoint, Frontier) =
+        let (mut writer, frontier): (TransactWriterCheckpoint, TransactionFrontier) =
             checkpoint::decode("pending field change", &bytes);
         let mut engine = Restored::read(rows.into_iter().collect(), 0)
             .unwrap()
@@ -1038,7 +1047,7 @@ mod tests {
         for through in [0, 1] {
             engine.gc_released_prefix(&at(through));
             let mut delta = Changes::default();
-            let frontier = delta.engine(&[], &mut engine);
+            let frontier = delta.transaction(&mut engine);
             apply(&mut rows, delta);
             engine = Restored::read(rows.clone().into_iter().collect(), 0)
                 .unwrap()
@@ -1110,7 +1119,7 @@ mod tests {
         ]));
         let mut rows = BTreeMap::new();
         let mut initial = Changes::default();
-        initial.engine(&[], &mut engine);
+        initial.transaction(&mut engine);
         apply(&mut rows, initial);
         commit(&mut engine, HashMap::from([(map.clone(), map_of(&[2]))]));
         commit(
@@ -1119,9 +1128,9 @@ mod tests {
         );
         engine.gc_released_prefix(&at(2));
         let mut update = Changes::default();
-        let mut header = update.engine(&[], &mut engine);
+        let mut header = update.transaction(&mut engine);
         apply(&mut rows, update);
-        let open = |h: &Frontier| {
+        let open = |h: &TransactionFrontier| {
             Restored::read(rows.clone().into_iter().collect(), 0)
                 .unwrap()
                 .transaction(checkpoint::decode(
@@ -1149,7 +1158,7 @@ mod tests {
         let mut rows = BTreeMap::new();
         let checkpoint = |e: &mut CommitEngine, rows: &mut BTreeMap<Vec<u8>, Vec<u8>>| {
             let mut delta = Changes::default();
-            let frontier = delta.engine(&[], e);
+            let frontier = delta.transaction(e);
             apply(rows, delta);
             Restored::read(rows.clone().into_iter().collect(), 0)
                 .unwrap()
@@ -1207,7 +1216,7 @@ mod tests {
         let mut rows = BTreeMap::new();
         let checkpoint = |e: &mut CommitEngine, rows: &mut BTreeMap<Vec<u8>, Vec<u8>>| {
             let mut delta = Changes::default();
-            let frontier = delta.engine(&[], e);
+            let frontier = delta.transaction(e);
             apply(rows, delta);
             Restored::read(rows.clone().into_iter().collect(), 0)
                 .unwrap()
@@ -1262,7 +1271,7 @@ mod tests {
         let mut rows = BTreeMap::new();
         let save = |e: &mut CommitEngine, rows: &mut BTreeMap<Vec<u8>, Vec<u8>>| {
             let mut delta = Changes::default();
-            let frontier = delta.engine(&[], e);
+            let frontier = delta.transaction(e);
             apply(rows, delta);
             checkpoint::encode("frontier", &frontier)
         };
@@ -1346,7 +1355,7 @@ mod tests {
         let mut rows = BTreeMap::new();
         let save = |e: &mut CommitEngine, rows: &mut BTreeMap<Vec<u8>, Vec<u8>>| {
             let mut delta = Changes::default();
-            let frontier = delta.engine(&[], e);
+            let frontier = delta.transaction(e);
             apply(rows, delta);
             checkpoint::encode("frontier", &frontier)
         };
@@ -1420,7 +1429,7 @@ mod tests {
         let mut rows = BTreeMap::new();
         let reopen = |e: &mut CommitEngine, rows: &mut BTreeMap<Vec<u8>, Vec<u8>>| {
             let mut delta = Changes::default();
-            let frontier = delta.engine(&[], e);
+            let frontier = delta.transaction(e);
             apply(rows, delta);
             let f = checkpoint::decode("frontier", &checkpoint::encode("frontier", &frontier));
             Restored::read(rows.clone().into_iter().collect(), 0)
@@ -1475,14 +1484,14 @@ mod tests {
         )]));
         let mut rows = BTreeMap::new();
         let mut seed = Changes::default();
-        seed.engine(&[], &mut e);
+        seed.transaction(&mut e);
         apply(&mut rows, seed);
         for k in 0..128 {
             edit_map(&mut e, k, (k % 2 == 0).then_some(k));
         }
         e.gc_released_prefix(&at(128));
         let mut delta = Changes::default();
-        let f = delta.engine(&[], &mut e);
+        let f = delta.transaction(&mut e);
         apply(&mut rows, delta);
         e = Restored::read(rows.clone().into_iter().collect(), 0)
             .unwrap()
@@ -1491,7 +1500,7 @@ mod tests {
         edit_map(&mut e, 0, Some(7));
         e.gc_released_prefix(&at(129));
         let mut delta = Changes::default();
-        let f = delta.engine(&[], &mut e);
+        let f = delta.transaction(&mut e);
         assert_eq!(
             delta.maps[0].entries.len(),
             1,
@@ -1508,7 +1517,7 @@ mod tests {
             .unwrap();
         e.retire_validation(64);
         let mut delta = Changes::default();
-        let f = delta.engine(&[], &mut e);
+        let f = delta.transaction(&mut e);
         assert_eq!(
             delta.expire,
             Some(64),
@@ -1537,7 +1546,7 @@ mod tests {
         commit(&mut e, HashMap::from([(map.clone(), map_of(&[0]))]));
         e.gc_released_prefix(&at(130));
         let mut delta = Changes::default();
-        let f = delta.engine(&[], &mut e);
+        let f = delta.transaction(&mut e);
         apply(&mut rows, delta);
         assert_eq!(
             rows.keys()
@@ -1594,7 +1603,7 @@ mod tests {
                         e.gc_released_prefix(&at(cut));
                     }
                     let mut changes = Changes::default();
-                    let frontier = changes.engine(&[], &mut e);
+                    let frontier = changes.transaction(&mut e);
                     let mut rows = BTreeMap::new();
                     apply(&mut rows, changes);
                     records.push((checkpoint::encode("frontier", &frontier), rows.clone()));
@@ -1679,11 +1688,11 @@ mod tests {
                 engine.gc_released_prefix(&at(1));
             }
             let mut changes = Changes::default();
-            let frontier = changes.engine(&[], &mut engine);
+            let frontier = changes.transaction(&mut engine);
             let bytes = checkpoint::encode("pending writer", &(pending, frontier));
             let mut rows = BTreeMap::new();
             apply(&mut rows, changes);
-            let (mut writer, frontier): (TransactWriterCheckpoint, Frontier) =
+            let (mut writer, frontier): (TransactWriterCheckpoint, TransactionFrontier) =
                 checkpoint::decode("pending writer", &bytes);
             let mut engine = Restored::read(rows.into_iter().collect(), 0)
                 .unwrap()
@@ -1817,7 +1826,7 @@ mod tests {
             engine.gc_released_prefix(&at(through));
             let before = read(&engine);
             let mut delta = Changes::default();
-            let f = delta.engine(&[], &mut engine);
+            let f = delta.transaction(&mut engine);
             apply(&mut rows, delta);
             engine = Restored::read(rows.clone().into_iter().rev().collect(), 0)
                 .unwrap()
@@ -1848,7 +1857,7 @@ mod tests {
         )]));
         let before = engine.read_as_of(&at(0), &key).unwrap();
         let mut delta = Changes::default();
-        let f = delta.engine(&[], &mut engine);
+        let f = delta.transaction(&mut engine);
         let mut rows = BTreeMap::new();
         apply(&mut rows, delta);
         let engine = Restored::read(rows.into_iter().rev().collect(), 0)
@@ -1868,13 +1877,13 @@ mod tests {
         let mut engine = CommitEngine::new(HashMap::new());
         let mut rows = BTreeMap::new();
         let mut initial = Changes::default();
-        initial.engine(&[], &mut engine);
+        initial.transaction(&mut engine);
         apply(&mut rows, initial);
         engine.install_seed(Value::Unit, map_of(&[42, 7]));
         edit_map(&mut engine, 42, Some(130));
         engine.gc_released_prefix(&at(1));
         let mut delta = Changes::default();
-        let f = delta.engine(&[], &mut engine);
+        let f = delta.transaction(&mut engine);
         apply(&mut rows, delta);
         let reopened = Restored::read(rows.into_iter().collect(), 0)
             .unwrap()
@@ -1908,7 +1917,7 @@ mod tests {
         );
         engine.gc_released_prefix(&at(1));
         let mut delta = Changes::default();
-        let frontier = delta.engine(&[], &mut engine);
+        let frontier = delta.transaction(&mut engine);
         let mut rows = BTreeMap::new();
         apply(&mut rows, delta);
         let reopened = Restored::read(rows.into_iter().rev().collect(), 0)
@@ -1941,7 +1950,7 @@ mod tests {
             engine.gc_released_prefix(&at(tick));
             check(&engine);
             let mut delta = Changes::default();
-            let f = delta.engine(&[], &mut engine);
+            let f = delta.transaction(&mut engine);
             apply(&mut rows, delta);
             engine = Restored::read(rows.clone().into_iter().rev().collect(), 0)
                 .unwrap()
@@ -1956,7 +1965,7 @@ mod tests {
         let mut engine = CommitEngine::new(HashMap::from([(Value::Unit, map_of(&[3, 1, 2]))]));
         let mut rows = BTreeMap::new();
         let mut initial = Changes::default();
-        initial.engine(&[], &mut engine);
+        initial.transaction(&mut engine);
         apply(&mut rows, initial);
         let entry = |k| path(vec![Value::UInt(4), Value::Unit, Value::UInt(k)]);
         let untouched = rows[&entry(2)].clone();
@@ -1967,7 +1976,7 @@ mod tests {
         edit_map(&mut engine, 1, Some(1));
         engine.gc_released_prefix(&at(4));
         let mut delta = Changes::default();
-        let frontier = delta.engine(&[], &mut engine);
+        let frontier = delta.transaction(&mut engine);
         assert_eq!(delta.maps.len(), 1);
         assert_eq!(delta.maps[0].entries.len(), 2, "one part per touched entry");
         assert!(
@@ -1991,7 +2000,7 @@ mod tests {
         );
         engine.retire_validation(5);
         let mut deletion = Changes::default();
-        let frontier = deletion.engine(&[], &mut engine);
+        let frontier = deletion.transaction(&mut engine);
         assert!(matches!(
             deletion.maps[0].entries.as_slice(),
             [(Value::UInt(2), None)]
@@ -2006,7 +2015,7 @@ mod tests {
         edit_map(&mut reopened, 2, Some(2));
         reopened.gc_released_prefix(&at(6));
         let mut insertion = Changes::default();
-        let frontier = insertion.engine(&[], &mut reopened);
+        let frontier = insertion.transaction(&mut reopened);
         apply(&mut rows, insertion);
         let after = Restored::read(rows.into_iter().collect(), 0)
             .unwrap()
@@ -2020,13 +2029,13 @@ mod tests {
         let mut engine = CommitEngine::new(HashMap::from([(Value::Unit, map_of(&[3, 1, 2]))]));
         let mut rows = BTreeMap::new();
         let mut initial = Changes::default();
-        initial.engine(&[], &mut engine);
+        initial.transaction(&mut engine);
         apply(&mut rows, initial);
         for keys in [&[2, 1, 4][..], &[], &[9, 7]] {
             commit(&mut engine, HashMap::from([(Value::Unit, map_of(keys))]));
             engine.gc_released_prefix(&engine.watermark());
             let mut delta = Changes::default();
-            let frontier = delta.engine(&[], &mut engine);
+            let frontier = delta.transaction(&mut engine);
             apply(&mut rows, delta);
             assert_eq!(
                 rows.len(),
@@ -2048,7 +2057,7 @@ mod tests {
     fn a_map_rejects_missing_entries_and_duplicate_inputs() {
         let mut engine = CommitEngine::new(HashMap::from([(Value::Unit, map_of(&[1, 2]))]));
         let mut delta = Changes::default();
-        let frontier = delta.engine(&[], &mut engine);
+        let frontier = delta.transaction(&mut engine);
         let mut rows = BTreeMap::new();
         apply(&mut rows, delta);
         let item = rows
@@ -2104,7 +2113,7 @@ mod tests {
                 engine.gc_released_prefix(&at(1));
             }
             let mut delta = Changes::default();
-            let frontier = delta.engine(&[], &mut engine);
+            let frontier = delta.transaction(&mut engine);
             apply(&mut rows, delta);
             engine = Restored::read(rows.clone().into_iter().collect(), 0)
                 .unwrap()
@@ -2127,7 +2136,7 @@ mod tests {
         );
         engine.gc_released_prefix(&at(2));
         let mut delta = Changes::default();
-        delta.engine(&[], &mut engine);
+        delta.transaction(&mut engine);
         assert!(
             delta.bases.iter().all(|(key, _)| key != &map),
             "reclaiming another variable leaves the map base untouched"
@@ -2179,7 +2188,7 @@ mod tests {
         for through in [0, 2, 4, 5] {
             engine.gc_released_prefix(&at(through));
             let mut delta = Changes::default();
-            let frontier = delta.engine(&[], &mut engine);
+            let frontier = delta.transaction(&mut engine);
             apply(&mut rows, delta);
             engine = Restored::read(rows.clone().into_iter().collect(), 0)
                 .unwrap()
@@ -2206,7 +2215,7 @@ mod tests {
         commit(&mut engine, HashMap::from([(Value::Unit, Value::UInt(7))]));
         let mut rows = BTreeMap::new();
         let mut first = Changes::default();
-        let frontier = first.engine(&[], &mut engine);
+        let frontier = first.transaction(&mut engine);
         apply(&mut rows, first);
         let mut restored = Restored::read(rows.clone().into_iter().collect(), 0)
             .unwrap()
@@ -2218,7 +2227,7 @@ mod tests {
         );
         restored.install_seed(key.clone(), Value::UInt(100));
         let mut second = Changes::default();
-        let frontier = second.engine(&[], &mut restored);
+        let frontier = second.transaction(&mut restored);
         assert!(
             second.stores.is_empty(),
             "a late seed rewrites no positions"
@@ -2243,21 +2252,26 @@ mod tests {
         engine.step(at(8), None);
         let mut rows = BTreeMap::new();
         let mut first = Changes::default();
-        let before = first.engine(&[], &mut engine);
+        let before = first.induction(&[], &mut engine);
+        assert_eq!(
+            checkpoint::encode("induction frontier", &before),
+            checkpoint::encode("decided and first retained", &(Some(at(8)), Some(at(2)))),
+            "an induction frontier encodes only the last decision and first retained position"
+        );
         engine.gc_released_prefix(&at(8));
         apply(&mut rows, first);
         let mut saved = Restored::read(rows.clone().into_iter().rev().collect(), 0).unwrap();
-        let prior = saved.engine(&[], before).unwrap();
+        let prior = saved.induction(&[], before).unwrap();
         assert_eq!(
             prior.induction().decided_positions,
             vec![at(2), at(8)],
             "a later release cannot change a detached domain"
         );
         let mut second = Changes::default();
-        let after = second.engine(&[], &mut engine);
+        let after = second.induction(&[], &mut engine);
         apply(&mut rows, second);
         let mut saved = Restored::read(rows.into_iter().collect(), 0).unwrap();
-        let mut reopened = saved.engine(&[], after).unwrap();
+        let mut reopened = saved.induction(&[], after).unwrap();
         assert!(
             reopened.induction().decided_positions.is_empty(),
             "a fully reclaimed domain stays empty"
@@ -2275,7 +2289,7 @@ mod tests {
             "the latest carry source survives reclamation"
         );
         let mut next = Changes::default();
-        next.engine(&[], &mut reopened);
+        next.induction(&[], &mut reopened);
         assert!(
             next.stores.is_empty(),
             "an unchanged restored engine rewrites no parts"
@@ -2286,7 +2300,7 @@ mod tests {
     fn mixed_position_domains_are_rejected_before_rendering() {
         let mut engine = CommitEngine::new(HashMap::new());
         let mut delta = Changes::default();
-        let f = delta.engine(&[], &mut engine);
+        let f = delta.transaction(&mut engine);
         let mut rows = BTreeMap::new();
         apply(&mut rows, delta);
         rows.insert(
@@ -2306,7 +2320,7 @@ mod tests {
         commit(&mut engine, HashMap::from([(Value::Unit, map_of(&[1, 2]))]));
         engine.gc_released_prefix(&at(1));
         let mut capture = Changes::default();
-        let frontier = capture.engine(&[], &mut engine);
+        let frontier = capture.transaction(&mut engine);
         let mut rows = BTreeMap::new();
         apply(&mut rows, capture);
         let engine = Restored::read(rows.into_iter().collect(), 0)
@@ -2334,7 +2348,7 @@ mod tests {
                     commit(&mut e, writes);
                 }
                 let mut initial = Changes::default();
-                initial.engine(&[], &mut e);
+                initial.transaction(&mut e);
                 apply(&mut rows, initial);
                 if first > 0 {
                     e.gc_released_prefix(&at(first - 1));
@@ -2348,7 +2362,7 @@ mod tests {
                         "the queue holds exactly the unreleased ticks"
                     );
                     let mut delta = Changes::default();
-                    let f = delta.engine(&[], &mut e);
+                    let f = delta.transaction(&mut e);
                     apply(&mut rows, delta);
                     e = Restored::read(rows.clone().into_iter().rev().collect(), 0)
                         .unwrap()
@@ -2376,7 +2390,7 @@ mod tests {
         commit(&mut engine, HashMap::new());
         commit(&mut engine, HashMap::new());
         let mut first = Changes::default();
-        let f = first.engine(&[], &mut engine);
+        let f = first.transaction(&mut engine);
         let mut rows = BTreeMap::new();
         apply(&mut rows, first);
         rows.remove(&path(vec![Value::UInt(1), Value::UInt(1)]));
@@ -2398,7 +2412,7 @@ mod tests {
             ]),
         );
         let mut first = Changes::default();
-        first.engine(&[], &mut engine);
+        first.transaction(&mut engine);
         let mut rows = BTreeMap::new();
         apply(&mut rows, first);
         commit(
@@ -2407,7 +2421,7 @@ mod tests {
         );
         engine.gc_released_prefix(&at(2));
         let mut second = Changes::default();
-        let f = second.engine(&[], &mut engine);
+        let f = second.transaction(&mut engine);
         apply(&mut rows, second);
         let reopened = Restored::read(rows.into_iter().collect(), 0)
             .unwrap()
@@ -2627,7 +2641,7 @@ mod tests {
         let row = [Value::UInt(3), Value::UInt(4)];
         let mut rows = BTreeMap::new();
         let mut first = Changes::default();
-        first.engine(&row, &mut engine);
+        first.induction(&row, &mut engine);
         apply(&mut rows, first);
         engine.gc_released_prefix(&at(1));
         let mut removed = Changes::default();
@@ -2650,7 +2664,7 @@ mod tests {
             },
         );
         assert!(
-            r.transaction(Frontier {
+            r.transaction(TransactionFrontier {
                 evidence: Default::default(),
                 first: Some(at(1)),
                 decided: Some(at(1))
@@ -2678,7 +2692,7 @@ mod tests {
                 },
             );
             assert!(
-                r.transaction(Frontier {
+                r.transaction(TransactionFrontier {
                     evidence: Default::default(),
                     first: Some(at(1)),
                     decided: Some(at(3))
