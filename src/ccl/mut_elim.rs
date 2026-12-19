@@ -3647,7 +3647,14 @@ impl<'a> WriterWalk<'a> {
     /// Walk `block` and return the value it ends in, where the walk stands: `unit` for a
     /// chain of statements, the branch's value for a branch of a writing `if` that binds
     /// one.
+    ///
+    /// The walk recurses once per statement, so a long block grows the stack as it goes.
     fn walk_chain(&mut self, block: Expr, kept: &mut Vec<Kept>) -> Expr {
+        crate::util::ensure_sufficient_stack(|| self.walk_statement(block, kept))
+    }
+
+    /// [`Self::walk_chain`] at `block`'s first statement.
+    fn walk_statement(&mut self, block: Expr, kept: &mut Vec<Kept>) -> Expr {
         let stmt_id = block.node_id();
         match block.node {
             TypedExprNode::Lit(Lit::Unit) => unit_expr(),

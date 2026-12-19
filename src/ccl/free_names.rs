@@ -12,13 +12,14 @@
 //! for `𝑖 > 0` reads `__elem^(𝑖−1)` where the refinement stands (`src/ccl/design/type-inference.md`,
 //! "A refinement's element is referenced by index").
 //!
-//! One walk answers four questions: every name read free ([`names`]), which of a set of names
-//! are ([`among`]), whether any of a set is ([`reads_any`]), and how many times one name is
-//! ([`count`]). A held term shared by `Rc` across slots is read once: [`names`] reads
-//! each one's free names once, relative to the term itself, and filters them by the binders
-//! in force at each slot it stands in; [`count`] counts each one once.
+//! One walk answers five questions: every name read free ([`names`]), which of a set of names
+//! are ([`among`]), whether any of a set is ([`reads_any`]), how many times one name is
+//! ([`count`]), and which names each binder's scope reads free ([`ScopeReads`]). A held term
+//! shared by `Rc` across slots is read once: [`names`] reads each one's free names once, relative
+//! to the term itself, and filters them by the binders in force at each slot it stands in;
+//! [`count`] counts each one once.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use crate::ccl::scope::{ScopedItem, for_each_scoped_item};
@@ -111,6 +112,65 @@ pub(crate) fn reads_any<'a>(
     !walk.into_names().is_empty()
 }
 
+/// The names each binder's scope in a term reads free, from one walk over the term.
+///
+/// A binder's scope is the child of a term node that the binder binds over: a lambda's body, a
+/// `let`'s body, a `match` arm's body. Its reads are the names it reads free under the walk's
+/// `reads`, its own binders included, among the names some binder in the term binds. A name the
+/// term reads free reaches no scope's reads.
+///
+/// A name that binds two scopes with different reads has no answer here: an inlined copy of a
+/// lambda can rebind a name another scope binds.
+pub(crate) struct ScopeReads {
+    /// Each binder's scope's reads, or `None` where the name binds scopes that read differently.
+    by_binder: HashMap<Name, Option<BTreeSet<Name>>>,
+}
+
+impl ScopeReads {
+    /// No scope's reads: every [`ScopeReads::of_binder`] is `None`.
+    pub(crate) fn none() -> Self {
+        ScopeReads {
+            by_binder: HashMap::new(),
+        }
+    }
+
+    /// Every binder's scope's reads in `e` under `reads`. One walk, which builds each scope's
+    /// reads from the scopes inside it.
+    pub(crate) fn of(e: &Expr, reads: Reads) -> Self {
+        let mut memo = BTreeMap::new();
+        let mut walk = Walk {
+            ask: Ask::Scopes {
+                bound: HashMap::new(),
+                frames: Vec::new(),
+                by_binder: HashMap::new(),
+            },
+            reads,
+            memo: &mut memo,
+        };
+        walk.expr(e);
+        match walk.ask {
+            Ask::Scopes {
+                frames, by_binder, ..
+            } => {
+                debug_assert!(
+                    frames.is_empty(),
+                    "every scope's frame closes with its walk"
+                );
+                ScopeReads { by_binder }
+            }
+            Ask::All { .. } | Ask::Among { .. } | Ask::One { .. } => {
+                unreachable!("the ask does not change during a walk")
+            }
+        }
+    }
+
+    /// The names the scope `binder` binds over reads free, where `binder` binds one scope in
+    /// the walked term, or several that read the same names.
+    pub(crate) fn of_binder(&self, binder: &Name) -> Option<&BTreeSet<Name>> {
+        self.by_binder.get(binder).and_then(Option::as_ref)
+    }
+}
+
 /// The free occurrences of `name` in `e` under `reads`.
 pub(crate) fn count(name: &Name, e: &Expr, reads: Reads) -> usize {
     let mut memo = BTreeMap::new();
@@ -150,6 +210,14 @@ enum Ask {
         /// The held terms counted, each with the target's shift there: a term shared at two
         /// depths reads two different elements.
         counted: BTreeSet<(PredicateId, u32)>,
+    },
+    /// Each binder's scope's reads ([`ScopeReads`]).
+    Scopes {
+        /// The names the binders where the walk stands bind, each with how many bind it.
+        bound: HashMap<Name, usize>,
+        /// The reads of each binder's scope the walk stands in, innermost last.
+        frames: Vec<BTreeSet<Name>>,
+        by_binder: HashMap<Name, Option<BTreeSet<Name>>>,
     },
 }
 
@@ -193,13 +261,16 @@ impl<'m> Walk<'m> {
         match self.ask {
             Ask::All { out, .. } | Ask::Among { out, .. } => out,
             Ask::One { .. } => unreachable!("a count walk answers a count"),
+            Ask::Scopes { .. } => unreachable!("a scopes walk answers per binder"),
         }
     }
 
     fn into_count(self) -> usize {
         match self.ask {
             Ask::One { count, .. } => count,
-            Ask::All { .. } | Ask::Among { .. } => unreachable!("a names walk answers names"),
+            Ask::All { .. } | Ask::Among { .. } | Ask::Scopes { .. } => {
+                unreachable!("a names walk answers names")
+            }
         }
     }
 
@@ -209,7 +280,7 @@ impl<'m> Walk<'m> {
             Ask::Among { live, out, first } => {
                 (*first && !out.is_empty()) || live.iter().all(|n| out.contains(n))
             }
-            Ask::All { .. } | Ask::One { .. } => false,
+            Ask::All { .. } | Ask::One { .. } | Ask::Scopes { .. } => false,
         }
     }
 
@@ -233,11 +304,33 @@ impl<'m> Walk<'m> {
                 count,
                 ..
             } => *count += usize::from(is_written(target, *shift, name)),
+            Ask::Scopes { bound, frames, .. } => {
+                if bound.contains_key(name)
+                    && let Some(frame) = frames.last_mut()
+                {
+                    frame.insert(name.clone());
+                }
+            }
         }
     }
 
     /// `f` under the binders `names`; a count walk skips what they shadow its name in.
     fn under<'a>(&mut self, names: impl IntoIterator<Item = &'a Name>, f: impl FnOnce(&mut Self)) {
+        self.under_scope(names, false, f);
+    }
+
+    /// `f` under the binders `names`, where `f` walks the scope of a term binder: a scopes walk
+    /// records what the scope reads under each of `names`.
+    fn scope<'a>(&mut self, names: impl IntoIterator<Item = &'a Name>, f: impl FnOnce(&mut Self)) {
+        self.under_scope(names, true, f);
+    }
+
+    fn under_scope<'a>(
+        &mut self,
+        names: impl IntoIterator<Item = &'a Name>,
+        record: bool,
+        f: impl FnOnce(&mut Self),
+    ) {
         match &mut self.ask {
             Ask::All { bound, .. } => {
                 let depth = bound.len();
@@ -274,6 +367,54 @@ impl<'m> Walk<'m> {
                     f(self);
                 }
             }
+            // The scope's reads are those of the scopes inside it, less what each binds, and its
+            // own reads of a name a binder where the walk stands binds.
+            Ask::Scopes { bound, frames, .. } => {
+                let names: Vec<Name> = names.into_iter().cloned().collect();
+                if names.is_empty() {
+                    f(self);
+                    return;
+                }
+                for n in &names {
+                    *bound.entry(n.clone()).or_default() += 1;
+                }
+                frames.push(BTreeSet::new());
+                f(self);
+                let Ask::Scopes {
+                    bound,
+                    frames,
+                    by_binder,
+                } = &mut self.ask
+                else {
+                    unreachable!("the ask does not change during a walk")
+                };
+                let mut reads = frames.pop().expect("this scope's frame");
+                if record {
+                    for n in &names {
+                        by_binder
+                            .entry(n.clone())
+                            .and_modify(|seen| {
+                                if seen.as_ref() != Some(&reads) {
+                                    *seen = None;
+                                }
+                            })
+                            .or_insert_with(|| Some(reads.clone()));
+                    }
+                }
+                for n in &names {
+                    reads.remove(n);
+                    match bound.get_mut(n) {
+                        Some(1) => {
+                            bound.remove(n);
+                        }
+                        Some(k) => *k -= 1,
+                        None => unreachable!("a binder is bound while the walk is under it"),
+                    }
+                }
+                if let Some(around) = frames.last_mut() {
+                    around.extend(reads);
+                }
+            }
         }
     }
 
@@ -306,7 +447,7 @@ impl<'m> Walk<'m> {
                 }
             }
             ScopedItem::Child { expr, binders } => {
-                self.under(binders.names(), |w| w.expr(expr));
+                self.scope(binders.names(), |w| w.expr(expr));
             }
         });
     }
@@ -420,7 +561,7 @@ impl<'m> Walk<'m> {
                 };
                 *shift -= entered;
             }
-            Ask::All { .. } | Ask::Among { .. } => {
+            Ask::All { .. } | Ask::Among { .. } | Ask::Scopes { .. } => {
                 let relative = match self.memo.get(&id) {
                     Some(names) => Rc::clone(names),
                     None => {
@@ -488,6 +629,46 @@ mod tests {
         let both = TypedExpr::tuple(vec![under, outside]);
         assert!(names(&both, EVERY_READ).contains(&x));
         assert_eq!(count(&x, &both, EVERY_READ), 1);
+    }
+
+    /// A scope's reads hold its own binder and the names around it that it reads. A name an
+    /// inner binder binds leaves the reads where its scope closes, and a name the term reads
+    /// free reaches none: in `λ 𝑥 → λ 𝑦 → (𝑥, 𝑦, 𝑔)`, `𝑥`'s scope reads `𝑥` alone.
+    #[test]
+    fn a_scope_reads_the_names_around_it_that_it_reads() {
+        let (x, y, g) = (Name::fresh("x"), Name::fresh("y"), Name::fresh("g"));
+        let inner = TypedExpr::lambda(
+            y.clone(),
+            Occurrence::mint(),
+            int(),
+            TypedExpr::tuple(vec![
+                TypedExpr::var(x.clone()),
+                TypedExpr::var(y.clone()),
+                TypedExpr::var(g.clone()),
+            ]),
+        );
+        let outer = TypedExpr::lambda(x.clone(), Occurrence::mint(), int(), inner);
+        let scopes = ScopeReads::of(&outer, EVERY_READ);
+        assert_eq!(scopes.of_binder(&x), Some(&BTreeSet::from([x.clone()])));
+        assert_eq!(scopes.of_binder(&y), Some(&BTreeSet::from([x, y])));
+        assert_eq!(scopes.of_binder(&g), None);
+    }
+
+    /// A name binding two scopes that read differently has no answer: `𝑥` in
+    /// `(λ 𝑥 → 𝑥, λ 𝑥 → 𝑔)`.
+    #[test]
+    fn a_name_binding_scopes_that_read_differently_has_no_reads() {
+        let (x, g) = (Name::fresh("x"), Name::fresh("g"));
+        let both = TypedExpr::tuple(vec![
+            TypedExpr::lambda(
+                x.clone(),
+                Occurrence::mint(),
+                int(),
+                TypedExpr::var(x.clone()),
+            ),
+            TypedExpr::lambda(x.clone(), Occurrence::mint(), int(), TypedExpr::var(g)),
+        ]);
+        assert_eq!(ScopeReads::of(&both, EVERY_READ).of_binder(&x), None);
     }
 
     /// A binder shadowing one candidate narrows the set below it and leaves the others: under
