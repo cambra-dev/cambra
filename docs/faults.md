@@ -77,8 +77,8 @@ ends the dispatched run and the process with it
   ([Starting a dispatched run](#starting-a-dispatched-run)) or because it is quarantined
   ([Attribution and quarantine](#attribution-and-quarantine)). Only a reload or a new binary
   resumes it.
-- **Admission stopped.** A home whose live sources admit no new input while its claims drain
-  (`Dispatcher::limit`). None of its positions is stalled. Its sources admit again without a reload
+- **Admission stopped.** A home whose live sources admit no new input while its claims drain.
+  None of its positions is stalled. Its sources admit again without a reload
   once the cause clears: its retained state falls under its limit
   ([Retained state](#retained-state)), or the supervisor lets it admit after a restart
   ([Attribution and quarantine](#attribution-and-quarantine)).
@@ -522,10 +522,12 @@ bounds no memory, since one `String` can be any size. Each producer also keeps `
 maintained as it merges and releases, never by walking its state, and a home's retained state is the
 sum over its producers.
 
-A home over its limit has its admission stopped: the dispatcher sets the limit on outstanding
-morsels of each of its live sources to zero, so they admit no new input while its claims drain.
-`Dispatcher::limit` takes that limit, which no live run sets today, and it asserts a limit of at
-least one morsel, so a limit of zero needs a change to it. State that release reclaims falls back
+A home over its limit stops taking new input while its claims drain. The dispatcher currently
+polls live sources between passes. Stopping admission is future work. It requires a decision
+before taking input from the source, since the opening poll queues its morsels before workers
+start and a single morsel can hold an arbitrarily large value.
+
+State that release reclaims falls back
 under the limit, and the sources admit again. State that grows with input the home has already
 taken does not fall: once the home's claims have drained and it is still over, each of its sources
 stalls at its next position, with the kind "retained state". An HTTP route whose home has its

@@ -74,13 +74,10 @@ impl Morsel {
     }
 }
 
-/// Whether [`Dispatcher::try_admit`] queued a producer morsel.
+/// Whether [`Dispatcher::admit`] queued a producer morsel.
 pub enum Admission {
     /// The region is queued, or names nothing.
     Queued,
-    /// The source has as many morsels outstanding as its [limit](Dispatcher::limit); nothing is
-    /// queued.
-    Full,
     /// The run's claims have stopped or the run has failed, so no claim takes a morsel; nothing
     /// is queued.
     Stopped,
@@ -403,9 +400,6 @@ struct PipelineInfo {
     follows: Vec<usize>,
     /// A follower checks this queue in its transitive quiescence walk.
     unblocks_followers: bool,
-    /// For a source, the most morsels queued for it and not yet acknowledged that a publisher finds
-    /// before it queues more ([`limit`](Dispatcher::limit)); `usize::MAX` for none.
-    limit: usize,
     /// Whether it takes the arrivals of live sources although it reads pipelines
     /// ([`take_arrivals`](Dispatcher::take_arrivals)).
     arrivals: bool,
@@ -515,12 +509,12 @@ pub struct Dispatcher {
 struct DispatchSignal {
     /// Advances at every change that can make a claim succeed or end the run: an append, a close,
     /// an acknowledgement that frees an ordered pipeline's next morsel, completes a queue or
-    /// returns credit to a limited source, a finish, and a failure.
+    /// a finish, and a failure.
     generation: AtomicU64,
     /// Counts all waiters so a publication can skip the lock when nobody sleeps.
     sleepers: AtomicUsize,
-    // shared-state-ok: publishers waiting for queue credit cannot take a work notification.
-    credit_waiters: Mutex<usize>,
+    // shared-state-ok: the lock synchronizes a generation check with entering a wait.
+    sleep: Mutex<()>,
     wake: Condvar,
 }
 
@@ -535,19 +529,15 @@ impl DispatchSignal {
     }
 
     /// All claimants, including the coordinator, can take an ordinary package.
-    /// The last busy worker wakes the coordinator for its quiescence check. A
-    /// credit waiter cannot claim a package, so it must never take the only wake.
+    /// The last busy worker wakes the coordinator for its quiescence check.
     fn advance(&self, packages: usize) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         let sleepers = self.sleepers.load(Ordering::SeqCst);
         if packages == 0 || sleepers == 0 {
             return;
         }
-        let credit = self
-            .credit_waiters
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if packages >= sleepers || *credit != 0 {
+        let _sleep = self.sleep.lock().unwrap_or_else(PoisonError::into_inner);
+        if packages >= sleepers {
             self.wake.notify_all();
         } else {
             for _ in 0..packages {
@@ -611,7 +601,6 @@ impl Dispatcher {
                 ordered: false,
                 follows: Vec::new(),
                 unblocks_followers: false,
-                limit: usize::MAX,
                 arrivals: false,
                 input: None,
 
@@ -921,23 +910,6 @@ impl Dispatcher {
         self.infos[pipeline.0].ordered = true;
     }
 
-    /// Wait for credit before admitting another morsel when the source has at least
-    /// `morsels` unacknowledged morsels. [`Self::try_admit`] returns [`Admission::Full`]
-    /// instead of waiting.
-    ///
-    /// # Panics
-    ///
-    /// When `pipeline` reads a pipeline, or `morsels` is zero.
-    pub fn limit(&mut self, pipeline: PipelineId, morsels: usize) {
-        let p = pipeline.0;
-        assert!(
-            self.infos[p].reads.is_empty(),
-            "pipeline {p} is limited only as a source: a reader is queued what is pushed to it"
-        );
-        assert!(morsels > 0, "a source's limit is at least one morsel");
-        self.infos[p].limit = morsels;
-    }
-
     /// The handle a breaker of `pipeline` pushes through. Its pushes land at
     /// [`land`](Self::land) or [`finish`](Self::finish).
     pub fn pushes(&self, pipeline: PipelineId) -> Pushes<'_> {
@@ -997,32 +969,14 @@ impl Dispatcher {
         self.signal.advance(usize::MAX);
     }
 
-    /// Queue one producer morsel unchanged, waiting for credit on a limited source.
-    /// A publisher waiting for credit returns [`Admission::Stopped`] when claims stop or the
-    /// run fails. A publisher that checked just before a stop may still queue its morsel.
+    /// Queues a producer morsel unless the run has stopped or failed.
+    /// A publisher that checked just before a stop may still queue its morsel.
     ///
     /// # Panics
     ///
     /// When the pipeline takes no arrivals, or a running dispatcher receives a nonempty
     /// morsel after its feed has closed.
     pub fn admit(&self, pipeline: PipelineId, piece: &TileGuard) -> Admission {
-        loop {
-            // Read before the check: an acknowledgement or a stop the check misses advances the
-            // generation past this one, so the wait returns at once.
-            let generation = self.signal.generation.load(Ordering::SeqCst);
-            match self.try_admit(pipeline, piece) {
-                Admission::Full => self.wait_on(Generation(generation), true),
-                admitted => return admitted,
-            }
-        }
-    }
-
-    /// [`Self::admit`] without waiting. A full source queues nothing.
-    ///
-    /// # Panics
-    ///
-    /// As [`Self::admit`].
-    pub fn try_admit(&self, pipeline: PipelineId, piece: &TileGuard) -> Admission {
         let _publisher = self.publisher();
         if self.has_failed() {
             return Admission::Stopped;
@@ -1041,16 +995,11 @@ impl Dispatcher {
         if piece.is_empty() {
             return Admission::Queued;
         }
-        let info = &self.infos[p];
         let queue = &state.queue;
         let mut admission = queue.state.lock().unwrap_or_else(PoisonError::into_inner);
         self.ensure(!admission.arrivals_closed, || {
             format!("pipeline {p} is queued nothing once it is closed to arrivals")
         });
-        // Check credit under the append lock so two publishers cannot take the last credit.
-        if info.limit != usize::MAX && state.outstanding() >= info.limit {
-            return Admission::Full;
-        }
         #[cfg(test)]
         self.run_transition_hook(false);
         let appended = queue.append_locked(&mut admission, piece);
@@ -1262,7 +1211,7 @@ impl Dispatcher {
 
     /// End the run's claims at a drained boundary: every claim from now answers [`Next::Done`],
     /// every new admission attempt [`Admission::Stopped`], and every waiter wakes, so a
-    /// worker of the pool stops before the run returns and a publisher waiting for credit returns.
+    /// worker of the pool stops before the run returns.
     pub(crate) fn stop_claims(&self) {
         self.run_state
             .fetch_max(RunState::Stopped as u8, Ordering::SeqCst);
@@ -1273,10 +1222,6 @@ impl Dispatcher {
     /// between the claim that read `generation` and this call has advanced it already, so the
     /// wait returns at once rather than missing it.
     pub fn wait(&self, generation: Generation) {
-        self.wait_on(generation, false);
-    }
-
-    fn wait_on(&self, generation: Generation, credit: bool) {
         let changed =
             || self.signal.generation.load(Ordering::SeqCst) != generation.0 || self.has_failed();
         if changed() {
@@ -1284,13 +1229,12 @@ impl Dispatcher {
         }
         let mut sleep = self
             .signal
-            .credit_waiters
+            .sleep
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         // Register before rechecking the generation under the lock. A publisher
         // either observes a sleeper or advances the generation before that check.
         self.signal.sleepers.fetch_add(1, Ordering::SeqCst);
-        *sleep += usize::from(credit);
         while !changed() {
             sleep = self
                 .signal
@@ -1298,7 +1242,6 @@ impl Dispatcher {
                 .wait(sleep)
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        *sleep -= usize::from(credit);
         self.signal.sleepers.fetch_sub(1, Ordering::SeqCst);
     }
 
@@ -1352,7 +1295,7 @@ impl Dispatcher {
         }
         let unlocked = usize::from(info.ordered && !drained);
         let workers = DispatchSignal::additional_workers(published, unlocked);
-        if published.is_none() || info.limit != usize::MAX {
+        if published.is_none() {
             self.advance();
         } else if published.is_some_and(|count| count > 0) || unlocked > 0 || drained {
             self.signal.advance(workers);
@@ -2325,7 +2268,6 @@ fn start_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>) {
                 input = Some(breaker.input_tiling(at));
             });
             let input = input.expect("a reach calls the breaker it reaches");
-            // This driver preloads its inputs before it can claim a morsel to return credit.
             let whole = input.universal_guard();
             let pieces = crate::interpreter::tile_operators::morsels::range_morsels(
                 &input,
@@ -2704,39 +2646,6 @@ mod tests {
         assert_eq!(workers(Some(usize::MAX), 0), usize::MAX);
     }
 
-    #[test]
-    fn a_credit_waiter_cannot_consume_the_only_work_notification() {
-        use std::time::{Duration, Instant};
-        let d = Dispatcher::new(vec![vec![]], 1);
-        let (send, receive) = std::sync::mpsc::channel();
-        let timeout = Duration::from_secs(5);
-        thread::scope(|scope| {
-            for credit in [true, false] {
-                let d = &d;
-                let send = send.clone();
-                let generation = Generation(d.changes());
-                scope.spawn(move || {
-                    d.wait_on(generation, credit);
-                    send.send(credit).unwrap();
-                });
-            }
-            let deadline = Instant::now() + timeout;
-            while d.waiting() != 2 && Instant::now() < deadline {
-                thread::yield_now();
-            }
-            let ready = d.waiting() == 2;
-            if ready {
-                drop(d.signal.credit_waiters.lock().unwrap());
-                d.signal.advance(1);
-            }
-            let first = receive.recv_timeout(timeout);
-            let second = receive.recv_timeout(timeout);
-            d.stop_claims();
-            assert!(ready);
-            assert_ne!(first.unwrap(), second.unwrap());
-        });
-    }
-
     /// The acknowledgement that frees a morsel waiting on an overlapping one wakes a claimant
     /// asleep on the pipeline, with no other change to the dispatcher. The claimant is asleep in
     /// [`Dispatcher::wait`] before the acknowledgement, and must return within a bounded wait.
@@ -2795,38 +2704,43 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_publishers_share_one_credit() {
+    fn concurrent_publishers_queue_both_morsels_before_workers_start() {
         use crate::interpreter::tile_operators::test_helpers::indices_between;
-        let mut dispatcher = Dispatcher::new(vec![vec![]], 1).unrecorded();
+        let dispatcher = Dispatcher::new(vec![vec![]], 1).unrecorded();
         let source = PipelineId(0);
-        dispatcher.limit(source, 1);
         let start = std::sync::Barrier::new(2);
         let publish = |key| {
             start.wait();
-            dispatcher.try_admit(source, &indices_between(key, key))
+            dispatcher.admit(source, &indices_between(key, key))
         };
         thread::scope(|scope| {
             let other = scope.spawn(|| publish(0));
             let results = (publish(1), other.join().unwrap());
-            assert!(matches!(
-                results,
-                (Admission::Queued, Admission::Full) | (Admission::Full, Admission::Queued)
-            ));
+            assert!(matches!(results, (Admission::Queued, Admission::Queued)));
         });
-        assert_eq!(dispatcher.outstanding(source), 1);
+        assert_eq!(dispatcher.outstanding(source), 2);
+        let a = dispatcher.claim_morsel(source).unwrap();
+        let b = dispatcher.claim_morsel(source).unwrap();
+        assert_ne!(a.guard, b.guard);
+        dispatcher.acknowledge(a);
+        dispatcher.acknowledge(b);
+        assert_eq!(dispatcher.outstanding(source), 0);
     }
 
     /// An admission attempt after the run's claims stop queues nothing: no claim will take it.
-    #[test]
-    fn admission_after_claims_stop_queues_nothing() {
+    #[rstest_log::rstest]
+    fn admission_after_claims_stop_queues_nothing(#[values(false, true)] failed: bool) {
         use crate::interpreter::tile_operators::test_helpers::indices_between;
-        let mut dispatcher = Dispatcher::new(vec![vec![]], 1).unrecorded();
+        let dispatcher = Dispatcher::new(vec![vec![]], 1).unrecorded();
         let source = PipelineId(0);
-        dispatcher.limit(source, 1);
-        dispatcher.stop_claims();
+        if failed {
+            dispatcher.fail();
+        } else {
+            dispatcher.stop_claims();
+        }
         for keys in [indices_between(0, 0), indices_between(1, 1)] {
             assert!(matches!(
-                dispatcher.try_admit(source, &keys),
+                dispatcher.admit(source, &keys),
                 Admission::Stopped
             ));
         }
@@ -2834,50 +2748,6 @@ mod tests {
             dispatcher.outstanding(source),
             0,
             "a stopped run queues nothing"
-        );
-    }
-
-    /// A publisher waiting for credit on a limited source returns once the run's claims stop,
-    /// since no claim will acknowledge a morsel to give it credit. It is asleep in
-    /// [`Dispatcher::wait`] before the stop, and must return within a bounded wait.
-    #[test]
-    fn a_publisher_waiting_for_credit_returns_when_claims_stop() {
-        use crate::interpreter::tile_operators::test_helpers::indices_between;
-        use std::time::{Duration, Instant};
-        let mut dispatcher = Dispatcher::new(vec![vec![]], 1).unrecorded();
-        let source = PipelineId(0);
-        dispatcher.limit(source, 1);
-        let _ = dispatcher.admit(source, &indices_between(0, 0));
-        let (returned, done) = std::sync::mpsc::channel();
-        thread::scope(|scope| {
-            scope.spawn(|| {
-                let admitted = dispatcher.admit(source, &indices_between(1, 1));
-                returned
-                    .send(matches!(admitted, Admission::Stopped))
-                    .expect("the test waits for the publisher");
-            });
-            // The publisher finds no credit and sleeps.
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while dispatcher.signal.sleepers.load(Ordering::SeqCst) == 0 {
-                assert!(Instant::now() < deadline, "the publisher never slept");
-                thread::sleep(Duration::from_millis(1));
-            }
-            dispatcher.stop_claims();
-            let outcome = done.recv_timeout(Duration::from_secs(5));
-            if outcome.is_err() {
-                // Release the publisher so the scope can end, then report that it stayed blocked.
-                dispatcher.fail();
-            }
-            assert_eq!(
-                outcome.ok(),
-                Some(true),
-                "the publisher returns stopped once the claims stop"
-            );
-        });
-        assert_eq!(
-            dispatcher.outstanding(source),
-            1,
-            "the stop admitted nothing more"
         );
     }
 

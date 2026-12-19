@@ -414,7 +414,7 @@ mod tests {
             }
             let ready = d.waiting() == 4;
             if ready {
-                drop(d.signal.credit_waiters.lock().unwrap());
+                drop(d.signal.sleep.lock().unwrap());
             }
             drop(last);
             let remaining = receive.recv_timeout(timeout);

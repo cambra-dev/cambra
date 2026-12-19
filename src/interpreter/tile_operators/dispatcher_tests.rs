@@ -1270,7 +1270,7 @@ fn a_complete_source_waits_for_its_feed_to_close() {
     hand_over(&dispatcher, &breakers, morsel);
     assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
     assert!(matches!(
-        dispatcher.try_admit(source, &indices_between(1, 1)),
+        dispatcher.admit(source, &indices_between(1, 1)),
         Admission::Queued
     ));
     assert_eq!(drain(&dispatcher, source.0), vec![indices_between(1, 1)]);
@@ -1313,65 +1313,19 @@ fn a_second_close_is_refused() {
     dispatcher.close(PipelineId(0));
 }
 
-/// A limited source takes a notify only while fewer morsels than its limit are outstanding,
-/// and takes more once one is acknowledged.
 #[test]
-fn a_limited_source_takes_a_notify_below_its_limit() {
-    let mut dispatcher = Dispatcher::new(vec![vec![]], 1);
-    dispatcher.limit(PipelineId(0), 2);
+fn an_empty_arrival_adds_no_morsel() {
+    let dispatcher = Dispatcher::new(vec![vec![]], 1);
     assert!(matches!(
-        dispatcher.try_admit(PipelineId(0), &indices_between(0, 0)),
+        dispatcher.admit(PipelineId(0), &indices_between(0, 3)),
         Admission::Queued
     ));
     assert!(matches!(
-        dispatcher.try_admit(PipelineId(0), &indices_between(1, 1)),
-        Admission::Queued
-    ));
-    assert!(
-        matches!(
-            dispatcher.try_admit(PipelineId(0), &indices_between(2, 2)),
-            Admission::Full
-        ),
-        "two morsels are outstanding"
-    );
-    let morsel = dispatcher.claim_morsel(PipelineId(0)).expect("a morsel");
-    assert!(
-        matches!(
-            dispatcher.try_admit(PipelineId(0), &indices_between(2, 2)),
-            Admission::Full
-        ),
-        "a claimed morsel is outstanding until it is acknowledged"
-    );
-    dispatcher.acknowledge(morsel);
-    assert!(matches!(
-        dispatcher.try_admit(PipelineId(0), &indices_between(2, 2)),
-        Admission::Queued
-    ));
-    assert_eq!(dispatcher.outstanding(PipelineId(0)), 2);
-}
-
-/// A single large morsel takes one credit. An empty arrival needs none.
-#[test]
-fn one_producer_morsel_uses_one_credit() {
-    let mut dispatcher = Dispatcher::new(vec![vec![]], 1);
-    dispatcher.limit(PipelineId(0), 1);
-    assert!(matches!(
-        dispatcher.try_admit(PipelineId(0), &indices_between(0, 3)),
-        Admission::Queued
-    ));
-    assert!(matches!(
-        dispatcher.try_admit(PipelineId(0), &ints().empty_guard()),
+        dispatcher.admit(PipelineId(0), &ints().empty_guard()),
         Admission::Queued
     ));
     assert_eq!(dispatcher.outstanding(PipelineId(0)), 1);
     assert_eq!(drain(&dispatcher, 0), vec![indices_between(0, 3)]);
-}
-
-/// A reader is queued what is pushed to it, which no limit holds back.
-#[test]
-#[should_panic(expected = "pipeline 1 is limited only as a source")]
-fn a_limited_reader_is_refused() {
-    Dispatcher::new(vec![vec![], vec![0]], 1).limit(PipelineId(1), 2);
 }
 
 /// Finish seals even a silent output, so a late push fails at reservation.

@@ -1385,33 +1385,24 @@ fn notified_from_two(seed: u64, threads: usize) {
     assert_eq!(finishes, [0], "the source finishes once");
 }
 
-/// A notifying thread of a limited source waits for the workers: after each of its notifies of
-/// one key, at most `limit` morsels are outstanding, and every key is consumed once.
 #[test]
-fn a_limited_source_holds_its_notifying_thread_back() {
+fn workers_consume_each_concurrently_admitted_key_once() {
     for iteration in 1..=40u64 {
         for threads in [1, 2, 8] {
             let what = format!("iteration {iteration}, {threads} threads");
-            within(what, move || limited(iteration, threads));
+            within(what, move || concurrent_admission(iteration, threads));
         }
     }
 }
 
-fn limited(seed: u64, threads: usize) {
-    let limit = 1 + (seed % 3) as usize;
-    let mut dispatcher = Dispatcher::new(vec![vec![]], 1);
-    dispatcher.limit(PipelineId(0), limit);
+fn concurrent_admission(seed: u64, threads: usize) {
+    let dispatcher = Dispatcher::new(vec![vec![]], 1);
     let consumed = AtomicU64::new(0);
     thread::scope(|scope| {
         let (dispatcher, consumed) = (&dispatcher, &consumed);
         scope.spawn(move || {
             for key in 0..UNIVERSE {
                 dispatcher.admit(PipelineId(0), &indices_between(key, key));
-                let outstanding = dispatcher.outstanding(PipelineId(0));
-                assert!(
-                    outstanding <= limit,
-                    "{outstanding} outstanding past {limit}"
-                );
             }
             dispatcher.close(PipelineId(0));
         });
@@ -1439,27 +1430,6 @@ fn limited(seed: u64, threads: usize) {
         }
     });
     assert_eq!(consumed.load(SeqCst), u64::MAX);
-}
-
-/// A notify waiting at its limit wakes and returns once the run fails, having queued nothing.
-#[test]
-fn a_notify_at_its_limit_returns_once_the_run_fails() {
-    within("a waiting notify".to_string(), || {
-        let mut dispatcher = Dispatcher::new(vec![vec![]], 1);
-        dispatcher.limit(PipelineId(0), 1);
-        dispatcher.admit(PipelineId(0), &indices_between(0, 0));
-        thread::scope(|scope| {
-            let dispatcher = &dispatcher;
-            let waiting =
-                scope.spawn(move || dispatcher.admit(PipelineId(0), &indices_between(1, 1)));
-            while dispatcher.waiting() == 0 {
-                thread::yield_now();
-            }
-            dispatcher.fail();
-            waiting.join().expect("the notify returns");
-        });
-        assert_eq!(dispatcher.outstanding(PipelineId(0)), 1);
-    });
 }
 
 /// A breaker of a source whose held keys are every key its pipeline's workers have consumed, so a

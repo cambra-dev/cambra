@@ -30,9 +30,9 @@ on all morsel sizes, bytes, or nested values. Cuts partition a region exactly; k
 remain covered, and keys released whole are excluded. A reader reached along several paths queues
 each region once, even when several inputs of a reader use the same source.
 
-An ordered pipeline consumes one morsel at a time in queue order. A source's optional outstanding
-morsel limit delays admission while the limit is reached. Each nonempty admission queues one
-producer morsel. An empty guard consumes no credit.
+An ordered pipeline consumes one morsel at a time in queue order. Each nonempty admission queues
+one producer morsel. An empty guard queues nothing. The opening poll queues its entire batch
+before workers start, so admission cannot wait for a worker to acknowledge an earlier morsel.
 
 ## Running a compiled program
 
@@ -200,8 +200,9 @@ dispatched run the binary reads the control port only in its observer's `drained
 (`Driver::drained` in `src/main.rs`). Everything the poll admitted, what it causes downstream, and
 every downstream decision it enables run before a control request is seen. `CAMBRA_MORSEL_ROWS`
 sets the target number of rows per morsel. A region that cannot be cut stays whole
-as one morsel ([The dispatcher](#the-dispatcher)). It bounds no pass, and no live run sets a source's
-limit on outstanding morsels (`Dispatcher::limit`).
+as one morsel ([The dispatcher](#the-dispatcher)). A pass has no morsel limit. HTTP and stdin each
+take at most `POLL_BUDGET` messages per poll. Further messages wait in their input channels.
+The budget bounds the work of polling each channel. Its backlog and retained state can still grow.
 
 ### A run that unwinds
 
@@ -488,8 +489,7 @@ followers wakes the pool.
 
 The coordinator sleeps on the same condition variable as the pool. A worker stays busy across
 consecutive claims. When the last background worker goes idle, it wakes all waiters so the
-coordinator can check for quiescence. A publisher waiting for credit cannot claim work. While
-one waits, the dispatcher broadcasts work notifications so an eligible claimant wakes too.
+coordinator can check for quiescence.
 
 These guarantees concern scheduling. Which thread claims which morsel, and how a breaker shared by
 several threads is consumed and published, is under
