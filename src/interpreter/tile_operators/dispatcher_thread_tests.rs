@@ -1740,14 +1740,8 @@ fn landed_while_claimed(seed: u64, threads: usize) {
     }
 }
 
-/// A loop's rounds in one dispatcher shared by workers, with no scope of its own: pipeline 0 is
-/// the drive, a source notified of one position per round; pipeline 1 is the body, which reads the
-/// drive's pushes; pipeline 2 is the store's step, ordered, which reads the body, follows it and
-/// takes no push of it. A step's morsel is one position, queued with the round's notify. Its
-/// consume opens the next round: it notifies the drive of the next position and queues the step
-/// of it, and the last step closes the drive. The store steps at each position after the body has
-/// consumed it, one position at a time and in order. A claim race lets the step run ahead of the
-/// body only in some interleavings, so the test catches it in some runs, not every one.
+/// The driver publishes each position to the body. The body queues the store step by
+/// publishing the position after consuming it. The store starts the next round.
 #[test]
 fn rounds_in_one_dispatcher_step_after_their_body() {
     for iteration in 1..=60u64 {
@@ -1762,13 +1756,11 @@ fn stepped_in_rounds(seed: u64, threads: usize) {
     const ROUNDS: u64 = 24;
     let mut dispatcher = Dispatcher::new(vec![vec![], vec![0], vec![1]], 1).scripted();
     dispatcher.order(PipelineId(2));
-    dispatcher.follow(PipelineId(2), PipelineId(1));
     // Positions the body consumed, and the positions the store stepped, in step order.
     let bodied = AtomicU64::new(0);
     let stepped = Mutex::new(Vec::new());
     let position = |p: u64| indices_between(p, p);
     dispatcher.admit(PipelineId(0), &position(0));
-    dispatcher.queue_for(PipelineId(2), &position(0));
     thread::scope(|scope| {
         let (dispatcher, bodied, stepped) = (&dispatcher, &bodied, &stepped);
         for at in 0..threads {
@@ -1791,6 +1783,9 @@ fn stepped_in_rounds(seed: u64, threads: usize) {
                                 1 => {
                                     let before = bodied.fetch_or(mask, SeqCst);
                                     assert_eq!(before & mask, 0, "the body consumes {p} once");
+                                    let mut pushes = dispatcher.pushes(morsel.pipeline);
+                                    pushes.push(&morsel.guard, cut);
+                                    dispatcher.land(pushes);
                                 }
                                 _ => {
                                     assert_ne!(
@@ -1802,7 +1797,6 @@ fn stepped_in_rounds(seed: u64, threads: usize) {
                                     match p + 1 < ROUNDS {
                                         true => {
                                             dispatcher.admit(PipelineId(0), &position(p + 1));
-                                            dispatcher.queue_for(PipelineId(2), &position(p + 1));
                                         }
                                         false => dispatcher.close(PipelineId(0)),
                                     }
@@ -1834,7 +1828,7 @@ fn stepped_in_rounds(seed: u64, threads: usize) {
 }
 
 /// A row request stays in flight while its rounds run in the same dispatcher. Its final step
-/// acknowledges the request, so an ordered scope accepts the next row only after finishing it.
+/// acknowledges the request, so the ordered pipeline accepts the next row only after finishing it.
 #[test]
 fn a_rows_rounds_keep_the_request_in_flight() {
     for seed in 1..=60 {
@@ -1853,7 +1847,6 @@ fn row_rounds(seed: u64, threads: usize) {
     let mut dispatcher = Dispatcher::new(vec![vec![], vec![], vec![1], vec![2]], 1).scripted();
     dispatcher.order(PipelineId(0));
     dispatcher.order(PipelineId(3));
-    dispatcher.follow(PipelineId(3), PipelineId(2));
     for key in 0..ROWS {
         dispatcher.admit(PipelineId(0), &indices_between(key, key));
     }
@@ -1886,7 +1879,6 @@ fn row_rounds(seed: u64, threads: usize) {
                                     let guard =
                                         indices_between(position * POSITIONS, position * POSITIONS);
                                     dispatcher.admit(PipelineId(1), &guard);
-                                    dispatcher.queue_for(PipelineId(3), &guard);
                                 }
                                 1 => {
                                     let mut pushes = dispatcher.pushes(morsel.pipeline);
@@ -1896,6 +1888,9 @@ fn row_rounds(seed: u64, threads: usize) {
                                 }
                                 2 => {
                                     assert_eq!(consumed.fetch_or(mask, SeqCst) & mask, 0);
+                                    let mut pushes = dispatcher.pushes(morsel.pipeline);
+                                    pushes.push(&morsel.guard, cut);
+                                    dispatcher.land(pushes);
                                     dispatcher.acknowledge(morsel);
                                 }
                                 _ => {
@@ -1919,7 +1914,6 @@ fn row_rounds(seed: u64, threads: usize) {
                                     } else {
                                         let guard = indices_between(position + 1, position + 1);
                                         dispatcher.admit(PipelineId(1), &guard);
-                                        dispatcher.queue_for(PipelineId(3), &guard);
                                     }
                                     dispatcher.acknowledge(morsel);
                                 }

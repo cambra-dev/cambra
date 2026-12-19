@@ -484,8 +484,8 @@ A consuming worker lands its output before acknowledging its input. It can take 
 itself when it returns to the claim loop. The dispatcher counts the packages queued by the
 delivery and the next ordered morsel the acknowledgement frees. It wakes one pool worker per
 remaining package. The coordinator competes for each package alongside the other workers.
-External arrivals get no discount. A close, a failure, or a change that can unblock multiple
-followers wakes the pool.
+External arrivals get no discount. A close, a failure, or the release of an overlap that can
+unblock multiple morsels wakes the pool.
 
 The coordinator sleeps on the same condition variable as the pool. A worker stays busy across
 consecutive claims. When the last background worker goes idle, it wakes all waiters so the
@@ -517,11 +517,10 @@ each level's statement and states a path once, at the outermost level that settl
 (`Tile::merge`). An aggregate and a map-aggregate fold each morsel under their accumulator's lock,
 an accumulator that holds a collection included. A final-value extraction keeps the row at the
 greatest key whatever order its morsels merge in. A sum folds its morsels in any order: `Int`
-addition is exact (`chl-int/src/lib.rs`), so a sum is the same in every order. A breaker that
-requires ordered input (`requires_ordered_input`), as a store does, and its producing dependencies
-preserve input order: the planner orders every pipeline such a breaker reads
-(`order_inputs_of_ordered_breakers`). Stores, serial chains and sinks with scalar
-or unordered input execute one morsel at a time on any worker.
+addition is exact (`chl-int/src/lib.rs`), so a sum is the same in every order. The planner records
+one concurrency decision per pipeline. Claims, acknowledgements and input finalization use that
+decision. Stores, serial chains and sinks with scalar or unordered input execute one morsel at a
+time on any worker. Their upstream pipelines can still process disjoint morsels concurrently.
 
 A sink that admits concurrent morsels can receive their answers out of key order.
 `TestSink` merges them in arrival order and reads the merged value in key order
@@ -540,17 +539,15 @@ consumed input through the existing producer chain.
 
 ### Who claims what
 
-Workers can claim morsels and finishes for every chain and sink in the program. The planner orders
-a sink's pipeline when its breaker or input requires serial consumption.
+Workers can claim morsels and finishes for stores, chains and sinks. The planner serializes
+store pipelines directly. For a chain or sink, `consumes_at_once` permits concurrent claims
+when the breaker allows them (`Breaker::consumes_concurrently`) and its input has ordered
+keys. Loop drivers, transaction drivers and transaction writers require serial consumption.
 
-A pipeline's morsels run beside each other where its breaker consumes concurrently and its input is
-keyed by ordered keys (`consumes_at_once`). A breaker consumes concurrently unless it opts out
-(`Breaker::consumes_concurrently`), as a store, a commit, a loop's or a transaction's driver, a
-transaction writer and a commit store's reply tap do. A morsel may name keys at any level of
-the input. Every producer answers a projection at every level: a pull at keys of a level the
-producer does not restate (`TileProducer::restates`) pulls the keys above them at the nearest level
-it restates, and the answer is cut to the keys asked for (`TileProducer::get`). A morsel is always
-a projection, which a debug build asserts. A morsel runs beside the pipeline's others except where
+A morsel may name keys at any level of the input. When a producer cannot restate a projection
+at that level, it pulls the nearest enclosing keys it can restate (`TileProducer::restates`).
+It cuts the answer to the requested keys (`TileProducer::get`). A debug build checks that each
+concurrent morsel names a projection. A concurrent pipeline holds its next morsel back while
 its guard overlaps a morsel in flight.
 
 The planner orders an admitted serial chain so only one of its morsels is in flight at a time.
@@ -591,8 +588,8 @@ A worker consumes, publishes and acknowledges its own claim, in that order:
    terminal. A map aggregate records newly complete groups under its state lock. Ordered
    breakers can read their final guard after consuming because the dispatcher admits one of
    their morsels at a time.
-3. The worker lands the buffered pushes, restores any follower hold, and acknowledges the
-   morsel. Downstream reads and releases can run while other morsels are still in flight.
+3. The worker lands the buffered pushes before acknowledging the morsel. Downstream reads and
+   releases can run while other morsels are still in flight.
 
 A finish is claimable only once every morsel is acknowledged, so no claimant holds the pipeline.
 The claimant releases a concurrently consumed input whole (`Breaker::finish_parallel_input`) and

@@ -383,50 +383,6 @@ fn a_reader_of_two_pipelines_consumes_both_and_finishes_after_both() {
     );
 }
 
-/// A reader takes no push of a pipeline it follows, and no morsel before that pipeline is
-/// quiescent, having consumed every morsel queued for it: here pipeline 2 follows 1 and takes
-/// 0's pushes.
-#[test]
-fn a_reader_takes_nothing_before_the_pipeline_it_follows_is_quiescent() {
-    let (low, high) = halves();
-    let breakers: Vec<BreakerHandle> = vec![
-        breaker_with_readers(Scripted::holding(low.clone()), &[2]),
-        breaker_with_readers(Scripted::holding(high), &[2]),
-        Arc::new(Scripted::holding(ints().universal_guard())),
-    ];
-    let reads = vec![vec![], vec![], vec![0, 1]];
-    let mut dispatcher = Dispatcher::new(reads, UNBOUNDED);
-    dispatcher.follow(PipelineId(2), PipelineId(1));
-    run(&mut dispatcher, &breakers);
-    let events = dispatcher.into_events();
-    let first = events
-        .iter()
-        .position(|event| {
-            matches!(
-                event,
-                Event::Consume {
-                    pipeline: PipelineId(2),
-                    ..
-                }
-            )
-        })
-        .expect("pipeline 2 consumes");
-    let built = events
-        .iter()
-        .rposition(|event| {
-            matches!(
-                event,
-                Event::Consume {
-                    pipeline: PipelineId(1),
-                    ..
-                }
-            )
-        })
-        .expect("pipeline 1 consumes");
-    assert!(built < first, "{events:?}");
-    assert_eq!(consumed_by(&events, 2), vec![low]);
-}
-
 /// The driver consumes the lowest pipeline's morsel first and finishes only when nothing is
 /// queued, which pins the order across two chains: pipeline 0's push lands as it consumes, and
 /// pipeline 2 consumes it before any pipeline finishes.

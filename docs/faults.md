@@ -171,15 +171,12 @@ Positions are **sequential** where each depends on the one before it, as an indu
 through its accumulator ([4.6 `for` — iteration](chl-spec.md#46-for--iteration)). A stall there
 withholds the stalled position and every later position of the operator.
 
-Sequential positions are a property of the program, not of how the dispatcher runs it.
-`Breaker::requires_ordered_input` marks a breaker whose input must arrive in position order, and
-both stores set it, but only an induction store's positions are sequential: a commit store takes
-its requests in order while its items stay independent
+Both stores consume one morsel at a time. Only an induction store's positions are sequential.
+A commit store serializes the commits of independent items
 ([Ready transaction decisions](../src/interpreter/design-operators.md#ready-transaction-decisions)).
-Loop planning already decides which positions are sequential when it builds a `Transact`: one over a
-concrete iteration extent is an induction, and one over `Txn` attempts independent items that commit
-ticks serialize. Operator conversion records the decision on each breaker it builds, beside
-`requires_ordered_input`. The rules below read that record, never the breaker's kind.
+Loop planning decides which positions are sequential when it builds a `Transact`. A concrete
+iteration extent gives an induction. A `Txn` extent gives independent attempts. Operator conversion
+records this decision on each breaker for the rules below.
 
 ### A stalled position is set aside
 

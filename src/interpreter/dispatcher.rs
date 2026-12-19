@@ -209,12 +209,11 @@ impl Queue {
         self.append_locked(&mut state, piece)
     }
 
-    /// Move the oldest ready morsel to in-flight while its dependencies permit the claim and it
-    /// names no region a morsel in flight names.
+    /// A claim reserves the queue head if it can run alongside every in-flight morsel.
     fn claim_morsel<R>(
         &self,
         pipeline: usize,
-        ordered: bool,
+        concurrent: bool,
         reserve: impl FnOnce() -> Option<R>,
     ) -> Option<(Morsel, R)> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -230,9 +229,10 @@ impl Queue {
                     .any(|running| !next.intersect(running).is_empty())
             })
         };
-        // An append publishes prerequisite work before queuing this morsel. Inspect dependencies
-        // after observing it under the lock; the check reads counters and takes no queue lock.
-        if state.ready.is_empty() || (ordered && !state.in_flight.is_empty()) || overlaps(&state) {
+        if state.ready.is_empty()
+            || (!concurrent && !state.in_flight.is_empty())
+            || overlaps(&state)
+        {
             return None;
         }
         let reservation = reserve()?;
@@ -395,14 +395,8 @@ struct PipelineInfo {
     /// Readers reachable through this pipeline. Each owes one feed, shared
     /// by all the outputs it reads from this producer.
     readers: Vec<usize>,
-    /// Whether it consumes its morsels in queue order one at a time
-    /// ([`order`](Dispatcher::order)).
-    ordered: bool,
-    /// The pipelines it reads that it takes no push from, and that it waits to be quiescent before
-    /// it takes a morsel ([`follow`](Dispatcher::follow)).
-    follows: Vec<usize>,
-    /// A follower checks this queue in its transitive quiescence walk.
-    unblocks_followers: bool,
+    /// Disjoint morsels of this pipeline may run concurrently.
+    concurrent: bool,
     /// The tiling of the breaker input the pipeline consumes, where a planner set it
     /// ([`consumes_input`](Dispatcher::consumes_input)). An entry of another of the breaker's
     /// inputs, as a loop's seed is, or beneath a chain that reshapes this one lands regions of
@@ -455,12 +449,6 @@ impl PipelineState {
         }
     }
 
-    /// An open queue owes only its morsels. Closing also creates a final publication
-    /// obligation, discharged after the last notifications land.
-    fn finish_published(&self, reserved: usize) -> bool {
-        reserved & CLOSED == 0 || self.phase.load() == Phase::Finished
-    }
-
     /// Reservations include every claimable morsel. Read acknowledgements first so the
     /// subsequent reservation count cannot fall behind them.
     fn outstanding(&self) -> usize {
@@ -500,9 +488,6 @@ pub struct Dispatcher {
     worker_claim_probe: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     #[cfg(test)]
     transition_hooks: [OnceLock<Mutex<Option<TransitionHook>>>; 2],
-    /// How many pipelines quiescence checks have read the counts of.
-    #[cfg(test)]
-    quiescence_reads: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -598,9 +583,7 @@ impl Dispatcher {
                 outputs: Box::default(),
                 reads,
                 readers,
-                ordered: false,
-                follows: Vec::new(),
-                unblocks_followers: false,
+                concurrent: true,
                 input: None,
 
                 walked: Vec::new(),
@@ -628,8 +611,6 @@ impl Dispatcher {
             worker_claim_probe: None,
             #[cfg(test)]
             transition_hooks: std::array::from_fn(|_| OnceLock::new()),
-            #[cfg(test)]
-            quiescence_reads: AtomicUsize::new(0),
         }
     }
 
@@ -642,42 +623,6 @@ impl Dispatcher {
     /// says nothing was queued, consumed or finished between.
     pub(crate) fn changes(&self) -> u64 {
         self.signal.generation.load(Ordering::SeqCst)
-    }
-
-    /// Whether every pipeline of `pipelines` has consumed every morsel queued for it, and every
-    /// pipeline it reads has drained too. Morsels land their pushes before acknowledging. A
-    /// closed pipeline must also have landed its finish's pushes.
-    ///
-    /// Recheck the reservation counts after the walk. Within a feedback cycle, one pipeline
-    /// can publish to an already visited reader before acknowledging its own morsel.
-    fn quiescent(&self, pipelines: impl IntoIterator<Item = usize>) -> bool {
-        let mut visited = vec![false; self.infos.len()];
-        let mut drained = Vec::new();
-        let mut pending = Vec::new();
-        for root in pipelines {
-            pending.push(root);
-            while let Some(p) = pending.pop() {
-                if std::mem::replace(&mut visited[p], true) {
-                    continue;
-                }
-                #[cfg(test)]
-                self.quiescence_reads.fetch_add(1, Ordering::Relaxed);
-                let state = &self.states[p];
-                let acknowledged = state.acknowledged.load(Ordering::SeqCst);
-                let reserved = state.queue.reserved.load(Ordering::SeqCst);
-                if acknowledged != reserved & RESERVATION_COUNT || !state.finish_published(reserved)
-                {
-                    return false;
-                }
-                drained.push((p, reserved));
-                pending.extend(&self.infos[p].reads);
-            }
-        }
-        // Reservation counts only grow. Every queue was drained at the end of the walk
-        // if its count stays equal from its observation until this second read.
-        drained
-            .into_iter()
-            .all(|(p, reserved)| self.states[p].queue.reserved.load(Ordering::SeqCst) == reserved)
     }
 
     /// Queue a guard of the reader's input, including inherited completion on a rebuilt slot.
@@ -699,29 +644,6 @@ impl Dispatcher {
             reader.0
         );
         self.signal.advance(1);
-    }
-
-    /// Schedule `reader` after the pipeline `read` is quiescent. Its work is supplied
-    /// separately, so a publication by `read` does not queue an extra morsel.
-    ///
-    /// # Panics
-    ///
-    /// When `reader` does not read `read`.
-    pub fn follow(&mut self, reader: PipelineId, read: PipelineId) {
-        assert!(
-            self.infos[reader.0].reads.contains(&read.0),
-            "pipeline {} follows pipeline {}, which it reads",
-            reader.0,
-            read.0
-        );
-        self.infos[reader.0].follows.push(read.0);
-        let mut pending = vec![read.0];
-        while let Some(p) = pending.pop() {
-            if !self.infos[p].unblocks_followers {
-                self.infos[p].unblocks_followers = true;
-                pending.extend(&self.infos[p].reads);
-            }
-        }
     }
 
     /// Each producer fixes its ports before the planner walks any reader routes.
@@ -864,10 +786,6 @@ impl Dispatcher {
         self.states[reader].queue.close();
     }
 
-    fn takes_from(&self, pipeline: usize) -> bool {
-        self.quiescent(self.infos[pipeline].follows.iter().copied())
-    }
-
     /// Record that `pipeline` consumes a breaker input of `input`'s tiling.
     pub(crate) fn consumes_input(&mut self, pipeline: PipelineId, input: Tiling) {
         self.infos[pipeline.0].input = Some(input);
@@ -883,11 +801,10 @@ impl Dispatcher {
         }
     }
 
-    /// Mark `pipeline` as consuming its morsels one at a time, in the order they were queued, then
-    /// its finish. Its breaker's state advances through them in order, as a loop's store completes
-    /// its positions ascending.
-    pub fn order(&mut self, pipeline: PipelineId) {
-        self.infos[pipeline.0].ordered = true;
+    /// Scripted dispatchers select serial consumption without a worker plan.
+    #[cfg(test)]
+    pub(crate) fn order(&mut self, pipeline: PipelineId) {
+        self.infos[pipeline.0].concurrent = false;
     }
 
     /// The handle a breaker of `pipeline` pushes through. Its pushes land at
@@ -1017,9 +934,7 @@ impl Dispatcher {
         true
     }
 
-    /// The morsel at the front of `pipeline`'s queue, recorded as claimed, where a claim may take
-    /// one after observing its dependencies' progress. An ordered pipeline has at most one morsel
-    /// in flight.
+    /// A serial pipeline has at most one claim in flight.
     fn claim_morsel_from<R>(
         &self,
         pipeline: usize,
@@ -1028,13 +943,7 @@ impl Dispatcher {
         let state = &self.states[pipeline];
         state
             .queue
-            .claim_morsel(pipeline, self.infos[pipeline].ordered, || {
-                if self.takes_from(pipeline) {
-                    reserve()
-                } else {
-                    None
-                }
-            })
+            .claim_morsel(pipeline, self.infos[pipeline].concurrent, reserve)
     }
 
     /// Whether `pipeline` may finish: it is running, its queue is closed and every morsel in it
@@ -1133,29 +1042,11 @@ impl Dispatcher {
         }
     }
 
-    /// Whether a morsel of a pipeline `takes` admits is in flight, or claimable now: a claimant
-    /// restricted to those pipelines may still change the run. Read before
-    /// [`changed_since`](Self::changed_since), it misses no morsel: one that becomes claimable
-    /// after it advances the generation. A morsel held back because its region meets one in
-    /// flight becomes claimable at that morsel's acknowledgement, which advances the generation
-    /// ([`acknowledge`](Self::acknowledge)).
+    /// Outstanding work includes reservations whose append still holds the queue lock.
     pub(crate) fn may_claim_morsel_where(&self, takes: &dyn Fn(PipelineId) -> bool) -> bool {
         (0..self.infos.len())
             .filter(|&p| takes(PipelineId(p)))
-            .any(|p| self.may_claim_morsel_from(p))
-    }
-
-    fn may_claim_morsel_from(&self, p: usize) -> bool {
-        if self.states[p].outstanding() == 0 {
-            return false;
-        }
-        let queue = self.states[p]
-            .queue
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        // A follower with only queued work may be waiting for its body's publication.
-        !queue.in_flight.is_empty() || (!queue.ready.is_empty() && self.takes_from(p))
+            .any(|p| self.states[p].outstanding() != 0)
     }
 
     /// Whether any eligible pipeline can finish.
@@ -1248,12 +1139,12 @@ impl Dispatcher {
             });
             acknowledged = state.acknowledged.fetch_add(1, Ordering::AcqRel) + 1;
         });
-        let refused = || match self.infos[p].ordered {
-            true => format!(
+        let refused = || match self.infos[p].concurrent {
+            false => format!(
                 "ordered pipeline {p} consumes the morsel claimed for it, in queue order: {:?}",
                 morsel.guard
             ),
-            false => format!(
+            true => format!(
                 "pipeline {p} consumes a morsel claimed for it: {:?}",
                 morsel.guard
             ),
@@ -1261,15 +1152,12 @@ impl Dispatcher {
         self.ensure(freed_head.is_some(), refused);
         let info = &self.infos[p];
         let drained = acknowledged == state.queue.reserved();
-        // An overlap can unblock a whole queue. A final acknowledgement can also
-        // unblock followers and a finish, independently of the packages just landed.
-        if (!info.ordered && freed_head == Some(true))
-            || (drained && (state.queue.is_closed() || info.unblocks_followers))
-        {
+        // An overlap can unblock several claims. A closed queue drains into its finish.
+        if (info.concurrent && freed_head == Some(true)) || (drained && state.queue.is_closed()) {
             self.advance();
             return;
         }
-        let unlocked = usize::from(info.ordered && !drained);
+        let unlocked = usize::from(!info.concurrent && !drained);
         let workers = DispatchSignal::additional_workers(published, unlocked);
         if published.is_none() {
             self.advance();
@@ -1563,8 +1451,7 @@ struct Push {
 }
 
 impl Pushes<'_> {
-    /// Complete a breaker morsel. A follower can observe the body's last acknowledgement,
-    /// so all pending output must land and a previous release decision must expire first.
+    /// Acknowledgement follows delivery of every buffered publication.
     fn acknowledge(self, morsel: Morsel) {
         let dispatcher = self.dispatcher;
         assert_eq!(self.pipeline, morsel.pipeline.0);
@@ -1841,9 +1728,8 @@ impl<'d> Landing<'d> {
     }
 
     /// Queue `guard`, a guard of the input of `reader`'s breaker, as a morsel of `reader`, named as
-    /// the rows of that input ([`Dispatcher::rows_named`]). A
-    /// reader that follows the pipeline that pushed ([`Dispatcher::follow`]) takes no push: a loop's
-    /// round queues its rows. A probe and a routing landing record the arrival and queue nothing.
+    /// the rows of that input ([`Dispatcher::rows_named`]). A probe and a routing landing
+    /// record the arrival and queue nothing.
     ///
     /// # Panics
     ///
@@ -1871,10 +1757,6 @@ impl<'d> Landing<'d> {
             format!("pipeline {from} pushes to pipeline {r}, which reads it")
         });
         let info = &dispatcher.infos[r];
-        // A follower's morsels are scheduled separately.
-        if info.follows.contains(&from) {
-            return;
-        }
         dispatcher.ensure(!info.walked.contains(&(from, false)), || {
             format!(
                 "a push of pipeline {from} reaches pipeline {r} along a path its planner's \
@@ -2439,24 +2321,14 @@ mod tests {
                 let Target::Queue { dispatcher } = &landing.target else {
                     unreachable!()
                 };
-                assert!(
-                    !dispatcher.quiescent(dispatcher.infos[self.reader.0].reads.iter().copied())
-                );
-                assert!(
-                    dispatcher.claim_morsel(PipelineId(3)).is_none(),
-                    "the follower must wait for this publication"
-                );
                 assert!(!dispatcher.only_arrivals_remain(self.reader));
                 landing.queue(self.reader, &indices_between(0, 0));
             }
         }
 
-        let mut dispatcher = Dispatcher::new(vec![vec![], vec![], vec![0, 1], vec![1]], 1);
+        let mut dispatcher = Dispatcher::new(vec![vec![], vec![], vec![0, 1]], 1);
         let reader = PipelineId(2);
         dispatcher.take_arrivals(reader);
-        let follower = PipelineId(3);
-        dispatcher.follow(follower, PipelineId(1));
-        dispatcher.queue_for(follower, &indices_between(1, 1));
         for p in [PipelineId(0), PipelineId(1)] {
             dispatcher.close(p);
             dispatcher.begin_finish(p);
@@ -2477,11 +2349,6 @@ mod tests {
         dispatcher.finish(pushes);
         assert!(dispatcher.only_arrivals_remain(reader));
         dispatcher.close(reader);
-        let morsel = dispatcher
-            .claim_morsel(follower)
-            .expect("the last push is claimable");
-        assert_eq!(morsel.guard, indices_between(1, 1));
-        dispatcher.acknowledge(morsel);
         let last = dispatcher
             .claim_morsel(reader)
             .expect("the final publication landed");
@@ -2489,39 +2356,6 @@ mod tests {
         assert!(!dispatcher.ready_to_finish(reader.0));
         dispatcher.acknowledge(last);
         assert!(dispatcher.ready_to_finish(reader.0));
-    }
-
-    /// A chain of diamonds: each layer's two pipelines read the one below, and the pipeline
-    /// above reads both. A path of reads to the bottom doubles at each layer, and a quiescence
-    /// check of the top reads each pipeline once.
-    #[test]
-    fn a_quiescence_check_reads_each_pipeline_once() {
-        const LAYERS: usize = 16;
-        let mut reads = vec![vec![]];
-        for _ in 0..LAYERS {
-            let below = reads.len() - 1;
-            reads.push(vec![below]);
-            reads.push(vec![below]);
-            reads.push(vec![below + 1, below + 2]);
-        }
-        let top = reads.len() - 1;
-        let pipelines = reads.len();
-        let dispatcher = Dispatcher::new(reads, 1).unrecorded();
-        assert!(dispatcher.quiescent([top]), "nothing is queued");
-        assert_eq!(
-            dispatcher.quiescence_reads.load(Ordering::Relaxed),
-            pipelines
-        );
-    }
-
-    #[test]
-    fn a_feedback_delivery_during_a_quiescence_check_requires_another_check() {
-        let dispatcher = Dispatcher::new(vec![vec![1], vec![0]], 1);
-        let roots = [0].into_iter().chain(std::iter::once_with(|| {
-            dispatcher.queue_for(PipelineId(0), &TileGuard::Scalar(Predicate::True));
-            1
-        }));
-        assert!(!dispatcher.quiescent(roots));
     }
 
     use super::*;
@@ -2585,20 +2419,10 @@ mod tests {
         }
         for guard in guards {
             let (morsel, ()) = queue
-                .claim_morsel(0, false, || Some(()))
+                .claim_morsel(0, true, || Some(()))
                 .expect("disjoint field");
             assert_eq!(morsel.guard, guard);
         }
-    }
-
-    #[test]
-    fn a_follower_can_wake_when_a_transitive_input_drains() {
-        let mut d = Dispatcher::new(vec![vec![], vec![0], vec![1], vec![]], 1);
-        d.follow(PipelineId(2), PipelineId(1));
-        assert!(d.infos[0].unblocks_followers);
-        assert!(d.infos[1].unblocks_followers);
-        assert!(!d.infos[2].unblocks_followers);
-        assert!(!d.infos[3].unblocks_followers);
     }
 
     #[test]
