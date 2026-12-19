@@ -1276,6 +1276,14 @@ impl Builtin {
                     | Self::GetPrevTxn
             )
     }
+
+    /// Whether a step of this builtin reads or builds a whole collection for each row it takes:
+    /// a builtin that iterates its argument ([`iterates_arg`](Self::iterates_arg)), an iteration
+    /// source ([`Self::Iterate`]), or [`Self::Insert`], which builds the updated collection whole.
+    /// Each copy of such a step repeats that work.
+    pub fn reads_a_whole_collection(&self) -> bool {
+        self.clone().iterates_arg() || matches!(self, Self::Iterate | Self::Insert)
+    }
 }
 
 impl From<BinOpKind> for Builtin {

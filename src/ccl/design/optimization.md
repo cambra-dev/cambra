@@ -469,6 +469,37 @@ beside the next level's key. Composed beneath the levels of an enclosing compreh
 operators act at the innermost of them, each row's nest on its own (`Uncurry::new_at`,
 `FlattenTupleDomain::new_at`).
 
+### Zip distribution copies only atomic parts
+
+`⟨𝑓₀, …, 𝑓ₙ⟩ ≫ ⟨𝑔, ℎ, …⟩ ⟹ ⟨⟨𝑓₀, …, 𝑓ₙ⟩ ≫ 𝑔, ⟨𝑓₀, …, 𝑓ₙ⟩ ≫ ℎ, …⟩` puts a copy of the left zip on
+every arm, and product beta then selects, in each copy, the parts that arm reads. Point-free terms
+have no sharing, so a copy of a subterm evaluates it once per copy; the rule may copy what is
+atomic, and anything else only where product beta consumes every copy but one.
+
+An atomic (`is_atomic`) term is a projection, a variable, a literal, a builtin that does not read a
+whole collection, a chain, list or tuple of atomic terms, or the constant of an atomic term. It holds
+no application, so a copy repeats only the calls the term names as steps: a builtin's on one row's
+value, a function variable's, or a list's lookup. A builtin reads a whole collection
+(`Builtin::reads_a_whole_collection`) when it iterates its argument, as an aggregate or a re-keying
+does, when it is an iteration source, or when it is `insert`, which builds the updated collection
+whole. A copy of such a step would repeat the read.
+`copies_a_component` reads each arm of the right zip against the left zip as product beta and
+const reduction will: an arm that projects into a zip reads one of its parts where product beta
+drops the others, and reads the zip whole where it keeps them, as it does beside a part that
+narrows the keys; a constant reads nothing where const reduction drops what precedes it; an arm
+that does anything else reads what it reaches whole. The distribution is refused when a non-atomic
+part is read by two arms, or by one arm beside another that reads a zip holding it. The zip then
+stays where it is, its parts are evaluated once, and the arms project them.
+
+`try_apply_zip` (`⟨𝑥, ⟨𝐹, 𝐺⟩ ≫ zip⟩ ≫ apply`) copies its argument `𝑥` into both legs, atomic or
+not: it is one of the β-laws that return an application to first order, so it does not refuse, and
+an `𝑥` that computes is evaluated once per leg.
+
+Without the refusal a block of indexed writes doubles with every write. Each write reads the
+collection it replaces twice, for its lookup and for its insert, and a copy for each read gives a
+term of size 2ⁿ for 𝑛 writes, which the passes after it (planning, operator conversion) then
+walk and type. `a_block_of_indexed_writes_does_not_double_the_program_per_write` pins the refusal.
+
 ---
 
 ## Planning (`ccl/planning/`)
