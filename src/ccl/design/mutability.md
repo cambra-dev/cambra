@@ -2785,6 +2785,12 @@ Input: a typed, inlined, surface-CCL tree. Output: pure CCL (`let`/`letrec` alge
    scrutinee or first guard) is bound ahead of the node when it writes, and its writes lift from
    there. A writer in an operand never arises: inlining keeps a definiens that writes a variable
    it does not declare bound where A-normalization put it (`writes_a_variable_bound_outside`).
+   A definiens that declares state of its own, a callee's loop or mutable variable, does move into
+   the operand that reads it (`inline.anf_temp`). In a loop body that operand is bound ahead of
+   the value holding it, whether a `let` binds the value or the value ends a branch, and its
+   declarations lift from there (`take_declaring_operand`). A function value's body is a spine of
+   its own: a loop or mutable variable it holds inside a loop body folds where it stands before the
+   writer walk takes the body (`fold_loops_under_lambdas`), as one outside every loop does.
    Inside a for-loop body a `Feed` counts as a write does, because the loop's chain reads each feed
    as a tap on its path: a function that feeds and returns a value, inlined into a binding
    (`y = f(i)`), has its feed lifted onto the body's spine. Outside a loop, `channelize` collects a
@@ -2834,7 +2840,11 @@ Stateless programs never build a letrec — the phase degenerates to plain feed 
 The phase skips a refinement predicate that holds a loop or a mutable variable, which a function
 called in a filter or a key leaves there. Such a predicate is in source form until planning lifts
 it, and the lift runs this phase on it
-([Planning a lifted term](optimization.md#planning-a-lifted-term)).
+([Planning a lifted term](optimization.md#planning-a-lifted-term)). A predicate whose mutable
+variables it binds itself has its histories erased with the tree's (`erase_mut`): the writer walk
+discharges a binder's value whole into the types that read it, and a value whose loop folded under
+a lambda binds the loop's seed at the history. A predicate reading a mutable variable bound outside
+it keeps that read's history, and the strict check reports it.
 
 #### Loop-body bindings
 
