@@ -320,6 +320,15 @@ fn holds_loop(e: &Expr) -> bool {
     matches!(e.node, TypedExprNode::For { .. }) || e.any_child(holds_loop)
 }
 
+/// Whether `e` holds a loop or a mutable variable's declaration, which this phase eliminates
+/// whatever they do.
+fn holds_state(e: &Expr) -> bool {
+    matches!(
+        e.node,
+        TypedExprNode::For { .. } | TypedExprNode::MutDecl { .. }
+    ) || e.any_child(holds_state)
+}
+
 /// Whether the subtree still contains a pre-phase marker node.
 fn contains_marker(expr: &Expr) -> bool {
     matches!(
@@ -344,12 +353,43 @@ fn ty_has_mut(ty: &Type) -> bool {
 /// Whether any type slot still carries a mutable `Type::History` — the
 /// post-condition [`erase_mut`] establishes, checked over the *same*
 /// [`Expr::walk_type_slots`] set the erasure uses so the two cannot disagree about
-/// which slots exist. A `Feed` history is *not* the phase's concern (it is erased
-/// later by `channelize`), so only [`HistoryKind::Overwrite`] counts here.
+/// which slots exist, and over the same refinement predicates. A `Feed` history is *not*
+/// the phase's concern (it is erased later by `channelize`), so only
+/// [`HistoryKind::Overwrite`] counts here.
 fn contains_mut_type(expr: &Expr) -> bool {
+    contains_mut_type_in(expr, &mut HashSet::new())
+}
+
+fn contains_mut_type_in(expr: &Expr, visited: &mut HashSet<crate::ccl::ty::PredicateId>) -> bool {
     let mut here = false;
-    expr.walk_type_slots(|t| here |= ty_has_mut(t));
-    here || expr.any_child(contains_mut_type)
+    expr.walk_type_slots(|t| here |= here || slot_has_mut(t, visited));
+    expr.walk_children(|c| here |= here || contains_mut_type_in(c, visited));
+    here
+}
+
+/// Whether one type slot holds a history, in its structure or in a refinement predicate
+/// [`erase_mut`] erases.
+fn slot_has_mut(ty: &Type, visited: &mut HashSet<crate::ccl::ty::PredicateId>) -> bool {
+    let mut found = ty_has_mut(ty);
+    crate::ccl::ccl_utils::walk_refined_predicates(ty, visited, &mut |pred, visited| {
+        found |= !found && erases_histories(pred) && contains_mut_type_in(pred, visited);
+    });
+    found
+}
+
+/// Whether [`erase_mut`] erases the histories in `pred`, a refinement predicate: it holds no loop
+/// or mutable variable, and every mutable variable it reads, it binds. A predicate in source form
+/// keeps its histories until the lift runs this phase on it. A read of a mutable variable bound
+/// outside the predicate is a mutable reference inside a type, which no recurrence this phase
+/// builds rewrites, so it keeps its history for the strict check to report.
+fn erases_histories(pred: &Expr) -> bool {
+    fn reads_outside(e: &Expr, free: &std::collections::BTreeSet<Name>) -> bool {
+        let mut found =
+            matches!(&e.node, TypedExprNode::Var(n) if free.contains(n) && ty_has_mut(&e.ty));
+        e.walk_children(|c| found |= !found && reads_outside(c, free));
+        found
+    }
+    !holds_mutation(pred) && !reads_outside(pred, &crate::ccl::ccl_utils::free_names(pred))
 }
 
 /// Replace every transient mutable `Type::History { value, .. }` in
@@ -387,9 +427,32 @@ fn erase_mut_in_type(ty: &mut Type) {
 /// share a blind spot, at which point the check cannot observe what the erasure
 /// missed. Sharing one walk makes that impossible: a slot either both erase and
 /// check, or neither.
+///
+/// A slot's refinement predicates are part of it, where the histories they hold are their own
+/// ([`erases_histories`]). The writer walk discharges a binder's value whole into the types that
+/// read it, and a value whose loop folded under a lambda binds that loop's seed at the history
+/// ([`fold_loops_under_lambdas`]).
 fn erase_mut(expr: &mut Expr) {
-    expr.walk_type_slots_mut(erase_mut_in_type);
-    expr.walk_children_mut(erase_mut);
+    erase_mut_in(expr, &crate::ccl::ccl_utils::PredMemo::default());
+}
+
+fn erase_mut_in(expr: &mut Expr, predicates: &crate::ccl::ccl_utils::PredMemo<()>) {
+    expr.walk_type_slots_mut(|ty| {
+        erase_mut_in_type(ty);
+        crate::ccl::ccl_utils::walk_refined_predicates_mut(
+            ty,
+            predicates,
+            &(),
+            &mut |pred, memo| {
+                if !erases_histories(pred) || !contains_mut_type(pred) {
+                    return false;
+                }
+                erase_mut_in(pred, memo);
+                true
+            },
+        );
+    });
+    expr.walk_children_mut(|c| erase_mut_in(c, predicates));
 }
 
 /// Whether `e`'s term holds a form this phase eliminates: a `For`, a `MutDecl` or a `MutWrite`.
@@ -446,6 +509,75 @@ impl Spine {
                 _ => None,
             })
     }
+}
+
+/// Whether evaluating `e` declares a mutable variable or runs a loop off every spine: a `MutDecl`
+/// or a `For` that no lambda and no `with begin():` block in `e` holds, or a `Case` holding one
+/// ([`is_writing_case`]). A lambda's body and a block are spines of their own, and the phase
+/// merges a writing `Case` where it is bound. A value holding one is a block whose state the
+/// phase eliminates only on a spine, so [`flatten_spine`] binds it there, as it lifts a write.
+///
+/// Kept apart from [`Spine::performs`], which a branch's test reads ([`some_branch_writes`]): a
+/// branch that declares a variable and writes only it writes nothing outside it.
+fn declares_state(e: &Expr) -> bool {
+    match &e.node {
+        TypedExprNode::MutDecl { .. } | TypedExprNode::For { .. } => true,
+        TypedExprNode::Lambda { .. } | TypedExprNode::Begin { .. } => false,
+        TypedExprNode::Case { .. } if holds_state(e) => true,
+        _ => e.any_child(declares_state),
+    }
+}
+
+/// Whether `e` binds a name or sequences statements, which [`take_declaring_operand`] does not
+/// descend through.
+fn sequences(e: &Expr) -> bool {
+    matches!(
+        e.node,
+        TypedExprNode::MutDecl { .. }
+            | TypedExprNode::For { .. }
+            | TypedExprNode::Let { .. }
+            | TypedExprNode::LetRec { .. }
+            | TypedExprNode::ExprStmt { .. }
+            | TypedExprNode::Case { .. }
+            | TypedExprNode::Lambda { .. }
+            | TypedExprNode::Begin { .. }
+    )
+}
+
+/// Bind the first operand of the value `e` that declares state ([`declares_state`]) to a fresh
+/// name, put the name in its place, and return the binding with the operand. The walk descends
+/// through operands only: it stops at every node that binds a name or sequences statements, so
+/// the operand reads no binder of `e` and the binding can stand ahead of `e`. `e` does nothing
+/// but compute ([`Spine::performs`]), so evaluating the operand first changes nothing it denotes.
+///
+/// Inlining moves an A-normalization temp's definiens into the operand that reads it once
+/// (`crate::ccl::inline`, "inline.anf_temp"), and a callee's body that declares a variable of
+/// its own does nothing outside it, so `total += g(k)` reaches this phase as
+/// `total := total + (n := 0 in …)`. [`flatten_spine`] lifts the bound operand onto the spine.
+/// `None` where no operand declares state.
+fn take_declaring_operand(e: &mut Expr) -> Option<(TypedBinding, Expr)> {
+    if sequences(e) {
+        return None;
+    }
+    let mut taken = None;
+    e.map_children(|mut child| {
+        if taken.is_some() || !declares_state(&child) {
+            return child;
+        }
+        if !sequences(&child) {
+            taken = take_declaring_operand(&mut child);
+            return child;
+        }
+        let name = Name::fresh("__slot");
+        let ty = child.ty.clone();
+        taken = Some((binding(name.clone(), ty.clone()), child));
+        tvar(&name, ty)
+    });
+    // The operand moved out from under `e`, and what it did with it.
+    if taken.is_some() {
+        e.absorb_children_capabilities();
+    }
+    taken
 }
 
 /// Whether some branch of a `Case` writes a mutable variable: the test for the rewrites of a
@@ -557,6 +689,8 @@ fn hoist_writer_body(binding: TypedBinding, writer_body: Expr, body: Expr, spine
         let taken = std::mem::take(&mut **cont);
         **cont = hoist_writer_body(binding, taken, body, spine);
         decl.ty = cont.ty.clone();
+        // The declaration now holds the continuation, and does what it does.
+        decl.absorb_children_capabilities();
         return decl;
     }
     match writer_body.node {
@@ -611,6 +745,10 @@ fn hoist_writer_body(binding: TypedBinding, writer_body: Expr, body: Expr, spine
                  in {}",
                 symbolic(&writer_body)
             );
+            let mut writer_body = writer_body;
+            if let Some((slot, value)) = take_declaring_operand(&mut writer_body) {
+                return Expr::let_in(slot, value, Expr::let_in(binding, writer_body, body));
+            }
             Expr::let_in(binding, writer_body, body)
         }
     }
@@ -1072,11 +1210,15 @@ fn flatten_spine(mut e: Expr, spine: Spine) -> Expr {
     // Hoist mutable writes out of a value-position writer body bound by a `Let`
     // (`y = f(c)`). `Spine::performs` fires for a genuine writer body only —
     // one that heads the write, sequences it after siblings, or computes an
-    // intermediate first — never for a pure `Let`. A `with begin():` block in value position
+    // intermediate first — never for a pure `Let`. A value that declares state of its own
+    // (`declares_state`) is hoisted too, except a `Case`, which merges where it is bound.
+    // A `with begin():` block in value position
     // stays bound: its writes commit together with its value, and `crate::ccl::transact_phase`
     // compiles it where it stands.
     if let TypedExprNode::Let { bound_expr, .. } = &e.node
-        && spine.performs(bound_expr)
+        && (spine.performs(bound_expr)
+            || (declares_state(bound_expr)
+                && !matches!(bound_expr.node, TypedExprNode::Case { .. })))
         && !matches!(bound_expr.node, TypedExprNode::Begin { .. })
         && !(matches!(bound_expr.node, TypedExprNode::Case { .. })
             && (spine == Spine::LoopBody || merges_in_place(bound_expr)))
@@ -1186,7 +1328,7 @@ fn bind_writing_first_slot(e: &mut Expr, spine: Spine) -> Option<Expr> {
         }
         _ => return None,
     };
-    if !spine.performs(slot) {
+    if !spine.performs(slot) && !declares_state(slot) {
         return None;
     }
     let _g = provenance::enter(
@@ -1201,16 +1343,25 @@ fn bind_writing_first_slot(e: &mut Expr, spine: Spine) -> Option<Expr> {
     Some(Expr::let_in(binding(name, ty), value, rest))
 }
 
-/// Panic on a write `flatten_spine` left off a spine, which the phase would scope to the
-/// expression holding it and drop. `e` stands on a spine of kind `spine`: each statement there is
-/// a write, a feed, a loop, a `Case` or a block, whose own bodies are spines, and every other
-/// expression is a value, which performs no write of a variable bound outside it
-/// ([`Spine::performs`]); what such a value declares itself stands on its own spines.
+/// Panic on a write or a declaration `flatten_spine` left off a spine, which the phase would
+/// scope to the expression holding it and drop, or leave uneliminated. `e` stands on a spine of
+/// kind `spine`: each statement there is a write, a feed, a loop, a `Case` or a block, whose own
+/// bodies are spines, and every other expression is a value, which performs no write of a
+/// variable bound outside it ([`Spine::performs`]). In a loop body a value also declares no
+/// state ([`declares_state`]): [`WriterWalk`] eliminates a mutable variable only on a spine,
+/// where outside every loop [`rewrite`] eliminates one in the value that declares it. A lambda's
+/// body and a `with begin():` block are spines of their own.
 fn assert_writes_on_spines(e: &Expr, spine: Spine) {
     fn value(v: &Expr, spine: Spine) {
         assert!(
             !spine.performs(v),
             "a write off the statement spine, which `flatten_spine` puts every write on: {}",
+            symbolic(v)
+        );
+        assert!(
+            spine != Spine::LoopBody || !declares_state(v),
+            "a mutable variable or a loop declared in a value, off the statement spine, which \
+             `flatten_spine` puts every declaration on: {}",
             symbolic(v)
         );
         assert_writes_on_spines(v, spine);
@@ -2803,6 +2954,25 @@ impl InductionFold {
     }
 }
 
+/// Fold each loop and mutable variable inside a function value that `body`, a loop's body,
+/// holds, where it stands, as [`rewrite`] folds one outside every loop. The writer walk takes
+/// the body's statements, a nested loop's included, and keeps each value it meets whole. A
+/// function value's body is a scope of its own: a loop in it writes no variable outside it, so it
+/// folds independently of the walk. A nested loop is skipped, since its own fold runs this on its
+/// body.
+fn fold_loops_under_lambdas(e: &mut Expr, declared: &Declared) {
+    match &mut e.node {
+        TypedExprNode::For { .. } => {}
+        TypedExprNode::Lambda { body, .. } => {
+            if holds_mutation(body) {
+                let inner = std::mem::take(body.as_mut());
+                **body = rewrite(inner, &mut declared.clone());
+            }
+        }
+        _ => e.walk_children_mut(|c| fold_loops_under_lambdas(c, declared)),
+    }
+}
+
 /// See [`InductionFold`]. Caller must guard on a non-empty accumulator set
 /// (an accumulator-free loop is a feed-only/no-op loop, handled separately).
 ///
@@ -2811,9 +2981,10 @@ pub(crate) fn fold_induction_loop(
     position: &Name,
     target: &TypedBinding,
     iter: &Expr,
-    loop_body: Expr,
+    mut loop_body: Expr,
     declared: &Declared,
 ) -> InductionFold {
+    fold_loops_under_lambdas(&mut loop_body, declared);
     let carried;
     let (target, iter, loop_body) = if reads_position(position, &loop_body, &fun_parts(&iter.ty).1)
     {
@@ -3426,10 +3597,11 @@ fn reads_a_recurrence(values: &[&Expr], kept: &[Kept]) -> bool {
     })
 }
 
-/// Whether `e` is an `if` or a `match` some branch of which writes, feeds, or runs a loop. The
-/// write may sit in a binding of the branch (`u = if …: x += 1; …`), off the branch's spine.
+/// Whether `e` is an `if` or a `match` some branch of which writes, feeds, runs a loop or
+/// declares a mutable variable. The write may sit in a binding of the branch
+/// (`u = if …: x += 1; …`), off the branch's spine.
 pub(crate) fn is_writing_case(e: &Expr) -> bool {
-    matches!(e.node, TypedExprNode::Case { .. }) && (holds_loop(e) || writes(e) || feeds(e))
+    matches!(e.node, TypedExprNode::Case { .. }) && (holds_state(e) || writes(e) || feeds(e))
 }
 
 /// The end of a chain of statements: `unit`, or an atom or an atom's payload of type `Unit`,
