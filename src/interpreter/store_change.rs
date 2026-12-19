@@ -1,212 +1,158 @@
-//! A changelog entry replaces a store value or updates selected map entries.
-
-use std::borrow::Cow;
+//! A changelog entry replaces a value or updates selected fields and map entries.
 
 use crate::ccl::{FieldKey, Label, TagMap};
-use crate::interpreter::{BaseType, Extent, FuncBinding, Value, types::insert_binding};
+use crate::interpreter::{BaseType, Extent, FuncBinding, Value, types::Change};
 
 const REPLACE: Label = Label::fixed("__store_replace");
 const ENTRIES: Label = Label::fixed("__store_entries");
-const PUT: Label = Label::fixed("__store_put");
+const FIELDS: Label = Label::fixed("__store_fields");
 const REMOVE: Label = Label::fixed("__store_remove");
 
-#[derive(Clone, Debug)]
-pub(super) enum StoreChange {
-    Replace(Value),
-    Entries(Vec<(Value, Option<Value>)>),
-}
-
-impl StoreChange {
-    /// Record edits in the candidate's insertion order. The candidate can carry
-    /// unmodified entries, including entries from another branch of a write.
-    pub(super) fn between_entries(observed: &Value, proposed: Value, keys: &[Value]) -> Self {
-        let (Value::Function(old), Value::Function(new)) = (observed, proposed) else {
-            unreachable!("entry writes update a materialized map");
-        };
-        #[cfg(debug_assertions)]
-        {
-            let untouched = |bindings: &[FuncBinding]| {
-                Value::Function(
-                    bindings
-                        .iter()
-                        .filter(|b| !keys.contains(&b.input))
-                        .cloned()
-                        .collect(),
-                )
-                .in_key_order()
-            };
-            debug_assert_eq!(
-                untouched(old),
-                untouched(&new),
-                "a planned entry write preserves every binding outside its entries"
-            );
-        }
-        let mut changes = keys
-            .iter()
-            .filter(|key| entry(old, key).is_some() && entry(&new, key).is_none())
-            .cloned()
-            .map(|key| (key, None))
-            .collect::<Vec<_>>();
-        changes.extend(
-            new.into_iter()
-                .filter(|binding| {
-                    keys.contains(&binding.input)
-                        && entry(old, &binding.input) != Some(&binding.output)
-                })
-                .map(|binding| (binding.input, Some(binding.output))),
-        );
-        Self::Entries(changes)
-    }
-
-    /// The answer this change gives a lookup. An edit to another entry leaves
-    /// the lookup to earlier changes.
-    pub(super) fn entry(&self, key: &Value) -> Option<Option<&Value>> {
-        match self {
-            Self::Replace(value) => Some(map_entry(value, key)),
-            Self::Entries(edits) => edits
-                .iter()
-                .find(|(changed, _)| changed == key)
-                .map(|(_, value)| value.as_ref()),
-        }
-    }
-
-    pub(super) fn apply(self, previous: Option<Value>) -> Value {
-        match self {
-            Self::Replace(value) => value,
-            Self::Entries(edits) => {
-                let Some(Value::Function(mut bindings)) = previous else {
-                    unreachable!("entry edits follow a map seed or replacement");
-                };
-                if edits.iter().any(|(_, value)| value.is_none()) {
-                    bindings.retain(|binding| {
-                        !edits
-                            .iter()
-                            .any(|(key, value)| value.is_none() && *key == binding.input)
-                    });
-                }
-                edits
-                    .into_iter()
-                    .fold(
-                        Value::Function(bindings),
-                        |value, (key, output)| match output {
-                            Some(output) => insert_binding(value, key, output),
-                            None => value,
-                        },
-                    )
-            }
-        }
-    }
-
-    /// Read newest first up to the first replacement. Only its later edits
-    /// contribute to the value.
-    pub(super) fn fold<'a>(
-        changes: impl Iterator<Item = Cow<'a, Self>>,
-        seed: impl FnOnce() -> Option<Value>,
-    ) -> Option<Value> {
-        let mut pending = Vec::new();
-        let mut replacement = None;
-        for change in changes {
-            match change {
-                Cow::Owned(Self::Replace(value)) => {
-                    replacement = Some(value);
-                    break;
-                }
-                Cow::Borrowed(Self::Replace(value)) => {
-                    replacement = Some(value.clone());
-                    break;
-                }
-                change => pending.push(change),
-            }
-        }
-        pending
-            .into_iter()
-            .rev()
-            .fold(replacement.or_else(seed), |value, change| {
-                Some(change.into_owned().apply(value))
-            })
-    }
-
-    /// A collection changelog can hold a replacement or a map of entry edits.
-    /// Scalar changelogs carry their values directly.
+impl Change {
+    /// Each edited field has zero or one change. A map entry can also be removed.
     pub(super) fn extent(value: &Extent) -> Extent {
-        let Extent::Function { domain, codomain } = value else {
-            return value.clone();
-        };
-        let edit = Extent::Union(TagMap::from_arms(vec![
-            (FieldKey::Name(PUT), (**codomain).clone()),
-            (FieldKey::Name(REMOVE), Extent::Base(BaseType::Unit)),
-        ]));
-        Extent::Union(TagMap::from_arms(vec![
-            (FieldKey::Name(REPLACE), value.clone()),
-            (
+        Self::edit_extent(value, false)
+    }
+
+    fn edit_extent(value: &Extent, entry: bool) -> Extent {
+        let mut arms = vec![(FieldKey::Name(REPLACE), value.clone())];
+        if entry {
+            arms.push((FieldKey::Name(REMOVE), Extent::Base(BaseType::Unit)));
+        }
+        match value {
+            Extent::Function { domain, codomain } => arms.push((
                 FieldKey::Name(ENTRIES),
                 Extent::Function {
                     domain: domain.clone(),
-                    codomain: Box::new(edit),
+                    codomain: Box::new(Self::edit_extent(codomain, true)),
                 },
-            ),
-        ]))
+            )),
+            Extent::Record(fields) => arms.push((
+                FieldKey::Name(FIELDS),
+                Extent::Record(
+                    fields
+                        .iter()
+                        .map(|(name, ty)| {
+                            (
+                                name.clone(),
+                                Extent::Function {
+                                    domain: Box::new(Extent::Base(BaseType::Unit)),
+                                    codomain: Box::new(Self::extent(ty)),
+                                },
+                            )
+                        })
+                        .collect(),
+                ),
+            )),
+            // The payload can have a tag spelled like any of our edit tags.
+            Extent::Union(_) => {}
+            _ if !entry => return value.clone(),
+            _ => {}
+        }
+        Extent::Union(TagMap::from_arms(arms))
     }
 
     pub(super) fn to_tile(&self, value: &Extent) -> Value {
-        match self {
-            Self::Replace(value_at_tick) if matches!(value, Extent::Function { .. }) => {
-                tagged(REPLACE, value_at_tick.clone())
+        self.encode_edit(value, false)
+    }
+
+    fn encode_edit(&self, value: &Extent, entry: bool) -> Value {
+        match (self, value) {
+            (Self::Replace(v), _)
+                if entry
+                    || matches!(
+                        value,
+                        Extent::Function { .. } | Extent::Record(_) | Extent::Union(_)
+                    ) =>
+            {
+                tagged(REPLACE, v.clone())
             }
-            Self::Replace(value) => value.clone(),
-            Self::Entries(edits) => {
-                debug_assert!(matches!(value, Extent::Function { .. }));
-                let entries = edits
-                    .iter()
-                    .map(|(key, value)| FuncBinding {
-                        input: key.clone(),
-                        output: match value {
-                            Some(value) => tagged(PUT, value.clone()),
-                            None => tagged(REMOVE, Value::Unit),
-                        },
-                    })
-                    .collect();
-                tagged(ENTRIES, Value::Function(entries))
+            (Self::Replace(v), _) => v.clone(),
+            (Self::Remove, _) if entry => tagged(REMOVE, Value::Unit),
+            (Self::Entries(edits), Extent::Function { codomain, .. }) => tagged(
+                ENTRIES,
+                Value::Function(
+                    edits
+                        .iter()
+                        .map(|(key, edit)| FuncBinding {
+                            input: key.clone(),
+                            output: edit.encode_edit(codomain, true),
+                        })
+                        .collect(),
+                ),
+            ),
+            (Self::Fields(edits), Extent::Record(fields)) => {
+                assert!(
+                    edits.keys().all(|key| fields.contains_key(key)),
+                    "a field change names a field of the stored record"
+                );
+                tagged(
+                    FIELDS,
+                    Value::Record(
+                        fields
+                            .iter()
+                            .map(|(key, ty)| {
+                                let edit = edits.get(key).map(|child| FuncBinding {
+                                    input: Value::Unit,
+                                    output: child.to_tile(ty),
+                                });
+                                (key.clone(), Value::Function(edit.into_iter().collect()))
+                            })
+                            .collect(),
+                    ),
+                )
             }
+            _ => unreachable!("a projected change matches its store slot"),
         }
     }
 
     pub(super) fn from_tile(value: Value) -> Self {
-        match value {
-            Value::Union {
+        let Value::Union {
+            tag: FieldKey::Name(tag),
+            inner,
+        } = value
+        else {
+            return Self::Replace(value);
+        };
+        if tag == REPLACE {
+            Self::Replace(*inner)
+        } else if tag == REMOVE {
+            Self::Remove
+        } else if tag == ENTRIES {
+            let Value::Function(rows) = *inner else {
+                unreachable!("entry edits are keyed by map entry")
+            };
+            Self::Entries(
+                rows.into_iter()
+                    .map(|row| (row.input, Self::from_tile(row.output)))
+                    .collect(),
+            )
+        } else if tag == FIELDS {
+            let Value::Record(fields) = *inner else {
+                unreachable!("field edits are keyed by field name")
+            };
+            Self::Fields(
+                fields
+                    .into_iter()
+                    .filter_map(|(name, field)| {
+                        let Value::Function(mut rows) = field else {
+                            unreachable!("each field edit is optional")
+                        };
+                        assert!(rows.len() <= 1, "each field carries at most one edit");
+                        Some((name, Self::from_tile(rows.pop()?.output)))
+                    })
+                    .collect(),
+            )
+        } else {
+            Self::Replace(Value::Union {
                 tag: FieldKey::Name(tag),
                 inner,
-            } if tag == REPLACE => Self::Replace(*inner),
-            Value::Union {
-                tag: FieldKey::Name(tag),
-                inner,
-            } if tag == ENTRIES => {
-                let Value::Function(bindings) = *inner else {
-                    unreachable!("entry edits are keyed by map entry");
-                };
-                Self::Entries(
-                    bindings
-                        .into_iter()
-                        .map(|binding| {
-                            let Value::Union {
-                                tag: FieldKey::Name(tag),
-                                inner,
-                            } = binding.output
-                            else {
-                                unreachable!("an entry edit holds a value or removes a binding");
-                            };
-                            debug_assert!(tag == PUT || tag == REMOVE);
-                            (binding.input, (tag == PUT).then_some(*inner))
-                        })
-                        .collect(),
-                )
-            }
-            value => Self::Replace(value),
+            })
         }
     }
 
     pub(super) fn encoded(value: &Value) -> bool {
-        matches!(value, Value::Union { tag: FieldKey::Name(tag), .. } if tag == REPLACE || tag == ENTRIES)
+        matches!(value, Value::Union { tag: FieldKey::Name(tag), .. } if tag == REPLACE || tag == ENTRIES || tag == FIELDS)
     }
 }
 
@@ -217,16 +163,42 @@ fn tagged(tag: Label, value: Value) -> Value {
     }
 }
 
-fn entry<'a>(bindings: &'a [FuncBinding], key: &Value) -> Option<&'a Value> {
-    bindings
-        .iter()
-        .find(|binding| binding.input == *key)
-        .map(|binding| &binding.output)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interpreter::Tile;
+    use std::collections::HashMap;
 
-pub(super) fn map_entry<'a>(map: &'a Value, key: &Value) -> Option<&'a Value> {
-    match map {
-        Value::Function(bindings) => entry(bindings, key),
-        _ => None,
+    #[test]
+    fn user_tags_do_not_decode_as_changes() {
+        for name in [
+            "__store_replace",
+            "__store_entries",
+            "__store_fields",
+            "__store_remove",
+        ] {
+            let tag = FieldKey::Name(Label::new(name));
+            let ty = Extent::Union(TagMap::from_arms(vec![(
+                tag.clone(),
+                Extent::Base(BaseType::Unit),
+            )]));
+            let value = Value::Union {
+                tag,
+                inner: Box::new(Value::Unit),
+            };
+            let round_trip = |change: Change, ty: &Extent| {
+                let column = Tile::from_values(vec![change.to_tile(ty)], &Change::extent(ty));
+                Change::from_tile(column.index_at(0))
+            };
+            let replacement = round_trip(Change::Replace(value.clone()), &ty);
+            assert_eq!(replacement.apply(None), Ok(value.clone()));
+            let field = Change::Fields([("state".into(), Change::Replace(value.clone()))].into());
+            let record = Extent::Record(HashMap::from([("state".into(), ty)]));
+            let row = |v| Value::Record(HashMap::from([("state".into(), v)]));
+            assert_eq!(
+                round_trip(field, &record).apply(Some(row(Value::Unit))),
+                Ok(row(value))
+            );
+        }
     }
 }

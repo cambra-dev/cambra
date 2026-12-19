@@ -807,11 +807,10 @@ fn sorted_store_keys(store: &Tile) -> Vec<&SmolStr> {
     names
 }
 
-/// Store key `name`'s changelog as `[position ↦ change, …]`: a change is the value written, or
-/// for a collection's entry edit its puts and removals, `edit(+k ↦ v, -k)`, as the changelog
-/// holds it and not the collection it folds to.
+/// The changelog shows the replacement or field and entry edits at each position.
+/// For example, `edit(+k ↦ v, -j)` updates `k` and removes `j`.
 fn write_changelog(store: &Tile, name: &str, out: &mut Bounded) -> fmt::Result {
-    use crate::interpreter::store_change::StoreChange;
+    use crate::interpreter::types::Change;
     let (positions, values) = store
         .store_changelog(name)
         .unwrap_or_else(|| unreachable!("{name} is one of the store's own keys"));
@@ -819,20 +818,22 @@ fn write_changelog(store: &Tile, name: &str, out: &mut Bounded) -> fmt::Result {
         write_cell(positions, j, out)?;
         out.write_str(" ↦ ")?;
         let cell = values.index_at(j);
-        if !StoreChange::encoded(&cell) {
+        if !Change::encoded(&cell) {
             return write_position(values, j, out);
         }
-        match StoreChange::from_tile(cell) {
-            StoreChange::Replace(value) => write!(out, "{value}"),
-            StoreChange::Entries(edits) => {
+        match Change::from_tile(cell) {
+            Change::Replace(value) => write!(out, "{value}"),
+            edit @ (Change::Fields(_) | Change::Remove) => write!(out, "{edit:?}"),
+            Change::Entries(edits) => {
                 out.write_str("edit(")?;
                 for (n, (key, value)) in edits.iter().enumerate() {
                     if n > 0 {
                         out.write_str(", ")?;
                     }
                     match value {
-                        Some(value) => write!(out, "+{key} ↦ {value}")?,
-                        None => write!(out, "-{key}")?,
+                        Change::Replace(value) => write!(out, "+{key} ↦ {value}")?,
+                        Change::Remove => write!(out, "-{key}")?,
+                        edit => write!(out, "{key} ↦ {edit:?}")?,
                     }
                 }
                 out.write_str(")")
@@ -1262,7 +1263,7 @@ mod tests {
     /// collection it writes, an entry edit as its puts and removals, not the map it folds to.
     #[test]
     fn a_collection_changelog_renders_its_edits() {
-        use crate::interpreter::store_change::StoreChange;
+        use crate::interpreter::types::Change;
         use crate::interpreter::types::{BaseType, Extent};
         let map = Extent::Function {
             domain: Box::new(Extent::Base(BaseType::Int)),
@@ -1280,8 +1281,8 @@ mod tests {
             )
         };
         let changes = [
-            StoreChange::Replace(int_map(&[(0, 10), (1, 20)])),
-            StoreChange::Entries(vec![
+            Change::Replace(int_map(&[(0, 10), (1, 20)])),
+            Change::bindings(vec![
                 (Value::int(2), Some(Value::int(30))),
                 (Value::int(0), None),
             ]),
@@ -1289,7 +1290,7 @@ mod tests {
         // The changelog's cell tiling, as `Tiling::store_state` derives it.
         let cells = Tile::from_values(
             changes.iter().map(|c| c.to_tile(&map)).collect(),
-            &crate::interpreter::tiling::Tiling::cells(StoreChange::extent(&map)).extent(),
+            &crate::interpreter::tiling::Tiling::cells(Change::extent(&map)).extent(),
         );
         let store = one_key_store("m", vec![0, 1], cells, Some(1), false);
 
