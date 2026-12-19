@@ -2588,49 +2588,21 @@ fn transform_loop(
     declared: &mut Declared,
 ) -> Expr {
     let (target, iter, loop_body) = carry_position(&position, target, iter, loop_body);
-    // Accumulating variables in first-write order, with their value types and
-    // every write to each.
-    let mut accs: Vec<AccumulatorVariable> = Vec::new();
-    collect_writes(&loop_body, declared, &mut accs);
-    if accs.is_empty() {
-        // A loop with no accumulator carries nothing from one iteration to the next: one whose
-        // bare calls inlined to no write, or whose `with begin():` block mentions no root cell
-        // and was unwrapped onto it (`for r in iter: with begin(): out << r`). If its body
-        // feeds, it is the feed-only loop `λ 𝑟 → (𝑟 ▷ iter) ▷ (λ target → body)` at its
-        // position, which `channelize` routes as it routes the one lowering builds. Otherwise
-        // the body does nothing observable, and the loop is dropped for its continuation.
-        if feeds(&loop_body) {
-            let iter = unboxed_source(&iter);
-            // An inner loop in the body is folded or dropped as one anywhere is.
-            let body = rewrite(loop_body, declared);
-            // The lambda's binder stands for the loop's target.
-            let ty = Type::fun(target.ty.clone(), body.ty.clone());
-            let mut lambda = Expr::lambda(
-                target.name.clone(),
-                target.occurrence.duplicate(),
-                target.ty.clone(),
-                body,
-            );
-            lambda.ty = ty;
-            let map = crate::ccl::ccl_utils::indexed_loop(Some(position), iter, lambda);
-            let cont = rewrite(cont, declared);
-            return Expr::expr_stmt(map, cont);
-        }
+    // Every loop folds the same way: the writer walk merges its body into one decision per
+    // position. A loop with no accumulator reads no earlier position, so its history is a map
+    // over its source (`fold_induction_loop`), and its iterations stay independent.
+    //
+    // A conditional write (`if p: total += x`) lowers to a statement-position guard-`Case`;
+    // `WriterWalk` merges its branches into one decision with a per-variable value-`Case`
+    // write set (see its `Case` arm), so a conditional write folds through the same
+    // single-writer path as a plain loop: one writer over the full source.
+    let mut fold = fold_induction_loop(&position, &target, &iter, loop_body, declared);
+    // A loop that writes no variable outside it and feeds nothing does nothing observable:
+    // its calls inlined to neither, or its `with begin():` block mentions no root cell and
+    // was unwrapped onto it.
+    if fold.accs.is_empty() && fold.feed_views.is_empty() {
         return rewrite(cont, declared);
     }
-
-    // A conditional induction write (`if p: total += x`) lowers to a
-    // statement-position guard-`Case`; `WriterWalk` merges its branches into
-    // one commit-gated decision with a per-accumulator value-`Case` write set
-    // (see its `Case` arm). So the conditional case folds through the SAME
-    // single-writer path as a plain loop — one writer over the full source, no
-    // per-leg restricted sources — which recognition packages as a single-writer
-    // `Transact` and op-conversion routes to the changelog `InductionStore`.
-
-    // Fold the accumulators into a decision-factored history binding, then wrap it
-    // in a nested `LetRec`: re-point the continuation's trailing reads at the
-    // extracted finals, recurse into it, prepend the reads, and hoist the feeds.
-    let mut fold = fold_induction_loop(&position, &target, &iter, loop_body, declared);
     for feed in &mut fold.feed_views {
         let view = std::mem::replace(
             &mut feed.view,
@@ -2837,10 +2809,6 @@ pub(crate) fn fold_induction_loop(
     };
     let mut accs: Vec<AccumulatorVariable> = Vec::new();
     collect_writes(&loop_body, declared, &mut accs);
-    assert!(
-        !accs.is_empty(),
-        "fold_induction_loop: caller must guard on a non-empty accumulator set"
-    );
 
     let r = position.clone();
     // The element at the position: a group's reads its key.
@@ -2878,7 +2846,7 @@ pub(crate) fn fold_induction_loop(
     // a slot identified only by position cannot be matched back to its variable
     // by anything downstream — including a second compilation of the same
     // program, which is what makes the labels worth carrying.
-    let writes_ty = Type::Record(
+    let writes_ty = Type::record(
         accs.iter()
             .map(|a| (a.name.field_key(), a.ty.clone()))
             .collect(),
@@ -2988,7 +2956,7 @@ pub(crate) fn fold_induction_loop(
     // the history is a causal reference (see `check_letrec_causal`), and an accumulator a
     // position leaves alone keeps the value of its latest earlier write. The defaults are the
     // accumulators' pre-loop bindings, under the labels of the write set they default.
-    let guard = {
+    let guard = |accs: &[AccumulatorVariable]| {
         let fields: Vec<(Label, Expr)> = accs
             .iter()
             .map(|a| {
@@ -3013,10 +2981,20 @@ pub(crate) fn fold_induction_loop(
         Expr::new(TypedExprNode::Record(RecordEntry::minted(fields))).with_ty(writes_ty.clone())
     };
 
-    // λ r → let __prev = ⟨guard⟩ in (__prev.acc₀, …, r ▷ iter) ▷ __body.
+    // λ r → let __prev = ⟨guard⟩ in (__prev.acc₀, …, r ▷ iter) ▷ __body. A loop with no
+    // accumulator reads no earlier position: `λ r → (r ▷ iter) ▷ __body`, which planning binds
+    // as a map (`planning::loops::plan_loops`, a group with no causal reference).
     let mut decision = Expr::apply(snap, body_lam);
     decision.ty = decision_ty.clone();
-    let lambda_body = Expr::let_in(binding(prev.clone(), writes_ty.clone()), guard, decision);
+    let lambda_body = if accs.is_empty() {
+        decision
+    } else {
+        Expr::let_in(
+            binding(prev.clone(), writes_ty.clone()),
+            guard(&accs),
+            decision,
+        )
+    };
     let mut lambda = Expr::lambda(
         r.clone(),
         Occurrence::mint(),
@@ -4010,49 +3988,19 @@ impl<'a> WriterWalk<'a> {
                         self.feed_loop(feed_loop, site, kept, true);
                         self.walk_chain(*body, kept)
                     }
-                    // An inner loop: a recurrence nested in the writer. Folding it here is
-                    // what makes nesting work at any depth: the fold walks the inner body
-                    // with a walk of its own, so a third loop meets this arm again. The
-                    // inner history binds inside the writer's decision, closing over the
-                    // writer's parameter, which lets the inner source depend on it. A
-                    // variable's value after the inner loop is that loop's final read.
+                    // An inner loop, folded as any loop is: a recurrence nested in the
+                    // writer, or a map where it has no accumulator. Folding it here is what
+                    // makes nesting work at any depth: the fold walks the inner body with a
+                    // walk of its own, so a third loop meets this arm again. The inner
+                    // history binds inside the writer's decision, closing over the writer's
+                    // parameter, which lets the inner source depend on it. A variable's value
+                    // after the inner loop is that loop's final read.
                     TypedExprNode::For {
                         position,
                         target,
                         iter,
                         body: inner_body,
                     } => {
-                        // An inner loop whose calls inlined to no write, and which feeds
-                        // nothing, is a no-op, as a flat one is: lowering let it through
-                        // only because a call might have hidden a write to a borrowed place.
-                        let mut inner_accs = Vec::new();
-                        collect_writes(&inner_body, self.declared, &mut inner_accs);
-                        if inner_accs.is_empty() && !feeds(&inner_body) {
-                            return self.walk_chain(*body, kept);
-                        }
-                        // One whose calls inlined to feeds and no write is a feed-only loop,
-                        // as `transform_loop` makes a flat one: the loop
-                        // `λ 𝑟 → (𝑟 ▷ 𝑠) ▷ (λ 𝑥 → body)`, whose feeds ride this decision as
-                        // taps, as the arm above takes one lowering built.
-                        if inner_accs.is_empty() {
-                            let mut declared = self.declared.clone();
-                            let inner_body = rewrite(*inner_body, &mut declared);
-                            let body_ty = inner_body.ty.clone();
-                            let mut lambda = Expr::lambda(
-                                target.name.clone(),
-                                target.occurrence.duplicate(),
-                                target.ty.clone(),
-                                inner_body,
-                            );
-                            lambda.ty = Type::fun(target.ty.clone(), body_ty);
-                            let feed_loop = crate::ccl::ccl_utils::indexed_loop(
-                                Some(*position),
-                                unboxed_source(&iter),
-                                lambda,
-                            );
-                            self.feed_loop(feed_loop, site, kept, false);
-                            return self.walk_chain(*body, kept);
-                        }
                         let fold = fold_induction_loop(
                             &position,
                             &target,
@@ -4060,6 +4008,11 @@ impl<'a> WriterWalk<'a> {
                             *inner_body,
                             self.declared,
                         );
+                        // One that writes no variable outside it and feeds nothing is a
+                        // no-op, as a flat one is ([`transform_loop`]).
+                        if fold.accs.is_empty() && fold.feed_views.is_empty() {
+                            return self.walk_chain(*body, kept);
+                        }
                         // Both halves of a binding: a binder's declared type is written in
                         // the enclosing scope, so an inner loop correlated with this one's
                         // binder carries it there too, in the refinement on its own
