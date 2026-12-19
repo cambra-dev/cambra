@@ -413,9 +413,6 @@ mod tests {
                 thread::yield_now();
             }
             let ready = d.waiting() == 4;
-            if ready {
-                drop(d.signal.sleep.lock().unwrap());
-            }
             drop(last);
             let remaining = receive.recv_timeout(timeout);
             d.stop_claims();

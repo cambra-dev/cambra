@@ -22,8 +22,9 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
+use wait_on_address::AtomicWait;
 
 use intervalsets::Bounding;
 
@@ -511,11 +512,9 @@ struct DispatchSignal {
     /// an acknowledgement that frees an ordered pipeline's next morsel, completes a queue or
     /// a finish, and a failure.
     generation: AtomicU64,
-    /// Counts all waiters so a publication can skip the lock when nobody sleeps.
+    /// Only tests observe registration. Publishers never read this count.
+    #[cfg(test)]
     sleepers: AtomicUsize,
-    // shared-state-ok: the lock synchronizes a generation check with entering a wait.
-    sleep: Mutex<()>,
-    wake: Condvar,
 }
 
 impl DispatchSignal {
@@ -532,16 +531,11 @@ impl DispatchSignal {
     /// The last busy worker wakes the coordinator for its quiescence check.
     fn advance(&self, packages: usize) {
         self.generation.fetch_add(1, Ordering::SeqCst);
-        let sleepers = self.sleepers.load(Ordering::SeqCst);
-        if packages == 0 || sleepers == 0 {
-            return;
-        }
-        let _sleep = self.sleep.lock().unwrap_or_else(PoisonError::into_inner);
-        if packages >= sleepers {
-            self.wake.notify_all();
+        if packages == usize::MAX {
+            self.generation.notify_all();
         } else {
             for _ in 0..packages {
-                self.wake.notify_one();
+                self.generation.notify_one();
             }
         }
     }
@@ -1227,21 +1221,12 @@ impl Dispatcher {
         if changed() {
             return;
         }
-        let mut sleep = self
-            .signal
-            .sleep
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        // Register before rechecking the generation under the lock. A publisher
-        // either observes a sleeper or advances the generation before that check.
+        #[cfg(test)]
         self.signal.sleepers.fetch_add(1, Ordering::SeqCst);
         while !changed() {
-            sleep = self
-                .signal
-                .wake
-                .wait(sleep)
-                .unwrap_or_else(PoisonError::into_inner);
+            self.signal.generation.wait(generation.0);
         }
+        #[cfg(test)]
         self.signal.sleepers.fetch_sub(1, Ordering::SeqCst);
     }
 
@@ -2644,6 +2629,33 @@ mod tests {
         assert_eq!(workers(Some(1), 1), 1);
         assert_eq!(workers(None, 1), 1);
         assert_eq!(workers(Some(usize::MAX), 0), usize::MAX);
+    }
+
+    #[test]
+    fn a_wait_spanning_generation_rollover_observes_the_change() {
+        use std::time::{Duration, Instant};
+        for before in [u64::from(u32::MAX), u64::MAX] {
+            let d = Dispatcher::new(vec![vec![]], 1);
+            d.signal.generation.store(before, Ordering::SeqCst);
+            let timeout = Duration::from_secs(5);
+            let (send, receive) = std::sync::mpsc::channel();
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    d.wait(Generation(before));
+                    send.send(d.changes()).unwrap();
+                });
+                let deadline = Instant::now() + timeout;
+                while d.waiting() == 0 && Instant::now() < deadline {
+                    thread::yield_now();
+                }
+                let ready = d.waiting() == 1;
+                d.signal.advance(1);
+                let observed = receive.recv_timeout(timeout);
+                d.stop_claims();
+                assert!(ready, "the worker registered before rollover");
+                assert_eq!(observed.unwrap(), before.wrapping_add(1));
+            });
+        }
     }
 
     /// The acknowledgement that frees a morsel waiting on an overlapping one wakes a claimant

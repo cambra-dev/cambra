@@ -47,6 +47,7 @@ rstest-log = "0.2.0"
 test-log = "0.2.19"
 
 [dependencies]
+wait_on_address = "0.1.6"
 # CHL parser, its own crate so a consumer can depend on the front end alone.
 # See chl-parser/design-chl-parser.md.
 chl-parser = { path = "chl-parser" }
