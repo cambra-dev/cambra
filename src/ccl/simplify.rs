@@ -50,6 +50,8 @@
 //! | Uncurry of a nest | `(s ≫ curry(g)) ▷ uncurry(n)` and the forms in [`try_uncurry_curried`] | `⟨⟨.0 ≫ s, .1⟩, .2, …⟩ ≫ (g ▷ uncurry(n − 1))` | ✗ (drops structure) |
 //! | ANF morphism binding | `let x = 𝑚 in 𝑏` (`x` an ANF temp, `𝑚` a morphism, used once) | `𝑏[x := 𝑚]` | ✓ |
 
+use std::collections::{HashMap, HashSet};
+
 use crate::ccl::Duplicate;
 use crate::ccl::ccl_utils::{
     PredMemo, apply_primitive, count_free, is_builtin, walk_held_terms_mut,
@@ -125,6 +127,7 @@ fn is_iteration(expr: &Expr) -> bool {
 /// nested-`Compose` leftovers from the hash-join rewrite's
 /// `replace_tuple_project_with_id`.)
 pub fn simplify(mut expr: Expr) -> Expr {
+    inline_read_once_temps(&mut expr);
     // One [`PredMemo`] per `simplify_once` tree-walk (fresh each iteration, since
     // the previous iteration's rebuilds are this one's origins): every
     // occurrence of a shared predicate `Rc` in the tree simplifies once and
@@ -1720,6 +1723,11 @@ fn try_partial_lookup(expr: &mut Expr) -> bool {
 /// `stands_in_a_value_former` maintains, after `diff` has read the pairing that exception
 /// serves.
 ///
+/// **Once per tree before the fixpoint.** Run at each `let`, `count_free` and the discharge each
+/// walk the body, which in a chain of bindings is the rest of the chain. [`simplify`] first
+/// rewrites every binding this rule would in two walks over the whole tree
+/// ([`inline_read_once_temps`]), and the rule rewrites a binding a later round leaves read once.
+///
 /// This is the third copy of "an `AnfTemp` read once, substituted away", alongside
 /// [`crate::ccl::inline`]'s read-once arm and its `flatten_anf_bindings`. The three
 /// differ in side conditions and in the phase they run at, and collapsing them into one
@@ -1751,6 +1759,121 @@ fn try_let_morphism_inline(expr: &mut Expr) -> bool {
     crate::ccl::subst::Subst::discharge_in_place(&mut body, &binding.name, &bound_expr);
     *expr = body;
     true
+}
+
+/// [`try_let_morphism_inline`] at every binding it would rewrite, in two walks over the tree
+/// rather than two per binding: one counts each A-normalization temp's binders and reads, and
+/// one moves each definition the tree reads once to that read.
+///
+/// The counts are over the whole tree, so a temp bound twice, or read in a term a type slot
+/// holds, is left to the rule. A temp with one binder and one read in a term, the read in the
+/// binder's body, is the case the rule's `count_free` finds `1` and its discharge touches only
+/// that read: nothing else in the body names the temp.
+fn inline_read_once_temps(expr: &mut Expr) {
+    let mut census = TempCensus::default();
+    census.walk(expr);
+    let once = census.read_once();
+    if once.is_empty() {
+        return;
+    }
+    let mut moving = HashMap::new();
+    move_read_once(expr, &once, &mut moving);
+    debug_assert!(
+        moving.is_empty(),
+        "a binding read once has its read in its body: {:?}",
+        moving.keys().collect::<Vec<_>>()
+    );
+}
+
+/// The binders and reads of each A-normalization temp in a tree.
+#[derive(Default)]
+struct TempCensus {
+    binders: HashMap<Name, usize>,
+    term_reads: HashMap<Name, usize>,
+    /// Temps a term held by a type slot names ([`Expr::walk_held_terms`]).
+    held: HashSet<Name>,
+    /// The held terms walked: a term shared by `Rc` is walked once.
+    walked: HashSet<*const TypedExpr>,
+}
+
+impl TempCensus {
+    fn walk(&mut self, e: &Expr) {
+        if let TypedExprNode::Var(name) = &e.node
+            && name.is_anf_temp()
+        {
+            *self.term_reads.entry(name.clone()).or_default() += 1;
+        }
+        e.walk_binders(|b| {
+            if b.name.is_anf_temp() {
+                *self.binders.entry(b.name.clone()).or_default() += 1;
+            }
+        });
+        e.walk_held_terms(&mut |t| {
+            if self.walked.insert(std::rc::Rc::as_ptr(t)) {
+                let names = crate::ccl::free_names::names(t, crate::ccl::free_names::EVERY_READ);
+                self.held
+                    .extend(names.into_iter().filter(Name::is_anf_temp));
+            }
+        });
+        e.walk_children(|c| self.walk(c));
+    }
+
+    /// The temps with one binder and one read, in a term.
+    fn read_once(&self) -> HashSet<Name> {
+        self.binders
+            .iter()
+            .filter(|&(name, &binders)| {
+                binders == 1 && self.term_reads.get(name) == Some(&1) && !self.held.contains(name)
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+}
+
+/// Move each function-typed binding of `once` in `e` to its read. `moving` holds the definitions
+/// whose `let` the walk has passed and whose read it has not reached, each with the `let`'s id.
+fn move_read_once(
+    e: &mut Expr,
+    once: &HashSet<Name>,
+    moving: &mut HashMap<Name, (Expr, crate::ccl::provenance::NodeId)>,
+) {
+    if let TypedExprNode::Let {
+        binding,
+        bound_expr,
+        ..
+    } = &e.node
+        && once.contains(&binding.name)
+        && matches!(bound_expr.ty, Type::Fun { .. })
+    {
+        let let_id = e.node_id();
+        let TypedExprNode::Let {
+            binding,
+            bound_expr,
+            body,
+        } = take(e).node
+        else {
+            unreachable!("matched above");
+        };
+        let mut definition = *bound_expr;
+        move_read_once(&mut definition, once, moving);
+        moving.insert(binding.name, (definition, let_id));
+        *e = *body;
+        move_read_once(e, once, moving);
+        return;
+    }
+    if let TypedExprNode::Var(name) = &e.node
+        && let Some((definition, let_id)) = moving.remove(name)
+    {
+        let name = name.clone();
+        let _g = crate::ccl::provenance::enter(
+            let_id,
+            "simplify.let_morphism_inline",
+            crate::ccl::provenance::Nature::Machinery,
+        );
+        crate::ccl::subst::Subst::discharge_in_place(e, &name, &definition);
+        return;
+    }
+    e.walk_children_mut(|c| move_read_once(c, once, moving));
 }
 
 /// Const-apply: `⟨f, const(g)⟩ ≫ apply  ⟹  f ≫ g`
@@ -2442,6 +2565,36 @@ mod tests {
             ),
         );
         assert_eq!(simplify(expr), typed_compose2(proj, users));
+    }
+
+    /// The sweep moves a definition that reads another temp it moves: the inner definition
+    /// carries the outer one to the read.
+    #[test]
+    fn a_definition_reading_a_moved_temp_moves_with_it() {
+        let pair = Type::Tuple(vec![int_ty(), int_ty()]);
+        let proj = Expr::proj_index(0).with_ty(fun_ty(pair.clone(), int_ty()));
+        let users = var("users").with_ty(fun_ty(int_ty(), int_ty()));
+        let g = var("g").with_ty(fun_ty(int_ty(), int_ty()));
+        let (outer, inner) = (Name::anf_temp(), Name::anf_temp());
+        let mut expr = Expr::let_bind(
+            outer.clone(),
+            Occurrence::mint(),
+            proj.duplicate(),
+            Expr::let_bind(
+                inner.clone(),
+                Occurrence::mint(),
+                typed_compose2(
+                    var_of(&outer, fun_ty(pair.clone(), int_ty())),
+                    users.duplicate(),
+                ),
+                typed_compose2(
+                    var_of(&inner, fun_ty(pair.clone(), int_ty())),
+                    g.duplicate(),
+                ),
+            ),
+        );
+        inline_read_once_temps(&mut expr);
+        assert_eq!(expr, typed_compose2(typed_compose2(proj, users), g));
     }
 
     /// A second occurrence makes the substitution a copy, so the rule declines it: the
