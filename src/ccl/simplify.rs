@@ -35,7 +35,11 @@
 //! |------|---------|-----------|-----------------|
 //! | Compose identity | `… ≫ id ≫ …` / `… ≫ id ≫ …` | remove `id` | ✓ |
 //! | Const reduce | `f ≫ g ▷ const` | `g ▷ const` | ✗ (drops `f`) |
-//! | Product beta | `⟨f₀, …, fₙ⟩ ≫ .i` (the other components keep the keys) | `fᵢ` | ✗ (drops siblings) |
+//! | Product beta | `⟨f₀, …, fₙ⟩ ≫ .i`, `(k₀: f₀, …) ▷ zip ≫ .kᵢ` (the other components keep the keys) | `fᵢ` | ✗ (drops siblings) |
+//! | Binding split | `let r = e in body`, `body` reading `r` only as `r ≫ .kᵢ ≫ …` | `let rᵢ = e ≫ .kᵢ in body[r ≫ .kᵢ ↦ rᵢ]` | ✗ (copies `e`) |
+//! | Eliminator into a let | `(let x = m in b) ≫ g`, `g` a projection or `variant_project`, `b` building what `g` eliminates; `let x = m in x` | `let x = m in (b ≫ g)`; `m` | ✗ (restructures) |
+//! | Project into a join | `(a₀ ⊔ … ⊔ aₙ) ≫ variant_project(c)`, the join a compute morphism | `(a₀ ≫ variant_project(c)) ⊔ …` | ✗ (copies the projection) |
+//! | Variant beta | `variant_wrap(c) ≫ variant_project(c)`; a join's arm wrapping `c` and projecting `d ≠ c` | `id`; the arm dropped | ✗ (drops arms) |
 //! | Literal tuple projection | `(e₀, …, eₙ).i` | `eᵢ` | ✗ (drops siblings) |
 //! | CCC universal | `⟨.1, .0 ≫ curry(f)⟩ ≫ apply` | `f` | ✗ (drops structure) |
 //! | Exponential beta | `⟨g, curry(h)⟩ ≫ apply` | `⟨id, g⟩ ≫ h` | ✗ (restructures) |
@@ -283,6 +287,18 @@ fn apply_simplification_rules(expr: &mut Expr, contains_iteration: bool) -> bool
     if !contains_iteration {
         changed |= ruled("simplify.const_reduce", expr, try_const_reduce);
         changed |= ruled("simplify.product_beta", expr, try_product_beta);
+        changed |= ruled(
+            "simplify.split_projected_binding",
+            expr,
+            try_split_projected_binding,
+        );
+        changed |= ruled(
+            "simplify.eliminator_into_let",
+            expr,
+            try_eliminator_into_let,
+        );
+        changed |= ruled("simplify.project_into_join", expr, try_project_into_join);
+        changed |= ruled("simplify.variant_beta", expr, try_variant_beta);
         changed |= ruled(
             "simplify.literal_tuple_projection",
             expr,
@@ -701,6 +717,45 @@ fn try_pairwise_in_compose(
 // ---------------------------------------------------------------------------
 // Individual simplification rules
 // ---------------------------------------------------------------------------
+
+/// [`try_pairwise_in_compose`] for a rule that moves the window's right step into its left.
+/// Where the window ends the chain, its right step decided the chain's codomain, and the chain
+/// is retyped from its elements. A chain whose last step is generalized
+/// (`src/ccl/design/type-parameters.md`, "Generalized types") is recorded at that step's
+/// parameters, which the step that replaces it instantiates.
+fn try_pairwise_at_the_end(
+    expr: &mut Expr,
+    detect: impl Fn(&Expr, &Expr) -> bool,
+    apply: impl FnOnce(Expr, Expr, &FunKind) -> Vec<Expr>,
+) -> bool {
+    let at_the_end = matches!(&expr.node, TypedExprNode::Compose(elts)
+        if elts.windows(2).position(|w| detect(&w[0], &w[1])) == Some(elts.len() - 2));
+    let kind = crate::ccl::generalize::opened(&expr.ty)
+        .fun_kind()
+        .cloned()
+        .unwrap_or(FunKind::Compute);
+    let survivor = std::cell::RefCell::new(None);
+    let fired = try_pairwise_in_compose(expr, detect, |left, right, mint_kind| {
+        let replacements = apply(left, right, mint_kind);
+        if let [only] = replacements.as_slice() {
+            *survivor.borrow_mut() = Some(only.ty.clone());
+        }
+        replacements
+    });
+    if fired && at_the_end {
+        match &expr.node {
+            TypedExprNode::Compose(elts) => {
+                expr.ty = crate::ccl::ccl_utils::chain_type(elts, kind);
+            }
+            _ => {
+                if let Some(ty) = survivor.into_inner() {
+                    expr.ty = ty;
+                }
+            }
+        }
+    }
+    fired
+}
 
 /// Compose identity: `… ≫ id ≫ …  ⟹  …` (removes `id` from any position in a compose chain)
 fn try_compose_identity(expr: &mut Expr) -> bool {
@@ -1232,15 +1287,66 @@ fn try_const_reduce(expr: &mut Expr) -> bool {
 /// and a type naming a binder no node binds is not one.
 type Rebinding = Option<(Name, Vec<Expr>)>;
 
-/// Whether `left ≫ right` is `⟨𝑓₀, …, 𝑓ₙ⟩ ≫ .𝑖` with `𝑖 ≤ 𝑛`, the window product beta rewrites.
+/// Whether `left ≫ right` is `⟨𝑓₀, …, 𝑓ₙ⟩ ≫ .𝑖` with `𝑖 ≤ 𝑛`, or a record product followed by
+/// the projection of one of its fields, the window product beta rewrites.
 ///
 /// The components the projection drops must not narrow the keys ([`narrows_keys`]): the
 /// product holds only the keys every component holds, so `⟨id, 𝑠 ≫ variant_project(𝑐)⟩ ≫ .0`
 /// is the input at the positions tagged `𝑐`, not the whole input.
 fn is_product_beta_window(left: &Expr, right: &Expr) -> bool {
-    matches!(&right.node, TypedExprNode::Proj(ProjKey::Index(i))
-        if as_zip_arms(left).is_some_and(|arms| *i < arms.len()
-            && arms.iter().enumerate().all(|(j, arm)| j == *i || !narrows_keys(arm))))
+    let TypedExprNode::Proj(key) = &right.node else {
+        return false;
+    };
+    product_arms(left).is_some_and(|arms| {
+        product_arm_index(left, key).is_some_and(|i| {
+            arms.iter()
+                .enumerate()
+                .all(|(j, arm)| j == i || !narrows_keys(arm))
+        })
+    })
+}
+
+/// The arms of a product, `(𝑓₀, …, 𝑓ₙ) ▷ zip` or `(𝑘₀: 𝑓₀, …, 𝑘ₙ: 𝑓ₙ) ▷ zip`, in order.
+fn product_arms(expr: &Expr) -> Option<Vec<&Expr>> {
+    if let Some(arms) = as_zip_arms(expr) {
+        return Some(arms.iter().collect());
+    }
+    match &expr.node {
+        TypedExprNode::Apply { argument, function } if is_builtin(function, Builtin::Zip) => {
+            match &argument.node {
+                TypedExprNode::Record(entries) => Some(entries.iter().map(|e| &e.value).collect()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The position among [`product_arms`] of the arm the projection `key` selects: a tuple's
+/// component at an index, a record's at a field.
+fn product_arm_index(product: &Expr, key: &ProjKey) -> Option<usize> {
+    let TypedExprNode::Apply { argument, .. } = &product.node else {
+        return None;
+    };
+    match (&argument.node, key) {
+        (TypedExprNode::Tuple(arms), ProjKey::Index(i)) => (*i < arms.len()).then_some(*i),
+        (TypedExprNode::Record(entries), ProjKey::Field(label)) => {
+            entries.iter().position(|e| e.label == *label)
+        }
+        _ => None,
+    }
+}
+
+/// Takes a product [`product_arms`] accepted apart into its arms.
+fn into_product_arms(expr: Expr) -> Vec<Expr> {
+    let TypedExprNode::Apply { argument, .. } = expr.node else {
+        unreachable!("into_product_arms takes a zip")
+    };
+    match argument.node {
+        TypedExprNode::Tuple(arms) => arms,
+        TypedExprNode::Record(entries) => entries.into_iter().map(|e| e.value).collect(),
+        _ => unreachable!("a product's argument is a tuple or a record"),
+    }
 }
 
 fn product_beta_rebinding(expr: &Expr) -> Option<(usize, Rebinding)> {
@@ -1282,23 +1388,388 @@ fn rebind_after(expr: &mut Expr, from: usize, rebinding: Rebinding) {
     }
 }
 
-/// Product beta: `⟨f₀, f₁, …⟩ ≫ .i  ⟹  fᵢ`, at the first window of the chain that is one.
-/// The rule and [`product_beta_rebinding`] find that window by the same test, so the chain
-/// after it is rebound exactly when the rule fires there.
+/// Product beta: `⟨f₀, f₁, …⟩ ≫ .i  ⟹  fᵢ`, and `(k₀: f₀, k₁: f₁, …) ▷ zip ≫ .kᵢ  ⟹  fᵢ`
+/// for a record, at the first window of the chain that is one. The rule and
+/// [`product_beta_rebinding`] find that window by the same test, so the chain after it is
+/// rebound exactly when the rule fires there.
 fn try_product_beta(expr: &mut Expr) -> bool {
     let Some((i, rebinding)) = product_beta_rebinding(expr) else {
         return false;
     };
     let fired = try_pairwise_in_compose(expr, is_product_beta_window, |left, proj, _mint_kind| {
-        let TypedExprNode::Proj(ProjKey::Index(index)) = proj.node else {
-            unreachable!("the window ends in a positional projection")
+        let TypedExprNode::Proj(key) = &proj.node else {
+            unreachable!("the window ends in a projection")
         };
-        vec![into_zip_arms(left).swap_remove(index)]
+        let index = product_arm_index(&left, key).expect("the window selects an arm");
+        vec![into_product_arms(left).swap_remove(index)]
     });
     if fired {
         rebind_after(expr, i + 1, rebinding);
     }
     fired
+}
+
+/// Binding split: `let 𝑟 = 𝑒 in body  ⟹  let 𝑟₁ = 𝑒 ≫ .𝑘₁ in … let 𝑟ₙ = 𝑒 ≫ .𝑘ₙ in
+/// body[𝑟 ≫ .𝑘ᵢ ↦ 𝑟ᵢ]`, where `body` reads `𝑟` only at the head of a chain whose next step
+/// projects one component, `𝑟 ≫ .𝑘ᵢ ≫ …`, and in no type. There is one binding per component
+/// read, in the order of the first reads, so a component read twice stays bound once.
+///
+/// The split brings each projection to the product `𝑒` builds, which [`try_product_beta`]
+/// reduces to the component alone. Each binder is an A-normalization temp, so a component read
+/// once moves to its read ([`try_let_morphism_inline`]). A loop with no store binds its
+/// decisions this way, `let __hist = 𝑠 ≫ (writes: …, __to_𝑓: …) ▷ zip`, and each feed reads
+/// one field (`src/ccl/design/optimization.md`, "A map's decision record").
+///
+/// Each binding holds a copy of `𝑒`, so what `𝑒` computes for two components is computed once
+/// for each. A binding a consumer recognizes by the binding stays ([`recognized_by_its_binding`]):
+/// a recurrence's guard, a recurrence, a source.
+fn try_split_projected_binding(expr: &mut Expr) -> bool {
+    let TypedExprNode::Let {
+        binding,
+        bound_expr,
+        body,
+    } = &expr.node
+    else {
+        return false;
+    };
+    if binding.transparency != crate::ccl::BindingTransparency::Transparent
+        || !matches!(bound_expr.ty.peel_refinements(), Type::Fun { .. })
+    {
+        return false;
+    }
+    let Some(keys) = projected_heads(&binding.name, body) else {
+        return false;
+    };
+    if recognized_by_its_binding(bound_expr) {
+        return false;
+    }
+    let TypedExprNode::Let {
+        binding,
+        bound_expr,
+        body,
+    } = take(expr).node
+    else {
+        unreachable!("matched as a `let`")
+    };
+    let kind = match bound_expr.ty.peel_refinements() {
+        Type::Fun { fun_kind, .. } => fun_kind.clone(),
+        _ => unreachable!("checked as a function above"),
+    };
+    let mut copies: Vec<Expr> = (1..keys.len()).map(|_| (*bound_expr).duplicate()).collect();
+    copies.insert(0, *bound_expr);
+    let components: Vec<(ProjKey, crate::ccl::TypedBinding, Expr)> = keys
+        .into_iter()
+        .zip(copies)
+        .map(|((key, proj), copy)| {
+            let elts = vec![copy, proj];
+            let ty = crate::ccl::ccl_utils::chain_type(&elts, kind.clone());
+            let component = crate::ccl::TypedBinding {
+                parameter_mode: Default::default(),
+                name: Name::anf_temp(),
+                occurrence: crate::ccl::Occurrence::mint(),
+                ty: ty.clone(),
+                user_annotation: None,
+                transparency: binding.transparency,
+                site: None,
+            };
+            (key, component, Expr::compose(elts).with_ty(ty))
+        })
+        .collect();
+    let mut body = *body;
+    read_components(&mut body, &binding.name, &components);
+    *expr = components
+        .into_iter()
+        .rev()
+        .fold(body, |body, (_, component, value)| {
+            Expr::let_in(component, value, body)
+        });
+    true
+}
+
+/// The components `body` reads of `name`, each with the projection that first reads it, in
+/// the order of the first reads, where every read of `name` heads a chain whose next step
+/// projects ([`try_split_projected_binding`]). `None` where some read does not, or a type reads
+/// `name`.
+fn projected_heads(name: &Name, body: &Expr) -> Option<Vec<(ProjKey, Expr)>> {
+    fn collect(name: &Name, e: &Expr, heads: &mut Vec<(ProjKey, Expr)>, count: &mut usize) {
+        if let TypedExprNode::Compose(elts) = &e.node
+            && let [head, proj, ..] = elts.as_slice()
+            && matches!(&head.node, TypedExprNode::Var(n) if n == name)
+            && let TypedExprNode::Proj(key) = &proj.node
+        {
+            *count += 1;
+            if !heads.iter().any(|(k, _)| k == key) {
+                heads.push((key.clone(), proj.clone_preserving_ids()));
+            }
+        }
+        e.walk_children(|c| collect(name, c, heads, count));
+    }
+    let mut heads = Vec::new();
+    let mut count = 0;
+    collect(name, body, &mut heads, &mut count);
+    (count > 0 && count == count_free(name, body)).then_some(heads)
+}
+
+/// Rewrite each read `name ≫ .𝑘 ≫ rest` in `e` to `𝑟ₖ ≫ rest`, `𝑟ₖ` the binder of the component
+/// `𝑘` in `components`.
+fn read_components(
+    e: &mut Expr,
+    name: &Name,
+    components: &[(ProjKey, crate::ccl::TypedBinding, Expr)],
+) {
+    if let TypedExprNode::Compose(elts) = &mut e.node
+        && let [head, proj, ..] = elts.as_slice()
+        && matches!(&head.node, TypedExprNode::Var(n) if n == name)
+        && let TypedExprNode::Proj(key) = &proj.node
+    {
+        let (_, component, _) = components
+            .iter()
+            .find(|(k, _, _)| k == key)
+            .expect("every component read has a binding");
+        let read = Expr::var(&component.name).with_ty(component.ty.clone());
+        elts.splice(0..2, [read]);
+        // A chain that was the read alone is the component's binder.
+        if elts.len() == 1 {
+            let TypedExprNode::Compose(mut elts) = take(e).node else {
+                unreachable!("matched as a chain")
+            };
+            *e = elts.pop().expect("one element left");
+        }
+        // The rest of the chain holds no read of `name`: each read heads its own chain.
+        return;
+    }
+    e.walk_children_mut(|c| read_components(c, name, components));
+}
+
+/// Whether a binding of `e` is one a consumer recognizes by the binding, so that a rule must not
+/// substitute it away or rebind it: `e` holds a recurrence (`LetRec`, `Transact`), a source, or a
+/// causal read of a history (`get_prev_seq`, `get_prev_txn`), which only a recurrence's guard
+/// holds. Letrec recognition reads the guard as `let __prev = ⟨guard⟩ in …`
+/// (`planning::loops`), and a copy of a recurrence or a source would be a second one.
+fn recognized_by_its_binding(e: &Expr) -> bool {
+    matches!(
+        e.node,
+        TypedExprNode::LetRec { .. }
+            | TypedExprNode::Transact { .. }
+            | TypedExprNode::Source(..)
+            | TypedExprNode::Builtin(Builtin::GetPrevSeq | Builtin::GetPrevTxn)
+    ) || e.any_child(recognized_by_its_binding)
+}
+
+/// An eliminator moves into a `let` to meet what the `let`'s body builds:
+/// `(let 𝑥 = 𝑚 in 𝑏) ≫ 𝑔  ⟹  let 𝑥 = 𝑚 in (𝑏 ≫ 𝑔)`, where `𝑔` is a projection or a
+/// `variant_project`, and `𝑏` ends in a product, a disjoint join or a `variant_wrap`.
+/// `𝑔` reads no binder of the chain, so the `let` scopes over it as it scoped over `𝑏`.
+///
+/// Also `let 𝑥 = 𝑚 in 𝑥  ⟹  𝑚`, for a compute morphism `𝑚` whose binding no consumer recognizes
+/// ([`recognized_by_its_binding`]): the binding is read once, by the body that is its read. A
+/// binding of a compute morphism has no compiled form ([`try_let_morphism_inline`]); a
+/// collection's binding does, and stays.
+fn try_eliminator_into_let(expr: &mut Expr) -> bool {
+    if let TypedExprNode::Let {
+        binding,
+        bound_expr,
+        body,
+    } = &expr.node
+        && matches!(&body.node, TypedExprNode::Var(n) if *n == binding.name)
+        && matches!(
+            bound_expr.ty.peel_refinements(),
+            Type::Fun {
+                fun_kind: FunKind::Compute,
+                ..
+            }
+        )
+        && !recognized_by_its_binding(bound_expr)
+    {
+        let TypedExprNode::Let { bound_expr, .. } = take(expr).node else {
+            unreachable!("matched as a `let`")
+        };
+        *expr = *bound_expr;
+        return true;
+    }
+    fn builds(e: &Expr) -> bool {
+        match &e.node {
+            TypedExprNode::Compose(elts) => elts.last().is_some_and(builds),
+            TypedExprNode::Let { body, .. } => builds(body),
+            TypedExprNode::DisjointJoin(_) => true,
+            TypedExprNode::Builtin(Builtin::VariantWrap(_)) => true,
+            _ => product_arms(e).is_some(),
+        }
+    }
+    fn eliminates(e: &Expr) -> bool {
+        matches!(
+            e.node,
+            TypedExprNode::Proj(_) | TypedExprNode::Builtin(Builtin::VariantProject(_))
+        )
+    }
+    try_pairwise_at_the_end(
+        expr,
+        |left, right| {
+            matches!(&left.node, TypedExprNode::Let { body, .. } if builds(body))
+                && eliminates(right)
+        },
+        |left, eliminator, mint_kind| {
+            let TypedExprNode::Let {
+                binding,
+                bound_expr,
+                body,
+            } = left.node
+            else {
+                unreachable!("matched as a `let`")
+            };
+            let elts = vec![*body, eliminator];
+            let ty = crate::ccl::ccl_utils::chain_type(&elts, mint_kind.clone());
+            let body = Expr::compose(elts).with_ty(ty.clone());
+            vec![Expr::let_in(binding, *bound_expr, body).with_ty(ty)]
+        },
+    )
+}
+
+/// A `variant_project` distributes over a disjoint join:
+/// `(𝑎₀ ⊔ … ⊔ 𝑎ₙ) ≫ variant_project(𝑐)  ⟹  (𝑎₀ ≫ variant_project(𝑐)) ⊔ … ⊔ (𝑎ₙ ≫
+/// variant_project(𝑐))`. The arms partition the keys, so each key's value is projected by the
+/// copy in its own arm. It brings the projection to the `variant_wrap` each arm ends in, which
+/// [`try_variant_beta`] reduces. The rule is scoped to the eliminator that needs it, so no other
+/// step is copied into every arm.
+///
+/// The join is a compute morphism, fed the keys it partitions by what comes before it. A join
+/// that is a collection over its domain, such as a feed's at the top position, is the head of
+/// its own iteration, which planning marks at the join (`planning::iterate`); an arm alone is no
+/// such head.
+fn try_project_into_join(expr: &mut Expr) -> bool {
+    try_pairwise_at_the_end(
+        expr,
+        |left, right| {
+            matches!(left.node, TypedExprNode::DisjointJoin(_))
+                && matches!(
+                    left.ty.peel_refinements(),
+                    Type::Fun {
+                        fun_kind: FunKind::Compute,
+                        ..
+                    }
+                )
+                && projected_tag(right).is_some()
+        },
+        |left, project, mint_kind| {
+            let elts = vec![left, project];
+            let ty = crate::ccl::ccl_utils::chain_type(&elts, mint_kind.clone());
+            let [left, project] = <[Expr; 2]>::try_from(elts).expect("two elements");
+            let TypedExprNode::DisjointJoin(arms) = left.node else {
+                unreachable!("matched as a disjoint join")
+            };
+            let arms = arms
+                .into_iter()
+                .map(|arm| {
+                    let elts = vec![arm, project.duplicate()];
+                    let ty = crate::ccl::ccl_utils::chain_type(&elts, mint_kind.clone());
+                    Expr::compose(elts).with_ty(ty)
+                })
+                .collect();
+            vec![Expr::disjoint_join(arms).with_ty(ty)]
+        },
+    )
+}
+
+/// Variant beta: `variant_wrap(𝑐) ≫ variant_project(𝑐)  ⟹  id`, and a disjoint join drops an
+/// arm that projects a tag other than the one it wraps, which holds no key: `variant_wrap(𝑐) ≫
+/// variant_project(𝑑)`, or a constant `𝑣 ▷ variant_wrap(𝑐)` read at `variant_project(𝑑)`, with
+/// `𝑐 ≠ 𝑑`. A join left with one arm is that arm.
+fn try_variant_beta(expr: &mut Expr) -> bool {
+    if let TypedExprNode::DisjointJoin(arms) = &expr.node {
+        let empty: Vec<bool> = arms.iter().map(projects_another_tag).collect();
+        if !empty.iter().any(|e| *e) || empty.iter().all(|e| *e) {
+            return false;
+        }
+        let ty = expr.ty.clone();
+        let TypedExprNode::DisjointJoin(arms) = take(expr).node else {
+            unreachable!("matched as a disjoint join")
+        };
+        let mut kept: Vec<Expr> = arms
+            .into_iter()
+            .zip(empty)
+            .filter_map(|(arm, empty)| (!empty).then_some(arm))
+            .collect();
+        *expr = if kept.len() == 1 {
+            kept.pop().expect("one arm")
+        } else {
+            Expr::disjoint_join(kept).with_ty(ty)
+        };
+        return true;
+    }
+    let TypedExprNode::Compose(elts) = &mut expr.node else {
+        return false;
+    };
+    let Some(i) = elts.windows(2).position(
+        |w| matches!((wrapped_tag(&w[0]), projected_tag(&w[1])), (Some(c), Some(d)) if c == d),
+    ) else {
+        return false;
+    };
+    let at_the_end = i + 2 == elts.len();
+    elts.drain(i..i + 2);
+    // The pair maps each value to itself, so the chain's recorded type stays, unless the pair
+    // ended it ([`try_pairwise_at_the_end`]).
+    let retype = at_the_end;
+    match elts.len() {
+        0 => {
+            let ty = expr.ty.clone();
+            *expr = id().with_ty(ty);
+        }
+        1 => {
+            let ty = expr.ty.clone();
+            let TypedExprNode::Compose(mut elts) = take(expr).node else {
+                unreachable!("matched as a chain")
+            };
+            *expr = elts.pop().expect("one element left");
+            if !retype {
+                expr.ty = ty;
+            }
+        }
+        _ if retype => {
+            let kind = crate::ccl::generalize::opened(&expr.ty)
+                .fun_kind()
+                .cloned()
+                .unwrap_or(FunKind::Compute);
+            let TypedExprNode::Compose(elts) = &expr.node else {
+                unreachable!("matched as a chain")
+            };
+            expr.ty = crate::ccl::ccl_utils::chain_type(elts, kind);
+        }
+        _ => {}
+    }
+    true
+}
+
+/// Whether the chain `arm` holds no key: a step `variant_wrap(𝑐)`, or a constant
+/// `(𝑣 ▷ variant_wrap(𝑐)) ▷ const`, followed by `variant_project(𝑑)` with `𝑐 ≠ 𝑑`.
+fn projects_another_tag(arm: &Expr) -> bool {
+    let TypedExprNode::Compose(elts) = &arm.node else {
+        return false;
+    };
+    elts.windows(2).any(|w| {
+        let wrapped = wrapped_tag(&w[0]).or_else(|| {
+            as_const(&w[0]).and_then(|value| match &value.node {
+                TypedExprNode::Apply { function, .. } => wrapped_tag(function),
+                _ => None,
+            })
+        });
+        matches!((wrapped, projected_tag(&w[1])), (Some(c), Some(d)) if c != d)
+    })
+}
+
+/// The tag of a `variant_wrap(𝑐)` step.
+fn wrapped_tag(e: &Expr) -> Option<&crate::ccl::FieldKey> {
+    match &e.node {
+        TypedExprNode::Builtin(Builtin::VariantWrap(tag)) => Some(tag),
+        _ => None,
+    }
+}
+
+/// The tag of a `variant_project(𝑐)` step.
+fn projected_tag(e: &Expr) -> Option<&crate::ccl::FieldKey> {
+    match &e.node {
+        TypedExprNode::Builtin(Builtin::VariantProject(tag)) => Some(tag),
+        _ => None,
+    }
 }
 
 /// Uncurrying a collection-valued morphism lambda elimination built
