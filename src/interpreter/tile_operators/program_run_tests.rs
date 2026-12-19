@@ -10,14 +10,18 @@ use std::sync::PoisonError;
 use crate::ccl::context::{GlobalContext, compile_program};
 use crate::ccl::load::LoadedProgram;
 use crate::interpreter::Value;
-use crate::interpreter::dispatcher::{Planned, run_program};
+use crate::interpreter::dispatcher::{
+    default_workers,
+    observations::{Pipeline, observe, observe_into},
+    run_program,
+};
 
 use super::TileProducer;
 
 /// `source` compiled with a test sink `out` and its pipelines run through the dispatcher at
 /// morsels of `rows`, the sink's among them: the value `out` receives, and what the run planned
 /// for each pipeline.
-fn dispatched(source: &str, rows: usize) -> (Value, Vec<Planned>) {
+fn dispatched(source: &str, rows: usize) -> (Value, Vec<Pipeline>) {
     let (mut values, planned) = dispatched_into(source, rows, &["out"]);
     (values.remove(0), planned)
 }
@@ -28,7 +32,7 @@ fn dispatched(source: &str, rows: usize) -> (Value, Vec<Planned>) {
 ///
 /// Each sink's producer is released whole by the run's end. A pull of each sink afterwards, after completion, reaches no producer beneath a breaker, since the breakers answer from what they
 /// consumed; it changes no sink's value, and it finds every sink done.
-fn dispatched_into(source: &str, rows: usize, names: &[&str]) -> (Vec<Value>, Vec<Planned>) {
+fn dispatched_into(source: &str, rows: usize, names: &[&str]) -> (Vec<Value>, Vec<Pipeline>) {
     dispatched_with(source, rows, names, |_| {})
 }
 
@@ -39,7 +43,7 @@ fn dispatched_with(
     rows: usize,
     names: &[&str],
     setup: impl FnOnce(&mut GlobalContext),
-) -> (Vec<Value>, Vec<Planned>) {
+) -> (Vec<Value>, Vec<Pipeline>) {
     let mut ctx = GlobalContext::default();
     setup(&mut ctx);
     let sinks: Vec<_> = names
@@ -62,9 +66,8 @@ fn dispatched_with(
                 .unwrap_or_else(|| panic!("{source} writes to sink {name}"))
         })
         .collect();
-    let planned = run_program(&mut program, rows)
-        .unwrap_or_else(|refused| panic!("{refused}"))
-        .planned;
+    let (_, planned) = observe(&mut program, rows, default_workers(), &mut || {})
+        .unwrap_or_else(|refused| panic!("{refused}"));
     assert!(
         program.done.try_recv().is_ok(),
         "{source}: the run's last pull of each sink finds every sink done"
@@ -526,7 +529,7 @@ fn two_sinks_each_run_as_a_pipeline_of_their_own() {
 }
 
 /// The plan of the one sink's pipeline.
-fn sink_of(planned: &[Planned]) -> &Planned {
+fn sink_of(planned: &[Pipeline]) -> &Pipeline {
     let [sink] = planned
         .iter()
         .filter(|plan| plan.name.starts_with("SinkConsumer"))
@@ -567,7 +570,7 @@ fn a_guarded_loop() {
     "};
     answers(source, "5", &["InductionDriver", "SinkConsumer"]);
     let (_, planned) = dispatched(source, 1);
-    let kinds = |planned: &[Planned], kind: &str| {
+    let kinds = |planned: &[Pipeline], kind: &str| {
         planned
             .iter()
             .filter(|plan| plan.name.starts_with(kind))
@@ -1197,13 +1200,14 @@ fn a_store_per_row_of_a_comprehension(
     let mut program = compile_program(&mut ctx, &loaded)
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let _operators = ctx.take_operator_map();
-    let run = run_program(&mut program, rows).unwrap_or_else(|refused| panic!("{refused}"));
+    let (run, planned) = observe(&mut program, rows, default_workers(), &mut || {})
+        .unwrap_or_else(|refused| panic!("{refused}"));
     assert!(
-        run.planned
+        planned
             .iter()
             .any(|plan| plan.name.starts_with("InductionDriver")),
         "the comprehension has a planned induction driver: {:?}",
-        run.planned
+        planned
     );
     let sink = crate::interpreter::TestSink::default();
     crate::interpreter::DataSink::process(&sink, &run.main.expect("the run answers `main`"));
@@ -2547,7 +2551,7 @@ type Batch = (Vec<(Value, Value)>, crate::interpreter::Predicate);
 /// the dispatcher at morsels of `rows`, the source fed `batches`: the first before the run, and
 /// each next one when the run has nothing to do. The one value the sink holds, and what the run
 /// planned.
-fn dispatched_live(source: &str, rows: usize, batches: Vec<Batch>) -> (Value, Vec<Planned>) {
+fn dispatched_live(source: &str, rows: usize, batches: Vec<Batch>) -> (Value, Vec<Pipeline>) {
     let (written, planned) = dispatched_live_written(source, rows, batches);
     let [binding] = written.as_function().as_slice() else {
         panic!("{source} writes one value: {written:?}")
@@ -2561,7 +2565,7 @@ fn dispatched_live_written(
     source: &str,
     rows: usize,
     batches: Vec<Batch>,
-) -> (Value, Vec<Planned>) {
+) -> (Value, Vec<Pipeline>) {
     dispatched_live_observed(source, rows, batches, |_, _| {})
 }
 
@@ -2572,8 +2576,8 @@ fn dispatched_live_observed(
     rows: usize,
     batches: Vec<Batch>,
     idle: impl FnMut(&crate::interpreter::TestSink, &crate::interpreter::sinks::ProducerSlot),
-) -> (Value, Vec<Planned>) {
-    let workers = crate::interpreter::dispatcher::default_workers();
+) -> (Value, Vec<Pipeline>) {
+    let workers = default_workers();
     dispatched_live_observed_on(source, rows, workers, batches, idle)
 }
 
@@ -2584,7 +2588,7 @@ fn dispatched_live_observed_on(
     workers: usize,
     batches: Vec<Batch>,
     mut idle: impl FnMut(&crate::interpreter::TestSink, &crate::interpreter::sinks::ProducerSlot),
-) -> (Value, Vec<Planned>) {
+) -> (Value, Vec<Pipeline>) {
     let mut ctx = GlobalContext::default();
     let feed = TestDataSource::new(
         "source1",
@@ -2615,17 +2619,11 @@ fn dispatched_live_observed_on(
         feed.set_yield_predicate(complete);
     };
     deliver(batches.next());
-    let planned = crate::interpreter::dispatcher::run_program_polling_with_workers(
-        &mut program,
-        rows,
-        workers,
-        &mut || {
-            idle(&sink, &root);
-            deliver(batches.next())
-        },
-    )
-    .unwrap_or_else(|refused| panic!("{refused}"))
-    .planned;
+    let (_, planned) = observe(&mut program, rows, workers, &mut || {
+        idle(&sink, &root);
+        deliver(batches.next())
+    })
+    .unwrap_or_else(|refused| panic!("{refused}"));
     assert!(
         program.done.try_recv().is_ok(),
         "{source}: the run's last pull of the sink finds it done"
@@ -3522,10 +3520,8 @@ fn a_cartesian_product_of_two_live_sources(
         drop(slot);
         deliver();
     };
-    let planned =
-        crate::interpreter::dispatcher::run_program_polling(&mut program, rows, &mut next_delivery)
-            .expect("the dispatcher supports both live product dimensions")
-            .planned;
+    let (_, planned) = observe(&mut program, rows, default_workers(), &mut next_delivery)
+        .expect("the dispatcher supports both live product dimensions");
     let written = sink.value().expect("the result is final");
     assert_eq!(
         written.as_function()[0].output,
@@ -3903,7 +3899,7 @@ struct LiveMain {
     /// The `main` output's value.
     value: Value,
     /// What the run planned.
-    planned: Vec<Planned>,
+    planned: Vec<Pipeline>,
     /// The outermost keys the `main` output had been handed each time the run had nothing to do,
     /// before the next delivery.
     handed: Vec<usize>,
@@ -3937,15 +3933,10 @@ fn dispatched_live_main(source: &str, rows: usize, batches: Vec<Batch>) -> LiveM
     deliver(batches.next());
     let main = std::sync::Arc::new(MainAnswers::default());
     let mut handed = Vec::new();
-    let planned = crate::interpreter::dispatcher::run_program_into(
-        &mut program,
-        rows,
-        main.clone(),
-        &mut || {
-            handed.push(main.keys.load(std::sync::atomic::Ordering::SeqCst));
-            deliver(batches.next())
-        },
-    )
+    let planned = observe_into(&mut program, rows, main.clone(), &mut || {
+        handed.push(main.keys.load(std::sync::atomic::Ordering::SeqCst));
+        deliver(batches.next())
+    })
     .unwrap_or_else(|refused| panic!("{refused}"));
     let producer = program
         .outputs
@@ -4129,14 +4120,14 @@ fn a_run_paused_at_every_boundary_answers_each_arrival_once(
             .run(rows, &mut PauseAtOnce)
             .unwrap_or_else(|refused| panic!("{refused}"))
         {
-            Ended::Paused(_) => {
+            Ended::Paused => {
                 paused += 1;
                 assert!(
                     placement.get().is_none(),
                     "a paused run leaves nothing placed"
                 );
             }
-            Ended::Done(_) => done = true,
+            Ended::Done => done = true,
         }
     }
     assert!(
@@ -5016,7 +5007,7 @@ fn a_stale_retry_waits_for_a_dependency_its_first_attempt_did_not_read(
         true => {
             let mut targets = Targets::default();
             targets.add_sinks(&program);
-            while let Ended::Paused(_) = targets
+            while let Ended::Paused = targets
                 .run_with_workers(rows, 1, &mut PauseAtOnce)
                 .unwrap_or_else(|refused| panic!("{refused}"))
             {
@@ -5260,22 +5251,20 @@ fn a_store_over_a_live_source_reading_a_sum_of_another(
         .unwrap_or_else(PoisonError::into_inner)
         .set_yield_predicate(crate::interpreter::Predicate::at_or_below(Value::UInt(1)));
     let mut rest = Some(entries(2..4));
-    let planned =
-        crate::interpreter::dispatcher::run_program_polling(&mut program, rows, &mut || {
-            let entries = rest
-                .take()
-                .expect("the run waits only for the second batch");
-            second
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .add_data(&entries);
-            second
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .set_yield_predicate(crate::interpreter::Predicate::True);
-        })
-        .unwrap_or_else(|refused| panic!("{refused}"))
-        .planned;
+    let (_, planned) = observe(&mut program, rows, default_workers(), &mut || {
+        let entries = rest
+            .take()
+            .expect("the run waits only for the second batch");
+        second
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .add_data(&entries);
+        second
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set_yield_predicate(crate::interpreter::Predicate::True);
+    })
+    .unwrap_or_else(|refused| panic!("{refused}"));
     let written = sink
         .value()
         .unwrap_or_else(|error| panic!("{source}: {error:?}"));

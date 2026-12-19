@@ -307,13 +307,15 @@ impl WorkerPool {
         }
     }
 
-    /// Report each pipeline's claims in its plan entry.
     #[cfg(test)]
-    pub(super) fn report(&self, planned: &mut [Planned]) {
-        for (plan, stats) in planned.iter_mut().zip(&self.stats) {
-            plan.worker_claims = stats.claims.load(Ordering::Relaxed);
-            plan.incremental_claims = stats.incremental.load(Ordering::Relaxed);
-            plan.workers_used = stats.used.load(Ordering::Relaxed).count_ones() as usize;
+    pub(super) fn report(&self, observer: &mut dyn RunObserver) {
+        for (id, stats) in self.stats.iter().enumerate() {
+            observer.claims(
+                id,
+                stats.claims.load(Ordering::Relaxed),
+                stats.used.load(Ordering::Relaxed).count_ones() as usize,
+                stats.incremental.load(Ordering::Relaxed),
+            );
         }
     }
 }
@@ -323,7 +325,7 @@ mod tests {
     use crate::interpreter::ColumnValue;
     use indoc::formatdoc;
 
-    use super::super::run_program_with_workers;
+    use super::super::observations::{Pipeline, Recording, observe};
     use crate::ccl::{
         context::{GlobalContext, compile_program},
         load::LoadedProgram,
@@ -374,10 +376,10 @@ mod tests {
         });
     }
 
-    fn evaluate(source: &str, dop: usize) -> super::super::Run {
+    fn evaluate(source: &str, dop: usize) -> (super::super::Run, Vec<Pipeline>) {
         let mut context = GlobalContext::default();
         let mut program = compile_program(&mut context, &LoadedProgram::test(source)).unwrap();
-        run_program_with_workers(&mut program, 8, dop).unwrap()
+        observe(&mut program, 8, dop, &mut || {}).unwrap()
     }
     struct PausedInput {
         inner: Box<dyn TileProducer>,
@@ -1646,7 +1648,7 @@ mod tests {
         let run = targets
             .run_with_workers(8, 2, &mut ObserveStoreConsumes(probe))
             .unwrap();
-        assert!(matches!(run, Ended::Done(_)));
+        assert!(matches!(run, Ended::Done));
         let written = sink.value().unwrap();
         let [binding] = written.as_function().as_slice() else {
             panic!("expected one result, got {written:?}");
@@ -1672,21 +1674,21 @@ mod tests {
             "max([max(g) for g in groupby(ys, \\x -> x - (x // 8) * 8)])",
         ] {
             let source = format!("xs = [{values}]\nys = [x * 2 for x in xs]\n{tail}");
-            let inline = evaluate(&source, 1);
+            let (inline, pipelines) = evaluate(&source, 1);
             assert!(
-                inline.planned.iter().all(|p| p.worker_claims == 0),
+                pipelines.iter().all(|p| p.worker_claims == 0),
                 "one worker consumes on the coordinator: {tail}"
             );
             let expected = inline.main.map(crate::interpreter::sort_function_by_domain);
             for dop in [2, 4] {
-                let run = evaluate(&source, dop);
+                let (run, pipelines) = evaluate(&source, dop);
                 assert_eq!(
                     run.main.map(crate::interpreter::sort_function_by_domain),
                     expected,
                     "DOP {dop}: {tail}"
                 );
                 assert!(
-                    run.planned.iter().any(|p| p.worker_claims > 0),
+                    pipelines.iter().any(|p| p.worker_claims > 0),
                     "no native worker: {tail}"
                 );
             }
@@ -1741,9 +1743,11 @@ mod tests {
             Arc::new(RwLock::new(Some(producer))),
             Arc::new(crate::interpreter::TestSink::default()),
         );
-        let Ended::Done(planned) = targets.run_with_workers(8, 4, &mut HoldFirst).unwrap() else {
+        let mut observer = Recording::new(HoldFirst);
+        let Ended::Done = targets.run_with_workers(8, 4, &mut observer).unwrap() else {
             panic!("a finite pipeline runs to completion")
         };
+        let planned = observer.pipelines;
         assert!(planned.iter().any(|p| p.workers_used > 1), "{:#?}", planned);
         assert!(
             planned.iter().any(|p| p.incremental_claims > 0),
@@ -1767,12 +1771,12 @@ mod tests {
                 total += y
             total
         "};
-        let expected = evaluate(&source, 1).main;
+        let expected = evaluate(&source, 1).0.main;
         for dop in [2, 4] {
-            let run = evaluate(&source, dop);
+            let (run, pipelines) = evaluate(&source, dop);
             assert_eq!(run.main, expected, "DOP {dop}");
             assert!(
-                run.planned.iter().any(|p| p.worker_claims > 0),
+                pipelines.iter().any(|p| p.worker_claims > 0),
                 "DOP {dop}: the source of the loop runs on the workers"
             );
         }
@@ -1793,14 +1797,13 @@ mod tests {
                 total += max([x * k for k in [1, 2, 3]])
             total
         "};
-        let expected = evaluate(&source, 1).main;
+        let expected = evaluate(&source, 1).0.main;
         for dop in [2, 4] {
             for _ in 0..4 {
-                let run = evaluate(&source, dop);
+                let (run, pipelines) = evaluate(&source, dop);
                 assert_eq!(run.main, expected, "DOP {dop}");
                 // The store consumes a body decision for each of the 256 positions.
-                let body: usize = run
-                    .planned
+                let body: usize = pipelines
                     .iter()
                     .filter(|planned| planned.name.starts_with("InductionStore"))
                     .map(|planned| planned.worker_claims)
@@ -1808,7 +1811,7 @@ mod tests {
                 assert!(
                     body >= 256,
                     "DOP {dop}: the body runs on the workers: {:?}",
-                    run.planned
+                    pipelines
                 );
             }
         }
@@ -1828,10 +1831,9 @@ mod tests {
             await_final(total)
         "};
         for dop in [1, 2, 4] {
-            let run = evaluate(source, dop);
+            let (run, pipelines) = evaluate(source, dop);
             assert_eq!(run.main, Some(Tile::Scalar(ColumnValue::ints(vec![7]))));
-            let seed = run
-                .planned
+            let seed = pipelines
                 .iter()
                 .find(|p| p.name.starts_with("Commit"))
                 .expect("the transaction seed has its own pipeline");
@@ -1855,15 +1857,14 @@ mod tests {
                     t := t + max([x * k for k in [1, 2, 3]])
             await_final(t)
         "};
-        let expected = evaluate(&source, 1).main;
+        let expected = evaluate(&source, 1).0.main;
         for dop in [2, 4] {
             for _ in 0..4 {
-                let run = evaluate(&source, dop);
+                let (run, pipelines) = evaluate(&source, dop);
                 assert_eq!(run.main, expected, "DOP {dop}");
                 // Each of the 128 attempts gives the body's breaker a morsel, counted under the
                 // writer's pipeline.
-                let body: usize = run
-                    .planned
+                let body: usize = pipelines
                     .iter()
                     .filter(|planned| planned.name.starts_with("Commit"))
                     .map(|planned| planned.worker_claims)
@@ -1871,7 +1872,7 @@ mod tests {
                 assert!(
                     body >= 128,
                     "DOP {dop}: the body runs on the workers: {:?}",
-                    run.planned
+                    pipelines
                 );
             }
         }
@@ -1901,7 +1902,7 @@ mod tests {
             failed.downcast_ref::<&str>().copied(),
             Some("attempt to divide by zero")
         );
-        let run = evaluate(
+        let (_, pipelines) = evaluate(
             &formatdoc! {"
                 xs = [{values}]
                 ys = [x * 2 for x in xs]
@@ -1909,6 +1910,6 @@ mod tests {
             "},
             4,
         );
-        assert!(run.planned.iter().any(|p| p.worker_claims > 0));
+        assert!(pipelines.iter().any(|p| p.worker_claims > 0));
     }
 }

@@ -42,7 +42,7 @@ pub use plan::{
     run_program_with_workers,
 };
 #[cfg(test)]
-pub(crate) use plan::{Planned, default_workers, run_program_polling_with_workers};
+pub(crate) use plan::{default_workers, observations, run_program_polling_with_workers};
 
 /// A pipeline, by its index in the [`Dispatcher`].
 #[derive(Clone, Copy)]
