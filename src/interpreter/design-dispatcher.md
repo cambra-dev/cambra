@@ -478,7 +478,11 @@ only after every step that can panic, so the reservation count never exceeds the
 
 A waiter observes a generation before scanning for work. A transition that can make work
 claimable advances the generation. A claimant that misses the transition in its scan sees
-the generation change before sleeping.
+the generation change before sleeping. The worker waits on the 64-bit generation itself.
+The wait compares the observed value again as it parks. A worker rechecks after each return
+because a wake can be spurious.
+A worker registers before rechecking the generation. The publisher advances the generation
+before counting waiters, so a worker missed by the count observes the advance.
 
 A consuming worker lands its output before acknowledging its input. It can take one package
 itself when it returns to the claim loop. The dispatcher counts the packages queued by the
