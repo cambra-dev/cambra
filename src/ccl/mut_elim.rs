@@ -2339,12 +2339,16 @@ pub(crate) struct FeedSite {
     pub(crate) fed_at: Option<Rc<crate::ccl::site::Site>>,
 }
 
-/// A writer body's parameter `p`: the snapshot of each variable the writer reads, one slot
-/// each, then the item of the source it runs over. A mutation loop's recurrence and a
-/// transaction's commit engine both hand the body this tuple.
+/// A writer body's parameter `p`. A store hands its writer the tuple of the snapshot of each
+/// variable the writer reads, one slot each, then the item of the source it runs over: a
+/// mutation loop's recurrence and a transaction's commit engine both do. A loop with no
+/// accumulator has no store and reads no snapshot, so its writer's parameter is the item
+/// alone, and the source drives the loop as it drives a comprehension's map.
 pub(crate) struct WriterParam {
     pub(crate) name: Name,
     pub(crate) ty: Type,
+    /// Whether `ty` is the tuple a store hands its writer, rather than the item alone.
+    tupled: bool,
 }
 
 impl WriterParam {
@@ -2354,6 +2358,16 @@ impl WriterParam {
         WriterParam {
             name,
             ty: Type::Tuple(tys),
+            tupled: true,
+        }
+    }
+
+    /// The parameter of a writer that no store drives: the item alone.
+    pub(crate) fn item_alone(name: Name, item_ty: Type) -> Self {
+        WriterParam {
+            name,
+            ty: item_ty,
+            tupled: false,
         }
     }
 
@@ -2362,11 +2376,15 @@ impl WriterParam {
         let Type::Tuple(tys) = &self.ty else {
             unreachable!("a writer parameter is a tuple")
         };
+        assert!(self.tupled, "a writer of the item alone reads no snapshot");
         proj_of(&self.name, &self.ty, i, &tys[i])
     }
 
-    /// The item, in the last slot.
+    /// The item: the last slot of a store's tuple, or the whole parameter.
     pub(crate) fn item(&self) -> Expr {
+        if !self.tupled {
+            return tvar(&self.name, self.ty.clone());
+        }
         let Type::Tuple(tys) = &self.ty else {
             unreachable!("a writer parameter is a tuple")
         };
@@ -2395,7 +2413,9 @@ fn read_at_position(ty: &Type, p: &Name, components: &[Expr], whole: &Expr, prev
         return ty.clone();
     }
     let mut ty = ty.clone();
-    crate::ccl::subst::rewrite_pairing_projections(p, components, &mut ty);
+    if !components.is_empty() {
+        crate::ccl::subst::rewrite_pairing_projections(p, components, &mut ty);
+    }
     if crate::ccl::subst::type_free_vars(&ty).contains(p) {
         ty = Subst::discharge(p.clone(), whole.duplicate()).apply_type(&ty);
     }
@@ -2858,7 +2878,11 @@ pub(crate) fn fold_induction_loop(
 
     // The writer body reads and writes the accumulators: each reads its snapshot slot
     // `__p ▷ .i`, and the loop binder the item.
-    let param = WriterParam::new(Name::fresh("__p"), acc_tys, item_ty.clone());
+    let param = if accs.is_empty() {
+        WriterParam::item_alone(Name::fresh("__p"), item_ty.clone())
+    } else {
+        WriterParam::new(Name::fresh("__p"), acc_tys, item_ty.clone())
+    };
     let mut env: HashMap<Name, Expr> = HashMap::new();
     for (i, acc) in accs.iter().enumerate() {
         let _g = acc.enter(ACCUMULATOR_LABEL, provenance::Nature::Expansion);
@@ -2927,12 +2951,17 @@ pub(crate) fn fold_induction_loop(
         item_read = Expr::tuple(vec![tvar(&r, domain_ty.clone()), item_read]);
         item_read.ty = item_ty.clone();
     }
-    snap_elts.push(item_read);
     // The type rewrites read the argument without placing it, so they take copies that keep
-    // its identity; the term places the argument itself.
-    let components: Vec<Expr> = snap_elts.iter().map(Expr::clone_preserving_ids).collect();
-    let mut snap = Expr::tuple(snap_elts);
-    snap.ty = p_ty.clone();
+    // its identity; the term places the argument itself. The item alone has no components.
+    let (components, snap) = if accs.is_empty() {
+        (Vec::new(), item_read)
+    } else {
+        snap_elts.push(item_read);
+        let components: Vec<Expr> = snap_elts.iter().map(Expr::clone_preserving_ids).collect();
+        let mut snap = Expr::tuple(snap_elts);
+        snap.ty = p_ty.clone();
+        (components, snap)
+    };
     let whole = snap.clone_preserving_ids();
 
     // The decision at position `r` is the writer's codomain at that argument. A feed keyed
