@@ -178,10 +178,8 @@ impl Consumer for Fielding {
     }
 }
 
-/// `consumer` behind a consumer that forwards the part of each region of a record of values that
-/// names its field `name` ([`Projection::field`]), and nothing for a region naming none of it:
-/// `SelectField` passes this to a record of values, whose other fields' regions say nothing of
-/// the selected one.
+/// A bare record's selected field keeps its own regions. A sibling has no keys in that
+/// field's domain, so its notification wakes the whole selection.
 pub fn selecting_field(name: smol_str::SmolStr, consumer: Box<dyn Consumer>) -> Box<dyn Consumer> {
     Box::new(SelectingField(name, consumer))
 }
@@ -193,6 +191,8 @@ impl Consumer for SelectingField {
         let field = region.field(&self.0);
         if field != Projection::Nothing {
             self.1.notify(&field, landing);
+        } else if *region != Projection::Nothing {
+            self.1.notify(&Projection::Everything, landing);
         }
     }
 }

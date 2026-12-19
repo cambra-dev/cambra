@@ -373,7 +373,7 @@ impl OutputProgress {
         }
     }
 
-    /// Finish closes the remaining feeds, including silent outputs and pull-only readers.
+    /// Finish closes the remaining feeds, including outputs that never published.
     fn finish(&mut self, dispatcher: &Dispatcher) {
         assert!(
             self.ports.iter().all(|port| port.in_flight == 0),
@@ -402,10 +402,6 @@ struct PipelineInfo {
     /// inputs, as a loop's seed is, or beneath a chain that reshapes this one lands regions of
     /// another tiling, which [`rows_named`](Dispatcher::rows_named) restates as rows of this one.
     input: Option<Tiling>,
-
-    /// The pipelines it reads whose pushes the planner walked, each with whether the walk reached
-    /// this pipeline's entry ([`plan_route`](Dispatcher::plan_route)).
-    walked: Vec<(usize, bool)>,
 }
 
 /// The queue, publication phase, open input count and published output of one pipeline in a run.
@@ -585,8 +581,6 @@ impl Dispatcher {
                 readers,
                 concurrent: true,
                 input: None,
-
-                walked: Vec::new(),
             })
             .collect();
         let states = infos
@@ -701,31 +695,6 @@ impl Dispatcher {
             self.set_outputs(id, vec![Output { tiling, downstream }]);
         }
         self
-    }
-
-    /// Record that the planner walked the pushes of `read`, a pipeline `reader` reads, and whether
-    /// the walk reached `reader`'s entry. Where it did not, the planner reads `read` by pull, so a
-    /// push of `read` that reaches `reader` took a path the walk did not, and fails the run where
-    /// it is queued ([`Landing::queue`]).
-    ///
-    /// # Panics
-    ///
-    /// When `reader` does not read `read`, or the walk of `read` is already recorded.
-    pub(crate) fn plan_route(&mut self, reader: PipelineId, read: PipelineId, reached: bool) {
-        let info = &mut self.infos[reader.0];
-        assert!(
-            info.reads.contains(&read.0),
-            "pipeline {} walks the routes of pipeline {}, which it reads",
-            reader.0,
-            read.0
-        );
-        assert!(
-            info.walked.iter().all(|&(walked, _)| walked != read.0),
-            "the routes of pipeline {} to pipeline {} are walked once",
-            read.0,
-            reader.0
-        );
-        info.walked.push((read.0, reached));
     }
 
     /// The source poller supplies one additional feed for direct or inherited deliveries.
@@ -1614,8 +1583,7 @@ pub struct Landing<'d> {
 enum Target<'d> {
     /// Deliver a breaker's push to its readers.
     Queue { dispatcher: &'d Dispatcher },
-    /// Records each, for a planner that probes which region of a reader's input a pipeline's push
-    /// names; which edges keep keys the planner reads off a route walk ([`Landing::route`]).
+    /// Records the input region that reaches each reader during planning.
     Probe(Vec<Arrival>),
     /// Leaf and inherited notifications have no publishing pipeline. Collect all their readers.
     Subscription(&'d Dispatcher, Vec<Arrival>),
@@ -1755,13 +1723,6 @@ impl<'d> Landing<'d> {
         dispatcher.state(reader);
         dispatcher.ensure(dispatcher.infos[r].reads.contains(&from), || {
             format!("pipeline {from} pushes to pipeline {r}, which reads it")
-        });
-        let info = &dispatcher.infos[r];
-        dispatcher.ensure(!info.walked.contains(&(from, false)), || {
-            format!(
-                "a push of pipeline {from} reaches pipeline {r} along a path its planner's \
-                     route walk did not take"
-            )
         });
         let queue = &dispatcher.states[r];
         let appended = queue.queue.append(guard);
@@ -2002,7 +1963,7 @@ pub fn run(dispatcher: &mut Dispatcher, breakers: &[BreakerHandle]) {
             let state = &dispatcher.states[id];
             let ports = &info.outputs;
             for &reader in &info.readers {
-                state.progress().plan_reader(ports, reader);
+                state.progress().plan_reader(id, ports, reader);
             }
         }
         drive(dispatcher, &mut handles(breakers));

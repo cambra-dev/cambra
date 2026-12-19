@@ -51,20 +51,17 @@ chains preserve subscriptions across reload.
 
 Consumer routes describe how input regions reach a pipeline. A route can preserve or restate keys,
 or widen a change to the whole input. A widened change supplies no claim that output is complete.
-The planner records which dependencies can push to each reader.
 Operators without their own pipeline read their inputs inside a scheduled pipeline's chain.
 
 A route is what `Consumer::notify` does to a push. The planner walks a pushing consumer with a
 routing landing (`Landing::route`) over the regions `pushes_of` builds from the pusher's output: at
 each collection level the path of one key per level, and beneath the outermost level one key under
-every key above it (`routes_to`). The walk records each entry a push reaches. A live range with no
-route to a reader is read by pull when that reader's ranges have all closed. A probe landing
-(`Landing::probe`) records the input region a notification reaches during planning.
+every key above it (`routes_to`).
 
-The dispatcher records, per reader, whether the walk of each pipeline it reads reached it
-(`Dispatcher::plan_route`). A push from a pipeline whose walk did not reach the reader fails the run
-where it is queued (`a_push_along_a_route_its_planner_did_not_walk_fails_the_run`): the planner
-recorded a pull-only dependency.
+Every breaker dependency has at least one output that reaches the reader.
+The planner keeps those output ports to determine when the feed closes. For a source, a single
+probe (`Landing::probe`) checks that the notification reaches the reader and that each region
+names a projection of its input. Planning fails before execution if a dependency has no route.
 
 A breaker publishes only rows whose whole value it has decided, at any level of keys: a morsel
 names keys, never part of a value (`spelled_part`). A record decides its
@@ -326,7 +323,7 @@ reader. Universal completion seals an output against new regions. Earlier reserv
 still land. The last landing of the last relevant sealed output closes the feed, even while
 another output remains active. A terminal observation
 also covers positions already released, without sending them. Pipeline finish settles
-remaining pull-only feeds and incremental outputs with no earlier terminal observation.
+outputs that have yet to publish terminal completion.
 A closed queue drains its reservations before the reader finishes. Inherited announcements
 hold the arrival feed open during startup. Every new plan announces retained completion afresh.
 

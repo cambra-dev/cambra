@@ -258,8 +258,10 @@ fn a_reader_memo_consumes_the_guard_its_source_pushed() {
 }
 
 #[test]
-#[should_panic(expected = "pushes to a consumer")]
-fn a_dependency_without_a_subscription_cannot_deliver_a_push() {
+#[should_panic(
+    expected = "every breaker dependency has a notification route from pipeline 0 to pipeline 1"
+)]
+fn planning_rejects_a_dependency_without_a_subscription() {
     let source = memo_over_rows(0..6, &[]);
     let reader = memo_reading(&source, &[]);
     run_over(vec![vec![], vec![0]], &[source, reader]);
@@ -1597,59 +1599,21 @@ impl Consumer for HiddenFromWalks {
     }
 }
 
-/// Pipeline 1 reading pipeline 0, with the planner's route walk of `consumer` for a push of key 0
-/// recorded ([`Dispatcher::plan_route`]), and pipeline 0's breaker pushing `held` through
-/// `consumer` once it finishes.
-fn planned_through(consumer: Box<dyn Consumer>, held: TileGuard) -> Dispatcher {
-    use crate::interpreter::dispatcher::Landing;
-    let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED);
-    let consumer: SharedConsumer = Arc::new(Boxed(consumer));
-    let mut landing = Landing::route();
-    consumer.notify(
-        &Projection::admitting(Predicate::point(Value::index(0))),
-        &mut landing,
-    );
-    let reached = landing
-        .routes()
-        .iter()
-        .any(|route| route.pipeline == PipelineId(1));
-    dispatcher.plan_route(PipelineId(1), PipelineId(0), reached);
-    let mut scripted = Scripted::holding(held);
-    scripted.base_mut().pushing_to(consumer);
-    let dispatcher = dispatcher.with_source(&scripted);
-    dispatcher.finish_by_hand(PipelineId(0), |pushes| {
-        scripted.finish(InputId::ONLY, pushes)
-    });
-    dispatcher
-}
-
-/// A push lands along a route its planner walked: the walk of a consumer that passes pushes on
-/// reaches the reader the push then reaches.
-#[test]
-fn a_push_lands_along_the_route_its_planner_walked() {
-    let shared = gated_entry(&ints());
-    let dispatcher = planned_through(
-        forwarding_consumer_keeping_keys(&shared),
-        indices_between(0, 1),
-    );
-    assert_eq!(
-        dispatcher.claim_any_morsel().map(|morsel| morsel.guard),
-        Some(indices_between(0, 1))
-    );
-}
-
-/// A push that reaches a reader its planner's route walk did not reach fails the run where it is
-/// queued: the planner reads that pipeline by pull and queues the reader its whole input at the
-/// start, so the push would deliver rows twice.
+/// A consumer that hides its route during planning fails before the first delivery.
 #[test]
 #[should_panic(
-    expected = "a push of pipeline 0 reaches pipeline 1 along a path its planner's route walk did \
-                not take"
+    expected = "every breaker dependency has a notification route from pipeline 0 to pipeline 1"
 )]
-fn a_push_along_a_route_its_planner_did_not_walk_fails_the_run() {
+fn planning_rejects_a_consumer_that_hides_a_notification_route() {
     let shared = gated_entry(&ints());
-    planned_through(
-        Box::new(HiddenFromWalks(forwarding_consumer_keeping_keys(&shared))),
-        indices_between(0, 1),
+    let mut source = Scripted::holding(indices_between(0, 1));
+    let consumer = HiddenFromWalks(forwarding_consumer_keeping_keys(&shared));
+    source.base_mut().pushing_to(Arc::new(consumer));
+    run_over(
+        vec![vec![], vec![0]],
+        &[
+            Arc::new(source),
+            Arc::new(Scripted::holding(ints().universal_guard())),
+        ],
     );
 }
