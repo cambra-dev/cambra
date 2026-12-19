@@ -252,19 +252,14 @@ pub(super) fn lower_stmts_recovering(
 
     // Final statement: recover by substituting Expr::error() on failure.
     let final_expr = match terminal {
-        Some((_, last)) => match lower_final_stmt(last, rest, &outer_bindings, ctx) {
+        Some((_, last)) => match lower_final_stmt(last, rest, &outer_bindings, ctx, true) {
             Ok(e) => e,
             Err(e) => {
                 errors.push(e.with_stand_in());
                 ctx.tag_image(Expr::error(), last.span)
             }
         },
-        None => {
-            let error = block_contributes_nothing(stmts);
-            let failed = ctx.tag_image(Expr::error(), error.span());
-            errors.push(error.with_stand_in());
-            failed
-        }
+        None => pass_block_value(stmts, ctx),
     };
 
     // Middle statements, each over the chain below it ([`lower_around_module_body`]); a failed one
@@ -402,11 +397,12 @@ pub(super) fn lower_stmts_inner(
 
     if !is_top_level {
         refuse_nested_cells(stmts)?;
+        ctx.note_block(stmts);
     }
 
-    // Filter `pass` before selecting the result; an all-pass value block has no result.
+    // Filter `pass` before selecting the result; an all-pass value block's value is `()`.
     let Some((last_ix, last)) = contributing_stmts(stmts).next_back() else {
-        return Err(block_contributes_nothing(stmts));
+        return Ok(pass_block_value(stmts, ctx));
     };
     let rest = &stmts[..last_ix];
     // A `type` inside a block is refused as a nested declaration wherever it stands, its
@@ -417,23 +413,28 @@ pub(super) fn lower_stmts_inner(
         return Err(nominal::refuse_nested(last.span, decl));
     }
 
-    // These registries use pre-uniquify names. Local declarations and unreadable heads
-    // must stop affecting those names when the block exits, on success and error alike.
-    // Induction mutability has no lowering registry; its history type is checked later.
+    // Lower the terminal before wrapping preceding statements, innermost first.
+    in_block_scope(stmts, ctx, |ctx| {
+        let final_expr = lower_final_stmt(last, rest, outer_bindings, ctx, is_top_level)?;
+        lower_statements_over(rest, final_expr, outer_bindings, ctx, is_top_level)
+    })
+}
+
+/// Run `lower` with `stmts`' type aliases and cell declarations in scope.
+/// These registries use pre-uniquify names. Local declarations and unreadable heads
+/// must stop affecting those names when the block exits, on success and error alike.
+/// Induction mutability has no lowering registry; its history type is checked later.
+fn in_block_scope(
+    stmts: &[Spanned<ChlStmt>],
+    ctx: &mut LoweringContext,
+    lower: impl FnOnce(&mut LoweringContext) -> Result<Expr, LoweringError>,
+) -> Result<Expr, LoweringError> {
     let snapshot = ctx.snapshot_cells();
     let saved_unreadable = ctx.unreadable.clone();
     let saved_unreadable_module = ctx.unreadable_module;
-
-    // Lower the terminal before wrapping preceding statements, innermost first.
     let result = with_block_type_aliases(stmts, ctx, |ctx| {
         pre_register_cell_decls(stmts, ctx);
-        lower_final_stmt(last, rest, outer_bindings, ctx).and_then(|final_expr| {
-            contributing_stmts(rest)
-                .rev()
-                .try_fold(final_expr, |acc, (i, stmt)| {
-                    lower_middle_stmt(stmt, &rest[..i], acc, outer_bindings, ctx, is_top_level)
-                })
-        })
+        lower(ctx)
     });
     ctx.restore_cells(snapshot);
     ctx.unreadable = saved_unreadable;
@@ -441,14 +442,31 @@ pub(super) fn lower_stmts_inner(
     result
 }
 
-/// Lower the block's last contributing statement.
+/// Wrap `body` in the contributing statements of `stmts`, innermost first.
+fn lower_statements_over(
+    stmts: &[Spanned<ChlStmt>],
+    body: Expr,
+    outer_bindings: &HashSet<String>,
+    ctx: &mut LoweringContext,
+    is_top_level: bool,
+) -> Result<Expr, LoweringError> {
+    contributing_stmts(stmts)
+        .rev()
+        .try_fold(body, |acc, (i, stmt)| {
+            lower_middle_stmt(stmt, &stmts[..i], acc, outer_bindings, ctx, is_top_level)
+        })
+}
+
+/// Lower the block's last contributing statement, whose value is the block's.
 /// Value expressions and conditionals produce their result. Supported terminal loops,
-/// writes and transactions use their effect/Unit paths. A fresh binding is not a result.
+/// writes and transactions use their effect/Unit paths. Any other statement is not an
+/// expression, so its value is `()`: it is lowered over `()` as one above the last is.
 pub(super) fn lower_final_stmt(
     last: &Spanned<ChlStmt>,
     preceding: &[Spanned<ChlStmt>],
     outer_bindings: &HashSet<String>,
     ctx: &mut LoweringContext,
+    is_top_level: bool,
 ) -> Result<Expr, LoweringError> {
     match &last.node {
         ChlStmt::Expr(value) => lower_expr(value, ctx),
@@ -460,14 +478,7 @@ pub(super) fn lower_final_stmt(
             // inside the if branches can check for mutation correctly.
             let mut scope = outer_bindings.clone();
             collect_stmt_names(preceding, &mut scope);
-            lower_if(
-                last.span,
-                branches,
-                else_body.as_deref(),
-                false,
-                &scope,
-                ctx,
-            )
+            lower_if(last.span, branches, else_body.as_deref(), &scope, ctx)
         }
         ChlStmt::Match { scrutinee, arms } => {
             let mut scope = outer_bindings.clone();
@@ -575,7 +586,15 @@ pub(super) fn lower_final_stmt(
                     return lower_direct_mirror_loop(&site, unit, None, ctx);
                 }
             }
-            lower_generator_for(target, iter, for_body, &scope, last.span, ctx)
+            let for_expr = lower_generator_for(target, iter, for_body, &scope, last.span, ctx)?;
+            if for_body_has_yield(for_body) {
+                return Ok(for_expr);
+            }
+            // A loop that feeds without yielding is a statement: its value is `Unit`, not the
+            // collection its composition builds (`src/ccl/design/lowering.md`, "Generator
+            // functions and feed-only loops").
+            let unit = ctx.tag_machinery(Expr::lit(Lit::Unit), last.span, "lower.loop_unit");
+            Ok(ctx.tag_machinery(Expr::expr_stmt(for_expr, unit), last.span, "lower.stmt_seq"))
         }
         // A `+=` as the final statement is a mutable write — a borrowing
         // writer body (`def bump(c): c += 1`) or a program ending in a mutable-variable
@@ -654,21 +673,10 @@ pub(super) fn lower_final_stmt(
         }
         // Parse-recovery placeholder: silently substitute. See `ChlExpr::Error`.
         ChlStmt::Error { .. } => Ok(ctx.tag_image(Expr::error(), last.span)),
-        // A `type` inside a block is refused before this ([`lower_stmts_inner`]), so one
-        // here ends the module.
-        ChlStmt::TypeDecl(decl) => Err(LoweringError::unsupported(
-            last.span,
-            format!(
-                "`type {}` binds no value, so it cannot end a module; a module ends in the \
-                 value it computes",
-                decl.name.node
-            ),
-        )),
-        _ => Err(LoweringError::unsupported(
-            last.span,
-            "last statement must be a bare expression, if/else, or \
-                 for/yield generator loop",
-        )),
+        _ => {
+            let unit = ctx.tag_machinery(Expr::lit(Lit::Unit), last.span, "lower.statement_unit");
+            lower_middle_stmt(last, preceding, unit, outer_bindings, ctx, is_top_level)
+        }
     }
 }
 
@@ -693,7 +701,7 @@ pub(super) fn lower_assigned_value(
 /// including loop-carried writes inside a branch. Later, `mut_elim` merges the branches'
 /// writes into the value the block binds (`src/ccl/design/mutability.md`, "Loop-body
 /// bindings").
-/// See `src/ccl/design/lowering.md`, "`if` and `match` in value position".
+/// See `src/ccl/design/lowering.md`, "`if`, `match` and `try`".
 pub(super) fn lower_block_value(
     stmt: &Spanned<ChlStmt>,
     preceding: &[Spanned<ChlStmt>],
@@ -713,7 +721,7 @@ pub(super) fn lower_block_value(
         collect_stmt_names(preceding, &mut scope);
         return lower_valued_with_block(stmt, &scope, ctx);
     }
-    lower_final_stmt(stmt, preceding, outer_bindings, ctx)
+    lower_final_stmt(stmt, preceding, outer_bindings, ctx, false)
 }
 
 /// Lower a single statement in the middle of a block.
@@ -1222,33 +1230,20 @@ pub(super) fn lower_middle_stmt(
             let for_expr = lower_generator_for(target, iter, for_body, &scope, stmt.span, ctx)?;
             Ok(ctx.tag_machinery(Expr::expr_stmt(for_expr, body), stmt.span, "lower.stmt_seq"))
         }
-        // An `if` whose value nothing reads needs no `else`: where no branch's guard holds, it
-        // does nothing.
-        ChlStmt::If {
-            branches,
-            else_body: None,
-        } => {
-            let mut scope = outer_bindings.clone();
-            collect_stmt_names(preceding, &mut scope);
-            let effect = lower_if(stmt.span, branches, None, true, &scope, ctx)?;
-            Ok(ctx.tag_machinery(
-                Expr::expr_stmt(effect, body),
-                stmt.span,
-                EXPRESSION_STATEMENT,
-            ))
-        }
-        // Each of these is an expression whose value nothing reads, so an expression statement,
-        // except the last statement of a root compiled for its value.
+        // An expression whose value nothing reads is an expression statement, judged by what it
+        // causes, except the last statement of a root compiled for its value, which is that
+        // value. An `if`, `match` or `try` is an expression like any other, its value the
+        // selected block's ([`lower_final_stmt`]).
         ChlStmt::Expr { .. }
+        | ChlStmt::Raise(_)
         | ChlStmt::If { .. }
         | ChlStmt::Match { .. }
-        | ChlStmt::Raise(_)
         | ChlStmt::Try { .. } => {
-            let effect = lower_final_stmt(stmt, preceding, outer_bindings, ctx)?;
+            let effect = lower_final_stmt(stmt, preceding, outer_bindings, ctx, is_top_level)?;
             let label = if ctx.root_value == Some(stmt.span) {
                 "lower.stmt_seq"
             } else {
-                EXPRESSION_STATEMENT
+                ctx.expression_statement(stmt.span)
             };
             Ok(ctx.tag_machinery(Expr::expr_stmt(effect, body), stmt.span, label))
         }
@@ -1408,10 +1403,13 @@ pub(super) fn lower_middle_stmt(
             body,
             ctx,
         )),
+        ChlStmt::Return(_) => Err(LoweringError::unsupported(
+            stmt.span,
+            "`return` is not supported: a block's value is its last statement's value",
+        )),
         _ => Err(LoweringError::unsupported(
             stmt.span,
-            "only assignment and function definition statements are supported \
-             before the final expression",
+            "this statement is not supported in a block",
         )),
     }
 }
@@ -5409,12 +5407,11 @@ fn sink_rebindings(stmts: &[Spanned<ChlStmt>], sinks: &HashSet<&str>) -> Vec<Low
 /// A block's contributing statements, paired with their positions in it.
 ///
 /// `pass` contributes no statement (`docs/chl-spec.md`, "4.7 `pass`"), so no statement
-/// grammar has an arm for it: every block walker drops it here. What is left is the one
-/// question a block's own shape answers — what a block that contributes nothing is. A
-/// value block rejects it ([`block_contributes_nothing`]), a `for`-loop body is `unit`,
-/// and a mirror loop body and a `with begin():` block are the manufactured terminal
-/// their chain already starts from, which leaves a transaction with no footprint for
-/// `lower_tx_block`'s must-do-something rule to report.
+/// grammar has an arm for it: every block walker drops it here. A block that contributes no
+/// statement has the value `()` ([`pass_block_value`]). A `for`-loop body, a mirror loop body
+/// and a `with begin():` block whose value nothing reads start their chains from `()` already,
+/// which leaves a transaction with no footprint for `lower_tx_block`'s must-do-something rule
+/// to report.
 ///
 /// The position is the statement's index in `stmts`. A walker slices the statements
 /// above one with it, and those slices stay unfiltered, because they carry binder names
@@ -5428,18 +5425,20 @@ pub(super) fn contributing_stmts(
         .filter(|(_, stmt)| !matches!(stmt.node, ChlStmt::Pass))
 }
 
-/// The rejection a block whose value is used earns when it contributes no statement.
-///
-/// Spanned to the block's last statement, which is a `pass` — every statement in the
-/// block is one, or [`contributing_stmts`] would have yielded another.
-pub(super) fn block_contributes_nothing(stmts: &[Spanned<ChlStmt>]) -> LoweringError {
-    let last = stmts
-        .last()
-        .expect("block_contributes_nothing: a block has at least one statement");
-    LoweringError::unsupported(
-        last.span,
-        "`pass` cannot be all of a block whose value is used; \
-         it holds a place only where no value is expected",
+/// The value of a block that contributes no statement, every statement in it a `pass`: `()`
+/// (`docs/chl-spec.md`, "4.7 `pass`").
+pub(super) fn pass_block_value(stmts: &[Spanned<ChlStmt>], ctx: &mut LoweringContext) -> Expr {
+    let (Some(first), Some(last)) = (stmts.first(), stmts.last()) else {
+        unreachable!("pass_block_value: a block has at least one statement");
+    };
+    debug_assert!(
+        contributing_stmts(stmts).next().is_none(),
+        "pass_block_value: a block of `pass` alone"
+    );
+    ctx.tag_machinery(
+        Expr::lit(Lit::Unit),
+        first.span.join(last.span),
+        "lower.pass_block",
     )
 }
 
@@ -6642,25 +6641,16 @@ fn first_duplicate_tag(
 /// [`TypedExprNode::Case`] expression.
 ///
 /// Each [`IfBranch`] becomes one [`Branch`] (with the branch's `cond` as guard
-/// and `body` lowered as a nested statement block). A trailing `else_body`
-/// becomes the final branch with an always-`true` guard.
-///
-/// A bare `if` without an `else` clause is not value-returning and is rejected
-/// with [`LoweringError::Unsupported`].
+/// and `body` lowered as a nested block, whose value is its last statement's). A trailing
+/// `else_body` becomes the final branch with an always-`true` guard. A missing `else` is a
+/// branch whose value is `()`.
 pub(super) fn lower_if(
     if_span: Span,
     branches: &[IfBranch],
     else_body: Option<&[Spanned<ChlStmt>]>,
-    statement: bool,
     outer_bindings: &HashSet<String>,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
-    if else_body.is_none() && !statement {
-        return Err(LoweringError::unsupported(
-            if_span,
-            "if without else is not supported as a value-returning expression",
-        ));
-    }
     // A sink declaration is not permitted inside if/else arms.
     let mut out_branches = Vec::with_capacity(branches.len() + 1);
     for branch in branches {
@@ -6672,7 +6662,7 @@ pub(super) fn lower_if(
             body,
         });
     }
-    // A statement's missing `else` does nothing.
+    // A missing `else` is `()`.
     let else_expr = match else_body {
         Some(else_body) => lower_stmts_inner(else_body, outer_bindings, ctx, false)?,
         None => ctx.tag_machinery(Expr::lit(Lit::Unit), if_span, "lower.if_no_else"),
@@ -7376,7 +7366,7 @@ mod tests {
                 3"#},
         "{ c1 → 1; c2 → 2; true → 3 }"
     )]
-    // Multi-statement arm body: last stmt must be a bare expression.
+    // Multi-statement arm body: its value is its last statement's.
     #[case(
         indoc::indoc! {r#"
             if x:
@@ -7387,6 +7377,24 @@ mod tests {
         indoc::indoc! {r#"
             { x → let a = 1
             in a; true → 0 }"#}
+    )]
+    // A missing `else` is a branch whose value is `()`.
+    #[case(
+        indoc::indoc! {r#"
+            if x:
+                1"#},
+        "{ x → 1; true → unit }"
+    )]
+    // A block whose last statement is not an expression has the value `()`.
+    #[case(
+        indoc::indoc! {r#"
+            if x:
+                a = 1
+            else:
+                0"#},
+        indoc::indoc! {r#"
+            { x → let a = 1
+            in unit; true → 0 }"#}
     )]
     fn test_lower_if(#[case] code: &str, #[case] expected: &str) {
         let stmts = parse_module(code);
@@ -7417,14 +7425,6 @@ mod tests {
         // let x = 1 in let x = { x > 0 → x + 1; true → x } in let result = x in result
     }
 
-    #[test]
-    fn test_lower_if_without_else_rejected() {
-        let err = expect_one_lowering_error(indoc::indoc! {r#"
-            if x:
-                1"#});
-        assert!(matches!(err, LoweringError::Unsupported { .. }));
-    }
-
     // -----------------------------------------------------------------------
     // `if`/`match` in value position: a block right-hand side, and the one-line
     // `match`. Both arrive as `ChlExpr::Block` and lower to the `Case` the
@@ -7443,6 +7443,17 @@ mod tests {
             x"},
         indoc! {"
             let x = { c → 1; true → 2 }
+            in x"}
+    )]
+    // A missing `else` is a branch whose value is `()`, on an assignment's right-hand side as
+    // anywhere else.
+    #[case(
+        indoc! {"
+            x = if c:
+                    1
+            x"},
+        indoc! {"
+            let x = { c → 1; true → unit }
             in x"}
     )]
     // The elif chain is one `Case`, exactly as at statement level.
@@ -7584,23 +7595,6 @@ mod tests {
         assert!(
             rendered.contains("s :="),
             "the loop writes the block-local accumulator, got: {rendered}"
-        );
-    }
-
-    /// A bare `if` has no value on the false path, in an assignment as anywhere
-    /// else that requires one.
-    #[test]
-    fn test_block_right_hand_side_without_else_rejected() {
-        let err = expect_one_lowering_error(indoc! {"
-            x = if c:
-                    1
-            x"});
-        let LoweringError::Unsupported { message, .. } = &err else {
-            panic!("expected an unsupported error, got {err:?}")
-        };
-        assert!(
-            message.contains("if without else"),
-            "expected the missing-else rejection, got: {message}"
         );
     }
 

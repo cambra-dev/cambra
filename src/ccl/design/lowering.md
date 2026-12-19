@@ -110,6 +110,11 @@ generator per `for` clause, each with the guards that follow it; `ccl/comprehens
 into the lambda and application encoding, whose shape depends on the number of generators and
 guards.
 
+A loop without `yield` is a statement, and its value is `unit`. A feed-only loop that ends a block
+lowers to `loop; unit` (`lower_final_stmt`), and so does a feed-only loop that ends a loop body
+(`lower_for_body_stmt`). The collection the composition builds is never the block's value, so two
+`match` arms whose loops differ in length, or a loop beside `pass`, join at `Unit`.
+
 An ordinary `=` inside a loop body introduces an immutable local when its name belongs to that
 body or is fresh there. Assignment to an enclosing name is rejected with a diagnostic directing
 the writer to `:=` for mutable state. Function definitions inside the loop follow the same scope
@@ -232,11 +237,11 @@ definition reads one of its channels. An extracted feed takes a copy of each bin
 scope its channel leaves: a `let`, or a channel group, which is what a feed declared beneath the
 extracted one, as in a loop body, has become by then. A binding on the spine above the cluster is
 not copied, since the channel reads it where it stands. A recurrence group is not copied.
-A multi-arm feeding `Case` inside a loop produces a refined-source channel for each feeding arm. A
-guarded feeding `Case` outside iteration uses a one-shot lift, and a feeding `match` arm there feeds
-through its tag's projection of the scrutinee. The cluster becomes a mutually scoped `Feed`-kind
-`LetRec`. Recognition later orders an acyclic group as `Let` bindings; an unguarded cycle between
-channels is rejected.
+A feeding `Case` produces a refined-source channel for each feeding arm. In a loop body each arm
+restricts the loop's positions; outside every loop it restricts the scope's one position, `()`. A
+`match` arm's feeds read its payload at the positions the arm keeps. The cluster becomes a
+mutually scoped `Feed`-kind `LetRec`. Recognition later orders an acyclic group as `Let` bindings;
+an unguarded cycle between channels is rejected.
 
 `channelize` also lifts defer-returning bindings and substitutes aliases that carry feed places.
 It drops the `ExprStmt` nodes after their feed contributions have been extracted. The
@@ -259,18 +264,29 @@ statement. A group's element type reads its key, which is the position. The `For
 `Unit`.
 `mut_elim` constructs the later decision record and its `__to_<defer>` feed fields.
 
-## `if` and `match` in value position
+## `if`, `match` and `try`
 
-An `if` or `match` block used as an assigned value parses as `ChlExpr::Block`. Lowering sends its
-final statement through the same path as a tail-position conditional. The one-line `match` form
-does so as well. No separate block-expression node remains. The result is normally a `Case`; a
-default-only `match` uses the sequence described below. A value-returning `if` requires an `else`
-branch.
+An `if`, `match` or `try` is an expression wherever it stands (`lower_final_stmt`). Each of its
+blocks lowers by `lower_stmts_inner`, and a block's value is its last contributing statement's. A
+last statement that is not an expression lowers over a manufactured `unit` (`lower_final_stmt`), a
+block of only `pass` is `unit` (`pass_block_value`), and a missing `else` is `unit` too. The result
+is normally a `Case`; a default-only `match` uses the sequence described below. One before its
+block's last contributing statement is sequenced before the rest of its block by an `ExprStmt`.
+
+An `if` or `match` block used as an assigned value parses as `ChlExpr::Block`, and lowering sends
+its final statement through the same path. The one-line `match` form does so as well. No separate
+block-expression node remains.
 
 A `with begin():` block used as an assigned value lowers to a `Begin` whose body ends in the
 value of the block's last statement rather than in `unit` (`lower_valued_with_block`), and the
-assignment binds it, `let x = Begin{…} in rest`. The last statement is an expression, or an `if`,
-`match` or `try` whose blocks each end in one (`lower_tx_tail`).
+assignment binds it, `let x = Begin{…} in rest`. A last statement that is an expression, or an
+`if`, `match` or `try`, is that value (`lower_tx_tail`). Any other last statement leaves the
+block's value `unit`.
+
+Loop bodies and `with begin():` blocks lower their conditionals with their own statement-chain
+policies, passed to `lower_match_over` and `lower_try_over`. Such a chain sequences its block's last
+statement before a manufactured `unit` too. That statement's value is still its block's, so the
+walker does not label it an expression statement (`LoweringContext::last_statements`).
 
 ## `raise` and `try`
 
@@ -449,10 +465,10 @@ and a rename.
 ## `pass` statements
 
 `contributing_stmts` removes `pass` at each block entry, before the last value-producing
-statement is selected. A value block containing only `pass` is rejected. A feed-only `for` body
-with no other statement yields `unit`; a structured loop body or transaction block retains its
-manufactured `unit` terminal. A transaction with no resulting footprint is rejected by its own
-block rule.
+statement is selected. A block containing only `pass` is `unit` (`pass_block_value`). A feed-only
+`for` body with no other statement yields `unit`; a structured loop body or transaction block
+retains its manufactured `unit` terminal. A transaction with no resulting footprint is rejected by
+its own block rule.
 
 One pre-filter classification is an exception: `for_body_terminal_is_bare_effect` examines the
 loop body's last statement before `pass` removal. In a final-position loop whose body ends in

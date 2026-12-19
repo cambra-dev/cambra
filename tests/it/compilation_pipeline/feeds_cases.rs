@@ -1967,14 +1967,15 @@ fn interleaved_feeds_in_a_loop_body(#[case] code: &str, #[case] expected: Value)
     check_scalar(code, expected);
 }
 
-/// What a for-loop body's non-final position keeps out. A binding and a feed are the
-/// whole of what a non-final statement may be (`docs/chl-spec.md`, "4. Statement
-/// semantics"): an `if`, a `match` and a nested `for` are the body's value and stay
-/// last, and a mutable variable is not introduced inside a body at any spelling.
+/// What a for-loop body's non-final position keeps out. A binding, a feed and a nested `for`
+/// are the whole of what a non-final statement may be (`docs/chl-spec.md`, "4. Statement
+/// semantics"): an `if` and a `match` are the body's value and stay last, and a mutable
+/// variable is not introduced inside a body at any spelling. A nested `for` before other
+/// statements runs in `nested_loops.rs`, `a_nested_loop_before_the_bodys_other_statements`.
 ///
-/// Without this rejection an `if` and a nested `for` compile past lowering and fail on the
-/// post-channelize typecheck: `channelize`'s fan-out dispatches on a bare `Case` at the
-/// lambda body, and one sequenced under an `ExprStmt` is not one.
+/// Without this rejection an `if` compiles past lowering and fails on the post-channelize
+/// typecheck: `channelize`'s fan-out dispatches on a bare `Case` at the lambda body, and one
+/// sequenced under an `ExprStmt` is not one.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case(
@@ -1986,7 +1987,7 @@ fn interleaved_feeds_in_a_loop_body(#[case] code: &str, #[case] expected: Value)
             o << 100
         sum(o)
     "#},
-    "only assignments, function definitions, `<<` feeds and `yield`"
+    "only assignments, function definitions, `<<` feeds, `yield` and nested `for` loops"
 )]
 #[case(
     indoc! {r#"
@@ -2000,18 +2001,7 @@ fn interleaved_feeds_in_a_loop_body(#[case] code: &str, #[case] expected: Value)
             o << 100
         sum(o)
     "#},
-    "only assignments, function definitions, `<<` feeds and `yield`"
-)]
-#[case(
-    indoc! {r#"
-        o: Feed(_)
-        for i in [1, 2]:
-            for j in [10, 20]:
-                o << i * j
-            o << i
-        sum(o)
-    "#},
-    "only assignments, function definitions, `<<` feeds and `yield`"
+    "only assignments, function definitions, `<<` feeds, `yield` and nested `for` loops"
 )]
 // A bare call, and a `return`: neither binds nor feeds.
 #[case(
@@ -2024,7 +2014,7 @@ fn interleaved_feeds_in_a_loop_body(#[case] code: &str, #[case] expected: Value)
             o << i
         sum(o)
     "#},
-    "only assignments, function definitions, `<<` feeds and `yield`"
+    "only assignments, function definitions, `<<` feeds, `yield` and nested `for` loops"
 )]
 #[case(
     indoc! {r#"
@@ -2034,7 +2024,7 @@ fn interleaved_feeds_in_a_loop_body(#[case] code: &str, #[case] expected: Value)
             o << i
         sum(o)
     "#},
-    "only assignments, function definitions, `<<` feeds and `yield`"
+    "only assignments, function definitions, `<<` feeds, `yield` and nested `for` loops"
 )]
 // A mutable variable introduced in a **generator** body, at both `:=` spellings — one
 // rejection, because whether the introduction carries an annotation says nothing about

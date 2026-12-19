@@ -597,4 +597,87 @@ mod tests {
             "an unrecognized site must leave the term alone"
         );
     }
+
+    // --- Reading the chain back ------------------------------------------------
+    //
+    // A type that holds a grouped collection as an operand, as a channel's guard holds the map a
+    // lookup reads, compares equal to the definition planning wrote because the normal form
+    // reads `emit_groupby`'s chain as the `curry` family it replaced (`ccl_utils`'
+    // `groupby_as_curry`; `src/ccl/design/type-inference.md`, "Predicates are compared by
+    // normal form"). These tests pin that reading against the chain this module builds.
+
+    /// Whether `Builtin::Curry` appears anywhere in `e`.
+    fn holds_curry(e: &Expr) -> bool {
+        let mut found = matches!(e.node, TypedExprNode::Builtin(Builtin::Curry));
+        e.walk_children(|child| found |= holds_curry(child));
+        found
+    }
+
+    /// The recognizer's chain `(𝑐 ≫ key) ▷ converse ≫ 𝑐 ▷ map` has the normal form of the
+    /// family `(.1 ≫ 𝑐) ▷ curry` it rewrote.
+    #[test]
+    fn the_groupby_chain_reads_back_as_its_curry_family() {
+        let key = var("key").with_ty(fun_ty(int_ty(), int_ty()));
+        let source = groupby_source_sharing_its_key(&key);
+        let mut planned = source.duplicate();
+        recognize_groupby_sites(&mut planned, &mut PlanningCtx::of(std_checker())).unwrap();
+        assert!(
+            !holds_curry(&planned),
+            "the recognizer must have rewritten the source: {}",
+            symbolic(&planned)
+        );
+        let (read, expected) = (
+            ccl_utils::normal_form(&planned),
+            ccl_utils::normal_form(&source),
+        );
+        assert!(
+            crate::ccl::eq_term_modulo_ty_slots(&read, &expected),
+            "the chain {} reads as {}, not as {}",
+            symbolic(&planned),
+            symbolic(&read),
+            symbolic(&expected)
+        );
+    }
+
+    /// A chain whose key stream reads another collection than the one it maps is no group-by
+    /// of that collection, so its normal form keeps the `converse` and `map` steps.
+    #[test]
+    fn a_key_stream_over_another_collection_is_not_read_as_a_family() {
+        let idx = Type::UIntRange(4);
+        let int = int_ty();
+        let collection = |name: &str| var(name).with_ty(data_fun_ty(idx.clone(), int.clone()));
+        let key = var("key").with_ty(fun_ty(int.clone(), int.clone()));
+        let k = Name::from("k");
+        let elem = Expr::var(Name::elem()).with_ty(idx.clone());
+        let pred = Expr::binop(
+            Expr::apply(
+                Expr::apply(elem, collection("d")).with_ty(int.clone()),
+                key.duplicate(),
+            )
+            .with_ty(int.clone()),
+            BinOpKind::Compare(CompareKind::Equals),
+            Expr::var(k.clone()).with_ty(int.clone()),
+        )
+        .with_ty(bool_ty());
+        let keys = ccl_utils::chain_typed(
+            vec![collection("d"), key],
+            data_fun_ty(idx.clone(), int.clone()),
+        );
+        let chain = emit_groupby(
+            keys,
+            collection("c"),
+            refined_ty(idx, pred),
+            Some(k),
+            int.clone(),
+            int,
+            &std_checker(),
+        );
+        let read = ccl_utils::normal_form(&chain);
+        assert!(
+            !holds_curry(&read),
+            "{} is read as a family: {}",
+            symbolic(&chain),
+            symbolic(&read)
+        );
+    }
 }

@@ -658,12 +658,17 @@ pub(crate) fn predicate_term(vars: &mut dyn Vars, term: &Expr) -> Expr {
 /// - a value `Case` eliminated over its input, `𝑥 ▷ (⊔ᵢ (π̂ᵢ ▷ filter_values ≫ 𝑒ᵢ))`, reads back
 ///   as `{ 𝑔ᵢ → 𝑥 ▷ 𝑒ᵢ }`, each guard its leg's first-match gate with the earlier guards peeled
 ///   off ([`read_fan_out`]);
+/// - a value `Case` compiled to one position per arm, `(⊎ᵢ (𝑒ᵢ ▷ const), 𝑒ₙ) ▷ final_or_default`,
+///   reads back as `{ 𝑔ᵢ → 𝑒ᵢ }`, each guard read from its arm's domain
+///   ([`read_value_case_cform`]);
 /// - a form planning stages reads as what it stages, since an application only reaches keys in
 ///   its function's domain: `curry_over` as `curry` of its morphism; `𝑥 ▷ (𝑚 ▷ filter_values)`,
 ///   `𝑥 ▷ (𝑝 ▷ iterate)`, `𝑥 ▷ (𝑐 ▷ map_domain)`, `𝑥 ▷ (𝑢 ▷ (𝑝 ▷ restrict))` and
-///   `𝑥 ▷ (𝑘 ▷ (𝑓 ▷ converse))` as `𝑥`; a chain `iterate ≫ 𝑓` as `𝑓`;
+///   `𝑥 ▷ (𝑘 ▷ (𝑓 ▷ converse))` as `𝑥`; a chain `iterate ≫ 𝑓` as `𝑓`, and one headed by a
+///   narrowed source, `(𝑢 ▷ (𝑝 ▷ restrict)) ≫ 𝑓`, as well;
 ///   `𝑎 ▷ (𝑓 ▷ strength_over)` as `λ 𝑘 → (𝑎, 𝑘 ▷ (𝑎 ▷ 𝑓))`; `𝑥 ▷ (𝑐 ▷ map(𝑔))` as `(𝑥 ▷ 𝑐) ▷ 𝑔`;
-///   and a `Realize` as the conditional it stages;
+///   a group-by's chain `(𝑐 ≫ key) ▷ converse ≫ 𝑐 ▷ map` as `(.1 ≫ 𝑐) ▷ curry`, unapplied as
+///   well ([`groupby_as_curry`]); and a `Realize` as the conditional it stages;
 /// - a projection out of a tuple or record former reads the component;
 /// - a `match` over a constructor's value reads the arm it selects ([`known_constructor`]); a
 ///   variant projection reads as the one-arm `match` it compiles ([`projection_as_match`]), and
@@ -751,17 +756,122 @@ fn reduce_head(vars: &mut dyn Vars, e: Expr, fuel: &mut usize) -> Expr {
             let e = match_by_tags(e);
             known_constructor(vars, &e, fuel).unwrap_or(e)
         }
-        // A chain headed by planning's `iterate` is the rest of the chain: `iterate` maps each
-        // key to itself, as it does applied.
-        TypedExprNode::Compose(steps) if steps.len() > 1 && is_iterate(&steps[0]) => {
+        // A chain headed by planning's `iterate`, or by an iteration source narrowed by a
+        // filter, is the rest of the chain: each maps every key of its domain to itself, as it
+        // does applied.
+        TypedExprNode::Compose(steps) if steps.len() > 1 && is_staged_identity(&steps[0]) => {
             let rest: Vec<Expr> = steps[1..].iter().map(Expr::clone_preserving_ids).collect();
             match <[Expr; 1]>::try_from(rest) {
                 Ok([only]) => only,
                 Err(rest) => Expr::throwaway(TypedExprNode::Compose(rest)).with_ty(e.ty.clone()),
             }
         }
+        TypedExprNode::Compose(steps) => groupby_as_curry(steps, &e.ty).unwrap_or(e),
         _ => e,
     }
+}
+
+/// The chain `steps` with each group-by planning built read as the family it rewrites
+/// (`planning::groupby`): the adjacent steps `(𝑐 ≫ key) ▷ converse` and `𝑐 ▷ map` read as
+/// `(.1 ≫ 𝑐) ▷ curry`, the collection `𝑐` read at the element half of each `(key, element)`
+/// pair, curried into one collection per key. `None` where the chain holds no such pair.
+fn groupby_as_curry(steps: &[Expr], ty: &Type) -> Option<Expr> {
+    let mut read = Vec::with_capacity(steps.len());
+    let mut i = 0;
+    while i < steps.len() {
+        match steps
+            .get(i + 1)
+            .and_then(|next| group_as_curry(&steps[i], next))
+        {
+            Some(family) => {
+                read.push(family);
+                i += 2;
+            }
+            None => {
+                read.push(steps[i].clone_preserving_ids());
+                i += 1;
+            }
+        }
+    }
+    if read.len() == steps.len() {
+        return None;
+    }
+    Some(match <[Expr; 1]>::try_from(read) {
+        Ok([only]) => only,
+        Err(read) => Expr::throwaway(TypedExprNode::Compose(read)).with_ty(ty.clone()),
+    })
+}
+
+/// `(.1 ≫ 𝑐) ▷ curry` for the steps `grouped`, `(𝑐 ≫ key) ▷ converse`, and `mapped`, `𝑐 ▷ map`
+/// ([`groupby_as_curry`]). The family is typed as the chain is, its groups holding `mapped`'s
+/// values, so a read of it at a key casts to the group's refined index set as the family the
+/// rewrite matched does.
+fn group_as_curry(grouped: &Expr, mapped: &Expr) -> Option<Expr> {
+    let (
+        TypedExprNode::Apply {
+            argument: keys,
+            function: converse,
+        },
+        TypedExprNode::Apply {
+            argument: values,
+            function: map,
+        },
+    ) = (&grouped.node, &mapped.node)
+    else {
+        return None;
+    };
+    if !matches!(converse.node, TypedExprNode::Builtin(Builtin::Converse))
+        || !matches!(map.node, TypedExprNode::Builtin(Builtin::Map))
+    {
+        return None;
+    }
+    let chain = |e: &Expr| -> Vec<Expr> {
+        match &e.node {
+            TypedExprNode::Compose(steps) => steps.iter().map(Expr::clone_preserving_ids).collect(),
+            _ => vec![e.clone_preserving_ids()],
+        }
+    };
+    let (keys, values) = (chain(keys), chain(values));
+    // The key stream is the values read through the key function.
+    if keys.len() <= values.len()
+        || !keys
+            .iter()
+            .zip(&values)
+            .all(|(k, v)| crate::ccl::eq_term_modulo_ty_slots(k, v))
+    {
+        return None;
+    }
+    let element = Expr::throwaway(TypedExprNode::Proj(ProjKey::Index(1))).with_ty(Type::Hole);
+    let pairs = Expr::throwaway(TypedExprNode::Compose(
+        std::iter::once(element).chain(values).collect(),
+    ))
+    .with_ty(Type::Hole);
+    let curry = Expr::throwaway(TypedExprNode::Builtin(Builtin::Curry)).with_ty(Type::Hole);
+    // `grouped` is `(𝑘 : 𝐾) ⤇ (𝐺 ⤇ 𝐺)` over the group `𝐺`, and `mapped` maps a group to
+    // `𝐺 ⤇ 𝑉`: the family is `(𝑘 : 𝐾) ⤇ (𝐺 ⤇ 𝑉)`.
+    let mut family_ty = grouped.ty.clone();
+    if let Type::Fun { codomain, .. } = &mut family_ty
+        && let Type::Fun {
+            codomain: group_values,
+            ..
+        } = codomain.as_mut()
+        && let Some(Type::Fun {
+            codomain: value, ..
+        }) = mapped.ty.codomain()
+    {
+        *group_values = value;
+    }
+    debug_assert!(
+        family_ty.codomain().is_some(),
+        "planning's group-by chain is a family of groups: {family_ty}"
+    );
+    Some(
+        Expr::throwaway(TypedExprNode::Apply {
+            argument: Box::new(pairs),
+            function: Box::new(curry),
+        })
+        .with_ty(family_ty),
+    )
 }
 
 /// Whether `e` is planning's `iterate`, bare or over its predicate (`𝑝 ▷ iterate`).
@@ -773,6 +883,15 @@ fn is_iterate(e: &Expr) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether `e` maps every key of its domain to itself as planning stages it: `iterate`, bare or
+/// over its predicate, or an iteration source narrowed by a filter, `𝑢 ▷ (𝑝 ▷ restrict)`.
+fn is_staged_identity(e: &Expr) -> bool {
+    is_iterate(e)
+        || matches!(&e.node, TypedExprNode::Apply { function, .. }
+            if matches!(&function.node, TypedExprNode::Apply { function: restrict, .. }
+                if matches!(restrict.node, TypedExprNode::Builtin(Builtin::Restrict))))
 }
 
 /// A `match` over a value its constructor builds where it stands, `match C(𝑥) { C(𝑝) → body }`,
@@ -1009,6 +1128,13 @@ fn reduce_combinator_application(
             }
             Some(level)
         }
+        // At a key `𝑘`, `drop_unit_level` of `𝑔` reads `𝑘 ▷ (() ▷ 𝑔)`.
+        TypedExprNode::Builtin(Builtin::DropUnitLevel) => {
+            let unit =
+                Expr::throwaway(TypedExprNode::Lit(Lit::Unit)).with_ty(Type::Base(BaseType::Unit));
+            let level = applied(vars, unit, inner.clone_preserving_ids(), Type::Hole, fuel);
+            Some(applied(vars, a(), level, ty.clone(), fuel))
+        }
         _ => None,
     }
 }
@@ -1073,7 +1199,9 @@ fn reduce_application(
         TypedExprNode::Builtin(Builtin::Neg) => Some(unary(UnaryOpKind::Neg, a(), ty)),
         TypedExprNode::DisjointJoin(legs) => read_fan_out(vars, argument, legs, ty, fuel),
         TypedExprNode::Builtin(Builtin::FinalOrDefault) => {
-            read_eliminated_match(vars, argument, ty, fuel).map(|m| reduce_head(vars, m, fuel))
+            read_eliminated_match(vars, argument, ty, fuel)
+                .or_else(|| read_value_case_cform(vars, argument, ty, fuel))
+                .map(|m| reduce_head(vars, m, fuel))
         }
         TypedExprNode::Builtin(Builtin::VariantProject(FieldKey::Name(tag))) => {
             Some(reduce_head(vars, projection_as_match(a(), tag, ty), fuel))
@@ -1629,6 +1757,124 @@ fn projection_as_match(scrutinee: Expr, tag: &Label, ty: &Type) -> Expr {
     .with_ty(ty.clone())
 }
 
+/// A leg's first-match predicate `π̂ᵢ = 𝑔ᵢ ∧ ¬𝑔₀ ∧ … ∧ ¬𝑔ᵢ₋₁` ([`synthesize_arm_predicate`])
+/// with the guards of the legs read before it, `earlier`, peeled off, the last one outermost:
+/// its own guard `𝑔ᵢ`. `None` where it does not peel to them.
+fn peel_first_match(mut guard: Expr, earlier: &[Branch]) -> Option<Expr> {
+    for (i, earlier) in earlier.iter().enumerate().rev() {
+        // A leg guarded by the literal `true` has `true ∧ ¬𝑔₀` innermost, which constant
+        // folding reduces to `¬𝑔₀` (`planning::const_fold`), so the bare negation of the
+        // first guard reads back as the guard `true`.
+        if i == 0
+            && let TypedExprNode::UnaryOp(UnaryOpKind::Not, negated, _) = &guard.node
+            && crate::ccl::eq_term_modulo_ty_slots(negated, &earlier.guard)
+        {
+            return Some(
+                Expr::throwaway(TypedExprNode::Lit(Lit::Bool(true)))
+                    .with_ty(Type::Base(BaseType::Bool)),
+            );
+        }
+        let TypedExprNode::BinOp {
+            left,
+            op: BinOpKind::BoolLogic(LogicKind::And),
+            right,
+            ..
+        } = &guard.node
+        else {
+            return None;
+        };
+        match &right.node {
+            TypedExprNode::UnaryOp(UnaryOpKind::Not, negated, _)
+                if crate::ccl::eq_term_modulo_ty_slots(negated, &earlier.guard) => {}
+            _ => return None,
+        }
+        guard = left.as_ref().clone_preserving_ids();
+    }
+    Some(guard)
+}
+
+/// A value `Case` lambda elimination compiled to its C-form,
+/// `(⊎ᵢ (𝑒ᵢ ▷ const) : {0..1 | π̂ᵢ} ⤇ 𝑉, 𝑒ₙ) ▷ final_or_default` (`lambda_elim`'s
+/// `build_value_case_cform`), read back as the `Case` it was, `{ 𝑔ᵢ → 𝑒ᵢ }`; `None` for any
+/// other `final_or_default` argument.
+///
+/// Arm `𝑖`'s first-match gate `π̂ᵢ` is in its type alone: the refinement `__elem ▷ (π̂ᵢ ▷ const)`
+/// of its one-position domain, which a trivially true gate leaves unrefined. Its guard `𝑔ᵢ` is
+/// `π̂ᵢ` with the earlier arms' guards peeled off, as [`read_fan_out`] reads a leg's. The default
+/// `𝑒ₙ` is the last arm's value again.
+fn read_value_case_cform(
+    vars: &mut dyn Vars,
+    argument: &Expr,
+    ty: &Type,
+    fuel: &mut usize,
+) -> Option<Expr> {
+    let TypedExprNode::Tuple(parts) = &argument.node else {
+        return None;
+    };
+    let [union, _default] = parts.as_slice() else {
+        return None;
+    };
+    let TypedExprNode::Copair(arms) = &union.node else {
+        return None;
+    };
+    let mut branches: Vec<Branch> = Vec::with_capacity(arms.len());
+    for arm in arms {
+        let TypedExprNode::Apply {
+            argument: value,
+            function: konst,
+        } = &arm.node
+        else {
+            return None;
+        };
+        if !matches!(konst.node, TypedExprNode::Builtin(Builtin::Const)) {
+            return None;
+        }
+        let gate = match arm.ty.read_view().domain()? {
+            Type::Refinement(_, refinements) => {
+                let [refinement] = refinements.as_slice() else {
+                    return None;
+                };
+                let TypedExprNode::Apply {
+                    argument: element,
+                    function: lifted,
+                } = &refinement.predicate.node
+                else {
+                    return None;
+                };
+                let TypedExprNode::Apply {
+                    argument: gate,
+                    function: konst,
+                } = &lifted.node
+                else {
+                    return None;
+                };
+                if !matches!(&element.node, TypedExprNode::Var(n) if n.is_elem())
+                    || !matches!(konst.node, TypedExprNode::Builtin(Builtin::Const))
+                {
+                    return None;
+                }
+                normalize(vars, gate.as_ref().clone_preserving_ids(), fuel)
+            }
+            _ => Expr::throwaway(TypedExprNode::Lit(Lit::Bool(true)))
+                .with_ty(Type::Base(BaseType::Bool)),
+        };
+        let guard = peel_first_match(gate, &branches)?;
+        branches.push(Branch {
+            pattern: None,
+            guard,
+            body: value.as_ref().clone_preserving_ids(),
+        });
+    }
+    Some(
+        Expr::throwaway(TypedExprNode::Case {
+            scrutinee: None,
+            branches,
+            refuted: Default::default(),
+        })
+        .with_ty(ty.clone()),
+    )
+}
+
 /// `argument ▷ (⊔ᵢ (π̂ᵢ ▷ filter_values ≫ 𝑒ᵢ))` read back as the value `Case` lambda elimination
 /// built it from, `{ 𝑔ᵢ → argument ▷ 𝑒ᵢ }`; `None` for any other disjoint join.
 ///
@@ -1662,41 +1908,14 @@ fn read_fan_out(
             return None;
         }
         let bool_ty = Type::Base(BaseType::Bool);
-        let mut guard = applied(
+        let gate = applied(
             vars,
             argument.clone_preserving_ids(),
             gate.as_ref().clone_preserving_ids(),
             bool_ty,
             fuel,
         );
-        for (i, earlier) in branches.iter().enumerate().rev() {
-            // A leg guarded by the literal `true` has `true ∧ ¬𝑔₀` innermost, which constant
-            // folding reduces to `¬𝑔₀` (`planning::const_fold`), so the bare negation of the
-            // first guard reads back as the guard `true`.
-            if i == 0
-                && let TypedExprNode::UnaryOp(UnaryOpKind::Not, negated, _) = &guard.node
-                && crate::ccl::eq_term_modulo_ty_slots(negated, &earlier.guard)
-            {
-                guard = Expr::throwaway(TypedExprNode::Lit(Lit::Bool(true)))
-                    .with_ty(Type::Base(BaseType::Bool));
-                break;
-            }
-            let TypedExprNode::BinOp {
-                left,
-                op: BinOpKind::BoolLogic(LogicKind::And),
-                right,
-                ..
-            } = &guard.node
-            else {
-                return None;
-            };
-            match &right.node {
-                TypedExprNode::UnaryOp(UnaryOpKind::Not, negated, _)
-                    if crate::ccl::eq_term_modulo_ty_slots(negated, &earlier.guard) => {}
-                _ => return None,
-            }
-            guard = left.as_ref().clone_preserving_ids();
-        }
+        let guard = peel_first_match(gate, &branches)?;
         let body = values
             .iter()
             .fold(argument.clone_preserving_ids(), |acc, step| {

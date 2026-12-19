@@ -708,13 +708,22 @@ fn lower_for_body_stmts_scoped(
             // accumulator, the shape [`lower_loop_body_chain`] already admits when one
             // is present.
             //
-            // A binding and a feed are the whole of what a non-final statement may be
-            // (`docs/chl-spec.md`, "4. Statement semantics"). An `if`, a `match` and a
-            // nested `for` are the body's value and stay last: `channelize`'s fan-out
-            // dispatches on a bare `Case` at the lambda body (`try_extract_fanout_feed`),
-            // so one sequenced under an `ExprStmt` is not fanned out at all, and the
-            // generic path it falls to builds a companion channel whose predicate
-            // references the loop binder — which the post-channelize typecheck rejects.
+            // A nested `for` is a statement too: its value is `Unit` ([`lower_for_body_stmt`]),
+            // and its feeds are keyed by its positions wherever it stands.
+            //
+            // An `if` and a `match` stay last: `channelize`'s fan-out dispatches on a bare
+            // `Case` at the lambda body (`try_extract_fanout_feed`), so one sequenced under an
+            // `ExprStmt` is not fanned out at all, and the generic path it falls to builds a
+            // companion channel whose predicate references the loop binder — which the
+            // post-channelize typecheck rejects.
+            ChlStmt::For { .. } => {
+                let effect =
+                    lower_for_body_stmt(stmt, defer_name, mutation_scope, &frame_introduced, ctx)?;
+                prefix.push(PrefixStmt::Effect {
+                    effect,
+                    span: stmt.span,
+                });
+            }
             ChlStmt::Expr(value)
                 if matches!(&value.node, ChlExpr::Yield(_) | ChlExpr::Feed { .. }) =>
             {
@@ -731,8 +740,9 @@ fn lower_for_body_stmts_scoped(
             _ => {
                 return Err(LoweringError::unsupported(
                     stmt.span,
-                    "only assignments, function definitions, `<<` feeds and `yield` \
-                     are supported as non-terminal statements in for-loop bodies",
+                    "only assignments, function definitions, `<<` feeds, `yield` and \
+                     nested `for` loops are supported as non-terminal statements in for-loop \
+                     bodies",
                 ));
             }
         }
@@ -956,13 +966,22 @@ fn lower_for_body_stmt(
             let inner_body = ctx.with_shadowed([inner_var.clone()], |ctx| {
                 lower_for_body_stmts(body, defer_name, &inner_mutation_scope, inner_frame, ctx)
             })?;
-            Ok(tagged_for_loop(
+            let inner_loop = tagged_for_loop(
                 inner_var,
                 target.span,
                 inner_source,
                 inner_body,
                 stmt.span,
                 ctx,
+            );
+            // The nested loop is a statement: the body's value is `Unit`, not the collection
+            // the inner composition builds (`src/ccl/design/lowering.md`, "Generator functions
+            // and feed-only loops").
+            let unit = ctx.tag_machinery(Expr::lit(Lit::Unit), stmt.span, "lower.loop_unit");
+            Ok(ctx.tag_machinery(
+                Expr::expr_stmt(inner_loop, unit),
+                stmt.span,
+                "lower.stmt_seq",
             ))
         }
         // ``match m: case `tag(w): …`` — tag dispatch, the `match` counterpart of
@@ -1626,6 +1645,7 @@ fn lower_loop_body_chain_scoped(
         return Err(in_loop_mut_var_error(body_stmts[at].span, name));
     }
     let declared_before = acc_names;
+    ctx.note_block(body_stmts);
     let mut chain = ctx.tag_machinery(Expr::lit(Lit::Unit), for_span, "lower.loop_unit");
     for (i, stmt) in contributing_stmts(body_stmts).rev() {
         let in_scope: Vec<String> = declared_before
@@ -1897,7 +1917,7 @@ fn lower_loop_body_chain_scoped(
                 ctx.tag_machinery(
                     Expr::expr_stmt(lowered, chain),
                     stmt.span,
-                    EXPRESSION_STATEMENT,
+                    ctx.expression_statement(stmt.span),
                 )
             }
             // `with begin(): <block>` — a per-iteration transaction, emitted
@@ -2101,7 +2121,7 @@ mod tests {
             cross"#},
         indoc::indoc! {r#"
             let cross : (((_, _): (_, _)) ⇒ _) = λ (xs, ys) → let __result_0 = defer
-            in xs ▷ Iterable::elements ▷ unbox ≫ (λ x → ys ▷ Iterable::elements ▷ unbox ≫ (λ y → feed(__result_0, x + y))); __result_0
+            in xs ▷ Iterable::elements ▷ unbox ≫ (λ x → ys ▷ Iterable::elements ▷ unbox ≫ (λ y → feed(__result_0, x + y)); unit); __result_0
             in cross"#}
     )]
     // Three-level nested for.
@@ -2115,7 +2135,7 @@ mod tests {
             triple"#},
         indoc::indoc! {r#"
             let triple : (((_, _, _): (_, _, _)) ⇒ _) = λ (xs, ys, zs) → let __result_0 = defer
-            in xs ▷ Iterable::elements ▷ unbox ≫ (λ x → ys ▷ Iterable::elements ▷ unbox ≫ (λ y → zs ▷ Iterable::elements ▷ unbox ≫ (λ z → feed(__result_0, x + y + z)))); __result_0
+            in xs ▷ Iterable::elements ▷ unbox ≫ (λ x → ys ▷ Iterable::elements ▷ unbox ≫ (λ y → zs ▷ Iterable::elements ▷ unbox ≫ (λ z → feed(__result_0, x + y + z)); unit); unit); __result_0
             in triple"#}
     )]
     // Guard before inner for: Case wraps the nested For node.
@@ -2129,7 +2149,7 @@ mod tests {
             cross_filtered"#},
         indoc::indoc! {r#"
             let cross_filtered : (((_, _): (_, _)) ⇒ _) = λ (xs, ys) → let __result_0 = defer
-            in xs ▷ Iterable::elements ▷ unbox ≫ (λ x → { x > 0 → ys ▷ Iterable::elements ▷ unbox ≫ (λ y → feed(__result_0, y)); true → unit }); __result_0
+            in xs ▷ Iterable::elements ▷ unbox ≫ (λ x → { x > 0 → ys ▷ Iterable::elements ▷ unbox ≫ (λ y → feed(__result_0, y)); unit; true → unit }); __result_0
             in cross_filtered"#}
     )]
     // Let-binding in generator body: y is a fresh local per iteration.
@@ -2170,7 +2190,7 @@ mod tests {
             dep"#},
         indoc::indoc! {r#"
             let dep : (_ ⇒ _) = λ xss → let __result_0 = defer
-            in xss ▷ Iterable::elements ▷ unbox ≫ (λ xs → xs ▷ Iterable::elements ▷ unbox ≫ (λ x → feed(__result_0, x))); __result_0
+            in xss ▷ Iterable::elements ▷ unbox ≫ (λ xs → xs ▷ Iterable::elements ▷ unbox ≫ (λ x → feed(__result_0, x)); unit); __result_0
             in dep"#}
     )]
     // Let inside an if-guard body.

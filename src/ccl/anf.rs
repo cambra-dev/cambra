@@ -131,6 +131,12 @@
 //! collection reads — and it is the shape a programmer writing `tmp = e`
 //! ahead of `out << tmp` gets.
 //!
+//! A loop that writes no mutable variable declared before it, `source ≫ (λ
+//! target → body)`, is threaded as `For` is, for [`crate::ccl::mut_read`]
+//! rather than `mut_elim`. A binding sealed inside the effect makes the loop a
+//! nested block there, so the read of a variable that a loop around it does
+//! not write moves inside that loop.
+//!
 //! **A refined `Cast`'s value.** `groupby(c, key)` lowers to
 //! `cast({_ | __elem ▷ c ▷ key == __gb_k} ⤇ _, λ __gb_i → __gb_i ▷ c)`
 //! (`crate::ccl::lower::exprs`'s `lower_groupby`), and the two `c` are one term
@@ -1231,6 +1237,8 @@ fn atomize_list(elts: Vec<Expr>, muts: &Muts) -> (Vec<(TypedBinding, Expr)>, Vec
 /// require it to be the `Feed`. Threading reorders nothing, because what moves is the hoisted
 /// binding and not the statements: the feeds keep their spine positions, which is what
 /// `channelize`'s outermost-first collection reads.
+/// A feed-only loop's `Compose` is threaded too, for `crate::ccl::mut_read` (see its arm).
+///
 /// `mut_elim`'s `flatten_spine` leaves a `Feed`/`Define`-headed `ExprStmt`
 /// chain nested for a different reason — reassociating there moves the
 /// statements themselves, which would reorder the contributions.
@@ -1342,6 +1350,17 @@ fn atomize_stmt_effect(expr: Expr, muts: &Muts) -> (Vec<(TypedBinding, Expr)>, E
                     value: Box::new(value),
                 }),
             )
+        }
+        // A loop that writes no mutable variable declared before it, `source ≫ (λ target →
+        // body)` (`Expr::for_loop`), is the statement `For` is. Its source's bindings thread past
+        // the `ExprStmt` as `For`'s do. Sealed inside the effect, they make the loop a nested
+        // block to `crate::ccl::mut_read`, so a loop around this one no longer reads a variable
+        // it does not write once: this loop's body reads it per outer iteration
+        // (`rows_filtered_on_a_mutable_variable_the_loop_does_not_write::case_2_under_two_loops`
+        // in `tests/it/differential_interp.rs`).
+        TypedExprNode::Compose(elts) => {
+            let (binds, elts) = atomize_list(elts, muts);
+            (binds, rebuild(TypedExprNode::Compose(elts)))
         }
         _ => (Vec::new(), normalize(expr, muts)),
     }

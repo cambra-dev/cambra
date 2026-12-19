@@ -153,6 +153,10 @@ pub enum SyntheticKind {
     /// The variable lambda elimination binds a `match`'s scrutinee to, so that every arm reads
     /// the one value ([`crate::ccl::lambda_elim`]).
     Scrutinee,
+    /// The binder of the collection the top position is: `λ __top : Unit ⤇ ()`, whose one key is
+    /// the one position of a scope outside every loop (`src/ccl/design/mutability.md`, "The top
+    /// position"). A loop over it is recognized by this binder.
+    TopPosition,
 }
 
 impl SyntheticKind {
@@ -172,6 +176,7 @@ impl SyntheticKind {
             SyntheticKind::Component => "__component",
             SyntheticKind::ExceptionLoop => "__loop",
             SyntheticKind::Scrutinee => "__scrutinee",
+            SyntheticKind::TopPosition => "__top",
         }
     }
 }
@@ -744,6 +749,22 @@ impl Name {
     /// ([`SyntheticKind::Scrutinee`]).
     pub fn scrutinee() -> Self {
         Self::synthetic(SyntheticKind::Scrutinee)
+    }
+
+    /// The binder of the top position's collection ([`SyntheticKind::TopPosition`]).
+    pub fn top_position() -> Self {
+        Self::synthetic(SyntheticKind::TopPosition)
+    }
+
+    /// Is this the binder of the top position's collection ([`SyntheticKind::TopPosition`])?
+    pub fn is_top_position(&self) -> bool {
+        matches!(
+            self,
+            Name::Synthetic {
+                kind: SyntheticKind::TopPosition,
+                ..
+            }
+        )
     }
 
     /// The display spelling. Total over every variant; never use it for an

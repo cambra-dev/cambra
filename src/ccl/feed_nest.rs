@@ -140,6 +140,16 @@ impl FeedValue {
         Self::new(value, row)
     }
 
+    /// The contribution without its outermost level, keyed by `()`: `value ▷ drop_unit_level`.
+    /// A loop nested in the top position is keyed by the loops around it alone
+    /// ([`crate::ccl::mut_elim::keyed_by_loops`]).
+    pub(crate) fn without_unit_level(self) -> Self {
+        let at = crate::ccl::ccl_utils::unit_expr();
+        let ty = crate::ccl::ccl_utils::applied_type(&self.value.ty, &at);
+        let row = crate::ccl::ccl_utils::applied_type(&self.row, &at);
+        Self::new(apply_primitive(self.value, Builtin::DropUnitLevel, ty), row)
+    }
+
     /// Indexing changes the nest's expression representation and preserves its type.
     pub(crate) fn indexed(self, levels: usize) -> Self {
         Self::new(indexed_nest(self.value, levels), self.row)

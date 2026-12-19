@@ -42,7 +42,7 @@ rule.
 | `lambda x: x + 1`, `(x) => x + 1` | `\x -> x + 1`, `\ -> 3` (spec [3.10 Lambda](../../../../docs/chl-spec.md#310-lambda)) | parse error / `` `T => U` is a function *type* `` |
 | `def f(a, b=2)` | no default values. `f(a=1, b=2)` is one record argument, `f((a=1, b=2))`, read as `r.a` (spec [3.8 Function calls](../../../../docs/chl-spec.md#38-function-calls)) | parse error at `=` |
 | `f(1, b=2)` | all positional or all named | `a call's arguments are all positional or all named` |
-| `return x` | the body's last expression is its value; an `if`/`else`, `match` or `try` whose branches end in values replaces an early return. Lowering refuses every `return`, although the spec's unmarked text describes it | `last statement must be a bare expression, if/else, or for/yield generator loop` |
+| `return x` | the body's last expression is its value; an `if`/`else`, `match` or `try` whose branches end in values replaces an early return. Lowering refuses every `return`, although the spec's unmarked text describes it | `` `return` is not supported: a block's value is its last statement's value `` |
 | a recursive `def` | no recursion (spec [4.1 `def`](../../../../docs/chl-spec.md#41-def--function-definition)) | `Unbound variable: 'f'` |
 | calling a `def` defined further down the file | define a function above its first use; there are no forward references | `Unbound variable: 'g'` |
 | `def run(…)` | `run` is a keyword, the statement that runs a module; choose another name | ``found 'run', expected function name`` |

@@ -2014,3 +2014,31 @@ fn a_transaction_under_a_value_position_if_of_a_single_loop_runs() {
         Value::int(20),
     );
 }
+
+/// A nested loop in a feed-only loop body is a statement, so it may stand before the body's other
+/// statements, and its feeds are keyed by its own positions under the outer loop's.
+#[rstest]
+#[case::before_a_feed(
+    indoc! {"
+        out = test_sink()
+        for i in [1, 2]:
+            for x in [7, 8]:
+                out << x * i
+            out << i"},
+    "[`out<<((_0: 0, _1: 0)): 7, `out<<((_0: 0, _1: 1)): 8, `out<<((_0: 1, _1: 0)): 14, \
+     `out<<((_0: 1, _1: 1)): 16, `out<<#1(0): 1, `out<<#1(1): 2]"
+)]
+#[case::before_another_loop(
+    indoc! {"
+        out = test_sink()
+        for i in [1, 2]:
+            for x in [7, 8]:
+                out << x * i
+            for y in [1]:
+                out << y"},
+    "[`out<<((_0: 0, _1: 0)): 7, `out<<((_0: 0, _1: 1)): 8, `out<<((_0: 1, _1: 0)): 14, \
+     `out<<((_0: 1, _1: 1)): 16, `out<<#1((_0: 0, _1: 0)): 1, `out<<#1((_0: 1, _1: 0)): 1]"
+)]
+fn a_nested_loop_before_the_bodys_other_statements(#[case] code: &str, #[case] expected: &str) {
+    check_sink(code, expected);
+}

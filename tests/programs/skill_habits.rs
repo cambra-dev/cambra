@@ -666,7 +666,7 @@ const ROWS: &[Row] = &[
                         return x
                     f(1)
                 "},
-                "last statement must be a bare expression, if/else, or for/yield generator loop",
+                "`return` is not supported: a block's value is its last statement's value",
             ),
             writes(
                 indoc! {r"

@@ -767,6 +767,10 @@ pub struct LoweringContext {
     /// outputs are its sinks has no value, so its last statement is a statement like any other,
     /// refused if it causes nothing, as running the program refuses it.
     pub(super) root_value: Option<Span>,
+    /// The last contributing statement ([`stmts::contributing_stmts`]) of each block below a
+    /// module's top level ([`Self::note_block`]). Its value is its block's, so it is not an
+    /// expression statement ([`EXPRESSION_STATEMENT`]), whichever walker lowers the block.
+    pub(super) last_statements: HashSet<Span>,
     /// Each reference to a name a run's `use` clause binds, by its node, with
     /// where it is written ([`Self::reference`]).
     pub(super) run_use_reads: HashMap<crate::ccl::provenance::NodeId, Span>,
@@ -1673,7 +1677,7 @@ impl LoweringContext {
 /// The rewrite label of the `ExprStmt` an expression statement lowers to, which inference refuses
 /// when it causes nothing (`docs/chl-spec.md`, "4.9 Expression statement"). An expression
 /// statement is one whose value nothing reads: one before its block's last statement, or one at a
-/// module's top level. An `if`, a `match`, a `try` or a `raise` written as a statement is one too,
+/// module's top level. An `if`, a `match`, a `try` or a `raise` is an expression like any other,
 /// and a statement lowering builds for a loop is not. Every copy of the statement keeps its label,
 /// so the statements of each run and shared import of a module are found by it
 /// ([`marked_nodes`]).
@@ -1740,6 +1744,27 @@ pub(crate) fn sink_feeds(
 }
 
 impl LoweringContext {
+    /// Record the last contributing statement of `stmts`, a block below a module's top level
+    /// ([`Self::last_statements`]).
+    pub(super) fn note_block(&mut self, stmts: &[Spanned<ChlStmt>]) {
+        if let Some((_, last)) = contributing_stmts(stmts).next_back() {
+            self.last_statements.insert(last.span);
+        }
+    }
+
+    /// The label of the `ExprStmt` the expression at `span`, sequenced before the rest of its
+    /// block, lowers to: [`EXPRESSION_STATEMENT`], unless it is its block's last statement
+    /// ([`Self::last_statements`]). A walker that sequences a block's last statement before a
+    /// manufactured `unit`, as a loop body's does, reaches here with it, and its value is still
+    /// its block's.
+    pub(super) fn expression_statement(&self, span: Span) -> RewriteLabel {
+        if self.last_statements.contains(&span) {
+            "lower.stmt_seq"
+        } else {
+            EXPRESSION_STATEMENT
+        }
+    }
+
     /// The compiler-owned deferred outputs the program must define: each HTTP route's response
     /// collection.
     pub(crate) fn required_definitions(&self) -> &HashSet<Name> {

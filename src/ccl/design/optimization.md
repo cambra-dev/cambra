@@ -263,9 +263,23 @@ The pass represents composition with `TypedExprNode::Compose`, and projections w
 | `a + b` | `(a, b) ▷ add` (`Apply(Tuple([a, b]), Builtin(BinOp(Add)))`) |
 | `-a`, `not a` | `a ▷ neg`, `a ▷ not_fn` |
 | `λ x → x` | `id` |
-| `λ x → c`, where `x` is not free in `c` | `c ▷ const` |
+| `λ x → c`, where `x` is not free in `c` and `c` reads no payload | `c ▷ const` |
+| `a ▷ (λ x → b)` outside every lambda, `λ x → b` a compute function | `let x = a in b` |
 | `λ x → e ▷ f` | `⟨λx→e, λx→f⟩ ≫ apply` |
 | `λ x → λ y → e` | `curry(λ (x, y) → e)` |
+
+A payload is ``𝑠 ▷ variant_project(`𝑡)`` of a sum `𝑠` with an arm besides `` `𝑡 `` or with no arm
+`` `𝑡 ``. The rule reads `c` outside every lambda, and inside a lambda `c` applies in place, which
+runs where `c` does. A payload has a value only where `𝑠` carries `` `𝑡 ``, so it does not become
+a constant: the application rule keeps it a stage over the lambda's positions,
+``(𝑠 ▷ const) ≫ variant_project(`𝑡)``. A position where `𝑠` carries another tag then has no
+row, and nothing computed from the payload runs there. A `match` arm binds its payload this way
+when it feeds
+([mutability.md](mutability.md#value-selecting-case-and-conditional-induction-writes)).
+
+Outside every lambda, the argument of a redex has one value, and the `let` binds it. Eliminated as
+an application, a function returning a collection would become `a ▷ curry(…)`, and `curry` pairs
+the rows of a collection, which `a` does not have.
 
 The eliminated function retains its inferred `FunKind`. If its result type refers to the
 eliminated parameter, the point-free function type retains the binder as a dependent function.
@@ -784,6 +798,7 @@ boundary and is rejected.
 | `p ▷ iterate`, nontrivial `p` | `IterateExtent` followed by `Restrict` |
 | `upstream ▷ (p ▷ restrict)` | Filter the upstream with `Restrict` |
 | `filter_values(p)`, `map(filter_values(p))` | Filter fed values or each inner collection |
+| `drop_unit_level` | `DropUnitLevel`: a collection keyed by `()` at its level whose value is a collection, as that inner collection |
 | `copair`, `disjoint_join` | Combine collection arms through union operators |
 | `List` | `MapResult` over an index stream |
 | `Lit`, value-position `Tuple` or `Record` | `Constant` or `MakeRecord` |

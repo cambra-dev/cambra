@@ -300,9 +300,8 @@ fn test_multi_arg_param_in_filter_predicate() {
 //
 // A statement that contributes nothing (`docs/chl-spec.md`, "4.7 `pass`"). Every block
 // walker drops it on entry (`contributing_stmts`), so it reaches no statement grammar at
-// any position, and each block is left with the one question its own shape answers: what
-// a block that contributes nothing is. A value block rejects it, a `for`-loop body is
-// `unit`, and a `with begin():` block has no footprint for the transaction rule.
+// any position. A block of nothing but `pass` has the value `()`, and a `with begin():` block
+// of nothing but `pass` has no footprint for the transaction rule.
 // ---------------------------------------------------------------------------
 
 #[rstest]
@@ -356,6 +355,61 @@ fn test_multi_arg_param_in_filter_predicate() {
         acc
     "#},
     Value::int(2)
+)]
+// As a branch whose value nothing reads: an `else` beside a feeding branch, a `match` arm, and an
+// `except` clause, at the top level, and an `if` branch in a function body.
+#[case(
+    indoc! {r#"
+        out: Feed(_)
+        if 1 > 2:
+            pass
+        else:
+            out << 2
+        out << 1
+        sum(out)
+    "#},
+    Value::int(3)
+)]
+#[case(
+    indoc! {r#"
+        out: Feed(_)
+        v = `a(1) if 1 > 0 else `b(2)
+        match v:
+            case `a(_):
+                out << 1
+            case `b(_):
+                pass
+        sum(out)
+    "#},
+    Value::int(1)
+)]
+#[case(
+    indoc! {r#"
+        out: Feed(_)
+        try:
+            out << 1
+            raise 3
+        except Int as e:
+            pass
+        out << 2
+        sum(out)
+    "#},
+    Value::int(3)
+)]
+#[case(
+    indoc! {r#"
+        def f(o: Feed(Int), x):
+            if x > 0:
+                pass
+            else:
+                o << x
+            o << 100
+        out: Feed(Int)
+        f(&out, 1)
+        f(&out, -3)
+        sum(out)
+    "#},
+    Value::int(197)
 )]
 // As a loop body's whole content: the loop runs, and its body has no effect.
 #[case(
@@ -420,34 +474,32 @@ fn pass_contributes_no_statement(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
 
-// A block whose value is used needs a statement to be it, and a block of nothing but
-// `pass` has none — the spec's own example of what is rejected, and a function body
-// reaching the same rule.
+// A block of nothing but `pass` has the value `()` (`docs/chl-spec.md`, "4.7 `pass`"): a
+// program, and a function body that is a stub.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case("pass")]
-#[case(
+#[case::a_program("pass")]
+#[case::a_function_body(
     indoc! {r#"
         def todo(x):
             pass
         todo(1)
     "#}
 )]
-fn a_block_of_nothing_but_pass_has_no_value(#[case] code: &str) {
-    check_compile_error(code, "`pass` cannot be all of a block whose value is used");
+fn a_block_of_nothing_but_pass_is_unit(#[case] code: &str) {
+    check_scalar(code, Value::Unit);
 }
 
-// A trailing `pass` is dropped like any other, so the statement above it is the block's
-// value and answers for itself. An assignment is not a value at that position, and the
-// rejection names the assignment rather than the `pass` below it.
+// A trailing `pass` is dropped like any other, so the statement above it is the block's value.
 #[test]
 fn a_trailing_pass_leaves_the_statement_above_it_as_the_value() {
-    check_compile_error(
+    check_scalar(
         indoc! {r#"
             x = 1
+            x + 1
             pass
         "#},
-        "last statement must be a bare expression",
+        Value::int(2),
     );
 }
 
@@ -528,6 +580,6 @@ fn an_invalid_definition_called_from_a_refinement_reports_the_lowering_error() {
                 x
             f(3)
         "},
-        "last statement must be a bare expression",
+        "`return` is not supported: a block's value is its last statement's value",
     );
 }

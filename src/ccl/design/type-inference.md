@@ -1669,13 +1669,24 @@ give the same value at every argument the term is applied at.
   leaves `𝑔ᵢ`. A second leg guarded by the literal `true` has `true ∧ ¬𝑔₀`, which constant
   folding reduces to `¬𝑔₀`; that reads back as the guard `true`. A type holding a conditional
   chosen per row then compares equal to the point-free definition lambda elimination wrote for it;
+- a value `Case` that lambda elimination compiled to one position per arm,
+  `(⊎ᵢ (𝑒ᵢ ▷ const) : {0..1 | π̂ᵢ} ⤇ 𝑉, 𝑒ₙ) ▷ final_or_default`, reads back as `{ 𝑔ᵢ → 𝑒ᵢ }`. Each
+  arm's gate `π̂ᵢ` is in its type alone, the refinement of its one-position domain, and its guard
+  `𝑔ᵢ` peels off the earlier guards as above. A type holding a `let`-bound conditional then
+  compares equal to the definition lambda elimination wrote for it;
 - an applied form planning stages reads as the term it stages, since an application reaches only
   keys in its function's domain:
   - `𝑥 ▷ (𝑝 ▷ iterate)`, `𝑥 ▷ (𝑐 ▷ map_domain)`, an iteration source narrowed by a filter
     `𝑥 ▷ (𝑢 ▷ (𝑝 ▷ restrict))`, and a group `𝑥 ▷ (𝑘 ▷ (𝑓 ▷ converse))` each read as `𝑥`. Each
     maps every key of its domain to itself, and its type states that domain;
   - `𝑥 ▷ (𝑚 ▷ filter_values)` reads as `𝑥`;
-  - a chain `iterate ≫ 𝑓` reads as `𝑓`, unapplied as well;
+  - a chain `iterate ≫ 𝑓`, or one headed by a narrowed source, `(𝑢 ▷ (𝑝 ▷ restrict)) ≫ 𝑓`,
+    reads as `𝑓`, unapplied as well. Planning heads each leg of a sum it stages with its
+    narrowed source, so a type holding the sum compares equal to the definition planning wrote;
+  - the chain a group-by rewrite builds, `(𝑐 ≫ key) ▷ converse ≫ 𝑐 ▷ map`, reads as the family it
+    rewrites, `(.1 ≫ 𝑐) ▷ curry`, unapplied as well. A type holding a grouped collection as an
+    operand, as a channel's guard holds the map a lookup reads, then compares equal to the
+    definition planning wrote;
   - `(𝐹, 𝑔) ▷ curry_over` reads as `𝑔 ▷ curry`, `𝑎 ▷ (𝑓 ▷ strength_over)` as
     `λ 𝑘 → (𝑎, 𝑘 ▷ (𝑎 ▷ 𝑓))`, and `𝑥 ▷ (𝑐 ▷ map(𝑔))` as `(𝑥 ▷ 𝑐) ▷ 𝑔`;
 - a `Realized` node reads as the conditional it realizes, which realization keeps on the node
@@ -5866,21 +5877,22 @@ statement inside such a block is not reported again.
 **Statements.** An expression statement whose value nothing reads gets a capability variable of its
 own around its expression's. That is one written before its block's last statement, or one at a
 module's top level, the last included, since a module has no value (`docs/chl-spec.md`, "9.17 No
-trailing expressions"). An `if` chain, a `match` or a `try` written as a statement is an expression
-statement too (`docs/chl-spec.md`, "4.9 Expression statement"). The root of a program a test compiles for its value is the exception: its
-last statement is that value (`LoweringContext::root_value`). The variable keeps every capability,
-the enclosing function's own variables' included, as every node's does (`Typing::statement`;
-lowering labels each such statement `lower::EXPRESSION_STATEMENT`, which `lower::marked_nodes`
-reads). A parameter's capability is
-bound by its function: it reaches the statement's variable and no type of that function. A statement
-whose variable causes nothing is inert (`InferError::InertStatement`), unless it reaches an open
-input each use adds to (`CapabilityVar::open_to_each_use`, `InferCtx::does_nothing`). An open input
-(`CapabilityVar::open_input`) is what calling a function no value of the definition flows into
-causes, such as a parameter's (`Typing::apply`), and what a written clause ending in `_` leaves to
-each use (`InferCtx::normalize_capabilities`). Each use adds to it while nothing flows into it and
-no upper bound closes its effects: a clause bounding a `_` has the hole hold what the bound admits.
-The items a written clause states beside its `_` are recorded on the variable, and each use adds the
-rest. In `def p(f: (Int => Int causes _), x: Int)` and in
+trailing expressions"). An `if` chain, a `match` or a `try` is an expression like any other
+(`docs/chl-spec.md`, "4.9 Expression statement"). The root of a program a test compiles for its
+value is the exception: its last statement is that value (`LoweringContext::root_value`). The
+variable keeps every capability, the enclosing function's own variables' included, as every node's
+does (`Typing::statement`; lowering labels each such statement `lower::EXPRESSION_STATEMENT`, which
+`lower::marked_nodes` reads). A block's last statement supplies its block's value, so it is not
+labeled, whichever walker lowers it (`LoweringContext::last_statements`). A parameter's capability
+is bound by its function: it reaches the statement's variable and no type of that function. A
+statement whose variable causes nothing is inert (`InferError::InertStatement`), unless it reaches
+an open input each use adds to (`CapabilityVar::open_to_each_use`, `InferCtx::does_nothing`). An
+open input (`CapabilityVar::open_input`) is what calling a function no value of the definition flows
+into causes, such as a parameter's (`Typing::apply`), and what a written clause ending in `_` leaves
+to each use (`InferCtx::normalize_capabilities`). Each use adds to it while nothing flows into it
+and no upper bound closes its effects: a clause bounding a `_` has the hole hold what the bound
+admits. The items a written clause states beside its `_` are recorded on the variable, and each use
+adds the rest. In `def p(f: (Int => Int causes _), x: Int)` and in
 `def p(f: (Int => Int requires ReadCell(stock) causes _), x: Int)`, a statement `f(x)` is kept, and
 under `causes nothing` it is inert. Inference returns the inert statements, and the compile reports
 them only where inference reports no error: an argument lent wrongly, which inference refuses, is

@@ -1263,9 +1263,17 @@ fn onto_enclosing(e: Expr, enclosing: &Type) -> Option<Expr> {
                 if rest.is_empty() {
                     return Some(filter);
                 }
-                let rest_cod = rest.last()?.ty.codomain()?;
-                let rest =
-                    crate::ccl::ccl_utils::chain_typed(rest, Type::fun_like(&e.ty, pair, rest_cod));
+                // One morphism after the filter is the rest itself, which reads the pair.
+                let rest = match <[Expr; 1]>::try_from(rest) {
+                    Ok([only]) => only,
+                    Err(rest) => {
+                        let rest_cod = rest.last()?.ty.codomain()?;
+                        crate::ccl::ccl_utils::chain_typed(
+                            rest,
+                            Type::fun_like(&e.ty, pair, rest_cod),
+                        )
+                    }
+                };
                 let rest = onto_enclosing(rest, enclosing)?;
                 Some(crate::ccl::ccl_utils::chain_typed(vec![filter, rest], ty))
             }

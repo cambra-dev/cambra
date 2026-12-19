@@ -741,6 +741,42 @@ fn uncurry_at_the_outermost_level_restates_outer_keys_as_the_pairs_they_head() {
     );
 }
 
+/// A collection keyed by `()` at `level` whose values are [`ints`], beneath `level` standing
+/// levels of positions.
+fn drop_unit_level(level: CurryLevel) -> Built {
+    let units = Tiling::data_function(Extent::Base(BaseType::Unit), ints());
+    let (input, consumer) = feed(match level == CurryLevel::OUTERMOST {
+        true => units,
+        false => Tiling::data_function(Extent::uint_range(8), units),
+    });
+    (
+        Arc::new(DropUnitLevel::new_at(input, level)),
+        vec![consumer],
+    )
+}
+
+#[test]
+fn drop_unit_level_beneath_a_standing_level_forwards_the_region() {
+    let beneath = || drop_unit_level(CurryLevel::new(1));
+    assert_keeps(&beneath, 0);
+    assert_keeps_without_state(&beneath, 0);
+}
+
+/// The keys beneath the `()` level are the output's keys at that level.
+#[test]
+fn drop_unit_level_restates_the_keys_beneath_the_unit_at_its_level() {
+    let outermost = || drop_unit_level(CurryLevel::OUTERMOST);
+    let beneath = Projection::keys_at(
+        CurryLevel::new(1),
+        Predicate::qualified(Predicate::True, keys_of(&region())),
+    );
+    assert_eq!(received(&outermost, 0, &beneath), [region()]);
+    assert_eq!(
+        received(&outermost, 0, &Projection::Everything),
+        [Projection::Everything]
+    );
+}
+
 fn aggregate() -> Built {
     let (input, consumer) = feed(ints());
     let op = Aggregate::new(input, crate::ccl::AggregateKind::Sum);

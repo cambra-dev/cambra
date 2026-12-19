@@ -619,7 +619,21 @@ fn arm_choices(
 
 /// `arm ▷ unbox`, the collection a sum-typed arm holds, with its domain: the projection of
 /// the arm's own witness. `None` when the arm's type binds no witness.
+///
+/// An arm that is a `box` introduction, `𝑥 ▷ box`, holds `𝑥`, whose type states its domain.
+/// Its `box` states a range kind or a subtype bound, such as a mutable variable's declared
+/// type gives a write, so [`erase_determined_boxes`] keeps it. The projection through `𝑥 ▷ box`
+/// would name `𝑥` before the later phases of planning rewrite it.
 fn unboxed_arm(arm: Expr) -> Option<(Expr, Type)> {
+    if let TypedExprNode::Apply { function, argument } = &arm.node
+        && matches!(function.node, TypedExprNode::Builtin(Builtin::Box))
+        && let Some(dom) = arm_domain(&argument.ty)
+    {
+        let TypedExprNode::Apply { argument, .. } = arm.node else {
+            unreachable!("matched as an application above")
+        };
+        return Some((discharge_determined_witnesses(*argument), dom));
+    }
     let _g = provenance::enter(
         arm.node_id(),
         "planning.unboxed_arm",

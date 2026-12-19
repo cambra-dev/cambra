@@ -2860,14 +2860,35 @@ taking its branch's bindings. Nothing pushes such a binding, or the statements a
 `if`, into the branches (`mut_elim::push_writing_cases` and `flatten_spine`): a copy of the
 continuation per branch doubles the body at every `if`.
 
-Outside a writer body, at the top level and in a function body, `mut_elim::rewrite` merges a
-writing `if` or `match` the same way, into one value (`merge_writing_case`). Each branch is rewritten
-into shadowing `let`s and ends in a tuple of the value it binds and what each variable a branch
-writes holds there; a binding of the value and a fresh binder of each variable read the tuple back,
-and the statements after the `Case` read those. A branch that feeds, defines, runs a loop or a
-transaction, or writes a key is not merged, since those statements have no reading in value
-position: `push_binding_into_case` and `push_continuation_into_case` push the continuation into
-its branches.
+Outside a writer body, at the top level and in a function body, `mut_elim::rewrite` merges a writing
+`if` or `match` the same way, into one value (`merge_writing_case`). Each branch is rewritten into
+shadowing `let`s and ends in a tuple of the value it binds and what each variable a branch writes
+holds there; a binding of the value and a fresh binder of each variable read the tuple back, and the
+statements after the `Case` read those. A branch that feeds, defines, runs a loop or a transaction,
+or writes a key is not merged, since those statements have no reading in value position. A
+`let`-bound `Case` then takes the binding and the statements after it into its branches
+(`push_binding_into_case`). A statement `Case` becomes the body of a loop over the top position
+([The top position](#the-top-position)).
+
+#### The top position
+
+A scope outside every loop, the top level or a function body, runs once, so it has one position,
+`()`: the top position. As a collection it is `λ __top : Unit ⤇ ()` (`mut_elim::top_position`),
+and its binder is a `SyntheticKind::TopPosition` name. A loop over it is recognized by that binder
+(`mut_elim::is_top_position`), never by the collection's shape.
+
+`mut_elim` puts a statement `Case` whose branches write, and which does not merge in place, in the
+body of a loop over the top position (`put_case_in_top_position`, `in_top_position`). The writer
+walk merges the `Case`'s writes there as it merges a loop body's. The writes leave the loop as a
+loop's do, and the statements after the `Case` stay outside and run once. `channelize` fans a
+feeding `Case` outside every loop out over the top position, as it fans one in a loop body out
+over the loop's positions ([Value-selecting `Case` and conditional induction
+writes](#value-selecting-case-and-conditional-induction-writes)).
+
+A feed in the top position itself is keyed by `()`, as a feed outside every loop is. A loop in it
+runs at that one position, and its feeds are keyed by its own positions alone: for both passes,
+`mut_elim::keyed_by_loops` applies `drop_unit_level` to a contribution keyed by more than the `()`
+level.
 
 A branch records its commit and fire paths relative to itself. A path `𝑝` leaving branch `𝑖` becomes
 `Case[π̂ᵢ → 𝑝; true → false]` (`mut_elim::conjoin_path`), with `𝑝` closed over the branch's
@@ -3635,29 +3656,31 @@ The value-`Case` positions ride the same union-of-restricts:
   aggregate, program result, or comprehension — by one rule: the sum pins the consumer's kind
   variable, so the result is a sum over the same witness
   (type-inference.md, "Consuming a sum: pinning the consumer's kind").
-- **Source-less conditional feeds** (`if c: o << 1 else: o << 2` outside any loop) — *implemented*
-  (`channelize`): each feeding guard arm becomes a gated one-shot lift
-  `λ __unused : {Unit | π̂ᵢ} → 𝑣ᵢ`, one channel per arm. A feeding `match` arm becomes
-  `` (λ __unused : Unit → 𝑠) ≫ variant_project(`𝑡ᵢ) ≫ (λ 𝑥ᵢ → 𝑣ᵢ) ``: the scrutinee as a one-row
-  collection, restricted to the row carrying the arm's tag, so the arm's payload binder reads the
-  projection over a domain rather than a scalar. A `case _` arm is the gated lift, on the
-  complement of the tag tests before it. A gate reading a value the channel's type cannot state
-  gates the fed value instead ([A condition the channel's type cannot
-  state](#a-condition-the-channels-type-cannot-state)).
 - **Loop-sourced conditional feeds** (`if c: good << i else: bad << i` in a `for` body) —
   *implemented* (`channelize`): each feeding arm becomes a channel over the iteration source
-  restricted to that arm's first-match predicate, rather than the gated `Unit` lift above. One
-  `Case` fans out once per deferred collection it feeds, and each pass leaves the arms it did
-  not take (`channelize`'s `residual_after_fanout`), so two defers fed from complementary arms
-  are two channels over one conditional. An arm is a statement spine: a feed's value and its
-  restriction each take the `let`s ahead of the feed they read, each feed is a site of its own, and a conditional inside the arm adds its
-  first-match predicate to the restriction of each feed in it. The fan-out reads a pattern arm
-  through the tag-to-guard rewrite, which puts `variant_is` in the arm's refinement predicate
-  and `variant_project` in its channel value; the rewrite runs on a copy, so the arm in the
-  tree keeps its scrutinee and its pattern for the next defer's pass to read. A restriction
+  restricted to that arm's first-match predicate. One `Case` fans out once per deferred collection
+  it feeds, and each pass leaves the arms it did not take (`channelize`'s `residual_after_fanout`),
+  so two defers fed from complementary arms are two channels over one conditional. An arm is a
+  statement spine: a feed's value and its restriction each take the `let`s ahead of the feed they
+  read, and each feed is a site of its own. A conditional inside the arm adds its first-match
+  predicate to the restriction of each feed in it. A loop in the arm runs at each position the arm
+  keeps, and its feeds are keyed by its positions under the arm's. A pattern arm's guard is its tag
+  test, `variant_is`, and its payload stays bound around each of its feeds,
+  ``(𝑠 ▷ variant_project(`𝑡)) ▷ (λ 𝑥 → 𝑣)``. Lambda elimination keeps that projection a stage
+  over the arm's positions ([optimization.md](optimization.md#output-nodes-introduced)), so what the
+  arm computes from its payload runs only where the scrutinee carries the arm's tag. A restriction
   reading a value the channel's type cannot state gates the arm's values over the unrestricted
   source instead ([A condition the channel's type cannot
   state](#a-condition-the-channels-type-cannot-state)).
+- **Conditional feeds outside every loop** (`if c: o << 1 else: o << 2`) — *implemented*
+  (`channelize`): the `Case` stands at the top position, `()` ([The top
+  position](#the-top-position)), and fans out over that position as a `Case` in a loop body fans
+  out over the loop's. An arm's channel is one row, `λ _ : {Unit | 𝑝} → 𝑣`, where `𝑝` is the
+  arm's first-match predicate. A feed in an arm is keyed
+  by `()`, as a feed outside every loop is. A loop in an arm runs at the position the arm keeps,
+  and its feeds are keyed by its own positions alone: `drop_unit_level` removes the `()` level. A
+  `match` whose value the program reads (`r = match m: …`) is read the same way, and its arms'
+  values stay in the `Case`.
 
   A conditional feed in a loop has **two representations**, chosen by whether the loop carries a
   mutable variable. A loop that does reaches `mut_elim`, where a feed becomes a `__to_<defer>_<n>`
