@@ -517,14 +517,12 @@ struct DispatchSignal {
     /// an acknowledgement that frees an ordered pipeline's next morsel, completes a queue or
     /// returns credit to a limited source, a finish, and a failure.
     generation: AtomicU64,
-    /// How many threads sleep in [`Dispatcher::wait_on`]. An advance takes the `sleep` lock only when
-    /// it is not zero.
-    sleepers: AtomicUsize,
-    // shared-state-ok: the count of pool workers waiting under the sleep lock.
-    sleep: Mutex<usize>,
-    /// Coordinator and source credit waiters.
-    wake: Condvar,
-    /// Pool workers share eligibility. The coordinator and credit waiters use `wake`.
+    sleeping_workers: AtomicUsize,
+    sleeping_control: AtomicUsize,
+    // shared-state-ok: synchronizes a generation check with the transition into a wait.
+    sleep: Mutex<()>,
+    /// The coordinator and publishers waiting for credit can wake independently of the pool.
+    coordinator_and_credit: Condvar,
     workers: Condvar,
 }
 
@@ -552,15 +550,21 @@ impl DispatchSignal {
 
     fn notify(&self, packages: usize, control: bool) {
         self.generation.fetch_add(1, Ordering::SeqCst);
-        if (!control && packages == 0) || self.sleepers.load(Ordering::SeqCst) == 0 {
+        if !control && packages == 0 {
             return;
         }
-        let pool = self.sleep.lock().unwrap_or_else(PoisonError::into_inner);
-        if control || packages > *pool {
-            self.wake.notify_all();
+        let pool = self.sleeping_workers.load(Ordering::SeqCst);
+        let notify_control =
+            (control || packages > pool) && self.sleeping_control.load(Ordering::SeqCst) != 0;
+        if !notify_control && (packages == 0 || pool == 0) {
+            return;
         }
-        if packages > 0 && *pool > 0 {
-            if packages >= *pool {
+        let _sleep = self.sleep.lock().unwrap_or_else(PoisonError::into_inner);
+        if notify_control {
+            self.coordinator_and_credit.notify_all();
+        }
+        if packages > 0 && pool > 0 {
+            if packages >= pool {
                 self.workers.notify_all();
             } else {
                 for _ in 0..packages {
@@ -1301,20 +1305,19 @@ impl Dispatcher {
             .sleep
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        self.signal.sleepers.fetch_add(1, Ordering::SeqCst);
-        let wake = if worker {
-            *sleep += 1;
-            &self.signal.workers
+        let (sleepers, wake) = if worker {
+            (&self.signal.sleeping_workers, &self.signal.workers)
         } else {
-            &self.signal.wake
+            (
+                &self.signal.sleeping_control,
+                &self.signal.coordinator_and_credit,
+            )
         };
+        sleepers.fetch_add(1, Ordering::SeqCst);
         while !changed() {
             sleep = wake.wait(sleep).unwrap_or_else(PoisonError::into_inner);
         }
-        if worker {
-            *sleep -= 1;
-        }
-        self.signal.sleepers.fetch_sub(1, Ordering::SeqCst);
+        sleepers.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// Record `morsel` as consumed. After a failure it records nothing.
@@ -1578,7 +1581,8 @@ impl Dispatcher {
     /// How many threads sleep in [`wait`](Self::wait).
     #[cfg(test)]
     pub(crate) fn waiting(&self) -> usize {
-        self.signal.sleepers.load(Ordering::SeqCst)
+        self.signal.sleeping_workers.load(Ordering::SeqCst)
+            + self.signal.sleeping_control.load(Ordering::SeqCst)
     }
 
     /// What the workers did, each event before the events it let happen.
@@ -2788,7 +2792,7 @@ mod tests {
             });
             // The claimant finds only the overlapping morsel and sleeps.
             let deadline = Instant::now() + Duration::from_secs(10);
-            while dispatcher.signal.sleepers.load(Ordering::SeqCst) == 0 {
+            while dispatcher.waiting() == 0 {
                 assert!(Instant::now() < deadline, "the claimant never slept");
                 thread::sleep(Duration::from_millis(1));
             }
@@ -2887,7 +2891,7 @@ mod tests {
             });
             // The publisher finds no credit and sleeps.
             let deadline = Instant::now() + Duration::from_secs(10);
-            while dispatcher.signal.sleepers.load(Ordering::SeqCst) == 0 {
+            while dispatcher.waiting() == 0 {
                 assert!(Instant::now() < deadline, "the publisher never slept");
                 thread::sleep(Duration::from_millis(1));
             }
