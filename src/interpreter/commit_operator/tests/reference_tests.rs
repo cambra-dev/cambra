@@ -39,7 +39,7 @@ impl Fixture {
         }
         let fan = FanOut::new_cyclic(store);
         let slot = fan
-            .view(StoreOutput::Decisions(0))
+            .view(StoreView::Decisions(0))
             .current_recurrence_slot()
             .subscribe(
                 fan.tiling().universal_guard(),
@@ -293,7 +293,7 @@ fn the_oldest_pending_attempt_bounds_validation_during_a_concurrent_pull() {
     let f = Fixture::new(8);
     let sibling = f
         ._fan
-        .view(StoreOutput::Decisions(1))
+        .view(StoreView::Decisions(1))
         .current_recurrence_slot()
         .subscribe(
             f._fan.tiling().universal_guard(),
