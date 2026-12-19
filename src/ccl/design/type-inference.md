@@ -3629,7 +3629,13 @@ holds them, so a substitution through the type checks for capture only at the bi
 scope it acts inside (`Subst::under_binder`). A read through several morphisms holds their
 composite, whose type binds its input under a fresh name rather than the first morphism's binder:
 its codomain names later positions, which the discharge replaces by reads at `𝑥₀`, and under `𝑥₀`'s
-own binder those reads would be captured (`ccl_utils::read_at_position`).
+own binder those reads would be captured (`ccl_utils::read_at_position`). A read through morphisms
+that select parts of the position, which are `id`, index projections, and chains and zips of them,
+is written as those parts: `𝑥₀.𝑖` for a projection and the tuple of the parts' reads for a zip. A
+projection of that read reduces to the part it names, so the type reads the position through
+projections of `𝑥₀` alone, the form `subst::rewrite_pairing_projections` rewrites. A selection that
+holds a generalized morphism is read as its composite, because the chain instantiates that
+morphism's type.
 Emission discharges a codomain not resolved yet by suspension
 ([A substitution reaching a variable suspends on it](#a-substitution-reaching-a-variable-suspends-on-it)).
 After inference every pass that builds or rebuilds a chain types it by the same rule
@@ -4816,7 +4822,9 @@ projection read `𝑥`. Product β removes the pairing with the projection, so i
 
 ### Lifting a filter onto the pair
 
-The nested-lambda rule writes a lifted filter over the pair's element, `𝑎 ↦ __elem.0`. A
+The nested-lambda rule writes a lifted filter over the pair's element, reading each captured name
+at `__elem` as the closure's body reads it at the pair: `𝑎 ↦ __elem.0` for a closure that captures
+`𝑎` alone ([A closure captures what it reads](optimization.md#a-closure-captures-what-it-reads)). A
 refinement nested in the filter's subterm types reads it as `__elem^1.0`, one refinement out
 ([A refinement's element is referenced by index](#a-refinements-element-is-referenced-by-index)).
 A filter reading `𝑎` where the pair is otherwise not dependent is not lifted: it stays on the
@@ -4827,9 +4835,10 @@ tuple `(𝑎 : 𝐴) × 𝐾(𝑎)`.
 
 Where the pair is iterated, planning applies the lifted filter (`emit_pair_filter` in
 `src/ccl/planning/correlated.rs`). Where it is built by applying the curried lambda, the zip
-states it: exponential beta rewrites `⟨𝑔, curry(ℎ)⟩ ≫ apply` to `⟨id, 𝑔⟩ ≫ ℎ` and refines the
+states it: exponential beta rewrites `⟨𝑔, 𝑠 ≫ curry(ℎ)⟩ ≫ apply` to `⟨𝑠, 𝑔⟩ ≫ ℎ` and refines the
 zip's pairs with `ℎ`'s domain refinements (`simplify::stating_domain_of`), since every pair it
-gives, `(𝑥, 𝑔(𝑥))`, is one `ℎ` was applied to.
+gives, `(𝑥 ▷ 𝑠, 𝑔(𝑥))`, is one `ℎ` was applied to. A closure that takes its whole input is
+`curry(ℎ)`, for which `𝑠` is `id`.
 
 A filtered cast can wrap a collection `𝑐` instead of a lambda: `cast(𝑐, {𝐷 | 𝑝} ⤇ 𝑉)`. Lambda
 elimination eta-expands `𝑐` to `λ 𝑦 → 𝑦 ▷ 𝑐` (`lambda_elim.rs`, `eta_expanded`), which makes the

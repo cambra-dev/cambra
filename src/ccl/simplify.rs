@@ -867,7 +867,9 @@ fn try_compose_constant_function(expr: &mut Expr) -> bool {
 }
 
 /// Composition with a curried function of the enclosing value, through **strength**:
-/// `⟨𝑆, curry(𝑔)⟩ ≫ compose  ⟹  𝑆 ▷ strength_over ≫ map(𝑔)`.
+/// `⟨𝑆, curry(𝑔)⟩ ≫ compose  ⟹  𝑆 ▷ strength_over ≫ map(𝑔)`, and for a curried function of the
+/// values `𝑠` selects, `⟨𝑆, 𝑠 ≫ curry(𝑔)⟩ ≫ compose  ⟹  (𝑆, 𝑠) ▷ strength_over ≫ map(𝑔)`
+/// (`src/ccl/design/optimization.md`, "A precomposed curry").
 ///
 /// At each input `𝑥` the left side is `𝑆(𝑥) ≫ (𝑣 ↦ 𝑔(𝑥, 𝑣))`. The right side pairs `𝑥` with
 /// each value of `𝑆(𝑥)` under that value's own key ([`Builtin::StrengthOver`]) and maps `𝑔` over
@@ -884,7 +886,7 @@ fn try_compose_with_strength(expr: &mut Expr) -> bool {
         if !a_generator_source(source) {
             return None;
         }
-        Some((source, as_curry(curried)?))
+        (as_curry(curried).is_some() || is_precomposed_curry(curried)).then_some((source, curried))
     }
     try_pairwise_in_compose(
         expr,
@@ -900,7 +902,19 @@ fn try_compose_with_strength(expr: &mut Expr) -> bool {
             };
             let (fun_kind, enclosing) = (fun_kind.clone(), (**enclosing).clone());
             let (source, curried) = into_zip(left);
-            let g = into_argument(curried);
+            // `⟨𝑆, 𝑠 ≫ curry(𝑔)⟩ ≫ compose` pairs `𝑠(𝑥)` rather than `𝑥` beside each value:
+            // `(𝑆, 𝑠) ▷ strength_over ≫ map(𝑔)`.
+            let (g, part) = if is_precomposed_curry(&curried) {
+                let mut elts = into_compose(curried);
+                let g = into_argument(elts.pop().expect("a precomposed curry has a curry"));
+                let s = match elts.len() {
+                    1 => elts.pop().expect("one element"),
+                    _ => crate::ccl::ccl_utils::typed_compose(elts),
+                };
+                (g, Some(s))
+            } else {
+                (into_argument(curried), None)
+            };
             // A collection whose keys read the input reads it by the source's binder, which
             // `strength_over` keeps: the name the chain gives that position.
             let collection = source
@@ -913,10 +927,17 @@ fn try_compose_with_strength(expr: &mut Expr) -> bool {
             else {
                 unreachable!("a sum is a collection, and `𝑔` a function")
             };
-            let paired = Type::Tuple(vec![enclosing.clone(), values.clone()]);
+            let first = match &part {
+                Some(s) => s.ty.codomain().unwrap_or(Type::Hole),
+                None => enclosing.clone(),
+            };
+            let paired = Type::Tuple(vec![first, values.clone()]);
             let strengthened = Type::fun_like(&collection, keys.clone(), paired);
             let mapped = Type::fun_like(&collection, keys.clone(), result.clone());
-            let strength = strength_over(source, &fun_kind);
+            let strength = match part {
+                Some(s) => crate::ccl::lambda_elim::strength_over_part(source, s, &fun_kind),
+                None => strength_over(source, &fun_kind),
+            };
             let map = apply_primitive(g, Builtin::Map, Type::fun(strengthened, mapped));
             vec![strength, map]
         },
@@ -1507,16 +1528,35 @@ fn try_ccc_universal(expr: &mut Expr) -> bool {
     )
 }
 
-/// Exponential beta: `⟨g, curry(h)⟩ ≫ apply  ⟹  ⟨id, g⟩ ≫ h`
+/// Whether `expr` is `𝑠₁ ≫ … ≫ 𝑠ₖ ≫ curry(ℎ)`, a curried morphism read after a chain.
+fn is_precomposed_curry(expr: &Expr) -> bool {
+    matches!(&expr.node, TypedExprNode::Compose(elts)
+        if elts.len() >= 2 && elts.last().is_some_and(|last| as_curry(last).is_some()))
+}
+
+/// Exponential beta: `⟨g, curry(h)⟩ ≫ apply  ⟹  ⟨id, g⟩ ≫ h`, and, for a curried morphism
+/// read after a chain `𝑠`, `⟨g, 𝑠 ≫ curry(h)⟩ ≫ apply  ⟹  ⟨𝑠, g⟩ ≫ h`: both apply `h` to
+/// `(𝑠(𝑥), 𝑔(𝑥))` at each `𝑥`.
 fn try_exponential_beta(expr: &mut Expr) -> bool {
     try_pairwise_in_compose(
         expr,
         |left, right| {
             is_builtin(right, Builtin::Apply)
-                && as_zip(left).is_some_and(|(_, r)| as_curry(r).is_some())
+                && as_zip(left)
+                    .is_some_and(|(_, r)| as_curry(r).is_some() || is_precomposed_curry(r))
         },
         |left, _apply, mint_kind| {
             let (g, curry_h) = into_zip(left);
+            if is_precomposed_curry(&curry_h) {
+                let mut elts = into_compose(curry_h);
+                let h = into_argument(elts.pop().expect("a precomposed curry has a curry"));
+                let s = match elts.len() {
+                    1 => elts.pop().expect("one element"),
+                    _ => crate::ccl::ccl_utils::typed_compose(elts),
+                };
+                let pair = stating_domain_of(zip_pair(s, g, mint_kind), &h);
+                return vec![pair, h];
+            }
             let h = into_argument(curry_h);
             // Type id: A → A where A = domain(g).  Type zip(id, g): A → (A, B)
             // where g: A → B.  Both fall back to Hole if g has no concrete type.

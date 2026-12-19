@@ -1832,7 +1832,10 @@ fn a_flat_loop_holds_the_same_store_state_at_any_length() {
 /// The planned tree of a nest. The inner loop is a `transact under` the `(enclosing,
 /// position)` pair, seeded per enclosing position and read back per enclosing position with
 /// `final_read`. A constant inner source is paired with each enclosing position through
-/// `strength_over`; a source the outer row holds is the row itself (`over .1`).
+/// `strength_over`; a source the outer row holds is the row itself (`over .1`). A writer body
+/// that reads only part of the enclosing position takes that part beside the slots: the first
+/// nest's body reads `x` alone, `(.0 ≫ .0, .1) ▷ zip`
+/// (`src/ccl/design/optimization.md`, "A closure captures what it reads").
 ///
 /// A writer decision fires each write on its gate, and a gate built from literals folds: the
 /// nests above write unconditionally and plan to a `` `fired `` write alone, with no filter.
@@ -1849,7 +1852,7 @@ fn a_flat_loop_holds_the_same_store_state_at_any_length() {
     "#},
     indoc! {r#"
         let s : Int = 0
-        in let __hist : {s: (0..2 ⤇ Int)} = transact (s = 0) { [s]⇒[s] over iterate ≫ [1, 2] do let __hist : ((Int, Int) ⇒ {s: (0..2 ⤇ Int)}) = transact under ((Int, Int), 0..2) (s = .0) { [s]⇒[s] over iterate ▷ const ▷ strength_over ≫ (.1 ≫ [10, 20]) ▷ map do (writes: (s: (.1 ≫ .0, (.1 ≫ .1, .0 ≫ .0 ≫ .1) ▷ zip ≫ mul) ▷ zip ≫ add ≫ variant_wrap(`fired)) ▷ zip) ▷ zip }
+        in let __hist : {s: (0..2 ⤇ Int)} = transact (s = 0) { [s]⇒[s] over iterate ≫ [1, 2] do let __hist : ((Int, Int) ⇒ {s: (0..2 ⤇ Int)}) = transact under ((Int, Int), 0..2) (s = .0) { [s]⇒[s] over iterate ▷ const ▷ strength_over ≫ (.1 ≫ [10, 20]) ▷ map do (.0 ≫ .0, .1) ▷ zip ≫ (writes: (s: (.1 ≫ .0, (.1 ≫ .1, .0 ≫ .1) ▷ zip ≫ mul) ▷ zip ≫ add ≫ variant_wrap(`fired)) ▷ zip) ▷ zip }
         in let s : ((Int, Int) ⇒ Int) = __hist ≫ .s ≫ final_read
         in (writes: (s: s ≫ variant_wrap(`fired)) ▷ zip) ▷ zip }
         in let s : Int = __hist.s ▷ final_read
