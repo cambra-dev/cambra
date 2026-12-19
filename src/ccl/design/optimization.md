@@ -1103,4 +1103,6 @@ before conversion.
 A bound morphism must have the upstream input it requires. A bound `.0`, or a chain headed by one,
 fails conversion when that input is absent; the binding can also hide a chain head from planning's
 iteration-site recognizers. `simplify::try_let_morphism_inline` substitutes a function-typed
-A-normalization binding used once into that use, exposing the chain to both passes.
+A-normalization binding used once into that use, exposing the chain to both passes. Before its
+fixpoint, `simplify` rewrites every such binding in two walks over the tree
+(`inline_read_once_temps`), so a chain of bindings costs no walk per binding.
