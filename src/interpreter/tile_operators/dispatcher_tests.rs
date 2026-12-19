@@ -1289,7 +1289,7 @@ fn a_complete_source_waits_for_its_feed_to_close() {
 
 /// A closed source takes no more of its input.
 #[test]
-#[should_panic(expected = "pipeline 0 is queued nothing once it is closed")]
+#[should_panic(expected = "pipeline 0 accepts direct morsels only while its arrival feed is open")]
 fn a_source_notified_after_its_close_is_refused() {
     let dispatcher = Dispatcher::new(vec![vec![]], 2);
     dispatcher.close(PipelineId(0));
@@ -1298,7 +1298,7 @@ fn a_source_notified_after_its_close_is_refused() {
 
 /// A pipeline that reads another is queued what that one pushes, not notified.
 #[test]
-#[should_panic(expected = "pipeline 1 is queued arrivals only as a source")]
+#[should_panic(expected = "pipeline 1 accepts direct morsels only while its arrival feed is open")]
 fn a_reader_notified_is_refused() {
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 2);
     dispatcher.admit(PipelineId(1), &indices_between(0, 1));
@@ -1306,7 +1306,7 @@ fn a_reader_notified_is_refused() {
 
 /// A source closes once.
 #[test]
-#[should_panic(expected = "pipeline 0 closes its queue once")]
+#[should_panic(expected = "pipeline 0 closes its arrival feed once")]
 fn a_second_close_is_refused() {
     let dispatcher = Dispatcher::new(vec![vec![]], 2);
     dispatcher.close(PipelineId(0));

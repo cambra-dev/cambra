@@ -1431,7 +1431,7 @@ mod tests {
         let whole = Projection::admitting(Predicate::point(Value::index(7))).guard(&tiling);
         let two = customer_history_item(&tiling, 2);
         let four = customer_history_item(&tiling, 4);
-        let queue = Queue::new();
+        let queue = Queue::new(false);
         for guard in [&two, &four, &whole, &whole, &two] {
             queue.append(guard);
         }

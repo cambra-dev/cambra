@@ -172,8 +172,8 @@ struct Queue {
 
 #[derive(Default)]
 struct QueueState {
-    /// External arrivals have ended; upstream pipelines may still append work.
-    arrivals_closed: bool,
+    /// The source poller can still enqueue work independently of upstream breakers.
+    arrivals_open: bool,
     ready: VecDeque<(usize, TileGuard)>,
     in_flight: HashMap<usize, TileGuard>,
     /// Regions acknowledged, used at finish to check that the breaker released them.
@@ -182,9 +182,12 @@ struct QueueState {
 }
 
 impl Queue {
-    fn new() -> Self {
+    fn new(arrivals_open: bool) -> Self {
         Queue {
-            state: Mutex::new(QueueState::default()),
+            state: Mutex::new(QueueState {
+                arrivals_open,
+                ..QueueState::default()
+            }),
             reserved: AtomicUsize::new(0),
         }
     }
@@ -400,9 +403,6 @@ struct PipelineInfo {
     follows: Vec<usize>,
     /// A follower checks this queue in its transitive quiescence walk.
     unblocks_followers: bool,
-    /// Whether it takes the arrivals of live sources although it reads pipelines
-    /// ([`take_arrivals`](Dispatcher::take_arrivals)).
-    arrivals: bool,
     /// The tiling of the breaker input the pipeline consumes, where a planner set it
     /// ([`consumes_input`](Dispatcher::consumes_input)). An entry of another of the breaker's
     /// inputs, as a loop's seed is, or beneath a chain that reshapes this one lands regions of
@@ -431,7 +431,7 @@ struct PipelineState {
 impl PipelineState {
     fn new(reads: usize, readers: &[usize]) -> Self {
         Self {
-            queue: Queue::new(),
+            queue: Queue::new(reads == 0),
             phase: AtomicPhase::new(Phase::Running),
             unfinished: AtomicUsize::new(reads.max(1)),
             progress: Mutex::new(OutputProgress {
@@ -601,7 +601,6 @@ impl Dispatcher {
                 ordered: false,
                 follows: Vec::new(),
                 unblocks_followers: false,
-                arrivals: false,
                 input: None,
 
                 walked: Vec::new(),
@@ -807,60 +806,41 @@ impl Dispatcher {
         info.walked.push((read.0, reached));
     }
 
-    /// Mark `pipeline`, which reads pipelines, as also taking leaf deliveries: it is
-    /// notified and closed as a source is ([`admit`](Self::admit), [`close`](Self::close)), and
-    /// its queue closes once both its close and the finishes of the pipelines it reads have
-    /// happened. It takes an arrival as it arrives, or once those pipelines are quiescent where it
-    /// follows them ([`follow`](Self::follow)).
+    /// The source poller supplies one additional feed for direct or inherited deliveries.
     ///
     /// # Panics
     ///
-    /// When `pipeline` reads no pipeline or takes arrivals already, and when a source has been
-    /// notified or closed already.
+    /// A pipeline registers this feed once, before any delivery or close.
     pub fn take_arrivals(&mut self, pipeline: PipelineId) {
-        self.mark_arrivals(pipeline);
-    }
-
-    fn mark_arrivals(&mut self, pipeline: PipelineId) {
         let p = pipeline.0;
-        let state = &self.states[p];
-        // Composed scope graphs may already contain their initial queued inputs.
-        // This newly configured entry must itself have received nothing yet.
+        let state = &mut self.states[p];
+        let reads = self.infos[p].reads.len();
         assert!(
-            state.queue.reserved() == 0
-                && !state
-                    .queue
-                    .state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .arrivals_closed
+            reads > 0
+                && *state.unfinished.get_mut() == reads
+                && state.queue.reserved() == 0
                 && state.phase.load() == Phase::Running,
-            "pipeline {p} takes arrivals before any notify or close"
+            "pipeline {p} registers arrivals beside its reads before any delivery or close"
         );
-        let info = &mut self.infos[p];
-        assert!(
-            !info.reads.is_empty() && !info.arrivals,
-            "pipeline {p} takes arrivals beside the pipelines it reads, once"
-        );
-        info.arrivals = true;
-        // The progress was made before the mark, so its count gains the close of the arrivals.
-        self.states[p].unfinished.fetch_add(1, Ordering::AcqRel);
-    }
-
-    /// Whether `pipeline` is notified and closed: a source, or a pipeline that takes arrivals
-    /// beside the pipelines it reads ([`take_arrivals`](Self::take_arrivals)).
-    fn takes_arrivals(&self, pipeline: usize) -> bool {
-        self.infos[pipeline].reads.is_empty() || self.infos[pipeline].arrivals
+        let queue = state
+            .queue
+            .state
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(!queue.arrivals_open, "pipeline {p} registers arrivals once");
+        queue.arrivals_open = true;
+        *state.unfinished.get_mut() += 1;
     }
 
     #[cfg(test)]
     fn only_arrivals_remain(&self, pipeline: PipelineId) -> bool {
-        debug_assert!(
-            self.infos[pipeline.0].arrivals,
-            "pipeline {} takes arrivals beside its reads",
-            pipeline.0
-        );
-        self.states[pipeline.0].unfinished.load(Ordering::Acquire) == 1
+        let state = self.state(pipeline);
+        let queue = state
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        queue.arrivals_open && state.unfinished.load(Ordering::Acquire) == 1
     }
 
     /// Count one feed of `reader`'s queue finished: a pipeline it reads, or the end of
@@ -974,8 +954,7 @@ impl Dispatcher {
     ///
     /// # Panics
     ///
-    /// When the pipeline takes no arrivals, or a running dispatcher receives a nonempty
-    /// morsel after its feed has closed.
+    /// A nonempty morsel in a running dispatcher requires an open arrival feed.
     pub fn admit(&self, pipeline: PipelineId, piece: &TileGuard) -> Admission {
         let _publisher = self.publisher();
         if self.has_failed() {
@@ -983,12 +962,6 @@ impl Dispatcher {
         }
         let p = pipeline.0;
         let state = self.state(pipeline);
-        self.ensure(self.takes_arrivals(p), || {
-            format!(
-                "pipeline {p} is queued arrivals only as a source, which reads no pipeline, or \
-                 as a pipeline that takes arrivals beside the pipelines it reads"
-            )
-        });
         if self.run_state() != RunState::Running {
             return Admission::Stopped;
         }
@@ -997,8 +970,8 @@ impl Dispatcher {
         }
         let queue = &state.queue;
         let mut admission = queue.state.lock().unwrap_or_else(PoisonError::into_inner);
-        self.ensure(!admission.arrivals_closed, || {
-            format!("pipeline {p} is queued nothing once it is closed to arrivals")
+        self.ensure(admission.arrivals_open, || {
+            format!("pipeline {p} accepts direct morsels only while its arrival feed is open")
         });
         #[cfg(test)]
         self.run_transition_hook(false);
@@ -1019,26 +992,29 @@ impl Dispatcher {
     /// When `pipeline` takes no arrivals ([`take_arrivals`](Self::take_arrivals)), or is closed
     /// already.
     pub fn close(&self, pipeline: PipelineId) {
-        let _publisher = self.publisher();
         let p = pipeline.0;
-        let state = self.state(pipeline);
-        self.ensure(self.takes_arrivals(p), || {
-            format!(
-                "pipeline {p} closes its arrivals only as a source, which reads no pipeline, or as \
-                 a pipeline that takes arrivals beside the pipelines it reads"
-            )
+        self.ensure(self.close_arrivals(pipeline), || {
+            format!("pipeline {p} closes its arrival feed once")
         });
+    }
+
+    /// The opening poll visits every pipeline, including those fed only by breakers.
+    fn close_arrivals(&self, pipeline: PipelineId) -> bool {
+        let _publisher = self.publisher();
+        let state = self.state(pipeline);
         let mut admission = state
             .queue
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        self.ensure(!admission.arrivals_closed, || {
-            format!("pipeline {p} closes its queue once")
-        });
-        admission.arrivals_closed = true;
-        self.count_toward_close(p);
+        if !admission.arrivals_open {
+            return false;
+        }
+        admission.arrivals_open = false;
+        self.count_toward_close(pipeline.0);
+        drop(admission);
         self.advance();
+        true
     }
 
     /// The morsel at the front of `pipeline`'s queue, recorded as claimed, where a claim may take
@@ -1476,17 +1452,7 @@ impl Dispatcher {
     /// whatever was queued for it.
     #[cfg(test)]
     pub(crate) fn finish_by_hand(&self, pipeline: PipelineId, push: impl FnOnce(&mut Pushes<'_>)) {
-        if self.takes_arrivals(pipeline.0)
-            && !self
-                .state(pipeline)
-                .queue
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .arrivals_closed
-        {
-            self.close(pipeline);
-        }
+        self.close_arrivals(pipeline);
         self.begin_finish(pipeline);
         let mut pushes = self.pushes(pipeline);
         push(&mut pushes);
@@ -2612,7 +2578,7 @@ mod tests {
         let other = field(1, "b");
         let same = field(0, "b");
         assert!(first.intersect(&same).is_empty());
-        let queue = Queue::new();
+        let queue = Queue::new(false);
         let guards = [first, other, same];
         for guard in &guards {
             queue.append(guard);

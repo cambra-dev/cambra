@@ -1567,8 +1567,7 @@ fn poll_sources(
                 dispatcher.admit(pipeline, &piece);
             }
         }
-        if !at.open && dispatcher.takes_arrivals(id) {
-            dispatcher.close(pipeline);
+        if !at.open && dispatcher.close_arrivals(pipeline) {
             changed = true;
         }
     }
@@ -1829,6 +1828,27 @@ mod tests {
             d.ready_to_finish(2),
             "a fully released output needs no notification"
         );
+    }
+
+    #[test]
+    fn closing_arrivals_leaves_the_breaker_feed_open() {
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
+        let mut d = with_outputs(vec![vec![], vec![0]], &[output(1, scalar.clone())]);
+        let reader = PipelineId(1);
+        assert!(!d.close_arrivals(reader));
+        d.take_arrivals(reader);
+        assert!(d.close_arrivals(reader));
+        assert!(!d.close_arrivals(reader));
+        assert!(!d.only_arrivals_remain(reader));
+        assert!(!d.ready_to_finish(1));
+        let mut pushes = d.pushes(PipelineId(0));
+        pushes.publish(0, &scalar.universal_guard(), None, |g, _| vec![g.clone()]);
+        d.land(pushes);
+        let m = d
+            .claim_morsel(reader)
+            .expect("the breaker still delivers its output");
+        d.acknowledge(m);
+        assert!(d.ready_to_finish(1));
     }
 
     #[test]
