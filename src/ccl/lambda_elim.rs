@@ -43,12 +43,14 @@
 use crate::ccl::Occurrence;
 use crate::ccl::RecordEntry;
 use crate::ccl::infer::solver::Closed;
+use crate::ccl::subst::Subst;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use crate::ccl::Duplicate;
 use crate::ccl::ccl_utils::{
-    apply_primitive, cast_target_refinement, flatten_trailing_value_case, is_free,
-    is_free_in_value, refine_with, strip_refinements, synthesize_arm_predicate, typed_compose,
+    apply_primitive, cast_target_refinement, flatten_trailing_value_case, is_free, refine_with,
+    strip_refinements, synthesize_arm_predicate, typed_compose,
 };
 use crate::ccl::provenance;
 use crate::ccl::simplify::simplify;
@@ -559,6 +561,435 @@ impl ElimContext {
 }
 
 // ---------------------------------------------------------------------------
+// The environment
+// ---------------------------------------------------------------------------
+
+/// A name in scope and the morphisms of the input that read it
+/// (`src/ccl/design/optimization.md`, "Elimination against an environment").
+struct Entry {
+    name: Name,
+    /// The read, first step first: projections, then the morphism a `let` bound or a
+    /// history. Empty for the outermost lambda's parameter, which is the input itself.
+    steps: Vec<Expr>,
+    /// Whether the last step applies a history. A closure captures a history by the input
+    /// before that step (`src/ccl/design/optimization.md`, "A closure captures what it
+    /// reads").
+    history: bool,
+}
+
+/// What a term is translated against: an input, and the names in scope with the morphisms of
+/// that input that read them (`src/ccl/design/optimization.md`, "Elimination against an
+/// environment").
+#[derive(Clone)]
+struct Env {
+    /// The input's binder: the outermost lambda's parameter, or a fresh `__pair` inside a
+    /// closure.
+    binder: Name,
+    /// The input's type.
+    input: Type,
+    /// The names in scope, in the order they were bound.
+    entries: Vec<Rc<Entry>>,
+    /// Each name's position in `entries`.
+    index: std::collections::HashMap<Name, usize>,
+}
+
+impl Env {
+    /// The environment of an outermost lambda's body: its parameter, read as the whole input.
+    fn of_parameter(param: &Name, param_ty: &Type) -> Self {
+        let mut env = Env {
+            binder: param.clone(),
+            input: param_ty.clone(),
+            entries: Vec::new(),
+            index: Default::default(),
+        };
+        env.push(Entry {
+            name: param.clone(),
+            steps: Vec::new(),
+            history: false,
+        });
+        env
+    }
+
+    fn push(&mut self, entry: Entry) {
+        self.index.insert(entry.name.clone(), self.entries.len());
+        self.entries.push(Rc::new(entry));
+    }
+
+    /// This environment with only the names of `names`.
+    fn restricted(&self, names: &BTreeSet<Name>) -> Self {
+        let mut env = Env {
+            binder: self.binder.clone(),
+            input: self.input.clone(),
+            entries: Vec::with_capacity(names.len()),
+            index: Default::default(),
+        };
+        for e in self.entries.iter().filter(|e| names.contains(&e.name)) {
+            env.index.insert(e.name.clone(), env.entries.len());
+            env.entries.push(Rc::clone(e));
+        }
+        env
+    }
+
+    /// The names of `names` this environment holds.
+    fn held(&self, names: impl IntoIterator<Item = Name>) -> BTreeSet<Name> {
+        names.into_iter().filter(|n| self.holds(n)).collect()
+    }
+
+    /// This environment with `entry` added.
+    fn with(&self, entry: Entry) -> Self {
+        let mut env = self.clone();
+        env.push(entry);
+        env
+    }
+
+    fn holds(&self, name: &Name) -> bool {
+        self.index.contains_key(name)
+    }
+
+    fn names(&self) -> impl Iterator<Item = &Name> {
+        self.entries.iter().map(|e| &e.name)
+    }
+
+    fn entry(&self, name: &Name) -> &Entry {
+        &self.entries[self.index[name]]
+    }
+
+    /// Whether `e` reads a name this environment holds, in its term or its types.
+    fn reads(&self, e: &Expr) -> bool {
+        crate::ccl::free_names::reads_any(self.names(), e, crate::ccl::free_names::EVERY_READ)
+    }
+
+    /// The names this environment holds that `e` reads, in its term or its types.
+    fn read_by(&self, e: &Expr) -> BTreeSet<Name> {
+        crate::ccl::free_names::among(self.names(), e, crate::ccl::free_names::EVERY_READ)
+    }
+
+    /// Whether `e`'s term reads a name this environment holds.
+    fn reads_in_value(&self, e: &Expr) -> bool {
+        crate::ccl::free_names::reads_any(self.names(), e, crate::ccl::free_names::VALUE_READS)
+    }
+
+    /// Whether `ty` reads a name this environment holds.
+    fn reads_in_type(&self, ty: &Type) -> bool {
+        crate::ccl::free_names::names_in_type(ty)
+            .iter()
+            .any(|n| self.holds(n))
+    }
+
+    /// The point-free read of `name`, a morphism of the input.
+    fn read(&self, name: &Name) -> Expr {
+        let steps: Vec<Expr> = self.entry(name).steps.iter().map(Expr::duplicate).collect();
+        match steps.len() {
+            0 => id().with_ty(Type::fun(self.input.clone(), self.input.clone())),
+            1 => steps.into_iter().next().expect("one step"),
+            _ => typed_compose(steps),
+        }
+    }
+
+    /// `name`'s read applied to `base`, a term standing for the input.
+    fn read_at(&self, base: &Expr, name: &Name) -> Expr {
+        self.entry(name)
+            .steps
+            .iter()
+            .fold(base.duplicate(), |at, step| {
+                apply_step(at, step.duplicate())
+            })
+    }
+
+    /// Each name of `names` this environment holds, read at `base`. Leaves out the binder read
+    /// at the binder itself.
+    fn reads_at(
+        &self,
+        base: &Expr,
+        names: BTreeSet<Name>,
+    ) -> std::collections::HashMap<Name, Expr> {
+        let at_binder = matches!(&base.node, TypedExprNode::Var(b) if *b == self.binder);
+        names
+            .into_iter()
+            .filter(|n| self.holds(n))
+            .filter(|n| !(at_binder && *n == self.binder && self.entry(n).steps.is_empty()))
+            .map(|n| {
+                let read = self.read_at(base, &n);
+                (n, read)
+            })
+            .collect()
+    }
+
+    /// The input as a term: its binder.
+    fn binder_term(&self) -> Expr {
+        Expr::var(&self.binder).with_ty(self.input.clone())
+    }
+
+    /// `ty` with each name this environment holds read at the input
+    /// (`src/ccl/design/optimization.md`, "Types read the input").
+    fn ty(&self, ty: &Type) -> Type {
+        self.ty_at(&self.binder_term(), ty)
+    }
+
+    /// `ty` with each name this environment holds read at `base`.
+    fn ty_at(&self, base: &Expr, ty: &Type) -> Type {
+        let reads = self.reads_at(base, crate::ccl::free_names::names_in_type(ty));
+        if reads.is_empty() {
+            return ty.clone();
+        }
+        Subst::discharging(&reads, crate::ccl::Ids::Fresh).apply_type(ty)
+    }
+
+    /// A copy of the predicate term `e` with each name this environment holds read at `base`.
+    fn predicate_at(&self, base: &Expr, e: &Expr) -> Expr {
+        let reads = self.reads_at(base, crate::ccl::ccl_utils::free_names(e));
+        if reads.is_empty() {
+            return e.duplicate();
+        }
+        Subst::discharging(&reads, crate::ccl::Ids::Fresh).apply_expr(e)
+    }
+
+    /// `e` with each name this environment holds read at the input, in its term and its
+    /// types.
+    fn rewritten(&self, e: Expr) -> Expr {
+        let reads = self.reads_at(&self.binder_term(), crate::ccl::ccl_utils::free_names(&e));
+        if reads.is_empty() {
+            return e;
+        }
+        Subst::discharge_env_in_place_in(&mut Closed::default(), e, &reads, crate::ccl::Ids::Fresh)
+    }
+
+    /// The type of a morphism of the input to values of `ty`.
+    fn morphism_ty(&self, ty: &Type, fun_kind: &FunKind) -> Type {
+        Type::fun_over(
+            self.binder.clone(),
+            self.input.clone(),
+            self.ty(ty),
+            fun_kind.clone(),
+        )
+    }
+}
+
+impl Env {
+    /// The environment of a closure's body over `pair`, the pair of this environment's input and
+    /// the closure's parameter `y`: each name read through `.0`, and `y` as `.1`.
+    fn closure(&self, pair: &Name, pair_ty: &Type, y: &Name) -> Env {
+        let first = projection_step(pair_ty, 0);
+        let mut env = Env {
+            binder: pair.clone(),
+            input: pair_ty.clone(),
+            entries: Vec::with_capacity(self.entries.len() + 1),
+            index: Default::default(),
+        };
+        for e in &self.entries {
+            let steps = std::iter::once(first.duplicate())
+                .chain(e.steps.iter().map(Expr::duplicate))
+                .collect();
+            env.push(Entry {
+                name: e.name.clone(),
+                steps,
+                history: e.history,
+            });
+        }
+        env.push(Entry {
+            name: y.clone(),
+            steps: vec![projection_step(pair_ty, 1)],
+            history: false,
+        });
+        env
+    }
+}
+
+/// What a closure reads of the environment around it: an environment whose input holds the
+/// captured values, and the morphism `𝑠` of the enclosing input that selects them, `None`
+/// where they are the whole input (`src/ccl/design/optimization.md`, "A closure captures what
+/// it reads").
+struct Captured {
+    env: Env,
+    selection: Option<Expr>,
+}
+
+impl Captured {
+    /// The whole input of `env`.
+    fn whole(env: &Env) -> Self {
+        Captured {
+            env: env.clone(),
+            selection: None,
+        }
+    }
+
+    /// What a closure reading `reads` captures of `env`: the value of each name it reads, in
+    /// the order `env` bound them, and for a history the input the history is a function of
+    /// (`src/ccl/design/optimization.md`, "A closure captures what it reads"). A value whose
+    /// read extends another captured value's is read through that value instead of captured
+    /// beside it, so a closure that reads the input itself captures the whole input. `binder`
+    /// names the captured values.
+    ///
+    /// Where one captured value's type reads the input, it would need the values it reads
+    /// beside it, so the closure takes the whole input with the names it reads.
+    fn of(env: &Env, reads: &BTreeSet<Name>, binder: Name, fun_kind: &FunKind) -> Self {
+        let captured: Vec<&Rc<Entry>> = env
+            .entries
+            .iter()
+            .filter(|e| reads.contains(&e.name))
+            .collect();
+        // Each capture's value: the read, less a history's own step.
+        let base = |e: &Entry| -> Vec<Expr> {
+            let n = e.steps.len() - usize::from(e.history);
+            e.steps[..n].iter().map(Expr::duplicate).collect()
+        };
+        let key = |steps: &[Expr]| -> Vec<String> { steps.iter().map(symbolic).collect() };
+        let values_of: Vec<(Vec<String>, Vec<Expr>)> = captured
+            .iter()
+            .map(|e| {
+                let steps = base(e);
+                (key(&steps), steps)
+            })
+            .collect();
+        // The captured values: each value no other one is a prefix of, in the order `env`
+        // bound them. A value that extends one of them is read through it.
+        let mut bases: Vec<(Vec<String>, Vec<Expr>)> = Vec::new();
+        for (k, steps) in &values_of {
+            let extends_another = values_of
+                .iter()
+                .any(|(other, _)| other.len() < k.len() && k.starts_with(other));
+            if !extends_another && !bases.iter().any(|(b, _)| b == k) {
+                bases.push((k.clone(), steps.iter().map(Expr::duplicate).collect()));
+            }
+        }
+        // Each capture's slot, and the steps that read it from there.
+        let reads_from: Vec<(usize, Vec<Expr>)> = values_of
+            .into_iter()
+            .map(|(k, steps)| {
+                let slot = bases
+                    .iter()
+                    .position(|(b, _)| k.starts_with(b))
+                    .expect("every captured value extends a base");
+                let rest = steps.into_iter().skip(bases[slot].0.len()).collect();
+                (slot, rest)
+            })
+            .collect();
+        let reads_of: Vec<Expr> = bases
+            .into_iter()
+            .map(|(_, steps)| match steps.len() {
+                0 => id().with_ty(Type::fun(env.input.clone(), env.input.clone())),
+                1 => steps.into_iter().next().expect("one step"),
+                _ => typed_compose(steps),
+            })
+            .collect();
+        let whole = || Captured::whole(&env.restricted(reads));
+        if reads_of
+            .iter()
+            .any(|r| crate::ccl::subst::is_dependent(&r.ty))
+        {
+            return whole();
+        }
+        if selects_whole_input(&reads_of, &env.input) {
+            return whole();
+        }
+        let values: Vec<Type> = reads_of
+            .iter()
+            .map(|r| r.ty.codomain().unwrap_or(Type::Hole))
+            .collect();
+        let input = match values.as_slice() {
+            [only] => only.clone(),
+            _ => Type::Tuple(values.clone()),
+        };
+        let mut captures = Env {
+            binder,
+            input: input.clone(),
+            entries: Vec::with_capacity(captured.len()),
+            index: Default::default(),
+        };
+        for (e, (slot, rest)) in captured.iter().zip(reads_from) {
+            let mut steps = match values.len() {
+                1 => Vec::new(),
+                _ => vec![projection_step(&input, slot)],
+            };
+            steps.extend(rest);
+            if e.history {
+                steps.push(e.steps.last().expect("a history's read").duplicate());
+            }
+            captures.push(Entry {
+                name: e.name.clone(),
+                steps,
+                history: e.history,
+            });
+        }
+        let selection = match reads_of.len() {
+            1 => reads_of.into_iter().next().expect("one read"),
+            _ => zip_of(reads_of, fun_kind),
+        };
+        Captured {
+            env: captures,
+            selection: Some(selection),
+        }
+    }
+
+    /// What a closure reading `reads` captures of `env` to pair with a value of type `bound`:
+    /// [`Self::of`], or the whole input where `bound` reads a name `env` holds. The pair is
+    /// then a dependent tuple, which only the zip `⟨id, 𝑚⟩` states where the closure is
+    /// applied: a zip of a selection beside the value states no dependency
+    /// (`src/ccl/design/optimization.md`, "Binding a value beside the input").
+    fn beside(
+        env: &Env,
+        reads: &BTreeSet<Name>,
+        bound: &Type,
+        binder: Name,
+        fun_kind: &FunKind,
+    ) -> Self {
+        if env.reads_in_type(bound) {
+            return Captured::whole(&env.restricted(reads));
+        }
+        Captured::of(env, reads, binder, fun_kind)
+    }
+
+    /// `𝑠 ≫ curry(𝑔)`, typed `result_ty`, for a closure of type `closure_ty`.
+    fn curried(self, g: Expr, closure_ty: &Type, fun_kind: &FunKind, result_ty: Type) -> Expr {
+        match self.selection {
+            None => curry_at(g, result_ty),
+            Some(s) => {
+                let curried = curry_at(g, self.env.morphism_ty(closure_ty, fun_kind));
+                typed_compose(vec![s, curried]).with_ty(result_ty)
+            }
+        }
+    }
+}
+
+/// Whether `reads`, zipped, is the identity on `input`: `id` alone, or each component of a
+/// product in order.
+fn selects_whole_input(reads: &[Expr], input: &Type) -> bool {
+    if let [only] = reads
+        && matches!(only.node, TypedExprNode::Builtin(Builtin::Id))
+    {
+        return true;
+    }
+    let arity = match input.peel_refinements() {
+        Type::Tuple(ts) => ts.len(),
+        Type::DepTuple(cs) => cs.len(),
+        _ => return false,
+    };
+    reads.len() == arity
+        && reads.iter().enumerate().all(
+            |(i, r)| matches!(&r.node, TypedExprNode::Proj(crate::ccl::ops::ProjKey::Index(j)) if *j == i),
+        )
+}
+
+/// `at ▷ step`, typed by `step`'s codomain at `at`.
+fn apply_step(at: Expr, step: Expr) -> Expr {
+    let ty = match step.ty.peel_refinements() {
+        Type::Fun {
+            binder, codomain, ..
+        } => crate::ccl::subst::discharge_at_binder(binder, &at, codomain),
+        _ => Type::Hole,
+    };
+    Expr::apply(at, step).with_ty(ty)
+}
+
+/// The projection `.index` out of `ty`, typed by [`Type::projection_type`].
+fn projection_step(ty: &Type, index: usize) -> Expr {
+    let projection_ty = ty
+        .projection_type(index)
+        .unwrap_or_else(|| panic!("a projection names a component of {ty}"));
+    Expr::proj_index(index).with_ty(projection_ty)
+}
+
+// ---------------------------------------------------------------------------
 // Primitive combinator constructors
 // ---------------------------------------------------------------------------
 
@@ -844,7 +1275,7 @@ pub fn const_(c: Expr) -> Expr {
 /// Replace every free occurrence of `Var(name)` in `expr` with `replacement`.
 ///
 /// A thin wrapper over the uniform engine's in-place mode
-/// ([`crate::ccl::subst::Subst::discharge_in_place`]): one traversal over terms
+/// ([`Subst::discharge_in_place`]): one traversal over terms
 /// *and* type slots, each predicate rebuilt as a fresh `Rc` with the engine's
 /// memo re-pointing occurrences that shared one term so the rewrite is observed
 /// uniformly, `Compose` types recomputed from the rewritten elements. Shadowing
@@ -853,12 +1284,7 @@ pub fn const_(c: Expr) -> Expr {
 /// impossible under the Barendregt convention and the engine asserts it.
 pub(crate) fn substitute(expr: Expr, name: &Name, replacement: &Expr) -> Expr {
     let mut expr = expr;
-    crate::ccl::subst::Subst::discharge_in_place_in(
-        &mut Closed::default(),
-        &mut expr,
-        name,
-        replacement,
-    );
+    Subst::discharge_in_place_in(&mut Closed::default(), &mut expr, name, replacement);
     expr
 }
 
@@ -1175,20 +1601,6 @@ fn arm_compose(
     })
 }
 
-/// Whether `scrut`, a `match`'s scrutinee in the body of `λ param → …`, reads a value already
-/// bound, which the arms can read without computing it again: the parameter, another variable,
-/// or a variable the `Let` rule bound, which the body reads at the parameter as `param ▷ 𝑣`.
-fn reads_a_bound_value(scrut: &Expr, param: &Name) -> bool {
-    match &scrut.node {
-        TypedExprNode::Var(_) => true,
-        TypedExprNode::Apply { argument, function } => {
-            matches!(&argument.node, TypedExprNode::Var(x) if x == param)
-                && matches!(function.node, TypedExprNode::Var(_))
-        }
-        _ => false,
-    }
-}
-
 /// The variant the arms of a scrutinee-`Case` *consume*: every branch tag mapped to
 /// that branch's payload-binder type.
 ///
@@ -1371,9 +1783,9 @@ fn build_scrutinee_case_cform(
 // Core: elim_lambda
 // ---------------------------------------------------------------------------
 
-/// Eliminate `param` from `body`, eliminating any lambdas that use `param` as
-/// a free variable along the way. Lambdas that are constant in `param` are not
-/// eliminated.
+/// Eliminate `param` from `body`: translate `body` against the environment that holds only
+/// `param` ([`Env::of_parameter`]), eliminating along the way every nested lambda that reads a
+/// name the environment holds. A nested lambda that reads none stays a lambda, under `const`.
 ///
 /// `param_ty` is the type of the lambda parameter being eliminated. It is used
 /// to set [`TypedExpr::ty`] on every new expression created, so that the
@@ -1410,27 +1822,36 @@ fn elim_lambda_kinded(
     body: Expr,
     fun_kind: FunKind,
 ) -> Result<Expr, LambdaElimError> {
-    crate::util::ensure_sufficient_stack(|| elim_lambda_impl(ctx, param, param_ty, body, fun_kind))
+    elim_in(ctx, &Env::of_parameter(param, param_ty), body, fun_kind)
 }
 
-/// Whether a value of type `ty` holds a collection whose domain reads `param`. A refinement
-/// on a collection's domain decides which entries the collection has, a comprehension's
-/// filter or a group-by key's membership say, so a body of that type varies with `param` and
-/// is not constant in it (`src/ccl/design/type-inference.md`, "A refinement on a collection's
-/// domain is data").
+/// Translate `body` against `env`, to a morphism of its input of kind `fun_kind`.
+fn elim_in(
+    ctx: &mut ElimContext,
+    env: &Env,
+    body: Expr,
+    fun_kind: FunKind,
+) -> Result<Expr, LambdaElimError> {
+    crate::util::ensure_sufficient_stack(|| elim_lambda_impl(ctx, env, body, fun_kind))
+}
+
+/// Whether a value of type `ty` holds a collection whose domain reads a name `env` holds. A
+/// refinement on a collection's domain decides which entries the collection has, a
+/// comprehension's filter or a group-by key's membership say, so a body of that type varies
+/// with the name and is not constant in it (`src/ccl/design/type-inference.md`, "A refinement
+/// on a collection's domain is data").
 ///
 /// The walk reaches every collection the value holds: the rows of a collection, the
 /// components of a tuple, record or variant, and a history's function. A compute function's
 /// type does not say whether a collection in its result is one it builds, so the walk stops
 /// there and [`builds_domain_reading`] reads its term. A refinement on a value is a fact about
-/// it, so its predicate is not read. A
-/// binder of `ty` that shadows `param` ends the walk below it. A group-by family stays
-/// Pi-constant because a group's domain reads the group's key, a binder of the type, rather
-/// than `param`.
-fn reads_in_collection_domain(param: &Name, ty: &Type) -> bool {
+/// it, so its predicate is not read. A binder of `ty` that shadows a name `env` holds ends the
+/// walk below it. A group-by family stays Pi-constant because a group's domain reads the
+/// group's key, a binder of the type, rather than a name `env` holds.
+fn reads_in_collection_domain(env: &Env, ty: &Type) -> bool {
     match ty {
         Type::Refinement(inner, _) | Type::BoundedHole(inner) => {
-            reads_in_collection_domain(param, inner)
+            reads_in_collection_domain(env, inner)
         }
         Type::Fun {
             binder,
@@ -1444,18 +1865,19 @@ fn reads_in_collection_domain(param: &Name, ty: &Type) -> bool {
                 FunKind::Compute => false,
                 FunKind::Var(v) => v.resolved().is_data(),
             };
-            data && (crate::ccl::subst::type_free_vars(domain).contains(param)
-                || (!binder.binds(param) && reads_in_collection_domain(param, codomain)))
+            data && (env.reads_in_type(domain)
+                || (!env.names().any(|n| binder.binds(n))
+                    && reads_in_collection_domain(env, codomain)))
         }
         Type::Tuple(ts) | Type::OpenTuple(ts) => {
-            ts.iter().any(|t| reads_in_collection_domain(param, t))
+            ts.iter().any(|t| reads_in_collection_domain(env, t))
         }
         Type::DepTuple(components) => {
             for (name, t) in components {
-                if reads_in_collection_domain(param, t) {
+                if reads_in_collection_domain(env, t) {
                     return true;
                 }
-                if name.as_ref() == Some(param) {
+                if name.as_ref().is_some_and(|n| env.holds(n)) {
                     return false;
                 }
             }
@@ -1463,19 +1885,21 @@ fn reads_in_collection_domain(param: &Name, ty: &Type) -> bool {
         }
         Type::Record(fields) => fields
             .iter()
-            .any(|(_, t)| reads_in_collection_domain(param, t)),
+            .any(|(_, t)| reads_in_collection_domain(env, t)),
         Type::Variant(arms, _) => arms
             .iter()
-            .any(|(_, t)| reads_in_collection_domain(param, t)),
-        Type::History { function, .. } => reads_in_collection_domain(param, function),
-        Type::Nominal(_, args) => args.iter().any(|t| reads_in_collection_domain(param, t)),
+            .any(|(_, t)| reads_in_collection_domain(env, t)),
+        Type::History { function, .. } => reads_in_collection_domain(env, function),
+        Type::Nominal(_, args) => args.iter().any(|t| reads_in_collection_domain(env, t)),
         // A family's body is a type per value of its binders, read as a codomain is.
         Type::Family { binders, body } => {
-            !binders.iter().any(|(n, _)| n.as_ref() == Some(param))
-                && reads_in_collection_domain(param, body)
+            !binders
+                .iter()
+                .any(|(n, _)| n.as_ref().is_some_and(|n| env.holds(n)))
+                && reads_in_collection_domain(env, body)
         }
         Type::Split { input, output } => {
-            reads_in_collection_domain(param, input) || reads_in_collection_domain(param, output)
+            reads_in_collection_domain(env, input) || reads_in_collection_domain(env, output)
         }
         Type::Base(_)
         | Type::UIntRange(_)
@@ -1497,10 +1921,10 @@ fn reads_in_collection_domain(param: &Name, ty: &Type) -> bool {
     }
 }
 
-/// Whether `expr` builds a collection whose domain reads `param`: a cast strictly inside it
-/// whose target narrows by `param`, or a data lambda whose binder's type does. These are where a
-/// term defines a collection's domain, so a body holding one varies with `param` whatever its
-/// own type says (`src/ccl/design/type-inference.md`, "A refinement on a collection's domain is
+/// Whether `expr` builds a collection whose domain reads a name `env` holds: a cast strictly
+/// inside it whose target narrows by the name, or a data lambda whose binder's type does. These
+/// are where a term defines a collection's domain, so a body holding one varies with the name
+/// whatever its own type says (`src/ccl/design/type-inference.md`, "A refinement on a collection's domain is
 /// data"). A compute function that builds such a collection is one: its type cannot tell the
 /// collection from one it takes as its argument and returns, but its term can. A filter's cast
 /// is a refined lambda here once an enclosing elimination has rewritten it
@@ -1510,22 +1934,23 @@ fn reads_in_collection_domain(param: &Name, ty: &Type) -> bool {
 /// that source's domain carries are restated rather than built ([`source_refinements`]); only
 /// the ones beyond them, its own filters, count. A compute lambda's binder type is what it
 /// takes, so it does not count, and neither does a cast that is `expr` itself, which is a
-/// lambda's result and has its own arm. A predicate reads `param` where its terms do: the types
+/// lambda's result and has its own arm. A predicate reads a name where its terms do: the types
 /// its subterms carry restate the domain they range over.
-fn builds_domain_reading(param: &Name, expr: &Expr) -> bool {
-    // The refinements on `domain` that narrow by `param`, less those `restated` carries.
-    fn narrows_by(param: &Name, domain: &Type, restated: &[Refinement]) -> bool {
+fn builds_domain_reading(env: &Env, expr: &Expr) -> bool {
+    // The refinements on `domain` that narrow by a name `env` holds, less those `restated`
+    // carries.
+    fn narrows_by(env: &Env, domain: &Type, restated: &[Refinement]) -> bool {
         let Type::Refinement(_, refinements) = domain else {
             return false;
         };
         refinements
             .iter()
-            .any(|r| is_free_in_value(param, &r.predicate) && !restated.contains(r))
+            .any(|r| env.reads_in_value(&r.predicate) && !restated.contains(r))
     }
-    fn inside(param: &Name, e: &Expr) -> bool {
+    fn inside(env: &Env, e: &Expr) -> bool {
         let here = match &e.node {
             TypedExprNode::Cast { target, .. } => {
-                target.domain().is_some_and(|d| narrows_by(param, &d, &[]))
+                target.domain().is_some_and(|d| narrows_by(env, &d, &[]))
             }
             TypedExprNode::Lambda { params, body } => {
                 let binding = crate::ccl::one_param(params);
@@ -1535,13 +1960,13 @@ fn builds_domain_reading(param: &Name, expr: &Expr) -> bool {
                         fun_kind: FunKind::Data(..),
                         ..
                     }
-                ) && narrows_by(param, &binding.ty, &source_refinements(&binding.name, body))
+                ) && narrows_by(env, &binding.ty, &source_refinements(&binding.name, body))
             }
             _ => false,
         };
-        here || e.any_child(|c| inside(param, c))
+        here || e.any_child(|c| inside(env, c))
     }
-    expr.any_child(|c| inside(param, c))
+    expr.any_child(|c| inside(env, c))
 }
 
 /// The refinements on the domains of the collections `body` reads at `binder`: the sources a
@@ -1561,18 +1986,18 @@ fn source_refinements(binder: &Name, body: &Expr) -> Vec<Refinement> {
     out
 }
 
-/// Rewrite each cast-wrapped lambda under `expr` whose narrowing reads `param` to the
-/// refined lambda it denotes ([`refined_lambda`]). Answers whether any was rewritten.
+/// Rewrite each cast-wrapped lambda under `expr` whose narrowing reads a name `env` holds to
+/// the refined lambda it denotes ([`refined_lambda`]). Answers whether any was rewritten.
 ///
 /// A cast that is a lambda's whole body stays: it is that lambda's result, a dependent
 /// collection the cast arm eliminates when it reaches the lambda, and `groupby`'s partition
 /// `λ __gb_k → cast(…)` is that shape.
-fn refine_filtering_casts(param: &Name, expr: &mut Expr) -> bool {
+fn refine_filtering_casts(env: &Env, expr: &mut Expr) -> bool {
     let mut rewrote = false;
     if let TypedExprNode::Cast { value, target } = &expr.node
         && matches!(value.node, TypedExprNode::Lambda { .. })
         && cast_target_refinement(target)
-            .is_some_and(|set| set.iter().any(|r| is_free(param, &r.predicate)))
+            .is_some_and(|set| set.iter().any(|r| env.reads(&r.predicate)))
     {
         // The cast arm records the same rewrite under the body it abstracts; this one names
         // the cast it replaces.
@@ -1592,10 +2017,10 @@ fn refine_filtering_casts(param: &Name, expr: &mut Expr) -> bool {
         && matches!(&body.node, TypedExprNode::Cast { value, .. }
             if matches!(value.node, TypedExprNode::Lambda { .. }))
     {
-        body.walk_children_mut(|child| rewrote |= refine_filtering_casts(param, child));
+        body.walk_children_mut(|child| rewrote |= refine_filtering_casts(env, child));
         return rewrote;
     }
-    expr.walk_children_mut(|child| rewrote |= refine_filtering_casts(param, child));
+    expr.walk_children_mut(|child| rewrote |= refine_filtering_casts(env, child));
     rewrote
 }
 
@@ -1709,12 +2134,15 @@ fn refined_lambda(value: Expr, target: &Type, ty: Type) -> Expr {
 
 fn elim_lambda_impl(
     ctx: &mut ElimContext,
-    param: &Name,
-    param_ty: &Type,
+    env: &Env,
     body: Expr,
     fun_kind: FunKind,
 ) -> Result<Expr, LambdaElimError> {
-    log::trace!("elim_lambda: eliminating λ {param}: {}", symbolic(&body));
+    log::trace!(
+        "elim_lambda: eliminating over {}: {}",
+        env.binder,
+        symbolic(&body)
+    );
     // Names the lambda **body**, not the enclosing `Lambda`: one call per body
     // node, each replacing that node with its own scaffolding — naming the
     // `Lambda` would collapse a whole body onto one parent. The four desugaring
@@ -1725,33 +2153,28 @@ fn elim_lambda_impl(
         "lambda_elim.abstract",
         provenance::Nature::Machinery,
     );
-    // Capture the body's type before consuming it; the result of eliminating
-    // `λ param → body` is a morphism `param_ty → body_ty`. When `param` is
-    // still free in `body_ty` (a refinement predicate closes over it — the
-    // dependent-application shape), the morphism's type must bind it as a Pi:
-    // the eliminated binder no longer exists as a term binder, so without the
-    // Pi the occurrences dangle and the checker's α-alignment has nothing to
-    // bind them against.
+    // The input's binder and type: every morphism this call builds is one of the input.
+    let (param, param_ty) = (&env.binder, &env.input);
+    // `body_ty` is the body's type as written, reading the names `env` holds: a node an arm
+    // rebuilds and translates again keeps it. The morphism's own type reads the input in
+    // their place (`src/ccl/design/optimization.md`, "Types read the input"), and binds it as
+    // a Pi where it does: the binder that bound the names is gone, so without the Pi the
+    // occurrences dangle and the checker's α-alignment has nothing to bind them against.
     let body_ty = body.ty.clone();
-    let in_body_type = crate::ccl::subst::codomain_depends_on(param, &body_ty);
+    let in_body_type =
+        crate::ccl::subst::references_enclosing_function(&body_ty) || env.reads_in_type(&body_ty);
     let result_ty = if param_ty.is_unresolved() || body_ty.is_unresolved() {
         Type::Hole
     } else {
-        Type::fun_over(
-            param.clone(),
-            param_ty.clone(),
-            body_ty.clone(),
-            fun_kind.clone(),
-        )
+        env.morphism_ty(&body_ty, &fun_kind)
     };
     assert_ne!(Type::Hole, result_ty);
 
-    // Constant: λ x → e  ⟹  const(e)  when x ∉ fv(e)
-    // Checked before pattern-matching because a nested lambda that does not
-    // reference param should also be treated as a constant. A reading under a loop's `λ 𝑟` names
-    // `𝑟` in its position operand (`src/ccl/observe_world.rs`), so it is never constant in a
-    // loop's position.
-    if !is_free(param, &body) {
+    // Constant: a body that reads no name `env` holds  ⟹  const(e)
+    // Checked before pattern-matching because a nested lambda that reads none of them
+    // is constant too. A reading under a loop's `λ 𝑟` names `𝑟` in its position operand
+    // (`src/ccl/observe_world.rs`), so it is never constant in a loop's position.
+    if !env.reads(&body) {
         // const: T → (A → T) where T = body.ty and result_ty = A → T
         let const_fn_ty = Type::compute_fun_or_hole(&body.ty, &result_ty);
         let const_var = Expr::builtin(Builtin::Const).with_ty(const_fn_ty);
@@ -1763,37 +2186,39 @@ fn elim_lambda_impl(
         &body.node,
         TypedExprNode::Cast { value, .. } if matches!(value.node, TypedExprNode::Lambda { .. })
     );
-    let in_value = is_free_in_value(param, &body);
+    let in_value = env.reads_in_value(&body);
 
-    // Filtering cast: λ x → e  where `x` is free in the narrowing of a cast-wrapped lambda
-    // inside `e` but not in `e`'s value. The narrowing is a filter on the elements that lambda
-    // takes, so `x` decides which elements `e` reads, and no Pi binder reaches it: a Pi binds
-    // only what `e.ty` names, and the cast sits under a node whose type does not. That holds
-    // whether or not `x` is also in `e.ty`. Each such cast becomes the refined lambda it
-    // denotes, and the nested-lambda rule lifts that binder's refinement onto the pair.
+    // Filtering cast: a body that reads `env`'s names in the narrowing of a cast-wrapped
+    // lambda inside it but not in its value. The narrowing is a filter on the elements that
+    // lambda takes, so those names decide which elements the body reads, and no Pi binder
+    // reaches them: a Pi binds only what the body's type names, and the cast sits under a
+    // node whose type does not. That holds whether or not the body's type also reads them.
+    // Each such cast becomes the refined lambda it denotes, and the nested-lambda rule lifts
+    // that binder's refinement onto the pair.
     let mut body = body;
-    if !in_value && !body_is_cast_lambda && refine_filtering_casts(param, &mut body) {
-        return elim_lambda_kinded(ctx, param, param_ty, body, fun_kind);
+    if !in_value && !body_is_cast_lambda && refine_filtering_casts(env, &mut body) {
+        return elim_in(ctx, env, body, fun_kind);
     }
 
-    // Pi-const: λ x → e  ⟹  const(e) : (x: param_ty) ⇒ e.ty  when `x` is free in `e`'s type
-    // (a refinement closes over it) and not in its value. The value is a `const`, and the
-    // binder rides the type as a Pi binder. After the pairing rule rewrites a captured
-    // partition predicate onto a pair domain, the residual `λ __pair → <point-free value>`
-    // has its binder free only in that refinement.
+    // Pi-const: a body whose type reads `env`'s names and whose value does not  ⟹  const(e)
+    // : (x: param_ty) ⇒ e.ty. The value is a `const`, and the binder rides the type as a Pi
+    // binder. After the pairing rule rewrites a captured partition predicate onto a pair
+    // domain, the residual `λ __pair → <point-free value>` has its binder free only in that
+    // refinement. The body's types read the input as the morphism's does.
     //
     // A refinement in `e`'s type is a fact about a value, which a Pi binder can carry, except
     // on the domain of a collection `e` holds, where it decides which entries the collection
-    // has: there `x` is data, and `e` is not constant in it ([`reads_in_collection_domain`]). A filter
-    // on a comprehension's elements is such a refinement, which the nested-lambda rule lifts
-    // onto the pair. A cast-wrapped lambda has its own arm, which also point-frees the cast's
-    // inner lambda.
+    // has: there the name is data, and `e` is not constant in it
+    // ([`reads_in_collection_domain`]). A filter on a comprehension's elements is such a
+    // refinement, which the nested-lambda rule lifts onto the pair. A cast-wrapped lambda has
+    // its own arm, which also point-frees the cast's inner lambda.
     if !body_is_cast_lambda
         && !in_value
         && in_body_type
-        && !reads_in_collection_domain(param, &body.ty)
-        && !builds_domain_reading(param, &body)
+        && !reads_in_collection_domain(env, &body.ty)
+        && !builds_domain_reading(env, &body)
     {
+        let body = env.rewritten(body);
         let result_pi = Type::pi_kinded(param, param_ty.clone(), body.ty.clone(), fun_kind.clone());
         let const_fn =
             Expr::builtin(Builtin::Const).with_ty(Type::fun(body.ty.clone(), result_pi.clone()));
@@ -1809,10 +2234,20 @@ fn elim_lambda_impl(
         node: body_node, ..
     } = body;
     match body_node {
-        // Identity: λ x → x  ⟹  id
-        TypedExprNode::Var(ref name) if name == param => Ok(id().with_ty(result_ty)),
+        // A name `env` holds: its read, a morphism of the input typed as this body's morphism.
+        // A read that is a `let`'s variable keeps the type its binding states.
+        TypedExprNode::Var(ref name) if env.holds(name) => {
+            let read = env.read(name);
+            Ok(if matches!(read.node, TypedExprNode::Var(_)) {
+                read
+            } else {
+                read.with_ty(result_ty)
+            })
+        }
 
-        // Nested lambda: λ x → λ y → body  ⟹  curry(λ(x,y) → body)
+        // Nested lambda: a closure  ⟹  𝑠 ≫ curry(𝑔), with `𝑔` over the pair of its captures
+        // and its own parameter (`src/ccl/design/optimization.md`, "A closure captures what
+        // it reads").
         TypedExprNode::Lambda {
             params: y_params,
             body: inner_body,
@@ -1821,20 +2256,19 @@ fn elim_lambda_impl(
             let y = y_binding.name;
             let y_ty = y_binding.ty.clone();
 
-            // Merge λ x → λ y into λ __pair where x = pair[0], y = pair[1].
-            // The pair variable has type (param_ty, y_ty).
             let pair = ctx.fresh_pair_name();
             // **A filter on the inner binder becomes a refinement on the pair.** `y_ty`
-            // may be refined, and its predicate may read `param` — an inner
+            // may be refined, and its predicate may read a name `env` holds — an inner
             // comprehension filtered over the outer binder. Left on the second
-            // component, that predicate would name `param`, whose only remaining
+            // component, that predicate would name it, and its only remaining
             // spelling is a projection out of `pair`; a `Type::Fun`'s binder scopes over
             // its codomain, so a domain mentioning `pair` names what nothing binds.
             //
             // The same set is a refinement on the product, where the refinement's own
-            // `__elem` binds both halves: `{(𝐴, 𝐾) | p(__elem.1, __elem.0)}` rather than
-            // `(𝐴, {𝐾 | p(__elem, param)})`. Written that way nothing is free, and the
-            // predicate is the closed value function a compiled refinement has to be.
+            // `__elem` binds both halves: `{(𝐶, 𝐾) | 𝑝(__elem.1, __elem.0)}` rather than
+            // `(𝐶, {𝐾 | 𝑝(__elem, 𝑐)})`, where `𝑐 : 𝐶` is what the closure captures. Written
+            // that way nothing is free, and the predicate is the closed value function a
+            // compiled refinement has to be.
             // It also puts the refinement where `planning::iterate` looks: on the
             // domain, which is the one place `Type::refinements` reads.
             // **A membership refinement stays; a filter lifts.** A keyed collection's domain
@@ -1844,7 +2278,7 @@ fn elim_lambda_impl(
             // onto the pair, where planning applies it.
             //
             // **A filter reading only the element stays on the component as well.**
-            // Lifting is what makes a `param`-reading predicate closed; a predicate that
+            // Lifting is what makes a predicate reading a held name closed; a predicate that
             // reads only `__elem` is already closed on the component, and the body's uses
             // of `y` need it there. The inner comprehension's source is the filtered
             // collection, typed `{𝐾 | 𝑝} ⤇ 𝑉`, and the body applies it to `y`: strip `𝑝`
@@ -1860,20 +2294,20 @@ fn elim_lambda_impl(
             // already is (`λ len : Int@10 → …` over `[10]`'s values), so the pair's second
             // component carries it and nothing lifts.
             //
-            // **A filter reading `param` stays where the pair is otherwise not dependent.** The
-            // component is then `{𝐾 | 𝑝(param, ·)}`, a type chosen by the first component's
-            // value, so the pair is the dependent tuple `(param : 𝐴) × {𝐾 | 𝑝(param, ·)}` and
+            // **A filter reading a held name stays where the pair is otherwise not dependent.**
+            // The component is then `{𝐾 | 𝑝(𝑐, ·)}`, a type chosen by the first component's
+            // value, so the pair is the dependent tuple `(𝑐 : 𝐶) × {𝐾 | 𝑝(𝑐, ·)}` and
             // `.1` out of it carries the filter its readers need. Nothing lifts: planning
             // applies it from the component (`emit_pair_filter` in
             // `src/ccl/planning/correlated.rs`).
             let refinements = y_ty.refinements().to_vec();
             let membership_dependent = refinements
                 .iter()
-                .any(|r| r.is_collection_membership() && is_free_in_value(param, &r.predicate));
+                .any(|r| r.is_collection_membership() && env.reads_in_value(&r.predicate));
             let filter_dependent = !membership_dependent
-                && refinements.iter().any(|r| {
-                    !r.is_collection_membership() && is_free_in_value(param, &r.predicate)
-                });
+                && refinements
+                    .iter()
+                    .any(|r| !r.is_collection_membership() && env.reads_in_value(&r.predicate));
             let lifting: Vec<Refinement> = if filter_dependent || !body_is_data {
                 Vec::new()
             } else {
@@ -1888,41 +2322,51 @@ fn elim_lambda_impl(
                 .filter(|r| {
                     filter_dependent
                         || r.is_collection_membership()
-                        || !is_free_in_value(param, &r.predicate)
+                        || !env.reads_in_value(&r.predicate)
                 })
                 .cloned()
                 .collect();
             let y_ty = Type::refined(y_ty.peel_refinements().clone(), staying);
+            let mut reads = env.read_by(&inner_body);
+            reads.extend(
+                env.held(
+                    crate::ccl::free_names::names_in_type(&y_binding.ty)
+                        .into_iter()
+                        .chain(crate::ccl::free_names::names_in_type(&body_ty)),
+                ),
+            );
+            let captured = Captured::beside(env, &reads, &y_ty, ctx.fresh_pair_name(), &fun_kind);
             // A `y_ty` naming the inner lambda's witness escapes the Σ binding it here.
             // [`compose_sum_generators`] keeps a generator over a sum from reaching this rule,
             // and [`refuse_escaped_pair_witness`] refuses any other `curry` that keeps one.
             //
-            // **A `y_ty` still reading `param` makes the pair a dependent tuple.** What
-            // stays on it is a membership refinement, which says which keys exist for this
-            // `param`, so the second component's type is chosen by the first's value
+            // **A `y_ty` still reading a held name makes the pair a dependent tuple.** What
+            // stays on it is a membership refinement, which says which keys exist for the
+            // captured values, so the second component's type is chosen by the first's value
             // (`src/ccl/design/type-inference.md`, "Where a dependent tuple is born").
             let bare_pair = Type::dep_tuple(vec![
-                (Some(param.clone()), param_ty.clone()),
-                (Some(y.clone()), y_ty.clone()),
+                (
+                    Some(captured.env.binder.clone()),
+                    captured.env.input.clone(),
+                ),
+                (Some(y.clone()), captured.env.ty(&y_ty)),
             ]);
             let pair_ty = {
                 let onto_pair = |predicate: &Rc<TypedExpr>| {
-                    // Innermost first: the element read introduces `__elem`, and the
-                    // `param` read must not then be rewritten as one of its occurrences. A
-                    // nested refinement reading `param` reads `__elem^1.0`
+                    // Innermost first: the element read introduces `__elem`, and a read of
+                    // a captured name must not then be rewritten as one of its occurrences.
+                    // A nested refinement reading a captured name reads `__elem^1.0`
                     // (`src/ccl/design/type-inference.md`, "Lifting a filter onto the pair").
-                    let on_element = crate::ccl::subst::Subst::discharge(
+                    let on_element = Subst::discharge(
                         Name::elem(),
                         pair_projection(&Name::elem(), &bare_pair, 1),
                     )
                     .apply_expr(predicate);
-                    crate::ccl::subst::Subst::discharge(
-                        param.clone(),
-                        pair_projection(&Name::elem(), &bare_pair, 0),
-                    )
-                    .apply_expr(&on_element)
+                    captured
+                        .env
+                        .predicate_at(&pair_projection(&Name::elem(), &bare_pair, 0), &on_element)
                 };
-                let key = (param.clone(), bare_pair.clone());
+                let key = (captured.env.binder.clone(), bare_pair.clone());
                 let lifted: RefinementSet = lifting
                     .into_iter()
                     .map(|mut r| {
@@ -1935,61 +2379,55 @@ fn elim_lambda_impl(
                     .collect();
                 Type::refined(bare_pair.clone(), lifted)
             };
-            // Annotate the projection morphisms with their concrete types so that
-            // downstream type computations (e.g. zip_pair_ty) can see the domain.
-            // Also annotate the pair variable itself so that the identity rule in
-            // the recursive call can produce a typed `id` morphism.
-            let sub_x = pair_projection(&pair, &pair_ty, 0);
-            let sub_y = pair_projection(&pair, &pair_ty, 1);
-            let merged = substitute(substitute(*inner_body, &y, &sub_y), param, &sub_x);
+            let inner = captured.env.closure(&pair, &pair_ty, &y);
 
             // The merged pair morphism is the uncurried form of the same nested
             // abstraction, so it carries the enclosing function's kind: currying a
             // collection does not make it a compute function.
-            let inner_elim = elim_lambda_kinded(ctx, &pair, &pair_ty, merged, fun_kind.clone())?;
-            Ok(curry_at(inner_elim, result_ty))
+            let inner_elim = elim_in(ctx, &inner, *inner_body, fun_kind.clone())?;
+            Ok(captured.curried(inner_elim, &body_ty, &fun_kind, result_ty))
         }
 
         // Cast-wrapped lambda: `λ param → cast(λ y → body, {𝐷 | 𝑝} ⇒ 𝑉)` — the
         // group-by / for-filter shape lowering emits (see
         // [`crate::ccl::ccl_utils::make_cast`]), where the cast's refinement `𝑝`
-        // may reference the outer binder `param` (correlated, the groupby
-        // shape) or only local binders (uncorrelated, the for-filter shape).
+        // may read a name `env` holds (correlated, the groupby shape) or only local
+        // binders (uncorrelated, the for-filter shape).
         //
         // Both paths below give the result the Pi type `(param) ⇒ {D | p} ⇒ V`,
         // keeping the eliminated lambda's own kind: a group-by partition denotes a
         // collection, and `Type::pi` mints the compute kind, which would flatten
-        // it. The binder must ride the type for the refinement's `param` to stay
+        // it. The binder must ride the type for the refinement's held names to stay
         // bound once the term binder is gone, and it is what planning's pointful
         // group-by recognizer reads the key off.
         //
         // The arm takes every cast whose target carries a refinement. A value that is not a
         // lambda is a collection the cast filters, eta-expanded into the lambda reading it at
-        // each element: a closed one, read under the loop around it, or one read out of
-        // `param`, a loop's source that is the outer element's row or group.
+        // each element: a closed one, read under the loop around it, or one read out of a
+        // held name, a loop's source that is the outer element's row or group.
         TypedExprNode::Cast { value, target } if cast_target_refinement(&target).is_some() => {
-            // `param` in the cast's **value** as well as its refinement: an inner
+            // A held name in the cast's **value** as well as its refinement: an inner
             // comprehension over the outer binder, `[s.amount for s in g if …]`.
-            // The value varies with `param`, so there is no `const` to lift. Move
+            // The value varies with the name, so there is no `const` to lift. Move
             // the refinement onto the inner lambda's binder, since `cast(λ 𝑦 : {𝐷 | 𝑟}
             // → body, {𝐷 | 𝑝} ⤇ 𝑉)` and `λ 𝑦 : {𝐷 | 𝑟, 𝑝} → body` are the same
             // function, and hand the result to the nested-lambda rule, which carries
             // the binder's type into the curried morphism. The refinement ends up on
-            // the inner collection's domain, under the Pi that binds `param`, and
+            // the inner collection's domain, under the Pi that binds the input, and
             // planning materializes it there as a per-group filter.
             //
             // Re-targeting the cast onto the eliminated morphism instead does not
             // typecheck: it narrows a data function's domain inside a codomain, and
             // a collection's domain is its data, so no subtyping edge admits that.
             //
-            // **A key function reading `param` makes the partition a filter.** The
-            // group-by planner buckets a partition `key(𝑒) == param` by a closed `key`;
-            // where `key` itself reads `param` — a group-by under a loop whose key reads
-            // the loop's binder — no one bucketing serves every `param`, and the
-            // refinement is a filter on the inner binder that reads the outer one, which
-            // the nested-lambda rule lifts onto the pair.
+            // **A key function reading a held name makes the partition a filter.** The
+            // group-by planner buckets a partition `key(𝑒) == 𝑘` by a closed `key`; where
+            // `key` itself reads a held name — a group-by under a loop whose key reads the
+            // loop's binder — no one bucketing serves every value of it, and the refinement
+            // is a filter on the inner binder that reads the outer one, which the
+            // nested-lambda rule lifts onto the pair.
             //
-            // **The partition is not constant in `param`** where only the refinement reads
+            // **The partition is not constant in a held name** where only the refinement reads
             // it, the group-by shape: a collection's domain is its data, so each group is
             // a different collection, and the family is a function of the key
             // (`src/ccl/design/ir.md`, "Every stored type is well-scoped"). It takes the
@@ -2002,25 +2440,24 @@ fn elim_lambda_impl(
                 _ => eta_expanded(*value),
             };
             let refined = refined_lambda(value, &target, body_ty.clone());
-            elim_lambda_kinded(ctx, param, param_ty, refined, fun_kind)
+            elim_in(ctx, env, refined, fun_kind)
         }
 
         // Application: λ x → e ▷ f  ⟹  ⟨λx→e, λx→f⟩ ≫ apply
         TypedExprNode::Apply { argument, function } => {
-            // **A result reading `param`** reads it through the operands, a dependent
+            // **A result reading a name `env` holds** reads it through the operands, a dependent
             // application's codomain discharged at its argument: `apply`'s type states it over
-            // the pair it is handed ([`operation_type`]), since `param` binds nothing once
-            // eliminated. The copies are compared against and dropped.
-            let operands = crate::ccl::subst::type_free_vars(&body_ty)
-                .contains(param)
-                .then(|| {
-                    (
-                        argument.clone_preserving_ids(),
-                        function.clone_preserving_ids(),
-                    )
-                });
-            let elim_arg = elim_lambda_kinded(ctx, param, param_ty, *argument, fun_kind.clone())?;
-            let elim_fn = elim_lambda_kinded(ctx, param, param_ty, *function, fun_kind.clone())?;
+            // the pair it is handed ([`operation_type`]), since the name binds nothing once
+            // eliminated. A name no operand spells is read at the input, which the morphism's
+            // binder binds. The copies are compared against and dropped.
+            let operands = env.reads_in_type(&body_ty).then(|| {
+                (
+                    argument.clone_preserving_ids(),
+                    function.clone_preserving_ids(),
+                )
+            });
+            let elim_arg = elim_in(ctx, env, *argument, fun_kind.clone())?;
+            let elim_fn = elim_in(ctx, env, *function, fun_kind.clone())?;
             let pair = zip_pair(elim_arg, elim_fn, &fun_kind);
             // apply: Tuple([B, B→C]) → C; its domain is the codomain of pair.
             // The transformer sits under the pair's binder, so its domain speaks
@@ -2029,7 +2466,7 @@ fn elim_lambda_impl(
                 Type::Fun { codomain: cod, .. } => {
                     let input = crate::ccl::subst::open_codomain(&pair.ty, cod);
                     match &operands {
-                        Some((a, f)) => operation_type(&[a, f], &input, &body_ty),
+                        Some((a, f)) => env.ty(&operation_type(&[a, f], &input, &body_ty)),
                         None => Type::compute_fun_or_hole(&input, &body_ty),
                     }
                 }
@@ -2062,7 +2499,7 @@ fn elim_lambda_impl(
                 .then(|| elts.iter().map(Expr::clone_preserving_ids).collect());
             let mut elim_elts = elts
                 .into_iter()
-                .map(|e| elim_lambda_kinded(ctx, param, param_ty, e, fun_kind.clone()))
+                .map(|e| elim_in(ctx, env, e, fun_kind.clone()))
                 .collect::<Result<Vec<_>, _>>()?;
             // Fold pairwise from the left: ⟨e0, e1⟩ ≫ compose, then compose
             // the result with e2, etc.
@@ -2146,11 +2583,8 @@ fn elim_lambda_impl(
                                                 );
                                                 match pair_name {
                                                     Some(p) if p != param => {
-                                                        crate::ccl::subst::Subst::rename(
-                                                            param.clone(),
-                                                            p.clone(),
-                                                        )
-                                                        .apply_type(&restated)
+                                                        Subst::rename(param.clone(), p.clone())
+                                                            .apply_type(&restated)
                                                     }
                                                     _ => restated,
                                                 }
@@ -2224,7 +2658,7 @@ fn elim_lambda_impl(
             // Desugaring rewrites the *same* lambda's body, so the type it ends up
             // with is still this lambda's — carry the kind rather than re-entering at
             // the compute-function default.
-            elim_lambda_kinded(ctx, param, param_ty, desugared, fun_kind)
+            elim_in(ctx, env, desugared, fun_kind)
         }
 
         // Copair inside a lambda body: lift via the
@@ -2245,7 +2679,7 @@ fn elim_lambda_impl(
             // Desugaring rewrites the *same* lambda's body, so the type it ends up
             // with is still this lambda's — carry the kind rather than re-entering at
             // the compute-function default.
-            elim_lambda_kinded(ctx, param, param_ty, desugared, fun_kind)
+            elim_in(ctx, env, desugared, fun_kind)
         }
 
         // UnaryOp — desugar to Apply, then apply the application rule.
@@ -2258,7 +2692,7 @@ fn elim_lambda_impl(
             // Desugaring rewrites the *same* lambda's body, so the type it ends up
             // with is still this lambda's — carry the kind rather than re-entering at
             // the compute-function default.
-            elim_lambda_kinded(ctx, param, param_ty, desugared, fun_kind)
+            elim_in(ctx, env, desugared, fun_kind)
         }
 
         // Tuple: λ x → (e1, ..., en)  ⟹  zip(λx→e1, ..., λx→en)
@@ -2266,7 +2700,7 @@ fn elim_lambda_impl(
         TypedExprNode::Tuple(elts) => {
             let elim_elts: Vec<Expr> = elts
                 .into_iter()
-                .map(|e| elim_lambda_kinded(ctx, param, param_ty, e, fun_kind.clone()))
+                .map(|e| elim_in(ctx, env, e, fun_kind.clone()))
                 .collect::<Result<_, _>>()?;
             let inner_tuple = typed_tuple(elim_elts);
             let zip_fn_ty = Type::compute_fun_or_hole(&inner_tuple.ty, &result_ty);
@@ -2282,7 +2716,7 @@ fn elim_lambda_impl(
             let elim_fields: Vec<RecordEntry> = fields
                 .into_iter()
                 .map(|entry| {
-                    elim_lambda_kinded(ctx, param, param_ty, entry.value, fun_kind.clone())
+                    elim_in(ctx, env, entry.value, fun_kind.clone())
                         .map(|value| RecordEntry { value, ..entry })
                 })
                 .collect::<Result<_, _>>()?;
@@ -2307,7 +2741,7 @@ fn elim_lambda_impl(
             binding,
             bound_expr: def,
             body: let_body,
-        } if def.ty.is_collection() && is_free(param, &def) => {
+        } if def.ty.is_collection() && env.reads(&def) => {
             let _g = provenance::enter(
                 body_id,
                 "lambda_elim.let_as_application",
@@ -2321,12 +2755,11 @@ fn elim_lambda_impl(
                 *let_body,
             );
             let application = Expr::apply(*def, lambda).with_ty(body_ty.clone());
-            elim_lambda_kinded(ctx, param, param_ty, application, fun_kind)
+            elim_in(ctx, env, application, fun_kind)
         }
 
-        // Let binding:
-        // λ x → let v = def in body  ⟹
-        //   let v = (λx→def) in (λx→body[v ↦ x ▷ v])
+        // Let binding: `let v = def in body`  ⟹  `let v = def′ in body′`, where `body′` reads
+        // `v` as the bound morphism (`src/ccl/design/optimization.md`, "`Let` inside a lambda").
         //
         // Op-conversion's `Let` arm handles the resulting let-in-Compose
         // shape generically by fanning the surrounding input out to both
@@ -2346,41 +2779,25 @@ fn elim_lambda_impl(
                 occurrence: v_occurrence,
                 ..
             } = binding;
-            let new_def = elim_lambda_kinded(ctx, param, param_ty, *def, fun_kind.clone())?;
-            // In the let body, each free occurrence of v is replaced by x ▷ v
-            // (i.e. the renamed function v applied to the current argument x).
-            // Type `call_v` using the types already computed for `new_def` and
-            // `param_ty`, so that `elim_lambda` on the substituted body can
-            // propagate types into the combinator arguments it builds. A `def` whose type
-            // reads `x` makes `v` dependent, and the application's type is its codomain
-            // opened at `x`.
-            let x = Expr::var(param).with_ty(param_ty.clone());
-            let call_v_result_ty = match &new_def.ty {
-                Type::Fun {
-                    binder, codomain, ..
-                } => crate::ccl::subst::discharge_at_binder(binder, &x, codomain),
-                _ => Type::Hole,
-            };
-            let call_v =
-                Expr::apply(x, Expr::var(&v).with_ty(new_def.ty.clone())).with_ty(call_v_result_ty);
-            let substituted_body = substitute(*let_body, &v, &call_v);
-            let new_body =
-                elim_lambda_kinded(ctx, param, param_ty, substituted_body, fun_kind.clone())?;
-            // The let's type is its own, lifted to a morphism of the parameter
-            // (`result_ty`): it is what inference closed over `v`'s scope, an
-            // opaque output's barrier included. Where that type still reads `v`, any
-            // refinement predicate mentioning `v` must have it discharged to the
-            // bound expression (design §6.2 move-site rule) — the same substitution
-            // inference's let-closing and `emit_let` apply, so the post-elim check's
-            // reconstruction reconciles structurally. It is the eliminated body's
-            // type that is discharged then, not `result_ty`: there `v` is still the
-            // scalar the let bound, while `new_def` is a function of the position, so
-            // `v ↦ new_def` would put an unapplied function where a value stood. The
-            // eliminated body reads `v` at the position (`x ▷ v`), which the discharge
-            // turns into `x ▷ new_def`.
+            let new_def = elim_in(ctx, env, *def, fun_kind.clone())?;
+            let inner = env.with(Entry {
+                name: v.clone(),
+                steps: vec![Expr::var(&v).with_ty(new_def.ty.clone())],
+                history: false,
+            });
+            let new_body = elim_in(ctx, &inner, *let_body, fun_kind.clone())?;
+            // The let's type is its own, lifted to a morphism of the input (`result_ty`): it
+            // is what inference closed over `v`'s scope, an opaque output's barrier included.
+            // Where that type still reads `v`, any refinement predicate mentioning `v` must
+            // have it discharged to the bound expression (design §6.2 move-site rule) — the
+            // same substitution inference's let-closing and `emit_let` apply, so the post-elim
+            // check's reconstruction reconciles structurally. It is the eliminated body's
+            // type that is discharged then, not `result_ty`: there `v` is still the scalar the
+            // let bound, while `new_def` is a function of the input, so `v ↦ new_def` would
+            // put an unapplied function where a value stood. The eliminated body reads `v` at
+            // the input (`param ▷ v`), which the discharge turns into `param ▷ new_def`.
             let let_ty = if crate::ccl::ccl_utils::is_free_in_type(&v, &result_ty) {
-                crate::ccl::subst::Subst::discharge(&v, new_def.clone_preserving_ids())
-                    .apply_type(&new_body.ty)
+                Subst::discharge(&v, new_def.clone_preserving_ids()).apply_type(&new_body.ty)
             } else {
                 result_ty
             };
@@ -2426,40 +2843,27 @@ fn elim_lambda_impl(
                 node_id: body_id,
                 site: None,
             };
-            elim_lambda_kinded(ctx, param, param_ty, as_let, fun_kind)
+            elim_in(ctx, env, as_let, fun_kind)
         }
         TypedExprNode::LetRec { bindings, body } => {
-            let calls: Vec<(Name, Expr)> = bindings
-                .iter()
-                .map(|(b, _)| {
-                    let hist_ty = if crate::ccl::ccl_utils::is_free_in_type(param, &b.ty) {
-                        Type::pi_kinded(param, param_ty.clone(), b.ty.clone(), fun_kind.clone())
-                    } else {
-                        Type::fun(param_ty.clone(), b.ty.clone())
-                    };
-                    let call = Expr::apply(
-                        Expr::var(param).with_ty(param_ty.clone()),
-                        Expr::var(&b.name).with_ty(hist_ty),
-                    )
-                    .with_ty(b.ty.clone());
-                    (b.name.clone(), call)
-                })
-                .collect();
-            let defs = bindings
-                .iter()
-                .map(|(_, def)| {
-                    let mut def = def.clone_preserving_ids();
-                    for (name, call) in &calls {
-                        def = substitute(def, name, call);
-                    }
-                    elim_lambda_kinded(ctx, param, param_ty, def, fun_kind.clone())
-                })
-                .collect::<Result<Vec<_>, LambdaElimError>>()?;
-
+            // Each history is a function of the input, read by applying it there.
+            let mut inner = env.clone();
+            for (b, _) in &bindings {
+                let hist_ty = if env.reads_in_type(&b.ty) {
+                    Type::pi_kinded(param, param_ty.clone(), env.ty(&b.ty), fun_kind.clone())
+                } else {
+                    Type::fun(param_ty.clone(), b.ty.clone())
+                };
+                inner.push(Entry {
+                    name: b.name.clone(),
+                    steps: vec![Expr::var(&b.name).with_ty(hist_ty)],
+                    history: true,
+                });
+            }
             let new_bindings = bindings
-                .iter()
-                .zip(defs)
-                .map(|((b, _), def)| {
+                .into_iter()
+                .map(|(b, def)| {
+                    let def = elim_in(ctx, &inner, def, fun_kind.clone())?;
                     // The rebuilt group replaces the one it is built from, so each
                     // binder keeps its occurrence, as each definition keeps its ids.
                     let binding = crate::ccl::TypedBinding {
@@ -2471,15 +2875,10 @@ fn elim_lambda_impl(
                         transparency: b.transparency,
                         site: b.site.clone(),
                     };
-                    (binding, def)
+                    Ok((binding, def))
                 })
-                .collect::<Vec<_>>();
-
-            let mut new_body = *body;
-            for (name, call) in &calls {
-                new_body = substitute(new_body, name, call);
-            }
-            let new_body = elim_lambda_kinded(ctx, param, param_ty, new_body, fun_kind.clone())?;
+                .collect::<Result<Vec<_>, LambdaElimError>>()?;
+            let new_body = elim_in(ctx, &inner, *body, fun_kind.clone())?;
             let ty = new_body.ty.clone();
             let mut e = Expr::new(TypedExprNode::LetRec {
                 bindings: new_bindings,
@@ -2490,13 +2889,13 @@ fn elim_lambda_impl(
         }
 
         // List: a list literal's elements are constants (`docs/chl-spec.md`, "3.11 List,
-        // tuple, record literals"), and a body that reaches this arm has one that reads
-        // `param`. That is what varying means: a loop body, a comprehension, a `def` and a
+        // tuple, record literals"), and a body that reaches this arm has one that reads a name
+        // `env` holds. That is what varying means: a loop body, a comprehension, a `def` and a
         // `with` block are each a lambda here, and a mutable variable's read is a read of the
-        // lambda's accumulator record, so this binder is the one lowering resolved the
-        // element's names to. An element also varies when a filter it applies reads `param`,
-        // which the Filtering cast rule above has made a refined binder. A list in which `param`
-        // is free nowhere never gets here, because the Constant rule returns it whole.
+        // lambda's accumulator record, so the held names are the ones lowering resolved the
+        // element's names to. An element also varies when a filter it applies reads a held
+        // name, which the Filtering cast rule above has made a refined binder. A list that reads
+        // no held name never gets here, because the Constant rule returns it whole.
         //
         // The Tuple rule would be ill-typed here, not merely unsupported. A list's elements are
         // rows of a collection rather than slots of a row, and `Zip` is the product fanout,
@@ -2506,18 +2905,24 @@ fn elim_lambda_impl(
         TypedExprNode::List(elts) => {
             // A filter's read sits in a binder's type, where `first_read_of` does not look,
             // so the element that applies it stands for the read.
-            let read = elts
+            let (binder, read) = elts
                 .iter()
-                .find_map(|e| first_read_of(param, e))
-                .or_else(|| elts.iter().find(|e| is_free(param, e)).map(|e| e.node_id()))
+                .find_map(|e| {
+                    env.names()
+                        .find_map(|n| Some((n.clone(), first_read_of(n, e)?)))
+                })
+                .or_else(|| {
+                    let e = elts.iter().find(|e| env.reads(e))?;
+                    Some((param.clone(), e.node_id()))
+                })
                 .unwrap_or_else(|| {
                     unreachable!(
-                        "a list in which `{param}` is free nowhere is a constant body, which \
-                         the Constant rule above has already returned"
+                        "a list that reads no name the environment holds is a constant body, \
+                         which the Constant rule above has already returned"
                     )
                 });
             Err(LambdaElimError::VaryingListElement {
-                binder: param.clone(),
+                binder,
                 read,
                 list: body_id,
             })
@@ -2533,7 +2938,7 @@ fn elim_lambda_impl(
             // Desugaring rewrites the *same* lambda's body, so the type it ends up
             // with is still this lambda's — carry the kind rather than re-entering at
             // the compute-function default.
-            elim_lambda_kinded(ctx, param, param_ty, desugared, fun_kind)
+            elim_in(ctx, env, desugared, fun_kind)
         }
 
         // `Defer`, `Feed`, `Define`, and `ExprStmt` are eliminated by
@@ -2584,8 +2989,8 @@ fn elim_lambda_impl(
                 // element-varying predicate morphism `param_ty ⇒ Bool`.
                 let pi_hat = synthesize_arm_predicate(&br.guard, &prior_guards);
                 prior_guards.push(br.guard);
-                let gate_fn = elim_lambda_kinded(ctx, param, param_ty, pi_hat, fun_kind.clone())?;
-                let value_fn = elim_lambda_kinded(ctx, param, param_ty, br.body, fun_kind.clone())?;
+                let gate_fn = elim_in(ctx, env, pi_hat, fun_kind.clone())?;
+                let value_fn = elim_in(ctx, env, br.body, fun_kind.clone())?;
                 // `filter_values(π̂ᵢ) ≫ eᵢ`: filter the fed element stream to the gate
                 // (keeping the element value), then map by `eᵢ`. The filtered stream
                 // is typed by the plain `param` domain, **not** a `{param | π̂ᵢ}`
@@ -2629,7 +3034,7 @@ fn elim_lambda_impl(
         // `≫`, so the value-`Case`-in-lambda fan-out
         // `⧺ᵢ (filter_values(π̂ᵢ) ≫ eᵢ)` accepts a variant-valued arm (a conditional
         // write ``if p: x := 𝑣``, which holds ``{p → `fired(𝑣); true → `idle}``). A
-        // `VariantCtor` whose payload is *constant* in `param` never reaches here
+        // `VariantCtor` whose payload reads no name `env` holds never reaches here
         // — the `const` arm above lifts the whole scalar variant value with
         // ``const(`cᵢ(…))``, which op-conversion broadcasts.
         //
@@ -2660,26 +3065,26 @@ fn elim_lambda_impl(
             );
             let payload_ty = payload.ty.clone();
             // eᵢ  ⟹  point-free `param_ty ⇒ P_c`.
-            let payload_pf = elim_lambda_kinded(ctx, param, param_ty, *payload, fun_kind.clone())?;
+            let payload_pf = elim_in(ctx, env, *payload, fun_kind.clone())?;
             // variant_wrap(c) : P_c ⇒ Union (the tag injection).
             let vw = Expr::builtin(Builtin::VariantWrap(FieldKey::Name(tag.clone())))
                 .with_ty(Type::fun(payload_ty, body_ty.clone()));
             Ok(typed_compose(vec![payload_pf, vw]).with_ty(result_ty))
         }
 
-        // **A one-arm match whose arm reads `param`** takes the payload apart as a `let` does:
-        // `λ 𝑥 → match 𝑠 { 𝑐(𝑤) → 𝑒 }` is the application `(𝑠 ▷ variant_project(𝑐)) ▷ (λ 𝑤 → 𝑒)`,
-        // and the application and nested-lambda rules carry `𝑤` beside the argument, as a
-        // dependent pair where the payload's type reads `param`: a collection built under the
-        // lambda and taken out of its constructor has keys chosen by `param`. The fan-out below
-        // pairs the two as a plain tuple, which a payload reading `param` does not fit.
+        // **A one-arm match whose arm reads a name `env` holds** takes the payload apart as a
+        // `let` does, as a one-arm match in value position does: `λ 𝑥 → match 𝑠 { 𝑐(𝑤) → 𝑒 }`
+        // is the application `(𝑠 ▷ variant_project(𝑐)) ▷ (λ 𝑤 → 𝑒)`, and the application and
+        // nested-lambda rules carry `𝑤` beside the argument, as a dependent pair where the
+        // payload's type reads a held name: a collection built under the lambda and taken out
+        // of its constructor has keys chosen by that name.
         TypedExprNode::Case {
             scrutinee: Some(scrut),
             branches,
             ..
         } if branches.len() == 1
             && branches[0].pattern.is_some()
-            && is_free(param, &branches[0].body) =>
+            && env.reads(&branches[0].body) =>
         {
             let _g = provenance::enter(
                 body_id,
@@ -2700,7 +3105,7 @@ fn elim_lambda_impl(
             let payload = Expr::apply(*scrut, vp).with_ty(payload_ty.clone());
             let lambda = Expr::lambda(&w, pat.binding.occurrence, payload_ty, br.body);
             let application = Expr::apply(payload, lambda).with_ty(body_ty.clone());
-            elim_lambda_kinded(ctx, param, param_ty, application, fun_kind)
+            elim_in(ctx, env, application, fun_kind)
         }
 
         // A **scrutinee-`Case`** over a variant inside a lambda body
@@ -2728,37 +3133,39 @@ fn elim_lambda_impl(
         // `final_or_default` scalar collapse is needed — this is the fan-out
         // shape, not the C-form.
         //
-        // **Outer-binder arms.** When `eᵢ` closes over the outer binder as well
-        // as its payload (`eᵢ(param, wᵢ)` — e.g. a per-key view
+        // **Outer-binder arms.** When `eᵢ` reads a name `env` holds as well as its payload
+        // (`eᵢ(param, wᵢ)` — e.g. a per-key view
         // `λ __c → match __c.write { fired(w) → (time: __c.time, value: w) }`
         // reading both the record's sibling field and the fired payload), the
-        // arm zips the outer element alongside the projected payload:
+        // arm zips the values it captures alongside the projected payload:
         //
-        //   ⧺ᵢ ( ⟨id, scrut ≫ variant_project(cᵢ)⟩ ≫ (λ (param, wᵢ) → eᵢ) )
+        //   ⧺ᵢ ( ⟨𝑠, scrut ≫ variant_project(cᵢ)⟩ ≫ (λ (𝑐, wᵢ) → eᵢ) )
         //
-        // Both components of the pair are morphisms **out of the outer binder**,
-        // which is why `id` sits beside the whole `scrut ≫ variant_project(cᵢ)`
-        // chain rather than inside it: the left component must deliver `param`
-        // (the full element the arm body reads its sibling fields off), and
-        // `scrut ≫ ⟨id, variant_project(cᵢ)⟩` would deliver the *scrutinee*
+        // `𝑠` selects the captured values `𝑐`, as it does for a closure
+        // (`src/ccl/design/optimization.md`, "Binding a value beside the input"), and is `id`
+        // when the arm captures the whole input. Both components of the pair are morphisms
+        // **out of the input**, which is why `𝑠` sits beside the whole
+        // `scrut ≫ variant_project(cᵢ)` chain rather than inside it: the left component
+        // delivers what the arm reads off the input (`__c.time` above), and
+        // `scrut ≫ ⟨𝑠, variant_project(cᵢ)⟩` would read it off the *scrutinee*
         // instead — a different, strictly narrower value whenever `scrut` is a
         // projection like `param.decision`. (`⟨f, g⟩` is the fan-out
         // itself: an `Apply` of `Builtin::Zip` to the tuple of the two
         // morphisms, which is a morphism, hence `≫` on either side of it.)
         //
         // `variant_project(cᵢ)` keeps the scrutinee's *real* domain keys (a union
-        // *stream* carries them explicitly), so the outer `id` arm (the full
-        // element) and the tag-restricted payload co-iterate by key under the
-        // `zip`/`Zip`, which inner-joins on the shared keys — the outer arm
+        // *stream* carries them explicitly), so the captured values and the
+        // tag-restricted payload co-iterate by key under the
+        // `zip`/`Zip`, which inner-joins on the shared keys — the left component
         // need not be pre-restricted (the join drops the non-tag-`cᵢ` positions).
-        // The two binders merge into one pair (`param ↦ pair.0`, `wᵢ ↦ pair.1`),
-        // exactly as the nested-lambda rule does.
+        // The arm body is translated against the pair, which holds the captured names under
+        // `pair.0` and `wᵢ` at `pair.1`, as the nested-lambda rule's closure does.
         TypedExprNode::Case {
             scrutinee: Some(scrut),
             branches,
             refuted,
         } if branches.iter().all(|b| b.pattern.is_some()) => {
-            let value_ty = body_ty.clone();
+            let value_ty = env.ty(&body_ty);
             let scrut = *scrut;
             let scrut_ty = scrut.ty.clone();
             // The scrutinee's own tag set, which the exhaustiveness check below
@@ -2776,13 +3183,14 @@ fn elim_lambda_impl(
             // The scrutinee as a point-free morphism `param_ty ⇒ scrut_ty`. When
             // the scrutinee is the bound parameter itself it collapses to `id`,
             // which is dropped from the compose chain.
-            // Read before elimination, which turns a variable the `Let` rule bound into an
-            // application that simplifies to the variable only later.
-            let reads_bound = reads_a_bound_value(&scrut, param);
-            let mut scrut_pf = elim_lambda_kinded(ctx, param, param_ty, scrut, fun_kind.clone())?;
+            // A scrutinee that is a variable reads a value already bound, which the arms can
+            // read without computing it again: the parameter, a name a `let` bound, or one
+            // bound outside the lambda.
+            let reads_bound = matches!(scrut.node, TypedExprNode::Var(_));
+            let mut scrut_pf = elim_in(ctx, env, scrut, fun_kind.clone())?;
             let scrut_is_id = matches!(&scrut_pf.node, TypedExprNode::Builtin(Builtin::Id));
             // The scrutinee is computed once, however many arms read it. A scrutinee that is
-            // not already a bound value ([`reads_a_bound_value`]) is bound to a variable the arms
+            // not already a bound value is bound to a variable the arms
             // read, `let 𝑠 = scrut in ⧺ᵢ (𝑠 ≫ variant_project(cᵢ) ≫ …)`, the point-free `let` the
             // `Let` rule above builds: conversion computes the bound operator once, and a scalar
             // program reads the variable as one value. One arm reads it once, so it needs none.
@@ -2826,15 +3234,13 @@ fn elim_lambda_impl(
                 // projection). Its domain is the arms' tag set, not the scrutinee's
                 // — see `arms_variant`.
                 let vp = Expr::builtin(Builtin::VariantProject(tag_key))
-                    .with_ty(Type::fun(consumed.clone(), payload_ty.clone()));
-                // Does `eᵢ` close over the outer binder as well as its payload?
-                // (Checked on the raw body — the payload binder `wᵢ` shadows
-                // nothing, so a free `param` is genuinely the outer element.)
-                let uses_outer = is_free(param, &br.body);
+                    .with_ty(Type::fun(env.ty(&consumed), env.ty(&payload_ty)));
+                // Does `eᵢ` read a name the environment holds as well as its payload?
+                let uses_outer = env.reads(&br.body);
 
                 let arm = if !uses_outer {
                     // Payload-only: scrut ≫ variant_project(cᵢ) ≫ (λ wᵢ → eᵢ).
-                    let arm_fn = elim_lambda(ctx, &payload_name, &payload_ty, br.body)?;
+                    let arm_fn = elim_lambda(ctx, &payload_name, &env.ty(&payload_ty), br.body)?;
                     let mut chain: Vec<Expr> = Vec::with_capacity(3);
                     if !scrut_is_id {
                         chain.push(scrut_pf.duplicate());
@@ -2843,36 +3249,44 @@ fn elim_lambda_impl(
                     chain.push(arm_fn);
                     arm_compose(chain, param_ty.clone(), &value_ty, &fun_kind)
                 } else {
-                    // Outer-binder: zip the whole element alongside the projected
-                    // payload, then feed the pair to `eᵢ`. Merge `param` and `wᵢ`
-                    // into one pair binder (`param ↦ pair.0`, `wᵢ ↦ pair.1`) — the
-                    // same rewrite the nested-lambda rule uses.
+                    // Outer-binder: zip the captured values alongside the projected
+                    // payload, then feed the pair to `eᵢ`, translated over that pair
+                    // (`src/ccl/design/optimization.md`, "Binding a value beside the
+                    // input").
+                    let mut reads = env.read_by(&br.body);
+                    reads.extend(env.held(crate::ccl::free_names::names_in_type(&payload_ty)));
+                    let captured = Captured::beside(
+                        env,
+                        &reads,
+                        &payload_ty,
+                        ctx.fresh_pair_name(),
+                        &fun_kind,
+                    );
                     let pair = ctx.fresh_pair_name();
-                    let pair_ty = Type::Tuple(vec![param_ty.clone(), payload_ty.clone()]);
-                    let sub_x = Expr::apply(
-                        Expr::var(&pair).with_ty(pair_ty.clone()),
-                        Expr::proj_index(0).with_ty(Type::fun(pair_ty.clone(), param_ty.clone())),
-                    )
-                    .with_ty(param_ty.clone());
-                    let sub_w = Expr::apply(
-                        Expr::var(&pair).with_ty(pair_ty.clone()),
-                        Expr::proj_index(1).with_ty(Type::fun(pair_ty.clone(), payload_ty.clone())),
-                    )
-                    .with_ty(payload_ty.clone());
-                    let merged =
-                        substitute(substitute(br.body, &payload_name, &sub_w), param, &sub_x);
-                    // λ (param, wᵢ) → eᵢ  ⟹  point-free `(param_ty, Pᵢ) ⇒ V`.
-                    let arm_fn2 = elim_lambda(ctx, &pair, &pair_ty, merged)?;
+                    // The payload's type may read the captured values, as the zip feeding the
+                    // pair states it.
+                    let pair_ty = Type::dep_tuple(vec![
+                        (
+                            Some(captured.env.binder.clone()),
+                            captured.env.input.clone(),
+                        ),
+                        (Some(payload_name.clone()), captured.env.ty(&payload_ty)),
+                    ]);
+                    let inner = captured.env.closure(&pair, &pair_ty, &payload_name);
+                    // λ (captures, wᵢ) → eᵢ  ⟹  point-free `(C, Pᵢ) ⇒ V`.
+                    let arm_fn2 = elim_in(ctx, &inner, br.body, FunKind::Compute)?;
                     // Payload morphism `param_ty ⇒ Pᵢ` (scrut ≫ variant_project(cᵢ)).
                     let payload_pf = if scrut_is_id {
                         vp
                     } else {
                         typed_compose(vec![scrut_pf.duplicate(), vp])
                     };
-                    // Outer morphism `param_ty ⇒ param_ty` — the full element; the
-                    // zip's `Zip` restricts it to the tag-`cᵢ` keys by inner-join.
-                    let outer_pf = id().with_ty(Type::fun(param_ty.clone(), param_ty.clone()));
-                    // ⟨id, scrut ≫ variant_project(cᵢ)⟩ : param_ty ⇒ (param_ty, Pᵢ).
+                    // The captured values, `param_ty ⇒ C`; the zip's `Zip` restricts them to
+                    // the tag-`cᵢ` keys by inner-join.
+                    let outer_pf = captured.selection.unwrap_or_else(|| {
+                        id().with_ty(Type::fun(param_ty.clone(), param_ty.clone()))
+                    });
+                    // ⟨𝑠, scrut ≫ variant_project(cᵢ)⟩ : param_ty ⇒ (C, Pᵢ).
                     let pair_stream = zip_pair(outer_pf, payload_pf, &fun_kind);
                     arm_compose(
                         vec![pair_stream, arm_fn2],
@@ -3382,11 +3796,8 @@ fn elim_lambdas_impl(ctx: &mut ElimContext, expr: Expr) -> Result<Expr, LambdaEl
                 // the post-pass check reconstructs this node from the tree it is
                 // handed, which holds only that one. Whether the two ever diverge
                 // in practice is open.
-                crate::ccl::subst::Subst::discharge(
-                    binding.name.clone(),
-                    def.clone_preserving_ids(),
-                )
-                .apply_type(&new_body.ty)
+                Subst::discharge(binding.name.clone(), def.clone_preserving_ids())
+                    .apply_type(&new_body.ty)
             } else {
                 ty
             };
@@ -4388,6 +4799,41 @@ mod tests {
         );
     }
 
+    /// A closure captures the values it reads, not the input around it: in
+    /// `λ x → let a = x.0 + 1 in λ y → a * y` the inner lambda reads `a` alone, so it curries
+    /// over `a` read off the input (`src/ccl/design/optimization.md`, "Elimination against an
+    /// environment").
+    #[test]
+    fn a_closure_captures_only_the_names_it_reads() {
+        let x_ty = Type::Tuple(vec![int_ty(), int_ty()]);
+        let x0 = Expr::apply(
+            var("x").with_ty(x_ty.clone()),
+            Expr::proj_index(0).with_ty(fun_ty(x_ty.clone(), int_ty())),
+        )
+        .with_ty(int_ty());
+        let a = Expr::binop(
+            x0,
+            BinOpKind::Arithmetic(ArithmeticKind::Add),
+            lit(1).with_ty(int_ty()),
+        )
+        .with_ty(int_ty());
+        let product = Expr::binop(
+            var("a").with_ty(int_ty()),
+            BinOpKind::Arithmetic(ArithmeticKind::Mul),
+            var("y").with_ty(int_ty()),
+        )
+        .with_ty(int_ty());
+        let closure = Expr::lambda("y", Occurrence::mint(), int_ty(), product)
+            .with_ty(fun_ty(int_ty(), int_ty()));
+        let body =
+            Expr::let_bind("a", Occurrence::mint(), a, closure).with_ty(fun_ty(int_ty(), int_ty()));
+        assert_eq!(
+            elim_and_typecheck("x", x_ty, body),
+            "let a : ((Int, Int) ⇒ Int) = (.0, 1 ▷ const) ▷ zip ≫ add\n\
+             in a ≫ ((.0, .1) ▷ zip ≫ mul) ▷ curry"
+        );
+    }
+
     /// `{0..4 | 𝑛}`: a key domain whose refinement reads `𝑛`.
     fn keys_reading(n: &Name) -> Type {
         Type::refined(
@@ -4407,12 +4853,13 @@ mod tests {
             Type::UIntRange(1),
             Type::data_fun(keys_reading(&i), Type::Base(BaseType::Int)),
         );
-        assert!(reads_in_collection_domain(&i, &rows));
+        let env = Env::of_parameter(&i, &Type::Base(BaseType::Int));
+        assert!(reads_in_collection_domain(&env, &rows));
         let held = Type::Tuple(vec![
             Type::Base(BaseType::Int),
             Type::data_fun(keys_reading(&i), Type::Base(BaseType::Int)),
         ]);
-        assert!(reads_in_collection_domain(&i, &held));
+        assert!(reads_in_collection_domain(&env, &held));
     }
 
     /// A group's domain reads the group's key, a binder of the type, so the group-by family
@@ -4429,12 +4876,13 @@ mod tests {
             Type::data_fun(keys_reading(&k), Type::Base(BaseType::Int)),
             FunKind::Data(None),
         );
-        assert!(!reads_in_collection_domain(&i, &family));
+        let env = Env::of_parameter(&i, &Type::Base(BaseType::Int));
+        assert!(!reads_in_collection_domain(&env, &family));
         let group = Type::data_fun(keys_reading(&i), Type::Base(BaseType::Int));
         let passes_it_on = Type::fun(
             group.clone(),
             Type::Tuple(vec![group, Type::Base(BaseType::Int)]),
         );
-        assert!(!reads_in_collection_domain(&i, &passes_it_on));
+        assert!(!reads_in_collection_domain(&env, &passes_it_on));
     }
 }

@@ -502,16 +502,23 @@ fn split_induction_compose(
     // The head builds the body's parameter. A nested writer whose body reads the
     // enclosing position takes `(enclosing-and-position, slots)`, and the head then zips the
     // parameter itself, `id`, with a zip of the slots; one whose body does not takes the
-    // slots directly, elimination having no reason to pass a row it never reads. Read off
-    // the head rather than the body's domain: every slot but the source is a read of
-    // `__prev`, so none is `id`, where an accumulator whose value is itself such a pair
-    // would give the body the same domain either way.
+    // slots directly, elimination having no reason to pass a row it never reads. A body that
+    // reads only some parts of the enclosing position takes a selection of them
+    // ([`crate::ccl::ccl_utils::is_selection`]) in place of `id`, and the body reads them after `.0`
+    // (`src/ccl/design/optimization.md`, "A closure captures what it reads"). Read off the
+    // head rather than the body's domain: every slot but the source is a read of `__prev`,
+    // so none is a selection, where an accumulator whose value is itself such a pair would
+    // give the body the same domain either way.
     let body_takes_pair = enclosing.is_some()
         && matches!(slots.as_slice(), [row, inner]
-            if matches!(row.node, TypedExprNode::Builtin(Builtin::Id))
+            if crate::ccl::ccl_utils::is_selection(row)
                 && matches!(&inner.node, TypedExprNode::Apply { function, .. }
                     if matches!(function.node, TypedExprNode::Builtin(Builtin::Zip))));
+    let mut row_selection = None;
     if body_takes_pair {
+        if !matches!(slots[0].node, TypedExprNode::Builtin(Builtin::Id)) {
+            row_selection = Some(slots[0].duplicate());
+        }
         let [_row, inner] = slots.as_slice() else {
             panic!(
                 "letrec recognition: a body taking the enclosing position is fed it beside the slots"
@@ -574,9 +581,20 @@ fn split_induction_compose(
     let mut p_tys: Vec<Type> = slots.iter().map(slot_val_ty).collect();
     p_tys.push(slot_val_ty(&source));
     let param_ty = match &parameter {
-        Some(p) => Type::Tuple(vec![p.clone(), Type::Tuple(p_tys)]),
-        None => Type::Tuple(p_tys),
+        Some(p) => Type::Tuple(vec![p.clone(), Type::Tuple(p_tys.clone())]),
+        None => Type::Tuple(p_tys.clone()),
     };
+    let mut tail = tail;
+    if let (Some(row), Some(p)) = (row_selection, &parameter) {
+        let slots_ty = Type::Tuple(p_tys);
+        let first = Expr::proj_index(0).with_ty(Type::fun(param_ty.clone(), p.clone()));
+        let second = Expr::proj_index(1).with_ty(Type::fun(param_ty.clone(), slots_ty));
+        let selected = crate::ccl::ccl_utils::typed_compose(vec![first, row]);
+        tail.insert(
+            0,
+            crate::ccl::lambda_elim::zip_pair(selected, second, &crate::ccl::ty::FunKind::Compute),
+        );
+    }
     let body = if tail.len() == 1 {
         tail.into_iter().next().expect("single body element")
     } else {

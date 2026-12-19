@@ -243,11 +243,11 @@ supplies. See [The checked lookup's refinement](collections.md#the-checked-looku
 ## Lambda Elimination (`ccl/lambda_elim.rs`)
 
 `lambda_elim::run` removes term-level `Lambda` nodes from the channelized, typed tree. It
-eliminates outer lambdas before their nested lambdas, then simplifies the result to a fixed
-point. A nested lambda can capture its outer parameter, so eliminating the inner one first
-would mistake that parameter for a constant. The rules use the Cartesian closed category
-structure described in [operational lowering](/docs/operational-semantics/lowering.md).
-Refinement predicates in type slots remain pointful until planning compiles them.
+translates the body of each outermost lambda once, against an environment of the names in scope
+([Elimination against an environment](#elimination-against-an-environment)), then simplifies the
+result to a fixed point. The rules use the Cartesian closed category structure described in
+[operational lowering](/docs/operational-semantics/lowering.md). Refinement predicates in type
+slots remain pointful until planning compiles them.
 
 ### Output nodes introduced
 
@@ -258,19 +258,19 @@ The pass represents composition with `TypedExprNode::Compose`, and projections w
 
 | Source expression | Point-free CCL shape |
 |---|---|
-| `f ≫ g` | `Compose([f, g])` |
+| `𝑓 ≫ 𝑔` | `Compose([𝑓, 𝑔])` |
 | `.0`, `.field` | `Proj(Index(0))`, `Proj(Field("field"))` |
-| `a + b` | `(a, b) ▷ add` (`Apply(Tuple([a, b]), Builtin(BinOp(Add)))`) |
-| `-a`, `not a` | `a ▷ neg`, `a ▷ not_fn` |
-| `λ x → x` | `id` |
-| `λ x → c`, where `x` is not free in `c` | `c ▷ const` |
-| `λ x → e ▷ f` | `⟨λx→e, λx→f⟩ ≫ apply` |
-| `λ x → λ y → e` | `curry(λ (x, y) → e)` |
+| `𝑎 + 𝑏` | `(𝑎, 𝑏) ▷ add` (`Apply(Tuple([𝑎, 𝑏]), Builtin(BinOp(Add)))`) |
+| `-𝑎`, `not 𝑎` | `𝑎 ▷ neg`, `𝑎 ▷ not_fn` |
+| `λ 𝑥 → 𝑥` | `id` |
+| `λ 𝑥 → 𝑐`, where `𝑐` reads no name the environment holds | `𝑐 ▷ const` |
+| `λ 𝑥 → 𝑒 ▷ 𝑓` | `⟨λ𝑥→𝑒, λ𝑥→𝑓⟩ ≫ apply` |
+| `λ 𝑥 → λ 𝑦 → 𝑒` | `𝑠 ≫ curry(𝑔)`, where `𝑠` selects what `λ 𝑦 → 𝑒` reads |
 
 The eliminated function retains its inferred `FunKind`. If its result type refers to the
 eliminated parameter, the point-free function type retains the binder as a dependent function.
-`Builtin::Zip` pairs point-free functions: `⟨f, g⟩` is
-`Apply(Tuple([f, g]), Builtin(Zip))`. Records of functions use the corresponding record-shaped
+`Builtin::Zip` pairs point-free functions: `⟨𝑓, 𝑔⟩` is
+`Apply(Tuple([𝑓, 𝑔]), Builtin(Zip))`. Records of functions use the corresponding record-shaped
 `Zip` application. There is no separate `Zip` AST node. `Builtin::Compose` is a first-class
 composition function; it differs from the `TypedExprNode::Compose` chain.
 
@@ -281,6 +281,122 @@ builtins, and the point-free `Copair` form. `Builtin::Copair` appears as
 `StrengthOver`, `CurryOver`, `Converse`, `Uncurry`, and the domain transformations used by join
 plans; `simplify` introduces `StrengthOver` as well. Lambda elimination does not introduce iteration
 sources.
+
+### Elimination against an environment
+
+Elimination translates a term against an **environment**: an input that the translation is a
+morphism of, and, for each name in scope, a morphism of that input that reads the name. A name
+translates to its read, so no rule substitutes into a term. The body of an outermost lambda
+`λ 𝑥 → 𝑏` is translated over the input `𝑥`, with the environment `{𝑥 ↦ id}`. A term that reads no
+name the environment holds translates to `𝑒′ ▷ const`, where `𝑒′` is the term with its own lambdas
+eliminated.
+
+A binder adds its name to the environment. Its read depends on the binder:
+
+- A lambda's parameter, or a `case` arm's payload, is read by a path of projections.
+- A `let` binder is read by the morphism that the `let` binds, a morphism of the same input
+  ([`Let` inside a lambda](#let-inside-a-lambda)).
+- A history `ℎ`, which a `letrec` binds, is a function of the input that the group is translated
+  over. It is read as `𝑟 ≫ ℎ`, where `𝑟` reads that input: `id` in the group itself.
+
+```text
+λ x → let a = x.0 + 1 in λ y → a * y
+  ⟹  let a = (.0, 1 ▷ const) ▷ zip ≫ add in a ≫ curry((.0, .1) ▷ zip ≫ mul)
+```
+
+The inner lambda reads `a` and not `x`, so its pair holds `a`'s value beside `y`.
+
+#### A closure captures what it reads
+
+A lambda inside the term, `λ 𝑦 → 𝑏`, is a **closure**. Its **captures** are the names free in it
+that the environment holds, `𝑧₁, …, 𝑧ₖ` in the order the environment binds them, collected by one
+walk over the closure that stops once it has found every name the environment holds
+(`free_names::among`). A closure with no captures is a constant. The nested-lambda rule translates
+any other closure to `𝑠 ≫ curry(𝑔)`.
+
+Each capture has a **value**: the read of `𝑧ᵢ`, or for a history, the read of the input the
+history is a function of. A value that is another capture's value followed by further steps is read
+through that capture's value. The closure holds each value that extends no other once, as
+`𝑣₁, …, 𝑣ₘ`:
+
+- `𝑠` is `⟨𝑣₁, …, 𝑣ₘ⟩`, or `𝑣₁` where `𝑚 = 1`.
+- `𝑔` is `𝑏` translated over the pair `(𝐶, 𝑌)`, where `𝐶` is the codomain of `𝑠` and `𝑌` is the
+  type of `𝑦`. Its environment reads `𝑦` as `.1`. It reads `𝑧ᵢ` as `.0 ≫ .𝑗`, where `𝑣ⱼ` is the
+  value `𝑧ᵢ`'s value extends, followed by the steps that extend it and, for a history, by `𝑧ᵢ`.
+  Where `𝑚 = 1`, `.0` takes the place of `.0 ≫ .𝑗`.
+
+The closure takes the **whole input** in three cases. It is then `curry(𝑔)`, and `𝑔`'s environment
+reads each capture as `.0` followed by its read in the enclosing environment:
+
+- `𝑠` is the identity: `id`, or `⟨.0, …, .𝑛-1⟩` over an input of `𝑛` components. A capture whose
+  value is the input itself makes `𝑠` `id`, since every other value extends it.
+- The type of some `𝑣ⱼ` is dependent, `(𝑝 : 𝐼) ⇒ 𝑇(𝑝)`. Its slot would also need the parts of the
+  input that `𝑇` reads.
+- The type of `𝑦` reads a capture
+  ([Binding a value beside the input](#binding-a-value-beside-the-input)).
+
+A history is captured as its input rather than as its value. Inside the group's definitions, the
+history's value at the current input is the value being defined, so capturing that value would be
+a read that is not causal ([The model: histories and causal
+recursion](mutability.md#the-model-histories-and-causal-recursion)).
+
+A `let` binder that a closure reads is captured by value. In a chain of `let`s, as a block of writes
+lowers to, each continuation therefore takes the values that the rest of the chain reads, and not
+every value bound before it.
+`a_block_of_indexed_writes_compiles_to_a_program_linear_in_its_writes` pins the program's size.
+
+#### Binding a value beside the input
+
+Some constructs bind `𝑦` to a value that a morphism `𝑚` of the input computes, and translate a term
+`𝑏` with `𝑦` in scope. Each translates to `⟨𝑠, 𝑚⟩ ≫ 𝑔`, with `𝑠` and `𝑔` as for the closure
+`λ 𝑦 → 𝑏`. Two constructs take this form:
+
+- a collection `let` that reads the environment ([`Let` inside a lambda](#let-inside-a-lambda)),
+  with `𝑚` its translated definition;
+- a `case` arm whose body reads both its payload and the environment, with `𝑚` the translated
+  scrutinee followed by `variant_project(𝑐)`.
+
+Where the type `𝑌` of `𝑦` reads a name the environment holds, the pair is the dependent tuple
+`(𝑥 : 𝐼) × 𝑌(𝑥)` over the whole input `𝐼`, which the zip `⟨id, 𝑚⟩` states. A selection `𝑠` short
+of the identity would pair `𝑥 ▷ 𝑠` with a value whose type reads `𝑥`, and `𝑔`'s domain could not
+state that type over its first component. So the closure takes the whole input. The rule covers
+the closure `λ 𝑦 → 𝑏` as well, whose application exponential beta rewrites to the same zip
+([A precomposed curry](#a-precomposed-curry)).
+
+#### Types read the input
+
+A type that reads a name the environment holds reads the input in that name's place. Elimination
+types each morphism it builds `(𝑝 : 𝐼) ⇒ 𝑇′`. Here `𝐼` is the input and `𝑝` its binder. `𝑇′` is the
+term's type, with each name `𝑧` that the environment holds read as `𝑝 ▷ 𝑟`, where `𝑟` is the read
+of `𝑧`. In an outermost lambda, `𝑝` is the lambda's parameter, whose read is `id`. Inside a closure,
+`𝑝` is a fresh `__pair`.
+
+The type of `𝑦` can carry a filter that reads a capture. The filter lifts onto the pair
+([Lifting a filter onto the pair](type-inference.md#lifting-a-filter-onto-the-pair)), and reads
+each capture at `__elem` as `𝑔`'s environment reads it at the pair. Where a refinement that stays
+on `𝑦`'s type reads a capture, the closure takes the whole input `𝐼`, the pair is the dependent
+tuple `(𝑐 : 𝐼) × 𝑌(𝑐)`, and the refinement reads `𝑐 ▷ 𝑟` in place of a capture whose read is `𝑟`
+([Where a dependent tuple is born](type-inference.md#where-a-dependent-tuple-is-born)).
+
+#### A precomposed curry
+
+A closure that captures less than its whole input is a precomposed curry, `𝑠 ≫ curry(𝑔)`. It equals
+`curry(⟨.0 ≫ 𝑠, .1⟩ ≫ 𝑔)`, and each rule of `simplify` that matches `curry(𝑔)` matches it with `𝑠`
+in front:
+
+- exponential beta, `⟨𝑎, 𝑠 ≫ curry(𝑔)⟩ ≫ apply ⟹ ⟨𝑠, 𝑎⟩ ≫ 𝑔`;
+- a generator that reads the enclosing scope ([A generator over a sum composes with its
+  source](#a-generator-over-a-sum-composes-with-its-source));
+- `uncurry` ([`uncurry` of an eliminated nest](#uncurry-of-an-eliminated-nest)).
+
+Elimination emits `𝑠 ≫ curry(𝑔)` rather than the equal `curry(⟨.0 ≫ 𝑠, .1⟩ ≫ 𝑔)`. The second form
+puts `𝑠` inside `𝑔`, where zip distribution copies it into each arm that reads a capture.
+
+Planning's recognizers of `curry(𝑔)` (`planning/correlated.rs`, `planning/groupby.rs`) rewrite the
+`curry(𝑔)` node, and `𝑠` stays in front of the rewrite. A nested writer's decision head zips its
+parameter with the snapshot slots, `⟨𝑠, ⟨slot₀, …⟩⟩`, where `𝑠` selects what the body reads. Loop
+planning moves `𝑠` into the writer body as `⟨.0 ≫ 𝑠, .1⟩ ≫ body` (`split_induction_compose` in
+`planning/loops.rs`).
 
 ### Conditional expressions and filters
 
@@ -328,16 +444,16 @@ reads, and the same rule applies to it.
 
 ### `Let` inside a lambda
 
-For `λ x → let v = def in body`, elimination keeps a `Let`: its bound expression becomes
-`λx→def`, and free uses of `v` in the body become `x ▷ v` before that body is eliminated.
-A collection `def` that reads `x` is the exception. It is a value per input, so elimination reads
-the `Let` as the application `def ▷ (λ v → body)`, and the application and nested-lambda rules
-carry `v` beside the input as data. Lifted, it would be a collection-valued function of the input,
-read at each use by applying it, which operator conversion has no operator for.
-The bound function therefore varies with the surrounding input. Operator conversion fans
-that input to both the bound expression and the body. A `Let`'s type is reclosed over its
-new definition if a refinement in the result refers to the binder. The current `Let` node
-contains `binding`, `bound_expr`, and `body`; it has no `bound_ty` field.
+Inside a lambda, `let 𝑣 = 𝑑 in 𝑏` translates to `let 𝑣 = 𝑑′ in 𝑏′`. `𝑑′` is `𝑑` translated, and
+`𝑏′` is `𝑏` translated with `𝑣` read as the bound morphism `𝑣`. Both are morphisms of the same
+input, which operator conversion fans to the bound expression and the body. A `Let`'s type is
+reclosed over its new definition if a refinement in the result refers to the binder. The `Let`
+node contains `binding`, `bound_expr`, and `body`; it has no `bound_ty` field.
+
+A collection `𝑑` that reads the environment is the exception. Bound by a `Let`, it would be a
+collection-valued function of the input, read at each use by applying it, and operator conversion
+has no operator for that. Elimination binds it beside the input instead, as data: `⟨𝑠, 𝑑′⟩ ≫ 𝑔`
+([Binding a value beside the input](#binding-a-value-beside-the-input)).
 
 ### A generator over a sum composes with its source
 
@@ -351,7 +467,7 @@ exception is a filtered generator over its source's own domain ([A filtered gene
 composes with the group](#a-filtered-generator-over-a-group-composes-with-the-group)).
 
 The rewrite keeps the witness out of the nested-lambda rule. That rule turns `λ 𝑥 → λ 𝑦 → body`
-into `curry(λ __pair → body)` with `__pair : (𝑋, 𝑌)`. For a Σ-typed inner lambda, `𝑌` is `σ`. Its
+into `𝑠 ≫ curry(𝑔)` with `𝑔` over the pair `(𝐶, 𝑌)`. For a Σ-typed inner lambda, `𝑌` is `σ`. Its
 binder sits on the inner lambda's type rather than on the pair, and the key's witness depends on
 the pair's first component, which `Type` has no dependent pair to state. After the rewrite the
 inner lambda is the element function `𝑓`, over the source's values, which carry no witness.
@@ -360,11 +476,14 @@ Where `𝑓` reads nothing from the enclosing scope, elimination leaves `⟨𝑆
 `simplify` rewrites this to `𝑆 ≫ map(𝑓)`, or to `𝑆` for `id`. Where `𝑓`'s result reads its input, as
 `unbox`'s keys read the sum it unboxes, `map(𝑓)` is typed by the element:
 `(𝑐 : 𝐶) ⇒ ((𝑎 : 𝐷) ⤇ 𝐵(𝑎 ▷ 𝑐))` for `𝑓 : (𝑥 : 𝑋) ⇒ 𝐵(𝑥)`. Where `𝑓` reads the enclosing scope,
-elimination leaves `⟨𝑆, curry(𝑔)⟩ ≫ compose` with `𝑔` over `(𝑋, 𝑉)`, which `simplify` rewrites to
-`𝑆 ▷ strength_over ≫ map(𝑔)`. `strength_over : (𝐴 ⇒ Σ (𝐷 : 𝐾). 𝐷 ⤇ 𝑉) ⇒ (𝐴 ⇒ Σ (𝐷 : 𝐾). 𝐷 ⤇ (𝐴, 𝑉))`
-pairs each input with each value of its own collection under that value's key, so the witness binds
-once, by the outer sum, and no dependent pair is needed. An `𝑆` whose keys are a projection through
-its input, `(𝑥 : 𝐴) ⇒ (σ(𝑥 ▷ 𝑝) ⤇ 𝑉)`, keeps its binder, and `map(𝑔)` reads the projection by it.
+elimination leaves `⟨𝑆, 𝑠 ≫ curry(𝑔)⟩ ≫ compose` with `𝑔` over `(𝐶, 𝑉)`, which `simplify`
+rewrites to `(𝑆, 𝑠) ▷ strength_over ≫ map(𝑔)`, and to `𝑆 ▷ strength_over ≫ map(𝑔)` where `𝑠` is
+`id`. `(𝑆, 𝑠) ▷ strength_over` pairs each value of `𝑆` with the value of `𝑠`
+([A strength pairs only what its body reads](#a-strength-pairs-only-what-its-body-reads)).
+`strength_over : (𝐴 ⇒ Σ (𝐷 : 𝐾). 𝐷 ⤇ 𝑉) ⇒ (𝐴 ⇒ Σ (𝐷 : 𝐾). 𝐷 ⤇ (𝐴, 𝑉))` pairs each input with
+each value of its own collection under that value's key, so the witness binds once, by the outer
+sum, and no dependent pair is needed. An `𝑆` whose keys are a projection through its input,
+`(𝑥 : 𝐴) ⇒ (σ(𝑥 ▷ 𝑝) ⤇ 𝑉)`, keeps its binder, and `map(𝑔)` reads the projection by it.
 Operator conversion compiles `strength_over` to `Product::per_row_values_at`, which pairs each row
 with the values of its own collection. Both rules are scoped to a generator's source
 (`a_generator_source`), because planning's recurrence recognition reads a history through the

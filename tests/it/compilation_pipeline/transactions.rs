@@ -9620,6 +9620,42 @@ fn an_array_cell_commits_whole() {
     );
 }
 
+/// A block of writes lowers to a chain of `let`s, each write's continuation a closure. A closure
+/// captures the values the rest of the chain reads, not every value bound before it, so the
+/// program grows by a constant per write (`src/ccl/design/optimization.md`, "A closure captures
+/// what it reads").
+#[test]
+fn a_block_of_indexed_writes_compiles_to_a_program_linear_in_its_writes() {
+    use cambra::ccl::context::{Phase, compile_to};
+    fn size(e: &cambra::ccl::Expr) -> usize {
+        let mut n = 1;
+        e.walk_children(|c| n += size(c));
+        n
+    }
+    let compiled_size = |writes: usize| {
+        let body: String = (0..writes)
+            .map(|_| "            stock[a]! += n\n")
+            .collect();
+        let code = formatdoc! {"
+            stock: Cell(Array(2, Int)) := [1, 2]
+            a = int_to_uint(0)
+            for n in [1, 2]:
+                with begin():
+            {body}sum(await_final(stock))
+        "};
+        size(&compile_to(&LoadedProgram::test(&code), Phase::LambdaElim).unwrap())
+    };
+    let (eight, sixteen, thirty_two) = (compiled_size(8), compiled_size(16), compiled_size(32));
+    // Each write from the 17th to the 32nd adds as many nodes as each from the 9th to the 16th,
+    // within an eighth. A closure capturing every earlier value grows by more with each write.
+    let (first, second) = (sixteen - eight, thirty_two - sixteen);
+    assert!(
+        4 * second <= 9 * first,
+        "8, 16 and 32 writes compile to {eight}, {sixteen} and {thirty_two} nodes: the later \
+         writes add more nodes each than the earlier ones"
+    );
+}
+
 /// Each write of a block reads the collection it replaces twice, once for its lookup and once for
 /// its insert. Point-free simplification must not copy that collection into both reads, or the
 /// program doubles with every write.

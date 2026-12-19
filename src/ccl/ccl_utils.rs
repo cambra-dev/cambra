@@ -2651,7 +2651,68 @@ pub(crate) fn read_at_position(
             Expr::compose(many.iter().map(Expr::clone_preserving_ids).collect()).with_ty(stated)
         }
     };
+    // A generalized step is instantiated by the chain it sits in, so it has no type of its own
+    // to read the part at.
+    if is_selection(&source) && !holds_generalized_step(&source) {
+        return read_selection(vars, at, &source, item);
+    }
     Expr::apply(at, source).with_ty(item.clone())
+}
+
+/// Whether `e` selects parts of its input: `id`, an index projection, a chain of them, or a
+/// zip of them.
+pub(crate) fn is_selection(e: &Expr) -> bool {
+    match &e.node {
+        TypedExprNode::Builtin(Builtin::Id) | TypedExprNode::Proj(ProjKey::Index(_)) => true,
+        TypedExprNode::Compose(elts) => elts.iter().all(is_selection),
+        TypedExprNode::Apply { argument, function }
+            if matches!(function.node, TypedExprNode::Builtin(Builtin::Zip)) =>
+        {
+            matches!(&argument.node, TypedExprNode::Tuple(parts) if parts.iter().all(is_selection))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a node of `e` has a generalized type.
+fn holds_generalized_step(e: &Expr) -> bool {
+    let mut found = crate::ccl::generalize::holds_generalized_type(&e.ty);
+    e.walk_children(|c| found |= holds_generalized_step(c));
+    found
+}
+
+/// `at ▷ selection`, typed `ty`, spelled as the parts the selection reads: `at.𝑖` for a
+/// projection, a chain read one step at a time, and a zip as the tuple of its parts' reads. A
+/// substitution of this read for a binder then reads a projection of the binder as the part
+/// it names, so a type reads the position through projections alone.
+fn read_selection(vars: &mut dyn Vars, at: Expr, selection: &Expr, ty: &Type) -> Expr {
+    match &selection.node {
+        TypedExprNode::Builtin(Builtin::Id) => at,
+        TypedExprNode::Proj(_) => {
+            Expr::apply(at, selection.clone_preserving_ids()).with_ty(ty.clone())
+        }
+        TypedExprNode::Compose(steps) => steps.iter().fold(at, |at, step| {
+            let ty = applied_type_in(vars, &step.ty, &at);
+            read_selection(vars, at, step, &ty)
+        }),
+        TypedExprNode::Apply { argument, .. } => {
+            let TypedExprNode::Tuple(parts) = &argument.node else {
+                unreachable!("a selection's zip pairs a tuple of selections")
+            };
+            let reads = parts
+                .iter()
+                .map(|part| {
+                    let part_ty = applied_type_in(vars, &part.ty, &at);
+                    read_selection(vars, at.clone_preserving_ids(), part, &part_ty)
+                })
+                .collect();
+            Expr::tuple(reads).with_ty(ty.clone())
+        }
+        _ => unreachable!(
+            "not a selection: {}",
+            crate::ccl::symbolic::symbolic(selection)
+        ),
+    }
 }
 
 /// Whether `e` maps each position to itself: `id`, an iteration source (`iterate`, a

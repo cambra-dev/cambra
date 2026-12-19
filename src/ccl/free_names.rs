@@ -12,8 +12,9 @@
 //! for `𝑖 > 0` reads `__elem^(𝑖−1)` where the refinement stands (`src/ccl/design/type-inference.md`,
 //! "A refinement's element is referenced by index").
 //!
-//! One walk answers three questions: every name read free ([`names`]), which of a set of names
-//! are ([`among`]), and how many times one name is ([`count`]). A held term shared by `Rc` across slots is read once: [`names`] reads
+//! One walk answers four questions: every name read free ([`names`]), which of a set of names
+//! are ([`among`]), whether any of a set is ([`reads_any`]), and how many times one name is
+//! ([`count`]). A held term shared by `Rc` across slots is read once: [`names`] reads
 //! each one's free names once, relative to the term itself, and filters them by the binders
 //! in force at each slot it stands in; [`count`] counts each one once.
 
@@ -80,12 +81,34 @@ pub(crate) fn among<'a>(
         ask: Ask::Among {
             live: candidates.into_iter().cloned().collect(),
             out: BTreeSet::new(),
+            first: false,
         },
         reads,
         memo: &mut memo,
     };
     walk.expr(e);
     walk.into_names()
+}
+
+/// Whether `e` reads any of `candidates` free under `reads`, in one walk that stops at the first
+/// it finds.
+pub(crate) fn reads_any<'a>(
+    candidates: impl IntoIterator<Item = &'a Name>,
+    e: &Expr,
+    reads: Reads,
+) -> bool {
+    let mut memo = BTreeMap::new();
+    let mut walk = Walk {
+        ask: Ask::Among {
+            live: candidates.into_iter().cloned().collect(),
+            out: BTreeSet::new(),
+            first: true,
+        },
+        reads,
+        memo: &mut memo,
+    };
+    walk.expr(e);
+    !walk.into_names().is_empty()
 }
 
 /// The free occurrences of `name` in `e` under `reads`.
@@ -112,9 +135,11 @@ enum Ask {
         out: BTreeSet<Name>,
     },
     /// The free names among a set: `live` holds the ones no binder where the walk stands shadows.
+    /// With `first`, the walk stops at the first one it finds.
     Among {
         live: BTreeSet<Name>,
         out: BTreeSet<Name>,
+        first: bool,
     },
     /// The occurrences of one name. An element reference is written one index higher inside
     /// each refinement the walk enters: `shift` higher where the walk stands.
@@ -181,7 +206,9 @@ impl<'m> Walk<'m> {
     /// Whether the walk has nothing left to find below where it stands.
     fn done(&self) -> bool {
         match &self.ask {
-            Ask::Among { live, out } => live.iter().all(|n| out.contains(n)),
+            Ask::Among { live, out, first } => {
+                (*first && !out.is_empty()) || live.iter().all(|n| out.contains(n))
+            }
             Ask::All { .. } | Ask::One { .. } => false,
         }
     }
@@ -195,7 +222,7 @@ impl<'m> Walk<'m> {
                     out.insert(name.clone());
                 }
             }
-            Ask::Among { live, out } => {
+            Ask::Among { live, out, .. } => {
                 if live.contains(name) {
                     out.insert(name.clone());
                 }

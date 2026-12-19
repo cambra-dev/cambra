@@ -1391,22 +1391,18 @@ fn list_element_errors(body: &str) -> Option<String> {
     }
 }
 
-/// An element that varies when the program runs is refused, naming the variable it varies with
-/// where the program wrote one. A mutable variable's read reaches the check as a read of the
-/// loop's accumulator record, which no name of the program's spells, so that refusal names
-/// none. Neither does one under two generators: lambda elimination reads the outer one through
-/// the pair it makes of the two binders, `__pair.0`.
+/// An element that varies when the program runs is refused, naming the variable it varies with.
 #[rstest]
 #[case::loop_variable(indoc! {"
     for x in [1, 2]:
         out << [x, x * 10]
-"}, Some("x"))]
-#[case::comprehension_variable("out << [[x] for x in [1, 2]]\n", Some("x"))]
+"}, "x")]
+#[case::comprehension_variable("out << [[x] for x in [1, 2]]\n", "x")]
 #[case::local_computed_from_the_loop_variable(indoc! {"
     for x in [1, 2]:
         y = x * 2
         out << [y]
-"}, Some("x"))]
+"}, "x")]
 #[case::binding_inside_a_block(indoc! {"
     c = 3 > 2
     for x in [1, 2]:
@@ -1416,47 +1412,43 @@ fn list_element_errors(body: &str) -> Option<String> {
             else:
                 0
         out << [y]
-"}, Some("x"))]
+"}, "x")]
 #[case::def_capturing_the_loop_variable(indoc! {"
     for x in [1, 2]:
         def h(k):
             x + k
         out << [h(1)]
-"}, Some("x"))]
+"}, "x")]
 #[case::def_parameter_passed_the_loop_variable(indoc! {"
     def f(n):
         [n, 1]
     for x in [1, 2]:
         out << sum(f(x))
-"}, Some("x"))]
+"}, "x")]
 #[case::mutable_written_in_the_loop(indoc! {"
     acc := 0
     for x in [1, 2]:
         acc := acc + x
         out << [acc]
-"}, None)]
+"}, "acc")]
 #[case::transactional_variable_written_in_the_block(indoc! {"
     q: Cell(Int) := 0
     with begin():
         q := q + 1
         out << [q, 1]
-"}, None)]
+"}, "q")]
 #[case::a_source_chosen_by_an_outer_generator(
     "out << [[x for x in xs] for y in [1, 2] for xs in [box([1]) if y > 1 else box([1, 2])]]\n",
-    None
+    "y"
 )]
 #[case::a_row_read_by_an_inner_generator(
     "out << [x for y in [1, 2] for xs in [box([y, 2])] for x in xs]\n",
-    None
+    "y"
 )]
-fn a_varying_list_element_is_refused(#[case] body: &str, #[case] varies_with: Option<&str>) {
+fn a_varying_list_element_is_refused(#[case] body: &str, #[case] varies_with: &str) {
     let rendered = list_element_errors(body).expect("the program is refused");
-    let expected = match varies_with {
-        Some(name) => {
-            format!("a list element must be a constant, but this one varies with `{name}`")
-        }
-        None => "a list element must be a constant, but this one varies\n".to_string(),
-    };
+    let expected =
+        format!("a list element must be a constant, but this one varies with `{varies_with}`");
     assert!(rendered.contains(&expected), "{rendered}");
 }
 
