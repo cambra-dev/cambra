@@ -19,7 +19,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::OnceLock;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
@@ -38,11 +38,11 @@ mod workers;
 
 pub(crate) use plan::run_program_sinks;
 pub use plan::{
-    Ended, Planned, Refused, Run, RunObserver, Targets, run_program, run_program_into,
-    run_program_polling, run_program_with_workers,
+    Ended, Refused, Run, RunObserver, Targets, run_program, run_program_into, run_program_polling,
+    run_program_with_workers,
 };
 #[cfg(test)]
-pub(crate) use plan::{default_workers, run_program_polling_with_workers};
+pub(crate) use plan::{Planned, default_workers, run_program_polling_with_workers};
 
 /// A pipeline, by its index in the [`Dispatcher`].
 #[derive(Clone, Copy)]
@@ -390,9 +390,6 @@ struct PipelineInfo {
     outputs: Box<[Output]>,
     /// The pipelines it reads: the breakers its chain pulls.
     reads: Vec<usize>,
-    /// Readers reachable through this pipeline. Each owes one feed, shared
-    /// by all the outputs it reads from this producer.
-    readers: Vec<usize>,
     /// Disjoint morsels of this pipeline may run concurrently.
     concurrent: bool,
     /// The tiling of the breaker input the pipeline consumes, where a planner set it
@@ -417,17 +414,23 @@ struct PipelineState {
 }
 
 impl PipelineState {
-    fn new(reads: usize, readers: &[usize]) -> Self {
+    fn new(reads: usize) -> Self {
         Self {
             queue: Queue::new(reads == 0),
             phase: AtomicPhase::new(Phase::Running),
             unfinished: AtomicUsize::new(reads.max(1)),
             progress: Mutex::new(OutputProgress {
-                readers: readers.iter().map(|&id| (id, Vec::new())).collect(),
+                readers: Vec::new(),
                 ports: Vec::new(),
             }),
             acknowledged: AtomicUsize::new(0),
         }
+    }
+
+    fn progress_mut(&mut self) -> &mut OutputProgress {
+        self.progress
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn progress(&self) -> MutexGuard<'_, OutputProgress> {
@@ -556,7 +559,10 @@ impl Dispatcher {
     pub(crate) fn new(reads: Vec<Vec<usize>>, morsel_rows: usize) -> Self {
         assert!(morsel_rows > 0, "a morsel holds at least one row");
         let count = reads.len();
-        let mut readers = vec![Vec::new(); count];
+        let mut states: Vec<_> = reads
+            .iter()
+            .map(|inputs| PipelineState::new(inputs.len()))
+            .collect();
         for (pipeline, pipeline_reads) in reads.iter().enumerate() {
             for (at, &read) in pipeline_reads.iter().enumerate() {
                 assert!(
@@ -567,23 +573,20 @@ impl Dispatcher {
                     read < count,
                     "pipeline {pipeline} reads {read}, which is not one"
                 );
-                readers[read].push(pipeline);
+                states[read]
+                    .progress_mut()
+                    .readers
+                    .push((pipeline, Vec::new()));
             }
         }
         let infos: Vec<_> = reads
             .into_iter()
-            .zip(readers)
-            .map(|(reads, readers)| PipelineInfo {
+            .map(|reads| PipelineInfo {
                 outputs: Box::default(),
                 reads,
-                readers,
                 concurrent: true,
                 input: None,
             })
-            .collect();
-        let states = infos
-            .iter()
-            .map(|info: &PipelineInfo| PipelineState::new(info.reads.len(), &info.readers))
             .collect();
         Self {
             morsel_rows,
@@ -641,7 +644,7 @@ impl Dispatcher {
     /// Each producer fixes its ports before the planner walks any reader routes.
     fn plan_outputs(&mut self, reach: &mut Reach<'_>) {
         for id in 0..self.infos.len() {
-            if !self.infos[id].readers.is_empty() {
+            if !self.states[id].progress_mut().readers.is_empty() {
                 reach(PipelineId(id), &mut |breaker, _| {
                     let producer = breaker
                         .as_producer()
@@ -650,13 +653,15 @@ impl Dispatcher {
                 });
             }
         }
+        for (id, state) in self.states.iter_mut().enumerate() {
+            state
+                .progress_mut()
+                .plan_readers(id, &self.infos[id].outputs);
+        }
     }
 
     fn set_outputs(&mut self, id: usize, outputs: Vec<Output>) {
-        let progress = self.states[id]
-            .progress
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
+        let progress = self.states[id].progress_mut();
         progress
             .ports
             .resize_with(outputs.len(), Publication::default);
@@ -680,7 +685,12 @@ impl Dispatcher {
     pub(crate) fn scripted(mut self) -> Self {
         use crate::interpreter::BaseType;
         for id in 0..self.infos.len() {
-            let readers = &self.infos[id].readers;
+            let readers: Vec<_> = self.states[id]
+                .progress_mut()
+                .readers
+                .iter()
+                .map(|(id, _)| *id)
+                .collect();
             if readers.is_empty() {
                 continue;
             }
@@ -689,7 +699,7 @@ impl Dispatcher {
                 Tiling::cells(Extent::Base(BaseType::Int)),
             );
             let downstream =
-                crate::interpreter::tile_operators::test_helpers::entries(readers, &tiling);
+                crate::interpreter::tile_operators::test_helpers::entries(&readers, &tiling);
             self.set_outputs(id, vec![Output { tiling, downstream }]);
         }
         self
@@ -1435,8 +1445,10 @@ impl Pushes<'_> {
         self.dispatcher.infos[self.pipeline].outputs.len()
     }
 
+    /// Only a pipeline with readers installs output ports. The ports stay fixed after
+    /// the last reader's feed closes.
     pub(crate) fn has_readers(&self) -> bool {
-        !self.dispatcher.infos[self.pipeline].readers.is_empty()
+        self.output_count() != 0
     }
 
     pub(crate) fn morsel_rows(&self) -> usize {
@@ -1957,13 +1969,6 @@ pub fn run(dispatcher: &mut Dispatcher, breakers: &[BreakerHandle]) {
             "one breaker per pipeline"
         );
         dispatcher.plan_outputs(&mut handles(breakers));
-        for (id, info) in dispatcher.infos.iter().enumerate() {
-            let state = &dispatcher.states[id];
-            let ports = &info.outputs;
-            for &reader in &info.readers {
-                state.progress().plan_reader(id, ports, reader);
-            }
-        }
         drive(dispatcher, &mut handles(breakers));
     });
 }

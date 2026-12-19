@@ -61,13 +61,11 @@ impl Drop for ActiveClaim<'_> {
 
 /// The run's worker threads, and which pipelines they claim from.
 pub(super) struct WorkerPool {
-    /// How many workers the run has; with one, the coordinator claims everything and no thread
-    /// starts.
+    /// The requested worker count, including the coordinator. A pool without targets
+    /// uses the coordinator alone.
     count: usize,
     /// The worker target of each admitted pipeline.
     pipelines: Vec<Option<WorkerPipeline>>,
-    /// Set where the system refused every worker thread: the coordinator claims everything.
-    unstarted: AtomicBool,
     /// How many claims, morsels and finishes, workers hold and have not ended with a wake. A
     /// claim changes the dispatcher's state before it advances the generation: an
     /// acknowledgement clears its morsel from the queue first, and a finish marks its pipeline
@@ -90,21 +88,13 @@ impl WorkerPool {
             #[cfg(test)]
             stats: (0..pipelines.len()).map(|_| Stats::default()).collect(),
             pipelines,
-            unstarted: AtomicBool::new(false),
             busy: AtomicUsize::new(0),
         }
     }
 
-    /// Whether the run starts worker threads: more than one worker, and a pipeline for them.
-    fn threaded(&self) -> bool {
-        self.count > 1
-    }
-
-    /// Whether `pipeline`'s morsels are the workers' to claim.
+    /// Whether the pool has a target for this pipeline.
     pub(super) fn admits(&self, pipeline: PipelineId) -> bool {
-        self.threaded()
-            && !self.unstarted.load(Ordering::SeqCst)
-            && self.pipelines[pipeline.0].is_some()
+        self.pipelines[pipeline.0].is_some()
     }
 
     pub(super) fn start<'scope, 'env>(
@@ -112,9 +102,6 @@ impl WorkerPool {
         scope: &'scope Scope<'scope, 'env>,
         dispatcher: &'env Dispatcher,
     ) -> Vec<ScopedJoinHandle<'scope, ()>> {
-        if !self.threaded() {
-            return Vec::new();
-        }
         // A thread the system refuses leaves the run with the workers it has. Panicking instead
         // would leave the workers already started asleep, and the scope waiting for them.
         let mut handles = Vec::new();
@@ -126,9 +113,6 @@ impl WorkerPool {
                 Ok(handle) => handles.push(handle),
                 Err(_) => break,
             }
-        }
-        if handles.is_empty() {
-            self.unstarted.store(true, Ordering::SeqCst);
         }
         handles
     }
@@ -205,8 +189,13 @@ impl WorkerPool {
         });
     }
 
-    pub(super) fn drained(&self, dispatcher: &Dispatcher, generation: &Generation) -> bool {
-        !self.may_progress(dispatcher) && !dispatcher.changed_since(generation)
+    pub(super) fn drained(
+        &self,
+        dispatcher: &Dispatcher,
+        generation: &Generation,
+        threaded: bool,
+    ) -> bool {
+        (!threaded || !self.may_progress(dispatcher)) && !dispatcher.changed_since(generation)
     }
 
     /// [`consume`](Self::consume) on the coordinator, which claims as worker 0.
@@ -295,12 +284,10 @@ impl WorkerPool {
     /// Whether a worker holds or can claim a morsel: the coordinator waits for the workers rather
     /// than deciding the run can make no progress.
     fn may_progress(&self, dispatcher: &Dispatcher) -> bool {
-        self.threaded()
-            && !self.unstarted.load(Ordering::SeqCst)
-            && (dispatcher.may_claim_morsel_where(&|pipeline| {
-                matches!(self.pipelines[pipeline.0], Some(WorkerPipeline::Breaker(_)))
-            }) || dispatcher.may_finish_where(&|pipeline| self.admits(pipeline))
-                || self.busy.load(Ordering::SeqCst) > 0)
+        dispatcher.may_claim_morsel_where(&|pipeline| {
+            matches!(self.pipelines[pipeline.0], Some(WorkerPipeline::Breaker(_)))
+        }) || dispatcher.may_finish_where(&|pipeline| self.admits(pipeline))
+            || self.busy.load(Ordering::SeqCst) > 0
     }
 
     #[cfg(test)]

@@ -30,8 +30,8 @@ use crate::interpreter::{BaseType, DataSink, Extent};
 /// pulls the sink's producer, so a sink receives its producer's answer one morsel at a time, and
 /// the `main` output its answers merged at its finish ([`run_program_into`]). A sink is done once
 /// its producer is released whole; the run ends with one pull of each sink, which signals
-/// `CompiledProgram::done` once every sink is. It answers what it planned for each pipeline, in
-/// pipeline order, and what the `main` output answered, merged ([`Run::main`]).
+/// `CompiledProgram::done` once every sink is. It returns the merged answer of the
+/// `main` output ([`Run::main`]).
 ///
 /// A driver, its store and its body share one graph. The store is registered before its
 /// inputs so a feedback subscription refers to the same pipeline. Each transaction writer submits its proposals through its own pipeline.
@@ -130,9 +130,9 @@ fn collect_run(
     on_idle: &mut dyn FnMut(),
 ) -> Result<Run, Refused> {
     let collected = Arc::new(Collected::default());
-    let planned = run_into(program, morsel_rows, workers, collected.clone(), on_idle)?;
-    Ok(Run {
-        planned,
+    run_into(program, morsel_rows, workers, collected.clone(), on_idle).map(|_report| Run {
+        #[cfg(test)]
+        planned: _report,
         main: collected.take(),
     })
 }
@@ -142,8 +142,7 @@ fn collect_run(
 /// with what the producer states complete; over a live
 /// source, each morsel's answer as it is consumed, and at the finish the answer that states the
 /// output complete. The answers add up to a terminal one. The driver of a program that reads a live
-/// source prints each delivery's part of the `main` output as it arrives. It answers what it
-/// planned for each pipeline, in pipeline order.
+/// source prints each delivery's part of the `main` output as it arrives.
 ///
 /// # Errors
 ///
@@ -159,7 +158,7 @@ pub fn run_program_into(
     morsel_rows: usize,
     main: Arc<dyn DataSink>,
     on_idle: &mut dyn FnMut(),
-) -> Result<Vec<Planned>, Refused> {
+) -> Result<Report, Refused> {
     run_into(program, morsel_rows, default_workers(), main, on_idle)
 }
 
@@ -192,7 +191,7 @@ fn run_into(
     workers: usize,
     main: Arc<dyn DataSink>,
     on_idle: &mut dyn FnMut(),
-) -> Result<Vec<Planned>, Refused> {
+) -> Result<Report, Refused> {
     // A `main` output's producer is the driver's to pull; the run takes it into a slot, as a
     // sink's sits in one, and hands it back after. A program has at most one.
     let mut taken = None;
@@ -241,9 +240,7 @@ fn run_into(
         );
         program.outputs[*at].producer = producer;
     }
-    let planned = result?;
-    complete_sinks(&targets);
-    Ok(planned)
+    result.inspect(|_| complete_sinks(&targets))
 }
 
 /// The `main` producer [`run_program_into`] takes out of its output into the slot the run reads it
@@ -307,13 +304,18 @@ impl RunObserver for Idle<'_> {
     }
 }
 
-/// How a run ended, with what it planned for each pipeline.
+#[cfg(test)]
+type Report = Vec<Planned>;
+#[cfg(not(test))]
+type Report = ();
+
+/// How a run ended.
 pub enum Ended {
     /// Every live source yields everything and every pipeline has finished. The run has taken its
     /// last pull of each sink.
-    Done(Vec<Planned>),
+    Done(Report),
     /// The observer broke at a drained boundary. The run left nothing placed and pulled no sink.
-    Paused(Vec<Planned>),
+    Paused(Report),
 }
 
 /// The roots of a run over one compiled program's outputs, which `program` keeps.
@@ -391,9 +393,10 @@ fn sleep_when_idle() {
     thread::sleep(std::time::Duration::from_millis(1));
 }
 
-/// What a dispatched run planned, and what the `main` output answered.
+/// The result of a dispatched run.
 pub struct Run {
     /// What the run planned for each pipeline, in pipeline order.
+    #[cfg(test)]
     pub planned: Vec<Planned>,
     /// The `main` output's answers, merged: terminal.
     /// `None` for a program with no `main` output.
@@ -498,14 +501,17 @@ fn run_targets(
         ),
         Located::Chain(handle) => call(&**handle, InputId::ONLY),
     };
-    let mut dispatcher = Dispatcher::new(planner.reads.clone(), morsel_rows);
+    let mut dispatcher = Dispatcher::new(std::mem::take(&mut planner.reads), morsel_rows);
     dispatcher.plan_outputs(&mut reach);
+    #[cfg(test)]
     let mut planned = Vec::new();
+    #[cfg(not(test))]
+    let mut planned = ();
     let mut sources: Vec<Leaf> = Vec::new();
     let mut registered = HashMap::new();
     for (id, leaves) in planner.leaves.iter_mut().enumerate() {
         let pipeline = PipelineId(id);
-        let held = !planner.reads[id].is_empty();
+        let held = !dispatcher.infos[id].reads.is_empty();
         // The arrival feed keeps the queue open until the poller has delivered both source
         // and inherited regions, even if a retained breaker output closes its feed first.
         if held && (!leaves.is_empty() || !planner.inherited.is_empty()) {
@@ -514,11 +520,6 @@ fn run_targets(
         reach(pipeline, &mut |breaker, at| {
             dispatcher.consumes_input(pipeline, breaker.input_tiling(at));
         });
-        for &read in &planner.reads[id] {
-            let state = &dispatcher.states[read];
-            let outputs = &dispatcher.infos[read].outputs;
-            state.progress().plan_reader(read, outputs, id);
-        }
         for (consumer, input) in leaves.drain(..) {
             // A fan-out exposes the same subscription along each of its reader paths.
             let index = *registered.entry(Arc::as_ptr(&consumer)).or_insert_with(|| {
@@ -551,21 +552,15 @@ fn run_targets(
                 )));
             }
         }
+        #[cfg(test)]
         planned.push(Planned {
-            #[cfg(test)]
-            worker_claims: 0,
-            #[cfg(test)]
-            workers_used: 0,
-            #[cfg(test)]
-            incremental_claims: 0,
-            name: planner.names[id].clone(),
-            started: false,
-            #[cfg(test)]
+            name: std::mem::take(&mut planner.names[id]),
             external_inputs: external_sources(
                 sources.iter().filter(|leaf| leaf.readers.contains(&id)),
             )
             .len(),
             held,
+            ..Planned::default()
         });
     }
     drop(registered);
@@ -612,6 +607,7 @@ fn run_targets(
                     &dispatcher,
                     &mut reach,
                     &workers,
+                    !threads.is_empty(),
                     &mut sources,
                     observer,
                     changed,
@@ -671,6 +667,7 @@ fn claim_until_quiescent(
     dispatcher: &Dispatcher,
     reach: &mut Reach<'_>,
     workers: &WorkerPool,
+    threaded: bool,
 ) -> Claimed {
     loop {
         let (next, (mut reserved, _activity)) = workers.next(dispatcher, None, &|_| true, false);
@@ -684,7 +681,7 @@ fn claim_until_quiescent(
         match next {
             Next::Morsel(morsel) => {
                 let pipeline = morsel.pipeline;
-                if workers.admits(pipeline) {
+                if threaded && workers.admits(pipeline) {
                     workers.consume_on_coordinator(dispatcher, morsel, &mut claim_reach);
                 } else {
                     consume_with(dispatcher, &mut claim_reach, morsel);
@@ -692,7 +689,7 @@ fn claim_until_quiescent(
             }
             Next::Finish { pipeline } => workers.finish(dispatcher, pipeline, &mut claim_reach),
             Next::Wait(generation) => {
-                if workers.drained(dispatcher, &generation) {
+                if workers.drained(dispatcher, &generation, threaded) {
                     return Claimed::Quiescent;
                 }
                 dispatcher.wait(generation);
@@ -772,23 +769,20 @@ enum TargetEntry {
 }
 
 /// What [`run_program`] planned for one pipeline.
-#[cfg_attr(test, derive(Debug, Default))]
+#[cfg(test)]
+#[derive(Debug, Default)]
 pub struct Planned {
     /// Claims the worker pool consumed, for the pool's tests.
-    #[cfg(test)]
     pub worker_claims: usize,
     /// Pool threads that consumed at least one claim, for the pool's tests.
-    #[cfg(test)]
     pub workers_used: usize,
     /// Claims submitted before a producing dependency finished, for the pool's tests.
-    #[cfg(test)]
     pub incremental_claims: usize,
     /// Its breaker's name.
     pub name: String,
     /// Whether a leaf delivered a region to this pipeline on the first poll.
     pub started: bool,
     /// External inputs reached directly by the pipeline's subscriptions.
-    #[cfg(test)]
     pub external_inputs: usize,
     /// Whether it takes its rows from the pushes of the pipelines it reads.
     pub held: bool,
@@ -796,28 +790,20 @@ pub struct Planned {
 
 impl OutputProgress {
     /// Each reader owes one feed per producer, however many domains reach it.
-    pub(super) fn plan_reader(&mut self, producer: usize, outputs: &[Output], reader: usize) {
-        let ports: Vec<_> = outputs
-            .iter()
-            .enumerate()
-            .filter_map(|(id, port)| {
-                routes_to(&port.downstream, &pushes_of(&port.tiling), reader).then_some(id)
-            })
-            .collect();
-        assert!(
-            !ports.is_empty(),
-            "every breaker dependency has a notification route from pipeline {producer} to pipeline {reader}"
-        );
-        let (_, waiting) = self
-            .readers
-            .iter_mut()
-            .find(|(id, _)| *id == reader)
-            .expect("each planned reader has one feed from this producer");
-        assert!(
-            waiting.is_empty(),
-            "each producer plans its reader's feed once"
-        );
-        *waiting = ports;
+    pub(super) fn plan_readers(&mut self, producer: usize, outputs: &[Output]) {
+        for (reader, ports) in &mut self.readers {
+            assert!(
+                ports.is_empty(),
+                "each producer plans its reader's feed once"
+            );
+            ports.extend(outputs.iter().enumerate().filter_map(|(id, port)| {
+                routes_to(&port.downstream, &pushes_of(&port.tiling), *reader).then_some(id)
+            }));
+            assert!(
+                !ports.is_empty(),
+                "every breaker dependency has a notification route from pipeline {producer} to pipeline {reader}"
+            );
+        }
     }
 }
 
@@ -1435,9 +1421,11 @@ fn poll_sources(
     reach: &mut Reach<'_>,
     leaves: &mut Vec<Leaf>,
     observer: &mut dyn RunObserver,
-    mut opening: Option<&mut [Planned]>,
+    opening: Option<&mut Report>,
     pending: &[(SharedConsumer, Projection)],
 ) -> bool {
+    #[cfg(test)]
+    let mut opening = opening;
     let sources = external_sources(leaves.iter());
     for source in &sources {
         source
@@ -1454,7 +1442,7 @@ fn poll_sources(
     for (id, info) in dispatcher.infos.iter().enumerate() {
         arrivals.push(Deliveries::default());
         let pipeline = PipelineId(id);
-        if opening.is_some() && !info.readers.is_empty() {
+        if opening.is_some() && !info.outputs.is_empty() {
             let mut pushes = dispatcher.pushes(pipeline);
             reach(pipeline, &mut |breaker, _| {
                 if let Some(producer) = breaker.as_producer() {
@@ -1486,7 +1474,8 @@ fn poll_sources(
             continue;
         }
         let input = info.input.as_ref().expect("a placed pipeline has an input");
-        if let Some(plans) = &mut opening {
+        #[cfg(test)]
+        if let Some(plans) = opening.as_deref_mut() {
             plans[id].started = !at.morsels.is_empty();
         }
         if !at.morsels.is_empty() || at.inherited.is_some() {
@@ -1513,12 +1502,13 @@ fn drive(
     dispatcher: &Dispatcher,
     reach: &mut Reach<'_>,
     workers: &WorkerPool,
+    threaded: bool,
     leaves: &mut Vec<Leaf>,
     observer: &mut dyn RunObserver,
     mut changed: bool,
 ) -> bool {
     loop {
-        match claim_until_quiescent(dispatcher, reach, workers) {
+        match claim_until_quiescent(dispatcher, reach, workers, threaded) {
             Claimed::Done => return true,
             Claimed::Failed => return false,
             Claimed::Quiescent => assert!(
@@ -1552,9 +1542,7 @@ mod tests {
     fn with_outputs(reads: Vec<Vec<usize>>, ports: &[Output]) -> Dispatcher {
         let mut dispatcher = Dispatcher::new(reads, 1);
         dispatcher.set_outputs(0, ports.to_vec());
-        for id in 1..dispatcher.infos.len() {
-            dispatcher.states[0].progress().plan_reader(0, ports, id);
-        }
+        dispatcher.states[0].progress().plan_readers(0, ports);
         dispatcher
     }
 
@@ -1707,6 +1695,15 @@ mod tests {
         repeated.publish(0, &sparse, None, |g, _| vec![g.clone()]);
         repeated.publish(1, &scalar.universal_guard(), None, |g, _| vec![g.clone()]);
         d.land(repeated);
+        assert!(d.states[0].progress().readers.is_empty());
+        assert!(
+            d.pushes(source).has_readers(),
+            "closing feeds preserves the wiring"
+        );
+        assert!(
+            !d.pushes(scalar_reader).has_readers(),
+            "a sink has no output ports"
+        );
         assert!(d.claim_morsel(row_reader).is_none());
         let value = d
             .claim_morsel(scalar_reader)
@@ -2355,7 +2352,13 @@ mod tests {
     }
 
     #[rstest_log::rstest]
-    fn startup_replays_retained_output_once_before_source_close(#[values(1, 4)] dop: usize) {
+    #[case::inline(1, false)]
+    #[case::parallel(4, false)]
+    #[case::no_thread_started(4, true)]
+    fn startup_replays_retained_output_once_before_source_close(
+        #[case] dop: usize,
+        #[case] refuse_threads: bool,
+    ) {
         use crate::interpreter::{
             ColumnValue,
             tile_operators::{
@@ -2427,18 +2430,30 @@ mod tests {
             "retained output is queued before workers start"
         );
         thread::scope(|threads| {
-            let handles = workers.start(threads, &dispatcher);
+            let handles = if refuse_threads {
+                Vec::new()
+            } else {
+                workers.start(threads, &dispatcher)
+            };
             let _coordinator = dispatcher.worker();
             assert!(in_a_run(|| drive(
                 &dispatcher,
                 &mut reach,
                 &workers,
+                !handles.is_empty(),
                 &mut leaves,
                 &mut observer,
                 changed
             )));
             WorkerPool::join(handles);
         });
+        if refuse_threads {
+            workers.report(&mut plans);
+            assert!(
+                plans.iter().all(|plan| plan.worker_claims == 0),
+                "the coordinator consumes inline when no background thread starts"
+            );
+        }
         assert!(leaves.is_empty());
         assert_eq!(received.try_recv().unwrap(), tile);
         assert!(dispatcher.states[sink.0].phase.load() == Phase::Finished);
@@ -2471,15 +2486,15 @@ mod tests {
         dispatcher.acknowledge(second);
     }
 
-    #[test]
-    fn an_idle_drain_does_not_revisit_a_store_with_readers() {
+    #[rstest_log::rstest]
+    fn an_idle_drain_does_not_revisit_a_store_with_readers(#[values(false, true)] threaded: bool) {
         use std::sync::mpsc;
         use std::time::Duration;
 
         let store = two_writer_fan().store().unwrap();
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1);
         let workers = WorkerPool::new(
-            1,
+            if threaded { 2 } else { 1 },
             vec![
                 Some(WorkerPipeline::Store(store.clone(), InputId::ONLY)),
                 None,
@@ -2491,7 +2506,8 @@ mod tests {
             let workers = &workers;
             let dispatcher = &dispatcher;
             threads.spawn(move || {
-                let quiet = workers.drained(dispatcher, &Generation(dispatcher.changes()));
+                let quiet =
+                    workers.drained(dispatcher, &Generation(dispatcher.changes()), threaded);
                 sent.send(quiet).unwrap();
             });
             let quiet = received.recv_timeout(Duration::from_secs(5));
