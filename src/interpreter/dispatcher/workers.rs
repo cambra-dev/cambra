@@ -61,7 +61,7 @@ impl Drop for ActiveClaim<'_> {
     fn drop(&mut self) {
         // Only the coordinator tests the busy count when deciding quiescence.
         if self.busy.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.dispatcher.signal.advance(0);
+            self.dispatcher.advance();
         }
     }
 }
@@ -176,8 +176,9 @@ impl WorkerPool {
         dispatcher: &'a Dispatcher,
         preferred: Option<PipelineId>,
         admits: &dyn Fn(PipelineId) -> bool,
+        background: bool,
     ) -> (Next, (Option<ReservedStore<'a>>, Option<ActiveClaim<'a>>)) {
-        let activity = || self.threaded().then(|| self.active_claim(dispatcher));
+        let activity = || background.then(|| self.active_claim(dispatcher));
         dispatcher.try_claim_with(preferred, admits, &|p| {
             Some((self.reserve_store(p).ok()?, activity()))
         })
@@ -202,7 +203,7 @@ impl WorkerPool {
             let mut previous = None;
             loop {
                 let (next, (mut reserved, activity)) =
-                    self.next(dispatcher, preferred, &|p| self.admits(p));
+                    self.next(dispatcher, preferred, &|p| self.admits(p), true);
                 // Keep the worker busy across consecutive claims. Only an idle pool
                 // needs the coordinator to check quiescence again.
                 drop(previous);
@@ -224,7 +225,7 @@ impl WorkerPool {
                         self.finish(dispatcher, pipeline, &mut reach_seed);
                     }
                     Next::Done | Next::Failed => break,
-                    Next::Wait(generation) => dispatcher.wait_on(generation, true),
+                    Next::Wait(generation) => dispatcher.wait(generation),
                 }
             }
         });
@@ -382,6 +383,46 @@ mod tests {
     use crate::interpreter::tile_operators::{ProducerBase, TileProducer};
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
+
+    #[test]
+    fn the_last_busy_worker_wakes_the_coordinator_among_idle_workers() {
+        use super::*;
+        let d = Dispatcher::new(vec![vec![]], 1);
+        let busy = AtomicUsize::new(1);
+        let last = ActiveClaim {
+            dispatcher: &d,
+            busy: &busy,
+        };
+        let (send, receive) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        thread::scope(|scope| {
+            for id in 0..4 {
+                let generation = Generation(d.changes());
+                let d = &d;
+                let send = send.clone();
+                let busy = &busy;
+                scope.spawn(move || {
+                    d.wait(generation);
+                    if id == 3 {
+                        send.send(busy.load(Ordering::SeqCst)).unwrap();
+                    }
+                });
+            }
+            let deadline = std::time::Instant::now() + timeout;
+            while d.waiting() != 4 && std::time::Instant::now() < deadline {
+                thread::yield_now();
+            }
+            let ready = d.waiting() == 4;
+            if ready {
+                drop(d.signal.credit_waiters.lock().unwrap());
+            }
+            drop(last);
+            let remaining = receive.recv_timeout(timeout);
+            d.stop_claims();
+            assert!(ready);
+            assert_eq!(remaining.unwrap(), 0);
+        });
+    }
 
     fn evaluate(source: &str, dop: usize) -> super::super::Run {
         let mut context = GlobalContext::default();

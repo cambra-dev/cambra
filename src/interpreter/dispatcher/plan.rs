@@ -690,7 +690,7 @@ fn claim_until_quiescent(
     workers: &WorkerPool,
 ) -> Claimed {
     loop {
-        let (next, (mut reserved, _activity)) = workers.next(dispatcher, None, &|_| true);
+        let (next, (mut reserved, _activity)) = workers.next(dispatcher, None, &|_| true, false);
         let mut claim_reach = |id: PipelineId, call: &mut Call<'_>| {
             if let Some(seed) = reserved.take() {
                 seed.reach(call);
@@ -2557,7 +2557,8 @@ mod tests {
         dispatcher.close(peer);
 
         let next = || {
-            let (next, (seed, _activity)) = workers.next(&dispatcher, None, &|p| workers.admits(p));
+            let (next, (seed, _activity)) =
+                workers.next(&dispatcher, None, &|p| workers.admits(p), true);
             (next, seed)
         };
         let transition = store.write();

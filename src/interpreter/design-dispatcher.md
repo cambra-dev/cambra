@@ -482,13 +482,14 @@ the generation change before sleeping.
 A consuming worker lands its output before acknowledging its input. It can take one package
 itself when it returns to the claim loop. The dispatcher counts the packages queued by the
 delivery and the next ordered morsel the acknowledgement frees. It wakes one pool worker per
-remaining package. The coordinator can also claim work when there are fewer waiting workers.
+remaining package. The coordinator competes for each package alongside the other workers.
 External arrivals get no discount. A close, a failure, or a change that can unblock multiple
 followers wakes the pool.
 
-The coordinator and publishers waiting for source credit use a separate condition variable.
-A worker stays busy across consecutive claims. When the last active claim ends, the coordinator
-checks for quiescence. Pool workers can stay asleep through that check.
+The coordinator sleeps on the same condition variable as the pool. A worker stays busy across
+consecutive claims. When the last background worker goes idle, it wakes all waiters so the
+coordinator can check for quiescence. A publisher waiting for credit cannot claim work. While
+one waits, the dispatcher broadcasts work notifications so an eligible claimant wakes too.
 
 These guarantees concern scheduling. Which thread claims which morsel, and how a breaker shared by
 several threads is consumed and published, is under

@@ -517,15 +517,11 @@ struct DispatchSignal {
     /// an acknowledgement that frees an ordered pipeline's next morsel, completes a queue or
     /// returns credit to a limited source, a finish, and a failure.
     generation: AtomicU64,
-    /// How many threads sleep in [`Dispatcher::wait_on`]. An advance takes the `sleep` lock only when
-    /// it is not zero.
+    /// Counts all waiters so a publication can skip the lock when nobody sleeps.
     sleepers: AtomicUsize,
-    // shared-state-ok: the count of pool workers waiting under the sleep lock.
-    sleep: Mutex<usize>,
-    /// Coordinator and source credit waiters.
+    // shared-state-ok: publishers waiting for queue credit cannot take a work notification.
+    credit_waiters: Mutex<usize>,
     wake: Condvar,
-    /// Pool workers share eligibility. The coordinator and credit waiters use `wake`.
-    workers: Condvar,
 }
 
 impl DispatchSignal {
@@ -538,34 +534,24 @@ impl DispatchSignal {
         }
     }
 
-    /// Queue arrivals and publications wake up to one pool worker per new package.
-    /// Control changes that can unblock multiple pipelines wake the entire pool.
-    /// Coordinator and credit notifications are independent of the worker budget.
-    ///
-    /// A sleeper counts itself under `sleep` before it reads the generation, and an advance writes
-    /// the generation before it reads the count, all four sequentially consistent. So either the
-    /// sleeper reads the new generation and does not sleep, or the advance reads its count and
-    /// takes `sleep`, which the sleeper holds until it waits on its condition variable.
+    /// All claimants, including the coordinator, can take an ordinary package.
+    /// The last busy worker wakes the coordinator for its quiescence check. A
+    /// credit waiter cannot claim a package, so it must never take the only wake.
     fn advance(&self, packages: usize) {
-        self.notify(packages, true);
-    }
-
-    fn notify(&self, packages: usize, control: bool) {
         self.generation.fetch_add(1, Ordering::SeqCst);
-        if (!control && packages == 0) || self.sleepers.load(Ordering::SeqCst) == 0 {
+        let sleepers = self.sleepers.load(Ordering::SeqCst);
+        if packages == 0 || sleepers == 0 {
             return;
         }
-        let pool = self.sleep.lock().unwrap_or_else(PoisonError::into_inner);
-        if control || packages > *pool {
+        let credit = self
+            .credit_waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if packages >= sleepers || *credit != 0 {
             self.wake.notify_all();
-        }
-        if packages > 0 && *pool > 0 {
-            if packages >= *pool {
-                self.workers.notify_all();
-            } else {
-                for _ in 0..packages {
-                    self.workers.notify_one();
-                }
+        } else {
+            for _ in 0..packages {
+                self.wake.notify_one();
             }
         }
     }
@@ -1025,7 +1011,7 @@ impl Dispatcher {
             // generation past this one, so the wait returns at once.
             let generation = self.signal.generation.load(Ordering::SeqCst);
             match self.try_admit(pipeline, piece) {
-                Admission::Full => self.wait(Generation(generation)),
+                Admission::Full => self.wait_on(Generation(generation), true),
                 admitted => return admitted,
             }
         }
@@ -1290,7 +1276,7 @@ impl Dispatcher {
         self.wait_on(generation, false);
     }
 
-    fn wait_on(&self, generation: Generation, worker: bool) {
+    fn wait_on(&self, generation: Generation, credit: bool) {
         let changed =
             || self.signal.generation.load(Ordering::SeqCst) != generation.0 || self.has_failed();
         if changed() {
@@ -1298,22 +1284,21 @@ impl Dispatcher {
         }
         let mut sleep = self
             .signal
-            .sleep
+            .credit_waiters
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        // Register before rechecking the generation under the lock. A publisher
+        // either observes a sleeper or advances the generation before that check.
         self.signal.sleepers.fetch_add(1, Ordering::SeqCst);
-        let wake = if worker {
-            *sleep += 1;
-            &self.signal.workers
-        } else {
-            &self.signal.wake
-        };
+        *sleep += usize::from(credit);
         while !changed() {
-            sleep = wake.wait(sleep).unwrap_or_else(PoisonError::into_inner);
+            sleep = self
+                .signal
+                .wake
+                .wait(sleep)
+                .unwrap_or_else(PoisonError::into_inner);
         }
-        if worker {
-            *sleep -= 1;
-        }
+        *sleep -= usize::from(credit);
         self.signal.sleepers.fetch_sub(1, Ordering::SeqCst);
     }
 
@@ -1367,13 +1352,10 @@ impl Dispatcher {
         }
         let unlocked = usize::from(info.ordered && !drained);
         let workers = DispatchSignal::additional_workers(published, unlocked);
-        if published.is_some_and(|count| count > 0)
-            || unlocked > 0
-            || drained
-            || info.limit != usize::MAX
-        {
-            self.signal
-                .notify(workers, published.is_none() || info.limit != usize::MAX);
+        if published.is_none() || info.limit != usize::MAX {
+            self.advance();
+        } else if published.is_some_and(|count| count > 0) || unlocked > 0 || drained {
+            self.signal.advance(workers);
         }
     }
 
@@ -2723,47 +2705,36 @@ mod tests {
     }
 
     #[test]
-    fn worker_and_coordinator_notifications_reach_their_own_waiters() {
+    fn a_credit_waiter_cannot_consume_the_only_work_notification() {
         use std::time::{Duration, Instant};
-        for worker in [false, true] {
-            let d = Dispatcher::new(vec![vec![]], 1);
-            let (send, receive) = std::sync::mpsc::channel();
-            let timeout = Duration::from_secs(5);
-            thread::scope(|scope| {
-                for pool in [true, false] {
-                    let d = &d;
-                    let send = send.clone();
-                    let generation = Generation(d.changes());
-                    scope.spawn(move || {
-                        d.wait_on(generation, pool);
-                        send.send(pool).unwrap();
-                    });
-                }
-                let deadline = Instant::now() + timeout;
-                while d.waiting() != 2 && Instant::now() < deadline {
-                    thread::yield_now();
-                }
-                let ready = d.waiting() == 2;
-                if ready {
-                    // Both waiters have entered their condition variables before the signal.
-                    drop(d.signal.sleep.lock().unwrap());
-                    d.signal.notify(usize::from(worker), !worker);
-                }
-                let deadline = Instant::now() + timeout;
-                let mut woke = false;
-                while let Ok(pool) =
-                    receive.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                {
-                    if pool == worker {
-                        woke = true;
-                        break;
-                    }
-                }
-                d.stop_claims();
-                assert!(ready);
-                assert!(woke, "the selected waiter observes the generation change");
-            });
-        }
+        let d = Dispatcher::new(vec![vec![]], 1);
+        let (send, receive) = std::sync::mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        thread::scope(|scope| {
+            for credit in [true, false] {
+                let d = &d;
+                let send = send.clone();
+                let generation = Generation(d.changes());
+                scope.spawn(move || {
+                    d.wait_on(generation, credit);
+                    send.send(credit).unwrap();
+                });
+            }
+            let deadline = Instant::now() + timeout;
+            while d.waiting() != 2 && Instant::now() < deadline {
+                thread::yield_now();
+            }
+            let ready = d.waiting() == 2;
+            if ready {
+                drop(d.signal.credit_waiters.lock().unwrap());
+                d.signal.advance(1);
+            }
+            let first = receive.recv_timeout(timeout);
+            let second = receive.recv_timeout(timeout);
+            d.stop_claims();
+            assert!(ready);
+            assert_ne!(first.unwrap(), second.unwrap());
+        });
     }
 
     /// The acknowledgement that frees a morsel waiting on an overlapping one wakes a claimant
