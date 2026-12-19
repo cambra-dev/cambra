@@ -539,8 +539,7 @@ fn a_product_of_collections() -> Built {
     ))
 }
 
-/// A region of the selected field of a record of values is the field's own region, and a region
-/// of another field names none of it.
+/// A selection keeps its field's region and widens a sibling's wake.
 #[test]
 fn select_field_over_a_product_of_collections_forwards_the_part_of_its_field() {
     assert_eq!(
@@ -557,7 +556,7 @@ fn select_field_over_a_product_of_collections_forwards_the_part_of_its_field() {
             0,
             &Projection::of_field("b", region())
         ),
-        []
+        [Projection::Everything]
     );
     assert_eq!(
         received(&a_product_of_collections, 0, &Projection::Everything),

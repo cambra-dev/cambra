@@ -56,11 +56,10 @@ use std::sync::{Arc, Weak};
 /// Regions carry no tile data. See `src/interpreter/design-operators.md`,
 /// "The notification contract".
 ///
-/// A planner reads a push's routes by walking the same `notify` with a routing landing
-/// ([`dispatcher::Landing::route`]), so planning reads the paths a delivery takes off the code
-/// that takes them. What `notify` does only for a delivery ([`dispatcher::Landing::is_delivery`])
-/// is not walked. A delivery that reaches a reader the walk of its pipeline did not reach fails
-/// the run (`src/interpreter/design-dispatcher.md`, "Running a compiled program").
+/// Planning calls `notify` with a routing landing for breaker outputs and a probe for sources.
+/// Every dependency must reach its reader during planning. A consumer can update its state
+/// during delivery ([`dispatcher::Landing::is_delivery`]) but must expose the same routes to
+/// the planner (`src/interpreter/design-dispatcher.md`, "Running a compiled program").
 pub trait Consumer: Send + Sync {
     /// Record an announced region and deliver it toward its dispatcher entries.
     ///
