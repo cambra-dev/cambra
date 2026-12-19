@@ -862,6 +862,18 @@ pub(crate) fn substitute(expr: Expr, name: &Name, replacement: &Expr) -> Expr {
     expr
 }
 
+/// Discharge `name` to `definition` in every type slot of `expr`, its terms left alone.
+fn close_types_over(expr: &mut Expr, name: &Name, definition: &Expr) {
+    fn go(e: &mut Expr, close: &crate::ccl::subst::Subst) {
+        e.walk_type_slots_mut(|ty| *ty = close.apply_type(ty));
+        e.walk_children_mut(|child| go(child, close));
+    }
+    go(
+        expr,
+        &crate::ccl::subst::Subst::discharge(name.clone(), definition.clone_preserving_ids()),
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Zip typing
 // ---------------------------------------------------------------------------
@@ -1034,7 +1046,7 @@ fn is_collection_result(ty: &Type) -> bool {
 ///
 /// ```text
 /// Case{scrutinee: None, [g₀ → e₀; …; gₙ → eₙ]}   (gₙ is the exhaustive trailing `true`)
-///   ⟹  (⧺ᵢ const(eᵢ) : {UIntRange(1) | π̂ᵢ} ⤇ V,  eₙ) ▷ final_or_default
+///   ⟹  (⧺ᵢ const(eᵢ) : {UIntRange(1) | π̂ᵢ} ⤇ V) ▷ final_or_default
 /// ```
 ///
 /// where `π̂ᵢ = gᵢ ∧ ¬⋁ⱼ<ᵢ gⱼ` ([`synthesize_arm_predicate`]). Each arm is a
@@ -1043,40 +1055,40 @@ fn is_collection_result(ty: &Type) -> bool {
 /// driver element** (see `src/interpreter/design-operators.md`): it does not
 /// vary with the driver position, so the whole one-element domain survives (gate
 /// holds) or is emptied (gate fails). The partition is exhaustive (the trailing
-/// `true` guard), so exactly one arm survives and the union has one element;
-/// `final_or_default`'s default `eₙ` is a type anchor for the empty case that
-/// cannot occur. The outer type is the `Case`'s own value type `V`, unchanged,
-/// so lambda_elim's type-preservation assertion holds.
+/// `true` guard), so exactly one arm survives and the union has one element:
+/// `final_or_default` takes the bare stream, with no default. Each value appears
+/// once, in its arm. The outer type is the `Case`'s own value type `V`, unchanged,
+/// so lambda_elim's type-preservation assertion holds. A one-branch `Case` is
+/// that branch's value.
 fn build_value_case_cform(
     ctx: &mut ElimContext,
     branches: Vec<Branch>,
     result_ty: Type,
 ) -> Result<Expr, LambdaElimError> {
     // Exhaustiveness invariant: a value-selecting `Case` must be total (a
-    // trailing `true` guard). `default_body` below becomes `final_or_default`'s
-    // default, and the whole first-match/`final_or_default` argument is sound only
-    // if the last arm is that unconditional fallback — a non-exhaustive `Case`
-    // reaching here would silently return the last arm's value with its gate
-    // false (an empty union → the wrong default). Lowering always appends the
-    // `true` complement (a ternary's `else`); assert it at this boundary.
+    // trailing `true` guard). Only then do the first-match gates partition the
+    // driver, so that the union holds exactly one position and the bare-stream
+    // `final_or_default` below has a value to extract. A non-exhaustive `Case`
+    // would leave the union empty where every gate fails. Lowering always appends
+    // the `true` complement (a ternary's `else`); assert it at this boundary.
     debug_assert!(
         branches
             .last()
             .is_some_and(|b| matches!(&b.guard.node, TypedExprNode::Lit(Lit::Bool(true)))),
         "value-selecting Case must be exhaustive (trailing `true` guard)"
     );
+    if let [_] = branches.as_slice() {
+        let branch = branches.into_iter().next().expect("one branch");
+        return elim_lambdas(ctx, branch.body);
+    }
     let bool_ty = Type::Base(BaseType::Bool);
     let driver_dom = Type::UIntRange(1);
 
     let mut prior_guards: Vec<Expr> = Vec::new();
     let mut arms: Vec<Expr> = Vec::new();
     let mut arm_domains: Vec<Type> = Vec::new();
-    let mut default_body: Option<Expr> = None;
 
-    // `final_or_default`'s default is the *last* branch's body, the one branch
-    // whose body reaches the output twice; the rest move whole into their arms.
-    let last = branches.len().saturating_sub(1);
-    for (i, b) in branches.into_iter().enumerate() {
+    for b in branches {
         let guard = elim_lambdas(ctx, b.guard)?;
         let body = elim_lambdas(ctx, b.body)?;
         // First-match gate π̂ᵢ, lifted to a constant-in-element predicate
@@ -1094,12 +1106,6 @@ fn build_value_case_cform(
         // gate (a leading `if True`) leaves the driver unrefined (always fires).
         let refined_dom = refine_with(driver_dom.clone(), &gate_fn);
         arm_domains.push(refined_dom.clone());
-        if i == last {
-            // A second place for every binder the body holds, so the copy binds its own.
-            let mut copy = body.duplicate();
-            crate::ccl::scope::freshen_bound_names(&mut copy, crate::ccl::Ids::Fresh);
-            default_body = Some(copy);
-        }
         // const(eᵢ) : {UIntRange(1) | π̂ᵢ} ⤇ V — lift the value over the gated driver.
         let arm = apply_primitive(
             body,
@@ -1107,12 +1113,6 @@ fn build_value_case_cform(
             Type::data_fun(refined_dom, result_ty.clone()),
         );
         arms.push(arm);
-    }
-
-    // A one-branch value `Case` denotes just that branch's value.
-    let default_body = default_body.expect("value-selecting Case has at least one branch");
-    if arms.len() == 1 {
-        return Ok(default_body);
     }
 
     // Union domain = Variant({Index(i): {UIntRange(1)|π̂ᵢ}}) — the same tagged
@@ -1126,12 +1126,10 @@ fn build_value_case_cform(
             .collect(),
     );
     let union_ty = Type::data_fun(union_dom, result_ty.clone());
-    let union = Expr::copair(arms).with_ty(union_ty.clone());
+    let union = Expr::copair(arms).with_ty(union_ty);
 
-    // (union, eₙ) ▷ final_or_default : V
-    let tuple_ty = Type::Tuple(vec![union_ty, result_ty.clone()]);
-    let arg = Expr::tuple(vec![union, default_body]).with_ty(tuple_ty);
-    Ok(apply_primitive(arg, Builtin::FinalOrDefault, result_ty))
+    // union ▷ final_or_default : V
+    Ok(apply_primitive(union, Builtin::FinalOrDefault, result_ty))
 }
 
 /// Compose one `Case` arm, declaring **both ends from the chain itself** rather
@@ -1264,8 +1262,7 @@ fn arms_variant(branches: &[Branch], scrut_ty: &Type) -> Type {
 ///   tag, not all prior arms.)
 /// - **The collapse needs no default.** The arms cover every tag the scrutinee can
 ///   carry, so exactly one position survives and `final_or_default` is applied to
-///   the bare stream. The guard form's default is its trailing `true` arm's value;
-///   a tag partition has no such arm, and inventing a value would mean silently
+///   the bare stream, as in the guard form. Inventing a value would mean silently
 ///   returning it if this totality argument were ever wrong.
 fn build_scrutinee_case_cform(
     ctx: &mut ElimContext,
@@ -2386,8 +2383,20 @@ fn elim_lambda_impl(
             let crate::ccl::TypedBinding {
                 name: v,
                 occurrence: v_occurrence,
+                transparency,
                 ..
             } = binding;
+            // Where the body's type reads a transparent `v`, the body's types are closed over `v`
+            // with `def` first, as inference closed the `let`'s type, so the lifted `let`'s type
+            // is the one inference recorded. Left reading `v`, they would read the lifted
+            // function, and the `let`'s type, closed over it, the eliminated definition: under
+            // the parameter's binder, which that definition's own types can read.
+            let mut let_body = *let_body;
+            if transparency == BindingTransparency::Transparent
+                && crate::ccl::ccl_utils::is_free_in_type(&v, &let_body.ty)
+            {
+                close_types_over(&mut let_body, &v, &def);
+            }
             let new_def = elim_lambda_kinded(ctx, param, param_ty, *def, fun_kind.clone())?;
             // In the let body, each free occurrence of v is replaced by x ▷ v
             // (i.e. the renamed function v applied to the current argument x).
@@ -2405,7 +2414,7 @@ fn elim_lambda_impl(
             };
             let call_v =
                 Expr::apply(x, Expr::var(&v).with_ty(new_def.ty.clone())).with_ty(call_v_result_ty);
-            let substituted_body = substitute(*let_body, &v, &call_v);
+            let substituted_body = substitute(let_body, &v, &call_v);
             let new_body =
                 elim_lambda_kinded(ctx, param, param_ty, substituted_body, fun_kind.clone())?;
             // The let's type is its own, lifted to a morphism of the parameter
@@ -4339,6 +4348,34 @@ mod tests {
             "let __scrutinee : {`fired{Int} | `idle} = `fired(1)\n\
              in (__scrutinee ▷ const ≫ variant_project(`fired) ≫ (id, 1 ▷ const) ▷ zip ≫ add \
              ⊎ __scrutinee ▷ const ≫ variant_project(`idle) ≫ 0 ▷ const) ▷ final_or_default"
+        );
+    }
+
+    /// A guard `Case` in value position holds each arm's value once. The first-match gates
+    /// partition the one-position driver, so `final_or_default` takes the bare union, and the
+    /// last arm's value is not repeated as a default:
+    ///
+    ///   { c → 1 ; true → 2 }  ⟹  (1 ▷ const ⊎ 2 ▷ const) ▷ final_or_default
+    #[test]
+    fn a_value_case_holds_each_arm_once() {
+        let branch = |guard: Expr, value: i64| Branch {
+            pattern: None,
+            guard,
+            body: lit(value).with_ty(int_ty()),
+        };
+        let case = Expr::new(TypedExprNode::Case {
+            scrutinee: None,
+            branches: vec![
+                branch(var("c").with_ty(bool_ty()), 1),
+                branch(Expr::lit(Lit::Bool(true)).with_ty(bool_ty()), 2),
+            ],
+            refuted: Default::default(),
+        })
+        .with_ty(int_ty());
+        let result = run(case).expect("lambda elimination");
+        assert_eq!(
+            symbolic(&result),
+            "(1 ▷ const ⊎ 2 ▷ const) ▷ final_or_default"
         );
     }
 

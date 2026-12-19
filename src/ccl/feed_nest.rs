@@ -200,6 +200,53 @@ impl FeedValue {
     }
 }
 
+/// `value`, a collection `levels` levels deep, read as that many loops: `𝑐 ≫ (λ 𝑢 → 𝑢)` for one
+/// level, `𝑐 ≫ (λ 𝑢 → 𝑢 ≫ (λ 𝑣 → 𝑣))` for two. Each level of a feed's contribution is a loop
+/// over a source ([`key_by_positions`], [`indexed_nest`]), and this is that form of a
+/// collection that holds the values a feed fed under loops, such as a loop step's slot of a
+/// shared value (`channelize`'s `slot_contribution`). A level whose values read its position
+/// binds it: `λ 𝑟 → (𝑟 ▷ 𝑐) ▷ (λ 𝑢 → …)`.
+pub(crate) fn as_generators(value: FeedValue, levels: usize) -> FeedValue {
+    if levels == 0 {
+        return value;
+    }
+    let ty = value.value.ty.clone();
+    let dependent = matches!(
+        ty.peel_refinements(),
+        Type::Fun { binder: crate::ccl::FunBinder::Whole(key), codomain, .. }
+            if crate::ccl::subst::codomain_depends_on(key, codomain)
+    );
+    if dependent {
+        let domain = source_domain(&ty).expect("a level of a contribution is a collection");
+        let position = crate::ccl::mut_elim::binding(Name::fresh("__level_at"), domain);
+        let item = value.apply_to(Expr::var(&position.name).with_ty(position.ty.clone()));
+        let element = crate::ccl::mut_elim::binding(Name::fresh("__level"), item.value.ty.clone());
+        let inner = as_generators(
+            FeedValue::new(
+                Expr::var(&element.name).with_ty(element.ty.clone()),
+                item.row.clone(),
+            ),
+            levels - 1,
+        );
+        return inner
+            .lambda(&element, None)
+            .apply_to(item.value)
+            .lambda(&position, Some(&ty));
+    }
+    let item = source_item(&ty);
+    let item_row = value
+        .row
+        .read_view()
+        .codomain()
+        .expect("a level of a contribution's row is a collection");
+    let element = crate::ccl::mut_elim::binding(Name::fresh("__level"), item.clone());
+    let inner = as_generators(
+        FeedValue::new(Expr::var(&element.name).with_ty(item), item_row),
+        levels - 1,
+    );
+    inner.lambda(&element, None).after(vec![value.value])
+}
+
 /// A feed out of a loop, lifted out of the loop with the values it fed: `view` holds them,
 /// keyed by the positions of the `levels` loops around the feed, curried outermost first —
 /// for an induction loop, `__hist ▷ .__to_<feed>` (`mut_elim`'s `hist_field_view`); for a

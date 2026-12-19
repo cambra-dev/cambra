@@ -52,7 +52,7 @@
 
 use crate::ccl::Duplicate;
 use crate::ccl::ccl_utils::{
-    PredMemo, apply_primitive, count_free, is_builtin, walk_held_terms_mut,
+    PredMemo, apply_primitive, chain_typed, count_free, is_builtin, walk_held_terms_mut,
 };
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::lambda_elim::{id, strength_over, zip_of, zip_pair};
@@ -1331,7 +1331,7 @@ fn try_uncurry_curried(expr: &mut Expr) -> bool {
                     (Some(d), Some(c)) => Type::fun(d, c),
                     _ => Type::Hole,
                 };
-                Some(Expr::compose(elts).with_ty(ty))
+                Some(chain_typed(elts, ty))
             }
         }
     }
@@ -1405,7 +1405,7 @@ fn try_uncurry_curried(expr: &mut Expr) -> bool {
             let s = chain(before_c.map(Expr::clone_preserving_ids).collect())
                 .expect("a narrowing chain has a step before the constant");
             let s_codomain = s.ty.codomain().unwrap_or(Type::Hole);
-            let gate = Expr::compose(vec![proj(0), s]).with_ty(Type::fun(keys.clone(), s_codomain));
+            let gate = chain_typed(vec![proj(0), s], Type::fun(keys.clone(), s_codomain));
             let read_codomain = read.ty.codomain().unwrap_or(Type::Hole);
             let pair = zip_pair(gate, read, &kind);
             let pair_codomain = pair.ty.codomain().unwrap_or(Type::Hole);
@@ -1449,11 +1449,13 @@ fn try_uncurry_curried(expr: &mut Expr) -> bool {
         *expr = g.with_ty(ty);
         return true;
     }
+    // In `p ≫ c`, a codomain of `c` that reads its input, as a `groupby` group's type reads its
+    // key, reads the component `p` projects ([`chain_typed`]).
     let read = |p: Expr, through: Option<Expr>| match through {
         None => p,
         Some(c) => {
             let c_codomain = c.ty.codomain().unwrap_or(Type::Hole);
-            Expr::compose(vec![p, c]).with_ty(Type::fun(keys.clone(), c_codomain))
+            chain_typed(vec![p, c], Type::fun(keys.clone(), c_codomain))
         }
     };
     let pairing = zip_pair(read(proj(0), chain(elts)), read(proj(1), t), &kind);

@@ -1072,6 +1072,14 @@ impl Tile {
                     mk.into_iter().enumerate().map(|(i, k)| (k, i)).collect();
                 take(v).into_iter().map(|k| pos[&k]).collect()
             }
+            // A `Unit` domain's one key is `()`, so every row reads the map's entry there, the
+            // last where it has several, as a key the other columns repeat reads its last.
+            (Tile::Scalar(ColumnValue::Units(n)), Tile::Scalar(ColumnValue::Units(mk))) => {
+                let at = mk
+                    .checked_sub(1)
+                    .expect("transform_by_map: the map has no entry at the key `()`");
+                vec![at; take(n)]
+            }
             (Tile::Scalar(ColumnValue::Variants(v)), Tile::Scalar(ColumnValue::Variants(mk))) => {
                 let pos: HashMap<Value, usize> =
                     mk.into_iter().enumerate().map(|(i, k)| (k, i)).collect();
@@ -1772,6 +1780,21 @@ mod tests {
             exact_keys.transform_by_map(Tile::from_ints(vec![7]), Tile::from_ints(vec![20])),
             Tile::from_ints(vec![20]),
         );
+    }
+
+    /// A `Unit` domain's one key is `()`, so each row of a `Units` column reads the map's entry
+    /// there.
+    #[test]
+    fn a_unit_key_reads_the_entry_at_unit() {
+        let mut keys = Tile::Scalar(ColumnValue::Units(2));
+        assert_eq!(
+            keys.transform_by_map(
+                Tile::Scalar(ColumnValue::Units(1)),
+                Tile::from_ints(vec![7])
+            ),
+            Tile::from_ints(vec![7, 7]),
+        );
+        assert!(keys.is_empty());
     }
 
     /// Equal integer columns can use different storage.

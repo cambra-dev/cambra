@@ -710,9 +710,9 @@ pub enum Builtin {
     /// an aggregate fold (no identity element), so it does not
     /// participate in `AggregateKind`.
     ///
-    /// Lambda elimination emits it for a guard-`Case`, whose trailing `true` arm supplies
-    /// the default. A loop's trailing read is not one: it samples the store
-    /// ([`Self::FinalRead`]).
+    /// Lambda elimination emits it over a bare stream for a value `Case`, whose arms partition
+    /// one position, and with a default for a scalar `match` with a `case _:` arm. A loop's
+    /// trailing read is not one: it samples the store ([`Self::FinalRead`]).
     ///
     /// TODO: Make the ordering requirement on this explicit.  Right now
     /// all of our types can be implicitly ordered, but that might not

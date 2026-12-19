@@ -354,11 +354,13 @@ input. It splits a pull the same way: a guard of its keys by tag reaches each ar
 under that arm's tag, an arm it names nothing of is not pulled, and a key guard of any other shape
 panics. A guard that names every arm of a union domain whole reads as the universal guard once
 closed over the tiling (`TileGuard::closed_over`), since a union predicate does not know the
-domain's tags. `TileProducer::release` closes the accumulated guard, so the releases of each arm add
-up to the universal guard, and a tagged union closes a pull's guard before splitting it. A flat
-union instead forwards the whole predicate over the domain shared by its arms, even when that domain
-is itself union-keyed. Prefix construction over union keys is specified under [Componentwise
-predicates and prefixes](#componentwise-predicates-and-prefixes).
+domain's tags. The closure reaches a union in a field of a product domain or in a tag's payload,
+and a factorized product is universal where each of its fields is. `TileProducer::release` closes
+the accumulated guard, so the releases of each arm add up to the universal guard, and a tagged
+union closes a pull's guard before splitting it. A flat union instead forwards the whole predicate
+over the domain shared by its arms, even when that domain is itself union-keyed. Prefix construction
+over union keys is specified under [Componentwise predicates and
+prefixes](#componentwise-predicates-and-prefixes).
 
 ### Keys that follow the level beneath
 
@@ -1698,8 +1700,8 @@ retains the maximum position. This key-value comparison agrees with the terminal
 only when the remaining rows are in key order. On a terminal delivery, it releases the source
 universally. A live position supplies the result; if none remains, extraction pulls the default.
 The default's extent must be included in the source codomain. `without_default` requires a source
-that cannot finish empty, such as an exhaustive tag partition. Extraction panics if that requirement
-is violated.
+that cannot finish empty, such as an exhaustive tag partition or a value `Case`'s first-match arms
+over one position. Extraction panics if that requirement is violated.
 
 A collection-valued result is the selected position's group taken out on its own
 (`Tile::group_at`): its whole sub-tile, with every level's predicates restated over the group's own
@@ -2238,7 +2240,9 @@ Four arms share an input across multiple downstream consumers:
   `__hist ≫ .k`, one history per enclosing position) is a *leaf*
   source over its own domain, so it is converted with **no** input (rather than
   the fanned slot, which it would reject); `zip_arms_at` co-aligns it with the
-  input-driven arms by domain position. This is the cross-domain co-iteration a
+  input-driven arms by domain position. A nested store's read keeps the level the zip is
+  converted at: it is a morphism of the enclosing position rather than a stream of its own, so
+  its steps convert one level in from the zip's. This is the cross-domain co-iteration a
   commit writer's source uses — `zip((reqs, __cnt.acc))` pairs the request stream
   with a request-indexed induction accumulator read so a commit decision can read
   the accumulator at its request position (`with begin(): balance += cnt`).

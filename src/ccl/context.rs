@@ -668,6 +668,17 @@ impl<'a> Blame<'a> {
         }]
     }
 
+    /// A program the language accepts and the compiler does not compile yet, found on a
+    /// tree after lowering: the lowering refusal of the gap, at the span of the node `error`
+    /// names.
+    fn internal(&self, error: Located<String>, tree: Option<&Expr>) -> Vec<CompileError> {
+        let span = self.span(error.node_id, tree);
+        vec![CompileError::Lower(LoweringError::internal(
+            span,
+            error.error,
+        ))]
+    }
+
     fn unsupported(&self, error: Located<String>, tree: Option<&Expr>) -> Vec<CompileError> {
         let span = self.span(error.node_id, tree);
         let mut related: Vec<(Span, String)> = error
@@ -3499,10 +3510,12 @@ fn run_passes(
     expr = recorded(capture_provenance, Phase::Inline, || {
         let expr = transact_phase::materialize_root_refs(expr);
         let expr = inline::inline_compute_lambdas(expr);
-        let expr = transact_phase::materialize_ref_accesses(expr).map_err(Refused::Unsupported)?;
+        let mut expr =
+            transact_phase::materialize_ref_accesses(expr).map_err(Refused::Unsupported)?;
         inline::check_parameter_lists_eliminated(&expr).map_err(Refused::Unsupported)?;
         crate::ccl::observe_world::check_filters(&expr)
             .map_err(|m| Refused::Internal("observeWorld", m))?;
+        discard_statement_values(&mut expr);
         crate::ccl::exceptions::eliminate(expr).map_err(Refused::Unsupported)
     })
     .map_err(|refused| match refused {
@@ -3558,6 +3571,7 @@ fn run_passes(
         .map_err(|e| blame.unsupported(e, Some(&expr)))?;
     mut_elim::check_iteration_channel_feeds(&expr)
         .map_err(|e| blame.unsupported(e, Some(&expr)))?;
+    mut_elim::check_nested_loop_filters(&expr).map_err(|e| blame.internal(e, Some(&expr)))?;
 
     // The rewrites the transactional slice runs before its own (binding sum loop sources,
     // splitting product cells) mint expression nodes, so both sit inside the phase's recording:
@@ -4106,6 +4120,85 @@ fn drop_plain_unboxes(expr: &mut Expr) {
         }
         false
     });
+}
+
+/// Nothing reads the value of an expression statement (`docs/chl-spec.md`, "4.9 Expression
+/// statement"), and inlining makes a call that is a statement the chain of its function's body.
+/// Once inlining has run, each chain a statement holds ends in `unit`, and so does each block of
+/// an `if`, `match`, `try` or `with begin():` block that a statement holds: the value one ended in
+/// becomes a statement of it. Exception elimination and the phases after it read what a statement
+/// holds as a chain of statements.
+fn discard_statement_values(expr: &mut Expr) {
+    let memo = crate::ccl::ccl_utils::PredMemo::new();
+    crate::ccl::ccl_utils::walk_nodes_mut(expr, &memo, &|_| true, &mut |e| match &mut e.node {
+        TypedExprNode::ExprStmt {
+            expr: statement, ..
+        } => discard_value(statement),
+        _ => false,
+    });
+}
+
+/// Discard the value of `e`, an expression whose value nothing reads: a chain ends in `unit`, and
+/// an `if`, `match`, `try` or `with begin():` block ends each of its blocks in `unit`
+/// ([`discard_chain_value`]), and is `unit` itself. Whether anything changed.
+fn discard_value(e: &mut Expr) -> bool {
+    let changed = match &mut e.node {
+        TypedExprNode::Case { branches, .. } => {
+            branches.iter_mut().fold(false, |changed, branch| {
+                discard_chain_value(&mut branch.body) | changed
+            })
+        }
+        TypedExprNode::Try { body, handlers } => handlers
+            .iter_mut()
+            .fold(discard_chain_value(body), |changed, handler| {
+                discard_chain_value(&mut handler.body) | changed
+            }),
+        TypedExprNode::Begin { body, .. }
+        | TypedExprNode::ExprStmt { body, .. }
+        | TypedExprNode::Let { body, .. }
+        | TypedExprNode::LetType { body, .. }
+        | TypedExprNode::LetRec { body, .. }
+        | TypedExprNode::DefGroup { body, .. }
+        | TypedExprNode::MutDecl { body, .. } => discard_chain_value(body),
+        _ => false,
+    };
+    if changed {
+        e.ty = Type::Base(crate::ccl::BaseType::Unit);
+    }
+    changed
+}
+
+/// End the chain `chain` in `unit`: the value `𝑣` it ends in becomes the statement `𝑣; unit`,
+/// whose value is discarded in turn ([`discard_value`]). Whether anything changed.
+fn discard_chain_value(chain: &mut Expr) -> bool {
+    let changed = match &mut chain.node {
+        TypedExprNode::Lit(crate::ccl::Lit::Unit) => false,
+        TypedExprNode::ExprStmt { body, .. }
+        | TypedExprNode::Let { body, .. }
+        | TypedExprNode::LetType { body, .. }
+        | TypedExprNode::LetRec { body, .. }
+        | TypedExprNode::DefGroup { body, .. }
+        | TypedExprNode::MutDecl { body, .. } => discard_chain_value(body),
+        _ => {
+            let mut value = std::mem::take(chain);
+            discard_value(&mut value);
+            let _g = crate::ccl::provenance::enter(
+                value.node_id(),
+                "inline.discard_value",
+                crate::ccl::provenance::Nature::Machinery,
+            );
+            let mut unit = Expr::lit(crate::ccl::Lit::Unit);
+            unit.ty = Type::Base(crate::ccl::BaseType::Unit);
+            let capabilities = value.capabilities.clone();
+            *chain = Expr::expr_stmt(value, unit);
+            chain.capabilities = capabilities;
+            return true;
+        }
+    };
+    if changed {
+        chain.ty = Type::Base(crate::ccl::BaseType::Unit);
+    }
+    changed
 }
 
 #[cfg(test)]

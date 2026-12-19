@@ -306,8 +306,8 @@ is typed as the whole `Case`'s, which can read the lambda's parameter through an
 a boxed arm over a group at the loop's key does. A scalar `Case` in value position uses a
 one-element iteration domain: each arm lifts its value over that domain, restricts it by its
 first-match condition, and the arms are unioned. `final_or_default` extracts the selected value.
-Its fallback is the exhaustive final arm. A collection-valued `Case` remains for
-conditional-collection planning.
+The arms partition that domain, so `final_or_default` takes no fallback. A collection-valued `Case`
+remains for conditional-collection planning.
 For a scalar pattern match, the branch condition comes from the scrutinee's tag.
 
 For a source followed by `λ x → Case { guard → action; true → unit }`, the `Compose` rule
@@ -343,7 +343,12 @@ reads, and the same rule applies to it.
 ### `Let` inside a lambda
 
 For `λ x → let v = def in body`, elimination keeps a `Let`: its bound expression becomes
-`λx→def`, and free uses of `v` in the body become `x ▷ v` before that body is eliminated.
+`λx→def`, and free uses of `v` in the body's terms become `x ▷ v` before that body is eliminated.
+Where the body's type reads a transparent `v`, the body's types are first closed over `v` with
+`def`, as inference closes the `Let`'s own type ([`let` binders and scope
+exit](type-inference.md#let-binders-and-scope-exit)). The `Let`'s type is then the type inference
+recorded for the lambda. Reading `x ▷ v`, the body's type would close over the definition
+elimination builds instead, under the binder of `x`, which that definition's own types can read.
 A collection `def` that reads `x` is the exception. It is a value per input, so elimination reads
 the `Let` as the application `def ▷ (λ v → body)`, and the application and nested-lambda rules
 carry `v` beside the input as data. Lifted, it would be a collection-valued function of the input,

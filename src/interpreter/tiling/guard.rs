@@ -1707,6 +1707,42 @@ mod tests {
         }
     }
 
+    /// A union in a component of a product domain closes over its tags: releasing each tag of
+    /// `_0` whole beside every `_1` is the universal guard, and one tag alone is not.
+    #[test]
+    fn a_union_component_of_a_product_domain_closes_over_its_tags() {
+        let unit = Extent::Base(BaseType::Unit);
+        let tiling = Tiling::data_function(
+            Extent::Record(HashMap::from([
+                (
+                    SmolStr::from("_0"),
+                    Extent::Union(TagMap::from_arms(vec![
+                        (FieldKey::Index(0), unit.clone()),
+                        (FieldKey::Index(1), unit),
+                    ])),
+                ),
+                (SmolStr::from("_1"), Extent::Base(BaseType::Int)),
+            ])),
+            Tiling::cells(Extent::Base(BaseType::Int)),
+        );
+        let beside_every_second = |tag: usize| {
+            TileGuard::Function(FunctionGuard::Domain(Predicate::record(HashMap::from([
+                (
+                    SmolStr::from("_0"),
+                    Predicate::tagged(
+                        TagMap::from_arms(vec![(FieldKey::Index(tag), Predicate::True)]),
+                        false,
+                    ),
+                ),
+                (SmolStr::from("_1"), Predicate::True),
+            ]))))
+        };
+        let first = beside_every_second(0);
+        assert!(!first.clone().closed_over(&tiling).is_universal());
+        let both = first.union(&beside_every_second(1));
+        assert!(both.closed_over(&tiling).is_universal());
+    }
+
     #[test]
     fn a_consumed_prefix_can_stop_inside_the_last_tag() {
         let tiling = keyed_by(TagMap::from_arms(vec![

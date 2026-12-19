@@ -63,8 +63,8 @@ pub(crate) fn unit_expr() -> Expr {
     u
 }
 
-/// Rewrite a tag-dispatching `Case` into the boolean-guard `Case` its two
-/// consumers are built from ([`Builtin::VariantIs`](crate::ccl::Builtin::VariantIs)
+/// Rewrite a tag-dispatching `Case` into the boolean-guard `Case` the writer walk
+/// is built from ([`Builtin::VariantIs`](crate::ccl::Builtin::VariantIs)
 /// for why the guard is a total test rather than a projection).
 ///
 /// Each arm's `Pattern` becomes a `variant_is(tag)` guard over the scrutinee, and
@@ -75,20 +75,17 @@ pub(crate) fn unit_expr() -> Expr {
 /// the decision commits at every position where a guard-`Case` leaves the
 /// changelog sparse.
 ///
-/// Both consumers dispatch on a guard and neither reads a `Pattern`: the
-/// induction writer merges the arms into one decision ([`crate::ccl::mut_elim`]'s
-/// `WriterWalk`), and the feed fan-out refines the loop source once per
-/// feeding arm ([`crate::ccl::channelize`]'s `try_extract_fanout_feed`). The
-/// rewrite runs in a phase rather than at lowering because both builtins are
-/// minted after inference.
+/// The writer walk ([`crate::ccl::mut_elim`]'s `WriterWalk`) dispatches on a guard and
+/// reads no `Pattern`. It merges a writer's arms into one decision, and it gives each
+/// feed of a loop's step the guards of the path it fires on, by which `channelize`
+/// restricts the loop's source. The rewrite runs in a phase rather than at lowering
+/// because both builtins are minted after inference.
 ///
-/// The scrutinee is substituted too, not bound. Each consumer lifts a
-/// sub-expression out of the arm — the fan-out composes the arm's feed value onto
-/// a refined source, the writer hoists it into a `__to_<feed>` decision field — so a
-/// `let` inside the arm strands its binder there, and a `let` around the `Case`
-/// puts its name in the write set, where it escapes the writer lambda. A loop's
-/// `match` scrutinee is the iteration variable or a projection of it, so the
-/// copies are reads.
+/// The scrutinee is substituted too, not bound. The writer hoists a sub-expression of
+/// the arm into a `__to_<feed>` decision field, so a `let` inside the arm strands its
+/// binder there, and a `let` around the `Case` puts its name in the write set, where it
+/// escapes the writer lambda. A loop's `match` scrutinee is the iteration variable or a
+/// projection of it, so the copies are reads.
 pub(crate) fn tag_case_to_guard_case_in(vars: &mut dyn Vars, case: Expr) -> Expr {
     let case_ty = case.ty.clone();
     let TypedExprNode::Case {
@@ -444,11 +441,10 @@ pub fn history_ty(domain_ty: &Type, value_ty: &Type) -> Type {
 /// consumers read ([`tag_case_to_guard_case`]).
 ///
 /// Applied to a whole body when that body has more than one consumer, rather than
-/// at each consumption point: the induction writer converts as it walks
-/// ([`crate::ccl::mut_elim`]'s `WriterWalk`), but a feed-only loop body goes
-/// to `channelize`'s fan-out and a transaction block goes to both a footprint scan
-/// and a decision walk, and a consumer left un-taught reads a `Pattern` it has no
-/// arm for.
+/// at each consumption point: the writer walk converts as it walks
+/// ([`crate::ccl::mut_elim`]'s `WriterWalk`), for a recurrence's writer and a feed-only
+/// loop's step alike, but a transaction block goes to both a footprint scan and a
+/// decision walk, and a consumer left un-taught reads a `Pattern` it has no arm for.
 ///
 /// **Statement position only**, which the `Unit` type identifies: an arm in
 /// statement position is a chain of effects ending in `unit`, and a `match`
@@ -658,7 +654,7 @@ pub(crate) fn predicate_term(vars: &mut dyn Vars, term: &Expr) -> Expr {
 /// - a value `Case` eliminated over its input, `𝑥 ▷ (⊔ᵢ (π̂ᵢ ▷ filter_values ≫ 𝑒ᵢ))`, reads back
 ///   as `{ 𝑔ᵢ → 𝑥 ▷ 𝑒ᵢ }`, each guard its leg's first-match gate with the earlier guards peeled
 ///   off ([`read_fan_out`]);
-/// - a value `Case` compiled to one position per arm, `(⊎ᵢ (𝑒ᵢ ▷ const), 𝑒ₙ) ▷ final_or_default`,
+/// - a value `Case` compiled to one position per arm, `(⊎ᵢ (𝑒ᵢ ▷ const)) ▷ final_or_default`,
 ///   reads back as `{ 𝑔ᵢ → 𝑒ᵢ }`, each guard read from its arm's domain
 ///   ([`read_value_case_cform`]);
 /// - a form planning stages reads as what it stages, since an application only reaches keys in
@@ -1591,7 +1587,8 @@ fn gate_gap(vars: &mut dyn Vars, legs: &[Expr], live: &[usize]) -> Option<String
     None
 }
 
-/// The conjuncts of `guard`, its `and`s flattened.
+/// The conjuncts of `guard`, its `and`s flattened. A `true` conjunct holds everywhere, so it is
+/// no conjunct: the trailing arm of `{𝑐 → 𝑎; true → 𝑏}` is `true ∧ ¬𝑐`, which `¬𝑐` alone states.
 fn conjuncts_of(guard: Expr, into: &mut Vec<Expr>) {
     match guard.node {
         TypedExprNode::BinOp {
@@ -1603,6 +1600,7 @@ fn conjuncts_of(guard: Expr, into: &mut Vec<Expr>) {
             conjuncts_of(*left, into);
             conjuncts_of(*right, into);
         }
+        TypedExprNode::Lit(Lit::Bool(true)) => {}
         _ => into.push(guard),
     }
 }
@@ -1794,27 +1792,20 @@ fn peel_first_match(mut guard: Expr, earlier: &[Branch]) -> Option<Expr> {
 }
 
 /// A value `Case` lambda elimination compiled to its C-form,
-/// `(⊎ᵢ (𝑒ᵢ ▷ const) : {0..1 | π̂ᵢ} ⤇ 𝑉, 𝑒ₙ) ▷ final_or_default` (`lambda_elim`'s
+/// `(⊎ᵢ (𝑒ᵢ ▷ const) : {0..1 | π̂ᵢ} ⤇ 𝑉) ▷ final_or_default` (`lambda_elim`'s
 /// `build_value_case_cform`), read back as the `Case` it was, `{ 𝑔ᵢ → 𝑒ᵢ }`; `None` for any
 /// other `final_or_default` argument.
 ///
 /// Arm `𝑖`'s first-match gate `π̂ᵢ` is in its type alone: the refinement `__elem ▷ (π̂ᵢ ▷ const)`
 /// of its one-position domain, which a trivially true gate leaves unrefined. Its guard `𝑔ᵢ` is
-/// `π̂ᵢ` with the earlier arms' guards peeled off, as [`read_fan_out`] reads a leg's. The default
-/// `𝑒ₙ` is the last arm's value again.
+/// `π̂ᵢ` with the earlier arms' guards peeled off, as [`read_fan_out`] reads a leg's.
 fn read_value_case_cform(
     vars: &mut dyn Vars,
     argument: &Expr,
     ty: &Type,
     fuel: &mut usize,
 ) -> Option<Expr> {
-    let TypedExprNode::Tuple(parts) = &argument.node else {
-        return None;
-    };
-    let [union, _default] = parts.as_slice() else {
-        return None;
-    };
-    let TypedExprNode::Copair(arms) = &union.node else {
+    let TypedExprNode::Copair(arms) = &argument.node else {
         return None;
     };
     let mut branches: Vec<Branch> = Vec::with_capacity(arms.len());
