@@ -333,3 +333,175 @@ fn the_oldest_pending_attempt_bounds_validation_during_a_concurrent_pull() {
     assert_eq!(root.lookup(&int(0)), Some(int(0)));
     assert_eq!(root2.lookup(&int(0)), Some(int(55)));
 }
+
+#[test]
+fn an_entry_reader_carries_the_published_root_in_its_attempt() {
+    use crate::interpreter::tile_operators::test_helpers::NotifyingOp;
+    let key = acct("map");
+    let extent = Extent::Function {
+        domain: Box::new(value_extent()),
+        codomain: Box::new(value_extent()),
+    };
+    let tiling = full_store_tiling(
+        commit_clock_domain(),
+        HashMap::from([("map".into(), Tiling::cells(extent.clone()))]),
+    );
+    let mut engine = CommitEngine::new(HashMap::from([(key.clone(), int_map(&[(1, 10)]))]));
+    let proposal = Effect {
+        snapshot: pos(0),
+        writes: HashMap::from([(key.clone(), Change::bindings(vec![(int(1), Some(int(11)))]))]),
+    };
+    assert!(matches!(
+        engine.attempt_static(&[], proposal, None),
+        CommitOutcome::Committed { .. }
+    ));
+    let published = engine.transactions().current(&key).unwrap();
+    let (store, _) = NotifyingOp::new(engine.render_full_store_tile(&tiling), tiling);
+    let mut driver = TransactDriver::new(
+        Arc::new(store),
+        0,
+        Arc::new(ItemSource::new(&[1])),
+        vec![key],
+        &[],
+        vec![extent],
+        value_extent(),
+        None,
+    );
+    driver.share_map(0);
+    let driver = Arc::new(driver);
+    let mut reader = driver.clone().subscribe(
+        driver.tiling().universal_guard(),
+        Box::new(|| {}),
+        &mut SubscribeContext::new(),
+    );
+    let attempt = advance_drive(&mut reader);
+    let (row, fields) = driver_row(&attempt, &attempt_key(0, &pos(0), &pos(1)));
+    let Some(c) = fields[&tuple_field(0)].store_row(row) else {
+        panic!("an entry slot carries a shared map")
+    };
+    let StoreRow::Snapshot(map) = c else {
+        panic!("an entry slot carries the root at its tick")
+    };
+    assert!(map.shares_root(published));
+    assert_eq!(map.get(&int(1)), Some(&int(11)));
+}
+
+// A single worker runs every operator on the calling thread, so the counter sees
+// intermediate replacements too. Debug checks expand maps to compare their contents.
+fn point_snapshot(store: &mut DispatchedStore) -> Tile {
+    #[cfg(not(debug_assertions))]
+    map_pages::MATERIALIZATIONS.set(0);
+    let tile = store.snapshot_with(|store| {
+        crate::interpreter::dispatcher::run_program_with_workers(&mut store.program, 1, 1)
+            .expect("the fixture dispatches");
+    });
+    #[cfg(not(debug_assertions))]
+    assert_eq!(
+        map_pages::MATERIALIZATIONS.get(),
+        0,
+        "point reads never expand a map root"
+    );
+    tile
+}
+
+#[test]
+fn entry_increments_do_not_materialize_the_map() {
+    let mut store = DispatchedStore::new(indoc::indoc! {"
+        def or_zero(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v): v
+                case Option::none: 0
+        out = test_sink()
+        m: Cell(Map(Int, Int)) := box(map([(1, 10), (3, 100)]))
+        for k in [1, 2, 1, 2]:
+            with begin():
+                next = or_zero(m[k]) + 1
+                m[k] := next
+                out << next
+    "});
+    let tile = point_snapshot(&mut store);
+    let Some(StoreRow::Map(map)) = tile.store_base("m").unwrap().store_row(0) else {
+        panic!("the transaction publishes a map root")
+    };
+    assert_eq!(map.current.get(&int(1)), Some(&int(12)));
+    assert_eq!(map.current.get(&int(2)), Some(&int(2)));
+    assert_eq!(map.current.get(&int(3)), Some(&int(100)));
+}
+
+#[test]
+fn conditional_entry_reads_and_replacements_keep_the_original_snapshot() {
+    for (keys, body, expected, replies, shared) in [
+        (
+            "1, 2",
+            "out << or_zero(m[k]) if k == 1 else 0",
+            10,
+            [10, 0],
+            true,
+        ),
+        (
+            "1, 1",
+            indoc::indoc! {"
+                out << or_zero(m[k])
+                m := box(map([(1, 42)]))
+            "},
+            42,
+            [10, 42],
+            true,
+        ),
+        (
+            "1, 1",
+            indoc::indoc! {"
+                out << or_zero(m[k])
+                m := box(map([(1, 42)])) if or_zero(m[k]) == 10 else box(map([(1, 4)]))
+            "},
+            4,
+            [10, 42],
+            true,
+        ),
+        (
+            "2, 1",
+            indoc::indoc! {"
+                if k == 1:
+                    m := box(map([(1, 42)]))
+                out << or_zero(m[1])
+            "},
+            42,
+            [10, 42],
+            false,
+        ),
+    ] {
+        let body = body.trim_end().replace('\n', "\n        ");
+        let source = indoc::formatdoc! {"
+            def or_zero(o: Option(Int)) => Int:
+                match o:
+                    case Option::some(v): v
+                    case Option::none: 0
+            out = test_sink()
+            m: Cell(Map(Int, Int)) := box(map([(1, 10), (3, 100)]))
+            for k in [{keys}]:
+                with begin():
+                    {body}
+        "};
+        let mut store = DispatchedStore::new(&source);
+        let tile = if shared {
+            point_snapshot(&mut store)
+        } else {
+            store.snapshot()
+        };
+        let Some(StoreRow::Map(map)) = tile.store_base("m").unwrap().store_row(0) else {
+            panic!("the transaction publishes a map root")
+        };
+        assert_eq!(map.current.get(&int(1)), Some(&int(expected)), "{body}");
+        let Value::Function(rows) = store.out.value().unwrap() else {
+            panic!("replies form a collection")
+        };
+        assert_eq!(rows.len(), replies.len());
+        for row in rows {
+            assert_eq!(
+                row.output,
+                int(replies[row.input.as_position() as usize]),
+                "{body}"
+            );
+        }
+    }
+}
