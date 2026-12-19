@@ -2730,7 +2730,7 @@ pub fn check_module(
                         if ty.is_unresolved() {
                             collect_type_errors(
                                 ty,
-                                at,
+                                &at,
                                 Strictness::Strict,
                                 errors,
                                 &mut HashSet::new(),
@@ -3281,7 +3281,7 @@ fn collect_expr_errors(
 ) {
     collect_type_errors(
         &expr.ty,
-        &symbolic(expr),
+        &std::fmt::from_fn(|f| f.write_str(&symbolic(expr))),
         strictness,
         &mut NodeErrors::new(errors, expr.node_id()),
         seen_refinements,
@@ -3293,7 +3293,7 @@ fn collect_expr_errors(
             for param in params {
                 collect_type_errors(
                     &param.ty,
-                    param.name.base(),
+                    &param.name.base(),
                     strictness,
                     &mut NodeErrors::new(errors, expr.node_id()),
                     seen_refinements,
@@ -3304,7 +3304,7 @@ fn collect_expr_errors(
         TypedExprNode::Let { binding, .. } => {
             collect_type_errors(
                 &binding.ty,
-                binding.name.base(),
+                &binding.name.base(),
                 strictness,
                 &mut NodeErrors::new(errors, expr.node_id()),
                 seen_refinements,
@@ -3328,7 +3328,7 @@ fn collect_expr_errors(
                 if let Some(p) = &b.pattern {
                     collect_type_errors(
                         &p.binding.ty,
-                        p.binding.name.base(),
+                        &p.binding.name.base(),
                         strictness,
                         &mut NodeErrors::new(errors, expr.node_id()),
                         seen_refinements,
@@ -3344,7 +3344,7 @@ fn collect_expr_errors(
             for (b, _) in bindings {
                 collect_type_errors(
                     &b.ty,
-                    b.name.base(),
+                    &b.name.base(),
                     strictness,
                     &mut NodeErrors::new(errors, expr.node_id()),
                     seen_refinements,
@@ -3357,7 +3357,7 @@ fn collect_expr_errors(
         TypedExprNode::For { target, .. } => {
             collect_type_errors(
                 &target.ty,
-                target.name.base(),
+                &target.name.base(),
                 strictness,
                 &mut NodeErrors::new(errors, expr.node_id()),
                 seen_refinements,
@@ -3388,14 +3388,15 @@ impl<'a> NodeErrors<'a> {
 
 /// Collect all holes and unresolved inference variables in `ty` into `errors`.
 ///
-/// `context_sym` is the symbolic representation of the expression whose type
-/// is being checked, used as the context string in any error pushed.
+/// `context_sym` renders the expression whose type is being checked, as the context string
+/// of any error pushed. It renders only when an error is reported: rendering every node's
+/// subtree on the walk down would make the walk quadratic in the tree's depth.
 ///
 /// `seen_refinements` breaks cycles through `Type::Refinement` predicates
 /// whose expression type slots contain the same refinement.
 fn collect_type_errors(
     ty: &Type,
-    context_sym: &str,
+    context_sym: &dyn std::fmt::Display,
     strictness: Strictness,
     errors: &mut NodeErrors<'_>,
     seen_refinements: &mut HashSet<crate::ccl::PredicateId>,
