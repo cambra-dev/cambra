@@ -122,8 +122,7 @@
 //!
 //! # A loop reads what it does not write once
 //!
-//! A loop body — a `For`'s, or the lambda of a feed-only loop's `source ≫ λ` —
-//! starts with a segment open on each mutable variable it reads and never
+//! A `For`'s body starts with a segment open on each mutable variable it reads and never
 //! writes, under the enclosing block's binder for it ([`loop_body`]). No
 //! iteration changes such a variable, so every iteration reads the value it held
 //! when the loop began, and one binding ahead of the loop statement denotes it. A
@@ -385,28 +384,6 @@ fn operand(mut expr: Expr, muts: &Muts, open: &mut Open, minted: &mut Minted) ->
 
             TypedExprNode::For { iter, body, .. } => {
                 **iter = operand(std::mem::take(iter), muts, open, minted);
-                **body = loop_body(std::mem::take(body), muts, open, minted);
-                expr
-            }
-
-            // A loop that writes no mutable variable declared before it, lowered as
-            // `source ≫ (λ target → body)` (`Expr::for_loop`). Lowering builds no
-            // other `Compose` in a term, so the lambda is a loop body rather than a
-            // function value.
-            TypedExprNode::Compose(stages) => {
-                let [source, stage] = stages.as_mut_slice() else {
-                    panic!(
-                        "a `Compose` before inference is a for loop's `source ≫ λ`, got {} stages",
-                        stages.len()
-                    )
-                };
-                let TypedExprNode::Lambda { body, .. } = &mut stage.node else {
-                    panic!(
-                        "a `Compose` before inference is a for loop's `source ≫ λ`, got stage {}",
-                        symbolic(stage)
-                    )
-                };
-                *source = operand(std::mem::take(source), muts, open, minted);
                 **body = loop_body(std::mem::take(body), muts, open, minted);
                 expr
             }
@@ -1290,7 +1267,10 @@ mod tests {
             .find("__read ^= x")
             .unwrap_or_else(|| panic!("one binding: {s}"));
         assert_eq!(s.matches("__read ^= x").count(), 1, "one binding: {s}");
-        assert!(binding < s.find('≫').unwrap(), "ahead of both loops: {s}");
+        assert!(
+            binding < s.find("for ").unwrap(),
+            "ahead of both loops: {s}"
+        );
         assert!(s.contains("__read + 1"), "the read is named: {s}");
     }
 
@@ -1303,7 +1283,7 @@ mod tests {
         let first = s
             .find("__read ^= x")
             .unwrap_or_else(|| panic!("a binding: {s}"));
-        assert!(first > s.find('λ').unwrap(), "inside the body: {s}");
+        assert!(first > s.find(" do ").unwrap(), "inside the body: {s}");
     }
 
     /// With no type spelling a binder, unbinding restores the tree the phase was

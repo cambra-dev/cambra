@@ -1,5 +1,5 @@
-//! `for`-loop lowering: side-effecting / generator (`yield`) loops lowering to
-//! `For` nodes, and mutation-accumulation loops lowering to `Loop` nodes.
+//! `for`-loop lowering: every `for`, a generator's (`yield`) included, lowers to a direct-mirror
+//! `For` node.
 
 use crate::ccl::Annotation;
 use crate::ccl::Occurrence;
@@ -34,11 +34,6 @@ pub(super) fn for_body_has_yield(stmts: &[Spanned<ChlStmt>]) -> bool {
 
 /// Whether a `<<` feed statement sits in `stmts` or beneath it, in the blocks
 /// [`for_body_has_yield`] searches.
-///
-/// Used to keep a feed-bearing side-effect loop on the `Compose`/`channelize`
-/// path: only a loop with neither a feed nor a yield (a bare-effect body such
-/// as `for x: bump(cnt)`, whose only possible effect is a hidden mutable write
-/// inside a call) is routed to the direct-mirror `For` marker.
 pub(super) fn for_body_has_feed(stmts: &[Spanned<ChlStmt>]) -> bool {
     any_stmt_beneath(stmts, &|stmt| match &stmt.node {
         ChlStmt::Expr(value) => matches!(value.node, ChlExpr::Feed { .. }),
@@ -65,163 +60,44 @@ fn any_stmt_beneath(stmts: &[Spanned<ChlStmt>], p: &dyn Fn(&Spanned<ChlStmt>) ->
     })
 }
 
-/// Whether the loop body contains a `with begin():` transaction block, as one of its
-/// statements or in a branch of an `if`, a `match` or a `try`.
-///
-/// A routing predicate, like [`for_body_has_yield`]/[`for_body_has_feed`]: a
-/// for-loop whose body has a `with` block (with or without sibling induction
-/// writes/feeds) takes the direct-mirror `For` path, where the block lowers to a
-/// [`TypedExprNode::Begin`] marker `transact_phase` later strips. A `with` in an inner
-/// `for` is that loop's, which [`body_has_with`] asks about.
-pub(super) fn for_body_has_with(stmts: &[Spanned<ChlStmt>]) -> bool {
-    stmts
-        .iter()
-        .any(|stmt| is_with(stmt) || stmt.node.branch_blocks().into_iter().any(for_body_has_with))
-}
-
-/// Whether `stmt` is a `with begin():` block, as a statement or on an assignment's right-hand
-/// side (`x = with begin(): …`).
-fn is_with(stmt: &Spanned<ChlStmt>) -> bool {
-    matches!(stmt.node, ChlStmt::With { .. })
-        || block_value_stmt(stmt).is_some_and(|inner| matches!(inner.node, ChlStmt::With { .. }))
-}
-
-/// Lower a `for` statement to a `Compose([src, Lambda(x, body)])` CCL expression.
-///
-/// When the body contains `yield`, the loop is desugared:
+/// Lower a `for` statement to the direct-mirror `For` node ([`lower_direct_mirror_loop`]),
+/// sequenced before `rest`, the statements after it. A loop with no `rest` ends its block, and its
+/// value is the block's: the unit, or the collection of its yields for a loop whose body yields.
+/// Such a generator loop feeds each yield to a defer bound around it, so
 /// ```text
 /// for i in src:
 ///     yield e
 /// ```
-/// becomes
+/// at the end of a block becomes
 /// ```text
-/// let __result = Defer in
-///     (src ≫ λ i → feed(__result, e); unit); __result
+/// let __result = Defer in (for i in src do feed(__result, e); unit); __result
 /// ```
-///
-/// The step is a chain of the body's statements ending in `unit`
-/// ([`lower_feed_only_body`]).
-///
-/// When the body uses `<<` directly (feeding into a pre-existing defer), the
-/// Compose+Lambda is returned with `Unit` type.
-///
-/// `outer_bindings` carries all names in scope above this loop (function args
-/// and preceding lets). Assignments to these names inside the body are rejected
-/// as mutation.
-pub(super) fn lower_generator_for(
-    target: &Spanned<AssignTarget>,
-    iter: &Spanned<ChlExpr>,
-    body: &[Spanned<ChlStmt>],
-    outer_bindings: &HashSet<String>,
-    for_span: Span,
+pub(super) fn lower_for_loop(
+    site: &ForSite<'_>,
+    rest: Option<Expr>,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
-    let iter_var = extract_name_target(target, "for-loop target")?;
-
-    if for_body_has_yield(body) {
-        // A generator with loop-carried state (the mutability design notes' §4b) — yield
-        // alongside mutation of an outer-scope variable — routes through the
-        // direct-mirror `For`/`MutWrite`/`Feed` path; the unified letrec
-        // phase (src/ccl/design/mutability.md) builds the recurrence and
-        // hoists the yield-feed to an ordinary feed of the loop's history.
-        // Detect loop-carried writes (`:=` / `+=` to an outer-scope name) so we
-        // can dispatch on them; mutability of each write is checked
-        // post-inference, not here.
-        let acc_names = find_mutation_loop_vars(body, outer_bindings);
-        if carries_state(body, &acc_names) {
-            // The generator's defer is bound around the loop and used as the
-            // continuation — same shape as the plain yield-only path below.
-            let defer_name = ctx.fresh_result_name();
-            let continuation = ctx.tag_machinery(
-                Expr::var(defer_name.clone()),
-                for_span,
-                "lower.generator_defer",
-            );
-            let site = ForSite {
-                target,
-                iter,
-                body_stmts: body,
-                acc_names: &acc_names,
-                outer_bindings,
-                for_span,
-            };
-            let inner = lower_direct_mirror_loop(&site, continuation, Some(&defer_name), ctx)?;
-            return Ok(generator_defer_binding(defer_name, inner, for_span, ctx));
-        }
-
-        let source = lower_loop_source(iter, ctx)?;
-        // Plain yield without loop-carried mutation: desugar yield → defer + feed.
-        let defer_name = ctx.fresh_result_name();
-        let for_body = lower_feed_only_body(
-            &iter_var,
-            body,
-            Some(&defer_name),
-            outer_bindings,
-            for_span,
-            ctx,
-        )?;
-        let for_node = tagged_for_loop(iter_var, target.span, source, for_body, for_span, ctx);
-        let feed_var = ctx.tag_machinery(
-            Expr::var(defer_name.clone()),
-            for_span,
-            "lower.generator_defer",
-        );
-        let seq = ctx.tag_machinery(
-            Expr::expr_stmt(for_node, feed_var),
-            for_span,
-            "lower.generator_defer",
-        );
-        Ok(generator_defer_binding(defer_name, seq, for_span, ctx))
-    } else {
-        let source = lower_loop_source(iter, ctx)?;
-        let for_body = lower_feed_only_body(&iter_var, body, None, outer_bindings, for_span, ctx)?;
-        Ok(tagged_for_loop(
-            iter_var,
-            target.span,
-            source,
-            for_body,
-            for_span,
-            ctx,
-        ))
+    if !for_body_has_yield(site.body_stmts) {
+        let rest = rest.unwrap_or_else(|| {
+            ctx.tag_machinery(Expr::lit(Lit::Unit), site.for_span, "lower.loop_unit")
+        });
+        return lower_direct_mirror_loop(site, rest, None, ctx);
     }
-}
-
-/// Build the `Compose([source, Lambda(iter_var, body)])` loop encoding (the
-/// shape of [`Expr::for_loop`]), tagging **both** minted nodes — the `Compose`
-/// and the interior `Lambda` — as the for statement's direct image. The comprehension phase
-/// indexes it by its position before inference ([`crate::ccl::comprehension`]).
-///
-/// Stamped `Data`: a loop over a collection *is* that collection mapped, and
-/// this is the site that knows it. Leaving the function unstamped would hand the
-/// question to whatever consumed the chain, which is how a loop ends up reading
-/// as a compute function.
-fn tagged_for_loop(
-    iter_var: String,
-    target_span: Span,
-    source: Expr,
-    body: Expr,
-    for_span: Span,
-    ctx: &mut LoweringContext,
-) -> Expr {
-    let occurrence = ctx.occurrence_at(target_span);
-    let lambda = ctx.tag_image(
-        Expr::lambda(iter_var, occurrence, Type::Hole, body),
-        for_span,
-    );
-    // A loop is a generator, so it reads its source as a comprehension does: through
-    // `unbox`, which is the source itself for a plain collection and the witness the value
-    // carries for a sum.
-    let unbox = ctx.tag_machinery(
-        Expr::builtin(crate::ccl::Builtin::Unbox),
-        for_span,
-        "lower.loop_source",
-    );
-    let read = ctx.tag_machinery(Expr::apply(source, unbox), for_span, "lower.loop_source");
-    ctx.tag_image(
-        Expr::compose(vec![read, lambda])
-            .with_user_annotation(Type::data_fun(Type::Hole, Type::Hole)),
-        for_span,
-    )
+    let defer_name = ctx.fresh_result_name();
+    let rest = rest.unwrap_or_else(|| {
+        ctx.tag_machinery(
+            Expr::var(defer_name.clone()),
+            site.for_span,
+            "lower.generator_defer",
+        )
+    });
+    let inner = lower_direct_mirror_loop(site, rest, Some(&defer_name), ctx)?;
+    Ok(generator_defer_binding(
+        defer_name,
+        inner,
+        site.for_span,
+        ctx,
+    ))
 }
 
 /// Wrap a generator's lowered loop in its synthesized defer binding,
@@ -268,8 +144,8 @@ pub(super) fn outer_binding_write_error(span: Span, name: &str) -> LoweringError
 /// A mutable variable scoped to one iteration is a recurrence nested inside the loop's,
 /// which is the nested `Transact` a nest builds ([`body_introduced_mut_vars`]). Two introductions
 /// are not that: a **transactional** one, sequenced by commit time rather than by the loop
-/// around it, and one in a *generator* body, whose statements the yield path lowers
-/// without a recurrence.
+/// around it, and one in a loop that writes no mutable variable declared before it, which has
+/// no recurrence for the introduction to nest in.
 ///
 /// Blocked at lowering rather than misinterpreted: the alternative every spelling used to
 /// fall back on is a per-iteration shadowing `let`, which silently discards each update at
@@ -400,47 +276,6 @@ impl ForPattern {
     }
 }
 
-/// Whether a loop over `body` carries something from one iteration to the next, which makes it
-/// the direct-mirror `For` that `mut_elim` folds into a recurrence rather than a feed-only loop:
-/// a write to a mutable variable declared outside it (`acc_names`), a `with begin():` block, or
-/// a bare call, which may write a mutable variable through a borrowed parameter where lowering
-/// cannot see it.
-///
-/// A `raise` or a `try` is not one: exception elimination eliminates a feed-only loop whose body
-/// may raise over its positions, as it does a `For` (`is_feeding_loop` in
-/// `crate::ccl::exceptions`).
-pub(super) fn carries_state(body: &[Spanned<ChlStmt>], acc_names: &[String]) -> bool {
-    !acc_names.is_empty() || for_body_has_with(body) || body_has_bare_call(body)
-}
-
-/// The body of a feed-only loop over `iter_var`: one that carries nothing from one iteration
-/// to the next ([`carries_state`]) and feeds, yields or sits in a feed-only loop. It is a
-/// chain of statements ending in `unit`, which [`lower_loop_body_chain`] builds as it builds a
-/// mutation loop's body. With no mutable variable for the chain to write, a `:=` or `op=` in it
-/// is refused there.
-///
-/// `outer_bindings` holds the names bound above the loop, which the body may not rebind with
-/// `=` ([`refuse_outer_rebinding`]).
-fn lower_feed_only_body(
-    iter_var: &str,
-    body: &[Spanned<ChlStmt>],
-    yield_defer: Option<&str>,
-    outer_bindings: &HashSet<String>,
-    for_span: Span,
-    ctx: &mut LoweringContext,
-) -> Result<Expr, LoweringError> {
-    refuse_outer_rebinding(body, outer_bindings, HashSet::from([iter_var.to_string()]))?;
-    // The loop target shadows a like-named root cell in the body.
-    ctx.with_shadowed([iter_var.to_string()], |ctx| {
-        let enclosing = EnclosingLoop {
-            yield_defer,
-            folded: false,
-            written: &[],
-        };
-        lower_loop_body_chain(body, &[], enclosing, outer_bindings, for_span, false, ctx)
-    })
-}
-
 /// Refuse a statement of `body` that binds with `=`, a `def` or a declaration a name bound
 /// outside the loop body, `mutation_scope` (`docs/chl-spec.md`, "4.6 `for` — iteration").
 ///
@@ -542,9 +377,9 @@ fn arm_binders(arm: &chl_parser::ast::MatchArm) -> Vec<String> {
 /// shorthand `+=` ([`ChlStmt::AugAssign`]). A plain `=` ([`ChlStmt::Assign`]) is
 /// an immutable binding, never a mutable write — a loop body's `x = e` is a
 /// per-iteration `let`, so it is *not* a loop-carried accumulator and does not
-/// qualify here. (A plain `=` to a name bound *outside* the loop is then caught
-/// as an error by the generator-loop path, which forbids rebinding an outer
-/// name — the author must use `:=` to write a mutable variable.) `<<=` is a
+/// qualify here. (A plain `=` to a name bound *outside* the loop is then refused
+/// by [`refuse_outer_rebinding`] — the author must use `:=` to write a mutable
+/// variable.) `<<=` is a
 /// [`ChlStmt::Define`] (deferred-collection define, not a mutation) and is
 /// rejected here automatically.
 fn mutation_target_name(stmt: &Spanned<ChlStmt>) -> Option<&str> {
@@ -638,30 +473,6 @@ fn collect_mutation_loop_vars(
     }
 }
 
-/// The first name a top-level plain `=` ([`ChlStmt::Assign`]) in `body` binds, through a
-/// destructuring pattern included, that is bound outside the loop (`mutation_scope`).
-///
-/// `=` binds immutably, so such a write is not a mutable-variable mutation: it is a
-/// per-iteration shadow that silently discards each update, almost always a
-/// mistaken accumulator. A feed-only loop refuses one at any depth
-/// ([`refuse_outer_rebinding`]); a mutation loop's caller uses this to refuse one in the
-/// body's own statements and point the author at `:=`. Real mutations
-/// (`:=` / `+=`) are surfaced by [`find_mutation_loop_vars`], not here.
-pub(super) fn first_outer_plain_assign<'a>(
-    body: &'a [Spanned<ChlStmt>],
-    mutation_scope: &HashSet<String>,
-) -> Option<&'a str> {
-    body.iter().find_map(|stmt| match &stmt.node {
-        ChlStmt::Assign { target, .. } => target
-            .node
-            .bound_names()
-            .into_iter()
-            .find(|n| mutation_scope.contains(n.as_str()))
-            .map(SmolStr::as_str),
-        _ => None,
-    })
-}
-
 /// The `for` statement a loop-lowering entry point is lowering: everything the
 /// statement itself says, as against the continuation and the generator defer
 /// the caller supplies.
@@ -688,10 +499,7 @@ pub(super) struct ForSite<'a> {
 /// the blocks [`any_stmt_beneath`] enters, and also a block statement in value position on an
 /// assignment's right-hand side or in an expression statement ([`block_value_stmt`]), as in
 /// `z = if c: …`.
-///
-/// [`for_body_has_with`] asks only about the body's own statements, which is what
-/// routes a loop carrying a transaction. This asks the transitive question an inner
-/// loop needs: a commit site anywhere inside it is one the nested `Transact` cannot key.
+/// A commit site anywhere inside an inner loop is one the nested `Transact` cannot key.
 fn body_has_with(stmts: &[Spanned<ChlStmt>]) -> bool {
     any_stmt_beneath(stmts, &|stmt| {
         matches!(stmt.node, ChlStmt::With { .. })
@@ -700,189 +508,9 @@ fn body_has_with(stmts: &[Spanned<ChlStmt>]) -> bool {
     })
 }
 
-/// Whether `body` holds a bare effect statement, a call that may hide a write through a
-/// borrowed parameter, anywhere a write in it would reach the enclosing loops: in a branch,
-/// an arm or a deeper loop.
-fn body_has_bare_call(body: &[Spanned<ChlStmt>]) -> bool {
-    any_stmt_beneath(body, &|stmt| match &stmt.node {
-        ChlStmt::Expr(value) => !matches!(value.node, ChlExpr::Yield(_) | ChlExpr::Feed { .. }),
-        _ => false,
-    })
-}
-
-/// What a feed-only loop nested in a mutation loop holds that the compiler does not compile
-/// yet, if anything: a `yield`, a `match`, or a filter or a source that reads a binding in the
-/// mutation loop's body or a mutable variable an enclosing loop writes. The language accepts
-/// each, so the refusal is an internal error, a gap to close.
-///
-/// `source` and `body` are the lowered source and body of the loop over `iter_var`; in the
-/// body, a filter is a `Case` that feeds. A filter or a source may read a local binder around
-/// this loop (`is_local_binder`: a loop's variable, a `def`'s parameter, a match arm's or a
-/// comprehension's binder), what the scope around the mutation loop binds (`outer_bindings`),
-/// and a `let` the feed-only loops' bodies bind from those. A mutable
-/// variable the enclosing loops write (`written`) takes one value per position of theirs, so
-/// neither may read it, even where `outer_bindings` holds it, nor a `let` that reads it.
-fn nested_feed_only_gap(
-    body_stmts: &[Spanned<ChlStmt>],
-    iter_var: &str,
-    source: &Expr,
-    body: &Expr,
-    outer_bindings: &HashSet<String>,
-    written: &[String],
-    is_local_binder: &dyn Fn(&str) -> bool,
-) -> Option<&'static str> {
-    type Names = HashSet<Name>;
-    if for_body_has_yield(body_stmts) {
-        return Some("a `yield` in a feed-only loop nested in a mutation loop is not compiled yet");
-    }
-    if body_has_match(body_stmts) {
-        return Some("a `match` in a feed-only loop nested in a mutation loop is not compiled yet");
-    }
-    let is_written = |n: &Name| written.iter().any(|w| w == n.base());
-    let reads_mutation_scope = |e: &Expr, lets: &Names, loops: &Names| {
-        reads_mutation_scope(
-            e,
-            &|n| lets.contains(n) || loops.contains(n),
-            outer_bindings,
-            written,
-            is_local_binder,
-        )
-    };
-    // A filter reads nothing of the mutation loop's scope. `lets` are the `let`s the nest binds
-    // from what it may read; one the nest binds from a written variable is in `from_written`.
-    let filter_gap = |guard: &Expr, lets: &Names, from_written: &Names, loops: &Names| {
-        let reads = crate::ccl::ccl_utils::free_names(guard);
-        if reads
-            .iter()
-            .any(|n| from_written.contains(n) || (!lets.contains(n) && is_written(n)))
-        {
-            Some(WRITTEN_FILTER_GAP)
-        } else if reads_mutation_scope(guard, lets, loops) {
-            Some(BINDING_FILTER_GAP)
-        } else {
-            None
-        }
-    };
-    if reads_mutation_scope(source, &Names::new(), &Names::new()) {
-        return Some(SOURCE_GAP);
-    }
-    fn feeds(expr: &Expr) -> bool {
-        matches!(expr.node, TypedExprNode::Feed { .. }) || expr.any_child(feeds)
-    }
-    struct Checks<'c> {
-        source: &'c dyn Fn(&Expr, &Names, &Names) -> bool,
-        filter: &'c dyn Fn(&Expr, &Names, &Names, &Names) -> Option<&'static str>,
-        written: &'c dyn Fn(&Name) -> bool,
-    }
-    /// The `let`s the feed-only nest's bodies bind so far: `own` from what a filter may read,
-    /// `from_written` from a variable an enclosing loop writes.
-    #[derive(Clone, Default)]
-    struct Lets {
-        own: Names,
-        from_written: Names,
-    }
-    /// The gap under `expr`, beneath the loops `loops` of the feed-only nest.
-    fn walk(expr: &Expr, lets: &mut Lets, loops: &Names, checks: &Checks) -> Option<&'static str> {
-        match &expr.node {
-            TypedExprNode::Compose(elts) => match elts.split_last() {
-                Some((last, sources)) => match &last.node {
-                    TypedExprNode::Lambda { params, body } => {
-                        if sources.iter().any(|s| (checks.source)(s, &lets.own, loops)) {
-                            return Some(SOURCE_GAP);
-                        }
-                        let mut loops = loops.clone();
-                        loops.extend(params.iter().map(|p| p.name.clone()));
-                        walk(body, &mut lets.clone(), &loops, checks)
-                    }
-                    _ => children(expr, lets, loops, checks),
-                },
-                None => None,
-            },
-            TypedExprNode::Let {
-                binding,
-                bound_expr,
-                body,
-            } => walk(bound_expr, lets, loops, checks).or_else(|| {
-                let reads = crate::ccl::ccl_utils::free_names(bound_expr);
-                if reads
-                    .iter()
-                    .any(|n| lets.from_written.contains(n) || (checks.written)(n))
-                {
-                    lets.from_written.insert(binding.name.clone());
-                } else if !(checks.source)(bound_expr, &lets.own, loops) {
-                    lets.own.insert(binding.name.clone());
-                }
-                walk(body, lets, loops, checks)
-            }),
-            // An `if` statement that feeds is a filter; a value's `Case` is not.
-            TypedExprNode::Case { branches, .. } if branches.iter().any(|b| feeds(&b.body)) => {
-                branches.iter().find_map(|b| {
-                    (checks.filter)(&b.guard, &lets.own, &lets.from_written, loops)
-                        .or_else(|| walk(&b.body, lets, loops, checks))
-                })
-            }
-            _ => children(expr, lets, loops, checks),
-        }
-    }
-    fn children(
-        expr: &Expr,
-        lets: &mut Lets,
-        loops: &Names,
-        checks: &Checks,
-    ) -> Option<&'static str> {
-        let mut found = None;
-        expr.any_child(|c| {
-            found = walk(c, lets, loops, checks);
-            found.is_some()
-        });
-        found
-    }
-    const SOURCE_GAP: &str = "a loop whose source reads a binding in the mutation loop's body or \
-                              a mutable variable an enclosing loop writes, nested in a mutation \
-                              loop and only feeding, is not compiled yet";
-    const WRITTEN_FILTER_GAP: &str = "a filter that reads a mutable variable an enclosing loop \
-                                      writes, in a feed-only loop nested in a mutation loop, is \
-                                      not compiled yet";
-    const BINDING_FILTER_GAP: &str = "a filter that reads a binding in the mutation loop's body, \
-                                      in a feed-only loop nested in it, is not compiled yet";
-    walk(
-        body,
-        &mut Lets::default(),
-        &Names::from([Name::from(iter_var)]),
-        &Checks {
-            source: &reads_mutation_scope,
-            filter: &filter_gap,
-            written: &is_written,
-        },
-    )
-}
-
-/// Whether `e` reads a name the mutation loop's body binds or its loops write (`written`), as
-/// against a local binder (`is_local_binder`), a name the nested loops bind (`bound_in_nest`),
-/// or one the scope around the mutation loop binds (`outer_bindings`) that no loop writes.
-fn reads_mutation_scope(
-    e: &Expr,
-    bound_in_nest: &dyn Fn(&Name) -> bool,
-    outer_bindings: &HashSet<String>,
-    written: &[String],
-    is_local_binder: &dyn Fn(&str) -> bool,
-) -> bool {
-    crate::ccl::ccl_utils::free_names(e).iter().any(|n| {
-        !bound_in_nest(n)
-            && !is_local_binder(n.base())
-            && (!outer_bindings.contains(n.base()) || written.iter().any(|w| w == n.base()))
-    })
-}
-
-/// Whether a statement list holds a `match` anywhere beneath it.
-fn body_has_match(stmts: &[Spanned<ChlStmt>]) -> bool {
-    any_stmt_beneath(stmts, &|stmt| matches!(stmt.node, ChlStmt::Match { .. }))
-}
-
-/// Lower an inner `for` in a loop body. A loop that carries nothing from one iteration to the
-/// next ([`carries_state`]) is a feed-only loop, built as one is anywhere ([`tagged_for_loop`]).
-/// Any other is the direct-mirror `For` node a top-level mutation loop produces, so `mut_elim`
-/// meets it inside the enclosing loop's body chain and folds one recurrence against the other.
+/// Lower an inner `for` in a loop body to the direct-mirror `For` node every loop lowers to, so
+/// `mut_elim` meets it inside the enclosing loop's body chain and folds one recurrence against the
+/// other.
 ///
 /// The source is lowered before the inner binder is shadowed, so it reads the enclosing loop's
 /// binder: the inner source may depend on it. The direct-mirror body carries the enclosing
@@ -915,13 +543,7 @@ fn lower_nested_loop(
              body.",
         ));
     }
-    // A nested loop is folded as a recurrence over what it writes of the loops around it,
-    // so one that writes none of their mutable variables has nothing to fold. One that feeds
-    // is a feed-only loop. So is one whose body only raises, binds or writes variables of its
-    // own: one that causes nothing besides is refused by inference as inert
-    // (`docs/chl-spec.md`, "4.8 Expression statement"). A bare call may write through a borrow
-    // (`bump(y)`), which lowering runs too early to see, so a body holding one and no feed is
-    // left for `mut_elim` to classify, as a flat loop's is.
+    // The mutable variables of the loops around it that the loop writes.
     let mut writes = Vec::new();
     collect_mutation_loop_vars(
         body_stmts,
@@ -930,65 +552,37 @@ fn lower_nested_loop(
         &mut HashSet::new(),
     );
     let feeds = for_body_has_feed(body_stmts) || for_body_has_yield(body_stmts);
-    // Nothing beneath a feed-only loop carries state: the enclosing loop's [`carries_state`]
-    // reads the bodies of the loops nested in it, and a `with` in one is refused above. So a
-    // loop nested in a feed-only loop is feed-only as well, feeding or not.
-    debug_assert!(
-        enclosing.folded || !carries_state(body_stmts, &writes),
-        "a loop nested in a feed-only loop carries no state"
-    );
     let iter_var = extract_name_target(target, "for-loop target")?;
     let source = lower_loop_source(iter, ctx)?;
-    // A loop that carries nothing from one iteration to the next is a feed-only loop: one that
-    // feeds, one that causes nothing, or one nested in a feed-only loop. A `yield` in it feeds
-    // the enclosing generator.
-    if !carries_state(body_stmts, &writes) {
-        let for_body = lower_feed_only_body(
-            &iter_var,
-            body_stmts,
-            yield_defer,
-            outer_bindings,
-            for_span,
-            ctx,
-        )?;
-        if enclosing.folded
-            && let Some(gap) = nested_feed_only_gap(
-                body_stmts,
-                &iter_var,
-                &source,
-                &for_body,
-                outer_bindings,
-                enclosing.written,
-                &|n| ctx.is_shadowed(n),
-            )
-        {
-            return Err(LoweringError::internal(for_span, gap));
-        }
-        return Ok(tagged_for_loop(
-            iter_var,
-            target.span,
-            source,
-            for_body,
-            for_span,
-            ctx,
-        ));
+    // A loop that writes no mutable variable declared before it has no recurrence of the loops
+    // around it for a variable it introduces to live in, as a flat loop writing none has none
+    // ([`lower_loop_body_chain`]; `docs/chl-spec.md`, "4.6 `for` — iteration").
+    if writes.is_empty()
+        && let Some((name, &at)) = body_introduced_mut_vars(body_stmts, acc_names)
+            .iter()
+            .min_by_key(|&(_, &at)| at)
+    {
+        return Err(in_loop_mut_var_error(body_stmts[at].span, name));
     }
     // A nested loop that feeds states its rows over its source's positions, so a source that
-    // reads the recurrence would give the rows a type reading the history that holds them.
-    if feeds
-        && reads_mutation_scope(
-            &source,
-            &|_| false,
-            outer_bindings,
-            enclosing.written,
-            &|n| ctx.is_shadowed(n),
-        )
-    {
-        return Err(LoweringError::internal(
-            for_span,
-            "a loop whose source reads a binding in the mutation loop's body or a mutable \
-             variable the loops write, nested in a mutation loop and feeding, is not compiled yet",
-        ));
+    // reads the recurrence would give the rows a type reading the history that holds them. A
+    // source reading a binding of an enclosing body may or may not read it, which the
+    // outermost loop judges once the bindings before this loop are lowered.
+    if feeds {
+        let names: Vec<Name> = crate::ccl::ccl_utils::free_names(&source)
+            .into_iter()
+            .filter(|n| {
+                !ctx.is_shadowed(n.base())
+                    && (!outer_bindings.contains(n.base())
+                        || enclosing.written.iter().any(|w| w == n.base()))
+            })
+            .collect();
+        if !names.is_empty() {
+            ctx.nested_feeding_sources.push(NestedFeedingSource {
+                names,
+                span: for_span,
+            });
+        }
     }
     let chain = ctx.with_shadowed([iter_var.clone()], |ctx| {
         // A `yield` in the inner body feeds the generator the enclosing loop is in, one
@@ -998,7 +592,6 @@ fn lower_nested_loop(
             acc_names,
             EnclosingLoop {
                 yield_defer,
-                folded: true,
                 written: enclosing.written,
             },
             outer_bindings,
@@ -1058,9 +651,9 @@ fn body_introduced_mut_vars(
     introduced
 }
 
-/// Lower a mutation loop to the direct-mirror shape
-/// `ExprStmt(For { target, iter, body }, continuation)` consumed by the
-/// unified letrec phase (src/ccl/design/mutability.md).
+/// Lower a `for` loop to the direct-mirror shape `ExprStmt(For { target, iter, body },
+/// continuation)` that `mut_elim` consumes (`src/ccl/design/lowering.md`, "Loops and generator
+/// functions").
 ///
 /// The body lowers statement-by-statement without read-your-writes
 /// shadowing: writes to `acc_names` become [`TypedExprNode::MutWrite`]
@@ -1069,7 +662,9 @@ fn body_introduced_mut_vars(
 /// `bump(cnt)`) becomes a side-effect `ExprStmt`, and their embedded reads
 /// stay bare `Var`s. The phase threads the recurrence, the read-your-writes
 /// shadowing, and hoists each in-loop feed to an ordinary feed of the loop's
-/// history for channelize to route. Other assignments are per-iteration `Let`s.
+/// history for channelize to route. Other assignments are per-iteration `Let`s. A `=`, `def` or
+/// declaration in the body, at any depth, that binds a name of `outer_bindings` is refused
+/// ([`refuse_outer_rebinding`]).
 ///
 /// `yield_defer` names the synthesised generator defer a `yield` feeds; a
 /// `yield` with no `yield_defer` in scope is an error.
@@ -1088,6 +683,11 @@ pub(super) fn lower_direct_mirror_loop(
         for_span,
     } = site;
     let iter_var = extract_name_target(target, "for-loop target")?;
+    refuse_outer_rebinding(
+        body_stmts,
+        outer_bindings,
+        HashSet::from([iter_var.clone()]),
+    )?;
     let source = lower_loop_source(iter, ctx)?;
     let mut written = acc_names.to_vec();
     written.extend(
@@ -1095,6 +695,7 @@ pub(super) fn lower_direct_mirror_loop(
             .into_iter()
             .map(String::from),
     );
+    let nested_sources_from = ctx.nested_feeding_sources.len();
 
     // Build the statement chain right-to-left, ending in Unit (the For's
     // body is a statement, not a value). The loop target is in scope over the
@@ -1106,7 +707,6 @@ pub(super) fn lower_direct_mirror_loop(
             acc_names,
             EnclosingLoop {
                 yield_defer,
-                folded: true,
                 written: &written,
             },
             outer_bindings,
@@ -1115,6 +715,8 @@ pub(super) fn lower_direct_mirror_loop(
             ctx,
         )
     })?;
+    let nested_sources = ctx.nested_feeding_sources.split_off(nested_sources_from);
+    refuse_sources_reading_written_state(&chain, &written, &nested_sources)?;
 
     // The direct-mirror `For` images the for statement; the sequencing
     // `ExprStmt` splicing it before the continuation is manufactured.
@@ -1140,17 +742,95 @@ pub(super) fn lower_direct_mirror_loop(
     Ok(ctx.loop_before(for_node, continuation, for_span))
 }
 
+/// A loop nested in a mutation loop that feeds, whose source reads `names`: each a name an
+/// enclosing loop's body binds, or a mutable variable the loops write.
+pub(crate) struct NestedFeedingSource {
+    names: Vec<Name>,
+    span: Span,
+}
+
+/// Refuse a loop nested in the mutation loop whose body is `chain` that feeds and whose source
+/// reads a mutable variable the loops write, or a binding computed from one. The loop states its
+/// rows over its source's positions, so their type would read the history that holds them
+/// (`crate::ccl::mut_elim`, `read_at_position`). `written` holds what the loops write besides
+/// the writes `chain` holds, and `nested` the loops whose sources read names `chain` binds or
+/// the loops write, recorded as [`lower_nested_loop`] lowered them.
+///
+/// A binding counts as computed from a written variable wherever one of its name is: lowering
+/// lets a body rebind a name, so the test reads a name rather than a binder, and refuses the
+/// more for it.
+fn refuse_sources_reading_written_state(
+    chain: &Expr,
+    written: &[String],
+    nested: &[NestedFeedingSource],
+) -> Result<(), LoweringError> {
+    if nested.is_empty() {
+        return Ok(());
+    }
+    fn collect(e: &Expr, written: &mut HashSet<String>, lets: &mut Vec<(String, HashSet<String>)>) {
+        match &e.node {
+            TypedExprNode::MutWrite {
+                place:
+                    crate::ccl::place::Place {
+                        root: crate::ccl::place::PlaceRoot::Binding(name),
+                        ..
+                    },
+                ..
+            } => {
+                written.insert(name.base().to_string());
+            }
+            TypedExprNode::Let {
+                binding,
+                bound_expr,
+                ..
+            } => lets.push((
+                binding.name.base().to_string(),
+                crate::ccl::ccl_utils::free_names(bound_expr)
+                    .iter()
+                    .map(|n| n.base().to_string())
+                    .collect(),
+            )),
+            _ => {}
+        }
+        e.walk_children(|c| collect(c, written, lets));
+    }
+    let mut state: HashSet<String> = written.iter().cloned().collect();
+    let mut lets = Vec::new();
+    collect(chain, &mut state, &mut lets);
+    // Computed from a written variable: a fixpoint over the bindings, which a chain lowered
+    // from statements lists in no order the test can rely on.
+    loop {
+        let before = state.len();
+        for (name, reads) in &lets {
+            if !state.contains(name) && reads.iter().any(|r| state.contains(r)) {
+                state.insert(name.clone());
+            }
+        }
+        if state.len() == before {
+            break;
+        }
+    }
+    match nested
+        .iter()
+        .find(|s| s.names.iter().any(|n| state.contains(n.base())))
+    {
+        Some(source) => Err(LoweringError::internal(
+            source.span,
+            "a loop whose source reads a mutable variable the loops write, or a binding computed \
+             from one, nested in a mutation loop and feeding, is not compiled yet",
+        )),
+        None => Ok(()),
+    }
+}
+
 /// The loop whose body a statement chain is ([`lower_loop_body_chain`]).
 #[derive(Clone, Copy)]
 struct EnclosingLoop<'a> {
     /// The generator's deferred collection a `yield` in the body feeds, if the loop is in one.
     yield_defer: Option<&'a str>,
-    /// Whether the loop is a direct-mirror `For`, which `mut_elim` folds into a recurrence,
-    /// rather than a feed-only loop.
-    folded: bool,
-    /// The mutable variables the folded loops around the body may write: each one a loop
-    /// writes, and each place a call lends with `&`, which the call may write through
-    /// ([`chl_parser::places::lent_roots`]). Empty under a feed-only loop.
+    /// The mutable variables the loops around the body may write: each one a loop writes, and
+    /// each place a call lends with `&`, which the call may write through
+    /// ([`chl_parser::places::lent_roots`]).
     written: &'a [String],
 }
 
@@ -1212,7 +892,7 @@ fn lower_loop_body_chain_scoped(
     let introduced = body_introduced_mut_vars(body_stmts, acc_names);
     // A body with no mutable variable declared before it carried by this loop — one whose
     // only writes sit in `with begin():` blocks — has no recurrence for an introduction to
-    // nest in, so the introduction is refused as a generator body's is.
+    // nest in, so the introduction is refused.
     if acc_names.is_empty()
         && let Some((name, &at)) = introduced.iter().min_by_key(|&(_, &at)| at)
     {
@@ -1725,31 +1405,6 @@ fn build_loop_if_case(
     ))
 }
 
-/// Lower a mutation loop that feeds or yields, via the direct-mirror
-/// `For`/`MutWrite`/`Feed` path (the unified letrec phase routes the feeds).
-/// A `yield`ing loop is a generator: allocate its `__result` defer, wrap the
-/// loop in `let __result = Defer in <loop>; __result`, and lower each `yield`
-/// as a feed to `__result`. A `<<`-only loop feeds pre-existing defers/sinks
-/// and needs no wrapper.
-pub(super) fn lower_generator_or_mutation_loop(
-    site: &ForSite<'_>,
-    continuation: Expr,
-    ctx: &mut LoweringContext,
-) -> Result<Expr, LoweringError> {
-    if for_body_has_yield(site.body_stmts) {
-        let yield_defer = ctx.fresh_result_name();
-        let inner = lower_direct_mirror_loop(site, continuation, Some(&yield_defer), ctx)?;
-        Ok(generator_defer_binding(
-            yield_defer,
-            inner,
-            site.for_span,
-            ctx,
-        ))
-    } else {
-        lower_direct_mirror_loop(site, continuation, None, ctx)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::test_helpers::*;
@@ -1771,7 +1426,7 @@ mod tests {
             doubles"#},
         indoc::indoc! {r#"
             let doubles : (_ ⇒ _) = λ xs → let __result_0 = defer
-            in xs ▷ Iterable::elements ▷ unbox ≫ (λ x → feed(__result_0, x * 2); unit); __result_0
+            in for x in xs ▷ Iterable::elements do feed(__result_0, x * 2); unit; __result_0
             in doubles"#}
     )]
     // Multi-param generator: captures outer parameter, which the body reads by name.
@@ -1783,7 +1438,7 @@ mod tests {
             add_to"#},
         indoc::indoc! {r#"
             let add_to : (((_, _): (_, _)) ⇒ _) = λ (xs, n) → let __result_0 = defer
-            in xs ▷ Iterable::elements ▷ unbox ≫ (λ x → feed(__result_0, x + n); unit); __result_0
+            in for x in xs ▷ Iterable::elements do feed(__result_0, x + n); unit; __result_0
             in add_to"#}
     )]
     // Generator with if-guard: guard becomes a Case in the For body.
@@ -1796,7 +1451,7 @@ mod tests {
             positives"#},
         indoc::indoc! {r#"
             let positives : (_ ⇒ _) = λ xs → let __result_0 = defer
-            in xs ▷ Iterable::elements ▷ unbox ≫ (λ x → { x > 0 → feed(__result_0, x); unit; true → unit }; unit); __result_0
+            in for x in xs ▷ Iterable::elements do { x > 0 → feed(__result_0, x); unit; true → unit }; unit; __result_0
             in positives"#}
     )]
     // Nested for-loops: inner iter independent of outer loop variable.
@@ -1809,7 +1464,7 @@ mod tests {
             cross"#},
         indoc::indoc! {r#"
             let cross : (((_, _): (_, _)) ⇒ _) = λ (xs, ys) → let __result_0 = defer
-            in xs ▷ Iterable::elements ▷ unbox ≫ (λ x → ys ▷ Iterable::elements ▷ unbox ≫ (λ y → feed(__result_0, x + y); unit); unit); __result_0
+            in for x in xs ▷ Iterable::elements do for y in ys ▷ Iterable::elements do feed(__result_0, x + y); unit; unit; __result_0
             in cross"#}
     )]
     // Three-level nested for.
@@ -1823,7 +1478,7 @@ mod tests {
             triple"#},
         indoc::indoc! {r#"
             let triple : (((_, _, _): (_, _, _)) ⇒ _) = λ (xs, ys, zs) → let __result_0 = defer
-            in xs ▷ Iterable::elements ▷ unbox ≫ (λ x → ys ▷ Iterable::elements ▷ unbox ≫ (λ y → zs ▷ Iterable::elements ▷ unbox ≫ (λ z → feed(__result_0, x + y + z); unit); unit); unit); __result_0
+            in for x in xs ▷ Iterable::elements do for y in ys ▷ Iterable::elements do for z in zs ▷ Iterable::elements do feed(__result_0, x + y + z); unit; unit; unit; __result_0
             in triple"#}
     )]
     // Guard before inner for: Case wraps the nested For node.
@@ -1837,7 +1492,7 @@ mod tests {
             cross_filtered"#},
         indoc::indoc! {r#"
             let cross_filtered : (((_, _): (_, _)) ⇒ _) = λ (xs, ys) → let __result_0 = defer
-            in xs ▷ Iterable::elements ▷ unbox ≫ (λ x → { x > 0 → ys ▷ Iterable::elements ▷ unbox ≫ (λ y → feed(__result_0, y); unit); unit; true → unit }; unit); __result_0
+            in for x in xs ▷ Iterable::elements do { x > 0 → for y in ys ▷ Iterable::elements do feed(__result_0, y); unit; unit; true → unit }; unit; __result_0
             in cross_filtered"#}
     )]
     // Let-binding in generator body: y is a fresh local per iteration.
@@ -1850,8 +1505,8 @@ mod tests {
             with_let"#},
         indoc::indoc! {r#"
             let with_let : (_ ⇒ _) = λ xs → let __result_0 = defer
-            in xs ▷ Iterable::elements ▷ unbox ≫ (λ x → let y = x + 1
-            in feed(__result_0, y * 2); unit); __result_0
+            in for x in xs ▷ Iterable::elements do let y = x + 1
+            in feed(__result_0, y * 2); unit; __result_0
             in with_let"#}
     )]
     // Iter-var shadowing: x = x + 1 re-binds x as a let inside the For body.
@@ -1864,8 +1519,8 @@ mod tests {
             shadow"#},
         indoc::indoc! {r#"
             let shadow : (_ ⇒ _) = λ xs → let __result_0 = defer
-            in xs ▷ Iterable::elements ▷ unbox ≫ (λ x → let x = x + 1
-            in feed(__result_0, x); unit); __result_0
+            in for x in xs ▷ Iterable::elements do let x = x + 1
+            in feed(__result_0, x); unit; __result_0
             in shadow"#}
     )]
     // Dependent inner iter: inner source references the outer iter var.
@@ -1878,7 +1533,7 @@ mod tests {
             dep"#},
         indoc::indoc! {r#"
             let dep : (_ ⇒ _) = λ xss → let __result_0 = defer
-            in xss ▷ Iterable::elements ▷ unbox ≫ (λ xs → xs ▷ Iterable::elements ▷ unbox ≫ (λ x → feed(__result_0, x); unit); unit); __result_0
+            in for xs in xss ▷ Iterable::elements do for x in xs ▷ Iterable::elements do feed(__result_0, x); unit; unit; __result_0
             in dep"#}
     )]
     // Let inside an if-guard body.
@@ -1892,8 +1547,8 @@ mod tests {
             guarded_let"#},
         indoc::indoc! {r#"
             let guarded_let : (_ ⇒ _) = λ xs → let __result_0 = defer
-            in xs ▷ Iterable::elements ▷ unbox ≫ (λ x → { x > 0 → let y = x * 2
-            in feed(__result_0, y); unit; true → unit }; unit); __result_0
+            in for x in xs ▷ Iterable::elements do { x > 0 → let y = x * 2
+            in feed(__result_0, y); unit; true → unit }; unit; __result_0
             in guarded_let"#}
     )]
     fn test_lower_generator_fn(#[case] code: &str, #[case] expected: &str) {
@@ -1908,10 +1563,9 @@ mod tests {
     // Generator function negative / mutation-loop tests
     // -----------------------------------------------------------------------
 
-    /// A feed-only loop nested in a mutation loop is refused with an internal error where it
-    /// holds what the compiler does not compile yet, and lowers where its filters read only
-    /// loop variables, what the scope around the mutation loop binds and no loop writes, and
-    /// the nest's `let`s of those.
+    /// A feeding loop nested in a mutation loop lowers, whatever its filters and a `match`
+    /// read, and is refused with an internal error where its source reads a mutable variable the
+    /// loops write.
     #[rstest::rstest]
     #[case::a_filter_reading_the_enclosing_loop(
         indoc::indoc! {"
@@ -1925,14 +1579,14 @@ mod tests {
             if j > m:
                 out << j
         "},
-        Some("a filter that reads a binding in the mutation loop's body")
+        None
     )]
     #[case::a_filter_reading_a_mutable_variable_the_enclosing_loop_writes(
         indoc::indoc! {"
             if j > t:
                 out << j
         "},
-        Some("a filter that reads a mutable variable an enclosing loop writes")
+        None
     )]
     #[case::a_filter_reading_a_binding_of_its_own_loop(
         indoc::indoc! {"
@@ -1956,7 +1610,7 @@ mod tests {
             if j > n:
                 out << j
         "},
-        Some("a filter that reads a mutable variable an enclosing loop writes")
+        None
     )]
     #[case::a_source_reading_the_enclosing_loop(
         indoc::indoc! {"
@@ -1978,14 +1632,14 @@ mod tests {
             for k in [z for z in [5, 15] if z > m]:
                 out << k + j
         "},
-        Some("a loop whose source reads a binding in the mutation loop's body or a mutable variable an enclosing loop writes")
+        None
     )]
     #[case::a_source_reading_a_mutable_variable_the_enclosing_loop_writes(
         indoc::indoc! {"
             for k in [z for z in [1, 2] if z > t]:
                 out << k + j
         "},
-        Some("a loop whose source reads a binding in the mutation loop's body or a mutable variable an enclosing loop writes")
+        Some("a loop whose source reads a mutable variable the loops write")
     )]
     #[case::a_match(
         indoc::indoc! {"
@@ -1995,7 +1649,7 @@ mod tests {
                 case `none:
                     out << 0
         "},
-        Some("a `match`")
+        None
     )]
     #[case::a_filter_reading_its_own_loop_and_the_outer_scope(
         indoc::indoc! {"
@@ -2004,7 +1658,7 @@ mod tests {
         "},
         None
     )]
-    fn a_feed_only_loop_in_a_mutation_loop(#[case] inner: &str, #[case] gap: Option<&str>) {
+    fn a_feeding_loop_in_a_mutation_loop(#[case] inner: &str, #[case] gap: Option<&str>) {
         let inner: String = inner.lines().map(|l| format!("        {l}\n")).collect();
         let code = indoc::formatdoc! {"
             lim = 15
@@ -2031,25 +1685,6 @@ mod tests {
         }
     }
 
-    /// A `yield` from a feed-only loop nested in a generator's mutation loop is refused with an
-    /// internal error.
-    #[test]
-    fn a_yield_from_a_feed_only_loop_in_a_mutation_loop() {
-        let code = indoc::indoc! {r#"
-            def g(xs):
-                t := 0
-                for i in xs:
-                    t += i
-                    for j in [10, 20]:
-                        yield j
-            g"#};
-        let err = expect_one_lowering_error(code);
-        let LoweringError::Internal { message, .. } = &err else {
-            panic!("expected an internal error, got {err:?}")
-        };
-        assert!(message.contains("a `yield`"), "got: {message}");
-    }
-
     /// Augmented assignment to iter var (shadowing) in a generator for-loop.
     /// This is NOT a yield — the for-loop body ends in `bad` (the bare var),
     /// which is not a yield, so this should still be rejected.
@@ -2064,12 +1699,9 @@ mod tests {
         assert!(matches!(err, LoweringError::Unsupported { .. }));
     }
 
-    /// Brainstorm §4b — a generator with loop-carried state lowers to a
-    /// `Loop` whose body contains a raw `Feed(__result_*, …)` followed by
-    /// a `(step: …)` Record, with the surrounding `let __result = defer`
-    /// collecting the yields.  [`crate::ccl::channelize`] absorbs
-    /// the raw `Feed` into a `__to_<defer>` field on the same Record
-    /// before inference.
+    /// A generator with loop-carried state lowers to a `__result` defer bound around a `For` whose
+    /// body writes `total` and feeds the defer with each yield. `mut_elim` turns the loop into a
+    /// causal `LetRec` and hoists the feed (`src/ccl/design/mutability.md`).
     #[test]
     fn test_generator_with_loop_carried_mutation_lowers() {
         let code = indoc::indoc! {r#"
@@ -2084,10 +1716,6 @@ mod tests {
             .into_result()
             .expect("running_totals should lower as a direct-mirror generator loop");
         let s = symbolic(&ccl);
-        // The generator lowers to the direct-mirror shape: a `__result` defer
-        // bound around a `For` loop whose body writes `total` and feeds the
-        // defer with each yield. The unified letrec phase turns this into a
-        // causal `LetRec` and hoists the yield-feed (src/ccl/design/mutability.md).
         assert!(
             s.contains("__result_") && s.contains("defer"),
             "should bind a defer for the generator's yields: {s}"
@@ -2127,11 +1755,8 @@ mod tests {
         );
     }
 
-    /// Mutation of an outer-frame variable from inside a *nested* generator
-    /// for-loop is still rejected.  The outer for-body has a yield (via the
-    /// inner loop), so the mutation-loop path doesn't fire; the generator
-    /// path then sees `y = y + z` as an assignment to a name bound outside
-    /// the inner for's own frame and rejects it.
+    /// A plain `=` in a nested generator loop to a name the outer loop's body binds is refused:
+    /// `y` is bound outside the inner loop's body ([`refuse_outer_rebinding`]).
     #[test]
     fn test_generator_mutation_across_nested_for_rejected() {
         let code = indoc::indoc! {r#"
@@ -2172,16 +1797,11 @@ mod tests {
         );
     }
 
-    /// Mutation of an outer-scope variable nested inside an `if` in a
-    /// for-loop body is rejected with a targeted message that names the
-    /// variable and points at the nesting, rather than falling through
-    /// to the generator-for fallback's generic "must end in yield".
+    /// A mutation nested under an `if`/`else` in a loop body is a conditional induction write.
+    /// Both legs become branches of the statement-position filter-`Case`, which
+    /// `mut_elim::WriterWalk` merges into one writer decision with a per-accumulator value-`Case`.
     #[test]
     fn test_mutation_nested_in_if_else_now_lowers() {
-        // A mutation nested under an `if`/`else` is a conditional induction
-        // write — no longer rejected. Both legs become branches of the
-        // statement-position filter-`Case`, which `mut_elim::WriterWalk`
-        // merges into one writer decision with a per-accumulator value-`Case`.
         let code = indoc::indoc! {r#"
             x := 0
             for i in [1, 2]:

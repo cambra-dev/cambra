@@ -70,7 +70,7 @@ block recognizes `begin`, and `sink_declaration` recognizes `test_sink`, both th
 table. The `@Builtin` type and value declarations of `std::http::serve` and the builtin key
 type of `std::io::stdin` receive the types and values supplied for their paths.
 
-## Generator functions and feed-only loops
+## Loops and generator functions
 
 Every loop's source `𝑐`, a `for` statement's and a comprehension's `for` clause's alike, lowers to
 `𝑐 ▷ Iterable::elements` (`lower_loop_source`): the loop walks the collection the source's
@@ -78,21 +78,36 @@ Every loop's source `𝑐`, a `for` statement's and a comprehension's `for` clau
 removes it
 ([type-inference.md, "A collection is answered off the table"](type-inference.md#a-collection-is-answered-off-the-table)).
 
-A `for` loop that feeds or yields and carries nothing from one iteration to the next lowers to a
-composition of its source's read and an iteration lambda: `source ▷ unbox ≫ (λ x → body)`. A loop
-carries state when it writes a mutable variable declared outside it, holds a `with begin():` block,
-or holds a bare call, which may write through a borrow (`carries_state`); such a loop is a
-structured `For` node ([Mutation-accumulation loops](#mutation-accumulation-loops)). The
-body is a chain of the loop body's statements ending in `unit`, built by the same
-`lower_loop_body_chain` that builds a mutation loop's body, so an `if`, a `match` or a nested `for`
-may come before a feed. A loop nested in a feed-only loop is feed-only as well. A loop is a
-generator, so it reads its source as a comprehension does, through `unbox` ([Projecting a sum's
-witness](collections.md#projecting-a-sums-witness)). The composition carries a data-function
-annotation. The comprehension phase indexes it by its position before inference,
-`λ 𝑟 → (𝑟 ▷ (source ▷ unbox)) ▷ (λ x → body)`, the form a comprehension's generator takes, so an
-element whose type reads its position, a group of a group-by, is typed under the loop's binder. A
-loop that feeds an existing feed place needs no result binding. A loop with `yield` creates a result
-feed place and replaces each `yield 𝑒` with a feed to that place:
+Every `for` statement lowers to a `For` node that mirrors it: its target, its source, and its body
+(`lower_for_loop`, `lower_direct_mirror_loop`). The body is a chain of the loop body's statements
+ending in `unit` (`lower_loop_body_chain`). A `:=` or `+=` to a mutable variable declared outside
+the loop becomes `MutWrite`, and `find_mutation_loop_vars` finds those writes, including writes
+under conditional branches. A feed becomes `Feed`, an ordinary local binding becomes a
+per-iteration `Let`, and a bare expression statement becomes `ExprStmt`. Reads stay bare `Var`s.
+An `if` becomes a statement-position `Case` whose branches hold statement chains. A nested `for`,
+at the body's top level or inside such a conditional, lowers to a `For` of its own
+(`lower_nested_loop`). Lowering builds no recurrence and does not decide whether a `MutWrite` has a
+mutable type.
+
+`mut_elim` consumes `For` and `MutWrite`, and builds one history per loop. A loop that writes a
+mutable variable declared outside it, directly or through a call it holds, becomes a guarded
+`LetRec` whose decision contains a `writes` record keyed by accumulator. `mut_elim` supplies
+read-your-writes behavior and constructs the merge of a write branch and its carry. A loop that
+writes none reads no earlier position, so its history is the map `λ 𝑟 → (𝑟 ▷ source) ▷ (λ 𝑥 →
+body)` over its source. Either way, each feed in the loop is hoisted out as a loop over the history
+feeding each value. `planning::plan_loops` turns the recurrence into `Transact`, and a nested
+loop's recurrence is nested in the enclosing one
+([ir.md](ir.md#transact--the-domain-parameterized-recurrence-carrier)). Operator conversion
+realizes an induction-domain transaction with `InductionStore`. See
+[The model: histories and causal recursion](mutability.md#the-model-histories-and-causal-recursion)
+and [mut_elim: eliminating overwrite mutability](mutability.md#mut_elim-eliminating-overwrite-mutability).
+A `with begin():` block nested inside a conditional of a loop body is unsupported.
+
+A loop without `yield` is a statement, and its value is `unit`. The loop's value is never the
+block's, so two `match` arms whose loops differ in length, or a loop beside `()`, join at `Unit`. A
+loop with `yield` is a generator's. It binds a result feed place around itself and feeds each
+`yield 𝑒` to that place, and a generator loop that ends its block reads the place as the block's
+value (`lower_for_loop`):
 
 ```text
 def f(xs):
@@ -105,51 +120,21 @@ lowers to the shape:
 ```text
 let f = λ xs →
     let __result_0 = defer
-    in xs ▷ Iterable::elements ▷ unbox ≫ (λ x → feed(__result_0, x * 2); unit); __result_0
+    in (for x in xs ▷ Iterable::elements do feed(__result_0, x * 2); unit); __result_0
 in body
 ```
 
-The semicolon denotes an `ExprStmt` that sequences the loop before the final defer read. Nested
-loops produce nested compositions. Bindings before the loop become enclosing `Let` nodes; bindings
-in its body become per-iteration `Let` nodes. A generator expression goes through
-`lower_list_comp` instead, which builds a `Comprehension` node holding the element and one
+The semicolon after the loop denotes an `ExprStmt` that sequences the loop before the final defer
+read. A loop that feeds an existing feed place needs no result binding. A generator expression goes
+through `lower_list_comp` instead, which builds a `Comprehension` node holding the element and one
 generator per `for` clause, each with the guards that follow it; `ccl/comprehension.rs` turns that
 into the lambda and application encoding, whose shape depends on the number of generators and
 guards.
-
-A loop without `yield` is a statement, and its value is `unit`. A feed-only loop that ends a block
-lowers to `loop; unit` (`lower_final_stmt`), and so does a feed-only loop in a loop body
-(`lower_loop_body_chain`). The collection the composition builds is never the block's value, so two
-`match` arms whose loops differ in length, or a loop beside `()`, join at `Unit`.
 
 An ordinary `=` inside a loop body introduces an immutable local when its name belongs to that
 body or is fresh there. Assignment to an enclosing name is rejected with a diagnostic directing
 the writer to `:=` for mutable state. Function definitions inside the loop follow the same scope
 rule as assignments.
-
-### Mutation-accumulation loops
-
-A loop that writes an outer mutable variable with `:=` or `+=` retains a structured `For` node.
-`find_mutation_loop_vars` finds those writes, including writes under conditional branches. The
-`For` body is a statement chain ending in `unit`: mutable writes become `MutWrite`, feeds become
-`Feed`, ordinary local bindings become `Let`, and bare effect expressions become `ExprStmt`.
-Lowering does not construct a recurrence or decide whether each `MutWrite` has a mutable type.
-
-`mut_elim` consumes `For` and `MutWrite`. It builds one guarded `LetRec` history per loop, whose
-decision contains a `writes` record keyed by accumulator. It supplies read-your-writes behavior
-and hoists each in-loop feed out as a loop over that history feeding each value. `planning::plan_loops` subsequently
-turns the recurrence into `Transact`; operator conversion realizes an induction-domain transaction
-with `InductionStore`. See
-[The model: histories and causal recursion](mutability.md#the-model-histories-and-causal-recursion)
-and [mut_elim: eliminating overwrite mutability](mutability.md#mut_elim-eliminating-overwrite-mutability).
-
-A generator with loop-carried mutation uses this `For` path and a synthesized result defer. Each
-`yield` feeds that defer. A conditional in a mutation loop becomes a statement-position `Case`
-whose branches contain statement chains. The merge of a write branch and its carry is constructed
-by `mut_elim`. A nested `for`, at the body's top level or inside such a conditional, lowers as a
-loop of its own whose recurrence is nested in the enclosing one
-([ir.md](ir.md#transact--the-domain-parameterized-recurrence-carrier)). A `with begin():` block
-nested inside such a conditional is unsupported.
 
 ## Tuple patterns
 
@@ -321,10 +306,9 @@ of its blocks'. A statement `if` with no `else` lowers its missing branch to `un
 A `with begin():` block's body lowers `raise` and `try` the same way, with each `try` block
 lowered as a block body (`lower_tx_block_inner`).
 
-A `for` loop whose body holds a `raise` or a `try` takes the form its other statements choose
-(`carries_state`): a `raise` or a `try` carries nothing from one iteration to the next. Exception
-elimination gives a `For` and a feed-only loop alike the loop state it adds where an exception
-escapes the body ([ir.md](ir.md#exceptions)).
+A `for` loop whose body holds a `raise` or a `try` lowers to a `For` like any other. Exception
+elimination gives the `For` the loop state it adds where an exception escapes the body
+([ir.md](ir.md#exceptions)).
 
 ## Variants and match
 

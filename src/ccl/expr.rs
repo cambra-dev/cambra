@@ -2287,19 +2287,21 @@ impl TypedExpr {
         Self::new(TypedExprNode::Error)
     }
 
-    /// Construct a for-loop expression.
-    ///
-    /// Desugars directly to `Compose([source, Lambda(iter_var, body)])`, the form lowering
-    /// gives a loop. The comprehension phase indexes it by its position before inference
-    /// ([`crate::ccl::comprehension`]).
-    pub fn for_loop(
+    /// The loop `for iter_var in source do body`, the `For` node every `for` statement lowers to
+    /// (`crate::ccl::lower`), its position spelled as lowering spells it.
+    #[cfg(test)]
+    pub(crate) fn for_loop(
         iter_var: impl Into<Name>,
         occurrence: Occurrence,
         source: Self,
         body: Self,
     ) -> Self {
-        let lambda = Self::lambda(iter_var, occurrence, Type::Hole, body);
-        Self::compose(vec![source, lambda])
+        Self::new(TypedExprNode::For {
+            position: Box::new(Name::raw("__pos")),
+            target: TypedBinding::new_unannotated(iter_var, occurrence),
+            iter: Box::new(source),
+            body: Box::new(body),
+        })
     }
 
     /// Construct a let binding expression.

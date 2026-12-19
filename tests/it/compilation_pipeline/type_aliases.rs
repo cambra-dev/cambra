@@ -371,10 +371,10 @@ fn an_alias_in_a_def_body_resolves_in_that_body() {
 fn a_binding_below_an_alias_in_a_loop_body_does_not_capture_it() {
     check_scalar(
         indoc! {r#"
-            k = 0
             total := 0
 
             for i in [1, 2, 3]:
+                k = 0
                 Pos = {Int where _ > k}
                 k = 100
                 n: Pos = i

@@ -307,7 +307,7 @@ fn straight_line(#[case] code: &str, #[case] expected: Value) {
             e
     r
 "}, 10)]
-// A loop that only feeds or yields is a feed-only loop although its body raises or catches.
+// A loop that only feeds or yields has no accumulator although its body raises or catches.
 #[case::a_feeding_loop_nested_in_a_raising_one(indoc! {"
     out: Feed(_)
     try:
@@ -422,7 +422,7 @@ fn a_try_around_a_feeding_loop(#[case] code: &str, #[case] expected: &str) {
 }
 
 /// A loop whose body catches what it raises and writes no mutable variable declared outside it
-/// is a feed-only loop, as one that does not raise is. Its step binds what the clause feeds.
+/// has no accumulator, as one that does not raise has none. Its step binds what the clause feeds.
 #[rstest]
 #[case::a_clause_feeding_a_binding_of_the_outer_step(indoc! {"
     for a in [1, 2]:

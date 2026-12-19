@@ -612,10 +612,10 @@ Four things to read off it:
 
 ### `channelize` — the append half
 
-Each `let d = Defer in …` cluster becomes one mutually-scoped `LetRec` group, which buys two
-things: cross-channel references (`x <<= y`) need no binding order, and a channel *cycle*
-falls out as an error from the causality rule the mutable-variable groups already use — a
-channel carries no guard, so a cycle has no well-founded solution.
+Each channel becomes a `LetRec` group of its own, bound above the first expression that reads
+it. A channel *cycle* falls out as an error from the causality rule the mutable-variable groups
+already use: a channel carries no guard, so a cycle has no well-founded solution. The channels a
+cross-channel reference (`x <<= y`) relates therefore bind in dependency order.
 
 The phase is **origin-agnostic**: `mut_elim` has already hoisted in-loop feeds to ordinary
 feeds of the loop's history, so nothing here distinguishes an accumulator-loop feed from a
