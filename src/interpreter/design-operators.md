@@ -2024,7 +2024,13 @@ reclamation of the original snapshot.
 
 ### The decision record
 
-A writer body returns one **decision record** per transaction, `{writes: {𝑘: …}, __to_<defer>*}` (`ccl_utils::writer_decision`): one entry per variable the writer may write, keyed by the variable, and one per reply tap. Each entry is `` {`fired{𝑉} | `idle} `` — the value on the positions its own control-flow path admits, `` `idle `` on the rest (see [mutability.md](../ccl/design/mutability.md#general-in-transaction-conditionals-and-conditional-writes), "General in-transaction conditionals (and conditional writes)"). The proposal carries the entries that fire, so a deny proposes an empty write set and a routed reply fires only on its own route; an `` `idle `` write carries no value, so nothing reads a write the transaction did not make. `body_decision_at` decodes each tag by name, so the two ends agree without a canonical arm position. Carrying the gate as the value's tag is what lets a value be domain-restricted: a value beside a separate `Bool` gate would have to answer wherever the record exists.
+A writer body returns one **decision record** per transaction, `{writes: {𝑘: …}, __to_<defer>*}` (`ccl_utils::writer_decision`): one entry per variable the writer may write, keyed by the variable, and one per reply tap. Each whole write and reply is `` {`fired{𝑉} | `idle} `` — the value on the positions its own control-flow path admits, `` `idle `` on the rest (see [mutability.md](../ccl/design/mutability.md#general-in-transaction-conditionals-and-conditional-writes), "General in-transaction conditionals (and conditional writes)"). The proposal carries the entries that fire, so a deny proposes an empty write set and a routed reply fires only on its own route; an `` `idle `` write carries no value, so nothing reads a write the transaction did not make. `body_decision_at` decodes each tag by name, so the two ends agree without a canonical arm position. Carrying the gate as the value's tag is what lets a value be domain-restricted: a value beside a separate `Bool` gate would have to answer wherever the record exists.
+
+For a projected variable the executable decision can instead carry a tuple of assignments
+in source order. Each assignment has its own fired or idle tag. The writer combines the
+fired paths against the original bindings for a planned map. Other projected variables
+carry their original base beside the assignments. The proposal carries the resulting entry edits
+or whole replacement. An entirely idle tuple contributes no write.
 
 ### Transaction progress
 
