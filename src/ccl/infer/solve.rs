@@ -720,15 +720,30 @@ fn pin_empty_list_element(solver: &mut Solver, list_ty: &Type, ctx: &mut Coalesc
     }
 }
 
-/// Pin each component of a pinned tuple that no value reaches, as the tuple was: a position
-/// can fix an empty literal's element to a product, `map`'s pair, whose components only
-/// demands reach.
+/// Pin each component of a pinned type that no value reaches, as the type was: a position can
+/// fix an empty literal's element to a product, `map`'s pair, or to a sum, the variant a
+/// `match` over its elements demands, whose components only demands reach. The components are
+/// a tuple's components, a record's fields and a variant's payloads.
+///
+/// A component the position states as a type rather than as a variable holds components of
+/// its own, which are pinned the same way: a `match` over a field of the element, `r.v`, fixes
+/// the element to `{v: {`a{𝑝}}}` and leaves the payload `𝑝` open. So does a position an open
+/// tuple lists, `t.0` in a `match t.0`. An open tuple's own variables stay open: its width is
+/// never fixed, and the post-inference check reports the tuple as the program left it.
 fn pin_open_components(solver: &mut Solver, chosen: &Type, ctx: &mut CoalesceCtx) {
-    let Type::Tuple(components) = chosen.peel_refinements() else {
-        return;
+    let (components, pins_variables): (Vec<&Type>, bool) = match chosen.peel_refinements() {
+        Type::Tuple(components) => (components.iter().collect(), true),
+        Type::OpenTuple(components) => (components.iter().collect(), false),
+        Type::Record(fields) => (fields.iter().map(|(_, t)| t).collect(), true),
+        Type::Variant(arms, _) => (arms.iter().map(|(_, t)| t).collect(), true),
+        _ => return,
     };
     for component in components {
-        if value_reaches(solver, component) {
+        if !matches!(component.peel_refinements(), Type::Infer(_)) {
+            pin_open_components(solver, component, ctx);
+            continue;
+        }
+        if !pins_variables || value_reaches(solver, component) {
             continue;
         }
         let pinned = payload_pin(solver, component, ctx);
