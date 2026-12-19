@@ -478,9 +478,13 @@ only after every step that can panic, so the reservation count never exceeds the
 
 A waiter observes a generation before scanning for work. A transition that can make work
 claimable advances the generation. A claimant that misses the transition in its scan sees
-the generation change before sleeping. The worker waits on the 64-bit generation itself.
-The wait compares the observed value again as it parks. A worker rechecks after each return
-because a wake can be spurious. The publisher issues wake calls without counting waiters.
+the generation change before sleeping. A scan keeps the address of the 32-bit counter and the
+value it observed. The wait compares that value again as it parks and rechecks on return.
+
+The last value (`u32::MAX`) retires the counter. A publisher that reaches it wakes all waiters
+on the old address before installing a fresh counter at zero. Any observer of the marker can
+help install the successor. Each scan keeps its counter alive. Even if a worker pauses for an entire
+cycle, its counter stays retired and the new zero cannot validate the old scan.
 
 A consuming worker lands its output before acknowledging its input. It can take one package
 itself when it returns to the claim loop. The dispatcher counts the packages queued by the

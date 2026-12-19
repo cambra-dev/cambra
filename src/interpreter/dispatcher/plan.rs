@@ -2521,7 +2521,7 @@ mod tests {
             let workers = &workers;
             let dispatcher = &dispatcher;
             threads.spawn(move || {
-                let quiet = workers.drained(dispatcher, &Generation(dispatcher.changes()));
+                let quiet = workers.drained(dispatcher, &dispatcher.signal.observe());
                 sent.send(quiet).unwrap();
             });
             let quiet = received.recv_timeout(Duration::from_secs(5));

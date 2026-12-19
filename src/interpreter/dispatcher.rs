@@ -21,7 +21,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::OnceLock;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use wait_on_address::AtomicWait;
@@ -107,7 +107,10 @@ pub enum Next {
 
 /// The count of the dispatcher's changes that can make a claim succeed, as a claim observed it.
 #[cfg_attr(test, derive(Debug))]
-pub struct Generation(u64);
+pub struct Generation {
+    word: arc_swap::Guard<Arc<AtomicU32>>,
+    observed: u32,
+}
 
 /// Where a pipeline is in the run. It is `Finishing` from the claim, or the
 /// [`Dispatcher::begin_finish`], until its owner calls [`Dispatcher::finish`].
@@ -511,7 +514,7 @@ struct DispatchSignal {
     /// Advances at every change that can make a claim succeed or end the run: an append, a close,
     /// an acknowledgement that frees an ordered pipeline's next morsel, completes a queue or
     /// a finish, and a failure.
-    generation: AtomicU64,
+    generation: arc_swap::ArcSwap<AtomicU32>,
     /// Only tests observe registration. Publishers never read this count.
     #[cfg(test)]
     sleepers: AtomicUsize,
@@ -527,15 +530,43 @@ impl DispatchSignal {
         }
     }
 
-    /// All claimants, including the coordinator, can take an ordinary package.
-    /// The last busy worker wakes the coordinator for its quiescence check.
+    /// The last value retires this address permanently. Any observer of the
+    /// marker can install its successor, even if the original publisher paused.
+    fn rotate(&self, old: &Arc<AtomicU32>) {
+        // Wake before unlinking. If this thread pauses, a helper can still
+        // reach every address on which a worker could be asleep.
+        old.notify_all();
+        self.generation.compare_and_swap(old, Arc::default());
+    }
+
+    fn observe(&self) -> Generation {
+        loop {
+            let word = self.generation.load();
+            let observed = word.load(Ordering::SeqCst);
+            if observed != u32::MAX {
+                return Generation { word, observed };
+            }
+            self.rotate(&word);
+        }
+    }
+
     fn advance(&self, packages: usize) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        if packages == usize::MAX {
-            self.generation.notify_all();
-        } else {
-            for _ in 0..packages {
-                self.generation.notify_one();
+        loop {
+            let word = self.generation.load();
+            match word.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(1)) {
+                Err(_) => self.rotate(&word),
+                Ok(before) => {
+                    if before == u32::MAX - 1 {
+                        self.rotate(&word);
+                    } else if packages == usize::MAX {
+                        word.notify_all();
+                    } else {
+                        for _ in 0..packages {
+                            word.notify_one();
+                        }
+                    }
+                    return;
+                }
             }
         }
     }
@@ -631,12 +662,6 @@ impl Dispatcher {
     #[cfg(test)]
     fn set_store_consume_probe(&mut self, probe: StoreConsumeProbe) {
         self.store_consume_probe = Some(probe);
-    }
-
-    /// The count of the dispatcher's changes so far ([`Generation`]): an equal count read twice
-    /// says nothing was queued, consumed or finished between.
-    pub(crate) fn changes(&self) -> u64 {
-        self.signal.generation.load(Ordering::SeqCst)
     }
 
     /// Whether every pipeline of `pipelines` has consumed every morsel queued for it, and every
@@ -1107,7 +1132,7 @@ impl Dispatcher {
     ) -> (Next, R) {
         // Read before the scan: a change the scan misses advances the generation past this one,
         // so a wait on it returns at once.
-        let generation = self.signal.generation.load(Ordering::SeqCst);
+        let generation = self.signal.observe();
         match self.run_state() {
             RunState::Failed => return (Next::Failed, R::default()),
             RunState::Stopped => return (Next::Done, R::default()),
@@ -1137,7 +1162,7 @@ impl Dispatcher {
         if self.unfinished.load(Ordering::Acquire) == 0 {
             return (Next::Done, R::default());
         }
-        (Next::Wait(Generation(generation)), R::default())
+        (Next::Wait(generation), R::default())
     }
 
     /// What to do next, blocking while there is nothing to: [`try_claim`](Self::try_claim) and
@@ -1186,7 +1211,7 @@ impl Dispatcher {
     /// Whether the generation has advanced past `generation`: something changed that can make a
     /// claim succeed.
     pub(crate) fn changed_since(&self, generation: &Generation) -> bool {
-        self.changes() != generation.0
+        generation.word.load(Ordering::SeqCst) != generation.observed
     }
 
     fn run_state(&self) -> RunState {
@@ -1216,15 +1241,14 @@ impl Dispatcher {
     /// between the claim that read `generation` and this call has advanced it already, so the
     /// wait returns at once rather than missing it.
     pub fn wait(&self, generation: Generation) {
-        let changed =
-            || self.signal.generation.load(Ordering::SeqCst) != generation.0 || self.has_failed();
+        let changed = || self.changed_since(&generation) || self.has_failed();
         if changed() {
             return;
         }
         #[cfg(test)]
         self.signal.sleepers.fetch_add(1, Ordering::SeqCst);
         while !changed() {
-            self.signal.generation.wait(generation.0);
+            generation.word.wait(generation.observed);
         }
         #[cfg(test)]
         self.signal.sleepers.fetch_sub(1, Ordering::SeqCst);
@@ -2632,30 +2656,88 @@ mod tests {
     }
 
     #[test]
-    fn a_wait_spanning_generation_rollover_observes_the_change() {
+    fn a_delayed_scan_cannot_mistake_the_next_zero_for_its_own() {
+        let d = Dispatcher::new(vec![vec![]], 1);
+        let Next::Wait(old) = d.try_claim(None) else {
+            panic!("no input yet")
+        };
+        // Skip the intervening increments while a worker is suspended after scanning.
+        old.word.store(u32::MAX - 1, Ordering::SeqCst);
+        d.admit(PipelineId(0), &TileGuard::Scalar(Predicate::True));
+        let current = d.signal.observe();
+        assert_eq!(current.observed, old.observed);
+        assert!(
+            d.changed_since(&old),
+            "a stale scan cannot prove quiescence"
+        );
+        assert_ne!(old.word.load(Ordering::SeqCst), old.observed);
+        d.wait(old);
+        assert!(matches!(d.try_claim(None), Next::Morsel(_)));
+    }
+
+    #[test]
+    fn rollover_wakes_all_waiters_even_for_an_advance_with_no_packages() {
         use std::time::{Duration, Instant};
-        for before in [u64::from(u32::MAX), u64::MAX] {
-            let d = Dispatcher::new(vec![vec![]], 1);
-            d.signal.generation.store(before, Ordering::SeqCst);
-            let timeout = Duration::from_secs(5);
-            let (send, receive) = std::sync::mpsc::channel();
-            thread::scope(|scope| {
-                scope.spawn(|| {
-                    d.wait(Generation(before));
-                    send.send(d.changes()).unwrap();
+        let d = Dispatcher::new(vec![vec![]], 1);
+        d.signal
+            .generation
+            .load()
+            .store(u32::MAX - 1, Ordering::SeqCst);
+        let timeout = Duration::from_secs(5);
+        let (send, receive) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                let d = &d;
+                let send = send.clone();
+                let generation = d.signal.observe();
+                scope.spawn(move || {
+                    d.wait(generation);
+                    send.send(()).unwrap();
                 });
-                let deadline = Instant::now() + timeout;
-                while d.waiting() == 0 && Instant::now() < deadline {
-                    thread::yield_now();
-                }
-                let ready = d.waiting() == 1;
-                d.signal.advance(1);
-                let observed = receive.recv_timeout(timeout);
-                d.stop_claims();
-                assert!(ready, "the worker registered before rollover");
-                assert_eq!(observed.unwrap(), before.wrapping_add(1));
-            });
-        }
+            }
+            let deadline = Instant::now() + timeout;
+            while d.waiting() != 4 && Instant::now() < deadline {
+                thread::yield_now();
+            }
+            let ready = d.waiting() == 4;
+            let old = d.signal.observe();
+            d.signal.advance(0);
+            let woke = (0..4).all(|_| receive.recv_timeout(timeout).is_ok());
+            old.word.notify_all();
+            assert!(ready && woke, "no waiter stays on a retired address");
+        });
+    }
+
+    #[test]
+    fn a_delayed_rotator_preserves_the_successor_installed_by_a_helper() {
+        let signal = DispatchSignal::default();
+        let old = signal.observe();
+        old.word.store(u32::MAX, Ordering::SeqCst);
+        let fresh = signal.observe();
+        signal.advance(0);
+        signal.rotate(&old.word);
+        let current = signal.observe();
+        assert!(Arc::ptr_eq(&fresh.word, &current.word));
+        assert_eq!(current.observed, 1, "late helpers preserve the new count");
+    }
+
+    #[test]
+    fn competing_publishers_advance_the_successor_once_per_change() {
+        let d = Dispatcher::new(vec![vec![]], 1);
+        d.signal
+            .generation
+            .load()
+            .store(u32::MAX - 1, Ordering::SeqCst);
+        let start = std::sync::Barrier::new(8);
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    d.signal.advance(1);
+                });
+            }
+        });
+        assert_eq!(d.signal.observe().observed, 7);
     }
 
     /// The acknowledgement that frees a morsel waiting on an overlapping one wakes a claimant

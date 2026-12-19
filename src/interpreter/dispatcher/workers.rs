@@ -397,7 +397,7 @@ mod tests {
         let timeout = Duration::from_secs(5);
         thread::scope(|scope| {
             for id in 0..4 {
-                let generation = Generation(d.changes());
+                let generation = d.signal.observe();
                 let d = &d;
                 let send = send.clone();
                 let busy = &busy;
