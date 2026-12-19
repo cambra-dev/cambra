@@ -60,6 +60,46 @@ pub(crate) fn retain_vec<T>(v: &mut Vec<T>, mask: &[bool]) {
     v.truncate(write);
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StoreRow {
+    Edit(super::Change),
+    Writes(HashMap<Value, super::Change>),
+}
+impl StoreRow {
+    fn value(&self) -> Value {
+        match self {
+            Self::Edit(edit) => edit.sparse_value(),
+            Self::Writes(writes) => Value::Function(
+                writes
+                    .iter()
+                    .map(|(key, edit)| FuncBinding {
+                        input: key.clone(),
+                        output: edit.sparse_value(),
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    pub(crate) fn tile(rows: impl IntoIterator<Item = Self>) -> Tile {
+        Tile::Scalar(ColumnValue::Variants(
+            rows.into_iter()
+                .map(|r| Value::Store(Box::new(r)))
+                .collect(),
+        ))
+    }
+}
+impl Tile {
+    pub(crate) fn store_row(&self, i: usize) -> Option<&StoreRow> {
+        let Tile::Scalar(ColumnValue::Variants(rows)) = self else {
+            return None;
+        };
+        let Value::Store(row) = rows.get(i)? else {
+            return None;
+        };
+        Some(row)
+    }
+}
 /// Columnar data for vectorized execution.
 /// Each variant holds a typed batch of values produced during interpretation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -325,7 +365,10 @@ impl Tile {
             Tile::Scalar(ColumnValue::Ints(v)) => v.get(i).map(Value::Int),
             Tile::Scalar(ColumnValue::UInts(v)) => v.get(i).copied().map(Value::UInt),
             Tile::Scalar(ColumnValue::Strings(v)) => v.get(i).cloned().map(Value::String),
-            Tile::Scalar(ColumnValue::Variants(v)) => v.get(i).cloned(),
+            Tile::Scalar(ColumnValue::Variants(v)) => v.get(i).map(|v| match v {
+                Value::Store(row) => row.value(),
+                v => v.clone(),
+            }),
             Tile::Record { fields, .. } if !fields.is_empty() => {
                 let row = fields
                     .keys()
@@ -691,7 +734,12 @@ impl Tile {
             Tile::Scalar(ColumnValue::Strings(v)) => {
                 Box::new(take(v).into_iter().map(Value::String))
             }
-            Tile::Scalar(ColumnValue::Variants(v)) => Box::new(take(v).into_iter()),
+            Tile::Scalar(ColumnValue::Variants(v)) => {
+                Box::new(take(v).into_iter().map(|v| match v {
+                    Value::Store(row) => row.value(),
+                    v => v,
+                }))
+            }
             Tile::Record { .. } => {
                 assert!(
                     self.is_complete_column() || (0..self.rows()).all(|row| self.has_value_at(row)),
