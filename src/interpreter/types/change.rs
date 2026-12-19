@@ -23,6 +23,7 @@ impl Change {
     }
 
     /// A lookup needs only the edits to its entry since its last replacement or removal.
+    #[cfg(test)]
     pub(in crate::interpreter) fn lookup<'a>(
         changes: impl Iterator<Item = &'a Self>,
         seed: Option<&Value>,
@@ -186,6 +187,7 @@ fn merge<K: Eq + std::hash::Hash>(
     Ok(())
 }
 
+#[cfg(any(test, debug_assertions))]
 fn entry<'a>(bindings: &'a [FuncBinding], key: &Value) -> Option<&'a Value> {
     bindings
         .iter()
@@ -193,6 +195,7 @@ fn entry<'a>(bindings: &'a [FuncBinding], key: &Value) -> Option<&'a Value> {
         .map(|binding| &binding.output)
 }
 
+#[cfg(any(test, debug_assertions))]
 pub(in crate::interpreter) fn map_entry<'a>(map: &'a Value, key: &Value) -> Option<&'a Value> {
     match map {
         Value::Function(bindings) => entry(bindings, key),

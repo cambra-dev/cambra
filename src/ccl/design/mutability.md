@@ -2647,12 +2647,11 @@ Whole-map accesses and accesses whose keys cannot be captured at the decision us
 validation. A replacement that uses any part of a map snapshot validates the full snapshot
 when the planner cannot identify every written entry.
 
-Each writer still evaluates against a full snapshot of the map. When the map changes after
-that snapshot, the store compares the observed entries with the current entries. A lookup
-of a missing key observes absence, so an insertion at that key requires a retry. For an
-entry write, the store validates every possible written entry before it applies that part
-of the proposed map to the current map. The decision can carry an unchanged snapshot entry
-from a conditional branch. Validating that entry protects any intervening update to it.
+The store checks the last write tick of each observed entry against the attempt's snapshot.
+A later assignment, removal or whole-map replacement invalidates the read, even when the value
+is unchanged. A whole-map replacement also covers absent entries. The writer validates all
+candidate keys of a fired map, including the ones a conditional branch did not write.
+Only executed writes advance entry versions.
 
 The changelog records each nested change at its commit tick. A whole-map write records
 a replacement. Snapshot reads fold the entry edits over the seed or the latest replacement.
