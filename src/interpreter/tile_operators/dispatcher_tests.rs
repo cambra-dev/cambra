@@ -383,50 +383,6 @@ fn a_reader_of_two_pipelines_consumes_both_and_finishes_after_both() {
     );
 }
 
-/// A reader takes no push of a pipeline it follows, and no morsel before that pipeline is
-/// quiescent, having consumed every morsel queued for it: here pipeline 2 follows 1 and takes
-/// 0's pushes.
-#[test]
-fn a_reader_takes_nothing_before_the_pipeline_it_follows_is_quiescent() {
-    let (low, high) = halves();
-    let breakers: Vec<BreakerHandle> = vec![
-        breaker_with_readers(Scripted::holding(low.clone()), &[2]),
-        breaker_with_readers(Scripted::holding(high), &[2]),
-        Arc::new(Scripted::holding(ints().universal_guard())),
-    ];
-    let reads = vec![vec![], vec![], vec![0, 1]];
-    let mut dispatcher = Dispatcher::new(reads, UNBOUNDED);
-    dispatcher.follow(PipelineId(2), PipelineId(1));
-    run(&mut dispatcher, &breakers);
-    let events = dispatcher.into_events();
-    let first = events
-        .iter()
-        .position(|event| {
-            matches!(
-                event,
-                Event::Consume {
-                    pipeline: PipelineId(2),
-                    ..
-                }
-            )
-        })
-        .expect("pipeline 2 consumes");
-    let built = events
-        .iter()
-        .rposition(|event| {
-            matches!(
-                event,
-                Event::Consume {
-                    pipeline: PipelineId(1),
-                    ..
-                }
-            )
-        })
-        .expect("pipeline 1 consumes");
-    assert!(built < first, "{events:?}");
-    assert_eq!(consumed_by(&events, 2), vec![low]);
-}
-
 /// The driver consumes the lowest pipeline's morsel first and finishes only when nothing is
 /// queued, which pins the order across two chains: pipeline 0's push lands as it consumes, and
 /// pipeline 2 consumes it before any pipeline finishes.
@@ -1270,7 +1226,7 @@ fn a_complete_source_waits_for_its_feed_to_close() {
     hand_over(&dispatcher, &breakers, morsel);
     assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
     assert!(matches!(
-        dispatcher.try_admit(source, &indices_between(1, 1)),
+        dispatcher.admit(source, &indices_between(1, 1)),
         Admission::Queued
     ));
     assert_eq!(drain(&dispatcher, source.0), vec![indices_between(1, 1)]);
@@ -1289,7 +1245,7 @@ fn a_complete_source_waits_for_its_feed_to_close() {
 
 /// A closed source takes no more of its input.
 #[test]
-#[should_panic(expected = "pipeline 0 is queued nothing once it is closed")]
+#[should_panic(expected = "pipeline 0 accepts direct morsels only while its arrival feed is open")]
 fn a_source_notified_after_its_close_is_refused() {
     let dispatcher = Dispatcher::new(vec![vec![]], 2);
     dispatcher.close(PipelineId(0));
@@ -1298,7 +1254,7 @@ fn a_source_notified_after_its_close_is_refused() {
 
 /// A pipeline that reads another is queued what that one pushes, not notified.
 #[test]
-#[should_panic(expected = "pipeline 1 is queued arrivals only as a source")]
+#[should_panic(expected = "pipeline 1 accepts direct morsels only while its arrival feed is open")]
 fn a_reader_notified_is_refused() {
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 2);
     dispatcher.admit(PipelineId(1), &indices_between(0, 1));
@@ -1306,72 +1262,26 @@ fn a_reader_notified_is_refused() {
 
 /// A source closes once.
 #[test]
-#[should_panic(expected = "pipeline 0 closes its queue once")]
+#[should_panic(expected = "pipeline 0 closes its arrival feed once")]
 fn a_second_close_is_refused() {
     let dispatcher = Dispatcher::new(vec![vec![]], 2);
     dispatcher.close(PipelineId(0));
     dispatcher.close(PipelineId(0));
 }
 
-/// A limited source takes a notify only while fewer morsels than its limit are outstanding,
-/// and takes more once one is acknowledged.
 #[test]
-fn a_limited_source_takes_a_notify_below_its_limit() {
-    let mut dispatcher = Dispatcher::new(vec![vec![]], 1);
-    dispatcher.limit(PipelineId(0), 2);
+fn an_empty_arrival_adds_no_morsel() {
+    let dispatcher = Dispatcher::new(vec![vec![]], 1);
     assert!(matches!(
-        dispatcher.try_admit(PipelineId(0), &indices_between(0, 0)),
+        dispatcher.admit(PipelineId(0), &indices_between(0, 3)),
         Admission::Queued
     ));
     assert!(matches!(
-        dispatcher.try_admit(PipelineId(0), &indices_between(1, 1)),
-        Admission::Queued
-    ));
-    assert!(
-        matches!(
-            dispatcher.try_admit(PipelineId(0), &indices_between(2, 2)),
-            Admission::Full
-        ),
-        "two morsels are outstanding"
-    );
-    let morsel = dispatcher.claim_morsel(PipelineId(0)).expect("a morsel");
-    assert!(
-        matches!(
-            dispatcher.try_admit(PipelineId(0), &indices_between(2, 2)),
-            Admission::Full
-        ),
-        "a claimed morsel is outstanding until it is acknowledged"
-    );
-    dispatcher.acknowledge(morsel);
-    assert!(matches!(
-        dispatcher.try_admit(PipelineId(0), &indices_between(2, 2)),
-        Admission::Queued
-    ));
-    assert_eq!(dispatcher.outstanding(PipelineId(0)), 2);
-}
-
-/// A single large morsel takes one credit. An empty arrival needs none.
-#[test]
-fn one_producer_morsel_uses_one_credit() {
-    let mut dispatcher = Dispatcher::new(vec![vec![]], 1);
-    dispatcher.limit(PipelineId(0), 1);
-    assert!(matches!(
-        dispatcher.try_admit(PipelineId(0), &indices_between(0, 3)),
-        Admission::Queued
-    ));
-    assert!(matches!(
-        dispatcher.try_admit(PipelineId(0), &ints().empty_guard()),
+        dispatcher.admit(PipelineId(0), &ints().empty_guard()),
         Admission::Queued
     ));
     assert_eq!(dispatcher.outstanding(PipelineId(0)), 1);
     assert_eq!(drain(&dispatcher, 0), vec![indices_between(0, 3)]);
-}
-
-/// A reader is queued what is pushed to it, which no limit holds back.
-#[test]
-#[should_panic(expected = "pipeline 1 is limited only as a source")]
-fn a_limited_reader_is_refused() {
-    Dispatcher::new(vec![vec![], vec![0]], 1).limit(PipelineId(1), 2);
 }
 
 /// Finish seals even a silent output, so a late push fails at reservation.
