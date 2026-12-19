@@ -478,12 +478,10 @@ fn test_generator_function(#[case] code: &str, #[case] expected: Tile) {
     check_tile(code, expected);
 }
 
-// Mutability design notes, §4b — generator with loop-carried mutable state.  The body
-// mutates a pre-loop variable (`total += item`) and yields its updated
-// value each iteration, producing a running-total stream.  This routes
-// through the causal `LetRec` the unified phase emits (recognized onto the
-// `Transact`, then the induction store), with the yield-defer hoisted out as a
-// `__to_*` feed field on the history record.
+// A generator with loop-carried mutable state: the body mutates a pre-loop variable
+// (`total += item`) and yields its updated value each iteration, a running-total stream.
+// `mut_elim` folds the loop into a causal `LetRec`, which loop planning recognizes as a
+// `Transact` run on the induction store, and hoists the yields out as a feed of the history.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case(
@@ -499,6 +497,25 @@ fn test_generator_function(#[case] code: &str, #[case] expected: Tile) {
 )]
 fn test_generator_with_loop_carried_mutation(#[case] code: &str, #[case] expected: Tile) {
     check_tile(code, expected);
+}
+
+/// A comprehension over the result of a generator whose loop carries state reads each yield, one
+/// under a condition included.
+#[test]
+fn a_comprehension_over_a_stateful_generator() {
+    check_scalar(
+        indoc! {"
+            def gen(xs):
+                t := 0
+                for x in xs:
+                    t += 1
+                    if x > 3:
+                        yield 100
+                    yield 7
+            sum([y for y in gen([1, 5])])
+        "},
+        Value::int(114),
+    );
 }
 
 // Generator function composed with aggregate: sum(doubles([1, 2, 3])) == 12

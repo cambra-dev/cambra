@@ -35,9 +35,8 @@
 //!
 //! `src/ccl/design/lowering.md`, "Lowering — CHL to CCL" specifies functions,
 //! builtins, `if`/`match`, variants, annotations and the deferred operators in
-//! detail. Generator functions lower as
-//! `src/ccl/design/lowering.md`, "Generator functions and feed-only loops"
-//! specifies. A construct with no lowering returns [`LoweringError::Unsupported`].
+//! detail. Loops and generator functions lower as
+//! `src/ccl/design/lowering.md`, "Loops and generator functions" specifies. A construct with no lowering returns [`LoweringError::Unsupported`].
 //!
 //! # Name uniqueness
 //!
@@ -832,6 +831,10 @@ pub struct LoweringContext {
     /// whose error the binder reports: a reference spelled like it reports
     /// nothing more.
     pub(super) refused_module_binders: HashSet<SmolStr>,
+    /// Each loop nested in a mutation loop that feeds and whose source reads a name an enclosing
+    /// loop's body binds or the loops write, for the outermost loop to judge once its body is
+    /// lowered (`loops::refuse_sources_reading_written_state`).
+    pub(super) nested_feeding_sources: Vec<NestedFeedingSource>,
 }
 
 /// What a compiled program outputs, which decides how lowering treats the root's last statement.

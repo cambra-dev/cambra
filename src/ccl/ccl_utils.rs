@@ -202,27 +202,17 @@ pub(crate) fn tag_test(scrut: &Expr, tag: Label) -> Expr {
 /// an arm's `variant_project` answers only on its own arm's positions; under the tag, the
 /// non-firing positions are `` `idle `` and the value is asked for nowhere else.
 pub(crate) fn writer_decision(
-    writes: &[(Label, Expr, Expr, Type)],
-    feeds: &[(Label, FeedValue, Expr)],
+    writes: Vec<(Label, Expr, Expr, Type)>,
+    feeds: Vec<(Label, FeedValue, Expr)>,
     entry_accesses: Option<Expr>,
 ) -> Expr {
     let written: Vec<(Label, Expr)> = writes
-        .iter()
-        .map(|(key, value, fire, declared)| {
-            (
-                key.clone(),
-                tap_gated(fire.duplicate(), value.duplicate(), declared.clone()),
-            )
-        })
+        .into_iter()
+        .map(|(key, value, fire, declared)| (key, tap_gated(fire, value, declared)))
         .collect();
     let fed: Vec<(Label, Expr)> = feeds
-        .iter()
-        .map(|(field, value, fire)| {
-            (
-                field.clone(),
-                tap_gated(fire.duplicate(), value.value.duplicate(), value.row.clone()),
-            )
-        })
+        .into_iter()
+        .map(|(field, value, fire)| (field, tap_gated(fire, value.value, value.row)))
         .collect();
     let record = |fields: Vec<(Label, Expr)>| {
         if fields.is_empty() {
@@ -442,8 +432,8 @@ pub fn history_ty(domain_ty: &Type, value_ty: &Type) -> Type {
 ///
 /// Applied to a whole body when that body has more than one consumer, rather than
 /// at each consumption point: the writer walk converts as it walks
-/// ([`crate::ccl::mut_elim`]'s `WriterWalk`), for a recurrence's writer and a feed-only
-/// loop's step alike, but a transaction block goes to both a footprint scan and a
+/// ([`crate::ccl::mut_elim`]'s `WriterWalk`), for a recurrence's writer and the step of a loop
+/// with no accumulator alike, but a transaction block goes to both a footprint scan and a
 /// decision walk, and a consumer left un-taught reads a `Pattern` it has no arm for.
 ///
 /// **Statement position only**, which the `Unit` type identifies: an arm in
@@ -2806,6 +2796,40 @@ pub(crate) fn over_input(
         if b == position {
             continue;
         }
+        // A position a pairing `⟨𝑓₀, …, 𝑓ₙ⟩ ▷ zip` built is read by projection as the component
+        // the pairing built there: `𝑏.𝑘` is `position ▷ prefix ≫ 𝑓ₖ`. This is the spelling
+        // simplify's product-β rule leaves ([`crate::ccl::subst::rewrite_pairing_projections`]),
+        // and a reader of the position's components finds them stated over `position`.
+        if let Some(pairing) = i.checked_sub(1).map(|j| &elts[j])
+            && let TypedExprNode::Apply { argument, function } = &pairing.node
+            && matches!(function.node, TypedExprNode::Builtin(Builtin::Zip))
+            && let TypedExprNode::Tuple(arms) = &argument.node
+            && let Some((parts, names)) = tuple_parts_by_name(vars, dom)
+            && parts.len() == arms.len()
+        {
+            // A dependent tuple's component reads the earlier ones by name, each standing for
+            // the component the pairing built.
+            let mut components: Vec<Expr> = Vec::with_capacity(arms.len());
+            for (arm, part) in arms.iter().zip(parts) {
+                let mut part = part;
+                for (name, term) in names.iter().zip(&components) {
+                    if let Some(name) = name {
+                        part = Subst::discharge(name.clone(), term.duplicate())
+                            .apply_type_in(vars, &part);
+                    }
+                }
+                let mut prefix: Vec<Expr> = elts[..i - 1]
+                    .iter()
+                    .map(Expr::clone_preserving_ids)
+                    .collect();
+                if !matches!(arm.node, TypedExprNode::Builtin(Builtin::Id)) {
+                    prefix.push(arm.clone_preserving_ids());
+                }
+                let read = read_at_position(vars, &prefix, position, first_dom, &part);
+                components.push(predicate_term(vars, &read));
+            }
+            crate::ccl::subst::rewrite_pairing_projections(b, &components, &mut cod);
+        }
         // In the spelling a term a substitution puts into a type takes ([`predicate_term`]).
         let at = {
             let read = read_at_position(vars, &elts[..i], position, first_dom, dom);
@@ -2814,6 +2838,26 @@ pub(crate) fn over_input(
         cod = Subst::discharge(b.clone(), at).apply_type_in(vars, &cod);
     }
     cod
+}
+
+/// The components of a tuple type, each with the name the components after it read it by: a
+/// plain tuple's are read by none, and a dependent tuple's are opened at their names
+/// ([`crate::ccl::subst::tuple_component_names`]). `None` for any other type.
+fn tuple_parts_by_name(vars: &mut dyn Vars, ty: &Type) -> Option<(Vec<Type>, Vec<Option<Name>>)> {
+    match ty.peel_refinements() {
+        Type::Tuple(parts) => Some((parts.clone(), vec![None; parts.len()])),
+        Type::DepTuple(components) => {
+            let names = crate::ccl::subst::tuple_component_names(components);
+            let opened = crate::ccl::subst::open_tuple_components(
+                vars,
+                components,
+                |j, _| crate::ccl::subst::Mapping::Rename(names[j].clone()),
+                Ids::Fresh,
+            );
+            Some((opened, names.into_iter().map(Some).collect()))
+        }
+        _ => None,
+    }
 }
 
 /// The input of the morphism after `prefix` in a chain over `position : first_dom`:

@@ -668,17 +668,6 @@ impl<'a> Blame<'a> {
         }]
     }
 
-    /// A program the language accepts and the compiler does not compile yet, found on a
-    /// tree after lowering: the lowering refusal of the gap, at the span of the node `error`
-    /// names.
-    fn internal(&self, error: Located<String>, tree: Option<&Expr>) -> Vec<CompileError> {
-        let span = self.span(error.node_id, tree);
-        vec![CompileError::Lower(LoweringError::internal(
-            span,
-            error.error,
-        ))]
-    }
-
     fn unsupported(&self, error: Located<String>, tree: Option<&Expr>) -> Vec<CompileError> {
         let span = self.span(error.node_id, tree);
         let mut related: Vec<(Span, String)> = error
@@ -3571,7 +3560,6 @@ fn run_passes(
         .map_err(|e| blame.unsupported(e, Some(&expr)))?;
     mut_elim::check_iteration_channel_feeds(&expr)
         .map_err(|e| blame.unsupported(e, Some(&expr)))?;
-    mut_elim::check_nested_loop_filters(&expr).map_err(|e| blame.internal(e, Some(&expr)))?;
 
     // The rewrites the transactional slice runs before its own (binding sum loop sources,
     // splitting product cells) mint expression nodes, so both sit inside the phase's recording:

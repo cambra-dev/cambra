@@ -495,8 +495,8 @@ pub(super) fn lower_final_stmt(
             branches,
             else_body,
         } => {
-            // Propagate outer bindings + rest names so that generator-fors
-            // inside the if branches can check for mutation correctly.
+            // Propagate outer bindings + rest names so that a loop inside the branches refuses a
+            // plain `=` to an outer name.
             let mut scope = outer_bindings.clone();
             collect_stmt_names(preceding, &mut scope);
             lower_if(last.span, branches, else_body.as_deref(), &scope, ctx)
@@ -539,72 +539,19 @@ pub(super) fn lower_final_stmt(
                 Some(p) => (&p.target, p.body.as_slice(), p.shadow(&scope)),
                 None => (target, for_body.as_slice(), scope),
             };
-            // A non-yielding loop that mutates a declared `Mut(…)`
-            // accumulator is a valid *final* statement — the loop runs and its
-            // final mutable-variable value is simply unobserved (`Unit`). Mirror
-            // `lower_middle_stmt`'s mutation-loop dispatch here, with `Unit` as
-            // the continuation. This subsumes the feed-only accumulator (an
-            // HTTP loop whose `<<` reply is not a `yield`, which
-            // `lower_generator_for`'s yield-gated mutation path would miss). A
-            // yielding loop, a generator with or without loop-carried mutation,
-            // falls through to `lower_generator_for`, whose value is the collected
-            // yields.
-            if !for_body_has_yield(for_body) {
-                // Any `:=` / `+=` to an outer-scope name is a loop-carried mutable
-                // write (mutability is checked post-inference; a non-mutable write
-                // is rejected there, not here). A plain `=` to an outer name is
-                // caught separately by the generator path below.
-                let acc_names = find_mutation_loop_vars(for_body, &scope);
-                if !acc_names.is_empty() || for_body_has_with(for_body) {
-                    let unit =
-                        ctx.tag_machinery(Expr::lit(Lit::Unit), last.span, "lower.loop_unit");
-                    let site = ForSite {
-                        target,
-                        iter,
-                        body_stmts: for_body,
-                        acc_names: &acc_names,
-                        outer_bindings: &scope,
-                        for_span: last.span,
-                    };
-                    return lower_generator_or_mutation_loop(&site, unit, ctx);
-                }
-                // A *plain* `=` to an outer name is a mistaken accumulator (`=` binds
-                // immutably, so it would be a per-iteration shadow silently discarding each
-                // update). It would otherwise reach the bare-effect hidden-writer path below
-                // and compile to a silent no-op — the gap the generator path catches when a
-                // trailing read makes the loop non-final.
-                if let Some(name) = first_outer_plain_assign(for_body, &scope) {
-                    return Err(outer_binding_write_error(last.span, name));
-                }
-                // A loop that feeds nothing, or whose body holds a bare call, which may write
-                // a mutable variable through a borrowed parameter where lowering cannot see it
-                // (`for x in xs: bump(&cnt)`), is a direct-mirror `For` as well
-                // ([`carries_state`]). `mut_elim` classifies it once the call is inlined: a
-                // call that writes makes it an accumulator loop. Inference refuses a loop that
-                // causes nothing first (`docs/chl-spec.md`, "4.8 Expression statement").
-                if !for_body_has_feed(for_body) || carries_state(for_body, &[]) {
-                    let unit =
-                        ctx.tag_machinery(Expr::lit(Lit::Unit), last.span, "lower.loop_unit");
-                    let site = ForSite {
-                        target,
-                        iter,
-                        body_stmts: for_body,
-                        acc_names: &[],
-                        outer_bindings: &scope,
-                        for_span: last.span,
-                    };
-                    return lower_direct_mirror_loop(&site, unit, None, ctx);
-                }
-            }
-            let for_expr = lower_generator_for(target, iter, for_body, &scope, last.span, ctx)?;
-            if for_body_has_yield(for_body) {
-                return Ok(for_expr);
-            }
-            // A loop that feeds without yielding is a statement: its value is `Unit`, not the
-            // collection its composition builds (`src/ccl/design/lowering.md`, "Generator
-            // functions and feed-only loops").
-            let unit = ctx.tag_machinery(Expr::lit(Lit::Unit), last.span, "lower.loop_unit");
-            Ok(ctx.loop_before(for_expr, unit, last.span))
+            // Any `:=` / `+=` to an outer-scope name is a loop-carried mutable write; inference
+            // checks that its target is mutable. The loop ends the block, so its value is the
+            // block's: `Unit`, or a generator loop's collected yields ([`lower_for_loop`]).
+            let acc_names = find_mutation_loop_vars(for_body, &scope);
+            let site = ForSite {
+                target,
+                iter,
+                body_stmts: for_body,
+                acc_names: &acc_names,
+                outer_bindings: &scope,
+                for_span: last.span,
+            };
+            lower_for_loop(&site, None, ctx)
         }
         // A `+=` as the final statement is a mutable write — a borrowing
         // writer body (`def bump(c): c += 1`) or a program ending in a mutable-variable
@@ -1152,9 +1099,8 @@ pub(super) fn lower_middle_stmt(
                 name, func_expr, annotation, body, stmt.span, ctx,
             ))
         }
-        // For a for-loop in the middle of a block, check whether it is a mutation
-        // accumulation loop (lowered to `Loop`) or a side-effecting streaming
-        // loop (lowered to Compose + expr_stmt).
+        // A for-loop in the middle of a block is a `For` sequenced before the rest
+        // ([`lower_for_loop`]).
         ChlStmt::For {
             target,
             iter,
@@ -1169,69 +1115,19 @@ pub(super) fn lower_middle_stmt(
                 Some(p) => (&p.target, p.body.as_slice(), p.shadow(&scope)),
                 None => (target, for_body.as_slice(), scope),
             };
-
-            // Detect a mutation loop: at least one `:=` / `+=` to a variable
-            // from the outer scope.  Yields are not a barrier — a generator with
-            // loop-carried state (the mutability design notes' §4b `running_totals` shape) is
-            // just a mutation loop whose body also feeds an auto-generated defer.
-            // The surrounding `body` (the continuation) is threaded into
-            // `lower_mutation_loop` so it can lift post-mutation feeds outside
-            // the loop and wrap the continuation. Mutability of each write is
-            // checked post-inference; a `:=` / `+=` to a non-mutable surfaces there.
+            // Any `:=` / `+=` to an outer-scope name is a loop-carried mutable write; inference
+            // checks that its target is mutable. A loop with none may still write one through a
+            // call (`for x in xs: bump(&cnt)`), which `mut_elim` sees once the call is inlined.
             let acc_names = find_mutation_loop_vars(for_body, &scope);
-            if !acc_names.is_empty() || for_body_has_with(for_body) {
-                // All such loops — mutation accumulators, per-iteration
-                // `with begin():` transactions, and mixes of both (plus their
-                // feeds/yields) — take the direct-mirror `For` path; the unified
-                // phases (src/ccl/design/mutability.md) build the recurrence,
-                // strip each `Begin` into a commit site, and hoist feeds.
-                let site = ForSite {
-                    target,
-                    iter,
-                    body_stmts: for_body,
-                    acc_names: &acc_names,
-                    outer_bindings: &scope,
-                    for_span: stmt.span,
-                };
-                return lower_generator_or_mutation_loop(&site, body, ctx);
-            }
-            // A plain `=` to a name bound *outside* the loop is not a mutable variable
-            // write — `=` binds immutably, so it would be a per-iteration
-            // shadow that silently discards each update (a mistaken
-            // accumulator). The hidden-writer path below would accept it as a
-            // no-op `For`, so reject it here and point at `:=`, as a feed-only loop's
-            // body is (`refuse_outer_rebinding`).
-            if let Some(name) = first_outer_plain_assign(for_body, &scope) {
-                return Err(outer_binding_write_error(stmt.span, name));
-            }
-
-            // A loop with no visible accumulator may still write a mutable variable through a
-            // *call*: `for x: bump(cnt)`, where `bump(c: Mut(…))` writes `c`. Lowering runs
-            // before inference, so it cannot see the write inside the call. A loop whose body
-            // holds a bare call, or that neither feeds nor yields, is a direct-mirror `For`
-            // ([`carries_state`]), and `mut_elim` classifies it once the call is inlined: a
-            // call that writes makes it an accumulator loop. Inference refuses a loop that
-            // causes nothing first (`docs/chl-spec.md`, "4.8 Expression statement").
-            // (`Expr::for_loop` builds a *`Compose`*, a stateless map that cannot thread the
-            // accumulator, so a hidden writer must take the `For` path, not that one.)
-            if carries_state(for_body, &[])
-                || (!for_body_has_yield(for_body) && !for_body_has_feed(for_body))
-            {
-                let site = ForSite {
-                    target,
-                    iter,
-                    body_stmts: for_body,
-                    acc_names: &[],
-                    outer_bindings: &scope,
-                    for_span: stmt.span,
-                };
-                return lower_generator_or_mutation_loop(&site, body, ctx);
-            }
-
-            // A feed/yield loop with no accumulator is a side-effecting
-            // `Compose` (channelize routes its feeds).
-            let for_expr = lower_generator_for(target, iter, for_body, &scope, stmt.span, ctx)?;
-            Ok(ctx.loop_before(for_expr, body, stmt.span))
+            let site = ForSite {
+                target,
+                iter,
+                body_stmts: for_body,
+                acc_names: &acc_names,
+                outer_bindings: &scope,
+                for_span: stmt.span,
+            };
+            lower_for_loop(&site, Some(body), ctx)
         }
         // An expression whose value nothing reads is an expression statement, judged by what it
         // causes, except the last statement of a root compiled for its value, which is that

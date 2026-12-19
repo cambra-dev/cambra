@@ -1720,8 +1720,9 @@ pub(super) fn emit_apply<C: Typing>(
             let slot = ctx.binding_slot(&mut param.ty);
             ctx.require_sub(&arg_ty, &slot, &|| "this argument".to_string())?;
         }
-        // `(𝑟 ▷ 𝑠) ▷ (λ 𝑥 → body)` is a loop's step at the position `𝑟`, the form a `for`
-        // loop lowers to (`lower::loops::tagged_for_loop`): `𝑥` is `𝑠`'s value at `𝑟`.
+        // `(𝑟 ▷ 𝑠) ▷ (λ 𝑥 → body)` is a loop's step at the position `𝑟`, the form a
+        // comprehension's generator and an indexed key domain take (`crate::ccl::comprehension`):
+        // `𝑥` is `𝑠`'s value at `𝑟`.
         if let TypedExprNode::Lambda { params, .. } = &function.node
             && let [param] = params.as_slice()
             && let TypedExprNode::Apply {
@@ -4006,9 +4007,8 @@ pub(super) fn emit_for<C: Typing>(
                 .map_err(|error| error.at_annotation(Some(ann)))?;
         }
 
-        // A `for` reaching inference as a loop node writes mutable variables declared
-        // outside it: one that only feeds is a loop over its source's positions
-        // (`crate::ccl::comprehension`, `index_loop`).
+        // The target is the source's value at the loop's position, as a comprehension's element
+        // is at its generator's.
         ctx.note_loop_source(&target.name, position, iter, &position_ty, &target_simple);
         let (emitted, ordered) = ctx.loop_body(node, &declared, |ctx| {
             ctx.scoped(&target.name, &target_simple, |ctx| ctx.subexpr(body))

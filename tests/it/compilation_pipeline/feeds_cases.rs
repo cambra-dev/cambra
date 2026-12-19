@@ -1083,8 +1083,8 @@ indoc::indoc! {r#"
     for i in [1,2,3]:
       x << i
     x"#}, make_int_list(&[1, 2, 3]))]
-// Two feeds inside one read-only `with begin():` block: the letrec phase's
-// feed-only path emits one `Feed` per feed, each mapping the same loop source, so
+// Two feeds inside one read-only `with begin():` block in a loop with no accumulator: the
+// letrec phase emits one `Feed` per feed, each mapping the same loop source, so
 // the source lands at two live positions and must be freshened per placement — a
 // bare clone trips the `post-letrec-run` id-uniqueness boundary.
 #[case::two_feeds_in_readonly_txn_loop(
@@ -3278,6 +3278,22 @@ fn a_target_fed_from_two_places_names_the_other() {
         m = r + 1
         out << [v for v in [1, 2, 3] if v > m]
 "#}, "[[2: 3], []]")]
+#[case::through_a_let_computed_from_it_in_a_mutation_loop(indoc! {r#"
+    out = test_sink()
+    x := 0
+    for r in [1, 2]:
+        x += 1
+        m = r + 1
+        out << [v + x for v in [1, 2, 3] if v > m]
+"#}, "[[2: 4], []]")]
+#[case::over_a_named_source_in_a_mutation_loop(indoc! {r#"
+    xs = [1, 2, 3]
+    out = test_sink()
+    x := 0
+    for r in [1, 2]:
+        x += 1
+        out << [v + x for v in xs if v > 1]
+"#}, "[[1: 3, 2: 4], [1: 4, 2: 5]]")]
 #[case::under_a_filtered_loop(indoc! {r#"
     out = test_sink()
     for r in [1, 2, 3]:
@@ -3709,29 +3725,25 @@ fn a_feed_under_a_condition_on_a_group_aggregate(#[case] code: &str) {
 }
 
 /// A feed whose value's type reads the iteration it is fed in, under a condition the channel's
-/// type cannot state, is not compiled yet in a loop `channelize` routes: the gate's projection has
-/// no type for such a value.
+/// type cannot state: the loop folds through the writer walk, whose tap stores the fed value at
+/// each position the condition holds at, at the row the position gives it.
 #[test]
-fn a_feed_reading_its_iteration_under_a_gated_condition_is_refused() {
-    check_compile_error(
+fn a_feed_reading_its_iteration_under_a_gated_condition() {
+    check_sink(
         indoc! {"
-            out: Feed(_)
+            out = test_sink()
             n := 0
             for x in [1, 2, 3]:
                 n := n + x
             for r in [1, 2, 3]:
                 if r * n > 7:
                     out << [y for y in [1, 2, 3] if y < r]
-            out
         "},
-        "a feed whose value's type depends on the iteration it is fed in, under a condition on a \
-         value the loop computes, is not compiled yet",
+        "[1: [1], 2: [1, 2]]",
     );
 }
 
-/// The same feed under a condition on a block's value: the loop folds through the writer walk,
-/// whose tap stores the fed value at each position the condition holds at, at the row the
-/// position gives it.
+/// The same feed under a condition on a block's value.
 #[test]
 fn a_feed_reading_its_iteration_under_a_block_value_condition() {
     check_sink(
@@ -3750,9 +3762,10 @@ fn a_feed_reading_its_iteration_under_a_block_value_condition() {
 }
 
 /// Which conditions a channel's type states: one reading a plain `let` declared after the
-/// channel keeps the refinement, its type lifted past the binder, and one reading a value a
-/// recursive group computes gates the fed values over the unrefined source
-/// (`src/ccl/design/mutability.md`, "A condition the channel's type cannot state").
+/// channel refines the channel's domain, its type lifted past the binder, and one reading a value
+/// a recursive group computes leaves the domain unrefined, the tap's projection keeping the
+/// positions where the condition holds (`src/ccl/design/mutability.md`, "A condition the channel's
+/// type cannot state").
 #[rstest]
 #[case::a_plain_let(indoc! {"
     out: Feed(_)
@@ -3761,7 +3774,7 @@ fn a_feed_reading_its_iteration_under_a_block_value_condition() {
         if x > t:
             out << x
     out
-"}, "letrec out : ({0..4 | ", false)]
+"}, "letrec out : ({0..4 | ")]
 #[case::a_final_value(indoc! {"
     out: Feed(_)
     n := 0
@@ -3771,24 +3784,16 @@ fn a_feed_reading_its_iteration_under_a_block_value_condition() {
         if r * n > 7:
             out << r
     out
-"}, "letrec out : (0..3 ⤇ Int)", true)]
-fn a_channel_states_a_condition_it_can(
-    #[case] source: &str,
-    #[case] channel: &str,
-    #[case] gated: bool,
-) {
+"}, "letrec out : (0..3 ⤇ Int)")]
+fn a_channel_states_a_condition_it_can(#[case] source: &str, #[case] channel: &str) {
     use cambra::ccl::context::{Phase, compile_to};
     use cambra::ccl::symbolic::symbolic;
     let channelized = compile_to(&LoadedProgram::test(source), Phase::Channelize)
         .unwrap_or_else(|errors| panic!("compiles: {errors:?}"));
     let text = symbolic(&channelized);
-    let out = &text[text
-        .find(channel)
-        .unwrap_or_else(|| panic!("the channel is `{channel}…`:\n{text}"))..];
-    assert_eq!(
-        out.contains("}) ▷ variant_project(`fired)"),
-        gated,
-        "the channel gates its values exactly when its condition reads a recursive value:\n{text}"
+    assert!(
+        text.contains(channel),
+        "the channel is `{channel}…`:\n{text}"
     );
 }
 

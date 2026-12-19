@@ -1786,40 +1786,46 @@ impl InferCtx {
                 }
                 _ => continue,
             };
-            errors.extend(self.unordered_loop_error(l.node, l.source, detail));
+            errors.extend(self.unordered_loop_error(l.node, l.source, detail, false));
         }
         errors
     }
 
     /// The error refusing the ordered loop `node` over the source at `source`, whose positions
-    /// `detail` describes, naming what orders the loop.
+    /// `detail` describes, naming what orders the loop. `at_use` where `source` is a call that
+    /// gives the loop those positions rather than the loop's own source.
     pub(super) fn unordered_loop_error(
         &mut self,
         node: NodeId,
         source: NodeId,
         detail: String,
+        at_use: bool,
     ) -> Option<LocatedInferError> {
         let l = self.effect_loops.iter().find(|l| l.node == node)?;
+        let body = match at_use {
+            true => "the loop's body",
+            false => "its body",
+        };
         let why = match interacting(&mut self.solver, &l.var, &l.declared)?.item {
             Capability::Causes(Effect::Write(x)) => {
-                format!("its body writes `{x}`, a variable bound outside it")
+                format!("{body} writes `{x}`, a variable bound outside it")
             }
             // A polymorphic definition is refused where it stands, and there the exception's type
             // may be one its uses decide.
             Capability::Causes(Effect::Raise(raised)) => match raised.resolved(&mut self.solver) {
                 Some(ty) => format!(
-                    "an exception of type `{}` may escape its body",
+                    "an exception of type `{}` may escape {body}",
                     crate::ccl::chl_print::chl_type_in_run(&mut self.solver, &ty)
                 ),
-                None => "an exception may escape its body".to_string(),
+                None => format!("an exception may escape {body}"),
             },
-            item => format!("its body causes `{}`", item.rendered(&mut self.solver)),
+            item => format!("{body} causes `{}`", item.rendered(&mut self.solver)),
         };
         Some(LocatedInferError::new(
             InferError::UnorderedLoop {
                 why,
                 detail,
-                at_use: false,
+                at_use,
             },
             source,
         ))
@@ -4394,9 +4400,10 @@ impl InferCtx {
         result.map_err(|e| self.located_failure(e, at))
     }
 
-    /// The error an edge drawn at `at` failing with `e` raises: an ordered loop refusing the
-    /// positions that arrived here, at a use of the definition holding it, is refused as the
-    /// loop.
+    /// The error an edge drawn at `at` failing with `e` raises. An ordered loop refusing the
+    /// positions that arrived here is refused as a use running the loop: the loop's own source
+    /// is checked where the loop is emitted ([`Typing::unordered_loop`]), so positions arriving
+    /// at a later edge arrive through a call.
     fn located_failure(
         &mut self,
         e: crate::ccl::infer::solver::ConstrainError,
@@ -4410,7 +4417,7 @@ impl InferCtx {
             let current = self.current_node_id;
             let found = coalesce_for_error(&mut self.solver, found);
             let detail = positions_detail(&mut self.solver, &found);
-            if let Some(refusal) = self.unordered_loop_error(*operator, current, detail) {
+            if let Some(refusal) = self.unordered_loop_error(*operator, current, detail, true) {
                 return refusal.with_failure(failure);
             }
         }
@@ -5744,7 +5751,7 @@ impl Typing for InferCtx {
         let positions = crate::ccl::infer::solve::resolve_var_type(&mut self.solver, positions)
             .unwrap_or_else(|_| positions.clone());
         let detail = positions_detail(&mut self.solver, &positions);
-        self.unordered_loop_error(node, source, detail)
+        self.unordered_loop_error(node, source, detail, false)
     }
 
     fn raise_type(&mut self, _recorded: &Type) -> Type {
