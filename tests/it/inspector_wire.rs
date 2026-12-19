@@ -301,7 +301,7 @@ fn assert_store_edge_shapes(example: &str) {
     }
     assert!(
         deferred > 0,
-        "{example}: no edge is deferred, so the `CycleSlot` wiring reached no edge"
+        "{example}: no edge is deferred, so the graph has no store feedback edge"
     );
     assert!(
         store_keyed > 0,

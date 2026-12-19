@@ -51,7 +51,6 @@ mod aggregate;
 mod breaker_reader;
 pub(crate) use breaker_reader::share_breaker;
 mod combinators;
-mod cycle_slot;
 #[cfg(test)]
 mod dispatcher_tests;
 #[cfg(test)]
@@ -69,6 +68,7 @@ mod lookup;
 mod map;
 mod materialize;
 pub(crate) mod morsels;
+mod operator_slot;
 #[cfg(test)]
 mod program_run_tests;
 mod reading;
@@ -82,7 +82,6 @@ mod union;
 pub(crate) use crate::interpreter::sinks::SinkConsumer;
 pub use aggregate::*;
 pub use combinators::*;
-pub use cycle_slot::*;
 pub use extract_final::*;
 pub use fan::*;
 pub use fanout::*;
@@ -91,6 +90,7 @@ pub use iterate::*;
 pub use lookup::*;
 pub use map::*;
 pub(crate) use materialize::MaterializeValue;
+pub(crate) use operator_slot::*;
 pub use reading::*;
 pub use reshape::*;
 pub use scalar::*;

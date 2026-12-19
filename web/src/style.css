@@ -525,7 +525,7 @@ body.resizing-column * {
 .graph-key-edge[data-kind="share"] {
   stroke-dasharray: 5 4;
 }
-/* A back edge closes a cycle — an edge a `CycleSlot` filled. It is bowed out
+/* A back edge closes a store's feedback cycle. It is bowed out
    below the graph as well as dotted, so the return reads from the shape, and
    it overrides the `value` or `share` styling it also carries. */
 .graph-edge-back,

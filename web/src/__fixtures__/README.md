@@ -47,9 +47,8 @@ relation a consumer walks.
 A node carries `role` (`operator`, `sink`), a `tiling` for an operator and none
 for a sink, and `inputs`: `{ role, kind, deferred, subscribed }`. An
 edge's `kind` is `value` for an exclusively owned input and `share` for one
-several consumers may reach; `deferred` marks a `value` edge wired through a
-`CycleSlot` after its consumer was constructed, which is when rather than how it
-is held. An edge is a
+several consumers may reach; `deferred` marks a store feedback edge wired after the store
+was constructed. An edge is a
 subscription, stored on the consumer: `subscribed` names the operator it holds and
 calls `get` on, so the relation runs against dataflow. `notify` runs the other
 way.
