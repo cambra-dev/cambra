@@ -4812,17 +4812,45 @@ impl<'a> WriterWalk<'a> {
         let entry_accesses = entry_accesses
             .map(|term| Subst::discharge_env_in_place(term, &self.env, crate::ccl::Ids::Fresh));
         let mut decision = crate::ccl::ccl_utils::writer_decision(&writes, &taps, entry_accesses);
+        // The decision holds each tap under `kept`, and its type is lifted past each entry as
+        // the entry wraps it. The row a feed returns is stored outside the writer, so it is
+        // lifted past the same entries; a row whose keys depend on the loop variable then reads
+        // the parameter alone.
+        for f in &mut self.feeds {
+            f.value.row = lifted_past(&kept, f.value.row.clone());
+        }
         for entry in kept.into_iter().rev() {
             decision = entry.wrap(decision);
         }
         let decision = sink_prefix(decision);
-        // A fed row whose keys depend on the loop variable reads the parameter in its type.
 
         (
             Expr::lambda(param.name, Occurrence::mint(), param.ty, decision),
             self.feeds,
         )
     }
+}
+
+/// `ty`, a type stated under `kept`, lifted past each of its entries, innermost first: the type
+/// a `let` of each gives a body of type `ty` ([`closed_let_type`]). A recurrence group binds no
+/// value to substitute, so a type reading one of its binders cannot be lifted past it.
+///
+/// [`closed_let_type`]: crate::ccl::ccl_utils::closed_let_type
+fn lifted_past(kept: &[Kept], ty: Type) -> Type {
+    kept.iter().rev().fold(ty, |ty, entry| match entry {
+        Kept::Let(_, b, value) => {
+            crate::ccl::ccl_utils::closed_let_type(&mut Closed::default(), b, value, ty)
+        }
+        Kept::Group(bs) => {
+            let reads = crate::ccl::subst::type_free_vars(&ty);
+            assert!(
+                !bs.iter().any(|(b, _)| reads.contains(&b.name)),
+                "a fed row reads a recursive binding of the writer, which no `let` can lift out \
+                 of the row: {ty}"
+            );
+            ty
+        }
+    })
 }
 
 /// `ty` without each refinement of a value that reads a name other than the value's own: the

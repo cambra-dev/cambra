@@ -3709,34 +3709,43 @@ fn a_feed_under_a_condition_on_a_group_aggregate(#[case] code: &str) {
 }
 
 /// A feed whose value's type reads the iteration it is fed in, under a condition the channel's
-/// type cannot state, is not compiled yet: the gate's projection has no type for such a value.
-#[rstest]
-#[case::a_final_value(indoc! {"
-    out: Feed(_)
-    n := 0
-    for x in [1, 2, 3]:
-        n := n + x
-    for r in [1, 2, 3]:
-        if r * n > 7:
-            out << [y for y in [1, 2, 3] if y < r]
-    out
-"})]
-#[case::a_block_value(indoc! {"
-    pool: Cell(Int) := 100
-    out: Feed(_)
-    for r in [1, 2, 3]:
-        x = with begin():
-            pool := pool - r
-            pool
-        if x > 96:
-            out << [y for y in [1, 2, 3] if y < r]
-    out
-"})]
-fn a_feed_reading_its_iteration_under_a_gated_condition_is_refused(#[case] source: &str) {
+/// type cannot state, is not compiled yet in a loop `channelize` routes: the gate's projection has
+/// no type for such a value.
+#[test]
+fn a_feed_reading_its_iteration_under_a_gated_condition_is_refused() {
     check_compile_error(
-        source,
+        indoc! {"
+            out: Feed(_)
+            n := 0
+            for x in [1, 2, 3]:
+                n := n + x
+            for r in [1, 2, 3]:
+                if r * n > 7:
+                    out << [y for y in [1, 2, 3] if y < r]
+            out
+        "},
         "a feed whose value's type depends on the iteration it is fed in, under a condition on a \
          value the loop computes, is not compiled yet",
+    );
+}
+
+/// The same feed under a condition on a block's value: the loop folds through the writer walk,
+/// whose tap stores the fed value at each position the condition holds at, at the row the
+/// position gives it.
+#[test]
+fn a_feed_reading_its_iteration_under_a_block_value_condition() {
+    check_sink(
+        indoc! {"
+            pool: Cell(Int) := 100
+            out = test_sink()
+            for r in [1, 2, 3]:
+                x = with begin():
+                    pool := pool - r
+                    pool
+                if x > 96:
+                    out << [y for y in [1, 2, 3] if y < r]
+        "},
+        "[[], [1]]",
     );
 }
 
