@@ -385,9 +385,8 @@ pub struct Readings {
     source: Arc<RwLock<ReadingSource>>,
     /// The level whose values the reading replaces.
     level: CurryLevel,
-    /// In a transaction writer's body, the items the driver has finished
-    /// ([`Finished`](crate::interpreter::commit_operator::Finished)).
-    finished: Option<std::sync::Arc<dyn TileOperator>>,
+    /// The outer keys are attempts whose completion also describes finished items.
+    in_attempts: bool,
 }
 
 impl Readings {
@@ -398,7 +397,7 @@ impl Readings {
             input: None,
             source,
             level: CurryLevel::OUTERMOST,
-            finished: None,
+            in_attempts: false,
         }
     }
 
@@ -418,24 +417,21 @@ impl Readings {
             input: Some(input),
             source,
             level,
-            finished: None,
+            in_attempts: false,
         }
     }
 
     /// The reading at the position of each of `input`'s values at `level`, in a transaction
     /// writer's body: `input`'s outermost keys are the driver's attempts, and each position
-    /// begins with the source position of the attempt's item. `finished` is the items the
-    /// driver has finished ([`Finished`](crate::interpreter::commit_operator::Finished)). The
-    /// source keeps a position until its item is finished, since a retried attempt asks for it
-    /// again.
+    /// begins with the source position of the attempt's item. A retry can
+    /// ask for the same reading until the input rules out every attempt for that item.
     pub fn in_attempts(
         input: std::sync::Arc<dyn TileOperator>,
         source: Arc<RwLock<ReadingSource>>,
         level: CurryLevel,
-        finished: std::sync::Arc<dyn TileOperator>,
     ) -> Self {
         Self {
-            finished: Some(finished),
+            in_attempts: true,
             ..Self::at(input, source, level)
         }
     }
@@ -448,9 +444,6 @@ impl TileOperator for Readings {
         if let Some(input) = &self.input {
             visit(value("input", &**input));
         }
-        if let Some(finished) = &self.finished {
-            visit(value("finished", &**finished));
-        }
     }
 
     fn subscribe(
@@ -461,18 +454,11 @@ impl TileOperator for Readings {
     ) -> Box<dyn TileProducer> {
         let reader = {
             let mut source = self.source.write().unwrap_or_else(PoisonError::into_inner);
-            match self.finished {
-                Some(_) => source.join_attempts(),
-                None => source.join(),
+            match self.in_attempts {
+                true => source.join_attempts(),
+                false => source.join(),
             }
         };
-        // The finished items change no value this operator emits: they say only which positions
-        // the source may forget, and each pull reads them. So their notifications wake nothing.
-        let finished = self.finished.as_ref().map(|finished| {
-            finished
-                .clone()
-                .subscribe(finished.tiling().universal_guard(), Box::new(|| {}), cx)
-        });
         let mut base = ProducerBase::new(
             ReadingsProducer::alloc_id(),
             self.tiling(),
@@ -497,7 +483,7 @@ impl TileOperator for Readings {
             source: Arc::clone(&self.source),
             reader,
             level: self.level,
-            finished,
+            in_attempts: self.in_attempts,
         })
     }
 }
@@ -509,8 +495,7 @@ struct ReadingsProducer {
     /// This producer's index among the source's readers.
     reader: usize,
     level: CurryLevel,
-    /// In a transaction writer's body, the driver's finished items.
-    finished: Option<Box<dyn TileProducer>>,
+    in_attempts: bool,
 }
 
 impl Drop for ReadingsProducer {
@@ -528,9 +513,6 @@ impl TileProducer for ReadingsProducer {
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         if let Some(input) = &self.input {
             visit("input", &**input);
-        }
-        if let Some(finished) = &self.finished {
-            visit("finished", &**finished);
         }
     }
 
@@ -580,23 +562,19 @@ impl TileProducer for ReadingsProducer {
                 let operand = operands.index_at(row);
                 let mut position = Vec::new();
                 components(&operand, &mut position);
-                match self.finished {
-                    Some(_) => {
+                match self.in_attempts {
+                    true => {
                         let item = outermost_position(operand, self.level);
                         source.at_attempt(self.reader, position, item)
                     }
-                    None => source.at(self.reader, position, path),
+                    false => source.at(self.reader, position, path),
                 }
             })
             .collect();
-        if let Some(finished) = &self.finished {
-            let Tile::DataFunction {
-                domain_predicate, ..
-            } = finished.get(finished.tiling().universal_guard())
-            else {
-                unreachable!("a driver's finished items are a collection over its source");
-            };
-            source.finish(self.reader, domain_predicate);
+        if self.in_attempts {
+            let finished =
+                crate::interpreter::commit_operator::finished_items(&output.level_statement());
+            source.finish(self.reader, finished);
         }
         let slot = output.values_at_mut(self.level);
         assert_eq!(
@@ -667,15 +645,40 @@ mod tests {
         let reader = source.join_attempts();
         let item = Value::index(2);
         let first = source.at_attempt(reader, vec![item.clone()], item.clone());
-        source.release(reader, exactly(&[Value::UInt(0)]));
+        use crate::interpreter::{commit_operator::finished_items, tuple_field};
+        let attempt = |step, tick| {
+            Value::Record(HashMap::from([
+                (tuple_field(0), Value::UInt(step)),
+                (tuple_field(1), item.clone()),
+                (tuple_field(2), Value::UInt(tick)),
+            ]))
+        };
+        let rejected = attempt(0, 3);
+        source.release(reader, exactly(std::slice::from_ref(&rejected)));
+        source.finish(reader, finished_items(&Predicate::point(rejected)));
+        assert_eq!(
+            source.values.len(),
+            1,
+            "a rejected attempt leaves its item open"
+        );
         assert_eq!(
             source.at_attempt(reader, vec![item.clone()], item.clone()),
             first,
             "a retried attempt reads what the first read"
         );
-        source.finish(reader, Predicate::point(Value::index(1)));
-        assert_eq!(source.values.len(), 1, "item 2 is not finished");
-        source.finish(reader, Predicate::at_or_below(Value::index(2)));
+        let retry = attempt(1, 4);
+        source.finish(reader, finished_items(&Predicate::point(retry)));
+        assert_eq!(
+            source.values.len(),
+            1,
+            "one more step still leaves the item open"
+        );
+        let done = Predicate::record(HashMap::from([
+            (tuple_field(0), Predicate::True),
+            (tuple_field(1), Predicate::point(item)),
+            (tuple_field(2), Predicate::True),
+        ]));
+        source.finish(reader, finished_items(&done));
         assert!(source.values.is_empty());
         assert!(source.items.is_empty());
     }

@@ -541,10 +541,8 @@ pub struct OpConversionContext {
     unrecomputable: HashSet<NodeId>,
     /// The source of each reading site's values ([`Self::reading_source`]).
     readings: HashMap<std::rc::Rc<crate::ccl::site::Site>, Arc<RwLock<ReadingSource>>>,
-    /// While a transaction writer's body is converted, the items its driver has finished
-    /// ([`Finished`](crate::interpreter::commit_operator::Finished)), which a reading in the body
-    /// reads ([`Readings::in_attempts`]). `None` outside every such body.
-    finished_items: Option<Arc<FanOut>>,
+    /// A reading inside the body must keep its value across retries of the same item.
+    in_attempts: bool,
     /// The nodes of the tree being converted whose value comes from a data source, through the
     /// bindings between ([`nodes_reaching`]), on every compilation: an output reading one is a
     /// reuse boundary ([`bind_output`](Self::bind_output)).
@@ -3330,11 +3328,10 @@ fn convert_impl_inner(
                 // position and call path.
                 Builtin::Reading(reading) => {
                     let source = ctx.reading_source(reading);
-                    Ok(Arc::new(match &ctx.finished_items {
-                        Some(finished) => {
-                            Readings::in_attempts(input, source, ctx.level(), finished.slot())
-                        }
-                        None => Readings::at(input, source, ctx.level()),
+                    Ok(Arc::new(if ctx.in_attempts {
+                        Readings::in_attempts(input, source, ctx.level())
+                    } else {
+                        Readings::at(input, source, ctx.level())
                     }))
                 }
                 // `variant_is(c)` — the total tag test. Same scrutinee shapes as
@@ -4383,11 +4380,11 @@ fn build_commit_store(
         fans.iter().map(|fan| fan.output()).collect(),
     );
     let setters: Vec<_> = (0..writers.len())
-        .map(|k| (commit.writer_input_setter(k), commit.finished_setter(k)))
+        .map(|k| commit.writer_input_setter(k))
         .collect();
     let store_fan = Arc::new(FanOut::new_cyclic(Arc::new(commit)));
 
-    for (writer, (((set_writer, set_finished), w), taps)) in setters
+    for (writer, ((set_writer, w), taps)) in setters
         .into_iter()
         .zip(writers.iter())
         .zip(per_writer_taps)
@@ -4481,36 +4478,9 @@ fn build_commit_store(
             drive_resume,
         );
         driver.ordered = w.ordered;
-        // The store reads the items the driver has finished to publish the replies, and a
-        // reading in the body reads them to forget the positions no attempt asks for again.
-        let takes_readings = crate::ccl::observe_world::holds_bound_reading(&w.body);
-        let finished_fan = (!taps.is_empty() || takes_readings).then(|| {
-            let finished =
-                crate::interpreter::commit_operator::Finished::new(item_positions.clone());
-            let fan = FanOut::new(finished.clone());
-            driver.finished = Some((finished, fan.output()));
-            fan
-        });
-        // A map entry still validates against the binding at the original tick.
-        let needs_base = w.body.ty.codomain().is_some_and(|ty| {
-            ty.product_field(&ProjKey::Field(F_ENTRY_ACCESSES))
-                .is_some()
-        });
-        // A writer that validates map entries holds the original bindings until validation.
-        let driver_fan = Arc::new(FanOut::new(Arc::new(driver)));
-        let captured = needs_base.then(|| driver_fan.slot());
-        let finished_fan = finished_fan.map(|fan| Arc::new(fan.published_by(&driver_fan, false)));
-        if let Some(fan) = &finished_fan
-            && !taps.is_empty()
-        {
-            set_finished(fan.slot());
-        }
-        let outer_finished = std::mem::replace(
-            &mut ctx.finished_items,
-            finished_fan.filter(|_| takes_readings),
-        );
-        let body_op = convert_at(&w.body, Some(driver_fan.slot()), CurryLevel::new(1), ctx);
-        ctx.finished_items = outer_finished;
+        let outer = std::mem::replace(&mut ctx.in_attempts, true);
+        let body_op = convert_at(&w.body, Some(Arc::new(driver)), CurryLevel::new(1), ctx);
+        ctx.in_attempts = outer;
         let body_op = body_op?;
         // A tap travels in the proposal. Once accepted the store owns its replies.
         let mut tap_fields: Vec<Label> = Vec::with_capacity(taps.len());
@@ -4546,7 +4516,6 @@ fn build_commit_store(
         }
         let proposals = CommitWriter::new(
             body_op,
-            captured,
             write_keys,
             tap_fields.iter().map(Label::runtime_key).collect(),
             key_extent.clone(),

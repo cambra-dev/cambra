@@ -1426,8 +1426,10 @@ Its observations record the value or absence of each entry read and each candida
 write. Its edits record the bindings to put or remove. A fired write can have no edits. An idle
 write carries no candidate and contributes no edits.
 
-For replies, a separate driver output tells the store which positions cannot produce another
-attempt. A writer that validates map entries reads the original bindings from the driver.
+At a decided position with no item, the drive completes every step and snapshot tick. The body
+passes that completion to the writer, which withholds any attempt still waiting for a decision.
+The store uses `finished_items` to find positions where no further proposal can arrive. A terminal
+source settles absent positions even while the drive retains items waiting for a seed.
 
 The drive caches source rows between notifications and releases decided gaps and acknowledged
 items by key. Acknowledging a product key releases that key alone. A later delivery may contain a
@@ -1587,7 +1589,7 @@ would release given the same accumulated release and the same answers.
 | `MapResult` | Arguments at a specified level and a function | The argument levels above the application, with the function's values at that level | Applies one shared function to each argument. A collection-valued result contributes its own levels. See [Applying a collection at a key](#applying-a-collection-at-a-key). |
 | `MaterializeValue` | Values at a specified level | The enclosing levels with cells at that level | Withholds values until complete. See [Materialization of a value used as a key](#materialization-of-a-value-used-as-a-key). |
 | `MapResultToConst` | `DataFunction(extent → *)` | `DataFunction(extent → C)`, `C` the constant's tiling | Replaces each value of a function input at the level op-conversion states with the same constant (or zips it in, per its mode), preserving the levels above it. A value at that level may itself be a collection, which the constant replaces or pairs with whole. A scalar constant must be present (terminal) before it can be broadcast: a still-absent one (e.g. a scalar read from a sibling induction loop that has not yet converged) yields an empty, non-terminal output rather than fabricating a value for the unknown positions. A collection constant streams: each row holds what has arrived of it and is left open until it is complete, and the constant is released once everything is. |
-| `Readings` | `DataFunction(extent → *)`, or none | `DataFunction(extent → Int)`, or `Int` | Replaces each value of a function input at the level op-conversion states with the reading at that value's position, the key path above it; with no input, the reading at the one position with no keys. Every `Readings` of one call path reads one `ReadingSource`, boundary state like a data source's arrival state, which holds the value taken the first time any of them asks for a position and returns it to each after, so copies of one call agree and a position's value never changes (`docs/chl-spec.md`, "Inputs from outside the program"). The source drops a position once every reader has released it, a reader whose producer is gone counting as having released everything, and a row the input marks deleted takes no reading. In a transaction writer's body the input's rows are the driver's attempts, which carry no position, and the operator also reads the driver's finished items (`Finished`): the source keeps a position until its item is finished, since a retried attempt reads what the first read. The input's values are not read. The clock reading is the uncorrected system wall clock in signed nanoseconds since the Unix epoch; a reading outside the range of `Int` fails. The random reading may equal a prior reading and has no cryptographic security guarantee. |
+| `Readings` | `DataFunction(extent → *)`, or none | `DataFunction(extent → Int)`, or `Int` | Replaces each value of a function input at the level op-conversion states with the reading at that value's position, the key path above it; with no input, the reading at the one position with no keys. Every `Readings` of one call path reads one `ReadingSource`, boundary state like a data source's arrival state, which holds the value taken the first time any of them asks for a position and returns it to each after, so copies of one call agree and a position's value never changes (`docs/chl-spec.md`, "Inputs from outside the program"). The source drops a position once every reader has released it, a reader whose producer is gone counting as having released everything, and a row the input marks deleted takes no reading. In a transaction body each attempt key identifies its source item. Retries reuse the reading until the input rules out every step and snapshot for that item. The input's values are not read. The clock reading is the uncorrected system wall clock in signed nanoseconds since the Unix epoch; a reading outside the range of `Int` fails. The random reading may equal a prior reading and has no cryptographic security guarantee. |
 | `RecordWrap` | `DataFunction(… → T)` | `DataFunction(… → Record(name: T))` | The values of the input at one level as a one-field record, keeping the input's keys: `Zip` with one arm. `zip_arms_named_at` builds it for a record literal with one field over a collection; a lone scalar field is a `MakeRecord`. Forwards a release to the input, naming the field's part at its level. |
 | `SelectField` | `Record{name: T, …}` | `T` | Hands back one field's tile, the eliminator for `MakeRecord`. Pulls the product at its field's part, and forwards releases of enclosing positions unchanged. Within a bare record it releases the selected region and the unused fields (`guard_at_field`). |
 | `Converse` | `DataFunction(domain → Scalar(codomain))` | `DataFunction(codomain → domain)` | Inverts a function operator: each codomain value maps to the list of domain values that produced it. |
@@ -1960,10 +1962,11 @@ its keys. The operator validates proposals and serializes commits on the store's
   [mutability.md](../ccl/design/mutability.md#reading-an-induction-accumulator-in-a-commit-decision),
   "Reading an induction accumulator in a commit decision".
 
-  The body alone wakes the writer. A writer with an entry plan also reads the original map
-  bindings from a retained driver slot. Validation releases the attempt through the body and
-  any retained slot. The
-  source item remains the driver's responsibility and advances on a committed outcome.
+  The body alone wakes the writer. For each planned map entry the body carries the key
+  and a checked lookup in the attempt's original snapshot. A missing entry is an observation.
+  When a map write fires, the writer validates all its candidate keys, even those on branches
+  that did not fire. Only changed bindings enter the edit. Validation releases the attempt
+  through the body. The driver advances the source item on a committed outcome.
 
 - **`StoreFinalRead` / `StoreFinalReadProducer`** — the **settled read** of a store key: the key's carried value at the position its own writers finish, or the store's seed if nothing wrote it, in the tiling of `V` (`Tiling::from_extent`), so a collection-valued key arrives as a level, as every store read hands it out. Two terms reduce to it, differing in what mints them rather than in what they sample: a surface `await_final` on a `Txn` key, and `final_read`, an induction accumulator's trailing read. It samples through `store_current` at the store's closure, so it is neither a reduction nor a projection of the history, and needs no seed operand. Empty (and so non-terminal) until the store reports the key settled — `closed_keys.contains(key) || terminal`, so it settles once every writer that can write the key has drained rather than waiting on a store-mate's. It reads the store whole and cuts the settled value and its completeness to the requested output keys. Without enclosing rows, a partial output release hides those keys while retaining the store slot. A universal release retires it and releases the store slot; other readers hold their own guards through the fan, which the fan intersects, so the store still reclaims a version only once all of them have released it.
 - **`TransactionReplies` / `ReplyRead`** (`commit_operator/replies.rs`)
@@ -1972,12 +1975,12 @@ its keys. The operator validates proposals and serializes commits on the store's
   Feedback identifies the enclosing store by its fan-out ID, avoiding an ownership cycle.
   External and feedback reads share one ordinary fan-out per tap.
 - Each writer has one completion predicate across its taps. A committed proposal decides its
-  exact item even if no tap fires. A stale proposal decides nothing. The driver's `Finished`
-  output is an empty collection over the source domain. Its statement includes positions
-  the source proves complete after subtracting every pending item, and items acknowledged by
-  the driver. This lets a filtered item complete while the source stays open and no proposal
-  arrives. A terminal source with pending items still leaves holes. Closing the writer decides
-  the remaining positions, even if a different writer keeps the store open.
+  exact item even if no tap fires. A stale proposal decides nothing. For a filtered position,
+  the driver states every step and snapshot tick at that position complete. The writer forwards
+  the body's statement on the proposal stream. It withholds the key of a visible attempt whose
+  decision is still pending. The store marks a position complete when the statement covers every
+  step and tick there. A trailing gap can therefore reach a reader before source closure, even
+  when no proposal follows it. Writer closure decides all remaining positions.
 - Only fired values occupy rows. The intersection of all readers' release guards reclaims
   whole rows without narrowing completion. Named slots remain protected through handover.
   When the last reader leaves outside a handover, the fan-out drops the subscription and
