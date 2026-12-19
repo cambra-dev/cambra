@@ -65,8 +65,8 @@ Typing `elif` or `else` followed by `:` dedents one level. Enter follows the sha
 - A multiline bracketed header indents its body from the header's last line, not its first.
   After `def f(a,` / `      b):`, the body starts at column 8.
 - A line after a multiline bracketed expression keeps the last line's indentation.
-- A `return` or `pass` leaving a bracket open outdents the continuation unless the line ends in
-  the opening bracket. After `    return f(a,`, the next line starts at column 0. Neovim retains
+- A `return` leaving a bracket open outdents the continuation unless the line ends in the opening
+  bracket. After `    return f(a,`, the next line starts at column 0. Neovim retains
   the `return` line's indentation because it checks bracket balance first.
 
 **Reindent Lines** uses only `indentationRules`, so an assignment's `if` body receives one level
@@ -191,7 +191,7 @@ Both editors indent a new line from the line above it:
   further ([4.3 Assignment forms](../docs/chl-spec.md#43-assignment-forms)); a body one level in
   leaves no column for the chain. A `match` on the right needs one level, since its `case` arms are
   the chain.
-- After a `return` or `pass` line, one level out.
+- After a `return` line, one level out.
 - Inside an unclosed bracket, at the previous line's level.
 - Otherwise, at the same level.
 

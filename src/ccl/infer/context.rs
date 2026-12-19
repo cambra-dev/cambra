@@ -172,9 +172,8 @@ pub(super) struct InferCtx {
     /// ([`CapabilityVar::in_scope`]).
     places: HashMap<Name, PlaceBinding>,
     root_cells: HashMap<Name, crate::ccl::place::RootCell>,
-    /// Each statement emitted, with the variable collecting what it causes and the one of
-    /// the body it stands in.
-    capability_statements: Vec<(NodeId, Rc<CapabilityVar>, Option<CapabilityVarId>)>,
+    /// Each statement emitted.
+    capability_statements: Vec<JudgedStatement>,
     /// Each `for` loop emitted, for [`InferCtx::check_loop_orders`]: its node, the variable
     /// collecting what its body causes, the mutable variables the body declares, and whether
     /// its iterations interacted when its body was emitted.
@@ -546,8 +545,9 @@ struct NodeCapabilities {
     /// The node a capability crossing into the parent's variable entered at, where it is not
     /// this one's own: a statement's, or a `with begin():` block's.
     at: Option<NodeId>,
-    /// Whether it is a `with begin():` block's body.
-    transaction: bool,
+    /// Whether it is a statement's or a `with begin():` block body's: a unit
+    /// [`InferCtx::does_nothing`] judges.
+    judged: bool,
     /// The exceptions a `try` catches, for a `try`'s body: they do not reach the `try`.
     catches: Option<Rc<crate::ccl::capabilities::Catch>>,
 }
@@ -680,7 +680,23 @@ struct TransactionBody {
     node: NodeId,
     var: Rc<CapabilityVar>,
     domain: Type,
-    valued: bool,
+    /// Whether a statement discards the block's value where the block stands
+    /// ([`Typing::discarded_block`]).
+    discarded: bool,
+    /// The variable of the statement or block the block stands in
+    /// ([`InferCtx::enclosing_judged`]).
+    enclosing: Option<CapabilityVarId>,
+}
+
+/// A statement emitted, for [`InferCtx::does_nothing`]: the variable collecting what it causes,
+/// and the variable of the statement or `with begin():` block body it stands in
+/// ([`InferCtx::enclosing_judged`]).
+struct JudgedStatement {
+    node: NodeId,
+    var: Rc<CapabilityVar>,
+    enclosing: Option<CapabilityVarId>,
+    /// Whether it is an expression statement, whose value is discarded, or a loop.
+    expression: bool,
 }
 
 /// The capabilities of every function nested in `ty`, including functions reached through
@@ -1291,7 +1307,7 @@ impl InferCtx {
             predicate: std::mem::take(&mut self.predicate_root_next)
                 .then_some(self.current_node_id),
             at: None,
-            transaction: false,
+            judged: false,
             catches: None,
         });
     }
@@ -1938,10 +1954,12 @@ impl InferCtx {
         errors
     }
 
-    /// What was emitted that causes nothing and so does nothing: each `with begin():` block in
-    /// statement position whose body writes and feeds nothing (`docs/chl-spec.md`, "8.2
-    /// Transactions: `with begin():`"), then each expression statement outside those blocks
-    /// (`docs/chl-spec.md`, "4.9 Expression statement"). A block in value position produces a value.
+    /// What was emitted that causes nothing and so does nothing: each `with begin():` block whose
+    /// value nothing reads and whose body writes and feeds nothing (`docs/chl-spec.md`, "8.2
+    /// Transactions: `with begin():`"), then each expression statement and loop statement
+    /// (`docs/chl-spec.md`, "4.8 Expression statement"). A block whose value is read produces a
+    /// value. Only the outermost of nested idle statements and blocks is reported: the report of
+    /// the one around covers each one inside it.
     ///
     /// A statement in a polymorphic definition can call a function that only each use of the
     /// definition determines: a parameter's. What that call causes is an input each use adds to
@@ -1953,23 +1971,61 @@ impl InferCtx {
             var.resolved_set(&mut self.solver).causes_nothing()
                 && !var.reaches(&self.solver, &undetermined)
         };
-        let empty: Vec<_> = self
-            .capability_transactions
-            .iter()
-            .filter(|body| !body.valued && idle(&body.var))
-            .collect();
-        let in_empty =
-            |body: Option<CapabilityVarId>| empty.iter().any(|empty| Some(empty.var.uid) == body);
-        empty
-            .iter()
-            .map(|body| (body.node, InferError::EmptyTransaction))
-            .chain(
-                self.capability_statements
-                    .iter()
-                    .filter(|(_, var, body)| idle(var) && !in_empty(*body))
-                    .map(|(node, _, _)| (*node, InferError::InertStatement)),
-            )
+        let mut around = HashMap::new();
+        let mut idle_units = HashSet::new();
+        let mut reported = Vec::new();
+        for body in &self.capability_transactions {
+            around.insert(body.var.uid, body.enclosing);
+            if body.discarded && idle(&body.var) {
+                idle_units.insert(body.var.uid);
+                reported.push((body.node, body.enclosing, InferError::EmptyTransaction));
+            }
+        }
+        for statement in &self.capability_statements {
+            around.insert(statement.var.uid, statement.enclosing);
+            if idle(&statement.var) {
+                idle_units.insert(statement.var.uid);
+                reported.push((
+                    statement.node,
+                    statement.enclosing,
+                    InferError::InertStatement {
+                        expression: statement.expression,
+                    },
+                ));
+            }
+        }
+        let in_idle = |mut unit: Option<CapabilityVarId>| {
+            while let Some(id) = unit {
+                if idle_units.contains(&id) {
+                    return true;
+                }
+                unit = *around
+                    .get(&id)
+                    .expect("a statement or a block is recorded when it is emitted");
+            }
+            false
+        };
+        reported
+            .into_iter()
+            .filter(|(_, enclosing, _)| !in_idle(*enclosing))
+            .map(|(node, _, error)| (node, error))
             .collect()
+    }
+
+    /// The variable of the innermost statement or `with begin():` block body under emission.
+    /// A function made inside one counts as inside it, a loop's body included: removing the
+    /// statement or the block removes the function.
+    fn enclosing_judged(&self) -> Option<CapabilityVarId> {
+        self.node_capabilities
+            .iter()
+            .rev()
+            .find(|e| e.judged)
+            .map(|e| {
+                e.vars
+                    .var()
+                    .expect("a statement or a block's body holds its variable from the start")
+                    .uid
+            })
     }
 
     /// `item` as a capability recorded at the current node, bound where the variable it names
@@ -5537,12 +5593,11 @@ impl Typing for InferCtx {
     }
 
     fn statement<R>(&mut self, node: NodeId, f: impl FnOnce(&mut Self) -> R) -> R {
-        if !matches!(
-            self.marks.get(&node),
-            Some(crate::ccl::lower::Mark::ExpressionStatement)
-        ) {
-            return f(self);
-        }
+        let expression = match self.marks.get(&node) {
+            Some(crate::ccl::lower::Mark::ExpressionStatement) => true,
+            Some(crate::ccl::lower::Mark::LoopStatement) => false,
+            _ => return f(self),
+        };
         // The statement's own variable, which keeps everything it does, the enclosing
         // function's own variables included: a statement that writes one does something.
         let var = CapabilityVar::fresh(&mut self.solver, self.level, &self.telescope);
@@ -5557,28 +5612,18 @@ impl Typing for InferCtx {
             predicates: Vec::new(),
             predicate: None,
             at: Some(node),
-            transaction: false,
+            judged: true,
             catches: None,
         });
         let r = f(self);
         self.leave_node_capabilities();
-        // The `with begin():` body the statement stands in directly, if it stands in one: a
-        // statement of an empty block is reported as the block.
-        let body = self
-            .node_capabilities
-            .iter()
-            .rev()
-            .find_map(|e| match e.inflow {
-                Inflow::Closed => Some(None),
-                _ if e.transaction => Some(Some(
-                    e.vars
-                        .var()
-                        .expect("a block's body holds its variable from the start")
-                        .uid,
-                )),
-                _ => None,
-            });
-        self.capability_statements.push((node, var, body.flatten()));
+        let enclosing = self.enclosing_judged();
+        self.capability_statements.push(JudgedStatement {
+            node,
+            var,
+            enclosing,
+            expression,
+        });
         r
     }
 
@@ -5601,7 +5646,7 @@ impl Typing for InferCtx {
             predicates: Vec::new(),
             predicate: None,
             at: Some(node),
-            transaction: false,
+            judged: false,
             catches: None,
         });
         if let Some(reads) = self.read_points() {
@@ -5729,7 +5774,7 @@ impl Typing for InferCtx {
             predicates: Vec::new(),
             predicate: None,
             at: None,
-            transaction: false,
+            judged: false,
             catches: Some(catch),
         });
         let r = f(self);
@@ -5776,12 +5821,7 @@ impl Typing for InferCtx {
         None
     }
 
-    fn transaction_body<R>(
-        &mut self,
-        domain: &Type,
-        valued: bool,
-        f: impl FnOnce(&mut Self) -> R,
-    ) -> R {
+    fn transaction_body<R>(&mut self, domain: &Type, f: impl FnOnce(&mut Self) -> R) -> R {
         // The body collects on a variable of its own, which no commit may reach, directly or
         // through a call: transactions do not nest (`docs/chl-spec.md`, "8.2 Transactions:
         // `with begin():`"). The bound is copied with the variable at each instantiation, so
@@ -5812,7 +5852,7 @@ impl Typing for InferCtx {
             predicates: Vec::new(),
             predicate: None,
             at: Some(node),
-            transaction: true,
+            judged: true,
             catches: None,
         });
         if let Some(reads) = self.read_points() {
@@ -5831,13 +5871,27 @@ impl Typing for InferCtx {
             .map(Rc::clone)
             .expect("a block's body holds its variable from the start");
         self.leave_node_capabilities();
+        let enclosing = self.enclosing_judged();
         self.capability_transactions.push(TransactionBody {
             node,
             var,
             domain: domain.clone(),
-            valued,
+            discarded: false,
+            enclosing,
         });
         r
+    }
+
+    fn discarded_block(&mut self, node: NodeId) {
+        // The block's own record is the last one at its node: a block nests no other.
+        if let Some(body) = self
+            .capability_transactions
+            .iter_mut()
+            .rev()
+            .find(|body| body.node == node)
+        {
+            body.discarded = true;
+        }
     }
 
     fn scoped_parameter<R>(

@@ -3444,7 +3444,7 @@ fn run_passes(
     )?;
 
     // An expression statement that causes nothing, reported once the checks that diagnose
-    // a statement more precisely have run (`docs/chl-spec.md`, "4.9 Expression statement").
+    // a statement more precisely have run (`docs/chl-spec.md`, "4.8 Expression statement").
     let inert = std::mem::take(&mut ctx.inference_ctx().inert);
     if !inert.is_empty() {
         return Err(blame.infer(inert, &expr));
@@ -4122,12 +4122,13 @@ fn drop_plain_unboxes(expr: &mut Expr) {
     });
 }
 
-/// Nothing reads the value of an expression statement (`docs/chl-spec.md`, "4.9 Expression
-/// statement"), and inlining makes a call that is a statement the chain of its function's body.
-/// Once inlining has run, each chain a statement holds ends in `unit`, and so does each block of
-/// an `if`, `match`, `try` or `with begin():` block that a statement holds: the value one ended in
-/// becomes a statement of it. Exception elimination and the phases after it read what a statement
-/// holds as a chain of statements.
+/// Nothing reads the value of an expression statement (`docs/chl-spec.md`, "4.8 Expression
+/// statement"). Inference types an `if`, a `match`, a `try` or a `with begin():` block that a
+/// statement discards as it types any other, so the blocks it selects join, and inlining makes a
+/// call that is a statement the chain of its function's body. Once inlining has run, each such
+/// chain, and each block of such an expression, ends in `unit`, with its value a statement of the
+/// chain: exception elimination and the phases after it read what a statement holds as a chain of
+/// statements.
 fn discard_statement_values(expr: &mut Expr) {
     let memo = crate::ccl::ccl_utils::PredMemo::new();
     crate::ccl::ccl_utils::walk_nodes_mut(expr, &memo, &|_| true, &mut |e| match &mut e.node {

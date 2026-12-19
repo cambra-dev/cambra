@@ -276,20 +276,37 @@ fn test_block_if_chain_aligns_with_the_statement() {
 
 // An `if` is an expression wherever it stands, and a missing `else` is a branch whose value is
 // `()` (`docs/chl-spec.md`, "4.5 `if` / `elif` / `else`"). The branches join even when nothing
-// reads the `if`'s value, so a branch ending in `2` meets the missing `else`'s `()`.
-#[test]
-fn a_discarded_ifs_branches_still_join() {
-    check_compile_error(
-        indoc! {"
-            out: Feed(_)
-            if 1 > 0:
-                out << 1
+// reads the `if`'s value, so a branch ending in `2` meets the missing `else`'s `()`: at a module's
+// top level, in a loop body, and in a `with begin():` block.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::at_top_level(indoc! {"
+    out: Feed(_)
+    if 1 > 0:
+        out << 1
+        2
+    out << 1
+    sum(out)
+"})]
+#[case::in_a_loop_body(indoc! {"
+    out: Feed(_)
+    for x in [1, 2]:
+        if x > 1:
+            out << x
+            2
+    sum(out)
+"})]
+#[case::in_a_transaction(indoc! {"
+    b: Cell(Int) := 0
+    for i in [1, 2]:
+        with begin():
+            if i > 1:
+                b := b + i
                 2
-            out << 1
-            sum(out)
-        "},
-        "The values that meet here have no common type",
-    );
+    await_final(b)
+"})]
+fn a_discarded_ifs_branches_still_join(#[case] code: &str) {
+    check_compile_error(code, "The values that meet here have no common type");
 }
 
 // The off-path arm is **not evaluated**: a guard-protected partial expression
@@ -1160,7 +1177,7 @@ fn an_arm_binding_a_call_that_feeds(#[case] code: &str, #[case] expected: i64) {
     m = `a(8 // 1) if acc > 2 else `b(acc - 9)
     match m:
         case `a(p):
-            pass
+            ()
         case `b(q):
             for x in []:
                 acc += 0
@@ -1170,7 +1187,7 @@ fn an_arm_binding_a_call_that_feeds(#[case] code: &str, #[case] expected: i64) {
     m = `a(3 + 1) if 9 == 3 else `b(3 - 0)
     match m:
         case `a(p):
-            pass
+            ()
         case `b(_):
             inner = `a(0 - 1) if 2 > 5 else `b(5 // 2)
             match inner:
@@ -1229,7 +1246,7 @@ fn an_arm_binding_a_call_that_feeds(#[case] code: &str, #[case] expected: i64) {
 #[case::nested_match_in_an_untaken_else(indoc! {"
     out = test_sink()
     if True:
-        pass
+        ()
     else:
         m = `a(7) if 9 > 8 else `b(8 + 1)
         match m:
@@ -1241,7 +1258,7 @@ fn an_arm_binding_a_call_that_feeds(#[case] code: &str, #[case] expected: i64) {
                     case `b(s):
                         out << 0
             case `b(q):
-                pass
+                ()
     out << 0"}, "[`out<<#2(()): 0]")]
 #[case::nested_match_in_an_if(indoc! {"
     out = test_sink()
@@ -1249,7 +1266,7 @@ fn an_arm_binding_a_call_that_feeds(#[case] code: &str, #[case] expected: i64) {
         m = `a(6 + 1) if 3 < 5 else `b(4)
         match m:
             case `a(p):
-                pass
+                ()
             case `b(q):
                 inner = `a(q) if 7 > q else `b(q // 2)
                 match inner:
@@ -1315,7 +1332,7 @@ fn a_match_arm_s_statements_run_where_its_guard_holds(#[case] code: &str, #[case
         raise 0
         out << 0
     except Int as e:
-        pass
+        ()
     out << 0"}, "[`out<<#1(()): 0]")]
 #[case::if_on_the_exception(indoc! {"
     out = test_sink()
@@ -1360,7 +1377,7 @@ fn a_match_arm_s_statements_run_where_its_guard_holds(#[case] code: &str, #[case
         out << 0
         raise 0
     except Int as e:
-        pass
+        ()
     acc := 0"}, "[`out<<#1(()): 0]")]
 #[case::elif_declares_in_a_clause(indoc! {"
     def emit(o: Feed(Int), n: Int):

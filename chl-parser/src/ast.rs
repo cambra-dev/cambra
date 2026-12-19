@@ -411,9 +411,6 @@ pub enum Stmt {
         stmt: Box<Spanned<Stmt>>,
     },
 
-    /// `pass` — no-op statement that holds a place where a block is required.
-    Pass,
-
     /// Recovery placeholder inserted when the parser's statement-level
     /// `recover_with` fired. The placeholder's [`Span`] covers the source
     /// range that was skipped during recovery.
@@ -563,7 +560,7 @@ pub struct MatchArm {
 pub enum ArmPattern {
     /// `` case `tag(v): ``.
     Tag(MatchPattern),
-    /// `case Shape::rect(w, h):` (`docs/chl-spec.md`, "4.10 `match` — tag dispatch").
+    /// `case Shape::rect(w, h):` (`docs/chl-spec.md`, "4.9 `match` — tag dispatch").
     Constructor(ConstructorPattern),
 }
 
@@ -1200,7 +1197,7 @@ pub enum Expr {
     Unwrap(Box<Spanned<Expr>>),
 
     /// `unreachable`: the body of a `match` arm whose constructor did not build the scrutinee
-    /// (`docs/chl-spec.md`, "4.10 `match` — tag dispatch"). Lowering accepts it only as the
+    /// (`docs/chl-spec.md`, "4.9 `match` — tag dispatch"). Lowering accepts it only as the
     /// whole body of an arm.
     Unreachable,
 

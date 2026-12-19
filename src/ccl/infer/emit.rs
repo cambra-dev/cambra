@@ -2742,6 +2742,9 @@ pub(super) fn emit_expr_stmt<C: Typing>(
                 ctx.recover(error, reads_before)?;
             }
         }
+        if matches!(e.node, TypedExprNode::Begin { .. }) {
+            ctx.discarded_block(e.node_id());
+        }
         Ok(())
     })?;
     // A statement continuation produces a value read.
@@ -4032,8 +4035,8 @@ pub(super) fn emit_for<C: Typing>(
 }
 
 /// Type a `Begin { body, .. }` transaction-block marker: emit the per-transaction
-/// body chain and give the block its body's type — `Unit` for a block in statement
-/// position, the value of its last statement for one in value position. A mutable variable
+/// body chain and give the block its body's type, the value of its last statement, wherever the
+/// block stands ([`emit_expr_stmt`] discards it on a statement spine). A mutable variable
 /// there is read, as a passed value is: the block's value is the value the variable holds in
 /// the transaction's snapshot, not the variable. The block introduces no binder or scope —
 /// the mutable variable reads/writes/feeds inside it are typed by their own
@@ -4050,21 +4053,9 @@ pub(super) fn emit_begin<C: Typing>(
         format!("a `begin({realm})` block")
     })?;
     ctx.record_capability(Capability::Causes(Effect::RunTransaction));
-    let valued = !ends_in_unit(body);
-    ctx.transaction_body(domain, valued, |ctx| {
+    ctx.transaction_body(domain, |ctx| {
         ctx.in_transaction(|ctx| emit_value_read(body, ctx))
     })
-}
-
-/// Whether a `with begin():` block's body ends in the `unit` lowering gives a block in
-/// statement position, rather than in a value.
-fn ends_in_unit(body: &Expr) -> bool {
-    match &body.node {
-        TypedExprNode::ExprStmt { body, .. } | TypedExprNode::Let { body, .. } => {
-            ends_in_unit(body)
-        }
-        node => matches!(node, TypedExprNode::Lit(crate::ccl::Lit::Unit)),
-    }
 }
 
 /// Build the open-product shape a projection of `key` requires its input to

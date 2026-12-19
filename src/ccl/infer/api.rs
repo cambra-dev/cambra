@@ -262,9 +262,10 @@ impl StatedRequirement {
 pub enum InferError {
     /// A variable was referenced but not bound in the current scope.
     UnboundVariable(String),
-    /// A statement whose value is discarded and which causes nothing, so it does nothing
-    /// (`docs/chl-spec.md`, "4.9 Expression statement").
-    InertStatement,
+    /// A statement whose value nothing reads and which causes nothing, so it does nothing
+    /// (`docs/chl-spec.md`, "4.8 Expression statement"). `expression` says whether it is an
+    /// expression statement, whose value `_ = …` keeps nothing of, or a loop.
+    InertStatement { expression: bool },
     /// A program run for its sinks whose top level, with the top levels of the modules it runs,
     /// causes no `AffectWorld`, so running it outputs nothing (`docs/chl-spec.md`, "9.17 No
     /// trailing expressions").
@@ -1126,7 +1127,7 @@ impl InferError {
             // binder join) a term `respell` rewrites.
             InferError::UnboundVariable(_)
             | InferError::NoJoinOverBinder { .. }
-            | InferError::InertStatement
+            | InferError::InertStatement { .. }
             | InferError::NoOutput
             | InferError::VariablePastItsScope { .. }
             | InferError::CapabilityNotStated { .. }
@@ -1710,7 +1711,13 @@ impl std::fmt::Debug for InferError {
         let w = crate::ccl::chl_print::Writer::default();
         match self {
             InferError::UnboundVariable(name) => write!(f, "Unbound variable: '{}'", name),
-            InferError::InertStatement => write!(
+            InferError::InertStatement { expression: false } => {
+                write!(
+                    f,
+                    "this statement causes nothing, so it does nothing: remove it"
+                )
+            }
+            InferError::InertStatement { expression: true } => write!(
                 f,
                 "this statement causes nothing and its value is discarded, so it does nothing: \
                  remove it, or write `_ = …` to compute it and keep nothing"

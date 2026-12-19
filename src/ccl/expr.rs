@@ -3989,7 +3989,7 @@ pub struct MethodCandidate {
 }
 
 /// What a [`Pattern`] matches: a structural variant's tag, or a nominal type's
-/// constructor (`docs/chl-spec.md`, "4.10 `match` — tag dispatch").
+/// constructor (`docs/chl-spec.md`, "4.9 `match` — tag dispatch").
 ///
 /// Both match a runtime row by the same tag, so a pass that only dispatches reads
 /// [`Pattern::tag`]. Inference types the two differently, which is why they are two

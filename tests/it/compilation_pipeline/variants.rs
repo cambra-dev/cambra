@@ -2,7 +2,7 @@
 //! `case` block statement, end to end.
 //!
 //! Surface: `docs/chl-spec.md`, "3.15 Variant constructors".
-//! Dispatch: `docs/chl-spec.md`, "4.10 `match` — tag dispatch".
+//! Dispatch: `docs/chl-spec.md`, "4.9 `match` — tag dispatch".
 //! Mechanism: `src/ccl/design/lowering.md`, "Variants and match".
 //!
 //! Two things make these worth pinning end to end rather than at the IR level.
@@ -1212,7 +1212,7 @@ fn test_variant_type_rejections(#[case] code: &str) {
 /// constraint on the arm rather than a lint: an arm naming no payload constrains that
 /// payload to `Unit`, and the diagnostic names the arm.
 ///
-/// Surface: `docs/chl-spec.md`, "4.10 `match` — tag dispatch".
+/// Surface: `docs/chl-spec.md`, "4.9 `match` — tag dispatch".
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case::informative_payload(
@@ -1957,8 +1957,7 @@ fn test_feed_inside_a_match_arm_fans_out_per_arm(#[case] code: &str, #[case] exp
                 for y in [10, 20]:
                     out << y
             case `b(_):
-                for _ in [0, 0]:
-                    pass
+                ()
     sum(out)"}, Value::int(0))]
 #[case::some_positions_carry_the_tag(indoc! {"
     vs = [`a(1) if x > 0 else `b(2) for x in [0, 1, 2, 0]]
@@ -1969,8 +1968,7 @@ fn test_feed_inside_a_match_arm_fans_out_per_arm(#[case] code: &str, #[case] exp
                 for y in [10, 20]:
                     out << y
             case `b(_):
-                for _ in [0, 0]:
-                    pass
+                ()
     sum(out)"}, Value::int(60))]
 #[case::a_nest_of_two_inner_loops(indoc! {"
     vs = [`a(1) if x > 0 else `b(2) for x in [0, 1, 0]]
@@ -1982,9 +1980,7 @@ fn test_feed_inside_a_match_arm_fans_out_per_arm(#[case] code: &str, #[case] exp
                     for z in [1, 2, 3]:
                         out << y * z
             case `b(_):
-                for _ in [0, 0]:
-                    for _ in [0, 0, 0]:
-                        pass
+                ()
     sum(out)"}, Value::int(180))]
 fn test_an_arm_s_constant_inner_loop_runs_at_its_tag_only(
     #[case] code: &str,
@@ -2008,7 +2004,7 @@ fn test_an_arm_s_constant_inner_loop_runs_at_its_tag_only(
                 for y in [10, 20]:
                     out << y
             case `b(_):
-                pass
+                ()
     sum(out)"}, Value::int(30))]
 #[case::beside_a_loop_of_another_length(indoc! {"
     vs = [`a(1) if x > 0 else `b(2) for x in [0, 1, 0]]
@@ -2036,7 +2032,7 @@ fn test_an_arm_s_constant_inner_loop_runs_at_its_tag_only(
             for y in [10, 20]:
                 out << y
         else:
-            pass
+            ()
     sum(out)"}, Value::int(30))]
 #[case::in_a_top_level_match(indoc! {"
     v = `a(1) if 1 > 0 else `b(2)
@@ -2046,7 +2042,7 @@ fn test_an_arm_s_constant_inner_loop_runs_at_its_tag_only(
             for y in [10, 20]:
                 out << y
         case `b(_):
-            pass
+            ()
     sum(out)"}, Value::int(30))]
 #[case::as_a_function_body_s_value(indoc! {"
     def f(o: Feed(Int), v):
@@ -2435,7 +2431,7 @@ fn a_collection_payload_match_under_two_loops(
                         case `some(xs):
                             total := total + sum(xs)
                         case `none:
-                            pass
+                            ()
             total
         "},
         Value::int(expected),

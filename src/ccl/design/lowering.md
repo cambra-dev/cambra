@@ -120,7 +120,7 @@ guards.
 A loop without `yield` is a statement, and its value is `unit`. A feed-only loop that ends a block
 lowers to `loop; unit` (`lower_final_stmt`), and so does a feed-only loop in a loop body
 (`lower_loop_body_chain`). The collection the composition builds is never the block's value, so two
-`match` arms whose loops differ in length, or a loop beside `pass`, join at `Unit`.
+`match` arms whose loops differ in length, or a loop beside `()`, join at `Unit`.
 
 An ordinary `=` inside a loop body introduces an immutable local when its name belongs to that
 body or is fresh there. Assignment to an enclosing name is rejected with a diagnostic directing
@@ -276,26 +276,32 @@ statement. A group's element type reads its key, which is the position. The `For
 ## `if`, `match` and `try`
 
 An `if`, `match` or `try` is an expression wherever it stands (`lower_final_stmt`). Each of its
-blocks lowers by `lower_stmts_inner`, and a block's value is its last contributing statement's. A
-last statement that is not an expression lowers over a manufactured `unit` (`lower_final_stmt`), a
-block of only `pass` is `unit` (`pass_block_value`), and a missing `else` is `unit` too. The result
-is normally a `Case`; a default-only `match` uses the sequence described below. One before its
-block's last contributing statement is sequenced before the rest of its block by an `ExprStmt`.
+blocks lowers by `lower_stmts_inner`, and a block's value is its last statement's. A last statement
+that is not an expression (`ends_in_value`) lowers over a manufactured `unit` (`lower_final_stmt`),
+and a missing `else` is `unit` too. The result is normally a `Case`; a default-only `match` uses the sequence
+described below. One before its block's last statement is sequenced before the rest of its block by
+an `ExprStmt`.
 
 An `if` or `match` block used as an assigned value parses as `ChlExpr::Block`, and lowering sends
 its final statement through the same path. The one-line `match` form does so as well. No separate
 block-expression node remains.
 
-A `with begin():` block used as an assigned value lowers to a `Begin` whose body ends in the
-value of the block's last statement rather than in `unit` (`lower_valued_with_block`), and the
-assignment binds it, `let x = Begin{…} in rest`. A last statement that is an expression, or an
-`if`, `match` or `try`, is that value (`lower_tx_tail`). Any other last statement leaves the
-block's value `unit`.
+A `with begin():` block lowers to a `Begin` whose body ends in the value of the block's last
+statement, wherever the block stands (`lower_with_block`). A last statement that is an expression, a
+`raise`, or an `if`, `match` or `try`, is that value (`ends_in_value`, `lower_tx_tail`). Any other
+last statement leaves the block's value `unit`. An assignment binds the block,
+`let x = Begin{…} in rest`, and a statement sequences it, `ExprStmt(Begin{…}, rest)`. A block that
+ends another block, such as a function body or a branch, is that block's value, as an `if` is
+(`ends_in_value`). A block inside a `with begin():` block is a nested transaction, which
+`lower_tx_block` refuses.
 
-Loop bodies and `with begin():` blocks lower their conditionals with their own statement-chain
-policies, passed to `lower_match_over` and `lower_try_over`. Such a chain sequences its block's last
-statement before a manufactured `unit` too. That statement's value is still its block's, so the
-walker does not label it an expression statement (`LoweringContext::last_statements`).
+Loop bodies and `with begin():` blocks lower their conditionals with their own statement chains,
+passed to `lower_match_over` and `lower_try_over`, so that `mut_elim` and `transact_phase` find
+writes and feeds in each branch. A branch's chain ends in its last statement's value, as any block
+does (`lower_loop_body_value`, `lower_tx_tail`), so the branches join in every position. A loop
+body's chain ends in a manufactured `unit`: a loop's value is `()`, so every statement of a loop body
+is sequenced before the rest, and an expression there is an expression statement
+(`EXPRESSION_STATEMENT`).
 
 Nothing reads the value of an expression that an `ExprStmt` sequences. Inlining makes a call that
 is a statement the chain of its function's body. Once inlining has run, `discard_statement_values`
@@ -478,14 +484,6 @@ type's parameter and a nominal type each resolve, in annotations, a qualified co
 `a_type_a_use_item_brings_in_resolves_into_its_module` checks that an alias and a nominal type a
 `use` item brings in resolve to their declarations in the other module, through an import, a run
 and a rename.
-
-## `pass` statements
-
-`contributing_stmts` removes `pass` at each block entry, before the last value-producing
-statement is selected. A block containing only `pass` is `unit` (`pass_block_value`). A feed-only
-`for` body with no other statement yields `unit`; a structured loop body or transaction block
-retains its manufactured `unit` terminal. A transaction with no resulting footprint is rejected by
-its own block rule.
 
 ## Module syntax
 

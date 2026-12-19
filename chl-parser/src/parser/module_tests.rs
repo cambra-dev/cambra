@@ -438,7 +438,7 @@ fn pub_is_refused_on_a_statement_that_introduces_no_member() {
     assert_error(
         indoc! {"
             pub for x in xs:
-                pass
+                ()
         "},
         "`pub` marks a statement that introduces a member",
     );

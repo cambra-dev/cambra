@@ -2038,6 +2038,23 @@ fn strip_node(
             None => rest,
         };
     }
+    // A block that no `let` binds and no statement sequences ends a chain, whose value is the
+    // block's: the last block of a function body, inlined. It is the value of a binding of it,
+    // `let 𝑣 = Begin{block} in 𝑣`, which the arm above strips.
+    if matches!(expr.node, TypedExprNode::Begin { .. }) {
+        let begin_id = expr.node_id();
+        let bound = {
+            let _g = provenance::enter(
+                begin_id,
+                "transact.bind_block",
+                provenance::Nature::Machinery,
+            );
+            let value = Name::fresh("__block");
+            let ty = expr.ty.clone();
+            Expr::let_in(binding(value.clone(), ty.clone()), expr, tvar(&value, ty))
+        };
+        return strip_node(bound, root_cells, enclosing, path, out);
+    }
     // A `with begin():` block (a `Begin` marker) on a statement spine.
     if let TypedExprNode::ExprStmt { expr: effect, .. } = &expr.node
         && matches!(&effect.node, TypedExprNode::Begin { .. })

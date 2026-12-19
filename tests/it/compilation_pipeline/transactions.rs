@@ -3139,6 +3139,40 @@ fn txn_write_outside_a_transaction_rejected() {
     );
 }
 
+/// A `with begin():` block inside another is refused wherever it stands in the outer block:
+/// before the outer block's last statement, as that statement, and ending one of its branches.
+#[rstest]
+#[case::before_the_last_statement(indoc! {"
+    pool: Cell(Int) := 100
+    with begin():
+        with begin():
+            pool := pool - 5
+        pool := pool - 1
+    await_final(pool)
+"})]
+#[case::as_the_last_statement(indoc! {"
+    pool: Cell(Int) := 100
+    with begin():
+        pool := pool - 1
+        with begin():
+            pool := pool - 5
+    await_final(pool)
+"})]
+#[case::ending_a_branch(indoc! {"
+    pool: Cell(Int) := 100
+    with begin():
+        if pool > 50:
+            with begin():
+                pool := pool - 5
+    await_final(pool)
+"})]
+fn a_block_inside_a_block_is_refused(#[case] code: &str) {
+    check_compile_error(
+        code,
+        "nested `with begin():` transactions are not supported",
+    );
+}
+
 /// A loan of a cell requires the transaction that supplies its content.
 #[test]
 fn borrowed_txn_write_without_block_rejected() {
@@ -5179,7 +5213,7 @@ fn a_record_cell_write_in_a_match_arm_commits() {
                     case Held::some(x):
                         stock := (a=x, b=5)
                     case Held::none:
-                        pass
+                        ()
             final = await_final(stock)
             final.a * 10 + final.b
         "},
@@ -8035,7 +8069,7 @@ fn a_block_value_in_a_loop(#[case] code: &str, #[case] expected: &str) {
             case `a(v):
                 out << v
             case `b(w):
-                pass
+                ()
 "}, "[1: 2, 2: 3]")]
 #[case::a_read_only_value_in_a_loop(indoc! {"
     for r in [1, 2, 3]:
@@ -8152,7 +8186,7 @@ fn a_feed_depending_on_a_block_value(#[case] code: &str, #[case] expected: &str)
                 with begin():
                     pool := pool - v
             case `b(w):
-                pass
+                ()
 "}, 50)]
 #[case::a_block_reading_a_binding_in_the_loop(indoc! {"
     for r in [10, 20, 30]:
@@ -8787,52 +8821,67 @@ fn a_block_value_reading_its_loop_is_refused_at_the_block(
     );
 }
 
-/// A function body ending in a block whose last statement has a value is refused at that
-/// statement, which lowering would otherwise discard as one that does nothing. A block ending in a
-/// feed has no value to keep.
+/// A function body ending in a block has the block's value, as one ending in an `if` has the `if`'s
+/// (`docs/chl-spec.md`, "A block is also the value it computes"): the value a call feeds is the
+/// value the block commits. A call that is a statement runs the block and discards its value.
 #[rstest]
-#[case::a_variable(indoc! {"
-    pool: Cell(Int) := 100
-    out: Feed(_)
-    def take(n):
+#[case::a_variable(
+    indoc! {"
+        pool: Cell(Int) := 100
+        out = test_sink()
+        def take(n):
+            with begin():
+                pool := pool - n
+                pool
+        out << take(10)
+    "},
+    &["[(): 90]"]
+)]
+#[case::a_call(
+    indoc! {"
+        pool: Cell(Int) := 100
+        out = test_sink()
+        def twice(x):
+            x * 2
+        def take(n):
+            with begin():
+                pool := pool - n
+                twice(pool)
+        out << take(10)
+    "},
+    &["[(): 180]"]
+)]
+#[case::an_if(
+    indoc! {"
+        pool: Cell(Int) := 100
+        out = test_sink()
+        def take(n):
+            with begin():
+                pool := pool - n
+                if pool > 50:
+                    1
+                else:
+                    2
+        out << take(10)
+    "},
+    &["[(): 1]"]
+)]
+#[case::a_statement(
+    indoc! {"
+        pool: Cell(Int) := 100
+        out = test_sink()
+        def take(n):
+            with begin():
+                pool := pool - n
+                pool
+        take(10)
         with begin():
-            pool := pool - n
-            pool
-    out << take(10)
-    out
-"})]
-#[case::a_call(indoc! {"
-    pool: Cell(Int) := 100
-    out: Feed(_)
-    def twice(x):
-        x * 2
-    def take(n):
-        with begin():
-            pool := pool - n
-            twice(pool)
-    out << take(10)
-    out
-"})]
-#[case::an_if(indoc! {"
-    pool: Cell(Int) := 100
-    out: Feed(_)
-    def take(n):
-        with begin():
-            pool := pool - n
-            if pool > 50:
-                1
-            else:
-                2
-    out << take(10)
-    out
-"})]
-fn a_function_ending_in_a_valued_block_is_refused(#[case] code: &str) {
-    let message = compile_panic(code);
-    assert!(
-        message.contains("a function body that ends in a `with begin():` block whose last")
-            && !message.contains("causes nothing"),
-        "{message}"
-    );
+            out << pool
+    "},
+    &["[90]"]
+)]
+fn a_function_ending_in_a_block_has_its_value(#[case] code: &str, #[case] outcomes: &[&str]) {
+    crate::it::differential::check_dispatched_outcomes(code, outcomes);
 }
 
 /// The function's value bound from its block, and a block ending in a feed, compile.

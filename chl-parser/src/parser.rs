@@ -1923,9 +1923,6 @@ where
             .map_with(|value, e| Spanned::new(e.span(), Stmt::Return(value)))
             .boxed();
 
-        let pass_stmt = just(Token::Pass)
-            .map_with(|_, e| Spanned::new(e.span(), Stmt::Pass))
-            .boxed();
         let raise_stmt = just(Token::Raise)
             .ignore_then(expr.clone())
             .map_with(|value, e| Spanned::new(e.span(), Stmt::Raise(value)))
@@ -2032,7 +2029,6 @@ where
         // `Newline` are consumed.
         let simple_stmt = choice((
             return_stmt,
-            pass_stmt,
             raise_stmt,
             module_stmt,
             param_stmt,
@@ -3270,8 +3266,7 @@ fn pub_refusal(stmt: &Stmt) -> Option<&'static str> {
         | Stmt::Raise(_)
         | Stmt::For { .. }
         | Stmt::With { .. }
-        | Stmt::Return(_)
-        | Stmt::Pass => {
+        | Stmt::Return(_) => {
             "`pub` marks a statement that introduces a member: an assignment, a `def`, a `type`, or a \
              `run`"
         }
@@ -3983,7 +3978,7 @@ where
 /// ignored (`_`), or absent; a default has no pattern and cannot bind a payload.
 /// Constructor patterns bind or ignore each declared parameter position.
 /// Lowering checks duplicate tags and default ordering.
-/// See `docs/chl-spec.md`, "4.10 `match` — tag dispatch".
+/// See `docs/chl-spec.md`, "4.9 `match` — tag dispatch".
 fn match_arms<'src, I, B>(body: B) -> BoxedParser<'src, I, Vec<MatchArm>>
 where
     B: 'src,

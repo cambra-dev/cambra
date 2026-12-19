@@ -296,37 +296,16 @@ fn test_multi_arg_param_in_filter_predicate() {
 }
 
 // ---------------------------------------------------------------------------
-// `pass`
+// Blocks that do nothing
 //
-// A statement that contributes nothing (`docs/chl-spec.md`, "4.7 `pass`"). Every block
-// walker drops it on entry (`contributing_stmts`), so it reaches no statement grammar at
-// any position. A block of nothing but `pass` has the value `()`, and a `with begin():` block
-// of nothing but `pass` has no footprint for the transaction rule.
+// A block's value is its last statement's (`docs/chl-spec.md`, "4. Statement semantics"), so a
+// branch or an arm that does nothing is written `()`, wherever its conditional stands.
 // ---------------------------------------------------------------------------
 
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-// Before a value block's terminal, and before a function body's.
-#[case(
-    indoc! {r#"
-        pass
-        1 + 1
-    "#},
-    Value::int(2)
-)]
-#[case(
-    indoc! {r#"
-        def f(x):
-            pass
-            x + 1
-        f(1)
-    "#},
-    Value::int(2)
-)]
-// A loop body with no accumulator: as a `match` arm that does nothing, which is the
-// case an `if` can express by omitting its `else` and a `match` cannot. The feeding arm
-// carries a trailing one, the position that takes the terminal away from the feed if a
-// grammar splits its last statement off before dropping `pass`.
+// A loop body with no accumulator: as a `match` arm that does nothing, which is the case an `if`
+// can express by omitting its `else` and a `match` cannot.
 #[case(
     indoc! {r#"
         good: Feed(_)
@@ -334,15 +313,14 @@ fn test_multi_arg_param_in_filter_predicate() {
             match m:
                 case `a(n):
                     good << n
-                    pass
                 case `b(k):
-                    pass
+                    ()
         sum(good)
     "#},
     Value::int(2)
 )]
-// The same arm in a loop body that carries an accumulator, which is lowered by the
-// other of the two loop-body grammars.
+// The same arm in a loop body that carries an accumulator, which is lowered by the other of the
+// two loop-body grammars.
 #[case(
     indoc! {r#"
         acc := 0
@@ -351,18 +329,18 @@ fn test_multi_arg_param_in_filter_predicate() {
                 case `a(n):
                     acc += n
                 case `b(k):
-                    pass
+                    ()
         acc
     "#},
     Value::int(2)
 )]
-// As a branch whose value nothing reads: an `else` beside a feeding branch, a `match` arm, and an
-// `except` clause, at the top level, and an `if` branch in a function body.
+// As a branch whose value nothing reads: an `if` branch beside a feeding `else`, a `match` arm,
+// and an `except` clause, at the top level, and an `if` branch in a function body.
 #[case(
     indoc! {r#"
         out: Feed(_)
         if 1 > 2:
-            pass
+            ()
         else:
             out << 2
         out << 1
@@ -378,7 +356,7 @@ fn test_multi_arg_param_in_filter_predicate() {
             case `a(_):
                 out << 1
             case `b(_):
-                pass
+                ()
         sum(out)
     "#},
     Value::int(1)
@@ -390,7 +368,7 @@ fn test_multi_arg_param_in_filter_predicate() {
             out << 1
             raise 3
         except Int as e:
-            pass
+            ()
         out << 2
         sum(out)
     "#},
@@ -400,7 +378,7 @@ fn test_multi_arg_param_in_filter_predicate() {
     indoc! {r#"
         def f(o: Feed(Int), x):
             if x > 0:
-                pass
+                ()
             else:
                 o << x
             o << 100
@@ -410,37 +388,6 @@ fn test_multi_arg_param_in_filter_predicate() {
         sum(out)
     "#},
     Value::int(197)
-)]
-// As a loop body's whole content: the loop runs, and its body has no effect.
-#[case(
-    indoc! {r#"
-        for i in [1, 2]:
-            pass
-        sum([1, 2])
-    "#},
-    Value::int(3)
-)]
-// Before an accumulator write, so the drop leaves the write as the body.
-#[case(
-    indoc! {r#"
-        acc := 0
-        for i in [1, 2]:
-            pass
-            acc += i
-        acc
-    "#},
-    Value::int(3)
-)]
-// After a feed, so the drop leaves the feed as the body.
-#[case(
-    indoc! {r#"
-        g: Feed(_)
-        for i in [1, 2]:
-            g << i
-            pass
-        sum(g)
-    "#},
-    Value::int(3)
 )]
 // Inside a `with begin():` block, as the arm of a `match` whose other arm writes.
 #[case(
@@ -452,76 +399,52 @@ fn test_multi_arg_param_in_filter_predicate() {
                     case `a(n):
                         b := b + n
                     case `b(k):
-                        pass
+                        ()
         await_final(b)
     "#},
     Value::int(2)
 )]
-// And as the body of an `if` in one, beside a spine write that commits every iteration.
-#[case(
-    indoc! {r#"
-        b: Cell(Int) := 0
-        for i in [1, 2]:
-            with begin():
-                b := b + i
-                if i > 1:
-                    pass
-        await_final(b)
-    "#},
-    Value::int(3)
-)]
-// After a borrowing call that ends a loop's body, the loop ending its block: the call's write
-// reaches the loop around it.
-#[case(
-    indoc! {r#"
-        def bump(x: Mut(Int)):
-            x += 1
-        def go(c: Mut(Int)):
-            for i in [1, 2, 3]:
-                bump(&c)
-                pass
-        c := 0
-        go(&c)
-        c
-    "#},
-    Value::int(3)
-)]
-fn pass_contributes_no_statement(#[case] code: &str, #[case] expected: Value) {
+fn a_block_that_does_nothing_is_unit(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
 
-// A block of nothing but `pass` has the value `()` (`docs/chl-spec.md`, "4.7 `pass`"): a
-// program, and a function body that is a stub.
+// A branch that does nothing is spelled `()` whether or not its `if` is the block's value: at the
+// end of a function, and before another statement.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-#[case::a_program("pass")]
-#[case::a_function_body(
-    indoc! {r#"
-        def todo(x):
-            pass
-        todo(1)
-    "#}
+#[case::as_the_value_of_its_function(
+    indoc! {"
+        def f(o: Feed(Int), x):
+            if x > 0:
+                o << x
+            else:
+                ()
+        out: Feed(Int)
+        f(&out, 1)
+        f(&out, 0)
+        sum(out)"},
+    1
 )]
-fn a_block_of_nothing_but_pass_is_unit(#[case] code: &str) {
-    check_scalar(code, Value::Unit);
+#[case::before_another_statement(
+    indoc! {"
+        def f(o: Feed(Int), x):
+            if x > 0:
+                o << x
+            else:
+                ()
+            o << 100
+        out: Feed(Int)
+        f(&out, 1)
+        f(&out, 0)
+        sum(out)"},
+    201
+)]
+fn a_do_nothing_branch_runs_in_either_position(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
 }
 
-// A trailing `pass` is dropped like any other, so the statement above it is the block's value.
-#[test]
-fn a_trailing_pass_leaves_the_statement_above_it_as_the_value() {
-    check_scalar(
-        indoc! {r#"
-            x = 1
-            x + 1
-            pass
-        "#},
-        Value::int(2),
-    );
-}
-
-// A `with begin():` block of nothing but `pass` does nothing, which the transaction
-// rule reports rather than the statement grammar — as a loop body's transaction, and
-// standing alone.
+// A `with begin():` block that does nothing is refused by the transaction rule: as a loop body's
+// transaction, and standing alone.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case(
@@ -529,7 +452,7 @@ fn a_trailing_pass_leaves_the_statement_above_it_as_the_value() {
         b: Cell(Int) := 0
         for i in [1, 2]:
             with begin():
-                pass
+                ()
         await_final(b)
     "#}
 )]
@@ -537,11 +460,11 @@ fn a_trailing_pass_leaves_the_statement_above_it_as_the_value() {
     indoc! {r#"
         b: Cell(Int) := 0
         with begin():
-            pass
+            ()
         await_final(b)
     "#}
 )]
-fn a_transaction_of_nothing_but_pass_has_no_footprint(#[case] code: &str) {
+fn a_transaction_that_does_nothing_has_no_footprint(#[case] code: &str) {
     check_compile_error(code, "this `with begin():` block does nothing");
 }
 

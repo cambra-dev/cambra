@@ -1875,7 +1875,7 @@ impl Interp {
             Stmt::With { .. } => self.transaction(stmt, false).map(|_| None),
 
             // A declaration binds no value; its members were collected before the run.
-            Stmt::Pass | Stmt::TypeDecl(_) | Stmt::TraitDecl(_) => Ok(None),
+            Stmt::TypeDecl(_) | Stmt::TraitDecl(_) => Ok(None),
             other => err(format!("unsupported statement: {other:?}")),
         }
     }
@@ -2631,7 +2631,7 @@ enum Taken {
 impl Interp {
     /// The value a block denotes: its statements run, and its last one is an expression
     /// whose value is the block's, or an `if`/`else` or `match` whose taken branch denotes
-    /// it (`docs/chl-spec.md`, "4.1 `def` — function definition"; `docs/chl-spec.md`, "4.10
+    /// it (`docs/chl-spec.md`, "4.1 `def` — function definition"; `docs/chl-spec.md`, "4.9
     /// `match` — tag dispatch"). `return` is the other way out.
     ///
     /// With `effects_denote_unit`, a block ending in a statement that denotes no value (a

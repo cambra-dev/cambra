@@ -30,7 +30,7 @@
     "vim": "Boolean"
   },
   "keyword-control": {
-    "construct": "if elif else for in return yield match case unreachable pass with raise try except",
+    "construct": "if elif else for in return yield match case unreachable with raise try except",
     "textmate": "keyword.control",
     "vim": "Statement"
   },

@@ -80,16 +80,18 @@ fn begin_domain(
     ))
 }
 
-/// Lower a `with begin(): <block>` statement to its per-transaction block chain
-/// — the body of a [`TypedExprNode::Begin`] marker. Validates the `begin()`
-/// context and rejects the handle form (nested `with` is rejected inside
-/// [`lower_tx_block`]). The block is lowered with `in_tx_body = true` (bare mutable variable
-/// reads are snapshots).
+/// Lower a `with begin(): <block>` to its [`TypedExprNode::Begin`] marker, whose body chain ends
+/// in the block's value: the value of its last statement, an expression or an `if`, `match` or
+/// `try` whose blocks each end in one (`docs/chl-spec.md`, "A block is also the value it
+/// computes"). Validates the `begin()` context and rejects the handle form (nested `with` is
+/// rejected inside [`lower_tx_block`]). The block is lowered with `in_tx_body = true` (bare
+/// mutable variable reads are snapshots).
 ///
-/// The caller places the returned marker as one statement of a loop body
-/// (a per-iteration transaction) or of any other statement
-/// chain (a standalone transaction). `transact_phase` strips each `Begin` into a
-/// commit-record site keyed on the enclosing loop, or on a singleton source outside one.
+/// The caller places the returned marker as one statement of a loop body (a per-iteration
+/// transaction), of any other statement chain (a standalone transaction), or as the value a
+/// binding carries past the block (`x = with begin(): …`). `transact_phase` strips each `Begin`
+/// into a commit-record site keyed on the enclosing loop, or on a singleton source outside one,
+/// whose every path commits the block's value.
 pub(super) fn lower_with_block(
     with_stmt: &Spanned<ChlStmt>,
     outer_bindings: &HashSet<String>,
@@ -105,32 +107,7 @@ pub(super) fn lower_with_block(
     };
     reject_txn_handle(binding, with_stmt.span)?;
     let domain = begin_domain(context, ctx)?;
-    let block = lower_tx_block(body, outer_bindings, with_stmt.span, false, ctx)?;
-    Ok(ctx.tag_image(Expr::begin(domain, block), with_stmt.span))
-}
-
-/// Lower a `with begin():` block in value position (`x = with begin(): …`) to its
-/// [`TypedExprNode::Begin`] marker, whose body chain ends in the block's value: the value of
-/// its last statement, an expression or an `if`, `match` or `try` whose blocks each end in
-/// one (`docs/chl-spec.md`, "A block is also the value it computes"). The enclosing
-/// binding carries the value past the block; `transact_phase` strips the `Begin` into a commit
-/// site whose every path commits the value.
-pub(super) fn lower_valued_with_block(
-    with_stmt: &Spanned<ChlStmt>,
-    outer_bindings: &HashSet<String>,
-    ctx: &mut LoweringContext,
-) -> Result<Expr, LoweringError> {
-    let ChlStmt::With {
-        binding,
-        context,
-        body,
-    } = &with_stmt.node
-    else {
-        unreachable!("caller guarantees a With statement")
-    };
-    reject_txn_handle(binding, with_stmt.span)?;
-    let domain = begin_domain(context, ctx)?;
-    let block = lower_tx_block(body, outer_bindings, with_stmt.span, true, ctx)?;
+    let block = lower_tx_block(body, outer_bindings, with_stmt.span, ctx)?;
     Ok(ctx.tag_image(Expr::begin(domain, block), with_stmt.span))
 }
 
@@ -151,15 +128,13 @@ pub(super) fn lower_standalone_transaction(
     ))
 }
 
-/// Lower a `with begin():` block body to a per-transaction statement chain
-/// ending in `Unit`, or in the block's value where `valued` — the `For` body `transact_phase`
-/// reads to build the writer decision. Runs with `in_tx_body = true` (bare mutable variable
+/// Lower a `with begin():` block body to a per-transaction statement chain ending in the block's
+/// value — the `For` body `transact_phase` reads to build the writer decision. Runs with `in_tx_body = true` (bare mutable variable
 /// reads are snapshots).
 fn lower_tx_block(
     stmts: &[Spanned<ChlStmt>],
     outer_bindings: &HashSet<String>,
     span: Span,
-    valued: bool,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
     if ctx.in_tx_body {
@@ -169,7 +144,7 @@ fn lower_tx_block(
         ));
     }
     ctx.in_tx_body = true;
-    let result = lower_tx_block_inner(stmts, outer_bindings, span, valued, ctx);
+    let result = lower_tx_block_inner(stmts, outer_bindings, span, ctx);
     ctx.in_tx_body = false;
     result
 }
@@ -183,18 +158,16 @@ fn lower_tx_block(
 /// `fallback_span` anchors the manufactured chain terminal when the statement
 /// list is empty (the block's own statement spans win when present).
 ///
-/// Where `valued`, the last statement is the chain's terminal: its value is the block's
-/// ([`lower_tx_tail`]).
+/// The last statement is the chain's terminal: its value is the block's ([`lower_tx_tail`]).
 fn lower_tx_block_inner(
     stmts: &[Spanned<ChlStmt>],
     outer_bindings: &HashSet<String>,
     fallback_span: Span,
-    valued: bool,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
     // A `with begin():` body is a block, so it declares its own type aliases.
     with_block_type_aliases(stmts, ctx, |ctx| {
-        lower_tx_block_scoped(stmts, outer_bindings, fallback_span, valued, ctx)
+        lower_tx_block_scoped(stmts, outer_bindings, fallback_span, ctx)
     })
 }
 
@@ -203,11 +176,9 @@ fn lower_tx_block_scoped(
     stmts: &[Spanned<ChlStmt>],
     outer_bindings: &HashSet<String>,
     fallback_span: Span,
-    valued: bool,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
     refuse_nested_cells(stmts)?;
-    ctx.note_block(stmts);
     // Multiple `if` guards, `elif` chains, `else` branches and `match` arms are all
     // supported: `transact_phase`'s path walk scopes each write to its own
     // control-flow path, rejoins each key with a carry-forward `Case`, and commits
@@ -221,23 +192,18 @@ fn lower_tx_block_scoped(
         (Some(first), Some(last)) => first.span.join(last.span),
         _ => fallback_span,
     };
-    let mut contributing = contributing_stmts(stmts).rev().peekable();
-    // Where `valued`, an expression ending the block is its value ([`lower_tx_tail`]). Any other
-    // last statement is not an expression, so the block's value is `()`, and the statement lowers
-    // over it as one above the last does.
-    let mut chain = if valued {
-        match contributing.peek() {
-            Some((_, last)) if is_tx_tail(last) => {
-                let (_, last) = contributing.next().expect("peeked");
-                lower_tx_tail(last, outer_bindings, ctx)?
-            }
-            Some(_) => ctx.tag_machinery(Expr::lit(Lit::Unit), block_span, "lower.txn_unit"),
-            None => pass_block_value(stmts, ctx),
+    let mut stmts_rev = stmts.iter().rev().peekable();
+    // An expression ending the block is its value ([`lower_tx_tail`]). Any other last statement
+    // is not an expression, so the block's value is `()`, and the statement lowers over it as one
+    // above the last does.
+    let mut chain = match stmts_rev.peek() {
+        Some(last) if ends_in_value(last) => {
+            let last = stmts_rev.next().expect("peeked");
+            lower_tx_tail(last, outer_bindings, ctx)?
         }
-    } else {
-        ctx.tag_machinery(Expr::lit(Lit::Unit), block_span, "lower.txn_unit")
+        _ => ctx.tag_machinery(Expr::lit(Lit::Unit), block_span, "lower.txn_unit"),
     };
-    for (_, stmt) in contributing {
+    for stmt in stmts_rev {
         chain = match &stmt.node {
             // `balance := value` — the root cell write. `:=` is the
             // sole variable-write operator; `write_or_let` gates it (a write to a
@@ -315,12 +281,9 @@ fn lower_tx_block_scoped(
             }
             // `if cond: <writes>` — a conditional (deny) write. The no-else
             // branch is the deny: the transaction writes nothing there.
-            ChlStmt::If {
-                branches,
-                else_body,
-            } => {
-                let case = lower_tx_if(branches, else_body.as_deref(), outer_bindings, false, ctx)?;
-                ctx.tag_machinery(Expr::expr_stmt(case, chain), stmt.span, "lower.stmt_seq")
+            ChlStmt::If { .. } => {
+                let case = lower_tx_branching(stmt, outer_bindings, ctx)?;
+                ctx.expression_before(case, chain, stmt.span)
             }
             // `out << e` inside the block — a per-commit feed. Its value reads
             // the read-your-writes snapshot at this point (a bare mutable variable read
@@ -342,16 +305,9 @@ fn lower_tx_block_scoped(
             // gains is minted by
             // [`tag_case_to_guard_case`](crate::ccl::ccl_utils::tag_case_to_guard_case),
             // not here.
-            ChlStmt::Match { scrutinee, arms } => {
-                let case = lower_match_over(
-                    stmt.span,
-                    scrutinee,
-                    arms,
-                    outer_bindings,
-                    ctx,
-                    |body, scope, ctx| lower_tx_block_inner(body, scope, stmt.span, false, ctx),
-                )?;
-                ctx.tag_machinery(Expr::expr_stmt(case, chain), stmt.span, "lower.stmt_seq")
+            ChlStmt::Match { .. } => {
+                let case = lower_tx_branching(stmt, outer_bindings, ctx)?;
+                ctx.expression_before(case, chain, stmt.span)
             }
             // `raise e` — the rest of the block runs only where it does not raise, which
             // exception elimination decides.
@@ -367,30 +323,25 @@ fn lower_tx_block_scoped(
             }
             // `try: … except T as e: …` — its blocks are write paths of the transaction, as a
             // `match`'s arms are.
-            ChlStmt::Try { body, handlers } => {
-                let attempt = lower_try_over(
-                    stmt.span,
-                    body,
-                    handlers,
-                    outer_bindings,
-                    ctx,
-                    |body, scope, ctx| lower_tx_block_inner(body, scope, stmt.span, false, ctx),
-                )?;
-                ctx.tag_machinery(Expr::expr_stmt(attempt, chain), stmt.span, "lower.stmt_seq")
+            ChlStmt::Try { .. } => {
+                let attempt = lower_tx_branching(stmt, outer_bindings, ctx)?;
+                ctx.expression_before(attempt, chain, stmt.span)
             }
+            // A block inside the block: `lower_tx_block` refuses it.
             ChlStmt::With { .. } => {
-                return Err(LoweringError::unsupported(
-                    stmt.span,
-                    "nested `with begin():` transactions are not supported",
-                ));
+                let block = lower_with_block(stmt, outer_bindings, ctx)?;
+                ctx.expression_before(block, chain, stmt.span)
             }
             // A statement the parser could not read fails the block, which its parse error
             // reports.
             ChlStmt::Error { .. } => return Err(LoweringError::parse_hole(stmt.span)),
             ChlStmt::Expr(value) => {
                 let effect = lower_expr(value, ctx)?;
-                let label = ctx.expression_statement(stmt.span);
-                ctx.tag_machinery(Expr::expr_stmt(effect, chain), stmt.span, label)
+                ctx.tag_machinery(
+                    Expr::expr_stmt(effect, chain),
+                    stmt.span,
+                    EXPRESSION_STATEMENT,
+                )
             }
             _ => {
                 return Err(LoweringError::unsupported(
@@ -407,50 +358,54 @@ fn lower_tx_block_scoped(
     Ok(chain)
 }
 
-/// Whether `stmt`, ending a `with begin():` block whose value is used, is an expression
-/// [`lower_tx_tail`] lowers as the block's value: a bare expression other than a feed, or an
-/// `if`, `match` or `try`.
-fn is_tx_tail(stmt: &Spanned<ChlStmt>) -> bool {
-    match &stmt.node {
-        ChlStmt::Expr(value) => !matches!(&value.node, ChlExpr::Feed { .. }),
-        ChlStmt::If { .. } | ChlStmt::Match { .. } | ChlStmt::Try { .. } => true,
-        _ => false,
-    }
-}
-
-/// The last statement of a `with begin():` block in value position, as the chain's terminal
-/// ([`is_tx_tail`]): a bare expression is the value, and an `if`, `match` or `try` is a `Case`
-/// whose blocks each end in their value, a missing `else` being `()`.
+/// The last statement of a `with begin():` block, as the chain's terminal ([`ends_in_value`]): a
+/// bare expression or a `raise` is the value, and an `if`, `match` or `try` is a `Case` whose
+/// blocks each end in theirs. A `with begin():` block there is a nested transaction, which
+/// [`lower_tx_block`] refuses.
 fn lower_tx_tail(
     stmt: &Spanned<ChlStmt>,
     outer_bindings: &HashSet<String>,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
     match &stmt.node {
-        ChlStmt::Expr(value) if !matches!(&value.node, ChlExpr::Feed { .. }) => {
-            lower_expr(value, ctx)
+        ChlStmt::Expr(value) => lower_expr(value, ctx),
+        ChlStmt::Raise(value) => {
+            let value = lower_expr(value, ctx)?;
+            Ok(ctx.tag_image(
+                Expr::new(TypedExprNode::Raise {
+                    value: Box::new(value),
+                }),
+                stmt.span,
+            ))
         }
+        ChlStmt::With { .. } => lower_with_block(stmt, outer_bindings, ctx),
+        _ => lower_tx_branching(stmt, outer_bindings, ctx),
+    }
+}
+
+/// The `Case` an `if`, `match` or `try` in a `with begin():` block lowers to, each of its blocks
+/// lowered as a block of the transaction whose value is the block's last statement's
+/// ([`lower_tx_block_inner`]), a missing `else` being `()`.
+fn lower_tx_branching(
+    stmt: &Spanned<ChlStmt>,
+    outer_bindings: &HashSet<String>,
+    ctx: &mut LoweringContext,
+) -> Result<Expr, LoweringError> {
+    let block = |body: &[Spanned<ChlStmt>], scope: &HashSet<String>, ctx: &mut LoweringContext| {
+        lower_tx_block_inner(body, scope, stmt.span, ctx)
+    };
+    match &stmt.node {
         ChlStmt::If {
             branches,
             else_body,
-        } => lower_tx_if(branches, else_body.as_deref(), outer_bindings, true, ctx),
-        ChlStmt::Match { scrutinee, arms } => lower_match_over(
-            stmt.span,
-            scrutinee,
-            arms,
-            outer_bindings,
-            ctx,
-            |body, scope, ctx| lower_tx_block_inner(body, scope, stmt.span, true, ctx),
-        ),
-        ChlStmt::Try { body, handlers } => lower_try_over(
-            stmt.span,
-            body,
-            handlers,
-            outer_bindings,
-            ctx,
-            |body, scope, ctx| lower_tx_block_inner(body, scope, stmt.span, true, ctx),
-        ),
-        _ => unreachable!("lower_tx_tail: `is_tx_tail` admits only an expression"),
+        } => lower_tx_if(branches, else_body.as_deref(), outer_bindings, ctx),
+        ChlStmt::Match { scrutinee, arms } => {
+            lower_match_over(stmt.span, scrutinee, arms, outer_bindings, ctx, block)
+        }
+        ChlStmt::Try { body, handlers } => {
+            lower_try_over(stmt.span, body, handlers, outer_bindings, ctx, block)
+        }
+        _ => unreachable!("lower_tx_branching: only an `if`, `match` or `try` branches"),
     }
 }
 
@@ -480,13 +435,11 @@ fn write_or_let(
 
 /// Lower an `if`/`elif`/`else` guard inside a transaction to a `Case`. A bare
 /// `if cond:` (no `else`) is the deny idiom — its implicit else branch is `Unit`
-/// (no writes), where the transaction writes nothing. Where `valued`, the
-/// `if` ends a block in value position and each branch ends in its value.
+/// (no writes), where the transaction writes nothing. Each branch ends in its value.
 fn lower_tx_if(
     branches: &[IfBranch],
     else_body: Option<&[Spanned<ChlStmt>]>,
     outer_bindings: &HashSet<String>,
-    valued: bool,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
     // `if`/`elif`/`else` inside a block lowers to the general first-match `Case`
@@ -497,8 +450,7 @@ fn lower_tx_if(
     let mut out_branches = Vec::with_capacity(branches.len() + 1);
     for branch in branches {
         let guard = lower_expr(&branch.cond, ctx)?;
-        let body =
-            lower_tx_block_inner(&branch.body, outer_bindings, branch.cond.span, valued, ctx)?;
+        let body = lower_tx_block_inner(&branch.body, outer_bindings, branch.cond.span, ctx)?;
         out_branches.push(Branch {
             pattern: None,
             guard,
@@ -510,7 +462,7 @@ fn lower_tx_if(
     // the guard statement.
     let guard_span = branches[0].cond.span;
     let else_expr = match else_body {
-        Some(stmts) => lower_tx_block_inner(stmts, outer_bindings, guard_span, valued, ctx)?,
+        Some(stmts) => lower_tx_block_inner(stmts, outer_bindings, guard_span, ctx)?,
         None => ctx.tag_machinery(Expr::lit(Lit::Unit), guard_span, "lower.txn_deny"),
     };
     out_branches.push(Branch {

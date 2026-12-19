@@ -69,7 +69,7 @@ end
 --   levels when the header is an `if` on the right of an assignment, whose
 --   `elif`/`else` chain sits one level in and whose bodies sit one further
 --   (`docs/chl-spec.md`, "4.3 Assignment forms");
--- - after a `return` or `pass`, one level less;
+-- - after a `return`, one level less;
 -- - otherwise, the logical line's indent.
 function _G.cambra_indent(lnum)
   local prev = vim.fn.prevnonblank((lnum or vim.v.lnum) - 1)
@@ -96,7 +96,7 @@ function _G.cambra_indent(lnum)
     end
     return base + sw
   end
-  if first:match("^%s*return%f[^%w_]") or first:match("^%s*pass%s*$") then
+  if first:match("^%s*return%f[^%w_]") then
     return math.max(base - sw, 0)
   end
   return base

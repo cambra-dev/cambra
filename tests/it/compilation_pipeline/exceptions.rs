@@ -356,7 +356,7 @@ fn loops(#[case] code: &str, #[case] expected: i64) {
             out << x
             raise 0
     except Int as e:
-        pass
+        ()
     out << 0
 "}, "[`out<<(0): 1, `out<<#1(()): 0]")]
 #[case::raising_at_a_later_position(indoc! {"
@@ -366,7 +366,7 @@ fn loops(#[case] code: &str, #[case] expected: i64) {
             if x > 1:
                 raise 0
     except Int as e:
-        pass
+        ()
     out << 0
 "}, "[`out<<(0): 1, `out<<(1): 2, `out<<#1(()): 0]")]
 #[case::over_groups(indoc! {"
@@ -375,7 +375,7 @@ fn loops(#[case] code: &str, #[case] expected: i64) {
             out << 0
             raise 0
     except Int as e:
-        pass
+        ()
     out << 0
 "}, "[`out<<(0): 0, `out<<#1(()): 0]")]
 #[case::raising_before_the_loop(indoc! {"
@@ -489,7 +489,7 @@ fn a_loop_that_catches_what_it_raises_only_feeds(#[case] code: &str, #[case] exp
                 out << b
                 raise 0
         except Int as e:
-            pass
+            ()
         out << 9
 "}, "[`out<<((_0: 0, _1: 0)): 1, `out<<((_0: 1, _1: 0)): 1, `out<<#1(0): 9, `out<<#1(1): 9]")]
 #[case::in_a_called_function(indoc! {"
@@ -1396,7 +1396,7 @@ fn caught_inside_a_block(#[case] code: &str, #[case] expected: i64) {
                 pool := pool - r
                 check(pool - 70)
         except Int:
-            pass
+            ()
     await_final(pool)
 "}, 75)]
 #[case::a_raise_after_a_read_of_a_write(indoc! {"
@@ -1408,7 +1408,7 @@ fn caught_inside_a_block(#[case] code: &str, #[case] expected: i64) {
                     raise pool
                 pool := pool - 1
         except Int:
-            pass
+            ()
     await_final(pool)
 "}, 89)]
 #[case::a_raise_before_a_block(indoc! {"
@@ -1418,7 +1418,7 @@ fn caught_inside_a_block(#[case] code: &str, #[case] expected: i64) {
             with begin():
                 pool := pool - r
         except Int:
-            pass
+            ()
     await_final(pool)
 "}, 85)]
 #[case::a_block_in_value_position(indoc! {"
@@ -1427,9 +1427,9 @@ fn caught_inside_a_block(#[case] code: &str, #[case] expected: i64) {
             d = with begin():
                 pool := pool - r
                 check(r)
-            pass
+            ()
         except Int:
-            pass
+            ()
     await_final(pool)
 "}, 85)]
 // A write on some paths of a block that never reads it holds no snapshot to keep elsewhere, and
@@ -1442,7 +1442,7 @@ fn caught_inside_a_block(#[case] code: &str, #[case] expected: i64) {
                     pool := r
                 check(r)
         except Int:
-            pass
+            ()
     await_final(pool)
 "}, 5)]
 // A block after it in the same `try`, writing the same variable, runs where the first one did
@@ -1456,7 +1456,7 @@ fn caught_inside_a_block(#[case] code: &str, #[case] expected: i64) {
             with begin():
                 pool := pool + 1
         except Int:
-            pass
+            ()
     await_final(pool)
 "}, 87)]
 fn escaping_a_block(#[case] code: &str, #[case] expected: i64) {
@@ -1464,7 +1464,6 @@ fn escaping_a_block(#[case] code: &str, #[case] expected: i64) {
         def check(v):
             if v > 15:
                 raise v
-            v
         pool: Cell(Int) := 100
     "};
     check_scalar(&format!("{defs}{code}"), Value::int(expected));
@@ -1494,7 +1493,7 @@ fn escaping_a_block(#[case] code: &str, #[case] expected: i64) {
                 n := n + 1
                 check(r)
         except Int:
-            pass
+            ()
     await_final(pool) + n
 "}, "undoing such a write when the exception aborts the transaction is not compiled yet")]
 #[case::a_block_mentioning_no_variable_that_feeds(indoc! {"
@@ -1513,7 +1512,6 @@ fn escaping_a_block_refused(#[case] code: &str, #[case] needle: &str) {
         def check(v):
             if v > 15:
                 raise v
-            v
         pool: Cell(Int) := 100
     "};
     check_compile_error(&format!("{defs}{code}"), needle);
@@ -1604,7 +1602,6 @@ fn a_clause_after_a_block_in_a_loop_feeds(#[case] code: &str, #[case] expected: 
         def check(v):
             if v > 15:
                 raise v
-            v
         pool: Cell(Int) := 100
         out = test_sink()
     "};

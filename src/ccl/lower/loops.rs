@@ -437,7 +437,7 @@ fn lower_feed_only_body(
             folded: false,
             written: &[],
         };
-        lower_loop_body_chain(body, &[], enclosing, outer_bindings, for_span, ctx)
+        lower_loop_body_chain(body, &[], enclosing, outer_bindings, for_span, false, ctx)
     })
 }
 
@@ -455,7 +455,7 @@ fn refuse_outer_rebinding(
     mutation_scope: &HashSet<String>,
     mut frame: HashSet<String>,
 ) -> Result<(), LoweringError> {
-    for (_, stmt) in contributing_stmts(body) {
+    for stmt in body {
         let bound: Vec<String> = match &stmt.node {
             ChlStmt::Assign { target, value, .. } if type_alias_decl(target, value).is_some() => {
                 Vec::new()
@@ -917,10 +917,11 @@ fn lower_nested_loop(
     }
     // A nested loop is folded as a recurrence over what it writes of the loops around it,
     // so one that writes none of their mutable variables has nothing to fold. One that feeds
-    // is a feed-only loop; one whose body only binds or writes variables of its own is not
-    // realized yet. A bare call may write through a borrow (`bump(y)`), which lowering
-    // runs too early to see, so a body holding one and no feed is left for `mut_elim` to
-    // classify, as a flat loop's is: it drops one whose calls turn out to write nothing.
+    // is a feed-only loop. So is one whose body only raises, binds or writes variables of its
+    // own: one that causes nothing besides is refused by inference as inert
+    // (`docs/chl-spec.md`, "4.8 Expression statement"). A bare call may write through a borrow
+    // (`bump(y)`), which lowering runs too early to see, so a body holding one and no feed is
+    // left for `mut_elim` to classify, as a flat loop's is.
     let mut writes = Vec::new();
     collect_mutation_loop_vars(
         body_stmts,
@@ -936,19 +937,11 @@ fn lower_nested_loop(
         enclosing.folded || !carries_state(body_stmts, &writes),
         "a loop nested in a feed-only loop carries no state"
     );
-    if enclosing.folded && writes.is_empty() && !feeds && !body_has_bare_call(body_stmts) {
-        return Err(LoweringError::unsupported(
-            for_span,
-            "a nested `for` loop must write a mutable variable declared outside it or \
-             feed: one whose body only binds values or writes variables of its own is not \
-             supported yet.",
-        ));
-    }
     let iter_var = extract_name_target(target, "for-loop target")?;
     let source = lower_loop_source(iter, ctx)?;
-    // A loop that carries nothing from one iteration to the next is a feed-only loop. The
-    // refusal above leaves only one that feeds or one nested in a feed-only loop. A `yield` in
-    // it feeds the enclosing generator.
+    // A loop that carries nothing from one iteration to the next is a feed-only loop: one that
+    // feeds, one that causes nothing, or one nested in a feed-only loop. A `yield` in it feeds
+    // the enclosing generator.
     if !carries_state(body_stmts, &writes) {
         let for_body = lower_feed_only_body(
             &iter_var,
@@ -1010,6 +1003,7 @@ fn lower_nested_loop(
             },
             outer_bindings,
             for_span,
+            false,
             ctx,
         )
     })?;
@@ -1049,7 +1043,7 @@ fn body_introduced_mut_vars(
     acc_names: &[String],
 ) -> HashMap<String, usize> {
     let mut introduced: HashMap<String, usize> = HashMap::new();
-    for (i, stmt) in contributing_stmts(body_stmts) {
+    for (i, stmt) in body_stmts.iter().enumerate() {
         let ChlStmt::MutAssign { target, .. } = &stmt.node else {
             continue;
         };
@@ -1117,6 +1111,7 @@ pub(super) fn lower_direct_mirror_loop(
             },
             outer_bindings,
             for_span,
+            false,
             ctx,
         )
     })?;
@@ -1142,11 +1137,7 @@ pub(super) fn lower_direct_mirror_loop(
         }),
         for_span,
     );
-    Ok(ctx.tag_machinery(
-        Expr::expr_stmt(for_node, continuation),
-        for_span,
-        "lower.stmt_seq",
-    ))
+    Ok(ctx.loop_before(for_node, continuation, for_span))
 }
 
 /// The loop whose body a statement chain is ([`lower_loop_body_chain`]).
@@ -1164,17 +1155,21 @@ struct EnclosingLoop<'a> {
 }
 
 /// Lower a for-loop body's statement list to the direct-mirror statement chain
-/// (right-to-left, ending in `Unit`; the `For` body is a statement, not a
-/// value). Shared by [`lower_direct_mirror_loop`] and the conditional-write
-/// `ChlStmt::If` arm below, which recurses through it to lower each branch's
-/// body identically — so a `+=` under an `if` produces the same `MutWrite`
-/// marker it would at top level, just nested inside a statement-position `Case`.
+/// (right-to-left). Shared by [`lower_direct_mirror_loop`] and the `if`, `match` and `try`
+/// arms below, which recurse through it to lower each branch's body identically — so a `+=`
+/// under an `if` produces the same `MutWrite` marker it would at top level, just nested inside
+/// a `Case`.
+///
+/// A loop body's value is never read, so where `valued` does not hold the chain ends in `Unit`.
+/// A branch's body is `valued`: an expression ending it is the branch's value, as it is in any
+/// block ([`ends_in_value`]), and any other last statement leaves it the value `()`.
 fn lower_loop_body_chain(
     body_stmts: &[Spanned<ChlStmt>],
     acc_names: &[String],
     enclosing: EnclosingLoop<'_>,
     outer_bindings: &HashSet<String>,
     for_span: Span,
+    valued: bool,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
     // The body, and each `if`-branch it recurses into, is a block, so each
@@ -1186,6 +1181,7 @@ fn lower_loop_body_chain(
             enclosing,
             outer_bindings,
             for_span,
+            valued,
             ctx,
         )
     })
@@ -1198,6 +1194,7 @@ fn lower_loop_body_chain_scoped(
     enclosing: EnclosingLoop<'_>,
     outer_bindings: &HashSet<String>,
     for_span: Span,
+    valued: bool,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
     refuse_nested_cells(body_stmts)?;
@@ -1222,10 +1219,9 @@ fn lower_loop_body_chain_scoped(
         return Err(in_loop_mut_var_error(body_stmts[at].span, name));
     }
     let declared_before = acc_names;
-    ctx.note_block(body_stmts);
-    let mut chain = ctx.tag_machinery(Expr::lit(Lit::Unit), for_span, "lower.loop_unit");
-    for (i, stmt) in contributing_stmts(body_stmts).rev() {
-        let in_scope: Vec<String> = declared_before
+    // The mutable variables in scope at the statement at `i`.
+    let in_scope_at = |i: usize| -> Vec<String> {
+        declared_before
             .iter()
             .cloned()
             .chain(
@@ -1234,7 +1230,21 @@ fn lower_loop_body_chain_scoped(
                     .filter(|&(_, &at)| at <= i)
                     .map(|(name, _)| name.clone()),
             )
-            .collect();
+            .collect()
+    };
+    let (stmts, mut chain) = match body_stmts.split_last() {
+        Some((last, above)) if valued && ends_in_value(last) => {
+            let in_scope = in_scope_at(above.len());
+            let value = lower_loop_body_value(last, &in_scope, enclosing, outer_bindings, ctx)?;
+            (above, value)
+        }
+        _ => (
+            body_stmts,
+            ctx.tag_machinery(Expr::lit(Lit::Unit), for_span, "lower.loop_unit"),
+        ),
+    };
+    for (i, stmt) in stmts.iter().enumerate().rev() {
+        let in_scope = in_scope_at(i);
         let acc_names = in_scope.as_slice();
         chain = match &stmt.node {
             ChlStmt::Assign { target, value, .. } if type_alias_decl(target, value).is_some() => {
@@ -1421,18 +1431,9 @@ fn lower_loop_body_chain_scoped(
             // write path, the `match` counterpart of the `if` below. Every arm
             // is a write path; there is no complement, because the arms
             // partition the scrutinee's tags.
-            ChlStmt::Match { scrutinee, arms } => {
-                let case = lower_match_over(
-                    stmt.span,
-                    scrutinee,
-                    arms,
-                    outer_bindings,
-                    ctx,
-                    |body, scope, ctx| {
-                        lower_loop_body_chain(body, acc_names, enclosing, scope, stmt.span, ctx)
-                    },
-                )?;
-                ctx.tag_machinery(Expr::expr_stmt(case, chain), stmt.span, "lower.stmt_seq")
+            ChlStmt::Match { .. } => {
+                let case = lower_loop_branching(stmt, acc_names, enclosing, outer_bindings, ctx)?;
+                ctx.expression_before(case, chain, stmt.span)
             }
             // `raise e` — the rest of the iteration runs only where it does not raise, which
             // exception elimination decides; here it is one statement of the chain.
@@ -1448,18 +1449,10 @@ fn lower_loop_body_chain_scoped(
             }
             // `try: … except T as e: …` — its blocks are write paths of this body, as a
             // `match`'s arms are.
-            ChlStmt::Try { body, handlers } => {
-                let attempt = lower_try_over(
-                    stmt.span,
-                    body,
-                    handlers,
-                    outer_bindings,
-                    ctx,
-                    |body, scope, ctx| {
-                        lower_loop_body_chain(body, acc_names, enclosing, scope, stmt.span, ctx)
-                    },
-                )?;
-                ctx.tag_machinery(Expr::expr_stmt(attempt, chain), stmt.span, "lower.stmt_seq")
+            ChlStmt::Try { .. } => {
+                let attempt =
+                    lower_loop_branching(stmt, acc_names, enclosing, outer_bindings, ctx)?;
+                ctx.expression_before(attempt, chain, stmt.span)
             }
             // `if p: … [else: …]` — a conditional write path. Lowered to a
             // statement-position filter-`Case` (`[gᵢ → branchᵢ; true → else|unit]`).
@@ -1467,20 +1460,9 @@ fn lower_loop_body_chain_scoped(
             // decision with a per-accumulator value-`Case`. See
             // `src/ccl/design/mutability.md`, "Value-selecting `Case` and
             // conditional induction writes".
-            ChlStmt::If {
-                branches,
-                else_body,
-            } => {
-                let case = build_loop_if_case(
-                    branches,
-                    else_body.as_deref(),
-                    acc_names,
-                    enclosing,
-                    outer_bindings,
-                    stmt.span,
-                    ctx,
-                )?;
-                ctx.tag_machinery(Expr::expr_stmt(case, chain), stmt.span, "lower.stmt_seq")
+            ChlStmt::If { .. } => {
+                let case = lower_loop_branching(stmt, acc_names, enclosing, outer_bindings, ctx)?;
+                ctx.expression_before(case, chain, stmt.span)
             }
             // A bare expression statement — the `Feed`/`Yield` guards above
             // did not match, so this is an ordinary side-effect (e.g. a call
@@ -1493,7 +1475,7 @@ fn lower_loop_body_chain_scoped(
                 ctx.tag_machinery(
                     Expr::expr_stmt(lowered, chain),
                     stmt.span,
-                    ctx.expression_statement(stmt.span),
+                    EXPRESSION_STATEMENT,
                 )
             }
             // `with begin(): <block>` — a per-iteration transaction, emitted
@@ -1535,7 +1517,7 @@ fn lower_loop_body_chain_scoped(
                     for_span: stmt.span,
                 };
                 let inner = lower_nested_loop(&site, enclosing, ctx)?;
-                ctx.tag_machinery(Expr::expr_stmt(inner, chain), stmt.span, "lower.stmt_seq")
+                ctx.loop_before(inner, chain, stmt.span)
             }
             // `def f(…): …` — a function local to one iteration, bound over the rest of it.
             ChlStmt::FunctionDef {
@@ -1618,6 +1600,67 @@ fn lower_loop_body_chain_scoped(
     Ok(chain)
 }
 
+/// The last statement of a loop body's branch, as the branch's value ([`ends_in_value`]): a bare
+/// expression or a `raise` is the value, an `if`, `match` or `try` is a `Case` whose branches each
+/// end in theirs, and a `with begin():` block is a `Begin` whose body ends in its own.
+fn lower_loop_body_value(
+    last: &Spanned<ChlStmt>,
+    acc_names: &[String],
+    enclosing: EnclosingLoop<'_>,
+    outer_bindings: &HashSet<String>,
+    ctx: &mut LoweringContext,
+) -> Result<Expr, LoweringError> {
+    match &last.node {
+        ChlStmt::Expr(value) => lower_expr(value, ctx),
+        ChlStmt::Raise(value) => {
+            let value = lower_expr(value, ctx)?;
+            Ok(ctx.tag_image(
+                Expr::new(TypedExprNode::Raise {
+                    value: Box::new(value),
+                }),
+                last.span,
+            ))
+        }
+        ChlStmt::With { .. } => lower_with_block(last, outer_bindings, ctx),
+        _ => lower_loop_branching(last, acc_names, enclosing, outer_bindings, ctx),
+    }
+}
+
+/// The `Case` an `if`, `match` or `try` in a loop body lowers to, each of its blocks lowered as
+/// a branch of the body ([`lower_loop_body_chain`]), its value the selected block's.
+fn lower_loop_branching(
+    stmt: &Spanned<ChlStmt>,
+    acc_names: &[String],
+    enclosing: EnclosingLoop<'_>,
+    outer_bindings: &HashSet<String>,
+    ctx: &mut LoweringContext,
+) -> Result<Expr, LoweringError> {
+    let branch = |body: &[Spanned<ChlStmt>], scope: &HashSet<String>, ctx: &mut LoweringContext| {
+        lower_loop_body_chain(body, acc_names, enclosing, scope, stmt.span, true, ctx)
+    };
+    match &stmt.node {
+        ChlStmt::Match { scrutinee, arms } => {
+            lower_match_over(stmt.span, scrutinee, arms, outer_bindings, ctx, branch)
+        }
+        ChlStmt::Try { body, handlers } => {
+            lower_try_over(stmt.span, body, handlers, outer_bindings, ctx, branch)
+        }
+        ChlStmt::If {
+            branches,
+            else_body,
+        } => build_loop_if_case(
+            branches,
+            else_body.as_deref(),
+            acc_names,
+            enclosing,
+            outer_bindings,
+            stmt.span,
+            ctx,
+        ),
+        _ => unreachable!("lower_loop_branching: only an `if`, `match` or `try` branches"),
+    }
+}
+
 /// Build the statement-position filter-`Case` for an `if`/`elif`/`else` in a
 /// for-loop body (a conditional induction write / feed). Each branch's body is
 /// lowered through [`lower_loop_body_chain`] (so nested writes and feeds lower
@@ -1643,6 +1686,7 @@ fn build_loop_if_case(
             enclosing,
             outer_bindings,
             br.cond.span,
+            true,
             ctx,
         )?;
         out.push(Branch {
@@ -1652,9 +1696,15 @@ fn build_loop_if_case(
         });
     }
     let else_chain = match else_body {
-        Some(eb) => {
-            lower_loop_body_chain(eb, acc_names, enclosing, outer_bindings, stmt_span, ctx)?
-        }
+        Some(eb) => lower_loop_body_chain(
+            eb,
+            acc_names,
+            enclosing,
+            outer_bindings,
+            stmt_span,
+            true,
+            ctx,
+        )?,
         // The implicit carry-forward arm: manufactured, so it is tagged here rather
         // than carrying a statement's image.
         None => ctx.tag_machinery(Expr::lit(Lit::Unit), stmt_span, "lower.loop_if_carry"),

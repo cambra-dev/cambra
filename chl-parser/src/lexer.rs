@@ -83,8 +83,6 @@ pub enum Token {
     Return,
     #[token("yield", priority = 3)]
     Yield,
-    #[token("pass", priority = 3)]
-    Pass,
     #[token("with", priority = 3)]
     With,
     #[token("match", priority = 3)]
@@ -92,7 +90,7 @@ pub enum Token {
     #[token("case", priority = 3)]
     Case,
     /// The body of a `match` arm whose constructor did not build the scrutinee
-    /// (`docs/chl-spec.md`, "4.10 `match` — tag dispatch").
+    /// (`docs/chl-spec.md`, "4.9 `match` — tag dispatch").
     #[token("unreachable", priority = 3)]
     Unreachable,
     // Exceptions (`docs/chl-spec.md`, "Exceptions").
@@ -385,7 +383,6 @@ pub const KEYWORDS: &[(&str, Token)] = &[
     ("def", Token::Def),
     ("return", Token::Return),
     ("yield", Token::Yield),
-    ("pass", Token::Pass),
     ("with", Token::With),
     ("match", Token::Match),
     ("case", Token::Case),
@@ -534,7 +531,6 @@ pub fn highlight_class(token: &Token) -> Option<HighlightClass> {
         | Token::In
         | Token::Return
         | Token::Yield
-        | Token::Pass
         | Token::With
         | Token::Match
         | Token::Case
@@ -841,7 +837,6 @@ impl fmt::Display for Token {
             Token::Def => "def",
             Token::Return => "return",
             Token::Yield => "yield",
-            Token::Pass => "pass",
             Token::With => "with",
             Token::Match => "match",
             Token::Case => "case",

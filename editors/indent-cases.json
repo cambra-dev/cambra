@@ -32,12 +32,6 @@
       "next": "return 0"
     },
     {
-      "name": "pass dedents",
-      "lines": ["def f():", "    pass"],
-      "indent": 0,
-      "next": "x = 1"
-    },
-    {
       "name": "an elif header opens a block",
       "lines": ["def f(c, d):", "    if c:", "        return 1", "    elif d:"],
       "indent": 8,
