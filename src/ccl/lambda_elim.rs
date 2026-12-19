@@ -159,8 +159,8 @@ pub fn run(expr: Expr) -> Result<Expr, LambdaElimError> {
 }
 
 fn run_memoized(mut expr: Expr) -> Result<Expr, LambdaElimError> {
-    let mut ctx = ElimContext::new();
     compose_sum_generators(&mut expr);
+    let mut ctx = ElimContext::over(&expr);
     let point_free = elim_lambdas(&mut ctx, expr)?;
     // Per design §6.3, lambda elimination **does not descend into refinement
     // predicates** — they stay as bare boolean expressions (over the implicit
@@ -545,13 +545,63 @@ struct ElimContext {
     /// bare product: one memo for the pass, so the occurrences of one filter that shared an
     /// `Rc` share its rebuild ([`crate::ccl::ccl_utils::PredMemo`]).
     pair_lifts: crate::ccl::ccl_utils::PredMemo<(Name, Type)>,
+    /// What each binder's scope in the eliminated term reads, from one walk before elimination
+    /// (`src/ccl/design/optimization.md`, "A closure captures what it reads").
+    scopes: crate::ccl::free_names::ScopeReads,
 }
 
 impl ElimContext {
+    /// A context with no scope's reads recorded: every capture is found by a walk.
     fn new() -> Self {
         Self {
             pair_lifts: crate::ccl::ccl_utils::PredMemo::new(),
+            scopes: crate::ccl::free_names::ScopeReads::none(),
         }
+    }
+
+    /// A context for eliminating `expr`'s lambdas, with what each of its scopes reads.
+    fn over(expr: &Expr) -> Self {
+        Self {
+            scopes: crate::ccl::free_names::ScopeReads::of(
+                expr,
+                crate::ccl::free_names::EVERY_READ,
+            ),
+            ..Self::new()
+        }
+    }
+
+    /// The names `env` holds that `body`, the scope `binder` binds over, reads in its term or
+    /// its types: [`Env::read_by`], answered from the recorded scopes where they hold `binder`.
+    fn read_by(&self, env: &Env, binder: &Name, body: &Expr) -> BTreeSet<Name> {
+        let Some(reads) = self.scopes.of_binder(binder) else {
+            return env.read_by(body);
+        };
+        let held: BTreeSet<Name> = env
+            .names()
+            .filter(|n| reads.contains(*n))
+            .cloned()
+            .collect();
+        debug_assert_eq!(
+            held,
+            env.read_by(body),
+            "elimination reaches the scope of `{binder}` as the walk before it recorded it"
+        );
+        held
+    }
+
+    /// Whether `body`, the scope `binder` binds over, reads a name `env` holds, in its term or
+    /// its types: [`Env::reads`], answered from the recorded scopes where they hold `binder`.
+    fn reads(&self, env: &Env, binder: &Name, body: &Expr) -> bool {
+        let Some(reads) = self.scopes.of_binder(binder) else {
+            return env.reads(body);
+        };
+        let read = env.names().any(|n| reads.contains(n));
+        debug_assert_eq!(
+            read,
+            env.reads(body),
+            "elimination reaches the scope of `{binder}` as the walk before it recorded it"
+        );
+        read
     }
 
     /// A fresh `__pair` binder for the nested-lambda rule.
@@ -2327,7 +2377,7 @@ fn elim_lambda_impl(
                 .cloned()
                 .collect();
             let y_ty = Type::refined(y_ty.peel_refinements().clone(), staying);
-            let mut reads = env.read_by(&inner_body);
+            let mut reads = ctx.read_by(env, &y, &inner_body);
             reads.extend(
                 env.held(
                     crate::ccl::free_names::names_in_type(&y_binding.ty)
@@ -3236,7 +3286,7 @@ fn elim_lambda_impl(
                 let vp = Expr::builtin(Builtin::VariantProject(tag_key))
                     .with_ty(Type::fun(env.ty(&consumed), env.ty(&payload_ty)));
                 // Does `eᵢ` read a name the environment holds as well as its payload?
-                let uses_outer = env.reads(&br.body);
+                let uses_outer = ctx.reads(env, &payload_name, &br.body);
 
                 let arm = if !uses_outer {
                     // Payload-only: scrut ≫ variant_project(cᵢ) ≫ (λ wᵢ → eᵢ).
@@ -3253,7 +3303,7 @@ fn elim_lambda_impl(
                     // payload, then feed the pair to `eᵢ`, translated over that pair
                     // (`src/ccl/design/optimization.md`, "Binding a value beside the
                     // input").
-                    let mut reads = env.read_by(&br.body);
+                    let mut reads = ctx.read_by(env, &payload_name, &br.body);
                     reads.extend(env.held(crate::ccl::free_names::names_in_type(&payload_ty)));
                     let captured = Captured::beside(
                         env,

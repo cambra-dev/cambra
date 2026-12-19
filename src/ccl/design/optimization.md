@@ -309,10 +309,18 @@ The inner lambda reads `a` and not `x`, so its pair holds `a`'s value beside `y`
 #### A closure captures what it reads
 
 A lambda inside the term, `λ 𝑦 → 𝑏`, is a **closure**. Its **captures** are the names free in it
-that the environment holds, `𝑧₁, …, 𝑧ₖ` in the order the environment binds them, collected by one
-walk over the closure that stops once it has found every name the environment holds
-(`free_names::among`). A closure with no captures is a constant. The nested-lambda rule translates
-any other closure to `𝑠 ≫ curry(𝑔)`.
+that the environment holds, `𝑧₁, …, 𝑧ₖ` in the order the environment binds them. A closure with no
+captures is a constant. The nested-lambda rule translates any other closure to `𝑠 ≫ curry(𝑔)`.
+
+One walk over the term before elimination records, for each binder of a lambda, a `let` or a
+`match` arm, the names its scope reads free (`free_names::ScopeReads`). It builds each scope's
+names from the scopes inside it, so it visits each node once. A closure's captures are the recorded
+names of its binder that the environment holds. Elimination reaches each scope as the walk found
+it, and a debug build checks each answer against a walk over the closure. A walk per closure would
+visit the rest of a block at each statement that binds a collection, `𝑛²` nodes for `𝑛`
+statements, because the environment still holds names that the rest never reads. A name that binds
+two scopes with different reads has no record, and the captures of its closure come from a walk
+over the closure (`free_names::among`).
 
 Each capture has a **value**: the read of `𝑧ᵢ`, or for a history, the read of the input the
 history is a function of. A value that is another capture's value followed by further steps is read

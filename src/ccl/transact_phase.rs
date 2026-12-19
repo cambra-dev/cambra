@@ -1339,7 +1339,14 @@ enum SpineStep {
 /// a chain that writes or feeds is walked ([`holds_a_chain`]), and each operand ahead of such a
 /// one has its value bound as it is reached, so it reads what the variables hold there and not
 /// what the later chain writes.
+///
+/// The walk recurses once per statement, so a long block grows the stack as it goes.
 fn hoist_onto_spine(e: Expr, spine: &mut Vec<SpineStep>, nested: bool) -> Expr {
+    crate::util::ensure_sufficient_stack(|| hoist_node_onto_spine(e, spine, nested))
+}
+
+/// [`hoist_onto_spine`] at `e`'s root.
+fn hoist_node_onto_spine(e: Expr, spine: &mut Vec<SpineStep>, nested: bool) -> Expr {
     let mut e = crate::ccl::ccl_utils::projected_element(e);
     if let TypedExprNode::Apply { function, .. } = &mut e.node {
         let taken = std::mem::take(&mut **function);
@@ -3140,7 +3147,19 @@ fn partition_txn_by_domain(block: Expr, root_cells: &HashSet<Name>) -> (Expr, Ve
 /// that claim is `cnt`, and [`fold_cross_domain_loops`] then folds every loop
 /// writing `cnt` into a cross-domain letrec for an accumulator no decision
 /// reads.
+///
+/// The walk recurses once per statement, so a long block grows the stack as it goes.
 fn partition_spine(
+    expr: Expr,
+    root_cells: &HashSet<Name>,
+    lifted: &mut Vec<Expr>,
+    env: &mut HashMap<Name, Expr>,
+) -> Expr {
+    crate::util::ensure_sufficient_stack(|| partition_node(expr, root_cells, lifted, env))
+}
+
+/// [`partition_spine`] at `expr`'s root.
+fn partition_node(
     expr: Expr,
     root_cells: &HashSet<Name>,
     lifted: &mut Vec<Expr>,
