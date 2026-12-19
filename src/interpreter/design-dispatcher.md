@@ -475,16 +475,20 @@ on the shape of that region. Atomic reservation and acknowledgement counts deter
 work and finish readiness; closing freezes the reservation count. An append reserves its indices
 only after every step that can panic, so the reservation count never exceeds the morsels queued.
 
-A waiter observes a generation before scanning for work. Every transition that can make work
-claimable or end the run advances that generation and wakes sleepers. A change between scanning and
-waiting therefore cannot be lost. An acknowledgement advances the generation where it frees an
-ordered pipeline's next morsel or a morsel held back behind the acknowledged one's region,
-returns a limited source's credit, or completes a queue (`Dispatcher::acknowledge`). A pool's
-claimant also wakes the others once its claim ends (`Dispatcher::wake_claimants`), so a claimant
-that waits on the pool's busy count sees the claim end. A worker failure wakes waiters and stops
-further claims, and so
-does a panic in a thread that publishes (`admit`, `close`, `land`, `finish`,
-queueing a reader), worker or not.
+A waiter observes a generation before scanning for work. A transition that can make work
+claimable advances the generation. A claimant that misses the transition in its scan sees
+the generation change before sleeping.
+
+A consuming worker lands its output before acknowledging its input. It can take one package
+itself when it returns to the claim loop. The dispatcher counts the packages queued by the
+delivery and the next ordered morsel the acknowledgement frees. It wakes one pool worker per
+remaining package. The coordinator can also claim work when there are fewer waiting workers.
+External arrivals get no discount. A close, a failure, or a change that can unblock multiple
+followers wakes the pool.
+
+The coordinator and publishers waiting for source credit use a separate condition variable.
+A worker stays busy across consecutive claims. When the last active claim ends, the coordinator
+checks for quiescence. Pool workers can stay asleep through that check.
 
 These guarantees concern scheduling. Which thread claims which morsel, and how a breaker shared by
 several threads is consumed and published, is under

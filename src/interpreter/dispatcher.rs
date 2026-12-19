@@ -8,7 +8,8 @@
 //! finishes once, after its queue closes and every morsel is acknowledged. A per-pipeline lock
 //! protects ready and in-flight morsels; acknowledgement removes an in-flight entry. Operator
 //! execution holds no queue lock. A worker sleeps while there is nothing to claim, and a change
-//! that can end a sleep wakes the sleepers. The dispatcher holds no breaker. The single-threaded
+//! wakes workers according to the work it makes available. The dispatcher holds no breaker.
+//! The single-threaded
 //! driver, [`run`], reaches the breakers through
 //! the handles its caller passes, indexed by pipeline. Nothing outside unit tests calls it, and
 //! only unit tests drive the dispatcher from several threads. See
@@ -400,6 +401,8 @@ struct PipelineInfo {
     /// The pipelines it reads that it takes no push from, and that it waits to be quiescent before
     /// it takes a morsel ([`follow`](Dispatcher::follow)).
     follows: Vec<usize>,
+    /// A follower checks this queue in its transitive quiescence walk.
+    unblocks_followers: bool,
     /// For a source, the most morsels queued for it and not yet acknowledged that a publisher finds
     /// before it queues more ([`limit`](Dispatcher::limit)); `usize::MAX` for none.
     limit: usize,
@@ -517,29 +520,47 @@ struct DispatchSignal {
     /// How many threads sleep in [`Dispatcher::wait_on`]. An advance takes the `sleep` lock only when
     /// it is not zero.
     sleepers: AtomicUsize,
-    // shared-state-ok: the lock a sleeping worker waits under; it guards no data.
-    sleep: Mutex<()>,
-    /// Signalled, under `sleep`, whenever the generation advances while a thread sleeps.
+    // shared-state-ok: the count of pool workers waiting under the sleep lock.
+    sleep: Mutex<usize>,
+    /// Coordinator and source credit waiters.
     wake: Condvar,
     /// Pool workers share eligibility. The coordinator and credit waiters use `wake`.
     workers: Condvar,
 }
 
 impl DispatchSignal {
+    /// A claim returns to the pool once, even if it both publishes and frees an ordered head.
+    fn additional_workers(published: Option<usize>, unlocked: usize) -> usize {
+        match published {
+            Some(usize::MAX) => usize::MAX,
+            Some(count) => count.saturating_add(unlocked).saturating_sub(1),
+            None => unlocked,
+        }
+    }
+
     /// Queue arrivals and publications wake up to one pool worker per new package.
-    /// Control changes, including claim completion, wake the entire pool.
-    /// The coordinator and credit waiters see every advance.
+    /// Control changes that can unblock multiple pipelines wake the entire pool.
+    /// Coordinator and credit notifications are independent of the worker budget.
     ///
     /// A sleeper counts itself under `sleep` before it reads the generation, and an advance writes
     /// the generation before it reads the count, all four sequentially consistent. So either the
     /// sleeper reads the new generation and does not sleep, or the advance reads its count and
     /// takes `sleep`, which the sleeper holds until it waits on its condition variable.
     fn advance(&self, packages: usize) {
+        self.notify(packages, true);
+    }
+
+    fn notify(&self, packages: usize, control: bool) {
         self.generation.fetch_add(1, Ordering::SeqCst);
-        if self.sleepers.load(Ordering::SeqCst) > 0 {
-            let _sleep = self.sleep.lock().unwrap_or_else(PoisonError::into_inner);
+        if (!control && packages == 0) || self.sleepers.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let pool = self.sleep.lock().unwrap_or_else(PoisonError::into_inner);
+        if control || packages > *pool {
             self.wake.notify_all();
-            if packages >= self.sleepers.load(Ordering::SeqCst) {
+        }
+        if packages > 0 && *pool > 0 {
+            if packages >= *pool {
                 self.workers.notify_all();
             } else {
                 for _ in 0..packages {
@@ -603,6 +624,7 @@ impl Dispatcher {
                 readers,
                 ordered: false,
                 follows: Vec::new(),
+                unblocks_followers: false,
                 limit: usize::MAX,
                 arrivals: false,
                 input: None,
@@ -719,6 +741,13 @@ impl Dispatcher {
             read.0
         );
         self.infos[reader.0].follows.push(read.0);
+        let mut pending = vec![read.0];
+        while let Some(p) = pending.pop() {
+            if !self.infos[p].unblocks_followers {
+                self.infos[p].unblocks_followers = true;
+                pending.extend(&self.infos[p].reads);
+            }
+        }
     }
 
     /// Each producer fixes its ports before the planner walks any reader routes.
@@ -1231,12 +1260,6 @@ impl Dispatcher {
         self.changes() != generation.0
     }
 
-    /// Wake every thread asleep in [`wait`](Self::wait), as a change that can make a claim succeed
-    /// does: a claimant that waited for a morsel in flight learns that it was acknowledged.
-    pub(crate) fn wake_claimants(&self) {
-        self.advance();
-    }
-
     fn run_state(&self) -> RunState {
         match self.run_state.load(Ordering::SeqCst) {
             0 => RunState::Running,
@@ -1264,10 +1287,10 @@ impl Dispatcher {
     /// between the claim that read `generation` and this call has advanced it already, so the
     /// wait returns at once rather than missing it.
     pub fn wait(&self, generation: Generation) {
-        self.wait_on(generation, &self.signal.wake);
+        self.wait_on(generation, false);
     }
 
-    fn wait_on(&self, generation: Generation, wake: &Condvar) {
+    fn wait_on(&self, generation: Generation, worker: bool) {
         let changed =
             || self.signal.generation.load(Ordering::SeqCst) != generation.0 || self.has_failed();
         if changed() {
@@ -1279,8 +1302,17 @@ impl Dispatcher {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         self.signal.sleepers.fetch_add(1, Ordering::SeqCst);
+        let wake = if worker {
+            *sleep += 1;
+            &self.signal.workers
+        } else {
+            &self.signal.wake
+        };
         while !changed() {
             sleep = wake.wait(sleep).unwrap_or_else(PoisonError::into_inner);
+        }
+        if worker {
+            *sleep -= 1;
         }
         self.signal.sleepers.fetch_sub(1, Ordering::SeqCst);
     }
@@ -1291,6 +1323,12 @@ impl Dispatcher {
     ///
     /// When `morsel` is not one a claim handed out for its pipeline and not yet acknowledged.
     pub fn acknowledge(&self, morsel: Morsel) {
+        self.acknowledge_with(morsel, None);
+    }
+
+    /// A consuming publisher returns to the claim loop and can take one package.
+    /// A standalone acknowledgement makes no promise about the caller's next action.
+    fn acknowledge_with(&self, morsel: Morsel, published: Option<usize>) {
         if self.has_failed() {
             return;
         }
@@ -1317,16 +1355,25 @@ impl Dispatcher {
             ),
         };
         self.ensure(freed_head.is_some(), refused);
-        // An acknowledgement frees an ordered pipeline's next morsel or a morsel that waited
-        // on the acknowledged one's region, may let the pipeline finish or a pipeline that follows
-        // it claim, and returns credit to a limited source. A claimant asleep on the
-        // generation wakes only where it advances.
-        if self.infos[p].ordered
-            || self.infos[p].limit != usize::MAX
-            || freed_head == Some(true)
-            || acknowledged == state.queue.reserved()
+        let info = &self.infos[p];
+        let drained = acknowledged == state.queue.reserved();
+        // An overlap can unblock a whole queue. A final acknowledgement can also
+        // unblock followers and a finish, independently of the packages just landed.
+        if (!info.ordered && freed_head == Some(true))
+            || (drained && (state.queue.is_closed() || info.unblocks_followers))
         {
             self.advance();
+            return;
+        }
+        let unlocked = usize::from(info.ordered && !drained);
+        let workers = DispatchSignal::additional_workers(published, unlocked);
+        if published.is_some_and(|count| count > 0)
+            || unlocked > 0
+            || drained
+            || info.limit != usize::MAX
+        {
+            self.signal
+                .notify(workers, published.is_none() || info.limit != usize::MAX);
         }
     }
 
@@ -1353,7 +1400,13 @@ impl Dispatcher {
     /// # Panics
     ///
     /// When the pipeline has finished.
-    pub fn land(&self, mut pushes: Pushes<'_>) {
+    pub fn land(&self, pushes: Pushes<'_>) {
+        if let Some(packages) = self.land_packages(pushes) {
+            self.signal.advance(packages);
+        }
+    }
+
+    fn land_packages(&self, mut pushes: Pushes<'_>) -> Option<usize> {
         let _publisher = self.publisher();
         debug_assert!(
             std::ptr::eq(pushes.dispatcher, self),
@@ -1362,10 +1415,10 @@ impl Dispatcher {
         let p = pushes.pipeline;
         let pending = std::mem::take(&mut pushes.pending);
         if self.has_failed() {
-            return;
+            return None;
         }
         if pending.is_empty() {
-            return;
+            return None;
         }
         self.ensure(
             matches!(
@@ -1374,8 +1427,7 @@ impl Dispatcher {
             ),
             || format!("pipeline {p} lands its pushes before it finishes"),
         );
-        let packages = self.land_in(p, &pending);
-        self.signal.advance(packages);
+        Some(self.land_in(p, &pending))
     }
 
     fn land_in(&self, pipeline: usize, pending: &[Push]) -> usize {
@@ -1625,10 +1677,12 @@ impl Pushes<'_> {
     fn acknowledge(self, morsel: Morsel) {
         let dispatcher = self.dispatcher;
         assert_eq!(self.pipeline, morsel.pipeline.0);
-        if !self.pending.is_empty() {
-            dispatcher.land(self);
-        }
-        dispatcher.acknowledge(morsel);
+        let packages = if self.pending.is_empty() {
+            0
+        } else {
+            dispatcher.land_packages(self).unwrap_or(0)
+        };
+        dispatcher.acknowledge_with(morsel, Some(packages));
     }
 
     /// Outputs are fixed for the lifetime of the plan.
@@ -2644,6 +2698,71 @@ mod tests {
                 .claim_morsel(0, false, || Some(()))
                 .expect("disjoint field");
             assert_eq!(morsel.guard, guard);
+        }
+    }
+
+    #[test]
+    fn a_follower_can_wake_when_a_transitive_input_drains() {
+        let mut d = Dispatcher::new(vec![vec![], vec![0], vec![1], vec![]], 1);
+        d.follow(PipelineId(2), PipelineId(1));
+        assert!(d.infos[0].unblocks_followers);
+        assert!(d.infos[1].unblocks_followers);
+        assert!(!d.infos[2].unblocks_followers);
+        assert!(!d.infos[3].unblocks_followers);
+    }
+
+    #[test]
+    fn a_publisher_can_take_one_of_the_packages_it_makes_ready() {
+        let workers = DispatchSignal::additional_workers;
+        assert_eq!(workers(Some(0), 0), 0);
+        assert_eq!(workers(Some(1), 0), 0);
+        assert_eq!(workers(Some(4), 0), 3);
+        assert_eq!(workers(Some(1), 1), 1);
+        assert_eq!(workers(None, 1), 1);
+        assert_eq!(workers(Some(usize::MAX), 0), usize::MAX);
+    }
+
+    #[test]
+    fn worker_and_coordinator_notifications_reach_their_own_waiters() {
+        use std::time::{Duration, Instant};
+        for worker in [false, true] {
+            let d = Dispatcher::new(vec![vec![]], 1);
+            let (send, receive) = std::sync::mpsc::channel();
+            let timeout = Duration::from_secs(5);
+            thread::scope(|scope| {
+                for pool in [true, false] {
+                    let d = &d;
+                    let send = send.clone();
+                    let generation = Generation(d.changes());
+                    scope.spawn(move || {
+                        d.wait_on(generation, pool);
+                        send.send(pool).unwrap();
+                    });
+                }
+                let deadline = Instant::now() + timeout;
+                while d.waiting() != 2 && Instant::now() < deadline {
+                    thread::yield_now();
+                }
+                let ready = d.waiting() == 2;
+                if ready {
+                    // Both waiters have entered their condition variables before the signal.
+                    drop(d.signal.sleep.lock().unwrap());
+                    d.signal.notify(usize::from(worker), !worker);
+                }
+                let deadline = Instant::now() + timeout;
+                let mut woke = false;
+                while let Ok(pool) =
+                    receive.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                {
+                    if pool == worker {
+                        woke = true;
+                        break;
+                    }
+                }
+                d.stop_claims();
+                assert!(ready);
+                assert!(woke, "the selected waiter observes the generation change");
+            });
         }
     }
 

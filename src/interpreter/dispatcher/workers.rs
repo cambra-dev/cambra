@@ -59,8 +59,10 @@ pub(super) struct ActiveClaim<'a> {
 
 impl Drop for ActiveClaim<'_> {
     fn drop(&mut self) {
-        self.busy.fetch_sub(1, Ordering::SeqCst);
-        self.dispatcher.wake_claimants();
+        // Only the coordinator tests the busy count when deciding quiescence.
+        if self.busy.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.dispatcher.signal.advance(0);
+        }
     }
 }
 
@@ -197,9 +199,14 @@ impl WorkerPool {
             // A panic fails the run, so no claimant waits for what this worker held.
             let _worker = dispatcher.worker();
             let mut preferred = None;
+            let mut previous = None;
             loop {
-                let (next, (mut reserved, _activity)) =
+                let (next, (mut reserved, activity)) =
                     self.next(dispatcher, preferred, &|p| self.admits(p));
+                // Keep the worker busy across consecutive claims. Only an idle pool
+                // needs the coordinator to check quiescence again.
+                drop(previous);
+                previous = activity;
                 let mut reach_seed = |_: PipelineId, call: &mut Call<'_>| {
                     reserved
                         .take()
@@ -217,9 +224,7 @@ impl WorkerPool {
                         self.finish(dispatcher, pipeline, &mut reach_seed);
                     }
                     Next::Done | Next::Failed => break,
-                    Next::Wait(generation) => {
-                        dispatcher.wait_on(generation, &dispatcher.signal.workers)
-                    }
+                    Next::Wait(generation) => dispatcher.wait_on(generation, true),
                 }
             }
         });
@@ -229,9 +234,7 @@ impl WorkerPool {
         !self.may_progress(dispatcher) && !dispatcher.changed_since(generation)
     }
 
-    /// [`consume`](Self::consume) on the coordinator, which claims as worker 0. It wakes the
-    /// claimants after, as a worker thread does, so a claimant that waits on the pool's busy count
-    /// sees the claim end.
+    /// [`consume`](Self::consume) on the coordinator, which claims as worker 0.
     pub(super) fn consume_on_coordinator(
         &self,
         dispatcher: &Dispatcher,
@@ -240,7 +243,6 @@ impl WorkerPool {
     ) {
         #[cfg(test)]
         self.count_morsel_claim(dispatcher, &morsel, 0);
-        dispatcher.wake_claimants();
         self.consume(dispatcher, morsel, reach);
     }
 
