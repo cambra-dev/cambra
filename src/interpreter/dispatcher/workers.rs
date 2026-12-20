@@ -394,12 +394,12 @@ mod tests {
     impl PausedInput {
         fn pause(&self, guard: &TileGuard, releasing: bool) {
             if releasing == self.pause_on_release && *guard == self.paused {
+                // Reclamation can forward the same release while the original caller waits.
+                let Ok(resume) = self.resume.try_lock() else {
+                    return;
+                };
                 self.entered.send(()).unwrap();
-                self.resume
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(15))
-                    .unwrap();
+                resume.recv_timeout(Duration::from_secs(15)).unwrap();
             }
         }
     }
@@ -961,6 +961,43 @@ mod tests {
         assert_eq!(arrived.guard, a);
         d.acknowledge(arrived);
         assert!(d.claim_morsel(sink).is_none());
+    }
+
+    #[test]
+    fn a_memo_skips_a_field_released_between_caching_and_publication() {
+        use super::*;
+        let (tiling, row, a, b) = sibling_fields();
+        use crate::interpreter::tile_operators::{MemoProducer, test_helpers::ProjectionSpy};
+        let (spy, _, _) = ProjectionSpy::new(row, tiling.clone());
+        let (entered, cached) = mpsc::channel();
+        let (resume, released) = mpsc::channel();
+        let input = PausedInput {
+            inner: Box::new(spy),
+            paused: a.clone(),
+            pause_on_release: true,
+            entered,
+            resume: Mutex::new(released),
+        };
+        let mut memo = MemoProducer::over(Box::new(input), &tiling);
+        let sink = PipelineId(1);
+        memo.base_mut()
+            .pushing_to(Arc::new(Entry::new(sink, tiling.clone())));
+        let d = Dispatcher::new(vec![vec![], vec![0]], 1).with_source(&memo);
+        thread::scope(|threads| {
+            threads.spawn(|| {
+                let mut pushes = d.pushes(PipelineId(0));
+                in_a_run(|| memo.consume_for_dispatch(InputId::ONLY, a.clone(), &mut pushes));
+                d.land(pushes);
+            });
+            cached.recv_timeout(Duration::from_secs(5)).unwrap();
+            in_a_run(|| memo.release(a.clone()));
+            assert!(memo.obsolete_guard().intersect(&b).is_empty());
+            resume.send(()).unwrap();
+        });
+        assert!(
+            d.claim_morsel(sink).is_none(),
+            "a released field queues no work"
+        );
     }
 
     /// Both morsels read row 7. Pause A during its pull or during release after its merge. B must
