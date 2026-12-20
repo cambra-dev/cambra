@@ -4806,20 +4806,18 @@ impl StorePlan {
     /// Whether `e` reads this store — that is, whether it names anything this store's
     /// body binds: a key (the trailing read's binder), a history binding directly, or
     /// the defer of a feed inside a transaction ([`StorePlan::feed_views`] rebinds it to the
-    /// tap).
+    /// tap). A name a refinement predicate in one of `e`'s types reads counts ([`is_free`]),
+    /// since that type stands where `e` does.
     ///
     /// The defer has no other binding to fall back on: a key still has its seed
     /// `MutDecl` further out, whereas a defer fed *inside* this store exists nowhere
     /// else, so a consumer left above the letrec is a dangling reference rather than a
     /// stale value.
     fn is_read_by(&self, e: &Expr) -> bool {
-        self.key_names.iter().any(|k| is_free_in_value(k, e))
-            || self.hist.values().any(|h| is_free_in_value(h, e))
-            || self.hoisted.iter().any(|f| is_free_in_value(&f.defer, e))
-            || self
-                .values
-                .iter()
-                .any(|(b, _)| is_free_in_value(&b.name, e))
+        self.key_names.iter().any(|k| is_free(k, e))
+            || self.hist.values().any(|h| is_free(h, e))
+            || self.hoisted.iter().any(|f| is_free(&f.defer, e))
+            || self.values.iter().any(|(b, _)| is_free(&b.name, e))
     }
 
     /// Assert that `body` reads no key of this store. Every read of a root cell
@@ -5071,12 +5069,17 @@ fn cross_level(cross: &CrossDomain, stores: &[StorePlan], carried: &[Vec<Expr>])
 
 /// The innermost store `e` reads, directly or through a statement already carried into
 /// one. `None` is level 0 — above every letrec.
+///
+/// A read in a refinement predicate of one of `e`'s types counts ([`is_free`]): a filter over
+/// a collection reads the value its guard compares against through the filtered domain's
+/// predicate alone, and left above the store that binds that value, the type names it outside
+/// its scope.
 fn level_of(e: &Expr, stores: &[StorePlan], carried: &[Vec<Expr>]) -> Option<usize> {
     let direct = stores.iter().rposition(|s| s.is_read_by(e));
     let inherited = carried.iter().enumerate().rev().find_map(|(i, stmts)| {
         stmts
             .iter()
-            .any(|c| carried_provides(c).iter().any(|n| is_free_in_value(n, e)))
+            .any(|c| carried_provides(c).iter().any(|n| is_free(n, e)))
             .then_some(i)
     });
     direct.max(inherited)
