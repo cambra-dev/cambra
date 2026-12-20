@@ -1866,8 +1866,8 @@ mutable variable holds a binder of its own, so a read binder's definiens is then
 `mut_read::reveal` makes every opaque binder transparent: a type lifted past one reads its
 definiens, as past any `let`. It does so in the terms the types hold as well as in the tree. Held
 copies and the tree are compared by normal form, which discharges only a transparent `let`
-([Predicates are compared by normal form](type-inference.md#predicates-are-compared-by-normal-form)). A value a loop computes is read through the loop's history, which no
-term outside the loop spells. A type that leaves its scope holds a sum over the domains it could
+([Predicates are compared by normal form](type-inference.md#predicates-are-compared-by-normal-form)).
+A value a loop computes is read through the loop's history, which no term outside the loop spells. A type that leaves its scope holds a sum over the domains it could
 have, `Σ (𝐷 : LosslessSubtypesOf(𝐵)). 𝐷 ⤇ 𝑉`, and a fact about a value naming it is dropped; a `box`
 introduces the sum where the value crosses, at the scope's result or at a feed to a channel declared
 outside it. A tuple or record holding such a collection is boxed at each component, spelled out by

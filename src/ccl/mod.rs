@@ -21,6 +21,7 @@ pub mod exceptions;
 pub mod feed_nest;
 pub(crate) mod free_names;
 pub(crate) mod generalize;
+pub(crate) mod held_facts;
 #[cfg(feature = "test-helpers")]
 pub mod scheme_oracle {
     use super::{PolyParam, Type, generalize};

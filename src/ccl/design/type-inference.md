@@ -1731,8 +1731,9 @@ new term (`Subst::apply_type`, `apply_expr`) is such a pass for the length of on
 context the active substitution. A walk that only reads predicates visits each allocation once.
 
 This is not a global interning rule for every structurally equal predicate. Different contexts can
-require different results, and [generic instantiation](#one-known-exception-scoped-and-unfixed-generic-instantiation)
-currently creates separate allocations even for occurrences that shared an origin.
+require different results. [Generic instantiation](#generic-instantiation-shares-a-predicates-copy)
+shares a copy only within one freshening, so two instantiations of one definition hold separate
+allocations.
 
 Sharing affects later compilation cost. Planning memoizes predicate compilation by allocation and
 base type. Splitting one predicate into several equivalent allocations can make it compile each
@@ -1760,21 +1761,24 @@ substitutions can differ there in a name they read, so the reads are compared as
 predicate is in scope at every slot that holds it. Predicates with different origins stay apart even
 when equal, so two equal filters written in two places keep their own terms.
 
-#### One known exception, scoped and unfixed: generic instantiation
+#### Generic instantiation shares a predicate's copy
 
-`freshen_refinement_predicate` in `infer/solver/scheme.rs` clones the predicate, freshens its
-type slots, and installs an unconditional new `Rc`. It does not use a `PredMemo`.
-Occurrences that shared an allocation before instantiation can therefore emerge as separate
-allocations, including inside one specialization clone.
+One freshening copies each predicate allocation once. `freshen_refinement_predicate` in
+`infer/solver/scheme.rs` keys its copies by the original's allocation in the freshening's
+`FreshenCache`, and every later occurrence of that allocation takes the same copy.
+`freshen_payload` does the same for each term a bound's substitution captures, keyed also by
+whether the instance's binder names apply. The copy depends only on the term and on the copies
+the cache records, and the cache maps each original handle and binder to one copy for the whole
+freshening. A second occurrence would therefore rebuild an equal term.
 
-The downstream cost of this exception is not established here. The
-[sharing corpus](#sharing-is-an-invariant-not-an-optimization-detail) uses comprehensions, not
-predicate-bearing UDF instantiation, and does not cover this exception.
+Sharing the rebuilt term keeps one node-id set per term. Two distinct live terms must not carry
+equal `NodeId` sets, and `distinct_predicate_terms_never_share_a_node_id` in `src/ccl/panes.rs`
+guards that.
 
-Possible remedies include memoizing freshening under an adequate context or retaining the origin
-for a vacuous freshen. Neither is implemented. A fix must also preserve node identity: sharing one
-rebuilt term across slots is valid, but two distinct live terms must not carry equal `NodeId` sets.
-`distinct_predicate_terms_never_share_a_node_id` in `src/ccl/panes.rs` guards that distinction.
+Without this sharing, each nested instantiation copies a predicate once per path to it. The
+storefront program in `the_storefront_as_a_plain_function`
+(`tests/it/compilation_pipeline/joins_aggregates_groupby.rs`) then needed 22 s and 32 GB in
+inference in a debug build. With it, inference takes 1 s and 0.5 GB.
 
 #### Type-slot coverage
 
@@ -1824,6 +1828,24 @@ Constraint emission uses `TermMemo` instead. A cast can introduce a distinct dom
 the reserved predicate binder at each occurrence, so the emitter must run for every occurrence.
 `rebuild_always` performs each emission and then shares the resulting term allocation with the
 other occurrences. It shares allocations without skipping the constraints each occurrence adds.
+
+#### Facts about a held term are derived once per allocation
+
+A fact that depends only on a held term is derived once per allocation in a compile
+(`src/ccl/held_facts.rs`). An entry is keyed by the term's address and holds a `Weak` to the
+allocation, so the address is not reused while the entry stands. Each table answers one question,
+and the question's invariant is what makes a repeated occurrence's answer the same:
+
+| Fact | Asked by | Why an occurrence's answer is the term's |
+|---|---|---|
+| The names the term reads, relative to itself | `free_names::Walk` | A name free in the term is free at every occurrence; what it resolves to outside is the caller's question. |
+| The term's normal form | `NormalFormCache::get` | Recorded only when the term holds no inference variable (`in_every_run`), so no solver state enters it. |
+| Whether a Pi walk leaves the term unchanged | `PiWalk::held` | Keyed by the walk's mode, depth, element references and shadowed names: everything the walk reads besides the term. |
+| The Pi references the term reaches outward | `references_binder_within` | Each reference's reach is relative to the term's root and is shifted by the binders the occurrence crosses. |
+
+The content hash memoizes held terms the same way (`content_hash.rs`, `HeldTermMemo`). A held
+term's hash depends on the scope as well, so an entry records each scope query the hash made and
+its answer, and an occurrence reuses the entry when every query answers the same in its scope.
 
 #### Predicate rebuild completion
 
@@ -3336,9 +3358,8 @@ The same outer reference inside the inner codomain would have index 1.
 Freshening preserves these indices and function names while copying eligible inference variables.
 `freshen_refinement_predicate` freshens predicate type slots without renaming its term structure.
 Captured outer names remain names and continue to reference the definition's environment.
-This does not guarantee predicate allocation sharing; the
-[generic-instantiation exception](#one-known-exception-scoped-and-unfixed-generic-instantiation)
-remains.
+One freshening copies each predicate allocation once
+([Generic instantiation shares a predicate's copy](#generic-instantiation-shares-a-predicates-copy)).
 
 `SpecKey` closes references under the functions it walks and retains names outside that scope.
 Alpha-variant closed binders therefore need not split otherwise equal keys, while distinct captured

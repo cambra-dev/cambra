@@ -2150,6 +2150,7 @@ fn run_frontend(
     // everything at once. The tree is inferred past parse, load and lowering errors too
     // when a placeholder stands for every lowering error; the compile stops after inference.
     let _order = crate::ccl::ty::ProgramOrder::enter(program.sources());
+    let _held_facts = crate::ccl::held_facts::Scope::enter();
     let mut errors: Vec<CompileError> = Vec::new();
 
     // Keep the table across phase scopes and possible audits. Early returns drop

@@ -1451,6 +1451,22 @@ fn a_pair_binder_over_a_map_is_rejected(#[case] source: &str) {
     check_compile_error(source, "Type mismatch");
 }
 
+/// An application typed fresh after its argument's statement is recovered from still lets a later,
+/// independent error be reported: the program has one report for the pair binder and one for the
+/// annotation.
+#[test]
+fn an_error_after_a_recovered_application_is_reported() {
+    let msg = super::helpers::compile_panic(indoc! {r#"
+        m = box(map([("c1", (lines=box(["a", "b"])))]))
+        n = sum([1 for c, cart in m for i in cart.lines])
+        b: Int = "s"
+        n + b
+    "#});
+    let reports = msg.lines().filter(|l| l.starts_with("Error:")).count();
+    assert_eq!(reports, 2, "{msg}");
+    assert!(msg.contains("<test>:3:"), "{msg}");
+}
+
 /// [`a_pair_binder_over_a_map_is_rejected`] over a map cell, read in a transaction.
 #[test]
 fn a_pair_binder_over_a_map_cell_is_rejected() {
@@ -1479,5 +1495,48 @@ fn a_pair_binder_over_a_list_of_pairs() {
             out << sum([i for c, xs in ps for i in xs])
         "#},
         "[(): 7]",
+    );
+}
+
+// A helper whose `match` has a `case _:` default arm, in a generator over its result.
+// `lambda_elim` refuses a default arm inside a lambda body, so no held term holds the
+// `final_or_default` a default arm compiles to, and `read_projected_fan_out` never meets one.
+#[test]
+#[should_panic(expected = "a `match` with a `case _:` default arm inside a lambda body")]
+fn pin_a_generator_over_a_helper_matching_with_a_default_arm() {
+    check_sink(
+        indoc! {r#"
+            out = test_sink()
+
+            def lines_of(o: Option(List(String))) => List(String):
+                match o:
+                    case Option::some(xs):
+                        xs
+                    case _:
+                        box([])
+
+            opts = [Option::some(box(["x", "y"])), Option::none]
+            out << sum([1 for o in opts for i in lines_of(o)])
+        "#},
+        "[(): 2]",
+    );
+}
+
+// A key of a boxed map passed to a `String` parameter: inference reads the key's type as a
+// member of `keys(m)` and refuses it where a `String` is expected.
+#[test]
+#[should_panic(expected = "expected String, found {_ where _ in keys(m)}")]
+fn pin_a_boxed_maps_key_passed_to_a_string_parameter() {
+    check_sink(
+        indoc! {r#"
+            m = box(map([("a", box(["x"]))]))
+            out = test_sink()
+
+            def lines_of(c: String) => List(String):
+                box(["x"])
+
+            out << sum([1 for c in keys(m) for i in lines_of(c)])
+        "#},
+        "[(): 1]",
     );
 }

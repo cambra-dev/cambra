@@ -126,34 +126,37 @@ pub(crate) fn assert_well_scoped(root: &Expr, boundary: &str) {
 }
 
 /// The innermost node, among the terms `ty` holds, whose own type reads `name` free, with
-/// that type: where a leaked read was minted, which the outer slot only carries.
+/// that type: where a leaked read was minted, which the outer slot only carries. A held term is
+/// searched once: what the search finds in it depends on the term alone, and a term shared by the
+/// types of its own nodes would otherwise be searched once per path to it.
 fn innermost_reader(ty: &Type, name: &Name) -> Option<(String, Type)> {
-    fn in_type(ty: &Type, name: &Name) -> Option<(String, Type)> {
+    type Seen = std::collections::HashSet<*const Expr>;
+    fn in_type(ty: &Type, name: &Name, seen: &mut Seen) -> Option<(String, Type)> {
         let mut found = None;
         ty.walk_held_terms(&mut |t| {
-            if found.is_none() {
-                found = in_expr(t, name);
+            if found.is_none() && seen.insert(std::rc::Rc::as_ptr(t)) {
+                found = in_expr(t, name, seen);
             }
         });
         found
     }
-    fn in_expr(e: &Expr, name: &Name) -> Option<(String, Type)> {
+    fn in_expr(e: &Expr, name: &Name, seen: &mut Seen) -> Option<(String, Type)> {
         let mut found = None;
         for_each_scoped_item(e, &mut |item| {
             if let ScopedItem::Child { expr, binders } = item
                 && found.is_none()
                 && !binders.shadows(name)
             {
-                found = in_expr(expr, name);
+                found = in_expr(expr, name, seen);
             }
         });
-        found.or_else(|| in_type(&e.ty, name)).or_else(|| {
+        found.or_else(|| in_type(&e.ty, name, seen)).or_else(|| {
             type_free_vars(&e.ty)
                 .contains(name)
                 .then(|| (crate::ccl::symbolic::symbolic(e), e.ty.clone()))
         })
     }
-    in_type(ty, name)
+    in_type(ty, name, &mut Seen::new())
 }
 
 fn walk(e: &Expr, scope: &mut Scope, everywhere: &BTreeSet<Name>, out: &mut Vec<Violation>) {

@@ -184,6 +184,7 @@ pub(crate) fn cast_target_predicates(target: &Type) -> Vec<&TypedExpr> {
 /// the first match scanning from the back is the lexically-closest binder —
 /// this is what makes shadowing resolve correctly.
 fn hash_name_ref(name: &Name, env: &[&Name], free: FreeVars<'_>, state: &mut DefaultHasher) {
+    record_name(name, env.iter().rposition(|b| *b == name), env.len(), free);
     match env.iter().rev().position(|b| *b == name) {
         Some(debruijn) => {
             0u8.hash(state); // tag: bound
@@ -443,6 +444,7 @@ fn hash_type<'a>(
         // Bound references retain their position through nested types and predicate terms.
         // A free witness reference contributes only its discriminant.
         T::WitnessRef(w) => {
+            record_witness(*w, wenv.iter().rposition(|b| b == w));
             if let Some(depth) = wenv.iter().rev().position(|b| b == w) {
                 depth.hash(state);
             }
@@ -855,23 +857,64 @@ fn hash_payload<'a>(
     }
 }
 
-/// The hashes of the terms types hold, by the term's allocation and the scope it is hashed in,
-/// for the duration of one outermost hashing call. A held term is shared by every copy of the
-/// type that holds it, and the types of its own nodes hold terms in turn, so hashing each
-/// occurrence afresh hashes a term once per path to it, a number that grows exponentially with
-/// the nesting. A held term's hash depends on the term, the binders in scope (`env`, `wenv`) and
-/// how free variables resolve, which the key holds. The memo is dropped when the outermost call
-/// returns, so no address outlives the borrow it was taken from.
+/// The hashes of the terms types hold, for the duration of one outermost hashing call. A held
+/// term is shared by every copy of the type that holds it, and the types of its own nodes hold
+/// terms in turn, so hashing each occurrence afresh hashes a term once per path to it, a number
+/// that grows exponentially with the nesting.
+///
+/// A term's hash is a function of the term and of the answers to the scope queries the walk
+/// makes: where each name it reads from outside resolves ([`hash_name_ref`]) and where each
+/// witness it reads from outside is bound. An entry holds the term's hash with the queries the
+/// walk made and their answers, relative to the scope the term was hashed in. An occurrence reuses
+/// an entry when every recorded query answers the same in its own scope, so the reused hash is the
+/// one the walk would compute there. The queries are compared by value; nothing is keyed by a
+/// hash.
+///
+/// An entry holds a [`Weak`](std::rc::Weak) to the term's allocation, which keeps the allocation,
+/// and so its address, from being reused while the memo lives: an entry found at a live term's
+/// address was hashed from that term ([`crate::ccl::held_facts`] keys its facts the same way).
 struct HeldTermMemo {
     outermost: bool,
 }
 
-/// [`HeldTermMemo`]'s key: the term's address, and fingerprints of the scope it is hashed in.
-type HeldTermKey = (*const TypedExpr, u64);
+/// Where a name a held term reads from outside resolves, relative to the scope the term is hashed
+/// in: the binder that many positions out from the innermost, or a free variable, by its
+/// correspondent where [`FreeVars::ByBinder`] gives one and by its spelling otherwise.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum NameAnswer {
+    Bound(usize),
+    Free(Option<u64>),
+}
+
+/// One scope query a held term's hashing made, with its answer.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ScopeQuery {
+    Name(Name, NameAnswer),
+    Witness(crate::ccl::ty::WitnessId, Option<usize>),
+}
+
+/// The queries a held term's hashing makes from outside the term, collected while it is hashed.
+struct Recording {
+    env_base: usize,
+    wenv_base: usize,
+    queries: std::collections::HashSet<ScopeQuery>,
+}
+
+struct HeldTermHash {
+    /// Pins the term's address for the memo's lifetime; never read.
+    _term: std::rc::Weak<TypedExpr>,
+    queries: Vec<ScopeQuery>,
+    hash: u64,
+}
+
+/// The memo: entries by the term's allocation and whether free variables resolve by binder.
+type HeldTermHashes = HashMap<(*const TypedExpr, bool), Vec<HeldTermHash>>;
 
 thread_local! {
-    static HELD_TERM_HASHES: std::cell::RefCell<Option<HashMap<HeldTermKey, u64>>> =
+    static HELD_TERM_HASHES: std::cell::RefCell<Option<HeldTermHashes>> =
         const { std::cell::RefCell::new(None) };
+    static RECORDINGS: std::cell::RefCell<Vec<Recording>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 impl HeldTermMemo {
@@ -896,37 +939,130 @@ impl Drop for HeldTermMemo {
     }
 }
 
+/// Record, in each held term being hashed, a name query that resolves outside that term.
+/// `found` is the index in `env` of the binder the name resolves to.
+fn record_name(name: &Name, found: Option<usize>, env_len: usize, free: FreeVars<'_>) {
+    RECORDINGS.with(|r| {
+        let mut r = r.borrow_mut();
+        if r.is_empty() {
+            return;
+        }
+        let free_answer = || match free {
+            FreeVars::BySpelling => None,
+            FreeVars::ByBinder(scope) => scope
+                .iter()
+                .rev()
+                .find(|(n, _)| *n == name)
+                .map(|(_, c)| *c),
+        };
+        for rec in r.iter_mut() {
+            let answer = match found {
+                Some(i) if i >= rec.env_base => continue,
+                Some(i) => NameAnswer::Bound(rec.env_base - 1 - i),
+                None => NameAnswer::Free(free_answer()),
+            };
+            debug_assert!(env_len >= rec.env_base, "a recording's scope is a prefix");
+            rec.queries.insert(ScopeQuery::Name(name.clone(), answer));
+        }
+    });
+}
+
+/// [`record_name`] for a witness reference; `found` is its index in `wenv`.
+fn record_witness(w: crate::ccl::ty::WitnessId, found: Option<usize>) {
+    RECORDINGS.with(|r| {
+        for rec in r.borrow_mut().iter_mut() {
+            let answer = match found {
+                Some(i) if i >= rec.wenv_base => continue,
+                Some(i) => Some(rec.wenv_base - 1 - i),
+                None => None,
+            };
+            rec.queries.insert(ScopeQuery::Witness(w, answer));
+        }
+    });
+}
+
+/// Whether `query` answers as recorded in the scope `env`, `wenv`. Asking records the query in
+/// the held terms around this one, as the walk's own query would.
+fn answers_as_recorded(
+    query: &ScopeQuery,
+    env: &[&Name],
+    wenv: &[crate::ccl::ty::WitnessId],
+    free: FreeVars<'_>,
+) -> bool {
+    match query {
+        ScopeQuery::Name(name, answer) => {
+            let found = env.iter().rposition(|b| *b == name);
+            record_name(name, found, env.len(), free);
+            let now = match found {
+                Some(i) => NameAnswer::Bound(env.len() - 1 - i),
+                None => NameAnswer::Free(match free {
+                    FreeVars::BySpelling => None,
+                    FreeVars::ByBinder(scope) => scope
+                        .iter()
+                        .rev()
+                        .find(|(n, _)| *n == name)
+                        .map(|(_, c)| *c),
+                }),
+            };
+            now == *answer
+        }
+        ScopeQuery::Witness(w, answer) => {
+            let found = wenv.iter().rposition(|b| b == w);
+            record_witness(*w, found);
+            found.map(|i| wenv.len() - 1 - i) == *answer
+        }
+    }
+}
+
 /// [`hash_rel`] of a term a type holds, through [`HeldTermMemo`].
 fn hash_held<'a>(
-    term: &'a TypedExpr,
+    term: &'a std::rc::Rc<TypedExpr>,
     env: &mut Vec<&'a Name>,
     wenv: &mut Vec<crate::ccl::ty::WitnessId>,
     free: FreeVars<'_>,
 ) -> u64 {
-    let scope = {
-        let mut h = DefaultHasher::new();
-        env.hash(&mut h);
-        wenv.hash(&mut h);
-        match free {
-            FreeVars::BySpelling => 0u8.hash(&mut h),
-            FreeVars::ByBinder(binders) => {
-                1u8.hash(&mut h);
-                binders.as_ptr().hash(&mut h);
-                binders.len().hash(&mut h);
-            }
+    let key = (
+        std::rc::Rc::as_ptr(term),
+        matches!(free, FreeVars::ByBinder(_)),
+    );
+    let candidates: Vec<(Vec<ScopeQuery>, u64)> = HELD_TERM_HASHES.with(|m| {
+        m.borrow()
+            .as_ref()
+            .and_then(|m| m.get(&key))
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|e| (e.queries.clone(), e.hash))
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    for (queries, hash) in candidates {
+        if queries
+            .iter()
+            .all(|q| answers_as_recorded(q, env, wenv, free))
+        {
+            return hash;
         }
-        h.finish()
-    };
-    let key = (term as *const TypedExpr, scope);
-    if let Some(hit) =
-        HELD_TERM_HASHES.with(|m| m.borrow().as_ref().and_then(|m| m.get(&key).copied()))
-    {
-        return hit;
     }
+    RECORDINGS.with(|r| {
+        r.borrow_mut().push(Recording {
+            env_base: env.len(),
+            wenv_base: wenv.len(),
+            queries: std::collections::HashSet::new(),
+        })
+    });
     let hashed = hash_rel(term, env, wenv, free);
+    let recording = RECORDINGS
+        .with(|r| r.borrow_mut().pop())
+        .expect("the recording pushed above");
     HELD_TERM_HASHES.with(|m| {
         if let Some(m) = m.borrow_mut().as_mut() {
-            m.insert(key, hashed);
+            m.entry(key).or_default().push(HeldTermHash {
+                _term: std::rc::Rc::downgrade(term),
+                queries: recording.queries.into_iter().collect(),
+                hash: hashed,
+            });
         }
     });
     hashed
