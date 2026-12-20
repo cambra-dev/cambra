@@ -1775,6 +1775,17 @@ the binding stands once ahead of the loop rather than once per iteration. No ite
 variable, so the two denote the same value, and a type naming the read, such as the rows of a feed
 in the loop filtered on it, names a binder bound outside the loop.
 
+A comprehension's element reads the same way. Its sources and guards are read in the enclosing
+segment, and the element reads a variable it never writes through that segment's binder. A key of
+`keys(x)` and a lookup `x[k]` in the element then project one read of `x`, so the key's type names
+the collection the lookup reads (`a_cell_s_keys_in_a_transaction` in
+`tests/it/compilation_pipeline/lookups.rs`).
+
+A call to a let-bound function that writes nothing ends no segment. Such a function's body holds no
+write, borrow or `with begin():`, and calls only primitives, trait functions that cause nothing, and
+other such functions (`mut_scope::functions_writing_nothing`). `std::keys` is one, so `keys(x)` in a
+block reads the segment's binder rather than ending the segment.
+
 A binding of `await_final(x)` is opaque as well, whether A-normalization hoisted it or the source
 wrote it. Its value reads `x` as a sampled read does, so a transparent binder would put `x` back
 into a type lifted out of its scope. It opens no segment: its value is the one the writes settle to,

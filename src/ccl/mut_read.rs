@@ -88,6 +88,12 @@
 //! segments remain open unless they are written or explicitly borrowed. An unresolved
 //! borrowed parameter may be transactional and is handled conservatively.
 //!
+//! A call to a let-bound function that writes nothing ends no segment
+//! ([`crate::ccl::mut_scope::functions_writing_nothing`]). Such a function's body holds no
+//! write, borrow or `with begin():`, and calls only primitives, trait functions that cause
+//! nothing, and other such functions. `std::keys` is one, so `keys(x)` inside a block reads
+//! the segment's `x`.
+//!
 //! # Positions this pass does not rewrite
 //!
 //! A borrow's root and `await_final`'s operand retain their place identity. Place indices and
@@ -135,6 +141,12 @@
 //! ends at, over the whole body ([`writes`]). A block nested in the body still
 //! starts fresh, so a read in a `with begin():` body stays inside the
 //! transaction that performs it.
+//!
+//! A comprehension's element is a loop body in the same sense. Its sources and
+//! guards are read in the enclosing segment, and the element reads what it does
+//! not write under the same binder. A key of `keys(x)` and a lookup `x[k]` in
+//! the element then project one read of `x`, so a key's type names the
+//! collection the lookup reads.
 
 pub(crate) mod selections;
 
@@ -160,7 +172,7 @@ pub fn run(expr: Expr) -> Expr {
     // narrower scope.
     let root_id = expr.node_id();
     let _g = provenance::enter(root_id, "mut_read.bind", Nature::Machinery);
-    let muts = Muts::new();
+    let muts = Muts::over(&expr);
     block(expr, &muts)
 }
 
@@ -420,16 +432,20 @@ fn operand(mut expr: Expr, muts: &Muts, open: &mut Open, minted: &mut Minted) ->
             // (`crate::ccl::comprehension` builds its `cast` after this pass), so
             // each part is treated as the position it becomes.
             //
-            // **The element is its own block**: it becomes the per-element lambda's
-            // body, and a read there names a binding of its own, per position,
-            // exactly as a lambda body's does.
+            // **The element is a loop body**: it becomes the per-element lambda's
+            // body, evaluated once per position where the comprehension stands. A
+            // variable no position writes holds one value across them, so the element
+            // reads it through the enclosing segment's binder ([`loop_body`]), as a
+            // `for` body does. A key of `keys(x)` and a lookup `x[k]` in the element
+            // then project one read of `x`, so the key is a key of the collection it is
+            // looked up in.
             //
             // **A generator source and a guard arrive named.** Both reach the cast's
             // refinement predicate, and A-normalization renames their reads to a
             // binding ahead of the comprehension (`crate::ccl::anf`, `name_reads`),
             // which this pass seals like any other.
             TypedExprNode::Comprehension { element, .. } => {
-                **element = block(std::mem::take(element), muts);
+                **element = loop_body(std::mem::take(element), muts, open, minted);
                 expr
             }
 
@@ -532,7 +548,7 @@ fn loop_body(body: Expr, muts: &Muts, open: &mut Open, minted: &mut Minted) -> E
 /// target, and a place a call borrows (module docs, "What ends a segment"). The walk reaches
 /// every child, nested blocks included.
 fn writes(expr: &Expr, muts: &Muts, out: &mut HashSet<Name>) {
-    if crate::ccl::mut_scope::may_write_captured(expr) {
+    if muts.call_may_write_captured(expr) {
         out.extend(muts.captured_writers().cloned());
     }
     match &expr.node {
@@ -569,7 +585,7 @@ fn writes(expr: &Expr, muts: &Muts, out: &mut HashSet<Name>) {
 /// = x ^+ 0` gets two binders, and `a == b` is not provable. Conservative, not
 /// wrong: the sub-block's own statements may write.
 fn close_written(stmt: &Expr, muts: &Muts, open: &mut Open) {
-    if crate::ccl::mut_scope::may_write_captured(stmt) {
+    if muts.call_may_write_captured(stmt) {
         open.retain(|name, _| !muts.can_be_written_by_capture(name));
     }
     match &stmt.node {

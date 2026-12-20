@@ -4064,21 +4064,10 @@ pub(super) fn emit_begin<C: Typing>(
         format!("a `begin({realm})` block")
     })?;
     ctx.record_capability(Capability::Causes(Effect::RunTransaction));
-    let valued = !ends_in_unit(body);
+    let valued = !crate::ccl::opaque_output::ends_in_unit(body);
     ctx.transaction_body(domain, valued, |ctx| {
         ctx.in_transaction(|ctx| emit_value_read(body, ctx))
     })
-}
-
-/// Whether a `with begin():` block's body ends in the `unit` lowering gives a block in
-/// statement position, rather than in a value.
-fn ends_in_unit(body: &Expr) -> bool {
-    match &body.node {
-        TypedExprNode::ExprStmt { body, .. } | TypedExprNode::Let { body, .. } => {
-            ends_in_unit(body)
-        }
-        node => matches!(node, TypedExprNode::Lit(crate::ccl::Lit::Unit)),
-    }
 }
 
 /// Build the open-product shape a projection of `key` requires its input to

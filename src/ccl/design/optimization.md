@@ -350,6 +350,11 @@ generator is left to the cast-wrapped arm, since the filter's refinement reads t
 exception is a filtered generator over its source's own domain ([A filtered generator over a group
 composes with the group](#a-filtered-generator-over-a-group-composes-with-the-group)).
 
+A generator whose body names the source's value at the key before applying `𝑓` to it,
+`λ k → let 𝑎 = k ▷ 𝑆 in 𝑎 ▷ 𝑓` with `𝑎` free nowhere in `𝑓`, is first rewritten to
+`λ k → (k ▷ 𝑆) ▷ 𝑓` (`unname_indexed_source`), and then composes as above. A-normalization names
+the value that way where `𝑓` is not an atomic term, as one holding a checked lookup is.
+
 The rewrite keeps the witness out of the nested-lambda rule. That rule turns `λ 𝑥 → λ 𝑦 → body`
 into `curry(λ __pair → body)` with `__pair : (𝑋, 𝑌)`. For a Σ-typed inner lambda, `𝑌` is `σ`. Its
 binder sits on the inner lambda's type rather than on the pair, and the key's witness depends on
@@ -370,8 +375,8 @@ with the values of its own collection. Both rules are scoped to a generator's so
 (`a_generator_source`), because planning's recurrence recognition reads a history through the
 unrewritten form. A generator's source is a morphism to a sum, one ending in `unbox`, or a read
 collection whose domain its scope narrows (below), followed by any `map`s a filter on the generator
-leaves. A history over a projected domain has the type an unboxed source has, so the source is
-recognized by its last morphism.
+leaves and any `map_domain`, which `keys(𝑐)` is. A history over a projected domain has the type an
+unboxed source has, so the source is recognized by its last morphism.
 
 A generator over a group composes with the group the same way. Its key ranges over the group's
 own domain, `{𝑖 | 𝑆[𝑖] ▷ 𝑘 == 𝑔}`, whose refinement reads the group's key `𝑔`. Composing a

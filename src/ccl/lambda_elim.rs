@@ -245,7 +245,7 @@ fn compose_generators_under(expr: &mut Expr, scope: &mut Scope) {
     expr.walk_children_mut(|child| compose_generators_under(child, scope));
     scope.lambdas.truncate(lambdas);
     scope.local.truncate(local);
-    let TypedExprNode::Lambda { params, body } = &expr.node else {
+    let TypedExprNode::Lambda { params, body } = &mut expr.node else {
         return;
     };
     let param = crate::ccl::one_param(params);
@@ -255,6 +255,13 @@ fn compose_generators_under(expr: &mut Expr, scope: &mut Scope) {
         param.ty.peel_refinements(),
         Type::WitnessRef(_) | Type::WitnessProjection(_)
     );
+    if over_a_witness {
+        unname_indexed_source(&param.name, body);
+    }
+    let TypedExprNode::Lambda { params, body } = &expr.node else {
+        unreachable!("matched as a lambda above")
+    };
+    let param = crate::ccl::one_param(params);
     let Some((source, _)) = indexed_source(param, body) else {
         return;
     };
@@ -452,6 +459,44 @@ fn same_read(a: &Expr, b: &Expr) -> bool {
     }
 }
 
+/// Rewrite a generator's body `let 𝑎 = k ▷ 𝑆 in 𝑎 ▷ 𝑓` to `(k ▷ 𝑆) ▷ 𝑓`, where `𝑎` is free
+/// nowhere in `𝑓`: the two denote one value, and the second is the form [`indexed_source`] reads.
+/// A-normalization names a comprehension's element `k ▷ 𝑆` where the element function is not an
+/// atomic term, as one holding a checked lookup is. The `let` node is dropped; the application
+/// and the definiens keep their identities.
+fn unname_indexed_source(key: &Name, body: &mut Expr) {
+    let TypedExprNode::Let {
+        binding,
+        bound_expr,
+        body: rest,
+    } = &body.node
+    else {
+        return;
+    };
+    let indexes_the_key = matches!(&bound_expr.node, TypedExprNode::Apply { argument, .. }
+        if matches!(&argument.node, TypedExprNode::Var(k) if k == key));
+    let reads_it_once = matches!(&rest.node, TypedExprNode::Apply { argument, function }
+        if matches!(&argument.node, TypedExprNode::Var(a) if *a == binding.name)
+            && !is_free(&binding.name, function));
+    if !indexes_the_key || !reads_it_once {
+        return;
+    }
+    let TypedExprNode::Let {
+        bound_expr,
+        body: rest,
+        ..
+    } = std::mem::replace(&mut body.node, TypedExprNode::Lit(Lit::Unit))
+    else {
+        unreachable!("matched as a `let` above")
+    };
+    let mut rest = *rest;
+    let TypedExprNode::Apply { argument, .. } = &mut rest.node else {
+        unreachable!("matched as an application above")
+    };
+    **argument = *bound_expr;
+    *body = rest;
+}
+
 /// The source `𝑆` and the element function `𝑓` of a generator's body `(k ▷ 𝑆) ▷ 𝑓`, where `k`
 /// is the generator's key and is free in neither `𝑆` nor `𝑓`.
 fn indexed_source<'a>(
@@ -583,21 +628,32 @@ pub(crate) fn compose(f: Expr, g: Expr) -> Expr {
 /// itself. A result that reads no operand is the plain function from the operands' type.
 fn operation_type(operands: &[&Expr], input: &Type, result: &Type) -> Type {
     let q = Name::fresh("__args");
-    let at = |i: usize, ty: &Type| -> Expr {
-        let whole = Expr::var(&q).with_ty(input.clone());
+    // The component is typed by the input, the operands' type where the operation stands. An
+    // occurrence of an operand inside `result` is typed where it stands, under the binders of
+    // the types around it, and a type read there can reference one of them by index.
+    fn component(q: &Name, input: &Type, i: usize) -> Expr {
+        let whole = Expr::var(q).with_ty(input.clone());
+        let ty = input
+            .component_type(i, |j, _| component(q, input, j))
+            .unwrap_or(Type::Hole);
+        let projection = Expr::proj_index(i).with_ty(Type::fun_over(
+            q.clone(),
+            input.clone(),
+            ty.clone(),
+            FunKind::Compute,
+        ));
+        Expr::apply(whole, projection).with_ty(ty)
+    }
+    let at = |i: usize| -> Expr {
         if operands.len() == 1 {
-            return whole;
+            return Expr::var(&q).with_ty(input.clone());
         }
-        Expr::apply(
-            whole,
-            Expr::proj_index(i).with_ty(Type::fun(input.clone(), ty.clone())),
-        )
-        .with_ty(ty.clone())
+        component(&q, input, i)
     };
     fn abstract_operands(
         e: &mut Expr,
         operands: &[&Expr],
-        at: &dyn Fn(usize, &Type) -> Expr,
+        at: &dyn Fn(usize) -> Expr,
         memo: &crate::ccl::ccl_utils::PredMemo<()>,
     ) -> bool {
         // A projection's domain distinguishes it from the same index at another product.
@@ -618,7 +674,7 @@ fn operation_type(operands: &[&Expr], input: &Type, result: &Type) -> Type {
                 .zip(&right)
                 .all(|(a, b)| a.domain() == b.domain())
         }) {
-            *e = at(i, &e.ty);
+            *e = at(i);
             return true;
         }
         let mut changed = false;

@@ -15,6 +15,12 @@
 //! ([`crate::ccl::InferVar::barrier`]), the slot at which the body's type leaves the scope of
 //! every opaque binder inside it.
 //!
+//! A `with begin():` block in value position is wrapped the same way, `begin { let __output :
+//! ⟨barrier⟩ = body in __output }`. The block's value leaves the transaction, and every read
+//! binder its body binds is the transaction's own, so a type naming one does not reach the
+//! binding the block's value lands in. A block in statement position ends in `unit`
+//! ([`ends_in_unit`]) and has no value to wrap.
+//!
 //! A lambda is left alone in two cases:
 //!
 //! - **Its body is an annotated `let` whose continuation is its own binder and
@@ -47,7 +53,19 @@ pub fn run(expr: Expr) -> Expr {
 
 fn rewrite(mut expr: Expr) -> Expr {
     expr.map_children(rewrite);
-    let lambda = expr.node_id();
+    let node = expr.node_id();
+    // A valued block's value leaves the transaction, and every read binder in its body is the
+    // transaction's own. Recorded on the block, as the lambda's binding is on the lambda.
+    if let TypedExprNode::Begin { body, .. } = &mut expr.node
+        && !ends_in_unit(body)
+    {
+        let mut opaque = Vec::new();
+        opaque_binders(body, &mut opaque);
+        if !opaque.is_empty() {
+            let _g = provenance::enter(node, "opaque_output.bind_block", Nature::Machinery);
+            **body = wrap(std::mem::take(body), opaque.into());
+        }
+    }
     if let TypedExprNode::Lambda { body, .. } = &mut expr.node {
         adopt_lowered_result(body);
     }
@@ -59,7 +77,7 @@ fn rewrite(mut expr: Expr) -> Expr {
         if !opaque.is_empty() {
             // Recorded on the lambda, so a diagnostic blamed on the binding this mints
             // points at the function rather than at the program.
-            let _g = provenance::enter(lambda, "opaque_output.bind", Nature::Machinery);
+            let _g = provenance::enter(node, "opaque_output.bind", Nature::Machinery);
             **body = wrap(std::mem::take(body), opaque.into());
         }
     }
@@ -179,6 +197,17 @@ fn is_concrete(ty: &Type) -> bool {
                 | Type::BarrierHole(_)
         )
     })
+}
+
+/// Whether a `with begin():` block's body ends in the `unit` lowering gives a block in
+/// statement position, rather than in a value.
+pub(crate) fn ends_in_unit(body: &Expr) -> bool {
+    match &body.node {
+        TypedExprNode::ExprStmt { body, .. } | TypedExprNode::Let { body, .. } => {
+            ends_in_unit(body)
+        }
+        node => matches!(node, TypedExprNode::Lit(crate::ccl::Lit::Unit)),
+    }
 }
 
 /// Push onto `out` each opaque variable `expr` binds outside every lambda nested in it.

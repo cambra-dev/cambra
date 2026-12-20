@@ -2013,17 +2013,19 @@ out << ys
     )
 }
 
-/// TODO: Allow comprehensions nested through let-bindings
+/// A comprehension over a let-bound comprehension whose elements read a mutable variable, bound
+/// in turn. Each element reads `x` through its enclosing read segment's binder, so no element's
+/// refinement holds a read of its own.
 #[test]
 fn consuming_a_comprehension_carries_mut_into_refinement() {
-    check_compile_error(
+    check_tile(
         indoc! {r#"
 x := 3
 ys = [x ^+ i for i in [1,2]]
 zs = [y ^+ 1 for y in ys]
 zs
         "#},
-        "Scope violation",
+        make_int_list(&[5, 6]),
     )
 }
 
@@ -2171,24 +2173,18 @@ fn dependent_function_composition() {
         .unwrap_or_else(|errs| panic!("the tree must type-check: {errs:?}"));
 }
 
-/// TODO: Allow a comprehension over a collection whose elements read a mutable
-/// variable.
-///
-/// The consuming element's refinement holds the producing comprehension whole,
-/// read and all, so the read's opaque binder sits inside a term a later
-/// refinement names rather than standing between the mutable variable and the
-/// type. Inference rejects it as `MutableInRefinedType`.
-///
-/// Plan to fix by making comprehension bindings opaque.
+/// A comprehension over a let-bound comprehension whose elements read a mutable variable. The
+/// producing element reads `x` through its enclosing read segment's binder, so the consuming
+/// element's refinement names that binder rather than a read.
 #[test]
 fn binding_a_comprehension_carries_mut_into_refinement() {
-    check_compile_error(
+    check_tile(
         indoc! {r#"
 x := 3
 ys = [x ^+ i for i in [1,2]]
 [y ^+ 1 for y in ys]
         "#},
-        "Scope violation",
+        make_int_list(&[5, 6]),
     )
 }
 

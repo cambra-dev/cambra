@@ -3417,6 +3417,14 @@ the join of its lower bounds with the refinements at positive positions dropped
 barrier variable over the same opaque binders, and its copy in a freshening is one over the copies
 of its opaque binders.
 
+A `with begin():` block in value position gets the same barrier around its body,
+`begin { let __output : 𝐻 = body in __output }`. Each read binder the body binds is the
+transaction's own, so the block's value leaves the scope of every one. A block in statement position
+ends in `unit` and is left alone. A refinement at a kept position that names a read binder, such as
+the domain of a filtered collection of a cell's keys, raises `InferError::OpaqueEscape` as a
+lambda's does (`a_cell_s_keys_as_a_transaction_s_value_gap` in
+`tests/it/compilation_pipeline/lookups.rs`).
+
 `solver::barrier::solve_barrier_vars` checks each barrier variable against its resolution. It
 reports the escape above, or checks each upper bound against the resolution. A failed check is
 blamed on the node that recorded the bound and raises the error that bound's edge raises when it

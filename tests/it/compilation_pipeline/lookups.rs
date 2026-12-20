@@ -1,6 +1,6 @@
 use indoc::{formatdoc, indoc};
 
-use super::helpers::{check_compile_error, check_scalar};
+use super::helpers::{check_compile_error, check_scalar, check_sink};
 
 use cambra::interpreter::Value;
 
@@ -83,7 +83,7 @@ xs[0 - 1]! == 2
 
 #[test]
 fn deferred_checked_lookup_at_an_unannotated_collection_parameter() {
-    super::helpers::check_sink(
+    check_sink(
         indoc! {r#"
             def lookup(c, k):
                 c[k]
@@ -96,7 +96,7 @@ fn deferred_checked_lookup_at_an_unannotated_collection_parameter() {
 
 #[test]
 fn deferred_checked_lookup_matches_on_a_parameter_map() {
-    super::helpers::check_sink(
+    check_sink(
         indoc! {r#"
             def look(m, k):
                 match m[k]:
@@ -111,7 +111,7 @@ fn deferred_checked_lookup_matches_on_a_parameter_map() {
 
 #[test]
 fn deferred_checked_lookup_does_not_pin_a_later_write() {
-    super::helpers::check_sink(
+    check_sink(
         indoc! {r#"
             xs := [1]
             old = xs[0]
@@ -125,7 +125,7 @@ fn deferred_checked_lookup_does_not_pin_a_later_write() {
 
 #[test]
 fn deferred_checked_lookup_into_an_abstract_map() {
-    super::helpers::check_sink(
+    check_sink(
         indoc! {r#"
             def lookup(m: Map(Int, Int)):
                 m[1]
@@ -149,7 +149,7 @@ fn deferred_checked_lookup_rejects_a_wider_record_key() {
 
 #[test]
 fn deferred_checked_lookup_into_an_abstract_list() {
-    super::helpers::check_sink(
+    check_sink(
         indoc! {r#"
             def lookup(xs: List(Int)):
                 xs[1]
@@ -162,7 +162,7 @@ fn deferred_checked_lookup_into_an_abstract_list() {
 
 #[test]
 fn deferred_checked_lookup_into_an_abstract_record_keyed_map() {
-    super::helpers::check_sink(
+    check_sink(
         indoc! {r#"
             def lookup(m: Map({x: Int, y: Int}, Int)):
                 m[(x=1, y=2)]
@@ -187,7 +187,7 @@ fn deferred_checked_lookup_rejects_a_wider_abstract_map_key() {
 
 #[test]
 fn deferred_checked_lookup_into_a_bounded_map_parameter() {
-    super::helpers::check_sink(
+    check_sink(
         indoc! {r#"
             def lookup(m <: Map(Int, Int)):
                 m[1]
@@ -200,7 +200,7 @@ fn deferred_checked_lookup_into_a_bounded_map_parameter() {
 
 #[test]
 fn deferred_checked_lookup_through_a_nominal_instance() {
-    super::helpers::check_sink(
+    check_sink(
         indoc! {r#"
             type Wrapped = List(Int)
             instance Indexable(Wrapped):
@@ -234,7 +234,7 @@ fn a_proven_lookup_through_a_nominal_instance() {
 
 #[test]
 fn deferred_checked_lookup_into_same_comparison_type_alternatives() {
-    super::helpers::check_sink(
+    check_sink(
         indoc! {r#"
             def lookup(c: Bool):
                 m = box(map([(x=1): 10])) if c else box(map([(x=2): 20]))
@@ -290,7 +290,7 @@ fn deferred_checked_lookup_rejects_concatenated_collections() {
 /// A proven lookup can extract a collection from its option.
 #[test]
 fn proven_lookup_can_return_a_collection() {
-    super::helpers::check_sink(
+    check_sink(
         indoc! {r#"
             xss = [[1, 2], [3, 4]]
             out = test_sink()
@@ -320,7 +320,7 @@ fn a_proven_lookup_in_a_function(#[case] program: &str, #[case] expected: i64) {
 /// Ordinary unwrap preserves the collection domain under the next lookup's parameter.
 #[test]
 fn lookup_membership_nested_ordinary_unwrap() {
-    super::helpers::check_sink(
+    check_sink(
         indoc! {r#"
             xss = [[1, 2], [3, 4]]
             out = test_sink()
@@ -332,7 +332,7 @@ fn lookup_membership_nested_ordinary_unwrap() {
 
 #[test]
 fn checked_lookup_matches_a_collection_payload() {
-    super::helpers::check_sink(
+    check_sink(
         indoc! {r#"
             def read(xs, key):
                 match xs[key]:
@@ -351,7 +351,7 @@ fn checked_lookup_matches_a_collection_payload() {
 
 #[test]
 fn checked_lookup_matches_a_record_with_a_collection_field() {
-    super::helpers::check_sink(
+    check_sink(
         indoc! {r#"
             records = [(count=2, values=[1, 2, 3]), (count=3, values=[4, 5, 6])]
             def read(key):
@@ -369,7 +369,7 @@ fn checked_lookup_matches_a_record_with_a_collection_field() {
 
 #[test]
 fn checked_lookup_returns_the_collection_at_each_pairs_key() {
-    super::helpers::check_sink(
+    check_sink(
         indoc! {r#"
             def read(matrix, key):
                 match matrix[key]:
@@ -388,7 +388,7 @@ fn checked_lookup_returns_the_collection_at_each_pairs_key() {
 
 #[test]
 fn checked_lookup_answers_a_variant_payload() {
-    super::helpers::check_sink(
+    check_sink(
         indoc! {r#"
             type Shape:
                 circle(Int)
@@ -416,7 +416,7 @@ fn checked_lookup_answers_a_variant_payload() {
 /// Each row reads its own boxed map, whose values are boxed lists.
 #[test]
 fn checked_lookup_answers_a_collection_payload_from_a_boxed_map_per_row() {
-    super::helpers::check_sink(
+    check_sink(
         indoc! {r#"
             def get(m: Map(Int, List(Int)), k: Int) => Int:
                 match m[k]:
@@ -712,7 +712,7 @@ fn lookup_membership_unwrap_rejects_an_absent_lambda_key() {
 
 #[test]
 fn lookup_membership_unwraps_a_mutable_list_lookup() {
-    super::helpers::check_sink(
+    check_sink(
         indoc! {r#"
             xs := [1, 2, 3]
             out = test_sink()
@@ -724,7 +724,7 @@ fn lookup_membership_unwraps_a_mutable_list_lookup() {
 
 #[test]
 fn lookup_membership_unwraps_a_nested_collection() {
-    super::helpers::check_sink(
+    check_sink(
         indoc! {r#"
             xss = [[1, 2], [3, 4]]
             out = test_sink()
@@ -1120,7 +1120,7 @@ fn lookup_membership_nested_option() {
 
 #[test]
 fn option_identity_does_not_pin_later_record_write() {
-    super::helpers::check_sink(
+    check_sink(
         indoc! {r#"
             xs := [(a=1, b=2), (a=2, b=3)]
             old = (xs[0])!.a
@@ -1193,28 +1193,148 @@ fn a_set_rebuilt_from_a_boxed_set_s_keys_gap() {
     );
 }
 
-/// A key of a `Map` cell read inside a transaction. Summing the cell's values compiles; every
-/// read of its keys fails, each at the stage its case names. The transaction reads the cell
-/// through a `MutRead` temporary, and the key's type projects the sum through it.
+/// A key of a `Map` or `Set` cell read inside a transaction. The transaction reads the cell
+/// through one `MutRead` temporary, and each key's type projects the cell's sum through it. A
+/// comprehension's element reads the cell through the same temporary as its source, so a lookup
+/// `c[k]` at a key of `keys(c)` reads the cell the key came from.
 #[rstest::rstest]
-// Conversion: "const requires an input operator".
 #[case::counted("sum([1 for k in keys(c)])", 2)]
-// Inference: an open bound naming the `MutRead` temporary.
+#[case::compared(r#"sum([1 for k in keys(c) if k == "a"])"#, 1)]
 #[case::looked_up("sum([c[k]! for k in keys(c)])", 3)]
-// Conversion: "`lookup?`'s input rows must be `(collection, key)` pairs".
 #[case::looked_up_with_a_default("sum([c[k].unwrap_or(0) for k in keys(c)])", 3)]
-// Post-transact: a refinement reads an `__anf` temporary that nothing binds.
 #[case::at_a_literal_key(r#"c["a"].unwrap_or(0)"#, 1)]
-#[should_panic]
-fn a_map_cell_s_keys_in_a_transaction_gap(#[case] expression: &str, #[case] expected: i64) {
+#[case::at_a_bound_key("c[x].unwrap_or(0)", 1)]
+#[case::compared_to_a_bound_key("sum([1 for k in keys(c) if k == x])", 1)]
+#[case::keys_of_a_set("sum([1 for k in keys(s)])", 2)]
+fn a_cell_s_keys_in_a_transaction(#[case] expression: &str, #[case] expected: i64) {
     check_scalar(
         &formatdoc! {r#"
             c: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
+            s: Cell(Set(String)) := box(set(["a", "b"]))
+            x = "a"
             n = with begin():
                 {expression}
             n
         "#},
         Value::int(expected),
+    );
+}
+
+/// A key of a `Map` cell read after a write to the cell in the same transaction. The read sees
+/// the write: the insert's result binds the cell's next value, and a type that cannot state the
+/// insert forgets the binder rather than reading it.
+#[rstest::rstest]
+#[case::looked_up(r#"c["c"] := 5"#, "sum([c[k]! for k in keys(c)])", 8)]
+#[case::at_a_bound_key(r#"c["a"] := 5"#, "c[x].unwrap_or(0)", 5)]
+fn a_map_cell_s_keys_after_a_write_in_a_transaction(
+    #[case] write: &str,
+    #[case] expression: &str,
+    #[case] expected: i64,
+) {
+    check_scalar(
+        &formatdoc! {r#"
+            c: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
+            x = "a"
+            n = with begin():
+                {write}
+                {expression}
+            n
+        "#},
+        Value::int(expected),
+    );
+}
+
+/// A count of a `Map` cell's keys fed to a sink from inside a transaction.
+#[test]
+fn a_count_of_a_map_cell_s_keys_fed_out_of_a_transaction() {
+    check_sink(
+        indoc! {r#"
+            c: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
+            out = test_sink()
+            with begin():
+                out << sum([1 for k in keys(c)])
+        "#},
+        "[2]",
+    );
+}
+
+/// The keys of a `Map` cell fed to a sink from inside a transaction. The fed collection's domain
+/// is `σ₁(__txp.0)`, the key type of the cell's value at the writer's input `__txp`. The
+/// decision's type keeps that projection where the writer's function closes over `__txp`, so the
+/// store's type reads the writer's binder by index. A debug build stops at the assertion that
+/// names this ("an unnamed function's codomain reads the function by index"); a build without
+/// debug assertions stops at the check after the transaction phase, on the mismatched domain.
+#[test]
+#[should_panic]
+fn a_map_cell_s_keys_fed_out_of_a_transaction_gap() {
+    check_sink(
+        indoc! {r#"
+            c: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
+            out = test_sink()
+            with begin():
+                out << [k for k in keys(c)]
+        "#},
+        "[a, b]",
+    );
+}
+
+/// A transaction whose value is a collection of a cell's keys. The collection's type names the
+/// block's `MutRead` temporary, which no binder outside the block holds. Each case fails at the
+/// stage its comment names.
+#[rstest::rstest]
+// Post-transact: the value's type reads the `__anf` temporary that nothing binds.
+#[case::every_key("[k for k in keys(c)]")]
+// Inference: the block's result type refines its domain by `__anf`, which the block binds
+// opaquely.
+#[case::filtered(r#"[k for k in keys(c) if k == "a"]"#)]
+#[should_panic]
+fn a_cell_s_keys_as_a_transaction_s_value_gap(#[case] expression: &str) {
+    check_sink(
+        &formatdoc! {r#"
+            c: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
+            out = test_sink()
+            ks = with begin():
+                {expression}
+            out << sum([1 for k in ks])
+        "#},
+        "[(): 1]",
+    );
+}
+
+/// A `Map` cell rebuilt from its own keys inside a transaction. Lambda elimination compiles
+/// it; planning refuses the group-by that `map` becomes under the transaction's writer, because
+/// its key is the `(key, value)` pair read at the loop's binder and `converse` does not invert a
+/// record tile.
+#[test]
+#[should_panic(expected = "converse` does not invert a record tile")]
+fn a_map_cell_rebuilt_from_its_keys_in_a_transaction_gap() {
+    check_sink(
+        indoc! {r#"
+            c: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
+            out = test_sink()
+            with begin():
+                c := box(map([(k, c[k]! + 1) for k in keys(c)]))
+            out << sum(values(await_final(c)))
+        "#},
+        "[(): 5]",
+    );
+}
+
+/// The keys of a `Set` cell read after the cell is overwritten in the same transaction. Lambda
+/// elimination types the comprehension's source by the written set's domain and its element by
+/// the cell's declared domain, and the tree fails validation.
+#[test]
+#[should_panic(expected = "post-lambda-elim produced an invalid tree")]
+fn a_set_cell_s_keys_after_an_overwrite_in_a_transaction_gap() {
+    check_scalar(
+        indoc! {r#"
+            s: Cell(Set(String)) := box(set(["a", "b"]))
+            n = with begin():
+                s := box(set(["c"]))
+                sum([1 for k in keys(s)])
+            n
+        "#},
+        Value::int(1),
     );
 }
 

@@ -720,17 +720,20 @@ fn try_compose_identity(expr: &mut Expr) -> bool {
 /// Whether `source` is a generator's source as `compose_sum_generators` leaves it: a morphism
 /// to a sum, or one ending in `unbox`, whose collection is over the witness the sum projects
 /// (`σ₁(𝑐)`). The second is read from the term rather than from the projected domain, because a
-/// history over a projected domain has that type too and is not a generator's source. A `map`
-/// after the `unbox`, which a filter on the generator leaves, keeps its keys. A collection whose
-/// domain the enclosing scope refines, as a group's, is the third such source
-/// ([`over_a_refined_domain`]).
+/// history over a projected domain has that type too and is not a generator's source. A step
+/// after the `unbox` that keeps its keys keeps it a generator's source: a `map`, which a filter
+/// on the generator leaves, and `map_domain`, which `keys(𝑐)` is. A collection whose domain the
+/// enclosing scope refines, as a group's, is the third such source ([`over_a_refined_domain`]).
 fn a_generator_source(source: &Expr) -> bool {
-    let is_map = |e: &Expr| matches!(&e.node, TypedExprNode::Apply { function, .. } if is_builtin(function, Builtin::Map));
+    let keeps_keys = |e: &Expr| {
+        is_builtin(e, Builtin::MapDomain)
+            || matches!(&e.node, TypedExprNode::Apply { function, .. } if is_builtin(function, Builtin::Map))
+    };
     let ends_in_unbox = match &source.node {
         TypedExprNode::Compose(elts) => elts
             .iter()
             .rev()
-            .find(|e| !is_map(e))
+            .find(|e| !keeps_keys(e))
             .is_some_and(|e| is_builtin(e, Builtin::Unbox)),
         _ => is_builtin(source, Builtin::Unbox),
     };
@@ -819,53 +822,11 @@ fn try_compose_constant_function(expr: &mut Expr) -> bool {
             }
             // A collection whose keys read the input reads it by the source's binder, the name
             // the chain gives that position.
-            let collection = source
+            let mapped_ty = source
                 .ty
                 .codomain()
-                .map(|c| crate::ccl::subst::open_codomain(&source.ty, &c));
-            // A function whose result reads its input, as `unbox`'s keys read the sum it
-            // unboxes, maps each value to its own result type: `map(𝑓)` takes the collection
-            // `𝑐` to the collection whose value at `𝑎` has `𝑓`'s codomain at `𝑎 ▷ 𝑐`.
-            let mapped_ty = match collection {
-                Some(collection) => match (collection.domain(), f.ty.peel_refinements()) {
-                    (
-                        Some(domain),
-                        Type::Fun {
-                            binder: crate::ccl::FunBinder::Whole(input),
-                            codomain,
-                            ..
-                        },
-                    ) if crate::ccl::subst::codomain_depends_on(input, codomain) => {
-                        let c = Name::fresh("__mapped");
-                        let a = Name::fresh("__key");
-                        let value = collection.codomain().unwrap_or(Type::Hole);
-                        let at = Expr::apply(
-                            Expr::var(&a).with_ty(domain.clone()),
-                            Expr::var(&c).with_ty(collection.clone()),
-                        )
-                        .with_ty(value);
-                        let result = crate::ccl::subst::discharge_codomain(input, &at, codomain);
-                        let kind = collection
-                            .fun_kind()
-                            .cloned()
-                            .unwrap_or(FunKind::Data(None));
-                        Type::pi(
-                            c,
-                            collection.clone(),
-                            Type::pi_kinded(a, domain, result, kind),
-                        )
-                    }
-                    (Some(domain), _) => match f.ty.codomain() {
-                        Some(codomain) => Type::fun(
-                            collection.clone(),
-                            Type::fun_like(&collection, domain, codomain),
-                        ),
-                        None => Type::Hole,
-                    },
-                    _ => Type::Hole,
-                },
-                None => Type::Hole,
-            };
+                .map(|c| crate::ccl::subst::open_codomain(&source.ty, &c))
+                .map_or(Type::Hole, |collection| map_type(&collection, &f.ty));
             vec![source, apply_primitive(f, Builtin::Map, mapped_ty)]
         },
     )
@@ -887,6 +848,52 @@ fn reads_an_unboxed_collection(source: &Expr) -> bool {
             .map(|c| crate::ccl::subst::open_codomain(&source.ty, &c))
             .and_then(|c| c.domain())
             .is_some_and(|d| matches!(d.peel_refinements(), Type::WitnessProjection(_)))
+}
+
+/// The type of `map(𝑓)` over `collection`, for `𝑓` of type `f_ty`: the collection whose value
+/// at each key `𝑎` is `𝑓`'s result at that key's value. A function whose result reads its input,
+/// as `unbox`'s keys read the sum it unboxes or a projection `σ₁(…)` reads the pair it projects,
+/// maps each value to its own result type, `(𝑐 : 𝐶) ⇒ (𝑎 : 𝐷) ⤇ 𝐵[𝑥 ↦ 𝑎 ▷ 𝑐]`. Placing the
+/// result unchanged under the mapped collection would leave its reference to `𝑓`'s binder
+/// reading the collection's key instead.
+fn map_type(collection: &Type, f_ty: &Type) -> Type {
+    match (collection.domain(), f_ty.peel_refinements()) {
+        (
+            Some(domain),
+            Type::Fun {
+                binder: crate::ccl::FunBinder::Whole(input),
+                codomain,
+                ..
+            },
+        ) if crate::ccl::subst::codomain_depends_on(input, codomain) => {
+            let c = Name::fresh("__mapped");
+            let a = Name::fresh("__key");
+            let value = collection.codomain().unwrap_or(Type::Hole);
+            let at = Expr::apply(
+                Expr::var(&a).with_ty(domain.clone()),
+                Expr::var(&c).with_ty(collection.clone()),
+            )
+            .with_ty(value);
+            let result = crate::ccl::subst::discharge_codomain(input, &at, codomain);
+            let kind = collection
+                .fun_kind()
+                .cloned()
+                .unwrap_or(FunKind::Data(None));
+            Type::pi(
+                c,
+                collection.clone(),
+                Type::pi_kinded(a, domain, result, kind),
+            )
+        }
+        (Some(domain), _) => match f_ty.codomain() {
+            Some(codomain) => Type::fun(
+                collection.clone(),
+                Type::fun_like(collection, domain, codomain),
+            ),
+            None => Type::Hole,
+        },
+        _ => Type::Hole,
+    }
 }
 
 /// Composition with a curried function of the enclosing value, through **strength**:
@@ -932,16 +939,14 @@ fn try_compose_with_strength(expr: &mut Expr) -> bool {
                 .codomain()
                 .map(|c| crate::ccl::subst::open_codomain(&source.ty, &c))
                 .expect("the source is a function to a collection");
-            let (Some(keys), Some(values), Some(result)) =
-                (collection.domain(), collection.codomain(), g.ty.codomain())
-            else {
-                unreachable!("a sum is a collection, and `𝑔` a function")
+            let (Some(keys), Some(values)) = (collection.domain(), collection.codomain()) else {
+                unreachable!("a sum is a collection")
             };
             let paired = Type::Tuple(vec![enclosing.clone(), values.clone()]);
             let strengthened = Type::fun_like(&collection, keys.clone(), paired);
-            let mapped = Type::fun_like(&collection, keys.clone(), result.clone());
             let strength = strength_over(source, &fun_kind);
-            let map = apply_primitive(g, Builtin::Map, Type::fun(strengthened, mapped));
+            let mapped = map_type(&strengthened, &g.ty);
+            let map = apply_primitive(g, Builtin::Map, mapped);
             vec![strength, map]
         },
     )
@@ -1740,14 +1745,35 @@ fn try_const_apply(expr: &mut Expr) -> bool {
 }
 
 /// `⟨𝑥, 𝑓⟩ ≫ apply`, typed: `𝑓`'s value is a function, and the chain is its codomain.
+///
+/// `apply` is stated over its input `𝑞`, the pair: the result is the value function's codomain
+/// read at `𝑞.0`, with every reference to the chain's input read through the pair's binder. A
+/// result read off `𝑓`'s type unchanged would keep `𝑓`'s own reference to its input by index,
+/// which under `apply` reads `apply`'s input instead.
 fn applied(x: Expr, f: Expr, kind: &FunKind) -> Expr {
-    let result =
-        f.ty.codomain()
-            .and_then(|value| value.peel_refinements().codomain())
-            .unwrap_or(Type::Hole);
     let pair = zip_pair(x, f, kind);
     let apply_ty = match pair.ty.codomain() {
-        Some(arguments) => Type::compute_fun_or_hole(&arguments, &result),
+        Some(arguments) => {
+            let arguments = crate::ccl::subst::open_codomain(&pair.ty, &arguments);
+            let q = Name::fresh("__applied");
+            let at = |i: usize| Expr::projection_of(&Expr::var(&q).with_ty(arguments.clone()), i);
+            let result = match arguments.component_type(1, |j, _| at(j)) {
+                Some(value) => match value.peel_refinements() {
+                    Type::Fun {
+                        binder, codomain, ..
+                    } => {
+                        let codomain = crate::ccl::subst::open_codomain(&value, codomain);
+                        match binder.whole() {
+                            Some(a) => crate::ccl::subst::discharge_codomain(a, &at(0), &codomain),
+                            None => codomain,
+                        }
+                    }
+                    _ => Type::Hole,
+                },
+                None => Type::Hole,
+            };
+            Type::fun_over(q, arguments, result, FunKind::Compute)
+        }
         None => Type::Hole,
     };
     let elts = vec![pair, Expr::builtin(Builtin::Apply).with_ty(apply_ty)];

@@ -50,8 +50,14 @@ enum LookupSource {
         keys: Arc<dyn TileOperator>,
     },
     /// One stream of `(collection, key)` rows, the point-free form of a lookup inside an
-    /// iteration. Field 0 carries the collection, either tiled or boxed.
-    Paired(Arc<dyn TileOperator>),
+    /// iteration. Field 0 carries the collection, either tiled or boxed. The rows stand at
+    /// `level`, beneath the levels of every iteration enclosing the lookup's: a lookup in a
+    /// comprehension inside a loop body or a transaction's writer has its rows one level beneath
+    /// that iteration's.
+    Paired {
+        pairs: Arc<dyn TileOperator>,
+        level: CurryLevel,
+    },
 }
 
 impl CheckedLookup {
@@ -72,17 +78,20 @@ impl CheckedLookup {
     }
 
     /// Look each row's key up in that row's collection, over an assembled stream of
-    /// `(collection, key)` pairs. The answer's domain is the stream's own.
+    /// `(collection, key)` pairs. The rows are the innermost level of the stream, and the answer
+    /// keeps every level above them.
     pub fn paired(pairs: Arc<dyn TileOperator>, option_extent: &Extent) -> Result<Self, String> {
-        let Tiling::DataFunction { domain, codomain } = pairs.tiling() else {
+        if !pairs.tiling().is_data_function() {
             return Err(format!(
                 "`lookup?` over an assembled pair needs a stream of rows, got {}",
                 pairs.tiling()
             ));
-        };
-        let Tiling::Record(fields) = codomain.as_ref() else {
+        }
+        let level = CurryLevel::values_of(pairs.tiling());
+        let Tiling::Record(fields) = pairs.tiling().values_at(level) else {
             return Err(format!(
-                "`lookup?`'s input rows must be `(collection, key)` pairs, got {codomain}"
+                "`lookup?`'s input rows must be `(collection, key)` pairs, got {}",
+                pairs.tiling().values_at(level)
             ));
         };
         let collection = fields
@@ -99,13 +108,10 @@ impl CheckedLookup {
                 ));
             }
         }
-        let tiling = Tiling::DataFunction {
-            domain: domain.clone(),
-            codomain: Box::new(option),
-        };
+        let tiling = with_values_at(pairs.tiling(), level, option);
         Ok(Self {
             base: OperatorBase::new(tiling),
-            source: LookupSource::Paired(pairs),
+            source: LookupSource::Paired { pairs, level },
         })
     }
 }
@@ -145,7 +151,7 @@ impl TileOperator for CheckedLookup {
                 visit(value("collection", &**collection));
                 visit(value("keys", &**keys));
             }
-            LookupSource::Paired(pairs) => visit(value("pairs", &**pairs)),
+            LookupSource::Paired { pairs, .. } => visit(value("pairs", &**pairs)),
         }
     }
 
@@ -181,13 +187,16 @@ impl TileOperator for CheckedLookup {
                 ProducerSource::Split { collection, keys }
             }
             // One input, carrying both operands, so there is nothing to share.
-            LookupSource::Paired(pairs) => ProducerSource::Paired(pairs.clone().subscribe(
-                pairs.tiling().universal_guard(),
-                // The pairs are pulled at the projection, and each answer sits at its
-                // row's position.
-                consumer,
-                cx,
-            )),
+            LookupSource::Paired { pairs, level } => ProducerSource::Paired {
+                pairs: pairs.clone().subscribe(
+                    pairs.tiling().universal_guard(),
+                    // The pairs are pulled at the projection, and each answer sits at its
+                    // row's position.
+                    consumer,
+                    cx,
+                ),
+                level: *level,
+            },
         };
         forwarding_subscription(CheckedLookupProducer {
             base: ProducerBase::new(
@@ -212,7 +221,10 @@ enum ProducerSource {
         collection: Box<dyn TileProducer>,
         keys: Box<dyn TileProducer>,
     },
-    Paired(Box<dyn TileProducer>),
+    Paired {
+        pairs: Box<dyn TileProducer>,
+        level: CurryLevel,
+    },
 }
 
 /// The extent of the keys of the collection `tiling` tiles: a level, or a map value per row.
@@ -268,7 +280,9 @@ enum Answer {
 }
 
 impl<'a> RowCollection<'a> {
-    fn new(tile: &'a Tile, paired: Option<(&Tile, &Predicate)>) -> Self {
+    /// `paired` is the row count and the rows' completion where each row brings its own
+    /// collection.
+    fn new(tile: &'a Tile, paired: Option<(usize, &Predicate)>) -> Self {
         match tile {
             Tile::Scalar(_) => Self::Boxed {
                 cells: tile,
@@ -277,7 +291,7 @@ impl<'a> RowCollection<'a> {
             Tile::DataFunction { row_starts, .. } => {
                 let mut complete = tile.level_statement();
                 let per_row = match paired {
-                    Some((rows, above)) if row_starts.len() == rows.len() => {
+                    Some((rows, above)) if row_starts.len() == rows => {
                         complete = above.descend(1).union(&complete);
                         true
                     }
@@ -289,7 +303,7 @@ impl<'a> RowCollection<'a> {
                             "lookup needs one run per row or one shared run, got {} runs for {} \
                              rows",
                             row_starts.len(),
-                            paired.map_or(0, |(rows, _)| rows.len())
+                            paired.map_or(0, |(rows, _)| rows)
                         );
                         false
                     }
@@ -480,7 +494,7 @@ impl TileProducer for CheckedLookupProducer {
                 visit("collection", &**collection);
                 visit("keys", &**keys);
             }
-            ProducerSource::Paired(pairs) => visit("pairs", &**pairs),
+            ProducerSource::Paired { pairs, .. } => visit("pairs", &**pairs),
         }
     }
 
@@ -514,7 +528,7 @@ impl TileProducer for CheckedLookupProducer {
     fn obsolete_guard(&self) -> TileGuard {
         let queries = match &self.source {
             ProducerSource::Split { keys, .. } => keys,
-            ProducerSource::Paired(pairs) => pairs,
+            ProducerSource::Paired { pairs, .. } => pairs,
         };
         released_over_keys(self, &**queries, self.level().index())
     }
@@ -526,7 +540,7 @@ impl TileProducer for CheckedLookupProducer {
     fn release_impl(&self, obsolete_guard: TileGuard) {
         let (keys, shared) = match &self.source {
             ProducerSource::Split { collection, keys } => (&**keys, Some(&**collection)),
-            ProducerSource::Paired(pairs) => (&**pairs, None),
+            ProducerSource::Paired { pairs, .. } => (&**pairs, None),
         };
         let released_keys = crate::interpreter::tiling::through_shared_levels(
             obsolete_guard,
@@ -548,7 +562,7 @@ impl CheckedLookupProducer {
     fn level(&self) -> CurryLevel {
         match &self.source {
             ProducerSource::Split { keys, .. } => CurryLevel::values_of(keys.tiling()),
-            ProducerSource::Paired(_) => CurryLevel::new(1),
+            ProducerSource::Paired { level, .. } => *level,
         }
     }
 
@@ -586,26 +600,26 @@ impl CheckedLookupProducer {
                 );
                 (input, answer, keep, growing, paths)
             }
-            ProducerSource::Paired(pairs) => {
+            ProducerSource::Paired { pairs, .. } => {
                 let mut input = pairs.get(projection.guard(pairs.tiling()));
                 compact_answer(&mut input, || pairs.withheld_guard());
-                let Tile::DataFunction {
-                    domain, codomain, ..
-                } = &input
-                else {
+                let rows = level
+                    .enclosing()
+                    .expect("assembled pairs stand beneath a level of rows");
+                if !reaches(&input, level) {
                     return empty();
-                };
-                let Tile::Record { fields, absent } = codomain.as_ref() else {
+                }
+                let paths = input.paths_at(rows);
+                let complete = input.completion_at(rows);
+                let Tile::Record { fields, absent } = input.values_at(level) else {
                     unreachable!("checked lookup was constructed over pairs");
                 };
                 assert_no_absent_cells(absent);
-                let complete = input.level_statement();
                 let collection =
-                    RowCollection::new(&fields[&tuple_field(0)], Some((domain, &complete)));
-                let paths = input.paths_at(CurryLevel::OUTERMOST);
+                    RowCollection::new(&fields[&tuple_field(0)], Some((paths.len(), &complete)));
                 let keys = &fields[&tuple_field(1)];
                 let nested = keys.holds_a_level();
-                let Some(Tiling::Record(pair)) = pairs.tiling().codomain() else {
+                let Tiling::Record(pair) = pairs.tiling().values_at(level) else {
                     unreachable!("checked lookup was constructed over pairs");
                 };
                 let coll_keys = collection_keys(&pair[&tuple_field(0)]);
@@ -1209,7 +1223,10 @@ mod tests {
             ScriptedProducer::new(snapshot(vec![1], false, vec![20], false), pair_tiling);
         let mut lookup = CheckedLookupProducer {
             base: ProducerBase::unowned(CheckedLookupProducer::alloc_id(), &output),
-            source: ProducerSource::Paired(Box::new(pairs)),
+            source: ProducerSource::Paired {
+                pairs: Box::new(pairs),
+                level: CurryLevel::new(1),
+            },
         };
         let all = output.universal_guard();
 
@@ -1400,7 +1417,10 @@ mod tests {
             let (pairs, pairs_log) = ReleaseSpy::new(pairs, pairs_tiling.clone());
             let lookup: Box<dyn TileProducer> = Box::new(CheckedLookupProducer {
                 base: ProducerBase::unowned(CheckedLookupProducer::alloc_id(), &tiling),
-                source: ProducerSource::Paired(Box::new(pairs)),
+                source: ProducerSource::Paired {
+                    pairs: Box::new(pairs),
+                    level: CurryLevel::new(1),
+                },
             });
             (lookup, vec![pairs_log])
         });

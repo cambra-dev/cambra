@@ -13,7 +13,8 @@
 //!
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::ccl::{Expr, Name, StorageKind, TypedBinding, TypedExprNode};
 
@@ -22,12 +23,36 @@ use crate::ccl::{Expr, Name, StorageKind, TypedBinding, TypedExprNode};
 pub struct Muts {
     /// Whether a call can write each variable through a capture.
     vars: HashMap<Name, bool>,
+    /// The `let`-bound functions a call of which writes no mutable variable
+    /// ([`functions_writing_nothing`]).
+    silent: Rc<HashSet<Name>>,
 }
 
 impl Muts {
     /// No mutable variable.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// No mutable variable, with the functions of `e` that write nothing known by name
+    /// ([`functions_writing_nothing`]).
+    pub fn over(e: &Expr) -> Self {
+        Self {
+            vars: HashMap::new(),
+            silent: Rc::new(functions_writing_nothing(e)),
+        }
+    }
+
+    /// Whether a call of `e` may write a mutable variable through a capture
+    /// ([`may_write_captured`]), a call of a function known to write nothing excepted.
+    pub fn call_may_write_captured(&self, e: &Expr) -> bool {
+        if let TypedExprNode::Apply { function, .. } = &e.node
+            && let TypedExprNode::Var(callee) = &function.node
+            && self.silent.contains(callee)
+        {
+            return false;
+        }
+        may_write_captured(e)
     }
 
     /// Whether `name` is a mutable variable in scope.
@@ -167,4 +192,48 @@ pub fn may_write_captured(expr: &Expr) -> bool {
         }),
         _ => true,
     }
+}
+
+/// The `let`-bound functions of `e` whose calls write no mutable variable: a lambda whose body
+/// writes, borrows, and runs a transaction nowhere, and calls only primitives, trait functions
+/// that cause nothing ([`may_write_captured`]) and functions this set already holds.
+///
+/// Post-uniquify a name is bound once and CHL has no recursion, so a definition precedes every
+/// call of it, and a walk in tree order meets a callee's definition before a body calling it. A
+/// function another function returns, or a parameter called, is no `let`-bound name, and such a
+/// call may write. A `DefGroup`'s functions are not added: its members may call one another.
+pub fn functions_writing_nothing(e: &Expr) -> HashSet<Name> {
+    fn writes_nothing(e: &Expr, silent: &HashSet<Name>) -> bool {
+        let here = match &e.node {
+            TypedExprNode::MutWrite { .. }
+            | TypedExprNode::Borrow(_)
+            | TypedExprNode::Begin { .. } => false,
+            TypedExprNode::Apply { function, .. } => match &function.node {
+                TypedExprNode::Var(callee) => silent.contains(callee),
+                _ => !may_write_captured(e),
+            },
+            _ => true,
+        };
+        let mut all = here;
+        if all {
+            e.walk_children(|c| all = all && writes_nothing(c, silent));
+        }
+        all
+    }
+    fn go(e: &Expr, silent: &mut HashSet<Name>) {
+        if let TypedExprNode::Let {
+            binding,
+            bound_expr,
+            ..
+        } = &e.node
+            && let TypedExprNode::Lambda { body, .. } = &bound_expr.node
+            && writes_nothing(body, silent)
+        {
+            silent.insert(binding.name.clone());
+        }
+        crate::util::ensure_sufficient_stack(|| e.walk_children(|c| go(c, silent)));
+    }
+    let mut silent = HashSet::new();
+    go(e, &mut silent);
+    silent
 }
