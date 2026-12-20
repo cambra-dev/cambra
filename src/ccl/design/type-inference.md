@@ -1783,6 +1783,40 @@ storefront program in `the_storefront_as_a_plain_function`
 (`tests/it/compilation_pipeline/joins_aggregates_groupby.rs`) then needed 22 s and 32 GB in
 inference in a debug build. With it, inference takes 1 s and 0.5 GB.
 
+#### A discharge shares its term among the slots that hold only the binder
+
+One substitution application places one copy of a discharged term in every held slot whose term
+is exactly an occurrence of the binder: a witness projection `σ₁(𝑥)` or a family argument `𝑥`
+with `𝑥 ↦ 𝑡` (`Subst::shared_held_replacement`). The application's `TransportMemo` keys the copy
+by the term's allocation and the copy's ids, and every such slot holds that allocation. The slots
+hold one term, so its binders are bound in one place
+([Every binder is bound in one place](#every-binder-is-bound-in-one-place)). A slot whose term
+does more than read the binder, or whose occurrence carries capabilities of its own, is rebuilt
+as before. A copy that keeps ids, or a discharge of a place (`Borrow`), is placed per slot. A
+projected sum keeps the sum's type: where the placed term's type is not a sum and the slot's is,
+the slot is rebuilt so that the projection keeps its range.
+
+Copies placed inside other held terms are not shared. Each is a placement inside a larger term
+that is itself copied and freshened, and two of them in one term would bind one name twice.
+
+#### A composed payload is shared when the later substitution does not act on it
+
+`Subst::then(𝑎, 𝑏)` carries each term `𝑎` discharges through `𝑏`. A payload is a template no
+tree holds, so a payload `𝑏` does not act on is the composite's payload as it stands, the same
+allocation. A payload `𝑏` acts on is rewritten once per application for each payload and `𝑏`
+(`TransportMemo::payloads`). Coalesce composes the same substitutions along many paths
+(`compact_bound`), and without the memo each path rewrote its payloads again.
+
+#### One forgetting walk rewrites each held term once
+
+`forget_in_types` drops, from the types of a term, each refinement stating a name that leaves
+scope. One walk holds one predicate memo, so a held term shared across the term's type slots is
+rewritten once and stays one allocation, and a held term with nothing to drop keeps its
+allocation. Before, each type slot opened its own memo and reported every held term it reached
+as changed. Each discharge then turned one held allocation into two, and a chain of `𝑘` filtered
+`let`s held `3^𝑘` allocations of one binder's term. In a debug build, the chain of seven peaked at 1.6
+GB resident before and at 233 MB after.
+
 #### Type-slot coverage
 
 A predicate walk must visit every carried type slot, not just `expr.ty`. The set includes

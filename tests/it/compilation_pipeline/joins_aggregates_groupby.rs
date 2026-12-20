@@ -284,11 +284,9 @@ fn a_group_by_over_a_group_by(#[case] source: &str, #[case] expected: &str) {
 }
 
 // Three levels in a function: {2}, {3}, {4}, then their sums by `t // 3`, {2} and {3, 4}, then
-// one group of the maxima 2 and 4. A debug build compiles it in about 5 s at a peak of 2.6 GB
-// resident, against 0.8 s for two levels (`a_group_by_over_a_group_by`): each level multiplies
-// the work in planning, as `a_group_by_over_a_group_by_in_a_transaction` states.
+// one group of the maxima 2 and 4. A debug build compiles it in about 0.6 s at a peak of 370 MB
+// resident.
 #[test]
-#[ignore = "compiles in about 5 s at a peak of 2.6 GB resident in a debug build"]
 fn three_group_bys_in_a_function() {
     check_sink(
         indoc! {r#"
