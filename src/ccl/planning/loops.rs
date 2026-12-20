@@ -665,7 +665,9 @@ fn classify_txn_binding(def: &Expr) -> TxnBinding {
 /// where its one read is inside a loop. A loop is recognized and planned through the bindings it
 /// was built with. A final read substituted into an enclosing writer leaves a nest whose innermost
 /// source is empty, and that nest never settles. A binding also stays where its body rebinds a
-/// name it reads, anywhere, since `Subst` refuses to capture a name.
+/// name it reads, anywhere, since `Subst` refuses to capture a name. A binding of a dependent
+/// function stays too: substituted into a composition, its codomain, which reads its input, is
+/// the domain of the step after it, which no closed type names.
 ///
 /// It runs on a decision as it is recognized, and again on an induction writer's
 /// once `plan_loops` has planned the loops inside it: planning an inner loop can leave a binding
@@ -686,6 +688,7 @@ fn inline_decision_lets(mut decision: Expr) -> Expr {
             bound_expr.ty,
             Type::Fun {
                 fun_kind: crate::ccl::FunKind::Compute,
+                binder: crate::ccl::ty::FunBinder::None,
                 ..
             }
         ) && count_free(&binding.name, &body) == 1

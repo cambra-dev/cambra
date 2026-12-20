@@ -2462,9 +2462,14 @@ fn elim_lambda_impl(
         // A group of one binding its definition does not reference is a `let`, and is
         // eliminated as one: `channelize` binds every channel in a group, including the
         // channel a loop's iteration declares and fills, whose type can depend on the
-        // enclosing parameter (`{Unit | __p.1 > 1} ⤇ Int`, a feed under a condition).
+        // enclosing parameter (`{Unit | __p.1 > 1} ⤇ Int`, a feed under a condition). A loop's
+        // history whose positions read no earlier one, a loop in a transaction that only assigns
+        // entries (`mut_elim::fold_with_edit_slots`), stays a group: eliminated as a `let`, a
+        // history over a sum the writer computes would be composed with `map` at a domain that
+        // reads the enclosing parameter, which `map`'s scheme does not instantiate to.
         TypedExprNode::LetRec { mut bindings, body }
             if bindings.len() == 1
+                && !matches!(bindings[0].1.node, TypedExprNode::Lambda { .. })
                 && !crate::ccl::ccl_utils::free_names(&bindings[0].1)
                     .contains(&bindings[0].0.name) =>
         {

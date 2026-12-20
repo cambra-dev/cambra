@@ -429,13 +429,45 @@ struct Captures {
 }
 
 impl Captures {
-    fn writes(&mut self, block: &mut Expr, name: &Name, base: &BaseType) -> Option<Vec<Expr>> {
-        let mut writes = HashSet::new();
-        visit_all(block, &mut |term| {
-            if matches!(&term.node, Node::MutWrite { place, .. } if place.binding_name() == name) {
-                writes.insert(term.node_id());
+    /// The terms of the keys a block's assignments to `name` write, captured where they are
+    /// made, or `None` where an assignment's key is not one the decision can name.
+    ///
+    /// An assignment of an entry in a loop is not observed: it replaces or removes the entry
+    /// without reading it, and the decision carries it as an edit (`mut_elim::loop_edit_roots`),
+    /// so the store applies it to the entry as it stands at the commit. A loop's assignment
+    /// through an entry into what the entry holds reads the entry, and leaves the map unplanned.
+    fn writes(
+        &mut self,
+        block: &mut Expr,
+        name: &Name,
+        base: &BaseType,
+        loop_edits: &HashSet<Name>,
+    ) -> Option<Vec<Expr>> {
+        fn visit(
+            term: &Expr,
+            name: &Name,
+            in_loop: bool,
+            writes: &mut HashSet<NodeId>,
+            looped: &mut bool,
+        ) {
+            if let Node::MutWrite { place, .. } = &term.node
+                && place.binding_name() == name
+            {
+                *looped |= in_loop;
+                if !(in_loop && matches!(place.path.as_slice(), [Projection::Index(_)])) {
+                    writes.insert(term.node_id());
+                }
             }
-        });
+            let in_loop = in_loop || matches!(term.node, Node::For { .. });
+            term.walk_children(|child| visit(child, name, in_loop, writes, looped));
+        }
+        let mut writes = HashSet::new();
+        let mut looped = false;
+        visit(block, name, false, &mut writes, &mut looped);
+        if looped && !loop_edits.contains(name) {
+            return None;
+        }
+        let blind = looped;
         let mut captures = Vec::new();
         spine_writes(block, &mut |id, place| {
             if place.binding() == Some(name)
@@ -447,7 +479,7 @@ impl Captures {
                 captures.push((id, Name::fresh("__entry_key")));
             }
         });
-        if !writes.is_empty() || captures.is_empty() {
+        if !writes.is_empty() || (captures.is_empty() && !blind) {
             return None;
         }
         let terms = captures
@@ -558,6 +590,7 @@ pub(super) fn plan(
     let mut entry_reads = Vec::new();
     let mut entry_writes = Vec::new();
     let mut captures = Captures::default();
+    let loop_edits = crate::ccl::mut_elim::loop_edit_roots(block);
     let mut read_candidates = Vec::new();
     for name in reads {
         let ty = value_ty(name);
@@ -575,7 +608,7 @@ pub(super) fn plan(
                 if additional.may_include(&query) {
                     None
                 } else {
-                    captures.writes(block, name, &base)
+                    captures.writes(block, name, &base, &loop_edits)
                 }
             }) else {
                 continue;

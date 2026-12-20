@@ -1458,6 +1458,23 @@ fn hoist_onto_spine(e: Expr, spine: &mut Vec<SpineStep>, nested: bool) -> Expr {
             }
             .absorbing_children_capabilities()
         }
+        // A loop's body is a spine of its own, run once per element, and is flattened alike.
+        // Its source is evaluated where the loop stands and is kept.
+        TypedExprNode::For {
+            position,
+            target,
+            iter,
+            body,
+        } => Expr {
+            node: TypedExprNode::For {
+                position,
+                target,
+                iter,
+                body: Box::new(flatten_block(*body)),
+            },
+            ..e
+        }
+        .absorbing_children_capabilities(),
         // A function applied where it stands, `a ▷ (λ x → body)`, is `let x = a in body`:
         // what inlining a call through a parameter leaves.
         TypedExprNode::Apply { argument, function }
@@ -3951,6 +3968,7 @@ fn txn_keys(
     let mut keys: Vec<&Name> = root_cells.iter().collect();
     keys.sort();
     let read_by_block = free_reads(block);
+    let entry_assigned = crate::ccl::mut_elim::entry_assigned_roots(block);
     let mut reads = Vec::new();
     let mut writes = Vec::new();
     for key in keys {
@@ -3958,8 +3976,11 @@ fn txn_keys(
         let writes_key = set.may_include(&Capability::Causes(Effect::WriteCell(region.clone())));
         let uses_snapshot =
             (writes_key || key.cell_part().is_some()) && read_by_block.contains(key);
-        if uses_snapshot
-            || set.may_include(&Capability::Requires(Requirement::read_cell_region(region)))
+        // A cell whose entries the block only assigns, in a loop, is read by none of them
+        // (`mut_elim::entry_assigned_roots`).
+        if !entry_assigned.contains(key)
+            && (uses_snapshot
+                || set.may_include(&Capability::Requires(Requirement::read_cell_region(region))))
         {
             reads.push(key.clone());
         }

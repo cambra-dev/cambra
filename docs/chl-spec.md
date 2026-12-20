@@ -5999,8 +5999,13 @@ for req in incr_reqs:
           index[(i, c)] := 1
   ```
 
-  **[Interim]** A cell that a loop in the block writes is validated and committed whole, so its
-  footprint is the whole cell rather than the entries the loop names.
+  Each entry the loop assigns commits as an entry edit, and its footprint is that entry. An
+  assignment that replaces or removes an entry does not read it, so two blocks whose loops assign
+  disjoint entries of one map commit without conflict.
+
+  **[Interim]** A cell that a loop in the block writes and also reads, iterates or aggregates, or
+  that a statement after the loop reads, is validated and committed whole, so its footprint is
+  the whole cell rather than the entries the loop names.
 
 **Scope transactions minimally.** Only the operations that must be atomic
 go inside `with begin():` — input validation before it, response
