@@ -1847,6 +1847,7 @@ where
             module_stmt,
             param_stmt,
             decorated_stmt,
+            keyword_args,
         } = module_statements(
             expr.clone(),
             skip_rhs.clone(),
@@ -1906,6 +1907,69 @@ where
                 let stmt = Spanned::new(e.span(), node);
                 match keyword {
                     None => stmt,
+                    Some(keyword) => Spanned::new(
+                        e.span(),
+                        Stmt::Pub {
+                            keyword,
+                            stmt: Box::new(stmt),
+                        },
+                    ),
+                }
+            })
+            .boxed();
+
+        // ---- @Materialize above a def ------------------------------
+        // (`docs/chl-spec.md`, "8.11 Views")
+        //
+        // The decorator and its `def` are one statement. Its keyword arguments take the
+        // grammar of an `import`'s or a `run`'s; which it accepts is lowering's to decide.
+        // `pub` stands on the line below the decorator, at the head of the `def`.
+        let materialize_def = just(Token::At)
+            .ignore_then(select! { Token::Ident(s) if s == "Materialize" => () })
+            .ignore_then(keyword_args)
+            .map_with(|args, e| (args, e.span()))
+            .then_ignore(just(Token::Newline))
+            .then(just(Token::Pub).map_with(|_, e| e.span()).or_not())
+            .then(def_stmt.clone())
+            .validate(|(((args, span), keyword), def), e, emitter| {
+                let args = args.unwrap_or_else(|()| {
+                    emitter.emit(Rich::custom(
+                        span,
+                        "`@Materialize` takes keyword arguments, `@Materialize(realm=R, \
+                         delay=t)`",
+                    ));
+                    Vec::new()
+                });
+                let node = match def.node {
+                    Stmt::FunctionDef {
+                        owner,
+                        name,
+                        type_params,
+                        params,
+                        output,
+                        requires,
+                        causes,
+                        body,
+                        builtin,
+                        materialize: None,
+                    } => Stmt::FunctionDef {
+                        owner,
+                        name,
+                        type_params,
+                        params,
+                        output,
+                        requires,
+                        causes,
+                        body,
+                        builtin,
+                        materialize: Some(crate::ast::Materialize { span, args }),
+                    },
+                    // A `def` the parser could not read keeps its recovery placeholder.
+                    other => other,
+                };
+                let stmt = Spanned::new(def.span, node);
+                match keyword {
+                    None => Spanned::new(e.span(), stmt.node),
                     Some(keyword) => Spanned::new(
                         e.span(),
                         Stmt::Pub {
@@ -2133,6 +2197,7 @@ where
             trait_stmt,
             builtin_def,
             builtin_stmt,
+            materialize_def,
             decorated_stmt,
             pub_stmt,
             abstract_stmt,
@@ -2353,6 +2418,7 @@ where
                     causes: Box::new(causes),
                     body,
                     builtin: None,
+                    materialize: None,
                 },
             )
         })
@@ -2376,6 +2442,7 @@ where
                 causes: Box::new(causes),
                 body: Vec::new(),
                 builtin: None,
+                materialize: None,
             }))
         },
     );
@@ -2681,6 +2748,9 @@ struct ModuleStatements<'src, I: ValueInput<'src, Token = Token, Span = Span>> {
     module_stmt: StmtParser<'src, I>,
     param_stmt: StmtParser<'src, I>,
     decorated_stmt: StmtParser<'src, I>,
+    /// The parenthesized keyword arguments of an `import`, a `run` or a `@Materialize`,
+    /// `(port="8080")`.
+    keyword_args: BoxedParser<'src, I, Result<Vec<KeywordArg>, ()>>,
 }
 
 /// The module statements, `import`, `run`, `use`, `param`, and decorated statements.
@@ -2774,7 +2844,7 @@ where
         .boxed();
 
     let module_parts = module_path()
-        .then(module_args)
+        .then(module_args.clone())
         .then(recovered_alias)
         .then(
             use_clause
@@ -3014,9 +3084,13 @@ where
                                    declaration head on the next line: a name, a `run`, or \
                                    an `import`"
                     .to_string(),
+                ("Materialize", _) => "`@Materialize` decorates a `def` on the next line, \
+                                       optionally with keyword arguments: \
+                                       `@Materialize(realm=R, delay=t)`"
+                    .to_string(),
                 _ => format!(
                     "unknown decorator `{name}`; the decorators are `LoadFrom`, \
-                     `RenamedFrom`, `Discard` and `Builtin`"
+                     `RenamedFrom`, `Discard`, `Materialize` and `Builtin`"
                 ),
             };
             Err(Rich::custom(name_span, message))
@@ -3027,6 +3101,7 @@ where
         module_stmt,
         param_stmt,
         decorated_stmt,
+        keyword_args: module_args,
     }
 }
 

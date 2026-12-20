@@ -269,6 +269,7 @@ impl Refusals {
                 causes,
                 body,
                 builtin: _,
+                materialize: _,
             } => {
                 // An associated function's name is a member of its type, not a binder of
                 // the module.

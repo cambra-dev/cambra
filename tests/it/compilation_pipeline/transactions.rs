@@ -9613,7 +9613,7 @@ fn tuple_cell_whole_writes_and_reads_use_one_snapshot() {
     check_scalar(code, Value::int(1046));
 }
 
-fn planned_entry_accesses(code: &str) -> Vec<Option<Type>> {
+pub(super) fn planned_entry_accesses(code: &str) -> Vec<Option<Type>> {
     use cambra::ccl::{
         Expr, TypedExprNode,
         context::{Phase, compile_to},
@@ -9668,7 +9668,11 @@ fn planned_point_reads(code: &str) -> Vec<Vec<String>> {
 
 /// The observations of `map` on the `access` side of a plan: the number the decision evaluates
 /// and the number fed where the block evaluates their keys, each a `fired`/`idle` tap.
-fn planned_observations(plan: Option<&Type>, access: &str, map: &str) -> Option<(usize, usize)> {
+pub(super) fn planned_observations(
+    plan: Option<&Type>,
+    access: &str,
+    map: &str,
+) -> Option<(usize, usize)> {
     let Type::Record(fields) = plan? else {
         panic!("entry accesses form a record")
     };
@@ -9692,7 +9696,7 @@ fn planned_observations(plan: Option<&Type>, access: &str, map: &str) -> Option<
     }
 }
 
-fn planned_map_entries(plan: Option<&Type>, access: &str, map: &str) -> Option<usize> {
+pub(super) fn planned_map_entries(plan: Option<&Type>, access: &str, map: &str) -> Option<usize> {
     let Type::Record(fields) = plan? else {
         panic!("entry accesses form a record")
     };

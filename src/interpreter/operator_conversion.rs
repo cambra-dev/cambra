@@ -1655,7 +1655,10 @@ in it has a correspondent",
                     // Declared by the new version or read by a `@LoadFrom`: an *or*,
                     // and doing both is ordinary — that is how a program keeps
                     // the old variable live while seeding a new one from it.
-                    if !taken_over.contains(path) {
+                    // A view's cell holds what its sources determine, so a version that
+                    // stops declaring it, or declares it with another definition, loses
+                    // nothing.
+                    if !taken_over.contains(path) && !path.is_view_cell() {
                         out.push(StateConflict::Dropped { path: path.clone() });
                     }
                     continue;
@@ -1681,6 +1684,27 @@ in it has a correspondent",
                         now,
                     });
                 }
+            }
+        }
+
+        // A view's cell this version declares and the running program holds no value for
+        // starts from its seed, the definition over its source's initial value. Where the
+        // running program holds a value for that source, the seed is not the definition over
+        // what the source will hold.
+        let mut refused_views = HashSet::new();
+        for v in &identities.variables {
+            if !v.path.is_view_cell() || held.contains_key(&v.path) {
+                continue;
+            }
+            let Some(site) = v.key.site.as_deref() else {
+                continue;
+            };
+            let Some(source) = v.path.view_source(site) else {
+                continue;
+            };
+            let view = v.path.scope.last().cloned().unwrap_or_default();
+            if held.contains_key(&source) && refused_views.insert((view.clone(), source.clone())) {
+                out.push(StateConflict::ViewOverHeldState { view, source });
             }
         }
         out
@@ -4600,6 +4624,31 @@ pub struct VarPath {
     name: String,
     /// Its position among the stores sharing this scope and this spelling.
     index: usize,
+    /// For a cell a materialized view keeps, the [`content_hash`] of its seed, which is the
+    /// view's definition over its source cells' initial values. A changed definition is
+    /// therefore a different variable, and the value the old one maintained is not carried
+    /// into it (`src/ccl/design/mutability.md`, "Reloading a view").
+    definition: Option<u64>,
+}
+
+impl VarPath {
+    /// Whether this is a cell a materialized view keeps: derived state, which a version may
+    /// stop declaring without losing anything its sources do not hold.
+    fn is_view_cell(&self) -> bool {
+        self.definition.is_some()
+    }
+
+    /// The path of the cell a view's cell sums over, for the view cell `site` declares: the
+    /// view's scope less its own binding, under the spelling the site holds.
+    fn view_source(&self, site: &crate::ccl::site::Site) -> Option<VarPath> {
+        let (_, scope) = self.scope.split_last()?;
+        Some(VarPath {
+            scope: scope.to_vec(),
+            name: site.place.spelling.to_string(),
+            index: 0,
+            definition: None,
+        })
+    }
 }
 
 /// The segments of the scope `site` stands in, outermost first: the run's path, then each
@@ -4996,6 +5045,11 @@ fn state_identities(expr: &Expr) -> StateIdentities<'_> {
                     Some(store) => scope_segments(store),
                     None => w.chain.clone(),
                 };
+                let definition = k
+                    .site
+                    .as_ref()
+                    .filter(|site| site.place.kind == chl_parser::places::PlaceKind::View)
+                    .map(|_| content_hash(&k.init).0);
                 let path_for = |name: &Name| {
                     let name = name.field_key().to_string();
                     let index = w.counts.entry((scope.clone(), name.clone())).or_insert(0);
@@ -5003,6 +5057,7 @@ fn state_identities(expr: &Expr) -> StateIdentities<'_> {
                         scope,
                         name,
                         index: *index,
+                        definition,
                     };
                     *index += 1;
                     path
@@ -5205,6 +5260,10 @@ pub enum StateConflict {
     /// The new version does not declare it, so its value has nowhere to be
     /// seeded and would be discarded.
     Dropped { path: VarPath },
+    /// The new version adds the materialized view `view`, or changes its definition, over
+    /// the cell `source`, which holds state. The view's cells would start from the
+    /// definition over `source`'s initial value rather than over the value it holds.
+    ViewOverHeldState { view: String, source: VarPath },
     /// The new version declares it at a different type. Its value cannot be the
     /// seed of a store that expects another shape: the store would be built
     /// around a constant of the wrong extent and fail on its first pull.
@@ -5356,6 +5415,11 @@ impl std::fmt::Display for StateConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             StateConflict::Dropped { path } => write!(f, "{path} is no longer declared"),
+            StateConflict::ViewOverHeldState { view, source } => write!(
+                f,
+                "this version adds the materialized view `{view}`, or changes its definition, \
+                 over {source}, which holds state",
+            ),
             StateConflict::Retyped {
                 path,
                 held,

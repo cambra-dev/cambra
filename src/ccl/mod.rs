@@ -58,11 +58,13 @@ pub mod scope;
 pub mod simplify;
 pub mod site;
 
+pub(crate) mod materialize;
 pub mod subst;
 pub mod symbolic;
 #[cfg(test)]
 pub(crate) mod test_corpus;
 pub mod transact_phase;
+pub(crate) mod typed;
 pub mod uniquify;
 #[cfg(debug_assertions)]
 pub(crate) mod well_scoped;

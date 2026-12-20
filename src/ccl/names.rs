@@ -153,6 +153,9 @@ pub enum SyntheticKind {
     /// The variable lambda elimination binds a `match`'s scrutinee to, so that every arm reads
     /// the one value ([`crate::ccl::lambda_elim`]).
     Scrutinee,
+    /// The binding of the maintenance of a cell a materialized view reads, the pair of the
+    /// functions an entry write and a whole write of the cell call ([`crate::ccl::materialize`]).
+    Maintenance,
 }
 
 impl SyntheticKind {
@@ -172,6 +175,7 @@ impl SyntheticKind {
             SyntheticKind::Component => "__component",
             SyntheticKind::ExceptionLoop => "__loop",
             SyntheticKind::Scrutinee => "__scrutinee",
+            SyntheticKind::Maintenance => "__maintain",
         }
     }
 }
@@ -638,6 +642,17 @@ impl Name {
         Self::synthetic(SyntheticKind::Mono(Box::new(source)))
     }
 
+    /// The binder a [`Name::mono`] specializes, or `None` for any other name.
+    pub fn mono_source(&self) -> Option<&Name> {
+        match self {
+            Name::Synthetic {
+                kind: SyntheticKind::Mono(source),
+                ..
+            } => Some(source),
+            _ => None,
+        }
+    }
+
     /// A lambda/binding floated out during channelization.
     pub fn floated() -> Self {
         Self::synthetic(SyntheticKind::FloatedDefer)
@@ -677,6 +692,22 @@ impl Name {
     /// A written result annotation after inference has checked its value-read semantics.
     pub fn written_output() -> Self {
         Self::synthetic(SyntheticKind::WrittenOutput)
+    }
+
+    /// The binder of a cell's maintenance ([`SyntheticKind::Maintenance`]).
+    pub fn maintenance() -> Self {
+        Self::synthetic(SyntheticKind::Maintenance)
+    }
+
+    /// Is this the binder of a cell's maintenance ([`Self::maintenance`])?
+    pub fn is_maintenance(&self) -> bool {
+        matches!(
+            self,
+            Name::Synthetic {
+                kind: SyntheticKind::Maintenance,
+                ..
+            }
+        )
     }
 
     /// Is this a binder [`crate::ccl::anf`] minted for a hoisted

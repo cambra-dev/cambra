@@ -48,6 +48,18 @@ implemented, or syntax copied from a program that does not compile.
   order the runtime picks, and each transaction reads one snapshot plus its own writes.
   `await_final(x)` is the only read of a final value ([8. Mutability, transactions, and
   feeds](../../../docs/chl-spec.md#8-mutability-transactions-and-feeds)).
+- **`@Materialize` keeps a view's value up to date in each transaction that writes its cells.** A
+  view is a top-level `def v() => T requires Transaction:` with no parameters. Its value is an
+  expression over sums of comprehensions of `values(c)` or `keys(c)` of a `Map` cell, or a map of
+  groups, `box([sum([o.qty for o in g]) for g in groupby(values(c), \o -> o.sku)])`, aggregated
+  with `sum`, `max` or `min`, or a set, `box(set([o.sku for o in values(c)]))`. An element that
+  `sum` adds up may read another cell through a helper that matches on `d[k]` at one key it
+  computes. A count is `sum([1 for k in keys(c)])`. A write of an entry, `c[k] := v`, a removal,
+  `c.remove(k)`, or a write of the whole cell updates it, and a call `v()` costs no scan. Anything
+  else, such as `max` of a whole cell, a comprehension over a set's keys, a group-by keyed by
+  another cell, a map of elements read from another cell, or `c[k]!.f := v` on a source cell, is
+  refused with "materialization does not support it yet"
+  ([8.11 Views](../../../docs/chl-spec.md#811-views)).
 - **`ref(x)` is a value that names the root cell `x`.** It can be stored, passed and compared.
   Inside a transaction in the cell's realm, `*r` is the whole cell `r` names and `r->field` is a
   field: each is read, written (`*r := v`, `r->field += n`) or borrowed (`&*r`) like a variable.

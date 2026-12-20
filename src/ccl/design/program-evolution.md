@@ -859,7 +859,7 @@ the reload is refused.
 
 **Identity**, meaning which declaration a value belongs to, is checked separately: a value landing
 in its neighbour's variable is receivable, so takeover does not catch it. It is the third and fourth
-refusals of [Six refusals](#six-refusals).
+refusals of [Seven refusals](#seven-refusals).
 
 `LiveProgram::check` runs both checks before anything is torn down, for `reload` and
 `create_branch` alike. It compares the variables the predecessor holds against those the new version
@@ -981,9 +981,11 @@ its two fields is refused (`StateConflict::LoadFromAt`), not narrowed, because a
 another shape becomes a constant of the wrong extent and the operator built around it fails on its
 first pull.
 
-### Six refusals
+### Seven refusals
 
-- **A variable the new version neither declares nor loads.** Its value has nowhere to be seeded.
+- **A variable the new version neither declares nor loads.** Its value has nowhere to be seeded. A
+  materialized view's hidden cell is the exception: its source cells determine its value, so a
+  version may drop it ([mutability.md, "Reloading a view"](mutability.md#reloading-a-view)).
 - **A variable it declares, or loads, at a different type.** Its value cannot seed a store built for
   another shape. Allowed through, the store is constructed around a constant of the wrong extent,
   and the process dies on the next pull (`Scalar(Strings([…])) vs Scalar(Int)`) and takes every
@@ -1008,6 +1010,10 @@ first pull.
   value the spec refuses, per [A nominal type is compared by
   declaration](#a-nominal-type-is-compared-by-declaration). Until that comparison exists, every
   such variable is refused (`StateConflict::NominalState`), an unchanged declaration included.
+- **A materialized view that the new version adds, or whose definition it changes, over a cell
+  holding state.** The view's hidden cells would start from the definition over the cell's initial
+  value rather than over the value it holds (`StateConflict::ViewOverHeldState`). A hidden cell's
+  identity includes the content hash of its seed, so a changed definition declares new cells.
 
 Nothing else is refused. A lost value is refused because the program carries on answering afterwards
 with only the accumulated history gone, so the author has nothing to notice. One other outcome is
@@ -1019,7 +1025,7 @@ visibly.
 ### A nominal type is compared by declaration
 
 > **Status: [Prescribed].** Until it is implemented, a reload refuses every variable whose type
-> mentions a nominal type (the sixth of [Six refusals](#six-refusals)).
+> mentions a nominal type (the sixth of [Seven refusals](#seven-refusals)).
 
 The second refusal compares types after inference, and a nominal type survives inference, so the
 comparison sees the nominal type and not only its constructors' parameter types. The rules a stored

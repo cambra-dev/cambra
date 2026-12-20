@@ -110,6 +110,7 @@ use std::collections::{HashMap, HashSet};
 /// Literal product projections fold here when the product holds a function or a feed's read
 /// ([`fold_product_projection`]); `crate::ccl::simplify` folds ordinary data tuples.
 pub fn inline_compute_lambdas(expr: Expr) -> Expr {
+    let _maintained = crate::ccl::materialize::Maintained::enter(&expr);
     let mut expr = inline_impl(expr, &mut BinderScope::default());
     reduce_parameter_list_calls_in_types(&mut expr, &PredMemo::new());
     let expr = crate::ccl::observe_world::eliminate(expr);
@@ -547,7 +548,18 @@ fn is_let_bound(name: &Name, expr: &Expr) -> bool {
 /// substitution. A captured callback's body need not appear at the call: its capabilities
 /// identify the places it may write. Any such access anywhere in the body blocks the
 /// substitution, including a borrowed parameter whose callee only reads it.
+///
+/// A materialized view's hidden cell is written wherever a cell it is maintained from is: the
+/// splice after inlining puts those writes there ([`crate::ccl::materialize::splice`]).
 fn is_mut_written(name: &Name, expr: &Expr) -> bool {
+    crate::ccl::materialize::maintained_from(name)
+        .iter()
+        .any(|source| is_written_itself(source, expr))
+        || is_written_itself(name, expr)
+}
+
+/// [`is_mut_written`] for writes of `name` itself.
+fn is_written_itself(name: &Name, expr: &Expr) -> bool {
     use crate::ccl::capabilities::{Capability, Effect};
     if expr.capabilities.set().items().any(|c| {
         c.may_include(
@@ -573,7 +585,7 @@ fn is_mut_written(name: &Name, expr: &Expr) -> bool {
             place.binding() == Some(name)
                 && expr.ty.as_place().is_some_and(|ty| ty.kind.is_exclusive())
         }
-        _ => expr.any_child(|e| is_mut_written(name, e)),
+        _ => expr.any_child(|e| is_written_itself(name, e)),
     }
 }
 
@@ -635,14 +647,23 @@ fn writes_what_the_body_touches(definiens: &Expr, body: &Expr) -> bool {
     if written.is_empty() && !writes_any {
         return false;
     }
+    // A materialized view's hidden cell is written wherever a cell it is maintained from is,
+    // once the splice has run (`materialize::maintained_from`).
+    let writes_source_of = |x: &Name| {
+        crate::ccl::materialize::maintained_from(x)
+            .iter()
+            .any(|source| written.iter().any(|w| w.binding() == Some(source)))
+    };
     body.capabilities.set().items().any(|item| match &item {
         Capability::Every(_) | Capability::Param(_) => true,
         item => {
-            item.footprint()
-                .is_some_and(|p| writes_any || written.iter().any(|w| w.root_overlaps(p)))
-                || item
-                    .variable()
-                    .is_some_and(|x| writes_any || written.iter().any(|w| w.binding() == Some(x)))
+            item.footprint().is_some_and(|p| {
+                writes_any
+                    || written.iter().any(|w| w.root_overlaps(p))
+                    || p.binding().is_some_and(writes_source_of)
+            }) || item.variable().is_some_and(|x| {
+                writes_any || written.iter().any(|w| w.binding() == Some(x)) || writes_source_of(x)
+            })
         }
     })
 }
@@ -1158,6 +1179,25 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
             let bound_expr = inline_impl(*bound_expr, scope);
             let body = scope.under_let(&binding, &bound_expr, |scope| inline_impl(*body, scope));
 
+            // A cell's maintenance stays bound, unused, for the splice that follows inlining
+            // ([`crate::ccl::materialize::splice`]) to copy to each write of the cell.
+            if binding.name.is_maintenance() {
+                return Expr {
+                    node_id,
+                    site,
+                    node: TypedExprNode::Let {
+                        binding,
+                        bound_expr: Box::new(bound_expr),
+                        body: Box::new(body),
+                    },
+                    ty,
+                    user_annotation,
+                    capabilities,
+                    own_capabilities,
+                }
+                .absorbing_children_capabilities();
+            }
+
             // Alias: `let y = x` is pure α-renaming — substitute y → x in body
             // and drop the Let.  This must run before lambda_elim so that the
             // let-in-lambda rule never wraps such aliases in `const(x)`.
@@ -1354,7 +1394,10 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                 return inline_impl(substitute(body, &binding.name, &former), scope);
             }
 
-            if !binder_spelled_in_a_type && should_inline(&bound_expr.ty) {
+            if !binder_spelled_in_a_type
+                && should_inline(&bound_expr.ty)
+                && !crate::ccl::materialize::is_kept(&binding.name)
+            {
                 // Substitute the bound Lambda at every free occurrence of the
                 // binding name in the body, beta-reducing at each call site.
                 //
@@ -2023,6 +2066,13 @@ fn await_final_of_the_root(expr: &mut Expr, place: &Place) {
     let finished = Expr::apply(Expr::var(root).with_ty(root_ty.clone()), awaited).with_ty(value_ty);
     let mut keys = keys.into_iter().rev().map(Expr::clone_preserving_ids);
     *expr = place.read_path(finished, |_| keys.next().expect("one key per index"));
+}
+
+/// `body[param := value]`, a call's parameter given its argument as the inliner gives it
+/// ([`substitute_one`]), for a pass after inlining that copies a function's body to a call of its
+/// own ([`crate::ccl::materialize::splice`]).
+pub(crate) fn substitute_argument(body: Expr, param: TypedBinding, value: Expr) -> Expr {
+    substitute_one(body, param, value, &mut BinderScope::default())
 }
 
 /// `body[param := value]`: bound to it where `value` is a computation `body` reads more than

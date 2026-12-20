@@ -310,6 +310,9 @@ pub enum Stmt {
         /// The `@Builtin` decorator on the line above: the compiler supplies the body, which is
         /// empty (`docs/chl-spec.md`, "9.16 The std root").
         builtin: Option<Span>,
+        /// The `@Materialize` decorator on the line above: the function is a materialized view
+        /// (`docs/chl-spec.md`, "8.11 Views").
+        materialize: Option<Materialize>,
     },
 
     /// `@Builtin type N`: a type the compiler supplies, declared by a std module
@@ -507,7 +510,18 @@ pub struct UseItem {
     pub alias: Option<Spanned<SmolStr>>,
 }
 
-/// One keyword argument of a [`Stmt::Run`] or a [`Stmt::Import`]: `port="8080"`.
+/// `@Materialize` or `@Materialize(realm=R, delay=t)` on the line above a `def`
+/// (`docs/chl-spec.md`, "8.11 Views").
+#[derive(Debug, Clone, PartialEq)]
+pub struct Materialize {
+    /// The decorator, from `@` through its arguments.
+    pub span: Span,
+    /// The keyword arguments, empty for a bare `@Materialize`.
+    pub args: Vec<KeywordArg>,
+}
+
+/// One keyword argument of a [`Stmt::Run`], a [`Stmt::Import`] or a [`Materialize`]:
+/// `port="8080"`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KeywordArg {
     pub name: Spanned<SmolStr>,
