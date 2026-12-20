@@ -71,6 +71,9 @@ struct Facts {
     /// The binders outside a held term that it reads by Pi index (`crate::ccl::subst`,
     /// `outward_pi_reach`).
     pi_reach: Table<(), Rc<BTreeSet<u32>>>,
+    /// The held terms a pass of `crate::ccl::simplify` left as they were: a fixed point of its
+    /// rules.
+    simplify_fixpoints: Table<(), ()>,
 }
 
 /// A closing of Pi references over a held term where it stands (`crate::ccl::subst`, `PiWalk`):
@@ -108,6 +111,7 @@ impl Scope {
                     normal_forms: Table::new(),
                     close_keeps: Table::new(),
                     pi_reach: Table::new(),
+                    simplify_fixpoints: Table::new(),
                 });
             }
             outermost
@@ -231,4 +235,22 @@ pub(crate) fn pi_reach(
         }
     });
     derived
+}
+
+/// Whether a pass of `crate::ccl::simplify` is known to leave `term` as it is.
+pub(crate) fn is_simplify_fixpoint(term: &Rc<TypedExpr>) -> bool {
+    FACTS.with(|f| {
+        f.borrow()
+            .as_ref()
+            .is_some_and(|facts| facts.simplify_fixpoints.get(term, ()).is_some())
+    })
+}
+
+/// Record that a pass of `crate::ccl::simplify` left `term` as it is.
+pub(crate) fn record_simplify_fixpoint(term: &Rc<TypedExpr>) {
+    FACTS.with(|f| {
+        if let Some(facts) = f.borrow_mut().as_mut() {
+            facts.simplify_fixpoints.insert(term, (), ());
+        }
+    });
 }

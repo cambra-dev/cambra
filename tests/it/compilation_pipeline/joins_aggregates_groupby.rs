@@ -284,7 +284,7 @@ fn a_group_by_over_a_group_by(#[case] source: &str, #[case] expected: &str) {
 }
 
 // Three levels in a function: {2}, {3}, {4}, then their sums by `t // 3`, {2} and {3, 4}, then
-// one group of the maxima 2 and 4. A debug build compiles it in about 0.6 s at a peak of 370 MB
+// one group of the maxima 2 and 4. A debug build compiles it in about 0.6 s at a peak of 400 MB
 // resident.
 #[test]
 fn three_group_bys_in_a_function() {
@@ -378,7 +378,11 @@ fn pin_a_group_by_over_a_generator_over_boxed_lists() {
 }
 
 // A group-by over a generator over a map cell's boxed lists, in a function that takes a
-// transaction: `lambda_elim` reports an internal error on the group's sum.
+// transaction. `λ __anf → λ lines → …` takes the Pi-constant form, since only types read `__anf`.
+// The group's domain then holds a lambda whose binder type restates `lines`' domain closed, and
+// generalization abstracts `lines`' own domain but not that restatement, so a collection's domain
+// reads `__anf` and generalization refuses it. The same group-by outside a function is refused by
+// planning: a dependent key tuple whose second component is not a membership.
 #[test]
 #[should_panic(expected = "stage: \"lambdaElim\"")]
 fn pin_a_group_by_over_a_generator_over_a_cells_lists_in_a_function() {
