@@ -4163,7 +4163,10 @@ fn build_writer(
             value_ty,
         )
     });
-    let point_reads = walk.transaction(site.block, &mut kept, point_reads);
+    if let Some(plan) = &entry_accesses {
+        walk.observe_entries(plan);
+    }
+    let mut point_reads = walk.transaction(site.block, &mut kept, point_reads);
     if let Some(value) = &site.value
         && let Some(tag) = &value.commits_on
     {
@@ -4173,7 +4176,12 @@ fn build_writer(
     // The decision record `{writes, __to_<defer>*}`, keyed by the variables written: each
     // write and each feed inside the transaction is `` `fired `` on the positions its own path
     // admits.
-    let (body, feeds) = walk.body(kept, param, entry_accesses);
+    let (body, feeds, shared) = walk.body(kept, param, entry_accesses);
+    for label in shared {
+        if !point_reads.contains(&label) {
+            point_reads.push(label);
+        }
+    }
 
     (
         WriterSite {
