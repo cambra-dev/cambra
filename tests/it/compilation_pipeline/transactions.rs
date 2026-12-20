@@ -301,6 +301,27 @@ fn a_binding_read_inside_a_conditional_binding_s_arm() {
     check_sink(source, "[10, 20, 50, 90]");
 }
 
+/// Two channels declared together, a sink's and a loop's, read bindings on either side of a
+/// transaction: the loop's channel is read before the transaction, and the sink's channel reads
+/// the transaction's settled value. Each channel binds at its own first reader.
+#[test]
+fn channels_declared_together_bind_at_their_own_readers() {
+    let source = indoc! {r#"
+        out = test_sink()
+        pool: Cell(Int) := 100
+        ys: Feed(Int)
+        t := 0
+        for hx in [1, 2]:
+            t := t + hx
+            ys << hx * 3 + t
+        x = max(ys)
+        with begin():
+            pool := pool - x
+        out << await_final(pool)
+    "#};
+    check_sink(source, "[(): 91]");
+}
+
 /// A filter whose guard compares against a transaction's value reads that value only through the
 /// filtered domain's predicate, so the statement holding the filter runs inside the store that
 /// binds the value.
