@@ -94,16 +94,16 @@ impl TileOperator for ExtractFinal {
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
         let input = BreakerInput::new(consumer, self.source.tiling(), false);
-        // Only source notifications reach the consumer. The default is subscribed eagerly
-        // but pulled only after a terminal source has no live positions.
-        let source_producer = self.source.clone().subscribe(
-            self.source.tiling().universal_guard(),
-            input.consumer,
-            cx,
-        );
+        // A default can arrive after the source finishes empty. Its keys describe the
+        // result, so its notification wakes the whole extraction.
+        let shared = crate::interpreter::shared_consumer(input.consumer);
+        let source_producer = subscribe_forwarding_keeping_keys(&self.source, &shared, cx);
         let default_producer = self.default.as_ref().map(|d| {
-            d.clone()
-                .subscribe(d.tiling().universal_guard(), Box::new(|| {}), cx)
+            d.clone().subscribe(
+                d.tiling().universal_guard(),
+                forwarding_consumer(&shared),
+                cx,
+            )
         });
         share_breaker(ExtractFinalProducer::new(
             ProducerBase::new(
@@ -339,7 +339,12 @@ impl Breaker for ExtractFinalProducer {
     }
 
     fn input_released(&self, _: InputId) -> TileGuard {
-        self.source.obsolete_guard().clone()
+        let released = self.source.obsolete_guard();
+        // A whole wake can still deliver the default after an empty source drains.
+        if released.is_universal() && !self.extracted() && !self.obsolete_guard().is_universal() {
+            return self.source.tiling().empty_guard();
+        }
+        released
     }
 
     /// Pushes the extracted value, as every breaker pushes its final guard.
@@ -700,10 +705,8 @@ mod tests {
         }
     }
 
-    /// BUG: a ready fallback should wake readers and let Memo deliver 42, but its notification
-    /// is discarded, and Memo keeps returning an empty result. Convert this pin when repaired.
     #[test]
-    fn bug_delayed_default_does_not_wake_a_memoized_consumer() {
+    fn a_delayed_default_wakes_a_memoized_consumer() {
         let ready = Arc::new(Cell::new(false));
         let consumer = Arc::new(RwLock::new(None));
         let default = DelayedDefault {
@@ -715,7 +718,6 @@ mod tests {
             std::sync::Arc::new(int_source(vec![], vec![])),
             std::sync::Arc::new(default),
         );
-        // Memo will not retry an incomplete upstream unless it receives a notification.
         let op = std::sync::Arc::new(Memo::new(std::sync::Arc::new(extract)));
         let guard = op.tiling().universal_guard();
         let notifications = Arc::new(Cell::new(0));
@@ -725,19 +727,31 @@ mod tests {
             Box::new(move || observed.set(observed.get() + 1)),
             &mut SubscribeContext::new(),
         );
+        let memo = test_helpers::first_breaker(&*producer).unwrap();
+        let mut extraction = None;
+        memo.visit_input_producers(&mut |_, input| extraction = test_helpers::first_breaker(input));
+        let extraction = extraction.unwrap();
+        let whole = extraction.input_tiling(InputId::ONLY).universal_guard();
+        let consume = || {
+            crate::interpreter::dispatcher::in_pipeline_for_test(|| {
+                extraction.consume_impl(InputId::ONLY, whole.clone());
+                memo.consume_impl(InputId::ONLY, guard.clone());
+            })
+        };
+        consume();
+        assert!(!extraction.input_released(InputId::ONLY).is_universal());
         assert!(!producer.read_in_pipeline(guard.clone()).is_terminal());
 
         ready.set(true);
         test_helpers::subscribed(&consumer).announce(&Projection::Everything);
-        assert_eq!(notifications.get(), 0, "bug pin: the fallback wake is lost");
+        assert_eq!(notifications.get(), 1);
+        consume();
+        assert!(extraction.input_released(InputId::ONLY).is_universal());
         let result @ Tile::Scalar(_) = producer.read_in_pipeline(guard) else {
             panic!("expected a scalar fallback");
         };
-        assert_eq!(
-            result.as_single(),
-            None,
-            "bug pin: Memo never retries extraction"
-        );
+        assert_eq!(result.as_single(), Some(Value::int(42)));
+        assert!(result.is_terminal());
     }
 
     /// A terminal source of one record `(a: 1, b: 2)` at key 0.

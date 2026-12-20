@@ -14,7 +14,6 @@ fn drive_main_output(code: &str) -> Tile {
         compile_program(&mut ctx, &LoadedProgram::test(code)).expect("program compiles");
     cambra::interpreter::dispatcher::run_program(&mut compiled, 1)
         .expect("program dispatches")
-        .main
         .expect("main output")
 }
 
