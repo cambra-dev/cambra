@@ -8,7 +8,7 @@ use std::sync::{PoisonError, RwLock};
 
 use smol_str::SmolStr;
 
-use super::workers::{WorkerBreaker, WorkerPipeline, WorkerPool, WorkerTarget};
+use super::workers::{WorkerPipeline, WorkerPool};
 use super::*;
 use crate::ccl::context::CompiledProgram;
 use crate::int::Int;
@@ -30,8 +30,8 @@ use crate::interpreter::{BaseType, DataSink, Extent};
 /// pulls the sink's producer, so a sink receives its producer's answer one morsel at a time, and
 /// the `main` output its answers merged at its finish ([`run_program_into`]). A sink is done once
 /// its producer is released whole; the run ends with one pull of each sink, which signals
-/// `CompiledProgram::done` once every sink is. It answers what it planned for each pipeline, in
-/// pipeline order, and what the `main` output answered, merged ([`Run::main`]).
+/// `CompiledProgram::done` once every sink is. The result is the merged tile for
+/// `main`, or `None` if the program has no `main` output.
 ///
 /// A driver, its store and its body share one graph. The store is registered before its
 /// inputs so a feedback subscription refers to the same pipeline. Each transaction writer submits its proposals through its own pipeline.
@@ -53,7 +53,10 @@ use crate::interpreter::{BaseType, DataSink, Extent};
 /// # Panics
 ///
 /// As [`run_program_into`].
-pub fn run_program(program: &mut CompiledProgram, morsel_rows: usize) -> Result<Run, Refused> {
+pub fn run_program(
+    program: &mut CompiledProgram,
+    morsel_rows: usize,
+) -> Result<Option<Tile>, Refused> {
     run_program_polling(program, morsel_rows, &mut sleep_when_idle)
 }
 
@@ -86,9 +89,14 @@ pub fn run_program_with_workers(
     program: &mut CompiledProgram,
     morsel_rows: usize,
     workers: usize,
-) -> Result<Run, Refused> {
+) -> Result<Option<Tile>, Refused> {
     assert!(workers > 0, "a run has at least one worker");
-    collect_run(program, morsel_rows, workers, &mut sleep_when_idle)
+    collect_run(
+        program,
+        morsel_rows,
+        workers,
+        &mut Idle(&mut sleep_when_idle),
+    )
 }
 
 /// [`run_program`] with `on_idle` called each time nothing is claimable and a live source has
@@ -107,8 +115,8 @@ pub fn run_program_polling(
     program: &mut CompiledProgram,
     morsel_rows: usize,
     on_idle: &mut dyn FnMut(),
-) -> Result<Run, Refused> {
-    collect_run(program, morsel_rows, default_workers(), on_idle)
+) -> Result<Option<Tile>, Refused> {
+    collect_run(program, morsel_rows, default_workers(), &mut Idle(on_idle))
 }
 
 /// [`run_program_polling`] with `workers` workers instead of [`default_workers`].
@@ -118,8 +126,8 @@ pub(crate) fn run_program_polling_with_workers(
     morsel_rows: usize,
     workers: usize,
     on_idle: &mut dyn FnMut(),
-) -> Result<Run, Refused> {
-    collect_run(program, morsel_rows, workers, on_idle)
+) -> Result<Option<Tile>, Refused> {
+    collect_run(program, morsel_rows, workers, &mut Idle(on_idle))
 }
 
 /// [`run_program_polling`] with `workers` workers.
@@ -127,14 +135,11 @@ fn collect_run(
     program: &mut CompiledProgram,
     morsel_rows: usize,
     workers: usize,
-    on_idle: &mut dyn FnMut(),
-) -> Result<Run, Refused> {
+    observer: &mut dyn RunObserver,
+) -> Result<Option<Tile>, Refused> {
     let collected = Arc::new(Collected::default());
-    let planned = run_into(program, morsel_rows, workers, collected.clone(), on_idle)?;
-    Ok(Run {
-        planned,
-        main: collected.take(),
-    })
+    run_into(program, morsel_rows, workers, collected.clone(), observer)?;
+    Ok(collected.take())
 }
 
 /// [`run_program_polling`] handing `main` the answers of the `main` output (`SinkConsumer::main`):
@@ -142,8 +147,7 @@ fn collect_run(
 /// with what the producer states complete; over a live
 /// source, each morsel's answer as it is consumed, and at the finish the answer that states the
 /// output complete. The answers add up to a terminal one. The driver of a program that reads a live
-/// source prints each delivery's part of the `main` output as it arrives. It answers what it
-/// planned for each pipeline, in pipeline order.
+/// source prints each delivery's part of the `main` output as it arrives.
 ///
 /// # Errors
 ///
@@ -159,8 +163,14 @@ pub fn run_program_into(
     morsel_rows: usize,
     main: Arc<dyn DataSink>,
     on_idle: &mut dyn FnMut(),
-) -> Result<Vec<Planned>, Refused> {
-    run_into(program, morsel_rows, default_workers(), main, on_idle)
+) -> Result<(), Refused> {
+    run_into(
+        program,
+        morsel_rows,
+        default_workers(),
+        main,
+        &mut Idle(on_idle),
+    )
 }
 
 /// Run `program`'s sink outputs, as the `cambra` executable runs a program, until every live
@@ -191,8 +201,8 @@ fn run_into(
     morsel_rows: usize,
     workers: usize,
     main: Arc<dyn DataSink>,
-    on_idle: &mut dyn FnMut(),
-) -> Result<Vec<Planned>, Refused> {
+    observer: &mut dyn RunObserver,
+) -> Result<(), Refused> {
     // A `main` output's producer is the driver's to pull; the run takes it into a slot, as a
     // sink's sits in one, and hands it back after. A program has at most one.
     let mut taken = None;
@@ -223,11 +233,10 @@ fn run_into(
         outputs: &mut program.outputs,
         taken: taken.clone(),
     };
-    let result =
-        run_targets(&targets, morsel_rows, workers, &mut Idle(on_idle)).map(|ended| match ended {
-            Ended::Done(planned) => planned,
-            Ended::Paused(_) => unreachable!("an observer that never breaks pauses no run"),
-        });
+    let result = run_targets(&targets, morsel_rows, workers, observer).map(|ended| match ended {
+        Ended::Done => (),
+        Ended::Paused => unreachable!("an observer that never breaks pauses no run"),
+    });
     drop(returned);
     if let Some((at, slot)) = &taken {
         let producer = slot.write().unwrap_or_else(PoisonError::into_inner).take();
@@ -241,9 +250,7 @@ fn run_into(
         );
         program.outputs[*at].producer = producer;
     }
-    let planned = result?;
-    complete_sinks(&targets);
-    Ok(planned)
+    result.inspect(|_| complete_sinks(&targets))
 }
 
 /// The `main` producer [`run_program_into`] takes out of its output into the slot the run reads it
@@ -279,13 +286,25 @@ fn complete_sinks(targets: &[RunTarget]) {
     }
 }
 
-/// What a run's driver is told at a run's boundaries, on the run's thread, inside the run
-/// (`dispatcher::in_a_run`): a pass of a run over live sources polls them, then runs until nothing
-/// is claimable. A run with no live source has no boundary.
+/// The coordinator reports each poll of live sources and each drained boundary inside
+/// the run. Tests can also observe planning, opening deliveries and final worker counts
+/// for both live and finite runs.
 pub trait RunObserver {
     /// A test configures its dispatcher before the first claim, including in finite runs.
     #[cfg(test)]
     fn configure_dispatcher(&mut self, _dispatcher: &mut Dispatcher) {}
+
+    /// The planner visits pipelines in index order before the first poll.
+    #[cfg(test)]
+    fn pipeline(&mut self, _name: &str, _held: bool, _external_inputs: usize) {}
+
+    /// A leaf delivered a region to this pipeline on the opening poll.
+    #[cfg(test)]
+    fn started(&mut self, _pipeline: usize) {}
+
+    /// The worker pool has joined and its claim counts are final.
+    #[cfg(test)]
+    fn claims(&mut self, _pipeline: usize, _count: usize, _workers: usize, _incremental: usize) {}
 
     /// The pass has polled its live sources and notified no pipeline yet.
     fn polled(&mut self) {}
@@ -307,13 +326,13 @@ impl RunObserver for Idle<'_> {
     }
 }
 
-/// How a run ended, with what it planned for each pipeline.
+/// How a run ended.
 pub enum Ended {
     /// Every live source yields everything and every pipeline has finished. The run has taken its
     /// last pull of each sink.
-    Done(Vec<Planned>),
+    Done,
     /// The observer broke at a drained boundary. The run left nothing placed and pulled no sink.
-    Paused(Vec<Planned>),
+    Paused,
 }
 
 /// The roots of a run over one compiled program's outputs, which `program` keeps.
@@ -379,7 +398,7 @@ impl Targets {
         observer: &mut dyn RunObserver,
     ) -> Result<Ended, Refused> {
         let ended = run_targets(&self.0, morsel_rows, workers, observer)?;
-        if let Ended::Done(_) = ended {
+        if let Ended::Done = ended {
             complete_sinks(&self.0);
         }
         Ok(ended)
@@ -389,15 +408,6 @@ impl Targets {
 /// [`run_program`]'s `on_idle`: a millisecond's sleep before the next poll.
 fn sleep_when_idle() {
     thread::sleep(std::time::Duration::from_millis(1));
-}
-
-/// What a dispatched run planned, and what the `main` output answered.
-pub struct Run {
-    /// What the run planned for each pipeline, in pipeline order.
-    pub planned: Vec<Planned>,
-    /// The `main` output's answers, merged: terminal.
-    /// `None` for a program with no `main` output.
-    pub main: Option<Tile>,
 }
 
 /// A `main` output's answers, merged as a sink merges what it is handed.
@@ -498,40 +508,21 @@ fn run_targets(
         ),
         Located::Chain(handle) => call(&**handle, InputId::ONLY),
     };
-    let mut dispatcher = Dispatcher::new(planner.reads.clone(), morsel_rows);
+    let mut dispatcher = Dispatcher::new(std::mem::take(&mut planner.reads), morsel_rows);
     dispatcher.plan_outputs(&mut reach);
-    let mut planned = Vec::new();
     let mut sources: Vec<Leaf> = Vec::new();
     let mut registered = HashMap::new();
     for (id, leaves) in planner.leaves.iter_mut().enumerate() {
         let pipeline = PipelineId(id);
-        if matches!(planner.located[id], Located::Store { .. }) {
-            dispatcher.order(pipeline);
-        }
-        let held = !planner.reads[id].is_empty();
-        if held && !leaves.is_empty() {
+        let held = !dispatcher.infos[id].reads.is_empty();
+        // The arrival feed keeps the queue open until the poller has delivered both source
+        // and inherited regions, even if a retained breaker output closes its feed first.
+        if held && (!leaves.is_empty() || !planner.inherited.is_empty()) {
             dispatcher.take_arrivals(pipeline);
         }
         reach(pipeline, &mut |breaker, at| {
             dispatcher.consumes_input(pipeline, breaker.input_tiling(at));
         });
-        let mut routed = false;
-        for &read in &planner.reads[id] {
-            let state = &dispatcher.states[read];
-            let outputs = &dispatcher.infos[read].outputs;
-            assert!(
-                !outputs.is_empty(),
-                "a pipeline with readers publishes through at least one consumer"
-            );
-            let reached = state.progress().plan_reader(outputs, id);
-            routed |= reached;
-            dispatcher.plan_route(pipeline, PipelineId(read), reached);
-        }
-        // A retained terminal output can close its feed in the opening poll,
-        // before the reader's inherited announcements have landed.
-        if routed && leaves.is_empty() && !planner.inherited.is_empty() {
-            dispatcher.take_arrivals(pipeline);
-        }
         for (consumer, input) in leaves.drain(..) {
             // A fan-out exposes the same subscription along each of its reader paths.
             let index = *registered.entry(Arc::as_ptr(&consumer)).or_insert_with(|| {
@@ -544,7 +535,7 @@ fn run_targets(
                 sources.len() - 1
             });
             let leaf = &mut sources[index];
-            if leaf.readers.iter().any(|(reader, _)| *reader == id) {
+            if leaf.readers.contains(&id) {
                 continue;
             }
             let one = leaf
@@ -552,12 +543,10 @@ fn run_targets(
                 .external
                 .as_ref()
                 .map_or(&Projection::Everything, |input| &input.probe);
-            let pull_only = routes_to(&leaf.consumer, std::slice::from_ref(one), id).is_empty();
-            leaf.readers.push((id, pull_only));
-            if !pull_only
-                && probe(&leaf.consumer, pipeline, one, id)
-                    .iter()
-                    .any(|a| Projection::of(&a.guard).is_err())
+            leaf.readers.push(id);
+            if source_arrivals(&leaf.consumer, pipeline, one)
+                .iter()
+                .any(|a| Projection::of(&a.guard).is_err())
             {
                 unplace(&planner.placements, targets);
                 return Err(Refused(format!(
@@ -566,25 +555,12 @@ fn run_targets(
                 )));
             }
         }
-        planned.push(Planned {
-            #[cfg(test)]
-            worker_claims: 0,
-            #[cfg(test)]
-            workers_used: 0,
-            #[cfg(test)]
-            incremental_claims: 0,
-            name: planner.names[id].clone(),
-            follows: Vec::new(),
-            started: false,
-            #[cfg(test)]
-            external_inputs: external_sources(
-                sources
-                    .iter()
-                    .filter(|leaf| leaf.readers.iter().any(|&(reader, _)| reader == id)),
-            )
-            .len(),
+        #[cfg(test)]
+        observer.pipeline(
+            &planner.names[id],
             held,
-        });
+            external_sources(sources.iter().filter(|leaf| leaf.readers.contains(&id))).len(),
+        );
     }
     drop(registered);
     // External inputs set the output policy for the run, including a source
@@ -600,10 +576,9 @@ fn run_targets(
         unplace(&planner.placements, targets);
         return Err(Refused("an external source must use UInt positions".into()));
     }
-    order_inputs_of_ordered_breakers(&mut dispatcher, &mut reach);
     let workers = worker_pool(&mut dispatcher, workers, |p| match &planner.located[p] {
-        Located::Chain(handle) => worker_breaker(handle.clone()),
-        Located::Sink(sink) => worker_breaker(output_subscriptions[*sink].clone()),
+        Located::Chain(handle) => WorkerPipeline::Breaker(handle.clone()),
+        Located::Sink(sink) => WorkerPipeline::Breaker(output_subscriptions[*sink].clone()),
         Located::Store { store, .. } => WorkerPipeline::Store(store.clone(), InputId::ONLY),
     });
     #[cfg(test)]
@@ -615,8 +590,7 @@ fn run_targets(
             &mut reach,
             &mut sources,
             observer,
-            Some(&mut planned),
-            &planner.inherited,
+            Some(&planner.inherited),
         )
     });
     let done = thread::scope(|scope| {
@@ -631,6 +605,7 @@ fn run_targets(
                     &dispatcher,
                     &mut reach,
                     &workers,
+                    !threads.is_empty(),
                     &mut sources,
                     observer,
                     changed,
@@ -649,35 +624,37 @@ fn run_targets(
         done
     });
     #[cfg(test)]
-    workers.report(&mut planned);
+    workers.report(observer);
     drop(workers);
     Ok(match done {
-        true => Ended::Done(planned),
+        true => Ended::Done,
         false => {
             // The next run plans the graph afresh and places what it reaches.
             unplace(&planner.placements, targets);
-            Ended::Paused(planned)
+            Ended::Paused
         }
     })
 }
 
-pub(super) fn worker_breaker(handle: WorkerBreaker) -> WorkerPipeline {
-    let concurrent = consumes_at_once(&*handle);
-    WorkerPipeline::Breaker(WorkerTarget { handle, concurrent })
-}
 pub(super) fn worker_pool(
     dispatcher: &mut Dispatcher,
     count: usize,
     target: impl Fn(usize) -> WorkerPipeline,
 ) -> WorkerPool {
-    let pipelines = (0..dispatcher.infos.len())
-        .map(|id| Some(target(id)))
+    let pipelines = dispatcher
+        .infos
+        .iter_mut()
+        .enumerate()
+        .map(|(id, info)| {
+            let pipeline = target(id);
+            info.concurrent = match &pipeline {
+                WorkerPipeline::Breaker(handle) => consumes_at_once(&**handle),
+                WorkerPipeline::Store(..) => false,
+            };
+            Some(pipeline)
+        })
         .collect();
-    let workers = WorkerPool::new(count, pipelines);
-    for pipeline in workers.serial() {
-        dispatcher.order(pipeline);
-    }
-    workers
+    WorkerPool::new(count, pipelines)
 }
 
 /// Consume and finish what the dispatcher hands out, on the coordinator or through the
@@ -688,9 +665,10 @@ fn claim_until_quiescent(
     dispatcher: &Dispatcher,
     reach: &mut Reach<'_>,
     workers: &WorkerPool,
+    threaded: bool,
 ) -> Claimed {
     loop {
-        let (next, (mut reserved, _activity)) = workers.next(dispatcher, None, &|_| true);
+        let (next, (mut reserved, _activity)) = workers.next(dispatcher, None, &|_| true, false);
         let mut claim_reach = |id: PipelineId, call: &mut Call<'_>| {
             if let Some(seed) = reserved.take() {
                 seed.reach(call);
@@ -701,22 +679,15 @@ fn claim_until_quiescent(
         match next {
             Next::Morsel(morsel) => {
                 let pipeline = morsel.pipeline;
-                if workers.admits(pipeline) {
+                if threaded && workers.admits(pipeline) {
                     workers.consume_on_coordinator(dispatcher, morsel, &mut claim_reach);
                 } else {
                     consume_with(dispatcher, &mut claim_reach, morsel);
                 }
             }
-            Next::Finish { pipeline } => {
-                if workers.admits(pipeline) {
-                    workers.finish(dispatcher, pipeline, &mut claim_reach);
-                } else {
-                    workers.finishing(pipeline, &mut claim_reach);
-                    finish_with(dispatcher, &mut claim_reach, pipeline);
-                }
-            }
+            Next::Finish { pipeline } => workers.finish(dispatcher, pipeline, &mut claim_reach),
             Next::Wait(generation) => {
-                if workers.drained(dispatcher, &generation) {
+                if workers.drained(dispatcher, &generation, threaded) {
                     return Claimed::Quiescent;
                 }
                 dispatcher.wait(generation);
@@ -778,29 +749,6 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// Order every pipeline a breaker that requires ordered input reads, directly or through the
-/// pipelines it reads ([`Breaker::requires_ordered_input`]): checked arithmetic and
-/// order-sensitive control consume their input in dependency order, whatever the number of workers.
-///
-fn order_inputs_of_ordered_breakers(dispatcher: &mut Dispatcher, reach: &mut Reach<'_>) {
-    use std::collections::HashSet;
-    let mut ordered = Vec::new();
-    for pipeline in 0..dispatcher.infos.len() {
-        reach(PipelineId(pipeline), &mut |breaker, _| {
-            if breaker.requires_ordered_input() {
-                ordered.push(pipeline);
-            }
-        });
-    }
-    let mut seen = HashSet::new();
-    while let Some(pipeline) = ordered.pop() {
-        if seen.insert(pipeline) {
-            dispatcher.order(PipelineId(pipeline));
-            ordered.extend(dispatcher.infos[pipeline].reads.iter().copied());
-        }
-    }
-}
-
 /// A sink output's consumer, which the planner places in the sink's pipeline. The consumer keeps
 /// its placement behind its own lock, so placing it takes no lock a notification waits on.
 type SinkTarget = Arc<crate::interpreter::sinks::SinkConsumer>;
@@ -818,52 +766,22 @@ enum TargetEntry {
     Main(Placement, OnceLock<SinkTarget>),
 }
 
-/// What [`run_program`] planned for one pipeline.
-#[cfg_attr(test, derive(Debug, Default))]
-pub struct Planned {
-    /// Claims the worker pool consumed, for the pool's tests.
-    #[cfg(test)]
-    pub worker_claims: usize,
-    /// Pool threads that consumed at least one claim, for the pool's tests.
-    #[cfg(test)]
-    pub workers_used: usize,
-    /// Claims submitted before a producing dependency finished, for the pool's tests.
-    #[cfg(test)]
-    pub incremental_claims: usize,
-    /// Its breaker's name.
-    pub name: String,
-    /// Pipelines whose completion this pipeline follows ([`Dispatcher::follow`]).
-    pub follows: Vec<usize>,
-    /// Whether a leaf delivered a region to this pipeline on the first poll.
-    pub started: bool,
-    /// External inputs reached directly by the pipeline's subscriptions.
-    #[cfg(test)]
-    pub external_inputs: usize,
-    /// Whether it takes its rows from the pushes of the pipelines it reads.
-    pub held: bool,
-}
-
 impl OutputProgress {
     /// Each reader owes one feed per producer, however many domains reach it.
-    pub(super) fn plan_reader(&mut self, outputs: &[Output], reader: usize) -> bool {
-        let ports: Vec<_> = outputs
-            .iter()
-            .enumerate()
-            .filter_map(|(id, port)| {
-                (!routes_to(&port.downstream, &pushes_of(&port.tiling), reader).is_empty())
-                    .then_some(id)
-            })
-            .collect();
-        if ports.is_empty() {
-            return false;
+    pub(super) fn plan_readers(&mut self, producer: usize, outputs: &[Output]) {
+        for (reader, ports) in &mut self.readers {
+            assert!(
+                ports.is_empty(),
+                "each producer plans its reader's feed once"
+            );
+            ports.extend(outputs.iter().enumerate().filter_map(|(id, port)| {
+                routes_to(&port.downstream, &pushes_of(&port.tiling), *reader).then_some(id)
+            }));
+            assert!(
+                !ports.is_empty(),
+                "every breaker dependency has a notification route from pipeline {producer} to pipeline {reader}"
+            );
         }
-        let (_, waiting) = self
-            .readers
-            .iter_mut()
-            .find(|(id, _)| *id == reader)
-            .expect("each planned reader has one feed from this producer");
-        *waiting = ports;
-        true
     }
 }
 
@@ -958,15 +876,8 @@ pub(super) fn pushes_of(output: &Tiling) -> Vec<Projection> {
     pushes
 }
 
-/// The paths the pushes `regions` through `consumer` take to the entry of `reader`: the consumers
-/// on the way pass each on as they pass a push on, into a routing landing ([`Landing::route`]).
-/// `regions` are the pushes the routes stand for, a path at each level of the pusher's output
-/// ([`pushes_of`]).
-pub(super) fn routes_to(
-    consumer: &SharedConsumer,
-    regions: &[Projection],
-    reader: usize,
-) -> Vec<Route> {
+/// Whether any representative push reaches the reader's entry.
+fn routes_to(consumer: &SharedConsumer, regions: &[Projection], reader: usize) -> bool {
     let mut landing = Landing::route();
     for region in regions {
         crate::interpreter::notifications::notify_shared(consumer, region, &mut landing);
@@ -974,24 +885,25 @@ pub(super) fn routes_to(
     landing
         .routes()
         .into_iter()
-        .filter(|route| route.pipeline.0 == reader)
-        .collect()
+        .any(|route| route.pipeline.0 == reader)
 }
 
-/// What a push of `region` through `consumer`, as `from`'s, brings to the entry of `reader`.
-pub(super) fn probe(
+/// The source probe checks reachability and the shape of the reader's input regions together.
+fn source_arrivals(
     consumer: &SharedConsumer,
-    from: PipelineId,
+    reader: PipelineId,
     region: &Projection,
-    reader: usize,
 ) -> Vec<Arrival> {
-    let mut landing = Landing::probe(from);
+    let mut landing = Landing::probe(reader);
     crate::interpreter::notifications::notify_shared(consumer, region, &mut landing);
-    landing
-        .arrivals()
-        .into_iter()
-        .filter(|arrival| arrival.pipeline.0 == reader)
-        .collect()
+    let mut arrivals = landing.arrivals();
+    arrivals.retain(|arrival| arrival.pipeline.0 == reader.0);
+    assert!(
+        !arrivals.is_empty(),
+        "every source dependency has a notification route to pipeline {}",
+        reader.0
+    );
+    arrivals
 }
 
 /// Where [`run_program`] finds a pipeline's breaker.
@@ -1058,8 +970,7 @@ struct Leaf {
     consumer: SharedConsumer,
     input: SourceSubscription,
     notified: Projection,
-    /// Reader pipeline and whether it can only pull this leaf.
-    readers: Vec<(usize, bool)>,
+    readers: Vec<usize>,
 }
 
 impl Beneath {
@@ -1365,7 +1276,7 @@ impl Leaf {
         if self
             .readers
             .iter()
-            .all(|&(id, _)| lands_as_morsels(&self.consumer, PipelineId(id), &pieces))
+            .all(|&id| lands_as_morsels(&self.consumer, PipelineId(id), &pieces))
         {
             pieces
         } else {
@@ -1424,7 +1335,6 @@ struct Deliveries {
     inherited: Option<TileGuard>,
     has_leaf: bool,
     open: bool,
-    pull_only: bool,
 }
 
 impl Deliveries {
@@ -1484,13 +1394,13 @@ fn external_sources<'a>(leaves: impl IntoIterator<Item = &'a Leaf>) -> Vec<Exter
 }
 
 /// Poll each external source once, then deliver through the placed subscriptions.
+/// The opening poll carries inherited regions, even when that list is empty.
 fn poll_sources(
     dispatcher: &Dispatcher,
     reach: &mut Reach<'_>,
     leaves: &mut Vec<Leaf>,
     observer: &mut dyn RunObserver,
-    mut opening: Option<&mut [Planned]>,
-    pending: &[(SharedConsumer, Projection)],
+    opening: Option<&[(SharedConsumer, Projection)]>,
 ) -> bool {
     let sources = external_sources(leaves.iter());
     for source in &sources {
@@ -1508,7 +1418,7 @@ fn poll_sources(
     for (id, info) in dispatcher.infos.iter().enumerate() {
         arrivals.push(Deliveries::default());
         let pipeline = PipelineId(id);
-        if opening.is_some() && !info.readers.is_empty() {
+        if opening.is_some() && !info.outputs.is_empty() {
             let mut pushes = dispatcher.pushes(pipeline);
             reach(pipeline, &mut |breaker, _| {
                 if let Some(producer) = breaker.as_producer() {
@@ -1521,38 +1431,28 @@ fn poll_sources(
     }
     let mut changed = announce(leaves, dispatcher, &mut arrivals);
     for leaf in leaves.iter() {
-        for &(id, pull_only) in &leaf.readers {
+        for &id in &leaf.readers {
             let at = &mut arrivals[id];
             at.has_leaf = true;
             at.open |= leaf.notified != Projection::Everything;
-            at.pull_only |= pull_only;
         }
     }
     // An inherited region needs acknowledgement even if a leaf released the same keys.
-    for arrival in Landing::inherited_arrivals(dispatcher, pending) {
+    for arrival in Landing::inherited_arrivals(dispatcher, opening.unwrap_or_default()) {
         let id = arrival.pipeline.0;
         arrivals[id].inherit(dispatcher.rows_named(id, &arrival.guard));
     }
-    // A pull-only input is read once all the reader's ranges have closed.
-    leaves.retain_mut(|leaf| {
-        if leaf.notified == Projection::Everything {
-            leaf.readers
-                .retain(|&(id, pull_only)| pull_only && arrivals[id].open);
-        }
-        !leaf.readers.is_empty()
-    });
-    for (id, mut at) in arrivals.into_iter().enumerate() {
+    leaves.retain(|leaf| leaf.notified != Projection::Everything);
+    for (id, at) in arrivals.into_iter().enumerate() {
         let pipeline = PipelineId(id);
         let info = &dispatcher.infos[id];
         if !at.has_leaf && opening.is_none() {
             continue;
         }
         let input = info.input.as_ref().expect("a placed pipeline has an input");
-        if !at.open && at.pull_only {
-            at.morsels.push(input.universal_guard());
-        }
-        if let Some(plans) = &mut opening {
-            plans[id].started = !at.morsels.is_empty();
+        #[cfg(test)]
+        if opening.is_some() && !at.morsels.is_empty() {
+            observer.started(id);
         }
         if !at.morsels.is_empty() || at.inherited.is_some() {
             let mut released = None;
@@ -1567,8 +1467,7 @@ fn poll_sources(
                 dispatcher.admit(pipeline, &piece);
             }
         }
-        if !at.open && dispatcher.takes_arrivals(id) {
-            dispatcher.close(pipeline);
+        if !at.open && dispatcher.close_arrivals(pipeline) {
             changed = true;
         }
     }
@@ -1579,12 +1478,13 @@ fn drive(
     dispatcher: &Dispatcher,
     reach: &mut Reach<'_>,
     workers: &WorkerPool,
+    threaded: bool,
     leaves: &mut Vec<Leaf>,
     observer: &mut dyn RunObserver,
     mut changed: bool,
 ) -> bool {
     loop {
-        match claim_until_quiescent(dispatcher, reach, workers) {
+        match claim_until_quiescent(dispatcher, reach, workers, threaded) {
             Claimed::Done => return true,
             Claimed::Failed => return false,
             Claimed::Quiescent => assert!(
@@ -1600,7 +1500,95 @@ fn drive(
         if observer.drained(changed).is_break() {
             return false;
         }
-        changed = poll_sources(dispatcher, reach, leaves, observer, None, &[]);
+        changed = poll_sources(dispatcher, reach, leaves, observer, None);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod observations {
+    use super::*;
+
+    #[derive(Debug, Default)]
+    pub(crate) struct Pipeline {
+        pub name: String,
+        pub held: bool,
+        pub external_inputs: usize,
+        pub started: bool,
+        pub worker_claims: usize,
+        pub workers_used: usize,
+        pub incremental_claims: usize,
+    }
+
+    /// Observations for one run. A resumed run starts pipeline indices at zero
+    /// and uses a fresh recorder.
+    pub(crate) struct Recording<O> {
+        inner: O,
+        pub pipelines: Vec<Pipeline>,
+    }
+
+    impl<O> Recording<O> {
+        pub(crate) fn new(inner: O) -> Self {
+            Self {
+                inner,
+                pipelines: Vec::new(),
+            }
+        }
+    }
+
+    impl<O: RunObserver> RunObserver for Recording<O> {
+        fn configure_dispatcher(&mut self, dispatcher: &mut Dispatcher) {
+            self.inner.configure_dispatcher(dispatcher);
+        }
+
+        fn pipeline(&mut self, name: &str, held: bool, external_inputs: usize) {
+            self.pipelines.push(Pipeline {
+                name: name.to_owned(),
+                held,
+                external_inputs,
+                ..Pipeline::default()
+            });
+        }
+
+        fn started(&mut self, pipeline: usize) {
+            self.pipelines[pipeline].started = true;
+        }
+
+        fn claims(&mut self, pipeline: usize, count: usize, workers: usize, incremental: usize) {
+            let at = &mut self.pipelines[pipeline];
+            at.worker_claims = count;
+            at.workers_used = workers;
+            at.incremental_claims = incremental;
+        }
+
+        fn polled(&mut self) {
+            self.inner.polled();
+        }
+
+        fn drained(&mut self, changed: bool) -> ControlFlow<()> {
+            self.inner.drained(changed)
+        }
+    }
+
+    pub(crate) fn observe(
+        program: &mut CompiledProgram,
+        rows: usize,
+        workers: usize,
+        on_idle: &mut dyn FnMut(),
+    ) -> Result<(Option<Tile>, Vec<Pipeline>), Refused> {
+        let mut observer = Recording::new(Idle(on_idle));
+        let main = collect_run(program, rows, workers, &mut observer)?;
+        Ok((main, observer.pipelines))
+    }
+
+    pub(crate) fn observe_into(
+        program: &mut CompiledProgram,
+        rows: usize,
+        main: Arc<dyn DataSink>,
+        on_idle: &mut dyn FnMut(),
+    ) -> Result<Vec<Pipeline>, Refused> {
+        let mut observer = Recording::new(Idle(on_idle));
+        run_into(program, rows, default_workers(), main, &mut observer)?;
+        Ok(observer.pipelines)
     }
 }
 
@@ -1618,13 +1606,7 @@ mod tests {
     fn with_outputs(reads: Vec<Vec<usize>>, ports: &[Output]) -> Dispatcher {
         let mut dispatcher = Dispatcher::new(reads, 1);
         dispatcher.set_outputs(0, ports.to_vec());
-        for id in 1..dispatcher.infos.len() {
-            assert!(
-                dispatcher.states[0].progress().plan_reader(ports, id),
-                "each test reader is reached by an output"
-            );
-            dispatcher.plan_route(PipelineId(id), PipelineId(0), true);
-        }
+        dispatcher.states[0].progress().plan_readers(0, ports);
         dispatcher
     }
 
@@ -1777,6 +1759,15 @@ mod tests {
         repeated.publish(0, &sparse, None, |g, _| vec![g.clone()]);
         repeated.publish(1, &scalar.universal_guard(), None, |g, _| vec![g.clone()]);
         d.land(repeated);
+        assert!(d.states[0].progress().readers.is_empty());
+        assert!(
+            d.pushes(source).has_readers(),
+            "closing feeds preserves the wiring"
+        );
+        assert!(
+            !d.pushes(scalar_reader).has_readers(),
+            "a sink has no output ports"
+        );
         assert!(d.claim_morsel(row_reader).is_none());
         let value = d
             .claim_morsel(scalar_reader)
@@ -1829,6 +1820,27 @@ mod tests {
             d.ready_to_finish(2),
             "a fully released output needs no notification"
         );
+    }
+
+    #[test]
+    fn closing_arrivals_leaves_the_breaker_feed_open() {
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
+        let mut d = with_outputs(vec![vec![], vec![0]], &[output(1, scalar.clone())]);
+        let reader = PipelineId(1);
+        assert!(!d.close_arrivals(reader));
+        d.take_arrivals(reader);
+        assert!(d.close_arrivals(reader));
+        assert!(!d.close_arrivals(reader));
+        assert!(!d.only_arrivals_remain(reader));
+        assert!(!d.ready_to_finish(1));
+        let mut pushes = d.pushes(PipelineId(0));
+        pushes.publish(0, &scalar.universal_guard(), None, |g, _| vec![g.clone()]);
+        d.land(pushes);
+        let m = d
+            .claim_morsel(reader)
+            .expect("the breaker still delivers its output");
+        d.acknowledge(m);
+        assert!(d.ready_to_finish(1));
     }
 
     #[test]
@@ -1885,19 +1897,20 @@ mod tests {
     }
 
     #[test]
-    fn finish_closes_a_silent_output_and_a_pull_only_feed() {
+    #[should_panic(expected = "every source dependency has a notification route to pipeline 2")]
+    fn a_source_must_reach_each_reader_even_when_it_reaches_another() {
+        let port = output(1, Tiling::cells(Extent::Base(BaseType::Int)));
+        source_arrivals(&port.downstream, PipelineId(2), &Projection::Everything);
+    }
+
+    #[test]
+    fn finish_closes_a_silent_output() {
         let scalar = Tiling::cells(Extent::Base(BaseType::Int));
-        let mut d = Dispatcher::new(vec![vec![], vec![0], vec![0], vec![0]], 1);
-        let source = PipelineId(0);
-        d.set_outputs(
-            0,
-            vec![output(1, scalar.clone()), output(2, scalar.clone())],
+        let d = with_outputs(
+            vec![vec![], vec![0], vec![0]],
+            &[output(1, scalar.clone()), output(2, scalar.clone())],
         );
-        let state = &d.states[0];
-        let ports = &d.infos[0].outputs;
-        assert!(state.progress().plan_reader(ports, 1));
-        assert!(state.progress().plan_reader(ports, 2));
-        assert!(!state.progress().plan_reader(ports, 3));
+        let source = PipelineId(0);
         let mut opening = d.pushes(source);
         opening.publish(0, &scalar.universal_guard(), None, |g, _| vec![g.clone()]);
         d.land(opening);
@@ -1909,15 +1922,10 @@ mod tests {
             !d.states[2].queue.is_closed(),
             "the silent output can still publish"
         );
-        assert!(
-            !d.states[3].queue.is_closed(),
-            "pull-only readers wait for finish"
-        );
         d.close(source);
         d.begin_finish(source);
         d.finish(d.pushes(source));
         assert!(d.ready_to_finish(2), "finish seals even a silent output");
-        assert!(d.ready_to_finish(3), "finish closes the pull-only feed");
     }
 
     #[test]
@@ -2004,7 +2012,7 @@ mod tests {
         );
         assert!(matches!(
             run_targets(&[target], 65536, workers, &mut Idle(&mut || {})).unwrap(),
-            Ended::Done(_)
+            Ended::Done
         ));
         let Tile::DataFunction {
             domain,
@@ -2056,7 +2064,7 @@ mod tests {
                 consumer,
                 input,
                 notified: Projection::Nothing,
-                readers: vec![(0, false)],
+                readers: vec![0],
             };
             let dispatcher = Dispatcher::new(vec![vec![]], 1);
             let mut arrivals = [Deliveries::default()];
@@ -2093,7 +2101,7 @@ mod tests {
                 vec![handle.clone()],
             ),
             notified: Projection::Nothing,
-            readers: vec![(id, false)],
+            readers: vec![id],
         });
         assert_eq!(external_sources(&leaves).len(), 1);
         leaves[0].notified = Projection::Everything;
@@ -2163,7 +2171,7 @@ mod tests {
             consumer: consumer.clone(),
             input: SourceSubscription::ready(Arc::new(extent)),
             notified: Projection::Nothing,
-            readers: vec![(0, false)],
+            readers: vec![0],
         });
         let mut arrivals = [Deliveries::default()];
         assert!(announce(&mut leaves, &dispatcher, &mut arrivals));
@@ -2224,7 +2232,7 @@ mod tests {
                     consumer,
                     input: source,
                     notified: Projection::Nothing,
-                    readers: vec![(0, false)],
+                    readers: vec![0],
                 };
                 let mut dispatcher = Dispatcher::new(vec![vec![]], 2);
                 dispatcher.consumes_input(id, input.clone());
@@ -2327,7 +2335,7 @@ mod tests {
             consumer: Arc::from(consumer),
             input: SourceSubscription::ready(Arc::new(Extent::Base(BaseType::Int))),
             notified: Projection::Nothing,
-            readers: vec![(0, false)],
+            readers: vec![0],
         };
         assert!(announce(
             std::slice::from_mut(&mut leaf),
@@ -2408,7 +2416,13 @@ mod tests {
     }
 
     #[rstest_log::rstest]
-    fn startup_replays_retained_output_once_before_source_close(#[values(1, 4)] dop: usize) {
+    #[case::inline(1, false)]
+    #[case::parallel(4, false)]
+    #[case::no_thread_started(4, true)]
+    fn startup_replays_retained_output_once_before_source_close(
+        #[case] dop: usize,
+        #[case] refuse_threads: bool,
+    ) {
         use crate::interpreter::{
             ColumnValue,
             tile_operators::{
@@ -2443,7 +2457,7 @@ mod tests {
         ));
         let mut dispatcher = Dispatcher::new(vec![vec![], vec![source.0]], 1);
         let workers = worker_pool(&mut dispatcher, dop, |id| {
-            worker_breaker(if id == source.0 {
+            WorkerPipeline::Breaker(if id == source.0 {
                 chain.clone()
             } else {
                 output.clone()
@@ -2462,7 +2476,11 @@ mod tests {
         dispatcher.consumes_input(source, tiling.clone());
         dispatcher.consumes_input(sink, tiling);
         let mut leaves = vec![];
-        let mut plans: Vec<_> = (0..2).map(|_| Planned::default()).collect();
+        if refuse_threads {
+            dispatcher.worker_claim_probe = Some(Arc::new(|_| {
+                panic!("the coordinator consumes inline when no background thread starts")
+            }));
+        }
         let mut observer = Idle(&mut || panic!("an exhausted source finishes on its first poll"));
         let changed = in_a_run(|| {
             poll_sources(
@@ -2470,8 +2488,7 @@ mod tests {
                 &mut reach,
                 &mut leaves,
                 &mut observer,
-                Some(&mut plans),
-                &[],
+                Some(&[]),
             )
         });
         assert_eq!(
@@ -2480,12 +2497,17 @@ mod tests {
             "retained output is queued before workers start"
         );
         thread::scope(|threads| {
-            let handles = workers.start(threads, &dispatcher);
+            let handles = if refuse_threads {
+                Vec::new()
+            } else {
+                workers.start(threads, &dispatcher)
+            };
             let _coordinator = dispatcher.worker();
             assert!(in_a_run(|| drive(
                 &dispatcher,
                 &mut reach,
                 &workers,
+                !handles.is_empty(),
                 &mut leaves,
                 &mut observer,
                 changed
@@ -2501,15 +2523,38 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_idle_drain_does_not_revisit_a_store_with_readers() {
+    #[rstest_log::rstest]
+    fn a_planned_store_serializes_disjoint_morsels(#[values(1, 4)] workers: usize) {
+        use crate::interpreter::tile_operators::test_helpers::indices_between;
+
+        let store = two_writer_fan().store().unwrap();
+        let mut dispatcher = Dispatcher::new(vec![vec![]], 1);
+        let _pool = worker_pool(&mut dispatcher, workers, |_| {
+            WorkerPipeline::Store(store.clone(), InputId::ONLY)
+        });
+        let pipeline = PipelineId(0);
+        dispatcher.queue_for(pipeline, &indices_between(0, 0));
+        dispatcher.queue_for(pipeline, &indices_between(1, 1));
+        let first = dispatcher.claim_morsel(pipeline).unwrap();
+        assert!(
+            dispatcher.claim_morsel(pipeline).is_none(),
+            "a store advances one morsel at a time"
+        );
+        dispatcher.acknowledge(first);
+        let second = dispatcher.claim_morsel(pipeline).unwrap();
+        assert_eq!(second.guard, indices_between(1, 1));
+        dispatcher.acknowledge(second);
+    }
+
+    #[rstest_log::rstest]
+    fn an_idle_drain_does_not_revisit_a_store_with_readers(#[values(false, true)] threaded: bool) {
         use std::sync::mpsc;
         use std::time::Duration;
 
         let store = two_writer_fan().store().unwrap();
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1);
         let workers = WorkerPool::new(
-            1,
+            if threaded { 2 } else { 1 },
             vec![
                 Some(WorkerPipeline::Store(store.clone(), InputId::ONLY)),
                 None,
@@ -2521,7 +2566,8 @@ mod tests {
             let workers = &workers;
             let dispatcher = &dispatcher;
             threads.spawn(move || {
-                let quiet = workers.drained(dispatcher, &Generation(dispatcher.changes()));
+                let quiet =
+                    workers.drained(dispatcher, &Generation(dispatcher.changes()), threaded);
                 sent.send(quiet).unwrap();
             });
             let quiet = received.recv_timeout(Duration::from_secs(5));
@@ -2557,7 +2603,8 @@ mod tests {
         dispatcher.close(peer);
 
         let next = || {
-            let (next, (seed, _activity)) = workers.next(&dispatcher, None, &|p| workers.admits(p));
+            let (next, (seed, _activity)) =
+                workers.next(&dispatcher, None, &|p| workers.admits(p), true);
             (next, seed)
         };
         let transition = store.write();

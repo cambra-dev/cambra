@@ -1900,10 +1900,6 @@ pub trait Breaker {
 
     fn finish_parallel_input(&self) {}
 
-    fn requires_ordered_input(&self) -> bool {
-        false
-    }
-
     /// The tiling of input `input`, which `consume_impl` pulls: what a morsel's guard is a guard of, and
     /// what a source pipeline's first morsels cut.
     fn input_tiling(&self, input: InputId) -> Tiling;

@@ -77,8 +77,8 @@ ends the dispatched run and the process with it
   ([Starting a dispatched run](#starting-a-dispatched-run)) or because it is quarantined
   ([Attribution and quarantine](#attribution-and-quarantine)). Only a reload or a new binary
   resumes it.
-- **Admission stopped.** A home whose live sources admit no new input while its claims drain
-  (`Dispatcher::limit`). None of its positions is stalled. Its sources admit again without a reload
+- **Admission stopped.** A home whose live sources admit no new input while its claims drain.
+  None of its positions is stalled. Its sources admit again without a reload
   once the cause clears: its retained state falls under its limit
   ([Retained state](#retained-state)), or the supervisor lets it admit after a restart
   ([Attribution and quarantine](#attribution-and-quarantine)).
@@ -171,15 +171,12 @@ Positions are **sequential** where each depends on the one before it, as an indu
 through its accumulator ([4.6 `for` — iteration](chl-spec.md#46-for--iteration)). A stall there
 withholds the stalled position and every later position of the operator.
 
-Sequential positions are a property of the program, not of how the dispatcher runs it.
-`Breaker::requires_ordered_input` marks a breaker whose input must arrive in position order, and
-both stores set it, but only an induction store's positions are sequential: a commit store takes
-its requests in order while its items stay independent
+Both stores consume one morsel at a time. Only an induction store's positions are sequential.
+A commit store serializes the commits of independent items
 ([Ready transaction decisions](../src/interpreter/design-operators.md#ready-transaction-decisions)).
-Loop planning already decides which positions are sequential when it builds a `Transact`: one over a
-concrete iteration extent is an induction, and one over `Txn` attempts independent items that commit
-ticks serialize. Operator conversion records the decision on each breaker it builds, beside
-`requires_ordered_input`. The rules below read that record, never the breaker's kind.
+Loop planning decides which positions are sequential when it builds a `Transact`. A concrete
+iteration extent gives an induction. A `Txn` extent gives independent attempts. Operator conversion
+records this decision on each breaker for the rules below.
 
 ### A stalled position is set aside
 
@@ -522,10 +519,12 @@ bounds no memory, since one `String` can be any size. Each producer also keeps `
 maintained as it merges and releases, never by walking its state, and a home's retained state is the
 sum over its producers.
 
-A home over its limit has its admission stopped: the dispatcher sets the limit on outstanding
-morsels of each of its live sources to zero, so they admit no new input while its claims drain.
-`Dispatcher::limit` takes that limit, which no live run sets today, and it asserts a limit of at
-least one morsel, so a limit of zero needs a change to it. State that release reclaims falls back
+A home over its limit stops taking new input while its claims drain. The dispatcher currently
+polls live sources between passes. Stopping admission is future work. It requires a decision
+before taking input from the source, since the opening poll queues its morsels before workers
+start and a single morsel can hold an arbitrarily large value.
+
+State that release reclaims falls back
 under the limit, and the sources admit again. State that grows with input the home has already
 taken does not fall: once the home's claims have drained and it is still over, each of its sources
 stalls at its next position, with the kind "retained state". An HTTP route whose home has its

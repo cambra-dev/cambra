@@ -589,7 +589,8 @@ chain into one map, whose values are one column of records, `Tiling::Scalar` of 
 Fields can complete and release independently. A scalar field can be released while a sibling
 collection continues to grow; see [The release contract](#the-release-contract). A field is also
 read and notified on its own: a region of a field reaches the record's readers as that part of the
-record (`Projection::Fields`), and a selector of another field drops it. Collections
+record (`Projection::Fields`). A sibling can wake a selector, which still reads only its field.
+Collections
 retain the incremental representation described below rather than becoming successive scalar
 cells on each delivery.
 
@@ -1161,7 +1162,7 @@ pulls.
 | `MapResultToConst` | the constant | widens | Every row reads all of it. |
 | `MapResultWithSource` | the input | keeps | Pulled at the projection, so its keys are the output's. |
 | `RecordWrap`, `MapDomain`, `Restrict` | the input, the predicate | keeps | Pulled at the projection; a restricted domain is the predicate's keys that pass. |
-| `SelectField` | the input | keeps for a stream of records, and for a product of collections keeps the selected field's part of a region and drops a region naming none of it (`notifications::selecting_field`) | A region of another field says nothing of the selected one. |
+| `SelectField` | the input | keeps for a stream of records, and for a product of collections keeps the selected field's part or widens a sibling wake (`notifications::selecting_field`) | A sibling has no keys in the selected field's domain. |
 | `VariantWrap` | the payload | keeps where the result is a collection (applied at level 1 or beyond), widens at level 0 | The values at the level become one union column, which has no keys of its own at level 0. |
 | `VariantProject`, `VariantIs` | the input | keeps for a stream, widens for a bare union | A bare union has no keys of its own. |
 | `Zip` | every arm | widens at level 0, names enclosing rows below it | Any arm can complete a row. |
@@ -1718,13 +1719,12 @@ terminal. Non-collection values are normalized through
 absent from the selected value. Record layouts may differ between the source and default. A default
 without a complete value yields an empty result.
 
-Subscription attaches the consumer to the source. The default is subscribed eagerly with a no-op
-consumer. This is a notification defect: if the source finishes empty before the default is ready,
-the default's completion does not wake downstream readers. A `Memo` downstream can keep returning
-its incomplete cached result without retrying extraction. Defaults are not required to be complete
-at source completion. The default is pulled only for an empty terminal source and released
-universally once it supplies the fallback. A cached result is re-emitted until a universal output
-release. That release suppresses further emissions and releases both inputs universally.
+The source and default both notify the extraction. A default can arrive after the source finishes
+empty. Its keys belong to the result, so it wakes the whole extraction. This lets a downstream
+`Memo` retry an incomplete read. Extraction pulls the default only for an empty terminal source
+and releases it universally once it supplies the fallback. A cached result is re-emitted until a
+universal output release. That release suppresses further emissions and releases both inputs
+universally.
 
 ### Pointwise functions
 
