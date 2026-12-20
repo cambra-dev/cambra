@@ -2283,8 +2283,8 @@ fn a_store_three_collections_deep_reading_the_outermost_element(
     check_sink(code, expected);
 }
 
-/// A mutation loop run once per element of a group under a loop: in the group's own element and in
-/// the collection grouped.
+/// A mutation loop run once per element of a group under a loop: in the group's own element, in a
+/// key that reads the loop's variable, and in the collection grouped.
 #[rstest]
 #[case::in_the_element(indoc! {"
     def total(k):
@@ -2295,6 +2295,15 @@ fn a_store_three_collections_deep_reading_the_outermost_element(
     out = test_sink()
     for i in [1, 2]:
         out << sum([sum([total(e * i) for e in g]) for g in groupby([1, 1, 2], \\e -> e)])"}, "[12, 24]")]
+#[case::in_a_key_reading_the_loop_variable(indoc! {"
+    def total(k):
+        t := 0
+        for hx in [1, 2]:
+            t := t + hx * k
+        t
+    out = test_sink()
+    for i in [1, 2]:
+        out << sum([sum(g) for g in groupby([1, 1, 2], \\e -> total(e) * i)])"}, "[4, 4]")]
 #[case::in_the_collection_grouped(indoc! {"
     def total(k):
         t := 0

@@ -6587,15 +6587,19 @@ impl RefinementTemplate {
     }
 }
 
-/// A refinement predicate is a **boolean expression over
-/// [`crate::ccl::REFINEMENT_BINDER`]**: it holds no `MutDecl`, `MutWrite`, `For`,
-/// `Begin`, `LetRec`, `Transact` or `LetType`.
+/// A refinement predicate holds no `Begin`, `LetType` or `Run`: no form that a pass before
+/// planning rewrites and that lifting the predicate does not.
+///
+/// A predicate is a term in source form until planning lifts it, and the lift runs the passes
+/// between inference and planning that skip a predicate
+/// (`crate::ccl::planning::predicates::eliminate_lifted`). A loop, a mutable variable, a `defer`
+/// block and a `LetRec` are rewritten there, and a `Transact` is what that rewriting leaves in a
+/// compiled predicate. `transact_phase` rewrites a `Begin`, and no lift runs it. `uniquify` and
+/// linking remove `LetType` and `Run` before inference.
 ///
 /// Asserted at every site that installs a predicate ([`Refinement::born`], and the
-/// rewrite path's `point_at`) rather than at a later wall, because the
-/// mutability-elimination phases do not rewrite inside a predicate: a statement shape
-/// installed in one is never eliminated, and surfaces two passes later as a surviving
-/// type rather than as the term that carried it.
+/// rewrite path's `point_at`) rather than at a later wall: a form installed in one that no pass
+/// rewrites surfaces passes later as a surviving type rather than as the term that carried it.
 #[track_caller]
 pub(crate) fn debug_assert_predicate_shape(predicate: &TypedExpr) {
     #[cfg(debug_assertions)]
@@ -6603,12 +6607,7 @@ pub(crate) fn debug_assert_predicate_shape(predicate: &TypedExpr) {
         fn offending(e: &TypedExpr) -> Option<&'static str> {
             use TypedExprNode as N;
             let here = match &e.node {
-                N::MutDecl { .. } => Some("MutDecl"),
-                N::MutWrite { .. } => Some("MutWrite"),
-                N::For { .. } => Some("For"),
                 N::Begin { .. } => Some("Begin"),
-                N::LetRec { .. } => Some("LetRec"),
-                N::Transact { .. } => Some("Transact"),
                 N::LetType { .. } => Some("LetType"),
                 N::Run { .. } => Some("Run"),
                 _ => None,
@@ -6617,8 +6616,8 @@ pub(crate) fn debug_assert_predicate_shape(predicate: &TypedExpr) {
                 return here;
             }
             // A cast's `target` is a type, so `walk_children` does not reach it, while
-            // `eq_term_modulo_ty_slots` does compare that slot. A statement shape nested
-            // one refinement deep is the same violation as one at the top, so the guard
+            // `eq_term_modulo_ty_slots` does compare that slot. A form nested one refinement
+            // deep is the same violation as one at the top, so the guard
             // has to reach as deep as the comparison it backs.
             if let N::Cast { target, .. } = &e.node
                 && let Some(set) = ccl_utils::cast_target_refinement(target)
@@ -6636,8 +6635,8 @@ pub(crate) fn debug_assert_predicate_shape(predicate: &TypedExpr) {
         }
         if let Some(shape) = offending(predicate) {
             panic!(
-                "a refinement predicate holds a `{shape}`, which is a statement shape \
-                 rather than a boolean expression over the element binder: {}",
+                "a refinement predicate holds a `{shape}`, which no lift of the predicate \
+                 rewrites: {}",
                 symbolic::symbolic(predicate),
             );
         }
@@ -7214,6 +7213,47 @@ fn cmp_under_binder(
     order
 }
 
+/// The labels of a writer's keys, which its decision and its snapshot are keyed by.
+fn key_labels(keys: &[crate::ccl::Name]) -> Vec<Label> {
+    keys.iter().map(crate::ccl::Name::field_key).collect()
+}
+
+/// Compare two writers of a `Transact` (see [`cmp_term_modulo_ty_slots`]). Keys compare by
+/// label, as the `Transact`'s own do. Each tap of an earlier writer is bound over the writer's
+/// source and nothing else.
+fn cmp_writer_sites(
+    x: &crate::ccl::expr::WriterSite,
+    y: &crate::ccl::expr::WriterSite,
+    pairs: &mut Vec<(crate::ccl::Name, crate::ccl::Name)>,
+) -> std::cmp::Ordering {
+    x.ordered
+        .cmp(&y.ordered)
+        .then_with(|| key_labels(&x.read_keys).cmp(&key_labels(&y.read_keys)))
+        .then_with(|| key_labels(&x.write_keys).cmp(&key_labels(&y.write_keys)))
+        .then_with(|| x.fed_back.len().cmp(&y.fed_back.len()))
+        .then_with(|| {
+            first_unequal(
+                x.fed_back
+                    .iter()
+                    .zip(&y.fed_back)
+                    .map(|((_, l), (_, m))| l.cmp(m)),
+            )
+        })
+        .then_with(|| {
+            let base = pairs.len();
+            pairs.extend(
+                x.fed_back
+                    .iter()
+                    .zip(&y.fed_back)
+                    .map(|((a, _), (b, _))| (a.name.clone(), b.name.clone())),
+            );
+            let order = cmp_term_modulo_ty_slots_go(&x.source, &y.source, pairs);
+            pairs.truncate(base);
+            order
+        })
+        .then_with(|| cmp_term_modulo_ty_slots_go(&x.body, &y.body, pairs))
+}
+
 /// Compare two cast targets' domain-refinement predicates term-wise (see
 /// [`cmp_term_modulo_ty_slots`]): a target with none before one with some, then by the
 /// number of predicates, then by the predicates of each sorted in this order.
@@ -7409,12 +7449,12 @@ fn shape_rank(node: &TypedExprNode) -> u8 {
         N::LoadFrom(_) => 37,
         N::Reading(_) => 38,
         N::Error => 39,
-        // The shapes no term this walk compares holds. They have a rank, so a comparison
-        // with another shape is answered, and no arm, so two of one shape panic.
         N::Comprehension { .. } => 40,
         N::DefGroup { .. } => 41,
         N::LetRec { .. } => 42,
         N::Transact { .. } => 43,
+        // The declarations, which no term this walk compares holds. They have a rank, so a
+        // comparison with another shape is answered, and no arm, so two of one shape panic.
         N::LetType { .. } => 44,
         N::Run { .. } => 45,
         N::Member { .. } => 46,
@@ -7920,14 +7960,110 @@ fn cmp_term_modulo_ty_slots_go(
         ) => {
             cmp_paired_refs(pairs, n1, n2).then_with(|| cmp_term_modulo_ty_slots_go(v1, v2, pairs))
         }
+        // Every binding's name is in scope in every binding's value and in the body, so the
+        // binders pair before any value is compared.
+        (
+            N::LetRec {
+                bindings: g1,
+                body: b1,
+            },
+            N::LetRec {
+                bindings: g2,
+                body: b2,
+            },
+        )
+        | (
+            N::DefGroup {
+                bindings: g1,
+                body: b1,
+            },
+            N::DefGroup {
+                bindings: g2,
+                body: b2,
+            },
+        ) => g1.len().cmp(&g2.len()).then_with(|| {
+            let base = pairs.len();
+            pairs.extend(
+                g1.iter()
+                    .zip(g2)
+                    .map(|((x, _), (y, _))| (x.name.clone(), y.name.clone())),
+            );
+            let order = first_unequal(
+                g1.iter()
+                    .zip(g2)
+                    .map(|((_, x), (_, y))| cmp_term_modulo_ty_slots_go(x, y, pairs)),
+            )
+            .then_with(|| cmp_term_modulo_ty_slots_go(b1, b2, pairs));
+            pairs.truncate(base);
+            order
+        }),
+        // A generator's target is in scope in its own guards, in every later generator and in
+        // the element; its source is not.
+        (
+            N::Comprehension {
+                generators: g1,
+                element: e1,
+            },
+            N::Comprehension {
+                generators: g2,
+                element: e2,
+            },
+        ) => {
+            let base = pairs.len();
+            let mut order = g1.len().cmp(&g2.len());
+            for (x, y) in g1.iter().zip(g2) {
+                if order.is_ne() {
+                    break;
+                }
+                order = cmp_term_modulo_ty_slots_go(&x.iter, &y.iter, pairs);
+                pairs.push((x.target.name.clone(), y.target.name.clone()));
+                order = order.then_with(|| cmp_term_lists(&x.guards, &y.guards, pairs));
+            }
+            let order = order.then_with(|| cmp_term_modulo_ty_slots_go(e1, e2, pairs));
+            pairs.truncate(base);
+            order
+        }
+        // A key is a field of the history record, which a read projects by its label, so keys
+        // compare by label (`Name::field_key`). The domain decides the engine, as a block's
+        // does; the writer parameter is the type of a binder, which the comparison leaves out.
+        (
+            N::Transact {
+                keys: k1,
+                writers: w1,
+                domain: d1,
+                parameter: _,
+            },
+            N::Transact {
+                keys: k2,
+                writers: w2,
+                domain: d2,
+                parameter: _,
+            },
+        ) => cmp_type_for_term(d1, d2)
+            .then_with(|| k1.len().cmp(&k2.len()))
+            .then_with(|| {
+                first_unequal(k1.iter().zip(k2).map(|(x, y)| {
+                    x.name
+                        .field_key()
+                        .cmp(&y.name.field_key())
+                        .then_with(|| x.site.cmp(&y.site))
+                        .then_with(|| cmp_term_modulo_ty_slots_go(&x.init, &y.init, pairs))
+                }))
+            })
+            .then_with(|| w1.len().cmp(&w2.len()))
+            .then_with(|| {
+                first_unequal(
+                    w1.iter()
+                        .zip(w2)
+                        .map(|(x, y)| cmp_writer_sites(x, y, pairs)),
+                )
+            }),
         _ => {
             // Two nodes of one shape that reach here are a shape with no arm, which has no
             // order, and answering one would make a term compare unequal to a structural
-            // copy of itself. `LetRec`, `Transact`, `LetType`, `Run`, `Comprehension` and
-            // `DefGroup` are the shapes left out. A predicate never acquires one: the phases
-            // that mint them do not rewrite inside a predicate
-            // (`debug_assert_predicate_shape`). Neither does a discharge's captured argument,
-            // taken during inference, before those phases run.
+            // copy of itself. `LetType` and `Run` are the shapes left out: they are
+            // declarations, which `uniquify` and linking remove before inference, and a
+            // predicate written in a source states no declaration.
             let (x, y) = (shape_rank(&a.node), shape_rank(&b.node));
             assert_ne!(
                 x,
@@ -8045,6 +8181,56 @@ fn hash_term_modulo_ty_slots<H: std::hash::Hasher>(
             scope.push((**position).clone());
             hash_under_binder(state, scope, &target.name, &[body]);
             scope.pop();
+        }
+        TypedExprNode::LetRec { bindings, body } | TypedExprNode::DefGroup { bindings, body } => {
+            bindings.len().hash(state);
+            let base = scope.len();
+            scope.extend(bindings.iter().map(|(b, _)| b.name.clone()));
+            for (_, value) in bindings {
+                hash_term_modulo_ty_slots(value, state, scope);
+            }
+            hash_term_modulo_ty_slots(body, state, scope);
+            scope.truncate(base);
+        }
+        TypedExprNode::Comprehension {
+            generators,
+            element,
+        } => {
+            generators.len().hash(state);
+            let base = scope.len();
+            for g in generators {
+                hash_term_modulo_ty_slots(&g.iter, state, scope);
+                scope.push(g.target.name.clone());
+                g.guards.len().hash(state);
+                for guard in &g.guards {
+                    hash_term_modulo_ty_slots(guard, state, scope);
+                }
+            }
+            hash_term_modulo_ty_slots(element, state, scope);
+            scope.truncate(base);
+        }
+        TypedExprNode::Transact { keys, writers, .. } => {
+            keys.len().hash(state);
+            for k in keys {
+                k.name.field_key().hash(state);
+                k.site.hash(state);
+                hash_term_modulo_ty_slots(&k.init, state, scope);
+            }
+            writers.len().hash(state);
+            for w in writers {
+                w.ordered.hash(state);
+                key_labels(&w.read_keys).hash(state);
+                key_labels(&w.write_keys).hash(state);
+                w.fed_back.len().hash(state);
+                let base = scope.len();
+                for (binding, label) in &w.fed_back {
+                    label.hash(state);
+                    scope.push(binding.name.clone());
+                }
+                hash_term_modulo_ty_slots(&w.source, state, scope);
+                scope.truncate(base);
+                hash_term_modulo_ty_slots(&w.body, state, scope);
+            }
         }
         TypedExprNode::Case {
             scrutinee,
@@ -9096,22 +9282,14 @@ mod tests {
         assert!(!eq_term_modulo_ty_slots(&a, &build("total", "x", 2)));
     }
 
-    /// A statement shape reaching a predicate is reported where the predicate is
+    /// A form no lift rewrites reaching a predicate is reported where the predicate is
     /// installed, so the pass that built it is named.
     #[test]
     #[cfg(debug_assertions)]
-    #[should_panic(expected = "which is a statement shape")]
-    fn a_statement_shape_in_a_predicate_is_reported_at_the_boundary() {
-        let offending = TypedExpr::for_loop(
-            Name::raw("x"),
-            Occurrence::mint(),
-            TypedExpr::var(Name::raw("xs")),
-            TypedExpr::mut_write(
-                Name::raw("acc"),
-                Occurrence::mint(),
-                TypedExpr::lit(Lit::int(1)),
-            ),
-        );
+    #[should_panic(expected = "which no lift of the predicate rewrites")]
+    fn a_begin_in_a_predicate_is_reported_at_the_boundary() {
+        let offending =
+            TypedExpr::begin(Type::default_txn_for_tests(), TypedExpr::lit(Lit::int(1)));
         let _ = Refinement::born(Rc::new(offending));
     }
 
@@ -9121,17 +9299,11 @@ mod tests {
     /// has to find it.
     #[test]
     #[cfg(debug_assertions)]
-    #[should_panic(expected = "which is a statement shape")]
-    fn a_statement_shape_under_a_cast_target_is_reported_too() {
-        let offending = Rc::new(TypedExpr::for_loop(
-            Name::raw("x"),
-            Occurrence::mint(),
-            TypedExpr::var(Name::raw("xs")),
-            TypedExpr::mut_write(
-                Name::raw("acc"),
-                Occurrence::mint(),
-                TypedExpr::lit(Lit::int(1)),
-            ),
+    #[should_panic(expected = "which no lift of the predicate rewrites")]
+    fn a_begin_under_a_cast_target_is_reported_too() {
+        let offending = Rc::new(TypedExpr::begin(
+            Type::default_txn_for_tests(),
+            TypedExpr::lit(Lit::int(1)),
         ));
         let target = Type::Fun {
             binder: FunBinder::None,

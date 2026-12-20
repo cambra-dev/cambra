@@ -940,24 +940,26 @@ fn test_nested_generator_functions(#[case] code: &str, #[case] expected: Tile) {
     check_tile(code, expected);
 }
 
-/// A generator called in a filter or a group-by key: its body stays in the predicate until
-/// planning lifts the predicate or the key out of it, which channelizes it.
+/// A function with a loop called in a filter or a group-by key: its body stays in the predicate
+/// until planning lifts the predicate or the key out of it, which runs mutability elimination
+/// and channelize on it. A generator's loop becomes the collection its channel builds, and a
+/// mutation loop a `Transact`, one per element where the call reads the element.
 #[rstest]
-#[case::in_a_filter(indoc! {r#"
+#[case::a_generator_in_a_filter(indoc! {r#"
     def triples(hxs):
         for hx in hxs:
             yield hx * 3
     out = test_sink()
     out << sum([x for x in [1, 4, 7] if max(triples([1, 2])) > x + 1])
 "#}, "[(): 5]")]
-#[case::in_a_key(indoc! {r#"
+#[case::a_generator_in_a_key(indoc! {r#"
     def triples(hxs):
         for hx in hxs:
             yield hx * 3
     out = test_sink()
     out << sum([sum(g) for g in groupby([1, 1, 2], \e -> max(triples([1, 2])) // e)])
 "#}, "[(): 4]")]
-#[case::in_a_key_under_a_loop(indoc! {r#"
+#[case::a_generator_in_a_key_under_a_loop(indoc! {r#"
     def triples(hxs):
         for hx in hxs:
             yield hx * 3
@@ -965,7 +967,54 @@ fn test_nested_generator_functions(#[case] code: &str, #[case] expected: Tile) {
     for i in [1, 2]:
         out << sum([sum(g) for g in groupby([1, 1, 2], \e -> max(triples([1, 2])) * i)])
 "#}, "[4, 4]")]
-fn a_generator_called_in_a_predicate(#[case] source: &str, #[case] expected: &str) {
+#[case::a_mutation_loop_in_a_filter(indoc! {r#"
+    def total(k):
+        t := 0
+        for hx in [1, 2]:
+            t := t + hx * k
+        t
+    out = test_sink()
+    out << sum([x for x in [1, 4, 7] if total(x) > 5])
+"#}, "[(): 11]")]
+#[case::a_mutation_loop_reading_no_element_in_a_filter(indoc! {r#"
+    def total(k):
+        t := 0
+        for hx in [1, 2]:
+            t := t + hx * k
+        t
+    out = test_sink()
+    out << sum([x for x in [1, 4, 7] if total(2) > x])
+"#}, "[(): 5]")]
+#[case::a_mutation_loop_in_a_key(indoc! {r#"
+    def total(k):
+        t := 0
+        for hx in [1, 2]:
+            t := t + hx * k
+        t
+    out = test_sink()
+    out << sum([sum(g) for g in groupby([1, 1, 2], \e -> total(e) // 4)])
+"#}, "[(): 4]")]
+#[case::a_mutation_loop_in_a_filter_under_a_loop(indoc! {r#"
+    def total(k):
+        t := 0
+        for hx in [1, 2]:
+            t := t + hx * k
+        t
+    out = test_sink()
+    for i in [1, 2]:
+        out << sum([x for x in [1, 4, 7] if total(x) * i > 5])
+"#}, "[11, 12]")]
+#[case::a_mutation_loop_in_a_key_under_a_loop(indoc! {r#"
+    def total(k):
+        t := 0
+        for hx in [1, 2]:
+            t := t + hx * k
+        t
+    out = test_sink()
+    for i in [1, 2]:
+        out << sum([sum(g) * i for g in groupby([1, 1, 2], \e -> total(e))])
+"#}, "[4, 8]")]
+fn a_loop_called_in_a_predicate(#[case] source: &str, #[case] expected: &str) {
     check_sink(source, expected);
 }
 
