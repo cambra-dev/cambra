@@ -53,7 +53,6 @@ fn every_probed_node_is_an_operator_of_the_served_graph() {
     ctx.subscribe_context().probes().enable();
     let result = cambra::interpreter::dispatcher::run_program(&mut compiled, 1)
         .expect("the probe fixture dispatches")
-        .main
         .expect("the program has a main output");
     assert!(result.is_terminal(), "the fixture completes: {result:?}");
     let values @ cambra::interpreter::Tile::Scalar(_) = result else {

@@ -171,7 +171,7 @@ pub(crate) fn run_program_with_ctx(
         .expect("pipeline test expects main")
         .tiling()
         .clone();
-    let run = cambra::interpreter::dispatcher::run_program(&mut compiled, 1)
+    let main = cambra::interpreter::dispatcher::run_program(&mut compiled, 1)
         .unwrap_or_else(|why| panic!("dispatcher refused pipeline test: {why}"));
     // The run releases `main`'s producer whole and hands it back. A released region never comes
     // back out, so a read of it after the run answers empty or trips the release assertion in
@@ -190,8 +190,7 @@ pub(crate) fn run_program_with_ctx(
         after.is_empty(),
         "a read after the run's universal release returned {after:?}"
     );
-    let result =
-        sort_function_by_domain(run.main.expect("pipeline main output").closed_over(&tiling));
+    let result = sort_function_by_domain(main.expect("pipeline main output").closed_over(&tiling));
     (*compiled.ast, result)
 }
 

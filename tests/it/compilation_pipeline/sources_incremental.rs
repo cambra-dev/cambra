@@ -138,8 +138,8 @@ fn test_source_filter_nonterminal() {
 }
 
 /// A dispatched run hands its `main` output only the rows the filter keeps. The filter over a
-/// source marks each key it rejects deleted in its answer, and `Run::main` holds every row it is
-/// handed.
+/// source marks each key it rejects deleted in its answer, and the returned tile holds every
+/// row it receives.
 #[test]
 fn a_main_output_holds_no_row_its_filter_rejects() {
     let mut ctx = GlobalContext::default();
@@ -161,7 +161,6 @@ fn a_main_output_holds_no_row_its_filter_rejects() {
     let mut compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
     let main = cambra::interpreter::dispatcher::run_program(&mut compiled, 1)
         .unwrap_or_else(|why| panic!("dispatcher refused the run: {why}"))
-        .main
         .expect("a main output");
     let Tile::DataFunction {
         domain, deleted, ..

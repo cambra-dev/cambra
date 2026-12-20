@@ -117,7 +117,7 @@ fn dropping_a_live_program_releases_its_sinks() {
         .run(1, &|_| Arc::new(IgnoreMain), &mut Capped(0))
         .expect("the program dispatches");
     assert!(
-        matches!(ended, Ended::Done(_)),
+        matches!(ended, Ended::Done),
         "the program finishes within {CAP} drained passes"
     );
     let (_, program) = live.program(MAIN_BRANCH).expect("`main` runs");
