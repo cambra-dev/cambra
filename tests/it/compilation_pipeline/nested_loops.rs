@@ -520,6 +520,76 @@ fn a_nested_loop_composes_with_collections(#[case] program: &str, #[case] total:
     check_scalar(program, Value::int(total));
 }
 
+/// An inner loop over a mutable map: it reads the map it writes, runs over a list read from
+/// an entry, feeds beside its writes, and removes and inserts entries keyed by a tuple.
+#[rstest]
+// Key "a" goes 1, 2, then 4, 6 in the second outer row, and "b" goes 1, then 3.
+#[case::reads_its_own_writes(
+    indoc! {r#"
+        m: Mut(Map(String, Int)) := empty_map()
+        for x in [1, 2]:
+            for k in ["a", "b", "a"]:
+                m[k] := m[k].unwrap_or(0) + x
+        sum(m)
+    "#},
+    9
+)]
+#[case::over_a_list_from_an_entry(
+    indoc! {r"
+        lists: Mut(Map(Int, List(Int))) := box(map([(1, box([4, 5]))]))
+        seen: Mut(Map(Int, Int)) := empty_map()
+        for u in [1, 2]:
+            for i in lists[u].unwrap_or(box([])):
+                seen[i] := i * 10 + u
+            lists[u] := box([])
+        sum(seen)
+    "},
+    41 + 51
+)]
+#[case::over_a_list_from_an_unwritten_map(
+    indoc! {r"
+        lists: Mut(Map(Int, List(Int))) := box(map([(1, box([4, 5]))]))
+        seen: Mut(Map(Int, Int)) := empty_map()
+        for u in [1, 2]:
+            for i in lists[u].unwrap_or(box([])):
+                seen[i] := i * 10 + u
+        sum(seen)
+    "},
+    41 + 51
+)]
+// The feed sends 10, 20, 30 per outer row, and the map ends `{1: 3, 2: 4, 3: 5}`.
+#[case::feeds_beside_its_writes(
+    indoc! {r"
+        out: Feed(_)
+        m: Mut(Map(Int, Int)) := empty_map()
+        for x in [1, 2]:
+            for k in [1, 2, 3]:
+                m[k] := k + x
+                out << k * 10
+        sum(out) * 1000 + sum(m)
+    "},
+    120_012
+)]
+// The final carts are `1: [3]`, `2: [2]` and `3: [1, 3]`, each `(i, c) ↦ i * 10 + c`.
+#[case::removes_and_inserts_tuple_keys(
+    indoc! {r"
+        carts: Mut(Map(Int, List(Int))) := empty_map()
+        index: Mut(Map({Int, Int}, Int)) := empty_map()
+        for (c, new_lines) in [(1, box([1, 2])), (2, box([2])), (1, box([3])), (3, box([1, 3]))]:
+            old_lines = carts[c].unwrap_or(box([]))
+            carts[c] := new_lines
+            for i in old_lines:
+                index.remove((i, c))
+            for i in new_lines:
+                index[(i, c)] := i * 10 + c
+        sum(index)
+    "},
+    31 + 22 + 13 + 33
+)]
+fn an_inner_loop_over_a_mutable_map(#[case] program: &str, #[case] total: i64) {
+    check_scalar(program, Value::int(total));
+}
+
 /// A concatenation as the inner source. Answers 90 once it compiles.
 ///
 /// The inner source is read once per outer row, so the `++` is read at a projected index

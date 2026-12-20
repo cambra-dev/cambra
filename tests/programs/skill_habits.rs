@@ -1272,34 +1272,6 @@ const ROWS: &[Row] = &[
         )],
     ),
     row(
-        "a `for` inside `with begin():`",
-        &[
-            refused(
-                indoc! {"
-                    x: Cell(Int) := 0
-                    for i in [1]:
-                        with begin():
-                            for j in [1, 2]:
-                                x += j
-                    await_final(x)
-                "},
-                "a `with begin():` block supports mutable writes (`x := …`, `x += …`), local bindings",
-            ),
-            writes(
-                indoc! {r"
-                    import std::io::stdout
-                    import std::string
-                    x: Cell(Int) := 0
-                    for i in [1]:
-                        with begin():
-                            x += sum([j for j in [1, 2]])
-                    stdout::writeln(string::from_int(await_final(x)))
-                "},
-                &["3"],
-            ),
-        ],
-    ),
-    row(
         "importing a module that keeps a counter",
         &[
             refused(

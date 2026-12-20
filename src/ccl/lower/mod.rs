@@ -1438,6 +1438,20 @@ impl LoweringContext {
         self.root_cells.contains(name) && !self.is_shadowed(name)
     }
 
+    /// `scope` with every root cell a name here refers to. A function body captures the cells
+    /// declared around it without binding them, so a loop in it that writes one carries the
+    /// cell as an accumulator as a loop beside the declaration does.
+    pub(super) fn with_root_cells(&self, scope: &HashSet<String>) -> HashSet<String> {
+        let mut scope = scope.clone();
+        scope.extend(
+            self.root_cells
+                .iter()
+                .filter(|name| !self.is_shadowed(name))
+                .cloned(),
+        );
+        scope
+    }
+
     /// Snapshot the type-alias table so a block's declarations can be undone on
     /// exit. Paired with [`restore_type_aliases`](Self::restore_type_aliases).
     pub(super) fn snapshot_type_aliases(&self) -> HashMap<String, Vec<DeclaredAlias>> {

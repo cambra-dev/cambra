@@ -1463,6 +1463,41 @@ fn lower_nested_loop(
     ))
 }
 
+/// Lower a `for` statement in a `with begin():` block to the `For` node an inner loop in
+/// a loop body lowers to. Its accumulators are the variables in `scope` its body writes:
+/// a cell, whose transaction-local value the loop folds, or a mutable variable declared
+/// outside the block. The writer walk folds the loop into the block's decision as a nested
+/// recurrence (`src/ccl/design/mutability.md`, "A loop in a transaction").
+pub(super) fn lower_tx_loop(
+    target: &Spanned<AssignTarget>,
+    iter: &Spanned<ChlExpr>,
+    body: &[Spanned<ChlStmt>],
+    scope: &HashSet<String>,
+    for_span: Span,
+    ctx: &mut LoweringContext,
+) -> Result<Expr, LoweringError> {
+    let scope = &ctx.with_root_cells(scope);
+    let pattern = ForPattern::of(target, body, ctx);
+    let shadowed;
+    let (target, body, scope) = match &pattern {
+        Some(p) => {
+            shadowed = p.shadow(scope);
+            (&p.target, p.body.as_slice(), &shadowed)
+        }
+        None => (target, body, scope),
+    };
+    let acc_names = find_mutation_loop_vars(body, scope);
+    let site = ForSite {
+        target,
+        iter,
+        body_stmts: body,
+        acc_names: &acc_names,
+        outer_bindings: scope,
+        for_span,
+    };
+    lower_nested_loop(&site, None, ctx)
+}
+
 /// The mutable variables a loop body **introduces**, against the statement that
 /// introduces each.
 ///

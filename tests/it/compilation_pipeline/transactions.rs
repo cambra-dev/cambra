@@ -544,8 +544,12 @@ fn reply_stream(positions: &[u64], values: &[i64]) -> Tile {
 /// the same `Value` through `scalar_tile_to_column_value`, so this asserts on the
 /// *value* rather than the (path-dependent) tile shape.
 fn final_mut_var_value(code: &str) -> Value {
+    tile_value(run_pipeline(code))
+}
+
+/// The one `Value` a final read's tile holds, whichever shape the read path gives it.
+fn tile_value(tile: Tile) -> Value {
     use cambra::interpreter::tile_operators::scalar_tile_to_column_value;
-    let tile = run_pipeline(code);
     // A **keyed** mutable variable reads back as the collection it is, one key per row.
     // Fold it to the single map value the callers assert on, which is the shape-independence
     // this helper exists for.
@@ -10148,6 +10152,339 @@ fn an_array_cell_commits_whole() {
     assert_eq!(
         index_int_entries(final_mut_var_value(code)),
         [(0, 7), (1, 9)]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A loop in a transaction
+//
+// A `for` loop in a `with begin():` block is an induction loop over the transaction-local
+// value of each cell it writes, in its source's key order, and the block commits once
+// (`src/ccl/design/mutability.md`, "A loop in a transaction"). A cell a loop writes commits
+// whole: its footprint is the whole cell.
+// ---------------------------------------------------------------------------
+
+/// A loop over a literal writes each item's entry, beside the entries the map held.
+#[test]
+fn a_loop_in_a_block_writes_an_entry_per_item() {
+    let code = indoc! {r#"
+        m: Cell(Map(Int, Int)) := box(map([(0, 5)]))
+        with begin():
+            for k in [1, 2, 3]:
+                m[k] := k * 10
+        await_final(m)
+    "#};
+    assert_eq!(
+        map_entries_int(&final_mut_var_value(code)),
+        [(0, 5), (1, 10), (2, 20), (3, 30)]
+    );
+}
+
+/// A loop accumulates into a scalar cell: each iteration reads the previous one's write.
+#[test]
+fn a_loop_in_a_block_accumulates_into_a_cell() {
+    check_scalar(
+        indoc! {r#"
+            x: Cell(Int) := 0
+            for i in [1, 2]:
+                with begin():
+                    for j in [1, 2]:
+                        x := x * 10 + j
+            await_final(x)
+        "#},
+        Value::int(1212),
+    );
+}
+
+/// A cell a loop writes commits whole: neither the block's writer nor the loop's recurrence
+/// in it plans an entry access.
+#[test]
+fn a_cell_a_loop_writes_commits_whole() {
+    let code = indoc! {r#"
+        m: Cell(Map(Int, Int)) := empty_map()
+        for x in [1, 2]:
+            with begin():
+                for k in [0, 10]:
+                    m[k + x] := x
+        await_final(m)
+    "#};
+    assert_eq!(planned_entry_accesses(code), [None, None]);
+}
+
+/// A loop runs over a list read from a cell's entry at the block's snapshot.
+#[test]
+fn a_loop_in_a_block_runs_over_a_list_read_from_a_cell() {
+    let code = indoc! {r#"
+        lists: Cell(Map(Int, List(Int))) := box(map([(1, box([4, 5, 6]))]))
+        seen: Cell(Map(Int, Int)) := empty_map()
+        with begin():
+            for x in lists[1].unwrap_or(box([])):
+                seen[x] := x + 1
+        await_final(seen)
+    "#};
+    assert_eq!(
+        map_entries_int(&final_mut_var_value(code)),
+        [(4, 5), (5, 6), (6, 7)]
+    );
+}
+
+/// Loops write and remove entries keyed by a tuple. Each value encodes its key, so the sum
+/// names the entries left: `(3, 8)`, `(4, 9)` and `(5, 9)`.
+#[test]
+fn a_loop_in_a_block_writes_and_removes_tuple_keys() {
+    check_scalar(
+        indoc! {r#"
+            index: Cell(Map({Int, Int}, Int)) := box(map([((1, 7), 17), ((2, 7), 27), ((3, 8), 38)]))
+            with begin():
+                for i in [1, 2]:
+                    index.remove((i, 7))
+                for i in [4, 5]:
+                    index[(i, 9)] := i * 10 + 9
+            sum(await_final(index))
+        "#},
+        Value::int(38 + 49 + 59),
+    );
+}
+
+/// A statement after a loop reads the loop's writes: the map is `{1: 100, 2: 200}`.
+#[test]
+fn a_read_after_a_loop_sees_its_writes() {
+    check_scalar(
+        indoc! {r#"
+            m: Cell(Map(Int, Int)) := box(map([(1, 1)]))
+            out: Cell(Int) := 0
+            with begin():
+                for k in [1, 2]:
+                    m[k] := k * 100
+                out := sum(m) + m[2].unwrap_or(0)
+            await_final(out)
+        "#},
+        Value::int(500),
+    );
+}
+
+/// A read in a loop sees the statements before the loop and the earlier iterations: key 1
+/// goes 5, 15, 25, key 2 goes 1, 11, and key 3 is written once. A read of a cell the loop
+/// does not write reads the block's snapshot.
+#[rstest]
+#[case::own_writes(indoc! {r#"
+    m: Cell(Map(Int, Int)) := box(map([(1, 5)]))
+    with begin():
+        m[2] := 1
+        for k in [1, 2, 3, 1]:
+            m[k] := m[k].unwrap_or(0) + 10
+    await_final(m)
+"#}, &[(1, 25), (2, 11), (3, 10)])]
+#[case::another_cell(indoc! {r#"
+    prices: Cell(Map(Int, Int)) := box(map([(1, 5), (2, 7)]))
+    m: Cell(Map(Int, Int)) := empty_map()
+    with begin():
+        for k in [1, 2, 3]:
+            m[k] := prices[k].unwrap_or(0)
+    await_final(m)
+"#}, &[(1, 5), (2, 7), (3, 0)])]
+fn a_read_in_a_loop_sees_earlier_writes(#[case] code: &str, #[case] expected: &[(i64, i64)]) {
+    assert_eq!(map_entries_int(&final_mut_var_value(code)), expected);
+}
+
+/// Iterations run in the source's key order, so the last write of a key is the one left.
+#[test]
+fn a_loop_writing_a_key_twice_leaves_the_later_write() {
+    let code = indoc! {r#"
+        m: Cell(Map(Int, Int)) := empty_map()
+        with begin():
+            for (k, v) in [(1, 10), (2, 20), (1, 30)]:
+                m[k] := v
+        await_final(m)
+    "#};
+    assert_eq!(
+        map_entries_int(&final_mut_var_value(code)),
+        [(1, 30), (2, 20)]
+    );
+}
+
+/// A loop under `if` runs in the transactions whose guard holds.
+#[test]
+fn a_loop_under_a_guard_runs_where_the_guard_holds() {
+    let code = indoc! {r#"
+        m: Cell(Map(Int, Int)) := empty_map()
+        for x in [1, 2]:
+            with begin():
+                if x == 2:
+                    for k in [0, 1]:
+                        m[k + x] := x * 100
+                else:
+                    m[0] := x
+        await_final(m)
+    "#};
+    assert_eq!(
+        map_entries_int(&final_mut_var_value(code)),
+        [(0, 1), (2, 200), (3, 200)]
+    );
+}
+
+/// A loop in a helper the block calls writes the cell the helper captures, and the place a
+/// borrowed parameter names.
+#[rstest]
+#[case::captured_cell(indoc! {r#"
+    m: Cell(Map(Int, Int)) := empty_map()
+    def add_all(ks: List(Int)):
+        for k in ks:
+            m[k] := k * 2
+    with begin():
+        add_all(box([1, 2]))
+    await_final(m)
+"#})]
+#[case::borrowed_parameter(indoc! {r#"
+    m: Cell(Map(Int, Int)) := empty_map()
+    def add_all(acc: Mut(Map(Int, Int)), ks: List(Int)):
+        for k in ks:
+            acc[k] := k * 2
+    with begin():
+        add_all(&m, box([1, 2]))
+    await_final(m)
+"#})]
+fn a_loop_in_a_helper_writes_the_cell_it_reaches(#[case] code: &str) {
+    assert_eq!(
+        map_entries_int(&final_mut_var_value(code)),
+        [(1, 2), (2, 4)]
+    );
+}
+
+/// An exception escaping the block after a loop discards the loop's writes and its feeds. The
+/// second transaction raises: only `x == 1` commits, writing keys 1 and 11 and feeding 1 and
+/// 11.
+#[test]
+fn an_abort_after_a_loop_discards_its_writes() {
+    check_scalar(
+        indoc! {r#"
+            out: Feed(_)
+            m: Cell(Map(Int, Int)) := box(map([(0, 100)]))
+            for x in [1, 2]:
+                try:
+                    with begin():
+                        for k in [0, 10]:
+                            m[k + x] := x
+                            out << k + x
+                        if x == 2:
+                            raise x
+                except Int:
+                    pass
+            sum(out) * 1000 + sum(await_final(m))
+        "#},
+        Value::int(12 * 1000 + 102),
+    );
+}
+
+/// Two sources run blocks whose loops write one map. Each block commits whole, so a
+/// conflicting commit retries against the other's writes, and every write lands.
+#[test]
+fn loops_from_two_sources_write_one_map() {
+    let code = indoc! {r#"
+        m: Cell(Map(Int, Int)) := empty_map()
+        for x in [1, 2]:
+            with begin():
+                for k in [0, 10]:
+                    m[k + x] := x
+        for y in [3]:
+            with begin():
+                for k in [0, 1]:
+                    m[k + y] := y * 100
+        await_final(m)
+    "#};
+    assert_eq!(
+        map_entries_int(&final_mut_var_value(code)),
+        [(1, 1), (2, 2), (3, 300), (4, 300), (11, 1), (12, 2)]
+    );
+}
+
+/// A feed in a loop sends one value per iteration when the block commits.
+#[test]
+fn a_feed_in_a_loop_sends_each_iteration() {
+    check_scalar(
+        indoc! {r#"
+            out: Feed(_)
+            m: Cell(Map(Int, Int)) := empty_map()
+            with begin():
+                for k in [1, 2, 3]:
+                    m[k] := k
+                    out << k * 10
+            sum(out) * 1000 + sum(await_final(m))
+        "#},
+        Value::int(60 * 1000 + 6),
+    );
+}
+
+/// A loop nested in a loop in a block writes an entry per pair of items.
+#[test]
+fn nested_loops_in_a_block_write_an_entry_per_pair() {
+    let code = indoc! {r#"
+        m: Cell(Map(Int, Int)) := empty_map()
+        with begin():
+            for a in [1, 2]:
+                for b in [10, 20]:
+                    m[a + b] := a
+        await_final(m)
+    "#};
+    assert_eq!(
+        map_entries_int(&final_mut_var_value(code)),
+        [(11, 1), (12, 2), (21, 1), (22, 2)]
+    );
+}
+
+/// The carts-by-item index: each update replaces a cart's lines and moves the cart's
+/// `(item, cart)` entries in the index to match. The index equals the one computed from
+/// scratch from the final carts, `(i, c) ↦ i * 10 + c` for every line `i` of cart `c`. In
+/// source order the final carts are `1: [3]`, `2: [2]` and `3: [1, 3]`.
+#[test]
+fn a_carts_by_item_index_matches_its_computation_from_scratch() {
+    let code = indoc! {r#"
+        carts: Cell(Map(Int, List(Int))) := empty_map()
+        index: Cell(Map({Int, Int}, Int)) := empty_map()
+        updates = [(1, box([1, 2])), (2, box([2])), (1, box([3])), (3, box([1, 3]))]
+        for (c, new_lines) in updates:
+            with begin():
+                old_lines = carts[c].unwrap_or(box([]))
+                carts[c] := new_lines
+                for i in old_lines:
+                    index.remove((i, c))
+                for i in new_lines:
+                    index[(i, c)] := i * 10 + c
+        final_carts = await_final(carts)
+        scratch: Mut(Map({Int, Int}, Int)) := empty_map()
+        for c in [1, 2, 3]:
+            for i in final_carts[c].unwrap_or(box([])):
+                scratch[(i, c)] := i * 10 + c
+        (scratch, await_final(index))
+    "#};
+    let Tile::Record { fields, .. } = run_pipeline(code) else {
+        panic!("expected a pair of maps")
+    };
+    let entries = |field: &str| {
+        let Value::Function(bindings) = tile_value(fields[field].clone()) else {
+            panic!("expected a map")
+        };
+        let int = |v: &Value| match v {
+            Value::Int(n) => n.to_i64().unwrap(),
+            other => panic!("expected an Int, got {other:?}"),
+        };
+        let mut out: Vec<((i64, i64), i64)> = bindings
+            .iter()
+            .map(|entry| {
+                let Value::Record(key) = &entry.input else {
+                    panic!("expected an (item, cart) key, got {:?}", entry.input)
+                };
+                ((int(&key["_0"]), int(&key["_1"])), int(&entry.output))
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let maintained = entries("_1");
+    assert_eq!(maintained, entries("_0"));
+    assert_eq!(
+        maintained,
+        [((1, 3), 13), ((2, 2), 22), ((3, 1), 31), ((3, 3), 33)]
     );
 }
 

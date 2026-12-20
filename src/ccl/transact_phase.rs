@@ -1629,6 +1629,17 @@ fn write_off_a_spine(expr: &Expr) -> Option<(NodeId, NodeId)> {
                     TypedExprNode::Case { .. } => branches(expr),
                     // A nested block is refused as a nested transaction before here.
                     TypedExprNode::Begin { .. } => None,
+                    // A loop's body is a spine of its own, which the walk folds as a
+                    // recurrence nested in the block's decision; its source is evaluated
+                    // once, where the loop stands.
+                    TypedExprNode::For { iter, body, .. } => here(iter).or_else(|| spine(body)),
+                    // A loop that only feeds rides the decision as taps
+                    // ([`crate::ccl::channelize::loop_contributions`]).
+                    _ if crate::ccl::ccl_utils::loop_parts(expr).is_some()
+                        || matches!(expr.node, TypedExprNode::Compose(_)) =>
+                    {
+                        None
+                    }
                     _ => here(expr),
                 };
                 found.or_else(|| spine(body))
@@ -4412,6 +4423,9 @@ struct HoistedFeed {
     value_ty: Type,
     /// The site of the feed the tap carries ([`crate::ccl::site`]).
     fed_at: Option<Rc<crate::ccl::site::Site>>,
+    /// The loops in the block around the feed. Each is one level of collection in the
+    /// fed value, which the channel flattens into its key beside the transaction's item.
+    levels: usize,
 }
 
 /// Assemble the transaction `letrec` from the built writers/keys/feeds and
@@ -4643,6 +4657,7 @@ fn plan_store(
                 tap_ty,
                 value_ty: f.value.row.clone(),
                 fed_at: f.fed_at,
+                levels: f.levels,
             });
         }
     }
@@ -4886,11 +4901,12 @@ impl StorePlan {
                     ),
                 );
                 let view = Expr::compose(steps).with_ty(row.clone());
-                // One value per item: the tap is keyed by the item its transaction ran for.
+                // One value per item: the tap is keyed by the item its transaction ran for,
+                // and by the positions of the loops in the block around the feed.
                 LoopFeed {
                     defer: f.defer.clone(),
                     view: crate::ccl::feed_nest::FeedValue::new(view, row),
-                    levels: 1,
+                    levels: 1 + f.levels,
                     site: f.fed_at.clone(),
                 }
             })

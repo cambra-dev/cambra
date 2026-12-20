@@ -985,6 +985,10 @@ fn recover_writer(site_dom: &Type, def: Expr, group_bindings: &HashSet<Name>) ->
 
     let (read_keys, source, body) =
         factor_txn_decision(decision, site_dom, &binding.name, group_bindings);
+    // A loop in the block is a recurrence nested in the decision, over its parameter. The
+    // parameter is settled once the decision is factored, so the loop is planned against it
+    // here, as an inner loop of an induction writer is.
+    let body = inline_decision_lets(plan_loops(body));
 
     WriterSite {
         point_reads,
