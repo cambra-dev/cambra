@@ -4369,7 +4369,11 @@ it is not treated as a concrete demand that selects one candidate.
 Refinement predicates also contain type slots. After resolving a predicate,
 `type_element_reads_from_base` types its element reads from the refined base, following
 projection paths through products. Updating only the element binder's occurrence would
-leave projection slots with stale witness names.
+leave projection slots with stale witness names. A constructor observer applied to an element
+read, `ctor_is(N::c)` or `ctor_payload(N::c)`, is typed at the base's instance of `N` too. A join
+keeps a refinement both sides state with one side's term, so the `__elem ▷ ctor_is(Option::some)`
+of `[Option::some(1), Option::some(2)]` arrives with its observer typed at `Option(Int@1)`, and
+the joined base is `Option(Int)`.
 
 A proven lookup `xs[i]!` on a sum emits the same application constraint as any other proven
 lookup: `type(xs) <: (type(i) ⇒ ?r)`, with a funkind variable on the demand. The codomain receives
@@ -6324,11 +6328,36 @@ negation of each tag an arm before it names. A `match` with an arm whose body a 
 state (`smt::type_may_state`) states nothing of its result: copying an arbitrary body into a type
 would copy a program into it. A type may not state an arm that writes or feeds, so the refinement
 stays off the `match`es the mutability phases rewrite into guards (`tag_case_to_guard_case`), whose
-re-derived type would lack it. The grammar is closed under substituting an expression in it for a
-name, so such a substitution does not change whether a `match` states its result. Inlining that
-moves a definiens outside the grammar into the list elements that read its binder drops each
-refinement of a value that reads the binder outside a list literal (`inline::forget_in_types`), so
-the type a `match` recorded agrees with the one the check after inlining derives.
+re-derived type would lack it.
+
+#### A discharge of a term a type may not state
+
+Three rules state a term of the program in a type, and each states only a term a type may state
+(`smt::type_may_state`): a constructor's payload (`nominal::ctor_refinements`), a `match`'s
+scrutinee (`nominal::arm_facts`) and a `match`'s arm bodies (`derived_case_refinement`). Each puts
+the term in an operand of `≡` or in the argument of a constructor observer. The grammar is closed
+under substituting an expression in it for a name, so such a substitution does not change whether
+these rules state a term.
+
+A pass after inference that discharges a name to a term outside the grammar first drops, from the
+types it substitutes in, each refinement that reads the name in an operand of `≡` or in an
+observer's argument (`subst::forget_in_types`). The check after the pass derives none of those
+refinements from the term it finds, so the recorded type and the derived one agree. Every other
+refinement stays: a collection's domain or a filter's predicate states any term, and the check
+derives it again. The env discharges (`Subst::discharge_env_in_place`,
+`Subst::discharge_env_in_type`, `Subst::discharge_env_in_binder`) and `Subst::discharge_in_place`
+run the drop, and the codomain discharge of a dependent application does not, because the check
+discharges the codomain at the same argument.
+
+Two passes discharge such terms. Inlining moves a definiens into the list elements that read its
+binder, and `[Option::some(sum([1, 2]))]` moves an aggregate there. The mutability phases replace
+a read of a mutable variable with the value it holds where the read stands
+([mutability.md](mutability.md#reading-a-cell-after-a-write-in-the-block)): after `m[k] := 𝑣` the
+read `m[𝑥].unwrap_or(0)` reads `(m, k, 𝑣) ▷ insert`, and the refinement `unwrap_or`'s `match` put on
+its result is dropped.
+
+Before inlining the property does not hold of every type. A call's type is its callee's codomain
+at the argument, whatever the argument is, so `(xs[0], 0) ▷ unwrap_or` states `xs[0]` under `≡`.
 
 #### Unreachable arms
 

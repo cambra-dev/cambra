@@ -3026,6 +3026,29 @@ fn an_option_built_in_a_collection_literal(#[case] code: &str) {
     check_scalar(code, Value::int(1));
 }
 
+/// Values one constructor builds from different payloads join to the type at the payloads' join,
+/// and the join keeps the refinement both state, `__elem ▷ ctor_is(Option::some)`. The kept term
+/// is one side's, whose `ctor_is` is typed at that side's instance, `Option(Int@1)`; it is typed
+/// again at the joined base, `Option(Int)` (`ccl_utils::type_element_reads_from_base`).
+#[rstest]
+#[case::a_list("sum([v.unwrap_or(0) for v in [Option::some(1), Option::some(2)]])", 3)]
+#[case::map_values(
+    "sum([v.unwrap_or(0) for v in values(map([\"a\": Option::some(1), \"b\": Option::some(2)]))])",
+    3
+)]
+#[case::a_cell_seed_a_block_overwrites(
+    indoc! {r#"
+        m: Cell(Map(String, Option(Int))) := box(map(["a": Option::some(1), "b": Option::some(2)]))
+        with begin():
+            m["a"] := Option::none
+        sum([v.unwrap_or(0) for v in values(await_final(m))])
+    "#},
+    2
+)]
+fn options_of_one_constructor_join_at_the_payloads_join(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
 /// An `Option` of a boxed list reads through an annotation on a second binding. The declaration of
 /// `Option(T)` requires nothing of `T` (`stdlib/src/std.cambra`).
 #[rstest]

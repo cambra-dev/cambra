@@ -2842,6 +2842,23 @@ type, the `𝑉` of its `Mut(𝑉, 𝐷)` binder, refinements included. The writ
 of the writer's parameter are typed at it too. The join of the arms' own types drops a refinement
 that holds of every value the variable takes (`joined_ty`), which the write set states.
 
+#### Reading a cell after a write in the block
+
+The walk's environment maps each name it resolves to what the name holds where the walk stands, and
+a statement after a write reads the written value in place of the variable. After `m[k] := 𝑣`, the
+read `m[𝑥].unwrap_or(0)` reads `((m, k, 𝑣) ▷ insert, 𝑥) ▷ lookup?`. A segment snapshot the walk
+inlines puts its definiens in place of its binder, such as `empty_map` for the binding of a call
+that returns one, and a read through a `Ref` reads a `match` on the reference.
+
+The block's types state the names the walk discharges: `unwrap_or`'s `match` refines its result by
+facts about the lookup it matches. A type may not state an `insert`, a builtin constant or a
+`match`, so the discharge drops each refinement that states such a term under `≡` or in a
+constructor observer's argument, and keeps the rest
+([type-inference.md](type-inference.md#a-discharge-of-a-term-a-type-may-not-state)). The check
+after the phase derives the same type: the lookup's `match` states nothing of a scrutinee a type
+may not state. `a_block_reads_an_entry_of_a_map_it_wrote` in
+`tests/it/compilation_pipeline/transactions.rs` covers the shapes.
+
 A tap carries a feed's value at the feed's row, the type inference records on the `Feed`
 ([A contribution crosses the binders after its target](type-inference.md#a-contribution-crosses-the-binders-after-its-target)).
 The row reads the loops around the feed and no read of a mutable variable, so it states the value

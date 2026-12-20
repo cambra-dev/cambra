@@ -804,7 +804,7 @@ fn a_guard_that_is_not_a_fact_of_its_arm_leaves_the_unwrap_unproven(#[case] get:
 
 /// A proven lookup into a map bound to a name, as an element of a list literal: 10 + 5. Inlining
 /// moves `m`'s definition into the element, and a type may not state it, so inlining drops what
-/// the types stated of `m` (`inline::forget_in_types`) and the check after inlining accepts the
+/// the types stated of `m` (`subst::forget_in_types`) and the check after inlining accepts the
 /// tree. Op-conversion then refuses the element, as it refuses every element constant folding
 /// does not reduce to a value (`sum([sum([1, 2]), 5])`, `sum([m[1].unwrap_or(0), 5])`): it
 /// compiles a list literal to one table.

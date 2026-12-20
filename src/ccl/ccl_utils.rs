@@ -3451,9 +3451,16 @@ pub fn free_witnesses(expr: &Expr) -> BTreeSet<crate::ccl::ty::WitnessId> {
 /// the base carries refinements, and what a read has narrowing it is its own business — a
 /// nested filter's inner predicate sees the outer refinement and the base does not carry it
 /// yet. So only the part that says *which index* is taken from the base.
-pub(crate) fn type_element_reads_from_base(pred: &mut Expr, base: &Type) {
+///
+/// **A constructor observer applied to a read is typed from the base too.** `ctor_is(N::c)` and
+/// `ctor_payload(N::c)` are typed at the instance of `N` they observe, `N(𝐴…) ⇒ Bool` and
+/// `N(𝐴…) ⇒ 𝑃`. A join keeps a refinement both sides state, such as the
+/// `__elem ▷ ctor_is(Option::some)` of `Option::some(1)` and of `Option::some(2)`, with one side's
+/// term, and that term's observer is typed at that side's instance, `Option(Int@1)`. The
+/// joined base is `Option(Int)`, so the observer is typed again at the base's instance.
+pub(crate) fn type_element_reads_from_base(vars: &mut dyn Vars, pred: &mut Expr, base: &Type) {
     /// `expr`'s own path if it reads the element, retyping every read at or below it.
-    fn go(expr: &mut Expr, base: &Type) -> Option<Vec<ProjKey>> {
+    fn go(vars: &mut dyn Vars, expr: &mut Expr, base: &Type) -> Option<Vec<ProjKey>> {
         match &mut expr.node {
             TypedExprNode::Var(n) if n.is_elem() => {
                 if let Some(t) = base_at(base, &[]) {
@@ -3462,9 +3469,28 @@ pub(crate) fn type_element_reads_from_base(pred: &mut Expr, base: &Type) {
                 return Some(Vec::new());
             }
             TypedExprNode::Apply { function, argument }
+                if matches!(
+                    &function.node,
+                    TypedExprNode::Builtin(Builtin::CtorIs(_) | Builtin::CtorPayload(_))
+                ) =>
+            {
+                let path = go(vars, argument, base)?;
+                // An observer of an instance the base does not have at this path observes
+                // something the base is not, and is left as it is, as a projection is.
+                if let Some(observed @ Type::Nominal(_, args)) =
+                    base_at(base, &path).map(Type::peel_refinements)
+                {
+                    if let TypedExprNode::Builtin(Builtin::CtorPayload(ctor)) = &function.node {
+                        take_index_from(&mut expr.ty, &ctor.payload_at(vars, args));
+                    }
+                    function.ty = Type::fun(observed.clone(), expr.ty.clone());
+                }
+                return None;
+            }
+            TypedExprNode::Apply { function, argument }
                 if matches!(&function.node, TypedExprNode::Proj(_)) =>
             {
-                let mut path = go(argument, base)?;
+                let mut path = go(vars, argument, base)?;
                 let TypedExprNode::Proj(key) = &function.node else {
                     unreachable!("guarded by the match arm")
                 };
@@ -3494,13 +3520,13 @@ pub(crate) fn type_element_reads_from_base(pred: &mut Expr, base: &Type) {
                 shadowed = names.iter().any(|n| n.is_elem());
             }
             crate::ccl::scope::ScopedItemMut::Child(child) if !shadowed => {
-                go(child, base);
+                go(vars, child, base);
             }
             _ => {}
         });
         None
     }
-    go(pred, base);
+    go(vars, pred, base);
 }
 
 /// Re-base `slot` on `from`'s shape, keeping `slot`'s own refinements.

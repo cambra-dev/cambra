@@ -2970,6 +2970,9 @@ impl Subst {
         if !is_free(binder, e) {
             return;
         }
+        if !crate::ccl::infer::solver::smt::type_may_state(term) {
+            forget_in_types(e, &HashSet::from([binder.clone()]));
+        }
         // The template itself is not placed in the tree; each replacement is
         // materialized by as_expr_preserving.
         Subst::discharge(binder.clone(), term.clone_preserving_ids()).rewrite_expr_in(vars, e);
@@ -2997,6 +3000,7 @@ impl Subst {
         ids: Ids,
     ) -> TypedExpr {
         let live_names = free_among(env.keys(), &e);
+        forget_in_types(&mut e, &unstatable(env, |name| live_names.contains(name)));
         let live: BTreeMap<Binder, Mapping> = env
             .iter()
             .filter(|(name, _)| live_names.contains(*name))
@@ -3033,7 +3037,8 @@ impl Subst {
         if live.is_empty() {
             return ty.clone();
         }
-        Subst::of_binders(live).apply_type_in(vars, ty)
+        let ty = forget_in_type(ty, &unstatable(env, |name| live.contains_key(name)));
+        Subst::of_binders(live).apply_type_in(vars, &ty)
     }
 
     /// Substitute into a detached binding's declared type and optional annotation.
@@ -3056,6 +3061,7 @@ impl Subst {
         if live.is_empty() {
             return;
         }
+        forget_in_binder(b, &unstatable(env, |name| live.contains_key(name)));
         let subst = Subst::of_binders(live);
         b.ty = subst.apply_type_in(vars, &b.ty);
         if let Some(annotation) = &mut b.user_annotation {
@@ -4428,6 +4434,127 @@ pub fn binder_scope(
                 other => vec![other.clone(); names.len()],
             };
             names.into_iter().zip(types).collect()
+        }
+    }
+}
+
+/// The keys of `env` whose term a type may not state
+/// ([`type_may_state`](crate::ccl::infer::solver::smt::type_may_state)), among `live`.
+fn unstatable(
+    env: &HashMap<Name, TypedExpr>,
+    mut live: impl FnMut(&Name) -> bool,
+) -> HashSet<Name> {
+    env.iter()
+        .filter(|(name, term)| live(name) && !crate::ccl::infer::solver::smt::type_may_state(term))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// Drop from every type `expr` holds, its binders' types and the terms its types hold included,
+/// each refinement that states one of `names` where a type states only what a type may state
+/// ([`forget_in_type`]).
+///
+/// A discharge runs this for each name whose term a type may not state
+/// ([`type_may_state`](crate::ccl::infer::solver::smt::type_may_state)), before it substitutes
+/// the term. Three rules state a term of the program in a type, and each states it only when a
+/// type may state it: a constructor's payload ([`ctor_refinements`]), a `match`'s scrutinee
+/// ([`arm_facts`]) and a `match`'s arm bodies (its derived refinement). A check after the
+/// discharge derives none of their refinements about such a term, so the recorded types must
+/// state none either. The grammar is closed under substituting a term in it for a name, so a
+/// discharge of a term a type may state needs nothing dropped
+/// (`src/ccl/design/type-inference.md`, "A discharge of a term a type may not state").
+///
+/// [`ctor_refinements`]: crate::ccl::nominal::ctor_refinements
+/// [`arm_facts`]: crate::ccl::nominal::arm_facts
+pub(crate) fn forget_in_types(expr: &mut TypedExpr, names: &HashSet<Name>) {
+    if names.is_empty() {
+        return;
+    }
+    crate::util::ensure_sufficient_stack(|| {
+        expr.walk_type_slots_mut(|ty| *ty = forget_in_type(ty, names));
+        expr.walk_binders_mut(|b| forget_in_binder(b, names));
+        expr.walk_children_mut(|child| forget_in_types(child, names));
+    })
+}
+
+/// [`forget_in_types`] for a binding held apart from the expression that binds it.
+pub(crate) fn forget_in_binder(b: &mut TypedBinding, names: &HashSet<Name>) {
+    if names.is_empty() {
+        return;
+    }
+    b.ty = forget_in_type(&b.ty, names);
+    if let Some(annotation) = &mut b.user_annotation {
+        annotation.ty = forget_in_type(&annotation.ty, names);
+    }
+}
+
+/// `ty` without each refinement whose predicate states one of `names` in a position only a term
+/// a type may state fills ([`states_where_only_statable`]), and with the same refinements dropped
+/// from the types of the terms it holds. Every other refinement stays, a collection's domain and a
+/// filter's predicate among them: the rules that derive those state any term.
+pub(crate) fn forget_in_type(ty: &Type, names: &HashSet<Name>) -> Type {
+    if names.is_empty() || !names.iter().any(|name| is_free_in_type(name, ty)) {
+        return ty.clone();
+    }
+    let mut ty = without_refinements_stating(ty, names);
+    crate::ccl::ccl_utils::walk_held_terms_mut(&mut ty, &PredMemo::new(), &(), &mut |held, _| {
+        if !names.iter().any(|name| is_free(name, held)) {
+            return false;
+        }
+        forget_in_types(held, names);
+        true
+    });
+    ty
+}
+
+fn without_refinements_stating(ty: &Type, names: &HashSet<Name>) -> Type {
+    match ty {
+        Type::Refinement(base, refinements) => Type::refined(
+            without_refinements_stating(base, names),
+            refinements
+                .iter()
+                .filter(|r| !states_where_only_statable(names, &r.predicate))
+                .cloned()
+                .collect(),
+        ),
+        _ => {
+            let mut ty = ty.clone();
+            ty.walk_children_mut(|child| *child = without_refinements_stating(child, names));
+            ty
+        }
+    }
+}
+
+/// Whether `predicate` reads one of `names` in an operand of `≡` or in the argument of a
+/// constructor observer (`ctor_is`, `ctor_payload`). Only the rules that state what a type may
+/// state build those forms over a term of the program ([`forget_in_types`]); a predicate reading
+/// the refinement's element there, as `__elem ▷ ctor_is(Option::none)`, reads none of `names`.
+fn states_where_only_statable(names: &HashSet<Name>, predicate: &TypedExpr) -> bool {
+    use crate::ccl::{BinOpKind, Builtin, CompareKind};
+    let reads = |e: &TypedExpr| {
+        names
+            .iter()
+            .any(|name| crate::ccl::ccl_utils::is_free_in_value(name, e))
+    };
+    match &predicate.node {
+        TypedExprNode::BinOp {
+            op: BinOpKind::Compare(CompareKind::SameValue),
+            left,
+            right,
+            ..
+        } => reads(left) || reads(right),
+        TypedExprNode::Apply { function, argument }
+            if matches!(
+                function.node,
+                TypedExprNode::Builtin(Builtin::CtorIs(_) | Builtin::CtorPayload(_))
+            ) =>
+        {
+            reads(argument)
+        }
+        _ => {
+            let mut found = false;
+            predicate.walk_children(|c| found = found || states_where_only_statable(names, c));
+            found
         }
     }
 }

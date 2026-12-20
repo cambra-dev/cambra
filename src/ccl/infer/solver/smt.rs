@@ -742,9 +742,10 @@ fn literal_component<'e>(product: &'e TypedExpr, key: &ProjKey) -> Option<&'e Ty
 ///
 /// The grammar is closed under substituting an expression in it for a name, which is what
 /// inlining does to a type a call's argument reaches, so whether a type may state an expression
-/// does not change between the type inference records and the type a later check derives. Where
-/// inlining moves a definiens outside the grammar into the list elements that read its binder, it
-/// drops what types state of the binder (`inline::forget_in_types`). The grammar is wider than
+/// does not change between the type inference records and the type a later check derives. A pass
+/// that discharges a name to a term outside the grammar drops what types state of the name under
+/// `≡` or in a constructor observer's argument
+/// ([`forget_in_types`](crate::ccl::subst::forget_in_types)). The grammar is wider than
 /// what the encoding reads ([`in_term_fragment`]): the encoding drops what it cannot read of an
 /// antecedent.
 pub(crate) fn type_may_state(e: &TypedExpr) -> bool {

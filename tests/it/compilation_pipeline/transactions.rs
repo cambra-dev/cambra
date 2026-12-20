@@ -7487,6 +7487,149 @@ fn a_checked_lookup_of_an_absent_key_in_a_writing_transaction() {
     );
 }
 
+/// A block reads an entry of a map it wrote earlier in the same block, through a `match` on the
+/// lookup (`unwrap_or`, or a helper whose body is one). Inside the block a read of the map is
+/// its value after the writes before it, the `insert` chain the mutability phases build, and
+/// the lookup's `match` types its result by a refinement stating the lookup. A type may not
+/// state an `insert`, so the phases drop that refinement where they put the chain in place of
+/// the map (`subst::forget_in_types`); the check after them derives none for it. A read in a
+/// branch is bound to a name before it is fed: a row a block feeds keeps no refinement that reads
+/// a name, so a fed read alone states nothing of the chain.
+#[rstest]
+#[case::unwrap_or_after_a_write_at_another_key(
+    indoc! {r#"
+        m: Cell(Map(String, Int)) := empty_map()
+        out = test_sink()
+        for x in ["a", "b", "a"]:
+            with begin():
+                m["p"] := 1
+                m[x] := m[x].unwrap_or(0) + 1
+                out << m[x].unwrap_or(0)
+    "#},
+    "[1, 1, 2]"
+)]
+#[case::a_read_bound_before_the_write_and_one_after(
+    indoc! {r#"
+        def get0(o: Option(Int)) => Int:
+            o.unwrap_or(0)
+        m: Cell(Map(String, Int)) := empty_map()
+        out = test_sink()
+        for x in ["a", "b", "a"]:
+            with begin():
+                b = get0(m[x])
+                m[x] := b + 1
+                a = get0(m[x])
+                out << a * 10 + b
+    "#},
+    "[10, 10, 21]"
+)]
+#[case::the_value_of_a_value_position_block(
+    indoc! {r#"
+        def get0(o: Option(Int)) => Int:
+            o.unwrap_or(0)
+        m: Cell(Map(String, Int)) := empty_map()
+        out = test_sink()
+        for x in ["a", "b", "a"]:
+            v = with begin():
+                m[x] := get0(m[x]) + 1
+                get0(m[x])
+            out << v
+    "#},
+    "[1, 1, 2]"
+)]
+#[case::a_read_bound_after_a_write_under_an_if(
+    indoc! {r#"
+        def get0(o: Option(Int)) => Int:
+            o.unwrap_or(0)
+        m: Cell(Map(String, Int)) := empty_map()
+        out = test_sink()
+        for x in ["a", "b", "a"]:
+            with begin():
+                if x != "b":
+                    m[x] := get0(m[x]) + 1
+                    a = get0(m[x])
+                    out << a
+    "#},
+    "[0: 1, 2: 2]"
+)]
+#[case::reads_bound_after_writes_in_both_branches(
+    indoc! {r#"
+        def get0(o: Option(Int)) => Int:
+            o.unwrap_or(0)
+        m: Cell(Map(String, Int)) := empty_map()
+        out = test_sink()
+        for x in ["a", "b", "a"]:
+            with begin():
+                if x == "a":
+                    m["n"] := get0(m["n"]) + 1
+                    m[x] := get0(m[x]) + 10
+                    a = get0(m[x])
+                    out << a
+                else:
+                    m[x] := get0(m[x]) + 100
+                    a = get0(m[x])
+                    out << a
+    "#},
+    "[`out<<(0): 10, `out<<(2): 20, `out<<#1(1): 100]"
+)]
+fn a_block_reads_an_entry_of_a_map_it_wrote(#[case] code: &str, #[case] expected: &str) {
+    check_sink(code, expected);
+}
+
+/// A write through a `Ref` to a map reads the entry it replaces. The block's reads of `*r` are a
+/// `match` on the reference, which a type may not state, so the refinement `unwrap_or` puts on
+/// its result is dropped where the reference is resolved, as for an `insert` chain
+/// (`a_block_reads_an_entry_of_a_map_it_wrote`).
+#[test]
+fn a_write_through_a_ref_reads_the_entry_it_replaces() {
+    let value = final_mut_var_value(indoc! {r#"
+        def bump(r: Ref(Map(String, Int)), k: String, d: Int):
+            (*r)[k] := (*r)[k].unwrap_or(0) + d
+        m: Cell(Map(String, Int)) := empty_map()
+        for x in ["a", "b", "a"]:
+            with begin():
+                bump(ref(m), x, 5)
+        await_final(m)
+    "#});
+    assert_eq!(
+        map_entries(&value),
+        vec![("a".to_string(), 10), ("b".to_string(), 5)]
+    );
+}
+
+/// `unwrap_or` on an entry of a map of maps, with a default from a function. The default is a
+/// binding of the empty map, and the block's reads replace the binding with `empty_map`, which a
+/// type may not state.
+#[rstest]
+#[case::read_only(
+    indoc! {r#"
+        def empty_ss() => Map(String, String):
+            empty_map()
+        idx: Cell(Map(String, Map(String, String))) := empty_map()
+        out = test_sink()
+        for x in ["k", "j"]:
+            with begin():
+                out << sum([1 for v in values(idx[x].unwrap_or(empty_ss()))])
+    "#},
+    "[0, 0]"
+)]
+#[case::written_back(
+    indoc! {r#"
+        def empty_ss() => Map(String, String):
+            empty_map()
+        idx: Cell(Map(String, Map(String, String))) := empty_map()
+        out = test_sink()
+        for x in ["a", "b"]:
+            with begin():
+                idx[x] := idx["k"].unwrap_or(empty_ss())
+                out << sum([1 for v in values(idx[x].unwrap_or(empty_ss()))])
+    "#},
+    "[0, 0]"
+)]
+fn unwrap_or_on_an_entry_of_a_map_of_maps(#[case] code: &str, #[case] expected: &str) {
+    check_sink(code, expected);
+}
+
 /// A checked lookup in a writing transaction at keys a data source delivers, the storefront's
 /// `inventory[req.body.sku]` shape: the absent key `2` answers `none` against its own
 /// transaction's snapshot rather than waiting for every transaction's, and the replies at the

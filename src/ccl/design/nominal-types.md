@@ -458,9 +458,10 @@ a program into the type. A type may state `box` of what it may state. Inlining m
 into the list elements that read its binder and discharges the binder in every type in the
 binder's scope (`inline::discharge_in_types`), so the element `Option::some(box([1]))` and its
 list's element type both state `box([1])`. Where a type may not state the definiens, as for the
-aggregate in `[Option::some(sum([1, 2]))]`, inlining first drops each refinement of a value that
-reads the binder outside a list literal (`inline::forget_in_types`), so neither type states the
-payload, as the check after inlining derives. A type's copy of the list moves with the list.
+aggregate in `[Option::some(sum([1, 2]))]`, inlining first drops each refinement that states the
+binder under `≡` or in a constructor observer's argument (`subst::forget_in_types`), so neither
+type states the payload, as the check after inlining derives (`type-inference.md`,
+[A discharge of a term a type may not state](type-inference.md#a-discharge-of-a-term-a-type-may-not-state)). A type's copy of the list moves with the list.
 The solver drops what it cannot read of `𝑎`, as it drops any antecedent outside its fragment.
 
 The same-value judgment `≡` is `CompareKind::SameValue`, a compiler-generated proposition.
