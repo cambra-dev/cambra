@@ -355,10 +355,7 @@ fn emit_node_inner(
             binding,
             bound_expr,
             body,
-        } => {
-            presence_of_compound_target(body, ctx)?;
-            emit_let(binding, bound_expr, body, reads, ctx)?
-        }
+        } => emit_let(binding, bound_expr, body, reads, ctx)?,
 
         TypedExprNode::LetType { .. } => {
             unreachable!("uniquify removes every `LetType`")
@@ -2139,53 +2136,6 @@ fn stamped_option(ty: &Type) -> std::rc::Rc<crate::ccl::nominal::NominalDecl> {
     }
 }
 
-/// A compound write `p op= v` reads the entry it replaces through a binding emitted before the
-/// write, so a key a partial map cannot show present is refused here, with the message the
-/// write's own path gives (`emit_write_path`), before that read fails as a type mismatch.
-fn presence_of_compound_target(
-    mut body: &Expr,
-    ctx: &mut InferCtx,
-) -> Result<(), LocatedInferError> {
-    use crate::ccl::place::Projection;
-    while let TypedExprNode::Let { body: inner, .. } = &body.node {
-        body = inner;
-    }
-    let TypedExprNode::MutWrite { place, .. } = &body.node else {
-        return Ok(());
-    };
-    if !place.reads_entry {
-        return Ok(());
-    }
-    let Some(root) = place.binding() else {
-        return Ok(());
-    };
-    let root_ty = ctx.instantiate_binding(root)?;
-    let Some(mut content) = root_ty.mut_value_type().cloned() else {
-        return Ok(());
-    };
-    for step in &place.path {
-        match step {
-            Projection::Field { key, .. } => match field_of(&content, key) {
-                Ok(field) => content = field.clone(),
-                Err(_) => return Ok(()),
-            },
-            Projection::Index(key) => {
-                if content.sum().is_some() {
-                    return Err(LocatedInferError::new(
-                        InferError::Unsupported(PRESENCE_NEEDED.to_string()),
-                        key.node_id(),
-                    ));
-                }
-                let Some((_, _, value)) = keyed_access_types(ctx.solver(), &content) else {
-                    return Ok(());
-                };
-                content = value;
-            }
-        }
-    }
-    Ok(())
-}
-
 const PRESENCE_NEEDED: &str =
     "a path through a map entry needs a proof that the key is present in this map";
 
@@ -2245,7 +2195,7 @@ fn emit_place_path<C: Typing>(
         Projection::Field { key, .. } => projected_field_type(content, root, key, at)?,
         Projection::Index(key) => {
             let key_ty = emit_value_read(key, ctx)?;
-            projected_entry_type(content, &key_ty, root, access, rest.is_empty(), at, ctx)?
+            projected_entry_type(content, &key_ty, root, access, at, ctx)?
         }
     };
     emit_place_path(rest, &child, root, access, ctx)
@@ -2297,18 +2247,23 @@ pub(super) fn projected_field_type(
 }
 
 /// The type of the entry `key_ty` selects in `content`, the collection a path through `root`
-/// reaches. Only a terminal write or written capability may name an entry the map lacks.
+/// reaches. A loan selects only an entry a partial map is known to hold, and nothing proves one
+/// present, so a loan of a partial map's entry is refused.
+///
+/// A write needs no proof here. Its terminal index may introduce an entry, and lowering binds
+/// a checked read `c[k]!` beside the write for every index the path continues past, and for a
+/// compound write's terminal index (`lower::exprs::lower_place_write`). That read's `!` is
+/// what proves the key present. A written capability names a region, which holds nothing where
+/// the key is absent.
 pub(super) fn projected_entry_type<C: Typing>(
     content: &Type,
     key_ty: &Type,
     root: &dyn std::fmt::Display,
     access: PathAccess,
-    terminal: bool,
     at: NodeId,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
-    let allow_missing = terminal && matches!(access, PathAccess::Write | PathAccess::Capability);
-    if !allow_missing && content.sum().is_some() {
+    if matches!(access, PathAccess::Loan) && content.sum().is_some() {
         return Err(LocatedInferError::new(
             InferError::Unsupported(PRESENCE_NEEDED.to_string()),
             at,

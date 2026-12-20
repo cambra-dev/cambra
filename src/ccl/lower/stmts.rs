@@ -2029,7 +2029,7 @@ pub(super) fn lower_projected_write(
     }
     let place = lower_write_place(path, chl_parser::ast::WriteForm::Assign, ctx)?;
     let val = lower_assigned_value(value, preceding, outer_bindings, ctx)?;
-    Ok(ctx.tag_image(Expr::mut_write_place(place, val), span))
+    lower_place_write(place, span, ctx, |place| Expr::mut_write_place(place, val))
 }
 
 /// Infallible variant of [`extract_name_target`]: returns the name when

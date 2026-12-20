@@ -764,8 +764,20 @@ pub(super) fn lower_subscript(
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
     let collection = lower_expr(target, ctx)?;
-    let collection = indexable_values(collection, target.span, ctx);
     let key = lower_expr(index, ctx)?;
+    checked_lookup(collection, target.span, key, span, ctx)
+}
+
+/// The checked lookup `collection[key]`, of the collection's values: `collection`, lowered
+/// at `at`, and `key`, both already lowered.
+pub(super) fn checked_lookup(
+    collection: Expr,
+    at: Span,
+    key: Expr,
+    span: Span,
+    ctx: &mut LoweringContext,
+) -> Result<Expr, LoweringError> {
+    let collection = indexable_values(collection, at, ctx);
     // Pair collection and key so point-free conversion can treat lookup as a morphism
     // from a zip. Record both manufactured nodes; the caller tags the Apply root.
     // See `src/ccl/design/provenance.md`, "The recorder".
@@ -1049,10 +1061,10 @@ fn aug_binop(
     )
 }
 
-/// A compound write reads the same place it writes. Bind the reference operand and each
-/// computed index once, for the value read and the write. The bindings are A-normalization's
-/// own, so they stay operands of the write beside its right-hand side
-/// ([`crate::ccl::infer::check_places`]).
+/// A compound write `p op= e` is `p := p! op e`: it reads the place it writes, through the
+/// checked read the spelling `p!` names (`docs/chl-spec.md`, "Projected writes"). The
+/// reference operand and each index are bound once, for the read and the write
+/// ([`bind_place_operands`]).
 pub(super) fn lower_projected_aug_write(
     path: &Spanned<ChlExpr>,
     op: AugOp,
@@ -1062,6 +1074,57 @@ pub(super) fn lower_projected_aug_write(
 ) -> Result<Expr, LoweringError> {
     let mut place = lower_write_place(path, chl_parser::ast::WriteForm::Compound, ctx)?;
     place.reads_entry = true;
+    let bindings = bind_place_operands(&mut place, span, ctx);
+    let read = checked_place_read(&place, place.path.len(), span, ctx)?;
+    let value = aug_binop(read, op, rhs, span, ctx);
+    let write = ctx.tag_image(Expr::mut_write_place(place, value), span);
+    Ok(bind_around(write, bindings, span, ctx))
+}
+
+/// A write whose path continues past an index, `c[k]!.x := e` or `c[k]![j] := e`, reads the
+/// entry each such index names: the `!` on it is a read's, and states that the key is present
+/// (`docs/chl-spec.md`, "Projected writes"). The read of the path up to its last such index is
+/// bound beside the write, so inference proves its `!`s as it proves any read's, from the facts
+/// in scope at the write. The write's place then selects entries the read showed present. The
+/// reference operand and each index are bound once, for the read and the write
+/// ([`bind_place_operands`]).
+///
+/// `write` builds the write from its place, so any write through a place takes the same proof.
+/// A path with no index before its last step reads nothing and is written as it stands.
+pub(super) fn lower_place_write(
+    mut place: crate::ccl::place::Place,
+    span: Span,
+    ctx: &mut LoweringContext,
+    write: impl FnOnce(crate::ccl::place::Place) -> Expr,
+) -> Result<Expr, LoweringError> {
+    use crate::ccl::place::Projection;
+    let read_steps = place.path[..place.path.len().saturating_sub(1)]
+        .iter()
+        .rposition(|step| matches!(step, Projection::Index(_)))
+        .map(|last| last + 1);
+    let Some(read_steps) = read_steps else {
+        return Ok(ctx.tag_image(write(place), span));
+    };
+    let bindings = bind_place_operands(&mut place, span, ctx);
+    let present = checked_place_read(&place, read_steps, span, ctx)?;
+    let write = ctx.tag_image(write(place), span);
+    let occurrence = ctx.occurrence_at(span);
+    let write = ctx.tag_machinery(
+        Expr::let_bind(Name::anf_temp(), occurrence, present, write),
+        span,
+        "lower.place_present",
+    );
+    Ok(bind_around(write, bindings, span, ctx))
+}
+
+/// Replace the reference operand and each index operand of `place` with a fresh binder, and
+/// answer the bindings in evaluation order. The bindings are A-normalization's own, so they stay
+/// operands of the write beside its right-hand side ([`crate::ccl::infer::check_places`]).
+fn bind_place_operands(
+    place: &mut crate::ccl::place::Place,
+    span: Span,
+    ctx: &mut LoweringContext,
+) -> Vec<(Name, Expr)> {
     let mut bindings = Vec::new();
     for key in place.operands_mut() {
         let name = Name::anf_temp();
@@ -1071,27 +1134,16 @@ pub(super) fn lower_projected_aug_write(
         );
         bindings.push((name, init));
     }
-    let root = match &place.root {
-        crate::ccl::place::PlaceRoot::Binding(name) => Expr::var(name),
-        crate::ccl::place::PlaceRoot::Reference { operand, decl } => {
-            let TypedExprNode::Var(name) = &operand.node else {
-                unreachable!("compound write names its reference operand")
-            };
-            Expr::apply(
-                Expr::var(name),
-                Expr::builtin(Builtin::CellDeref(decl.clone())),
-            )
-        }
-    };
-    let read = place.read_path(root, |key| {
-        let TypedExprNode::Var(name) = &key.node else {
-            unreachable!("all compound-write indices have a binding");
-        };
-        Expr::var(name)
-    });
-    let read = ctx.tag_machinery_tree(read, span, "lower.place_read");
-    let value = aug_binop(read, op, rhs, span, ctx);
-    let mut write = ctx.tag_image(Expr::mut_write_place(place, value), span);
+    bindings
+}
+
+/// `write` under `bindings`, the first outermost.
+fn bind_around(
+    mut write: Expr,
+    bindings: Vec<(Name, Expr)>,
+    span: Span,
+    ctx: &mut LoweringContext,
+) -> Expr {
     for (name, init) in bindings.into_iter().rev() {
         let occurrence = ctx.occurrence_at(span);
         write = ctx.tag_machinery(
@@ -1100,7 +1152,50 @@ pub(super) fn lower_projected_aug_write(
             "lower.place_key",
         );
     }
-    Ok(write)
+    write
+}
+
+/// The read of the first `steps` steps of `place`, whose operands [`bind_place_operands`]
+/// bound: each field a projection, and each index the checked lookup `c[k]` unwrapped by `!`,
+/// as the source `c[k]!` lowers.
+fn checked_place_read(
+    place: &crate::ccl::place::Place,
+    steps: usize,
+    span: Span,
+    ctx: &mut LoweringContext,
+) -> Result<Expr, LoweringError> {
+    use crate::ccl::place::{PlaceRoot, Projection};
+    const LABEL: &str = "lower.place_read";
+    let bound = |operand: &Expr| {
+        let TypedExprNode::Var(name) = &operand.node else {
+            unreachable!("bind_place_operands binds every operand of the place");
+        };
+        Expr::var(name)
+    };
+    let root = match &place.root {
+        PlaceRoot::Binding(name) => Expr::var(name),
+        PlaceRoot::Reference { operand, decl } => Expr::apply(
+            bound(operand),
+            Expr::builtin(Builtin::CellDeref(decl.clone())),
+        ),
+    };
+    let mut read = ctx.tag_machinery_tree(root, span, LABEL);
+    for step in &place.path[..steps] {
+        read = match step {
+            Projection::Field { key, .. } => ctx.tag_machinery_tree(
+                crate::ccl::place::select_field(read, key.clone()),
+                span,
+                LABEL,
+            ),
+            Projection::Index(key) => {
+                let key = ctx.tag_machinery_tree(bound(key), span, LABEL);
+                let lookup = checked_lookup(read, span, key, span, ctx)?;
+                let lookup = ctx.tag_machinery(lookup, span, LABEL);
+                nominal::unwrap_option(lookup, span, ctx)?
+            }
+        };
+    }
+    Ok(read)
 }
 
 pub(super) fn lower_feed(

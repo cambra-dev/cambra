@@ -3432,6 +3432,15 @@ fn convert_impl_inner(
                 Builtin::Apply if applies_a_collection(&expr.ty) => Ok(Arc::new(
                     Lookup::new_at(input, ctx.level()).map_err(ConversionError::Unsupported)?,
                 )),
+                // Composed, `copair` concatenates the pair of collections each row of its input
+                // holds: a `++` whose operands read a transaction's or a loop's row, which lambda
+                // elimination lifts to `(f, g) ▷ zip ≫ copair`. That is a copairing beneath a
+                // standing level, and the tagged union merges only at the outermost one.
+                Builtin::Copair => Err(ConversionError::Unsupported(format!(
+                    "a `++` whose operands depend on the row of an enclosing loop or \
+                     transaction: a copairing beneath a standing level over {} is not built yet",
+                    input.tiling()
+                ))),
                 _ => Err(ConversionError::Unsupported(format!(
                     "unsupported Builtin({}) in λ-free CCL",
                     b.name()

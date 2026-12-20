@@ -1770,16 +1770,30 @@ variable, which is [what no type may do](#a-mutable-variable-read-is-an-explicit
 which nothing binds where the type travels. Read through a binder, the same operand types as
 `{Int | __elem == __read + 1}`.
 
-A `for` body reads a variable it never writes through the enclosing block's segment binder, so
-the binding stands once ahead of the loop rather than once per iteration. No iteration changes the
-variable, so the two denote the same value, and a type naming the read, such as the rows of a feed
-in the loop filtered on it, names a binder bound outside the loop.
+#### Where a segment continues
 
-A comprehension's element reads the same way. Its sources and guards are read in the enclosing
-segment, and the element reads a variable it never writes through that segment's binder. A key of
-`keys(x)` and a lookup `x[k]` in the element then project one read of `x`, so the key's type names
-the collection the lookup reads (`a_cell_s_keys_in_a_transaction` in
-`tests/it/compilation_pipeline/lookups.rs`).
+A segment ends at a write or an explicit borrow of its variable, and at a call that may write it.
+A `for` body, a `with begin():` body and a lambda body start their own segments. Four constructs
+continue the segments open where they stand instead:
+
+- **A loop body that does not write the variable.** A `for` body reads a variable it never writes
+  through the enclosing block's segment binder, so the binding stands once ahead of the loop rather
+  than once per iteration. No iteration changes the variable, so the two denote the same value,
+  and a type naming the read, such as the rows of a feed in the loop filtered on it, names a binder
+  bound outside the loop.
+- **A comprehension's element.** Its sources and guards are read in the enclosing segment, and the
+  element reads a variable it never writes through that segment's binder. A key of `keys(x)` and a
+  lookup `x[k]` in the element then project one read of `x`, so the key's type names the
+  collection the lookup reads (`a_cell_s_keys_in_a_transaction` in
+  `tests/it/compilation_pipeline/lookups.rs`).
+- **A `match` arm.** An arm runs at most once, where the `match` stands, after its scrutinee and
+  guards, so it continues every segment they leave open. A read in the arm of a variable the
+  scrutinee read names the scrutinee's binder, and the arm's fact about the scrutinee is a fact
+  about the arm's reads: in `match c[k]: case some(s): c[k]! += 1`, the `!` reads the `c` the
+  fact names.
+- **A statement spine in a value position**, such as the bindings lowering puts around a projected
+  write. It is evaluated once where it stands. Its writes end the segments for the statements
+  after it.
 
 A call to a let-bound function that writes nothing ends no segment. Such a function's body holds no
 write, borrow or `with begin():`, and calls only primitives, trait functions that cause nothing, and
@@ -2120,16 +2134,38 @@ eliminator, stated by content rather than by a "mirrors CHL" adjective.)
   or be a reference to a cell with content type `𝑉` in the active realm. Inference walks the path in
   `𝑉` and checks the contribution against the selected type. A product field uses the product's
   field type. A terminal map index checks the declared key type; it may insert a missing entry. An
-  index into an exact-domain collection requires a key in that domain. The compiler refuses an
-  intermediate index in a partial map, dependent codomains, and projected writes through refined or
-  dependent containers that it cannot check. Product shape must be known where the write is emitted.
+  index into an exact-domain collection requires a key in that domain. An intermediate index in a
+  partial map is a `!` step, and lowering proves it by the checked read of the entry: it binds
+  `c[k]!` around the write (`lower::exprs::lower_place_write`), so the write compiles only where
+  the facts in scope prove `k` present, and the refusal is the `!`'s own type error. Emission
+  names the place's region without a proof of its own. The compiler refuses dependent codomains
+  and projected writes through refined or dependent containers that it cannot check. Product
+  shape must be known where the write is emitted.
+
+  The facts reach the `!` through three rules. A `match` arm continues the read segments open at
+  the `match` ([Where a segment continues](#where-a-segment-continues)), so the arm's read of `c`
+  is the scrutinee's. The encoding interns a checked lookup by its terms after
+  replacing A-normalization temporaries and copies by their definitions (`smt::dealias`), and it
+  reads a tag test or a payload projection of an `Option` as the constructor test or payload read
+  (`smt::ctor_tests`), so a key read out of an outer arm's payload is one atom in the inner arm's
+  fact and in the `!`. After the transaction phase flattens a nested arm's guard to
+  `{ 𝑐 → 𝑏; true → false }`, the guard's facts are `𝑐` and `𝑏` (`smt::guard_facts`).
+
+  Executable, the write is an entry edit at every level of its path: `idx[k]![x] := ()` is the
+  packet `(index: k, edit: (index: x, edit: (replace: ())))`, which commits as
+  `Change::Entries{k: Entries{x: Replace(())}}`. Its entry accesses are the outer map's entry
+  at `k`.
 
   A projected assignment keeps its path until the statement. A transaction can emit a guarded
   edit directly. When the body needs the updated value, `mut_elim::resolve_write` rebuilds
   the root. A sequential write uses the current binding. In a loop or transaction,
   `WriterWalk` supplies the root and operands from the environment at that statement. Each
   enclosing product retains its other fields. An index replacement uses `insert`. An intermediate
-  index first reads the existing entry.
+  index first reads the existing entry. That read is a total application of the container
+  (`place::select_entry`), typed only for an exact domain. **[Gap]** An intermediate index in a
+  partial map needs the checked read the `!` proved, so a `!` path write that the block reads back
+  after an earlier write to the same map fails the check after the transaction phase; a test pins
+  it (`transactions::pin_a_path_write_through_an_entry_after_another_write_to_the_map`).
 
   The write capability names the root and path. A literal or immutable value identifies an
   entry. A wildcard covers a key that has no name. Transaction planning captures the entry

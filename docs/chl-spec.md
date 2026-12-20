@@ -5908,11 +5908,23 @@ with begin():
 - Index expressions are evaluated once, beside the right-hand side, and a compound write uses
   each for both its read and its write. The replacement preserves the containing value's other
   parts.
-- **[Interim]** The compiler accepts field paths through non-dependent products and index
-  paths through exact-domain collections. A terminal index may write a partial map. It cannot
-  yet prove the presence of an intermediate index in a partial map, reestablish a refinement
-  of a containing value, or write a key-dependent codomain. The product's shape must be known
-  at the write; an annotation may leave the field types to inference.
+- **[Interim]** The compiler accepts field paths through non-dependent products, index paths
+  through exact-domain collections, and `!` index steps through a partial map's entry where the
+  facts in scope prove the key present, such as the `some` arm of a `match` on the entry. A
+  terminal index may write a partial map. It cannot yet reestablish a refinement of a
+  containing value or write a key-dependent codomain, and a `!` step through a partial map
+  that the same block wrote earlier and then read again is not compiled yet. The product's
+  shape must be known at the write; an annotation may leave the field types to inference.
+
+  ```python
+  index: Cell(Map(String, Set(String))) := empty_map()
+  with begin():
+      match index[sku]:
+          case Option::some(s):
+              index[sku]![oid] := ()      # an edit of one entry of one entry
+          case Option::none:
+              index[sku] := box(set([oid for u in [()]]))
+  ```
 
 A name needs `:=` exactly when its history spans iterations or
 transactions; a value computed once and never rewritten stays a plain `=`.

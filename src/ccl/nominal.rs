@@ -323,6 +323,9 @@ pub fn arm_facts(
     payload: Option<&crate::ccl::TypedBinding>,
 ) -> Option<Vec<crate::ccl::TypedExpr>> {
     use crate::ccl::{BinOpKind, CompareKind, TypedExpr};
+    // A scrutinee read out of another option's payload states that read as a constructor's
+    // payload, which the encoding keys a constant by.
+    let scrutinee = &crate::ccl::infer::solver::smt::ctor_tests(scrutinee.clone_preserving_ids());
     if !crate::ccl::infer::solver::smt::type_may_state(scrutinee) {
         return None;
     }

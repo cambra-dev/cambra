@@ -115,38 +115,42 @@
 //! **Anything inside a type.** The walk is over expression children, so a
 //! refinement predicate riding a type slot is never descended into.
 //!
-//! # Blocks nest
+//! # Where a segment continues
 //!
-//! A `for` body, a `with begin():` body, a lambda body and a `match` arm are
-//! each their own block, and their segments start fresh: a read inside one names
-//! its own binding rather than an enclosing block's. A fresh read denotes the
-//! variable's value at that point whatever the enclosing block did, and the
-//! binding lands per-call in a lambda and per-iteration in a loop body that
-//! writes the variable (below). A write
-//! anywhere inside such a block still ends the enclosing block's segment — the
-//! walk for mentions descends through the whole statement.
+//! A `for` body, a `with begin():` body and a lambda body are each their own
+//! block, and their segments start fresh: a read inside one names its own binding
+//! rather than an enclosing block's. A fresh read denotes the variable's value at
+//! that point whatever the enclosing block did, and the binding lands per-call in
+//! a lambda and per-iteration in a loop body that writes the variable. A write
+//! anywhere inside such a block still ends the enclosing block's segment, because
+//! the walk for mentions descends through the whole statement.
 //!
-//! # A loop reads what it does not write once
+//! Four constructs continue the segments open where they stand
+//! (`src/ccl/design/mutability.md`, "Where a segment continues"):
 //!
-//! A loop body — a `For`'s, or the lambda of a feed-only loop's `source ≫ λ` —
-//! starts with a segment open on each mutable variable it reads and never
-//! writes, under the enclosing block's binder for it ([`loop_body`]). No
-//! iteration changes such a variable, so every iteration reads the value it held
-//! when the loop began, and one binding ahead of the loop statement denotes it. A
-//! type naming the read, such as the rows of a feed in the loop filtered on it,
-//! then names a binder bound outside the loop rather than one each iteration
-//! binds anew.
-//!
-//! The variables the loop may write are read off the same mentions a segment
-//! ends at, over the whole body ([`writes`]). A block nested in the body still
-//! starts fresh, so a read in a `with begin():` body stays inside the
-//! transaction that performs it.
-//!
-//! A comprehension's element is a loop body in the same sense. Its sources and
-//! guards are read in the enclosing segment, and the element reads what it does
-//! not write under the same binder. A key of `keys(x)` and a lookup `x[k]` in
-//! the element then project one read of `x`, so a key's type names the
-//! collection the lookup reads.
+//! - **A loop body, for what it does not write.** A `For`'s body, or the lambda
+//!   of a feed-only loop's `source ≫ λ`, starts with a segment open on each
+//!   mutable variable it reads and never writes, under the enclosing block's
+//!   binder ([`loop_body`]). No iteration changes such a variable, so one binding
+//!   ahead of the loop denotes every iteration's read. The variables the loop may
+//!   write are read off the same mentions a segment ends at, over the whole body
+//!   ([`writes`]). A block nested in the body still starts fresh, so a read in a
+//!   `with begin():` body stays inside the transaction that performs it.
+//! - **A comprehension's element**, in the same sense. Its sources and guards are
+//!   read in the enclosing segment, and the element reads what it does not write
+//!   under the same binder. A key of `keys(x)` and a lookup `x[k]` in the element
+//!   then project one read of `x`, so a key's type names the collection the
+//!   lookup reads.
+//! - **A `match` arm.** An arm runs at most once, where the `match` stands, after
+//!   its scrutinee and guards, so it continues every segment they leave open. A
+//!   read in the arm of a variable the scrutinee read names the scrutinee's
+//!   binding, which makes the arm's fact about the scrutinee a fact about the
+//!   arm's reads: in `match c[k]: case some(s): c[k]! += 1`, the `!` reads the
+//!   `c` the fact names.
+//! - **A statement spine in a value position**, such as the bindings lowering puts
+//!   around a projected write. It is evaluated once where it stands, and its
+//!   writes end the segments for the statements after it through
+//!   `close_written`.
 
 pub(crate) mod selections;
 
@@ -156,7 +160,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ccl::Duplicate;
 use crate::ccl::{
-    BindingTransparency, Branch, Expr, Name, Type, TypedBinding, TypedExprNode,
+    BindingTransparency, Expr, Name, Type, TypedBinding, TypedExprNode,
     ccl_utils::{free_names_in_value, spelled_in_a_type},
     lambda_elim::substitute,
     mut_scope::{Muts, is_mut_var, under_params, with_storage},
@@ -385,7 +389,7 @@ fn operand(mut expr: Expr, muts: &Muts, open: &mut Open, minted: &mut Minted) ->
                 expr
             }
 
-            // Each of these bodies is its own block (module docs, "Blocks nest").
+            // Each of these bodies is its own block (module docs, "Where a segment continues").
             // What sits beside the body — a loop's source, a match's scrutinee and
             // guards — is evaluated in the enclosing block and stays an operand of
             // the statement carrying it.
@@ -457,14 +461,25 @@ fn operand(mut expr: Expr, muts: &Muts, open: &mut Open, minted: &mut Minted) ->
                 if let Some(scrutinee) = scrutinee {
                     **scrutinee = operand(std::mem::take(scrutinee), muts, open, minted);
                 }
-                for Branch {
-                    pattern: _,
-                    guard,
-                    body,
-                } in branches.iter_mut()
-                {
-                    *guard = operand(std::mem::take(guard), muts, open, minted);
-                    *body = block(std::mem::take(body), muts);
+                for branch in branches.iter_mut() {
+                    branch.guard = operand(std::mem::take(&mut branch.guard), muts, open, minted);
+                }
+                // An arm runs after the scrutinee and the guards, at most once, where the
+                // `match` stands, so it continues every segment they leave open (module docs,
+                // "Where a segment continues").
+                let mut inherited = open.clone();
+                if let Some(scrutinee) = scrutinee {
+                    close_written(scrutinee, muts, &mut inherited);
+                }
+                for branch in branches.iter() {
+                    close_written(&branch.guard, muts, &mut inherited);
+                }
+                for branch in branches.iter_mut() {
+                    branch.body = spine(
+                        std::mem::take(&mut branch.body),
+                        muts,
+                        &mut inherited.clone(),
+                    );
                 }
                 expr
             }
@@ -477,13 +492,14 @@ fn operand(mut expr: Expr, muts: &Muts, open: &mut Open, minted: &mut Minted) ->
             TypedExprNode::Cast { target, .. } if target.carries_refinement() => expr,
 
             // A statement spine met in a value position (a plan bound to a name, a
-            // branch that computes before it answers) is a block of its own, for the
-            // reason a nested block is one: its statements' writes are not the
-            // enclosing block's.
+            // branch that computes before it answers, the bindings lowering puts around a
+            // projected write) is evaluated once, where it stands, so it continues the
+            // segments open there (module docs, "Where a segment continues"). Its writes end them for the statements after it in the enclosing
+            // block through `close_written`, which walks the whole statement.
             TypedExprNode::Let { .. }
             | TypedExprNode::DefGroup { .. }
             | TypedExprNode::ExprStmt { .. }
-            | TypedExprNode::MutDecl { .. } => block(expr, muts),
+            | TypedExprNode::MutDecl { .. } => spine(expr, muts, &mut open.clone()),
 
             _ => {
                 expr.map_children(|child| operand(child, muts, open, minted));
@@ -507,7 +523,7 @@ fn read_binder(name: &Name, open: &mut Open, minted: &mut Minted) -> Name {
 
 /// Rewrite a loop body as a block of its own whose reads of a variable the
 /// loop never writes go through the enclosing segment's binder (module docs,
-/// "A loop reads what it does not write once").
+/// "Where a segment continues").
 ///
 /// The body's block starts with those binders open. One the enclosing segment
 /// has not opened yet is minted provisionally and handed to `minted` only if the
