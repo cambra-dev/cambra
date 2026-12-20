@@ -495,19 +495,6 @@ pub(super) struct ForSite<'a> {
     pub for_span: Span,
 }
 
-/// Whether a statement list holds a `with begin():` block anywhere beneath it. The search enters
-/// the blocks [`any_stmt_beneath`] enters, and also a block statement in value position on an
-/// assignment's right-hand side or in an expression statement ([`block_value_stmt`]), as in
-/// `z = if c: …`.
-/// A commit site anywhere inside an inner loop is one the nested `Transact` cannot key.
-fn body_has_with(stmts: &[Spanned<ChlStmt>]) -> bool {
-    any_stmt_beneath(stmts, &|stmt| {
-        matches!(stmt.node, ChlStmt::With { .. })
-            || block_value_stmt(stmt)
-                .is_some_and(|inner| body_has_with(std::slice::from_ref(inner)))
-    })
-}
-
 /// Lower an inner `for` in a loop body to the direct-mirror `For` node every loop lowers to, so
 /// `mut_elim` meets it inside the enclosing loop's body chain and folds one recurrence against the
 /// other.
@@ -529,20 +516,6 @@ fn lower_nested_loop(
         outer_bindings,
         for_span,
     } = site;
-    // A commit site is keyed on the loop that encloses it, and a nested `Transact` does
-    // not yet carry one: `transact_phase` strips each `Begin` against a single
-    // enclosing loop, and the accumulator scan does not enter a `with` block, so an
-    // inner loop around one loses its own iteration rather than sequencing it. Refuse
-    // while that is true — the answer would otherwise be silently short.
-    if body_has_with(body_stmts) {
-        return Err(LoweringError::unsupported(
-            for_span,
-            "a `with begin():` transaction inside a nested `for` is not supported: the \
-             commit site is keyed on one enclosing loop, so the inner loop's own \
-             iteration would not sequence it.  Move the transaction to the outer loop \
-             body.",
-        ));
-    }
     // The mutable variables of the loops around it that the loop writes.
     let mut writes = Vec::new();
     collect_mutation_loop_vars(

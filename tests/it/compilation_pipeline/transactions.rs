@@ -8905,8 +8905,25 @@ fn a_loop_feeding_the_elements_a_transaction_keeps() {
     check_sink(source, "[(): 50]");
 }
 
-/// A transaction reached through a call in a loop or comprehension nested in another is refused at
-/// its block: a transaction's commit is keyed on the one loop around it.
+/// A loop over a sum keys its site on the sum's positions, which name its witness through the
+/// source, as the loop's own positions do.
+#[test]
+fn a_transaction_in_a_loop_over_a_boxed_collection() {
+    check_scalar(
+        indoc! {"
+            pool: Cell(Int) := 100
+            for v in box([1, 2]):
+                with begin():
+                    pool := pool - v
+            await_final(pool)
+        "},
+        Value::int(97),
+    );
+}
+
+/// A transaction reached through a call in a loop or comprehension nested in another commits once
+/// per pair of an outer and an inner position: its site is keyed on the tuple of the loops'
+/// positions. The pairs take 1 + 2 + 2 + 4 from the pool.
 #[rstest]
 #[case::a_loop_in_a_loop(indoc! {"
     for r in rs:
@@ -8922,7 +8939,8 @@ fn a_loop_feeding_the_elements_a_transaction_keeps() {
         take_each(r)
 "})]
 #[case::two_generators("_ = sum([take(r * s) for r in rs for s in rs])")]
-fn a_transaction_in_a_nested_loop_is_refused(#[case] nest: &str) {
+#[case::a_comprehension_in_a_comprehension("_ = sum([sum([take(r * s) for s in rs]) for r in rs])")]
+fn a_transaction_in_a_nested_loop_commits_at_every_pair(#[case] nest: &str) {
     let source = formatdoc! {r#"
         pool: Cell(Int) := 100
         rs = [1, 2]
@@ -8935,17 +8953,63 @@ fn a_transaction_in_a_nested_loop_is_refused(#[case] nest: &str) {
                 with begin():
                     pool := pool - n * s
         {nest}
+        await_final(pool)
     "#};
-    check_compile_error(
-        &source,
-        "a `with begin():` transaction in a loop or comprehension nested in another loop or \
-         comprehension is not compiled yet",
-    );
+    check_scalar(&source, Value::int(91));
 }
 
-/// A block in value position in a loop that reads an accumulator the loop writes, or a binding
-/// computed from one, is refused at the block: its store would read the loop while the loop reads
-/// the store.
+/// A transaction in a comprehension in a loop reads an accumulator of the loop where the
+/// comprehension stands, before the loop writes it again: `acc` is 1 and then 103.
+#[rstest]
+#[case::in_its_element("_ = sum([take(acc * s) for s in [10, 20]])", 100 - 30 - 103 * 30)]
+#[case::in_its_filter("_ = sum([take(acc * s) for s in [10, 20] if acc > 1])", 100 - 103 * 30)]
+#[case::over_two_generators_with_a_filter(
+    "_ = sum([take(acc * r * s) for r in [1, 2] for s in [10, 20] if r * s > 10])",
+    100 - 80 - 103 * 80
+)]
+#[case::in_a_comprehension_in_a_comprehension(
+    "_ = sum([sum([take(acc * r * s) for s in [10, 20]]) for r in [1, 2]])",
+    100 - 90 - 103 * 90
+)]
+fn a_transaction_in_a_comprehension_reads_its_loops_accumulator(
+    #[case] statement: &str,
+    #[case] pool: i64,
+) {
+    let source = formatdoc! {r#"
+        pool: Cell(Int) := 100
+        def take(n):
+            with begin():
+                pool := pool - n
+            n
+        acc := 0
+        for x in [1, 2]:
+            acc += x
+            {statement}
+            acc += 100
+        await_final(pool)
+    "#};
+    check_scalar(&source, Value::int(pool));
+}
+
+/// A filter over several generators conditions the innermost element on the tuple of their
+/// items: the pairs whose product passes take 2 + 2 + 4.
+#[test]
+fn a_transaction_in_a_filtered_comprehension_over_two_generators() {
+    let source = indoc! {r#"
+        pool: Cell(Int) := 100
+        def take(n):
+            with begin():
+                pool := pool - n
+            n
+        _ = sum([take(r * s) for r in [1, 2] for s in [1, 2] if r * s > 1])
+        await_final(pool)
+    "#};
+    check_scalar(source, Value::int(92));
+}
+
+/// A block in value position in a loop that reads an accumulator the loop or a loop around it
+/// writes, or a binding computed from one, is refused at the block: its store would read the loops
+/// while the loops read the store.
 #[rstest]
 #[case::an_accumulator_of_the_loop(
     indoc! {"
@@ -8960,7 +9024,7 @@ fn a_transaction_in_a_nested_loop_is_refused(#[case] nest: &str) {
             out << got
         out
     "},
-    "reads a variable its loop accumulates into"
+    "reads a variable a loop around it accumulates into"
 )]
 #[case::a_binding_computed_from_an_accumulator(
     indoc! {"
@@ -8976,7 +9040,23 @@ fn a_transaction_in_a_nested_loop_is_refused(#[case] nest: &str) {
             out << got
         out
     "},
-    "reads a variable its loop accumulates into, or a binding computed from one"
+    "reads a variable a loop around it accumulates into, or a binding computed from one"
+)]
+#[case::an_accumulator_of_an_outer_loop(
+    indoc! {"
+        pool: Cell(Int) := 100
+        out: Feed(_)
+        acc := 0
+        for r in [10, 20]:
+            acc += r
+            for s in [1, 2]:
+                got = with begin():
+                    pool := pool - acc * s
+                    pool
+                out << got
+        out
+    "},
+    "reads a variable a loop around it accumulates into"
 )]
 fn a_block_value_reading_its_loop_is_refused_at_the_block(
     #[case] code: &str,

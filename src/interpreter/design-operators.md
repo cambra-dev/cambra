@@ -2210,6 +2210,11 @@ under `binding.name` along with a [`BindingKind`]:
   is a stand-alone function value.  A reference under an iteration wraps it in
   `MapResult(input, bound_op)` to look up the function per iteration position.
 
+A store read `__hist.k` of a store that is not nested is a stand-alone function value too: as an
+element of a chain with an input it is `MapResult(input, read)`, the history read at the input's
+values. A transaction keyed on nested loops reads a value written at an outer loop this way, at a
+prefix of its tuple of positions (`.0 ≫ __hist.k`). A nested store's read takes no input.
+
 This bit determines whether a `Var` use is a passthrough or a per-position
 lookup.  It is recorded once at the let-bind site rather than re-derived at each
 use, because the tile-level information needed to disambiguate is already gone
