@@ -9144,6 +9144,39 @@ mod tests {
         }
     }
 
+    /// Two proposals from one snapshot that edit disjoint entries of a map, each observing none
+    /// of its entries, both commit: a loop's entry edits are not observed. Validated whole, the
+    /// second goes stale.
+    #[test]
+    fn unobserved_entry_edits_from_one_snapshot_both_commit() {
+        let map = acct("map");
+        for (observed, second) in [
+            (true, CommitOutcome::Committed { ts: pos(2) }),
+            (false, CommitOutcome::Stale),
+        ] {
+            let mut engine = CommitEngine::new(HashMap::from([(map.clone(), int_map(&[(0, 1)]))]));
+            let mut attempt = |key: i64| {
+                let p = Effect {
+                    snapshot: pos(0),
+                    writes: HashMap::from([(
+                        map.clone(),
+                        Change::bindings(vec![(int(key), Some(int(key * 10)))]),
+                    )]),
+                };
+                let entries = observed.then(|| HashMap::from([(map.clone(), Vec::new())]));
+                engine.attempt_static(std::slice::from_ref(&map), p, entries)
+            };
+            assert_eq!(attempt(1), CommitOutcome::Committed { ts: pos(1) });
+            assert_eq!(attempt(2), second);
+            if observed {
+                assert_eq!(
+                    engine.read_as_of(&pos(2), &map),
+                    Some(ordered_map(int_map(&[(0, 1), (1, 10), (2, 20)])))
+                );
+            }
+        }
+    }
+
     #[test]
     fn literal_entry_absence_is_validated_against_insertions() {
         let label = Label::fixed("map");

@@ -10196,10 +10196,35 @@ fn a_loop_in_a_block_accumulates_into_a_cell() {
     );
 }
 
-/// A cell a loop writes commits whole: neither the block's writer nor the loop's recurrence
-/// in it plans an entry access.
+/// Each planned writer's read keys and write keys, nested writers included.
+fn planned_footprints(code: &str) -> Vec<(Vec<String>, Vec<String>)> {
+    use cambra::ccl::{
+        Expr, TypedExprNode,
+        context::{Phase, compile_to},
+    };
+    fn collect(expr: &Expr, out: &mut Vec<(Vec<String>, Vec<String>)>) {
+        if let TypedExprNode::Transact { writers, .. } = &expr.node {
+            let names = |keys: &[cambra::ccl::Name]| keys.iter().map(|k| k.to_string()).collect();
+            out.extend(
+                writers
+                    .iter()
+                    .map(|w| (names(&w.read_keys), names(&w.write_keys))),
+            );
+        }
+        expr.walk_children(|child| collect(child, out));
+    }
+    let planned =
+        compile_to(&LoadedProgram::test(code), Phase::Planning).expect("plan transactions");
+    let mut out = Vec::new();
+    collect(&planned, &mut out);
+    out
+}
+
+/// A cell a loop writes commits per entry: the loop's assignments ride the decision as edits,
+/// and the loop folds no recurrence. A block that only assigns the cell's entries reads none of
+/// it, so its writer takes no snapshot of the cell, and validation reads none of its entries.
 #[test]
-fn a_cell_a_loop_writes_commits_whole() {
+fn a_cell_a_loop_writes_commits_per_entry() {
     let code = indoc! {r#"
         m: Cell(Map(Int, Int)) := empty_map()
         for x in [1, 2]:
@@ -10208,7 +10233,62 @@ fn a_cell_a_loop_writes_commits_whole() {
                     m[k + x] := x
         await_final(m)
     "#};
+    assert_eq!(
+        planned_footprints(code),
+        [(vec![], vec!["m".to_string()])],
+        "one writer, which writes `m` and reads nothing of it"
+    );
+    assert_eq!(
+        map_entries_int(&final_mut_var_value(code)),
+        [(1, 1), (2, 2), (11, 1), (12, 2)]
+    );
+}
+
+/// A block that reads an entry of the cell a loop in it assigns observes the entry it reads and
+/// none of the loop's: the loop's assignments replace their entries without reading them.
+#[test]
+fn a_loop_writing_a_cell_the_block_reads_observes_only_the_read_entries() {
+    let code = indoc! {r#"
+        m: Cell(Map(Int, Int)) := box(map([(0, 5)]))
+        for x in [1, 2]:
+            with begin():
+                base = m[0].unwrap_or(0)
+                for k in [0, 10]:
+                    m[k + x] := base + x
+        await_final(m)
+    "#};
+    let plans = planned_entry_accesses(code);
+    assert_eq!(plans.len(), 1, "the loop folds no recurrence of its own");
+    assert_eq!(
+        planned_map_entries(plans[0].as_ref(), "reads", "m"),
+        Some(1)
+    );
+    assert_eq!(
+        planned_map_entries(plans[0].as_ref(), "writes", "m"),
+        Some(0)
+    );
+    assert_eq!(
+        map_entries_int(&final_mut_var_value(code)),
+        [(0, 5), (1, 6), (2, 7), (11, 6), (12, 7)]
+    );
+}
+
+/// A loop that reads the cell it writes folds it as an accumulator, and the cell commits
+/// whole: the loop's reads see its earlier writes, which no edit gives a value.
+#[test]
+fn a_cell_a_loop_reads_and_writes_commits_whole() {
+    let code = indoc! {r#"
+        m: Cell(Map(Int, Int)) := box(map([(0, 1)]))
+        with begin():
+            for k in [1, 2]:
+                m[k] := m[k - 1].unwrap_or(0) + 1
+        await_final(m)
+    "#};
     assert_eq!(planned_entry_accesses(code), [None, None]);
+    assert_eq!(
+        map_entries_int(&final_mut_var_value(code)),
+        [(0, 1), (1, 2), (2, 3)]
+    );
 }
 
 /// A loop runs over a list read from a cell's entry at the block's snapshot.
@@ -11147,8 +11227,9 @@ fn a_write_through_an_entry_nothing_proves_present_is_refused_at_the_bang() {
 
 #[test]
 fn a_hand_maintained_inverted_index_with_moves_matches_the_one_computed_from_scratch() {
-    // Removal is not in the language yet, so an order leaving a sku is marked 0 in its set and an
-    // order in it 1. The block writes the old sku's entry and then reads the index back to
+    // An order leaving a sku is marked 0 in its set and an order in it 1, rather than removed
+    // (`a_hand_maintained_inverted_index_with_removal_matches_the_one_computed_from_scratch`
+    // removes it). The block writes the old sku's entry and then reads the index back to
     // write the new sku's, so the second write's intermediate entry is read from the first's
     // result (`place::select_entry`). Commit order across the loop is unpinned; every order
     // leaves each sku's live count equal to the count of orders at that sku.
@@ -11191,6 +11272,279 @@ fn a_hand_maintained_inverted_index_with_moves_matches_the_one_computed_from_scr
         (a + b + c) * 100 + live * 10 + sum([1 for v in values(final_orders)])
     "#},
         Value::int(333),
+    );
+}
+
+/// The index a seed loop builds, `{a: {x, y}, b: {z}}`, as the start of a cell the program's
+/// later blocks edit. A cell's start is the final value of the seed, so the blocks that read it
+/// run after every seed transaction.
+const SEEDED_INDEX: &str = indoc! {r#"
+    seed: Cell(Map(String, Set(String))) := empty_map()
+    for (k, x) in [("a", "x"), ("a", "y"), ("b", "z")]:
+        with begin():
+            match seed[k]:
+                case Option::some(s):
+                    seed[k]![x] := ()
+                case Option::none:
+                    seed[k] := box(set([x for u in [()]]))
+    index: Cell(Map(String, Set(String))) := await_final(seed)
+"#};
+
+/// A removal through a present entry, `index[k]!.remove(x)`, takes the route of a write
+/// through one: lowering reads `index[k]!` beside it, and the writer's packet is an entry edit
+/// of the outer map whose edit is the inner removal, which commits as
+/// `Change::Entries{k: Entries{x: Remove}}`. Its entry accesses are the outer map's entry.
+#[test]
+fn a_removal_through_a_present_entry_edits_the_entry_of_the_entry() {
+    let code = format!(
+        "{SEEDED_INDEX}\n{}",
+        indoc! {r#"
+        with begin():
+            match index["a"]:
+                case Option::some(s):
+                    index["a"]!.remove("x")
+                case Option::none:
+                    index.remove("a")
+        f = await_final(index)
+        sum([1 for s in values(f) for e in s]) * 10 + sum([1 for s in values(f)])
+    "#}
+    );
+    let plans = planned_entry_accesses(&code);
+    let index_plans = plans
+        .iter()
+        .filter(|plan| planned_map_entries(plan.as_ref(), "writes", "index").is_some())
+        .collect::<Vec<_>>();
+    let [plan] = index_plans.as_slice() else {
+        panic!("one block writes `index`: {plans:?}")
+    };
+    assert_eq!(
+        planned_map_entries(plan.as_ref(), "reads", "index"),
+        Some(1)
+    );
+    assert_eq!(
+        planned_map_entries(plan.as_ref(), "writes", "index"),
+        Some(1)
+    );
+    let packets = executable_write_packets(&code);
+    let removals = packets
+        .iter()
+        .filter_map(fired_edit)
+        .filter_map(entry_edit)
+        .filter_map(entry_edit)
+        .filter(|inner| matches!(inner, [(k, _)] if k.runtime_key() == "remove"))
+        .count();
+    assert_eq!(
+        removals, 1,
+        "one slot removes an entry of an entry: {packets:?}"
+    );
+    // `{a: {y}, b: {z}}`.
+    check_scalar(&code, Value::int(22));
+}
+
+/// A block drops the outer entry once its inner set is empty: it removes the element through
+/// the present entry, reads the entry back, and removes the key where the set it reads has no
+/// elements.
+#[test]
+fn a_removal_that_empties_an_inner_set_drops_its_entry() {
+    let code = format!(
+        "{SEEDED_INDEX}\n{}",
+        indoc! {r#"
+        for (k, x) in [("a", "x"), ("b", "z")]:
+            with begin():
+                match index[k]:
+                    case Option::some(s):
+                        index[k]!.remove(x)
+                        match index[k]:
+                            case Option::some(t):
+                                if sum([1 for e in t]) == 0:
+                                    index.remove(k)
+                            case Option::none:
+                                index.remove(k)
+                    case Option::none:
+                        index.remove(k)
+        f = await_final(index)
+        sum([1 for s in values(f) for e in s]) * 10 + sum([1 for s in values(f)])
+    "#}
+    );
+    // `{a: {y}}`: `b`'s set became empty, and `b` left the index.
+    check_scalar(&code, Value::int(11));
+}
+
+#[test]
+fn a_hand_maintained_inverted_index_with_removal_matches_the_one_computed_from_scratch() {
+    // Each event moves an order to a sku, or deletes it (`-`): the block removes the order from
+    // its previous sku's set, drops that sku once its set would be empty, and adds the order to
+    // its new sku's set. Commit order across the loop is unpinned, and every order leaves the
+    // index equal to the one computed from the final orders.
+    check_scalar(
+        indoc! {r#"
+        def has(ix: Map(String, Set(String)), sku: String, o: String) => Int:
+            match ix[sku]:
+                case Option::some(s):
+                    match s[o]:
+                        case Option::some(u):
+                            1
+                        case Option::none:
+                            0
+                case Option::none:
+                    0
+        def listed(ix: Map(String, Set(String)), os: Map(String, String), o: String) => Int:
+            match os[o]:
+                case Option::some(sku):
+                    has(ix, sku, o)
+                case Option::none:
+                    0
+        def size_at(ix: Map(String, Set(String)), sku: String) => Int:
+            match ix[sku]:
+                case Option::some(s):
+                    sum([1 for e in s])
+                case Option::none:
+                    0
+        orders: Cell(Map(String, String)) := empty_map()
+        index: Cell(Map(String, Set(String))) := empty_map()
+        for e in [("o1", "a"), ("o2", "a"), ("o3", "b"), ("o1", "b"), ("o2", "-"), ("o4", "c"), ("o3", "b"), ("o4", "-"), ("o5", "a")]:
+            with begin():
+                match orders[e.0]:
+                    case Option::some(prev):
+                        match index[prev]:
+                            case Option::some(s):
+                                index[prev]!.remove(e.0)
+                                if sum([1 for x in keys(s) if x != e.0]) == 0:
+                                    index.remove(prev)
+                            case Option::none:
+                                index.remove(prev)
+                    case Option::none:
+                        orders.remove(e.0)
+                if e.1 == "-":
+                    orders.remove(e.0)
+                else:
+                    orders[e.0] := e.1
+                    match index[e.1]:
+                        case Option::some(s):
+                            index[e.1]![e.0] := ()
+                        case Option::none:
+                            index[e.1] := box(set([e.0 for u in [()]]))
+        fo = await_final(orders)
+        fi = await_final(index)
+        n = sum([1 for v in values(fo)])
+        members = sum([listed(fi, fo, o) for o in keys(fo)])
+        indexed = sum([1 for s in values(fi) for x in s])
+        sizes = sum([1 if size_at(fi, sku) == sum([1 for v in values(fo) if v == sku]) else 0 for sku in ["a", "b", "c"]])
+        skus = sum([1 if sum([1 for v in values(fo) if v == sku]) > 0 else 0 for sku in ["a", "b", "c"]])
+        keys_ok = 1 if sum([1 for s in values(fi)]) == skus else 0
+        (1 if members == n else 0) * 1000 + (1 if indexed == n else 0) * 100 + sizes * 10 + keys_ok
+    "#},
+        Value::int(1131),
+    );
+}
+
+#[test]
+fn a_hand_maintained_carts_by_item_index_with_loops_matches_the_one_computed_from_scratch() {
+    // A cart's lines are a list of its three slots (`-` for an empty one), and the block
+    // replaces a cart's lines: a loop over the old lines removes the cart from each item's set,
+    // dropping an item whose set becomes empty, and a loop over the new lines adds it. `raw`
+    // keeps each cart's input for the from-scratch count. Commit order across the outer loop
+    // is unpinned; every order leaves the index equal to the one computed from the final carts.
+    check_scalar(
+        indoc! {r#"
+        import std::string
+        def size_at(ix: Map(String, Set(String)), item: String) => Int:
+            match ix[item]:
+                case Option::some(s):
+                    sum([1 for c in s])
+                case Option::none:
+                    0
+        def slot(line: String, k: Int) => String:
+            string::slice(line, 3 + 2 * k, 4 + 2 * k)
+        def count_in(line: String, item: String) => Int:
+            sum([1 if slot(line, k) == item else 0 for k in [0, 1, 2]])
+        no_lines: List(String) = box([])
+        carts: Cell(Map(String, List(String))) := empty_map()
+        raw: Cell(Map(String, String)) := empty_map()
+        index: Cell(Map(String, Set(String))) := empty_map()
+        for line in ["c1 x y -", "c2 y - -", "c1 z - -", "c3 y z x", "c2 - - -", "c3 - - z"]:
+            cid = string::slice(line, 0, 2)
+            new_lines = box([slot(line, k) for k in [0, 1, 2]])
+            with begin():
+                old_lines = carts[cid].unwrap_or(no_lines)
+                carts[cid] := new_lines
+                raw[cid] := line
+                for i in old_lines:
+                    if i != "-":
+                        match index[i]:
+                            case Option::some(s):
+                                index[i]!.remove(cid)
+                                match index[i]:
+                                    case Option::some(t):
+                                        if sum([1 for c in t]) == 0:
+                                            index.remove(i)
+                                    case Option::none:
+                                        index.remove(i)
+                            case Option::none:
+                                index.remove(i)
+                for i in new_lines:
+                    if i != "-":
+                        match index[i]:
+                            case Option::some(s):
+                                index[i]![cid] := ()
+                            case Option::none:
+                                index[i] := box(set([cid for u in [()]]))
+        fr = await_final(raw)
+        fi = await_final(index)
+        pairs = sum([count_in(l, "x") + count_in(l, "y") + count_in(l, "z") for l in values(fr)])
+        indexed = sum([1 for s in values(fi) for c in s])
+        ok_x = 1 if size_at(fi, "x") == sum([count_in(l, "x") for l in values(fr)]) else 0
+        ok_y = 1 if size_at(fi, "y") == sum([count_in(l, "y") for l in values(fr)]) else 0
+        ok_z = 1 if size_at(fi, "z") == sum([count_in(l, "z") for l in values(fr)]) else 0
+        nonempty = sum([1 if sum([1 for c in s]) > 0 else 0 for s in values(fi)])
+        keys_ok = 1 if nonempty == sum([1 for s in values(fi)]) else 0
+        (1 if pairs == indexed else 0) * 100 + (ok_x + ok_y + ok_z) * 10 + keys_ok
+    "#},
+        Value::int(131),
+    );
+}
+
+// PIN: in a nested induction loop, a comprehension over the keys of a `match` arm's payload
+// filtered by an outer loop's variable fails lambda elimination's type check. It fails the same
+// way outside a transaction, over a local `Mut` map. Reading the entry back after the removal
+// and testing `sum([1 for c in t]) == 0` compiles
+// (`a_hand_maintained_carts_by_item_index_with_loops_matches_the_one_computed_from_scratch`).
+#[test]
+#[should_panic(expected = "post-lambda-elim produced an invalid tree")]
+fn pin_a_filtered_comprehension_over_an_arm_s_payload_in_an_inner_loop() {
+    check_scalar(
+        indoc! {r#"
+        index: Mut(Map(String, Set(String))) := empty_map()
+        for e in [("c1", ["x", "y", "-"]), ("c2", ["y", "-", "-"])]:
+            cid = e.0
+            ls = box(e.1)
+            for i in ls:
+                if i != "-":
+                    match index[i]:
+                        case Option::some(s):
+                            if sum([1 for c in keys(s) if c != cid]) == 0:
+                                index.remove(i)
+                        case Option::none:
+                            index.remove(i)
+        sum([1 for s in values(index) for c in s])
+    "#},
+        Value::int(0),
+    );
+}
+
+// PIN: `o.unwrap_or(box([]))` whose elements key a checked lookup: the empty list's element
+// type does not meet the key type. A default bound with its type written,
+// `no_lines: List(String) = box([])`, compiles.
+#[test]
+fn pin_an_empty_list_default_whose_elements_key_a_lookup() {
+    check_compile_error(
+        indoc! {r#"
+        m: Map(String, Int) = box(map([("x", 1)]))
+        cs: Map(String, List(String)) = box(map([("c", box(["x"]))]))
+        ls = cs["c"].unwrap_or(box([]))
+        sum([m[i].unwrap_or(0) for i in ls])
+    "#},
+        "No type meets every requirement on this value",
     );
 }
 

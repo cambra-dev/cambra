@@ -2682,6 +2682,32 @@ pub(crate) fn fold_induction_loop(
     loop_body: Expr,
     declared: &Declared,
 ) -> InductionFold {
+    fold_with_edit_slots(
+        position,
+        target,
+        iter,
+        loop_body,
+        declared,
+        &EditSlots::new(),
+    )
+}
+
+/// The projected roots of an enclosing transaction whose assignments ride edit slots, each
+/// with the root's value type ([`WriterWalk::transaction`]).
+pub(crate) type EditSlots = HashMap<Name, (Name, Type)>;
+
+/// [`fold_induction_loop`] inside a transaction's writer, where an assignment to a root in
+/// `edits` is an edit fed to the root's slot rather than a write of an accumulator. The loop's
+/// history carries the edits as a tap, one per position, and a loop whose only writes are
+/// edits folds with no accumulator.
+fn fold_with_edit_slots(
+    position: &Name,
+    target: &TypedBinding,
+    iter: &Expr,
+    loop_body: Expr,
+    declared: &Declared,
+    edits: &EditSlots,
+) -> InductionFold {
     let carried;
     let (target, iter, loop_body) = if reads_position(position, &loop_body, &fun_parts(&iter.ty).1)
     {
@@ -2697,8 +2723,9 @@ pub(crate) fn fold_induction_loop(
     };
     let mut accs: Vec<AccumulatorVariable> = Vec::new();
     collect_writes(&loop_body, declared, &mut accs);
+    accs.retain(|acc| !edits.contains_key(&acc.name));
     assert!(
-        !accs.is_empty(),
+        !accs.is_empty() || !edits.is_empty(),
         "fold_induction_loop: caller must guard on a non-empty accumulator set"
     );
 
@@ -2781,6 +2808,7 @@ pub(crate) fn fold_induction_loop(
         .map(|a| (a.name.clone(), a.ty.clone()))
         .collect();
     let mut walk = WriterWalk::new(env, &mut feed_counter, None, writes, declared);
+    walk.edit_slots = edits.clone();
     let mut kept = Vec::new();
     walk.walk(loop_body, &mut kept);
     // The opaque writer body: `λ __p → ⟨chain⟩ ending in the decision`.
@@ -3649,7 +3677,10 @@ struct Arm {
 pub(crate) struct WriterWalk<'a> {
     // Each projected root collects one gated edit per source write. These
     // branch-local values leave the writer in the decision, never as replies.
-    edit_slots: HashMap<Name, Name>,
+    /// Each projected root's edit slot, the feed its assignments ride, with the root's value
+    /// type. An inner loop's walk takes the enclosing walk's slots, so an assignment in the
+    /// loop rides the same slot as one on the block's spine.
+    edit_slots: EditSlots,
     /// Point reads that still use only lookups after lowering the block.
     point_reads: Vec<Label>,
     /// A later statement also reads the value produced by these assignments.
@@ -3682,30 +3713,146 @@ pub(crate) struct WriterWalk<'a> {
     declared: &'a Declared,
 }
 
-/// The variables a transaction's block writes only by projected assignments it makes once
-/// each, which the decision carries as edits rather than as a whole value. A variable a loop
-/// in the block writes is not one: the loop folds it as an accumulator, and the decision
-/// writes its final value whole.
-fn projected_roots(block: &Expr) -> HashSet<Name> {
-    fn visit(expr: &Expr, roots: &mut HashSet<Name>, looped: &mut HashSet<Name>) {
+/// The variables a transaction's block writes only by projected assignments, which the
+/// decision carries as edits rather than as a whole value, and those of them a loop in the
+/// block assigns.
+///
+/// A loop's assignment is an edit as a spine one is: the loop's history carries one per
+/// position, in position order ([`fold_with_edit_slots`]). A variable a loop writes whole, or
+/// reads in a loop that writes it, is not a projected root. The loop folds it as an
+/// accumulator, and the decision writes its final value whole.
+fn projected_roots(block: &Expr) -> (HashSet<Name>, HashSet<Name>) {
+    fn visit(
+        expr: &Expr,
+        roots: &mut HashSet<Name>,
+        looped: &mut HashSet<Name>,
+        whole: &mut HashSet<Name>,
+    ) {
         match &expr.node {
             TypedExprNode::MutWrite { place, .. } if !place.is_whole() => {
                 roots.insert(place.binding_name().clone());
             }
+            TypedExprNode::MutWrite { place, .. } => {
+                whole.insert(place.binding_name().clone());
+            }
             TypedExprNode::For { body, .. } => {
                 let mut written = HashSet::new();
                 collect_write_targets(body, &mut written);
-                looped.extend(written);
+                for name in written {
+                    if reads_value_of(&name, body) {
+                        whole.insert(name.clone());
+                    }
+                    looped.insert(name);
+                }
             }
             _ => {}
         }
-        expr.walk_children(|c| visit(c, roots, looped));
+        expr.walk_children(|c| visit(c, roots, looped, whole));
     }
     let mut roots = HashSet::new();
     let mut looped = HashSet::new();
-    visit(block, &mut roots, &mut looped);
-    roots.retain(|r| !looped.contains(r));
+    let mut whole = HashSet::new();
+    visit(block, &mut roots, &mut looped, &mut whole);
+    roots.retain(|r| !(looped.contains(r) && whole.contains(r)));
+    looped.retain(|r| roots.contains(r));
+    (roots, looped)
+}
+
+/// An inner loop's edits, a collection over the loop's positions, boxed to a sum where the
+/// loop's source is one: `𝑒 ▷ box : Σ (σ : 𝐾). σ ⤇ 𝐸` for a source `Σ (σ : 𝐾). σ ⤇ 𝑉`. The
+/// positions are then a witness of the edits' own type rather than of the source, which the
+/// writer computes and the decision leaves.
+fn box_over_source(view: &mut FeedValue, iter: &Expr) {
+    let source = source_fun(&iter.ty);
+    let source = source.peel_refinements();
+    if source.sum().is_none() {
+        return;
+    }
+    let Type::Fun {
+        binder,
+        fun_kind,
+        domain,
+        capabilities,
+        ..
+    } = source.clone()
+    else {
+        unreachable!("a sum is a data function")
+    };
+    let edit = view
+        .row
+        .read_view()
+        .codomain()
+        .expect("a loop's edits form a collection");
+    let target = Type::Fun {
+        binder,
+        fun_kind,
+        domain,
+        codomain: Box::new(without_value_refinements_reading_names(&edit)),
+        capabilities,
+    };
+    view_at(&mut view.value, target.clone());
+    view.row = target;
+}
+
+/// The variables a statement of `block` reads after a statement before it writes them, in
+/// walk order. A projected write to one also gives it a value inside the block.
+fn read_back(block: &Expr) -> HashSet<Name> {
+    fn visit(e: &Expr, written: &mut HashSet<Name>, roots: &mut HashSet<Name>) {
+        if let TypedExprNode::Var(name) = &e.node
+            && written.contains(name)
+        {
+            roots.insert(name.clone());
+        }
+        e.walk_children(&mut |c| visit(c, written, roots));
+        if let TypedExprNode::MutWrite { place, .. } = &e.node {
+            written.insert(place.binding_name().clone());
+        }
+    }
+    let mut roots = HashSet::new();
+    visit(block, &mut HashSet::new(), &mut roots);
     roots
+}
+
+/// The projected roots a loop in a transaction's `block` assigns, whose assignments in the loop
+/// the decision carries as edits ([`projected_roots`]). A root read after a loop assigns it is
+/// not one: the loop's edits leave no value inside the block, so the loop folds it as an
+/// accumulator and the decision writes it whole. Entry-access planning reads this to leave a
+/// loop's entry assignments out of the observed entries (`transact_phase::entry_accesses`).
+pub(crate) fn loop_edit_roots(block: &Expr) -> HashSet<Name> {
+    let (_, looped) = projected_roots(block);
+    let back = read_back(block);
+    looped.into_iter().filter(|r| !back.contains(r)).collect()
+}
+
+/// The loop-edited roots of a transaction's `block` ([`loop_edit_roots`]) that the block only
+/// assigns: it reads none of them, and every assignment replaces or removes one entry. Such an
+/// assignment reads nothing of the map, so the writer takes no snapshot of it
+/// (`transact_phase::txn_keys`) and the store applies its edits to the map as it stands at the
+/// commit.
+pub(crate) fn entry_assigned_roots(block: &Expr) -> HashSet<Name> {
+    fn whole_entry_writes(expr: &Expr, name: &Name) -> bool {
+        let own = match &expr.node {
+            TypedExprNode::MutWrite { place, .. } if place.binding_name() == name => {
+                matches!(
+                    place.path.as_slice(),
+                    [crate::ccl::place::Projection::Index(_)]
+                )
+            }
+            _ => true,
+        };
+        own && !expr.any_child(|c| !whole_entry_writes(c, name))
+    }
+    loop_edit_roots(block)
+        .into_iter()
+        .filter(|root| !reads_value_of(root, block) && whole_entry_writes(block, root))
+        .collect()
+}
+
+/// Whether a term in `expr` reads `name`'s value: a `Var` naming it. A write's target is not
+/// a read. A shadowing binder is not followed, so the answer is conservative.
+fn reads_value_of(name: &Name, expr: &Expr) -> bool {
+    matches!(&expr.node, TypedExprNode::Var(n) if n == name)
+        || expr.any_child(|c| reads_value_of(name, c))
 }
 
 /// Every variable a `MutWrite` in `expr` names.
@@ -3768,29 +3915,22 @@ impl<'a> WriterWalk<'a> {
         self.point_reads = point_reads;
         // A read after a write needs its applied value inside the block.
         // The proposal still carries only the assignments that fired.
-        let roots = projected_roots(&block);
-        fn visit(e: &Expr, written: &mut HashSet<Name>, roots: &mut HashSet<Name>) {
-            if let TypedExprNode::Var(name) = &e.node
-                && written.contains(name)
-            {
-                roots.insert(name.clone());
-            }
-            e.walk_children(&mut |c| visit(c, written, roots));
-            if let TypedExprNode::MutWrite { place, .. } = &e.node {
-                written.insert(place.binding_name().clone());
-            }
-        }
-        visit(&block, &mut HashSet::new(), &mut self.read_back);
+        let (roots, looped) = projected_roots(&block);
+        self.read_back = read_back(&block);
+        let loop_edits = loop_edit_roots(&block);
         for root in self
             .writes
             .iter()
             .map(|(name, _)| name)
             .filter(|name| roots.contains(*name))
+            .filter(|name| !looped.contains(*name) || loop_edits.contains(*name))
             .cloned()
+            .collect::<Vec<_>>()
         {
             // The executable edit packet determines sharing for projected writes.
             self.point_reads.retain(|label| *label != root.field_key());
-            self.edit_slots.insert(root, Name::fresh("__edit"));
+            let ty = self.written_ty(&root);
+            self.edit_slots.insert(root, (Name::fresh("__edit"), ty));
         }
         self.walk(block, kept);
         std::mem::take(&mut self.point_reads)
@@ -4001,7 +4141,8 @@ impl<'a> WriterWalk<'a> {
                             "writer walk: a write to `{name}`, which the writer's write set \
                              does not hold, would be dropped from the decision"
                         );
-                        let (place, value) = if let Some(slot) = self.edit_slots.get(name).cloned()
+                        let (place, value) = if let Some((slot, _)) =
+                            self.edit_slots.get(name).cloned()
                         {
                             let read_back = self.read_back.contains(name);
                             let operands = self.feed_edit(slot, place, *value, kind, site, kept);
@@ -4120,12 +4261,13 @@ impl<'a> WriterWalk<'a> {
                             return self.walk_chain(*body, kept);
                         }
                         let iter = self.bind_sum_source(*iter, kept);
-                        let fold = fold_induction_loop(
+                        let fold = fold_with_edit_slots(
                             &position,
                             &target,
                             &iter,
                             *inner_body,
                             self.declared,
+                            &self.edit_slots,
                         );
                         // Both halves of a binding: a binder's declared type is written in
                         // the enclosing scope, so an inner loop correlated with this one's
@@ -4178,7 +4320,10 @@ impl<'a> WriterWalk<'a> {
                             // was discharged into above, and its type can read this level's
                             // binders as well, a fed row filtered by this loop's variable say.
                             let view = view.discharge_env(&self.env);
-                            let view = self.bind_feed_view(view, kept);
+                            let mut view = self.bind_feed_view(view, kept);
+                            if self.edit_slots.values().any(|(slot, _)| *slot == defer) {
+                                box_over_source(&mut view, &iter);
+                            }
                             self.feed(defer, view, site, levels, fed_at);
                         }
                         self.walk_chain(*body, kept)
@@ -4599,6 +4744,7 @@ impl<'a> WriterWalk<'a> {
             .iter()
             .find(|(w, _)| w == name)
             .map(|(_, ty)| ty.clone())
+            .or_else(|| self.edit_slots.get(name).map(|(_, ty)| ty.clone()))
             .unwrap_or_else(|| panic!("writer walk: `{name}` is not a variable the writer writes"))
     }
 
@@ -4846,7 +4992,7 @@ impl<'a> WriterWalk<'a> {
             .writes
             .iter()
             .map(|(name, declared)| {
-                if let Some(slot) = self.edit_slots.get(name) {
+                if let Some((slot, _)) = self.edit_slots.get(name) {
                     let mut edits = Vec::new();
                     self.feeds.retain(|f| {
                         if f.defer != *slot {
@@ -4864,10 +5010,13 @@ impl<'a> WriterWalk<'a> {
                         "a projected root has at least one assignment"
                     );
                     let packet = crate::ccl::lambda_elim::typed_tuple(edits);
-                    let input = crate::ccl::lambda_elim::typed_tuple(vec![
-                        self.env[name].duplicate(),
-                        packet,
-                    ]);
+                    // A root the block only assigns entries of has no snapshot
+                    // ([`entry_assigned_roots`]), and the packet is the whole write.
+                    let base = self
+                        .env
+                        .get(name)
+                        .map_or_else(unit_expr, Duplicate::duplicate);
+                    let input = crate::ccl::lambda_elim::typed_tuple(vec![base, packet]);
                     let ty = crate::ccl::ccl_utils::tap_variant_ty(declared.clone());
                     let apply = Expr::builtin(Builtin::PlaceWrites)
                         .with_ty(Type::fun(input.ty.clone(), ty.clone()));

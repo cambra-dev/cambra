@@ -2737,34 +2737,31 @@ writes, root cells included (`lower_tx_loop`, `LoweringContext::with_root_cells`
 function that the block calls is lowered the same way, so after inlining it is a loop in the block
 whether it writes a cell the function names or a borrowed parameter. `transact_phase` builds the
 block's writer with `mut_elim`'s `WriterWalk` ([Loop-body bindings](#loop-body-bindings)), whose
-`For` arm folds the loop into a recurrence nested in the decision (`fold_induction_loop`). The
-recurrence is seeded with the cell's value at the loop: the snapshot with the block's earlier
-writes applied. Iterations run in the source's key order, each reading the previous iteration's
-value through `get_prev_seq`. The statements after the loop read its `final_read`. A loop inside
-that loop folds the same way, one level further in.
+`For` arm folds the loop into a recurrence nested in the decision (`fold_with_edit_slots`). The
+recurrence is seeded with each accumulator's value at the loop: the snapshot with the block's
+earlier writes applied. Iterations run in the source's key order, each reading the previous
+iteration's value through `get_prev_seq`. The statements after the loop read its `final_read`. A
+loop inside that loop folds the same way, one level further in.
 
-For `m: Cell(Map(String, Int))` and the block `for k in ["a", "b", "c"]: m[k] := 1`, the
-commit record is
-
-```
-__commits = λ __r → let __t = __r ▷ begin in
-  (time: __t, write_targets: (m), decision: (__t ▷ m, __r ▷ [unit]) ▷ (λ __p →
-    letrec __hist = λ __pos →
-        let __prev = (m: (λ __pos → __pos ▷ __hist.writes.m ▷ variant_project(`fired),
-                          __pos, __p.0) ▷ get_prev_seq)
-        in (__prev.m, __pos ▷ ["a", "b", "c"])
-           ▷ (λ __q → (writes: (m: (__q.0, __q.1, 1) ▷ insert ▷ variant_wrap(`fired))))
-    in let m = (λ __pos → __pos ▷ __hist.writes.m ▷ variant_project(`fired)) ▷ final_read
-    in (writes: (m: m ▷ variant_wrap(`fired)))))
-```
-
-`__p.0` is `m`'s snapshot. Loop planning recognizes the inner `letrec` inside the commit decision
-(`recover_writer`), so the decision holds a nested `Transact` under the writer's parameter `P`:
+An entry assignment in the loop to a cell with entry commits is not an accumulator write. It is an
+edit, as on the block's spine ([Map entry commits](#map-entry-commits)): the loop's history holds
+one per position as a tap, and the decision's `PlaceWrites` slot for the cell takes the tap's
+collection. For `m: Cell(Map(String, Int))` and the block `for k in ["a", "b", "c"]: m[k] := 1`,
+the decision is
 
 ```
-transact (m = …) { [m]⇒[m] over [unit] do
-  … transact under P (m = .0) { [m]⇒[m] over … do … } … }
+λ __txp →
+  letrec __hist = λ __pos → (__pos ▷ ["a", "b", "c"])
+      ▷ (λ __p → (writes: unit, __to___edit_0: (index: __p.0, edit: (replace: 1)) ▷ variant_wrap(`fired)))
+  in let __inner_tap = λ __pos → __pos ▷ __hist.__to___edit_0 ▷ variant_project(`fired)
+  in (writes: (m: (unit, (__inner_tap ▷ variant_wrap(`fired))) ▷ place_writes))
 ```
+
+The loop has no accumulator, so `__hist` reads no earlier position and is a map over the loop's
+positions rather than a recurrence. A loop that also writes an accumulator folds into a nested
+`Transact` under the writer's parameter `P` (`recover_writer`), and its history carries the edits
+beside the accumulators' writes. The block reads nothing of `m`, so the writer takes no snapshot of
+it (`unit` stands in `place_writes`), and its footprint is `[]⇒[m]`.
 
 An abort guards the loop's writes and feeds as it guards the
 block's other writes: where the block raises, the decision's `writes` and taps are `` `idle ``.
@@ -2774,25 +2771,38 @@ collection level per loop around the feed. The channel uncurries those levels in
 the transaction's item (`HoistedFeed::levels`), as a feed under nested loops outside a transaction
 is keyed by the tuple of the loops' positions.
 
-**Footprint and commit.** A cell that a loop in the block writes commits whole.
-`mut_elim::projected_roots` leaves it out of the block's projected writes, so the decision's
-`writes` carries the cell's final value, the decision has no `PlaceWrites` slot for it, and its
-`entry_accesses` names none of its entries. The writer reads and validates the whole snapshot, and
-the store records a whole-value replacement at the commit tick. Two blocks whose loops write one
-map therefore conflict whenever their snapshots overlap, whatever entries they touch, and the
-later retries (`loops_from_two_sources_write_one_map`). A cell the block writes only outside its
-loops keeps entry-level commits ([Map entry commits](#map-entry-commits)).
+**Footprint and commit.** The slot of a cell a loop assigns holds the spine's edits and each loop's
+edit collection in source order. `Change::from_edits` decodes a collection in position order, a
+nested loop's collection beneath its position, and `Change::from_write` composes the edits into one
+per-entry `Change` at the commit tick. A key written twice keeps the later edit. Where the loop's
+source is a sum the writer computes, such as `carts[c].unwrap_or(box([]))`, the collection is boxed
+to a sum of the edits' own type (`box_over_source`), since its positions are a witness of the
+source, which the decision does not hold.
 
-Entry-level commits for a loop's writes need three parts:
+A loop's assignment that replaces or removes one entry reads nothing of the map, so validation does
+not observe its key. Its edit applies to the entry as it stands at the commit, and two blocks whose
+loops write disjoint entries of one map both commit from one snapshot. A cell whose entries the
+block only assigns this way, reading none of it, is not in the writer's read keys at all
+(`mut_elim::entry_assigned_roots`, `txn_keys`). Where the block also reads the cell on its spine, the
+decision's `entry_accesses` observes the entries those reads name and none of the loop's
+(`Captures::writes`).
 
-- The inner recurrence emits each iteration's assignment, a key with `(replace: 𝑣)` or
-  `(remove: unit)`, as a tap, and the decision's `PlaceWrites` slot takes that collection in
-  position order, after the assignments on the block's spine before the loop.
-- The store decodes the collection into one per-entry `Change` per edit at the commit tick, as it
-  decodes a spine assignment (`Change::from_write`).
-- The keys the loop reads, `m[k]` in its body, are collected per iteration into the decision's
-  `entry_accesses`. A loop that reads the whole cell, or a key the decision cannot capture, keeps
-  whole-cell validation.
+A cell a loop writes keeps a whole-value commit, with the loop folding it as an accumulator, where:
+
+- a loop that writes it also reads it, iterates it, or aggregates it, since each iteration reads the
+  earlier iterations' writes;
+- a statement after the loop reads it, since the edits give the cell no value inside the block;
+- the loop writes it whole.
+
+An assignment through an entry into what it holds, `m[k]!.count := 𝑛` or `m[k]!.remove(𝑥)`, reads
+the entry. Where a loop makes one, the writer leaves the cell's entry accesses unplanned and
+validates the whole cell (`Captures::writes`), and the cell stays in the writer's read keys. Such
+an assignment needs a proof that the key is present in the map. A `match m[k]` in the loop's body
+gives one in its `some` arm, and the `match` reads the cell, so the cell keeps the whole-value
+commit by the first rule above. Lowering binds the checked read `m[k]!` beside the assignment
+(`lower::exprs::lower_place_write`), and the transaction phase flattens a loop's body onto a spine
+of its own, as it flattens a `match` arm (`hoist_onto_spine`), so the read and the assignment are
+statements of that spine.
 
 ### How many commit stores a program has
 

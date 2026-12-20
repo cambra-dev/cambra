@@ -2064,6 +2064,13 @@ in source order. Each assignment has its own fired or idle tag. The writer combi
 fired paths in source order. The proposal carries their changes. An entirely idle tuple
 contributes no write.
 
+An assignment a loop in the block makes is one element of that tuple holding a collection of
+assignments, one per position the loop assigned at, a collection per position for a loop nested
+in it ([mutability.md](../ccl/design/mutability.md#a-loop-in-a-transaction), "A loop in a
+transaction"). `Change::from_write` composes the collection's assignments in position order where
+the element stands, so a loop's edits follow the spine's edits before it and precede those after
+it.
+
 ### Transaction progress
 
 Publication releases history through the published tick for current-value readers.
@@ -2088,7 +2095,9 @@ writes and reads.
 For [map entry commits](../ccl/design/mutability.md#map-entry-commits), the writer selects the
 observations and edits from the attempt's map and the decision's evaluated entry keys. A map
 with a whole read and a planned entry write retains whole-map validation. A read of selected
-entries alone can commit across edits to other entries.
+entries alone can commit across edits to other entries. A loop's replacement or removal of an entry
+is not observed: the store applies it to the entry as it stands at the commit tick, so a proposal
+whose observed list for the map is empty commits across any other proposal's edits to it.
 
 ### Bounding a long-lived store
 
