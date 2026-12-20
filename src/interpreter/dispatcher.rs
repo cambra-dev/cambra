@@ -472,7 +472,7 @@ pub struct Dispatcher {
     unfinished: AtomicUsize,
     /// The run's shutdown state, shared by claimants and publishers.
     run_state: AtomicU8,
-    signal: Arc<DispatchSignal>,
+    signal: DispatchSignal,
     /// What the workers did, each event recorded before the change that lets a later event happen.
     #[cfg(test)]
     events: Mutex<Vec<Event>>,
@@ -595,7 +595,7 @@ impl Dispatcher {
             states,
 
             run_state: AtomicU8::new(RunState::Running as u8),
-            signal: Arc::default(),
+            signal: DispatchSignal::default(),
             #[cfg(test)]
             events: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -962,7 +962,7 @@ impl Dispatcher {
     /// pipeline has finished, and [`Next::Wait`] before. After a failure it answers
     /// [`Next::Failed`].
     pub fn try_claim(&self, preferred: Option<PipelineId>) -> Next {
-        self.try_claim_with(preferred, &|_| true, &|_| Some(())).0
+        self.try_claim_with(preferred, &|_| Some(())).0
     }
 
     /// A successful reservation stays with its claim. A losing finish drops its reservation
@@ -970,7 +970,6 @@ impl Dispatcher {
     fn try_claim_with<R: Default>(
         &self,
         preferred: Option<PipelineId>,
-        admits: &dyn Fn(PipelineId) -> bool,
         reserve: &dyn Fn(PipelineId) -> Option<R>,
     ) -> (Next, R) {
         // Read before the scan: a change the scan misses advances the generation past this one,
@@ -985,14 +984,13 @@ impl Dispatcher {
         if let Some(preferred) = preferred {
             self.state(preferred);
         }
-        let scan = preferred.map(|p| p.0).into_iter().chain(0..count);
-        if let Some((morsel, reservation)) = scan
-            .filter(|&p| admits(PipelineId(p)))
-            .find_map(|p| self.claim_morsel_from(p, || reserve(PipelineId(p))))
+        let mut scan = preferred.map(|p| p.0).into_iter().chain(0..count);
+        if let Some((morsel, reservation)) =
+            scan.find_map(|p| self.claim_morsel_from(p, || reserve(PipelineId(p))))
         {
             return (Next::Morsel(morsel), reservation);
         }
-        for p in (0..count).filter(|&p| admits(PipelineId(p))) {
+        for p in 0..count {
             if let Some(reservation) = self.try_begin_finish(p, || reserve(PipelineId(p))) {
                 return (
                     Next::Finish {
@@ -1026,11 +1024,8 @@ impl Dispatcher {
             .any(|p| self.states[p].outstanding() != 0)
     }
 
-    /// Whether any eligible pipeline can finish.
-    pub(crate) fn may_finish_where(&self, finishes: &dyn Fn(PipelineId) -> bool) -> bool {
-        (0..self.infos.len())
-            .filter(|&p| finishes(PipelineId(p)))
-            .any(|p| self.ready_to_finish(p))
+    fn may_finish(&self) -> bool {
+        (0..self.infos.len()).any(|p| self.ready_to_finish(p))
     }
 
     /// Whether the generation has advanced past `generation`: something changed that can make a

@@ -547,14 +547,11 @@ It cuts the answer to the requested keys (`TileProducer::get`). A debug build ch
 concurrent morsel names a projection. A concurrent pipeline holds its next morsel back while
 its guard overlaps a morsel in flight.
 
-The planner orders an admitted serial chain so only one of its morsels is in flight at a time.
-With more than one worker, two kinds of claimant share the dispatcher:
-
-- A worker thread claims morsels and finishes of admitted breakers, including stores. It
-  sleeps in `Dispatcher::wait` until the generation changes.
-- The coordinator claims any morsel and any finish (`WorkerPool::next`). A claim of an
-  admitted pipeline runs as a worker's would (`WorkerPool::consume_on_coordinator`,
-  `WorkerPool::finish`). It polls live sources and calls the observer once a drain completes.
+A serial pipeline has at most one morsel in flight. The coordinator and background workers
+claim from every pipeline through `WorkerPool::next`. A claimant skips a busy store and
+continues scanning. When background workers are running, the coordinator handles its claims
+through `WorkerPool::consume_on_coordinator` and `WorkerPool::finish`. It also polls live
+sources and calls the observer once a drain completes.
 
 ### A worker's claim
 

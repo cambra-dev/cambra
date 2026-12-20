@@ -1,4 +1,4 @@
-//! Shared native breaker execution: worker threads that claim the morsels of admitted pipelines
+//! Shared native breaker execution: worker threads that claim the morsels of pipelines
 //! from the run's dispatcher. See `src/interpreter/design-dispatcher.md`, "Shared native pipeline
 //! execution".
 use super::*;
@@ -14,8 +14,7 @@ pub(super) type WorkerBreaker = Arc<dyn Breaker + Send + Sync>;
 /// A store claim owns the store through its breaker call. The borrow ends before the
 /// resulting pushes land, since a reader can reach the same store.
 pub(super) struct ReservedStore<'a> {
-    pub(super) store: StoreBorrow<'a>,
-    pub(super) input: InputId,
+    store: StoreBorrow<'a>,
 }
 
 impl ReservedStore<'_> {
@@ -24,13 +23,13 @@ impl ReservedStore<'_> {
             self.store
                 .as_breaking()
                 .expect("a planned store is a breaker"),
-            self.input,
+            InputId::ONLY,
         );
     }
 }
 
 pub(super) enum WorkerPipeline {
-    Store(StoreCell, InputId),
+    Store(StoreCell),
     Breaker(WorkerBreaker),
 }
 
@@ -64,8 +63,8 @@ pub(super) struct WorkerPool {
     /// The requested worker count, including the coordinator. A pool without targets
     /// uses the coordinator alone.
     count: usize,
-    /// The worker target of each admitted pipeline.
-    pipelines: Vec<Option<WorkerPipeline>>,
+    /// The worker target of each pipeline.
+    pipelines: Vec<WorkerPipeline>,
     /// How many claims, morsels and finishes, workers hold and have not ended with a wake. A
     /// claim changes the dispatcher's state before it advances the generation: an
     /// acknowledgement clears its morsel from the queue first, and a finish marks its pipeline
@@ -77,24 +76,15 @@ pub(super) struct WorkerPool {
 }
 
 impl WorkerPool {
-    pub(super) fn new(count: usize, pipelines: Vec<Option<WorkerPipeline>>) -> Self {
+    pub(super) fn new(count: usize, pipelines: Vec<WorkerPipeline>) -> Self {
         assert!(count > 0, "a run has at least one worker");
         Self {
-            count: if pipelines.iter().any(Option::is_some) {
-                count
-            } else {
-                1
-            },
+            count: if pipelines.is_empty() { 1 } else { count },
             #[cfg(test)]
             stats: (0..pipelines.len()).map(|_| Stats::default()).collect(),
             pipelines,
             busy: AtomicUsize::new(0),
         }
-    }
-
-    /// Whether the pool has a target for this pipeline.
-    pub(super) fn admits(&self, pipeline: PipelineId) -> bool {
-        self.pipelines[pipeline.0].is_some()
     }
 
     pub(super) fn start<'scope, 'env>(
@@ -121,11 +111,10 @@ impl WorkerPool {
     /// store leaves the work available and the claimant continues scanning.
     fn reserve_store(&self, id: PipelineId) -> Result<Option<ReservedStore<'_>>, ()> {
         match &self.pipelines[id.0] {
-            Some(WorkerPipeline::Store(store, input)) => Ok(Some(ReservedStore {
+            WorkerPipeline::Store(store) => Ok(Some(ReservedStore {
                 store: store.try_write()?,
-                input: *input,
             })),
-            _ => Ok(None),
+            WorkerPipeline::Breaker(_) => Ok(None),
         }
     }
 
@@ -133,11 +122,10 @@ impl WorkerPool {
         &'a self,
         dispatcher: &'a Dispatcher,
         preferred: Option<PipelineId>,
-        admits: &dyn Fn(PipelineId) -> bool,
         background: bool,
     ) -> (Next, (Option<ReservedStore<'a>>, Option<ActiveClaim<'a>>)) {
         let activity = || background.then(|| self.active_claim(dispatcher));
-        dispatcher.try_claim_with(preferred, admits, &|p| {
+        dispatcher.try_claim_with(preferred, &|p| {
             Some((self.reserve_store(p).ok()?, activity()))
         })
     }
@@ -150,7 +138,7 @@ impl WorkerPool {
         }
     }
 
-    /// One worker's claims: consume, publish and acknowledge each morsel of an admitted pipeline.
+    /// One worker's claims: consume, publish and acknowledge each morsel of a pipeline.
     fn work(&self, dispatcher: &Dispatcher, worker: usize) {
         #[cfg(not(test))]
         let _ = worker;
@@ -160,8 +148,7 @@ impl WorkerPool {
             let mut preferred = None;
             let mut previous = None;
             loop {
-                let (next, (mut reserved, activity)) =
-                    self.next(dispatcher, preferred, &|p| self.admits(p), true);
+                let (next, (mut reserved, activity)) = self.next(dispatcher, preferred, true);
                 // Keep the worker busy across consecutive claims. Only an idle pool
                 // needs the coordinator to check quiescence again.
                 drop(previous);
@@ -213,10 +200,7 @@ impl WorkerPool {
     /// Consume the morsel, publish any incremental output, then acknowledge the claim.
     fn consume(&self, dispatcher: &Dispatcher, morsel: Morsel, reach: &mut Reach<'_>) {
         let pipeline = morsel.pipeline;
-        let target = match self.pipelines[pipeline.0]
-            .as_ref()
-            .expect("an admitted pipeline")
-        {
+        let target = match &self.pipelines[pipeline.0] {
             WorkerPipeline::Store(..) => {
                 #[cfg(test)]
                 if let Some(probe) = &dispatcher.store_consume_probe {
@@ -249,8 +233,8 @@ impl WorkerPool {
         reach: &mut Reach<'_>,
     ) {
         let target = match &self.pipelines[pipeline.0] {
-            Some(WorkerPipeline::Breaker(target)) => target,
-            Some(WorkerPipeline::Store(..)) | None => {
+            WorkerPipeline::Breaker(target) => target,
+            WorkerPipeline::Store(..) => {
                 finish_with(dispatcher, reach, pipeline);
                 return;
             }
@@ -285,8 +269,8 @@ impl WorkerPool {
     /// than deciding the run can make no progress.
     fn may_progress(&self, dispatcher: &Dispatcher) -> bool {
         dispatcher.may_claim_morsel_where(&|pipeline| {
-            matches!(self.pipelines[pipeline.0], Some(WorkerPipeline::Breaker(_)))
-        }) || dispatcher.may_finish_where(&|pipeline| self.admits(pipeline))
+            matches!(self.pipelines[pipeline.0], WorkerPipeline::Breaker(_))
+        }) || dispatcher.may_finish()
             || self.busy.load(Ordering::SeqCst) > 0
     }
 
@@ -653,7 +637,7 @@ mod tests {
             }
         };
         let dispatcher = dispatcher.with_source(&*handle);
-        let workers = WorkerPool::new(2, vec![Some(WorkerPipeline::Breaker(handle)), None]);
+        let workers = WorkerPool::new(2, vec![WorkerPipeline::Breaker(handle)]);
         let pipeline = PipelineId(0);
         for key in 0..2 {
             dispatcher.queue_for(pipeline, &claim(key));
@@ -864,12 +848,9 @@ mod tests {
         let reader = share_breaker(memo);
         let workers = WorkerPool::new(
             2,
-            vec![
-                Some(WorkerPipeline::Breaker(
-                    reader.shared_breaker().unwrap().clone(),
-                )),
-                None,
-            ],
+            vec![WorkerPipeline::Breaker(
+                reader.shared_breaker().unwrap().clone(),
+            )],
         );
         let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1)
             .with_source(&**reader.shared_breaker().unwrap());

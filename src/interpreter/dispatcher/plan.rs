@@ -579,7 +579,7 @@ fn run_targets(
     let workers = worker_pool(&mut dispatcher, workers, |p| match &planner.located[p] {
         Located::Chain(handle) => WorkerPipeline::Breaker(handle.clone()),
         Located::Sink(sink) => WorkerPipeline::Breaker(output_subscriptions[*sink].clone()),
-        Located::Store { store, .. } => WorkerPipeline::Store(store.clone(), InputId::ONLY),
+        Located::Store { store, .. } => WorkerPipeline::Store(store.clone()),
     });
     #[cfg(test)]
     observer.configure_dispatcher(&mut dispatcher);
@@ -651,7 +651,7 @@ pub(super) fn worker_pool(
                 WorkerPipeline::Breaker(handle) => consumes_at_once(&**handle),
                 WorkerPipeline::Store(..) => false,
             };
-            Some(pipeline)
+            pipeline
         })
         .collect();
     WorkerPool::new(count, pipelines)
@@ -668,7 +668,7 @@ fn claim_until_quiescent(
     threaded: bool,
 ) -> Claimed {
     loop {
-        let (next, (mut reserved, _activity)) = workers.next(dispatcher, None, &|_| true, false);
+        let (next, (mut reserved, _activity)) = workers.next(dispatcher, None, false);
         let mut claim_reach = |id: PipelineId, call: &mut Call<'_>| {
             if let Some(seed) = reserved.take() {
                 seed.reach(call);
@@ -678,8 +678,7 @@ fn claim_until_quiescent(
         };
         match next {
             Next::Morsel(morsel) => {
-                let pipeline = morsel.pipeline;
-                if threaded && workers.admits(pipeline) {
+                if threaded {
                     workers.consume_on_coordinator(dispatcher, morsel, &mut claim_reach);
                 } else {
                     consume_with(dispatcher, &mut claim_reach, morsel);
@@ -1097,17 +1096,13 @@ impl Planner {
     pub(super) fn store_pipeline(
         &mut self,
         read: crate::interpreter::tile_operators::StoreRead,
-    ) -> Vec<usize> {
-        let planned: Vec<usize> = (0..self.located.len())
-            .filter(|&pipeline| {
-                matches!(
-                    &self.located[pipeline],
-                    Located::Store { fan, .. } if *fan == read.fan
-                )
-            })
-            .collect();
-        if !planned.is_empty() {
-            return planned;
+    ) -> Option<usize> {
+        if let Some(id) = self
+            .located
+            .iter()
+            .position(|location| matches!(location, Located::Store { fan, .. } if *fan == read.fan))
+        {
+            return Some(id);
         }
         if read.store.read().as_transaction_store().is_some()
             && !matches!(read.store.read().tiling(), Tiling::Store { .. })
@@ -1116,7 +1111,7 @@ impl Planner {
                 "a nested transaction store has a separate frontier per enclosing row: {}",
                 read.store.read().tiling()
             ));
-            return Vec::new();
+            return None;
         }
         let store = read.store.write();
         let id = self.add(
@@ -1149,7 +1144,7 @@ impl Planner {
             place.set(Some(PipelineId(id)));
         }
         self.placements[id] = placements;
-        vec![id]
+        Some(id)
     }
 
     /// Add the pipeline and record its input edges.
@@ -2530,7 +2525,7 @@ mod tests {
         let store = two_writer_fan().store().unwrap();
         let mut dispatcher = Dispatcher::new(vec![vec![]], 1);
         let _pool = worker_pool(&mut dispatcher, workers, |_| {
-            WorkerPipeline::Store(store.clone(), InputId::ONLY)
+            WorkerPipeline::Store(store.clone())
         });
         let pipeline = PipelineId(0);
         dispatcher.queue_for(pipeline, &indices_between(0, 0));
@@ -2556,8 +2551,8 @@ mod tests {
         let workers = WorkerPool::new(
             if threaded { 2 } else { 1 },
             vec![
-                Some(WorkerPipeline::Store(store.clone(), InputId::ONLY)),
-                None,
+                WorkerPipeline::Store(store.clone()),
+                WorkerPipeline::Store(two_writer_fan().store().unwrap()),
             ],
         );
         let held = store.write();
@@ -2584,8 +2579,8 @@ mod tests {
         let workers = WorkerPool::new(
             2,
             vec![
-                Some(WorkerPipeline::Store(store.clone(), InputId::ONLY)),
-                Some(WorkerPipeline::Store(peer_store, InputId::ONLY)),
+                WorkerPipeline::Store(store.clone()),
+                WorkerPipeline::Store(peer_store),
             ],
         );
         let seed = PipelineId(0);
@@ -2603,8 +2598,7 @@ mod tests {
         dispatcher.close(peer);
 
         let next = || {
-            let (next, (seed, _activity)) =
-                workers.next(&dispatcher, None, &|p| workers.admits(p), true);
+            let (next, (seed, _activity)) = workers.next(&dispatcher, None, true);
             (next, seed)
         };
         let transition = store.write();
@@ -2725,14 +2719,23 @@ mod tests {
         let store = fan.store().expect("one subscribed store");
         {
             let mut planner = Planner::default();
-            let ids = planner.store_pipeline(crate::interpreter::tile_operators::StoreRead {
+            let read = || crate::interpreter::tile_operators::StoreRead {
                 fan: fan.id(),
                 store: store.clone(),
-            });
-            assert_eq!(ids.len(), 1);
+            };
+            let id = planner
+                .store_pipeline(read())
+                .expect("the store has a pipeline");
+            let count = planner.located.len();
+            assert_eq!(planner.store_pipeline(read()), Some(id));
+            assert_eq!(
+                planner.located.len(),
+                count,
+                "a second store read reuses the pipeline"
+            );
             let places = store.read().as_breaking().unwrap().seed_placements();
             assert!(!places.is_empty());
-            assert!(places.iter().all(|p| p.get() == Some(PipelineId(ids[0]))));
+            assert!(places.iter().all(|p| p.get() == Some(PipelineId(id))));
         }
         drop(program);
     }
