@@ -198,8 +198,8 @@ fn compile_cast_target(target: &mut Type, value_dom: Option<Type>, memo: &PredMe
 /// ([`eliminate_lifted`]). A membership refinement, a group-by's key domain
 /// `__elem ▷ ((c ≫ λ 𝑒 → key) ▷ collection_contains)`, is carried and never executed: an
 /// iteration site enumerates the collection's image instead (`iterate::membership_keys`), so its
-/// `p` stays as it stands unless it holds a `defer`, from a generator called in the key, which
-/// [`eliminate_lifted`] channelizes.
+/// `p` stays as it stands unless it is in source form, from a function with a loop called in the
+/// key, which [`eliminate_lifted`] folds and channelizes.
 ///
 /// For a refinement, the function is a **collection**: it yields one `Bool` per element of what it
 /// refines, and the runtime `Restrict` evaluates it over the extent
@@ -228,7 +228,8 @@ pub(crate) fn fn_of_bare_predicate(
             TypedExprNode::Apply { function: contains, .. }
                 if is_builtin(contains, Builtin::CollectionContains)
         );
-        if crate::ccl::channelize::holds_defer(function) || (!membership && holds_lambda(function))
+        if crate::ccl::channelize::in_source_form(function)
+            || (!membership && holds_lambda(function))
         {
             return eliminate_lifted((**function).duplicate())
                 .expect("lambda-elim of a refinement predicate");
@@ -266,27 +267,28 @@ pub(crate) fn fn_of_bare_predicate(
 /// Of those passes:
 ///
 /// - `inline` reaches a predicate: its substitution rewrites type slots too.
-/// - `transact_phase::run` and `mut_elim` find nothing to rewrite there: a predicate holds no
-///   mutability statement ([`crate::ccl::ty::debug_assert_predicate_shape`]).
-/// - `channelize` skips a predicate holding a `defer` block, which a generator called in a
-///   filter or a key leaves there. This runs it on such a term, then letrec recognition
-///   (`plan_loops`), which reads the loop channelize builds as the collection it feeds.
+/// - `transact_phase::run` finds nothing to rewrite there: a predicate holds no `Begin`
+///   ([`crate::ccl::ty::debug_assert_predicate_shape`]).
+/// - `mut_elim` and `channelize` skip a predicate in source form, which holds a loop, a mutable
+///   variable or a `defer` block that a function called in a filter or a key leaves there
+///   ([`crate::ccl::channelize::in_source_form`]). This runs both on such a term
+///   ([`crate::ccl::channelize::through_channelize`]). Where that leaves a `LetRec`, this runs
+///   letrec recognition (`plan_loops`) too, which reads a channel's loop as the collection it
+///   feeds and a mutation loop's recurrence as a `Transact`.
 /// - `erase_refinements` skips predicates. This erases the lifted term's value facts before
 ///   `lambda_elim`, retaining the data-domain refinements that planning executes.
 /// - `lambda_elim` skips predicates, and this runs it.
 ///
 /// Debug builds assert that the result holds none of these passes' source forms.
 pub(crate) fn eliminate_lifted(term: Expr) -> Result<Expr, lambda_elim::LambdaElimError> {
-    let eliminated = if crate::ccl::channelize::holds_defer(&term) {
-        // Channelize reported every error in a `defer` block a predicate holds
-        // (`channelize::check_predicate_defers`), so this one channelizes.
-        let channelized = crate::ccl::channelize::run(term)
-            .unwrap_or_else(|e| panic!("channelizing a term lifted out of a predicate: {e:?}"));
-        plan_loops(lambda_elim::run(crate::ccl::erase_refinements::run(
-            channelized,
-        ))?)
+    let term = crate::ccl::channelize::through_channelize(term)
+        .unwrap_or_else(|e| panic!("channelizing a term lifted out of a predicate: {e:?}"));
+    let recurrent = holds_letrec(&term);
+    let eliminated = lambda_elim::run(crate::ccl::erase_refinements::run(term))?;
+    let eliminated = if recurrent {
+        plan_loops(eliminated)
     } else {
-        lambda_elim::run(crate::ccl::erase_refinements::run(term))?
+        eliminated
     };
     #[cfg(debug_assertions)]
     if let Some(form) = pre_planning_source_form(&eliminated) {
@@ -297,6 +299,11 @@ pub(crate) fn eliminate_lifted(term: Expr) -> Result<Expr, lambda_elim::LambdaEl
         );
     }
     Ok(eliminated)
+}
+
+/// Whether `e`'s term holds a `LetRec`, which letrec recognition (`plan_loops`) reads.
+fn holds_letrec(e: &Expr) -> bool {
+    matches!(e.node, TypedExprNode::LetRec { .. }) || e.any_child(holds_letrec)
 }
 
 /// Whether `e`'s term holds a lambda.

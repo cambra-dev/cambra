@@ -1348,11 +1348,10 @@ fn predicates_hold_type(
     }
     let mut found = false;
     walk_refined_predicates(ty, visited, &mut |pred, vis| {
-        // A predicate holding its own `defer` is in source form: this pass does not rewrite
-        // inside a predicate, and lifting the predicate channelizes it
-        // (`planning::predicates::eliminate_lifted`), so its channel types are its own until
-        // then.
-        if !holds_defer(pred) {
+        // A predicate in source form keeps its channel and history types: this pass does not
+        // rewrite inside a predicate, and lifting the predicate channelizes it
+        // (`planning::predicates::eliminate_lifted`).
+        if !in_source_form(pred) {
             found |= in_expr(pred, hit, vis);
         }
     });
@@ -1432,9 +1431,9 @@ pub(crate) fn check_definition_scopes(expr: &Expr) -> Result<(), Located<DeferEr
 ///
 /// This pass leaves a predicate holding a `defer` in source form, and planning channelizes
 /// it where it lifts it (`crate::ccl::planning::predicates::eliminate_lifted`). An error in
-/// the block is the program's, so this pass reports it as it reports one in the tree: it
-/// channelizes a copy of the predicate and discards the result. The copy keeps the
-/// predicate's ids, so the error points at the source.
+/// the block is the program's, so this pass reports it as it reports one in the tree: it runs
+/// the lift's passes on a copy of the predicate ([`through_channelize`]) and discards the
+/// result. The copy keeps the predicate's ids, so the error points at the source.
 fn check_predicate_defers(
     expr: &Expr,
     visited: &mut HashSet<PredicateId>,
@@ -1443,7 +1442,7 @@ fn check_predicate_defers(
     let mut in_predicate = |pred: &Expr, visited: &mut HashSet<PredicateId>| {
         if result.is_ok() {
             result = if holds_defer(pred) {
-                run(pred.clone_preserving_ids()).map(drop)
+                through_channelize(pred.clone_preserving_ids()).map(drop)
             } else {
                 check_predicate_defers(pred, visited)
             };
@@ -1458,6 +1457,30 @@ fn check_predicate_defers(
         }
     });
     result
+}
+
+/// Whether a refinement predicate's term is in source form: it holds a loop, a mutable variable
+/// or a `defer` block, which the passes from mutability elimination through channelize leave
+/// where it stands. Lifting the predicate runs those passes on it ([`through_channelize`]).
+pub(crate) fn in_source_form(pred: &Expr) -> bool {
+    holds_defer(pred) || crate::ccl::mut_elim::holds_mutation(pred)
+}
+
+/// `term`, a refinement predicate's term or a term lifted out of one, after the passes from
+/// mutability elimination through channelize, which skip a predicate: `mut_elim` folds the loops
+/// and mutable variables it holds, and channelize routes the `defer` blocks it holds. A
+/// generator's channel is fed from inside its loop until `mut_elim` folds the loop.
+pub(crate) fn through_channelize(term: Expr) -> Result<Expr, Located<DeferError>> {
+    let term = if crate::ccl::mut_elim::holds_mutation(&term) {
+        crate::ccl::mut_elim::run(term)
+    } else {
+        term
+    };
+    if holds_defer(&term) {
+        run(term)
+    } else {
+        Ok(term)
+    }
 }
 
 /// Whether `e` contains a `Defer` node, at `e` or at any descendant expression. Refinement
