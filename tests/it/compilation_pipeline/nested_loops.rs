@@ -2253,3 +2253,57 @@ fn a_transaction_under_a_value_position_if_of_a_single_loop_runs() {
 fn a_nested_loop_before_the_bodys_other_statements(#[case] code: &str, #[case] expected: &str) {
     check_sink(code, expected);
 }
+
+/// A mutation loop run once per element three collections deep, reading the outermost element.
+/// Its fan-out's consumers release every element beneath an outer element in pieces qualified by
+/// different rows, which name that outer element whole only together.
+#[rstest]
+#[case::in_a_comprehension(indoc! {"
+    def total(k):
+        t := 0
+        for hx in [1, 2]:
+            t := t + hx * k
+        t
+    out = test_sink()
+    out << sum([sum([sum([total(e * i) for e in [1, 2]]) for k in [1, 2]]) for i in [1, 2]])"},
+    "[(): 54]")]
+#[case::under_a_loop(indoc! {"
+    def total(k):
+        t := 0
+        for hx in [1, 2]:
+            t := t + hx * k
+        t
+    out = test_sink()
+    for i in [1, 2]:
+        out << sum([sum([total(e * i) for e in [1, 2]]) for k in [1, 2]])"}, "[18, 36]")]
+fn a_store_three_collections_deep_reading_the_outermost_element(
+    #[case] code: &str,
+    #[case] expected: &str,
+) {
+    check_sink(code, expected);
+}
+
+/// A mutation loop run once per element of a group under a loop: in the group's own element and in
+/// the collection grouped.
+#[rstest]
+#[case::in_the_element(indoc! {"
+    def total(k):
+        t := 0
+        for hx in [1, 2]:
+            t := t + hx * k
+        t
+    out = test_sink()
+    for i in [1, 2]:
+        out << sum([sum([total(e * i) for e in g]) for g in groupby([1, 1, 2], \\e -> e)])"}, "[12, 24]")]
+#[case::in_the_collection_grouped(indoc! {"
+    def total(k):
+        t := 0
+        for hx in [1, 2]:
+            t := t + hx * k
+        t
+    out = test_sink()
+    for i in [1, 2]:
+        out << sum([sum(g) for g in groupby([total(i) * e for e in [1, 1, 2]], \\x -> x)])"}, "[12, 24]")]
+fn a_store_per_element_of_a_group_under_a_loop(#[case] code: &str, #[case] expected: &str) {
+    check_sink(code, expected);
+}
