@@ -3425,7 +3425,7 @@ fn induction_write_reading_past_a_write(block: &Expr, root_cells: &HashSet<Name>
                 spine = body;
             }
             TypedExprNode::ExprStmt { expr: effect, body } => {
-                if let TypedExprNode::MutWrite { place, value } = &effect.node
+                if let TypedExprNode::MutWrite { place, value, .. } = &effect.node
                     && !root_cells.contains(place.binding_name())
                 {
                     let mut free = free_names_in_value(value);

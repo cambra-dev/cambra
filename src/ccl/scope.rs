@@ -435,7 +435,7 @@ where
 
             // As above, plus the key: a keyed write's key is an ordinary expression
             // evaluated in the enclosing scope, so its free variables are uses too.
-            N::MutWrite { place, value } => {
+            N::MutWrite { place, value, .. } => {
                 if let Some(name) = place.binding() {
                     f(ScopedItem::VarRef(name));
                 }
@@ -1470,6 +1470,7 @@ mod tests {
             node(N::MutWrite {
                 place: Place::whole(Name::raw("m"), Occurrence::mint()),
                 value: Box::new(var("mv")),
+                kind: crate::ccl::place::WriteKind::Replace,
             }),
             node(N::Proj(ProjKey::Index(0))),
             node(N::Source("src".into(), Vec::new())),

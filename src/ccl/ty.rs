@@ -7492,6 +7492,7 @@ fn cmp_builtins(a: &crate::ccl::Builtin, b: &crate::ccl::Builtin) -> std::cmp::O
             B::CellAddress(_) => 48,
             B::CellDeref(_) => 49,
             B::PlaceWrites => 50,
+            B::Remove => 51,
         }
     }
     match (a, b) {
@@ -7759,12 +7760,15 @@ fn cmp_term_modulo_ty_slots_go(
             N::MutWrite {
                 place: p1,
                 value: v1,
+                kind: k1,
             },
             N::MutWrite {
                 place: p2,
                 value: v2,
+                kind: k2,
             },
         ) => cmp_places_modulo_ty_slots(p1, p2, pairs)
+            .then_with(|| k1.cmp(k2))
             .then_with(|| cmp_term_modulo_ty_slots_go(v1, v2, pairs)),
         (
             N::Begin {

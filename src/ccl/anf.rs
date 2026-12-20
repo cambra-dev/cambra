@@ -856,7 +856,7 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
             )
         }
 
-        TypedExprNode::MutWrite { place, value } => {
+        TypedExprNode::MutWrite { place, value, kind } => {
             let (mut binds, place) = atomize_place_operands(place, muts);
             let (value_binds, value) = atomize(*value, muts);
             binds.extend(value_binds);
@@ -865,6 +865,7 @@ fn normalize_node(e: Expr, muts: &Muts) -> Expr {
                 rebuild(TypedExprNode::MutWrite {
                     place,
                     value: Box::new(value),
+                    kind,
                 }),
             )
         }
@@ -1251,7 +1252,7 @@ fn atomize_stmt_effect(expr: Expr, muts: &Muts) -> (Vec<(TypedBinding, Expr)>, E
         out
     };
     match expr.node {
-        TypedExprNode::MutWrite { place, value } => {
+        TypedExprNode::MutWrite { place, value, kind } => {
             let (mut binds, place) = atomize_place_operands(place, muts);
             let (value_binds, value) = atomize(*value, muts);
             binds.extend(value_binds);
@@ -1260,6 +1261,7 @@ fn atomize_stmt_effect(expr: Expr, muts: &Muts) -> (Vec<(TypedBinding, Expr)>, E
                 rebuild(TypedExprNode::MutWrite {
                     place,
                     value: Box::new(value),
+                    kind,
                 }),
             )
         }

@@ -1144,6 +1144,34 @@ const ROWS: &[Row] = &[
         ],
     ),
     row(
+        "`del m[k]`, `s.discard(x)`",
+        &[
+            refused(
+                indoc! {r#"
+                    m = map(["a": 1])
+                    del m["a"]
+                    1
+                "#},
+                "parse error",
+            ),
+            writes(
+                indoc! {r#"
+                    import std::io::stdout
+                    import std::string
+                    m: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
+                    s: Mut(Set(Int)) := box(set([1, 2, 3]))
+                    with begin():
+                        m.remove("a")
+                        m.remove("z")
+                    s.remove(2)
+                    stdout::writeln(string::from_int(sum(values(await_final(m)))))
+                    stdout::writeln(string::from_int(sum([1 for x in s])))
+                "#},
+                &["2", "2"],
+            ),
+        ],
+    ),
+    row(
         "a list or counter passed to a helper that fills it, `emit(out, v)`",
         &[
             refused(
@@ -1559,17 +1587,6 @@ const ROWS: &[Row] = &[
                 &["true"],
             ),
         ],
-    ),
-    row(
-        "`del m[k]`",
-        &[refused(
-            indoc! {r#"
-                m = map(["a": 1])
-                del m["a"]
-                1
-            "#},
-            "parse error",
-        )],
     ),
     row(
         "`import x`",

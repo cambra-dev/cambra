@@ -52,7 +52,7 @@ use crate::ccl::Occurrence;
 use crate::ccl::RecordEntry;
 use crate::ccl::feed_nest::FeedValue;
 use crate::ccl::infer::solver::Closed;
-use crate::ccl::place::{Place, PlaceRoot};
+use crate::ccl::place::{Place, PlaceRoot, WriteKind};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -1258,13 +1258,13 @@ fn rewrite(mut expr: Expr, declared: &mut Declared) -> Expr {
         // top-level `cnt += 1`, or an inlined borrowing writer
         // (`bump(&cnt)`) spliced between statements. There is no recurrence to
         // build; normalize it to a shadowing `let` (see `normalize_bare_write`).
-        if let TypedExprNode::MutWrite { place, value } = effect.node {
+        if let TypedExprNode::MutWrite { place, value, kind } = effect.node {
             // The shadowing `let` this mints is captured against the statement
             // node it replaces, with the `MutWrite` blamed. Neither is claimed
             // dead: both are absent from the output tree, so the boundary
             // difference reports them.
             let _g = site.enter(BARE_WRITE_LABEL, provenance::Nature::Machinery);
-            return normalize_bare_write(place, *value, *body, declared);
+            return normalize_bare_write(place, *value, kind, *body, declared);
         }
         // Not a loop/write statement: rebuild and recurse.
         expr.node = TypedExprNode::ExprStmt {
@@ -1457,12 +1457,19 @@ fn end_with(body: Expr, end: &dyn Fn(Expr) -> Expr, ty: &Type) -> Expr {
 ///
 /// The write's applied occurrence becomes the shadowing binder's: the `let` stands where
 /// the write named the variable, and the write is gone.
-fn normalize_bare_write(place: Place, value: Expr, cont: Expr, declared: &mut Declared) -> Expr {
+fn normalize_bare_write(
+    place: Place,
+    value: Expr,
+    kind: WriteKind,
+    cont: Expr,
+    declared: &mut Declared,
+) -> Expr {
     let option = declared.option().cloned();
     let (name, name_occurrence, value) = resolve_write(
         place,
         value,
         option.as_ref(),
+        kind,
         |name| tvar(name, declared.value_ty(name).clone()),
         std::convert::identity,
     );
@@ -1526,6 +1533,7 @@ fn view_values_at(expr: &mut Expr, value_tys: &HashMap<Name, Type>) {
                     ..
                 },
             value,
+            ..
         } if path.is_empty() => (Some(&mut **value), value_tys.get(name).cloned()),
         _ => (None, None),
     };
@@ -1680,11 +1688,13 @@ fn resolve_write(
     mut place: Place,
     mut value: Expr,
     option: Option<&Rc<crate::ccl::nominal::NominalDecl>>,
+    kind: WriteKind,
     root: impl FnOnce(&Name) -> Expr,
     resolve: impl Fn(Expr) -> Expr,
 ) -> (Name, Occurrence, Expr) {
     let name = place.binding_name().clone();
     if place.is_whole() {
+        debug_assert_eq!(kind, WriteKind::Replace, "a removal names an entry");
         return (name, place.occurrence, resolve(value));
     }
     // Inlining can expose a place reference where ANF had named a value read.
@@ -1696,7 +1706,13 @@ fn resolve_write(
         *index = resolve(std::mem::take(index));
     }
     name_projection_operand(&mut value, &mut reads);
-    let mut updated = update_at_path(root(&name), place.path.into_iter(), resolve(value), option);
+    let mut updated = update_at_path(
+        root(&name),
+        place.path.into_iter(),
+        resolve(value),
+        option,
+        kind,
+    );
     for (binding, init) in reads.into_iter().rev() {
         let ty = updated.ty.clone();
         updated = Expr::let_in(binding, resolve(init), updated).with_ty(ty);
@@ -1715,18 +1731,24 @@ fn name_projection_operand(operand: &mut Expr, reads: &mut Vec<(TypedBinding, Ex
 }
 
 /// Rebuild a product by replacing the selected component. Bind the containing
-/// value once before projecting its siblings.
+/// value once before projecting its siblings. `kind` is what the write does at the path's last
+/// step: a [`WriteKind::Remove`] drops the entry its terminal index names, and `written` is then
+/// the `unit` it stores nothing of.
 fn update_at_path(
     root: Expr,
     mut path: std::vec::IntoIter<crate::ccl::place::Projection>,
     written: Expr,
     option: Option<&Rc<crate::ccl::nominal::NominalDecl>>,
+    kind: WriteKind,
 ) -> Expr {
     use crate::ccl::place::{Projection, select_entry, select_field};
     let ty = root.ty.clone();
     let step = path.next().expect("a projected update has a nonempty path");
     match step {
-        Projection::Index(key) if path.as_slice().is_empty() => insert_at_key(root, *key, written),
+        Projection::Index(key) if path.as_slice().is_empty() => match kind {
+            WriteKind::Replace => insert_at_key(root, *key, written),
+            WriteKind::Remove => remove_at_key(root, *key),
+        },
         Projection::Index(key) => {
             let collection = Name::fresh("__place");
             let index = Name::fresh("__place_key");
@@ -1736,7 +1758,7 @@ fn update_at_path(
                 tvar(&index, key_ty.clone()),
                 option,
             );
-            let value = update_at_path(read, path, written, option);
+            let value = update_at_path(read, path, written, option, kind);
             let updated = insert_at_key(
                 tvar(&collection, ty.clone()),
                 tvar(&index, key_ty.clone()),
@@ -1763,7 +1785,7 @@ fn update_at_path(
                                 RecordEntry::new(
                                     label.clone(),
                                     occurrence,
-                                    update_component(field, rest, value, option, || {
+                                    update_component(field, rest, value, option, kind, || {
                                         project(ProjKey::Field(label.clone()))
                                     }),
                                 )
@@ -1785,7 +1807,7 @@ fn update_at_path(
                         .map(|(i, field)| {
                             if i == selected {
                                 let (rest, value, _) = replace.take().unwrap();
-                                update_component(field, rest, value, option, || {
+                                update_component(field, rest, value, option, kind, || {
                                     project(ProjKey::Index(i))
                                 })
                             } else {
@@ -1811,15 +1833,21 @@ fn update_component(
     rest: std::vec::IntoIter<crate::ccl::place::Projection>,
     mut value: Expr,
     option: Option<&Rc<crate::ccl::nominal::NominalDecl>>,
+    kind: WriteKind,
     read: impl FnOnce() -> Expr,
 ) -> Expr {
     if rest.as_slice().is_empty() {
+        debug_assert_eq!(
+            kind,
+            WriteKind::Replace,
+            "a removal's path ends in an index"
+        );
         if holds_a_sum(field) {
             view_at_value_type(&mut value, field);
         }
         value
     } else {
-        update_at_path(read(), rest, value, option)
+        update_at_path(read(), rest, value, option, kind)
     }
 }
 
@@ -1829,6 +1857,16 @@ fn insert_at_key(collection: Expr, key: Expr, written: Expr) -> Expr {
     let arg = Expr::tuple(vec![collection, key, written]).with_ty(arg_ty.clone());
     let insert = Expr::builtin(Builtin::Insert).with_ty(Type::fun(arg_ty, ty.clone()));
     Expr::apply(arg, insert).with_ty(ty)
+}
+
+/// `(collection, key) ▷ remove`, the collection without `key`'s entry, at the collection's own
+/// type.
+fn remove_at_key(collection: Expr, key: Expr) -> Expr {
+    let ty = collection.ty.clone();
+    let arg_ty = Type::tuple(vec![ty.clone(), key.ty.clone()]);
+    let arg = Expr::tuple(vec![collection, key]).with_ty(arg_ty.clone());
+    let remove = Expr::builtin(Builtin::Remove).with_ty(Type::fun(arg_ty, ty.clone()));
+    Expr::apply(arg, remove).with_ty(ty)
 }
 
 /// A `Var` reference stamped with its concrete type.
@@ -3656,11 +3694,17 @@ fn edit_record(entries: Vec<(Label, Expr)>) -> Expr {
     Expr::new(TypedExprNode::Record(RecordEntry::minted(entries))).with_ty(ty)
 }
 
-/// A typed edit contains the concrete operands of one assignment. Its leaf
-/// is always a replacement, including when a map entry is newly inserted.
-fn edit_path(path: &[crate::ccl::place::Projection], value: Expr) -> Expr {
+/// A typed edit contains the concrete operands of one assignment. Its leaf is `(replace: v)`
+/// for a [`WriteKind::Replace`], including when a map entry is newly inserted, and
+/// `(remove: unit)` for a [`WriteKind::Remove`], whose path ends in the removed entry's index.
+/// `Change::from_write` decodes both.
+fn edit_path(path: &[crate::ccl::place::Projection], value: Expr, kind: WriteKind) -> Expr {
     use crate::ccl::place::Projection;
-    let mut edit = edit_record(vec![(Label::fixed("replace"), value)]);
+    let leaf = match kind {
+        WriteKind::Replace => "replace",
+        WriteKind::Remove => "remove",
+    };
+    let mut edit = edit_record(vec![(Label::fixed(leaf), value)]);
     for step in path.iter().rev() {
         edit = match step {
             Projection::Field { key, .. } => {
@@ -3726,6 +3770,7 @@ impl<'a> WriterWalk<'a> {
         slot: Name,
         mut place: Place,
         mut value: Expr,
+        kind: WriteKind,
         site: StmtSite,
         kept: &mut Vec<Kept>,
     ) -> (Place, Expr) {
@@ -3773,7 +3818,7 @@ impl<'a> WriterWalk<'a> {
                 Projection::Index(_) => {}
             }
         }
-        let edit = edit_path(&place.path, value.duplicate());
+        let edit = edit_path(&place.path, value.duplicate(), kind);
         let row = edit.ty.clone();
         self.feed(slot, FeedValue::new(edit, row), site, 0, None);
         (place, value)
@@ -3913,7 +3958,7 @@ impl<'a> WriterWalk<'a> {
                         self.walk_case(branches, kept, None);
                         self.walk_chain(*body, kept)
                     }
-                    TypedExprNode::MutWrite { place, value } => {
+                    TypedExprNode::MutWrite { place, value, kind } => {
                         let name = place.binding_name();
                         // A block's writes target the variables its caller recorded, the
                         // only ones its write set holds: a write to any other name would
@@ -3927,7 +3972,7 @@ impl<'a> WriterWalk<'a> {
                         let (place, value) = if let Some(slot) = self.edit_slots.get(name).cloned()
                         {
                             let read_back = self.read_back.contains(name);
-                            let operands = self.feed_edit(slot, place, *value, site, kept);
+                            let operands = self.feed_edit(slot, place, *value, kind, site, kept);
                             if !read_back {
                                 return self.walk_chain(*body, kept);
                             }
@@ -3939,6 +3984,7 @@ impl<'a> WriterWalk<'a> {
                             place,
                             value,
                             self.declared.option(),
+                            kind,
                             |name| self.env[name].duplicate(),
                             |expr| {
                                 Subst::discharge_env_in_place(

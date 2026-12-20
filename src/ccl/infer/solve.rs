@@ -3251,7 +3251,7 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
         // survives inference silently: the pre-desugar wall tolerates residual `Infer`
         // (`collect_type_errors`, [`Strictness`]), so it surfaces only once a later phase
         // reads the slot and puts the type somewhere reachable.
-        TypedExprNode::MutWrite { place, value } => {
+        TypedExprNode::MutWrite { place, value, .. } => {
             for key in place.operands_mut() {
                 coalesce_node(solver, key, level, ctx);
             }

@@ -8752,8 +8752,8 @@ mod tests {
             );
         }
 
-        // A proposal that drops a written entry stores a removal: nothing in CHL produces one
-        // yet, so this is the only case that reaches the removal arms of the changelog.
+        // A proposal that drops a written entry stores a removal, as an entry removal's edit
+        // does (`Change::from_write`).
         let accesses = EntryAccesses {
             reads: HashMap::from([(key.clone(), Vec::new())]),
             writes: HashMap::from([(key.clone(), vec![int(3)])]),

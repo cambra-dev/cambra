@@ -961,6 +961,19 @@ pub enum Builtin {
     /// The post-phase `typecheck` checks that type directly, so the builtin needs no
     /// scheme in [`crate::ccl::infer::OperatorSchemes`].
     Insert,
+    /// `remove : (Σ (𝐷 : LosslessSubtypesOf(𝐾)). 𝐷 ⤇ 𝑉, 𝐾) ⇒ (Σ (𝐷 : LosslessSubtypesOf(𝐾)). 𝐷 ⤇ 𝑉)`
+    /// — the collection without one key's entry, unchanged where the key was absent. The dual
+    /// of [`Self::Insert`], applied the same way to a tupled argument:
+    /// `Apply(Tuple([collection, key]), Builtin(Remove))`.
+    ///
+    /// This is what an entry removal `m.remove(k)` denotes, a
+    /// [`crate::ccl::place::WriteKind::Remove`] write whose place ends in the index `k`. The
+    /// result's key domain is the argument's without `k`, a member of the same
+    /// `LosslessSubtypesOf(𝐾)` kind, so the type names neither.
+    ///
+    /// Emitted after inference with its type on the node, as [`Self::Insert`] is, and needs no
+    /// scheme.
+    Remove,
     /// Apply the ordered, guarded places to the input snapshot. A transaction
     /// decision carries this one typed expression until executable lowering.
     PlaceWrites,
@@ -1180,6 +1193,7 @@ impl Builtin {
             Self::CollectionContains => "collection_contains",
             Self::LookupChecked => "lookup?",
             Self::Insert => "insert",
+            Self::Remove => "remove",
             Self::VariantIs(_) => "variant_is",
             Self::Reading(_) => "reading",
             Self::CtorIs(_) => "ctor_is",

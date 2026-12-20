@@ -451,7 +451,7 @@ pub(super) fn lower_final_stmt(
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
     match &last.node {
-        ChlStmt::Expr(value) => lower_expr(value, ctx),
+        ChlStmt::Expr(value) => lower_statement_expr(value, ctx),
         ChlStmt::If {
             branches,
             else_body,
@@ -2030,6 +2030,67 @@ pub(super) fn lower_projected_write(
     let place = lower_write_place(path, chl_parser::ast::WriteForm::Assign, ctx)?;
     let val = lower_assigned_value(value, preceding, outer_bindings, ctx)?;
     lower_place_write(place, span, ctx, |place| Expr::mut_write_place(place, val))
+}
+
+/// The receiver and the key of an entry removal, `p.remove(k)`, where `value` is the expression
+/// of a statement: a method call named `remove` with one argument, on a receiver that is a place
+/// path (a name or a dereference, followed by fields and proven indices). A statement's value is
+/// unused, so a statement of that shape names no method of a declared type; an expression
+/// `p.remove(k)` calls one (`docs/chl-spec.md`, "Projected writes").
+fn removal(value: &Spanned<ChlExpr>) -> Option<(&Spanned<ChlExpr>, &Spanned<ChlExpr>)> {
+    fn is_place_path(expr: &ChlExpr) -> bool {
+        match expr {
+            ChlExpr::Name(_)
+            | ChlExpr::UnaryOp {
+                op: chl_parser::ast::UnaryOp::Deref,
+                ..
+            } => true,
+            ChlExpr::Attribute { target, .. } | ChlExpr::Subscript { target, .. } => {
+                is_place_path(&target.node)
+            }
+            ChlExpr::Unwrap(index) if matches!(index.node, ChlExpr::Subscript { .. }) => {
+                is_place_path(&index.node)
+            }
+            _ => false,
+        }
+    }
+    match &value.node {
+        ChlExpr::MethodCall {
+            receiver,
+            method,
+            args,
+        } if method.node == "remove" && is_place_path(&receiver.node) => match args.as_slice() {
+            [key] => Some((receiver, key)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Lower the expression of a statement: an entry removal ([`removal`]) is a
+/// [`crate::ccl::place::WriteKind::Remove`] write of the place `p[k]`, and any other expression
+/// lowers as one.
+pub(super) fn lower_statement_expr(
+    value: &Spanned<ChlExpr>,
+    ctx: &mut LoweringContext,
+) -> Result<Expr, LoweringError> {
+    let Some((receiver, key)) = removal(value) else {
+        return lower_expr(value, ctx);
+    };
+    // The removed entry is the place `p[k]`, spelled as an assignment's terminal index is.
+    let entry = Spanned::new(
+        value.span,
+        ChlExpr::Subscript {
+            target: Box::new(receiver.clone()),
+            index: Box::new(key.clone()),
+        },
+    );
+    // A path that continues past an index reads each entry it passes, as a path write does.
+    let place = lower_write_place(&entry, chl_parser::ast::WriteForm::Assign, ctx)?;
+    let unit = ctx.tag_machinery(Expr::lit(Lit::Unit), value.span, "lower.remove_unit");
+    lower_place_write(place, value.span, ctx, |place| {
+        Expr::mut_remove_place(place, unit)
+    })
 }
 
 /// Infallible variant of [`extract_name_target`]: returns the name when

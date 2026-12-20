@@ -1205,6 +1205,9 @@ type CartKey requires Transaction = {Int where _ in keys(carts)}
 **Not implemented.** The spec states the rules ([Validated
 keys](../../../docs/chl-spec.md#validated-keys)).
 
+An entry removal `items.remove(k)` is implemented, and the compiler checks no obligation at it: a
+dependent may still hold `k` after the removal commits.
+
 1. **In a cell's content type, a refinement is an invariant.** `Cell` supplies every committed
    version, so every `ItemKey` in `carts` is in `items` in every committed version. A key read from
    `carts` is valid at the position of the transaction's last write to `carts`, or at the read
@@ -2130,17 +2133,24 @@ eliminator, stated by content rather than by a "mirrors CHL" adjective.)
   `Write(p)` becomes `WriteCell(c)` and a read of `p` becomes a read of `c`'s history
   (`Capabilities::in_cell_family`). The transaction phase collects cells by their declaration
   kind.
-- `MutWrite { place, value }` writes a place and yields `Unit`. The root must have type `Mut(𝑉, 𝐷)`
-  or be a reference to a cell with content type `𝑉` in the active realm. Inference walks the path in
-  `𝑉` and checks the contribution against the selected type. A product field uses the product's
-  field type. A terminal map index checks the declared key type; it may insert a missing entry. An
-  index into an exact-domain collection requires a key in that domain. An intermediate index in a
-  partial map is a `!` step, and lowering proves it by the checked read of the entry: it binds
-  `c[k]!` around the write (`lower::exprs::lower_place_write`), so the write compiles only where
-  the facts in scope prove `k` present, and the refusal is the `!`'s own type error. Emission
+- `MutWrite { place, value, kind }` writes a place and yields `Unit`. The root must have type
+  `Mut(𝑉, 𝐷)` or be a reference to a cell with content type `𝑉` in the active realm. Inference walks
+  the path in `𝑉` and checks the contribution against the selected type. A product field uses the
+  product's field type. A terminal map index checks the declared key type; it may insert a missing
+  entry. An index into an exact-domain collection requires a key in that domain. An intermediate
+  index in a partial map is a `!` step, and lowering proves it by the checked read of the entry: it
+  binds `c[k]!` around the write (`lower::exprs::lower_place_write`), so the write compiles only
+  where the facts in scope prove `k` present, and the refusal is the `!`'s own type error. Emission
   names the place's region without a proof of its own. The compiler refuses dependent codomains
   and projected writes through refined or dependent containers that it cannot check. Product
   shape must be known where the write is emitted.
+
+  `kind` is `WriteKind::Replace` for `p := 𝑣` and its compound forms, and `WriteKind::Remove` for
+  an entry removal `p.remove(𝑘)`. A removal's place is `p[𝑘]`, and its value is the `unit` it
+  stores nothing of. Lowering builds it through `lower_place_write` as it builds an assignment, so
+  `m[𝑘]!.remove(𝑥)` proves `𝑘` present as `m[𝑘]!.x := 𝑣` does. Inference checks `𝑥` against the
+  key type, as a terminal index's key, and requires that the indexed collection be a sum, a `Map`
+  or a `Set`, whose keys its type leaves open. The removal contributes no value to the entry.
 
   The facts reach the `!` through three rules. A `match` arm continues the read segments open at
   the `match` ([Where a segment continues](#where-a-segment-continues)), so the arm's read of `c`
@@ -2153,20 +2163,23 @@ eliminator, stated by content rather than by a "mirrors CHL" adjective.)
 
   Executable, the write is an entry edit at every level of its path: `idx[k]![x] := ()` is the
   packet `(index: k, edit: (index: x, edit: (replace: ())))`, which commits as
-  `Change::Entries{k: Entries{x: Replace(())}}`. Its entry accesses are the outer map's entry
-  at `k`.
+  `Change::Entries{k: Entries{x: Replace(())}}`, and `idx[k]!.remove(x)` is the packet
+  `(index: k, edit: (index: x, edit: (remove: ())))`, which commits as
+  `Change::Entries{k: Entries{x: Remove}}`. Their entry accesses are the outer map's entry at
+  `k`.
 
   A projected assignment keeps its path until the statement. A transaction can emit a guarded
   edit directly. When the body needs the updated value, `mut_elim::resolve_write` rebuilds
   the root. A sequential write uses the current binding. In a loop or transaction,
   `WriterWalk` supplies the root and operands from the environment at that statement. Each
-  enclosing product retains its other fields. An index replacement uses `insert`. An intermediate
-  index first reads the existing entry (`place::select_entry`). Over an explicit domain the read
-  is the total application `𝑘 ▷ 𝑐`. Over a collection indexed by a witness, a partial map or a
-  list, it is the checked lookup's payload `(𝑐, 𝑘) ▷ lookup? ▷ variant_project(`some)`: the step
-  is a `!` step, so the facts where the write stands prove `𝑘` present, and no type of `𝑘` states
-  membership in the witness that a total application requires. A loan never reads through a
-  partial entry (`emit::projected_entry_type` refuses one), so `Place::read_term` and inlining's
+  enclosing product retains its other fields. An index replacement uses `insert`, and a removal
+  uses `remove`: `(𝑐, 𝑘) ▷ remove` is `𝑐` without `𝑘`'s entry. An intermediate index first reads
+  the existing entry (`place::select_entry`). Over an explicit domain the read is the total
+  application `𝑘 ▷ 𝑐`. Over a collection indexed by a witness, a partial map or a list, it is the
+  checked lookup's payload `(𝑐, 𝑘) ▷ lookup? ▷ variant_project(`some)`: the step is a `!` step,
+  so the facts where the write stands prove `𝑘` present, and no type of `𝑘` states membership in
+  the witness that a total application requires. A loan never reads through a partial entry
+  (`emit::projected_entry_type` refuses one), so `Place::read_term` and inlining's
   `Place::read_path` read through explicit domains only.
 
   The write capability names the root and path. A literal or immutable value identifies an
@@ -2689,6 +2702,12 @@ The writer composes fired assignments in source order. A later replacement
 supersedes earlier changes below it. When a later statement reads the written
 variable, the body computes its local value from the same bound operands. The proposal
 still carries each assignment that fired, including a write of the existing value.
+
+An entry removal `m.remove(k)` is an assignment whose leaf is `(remove: unit)` where a write's
+is `(replace: 𝑣)`. The store decodes it as `Change::Remove` at the entry
+(`Change::from_write`), so it commits a per-entry edit, and its footprint is the entry, as
+`m[k] := 𝑣`'s is. A removal of an absent entry changes nothing. A later assignment to the same
+entry in one transaction replaces the removal.
 
 The decision carries the evaluated keys in its `entry_accesses` field. Each retry evaluates
 the decision against its own snapshot and carries that attempt's keys into the proposal.
