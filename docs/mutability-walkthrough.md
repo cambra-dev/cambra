@@ -612,7 +612,8 @@ Four things to read off it:
 
 ### `channelize` — the append half
 
-Each `let d = Defer in …` cluster becomes one mutually-scoped `LetRec` group, which buys two
+Each `let d = Defer in …` cluster becomes mutually-scoped `LetRec` groups, one per set of
+channels that read each other, each bound at its own first reader. The grouping buys two
 things: cross-channel references (`x <<= y`) need no binding order, and a channel *cycle*
 falls out as an error from the causality rule the mutable-variable groups already use — a
 channel carries no guard, so a cycle has no well-founded solution.

@@ -3121,6 +3121,20 @@ they add no edge that distinguishes their commit order, so they are effectively 
 across multiple feeders (or several feeds in one body), and the multi-writer commit-stream merge order
 for one mutable variable.
 
+**A loop of transactions over a feed carries no producer commit order.** A feed's elements are
+keyed by their feeding site and by the positions of the loops around that site's `<<`. The `time`
+of the commit that sent an element stays in the producer's decision record, and no CHL expression
+reads it. The consumer's transactions are ordered among themselves by the variables they share, in
+the order the consumer's commit operator serializes them. Nothing relates that order to the
+producer's commits. The engine serializes a consumer in its source's domain order: every element
+of one feeding site before the next site's, and each site's elements in its loop's position order
+(`a_feed_carries_no_commit_order`). A consumer that installs each element can therefore end on an
+element that the producer did not commit last. A consumer whose result depends on the producer's
+commit order reads that order from the element. The producer feeds a counter cell that each of its
+transactions increments and reads, and the consumer keeps the element of the highest count.
+`history(𝑥)` ([history and await_final](#history-and-await_final)) carries commit order in its
+keys, and it is not implemented.
+
 ## Loop planning (`plan_loops`): letrec patterns → `Transact`
 
 `plan_loops` (in `planning/loops.rs`) recognizes point-free `LetRec` groups after `lambda_elim`.

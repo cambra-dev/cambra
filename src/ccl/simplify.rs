@@ -739,6 +739,20 @@ fn a_generator_source(source: &Expr) -> bool {
         || over_a_refined_domain(source)
 }
 
+/// Whether `e` reads a collection rather than building one: a variable, a projection, `id`, a
+/// `const` of a read, or a composition of reads.
+fn reads_a_collection(e: &Expr) -> bool {
+    match &e.node {
+        TypedExprNode::Var(_) | TypedExprNode::Proj(_) => true,
+        TypedExprNode::Builtin(Builtin::Id) => true,
+        TypedExprNode::Compose(elems) => elems.iter().all(reads_a_collection),
+        TypedExprNode::Apply { argument, function } => {
+            is_builtin(function, Builtin::Const) && reads_a_collection(argument)
+        }
+        _ => false,
+    }
+}
+
 /// Whether `source` is a collection `compose_sum_generators` composes a generator with where the
 /// generator's key ranges over the source's own domain: one whose domain a refinement reading the
 /// enclosing scope narrows, as a group's is by the group's key, and that the term reads rather
@@ -747,27 +761,18 @@ fn a_generator_source(source: &Expr) -> bool {
 /// the filter on its codomain (`lambda_elim::split_filtered_generator`). A correlated site or any
 /// other combinator builds its collection, and keeps the form planning reads.
 fn over_a_refined_domain(source: &Expr) -> bool {
-    fn read(e: &Expr) -> bool {
-        match &e.node {
-            TypedExprNode::Var(_) | TypedExprNode::Proj(_) => true,
-            TypedExprNode::Builtin(Builtin::Id) => true,
-            TypedExprNode::Compose(elems) => elems.iter().all(read),
-            TypedExprNode::Apply { argument, function } => {
-                is_builtin(function, Builtin::Const) && read(argument)
-            }
-            _ => false,
-        }
-    }
     let filter_map = |e: &Expr| {
         matches!(&e.node, TypedExprNode::Apply { argument, function }
             if is_builtin(function, Builtin::Map) && is_builtin(argument, Builtin::Id))
     };
     let read_then_filter = match &source.node {
         TypedExprNode::Compose(elems) => match elems.split_last() {
-            Some((last, rest)) if filter_map(last) => !rest.is_empty() && rest.iter().all(read),
-            _ => read(source),
+            Some((last, rest)) if filter_map(last) => {
+                !rest.is_empty() && rest.iter().all(reads_a_collection)
+            }
+            _ => reads_a_collection(source),
         },
-        _ => read(source),
+        _ => reads_a_collection(source),
     };
     read_then_filter
         && source
@@ -866,6 +871,24 @@ fn try_compose_constant_function(expr: &mut Expr) -> bool {
     )
 }
 
+/// Whether `source` reads ([`reads_a_collection`]) a collection over a projected witness
+/// (`σ₁(𝑐)`): an unboxed sum bound by a `let`, such as `fo` in `fo = [v for v in
+/// values(await_final(m))]`. `compose_sum_generators` composes every generator whose key ranges
+/// over a witness, so a generator over `fo` whose element function reads the enclosing value is
+/// `⟨fo ▷ const, curry(𝑔)⟩ ≫ compose`, and the term no longer shows the `unbox`
+/// [`a_generator_source`] reads. A history over a projected domain is no source of that shape:
+/// lambda elimination leaves a curried function of the enclosing value only after a generator's
+/// source.
+fn reads_an_unboxed_collection(source: &Expr) -> bool {
+    reads_a_collection(source)
+        && source
+            .ty
+            .codomain()
+            .map(|c| crate::ccl::subst::open_codomain(&source.ty, &c))
+            .and_then(|c| c.domain())
+            .is_some_and(|d| matches!(d.peel_refinements(), Type::WitnessProjection(_)))
+}
+
 /// Composition with a curried function of the enclosing value, through **strength**:
 /// `⟨𝑆, curry(𝑔)⟩ ≫ compose  ⟹  𝑆 ▷ strength_over ≫ map(𝑔)`.
 ///
@@ -877,11 +900,12 @@ fn try_compose_constant_function(expr: &mut Expr) -> bool {
 /// Conversion has no operator for a bare `compose`, and the right side is combinators it
 /// compiles.
 ///
-/// Scoped as [`try_compose_constant_function`] is, to a generator's source.
+/// Scoped as [`try_compose_constant_function`] is, to a generator's source, and to a read of an
+/// unboxed collection ([`reads_an_unboxed_collection`]).
 fn try_compose_with_strength(expr: &mut Expr) -> bool {
     fn curried_function(left: &Expr) -> Option<(&Expr, &Expr)> {
         let (source, curried) = as_zip(left)?;
-        if !a_generator_source(source) {
+        if !a_generator_source(source) && !reads_an_unboxed_collection(source) {
             return None;
         }
         Some((source, as_curry(curried)?))

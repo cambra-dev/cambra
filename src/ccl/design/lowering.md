@@ -226,15 +226,21 @@ loops, so channelization handles them like feeds from other expressions. It elim
 For each cluster of consecutive defer bindings, channelization extracts its feeds or define from the
 cluster body and builds a channel expression for each feed place. Multiple feeds combine with
 `Copair` (`++`), each contribution under its feed's site's tag ([sites.md](sites.md#channel-tags)).
-Feeds inside iteration retain their iteration context. The cluster is bound on its body's spine,
-the `let`s, groups and statements reached through their bodies, above the first binding whose
-definition reads one of its channels. An extracted feed takes a copy of each binding it reads whose
+Feeds inside iteration retain their iteration context. The cluster's channels are bound on its
+body's spine, the `let`s, groups and statements reached through their bodies, one part at a time.
+A part is a set of channels that read each other, and it is bound above the first binding whose
+definition reads one of its channels, and no higher. Binding a part higher would take its channels
+out of the scope of a recurrence group they read, which has no copy: a channel declared beside a
+feed that a loop of transactions consumes reads that loop's store when it feeds an `await_final`
+value. A part that another part reads is bound after it, above it on the spine
+(`channelize::placement_parts`). An extracted feed takes a copy of each binding it reads whose
 scope its channel leaves: a `let`, or a channel group, which is what a feed declared beneath the
-extracted one, as in a loop body, has become by then. A binding on the spine above the cluster is
-not copied, since the channel reads it where it stands. A recurrence group is not copied.
+extracted one, as in a loop body, has become by then. A binding on the spine above the part is not
+copied, since the channel reads it where it stands. A recurrence group is not copied, and a channel
+reading one is bound below it.
 A multi-arm feeding `Case` inside a loop produces a refined-source channel for each feeding arm. A
 guarded feeding `Case` outside iteration uses a one-shot lift, and a feeding `match` arm there feeds
-through its tag's projection of the scrutinee. The cluster becomes a mutually scoped `Feed`-kind
+through its tag's projection of the scrutinee. Each part becomes a mutually scoped `Feed`-kind
 `LetRec`. Recognition later orders an acyclic group as `Let` bindings; an unguarded cycle between
 channels is rejected.
 
