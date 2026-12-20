@@ -56,16 +56,16 @@ folds:
   14-15
 == tests/programs/discount_contract/program.cambra
 diagnostics:
-  13:12-13:17 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'if', '<<', '<:', '^=', '->', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
+  13:12-13:17 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'not', 'if', 'in', '<<', '<:', '^=', '->', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
     13:5-13:22 while parsing statement
     13:5-13:11 while parsing expression
-  14:12-14:20 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'if', '<<', '<:', '^=', '->', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
+  14:12-14:20 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'not', 'if', 'in', '<<', '<:', '^=', '->', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
     14:5-14:25 while parsing statement
     14:5-14:11 while parsing expression
-  15:12-15:20 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'if', '<<', '<:', '^=', '->', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
+  15:12-15:20 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'not', 'if', 'in', '<<', '<:', '^=', '->', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
     15:5-15:29 while parsing statement
     15:5-15:11 while parsing expression
-  17:12-17:13 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'if', '<<', '<:', '^=', '->', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
+  17:12-17:13 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'not', 'if', 'in', '<<', '<:', '^=', '->', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
     17:5-17:18 while parsing statement
     17:5-17:11 while parsing expression
 symbols:
@@ -270,7 +270,7 @@ folds:
   4-5
 == tests/programs/nonneg_inventory/program.cambra
 diagnostics:
-  11:12-11:15 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'if', '<<', '<:', '^=', '->', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
+  11:12-11:15 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'not', 'if', 'in', '<<', '<:', '^=', '->', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
     11:5-11:19 while parsing statement
     11:5-11:11 while parsing expression
 symbols:
@@ -305,7 +305,7 @@ folds:
   3-4
 == tests/programs/reachability/program.cambra
 diagnostics:
-  16:5-16:15 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'if', '<<', '<:', '^=', '->', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
+  16:5-16:15 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'not', 'if', 'in', '<<', '<:', '^=', '->', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
     16:1-21:3 while parsing statement
     16:1-16:4 while parsing expression
 symbols:
@@ -366,10 +366,7 @@ folds:
   8-9
 == tests/programs/storefront/v0.cambra
 diagnostics:
-  41:23-41:25 found 'in', expected binary operator, comparison operator, boolean operator, postfix operation, 'if', '<<', '->', '=>', '|=>', '**', '!', '}', or '::'
-    41:1-41:40 while parsing statement
-    41:21-41:22 while parsing expression
-  62:12-62:18 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'if', '<<', '<:', '^=', '->', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
+  62:12-62:18 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'not', 'if', 'in', '<<', '<:', '^=', '->', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
     62:5-62:39 while parsing statement
     62:5-62:11 while parsing expression
 symbols:
@@ -414,10 +411,7 @@ folds:
   117-118
 == tests/programs/storefront/v1.cambra
 diagnostics:
-  38:23-38:25 found 'in', expected binary operator, comparison operator, boolean operator, postfix operation, 'if', '<<', '->', '=>', '|=>', '**', '!', '}', or '::'
-    38:1-38:40 while parsing statement
-    38:21-38:22 while parsing expression
-  75:12-75:18 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'if', '<<', '<:', '^=', '->', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
+  75:12-75:18 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'not', 'if', 'in', '<<', '<:', '^=', '->', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
     75:5-75:39 while parsing statement
     75:5-75:11 while parsing expression
 symbols:
@@ -528,7 +522,7 @@ folds:
   5-6
 == tests/programs/while_counter/program.cambra
 diagnostics:
-  5:7-5:8 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'if', '<<', '<:', '^=', '->', '=>', '|=>', '**', '=', '!', ',', ':', ':=', or '::'
+  5:7-5:8 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'not', 'if', 'in', '<<', '<:', '^=', '->', '=>', '|=>', '**', '=', '!', ',', ':', ':=', or '::'
     5:1-5:6 while parsing statement
     5:1-5:6 while parsing expression
 symbols:

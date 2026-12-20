@@ -1570,9 +1570,19 @@ pub enum CmpOp {
     GtRefined,
     GtE,
     GtERefined,
+    /// `in`, membership (`docs/chl-spec.md`, "Membership expressions \[Decided\]"). It
+    /// does not chain: a [`Expr::Compare`] holding it holds no other operator.
+    In,
+    /// `not in`, the negation of [`CmpOp::In`], which does not chain either.
+    NotIn,
 }
 
 impl CmpOp {
+    /// Whether this is `in` or `not in`, which stand alone in their [`Expr::Compare`].
+    pub fn is_membership(self) -> bool {
+        matches!(self, CmpOp::In | CmpOp::NotIn)
+    }
+
     /// The operator computing what this one computes, as [`UnaryOp::unrefined`].
     pub fn unrefined(self) -> Self {
         match self {

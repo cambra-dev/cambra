@@ -92,12 +92,12 @@
 //!
 //! The variant tags, the refinement braces and the `:` entry pairs of the
 //! `catalog` and `inventory` literals all parse now (`docs/chl-spec.md`,
-//! "3.15 Variant constructors", "6.4 Refinement syntax" and "2.4 Atoms"), so both
-//! files pin the same blocker behind them: `SKU`'s predicate
-//! `_ in keys(catalog)` parses only as far as `in`, which is no expression
-//! operator.  The parser recovers past each statement, so the same run also
-//! reports the other unshipped surfaces listed above that do not parse —
-//! `static assert`, `with begin():` in value position, and the bare annotation
+//! "3.15 Variant constructors", "6.4 Refinement syntax" and "2.4 Atoms"), and so
+//! does `SKU`'s predicate `_ in keys(catalog)` ("Membership expressions
+//! \[Decided\]"). Both files pin the same first blocker: `quote`'s
+//! `static assert` does not parse. The parser recovers past each statement, so
+//! the same run also reports the other unshipped surfaces listed above that do
+//! not parse — `with begin():` in value position, and the bare annotation
 //! `orders: Feed(…)`. `import` and `requires Transaction` parse, and lowering
 //! refuses them.
 //!
@@ -112,8 +112,8 @@ use super::common::expect_compile_error_past;
 #[test]
 fn storefront_currently_blocked_in_the_front_end() {
     for program in [include_str!("v0.cambra"), include_str!("v1.cambra")] {
-        for cleared in ["found '->'", "write `=>` for a function type"] {
-            expect_compile_error_past(program, "found 'in'", cleared);
+        for cleared in ["found '->'", "write `=>` for a function type", "found 'in'"] {
+            expect_compile_error_past(program, "static assert p >= item.cost * qty", cleared);
         }
     }
 }

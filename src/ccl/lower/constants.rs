@@ -669,6 +669,12 @@ impl LoweringContext {
                 left,
                 ops,
                 comparators,
+                // A membership reads a collection, which is no constant's value.
+            } if ops.iter().any(|op| op.is_membership()) => Err(not_constant()),
+            ChlExpr::Compare {
+                left,
+                ops,
+                comparators,
             } => {
                 // `a < b < c` is `a < b and b < c`, reading `b` once.
                 let mut lhs = self.const_term(left, at)?;
@@ -682,6 +688,7 @@ impl LoweringContext {
                         CmpOp::LtE | CmpOp::LtERefined => CompareKind::LessOrEq,
                         CmpOp::Gt | CmpOp::GtRefined => CompareKind::Greater,
                         CmpOp::GtE | CmpOp::GtERefined => CompareKind::GreaterOrEq,
+                        CmpOp::In | CmpOp::NotIn => unreachable!("refused above"),
                     });
                     let step = ConstTerm::BinOp(kind, Box::new(lhs), Box::new(rhs.clone()))
                         .normalized()

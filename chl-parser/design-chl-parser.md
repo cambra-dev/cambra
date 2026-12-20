@@ -117,8 +117,14 @@ Bracket-enclosed expression positions use `bracketed_expr`, the choice between a
 expression positions do not admit that form. The surface rule is
 [The one-line form](../docs/chl-spec.md#the-one-line-form).
 
-The grammar does not accept every token in operator position. For example, `in` is a keyword
-consumed by iteration clauses, not an implemented membership operator. `>>` is two `Gt`
+`in` and `not in` are comparison operators (`CmpOp::In`, `CmpOp::NotIn`) at the comparators'
+level, and they do not chain. A chain longer than one operator that holds either one is refused
+with `CHAINED_MEMBERSHIP`, and `membership_does_not_chain` covers the shapes. A `for` target is
+parsed by a separate instance of the expression grammar whose comparison level stops before `in`
+(`Membership::Ends` in `expressions`), so the `in` after a target separates it from the source.
+`a_loop_target_ends_at_in` covers that.
+
+The grammar does not accept every token in operator position. For example, `>>` is two `Gt`
 tokens, and `is` is an identifier. `/`, `%` and `~` start no token and lex as `Token::Error`.
 `operators_absent_from_chl` covers the lexical cases.
 Experimental `^=` is accepted but omitted from the language reference. So are the `^` siblings of

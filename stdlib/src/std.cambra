@@ -211,3 +211,10 @@ pub def values(c):
 # not name, so the declaration writes no result type.
 @Builtin
 pub def keys(c)
+
+# --- Counting -----------------------------------------------------------------------------------
+
+# `len(c)` is the number of items that iterating `c` yields. It is an aggregate, so it waits for
+# the final collection, as `sum` does.
+pub def len(c):
+    sum([1 for _ in c])

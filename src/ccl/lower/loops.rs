@@ -356,7 +356,7 @@ pub(super) fn lower_loop_source(
 ) -> Result<Expr, LoweringError> {
     use crate::ccl::infer::solver::traits::{ITERABLE_ELEMENTS, StdTrait};
     let source = lower_expr(iter, ctx)?;
-    let trait_ = ctx.instances.std_trait(StdTrait::Iterable);
+    let trait_ = ctx.std_trait(StdTrait::Iterable);
     let label = "lower.iterable_elements";
     let elements = ctx.tag_machinery(
         Expr::new(TypedExprNode::TraitFn {

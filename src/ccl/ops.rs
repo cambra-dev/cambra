@@ -910,8 +910,9 @@ pub enum Builtin {
     /// [`crate::ccl::infer::OperatorSchemes`] scheme, `∀ι κ. (ι ⤇ κ) ⇒ (κ ⇒ Bool)`, because
     /// `κ` is shared between the morphism's codomain and the predicate's domain.
     ///
-    /// **Never executed.** Membership would be evaluated at a keyed lookup or an `x in s`
-    /// filter, neither of which exists. Until then it is a carried refinement term: planning
+    /// **Never executed.** No keyed lookup evaluates it, and the surface `x in s` lowers to a
+    /// count of equal items instead (`src/ccl/design/lowering.md`, "Membership and `len`"). It
+    /// is a carried refinement term: planning
     /// compiles it to point-free form like any other surviving predicate, but never lowers it
     /// to a `Restrict`, so no `collection_contains` reaches op-conversion as a term. That
     /// holds because nothing reifies it, not because a check rejects one that does.

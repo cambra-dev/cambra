@@ -851,6 +851,22 @@ impl Interp {
     }
 }
 
+/// `element in collection`: whether some value of `collection` equals `element`. Iteration
+/// binds a collection's values, so membership tests them (`docs/chl-spec.md`, "Membership
+/// expressions \[Decided\]").
+fn membership(element: &Value, collection: &Value) -> Result<Value, Error> {
+    let Value::Collection(c) = collection else {
+        return err("`in` tests membership in a collection");
+    };
+    if c.entries().iter().any(|(_, v)| v == element) {
+        return Ok(Value::Bool(true));
+    }
+    if c.entries().iter().any(|(_, v)| matches!(v, Value::Pending)) {
+        return Ok(Value::Pending);
+    }
+    Ok(Value::Bool(false))
+}
+
 /// Whether any of `values` is pending, which makes a value built from them pending.
 fn any_pending<'a>(values: impl IntoIterator<Item = &'a Value>) -> bool {
     values.into_iter().any(|v| matches!(v, Value::Pending))
@@ -2097,6 +2113,13 @@ impl Interp {
         let ord = match op.unrefined() {
             CmpOp::Eq => return Ok(Value::Bool(l == r)),
             CmpOp::NotEq => return Ok(Value::Bool(l != r)),
+            CmpOp::In => return membership(&l, &r),
+            CmpOp::NotIn => {
+                return Ok(match membership(&l, &r)? {
+                    Value::Bool(b) => Value::Bool(!b),
+                    pending => pending,
+                });
+            }
             _ => self.order(&l, &r)?,
         };
         Ok(Value::Bool(match op.unrefined() {
@@ -4037,6 +4060,21 @@ mod tests {
 
     fn refused(source: &str) -> String {
         run(source).expect_err("the program is refused").to_string()
+    }
+
+    /// Membership tests the values a `for` binds, as the compiler's lowering does
+    /// (`docs/chl-spec.md`, "Membership expressions \[Decided\]").
+    #[test]
+    fn membership_tests_the_values_iteration_binds() {
+        let answer = out(indoc! {r#"
+            out = test_sink()
+            m = map(["a": 1])
+            out << (2 in [1, 2], 2 not in [1, 2], 1 in m, 1 in [])
+        "#});
+        assert_eq!(
+            answer.to_string(),
+            "[(): (_0: true, _1: false, _2: true, _3: false)]"
+        );
     }
 
     /// Catching is decided by the raised expression's type, which a value does not carry,

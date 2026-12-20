@@ -70,6 +70,23 @@ block recognizes `begin`, and `sink_declaration` recognizes `test_sink`, both th
 table. The `@Builtin` type and value declarations of `std::http::serve` and the builtin key
 type of `std::io::stdin` receive the types and values supplied for their paths.
 
+## Membership and `len`
+
+A membership counts the items equal to its operand (`lower_membership`, `count_items`). `e in c`
+lowers to
+
+`Sum([1 for 𝑥 in 𝑐 ▷ Iterable::elements if 𝑥 == 𝑒]) > 0`
+
+and `e not in c` compares the count with `== 0`. The source is the one a `for` over `c` iterates,
+so membership tests the items that iteration binds
+([chl-spec, Membership expressions [Decided]](../../../docs/chl-spec.md#membership-expressions-decided)). The guard
+is a copied term, as every comprehension guard is. The count is an aggregate, so both answers wait
+for the final collection. Lowering tags the nodes it mints as machinery of the membership's span.
+A membership is never a constant: `constants.rs` refuses it.
+
+`len` is the std function `sum([1 for _ in c])`, imported by the prelude. It is an ordinary `def`,
+so a `len` that a module defines itself, as `std::string` does, shadows it there.
+
 ## Generator functions and feed-only loops
 
 Every loop's source `𝑐`, a `for` statement's and a comprehension's `for` clause's alike, lowers to

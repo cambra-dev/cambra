@@ -2611,15 +2611,16 @@ fn convert_impl_inner(
 
         // map_domain transforms the codomain of its argument to a copy of the domain.
         //
-        // Chain-head only. Every emitter puts `map_domain` in a source position — join
-        // planning's flattened and permuted domains, and the named inner source of a
-        // correlated comprehension — and `is_iteration_bearing` keeps an `iterate` off the
-        // front of it for that reason. Accepting an input here would give the same term a
-        // second reading that nothing writes.
+        // This arm converts `map_domain` at a chain head: join planning's flattened and
+        // permuted domains, and the named inner source of a correlated comprehension.
+        // `is_iteration_bearing` keeps an `iterate` off the front of it for that reason. Under
+        // an input, the argument is a collection per input row, as `keys(m)` is in a guard that
+        // the comprehension's binder correlates. The general `Apply` arm converts that case: it
+        // converts the argument under the input, and `Builtin::MapDomain` there maps each row's
+        // collection.
         TypedExprNode::Apply { argument, function }
-            if as_builtin(function) == Some(Builtin::MapDomain) =>
+            if input.is_none() && as_builtin(function) == Some(Builtin::MapDomain) =>
         {
-            expect_no_input(input, "map_domain")?;
             Ok(Arc::new(MapDomain::new(convert_impl(argument, None, ctx)?)))
         }
 
