@@ -2635,32 +2635,36 @@ fn dispatched_live_observed_on(
     (written, planned)
 }
 
-/// A poll of a channel-fed source stops at its budget (`POLL_BUDGET`), so the run reaches a
-/// drained boundary, where a pause or a reload is serviced (`RunObserver::drained`), while the
-/// source still has a backlog: stdin holds three polls' worth of lines, and at the run's first
-/// boundary the other source's rows are out and stdin's backlog is still waiting. The channel is
-/// filled before the run, so the test pins the budget rather than a sender that refills the
-/// channel during a poll. The workers are `CAMBRA_LOCAL_DOP`'s.
-#[test]
-fn a_drained_boundary_comes_while_a_busy_source_still_has_a_backlog() {
-    use crate::interpreter::dispatcher::{RunObserver, Targets};
+/// The second poll can run with work from the first still queued. A pause after the
+/// second poll drains both batches and leaves the third for the resumed graph.
+#[rstest::rstest]
+fn a_busy_source_pauses_between_batches_and_resumes_without_losing_rows(
+    #[values(1, 4)] workers: usize,
+) {
+    use crate::interpreter::dispatcher::{Ended, RunObserver, Targets};
     use crate::interpreter::stdio::{StdinDataSource, StdinMessage};
     use crate::interpreter::stream_buffer::POLL_BUDGET;
-    /// Records the rows each sink holds at the first drained boundary.
-    struct FirstBoundary<'a> {
-        busy: &'a crate::interpreter::TestSink,
-        served: &'a crate::interpreter::TestSink,
-        rows: Option<(usize, usize)>,
+    struct PauseAfterTwo {
+        workers: usize,
+        polls: usize,
+        requested: bool,
     }
-    impl RunObserver for FirstBoundary<'_> {
+    impl RunObserver for PauseAfterTwo {
+        fn polled(&mut self) {
+            self.polls += 1;
+        }
+        fn pause_requested(&mut self) -> bool {
+            if self.polls == 2 && !self.requested {
+                self.requested = true;
+                return true;
+            }
+            false
+        }
         fn drained(&mut self, _: bool) -> std::ops::ControlFlow<()> {
-            let rows = |sink: &crate::interpreter::TestSink| {
-                sink.written_so_far()
-                    .map(|value| single_value(&value).as_function().len())
-                    .unwrap_or(0)
-            };
-            self.rows
-                .get_or_insert_with(|| (rows(self.busy), rows(self.served)));
+            assert!(
+                self.workers > 1 || self.polls >= 2,
+                "a lone coordinator polls again before consuming the entire first batch"
+            );
             std::ops::ControlFlow::Continue(())
         }
     }
@@ -2705,31 +2709,42 @@ fn a_drained_boundary_comes_while_a_busy_source_still_has_a_backlog() {
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let mut targets = Targets::default();
     targets.add_sinks(&program);
-    let mut first = FirstBoundary {
-        busy: &busy,
-        served: &served,
-        rows: None,
+    let mut observer = PauseAfterTwo {
+        workers,
+        polls: 0,
+        requested: false,
     };
-    targets
-        .run(usize::MAX, &mut first)
-        .unwrap_or_else(|refused| panic!("{refused}"));
-    let Some((busy_rows, served_rows)) = first.rows else {
-        panic!("the run reached no drained boundary")
+    assert!(matches!(
+        targets.run_with_workers(8, workers, &mut observer).unwrap(),
+        Ended::Paused
+    ));
+    assert_eq!(observer.polls, 2, "draining admits no third batch");
+    let check = |value: &Value, n| {
+        let value = single_value(value);
+        let collection = value.as_function();
+        assert_eq!(collection.len(), n);
+        let mut rows = collection
+            .iter()
+            .map(|b| (b.input.as_uint(), b.output.as_string().clone()))
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|r| r.0);
+        for (i, (key, line)) in rows.into_iter().enumerate() {
+            assert_eq!(key, i as u64);
+            assert_eq!(line.as_str(), i.to_string());
+        }
     };
+    check(&busy.written_so_far().unwrap(), 2 * POLL_BUDGET);
     assert_eq!(
-        served_rows, 2,
-        "the other source's rows are out at the first boundary"
-    );
-    assert!(
-        busy_rows < lines,
-        "stdin's backlog is still waiting at the first boundary: {busy_rows} of {lines} rows out"
-    );
-    assert_eq!(
-        single_value(&busy.value().expect("stdin ends"))
+        single_value(&served.written_so_far().unwrap())
             .as_function()
             .len(),
-        lines
+        2
     );
+    assert!(matches!(
+        targets.run_with_workers(8, workers, &mut observer).unwrap(),
+        Ended::Done
+    ));
+    check(&busy.value().unwrap(), lines);
     drop(program);
 }
 

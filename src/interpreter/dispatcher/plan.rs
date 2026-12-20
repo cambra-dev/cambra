@@ -306,10 +306,15 @@ pub trait RunObserver {
     #[cfg(test)]
     fn claims(&mut self, _pipeline: usize, _count: usize, _workers: usize, _incremental: usize) {}
 
-    /// The pass has polled its live sources and notified no pipeline yet.
+    /// The coordinator asks between batches, even when workers still hold claims.
+    fn pause_requested(&mut self) -> bool {
+        false
+    }
+
+    /// This poll has read its live sources and has yet to notify their pipelines.
     fn polled(&mut self) {}
     /// No morsel or finish is claimed and incomplete, and none is claimable. `changed` says
-    /// whether the pass notified a pipeline or closed one. `Break` ends the run here.
+    /// whether any poll since the previous drain notified or closed a pipeline. `Break` pauses here.
     fn drained(&mut self, changed: bool) -> ControlFlow<()>;
 }
 
@@ -331,7 +336,7 @@ pub enum Ended {
     /// Every live source yields everything and every pipeline has finished. The run has taken its
     /// last pull of each sink.
     Done,
-    /// The observer broke at a drained boundary. The run left nothing placed and pulled no sink.
+    /// The observer requested a pause. The run drained all admitted work and cleared placements.
     Paused,
 }
 
@@ -656,56 +661,6 @@ pub(super) fn worker_pool(
         })
         .collect();
     WorkerPool::new(count, pipelines)
-}
-
-/// Consume and finish what the dispatcher hands out, on the coordinator or through the
-/// `workers`, until every pipeline has finished, the run has failed, or the run is
-/// quiescent. A quiet pass has no claimable work, active handlers or pending publication, and
-/// its generation still matches the claim.
-fn claim_until_quiescent(
-    dispatcher: &Dispatcher,
-    reach: &mut Reach<'_>,
-    workers: &WorkerPool,
-    threaded: bool,
-) -> Claimed {
-    loop {
-        let (next, (mut reserved, _activity)) = workers.next(dispatcher, None, false);
-        let mut claim_reach = |id: PipelineId, call: &mut Call<'_>| {
-            if let Some(seed) = reserved.take() {
-                seed.reach(call);
-            } else {
-                reach(id, call);
-            }
-        };
-        match next {
-            Next::Morsel(morsel) => {
-                if threaded {
-                    workers.consume_on_coordinator(dispatcher, morsel, &mut claim_reach);
-                } else {
-                    consume_with(dispatcher, &mut claim_reach, morsel);
-                }
-            }
-            Next::Finish { pipeline } => workers.finish(dispatcher, pipeline, &mut claim_reach),
-            Next::Wait(generation) => {
-                if workers.drained(dispatcher, &generation, threaded) {
-                    return Claimed::Quiescent;
-                }
-                dispatcher.wait(generation);
-            }
-            Next::Done => break Claimed::Done,
-            Next::Failed => break Claimed::Failed,
-        }
-    }
-}
-
-/// How [`claim_until_quiescent`] ended.
-enum Claimed {
-    /// Every pipeline has finished.
-    Done,
-    /// The run failed.
-    Failed,
-    /// Nothing is claimable and nothing has changed since the last claim.
-    Quiescent,
 }
 
 /// The sink consumers of a run's `targets`, which it unplaces when the run unwinds, as
@@ -1478,24 +1433,70 @@ fn drive(
     observer: &mut dyn RunObserver,
     mut changed: bool,
 ) -> bool {
+    use std::time::{Duration, Instant};
+    let mut next_poll = None;
     loop {
-        match claim_until_quiescent(dispatcher, reach, workers, threaded) {
-            Claimed::Done => return true,
-            Claimed::Failed => return false,
-            Claimed::Quiescent => assert!(
-                !leaves.is_empty(),
-                "a run whose live pipelines have all closed has a pipeline that may finish"
-            ),
+        let (next, (mut reserved, _activity)) = workers.next(dispatcher, None, false);
+        let mut claim_reach = |id: PipelineId, call: &mut Call<'_>| {
+            if let Some(seed) = reserved.take() {
+                seed.reach(call);
+            } else {
+                reach(id, call);
+            }
+        };
+        match next {
+            Next::Morsel(morsel) => {
+                if threaded {
+                    workers.consume_on_coordinator(dispatcher, morsel, &mut claim_reach);
+                } else {
+                    consume_with(dispatcher, &mut claim_reach, morsel);
+                }
+            }
+            Next::Finish { pipeline } => workers.finish(dispatcher, pipeline, &mut claim_reach),
+            Next::Done => return true,
+            Next::Failed => return false,
+            Next::Wait(generation) => {
+                if workers.drained(dispatcher, &generation, threaded) {
+                    #[cfg(debug_assertions)]
+                    debug_assert!(
+                        dispatcher.in_flight().is_empty(),
+                        "a drained boundary holds no claims"
+                    );
+                    if dispatcher.run_state() == RunState::Draining {
+                        return false;
+                    }
+                    assert!(
+                        !leaves.is_empty(),
+                        "a finite run can finish when its work drains"
+                    );
+                    if observer.drained(changed).is_break() {
+                        return false;
+                    }
+                    changed = false;
+                    next_poll = None;
+                } else if leaves.is_empty() || dispatcher.run_state() == RunState::Draining {
+                    dispatcher.wait(generation);
+                    continue;
+                } else if next_poll.is_some() {
+                    dispatcher.wait_until(generation, next_poll);
+                }
+            }
         }
-        #[cfg(debug_assertions)]
-        assert!(
-            dispatcher.in_flight().is_empty(),
-            "a drained boundary holds no claims"
-        );
-        if observer.drained(changed).is_break() {
-            return false;
+        if leaves.is_empty() || dispatcher.run_state() != RunState::Running {
+            continue;
         }
-        changed = poll_sources(dispatcher, reach, leaves, observer, None);
+        if next_poll.is_some_and(|at| Instant::now() < at) {
+            continue;
+        }
+        if observer.pause_requested() {
+            dispatcher.begin_drain();
+            continue;
+        }
+        // Each productive poll gives the coordinator a turn as a worker. Empty sources
+        // wait a millisecond before another probe while other workers can still publish.
+        let fresh = poll_sources(dispatcher, reach, leaves, observer, None);
+        changed |= fresh;
+        next_poll = (!fresh).then(|| Instant::now() + Duration::from_millis(1));
     }
 }
 
@@ -1553,6 +1554,10 @@ pub(crate) mod observations {
             at.worker_claims = count;
             at.workers_used = workers;
             at.incremental_claims = incremental;
+        }
+
+        fn pause_requested(&mut self) -> bool {
+            self.inner.pause_requested()
         }
 
         fn polled(&mut self) {

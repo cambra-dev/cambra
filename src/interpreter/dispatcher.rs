@@ -123,6 +123,8 @@ enum Phase {
 #[repr(u8)]
 enum RunState {
     Running,
+    /// The coordinator admits no more source batches. Already admitted work can still publish.
+    Draining,
     Stopped,
     Failed,
 }
@@ -978,7 +980,7 @@ impl Dispatcher {
         match self.run_state() {
             RunState::Failed => return (Next::Failed, R::default()),
             RunState::Stopped => return (Next::Done, R::default()),
-            RunState::Running => {}
+            RunState::Running | RunState::Draining => {}
         }
         let count = self.infos.len();
         if let Some(preferred) = preferred {
@@ -1037,8 +1039,9 @@ impl Dispatcher {
     fn run_state(&self) -> RunState {
         match self.run_state.load(Ordering::SeqCst) {
             0 => RunState::Running,
-            1 => RunState::Stopped,
-            2 => RunState::Failed,
+            1 => RunState::Draining,
+            2 => RunState::Stopped,
+            3 => RunState::Failed,
             state => unreachable!("invalid dispatcher run state {state}"),
         }
     }
@@ -1046,6 +1049,12 @@ impl Dispatcher {
     /// Whether the run has failed ([`fail`](Self::fail)).
     pub(crate) fn has_failed(&self) -> bool {
         self.run_state() == RunState::Failed
+    }
+
+    /// Only the coordinator admits sources and starts a drain, always between whole batches.
+    fn begin_drain(&self) {
+        self.run_state
+            .fetch_max(RunState::Draining as u8, Ordering::SeqCst);
     }
 
     /// End the run's claims at a drained boundary: every claim from now answers [`Next::Done`],
@@ -1061,6 +1070,10 @@ impl Dispatcher {
     /// A registered worker can sleep through changes that wake other workers. It retries the
     /// claim when selected or when the dispatcher wakes the whole pool.
     pub fn wait(&self, generation: Generation) {
+        self.wait_until(generation, None);
+    }
+
+    fn wait_until(&self, generation: Generation, deadline: Option<std::time::Instant>) {
         let changed =
             || self.signal.generation.load(Ordering::SeqCst) != generation.0 || self.has_failed();
         if changed() {
@@ -1075,6 +1088,21 @@ impl Dispatcher {
         // either observes a sleeper or advances the generation before that check.
         self.signal.sleepers.fetch_add(1, Ordering::SeqCst);
         while !changed() {
+            if let Some(deadline) = deadline {
+                let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    break;
+                };
+                let (guard, timeout) = self
+                    .signal
+                    .wake
+                    .wait_timeout(sleep, left)
+                    .unwrap_or_else(PoisonError::into_inner);
+                sleep = guard;
+                if timeout.timed_out() {
+                    break;
+                }
+                continue;
+            }
             sleep = self
                 .signal
                 .wake

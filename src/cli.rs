@@ -136,9 +136,16 @@ impl RunObserver for Driver<'_> {
         }
     }
 
-    fn drained(&mut self, changed: bool) -> ControlFlow<()> {
+    fn pause_requested(&mut self) -> bool {
         if let Some(message) = self.control.and_then(ControlPort::poll) {
             *self.pending = Some(message);
+            return true;
+        }
+        false
+    }
+
+    fn drained(&mut self, changed: bool) -> ControlFlow<()> {
+        if self.pause_requested() {
             return ControlFlow::Break(());
         }
         if !changed {

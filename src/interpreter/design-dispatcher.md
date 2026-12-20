@@ -105,9 +105,10 @@ is supplied through another pipeline also waits for that pipeline to decide each
 Compound source regions are retained as regions; they are not converted into an invented ordering of
 rows.
 
-The run alternates source polling and consuming claimable work. Each publication can queue work for
-downstream pipelines, including a driver reading its store. An open live source permits an idle
-callback or pause once the run is quiescent. The run completes after every pipeline finishes.
+After the opening poll the coordinator can poll between claims while other workers run.
+A productive poll gives the coordinator another turn as a worker. After an empty poll it waits
+up to a millisecond before polling again while work continues. A live run reports idle only
+after all admitted work drains. The run completes after every pipeline finishes.
 
 A sink receives each consumed answer. Only a program a test compiles for its value has a main
 output (`src/ccl/design/ir.md`, "The program's outputs are a trailing `Record`"), and the binary
@@ -191,15 +192,15 @@ A `PipelineId` names a position in one plan, and every plan numbers its pipeline
 pipeline's queue, `pushed` region and completeness are discarded with the plan, including for a
 pipeline whose operators a reload keeps, and run cleanup clears the placements the plan set.
 
-Control waits for one pass. `drive` polls each live source once, then claims until a
-`Next::Wait` with no active worker. During a
-dispatched run the binary reads the control port only in its observer's `drained`
-(`Driver::drained` in `src/main.rs`). Everything the poll admitted, what it causes downstream, and
-every downstream decision it enables run before a control request is seen. `CAMBRA_MORSEL_ROWS`
-sets the target number of rows per morsel. A region that cannot be cut stays whole
-as one morsel ([The dispatcher](#the-dispatcher)). A pass has no morsel limit. HTTP and stdin each
-take at most `POLL_BUDGET` messages per poll. Further messages wait in their input channels.
-The budget bounds the work of polling each channel. Its backlog and retained state can still grow.
+The coordinator checks for control requests between polls and at idle. A request accepted
+during execution moves the run from `Running` to `Draining`. Only the coordinator admits source
+batches, so the previous poll has already delivered its entire batch. Workers keep claiming
+morsels and publishing downstream work. Once every claim has returned and nothing is claimable,
+the coordinator stops the workers and joins them before the CLI services the request.
+
+HTTP and stdin each take at most `POLL_BUDGET` messages per poll. Further messages wait in their
+input channels. The dispatcher can queue multiple batches without a limit on outstanding work.
+A pause waits for every admitted batch, including work it enables downstream.
 
 ### A run that unwinds
 

@@ -321,15 +321,17 @@ fn a_parents_reload_leaves_its_child_untouched() {
         "every operator the child holds is alive"
     );
 
-    let replies = exchange(&mut live, move || {
-        vec![
-            http_post(port, "/set", "d"),
-            http_get(port, "/get"),
-            http_get(port, "/get2"),
-        ]
+    // Either branch can reply to /set outside its transaction. The end of the exchange
+    // drains both writes before the next exchange reads the two independent logs.
+    assert_eq!(
+        exchange(&mut live, move || http_post(port, "/set", "d")),
+        "ok\n"
+    );
+    let (main, staging) = exchange(&mut live, move || {
+        (http_get(port, "/get"), http_get(port, "/get2"))
     });
-    assert_eq!(replies[1], "abc-d", "main folds `d` by its new rule");
-    assert_eq!(replies[2], "ab-c-d", "staging folds `d` by its own rule");
+    assert_eq!(main, "abc-d", "main folds `d` by its new rule");
+    assert_eq!(staging, "ab-c-d", "staging folds `d` by its own rule");
 }
 
 /// A child's reload diffs against its own version and keeps its own
