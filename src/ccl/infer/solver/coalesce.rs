@@ -684,6 +684,10 @@ fn coalesce_compact_go(
         };
         atoms.push(Type::WitnessRef(resolved));
     }
+    // A projection beside a scalar at this position (`super::compact::settle_projections`).
+    let absorbed =
+        super::compact::settle_projections(solver, &atoms, polarity, |t| Some(t.clone()));
+    atoms.retain(|a| !absorbed.contains(a));
     let mut shapes: Vec<Type> = Vec::new();
 
     if let Some(rec) = &ct.rec {

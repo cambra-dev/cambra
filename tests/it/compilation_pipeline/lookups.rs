@@ -1131,3 +1131,103 @@ fn option_identity_does_not_pin_later_record_write() {
         "[(): 4]",
     );
 }
+
+/// A key of a boxed `Map` or `Set` is a value of the key type the annotation names. An operator
+/// or a call that requires the key type accepts one, and a lookup at one in the map it came from
+/// is checked. The key's type is the projection `σ₁(…)` of the box's sum, and the projection
+/// lies below the key type (`src/ccl/design/type-inference.md`, "The witness context").
+#[rstest::rstest]
+#[case::compared(r#"sum([1 for k in keys(m) if k == "a"])"#, 1)]
+#[case::compared_on_the_right(r#"sum([1 for k in keys(m) if "a" == k])"#, 1)]
+#[case::unequal(r#"sum([1 for k in keys(m) if k != "a"])"#, 1)]
+#[case::ordered(r#"sum([1 for k in keys(m) if k < "b"])"#, 1)]
+#[case::concatenated(r#"sum([1 for k in keys(m) if k + "" == "a"])"#, 1)]
+#[case::passed_to_a_call(r#"sum([string::len(k) for k in keys(m)])"#, 2)]
+#[case::chosen_beside_a_string(
+    r#"sum([string::len(k if k == "a" else "zzz") for k in keys(m)])"#,
+    4
+)]
+#[case::of_a_set(r#"sum([1 for k in keys(s) if k == "a"])"#, 1)]
+#[case::looked_up(r#"sum([m[k]! for k in keys(m)])"#, 3)]
+#[case::looked_up_with_a_default(r#"sum([m[k].unwrap_or(0) for k in keys(m)])"#, 3)]
+fn a_boxed_collection_s_keys_are_of_its_key_type(#[case] expression: &str, #[case] expected: i64) {
+    check_scalar(
+        &formatdoc! {r#"
+            import std::string
+            m: Map(String, Int) = box(map(["a": 1, "b": 2]))
+            s: Set(String) = box(set(["a", "b"]))
+            {expression}
+        "#},
+        Value::int(expected),
+    );
+}
+
+/// A key of an unannotated boxed map is refused where its key type is required. The box's
+/// witness kind lists its candidates, and a listing kind gathers candidates as the arms of a
+/// conditional arrive, so the projection through the box reads no range during inference.
+#[test]
+#[should_panic(expected = "Type mismatch for a value an operator constrains: expected String")]
+fn an_unannotated_boxed_map_s_keys_gap() {
+    check_scalar(
+        indoc! {r#"
+            m = box(map(["a": 1, "b": 2]))
+            sum([1 for k in keys(m) if k == "a"])
+        "#},
+        Value::int(1),
+    );
+}
+
+/// A set rebuilt from a boxed set's keys and a literal is refused after inference: the
+/// parameter that drains the rebuilt set's groups keeps the projection `σ₁(old)` as its value
+/// type where a `String` arrives.
+#[test]
+#[should_panic(expected = "post-inference produced an invalid tree")]
+fn a_set_rebuilt_from_a_boxed_set_s_keys_gap() {
+    check_scalar(
+        indoc! {r#"
+            old: Set(String) = box(set(["a", "b"]))
+            n: Set(String) = box(set([e for e in keys(old)] ++ ["c"]))
+            sum([1 for k in keys(n)])
+        "#},
+        Value::int(3),
+    );
+}
+
+/// A key of a `Map` cell read inside a transaction. Summing the cell's values compiles; every
+/// read of its keys fails, each at the stage its case names. The transaction reads the cell
+/// through a `MutRead` temporary, and the key's type projects the sum through it.
+#[rstest::rstest]
+// Conversion: "const requires an input operator".
+#[case::counted("sum([1 for k in keys(c)])", 2)]
+// Inference: an open bound naming the `MutRead` temporary.
+#[case::looked_up("sum([c[k]! for k in keys(c)])", 3)]
+// Conversion: "`lookup?`'s input rows must be `(collection, key)` pairs".
+#[case::looked_up_with_a_default("sum([c[k].unwrap_or(0) for k in keys(c)])", 3)]
+// Post-transact: a refinement reads an `__anf` temporary that nothing binds.
+#[case::at_a_literal_key(r#"c["a"].unwrap_or(0)"#, 1)]
+#[should_panic]
+fn a_map_cell_s_keys_in_a_transaction_gap(#[case] expression: &str, #[case] expected: i64) {
+    check_scalar(
+        &formatdoc! {r#"
+            c: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
+            n = with begin():
+                {expression}
+            n
+        "#},
+        Value::int(expected),
+    );
+}
+
+/// The values of a `Map` cell read inside a transaction.
+#[test]
+fn a_map_cell_s_values_in_a_transaction() {
+    check_scalar(
+        indoc! {r#"
+            c: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
+            n = with begin():
+                sum(values(c))
+            n
+        "#},
+        Value::int(3),
+    );
+}

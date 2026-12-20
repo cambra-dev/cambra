@@ -466,7 +466,10 @@ Lowering emits `(c, k) ▷ lookup?`. `emit_apply` intercepts that builtin applic
 `emit_lookup_checked` rather than the ordinary collection-application rule:
 
 1. Read the `Values` type through the values term. A sum's witnesses are projected through
-   that term; the actual domain is not replaced with a kind bound.
+   that term; the actual domain is not replaced with a kind bound. The term is the one the
+   operand's discharges leave (`Typing::lookup_operand_term`), so a projection names the
+   collection the program wrote rather than an A-normalization temporary inside the lookup. A
+   key of `keys(𝑚)` projects the same sum through `values(𝑚)`, and the two projections are one.
 2. `Typing::as_data_function_at` states a data-function shape even when the values' type is
    still unresolved. `Typing::keyed_value_at` substitutes the key term into the dependent
    codomain.

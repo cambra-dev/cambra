@@ -3985,6 +3985,22 @@ concrete data domains in both directions
 ([Data domains are invariant](#data-domains-are-invariant)), and the two directions together
 equate the type with every candidate.
 
+A projection's range is its witness's kind, read off the projected term's type
+(`WitnessProjection::witness`). During inference that type is often a variable whose bound is the
+sum, so an elimination types the term it discharges through by the sum it met
+(`Subst::discharged_through`) when no binder of the sum lists candidates. A described kind, such as
+`LosslessSubtypesOf(String)` from a `Map(String, 𝑉)` annotation, states its whole range when
+written. A listing kind gathers a candidate per arm of a conditional as the arms arrive, and the
+term stays typed by its variable. A projection through an unannotated box therefore has no range
+during inference, and a key of it is refused where a `String` is required
+(`an_unannotated_boxed_map_s_keys_gap`).
+
+A position whose atoms hold a projection and a `Base` type the projection lies below keeps one
+of them (`compact::settle_projections`): a join keeps the base type and a meet keeps the
+projection. `k == "a"` over `k` in `keys(𝑚)` puts both at the key's position, the projection as
+the value and `String` as the operator's demand. A `UIntRange` atom never settles against a
+projection, because both are data domains and two data domains are one only when they are equal.
+
 An edge's substitution acts before the arms compare: a reference it discharges is the domain the
 discharge put there, and a projection under it is the projection of the substituted term. Two
 projections through different binders that each discharge to one term are then one projection.

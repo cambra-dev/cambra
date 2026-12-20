@@ -3085,15 +3085,14 @@ fn std_keys_and_values_of_a_nominal_type_are_open(#[case] call: &str) {
 // states; each fails as its `expected` text says.
 
 /// Inside a definition over a map, the key's type names `m` and the lookup's domain names
-/// `values(m)`.
+/// `values(m)`. The lookup is checked at the key: both project the parameter's sum.
 #[test]
-#[should_panic(expected = "Type mismatch for a value read with no case for `Option::none`")]
-fn std_keys_lookup_gap_in_a_definition() {
+fn std_keys_lookup_in_a_definition() {
     check_scalar(
         indoc! {r#"
             def total(m: Map(Int, Int)):
                 sum([m[k]! for k in keys(m)])
-            total(map([1: 10, 2: 20]))
+            total(box(map([1: 10, 2: 20])))
         "#},
         Value::int(30),
     );

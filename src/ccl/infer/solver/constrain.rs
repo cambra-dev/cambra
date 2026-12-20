@@ -2376,7 +2376,7 @@ fn eliminate_at(solver: &mut Solver, ty: &Type, s: &Subst) -> Option<(Type, Subs
             capabilities,
         } => {
             let parts = match fun_kind {
-                FunKind::Data(Some(ws)) => rest.discharged_through(ws, &term),
+                FunKind::Data(Some(_)) => rest.discharged_through(ty, &term),
                 FunKind::Var(k) => Subst::then(solver, &rest, &Subst::kind_elim(k, &term)),
                 // Nothing to eliminate: the sum over no binders, or not a collection.
                 FunKind::Data(None) | FunKind::Compute => return Some((ty.clone(), rest)),

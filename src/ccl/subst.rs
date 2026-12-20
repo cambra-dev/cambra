@@ -713,19 +713,39 @@ impl Subst {
         out
     }
 
-    /// This substitution extended by discharging each of a sum's `binders`, outermost first,
-    /// to its projection `σᵢ(term)`: the sum read through `term`. See
+    /// This substitution extended by discharging each binder of the settled sum `sum`,
+    /// outermost first, to its projection `σᵢ(term)`: the sum read through `term`. See
     /// `src/ccl/design/type-inference.md`, "An elimination reads a sum through a term".
-    pub(crate) fn discharged_through(
-        mut self,
-        binders: &[crate::ccl::ty::Witness],
-        term: &Rc<TypedExpr>,
-    ) -> Subst {
+    ///
+    /// **A projection reads its witness's kind off its term's type**
+    /// ([`crate::ccl::ty::WitnessProjection::witness`]). During inference the term's type is
+    /// often still a variable whose bound is `sum`, as `values(m)` is before coalescing, and a
+    /// projection through such a term would have no range: an edge comparing `σᵢ(term)` with
+    /// a type that is not a witness, such as a key of `keys(m)` passed where a `String` is
+    /// required, would fail. The term the projections hold is therefore typed by `sum` when
+    /// its own type states no sum and no binder of `sum` lists candidates. Such a binder's
+    /// kind states its whole range, as `LosslessSubtypesOf(String)` does for a `Map(String, 𝑉)`
+    /// annotation, so the stamp states nothing the term's settled type does not. A listing
+    /// kind gathers a candidate per arm of a conditional as the arms arrive, so `sum` may list
+    /// fewer candidates than the term's settled type, and coalescing would read a one-candidate
+    /// listing as the determined witness. Equality and hashing of a projection skip its term's
+    /// type slots, so the stamp does not change which projections are one.
+    pub(crate) fn discharged_through(mut self, sum: &Type, term: &Rc<TypedExpr>) -> Subst {
+        let binders = sum
+            .sum()
+            .expect("a sum's binders are discharged through a term only once the sum is settled");
+        let lists = binders.iter().any(|w| w.type_kind().lists_candidates());
+        let term = if lists || term.ty.peel_refinements().sum().is_some() {
+            Rc::clone(term)
+        } else {
+            let _copy = crate::ccl::provenance::copy_frame("subst.projection_term_typed_by_sum");
+            Rc::new((**term).duplicate().with_ty(sum.clone()))
+        };
         for (i, w) in binders.iter().enumerate() {
             self.witnesses.insert(
                 *w.id(),
                 WitnessMapping::Discharge(Type::WitnessProjection(
-                    crate::ccl::ty::WitnessProjection::new(Rc::clone(term), i),
+                    crate::ccl::ty::WitnessProjection::new(Rc::clone(&term), i),
                 )),
             );
         }
@@ -3652,9 +3672,9 @@ impl Subst {
                 other => other,
             },
             Type::Fun {
-                fun_kind: FunKind::Data(Some(ws)),
+                fun_kind: FunKind::Data(Some(_)),
                 ..
-            } => rest.discharged_through(ws, c).apply_type_inner(vars, ty),
+            } => rest.discharged_through(ty, c).apply_type_inner(vars, ty),
             Type::Fun {
                 fun_kind: FunKind::Var(k),
                 ..
@@ -3735,9 +3755,27 @@ impl Subst {
                 let s = self.in_data_domain();
                 let mut out = ty.clone();
                 if ty.held_terms().any(|t| s.acts_on(vars, t)) {
+                    let projection = matches!(ty, Type::WitnessProjection(_));
                     for held in out.held_terms_mut() {
-                        let substituted = Rc::new(s.apply_expr_in(vars, held.held()));
-                        held.replace_held(substituted);
+                        let mut substituted = s.apply_expr_in(vars, held.held());
+                        // **A projected sum keeps the sum's type.** A projection reads its
+                        // witness's kind off its term's type
+                        // ([`crate::ccl::ty::WitnessProjection::witness`]). A discharged
+                        // binder becomes its definition, typed as the definition is, and
+                        // during inference that is often a variable whose bound is the sum,
+                        // which would leave the projection with no range. The term held
+                        // before is the same value, so its type, substituted, still types it.
+                        if projection
+                            && held.held().ty.peel_refinements().sum().is_some()
+                            && substituted.ty.peel_refinements().sum().is_none()
+                            && matches!(
+                                substituted.ty.peel_refinements(),
+                                Type::Infer(_) | Type::Hole
+                            )
+                        {
+                            substituted.ty = self.apply_type_inner(vars, &held.held().ty);
+                        }
+                        held.replace_held(Rc::new(substituted));
                     }
                 }
                 // Read back, the projection is a binder of the holder's function, which the

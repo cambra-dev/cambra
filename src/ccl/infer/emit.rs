@@ -2070,7 +2070,21 @@ fn emit_lookup_checked<C: Typing>(
     // Eliminate a sum by projecting its witnesses through the values term. The
     // payload reads the actual positions; the comparison requirement reads their
     // comparison types from the original collection.
-    let term = crate::ccl::ccl_utils::predicate_term(ctx.solver(), values);
+    //
+    // **The projections name the values term as its operands' discharges leave it**
+    // (`lookup_operand_term`), as the membership's key and collection terms do. The domain is
+    // the membership's, and the key it is compared with stands outside the A-normalization
+    // temporaries the lookup's operands are bound to: `k` from `keys(m)` meets `m[k]!`'s domain
+    // `σ₁(values(m))`, where `σ₁` of the temporary holding `values(m)` names a binder `k`'s
+    // scope lacks.
+    let term = {
+        let _g = crate::ccl::provenance::enter(
+            function.node_id(),
+            "infer.lookup_checked",
+            crate::ccl::provenance::Nature::Machinery,
+        );
+        ctx.lookup_operand_term(values, &values.ty)
+    };
     let view = crate::ccl::subst::Subst::eliminating(std::rc::Rc::new(term))
         .apply_type_in(ctx.solver(), collection);
     let binder = Name::fresh("__key");
