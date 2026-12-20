@@ -2928,8 +2928,9 @@ of a constructor into an unboxed term.
   constructors and constant-element rule are in
   [List, tuple, record literals](#311-list-tuple-record-literals).
 - Immutable collections support non-overlapping element-wise definitions `c[i] = v`.
-  Feed uses `c << v`, and keyed mutation uses `c[i] := v`. Their current supported forms
-  belong to [Mutability, transactions, and feeds](#8-mutability-transactions-and-feeds).
+  Feed uses `c << v`, keyed mutation uses `c[i] := v`, and `c.remove(k)` removes a key from a
+  mutable `Map` or `Set`. Their current supported forms belong to
+  [Projected writes](#projected-writes).
 
 **`Set`, `Map` and `FullMap` are nominal builtins [Decided].** Each is a nominal type
 ([6.8 Nominal types and methods](#68-nominal-types-and-methods)) that the
@@ -5905,6 +5906,14 @@ with begin():
   the one the statement needs.
 - A compound write `c[k]! op= e` is `c[k] := c[k]! op e`, which reads `p` beside `e`
   ([Ordering within a statement](#ordering-within-a-statement)).
+- **`c.remove(k)` removes the entry at `k` from the `Map` or `Set` at `c`.** It is a statement,
+  and `c` is spelled as a write's path is, so `r[i]!.items.remove(k)` removes from the map at
+  `r[i]!.items`. Removing an absent key leaves the collection unchanged. A read of `c[k]` after the
+  removal answers `Option::none`, and a later `c[k] := v` adds the entry again. An `Array`'s or a
+  `FullMap`'s keys are its type, so neither has a removal.
+- **A statement `p.remove(k)` on a place path is always a removal.** A statement's value is
+  unused, so it never calls a method named `remove`. An expression `p.remove(k)` calls the method of
+  `p`'s declared type.
 - Index expressions are evaluated once, beside the right-hand side, and a compound write uses
   each for both its read and its write. The replacement preserves the containing value's other
   parts.
@@ -6632,7 +6641,9 @@ deletes no state.
 **[Decided]** ([mutability.md, "Versions and version-indexed
 types"](../src/ccl/design/mutability.md#versions-and-version-indexed-types)) — the rules of this
 section. A written type annotation whose predicate reads a cell is implemented, as
-[6.4 Refinement syntax](#64-refinement-syntax) states.
+[6.4 Refinement syntax](#64-refinement-syntax) states. The compiler checks no obligation of
+[Invariants over cell contents](#invariants-over-cell-contents) yet: a write such as
+`items.remove(k)` commits whatever its dependents hold.
 
 A **version** of a realm is a committed state of its cells: their content after one commit in the
 realm's commit order. A transaction reads the version before its own place in the commit order, its

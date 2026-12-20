@@ -53,6 +53,10 @@ impl Change {
             if let Some(new) = parts.remove("replace") {
                 return Ok(Self::Replace(new));
             }
+            // An entry removal's leaf, under the index of the entry it removes.
+            if parts.remove("remove").is_some() {
+                return Ok(Self::Remove);
+            }
             if let Some(Value::Record(field)) = parts.remove("field")
                 && field.len() == 1
             {
@@ -65,5 +69,78 @@ impl Change {
             return Ok(Self::Entries([(key, Self::from_path(child)?)].into()));
         }
         Err("malformed transaction edit path")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interpreter::FuncBinding;
+    use std::collections::HashMap;
+
+    fn fired(edit: Value) -> Value {
+        Value::Union {
+            tag: crate::ccl::FieldKey::Name(crate::ccl::V_FIRED),
+            inner: Box::new(edit),
+        }
+    }
+
+    fn at_index(key: i64, leaf: &str, value: Value) -> Value {
+        Value::Record(HashMap::from([
+            ("index".into(), Value::int(key)),
+            (
+                "edit".into(),
+                Value::Record(HashMap::from([(leaf.into(), value)])),
+            ),
+        ]))
+    }
+
+    /// An entry removal decodes to a per-entry `Remove`, and a write after it in the same
+    /// transaction replaces the entry it removed.
+    #[test]
+    fn a_removal_decodes_to_an_entry_edit_and_a_later_write_replaces_it() {
+        let slots = |edits: Vec<Value>| {
+            Value::Record(
+                edits
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, edit)| (crate::interpreter::tuple_field(i), fired(edit)))
+                    .collect(),
+            )
+        };
+        let removal = Change::from_write(slots(vec![at_index(3, "remove", Value::Unit)]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            removal,
+            Change::Entries([(Value::int(3), Change::Remove)].into())
+        );
+        let reinsertion = Change::from_write(slots(vec![
+            at_index(3, "remove", Value::Unit),
+            at_index(3, "replace", Value::int(7)),
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            reinsertion,
+            Change::Entries([(Value::int(3), Change::Replace(Value::int(7)))].into())
+        );
+        let base = Value::Function(vec![
+            FuncBinding {
+                input: Value::int(3),
+                output: Value::int(30),
+            },
+            FuncBinding {
+                input: Value::int(4),
+                output: Value::int(40),
+            },
+        ]);
+        assert_eq!(
+            removal.apply(Some(base)).unwrap(),
+            Value::Function(vec![FuncBinding {
+                input: Value::int(4),
+                output: Value::int(40),
+            }])
+        );
     }
 }

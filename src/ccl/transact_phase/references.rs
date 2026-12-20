@@ -124,14 +124,18 @@ pub(crate) fn materialize_ref_accesses(mut expr: Expr) -> Result<Expr, Located<S
                         .collect()
                 });
                 let body = match &term.node {
-                    Node::MutWrite { place, value } => {
+                    Node::MutWrite { place, value, kind } => {
                         let direct = Place {
                             path: place.path.copied(Ids::Fresh),
                             ..Place::whole(name, Occurrence::mint())
                         };
-                        let write = Expr::mut_write_place(direct, value.as_ref().duplicate())
-                            .with_ty(Type::Base(BaseType::Unit))
-                            .with_own_capabilities(own);
+                        let write = Expr::new(Node::MutWrite {
+                            place: direct,
+                            value: Box::new(value.as_ref().duplicate()),
+                            kind: *kind,
+                        })
+                        .with_ty(Type::Base(BaseType::Unit))
+                        .with_own_capabilities(own);
                         Expr::expr_stmt(write, crate::ccl::ccl_utils::unit_expr())
                     }
                     _ => Expr::var(name)

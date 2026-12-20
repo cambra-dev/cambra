@@ -380,7 +380,7 @@ fn lower_tx_block_scoped(
             // reports.
             ChlStmt::Error { .. } => return Err(LoweringError::parse_hole(stmt.span)),
             ChlStmt::Expr(value) => {
-                let effect = lower_expr(value, ctx)?;
+                let effect = lower_statement_expr(value, ctx)?;
                 ctx.tag_machinery(
                     Expr::expr_stmt(effect, chain),
                     stmt.span,
@@ -412,7 +412,7 @@ fn lower_tx_tail(
 ) -> Result<Expr, LoweringError> {
     match &stmt.node {
         ChlStmt::Expr(value) if !matches!(&value.node, ChlExpr::Feed { .. }) => {
-            lower_expr(value, ctx)
+            lower_statement_expr(value, ctx)
         }
         ChlStmt::If {
             branches,

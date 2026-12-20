@@ -1107,6 +1107,19 @@ impl std::fmt::Display for PlaceRoot {
     }
 }
 
+/// What a [`crate::ccl::TypedExprNode::MutWrite`] does at its place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WriteKind {
+    /// The place takes the written value. At a map's terminal index this inserts the key where
+    /// it was absent.
+    #[default]
+    Replace,
+    /// The entry the place's terminal index names leaves its map or set. The place's path ends
+    /// in an index into a partial collection, and the write's value is `unit`. Removing an
+    /// absent key leaves the collection unchanged.
+    Remove,
+}
+
 /// A place is a root and a path from it. The reference operand, if present, and
 /// index operands are ordinary value expressions, the place's children in that order.
 #[derive(Debug, PartialEq)]
@@ -1564,6 +1577,7 @@ mod tests {
         let write = Expr::new(TypedExprNode::MutWrite {
             place,
             value: Box::new(Expr::var("v")),
+            kind: WriteKind::Replace,
         });
         assert_eq!(symbolic(&borrow), "&record.items[i].counts[j]");
         assert_eq!(symbolic(&write), "record.items[i].counts[j] := v");

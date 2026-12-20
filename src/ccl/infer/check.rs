@@ -1326,7 +1326,7 @@ fn check_node_rule(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedI
         }
         // A write checks its value subtree and, for a keyed write, its key: both are
         // ordinary value positions, and the key's type reaches no other slot.
-        TypedExprNode::MutWrite { place, value } => {
+        TypedExprNode::MutWrite { place, value, .. } => {
             if place.binding().is_none() {
                 super::emit::emit_reference_place(place, ctx)?;
             }

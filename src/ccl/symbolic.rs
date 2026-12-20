@@ -814,13 +814,26 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
 
         // Mutable-variable write: `x := e` — distinct from let-binding `=`
         // (the name references its introduction; it is not a fresh binder).
-        TypedExprNode::MutWrite { place, value } => {
+        TypedExprNode::MutWrite {
+            place,
+            value,
+            kind: crate::ccl::place::WriteKind::Replace,
+        } => {
             let target = fmt_place(place, opts);
             (
                 Precedence::Lowest,
                 format!("{target} := {}", fmt(value, Precedence::Lowest, opts)),
             )
         }
+        // An entry removal renders as `remove m[k]`.
+        TypedExprNode::MutWrite {
+            place,
+            kind: crate::ccl::place::WriteKind::Remove,
+            ..
+        } => (
+            Precedence::Lowest,
+            format!("remove {}", fmt_place(place, opts)),
+        ),
 
         TypedExprNode::Source(name, keys) if keys.is_empty() => {
             (Precedence::Atom, format!("source({name})"))

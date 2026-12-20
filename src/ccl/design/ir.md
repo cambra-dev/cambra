@@ -269,9 +269,13 @@ source left in place inside the level, out of the domain's scope.
 `x := init` introduces overwrite storage with `MutDecl { storage, binding, init, body }`.
 The storage kind distinguishes a local induction accumulator from a run-owned cell
 (`x: Cell(V) := init`) before inference chooses or specializes any history domain. The binder is
-live only in `body`; the seed `init` is evaluated outside its scope. `MutWrite { place, value }`
-writes a [place](#borrow--a-place-argument). The mutability phases eliminate these nodes into a
-causal `LetRec` or, for sequential positions, shadowing `Let`s.
+live only in `body`; the seed `init` is evaluated outside its scope.
+`MutWrite { place, value, kind }` writes a [place](#borrow--a-place-argument). Its `kind` is
+`Replace`, which gives the place `value`, or `Remove`, which takes the entry its place's last index
+names out of a map or set; a removal's `value` is `unit`. The mutability phases eliminate these
+nodes into a causal `LetRec` or, for sequential positions, shadowing `Let`s. There a replacement of
+an entry becomes `(𝑐, 𝑘, 𝑣) ▷ insert` and a removal `(𝑐, 𝑘) ▷ remove`, each a pure value of the
+collection's type.
 
 `MutDecl` is the node that introduces a mutable variable in an expression body. A `Let` over a
 mutable initializer binds the value read from it; `b = a` does not create a mutable alias. A

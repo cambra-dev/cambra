@@ -652,6 +652,17 @@ key morphism that computes rather than projects (`groupby(ps, \p -> p.a + 0)`). 
 proves membership only from a source position. Two images that do not enumerate can still be
 compared by structural predicate equality.
 
+## Removing an entry
+
+`(𝑐, 𝑘) ▷ remove` is the collection `𝑐` without the entry at `𝑘`, and `𝑐` itself where `𝑘` is
+absent. It is what the statement `c.remove(k)` denotes on a `Map` or a `Set`
+([mutability.md](mutability.md#surface-marker-nodes-for-mutwrite-begin-feed)). Its type is
+`Σ (𝐷 : LosslessSubtypesOf(𝐾)). 𝐷 ⤇ 𝑉` in and out: the result's key domain is the argument's
+without `𝑘`, another member of the same kind, as `insert`'s result is the argument's with `𝑘`.
+
+An `Array` or a `FullMap` has no removal. Its domain is its type, so a collection without one of
+its keys is not a value of that type, and inference refuses `c.remove(k)` on one.
+
 ## Projecting a sum's witness
 
 A sum `𝑐 : Σ (σ : 𝐾). 𝐷[σ] ⤇ 𝑉` is a pair of a witness and a collection over it, and it has the

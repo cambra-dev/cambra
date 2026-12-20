@@ -1120,7 +1120,8 @@ fn builtin_preserves_domain(builtin: &Builtin) -> bool {
         | Builtin::FinalRead
         | Builtin::VariantProject(_)
         | Builtin::LookupChecked
-        | Builtin::Insert => false,
+        | Builtin::Insert
+        | Builtin::Remove => false,
     }
 }
 

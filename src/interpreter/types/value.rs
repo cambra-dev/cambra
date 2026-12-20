@@ -35,6 +35,10 @@ pub enum FunctionDef {
     /// where it was absent. Applied to a `Records` column of the tupled argument
     /// ([`crate::ccl::Builtin::Insert`]), pointwise: one map in, one map out.
     Insert,
+    /// `remove(m, k)` — the collection without one key's entry, unchanged where the key was
+    /// absent. Applied to a `Records` column of the tupled `(collection, key)` argument
+    /// ([`crate::ccl::Builtin::Remove`]), as [`Self::Insert`] is.
+    Remove,
 }
 
 /// A record's field names in the order its values compare and its rows enumerate: a tuple's,
@@ -171,8 +175,12 @@ impl FunctionDef {
                     };
                 }
             }
-            Self::Insert => {
-                let operands = [tuple_field(0), tuple_field(1), tuple_field(2)];
+            Self::Insert | Self::Remove => {
+                let operands: &[SmolStr] = if matches!(self, Self::Insert) {
+                    &[tuple_field(0), tuple_field(1), tuple_field(2)]
+                } else {
+                    &[tuple_field(0), tuple_field(1)]
+                };
                 for (row, present) in keep.iter_mut().enumerate() {
                     *present = operands.iter().enumerate().all(|(i, field)| {
                         input.field_row(row, field).is_some_and(|(column, slot)| {
@@ -225,6 +233,17 @@ impl FunctionDef {
                         .collect(),
                 ))
             }
+            (FunctionDef::Remove, Tile::Record { mut fields, .. }) => {
+                let maps = fields
+                    .remove(&tuple_field(0))
+                    .expect("remove: no collection");
+                let keys = fields.remove(&tuple_field(1)).expect("remove: no key");
+                Tile::Scalar(ColumnValue::Variants(
+                    (0..maps.len())
+                        .map(|i| remove_binding(maps.index_at(i), &keys.index_at(i)))
+                        .collect(),
+                ))
+            }
             _ => panic!("Invalid function application"),
         }
     }
@@ -233,15 +252,18 @@ impl FunctionDef {
     /// a level — which a column has nowhere to put, so [`Self::apply`] cannot be handed one.
     /// `argument_extent` is the argument's extent, which types the written values.
     ///
-    /// Only [`Self::Insert`] has a level-shaped argument: a keyed write's collection operand
-    /// reaches it opened when the store read that produced it was. The rest read columns,
-    /// and a level arriving at one is a defect rather than a case to cover.
+    /// Only [`Self::Insert`] and [`Self::Remove`] have a level-shaped argument: a keyed
+    /// write's collection operand reaches them opened when the store read that produced it was.
+    /// The rest read columns, and a level arriving at one is a defect rather than a case to
+    /// cover.
     pub fn apply_tile(&self, input: Tile, argument_extent: &Extent) -> Tile {
-        let FunctionDef::Insert = self else {
-            panic!("{self} takes a column argument; a level reaching it is a shape error")
+        let inserts = match self {
+            FunctionDef::Insert => true,
+            FunctionDef::Remove => false,
+            _ => panic!("{self} takes a column argument; a level reaching it is a shape error"),
         };
         let Tile::Record { mut fields, absent } = input else {
-            panic!("insert takes the tupled `(collection, key, value)`, got {input:?}")
+            panic!("{self} takes the tupled `(collection, key, …)`, got {input:?}")
         };
         crate::interpreter::tile_operators::assert_no_absent_cells(&absent);
         let Some(Extent::Function {
@@ -251,7 +273,7 @@ impl FunctionDef {
             .record_fields()
             .and_then(|f| f.get(&tuple_field(0)))
         else {
-            panic!("insert's argument is `(collection, key, value)`, got {argument_extent}")
+            panic!("{self}'s argument is `(collection, key, …)`, got {argument_extent}")
         };
         let collection = fields
             .remove(&tuple_field(0))
@@ -271,15 +293,34 @@ impl FunctionDef {
         // the collection's values take, at whatever depth that is.
         let new_keys =
             materialize_collections(fields.remove(&tuple_field(1)).expect("insert: no key"));
-        let new_values = open_collections(
-            &materialize_collections(fields.remove(&tuple_field(2)).expect("insert: no value")),
-            value_extent,
-        );
         let rows = collection.rows();
         assert_eq!(
             new_keys.len(),
             rows,
-            "insert writes one key in each row of the collection it is handed"
+            "{self} writes one key in each row of the collection it is handed"
+        );
+        // A removal keeps every entry but the key's, and writes nothing new.
+        if !inserts {
+            let mut starts = Vec::with_capacity(rows);
+            let mut kept = Vec::with_capacity(domain.len());
+            for (r, (from, to)) in collection.row_runs().enumerate() {
+                starts.push(kept.len());
+                let key = new_keys.index_at(r);
+                kept.extend(
+                    (from..to).filter(|i| !deleted.contains(*i) && domain.index_at(*i) != key),
+                );
+            }
+            return Tile::grouped(
+                starts,
+                domain.select_indices(kept.iter().copied(), kept.len()),
+                Box::new(codomain.select_rows(&kept)),
+                domain_predicate.clone(),
+                bit_set::BitSet::new(),
+            );
+        }
+        let new_values = open_collections(
+            &materialize_collections(fields.remove(&tuple_field(2)).expect("insert: no value")),
+            value_extent,
         );
         // Rebuild each row's group with its key written: replacing the binding where the row
         // already holds that key, appending it where it does not. A removed key is dropped
@@ -337,6 +378,15 @@ pub(crate) fn insert_binding(m: Value, key: Value, value: Value) -> Value {
     Value::Function(bindings)
 }
 
+/// `m` without `key`'s binding, or `m` itself where `key` is absent.
+pub(crate) fn remove_binding(m: Value, key: &Value) -> Value {
+    let Value::Function(mut bindings) = m else {
+        panic!("remove: the collection operand is not a function value, got {m:?}");
+    };
+    bindings.retain(|b| b.input != *key);
+    Value::Function(bindings)
+}
+
 impl std::fmt::Display for FunctionDef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -346,6 +396,7 @@ impl std::fmt::Display for FunctionDef {
             FunctionDef::Scalar(program) => write!(f, "Scalar({program})"),
             FunctionDef::RecordField(field) => write!(f, ".{field}"),
             FunctionDef::Insert => write!(f, "insert"),
+            FunctionDef::Remove => write!(f, "remove"),
         }
     }
 }
@@ -1414,5 +1465,71 @@ mod tests {
             *codomain,
             Tile::Scalar(ColumnValue::ints(vec![1, 20, 3, 30]))
         );
+    }
+
+    /// `remove(m, k)` over a collection carried as a level: each row's group loses `k`'s
+    /// binding where it holds one and is unchanged where it does not.
+    #[test]
+    fn apply_tile_removes_its_key_in_every_row() {
+        let level = Tile::grouped(
+            vec![0, 2],
+            Tile::Scalar(ColumnValue::Strings(vec![
+                "a".into(),
+                "b".into(),
+                "a".into(),
+            ])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![1, 2, 3]))),
+            crate::interpreter::Predicate::True,
+            bit_set::BitSet::new(),
+        );
+        let argument = Tile::record(HashMap::from([
+            (tuple_field(0), level),
+            // Row 0 removes `a`, which it holds; row 1 removes `c`, which it does not.
+            (
+                tuple_field(1),
+                Tile::Scalar(ColumnValue::Strings(vec!["a".into(), "c".into()])),
+            ),
+        ]));
+        let Tile::DataFunction {
+            row_starts,
+            domain,
+            codomain,
+            ..
+        } = FunctionDef::Remove.apply_tile(argument, &insert_argument(Extent::Base(BaseType::Int)))
+        else {
+            panic!("remove over a level yields a level")
+        };
+        assert_eq!(row_starts, vec![0, 1]);
+        assert_eq!(
+            domain,
+            Box::new(Tile::Scalar(ColumnValue::Strings(vec![
+                "b".into(),
+                "a".into()
+            ])))
+        );
+        assert_eq!(*codomain, Tile::Scalar(ColumnValue::ints(vec![2, 3])));
+    }
+
+    /// `remove` over a column of map values drops the key's binding from each.
+    #[test]
+    fn remove_binding_drops_a_present_key_and_keeps_an_absent_one() {
+        let map = Value::Function(vec![
+            FuncBinding {
+                input: Value::int(1),
+                output: Value::int(10),
+            },
+            FuncBinding {
+                input: Value::int(2),
+                output: Value::int(20),
+            },
+        ]);
+        assert_eq!(
+            remove_binding(map.clone(), &Value::int(1)),
+            Value::Function(vec![FuncBinding {
+                input: Value::int(2),
+                output: Value::int(20),
+            }])
+        );
+        assert_eq!(remove_binding(map.clone(), &Value::int(7)), map);
     }
 }

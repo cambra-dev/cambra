@@ -568,7 +568,7 @@ fn emit_node_inner(
         // Instantiation is a no-op for the monomorphic accumulator bindings
         // lowering produces (a polymorphic init would under-constrain the
         // write and surface as `UnresolvedInfer`).
-        TypedExprNode::MutWrite { place, value } => {
+        TypedExprNode::MutWrite { place, value, kind } => {
             let name = place.binding().cloned();
             let content = if let Some(name) = &name {
                 let var_ty = ctx.instantiate_binding(name)?;
@@ -588,40 +588,46 @@ fn emit_node_inner(
             };
             let region = place.footprint();
             ctx.record_capability(Capability::Causes(Effect::Write(region.clone())));
-            let access = if place.reads_entry {
-                PathAccess::Compound
-            } else {
-                PathAccess::Write
+            let access = match (*kind, place.reads_entry) {
+                (crate::ccl::place::WriteKind::Remove, _) => PathAccess::Remove,
+                (_, true) => PathAccess::Compound,
+                (_, false) => PathAccess::Write,
             };
             let target = emit_place_path(&mut place.path, &content, &place.root, access, ctx)?;
             let value_ty = emit_value_read(value, ctx)?;
-            ctx.record_cell_write(region.clone(), Some(value));
-            let at = || {
-                let write = if matches!(
-                    place.path.last(),
-                    Some(crate::ccl::place::Projection::Index(_))
-                ) {
-                    "keyed write"
-                } else {
-                    "write"
-                };
-                match (&place.root, place.root.source_name()) {
-                    (crate::ccl::place::PlaceRoot::Binding(_), _) => {
-                        format!("{write} to mutable variable `{}`", place.root)
-                    }
-                    (crate::ccl::place::PlaceRoot::Reference { .. }, Some(named)) => {
-                        format!("{write} to the cell `{named}`")
-                    }
-                    (crate::ccl::place::PlaceRoot::Reference { .. }, None) => {
-                        format!("{write} to the cell a reference names")
-                    }
-                }
-            };
-            ctx.note_handed_out(&region, &value_ty, false);
-            if let Some(name) = &name {
-                ctx.require_contribution(name, &value_ty, &target, &at)?;
+            // A removal stores no value: its path's type checked the key, and its `unit` is
+            // no contribution to the entry.
+            if *kind == crate::ccl::place::WriteKind::Remove {
+                ctx.record_cell_write(region, None);
             } else {
-                ctx.require_sub(&value_ty, &target, &at)?;
+                ctx.record_cell_write(region.clone(), Some(value));
+                let at = || {
+                    let write = if matches!(
+                        place.path.last(),
+                        Some(crate::ccl::place::Projection::Index(_))
+                    ) {
+                        "keyed write"
+                    } else {
+                        "write"
+                    };
+                    match (&place.root, place.root.source_name()) {
+                        (crate::ccl::place::PlaceRoot::Binding(_), _) => {
+                            format!("{write} to mutable variable `{}`", place.root)
+                        }
+                        (crate::ccl::place::PlaceRoot::Reference { .. }, Some(named)) => {
+                            format!("{write} to the cell `{named}`")
+                        }
+                        (crate::ccl::place::PlaceRoot::Reference { .. }, None) => {
+                            format!("{write} to the cell a reference names")
+                        }
+                    }
+                };
+                ctx.note_handed_out(&region, &value_ty, false);
+                if let Some(name) = &name {
+                    ctx.require_contribution(name, &value_ty, &target, &at)?;
+                } else {
+                    ctx.require_sub(&value_ty, &target, &at)?;
+                }
             }
             Type::Base(BaseType::Unit)
         }
@@ -2146,6 +2152,8 @@ pub(super) enum PathAccess {
     Write,
     /// A compound write, which reads the entry it replaces: its terminal index must be present.
     Compound,
+    /// An entry removal, whose terminal index may name an absent entry of a partial map or set.
+    Remove,
     /// A loan, which selects only parts that exist.
     Loan,
     /// A written capability's region, whose terminal index may name an entry a write would
@@ -2158,6 +2166,7 @@ impl PathAccess {
     fn keyed(self, label: &dyn std::fmt::Display) -> String {
         match self {
             Self::Write | Self::Compound => format!("keyed write `{label}[k] := …`"),
+            Self::Remove => format!("removal `{label}.remove(k)`"),
             Self::Loan => format!("keyed loan `&{label}[k]`"),
             Self::Capability => format!("written capability on `{label}[k]`"),
         }
@@ -2167,6 +2176,7 @@ impl PathAccess {
     fn key_of(self, label: &dyn std::fmt::Display) -> String {
         match self {
             Self::Write | Self::Compound => format!("keyed write key of `{label}`"),
+            Self::Remove => format!("removed key of `{label}`"),
             Self::Loan => format!("keyed loan key of `{label}`"),
             Self::Capability => format!("written capability key of `{label}`"),
         }
@@ -2194,11 +2204,35 @@ fn emit_place_path<C: Typing>(
     let child = match step {
         Projection::Field { key, .. } => projected_field_type(content, root, key, at)?,
         Projection::Index(key) => {
+            if rest.is_empty() && matches!(access, PathAccess::Remove) {
+                removable_collection(content, root, at)?;
+            }
             let key_ty = emit_value_read(key, ctx)?;
             projected_entry_type(content, &key_ty, root, access, at, ctx)?
         }
     };
     emit_place_path(rest, &child, root, access, ctx)
+}
+
+/// A removal changes the key set, which only a partial collection's type leaves open: an
+/// `Array`'s or a `FullMap`'s domain is its type. `content` is the collection whose entry the
+/// removal's terminal index names.
+fn removable_collection(
+    content: &Type,
+    root: &dyn std::fmt::Display,
+    at: NodeId,
+) -> Result<(), LocatedInferError> {
+    if content.sum().is_none() && !matches!(content, Type::Infer(_) | Type::Hole) {
+        return Err(LocatedInferError::new(
+            InferError::Unsupported(format!(
+                "`{root}.remove(k)` removes an entry from a `Map` or a `Set`, whose keys its \
+                 type leaves open; `{}` has a fixed set of keys",
+                chl_type(content)
+            )),
+            at,
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn check_projected_container(

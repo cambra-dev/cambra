@@ -340,7 +340,7 @@ impl Uniquifier {
                     self.expr(key);
                 }
             }
-            TypedExprNode::MutWrite { place, value } => {
+            TypedExprNode::MutWrite { place, value, .. } => {
                 if let Some(name) = place.binding_mut()
                     && let Some(m) = self.resolve(name)
                 {

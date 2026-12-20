@@ -3237,20 +3237,22 @@ fn convert_impl_inner(
                 // pair. The output extent is the node's own codomain: a keyed sum's extent
                 // is its key type mapped to its value type, so the cell it describes is the
                 // map this produces.
-                Builtin::Insert => {
+                // `remove(m, k)` takes the same shape over the `(collection, key)` pair.
+                Builtin::Insert | Builtin::Remove => {
                     let out_extent = expr.ty.codomain().ok_or_else(|| {
                         ConversionError::TypeError(format!(
-                            "insert must have function type, got {}",
+                            "{} must have function type, got {}",
+                            b.name(),
                             expr.ty
                         ))
                     })?;
                     let codomain = ctx.extent_of(&out_extent)?;
-                    Ok(map_function(
-                        input,
-                        FunctionDef::Insert,
-                        codomain,
-                        ctx.level(),
-                    ))
+                    let function = if matches!(b, Builtin::Insert) {
+                        FunctionDef::Insert
+                    } else {
+                        FunctionDef::Remove
+                    };
+                    Ok(map_function(input, function, codomain, ctx.level()))
                 }
                 // `lookup?` over an assembled collection of `(collection, key)` rows — what the
                 // point-free form of a lookup inside an iteration composes to. The two

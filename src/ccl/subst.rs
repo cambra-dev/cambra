@@ -2578,9 +2578,10 @@ impl Subst {
             // renamed exactly like a Feed target (a discharge to a
             // non-variable term keeps the stale name for the phase's own
             // residue checks to report).
-            MutWrite { place, value } => MutWrite {
+            MutWrite { place, value, kind } => MutWrite {
                 place: self.apply_place_operands(vars, place),
                 value: Box::new(self.apply_expr_in(vars, value)),
+                kind: *kind,
             },
             Borrow(place) => Borrow(self.apply_place_operands(vars, place)),
 
@@ -7762,6 +7763,7 @@ mod rewrite_tests {
             TypedExpr::new(TypedExprNode::MutWrite {
                 place: crate::ccl::place::Place::whole(Name::raw("h"), Occurrence::mint()),
                 value: Box::new(int(1)),
+                kind: crate::ccl::place::WriteKind::Replace,
             }),
             var("h"),
         ];

@@ -157,7 +157,9 @@ impl Change {
     pub(crate) fn compose(self, later: Self) -> Result<Self, &'static str> {
         match (self, later) {
             (_, Self::Remove) => Ok(Self::Remove),
-            (Self::Remove, _) => Err("reinsertion after removal needs a separate ordered change"),
+            // A removed entry written again holds what the write gives it.
+            (Self::Remove, replacement @ Self::Replace(_)) => Ok(replacement),
+            (Self::Remove, _) => Err("an edit inside an entry needs the entry present"),
             (_, replacement @ Self::Replace(_)) => Ok(replacement),
             (Self::Replace(value), edit) => edit.apply(Some(value)).map(Self::Replace),
             (Self::Fields(mut first), Self::Fields(second)) => {

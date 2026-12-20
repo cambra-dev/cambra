@@ -3158,7 +3158,7 @@ fn collect_feed_target_names(expr: &Expr) -> Vec<Name> {
                 bound.pop();
                 bound.pop();
             }
-            TypedExprNode::MutWrite { place, value } => {
+            TypedExprNode::MutWrite { place, value, .. } => {
                 for key in place.operands() {
                     rec(key, bound, out);
                 }
@@ -4566,6 +4566,7 @@ mod tests {
         let write = Expr::new(TypedExprNode::MutWrite {
             place: crate::ccl::place::Place::whole(Name::raw("x"), Occurrence::mint()),
             value: Box::new(lit(1)),
+            kind: crate::ccl::place::WriteKind::Replace,
         });
         let _ = run(Expr::expr_stmt(write, lit(0)));
     }

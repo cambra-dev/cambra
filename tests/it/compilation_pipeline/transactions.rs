@@ -9781,6 +9781,231 @@ fn a_projected_map_write_captures_the_key_of_the_split_field() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Entry removal: `c.remove(k)`
+//
+// A removal is a write of the entry `c[k]` that leaves it absent (`docs/chl-spec.md`,
+// "Projected writes"). Its footprint and its commit are entry-level, as `c[k] := v`'s are.
+// ---------------------------------------------------------------------------
+
+/// A removal drops a present key and leaves the map unchanged at an absent one.
+#[rstest]
+#[case::present("m.remove(1)", &[(0, 0), (2, 2)])]
+#[case::absent("m.remove(7)", &[(0, 0), (1, 1), (2, 2)])]
+#[case::both("m.remove(1)\n    m.remove(7)", &[(0, 0), (2, 2)])]
+fn a_removal_drops_the_entry_it_names(#[case] removal: &str, #[case] expected: &[(i64, i64)]) {
+    let code = formatdoc! {r#"
+        m: Cell(Map(Int, Int)) := box(map([(0, 0), (1, 1), (2, 2)]))
+        with begin():
+            {removal}
+        await_final(m)
+    "#};
+    assert_eq!(map_entries_int(&final_mut_var_value(&code)), expected);
+}
+
+/// A read after a removal in the same block sees the entry absent, and a write after it adds
+/// the entry again.
+#[test]
+fn a_read_after_a_removal_sees_it_and_a_write_after_it_adds_the_entry_again() {
+    let code = indoc! {r#"
+        def or_neg(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v): v
+                case Option::none: -1
+        gone: Feed(_)
+        back: Feed(_)
+        m: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20)]))
+        with begin():
+            m.remove(1)
+            gone << or_neg(m[1])
+        with begin():
+            m.remove(2)
+            m[2] := 7
+            back << or_neg(m[2])
+        (sum(gone), sum(back), await_final(m))
+    "#};
+    let Tile::Record { fields, .. } = run_pipeline(code) else {
+        panic!("expected a record of the three reads")
+    };
+    assert_eq!(
+        fields.get("_0"),
+        Some(&Tile::Scalar(ColumnValue::ints(vec![-1])))
+    );
+    assert_eq!(
+        fields.get("_1"),
+        Some(&Tile::Scalar(ColumnValue::ints(vec![7])))
+    );
+}
+
+/// A block's value can match on an entry the block has just written.
+#[test]
+fn a_block_valued_by_a_match_on_an_entry_it_wrote() {
+    let value = run_pipeline(indoc! {r#"
+        def or_neg(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v): v
+                case Option::none: -1
+        m: Cell(Map(Int, Int)) := box(map([(1, 10)]))
+        v = with begin():
+            m[1] := 3
+            or_neg(m[1])
+        v
+    "#});
+    assert_eq!(value, Tile::Scalar(ColumnValue::ints(vec![3])));
+}
+
+/// A removal under a guard happens on the iterations whose guard holds.
+#[test]
+fn a_removal_under_a_guard_fires_where_the_guard_holds() {
+    let code = indoc! {r#"
+        m: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20), (3, 30)]))
+        for k in [1, 2, 3]:
+            with begin():
+                if k != 2:
+                    m.remove(k)
+                else:
+                    m[k] := 0
+        await_final(m)
+    "#};
+    assert_eq!(map_entries_int(&final_mut_var_value(code)), [(2, 0)]);
+}
+
+/// A set's element is removed as a map's entry is.
+#[test]
+fn a_removal_drops_a_set_element() {
+    let code = indoc! {r#"
+        s: Cell(Set(Int)) := box(set([1, 2, 3]))
+        with begin():
+            s.remove(2)
+            s.remove(9)
+        await_final(s)
+    "#};
+    let Value::Function(bindings) = final_mut_var_value(code) else {
+        panic!("expected a set value")
+    };
+    let mut keys: Vec<i64> = bindings
+        .into_iter()
+        .map(|b| match b.input {
+            Value::Int(k) => k.to_i64().unwrap(),
+            other => panic!("expected an Int element, got {other:?}"),
+        })
+        .collect();
+    keys.sort();
+    assert_eq!(keys, [1, 3]);
+}
+
+/// A removal through a field, through a borrowed parameter that a helper removes from, and
+/// through a reference.
+#[rstest]
+#[case::field(indoc! {r#"
+    r: Cell({items: Map(Int, Int), count: Int}) := (items=box(map([(1, 1), (2, 2)])), count=2)
+    with begin():
+        r.items.remove(1)
+        r.count -= 1
+    await_final(r).items
+"#})]
+#[case::borrowed_parameter(indoc! {r#"
+    def drop(c: Mut(Map(Int, Int)), k: Int):
+        c.remove(k)
+    r: Cell({items: Map(Int, Int), count: Int}) := (items=box(map([(1, 1), (2, 2)])), count=2)
+    with begin():
+        drop(&r.items, 1)
+        r.count -= 1
+    await_final(r).items
+"#})]
+#[case::reference(indoc! {r#"
+    def drop(r: Ref(Map(Int, Int)), k: Int):
+        (*r).remove(k)
+    m: Cell(Map(Int, Int)) := box(map([(1, 1), (2, 2)]))
+    with begin():
+        drop(ref(m), 1)
+    await_final(m)
+"#})]
+fn a_removal_reaches_its_entry_through_a_path(#[case] code: &str) {
+    assert_eq!(map_entries_int(&final_mut_var_value(code)), [(2, 2)]);
+}
+
+/// A local mutable map removes entries outside a transaction: in sequence and as a loop
+/// accumulator.
+#[rstest]
+#[case::sequential(indoc! {r#"
+    m: Mut(Map(Int, Int)) := box(map([(1, 10), (2, 20), (3, 30)]))
+    m.remove(2)
+    m[4] := 40
+    m
+"#}, &[(1, 10), (3, 30), (4, 40)])]
+#[case::accumulator(indoc! {r#"
+    m: Mut(Map(Int, Int)) := box(map([(1, 10), (2, 20), (3, 30)]))
+    for k in [1, 3, 5]:
+        m.remove(k)
+    m
+"#}, &[(2, 20)])]
+fn a_local_map_removes_entries(#[case] code: &str, #[case] expected: &[(i64, i64)]) {
+    assert_eq!(map_entries_int(&final_mut_var_value(code)), expected);
+}
+
+/// Two sites remove and write different keys of one map concurrently, and every edit lands.
+/// Each writer's footprint is the entry it names, so neither reads the whole map.
+#[test]
+fn removals_from_two_sites_at_distinct_keys_both_land() {
+    let code = indoc! {r#"
+        m: Cell(Map(Int, Int)) := box(map([(0, 0), (1, 1), (2, 2), (3, 3), (4, 4)]))
+        for x in [1, 2]:
+            with begin():
+                m.remove(x)
+        for y in [3, 4]:
+            with begin():
+                m.remove(y)
+                m[y + 10] := y
+        await_final(m)
+    "#};
+    let plans = planned_entry_accesses(code);
+    assert_eq!(plans.len(), 2);
+    for plan in plans.iter().map(Option::as_ref) {
+        assert_eq!(planned_map_entries(plan, "reads", "m"), Some(0));
+    }
+    assert_eq!(
+        planned_map_entries(plans[0].as_ref(), "writes", "m"),
+        Some(1)
+    );
+    assert_eq!(
+        planned_map_entries(plans[1].as_ref(), "writes", "m"),
+        Some(2)
+    );
+    assert_eq!(
+        map_entries_int(&final_mut_var_value(code)),
+        [(0, 0), (13, 3), (14, 4)]
+    );
+}
+
+/// A removal changes a collection's keys, which only a `Map`'s or a `Set`'s type leaves open.
+#[test]
+fn a_removal_from_a_collection_with_fixed_keys_is_rejected() {
+    check_compile_error(
+        indoc! {r#"
+            a: Cell(Array(2, Int)) := [1, 2]
+            with begin():
+                a.remove(0)
+            await_final(a)
+        "#},
+        "`a.remove(k)` removes an entry from a `Map` or a `Set`",
+    );
+}
+
+/// A removal through an entry spells that entry with `!`, as any write through one does.
+#[test]
+fn a_removal_through_an_entry_needs_its_presence_spelled() {
+    check_compile_error(
+        indoc! {r#"
+            m: Cell(Map(Int, Map(Int, Int))) := box(map([(1, box(map([(2, 3)])))]))
+            with begin():
+                m[1].remove(2)
+            await_final(m)
+        "#},
+        "an index is an `Option`, so a write through its entry is written with `!`",
+    );
+}
+
 #[test]
 fn a_guarded_entry_commit_can_keep_whole_map_validation() {
     let code = indoc! {r#"

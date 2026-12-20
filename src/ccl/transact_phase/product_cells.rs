@@ -245,14 +245,18 @@ fn rewrite(
                 Expr::let_in_preserving(id, seed, *init, next)
                     .with_own_capabilities(expr.own_capabilities)
             }
-            Node::MutWrite { mut place, value } if products.contains_key(place.binding_name()) => {
+            Node::MutWrite {
+                mut place,
+                value,
+                kind,
+            } if products.contains_key(place.binding_name()) => {
                 let product = &products[place.binding_name()];
                 if let Some(Projection::Field { key, .. }) = place.path.first() {
                     place.root = PlaceRoot::Binding(product.part(key).key.clone());
                     place.path.remove(0);
                     place.root_ty = None;
                     return Expr {
-                        node: Node::MutWrite { place, value },
+                        node: Node::MutWrite { place, value, kind },
                         ..expr
                     };
                 }

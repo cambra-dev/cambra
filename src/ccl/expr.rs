@@ -1083,8 +1083,11 @@ pub enum TypedExprNode {
     MutWrite {
         /// The place written, with an empty path for an overwrite of the whole variable.
         place: Place,
-        /// The value written to that place.
+        /// The value written to that place: `unit` for a
+        /// [`crate::ccl::place::WriteKind::Remove`].
         value: Box<TypedExpr>,
+        /// Whether the write replaces the place's value or removes the entry it names.
+        kind: crate::ccl::place::WriteKind,
     },
 
     /// A tuple constructor: `(e0, e1, ...)`.
@@ -1753,9 +1756,10 @@ impl Duplicate for TypedExprNode {
                 init: init.copied(ids),
                 body: body.copied(ids),
             },
-            N::MutWrite { place, value } => N::MutWrite {
+            N::MutWrite { place, value, kind } => N::MutWrite {
                 place: place.copied(ids),
                 value: value.copied(ids),
+                kind: *kind,
             },
             N::Tuple(es) => N::Tuple(es.copied(ids)),
             N::Proj(k) => N::Proj(k.clone()),
@@ -2198,6 +2202,24 @@ impl TypedExpr {
         Self::new(TypedExprNode::MutWrite {
             place,
             value: Box::new(value),
+            kind: crate::ccl::place::WriteKind::Replace,
+        })
+    }
+
+    /// Construct an entry removal, `c.remove(k)`: `place`'s path ends in the index `k`. The
+    /// write's value is the `unit` the removal stores nothing of.
+    pub fn mut_remove_place(place: Place, unit: Self) -> Self {
+        debug_assert!(
+            matches!(
+                place.path.last(),
+                Some(crate::ccl::place::Projection::Index(_))
+            ),
+            "a removal's place ends in the index of the entry it removes"
+        );
+        Self::new(TypedExprNode::MutWrite {
+            place,
+            value: Box::new(unit),
+            kind: crate::ccl::place::WriteKind::Remove,
         })
     }
 
@@ -2991,7 +3013,7 @@ impl TypedExpr {
             // The key is a child like the value: it is an ordinary expression the
             // write evaluates, so every walk has to reach it or its nodes go
             // unvisited by uniquify, substitution, and the provenance fold.
-            TypedExprNode::MutWrite { place, value } => {
+            TypedExprNode::MutWrite { place, value, .. } => {
                 for key in place.operands() {
                     f(key);
                 }
@@ -3201,7 +3223,7 @@ impl TypedExpr {
             TypedExprNode::Feed { value, .. } | TypedExprNode::Define { value, .. } => {
                 f(value.as_mut())
             }
-            TypedExprNode::MutWrite { place, value } => {
+            TypedExprNode::MutWrite { place, value, .. } => {
                 for key in place.operands_mut() {
                     f(key);
                 }

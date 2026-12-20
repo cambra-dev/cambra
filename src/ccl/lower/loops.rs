@@ -1893,7 +1893,7 @@ fn lower_loop_body_chain_scoped(
             // so it is an expression statement, which inference refuses when it
             // causes nothing ([`EXPRESSION_STATEMENT`]).
             ChlStmt::Expr(value) => {
-                let lowered = lower_expr(value, ctx)?;
+                let lowered = lower_statement_expr(value, ctx)?;
                 ctx.tag_machinery(
                     Expr::expr_stmt(lowered, chain),
                     stmt.span,
