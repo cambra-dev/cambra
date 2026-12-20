@@ -284,11 +284,11 @@ fn a_group_by_over_a_group_by(#[case] source: &str, #[case] expected: &str) {
 }
 
 // Three levels in a function: {2}, {3}, {4}, then their sums by `t // 3`, {2} and {3, 4}, then
-// one group of the maxima 2 and 4. A debug build compiles it in about 7 s at a peak of 2.6 GB
+// one group of the maxima 2 and 4. A debug build compiles it in about 5 s at a peak of 2.6 GB
 // resident, against 0.8 s for two levels (`a_group_by_over_a_group_by`): each level multiplies
-// the work in planning, as `pin_a_group_by_over_a_group_by_in_a_transaction` states.
+// the work in planning, as `a_group_by_over_a_group_by_in_a_transaction` states.
 #[test]
-#[ignore = "compiles in about 7 s at a peak of 2.6 GB resident in a debug build"]
+#[ignore = "compiles in about 5 s at a peak of 2.6 GB resident in a debug build"]
 fn three_group_bys_in_a_function() {
     check_sink(
         indoc! {r#"
@@ -401,14 +401,13 @@ fn pin_a_group_by_over_a_generator_over_a_cells_lists_in_a_function() {
     );
 }
 
-// A group-by over a group-by over a map cell's values, in a transaction, compiles in about 16 s
-// in a debug build. Most of it is planning's `lambda_elim` of the lifted predicates: closing a
-// function type's binder rebuilds each predicate it holds, and each rebuilt predicate's normal
-// form is computed afresh, through substitutions that test at every node whether a name is free
-// below it, a walk of the node's whole subtree.
+// A group-by over a group-by over a map cell's values, in a transaction. A debug build compiles
+// it in about 5 s at a peak of 0.9 GB resident. Most of it is planning: `lambda_elim` of the
+// lifted predicates, where closing a function type's binder rebuilds each predicate it holds and
+// each rebuilt predicate's normal form is computed afresh, and the typing of each predicate a
+// correlated filter compiles.
 #[test]
-#[ignore = "compiles in about 16 s in a debug build"]
-fn pin_a_group_by_over_a_group_by_in_a_transaction() {
+fn a_group_by_over_a_group_by_in_a_transaction() {
     check_sink(
         indoc! {r#"
             orders: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2), ("c", 3)]))

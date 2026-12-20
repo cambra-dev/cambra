@@ -88,6 +88,39 @@ pub(crate) fn among<'a>(
     walk.into_names()
 }
 
+/// For each node of `e`'s term tree, which of `keys` it reads free under `reads`, bit `𝑖` for
+/// `keys[𝑖]`: whether [`count`] finds the key in that node, for every node in one walk. Every
+/// node of the tree has an entry; the nodes of a held term are not in it, a held term being read
+/// as a whole where its slot stands. An element reference reads the same element from every node
+/// of the tree, since no refinement stands between two of them, so it can be a key. A Pi
+/// reference cannot: the names a walk reads leave Pi references out.
+pub(crate) fn marks(
+    keys: &[Name],
+    e: &Expr,
+    reads: Reads,
+) -> std::collections::HashMap<*const Expr, u64> {
+    assert!(
+        keys.len() <= 64 && keys.iter().all(|k| k.pi_bound_index().is_none()),
+        "marks are a bit per name, for at most 64 names, none of them a Pi reference"
+    );
+    let mut memo = BTreeMap::new();
+    let mut walk = Walk {
+        ask: Ask::Marks {
+            keys: keys.to_vec(),
+            bound: Vec::new(),
+            path: Vec::new(),
+            marks: std::collections::HashMap::new(),
+        },
+        reads,
+        memo: &mut memo,
+    };
+    walk.expr(e);
+    match walk.ask {
+        Ask::Marks { marks, .. } => marks,
+        _ => unreachable!("the ask does not change during a walk"),
+    }
+}
+
 /// The free occurrences of `name` in `e` under `reads`.
 pub(crate) fn count(name: &Name, e: &Expr, reads: Reads) -> usize {
     let mut memo = BTreeMap::new();
@@ -125,6 +158,15 @@ enum Ask {
         /// The held terms counted, each with the target's shift there: a term shared at two
         /// depths reads two different elements.
         counted: BTreeSet<(PredicateId, u32)>,
+    },
+    /// For each node, the keys it reads free. A read of key `𝑘` reads it free in each node on
+    /// the path to it below the innermost binder of `𝑘`; `path` holds each node on the path with
+    /// the length of `bound` where it stands.
+    Marks {
+        keys: Vec<Name>,
+        bound: Vec<Name>,
+        path: Vec<(*const Expr, usize)>,
+        marks: std::collections::HashMap<*const Expr, u64>,
     },
 }
 
@@ -167,14 +209,16 @@ impl<'m> Walk<'m> {
     fn into_names(self) -> BTreeSet<Name> {
         match self.ask {
             Ask::All { out, .. } | Ask::Among { out, .. } => out,
-            Ask::One { .. } => unreachable!("a count walk answers a count"),
+            Ask::One { .. } | Ask::Marks { .. } => unreachable!("this walk answers no names"),
         }
     }
 
     fn into_count(self) -> usize {
         match self.ask {
             Ask::One { count, .. } => count,
-            Ask::All { .. } | Ask::Among { .. } => unreachable!("a names walk answers names"),
+            Ask::All { .. } | Ask::Among { .. } | Ask::Marks { .. } => {
+                unreachable!("this walk answers no count")
+            }
         }
     }
 
@@ -182,7 +226,7 @@ impl<'m> Walk<'m> {
     fn done(&self) -> bool {
         match &self.ask {
             Ask::Among { live, out } => live.iter().all(|n| out.contains(n)),
-            Ask::All { .. } | Ask::One { .. } => false,
+            Ask::All { .. } | Ask::One { .. } | Ask::Marks { .. } => false,
         }
     }
 
@@ -206,17 +250,42 @@ impl<'m> Walk<'m> {
                 count,
                 ..
             } => *count += usize::from(is_written(target, *shift, name)),
+            Ask::Marks {
+                keys,
+                bound,
+                path,
+                marks,
+            } => {
+                let Some(i) = keys.iter().position(|k| k == name) else {
+                    return;
+                };
+                let bit = 1u64 << i;
+                // The nodes entered after the innermost binder of `name` read it free. A node
+                // already marked was marked by a read under the same innermost binder, and so
+                // was every node above it that this read would mark.
+                let below = bound.iter().rposition(|b| b == name).map_or(0, |b| b + 1);
+                for (node, at) in path.iter().rev() {
+                    if *at < below {
+                        break;
+                    }
+                    let mark = marks.entry(*node).or_default();
+                    if *mark & bit != 0 {
+                        break;
+                    }
+                    *mark |= bit;
+                }
+            }
         }
     }
 
     /// `f` under the binders `names`; a count walk skips what they shadow its name in.
     fn under<'a>(&mut self, names: impl IntoIterator<Item = &'a Name>, f: impl FnOnce(&mut Self)) {
         match &mut self.ask {
-            Ask::All { bound, .. } => {
+            Ask::All { bound, .. } | Ask::Marks { bound, .. } => {
                 let depth = bound.len();
                 bound.extend(names.into_iter().cloned());
                 f(self);
-                let Ask::All { bound, .. } = &mut self.ask else {
+                let (Ask::All { bound, .. } | Ask::Marks { bound, .. }) = &mut self.ask else {
                     unreachable!("the ask does not change during a walk")
                 };
                 bound.truncate(depth);
@@ -254,6 +323,24 @@ impl<'m> Walk<'m> {
         if self.done() {
             return;
         }
+        if let Ask::Marks {
+            bound, path, marks, ..
+        } = &mut self.ask
+        {
+            let node = e as *const Expr;
+            marks.insert(node, 0);
+            path.push((node, bound.len()));
+            self.expr_here(e);
+            let Ask::Marks { path, .. } = &mut self.ask else {
+                unreachable!("the ask does not change during a walk")
+            };
+            path.pop();
+            return;
+        }
+        self.expr_here(e);
+    }
+
+    fn expr_here(&mut self, e: &Expr) {
         if self.reads.types {
             // A binder does not bind in its own type, so a slot is read in the scope around the
             // node, unless a binder of the node scopes over it (a [`ScopedItem::TypeSlot`]).
@@ -405,7 +492,7 @@ impl<'m> Walk<'m> {
                 };
                 *shift -= entered;
             }
-            Ask::All { .. } | Ask::Among { .. } => {
+            Ask::All { .. } | Ask::Among { .. } | Ask::Marks { .. } => {
                 let relative = self.relative(term);
                 // Read where the term stands: an element reference written one index lower
                 // there, past the refinement the predicate is in.

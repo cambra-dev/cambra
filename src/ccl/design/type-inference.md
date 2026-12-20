@@ -1767,9 +1767,12 @@ One freshening copies each predicate allocation once. `freshen_refinement_predic
 `infer/solver/scheme.rs` keys its copies by the original's allocation in the freshening's
 `FreshenCache`, and every later occurrence of that allocation takes the same copy.
 `freshen_payload` does the same for each term a bound's substitution captures, keyed also by
-whether the instance's binder names apply. The copy depends only on the term and on the copies
-the cache records, and the cache maps each original handle and binder to one copy for the whole
-freshening. A second occurrence would therefore rebuild an equal term.
+whether the instance's binder names apply. Where they apply, the names are read off the term
+itself, so the copy does not depend on the substitution holding it. The copy depends only on the
+term and on the copies the cache records, and the cache maps each original handle and binder to one
+copy for the whole freshening. A second occurrence would therefore rebuild an equal term. A copy
+depends on the level bound and the target level as well, so one cache copies terms at one of each
+(`FreshenCache::enter_term_copy`).
 
 Sharing the rebuilt term keeps one node-id set per term. Two distinct live terms must not carry
 equal `NodeId` sets, and `distinct_predicate_terms_never_share_a_node_id` in `src/ccl/panes.rs`
@@ -1839,13 +1842,40 @@ and the question's invariant is what makes a repeated occurrence's answer the sa
 | Fact | Asked by | Why an occurrence's answer is the term's |
 |---|---|---|
 | The names the term reads, relative to itself | `free_names::Walk` | A name free in the term is free at every occurrence; what it resolves to outside is the caller's question. |
+| The names a substitution can act through | `Subst::binders_reach` | The names the term reads free and the names a capability in it names; a substitution acts on the term only through one of them. |
+| Whether the term holds an inference variable | `holds_infer_var` | A variable in a type slot is part of the term. |
 | The term's normal form | `NormalFormCache::get` | Recorded only when the term holds no inference variable (`in_every_run`), so no solver state enters it. |
-| Whether a Pi walk leaves the term unchanged | `PiWalk::held` | Keyed by the walk's mode, depth, element references and shadowed names: everything the walk reads besides the term. |
-| The Pi references the term reaches outward | `references_binder_within` | Each reference's reach is relative to the term's root and is shifted by the binders the occurrence crosses. |
+| Whether a closing of Pi references leaves the term unchanged | `PiWalk::held` | Keyed by the closed functions, the depth and the shadowed names: everything a closing reads besides the term. |
+| The Pi references the term reaches outward | `PiWalk::held`, `references_binder_within` | Each reference's reach is relative to the term's root and is shifted by the binders the occurrence crosses. |
+
+An opening or a shift of Pi references changes a held term exactly where the term reads the binder
+it opens, or a binder at or past the depth it shifts from. Its outward reach decides that, so an
+opening is not recorded per target: the outcome is the same for every target. A closing changes the
+reads of the names it closes over, so whether it changes the term is recorded per closing.
+
+The tables live for one compile and are not evicted. An entry for a dropped term keeps the term's
+allocation but not its contents, and a normal form it records stays live. At the end of the compile
+of `a_group_by_over_a_group_by_in_a_transaction`, the tables hold about 85,000 entries, 18,000 of
+them for dropped terms, within a peak of 375 MB in a release build. Without the tables the same
+compile does not finish in 600 s.
 
 The content hash memoizes held terms the same way (`content_hash.rs`, `HeldTermMemo`). A held
 term's hash depends on the scope as well, so an entry records each scope query the hash made and
-its answer, and an occurrence reuses the entry when every query answers the same in its scope.
+its answer, and an occurrence reuses the entry when every query answers the same in its scope. An
+entry also records the queries a rejected entry asked; extra queries make an entry match fewer
+scopes, never a wrong one.
+
+#### A substitution reads which binders each node reaches off one walk
+
+A substitution asks at each node it visits whether it acts there (`Subst::acts_on`), and asking a
+node afresh walks the subtree below it, which is quadratic in the tree's depth. The transport walk
+(`Subst::apply_expr_in`) and the rewrite walk (`Subst::rewrite_expr`) instead take one walk of the
+tree they enter, which records for each node the substitution's binders it reaches
+(`free_names::marks`, `subst::KeyMarks`). An entry is keyed by the node's address. The transport
+walk borrows the tree it reads, and the rewrite walk reads only nodes it has not yet changed, so an
+address names the node it was recorded for while it is read. A Pi reference reads differently at
+different depths of a type and is never recorded; a binder the marks do not cover is asked of the
+node directly. A held term's reach is a per-allocation fact (the table above).
 
 #### Predicate rebuild completion
 
