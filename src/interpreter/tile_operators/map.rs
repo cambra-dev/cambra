@@ -311,18 +311,18 @@ impl TileOperator for MapResult {
             self.input
                 .clone()
                 .subscribe(self.input.tiling().universal_guard(), input_consumer, cx);
-        forwarding_subscription(MapResultProducer {
-            base: ProducerBase::new(
+        forwarding_subscription(MapResultProducer::new(
+            ProducerBase::new(
                 MapResultProducer::alloc_id(),
                 self.tiling(),
                 self.clone(),
                 cx,
             ),
-            input: input_producer,
-            function: function_producer,
+            input_producer,
+            function_producer,
             values_are_keys,
-            level: self.level,
-        })
+            self.level,
+        ))
     }
 
     fn result_correlation(&self) -> Option<Vec<TilePathStep>> {
@@ -352,6 +352,19 @@ struct MapResultProducer {
     values_are_keys: bool,
     /// The level the arguments stand at.
     level: CurryLevel,
+    /// The extents [`Self::apply`] reads off the operands' tilings, which are fixed once the
+    /// operator is built.
+    extents: ApplyExtents,
+}
+
+/// The extents an application reads off its operands' tilings.
+struct ApplyExtents {
+    /// The function's extent, a function extent.
+    function: Extent,
+    /// What a computed function reads of each argument ([`Extent::declared_by`]).
+    argument: Extent,
+    /// The input's domain extent, where the input is a collection.
+    input_domain: Option<Extent>,
 }
 
 impl MapResultProducer {
@@ -408,25 +421,51 @@ impl MapResultProducer {
         input_tile
     }
 
-    /// The function applied at every argument the input holds, for the keys `projection` names.
-    fn apply(&self, projection: &Projection) -> Tile {
-        let f_tiling = self.function.tiling().clone();
+    fn new(
+        base: ProducerBase,
+        input: Box<dyn TileProducer>,
+        function: Box<dyn TileProducer>,
+        values_are_keys: bool,
+        level: CurryLevel,
+    ) -> Self {
+        let f_tiling = function.tiling();
         assert!(
             f_tiling.has_domain(),
             "MapResult expected function tiling, Got {f_tiling:?}"
         );
-        let f_extent = f_tiling.extent();
-        let (f_domain_extent, f_codomain_extent) = f_extent.split_function().unwrap();
-        let i_tiling = self.input.tiling().clone();
-        // What a computed function reads of each argument ([`Extent::declared_by`]).
-        let argument_extent = i_tiling
-            .values_at(self.level)
+        let function_extent = f_tiling.extent();
+        let (f_domain_extent, _) = function_extent.split_function().unwrap();
+        let i_tiling = input.tiling();
+        let argument = i_tiling
+            .values_at(level)
             .extent()
             .declared_by(f_domain_extent);
+        let extents = ApplyExtents {
+            argument,
+            input_domain: i_tiling.domain_extent(),
+            function: function_extent,
+        };
+        MapResultProducer {
+            base,
+            input,
+            function,
+            values_are_keys,
+            level,
+            extents,
+        }
+    }
+
+    /// The function applied at every argument the input holds, for the keys `projection` names.
+    fn apply(&self, projection: &Projection) -> Tile {
+        let f_tiling = self.function.tiling();
+        let extents = &self.extents;
+        let (f_domain_extent, f_codomain_extent) = extents.function.split_function().unwrap();
+        let i_tiling = self.input.tiling();
+        let argument_extent = &extents.argument;
         // A scalar input is a key looked up in the function, and the keys the projection names
         // are the function's own: the input has none, so it is read whole and the answer cut.
         let input_guard = match i_tiling.is_data_function() {
-            true => projection.guard(&i_tiling),
+            true => projection.guard(i_tiling),
             false => i_tiling.universal_guard(),
         };
 
@@ -461,7 +500,7 @@ impl MapResultProducer {
                     CurryLevel::OUTERMOST,
                     Predicate::from_column_value(arguments),
                 )
-                .guard(&f_tiling)
+                .guard(f_tiling)
             }
             _ => f_tiling.universal_guard(),
         };
@@ -558,14 +597,17 @@ impl MapResultProducer {
                 f_index.entry(f_domain.index_at(i)).or_default().push(i);
             }
 
-            let domain_extent = i_tiling.domain_extent().unwrap();
+            let domain_extent = extents
+                .input_domain
+                .as_ref()
+                .expect("a collection input has a domain extent");
             let mut kept_rows: Vec<usize> = Vec::new();
             // One group per kept row: its value's entries in the function, whose groups run
             // together under it.
             let mut groups: Vec<Vec<usize>> = Vec::new();
             // Input domain values whose argument the function has not settled: `answered` does
             // not contain the corresponding input codomain value.
-            let mut incomplete_domain = Tile::from_values(Vec::new(), &domain_extent);
+            let mut incomplete_domain = Tile::from_values(Vec::new(), domain_extent);
 
             // An unanswered argument keeps the part of its group that has arrived, unlike
             // beneath more levels ([`Self::apply_beneath`]), where it is withheld. Here the
@@ -578,7 +620,7 @@ impl MapResultProducer {
                 if !answered.contains(&codomain_value) {
                     incomplete_domain.append_column(Tile::from_values(
                         vec![sorted_domain.index_at(i)],
-                        &domain_extent,
+                        domain_extent,
                     ));
                 }
 
@@ -779,7 +821,7 @@ impl MapResultProducer {
         } else if arguments.holds_a_level()
             && let Some(f) = kernel
         {
-            let mut applied = f.apply_tile(arguments, &argument_extent);
+            let mut applied = f.apply_tile(arguments, argument_extent);
             // Each row's value is computed whole, so its levels are complete beneath that row,
             // but the function states them over its own paths: unqualified, a statement claims
             // every row, held or not. Beneath rows the input calls complete they are restated
@@ -797,7 +839,7 @@ impl MapResultProducer {
                     function_tile,
                     values,
                     f_domain_extent,
-                    &argument_extent,
+                    argument_extent,
                     f_codomain_extent,
                 )
             })
@@ -1882,13 +1924,13 @@ mod tests {
         output: &Tiling,
         level: usize,
     ) -> Tile {
-        let mut map = MapResultProducer {
-            base: ProducerBase::unowned(MapResultProducer::alloc_id(), output),
-            input: Box::new(TestTileProducer::new(input, input_tiling)),
-            function: Box::new(ProjectionSpy::new(function, fn_tiling).0),
-            values_are_keys: false,
-            level: CurryLevel::new(level),
-        };
+        let mut map = MapResultProducer::new(
+            ProducerBase::unowned(MapResultProducer::alloc_id(), output),
+            Box::new(TestTileProducer::new(input, input_tiling)),
+            Box::new(ProjectionSpy::new(function, fn_tiling).0),
+            false,
+            CurryLevel::new(level),
+        );
         map.read_in_pipeline(output.universal_guard())
     }
 
@@ -2351,13 +2393,13 @@ mod tests {
             ),
             in_tiling.clone(),
         );
-        let producer = MapResultProducer {
-            base: ProducerBase::unowned(MapResultProducer::alloc_id(), &in_tiling),
-            input: Box::new(input),
-            function: Box::new(fn_spy),
-            values_are_keys: false,
-            level: CurryLevel::new(1),
-        };
+        let producer = MapResultProducer::new(
+            ProducerBase::unowned(MapResultProducer::alloc_id(), &in_tiling),
+            Box::new(input),
+            Box::new(fn_spy),
+            false,
+            CurryLevel::new(1),
+        );
         (producer, released, in_tiling)
     }
 
@@ -2558,13 +2600,13 @@ mod tests {
             Tiling::data_function(Extent::UInt, Tiling::cells(Extent::UInt)),
         );
 
-        let mut map_result = MapResultProducer {
-            base: ProducerBase::unowned(MapResultProducer::alloc_id(), &output_tiling),
-            input: Box::new(input_producer),
-            function: Box::new(function_producer),
-            values_are_keys: false,
-            level: CurryLevel::new(1),
-        };
+        let mut map_result = MapResultProducer::new(
+            ProducerBase::unowned(MapResultProducer::alloc_id(), &output_tiling),
+            Box::new(input_producer),
+            Box::new(function_producer),
+            false,
+            CurryLevel::new(1),
+        );
 
         // Get the result from MapResultProducer
         let result = map_result.read_in_pipeline(map_result.tiling().universal_guard());
@@ -2673,13 +2715,13 @@ mod tests {
             Extent::UInt,
             Tiling::data_function(Extent::UInt, Tiling::cells(Extent::UInt)),
         );
-        let mut map_result = MapResultProducer {
-            base: ProducerBase::unowned(MapResultProducer::alloc_id(), &output_tiling),
-            input: Box::new(TestTileProducer::new(one_level_fn_tile, input_tiling)),
-            function: Box::new(TestTileProducer::new(two_level_fn_tile, function_tiling)),
-            values_are_keys: false,
-            level: CurryLevel::new(1),
-        };
+        let mut map_result = MapResultProducer::new(
+            ProducerBase::unowned(MapResultProducer::alloc_id(), &output_tiling),
+            Box::new(TestTileProducer::new(one_level_fn_tile, input_tiling)),
+            Box::new(TestTileProducer::new(two_level_fn_tile, function_tiling)),
+            false,
+            CurryLevel::new(1),
+        );
 
         let result = map_result.read_in_pipeline(map_result.tiling().universal_guard());
 
@@ -2737,13 +2779,13 @@ mod tests {
             Extent::UInt,
             Tiling::data_function(Extent::UInt, Tiling::cells(Extent::UInt)),
         );
-        let mut map_result = MapResultProducer {
-            base: ProducerBase::unowned(MapResultProducer::alloc_id(), &output_tiling),
-            input: Box::new(TestTileProducer::new(one_level_fn_tile, input_tiling)),
-            function: Box::new(ProjectionSpy::new(two_level_fn_tile, function_tiling).0),
-            values_are_keys: false,
-            level: CurryLevel::new(1),
-        };
+        let mut map_result = MapResultProducer::new(
+            ProducerBase::unowned(MapResultProducer::alloc_id(), &output_tiling),
+            Box::new(TestTileProducer::new(one_level_fn_tile, input_tiling)),
+            Box::new(ProjectionSpy::new(two_level_fn_tile, function_tiling).0),
+            false,
+            CurryLevel::new(1),
+        );
         let result = map_result.read_in_pipeline(map_result.tiling().universal_guard());
         let Tile::DataFunction {
             domain_predicate: out_pred,
@@ -2873,13 +2915,13 @@ mod tests {
             )
         };
         let (input, next) = ScriptedProducer::new(input_at(vec![0], 0), in_tiling);
-        let mut producer = MapResultProducer {
-            base: ProducerBase::unowned(MapResultProducer::alloc_id(), &out_tiling),
-            input: Box::new(input),
-            function: Box::new(ProjectionSpy::new(f, fn_tiling).0),
-            values_are_keys: false,
-            level: CurryLevel::new(1),
-        };
+        let mut producer = MapResultProducer::new(
+            ProducerBase::unowned(MapResultProducer::alloc_id(), &out_tiling),
+            Box::new(input),
+            Box::new(ProjectionSpy::new(f, fn_tiling).0),
+            false,
+            CurryLevel::new(1),
+        );
         let out = producer.read_in_pipeline(producer.tiling().universal_guard());
         let Tile::DataFunction { codomain, .. } = &out else {
             panic!("expected a collection, got {out:?}")
@@ -2919,13 +2961,13 @@ mod tests {
             Predicate::point(Value::UInt(0)),
             BitSet::new(),
         );
-        let mut producer = MapResultProducer {
-            base: ProducerBase::unowned(MapResultProducer::alloc_id(), &out_tiling),
-            input: Box::new(TestTileProducer::new(input, in_tiling)),
-            function: Box::new(TestTileProducer::new(f, fn_tiling)),
-            values_are_keys: false,
-            level: CurryLevel::new(1),
-        };
+        let mut producer = MapResultProducer::new(
+            ProducerBase::unowned(MapResultProducer::alloc_id(), &out_tiling),
+            Box::new(TestTileProducer::new(input, in_tiling)),
+            Box::new(TestTileProducer::new(f, fn_tiling)),
+            false,
+            CurryLevel::new(1),
+        );
         producer.read_in_pipeline(producer.tiling().universal_guard())
     }
 
@@ -2960,16 +3002,16 @@ mod tests {
             Predicate::point(Value::UInt(0)),
             BitSet::new(),
         );
-        let mut map = MapResultProducer {
-            base: ProducerBase::unowned(MapResultProducer::alloc_id(), &mapping),
-            input: Box::new(TestTileProducer::new(
+        let mut map = MapResultProducer::new(
+            ProducerBase::unowned(MapResultProducer::alloc_id(), &mapping),
+            Box::new(TestTileProducer::new(
                 input,
                 Tiling::data_function(keys.clone(), Tiling::cells(keys)),
             )),
-            function: Box::new(function),
-            values_are_keys: false,
-            level: CurryLevel::new(1),
-        };
+            Box::new(function),
+            false,
+            CurryLevel::new(1),
+        );
         for (f, ready) in [(partial, false), (whole, true)] {
             let key = Value::UInt(5);
             assert_eq!(f.to_guard().whole_keys().contains(&key), ready);
@@ -3212,13 +3254,13 @@ mod tests {
             )
         };
         let (function, next) = ScriptedProducer::new(f_at(vec![5]), fn_tiling);
-        let mut producer = MapResultProducer {
-            base: ProducerBase::unowned(MapResultProducer::alloc_id(), &out_tiling),
-            input: Box::new(TestTileProducer::new(input, in_tiling)),
-            function: Box::new(function),
-            values_are_keys: false,
-            level: CurryLevel::new(2),
-        };
+        let mut producer = MapResultProducer::new(
+            ProducerBase::unowned(MapResultProducer::alloc_id(), &out_tiling),
+            Box::new(TestTileProducer::new(input, in_tiling)),
+            Box::new(function),
+            false,
+            CurryLevel::new(2),
+        );
         let out = producer.read_in_pipeline(producer.tiling().universal_guard());
         let Tile::DataFunction { codomain, .. } = &out else {
             panic!("expected a collection, got {out:?}")
@@ -3273,13 +3315,13 @@ mod tests {
         );
         // Group 0 is answered, and group 1 is held but not answered.
         let function = two_groups(&[0]);
-        let producer = MapResultProducer {
-            base: ProducerBase::unowned(MapResultProducer::alloc_id(), &out_tiling),
-            input: Box::new(TestTileProducer::new(input, in_tiling)),
-            function: Box::new(TestTileProducer::new(function, fn_tiling)),
-            values_are_keys: false,
-            level: CurryLevel::new(2),
-        };
+        let producer = MapResultProducer::new(
+            ProducerBase::unowned(MapResultProducer::alloc_id(), &out_tiling),
+            Box::new(TestTileProducer::new(input, in_tiling)),
+            Box::new(TestTileProducer::new(function, fn_tiling)),
+            false,
+            CurryLevel::new(2),
+        );
         let out = producer.get(producer.tiling().universal_guard());
         let paths = out.row_paths_at(3);
         let u = Value::UInt;
@@ -3358,15 +3400,13 @@ mod tests {
             Predicate::True,
             BitSet::new(),
         );
-        let producer = MapResultProducer {
-            base: ProducerBase::unowned(MapResultProducer::alloc_id(), &out_tiling),
-            input: Box::new(TestTileProducer::new(input, in_tiling)),
-            function: Box::new(
-                test_helpers::ScriptedProducer::new(two_groups(&[0, 2]), fn_tiling).0,
-            ),
-            values_are_keys: false,
-            level: CurryLevel::new(2),
-        };
+        let producer = MapResultProducer::new(
+            ProducerBase::unowned(MapResultProducer::alloc_id(), &out_tiling),
+            Box::new(TestTileProducer::new(input, in_tiling)),
+            Box::new(test_helpers::ScriptedProducer::new(two_groups(&[0, 2]), fn_tiling).0),
+            false,
+            CurryLevel::new(2),
+        );
         let out = producer.get(producer.tiling().universal_guard());
         assert!(
             out.row_paths_at(3).is_empty(),
@@ -3464,16 +3504,16 @@ mod tests {
         ));
         let fn_tiling = operator.function.tiling().clone();
         let fn_tile = Tile::single(Value::Function(Vec::new()));
-        let mut producer = MapResultProducer {
-            base: ProducerBase::unowned(MapResultProducer::alloc_id(), operator.tiling()),
-            input: Box::new(TestTileProducer::new(
+        let mut producer = MapResultProducer::new(
+            ProducerBase::unowned(MapResultProducer::alloc_id(), operator.tiling()),
+            Box::new(TestTileProducer::new(
                 in_tiling.empty_at_no_rows(),
                 in_tiling,
             )),
-            function: Box::new(TestTileProducer::new(fn_tile, fn_tiling)),
-            values_are_keys: false,
-            level: CurryLevel::new(1),
-        };
+            Box::new(TestTileProducer::new(fn_tile, fn_tiling)),
+            false,
+            CurryLevel::new(1),
+        );
         let out = producer.read_in_pipeline(producer.tiling().universal_guard());
         assert!(out.is_empty(), "no argument, no result: {out:?}");
     }
@@ -4334,13 +4374,13 @@ mod projection_tests {
             let (input, input_log) = ReleaseSpy::new(input, input_tiling);
             let (table, table_tiling) = table();
             let (function, _, function_log) = ProjectionSpy::new(table, table_tiling);
-            let map: Box<dyn TileProducer> = Box::new(MapResultProducer {
-                base: ProducerBase::unowned(MapResultProducer::alloc_id(), &output_tiling()),
-                input: Box::new(input),
-                function: Box::new(function),
-                values_are_keys: false,
-                level: CurryLevel::new(1),
-            });
+            let map: Box<dyn TileProducer> = Box::new(MapResultProducer::new(
+                ProducerBase::unowned(MapResultProducer::alloc_id(), &output_tiling()),
+                Box::new(input),
+                Box::new(function),
+                false,
+                CurryLevel::new(1),
+            ));
             (map, vec![input_log, function_log])
         });
         assert!(
@@ -4371,13 +4411,13 @@ mod projection_tests {
         let (function, function_pulled, function_released) =
             ProjectionSpy::new(function.0, function.1);
         (
-            MapResultProducer {
-                base: ProducerBase::unowned(MapResultProducer::alloc_id(), &out),
-                input: Box::new(input),
-                function: Box::new(function),
+            MapResultProducer::new(
+                ProducerBase::unowned(MapResultProducer::alloc_id(), &out),
+                Box::new(input),
+                Box::new(function),
                 values_are_keys,
                 level,
-            },
+            ),
             Logs {
                 input_pulled,
                 function_pulled,

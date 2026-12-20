@@ -4658,6 +4658,29 @@ pub(crate) fn forget_in_types(expr: &mut TypedExpr, names: &HashSet<Name>) {
     Forget::new(names).expr(expr);
 }
 
+/// Drop from every type `expr` holds, its binders' types and the terms its types hold included,
+/// each refinement that reads one of `names`. A writer walk runs this for a name whose value inside
+/// the block is not the term it is discharged to (`mut_elim::WriterWalk::resolve_keyed`): every
+/// refinement reading the name states a fact of a value the block no longer holds.
+pub(crate) fn forget_reads_in_types(expr: &mut TypedExpr, names: &HashSet<Name>) {
+    if names.is_empty() {
+        return;
+    }
+    let mut forget = Forget::new(names);
+    forget.every_read = true;
+    forget.expr(expr);
+}
+
+/// [`forget_reads_in_types`] for a binding held apart from the expression that binds it.
+pub(crate) fn forget_reads_in_binder(b: &mut TypedBinding, names: &HashSet<Name>) {
+    if names.is_empty() {
+        return;
+    }
+    let mut forget = Forget::new(names);
+    forget.every_read = true;
+    forget.binder(b);
+}
+
 /// [`forget_in_types`] for a binding held apart from the expression that binds it.
 pub(crate) fn forget_in_binder(b: &mut TypedBinding, names: &HashSet<Name>) {
     if names.is_empty() {
@@ -4685,6 +4708,9 @@ pub(crate) fn forget_in_type(ty: &Type, names: &HashSet<Name>) -> Type {
 struct Forget<'a> {
     names: &'a HashSet<Name>,
     memo: PredMemo<()>,
+    /// Drop every refinement that reads one of `names`, not only one that states it where a
+    /// term a type may state stands ([`forget_reads_in_types`]).
+    every_read: bool,
 }
 
 impl<'a> Forget<'a> {
@@ -4692,6 +4718,15 @@ impl<'a> Forget<'a> {
         Forget {
             names,
             memo: PredMemo::new(),
+            every_read: false,
+        }
+    }
+
+    fn drops(&self, predicate: &TypedExpr) -> bool {
+        if self.every_read {
+            self.names.iter().any(|name| is_free(name, predicate))
+        } else {
+            states_where_only_statable(self.names, predicate)
         }
     }
 
@@ -4718,7 +4753,7 @@ impl<'a> Forget<'a> {
         if !self.names.iter().any(|name| is_free_in_type(name, ty)) {
             return false;
         }
-        let mut changed = drop_refinements_stating(ty, self.names);
+        let mut changed = drop_refinements_where(ty, &|p| self.drops(p));
         changed |=
             crate::ccl::ccl_utils::walk_held_terms_mut(ty, &self.memo, &(), &mut |held, _| {
                 if !self.names.iter().any(|name| is_free(name, held)) {
@@ -4730,19 +4765,15 @@ impl<'a> Forget<'a> {
     }
 }
 
-/// Drop from `ty` each refinement whose predicate states one of `names` where only a term a type
-/// may state stands ([`states_where_only_statable`]). Whether one was dropped.
-fn drop_refinements_stating(ty: &mut Type, names: &HashSet<Name>) -> bool {
+/// Drop from `ty` each refinement whose predicate `drops` holds of. Whether one was dropped.
+fn drop_refinements_where(ty: &mut Type, drops: &dyn Fn(&TypedExpr) -> bool) -> bool {
     match ty {
         Type::Refinement(base, refinements) => {
-            let mut changed = drop_refinements_stating(base, names);
-            if refinements
-                .iter()
-                .any(|r| states_where_only_statable(names, &r.predicate))
-            {
+            let mut changed = drop_refinements_where(base, drops);
+            if refinements.iter().any(|r| drops(&r.predicate)) {
                 let kept: Vec<_> = refinements
                     .iter()
-                    .filter(|r| !states_where_only_statable(names, &r.predicate))
+                    .filter(|r| !drops(&r.predicate))
                     .cloned()
                     .collect();
                 *ty = Type::refined(
@@ -4755,7 +4786,7 @@ fn drop_refinements_stating(ty: &mut Type, names: &HashSet<Name>) -> bool {
         }
         _ => {
             let mut changed = false;
-            ty.walk_children_mut(|child| changed |= drop_refinements_stating(child, names));
+            ty.walk_children_mut(|child| changed |= drop_refinements_where(child, drops));
             changed
         }
     }
@@ -5282,7 +5313,7 @@ pub fn open_tuple_components(
     opened
 }
 
-/// Rewrite each projection `binder.𝑘` in `ty`'s predicates to `components[𝑘]`, where
+/// Rewrite each projection `binder.𝑘` in the terms `ty` holds to `components[𝑘]`, where
 /// `binder` names the value a pairing `⟨𝑓₀, 𝑓₁, …⟩` built, so `components[𝑘]` is `𝑎 ▷ 𝑓ₖ`
 /// for its input `𝑎`. A bare reference to `binder` stays. The rewrite a pass performs where
 /// it removes the binder of a pairing's value, so nothing reads that binder after it.
@@ -5305,7 +5336,10 @@ pub fn rewrite_pairing_projections_memo(
         components: &[TypedExpr],
         memo: &PredMemo<()>,
     ) -> bool {
-        crate::ccl::ccl_utils::walk_refined_predicates_mut(ty, memo, &(), &mut |pred, memo| {
+        // Every held term, a witness projection's sum among them (`σ₁(𝑝.0.0)`, the keys of a
+        // map a nested source reads off its enclosing parameter): a component has the type of
+        // the projection it replaces.
+        crate::ccl::ccl_utils::walk_held_terms_mut(ty, memo, &(), &mut |pred, memo| {
             in_expr(pred, binder, components, memo)
         })
     }

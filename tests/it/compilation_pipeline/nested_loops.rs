@@ -1907,7 +1907,8 @@ fn a_flat_loop_holds_the_same_store_state_at_any_length() {
 /// A writer decision fires each write on its gate, and a gate built from literals folds: the
 /// nests above write unconditionally and plan to a `` `fired `` write alone, with no filter.
 /// The flat loop at the end writes under a gate that varies with the item, so its write keeps
-/// a `` `fired `` and an `` `idle `` arm and their filters.
+/// a `` `fired `` and an `` `idle `` arm and their filters, each reading the guard the decision
+/// binds once.
 #[rstest]
 #[case::a_constant_inner_source(
     indoc! {r#"
@@ -1953,7 +1954,8 @@ fn a_flat_loop_holds_the_same_store_state_at_any_length() {
     "},
     indoc! {"
         let total : Int = 0
-        in let __hist : {total: (0..3 ⤇ Int)} = transact (total = 0) { [total]⇒[total] over iterate ≫ [1, 2, 3] do (writes: (total: ((.1, 1 ▷ const) ▷ zip ≫ gt) ▷ filter_values ≫ (((.1, 1 ▷ const) ▷ zip ≫ gt) ▷ filter_values ≫ add ⊔ ((.1, 1 ▷ const) ▷ zip ≫ gt ≫ not_fn) ▷ filter_values ≫ .0) ≫ variant_wrap(`fired) ⊔ ((.1, 1 ▷ const) ▷ zip ≫ gt ≫ not_fn) ▷ filter_values ≫ unit ▷ variant_wrap(`idle) ▷ const) ▷ zip) ▷ zip }
+        in let __hist : {total: (0..3 ⤇ Int)} = transact (total = 0) { [total]⇒[total] over iterate ≫ [1, 2, 3] do let __guard : ((Int, Int) ⇒ Bool) = (.1, 1 ▷ const) ▷ zip ≫ gt
+        in (writes: (total: __guard ▷ filter_values ≫ (__guard ▷ filter_values ≫ add ⊔ (__guard ≫ not_fn) ▷ filter_values ≫ .0) ≫ variant_wrap(`fired) ⊔ (__guard ≫ not_fn) ▷ filter_values ≫ unit ▷ variant_wrap(`idle) ▷ const) ▷ zip) ▷ zip }
         in let total : Int = __hist.total ▷ final_read
         in total
     "}
@@ -1967,6 +1969,32 @@ fn a_nest_plans_to_a_transact_under_the_enclosing_pair(#[case] code: &str, #[cas
     )
     .expect("the nest plans");
     assert_eq!(symbolic(&planned), expected.trim_end());
+}
+
+/// A write under `𝑑` nested `if`s evaluates each guard once: the decision binds each guard
+/// (`bind_guard` in `src/ccl/mut_elim.rs`), so the planned loop holds one comparison per guard
+/// rather than one per read of the guard at each merge.
+#[rstest]
+#[case::one(1, 3)]
+#[case::two(2, 2)]
+#[case::three(3, 1)]
+#[case::four(4, 0)]
+fn a_nested_guarded_write_evaluates_each_guard_once(#[case] depth: usize, #[case] expected: i64) {
+    use cambra::ccl::context::{Phase, compile_to};
+    use cambra::ccl::symbolic::symbolic;
+    let mut code = String::from("total := 0\nfor n in [1, 2, 3]:\n");
+    for level in 0..depth {
+        code += &format!("{}if n > {level}:\n", "    ".repeat(level + 1));
+    }
+    code += &format!("{}total += 1\ntotal\n", "    ".repeat(depth + 1));
+    let planned = compile_to(
+        &cambra::ccl::load::LoadedProgram::test(&code),
+        Phase::Planning,
+    )
+    .expect("the loop plans");
+    let comparisons = symbolic(&planned).matches("zip ≫ gt").count();
+    assert_eq!(comparisons, depth, "{}", symbolic(&planned));
+    check_scalar(&code, Value::int(expected));
 }
 
 /// A constant operand of a write's guard folds the gate away (`const_fold.rs`, `gate_operand`)

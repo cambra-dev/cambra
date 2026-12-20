@@ -81,6 +81,12 @@ pub(crate) fn selects(expr: &Expr) -> Option<(&Expr, Step<'_>)> {
 /// operand's reads select the entry at `𝑘` or more, so the domain needs no selection of its own.
 /// A name bound inside `ty` is reported too; no copy's binder is bound there, since names are
 /// unique.
+///
+/// A checked lookup `(𝑐, 𝑘) ▷ lookup?` that a type holds is read the same way. The facts a type
+/// states of it, `ctor_is(some)` and `ctor_payload(some)`, are the membership proposition of
+/// `𝑘` in `𝑐` and the entry it proves present. Such a type stands on the term whose value it
+/// describes, the checked read lowering binds beside a write through an entry (`m[k]!.f := v`)
+/// say, and that term's lookup is the node of the walk that selects the entry.
 fn type_mentions(
     ty: &Type,
     seen: &mut HashSet<*const crate::ccl::TypedExpr>,
@@ -93,6 +99,26 @@ fn type_mentions(
     });
 }
 
+/// The key `𝑘` of `(𝑐, 𝑘) ▷ lookup?` with `𝑐` a name.
+fn checked_lookup_key(term: &Expr) -> Option<&Expr> {
+    let TypedExprNode::Apply { function, argument } = &term.node else {
+        return None;
+    };
+    if !matches!(
+        function.node,
+        TypedExprNode::Builtin(Builtin::LookupChecked)
+    ) {
+        return None;
+    }
+    let TypedExprNode::Tuple(parts) = &argument.node else {
+        return None;
+    };
+    match parts.as_slice() {
+        [collection, key] if matches!(collection.node, TypedExprNode::Var(_)) => Some(key),
+        _ => None,
+    }
+}
+
 fn term_mentions(
     term: &Expr,
     seen: &mut HashSet<*const crate::ccl::TypedExpr>,
@@ -100,6 +126,10 @@ fn term_mentions(
 ) {
     crate::util::ensure_sufficient_stack(|| {
         if let TypedExprNode::Member { key, .. } = &term.node {
+            term_mentions(key, seen, mention);
+            return;
+        }
+        if let Some(key) = checked_lookup_key(term) {
             term_mentions(key, seen, mention);
             return;
         }
