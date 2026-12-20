@@ -261,6 +261,13 @@ all values beneath a key can be represented by that key's domain guard:
 original depth. Keyless leaves lift through their enclosing-row predicates. A record lifts
 only the rows covered in full by every field; its remaining field regions stay in a record arm.
 
+`whole_under` finds the enclosing paths a domain predicate names whole exactly. Arms qualified by
+different paths can admit every key beneath a path only together: `Qualified(𝐴, 𝑋)` and
+`Qualified(𝐵, True ∖ 𝑋)` name every key beneath each path in `𝐴 ∩ 𝐵`. Such paths are the ones
+`True ∖ arms` qualifies no arm by. So a normalized guard names every key it names whole as a domain
+arm at that key's level. `remove_guarded` and the completeness check read a released key from
+those domain arms (`released_at`), so the two agree on which keys a release removes.
+
 Normalization returns a universal arm if one is present. Otherwise it removes empty arms,
 retaining the first if every arm is empty. Arms with the same nesting and leaf shape combine
 through `union_in_place`; record fields combine independently. `without_covered_arms` then
