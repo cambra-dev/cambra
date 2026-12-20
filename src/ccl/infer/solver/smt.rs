@@ -745,7 +745,9 @@ fn literal_component<'e>(product: &'e TypedExpr, key: &ProjKey) -> Option<&'e Ty
 
 /// Whether a type may state `e`: a name, a literal, a tuple, record or list of expressions a type
 /// may state, a constructor or `box` applied to one, a field or position read, an operator, a
-/// constructor's observer applied to one, or a checked lookup of expressions a type may state.
+/// constructor's observer applied to one, or a checked lookup or an `insert` of expressions a
+/// type may state. An `insert` is how a block's read names the map its earlier writes left
+/// (`src/ccl/design/type-inference.md`, "A discharge of a term a type may not state").
 ///
 /// The grammar is closed under substituting an expression in it for a name, which is what
 /// inlining does to a type a call's argument reaches, so whether a type may state an expression

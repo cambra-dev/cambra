@@ -6377,8 +6377,27 @@ Two passes discharge such terms. Inlining moves a definiens into the list elemen
 binder, and `[Option::some(sum([1, 2]))]` moves an aggregate there. The mutability phases replace
 a read of a mutable variable with the value it holds where the read stands
 ([mutability.md](mutability.md#reading-a-cell-after-a-write-in-the-block)): after `m[k] := 𝑣` the
-read `m[𝑥].unwrap_or(0)` reads `(m, k, 𝑣) ▷ insert`, and the refinement `unwrap_or`'s `match` put on
-its result is dropped.
+read `m[𝑥].unwrap_or(0)` reads `(m, k, 𝑣) ▷ insert`.
+
+A type may state `insert` applied to terms it may state, so whether that read's refinement is
+dropped depends on `𝑘` and `𝑣`. The terms a type may not state are the ones outside the grammar
+of `smt::type_may_state`: a `match`, a call, a comprehension, a lambda, an aggregate, a `let`,
+and an application of any builtin other than a projection, `ctor_is`, `ctor_payload`, `box`,
+`lookup?` and `insert`. In the tests of `a_block_reads_an_entry_of_a_map_it_wrote`
+(`tests/it/compilation_pipeline/transactions.rs`), each written value reads the map through
+`unwrap_or` or a helper whose body is a `match`, so every chain that holds such a write is
+outside the grammar and the drop handles it. A chain of writes of literals and arithmetic, such as
+`m["p"] := 1` read by `m[x].unwrap_or(0)`, is stated: `unwrap_or`'s refinement names
+`((m, "p", 1) ▷ insert, 𝑥) ▷ lookup?`. A fact about a map the block wrote and the `!` it proves
+then name one lookup (`a_compound_entry_write_after_a_write_to_another_entry`).
+
+A stated chain has no size bound of its own, and needs none. A rule states a term only as a copy
+of an operand of the node it refines: a constructor's payload, a `match`'s scrutinee or arm body,
+a checked lookup's key. The mutability phases build the chain in the program before any type
+copies it, so a stated chain is never larger than the operand it copies. A type therefore grows
+with the program as it does for any other term the grammar holds, such as an arithmetic
+expression, and a chain is as long as the number of writes to the map that precede the read in its
+block.
 
 Before inlining the property does not hold of every type. A call's type is its callee's codomain
 at the argument, whatever the argument is, so `(xs[0], 0) ▷ unwrap_or` states `xs[0]` under `≡`.

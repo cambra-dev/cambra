@@ -321,7 +321,7 @@ fn compile_blocks(
     }
     let expr = snapshot_accumulator_reads(expr, root_cells);
     // Over the tree before its blocks are stripped, which leaves each block's body outside it.
-    let mut declared = Declared::of(&expr);
+    let mut declared = Declared::of(&expr, option);
     // Keys are ordered as their variables are declared: a store's keys, and each site's.
     let order = declaration_order(&expr, root_cells);
     let mut harvest = Stripped {

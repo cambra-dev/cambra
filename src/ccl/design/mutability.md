@@ -2161,11 +2161,13 @@ eliminator, stated by content rather than by a "mirrors CHL" adjective.)
   the root. A sequential write uses the current binding. In a loop or transaction,
   `WriterWalk` supplies the root and operands from the environment at that statement. Each
   enclosing product retains its other fields. An index replacement uses `insert`. An intermediate
-  index first reads the existing entry. That read is a total application of the container
-  (`place::select_entry`), typed only for an exact domain. **[Gap]** An intermediate index in a
-  partial map needs the checked read the `!` proved, so a `!` path write that the block reads back
-  after an earlier write to the same map fails the check after the transaction phase; a test pins
-  it (`transactions::pin_a_path_write_through_an_entry_after_another_write_to_the_map`).
+  index first reads the existing entry (`place::select_entry`). Over an explicit domain the read
+  is the total application `𝑘 ▷ 𝑐`. Over a collection indexed by a witness, a partial map or a
+  list, it is the checked lookup's payload `(𝑐, 𝑘) ▷ lookup? ▷ variant_project(`some)`: the step
+  is a `!` step, so the facts where the write stands prove `𝑘` present, and no type of `𝑘` states
+  membership in the witness that a total application requires. A loan never reads through a
+  partial entry (`emit::projected_entry_type` refuses one), so `Place::read_term` and inlining's
+  `Place::read_path` read through explicit domains only.
 
   The write capability names the root and path. A literal or immutable value identifies an
   entry. A wildcard covers a key that has no name. Transaction planning captures the entry
@@ -2898,9 +2900,9 @@ inlines puts its definiens in place of its binder, such as `empty_map` for the b
 that returns one, and a read through a `Ref` reads a `match` on the reference.
 
 The block's types state the names the walk discharges: `unwrap_or`'s `match` refines its result by
-facts about the lookup it matches. A type may not state an `insert`, a builtin constant or a
-`match`, so the discharge drops each refinement that states such a term under `≡` or in a
-constructor observer's argument, and keeps the rest
+facts about the lookup it matches. A type may state an `insert` of terms it may state, and may
+not state a builtin constant or a `match`, so the discharge drops each refinement that states a
+chain holding such a term under `≡` or in a constructor observer's argument, and keeps the rest
 ([type-inference.md](type-inference.md#a-discharge-of-a-term-a-type-may-not-state)). The check
 after the phase derives the same type: the lookup's `match` states nothing of a scrutinee a type
 may not state. `a_block_reads_an_entry_of_a_map_it_wrote` in
