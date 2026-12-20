@@ -2635,37 +2635,34 @@ fn dispatched_live_observed_on(
     (written, planned)
 }
 
-/// The second poll can run with work from the first still queued. A pause after the
-/// second poll drains both batches and leaves the third for the resumed graph.
+/// A pause between the second read and its publication drains both batches.
+/// The next readiness hint leaves the third batch for the resumed graph.
 #[rstest::rstest]
 fn a_busy_source_pauses_between_batches_and_resumes_without_losing_rows(
-    #[values(1, 4)] workers: usize,
+    #[values(1, 4, 8)] workers: usize,
 ) {
     use crate::interpreter::dispatcher::{Ended, RunObserver, Targets};
     use crate::interpreter::stdio::{StdinDataSource, StdinMessage};
     use crate::interpreter::stream_buffer::POLL_BUDGET;
-    struct PauseAfterTwo {
-        workers: usize,
-        polls: usize,
-        requested: bool,
-    }
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    struct PauseAfterTwo(Arc<AtomicUsize>);
     impl RunObserver for PauseAfterTwo {
-        fn polled(&mut self) {
-            self.polls += 1;
-        }
-        fn pause_requested(&mut self) -> bool {
-            if self.polls == 2 && !self.requested {
-                self.requested = true;
-                return true;
-            }
-            false
+        fn configure_dispatcher(
+            &mut self,
+            dispatcher: &mut crate::interpreter::dispatcher::Dispatcher,
+        ) {
+            let count = self.0.clone();
+            dispatcher.ingress_probe = Some(Arc::new(move |d| {
+                if count.fetch_add(1, Ordering::SeqCst) == 1 {
+                    d.begin_drain();
+                }
+            }));
         }
         fn drained(&mut self, _: bool) -> std::ops::ControlFlow<()> {
-            assert!(
-                self.workers > 1 || self.polls >= 2,
-                "a lone coordinator polls again before consuming the entire first batch"
-            );
-            std::ops::ControlFlow::Continue(())
+            panic!("the busy source either pauses after its second read or finishes");
         }
     }
     let lines = 3 * POLL_BUDGET;
@@ -2679,9 +2676,9 @@ fn a_busy_source_pauses_between_batches_and_resumes_without_losing_rows(
         .send(StdinMessage::Eof)
         .expect("the source holds the receiver");
     let mut ctx = GlobalContext::default();
-    ctx.register_source(std::sync::Arc::new(std::sync::RwLock::new(
-        StdinDataSource::reading(receiver),
-    )));
+    ctx.register_source(Arc::new(std::sync::RwLock::new(StdinDataSource::reading(
+        receiver,
+    ))));
     let other = TestDataSource::new(
         "source1",
         crate::ccl::Type::Base(crate::interpreter::BaseType::Int),
@@ -2709,16 +2706,16 @@ fn a_busy_source_pauses_between_batches_and_resumes_without_losing_rows(
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let mut targets = Targets::default();
     targets.add_sinks(&program);
-    let mut observer = PauseAfterTwo {
-        workers,
-        polls: 0,
-        requested: false,
-    };
+    let mut observer = PauseAfterTwo(Arc::new(AtomicUsize::new(0)));
     assert!(matches!(
         targets.run_with_workers(8, workers, &mut observer).unwrap(),
         Ended::Paused
     ));
-    assert_eq!(observer.polls, 2, "draining admits no third batch");
+    assert_eq!(
+        observer.0.load(Ordering::SeqCst),
+        2,
+        "draining admits no third batch"
+    );
     let check = |value: &Value, n| {
         let value = single_value(value);
         let collection = value.as_function();
@@ -6531,4 +6528,90 @@ fn a_transaction_waits_for_each_whole_cell_it_touches(
         single_value(&commits.value().unwrap()),
         Value::int(expected)
     );
+}
+
+/// The first read waits before delivery. Only a second worker claiming the
+/// other physical source can let it continue.
+#[test]
+fn independent_sources_can_hold_claims_at_the_same_time() {
+    use crate::interpreter::dispatcher::{Dispatcher, Ended, RunObserver, Targets};
+    use std::sync::{Arc, Condvar, Mutex};
+    struct Overlap(Option<Box<dyn FnOnce()>>);
+    impl RunObserver for Overlap {
+        fn configure_dispatcher(&mut self, d: &mut Dispatcher) {
+            let pair = (Mutex::new(0), Condvar::new());
+            d.ingress_probe = Some(Arc::new(move |_| {
+                let mut n = pair.0.lock().unwrap();
+                *n += 1;
+                pair.1.notify_all();
+                let (n, _) = pair
+                    .1
+                    .wait_timeout_while(n, std::time::Duration::from_secs(5), |n| *n < 2)
+                    .unwrap();
+                assert_eq!(*n, 2, "both source claims start before either completes");
+            }));
+        }
+        fn drained(&mut self, _: bool) -> std::ops::ControlFlow<()> {
+            if let Some(send) = self.0.take() {
+                send();
+                return std::ops::ControlFlow::Continue(());
+            }
+            std::ops::ControlFlow::Break(())
+        }
+    }
+    let mut ctx = GlobalContext::default();
+    let mut feeds = vec![];
+    for name in ["source1", "source2"] {
+        let source = TestDataSource::new(
+            name,
+            crate::ccl::Type::Base(crate::interpreter::BaseType::Int),
+            crate::interpreter::Extent::Base(crate::interpreter::BaseType::Int),
+        );
+        ctx.register_source(source.clone());
+        feeds.push(source);
+    }
+    let left = ctx.register_test_sink("left");
+    let right = ctx.register_test_sink("right");
+    let source = indoc! {"
+        left = test_sink()
+        right = test_sink()
+        left << [x for x in source1()]
+        right << [x for x in source2()]
+    "};
+    let program =
+        compile_program(&mut ctx, &LoadedProgram::test(source)).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut targets = Targets::default();
+    targets.add_sinks(&program);
+    let sending = feeds.clone();
+    let mut observer = Overlap(Some(Box::new(move || {
+        for handle in sending {
+            let mut feed = handle.write().unwrap();
+            feed.add_data(&[(Value::UInt(0), Value::int(42))]);
+            feed.set_yield_predicate(crate::interpreter::Predicate::at_or_below(Value::UInt(0)));
+        }
+    })));
+    assert!(matches!(
+        targets.run_with_workers(8, 2, &mut observer).unwrap(),
+        Ended::Paused
+    ));
+    for sink in [&left, &right] {
+        assert_eq!(
+            single_value(&sink.written_so_far().unwrap())
+                .as_function()
+                .len(),
+            1
+        );
+    }
+    for feed in feeds {
+        feed.write()
+            .unwrap()
+            .set_yield_predicate(crate::interpreter::Predicate::True);
+    }
+    assert!(matches!(
+        targets.run_with_workers(8, 2, &mut observer).unwrap(),
+        Ended::Done
+    ));
+    for sink in [left, right] {
+        assert_eq!(single_value(&sink.value().unwrap()).as_function().len(), 1);
+    }
 }

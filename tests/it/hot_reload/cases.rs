@@ -3566,12 +3566,15 @@ fn a_stateless_route_may_gain_a_transactional_writer_over_an_advanced_source() {
         "the report names the writer and the six requests it will not see: {rendered:?}",
     );
 
-    let after = exchange(&mut live, move || {
-        vec![http_post(port, "/b", "Z"), http_get(port, "/gb")]
-    });
+    // The POST replies outside the transaction. Drain the new writer before
+    // reading the value it committed on the other route.
     assert_eq!(
-        after,
-        vec!["ok\n", "Z"],
+        exchange(&mut live, move || http_post(port, "/b", "Z")),
+        "ok\n"
+    );
+    assert_eq!(
+        exchange(&mut live, move || http_get(port, "/gb")),
+        "Z",
         "`y` starts at its init and commits the one request that arrived after it existed",
     );
 }

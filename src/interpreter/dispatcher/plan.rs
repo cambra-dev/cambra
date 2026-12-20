@@ -100,7 +100,7 @@ pub fn run_program_with_workers(
 }
 
 /// [`run_program`] with `on_idle` called each time nothing is claimable and a live source has
-/// yielded no new region since the last poll, before the next poll: [`run_program`] sleeps, and
+/// yielded no new region since the last drain. [`run_program`] sleeps, and
 /// a test feeds the source there. `on_idle` runs inside the run, so it notifies no consumer
 /// (`dispatcher::in_a_run`).
 ///
@@ -286,9 +286,8 @@ fn complete_sinks(targets: &[RunTarget]) {
     }
 }
 
-/// The coordinator reports each poll of live sources and each drained boundary inside
-/// the run. Tests can also observe planning, opening deliveries and final worker counts
-/// for both live and finite runs.
+/// The caller observes drained boundaries and control requests. A worker calls
+/// the optional source observer before delivering the batch it read.
 pub trait RunObserver {
     /// A test configures its dispatcher before the first claim, including in finite runs.
     #[cfg(test)]
@@ -306,13 +305,15 @@ pub trait RunObserver {
     #[cfg(test)]
     fn claims(&mut self, _pipeline: usize, _count: usize, _workers: usize, _incremental: usize) {}
 
-    /// The coordinator asks between batches, even when workers still hold claims.
+    /// The caller checks for control requests between claims.
     fn pause_requested(&mut self) -> bool {
         false
     }
 
-    /// This poll has read its live sources and has yet to notify their pipelines.
-    fn polled(&mut self) {}
+    /// A worker samples the source after a read and before notifying a consumer.
+    fn source_observer(&self) -> Option<Box<dyn Fn() + Send + Sync>> {
+        None
+    }
     /// No morsel or finish is claimed and incomplete, and none is claimable. `changed` says
     /// whether any poll since the previous drain notified or closed a pipeline. `Break` pauses here.
     fn drained(&mut self, changed: bool) -> ControlFlow<()>;
@@ -410,7 +411,7 @@ impl Targets {
     }
 }
 
-/// [`run_program`]'s `on_idle`: a millisecond's sleep before the next poll.
+/// The caller sleeps for a millisecond at an idle boundary.
 fn sleep_when_idle() {
     thread::sleep(std::time::Duration::from_millis(1));
 }
@@ -502,19 +503,51 @@ fn run_targets(
             TargetEntry::Main(placement, _) => placement.set(Some(local)),
         }
     }
+    let n = planner.pipelines.len();
+    let mut external: Vec<ExternalSource> = Vec::new();
+    for handle in planner
+        .pipelines
+        .iter()
+        .flat_map(|plan| &plan.leaves)
+        .filter_map(|(_, input)| input.external.as_ref())
+        .flat_map(|ext| &ext.handles)
+    {
+        if !external.iter().any(|seen| Arc::ptr_eq(seen, handle)) {
+            external.push(handle.clone());
+        }
+    }
+    let routing = Arc::new(Routing {
+        observe: observer.source_observer(),
+        ..Routing::default()
+    });
+    let ingress: Vec<_> = external
+        .iter()
+        .map(|source| {
+            Arc::new(Ingress {
+                source: source.clone(),
+                routing: routing.clone(),
+                leaves: OnceLock::new(),
+            })
+        })
+        .collect();
     let reads = planner
         .pipelines
         .iter_mut()
         .map(|plan| std::mem::take(&mut plan.reads))
+        .chain(external.iter().map(|_| vec![]))
         .collect();
     let mut dispatcher = Dispatcher::new(reads, morsel_rows);
-    let workers = worker_pool(&mut dispatcher, workers, |p| {
+    let workers = Arc::new(worker_pool(&mut dispatcher, workers, |p| {
+        if p >= n {
+            return WorkerPipeline::Breaker(ingress[p - n].clone());
+        }
         match &planner.pipelines[p].location {
             Located::Chain(handle) => WorkerPipeline::Breaker(handle.clone()),
             Located::Sink(sink) => WorkerPipeline::Breaker(output_subscriptions[*sink].clone()),
             Located::Store { store, .. } => WorkerPipeline::Store(store.clone()),
         }
-    });
+    }));
+    routing.workers.set(Arc::downgrade(&workers)).unwrap();
     let mut reach = |pipeline: PipelineId, call: &mut Call<'_>| workers.reach(pipeline, call);
     dispatcher.plan_outputs(&mut reach);
     let mut sources: Vec<Leaf> = Vec::new();
@@ -526,7 +559,7 @@ fn run_targets(
         let leaves = plan.leaves;
         let pipeline = PipelineId(id);
         let held = !dispatcher.infos[id].reads.is_empty();
-        // The arrival feed keeps the queue open until the poller has delivered both source
+        // The arrival feed keeps the queue open until the graph has delivered both source
         // and inherited regions, even if a retained breaker output closes its feed first.
         if held && (!leaves.is_empty() || !planner.inherited.is_empty()) {
             dispatcher.take_arrivals(pipeline);
@@ -575,8 +608,10 @@ fn run_targets(
     }
     drop(registered);
     // External inputs set the output policy for the run, including a source
-    // whose first poll already decides every key.
-    let external = external_sources(&sources);
+    // whose opening snapshot already decides every key.
+    for id in n..n + external.len() {
+        dispatcher.consumes_input(PipelineId(id), readiness_tiling());
+    }
     if external.iter().any(|source| {
         source
             .read()
@@ -589,40 +624,85 @@ fn run_targets(
     }
     #[cfg(test)]
     observer.configure_dispatcher(&mut dispatcher);
-    // Finish the first poll before a worker can release any of the opening snapshots.
+    let dispatcher = Arc::new(dispatcher);
+    if let Some(observe) = &routing.observe {
+        observe();
+    }
     let changed = in_a_run(|| {
-        poll_sources(
+        deliver_sources(
             &dispatcher,
             &mut reach,
             &mut sources,
             observer,
-            Some(&planner.inherited),
+            &planner.inherited,
+            n,
         )
     });
+    let mut remaining = vec![0; n];
+    for leaf in &sources {
+        for &id in &leaf.readers {
+            remaining[id] += 1;
+        }
+    }
+    routing
+        .remaining
+        .set(remaining.into_iter().map(AtomicUsize::new).collect())
+        .unwrap();
+    let leaves: Vec<_> = sources
+        .into_iter()
+        .map(|leaf| {
+            let handles = leaf
+                .input
+                .external
+                .as_ref()
+                .expect("only live leaves remain after opening")
+                .handles
+                .clone();
+            (handles, Arc::new(Mutex::new(leaf)))
+        })
+        .collect();
+    for (offset, source) in external.iter().enumerate() {
+        let id = PipelineId(n + offset);
+        let routes: Vec<_> = leaves
+            .iter()
+            .filter(|(handles, _)| handles.iter().any(|h| Arc::ptr_eq(h, source)))
+            .map(|(_, leaf)| leaf.clone())
+            .collect();
+        if routes.is_empty() {
+            dispatcher.close(id);
+            continue;
+        }
+        assert!(
+            ingress[offset].leaves.set(routes).is_ok(),
+            "each source is placed once"
+        );
+        let waker = std::task::Waker::from(Arc::new(Ready {
+            dispatcher: Arc::downgrade(&dispatcher),
+            id,
+        }));
+        source
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .register_readiness(waker.clone());
+        waker.wake();
+    }
     let done = thread::scope(|scope| {
         let threads = workers.start(scope, &dispatcher);
-        // Caught so a worker's panic, which failed the run first, is the one resumed: the
-        // coordinator can go on to panic over the state the worker left.
-        let coordinator = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // A panic here fails the run, so the workers stop rather than wait for the coordinator.
-            let _coordinator = dispatcher.worker();
-            in_a_run(|| {
-                drive(
-                    &dispatcher,
-                    &mut reach,
-                    &workers,
-                    !threads.is_empty(),
-                    &mut sources,
-                    observer,
-                    changed,
-                )
-            })
+        let caller = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drive(
+                &dispatcher,
+                &workers,
+                !threads.is_empty(),
+                observer,
+                changed,
+                &routing,
+            )
         }));
         // A run that ends at a drained boundary has no claim in flight and none a worker can take,
         // so its workers sleep: their claims end, and they return.
         dispatcher.stop_claims();
         WorkerPool::join(threads);
-        let done = coordinator.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+        let done = caller.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
         assert!(
             !dispatcher.has_failed(),
             "a run fails only by a panic, which the coordinator or a worker resumes"
@@ -630,7 +710,7 @@ fn run_targets(
         done
     });
     #[cfg(test)]
-    workers.report(observer);
+    workers.report(observer, n);
     drop(workers);
     Ok(match done {
         true => Ended::Done,
@@ -1235,6 +1315,16 @@ impl Leaf {
     }
 
     fn deliver(&self, piece: &Projection, dispatcher: &Dispatcher, arrivals: &mut [Deliveries]) {
+        self.route(piece, dispatcher, |id, rows| {
+            arrivals[id].morsels.push(rows)
+        });
+    }
+    fn route(
+        &self,
+        piece: &Projection,
+        dispatcher: &Dispatcher,
+        mut deliver: impl FnMut(usize, TileGuard),
+    ) {
         let mut landing = Landing::subscription(dispatcher);
         crate::interpreter::notifications::notify_shared(&self.consumer, piece, &mut landing);
         let mut landed = std::collections::BTreeMap::<usize, TileGuard>::new();
@@ -1248,7 +1338,7 @@ impl Leaf {
         }
         for (id, rows) in landed {
             if !rows.is_empty() {
-                arrivals[id].morsels.push(rows);
+                deliver(id, rows);
             }
         }
     }
@@ -1283,7 +1373,7 @@ fn announce(leaves: &mut [Leaf], dispatcher: &Dispatcher, arrivals: &mut [Delive
 struct Deliveries {
     morsels: Vec<TileGuard>,
     inherited: Option<TileGuard>,
-    has_leaf: bool,
+
     open: bool,
 }
 
@@ -1328,6 +1418,7 @@ impl Deliveries {
 }
 
 /// A fan-out or a product may reach one external handle along several paths.
+#[cfg(test)]
 fn external_sources<'a>(leaves: impl IntoIterator<Item = &'a Leaf>) -> Vec<ExternalSource> {
     let mut sources: Vec<ExternalSource> = Vec::new();
     for source in leaves
@@ -1343,32 +1434,149 @@ fn external_sources<'a>(leaves: impl IntoIterator<Item = &'a Leaf>) -> Vec<Exter
     sources
 }
 
-/// Poll each external source once, then deliver through the placed subscriptions.
-/// The opening poll carries inherited regions, even when that list is empty.
-fn poll_sources(
+/// A readiness hint shares the queue lock with closure and claim. A send
+/// after the claim can enqueue the next hint even while this one is running.
+struct Ready {
+    dispatcher: std::sync::Weak<Dispatcher>,
+    id: PipelineId,
+}
+
+impl std::task::Wake for Ready {
+    fn wake(self: Arc<Self>) {
+        if let Some(dispatcher) = self.dispatcher.upgrade() {
+            signal(&dispatcher, self.id);
+        }
+    }
+}
+
+fn readiness_tiling() -> Tiling {
+    Tiling::cells(Extent::Base(BaseType::Unit))
+}
+
+fn signal(d: &Dispatcher, id: PipelineId) {
+    let queue = &d.states[id.0].queue;
+    let mut state = queue.state.lock().unwrap_or_else(PoisonError::into_inner);
+    if d.run_state() == RunState::Running && state.arrivals_open && state.ready.is_empty() {
+        assert!(
+            queue.append_locked(&mut state, &readiness_tiling().universal_guard()),
+            "an open readiness input accepts a hint"
+        );
+        drop(state);
+        d.signal.advance(1);
+    }
+}
+
+#[derive(Default)]
+struct Routing {
+    observe: Option<Box<dyn Fn() + Send + Sync>>,
+    remaining: OnceLock<Vec<AtomicUsize>>,
+    workers: OnceLock<std::sync::Weak<WorkerPool>>,
+    changed: std::sync::atomic::AtomicBool,
+}
+
+struct Ingress {
+    source: ExternalSource,
+    leaves: OnceLock<Vec<Arc<Mutex<Leaf>>>>,
+    routing: Arc<Routing>,
+}
+
+impl Breaker for Ingress {
+    fn consumes_concurrently(&self) -> bool {
+        false
+    }
+    fn input_tiling(&self, _: InputId) -> Tiling {
+        readiness_tiling()
+    }
+    fn input_released(&self, _: InputId) -> TileGuard {
+        readiness_tiling().universal_guard()
+    }
+    fn as_producer(&self) -> Option<&dyn BreakingProducer> {
+        None
+    }
+    fn consume_impl(&self, _: InputId, _: TileGuard) {
+        unreachable!()
+    }
+    fn consume_for_dispatch(&self, _: InputId, _: TileGuard, p: &mut Pushes<'_>) {
+        let d = p.dispatcher;
+        let id = PipelineId(p.pipeline);
+        if d.run_state() != RunState::Running || d.states[p.pipeline].queue.is_closed() {
+            return;
+        }
+        let (fresh, closed) = {
+            let mut source = self.source.write().unwrap_or_else(PoisonError::into_inner);
+            let fresh = source.check_for_new_data();
+            (fresh, source.get_yield_predicate() == Predicate::True)
+        };
+        #[cfg(test)]
+        if fresh && let Some(probe) = &d.ingress_probe {
+            probe(d);
+        }
+        if fresh || closed {
+            if let Some(observe) = &self.routing.observe {
+                observe();
+            }
+            let workers = self.routing.workers.get().unwrap().upgrade().unwrap();
+            for leaf in self.leaves.get().unwrap() {
+                // Two handles of one extent share its announcement frontier.
+                let mut leaf = leaf.lock().unwrap_or_else(PoisonError::into_inner);
+                let pieces = leaf.poll(d.morsel_rows);
+                if pieces.is_empty() {
+                    continue;
+                }
+                let mut deliveries = std::collections::BTreeMap::new();
+                for piece in pieces {
+                    leaf.route(&piece, d, |reader, rows| {
+                        deliveries
+                            .entry(reader)
+                            .or_insert_with(Deliveries::default)
+                            .morsels
+                            .push(rows)
+                    });
+                }
+                for (reader, at) in deliveries {
+                    let pipeline = PipelineId(reader);
+                    workers.reach(pipeline, &mut |breaker, input| {
+                        let tiling = d.infos[reader].input.as_ref().unwrap();
+                        let (pending, _) =
+                            at.pending_morsels(tiling, &breaker.input_released(input));
+                        for guard in pending {
+                            d.queue_for(pipeline, &guard);
+                        }
+                    });
+                }
+                if leaf.notified == Projection::Everything {
+                    for &reader in &leaf.readers {
+                        let remaining = &self.routing.remaining.get().unwrap()[reader];
+                        if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                            d.close_arrivals(PipelineId(reader));
+                        }
+                    }
+                }
+                self.routing.changed.store(true, Ordering::Release);
+            }
+            if closed {
+                d.close(id);
+            }
+        }
+    }
+}
+
+/// A resumed pairing sees retained output before fresh subscriptions can complete a pair.
+fn deliver_sources(
     dispatcher: &Dispatcher,
     reach: &mut Reach<'_>,
     leaves: &mut Vec<Leaf>,
-    observer: &mut dyn RunObserver,
-    opening: Option<&[(SharedConsumer, Projection)]>,
+    _observer: &mut dyn RunObserver,
+    inherited: &[(SharedConsumer, Projection)],
+    readers: usize,
 ) -> bool {
-    let sources = external_sources(leaves.iter());
-    for source in &sources {
-        source
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .check_for_new_data();
-    }
-    if !sources.is_empty() {
-        observer.polled();
-    }
     // A resumed pairing must see what its breaker already holds before a fresh leaf
     // can complete a pair. Publish while preparing the readers, before polling leaves.
     let mut arrivals = Vec::with_capacity(dispatcher.infos.len());
     for (id, info) in dispatcher.infos.iter().enumerate() {
         arrivals.push(Deliveries::default());
         let pipeline = PipelineId(id);
-        if opening.is_some() && !info.outputs.is_empty() {
+        if !info.outputs.is_empty() {
             let mut pushes = dispatcher.pushes(pipeline);
             reach(pipeline, &mut |breaker, _| {
                 if let Some(producer) = breaker.as_producer() {
@@ -1383,12 +1591,11 @@ fn poll_sources(
     for leaf in leaves.iter() {
         for &id in &leaf.readers {
             let at = &mut arrivals[id];
-            at.has_leaf = true;
             at.open |= leaf.notified != Projection::Everything;
         }
     }
     // An inherited region needs acknowledgement even if a leaf released the same keys.
-    for arrival in Landing::inherited_arrivals(dispatcher, opening.unwrap_or_default()) {
+    for arrival in Landing::inherited_arrivals(dispatcher, inherited) {
         let id = arrival.pipeline.0;
         arrivals[id].inherit(dispatcher.rows_named(id, &arrival.guard));
     }
@@ -1396,13 +1603,13 @@ fn poll_sources(
     for (id, at) in arrivals.into_iter().enumerate() {
         let pipeline = PipelineId(id);
         let info = &dispatcher.infos[id];
-        if !at.has_leaf && opening.is_none() {
+        if id >= readers {
             continue;
         }
         let input = info.input.as_ref().expect("a placed pipeline has an input");
         #[cfg(test)]
-        if opening.is_some() && !at.morsels.is_empty() {
-            observer.started(id);
+        if !at.morsels.is_empty() {
+            _observer.started(id);
         }
         if !at.morsels.is_empty() || at.inherited.is_some() {
             let mut released = None;
@@ -1414,7 +1621,7 @@ fn poll_sources(
                 dispatcher.queue_for(pipeline, &guard);
             }
             for piece in pending {
-                dispatcher.admit(pipeline, &piece);
+                dispatcher.queue_for(pipeline, &piece);
             }
         }
         if !at.open && dispatcher.close_arrivals(pipeline) {
@@ -1425,79 +1632,40 @@ fn poll_sources(
 }
 
 fn drive(
-    dispatcher: &Dispatcher,
-    reach: &mut Reach<'_>,
+    d: &Dispatcher,
     workers: &WorkerPool,
     threaded: bool,
-    leaves: &mut Vec<Leaf>,
     observer: &mut dyn RunObserver,
     mut changed: bool,
+    routing: &Routing,
 ) -> bool {
-    use std::time::{Duration, Instant};
-    let mut next_poll = None;
-    loop {
-        let (next, (mut reserved, _activity)) = workers.next(dispatcher, None, false);
-        let mut claim_reach = |id: PipelineId, call: &mut Call<'_>| {
-            if let Some(seed) = reserved.take() {
-                seed.reach(call);
-            } else {
-                reach(id, call);
-            }
-        };
-        match next {
-            Next::Morsel(morsel) => {
-                if threaded {
-                    workers.consume_on_coordinator(dispatcher, morsel, &mut claim_reach);
-                } else {
-                    consume_with(dispatcher, &mut claim_reach, morsel);
-                }
-            }
-            Next::Finish { pipeline } => workers.finish(dispatcher, pipeline, &mut claim_reach),
-            Next::Done => return true,
-            Next::Failed => return false,
-            Next::Wait(generation) => {
-                if workers.drained(dispatcher, &generation, threaded) {
+    workers.work(d, 0, threaded, |event| {
+        if routing.changed.swap(false, Ordering::AcqRel) {
+            changed = true;
+        }
+        if d.run_state() == RunState::Running && observer.pause_requested() {
+            d.begin_drain();
+        }
+        if let Some(generation) = event {
+            if workers.drained(d, &generation, threaded) {
+                if d.run_state() == RunState::Draining {
                     #[cfg(debug_assertions)]
-                    debug_assert!(
-                        dispatcher.in_flight().is_empty(),
-                        "a drained boundary holds no claims"
-                    );
-                    if dispatcher.run_state() == RunState::Draining {
-                        return false;
-                    }
-                    assert!(
-                        !leaves.is_empty(),
-                        "a finite run can finish when its work drains"
-                    );
-                    if observer.drained(changed).is_break() {
-                        return false;
-                    }
-                    changed = false;
-                    next_poll = None;
-                } else if leaves.is_empty() || dispatcher.run_state() == RunState::Draining {
-                    dispatcher.wait(generation);
-                    continue;
-                } else if next_poll.is_some() {
-                    dispatcher.wait_until(generation, next_poll);
+                    debug_assert!(d.in_flight().is_empty(), "a drained graph holds no claims");
+                    return false;
                 }
+                if observer.drained(changed).is_break() {
+                    d.begin_drain();
+                }
+                changed = false;
+            } else {
+                d.wait_until(
+                    generation,
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(1)),
+                );
             }
         }
-        if leaves.is_empty() || dispatcher.run_state() != RunState::Running {
-            continue;
-        }
-        if next_poll.is_some_and(|at| Instant::now() < at) {
-            continue;
-        }
-        if observer.pause_requested() {
-            dispatcher.begin_drain();
-            continue;
-        }
-        // Each productive poll gives the coordinator a turn as a worker. Empty sources
-        // wait a millisecond before another probe while other workers can still publish.
-        let fresh = poll_sources(dispatcher, reach, leaves, observer, None);
-        changed |= fresh;
-        next_poll = (!fresh).then(|| Instant::now() + Duration::from_millis(1));
-    }
+        true
+    })
 }
 
 #[cfg(test)]
@@ -1560,8 +1728,8 @@ pub(crate) mod observations {
             self.inner.pause_requested()
         }
 
-        fn polled(&mut self) {
-            self.inner.polled();
+        fn source_observer(&self) -> Option<Box<dyn Fn() + Send + Sync>> {
+            self.inner.source_observer()
         }
 
         fn drained(&mut self, changed: bool) -> ControlFlow<()> {
@@ -2548,13 +2716,7 @@ mod tests {
         }
         let mut observer = Idle(&mut || panic!("an exhausted source finishes on its first poll"));
         let changed = in_a_run(|| {
-            poll_sources(
-                &dispatcher,
-                &mut reach,
-                &mut leaves,
-                &mut observer,
-                Some(&[]),
-            )
+            deliver_sources(&dispatcher, &mut reach, &mut leaves, &mut observer, &[], 2)
         });
         assert_eq!(
             dispatcher.states[sink.0].queue.reserved(),
@@ -2568,15 +2730,14 @@ mod tests {
                 workers.start(threads, &dispatcher)
             };
             let _coordinator = dispatcher.worker();
-            assert!(in_a_run(|| drive(
+            assert!(drive(
                 &dispatcher,
-                &mut reach,
                 &workers,
                 !handles.is_empty(),
-                &mut leaves,
                 &mut observer,
-                changed
-            )));
+                changed,
+                &Routing::default()
+            ));
             WorkerPool::join(handles);
         });
         assert!(leaves.is_empty());

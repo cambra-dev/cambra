@@ -376,6 +376,8 @@ pub fn project_leaves(mut values: Tile, paths: &[FieldPath]) -> Tile {
 
 pub trait DataSourceDomainExtentImpl: Send + Sync {
     fn get_id(&self) -> &str;
+    /// Installs the current run's wakeup before its opening read.
+    fn register_readiness(&mut self, waker: std::task::Waker);
     fn check_for_new_data(&mut self) -> bool;
     /// Returns the current yield predicate: the region of domain values
     /// available to consume.

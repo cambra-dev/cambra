@@ -104,10 +104,8 @@ fn morsel_rows() -> usize {
     }
 }
 
-/// The observer of a dispatched run under `--control` or `--inspect`: it records the source
-/// windows where a pass has polled, for the publisher ([`Publisher`]) to send with its next frame,
-/// and ends the run at the first drained boundary after a control request arrives, which the
-/// driver services between two runs.
+/// The CLI requests a drain for each control message. Source workers sample the
+/// registered windows for the inspector before delivering a batch.
 struct Driver<'a> {
     control: Option<&'a ControlPort>,
     pending: &'a mut Option<ControlMessage>,
@@ -117,23 +115,24 @@ struct Driver<'a> {
 }
 
 impl RunObserver for Driver<'_> {
-    /// Probing switches on here where a client watches, as well as on the publisher's timer, and
-    /// only the publisher switches it off. `LiveServer::accept` counts a client as watching before
-    /// it answers the handshake, so input the client sends after it is taken by a poll that sees
-    /// the count, and its readings are recorded.
-    ///
-    /// The source windows are sampled here, between the poll and the pass's consumes, so a window
-    /// holds the arrivals the poll took. The handles are `Rc`, so the run's thread samples them.
-    fn polled(&mut self) {
-        let (Some(inspection), Some(publisher)) = (self.inspection, self.publisher) else {
-            return;
-        };
-        if inspection.channel.is_watched() && !inspection.probes.is_enabled() {
-            inspection.probes.enable();
-        }
-        if inspection.probes.is_enabled() {
-            publisher.record_windows(inspection.sample_sources(self.sources));
-        }
+    /// The first delivery after the inspector handshake can run on any worker.
+    /// Enable its probes before the subscription wakes the reader.
+    fn source_observer(&self) -> Option<Box<dyn Fn() + Send + Sync>> {
+        let shared = self.publisher?.shared.clone();
+        let nodes = self.inspection?.source_node_ids.clone();
+        let sources = self.sources.clone();
+        Some(Box::new(move || {
+            if shared.channel.is_watched() && !shared.probes.is_enabled() {
+                shared.probes.enable();
+            }
+            if shared.probes.is_enabled() {
+                let mut windows = shared
+                    .windows
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *windows = Inspection::source_windows(&nodes, &sources);
+            }
+        }))
     }
 
     fn pause_requested(&mut self) -> bool {
@@ -208,14 +207,6 @@ impl Publisher {
         }
     }
 
-    fn record_windows(&self, windows: Vec<SourceWindow>) {
-        *self
-            .shared
-            .windows
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = windows;
-    }
-
     fn followed(&self) {
         self.shared
             .followed
@@ -244,7 +235,7 @@ impl Published {
         // The last published flow count; a new version forces its first frame.
         let mut published_through = Some(0);
         // Whether probing was on at the last tick. The run's poll can switch it on between two
-        // ticks (`Driver::polled`), which starts a fresh table as a switch here does.
+        // ticks (`Driver::source_observer`), which starts a fresh table as a switch here does.
         let mut was_enabled = self.probes.is_enabled();
         while !self.stop.load(Ordering::Acquire) {
             let mut windows = self
@@ -490,7 +481,7 @@ impl Inspection {
     }
 
     /// The last [`ROWS_PER_READING`] keys of each source's retained window,
-    /// read on the thread that owns the graph: the handles are `Rc`, and
+    /// sampled from the registered source handles. Both
     /// `retained_window`/`get` are `&self`, so sampling releases nothing.
     ///
     /// Only the tail is fetched, so a pass costs the same however much a source
@@ -502,6 +493,12 @@ impl Inspection {
     /// iterating the context's sources instead would report a window for a
     /// source that is not part of the program.
     fn sample_sources(&self, sources: &SourceRegistry) -> Vec<SourceWindow> {
+        Self::source_windows(&self.source_node_ids, sources)
+    }
+    fn source_windows(
+        nodes: &HashMap<String, Vec<NodeId>>,
+        sources: &SourceRegistry,
+    ) -> Vec<SourceWindow> {
         sources
             .sources()
             .filter_map(|(name, handle)| {
@@ -513,7 +510,7 @@ impl Inspection {
                     Tile::from_uints(window_tail(window.clone(), ROWS_PER_READING).collect());
                 let values = source.get(keys.clone());
                 Some(render_source_window(
-                    self.source_node_ids.get(name).cloned().unwrap_or_default(),
+                    nodes.get(name).cloned().unwrap_or_default(),
                     name,
                     crate::interpreter::row_index(window.end - window.start),
                     &keys,

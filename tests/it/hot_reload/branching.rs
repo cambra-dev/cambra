@@ -126,10 +126,14 @@ fn log_of(live: &LiveProgram, name: &str) -> String {
 fn running_log_with_ab() -> (u16, GlobalContext, LiveProgram) {
     let port = reserve_test_port();
     let (ctx, mut live) = start_sink(&source("running-log", port));
-    let replies = exchange(&mut live, move || {
-        vec![http_post(port, "/set", "a"), http_post(port, "/set", "b")]
-    });
-    assert_eq!(replies, vec!["ok\n", "ok\n"]);
+    // The reply is outside the transaction. Drain each write to establish the
+    // initial log order that the branch assertions depend on.
+    for body in ["a", "b"] {
+        assert_eq!(
+            exchange(&mut live, move || http_post(port, "/set", body)),
+            "ok\n"
+        );
+    }
     (port, ctx, live)
 }
 

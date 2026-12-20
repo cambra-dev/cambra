@@ -123,7 +123,7 @@ enum Phase {
 #[repr(u8)]
 enum RunState {
     Running,
-    /// The coordinator admits no more source batches. Already admitted work can still publish.
+    /// Source claims stop accepting new batches. Already admitted work can still publish.
     Draining,
     Stopped,
     Failed,
@@ -484,6 +484,8 @@ pub struct Dispatcher {
     #[cfg(test)]
     store_consume_probe: Option<StoreConsumeProbe>,
     #[cfg(test)]
+    pub(crate) ingress_probe: Option<Arc<dyn Fn(&Dispatcher) + Send + Sync>>,
+    #[cfg(test)]
     worker_claim_probe: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     #[cfg(test)]
     transition_hooks: [OnceLock<Mutex<Option<TransitionHook>>>; 2],
@@ -604,6 +606,8 @@ impl Dispatcher {
             recording: true,
             #[cfg(test)]
             store_consume_probe: None,
+            #[cfg(test)]
+            ingress_probe: None,
             #[cfg(test)]
             worker_claim_probe: None,
             #[cfg(test)]
@@ -964,7 +968,7 @@ impl Dispatcher {
     /// pipeline has finished, and [`Next::Wait`] before. After a failure it answers
     /// [`Next::Failed`].
     pub fn try_claim(&self, preferred: Option<PipelineId>) -> Next {
-        self.try_claim_with(preferred, &|_| Some(())).0
+        self.try_claim_with(preferred, 0, &|_| Some(())).0
     }
 
     /// A successful reservation stays with its claim. A losing finish drops its reservation
@@ -972,6 +976,7 @@ impl Dispatcher {
     fn try_claim_with<R: Default>(
         &self,
         preferred: Option<PipelineId>,
+        start: usize,
         reserve: &dyn Fn(PipelineId) -> Option<R>,
     ) -> (Next, R) {
         // Read before the scan: a change the scan misses advances the generation past this one,
@@ -986,7 +991,11 @@ impl Dispatcher {
         if let Some(preferred) = preferred {
             self.state(preferred);
         }
-        let mut scan = preferred.map(|p| p.0).into_iter().chain(0..count);
+        let mut scan = preferred
+            .map(|p| p.0)
+            .into_iter()
+            .chain(start..count)
+            .chain(0..start);
         if let Some((morsel, reservation)) =
             scan.find_map(|p| self.claim_morsel_from(p, || reserve(PipelineId(p))))
         {
@@ -1051,8 +1060,8 @@ impl Dispatcher {
         self.run_state() == RunState::Failed
     }
 
-    /// Only the coordinator admits sources and starts a drain, always between whole batches.
-    fn begin_drain(&self) {
+    /// Claims that started reading before this transition finish delivering their batch.
+    pub(crate) fn begin_drain(&self) {
         self.run_state
             .fetch_max(RunState::Draining as u8, Ordering::SeqCst);
     }

@@ -269,7 +269,7 @@ impl Consumer for OneLevelIn {
 }
 
 /// Source handles registered by subscriptions, for source-window inspection and route retirement.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct SourceRegistry {
     source_handles: HashMap<String, Arc<RwLock<dyn DataSourceDomainExtentImpl>>>,
 }
