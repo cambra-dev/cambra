@@ -7682,9 +7682,10 @@ fn a_checked_lookup_of_an_absent_key_in_a_writing_transaction() {
 /// A block reads an entry of a map it wrote earlier in the same block, through a `match` on the
 /// lookup (`unwrap_or`, or a helper whose body is one). Inside the block a read of the map is
 /// its value after the writes before it, the `insert` chain the mutability phases build, and
-/// the lookup's `match` types its result by a refinement stating the lookup. A type may not
-/// state an `insert`, so the phases drop that refinement where they put the chain in place of
-/// the map (`subst::forget_in_types`); the check after them derives none for it. A read in a
+/// the lookup's `match` types its result by a refinement stating the lookup. Each case writes a
+/// value read through a `match`, which a type may not state, so the phases drop that refinement
+/// where they put the chain in place of the map (`subst::forget_in_types`); the check after them
+/// derives none for it. A read in a
 /// branch is bound to a name before it is fed: a row a block feeds keeps no refinement that reads
 /// a name, so a fed read alone states nothing of the chain.
 #[rstest]
@@ -10582,27 +10583,97 @@ fn a_write_through_an_entry_nothing_proves_present_is_refused_at_the_bang() {
     );
 }
 
-// PIN: a `!` path write after an earlier write to the same map in the block. The block reads the
-// map back after the first write, so the transact phase spells the second write as the updated
-// value (`mut_elim::update_at_path`), which reads the intermediate entry as a total application
-// of the map. That is typed only for a map whose domain is explicit; for a partial map the read
-// is the checked lookup the `!` proved. Moving an order between two skus is this shape.
 #[test]
-#[should_panic(expected = "post-transact produced an invalid tree")]
-fn pin_a_path_write_through_an_entry_after_another_write_to_the_map() {
+fn a_hand_maintained_inverted_index_with_moves_matches_the_one_computed_from_scratch() {
+    // Removal is not in the language yet, so an order leaving a sku is marked 0 in its set and an
+    // order in it 1. The block writes the old sku's entry and then reads the index back to
+    // write the new sku's, so the second write's intermediate entry is read from the first's
+    // result (`place::select_entry`). Commit order across the loop is unpinned; every order
+    // leaves each sku's live count equal to the count of orders at that sku.
     check_scalar(
         indoc! {r#"
-        index: Cell(Map(String, Map(String, Int))) := box(map([("b", empty_map())]))
+        def live_in(ix: Map(String, Map(String, Int)), sku: String) => Int:
+            match ix[sku]:
+                case Option::some(s):
+                    sum(values(s))
+                case Option::none:
+                    0
+        orders: Cell(Map(String, String)) := empty_map()
+        index: Cell(Map(String, Map(String, Int))) := empty_map()
+        for e in [("o1", "a"), ("o2", "a"), ("o3", "b"), ("o1", "b"), ("o2", "c")]:
+            with begin():
+                match orders[e.0]:
+                    case Option::some(prev):
+                        match index[prev]:
+                            case Option::some(s):
+                                index[prev]![e.0] := 0
+                            case Option::none:
+                                index[prev] := box(map([(e.0, 0) for u in [()]]))
+                    case Option::none:
+                        orders[e.0] := e.1
+                orders[e.0] := e.1
+                match index[e.1]:
+                    case Option::some(s):
+                        index[e.1]![e.0] := 1
+                    case Option::none:
+                        index[e.1] := box(map([(e.0, 1) for u in [()]]))
+        final_orders = await_final(orders)
+        final_index = await_final(index)
+        scratch_a = sum([1 for v in values(final_orders) if v == "a"])
+        scratch_b = sum([1 for v in values(final_orders) if v == "b"])
+        scratch_c = sum([1 for v in values(final_orders) if v == "c"])
+        a = 1 if live_in(final_index, "a") == scratch_a else 0
+        b = 1 if live_in(final_index, "b") == scratch_b else 0
+        c = 1 if live_in(final_index, "c") == scratch_c else 0
+        live = sum([n for s in values(final_index) for n in values(s)])
+        (a + b + c) * 100 + live * 10 + sum([1 for v in values(final_orders)])
+    "#},
+        Value::int(333),
+    );
+}
+
+// PIN: a block that writes a computed collection as a whole entry and then reads the map back.
+// Planning keeps the written collection's domain refined by the literal it was built from where
+// the read expects the plain key type.
+#[test]
+#[should_panic(expected = "post-planning produced an invalid tree")]
+fn pin_a_map_read_back_after_a_computed_collection_entry_write() {
+    check_scalar(
+        indoc! {r#"
+        index: Cell(Map(String, Map(String, Int))) := empty_map()
+        for k in ["b", "b"]:
+            with begin():
+                index["a"] := box(map([("q", 1) for u in [()]]))
+                match index[k]:
+                    case Option::some(s):
+                        index[k]!["y"] := 5
+                    case Option::none:
+                        index[k] := box(map([("x", 2) for u in [()]]))
+        sum([n for s in values(await_final(index)) for n in values(s)])
+    "#},
+        Value::int(8),
+    );
+}
+
+// PIN: a block that writes a whole collection-valued entry and then reads the map back. The read
+// applies the `insert` that holds the written collection as a function of the row, and the
+// runtime applies functions to scalars only.
+#[test]
+#[should_panic(expected = "FunctionDef::apply_tile is for a collection operand that is a level")]
+fn pin_a_map_read_back_after_a_collection_valued_entry_write() {
+    check_scalar(
+        indoc! {r#"
+        index: Cell(Map(String, Map(String, Int))) := empty_map()
         with begin():
             index["a"] := empty_map()
             match index["b"]:
                 case Option::some(s):
-                    index["b"]!["y"] := 1
+                    index["c"] := empty_map()
                 case Option::none:
                     index["b"] := empty_map()
-        sum([b for s in values(await_final(index)) for b in values(s)])
+        sum([1 for s in values(await_final(index))])
     "#},
-        Value::int(1),
+        Value::int(2),
     );
 }
 
@@ -10714,5 +10785,26 @@ fn pin_an_inner_map_rebuilt_in_its_arm() {
         sum([1 for m in values(await_final(idx)) for k in values(m)])
     "#},
         "a dependent tuple whose second component",
+    );
+}
+
+#[test]
+fn an_arm_that_does_nothing_is_pass() {
+    // `pass` is the statement that does nothing (`docs/chl-spec.md`, "4.7 `pass`"); an arm
+    // written on its own line holds it. An arm on the `case` line takes an expression instead.
+    check_scalar(
+        indoc! {r#"
+        m: Cell(Map(String, Int)) := box(map([("a", 1)]))
+        for k in ["a", "b", "a"]:
+            with begin():
+                match m[k]:
+                    case Option::some(n):
+                        m[k]! += 1
+                    case Option::none:
+                        pass
+                m["z"] := 1
+        sum(await_final(m))
+    "#},
+        Value::int(4),
     );
 }

@@ -143,10 +143,12 @@ impl StmtSite {
 /// Trees without `For` nodes pass through untouched. Panics on malformed
 /// marker shapes — lowering guarantees them, so a violation is a compiler
 /// bug, not a user error.
-pub fn run(expr: Expr) -> Expr {
+///
+/// `option` is `std`'s `Option` declaration ([`Declared`]).
+pub fn run(expr: Expr, option: Option<&Rc<crate::ccl::nominal::NominalDecl>>) -> Expr {
     let expr = put_writes_on_spines(expr);
     assert_writes_on_spines(&expr, Spine::OutsideLoops);
-    let mut declared = Declared::of(&expr);
+    let mut declared = Declared::of(&expr, option);
     let mut out = rewrite(expr, &mut declared);
     // The rewrite turns every mutable read/write into an ordinary recurrence
     // read/commit at the mutable variable's *value* type, but the transient history
@@ -1456,9 +1458,11 @@ fn end_with(body: Expr, end: &dyn Fn(Expr) -> Expr, ty: &Type) -> Expr {
 /// The write's applied occurrence becomes the shadowing binder's: the `let` stands where
 /// the write named the variable, and the write is gone.
 fn normalize_bare_write(place: Place, value: Expr, cont: Expr, declared: &mut Declared) -> Expr {
+    let option = declared.option().cloned();
     let (name, name_occurrence, value) = resolve_write(
         place,
         value,
+        option.as_ref(),
         |name| tvar(name, declared.value_ty(name).clone()),
         std::convert::identity,
     );
@@ -1675,6 +1679,7 @@ fn collect_mut_value_types(expr: &Expr, out: &mut HashMap<Name, Type>) {
 fn resolve_write(
     mut place: Place,
     mut value: Expr,
+    option: Option<&Rc<crate::ccl::nominal::NominalDecl>>,
     root: impl FnOnce(&Name) -> Expr,
     resolve: impl Fn(Expr) -> Expr,
 ) -> (Name, Occurrence, Expr) {
@@ -1691,7 +1696,7 @@ fn resolve_write(
         *index = resolve(std::mem::take(index));
     }
     name_projection_operand(&mut value, &mut reads);
-    let mut updated = update_at_path(root(&name), place.path.into_iter(), resolve(value));
+    let mut updated = update_at_path(root(&name), place.path.into_iter(), resolve(value), option);
     for (binding, init) in reads.into_iter().rev() {
         let ty = updated.ty.clone();
         updated = Expr::let_in(binding, resolve(init), updated).with_ty(ty);
@@ -1715,6 +1720,7 @@ fn update_at_path(
     root: Expr,
     mut path: std::vec::IntoIter<crate::ccl::place::Projection>,
     written: Expr,
+    option: Option<&Rc<crate::ccl::nominal::NominalDecl>>,
 ) -> Expr {
     use crate::ccl::place::{Projection, select_entry, select_field};
     let ty = root.ty.clone();
@@ -1725,8 +1731,12 @@ fn update_at_path(
             let collection = Name::fresh("__place");
             let index = Name::fresh("__place_key");
             let key_ty = key.ty.clone();
-            let read = select_entry(tvar(&collection, ty.clone()), tvar(&index, key_ty.clone()));
-            let value = update_at_path(read, path, written);
+            let read = select_entry(
+                tvar(&collection, ty.clone()),
+                tvar(&index, key_ty.clone()),
+                option,
+            );
+            let value = update_at_path(read, path, written, option);
             let updated = insert_at_key(
                 tvar(&collection, ty.clone()),
                 tvar(&index, key_ty.clone()),
@@ -1753,7 +1763,7 @@ fn update_at_path(
                                 RecordEntry::new(
                                     label.clone(),
                                     occurrence,
-                                    update_component(field, rest, value, || {
+                                    update_component(field, rest, value, option, || {
                                         project(ProjKey::Field(label.clone()))
                                     }),
                                 )
@@ -1775,7 +1785,9 @@ fn update_at_path(
                         .map(|(i, field)| {
                             if i == selected {
                                 let (rest, value, _) = replace.take().unwrap();
-                                update_component(field, rest, value, || project(ProjKey::Index(i)))
+                                update_component(field, rest, value, option, || {
+                                    project(ProjKey::Index(i))
+                                })
                             } else {
                                 project(ProjKey::Index(i))
                             }
@@ -1798,6 +1810,7 @@ fn update_component(
     field: &Type,
     rest: std::vec::IntoIter<crate::ccl::place::Projection>,
     mut value: Expr,
+    option: Option<&Rc<crate::ccl::nominal::NominalDecl>>,
     read: impl FnOnce() -> Expr,
 ) -> Expr {
     if rest.as_slice().is_empty() {
@@ -1806,7 +1819,7 @@ fn update_component(
         }
         value
     } else {
-        update_at_path(read(), rest, value)
+        update_at_path(read(), rest, value, option)
     }
 }
 
@@ -3051,24 +3064,39 @@ fn collect_feed_only(expr: Expr, prefix: &mut Vec<Kept>, out: &mut Vec<FedAt>) {
 /// so one map built over the whole tree serves every loop in it. A phase that advances a
 /// variable to a fresh name, after a loop or a write outside one, records the new name as the
 /// same variable ([`Declared::advance`]).
-pub(crate) struct Declared(HashMap<Name, Type>);
+///
+/// It also carries `std`'s `Option` declaration, which a write path through a partial
+/// collection's entry reads with (`place::select_entry`). It is `None` only for a tree that
+/// links no `std`, which holds no partial collection to write through.
+pub(crate) struct Declared {
+    tys: HashMap<Name, Type>,
+    option: Option<Rc<crate::ccl::nominal::NominalDecl>>,
+}
 
 impl Declared {
-    pub(crate) fn of(expr: &Expr) -> Self {
+    pub(crate) fn of(expr: &Expr, option: Option<&Rc<crate::ccl::nominal::NominalDecl>>) -> Self {
         let mut tys = HashMap::new();
         collect_mut_value_types(expr, &mut tys);
-        Declared(tys)
+        Declared {
+            tys,
+            option: option.cloned(),
+        }
     }
 
     /// Record `to` as the variable `from` advanced to, which later writes name.
     pub(crate) fn advance(&mut self, from: &Name, to: &Name) {
         let ty = self.value_ty(from).clone();
-        self.0.insert(to.clone(), ty);
+        self.tys.insert(to.clone(), ty);
+    }
+
+    /// `std`'s `Option` declaration, the answer type of a checked lookup.
+    pub(crate) fn option(&self) -> Option<&Rc<crate::ccl::nominal::NominalDecl>> {
+        self.option.as_ref()
     }
 
     /// The value type of the mutable variable `name`.
     fn value_ty(&self, name: &Name) -> &Type {
-        self.0.get(name).unwrap_or_else(|| {
+        self.tys.get(name).unwrap_or_else(|| {
             panic!(
                 "letrec phase: mutable variable `{name}` has no declaring binder in the tree, \
                  neither a `MutDecl` nor a borrowed parameter"
@@ -3910,6 +3938,7 @@ impl<'a> WriterWalk<'a> {
                         let (name, name_occurrence, value) = resolve_write(
                             place,
                             value,
+                            self.declared.option(),
                             |name| self.env[name].duplicate(),
                             |expr| {
                                 Subst::discharge_env_in_place(
@@ -5332,7 +5361,7 @@ mod tests {
             "sanity: the mutable variable introduction is bound at its history"
         );
 
-        let out = run(tree);
+        let out = run(tree, None);
 
         assert!(
             !binder_ty_has_mut(&out),
@@ -5427,7 +5456,7 @@ mod tests {
     #[test]
     fn phase_emits_causal_letrec() {
         let (tree, _, _) = direct_mirror_sum();
-        let out = run(tree);
+        let out = run(tree, None);
         let s = symbolic(&out);
         assert!(s.contains("letrec"), "should emit a letrec: {s}");
         assert!(s.contains("get_prev_seq"), "recursion must be causal: {s}");
@@ -5449,7 +5478,7 @@ mod tests {
         // Recognition consumes the point-free normal form, so run the elim
         // (+simplify) pass between the phase and the recognizer, as the
         // pipeline does.
-        let elim = crate::ccl::lambda_elim::run(run(tree)).expect("lambda elimination");
+        let elim = crate::ccl::lambda_elim::run(run(tree, None)).expect("lambda elimination");
         let out = crate::ccl::planning::plan_loops(elim);
         let s = symbolic(&out);
         assert!(!s.contains("letrec"), "letrec must be consumed: {s}");
@@ -5540,7 +5569,7 @@ mod tests {
         use crate::ccl::provenance::{PhaseScope, TableSession};
 
         let (tree, ..) = direct_mirror_sum();
-        let declared = Declared::of(&tree);
+        let declared = Declared::of(&tree, None);
         let TypedExprNode::MutDecl { body: stmt, .. } = tree.node else {
             unreachable!("`direct_mirror_sum` is a `MutDecl`")
         };
@@ -5620,7 +5649,7 @@ mod tests {
         use crate::ccl::provenance::{PhaseScope, TableSession};
 
         let (tree, ..) = mirror_sum_writing(2);
-        let declared = Declared::of(&tree);
+        let declared = Declared::of(&tree, None);
         let TypedExprNode::MutDecl { body: stmt, .. } = tree.node else {
             unreachable!("`mirror_sum_writing` is a `MutDecl`")
         };

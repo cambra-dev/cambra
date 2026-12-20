@@ -1322,7 +1322,7 @@ impl Place {
     pub(crate) fn read_path(&self, root: Expr, mut index: impl FnMut(&Expr) -> Expr) -> Expr {
         self.path.iter().fold(root, |read, step| match step {
             Projection::Field { key, .. } => select_field(read, key.clone()),
-            Projection::Index(key) => select_entry(read, index(key)),
+            Projection::Index(key) => select_entry(read, index(key), None),
         })
     }
 
@@ -1363,16 +1363,50 @@ pub(crate) fn select_field(container: Expr, key: ProjKey) -> Expr {
     Expr::apply(container, projection).with_ty(field)
 }
 
-/// Read the entry of `container` at `key`, typed as [`select_field`] is.
-pub(crate) fn select_entry(container: Expr, key: Expr) -> Expr {
+/// Read the entry of `container` at `key`, typed as [`select_field`] is: the step `[𝑘]` of a
+/// place's path, for a path inference has accepted.
+///
+/// A collection over an explicit domain holds every key its type admits, so the read is the
+/// total application `𝑘 ▷ 𝑐`. A collection indexed by a witness, a partial map or a list, holds
+/// only the keys its value has. Inference accepted the step as a `!` step, so the facts where the
+/// path stands prove `𝑘` present, and the read is the checked lookup's payload
+/// `(𝑐, 𝑘) ▷ lookup? ▷ variant_project(`some)`. A total application there would require `𝑘` in
+/// the witness, which no type of `𝑘` states. `option` is `std`'s `Option` declaration, the checked
+/// lookup's answer type; a tree with a partial collection links `std`.
+pub(crate) fn select_entry(
+    container: Expr,
+    key: Expr,
+    option: Option<&std::rc::Rc<crate::ccl::nominal::NominalDecl>>,
+) -> Expr {
     if container.ty == Type::Hole {
         return Expr::apply(key, container);
     }
-    let Type::Fun { codomain, .. } = container.ty.read_value_type().peel_refinements() else {
-        unreachable!("inference checks presence of an indexed key in an explicit domain");
+    let content = container.ty.read_value_type().clone();
+    let Some(entry) = content.peel_refinements().codomain() else {
+        unreachable!("inference checks that an indexed place is a collection: {content}");
     };
-    let entry = (**codomain).clone();
-    Expr::apply(key, container).with_ty(entry)
+    if !content.is_witness_indexed() {
+        return Expr::apply(key, container).with_ty(entry);
+    }
+    let option = option.expect("a tree that indexes a partial collection links `std`'s `Option`");
+    let answer = Type::option_of(option, entry.clone());
+    let pair = Expr::tuple(vec![container, key]);
+    let pair_ty = Type::tuple(pair_types(&pair));
+    let pair = pair.with_ty(pair_ty.clone());
+    let lookup = Expr::builtin(crate::ccl::Builtin::LookupChecked)
+        .with_ty(Type::fun(pair_ty, answer.clone()));
+    let looked_up = Expr::apply(pair, lookup).with_ty(answer.clone());
+    let some = crate::ccl::FieldKey::Name(option.tag(crate::ccl::V_SOME.name()));
+    let payload = Expr::builtin(crate::ccl::Builtin::VariantProject(some))
+        .with_ty(Type::fun(answer, entry.clone()));
+    Expr::apply(looked_up, payload).with_ty(entry)
+}
+
+fn pair_types(pair: &Expr) -> Vec<Type> {
+    let TypedExprNode::Tuple(elts) = &pair.node else {
+        unreachable!("built a tuple")
+    };
+    elts.iter().map(|e| e.ty.clone()).collect()
 }
 
 /// Visit every place type in `ty`, with whether it stands where a place may: the whole type of a

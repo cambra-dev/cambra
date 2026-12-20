@@ -1221,8 +1221,10 @@ fn a_cell_s_keys_in_a_transaction(#[case] expression: &str, #[case] expected: i6
 }
 
 /// A key of a `Map` cell read after a write to the cell in the same transaction. The read sees
-/// the write: the insert's result binds the cell's next value, and a type that cannot state the
-/// insert forgets the binder rather than reading it.
+/// the write: the insert's result binds the cell's next value. A type states that `insert` where
+/// its key and value are terms a type may state, as here, and otherwise forgets the binder
+/// rather than reading it (`src/ccl/design/type-inference.md`,
+/// "A discharge of a term a type may not state").
 #[rstest::rstest]
 #[case::looked_up(r#"c["c"] := 5"#, "sum([c[k]! for k in keys(c)])", 8)]
 #[case::at_a_bound_key(r#"c["a"] := 5"#, "c[x].unwrap_or(0)", 5)]

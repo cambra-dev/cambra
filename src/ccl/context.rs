@@ -3595,7 +3595,9 @@ fn run_passes(
     // pre-channelize one.
     // The mutelim audit isolates induction lowering between its input and output trees.
     let audit_mutelim = ProvenanceAudit::start("mutelim", "post-transact..post-letrec", &expr);
-    let phase_out = recorded(capture_provenance, Phase::Letrec, || mut_elim::run(expr));
+    let phase_out = recorded(capture_provenance, Phase::Letrec, || {
+        mut_elim::run(expr, ctx.lowering.std_option.as_ref())
+    });
     audit_mutelim.finish(&phase_out);
     settle(
         &phase_out,

@@ -5912,9 +5912,8 @@ with begin():
   through exact-domain collections, and `!` index steps through a partial map's entry where the
   facts in scope prove the key present, such as the `some` arm of a `match` on the entry. A
   terminal index may write a partial map. It cannot yet reestablish a refinement of a
-  containing value or write a key-dependent codomain, and a `!` step through a partial map
-  that the same block wrote earlier and then read again is not compiled yet. The product's
-  shape must be known at the write; an annotation may leave the field types to inference.
+  containing value or write a key-dependent codomain. The product's shape must be known at the
+  write; an annotation may leave the field types to inference.
 
   ```python
   index: Cell(Map(String, Set(String))) := empty_map()
