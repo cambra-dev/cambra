@@ -1354,6 +1354,7 @@ mod tests {
                 Phase::Infer,
                 Phase::Inline,
                 Phase::LambdaElim,
+                // `mut_read::reveal`, which mutability elimination runs, rewrites the held terms.
                 Phase::Letrec,
                 Phase::Planning,
                 Phase::Transact

@@ -386,6 +386,18 @@ impl<'m> Walk<'m> {
                 if !counted.insert((id, inside)) {
                     return;
                 }
+                // A term that reads the name nowhere free holds no occurrence of it. Its free
+                // names leave out element references and Pi references, so those are counted.
+                let (target, plain) = (
+                    target.clone(),
+                    target.elem_index().is_none() && target.pi_bound_index().is_none(),
+                );
+                if plain && !self.relative(term).contains(&target) {
+                    return;
+                }
+                let Ask::One { shift, .. } = &mut self.ask else {
+                    unreachable!("the ask does not change during a walk")
+                };
                 *shift += entered;
                 self.expr(term);
                 let Ask::One { shift, .. } = &mut self.ask else {
@@ -394,16 +406,7 @@ impl<'m> Walk<'m> {
                 *shift -= entered;
             }
             Ask::All { .. } | Ask::Among { .. } => {
-                let relative = match self.memo.get(&id) {
-                    Some(names) => Rc::clone(names),
-                    None => {
-                        let mut walk = Walk::all(self.reads, self.memo);
-                        walk.expr(term);
-                        let names = Rc::new(walk.into_names());
-                        self.memo.insert(id, Rc::clone(&names));
-                        names
-                    }
-                };
+                let relative = self.relative(term);
                 // Read where the term stands: an element reference written one index lower
                 // there, past the refinement the predicate is in.
                 for name in relative.iter() {
@@ -415,6 +418,26 @@ impl<'m> Walk<'m> {
                 }
             }
         }
+    }
+}
+
+impl Walk<'_> {
+    /// The names `term` reads free relative to itself under this walk's reads, derived once per
+    /// walk and, while a compile's [`crate::ccl::held_facts::Scope`] is open, once per compile.
+    fn relative(&mut self, term: &Rc<Expr>) -> Rc<BTreeSet<Name>> {
+        let id = Rc::as_ptr(term);
+        if let Some(names) = self.memo.get(&id) {
+            return Rc::clone(names);
+        }
+        let reads = self.reads;
+        let memo = &mut *self.memo;
+        let names = crate::ccl::held_facts::free_names(term, (reads.types, reads.writes), || {
+            let mut walk = Walk::all(reads, memo);
+            walk.expr(term);
+            Rc::new(walk.into_names())
+        });
+        self.memo.insert(id, Rc::clone(&names));
+        names
     }
 }
 

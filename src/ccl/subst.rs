@@ -1384,6 +1384,20 @@ impl Subst {
     /// bound-copying arm. Each payload visited gets a new `Rc` ([`Mapping::Discharge`] says
     /// why).
     pub fn for_each_discharge_term_mut(&mut self, f: &mut impl FnMut(&mut TypedExpr)) {
+        self.map_payload_terms(&mut |t| {
+            let mut term = t.clone_preserving_ids();
+            f(&mut term);
+            Rc::new(term)
+        });
+    }
+
+    /// Replace each captured term, a discharge's or a keyed join's and each elimination's payload,
+    /// with what `f` makes of its allocation. A payload is a template, so `f` copies it at its own
+    /// identities, as [`Self::for_each_discharge_term_mut`] does.
+    pub(crate) fn map_payload_terms(
+        &mut self,
+        f: &mut impl FnMut(&Rc<TypedExpr>) -> Rc<TypedExpr>,
+    ) {
         if self
             .binders
             .values()
@@ -1391,23 +1405,16 @@ impl Subst {
         {
             for m in self.binders.make_mut().values_mut() {
                 match m {
-                    Mapping::Discharge(t) | Mapping::Join(Some(t), _) => {
-                        let mut term = t.clone_preserving_ids();
-                        f(&mut term);
-                        *t = Rc::new(term);
-                    }
+                    Mapping::Discharge(t) | Mapping::Join(Some(t), _) => *t = f(t),
                     Mapping::Rename(_) | Mapping::Join(None, _) => {}
                 }
             }
         }
-        // A payload is a template, so it is copied at its own identities, as a discharge's is.
         for e in &mut self.elims {
             let (Elim::Top(t) | Elim::Kind(_, t) | Elim::ReadBack(_, t)) = e else {
                 continue;
             };
-            let mut copy = t.clone_preserving_ids();
-            f(&mut copy);
-            *t = Rc::new(copy);
+            *t = f(t);
         }
     }
 
@@ -1484,6 +1491,16 @@ impl Subst {
     /// instance of a definition reads its bounds under the binders the instance gives the
     /// definition's own.
     pub(crate) fn rename_names(&self, renames: &crate::ccl::scope::Renames, ids: Ids) -> Subst {
+        let mut out = self.rename_binders(renames, ids);
+        out.for_each_discharge_term_mut(&mut |t| {
+            crate::ccl::scope::rename_names_in_term(t, renames, ids);
+        });
+        out
+    }
+
+    /// [`Self::rename_names`] with the captured terms left as they are: the keys, the renames'
+    /// targets and the witness half's types renamed.
+    pub(crate) fn rename_binders(&self, renames: &crate::ccl::scope::Renames, ids: Ids) -> Subst {
         let name = |n: &Binder| renames.get(n).cloned().unwrap_or_else(|| n.clone());
         let mut out = self.clone();
         if self.binders.iter().any(|(key, mapping)| {
@@ -1502,9 +1519,6 @@ impl Subst {
                 })
                 .collect();
         }
-        out.for_each_discharge_term_mut(&mut |t| {
-            crate::ccl::scope::rename_names_in_term(t, renames, ids);
-        });
         out.map_witness_half(
             |w| *w,
             Rc::clone,
@@ -5636,6 +5650,20 @@ impl<'a> PiWalk<'a> {
                 self.ids,
             )
         });
+        let question = crate::ccl::held_facts::PiQuestion {
+            class: match &self.mode {
+                PiMode::Close(enclosing) => {
+                    crate::ccl::held_facts::PiClass::Close(enclosing.to_vec())
+                }
+                PiMode::Open(_) | PiMode::OpenComponents(_) => {
+                    crate::ccl::held_facts::PiClass::Open
+                }
+                PiMode::Shift(by) => crate::ccl::held_facts::PiClass::Shift(*by),
+            },
+            depth,
+            elems: self.elems,
+            shadow: shadow.clone(),
+        };
         let key = (Rc::as_ptr(r.held()), depth, self.elems, shadow);
         let from_pass = pass_key.as_ref().and_then(|k| {
             // Type equality normalizes quoted terms and can open binders. Compare outside
@@ -5676,6 +5704,11 @@ impl<'a> PiWalk<'a> {
         // `PredMemo::rebuild` uses for its deriving branch. Without the guard the
         // fresh ids are minted with nothing recording, and surface as dangling
         // parents once a later recorded rewrite names the converted root.
+        // A conversion known to change nothing here is not walked again.
+        if crate::ccl::held_facts::pi_keeps(r.held(), &question) {
+            self.memo.insert(key, Rc::clone(r.held()));
+            return;
+        }
         let r_origin = Rc::clone(r.held());
         let (mut pred, before) = {
             let _g = crate::ccl::provenance::enter(
@@ -5688,6 +5721,9 @@ impl<'a> PiWalk<'a> {
             self.expr(vars, &mut pred, depth);
             (pred, before)
         };
+        if self.changed == before {
+            crate::ccl::held_facts::record_pi_keeps(r.held(), question);
+        }
         let done = if self.changed > before {
             // Occurrences that shared the original re-share the conversion
             // through the memo.
@@ -5966,105 +6002,144 @@ pub fn references_enclosing_function(ty: &Type) -> bool {
 /// dependent tuple's component `𝑘` depends on an earlier component exactly
 /// when this holds at `within = 𝑘`.
 pub fn references_binder_within(ty: &Type, within: u32) -> bool {
-    fn ty_scan(
-        ty: &Type,
-        depth: u32,
-        within: u32,
-        visited: &mut BTreeSet<(PredicateId, u32)>,
-    ) -> bool {
-        match ty {
-            Type::Base(_)
-            | Type::UIntRange(_)
-            | Type::DataSource(_)
-            | Type::Undetermined(_)
-            | Type::ChanDom(..)
-            | Type::Txn(_)
-            | Type::Hole
-            | Type::BarrierHole(_)
-            | Type::SharedHole(_)
-            | Type::Param(_)
-            | Type::Infer(_) => false,
-            Type::Poly(poly) => poly.types().any(|t| ty_scan(t, depth, within, visited)),
-            Type::BoundedHole(t) => ty_scan(t, depth, within, visited),
-            Type::Fun {
-                fun_kind,
-                domain,
-                codomain,
-                capabilities,
-                ..
-            } => {
-                // A sum's candidates stand where its domain does ([`PiWalk`]).
-                fun_kind
-                    .witnesses()
-                    .iter()
-                    .any(|w| w.types().any(|t| ty_scan(t, depth, within, visited)))
-                    || ty_scan(domain, depth, within, visited)
-                    || capabilities.stated_set().is_some_and(|set| {
-                        set.key_names().iter().any(|n| {
-                            n.pi_bound_index()
-                                .is_some_and(|i| i > depth && i - depth - 1 < within)
-                        })
-                    })
-                    || ty_scan(codomain, depth + 1, within, visited)
+    let mut reach = BTreeSet::new();
+    let mut memo = HashMap::new();
+    pi_reach_of_type(ty, 0, &mut reach, &mut memo);
+    reach.range(..within).next().is_some()
+}
+
+/// The binders outside a held term that it reads by Pi index: for each reference with index `𝑖`
+/// reached across `𝑐` crossings inside the term, `𝑖 − 𝑐` where `𝑖 ≥ 𝑐`. A term standing `𝑑`
+/// crossings inside a type reads that type's binder `𝑟 − 𝑑` for each `𝑟` here. It depends on the
+/// term alone, so it is derived once per allocation ([`crate::ccl::held_facts`]); `memo` holds the
+/// terms derived in this call when no compile scope is open.
+fn outward_pi_reach(
+    term: &Rc<TypedExpr>,
+    memo: &mut HashMap<PredicateId, Rc<BTreeSet<u32>>>,
+) -> Rc<BTreeSet<u32>> {
+    if let Some(known) = memo.get(&Rc::as_ptr(term)) {
+        return Rc::clone(known);
+    }
+    let reach = crate::ccl::held_facts::pi_reach(term, || {
+        let mut out = BTreeSet::new();
+        pi_reach_of_expr(term, 0, &mut out, memo);
+        Rc::new(out)
+    });
+    memo.insert(Rc::as_ptr(term), Rc::clone(&reach));
+    reach
+}
+
+/// Add to `out` the binder each Pi reference in `ty` reads, as `𝑖 − 𝑐` for a reference `𝑖` reached
+/// `𝑐` crossings below where `ty` stands plus `crossed`. The crossings are [`PiWalk`]'s: a
+/// function's codomain, a dependent tuple's later components, a family's body.
+fn pi_reach_of_type(
+    ty: &Type,
+    crossed: u32,
+    out: &mut BTreeSet<u32>,
+    memo: &mut HashMap<PredicateId, Rc<BTreeSet<u32>>>,
+) {
+    let mut held = |t: &Rc<TypedExpr>, out: &mut BTreeSet<u32>| {
+        out.extend(
+            outward_pi_reach(t, memo)
+                .range(crossed..)
+                .map(|r| r - crossed),
+        )
+    };
+    match ty {
+        Type::Base(_)
+        | Type::UIntRange(_)
+        | Type::DataSource(_)
+        | Type::Undetermined(_)
+        | Type::ChanDom(..)
+        | Type::Txn(_)
+        | Type::Hole
+        | Type::BarrierHole(_)
+        | Type::SharedHole(_)
+        | Type::Param(_)
+        | Type::Infer(_)
+        // A witness reference is a leaf in its own namespace: it neither is nor crosses a Pi
+        // index.
+        | Type::WitnessRef(_) => {}
+        Type::Poly(poly) => poly.types().for_each(|t| pi_reach_of_type(t, crossed, out, memo)),
+        Type::BoundedHole(t) => pi_reach_of_type(t, crossed, out, memo),
+        Type::Fun {
+            fun_kind,
+            domain,
+            codomain,
+            capabilities,
+            ..
+        } => {
+            // A sum's candidates stand where its domain does ([`PiWalk`]).
+            for w in fun_kind.witnesses() {
+                w.types().for_each(|t| pi_reach_of_type(t, crossed, out, memo));
             }
-            // Keyed by depth as well as by predicate: the answer depends on
-            // the crossings walked to reach the refinement, so one shared predicate
-            // reached at two depths is two questions. Keying on identity alone
-            // answers the second from the first and reports a dependent
-            // codomain as independent — the index would then lose its binder.
-            Type::Refinement(base, refinements) => {
-                refinements.iter().any(|r| {
-                    visited.insert((r.predicate_id(), depth))
-                        && expr_scan(&r.predicate, depth, within, visited)
-                }) || ty_scan(base, depth, within, visited)
+            pi_reach_of_type(domain, crossed, out, memo);
+            // A capability key is read under the function's binder.
+            if let Some(set) = capabilities.stated_set() {
+                out.extend(
+                    set.key_names()
+                        .iter()
+                        .filter_map(|n| n.pi_bound_index())
+                        .filter(|i| *i > crossed)
+                        .map(|i| i - crossed - 1),
+                );
             }
-            Type::Tuple(ts) | Type::OpenTuple(ts) => {
-                ts.iter().any(|t| ty_scan(t, depth, within, visited))
+            pi_reach_of_type(codomain, crossed + 1, out, memo);
+        }
+        Type::Refinement(base, refinements) => {
+            for r in refinements {
+                held(&r.predicate, out);
             }
-            Type::DepTuple(cs) => cs
+            pi_reach_of_type(base, crossed, out, memo);
+        }
+        Type::Tuple(ts) | Type::OpenTuple(ts) | Type::Nominal(_, ts) => {
+            ts.iter().for_each(|t| pi_reach_of_type(t, crossed, out, memo))
+        }
+        Type::DepTuple(cs) => {
+            for (k, (_, t)) in cs.iter().enumerate() {
+                pi_reach_of_type(t, crossed + k as u32, out, memo);
+            }
+        }
+        Type::Family { binders, body } => {
+            binders
                 .iter()
-                .enumerate()
-                .any(|(k, (_, t))| ty_scan(t, depth + k as u32, within, visited)),
-            Type::Family { binders, body } => {
-                binders
-                    .iter()
-                    .any(|(_, t)| ty_scan(t, depth, within, visited))
-                    || ty_scan(body, depth + binders.len() as u32, within, visited)
+                .for_each(|(_, t)| pi_reach_of_type(t, crossed, out, memo));
+            pi_reach_of_type(body, crossed + binders.len() as u32, out, memo);
+        }
+        Type::Split { input, output } => {
+            pi_reach_of_type(input, crossed, out, memo);
+            pi_reach_of_type(output, crossed, out, memo);
+        }
+        Type::Record(fs) => fs
+            .iter()
+            .for_each(|(_, t)| pi_reach_of_type(t, crossed, out, memo)),
+        Type::Variant(tags, _) => tags
+            .iter()
+            .for_each(|(_, t)| pi_reach_of_type(t, crossed, out, memo)),
+        Type::History { function, .. } => pi_reach_of_type(function, crossed, out, memo),
+        Type::WitnessProjection(_) | Type::FamilyApp(_) => {
+            for t in ty.held_terms() {
+                held(t, out);
             }
-            Type::Nominal(_, ts) => ts.iter().any(|t| ty_scan(t, depth, within, visited)),
-            Type::Split { input, output } => {
-                ty_scan(input, depth, within, visited) || ty_scan(output, depth, within, visited)
-            }
-            Type::Record(fs) => fs.iter().any(|(_, t)| ty_scan(t, depth, within, visited)),
-            Type::Variant(tags, _) => tags.iter().any(|(_, t)| ty_scan(t, depth, within, visited)),
-            Type::History { function, .. } => ty_scan(function, depth, within, visited),
-            // A witness reference is a leaf in its own namespace: it neither is
-            // nor crosses a Pi index.
-            Type::WitnessRef(_) => false,
-            Type::WitnessProjection(_) | Type::FamilyApp(_) => ty.held_terms().any(|t| {
-                visited.insert((Rc::as_ptr(t), depth)) && expr_scan(t, depth, within, visited)
-            }),
         }
     }
-    fn expr_scan(
-        e: &TypedExpr,
-        depth: u32,
-        within: u32,
-        visited: &mut BTreeSet<(PredicateId, u32)>,
-    ) -> bool {
-        if matches!(&e.node, TypedExprNode::Var(n)
-            if n.pi_bound_index().is_some_and(|i| i >= depth && i - depth < within))
-        {
-            return true;
-        }
-        let mut found = false;
-        e.walk_type_slots(|t| found = found || ty_scan(t, depth, within, visited));
-        if found {
-            return true;
-        }
-        e.fold_children(false, |acc, c| acc || expr_scan(c, depth, within, visited))
+}
+
+/// [`pi_reach_of_type`] for a term: its references, and its nodes' type slots.
+fn pi_reach_of_expr(
+    e: &TypedExpr,
+    crossed: u32,
+    out: &mut BTreeSet<u32>,
+    memo: &mut HashMap<PredicateId, Rc<BTreeSet<u32>>>,
+) {
+    if let TypedExprNode::Var(n) = &e.node
+        && let Some(i) = n.pi_bound_index()
+        && i >= crossed
+    {
+        out.insert(i - crossed);
     }
-    ty_scan(ty, 0, within, &mut BTreeSet::new())
+    e.walk_type_slots(|t| pi_reach_of_type(t, crossed, out, memo));
+    e.walk_children(|c| pi_reach_of_expr(c, crossed, out, memo));
 }
 
 /// Does `codomain`, just extracted from a function binding `binder`, depend on

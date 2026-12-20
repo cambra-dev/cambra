@@ -6234,8 +6234,17 @@ impl NormalFormCache {
         {
             return (Rc::clone(&cached.normal), cached.in_every_run);
         }
-        let (normal, in_every_run) = ccl_utils::normal_form_detached(term);
-        let normal = Rc::new(normal);
+        let (normal, in_every_run) = match crate::ccl::held_facts::normal_form(term) {
+            Some(normal) => (normal, true),
+            None => {
+                let (normal, in_every_run) = ccl_utils::normal_form_detached(term);
+                let normal = Rc::new(normal);
+                if in_every_run {
+                    crate::ccl::held_facts::record_normal_form(term, &normal);
+                }
+                (normal, in_every_run)
+            }
+        };
         *self.0.borrow_mut() = Some(CachedNormal {
             of: Rc::clone(term),
             normal: Rc::clone(&normal),

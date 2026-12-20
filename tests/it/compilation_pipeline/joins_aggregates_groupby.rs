@@ -251,18 +251,45 @@ fn a_group_by_over_a_sum(#[case] source: &str, #[case] expected: &str) {
 
     out << f(box(xss))
 "#}, "[(): 9]")]
+// Both group-bys in a function. The held copy of the inner group key's lambda names its own
+// binder in its stamped type, which renaming an instance must leave bound to the lambda.
+#[case::both_group_bys_in_a_function(indoc! {r#"
+    xss = [box([2, 3]), box([4])]
+    out = test_sink()
+
+    def f(m: List(List(Int))) => Int:
+        lines = [it for o in m for it in o]
+        rev = [sum(g) for g in groupby(lines, \l -> l)]
+        sum([max(g) for g in groupby(rev, \t -> 0)])
+
+    out << f(box(xss))
+"#}, "[(): 4]")]
+// The inner group-by in a helper the outer one's function calls. Its result is keyed by the
+// group key, so it is a map rather than a list.
+#[case::the_inner_group_by_in_a_helper(indoc! {r#"
+    xss = [box([2, 3]), box([4])]
+    out = test_sink()
+
+    def sums(m: List(List(Int))) => Map(Int, Int):
+        lines = [it for o in m for it in o]
+        box([sum(g) for g in groupby(lines, \l -> l)])
+
+    def f(m: List(List(Int))) => Int:
+        sum([max(g) for g in groupby(sums(m), \t -> 0)])
+
+    out << f(box(xss))
+"#}, "[(): 4]")]
 fn a_group_by_over_a_group_by(#[case] source: &str, #[case] expected: &str) {
     check_sink(source, expected);
 }
 
-// The neighbour of `a_group_by_over_a_group_by` with both group-bys in a function panics in
-// scoping. Instantiating the function renames its binders, and a term a type holds binds the
-// group key `__gb_k` under a type that reads the outer binder of that name: some copy of a held
-// term is not freshened. The panic is in `retarget_held` (`src/ccl/scope.rs`), reached from
-// `rename_instance_binders` (`src/ccl/infer/solver/scheme.rs`). The copy is not yet found.
+// Three levels in a function: {2}, {3}, {4}, then their sums by `t // 3`, {2} and {3, 4}, then
+// one group of the maxima 2 and 4. A debug build compiles it in about 7 s at a peak of 2.6 GB
+// resident, against 0.8 s for two levels (`a_group_by_over_a_group_by`): each level multiplies
+// the work in planning, as `pin_a_group_by_over_a_group_by_in_a_transaction` states.
 #[test]
-#[should_panic(expected = "may read the outer binder of that name")]
-fn pin_a_group_by_over_a_group_by_in_a_function() {
+#[ignore = "compiles in about 7 s at a peak of 2.6 GB resident in a debug build"]
+fn three_group_bys_in_a_function() {
     check_sink(
         indoc! {r#"
             xss = [box([2, 3]), box([4])]
@@ -271,23 +298,21 @@ fn pin_a_group_by_over_a_group_by_in_a_function() {
             def f(m: List(List(Int))) => Int:
                 lines = [it for o in m for it in o]
                 rev = [sum(g) for g in groupby(lines, \l -> l)]
-                sum([max(g) for g in groupby(rev, \t -> 0)])
+                par = [max(g) for g in groupby(rev, \t -> t // 3)]
+                sum([sum(g) for g in groupby(par, \u -> 0)])
 
             out << f(box(xss))
         "#},
-        "[(): 4]",
+        "[(): 6]",
     );
 }
 
 // A storefront rollup as a plain function: three map cells, helpers that match on a lookup, a
 // generator over each order's items, a two-level group-by, a sum, a distinct and a max over
-// sums. It panics in scoping as `pin_a_group_by_over_a_group_by_in_a_function` does. A debug
-// build reaches the panic after about 12 s at a peak of 17 GB resident, which exhausts a CI
-// runner; `pin_a_group_by_over_a_group_by_in_a_function` pins the same panic in 0.2 s.
-#[test]
-#[ignore = "peaks at 17 GB resident in a debug build before the panic it pins"]
-#[should_panic(expected = "may read the outer binder of that name")]
-fn pin_the_storefront_as_a_plain_function() {
+// sums. A debug build compiles it in about 2 s at a peak of 1 GB resident.
+#[rstest]
+#[timeout(Duration::from_secs(60))]
+fn the_storefront_as_a_plain_function() {
     check_sink(
         indoc! {r#"
             orders: Cell(Map(String, {customer: String, items: List({sku: String, qty: Int}), status: String})) := empty_map()
@@ -331,17 +356,58 @@ fn pin_the_storefront_as_a_plain_function() {
                 orders["o1"] := (customer="u1", items=box([(sku="p", qty=2)]), status="paid")
                 out << storefront()
         "#},
-        "[]",
+        r#"[["eu": (active: 1, top: 0)]]"#,
     );
 }
 
-// A group-by over a group-by over a map cell's values, in a transaction, compiles in about a
-// minute in a debug build. The terms the types hold nest once per group-by and per binding that
-// reads one, and the walks over held terms in planning visit a shared term once per path to it,
-// a number exponential in the nesting: `compile_refinement_predicates` and `lambda_elim` of the
-// predicates, `free_names`, `held::rewrite_held` and `references_binder_within`.
+// A group-by over a generator over each row's boxed list: conversion refuses the `unbox` that
+// narrows the boxed list's keys, tiled as `0..`, to its witness's bound `0..1`.
 #[test]
-#[ignore = "compiles in about a minute: the walks over held terms are exponential in their nesting"]
+#[should_panic(
+    expected = "narrowing keys tiled as 0.. to its witness's bound 0..1 is not supported yet"
+)]
+fn pin_a_group_by_over_a_generator_over_boxed_lists() {
+    check_sink(
+        indoc! {r#"
+            out = test_sink()
+            os = [(items=box([(sku="p", qty=2)]), c="u")]
+            lines = [(o.c, it.qty) for o in os for it in o.items]
+            rev = [sum([l.1 for l in g]) for g in groupby(lines, \l -> l.0)]
+            out << sum(rev)
+        "#},
+        "[(): 2]",
+    );
+}
+
+// A group-by over a generator over a map cell's boxed lists, in a function that takes a
+// transaction: `lambda_elim` reports an internal error on the group's sum.
+#[test]
+#[should_panic(expected = "stage: \"lambdaElim\"")]
+fn pin_a_group_by_over_a_generator_over_a_cells_lists_in_a_function() {
+    check_sink(
+        indoc! {r#"
+            orders: Cell(Map(String, List(Int))) := box(map([("o1", box([2, 3]))]))
+            out = test_sink()
+
+            def f() => Int requires Transaction:
+                lines = [it for o in values(orders) for it in o]
+                rev = [sum(g) for g in groupby(lines, \l -> l)]
+                sum(rev)
+
+            with begin():
+                out << f()
+        "#},
+        "[5]",
+    );
+}
+
+// A group-by over a group-by over a map cell's values, in a transaction, compiles in about 16 s
+// in a debug build. Most of it is planning's `lambda_elim` of the lifted predicates: closing a
+// function type's binder rebuilds each predicate it holds, and each rebuilt predicate's normal
+// form is computed afresh, through substitutions that test at every node whether a name is free
+// below it, a walk of the node's whole subtree.
+#[test]
+#[ignore = "compiles in about 16 s in a debug build"]
 fn pin_a_group_by_over_a_group_by_in_a_transaction() {
     check_sink(
         indoc! {r#"

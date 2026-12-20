@@ -1726,6 +1726,11 @@ fn read_fan_out(
 /// `𝑠` is absent where the scrutinee is the element itself. Every leg reads one scrutinee, so
 /// legs whose scrutinees read back differently are not this shape. A payload binder is minted
 /// fresh, as [`read_eliminated_match`]'s is.
+///
+/// No other arm shape reaches a held term. A `case _:` default arm compiles to
+/// `(join, default) ▷ final_or_default`, which is not a disjoint join, and `lambda_elim` refuses
+/// one inside a lambda body (`pin_a_generator_over_a_helper_matching_with_a_default_arm`). CHL's
+/// `match` has no guards, and the scrutinee `Case` rule asserts that every arm's guard is `true`.
 fn read_projected_fan_out(
     vars: &mut dyn Vars,
     argument: &Expr,

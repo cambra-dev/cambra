@@ -491,6 +491,9 @@ pub(crate) fn assert_copied_apart_from(
     }
 }
 
+/// A term a freshening copied: the original, held so that its address is not reused, and the copy.
+type TermCopy = (Rc<TypedExpr>, Rc<TypedExpr>);
+
 /// Cache for [`freshen_above`]: each original quantified variable maps to its
 /// single fresh replacement so multiple occurrences share the same fresh var,
 /// and each quantified channel-domain name ([`Type::ChanDom`]) maps to its
@@ -554,6 +557,14 @@ pub struct FreshenCache {
     /// entered after it, so an argument whose type reads a binder of the use site flows into
     /// the instance ([`PolyScheme::instantiate_with_params`]).
     pub use_telescope: Option<Telescope>,
+    /// Each refinement predicate this freshening copied, by the original's allocation, with the
+    /// original and its copy ([`freshen_refinement_predicate`]). The original is held so that its
+    /// address cannot be reused while the entry stands.
+    pub(crate) predicates: HashMap<*const TypedExpr, TermCopy>,
+    /// Each substitution payload this freshening copied, by the original's allocation and
+    /// whether the instance's binder names were applied, with the original and its copy
+    /// ([`freshen_payload`]).
+    pub(crate) payloads: HashMap<(*const TypedExpr, bool), TermCopy>,
     /// The definition's enclosing scope, recorded at its binding. It determines which
     /// binders a copy keeps, independent of the scope where the copy stands.
     /// None for a copy that keeps every original name.
@@ -2750,20 +2761,12 @@ fn copy_obligation(
     }
 }
 
-/// Clone a refinement predicate and freshen its type slots through `cache`.
-///
-/// This installs a new `Rc` unconditionally and does not use a
-/// [`PredMemo`](crate::ccl::ccl_utils::PredMemo). Occurrences sharing one predicate
-/// before instantiation can therefore become separate allocations. The downstream
-/// cost is unmeasured. Possible remedies are a context-correct memo or retaining
-/// the origin for a vacuous freshen; neither is implemented here. See
-/// `ccl/design/type-inference.md`,
-/// "One known exception, scoped and unfixed: generic instantiation".
-///
-/// A sharing change must retain one node-id set per term. Reusing one rebuilt
-/// predicate across slots is valid; two distinct live terms carrying equal ids
-/// are not. `distinct_predicate_terms_never_share_a_node_id` in
-/// `src/ccl/panes.rs` guards that distinction.
+/// Clone a refinement predicate and freshen its type slots through `cache`, once per
+/// allocation: occurrences that share a predicate before instantiation share its copy after it.
+/// The copy depends on the predicate and on the copies `cache` records, and the cache maps each
+/// original handle and binder to one copy for the whole freshening, so a second occurrence would
+/// rebuild an equal term. Sharing the rebuilt term keeps one node-id set per term
+/// (`ccl/design/type-inference.md`, "Generic instantiation shares a predicate's copy").
 fn freshen_refinement_predicate(
     solver: &mut Solver,
     lim: Level,
@@ -2776,10 +2779,18 @@ fn freshen_refinement_predicate(
     // recording that names no node is the shape for that, and each captured copy
     // carries its own origin from the hook, so every freshened node descends
     // from the scheme node it was copied from.
+    let key = Rc::as_ptr(&r.predicate);
+    if let Some((_, copy)) = cache.predicates.get(&key) {
+        return Refinement::born(Rc::clone(copy));
+    }
     let _f = crate::ccl::provenance::copy_frame("infer.freshen_predicate");
     let mut pred = (*r.predicate).duplicate();
     freshen_expr_type_slots(solver, &mut pred, lim, target, cache);
-    Refinement::born(Rc::new(pred))
+    let copy = Rc::new(pred);
+    cache
+        .predicates
+        .insert(key, (Rc::clone(&r.predicate), Rc::clone(&copy)));
+    Refinement::born(copy)
 }
 
 /// Freshen every type slot reachable from an expression, through one shared
@@ -2981,10 +2992,10 @@ fn seed_pairings_go(
     }
 }
 
-/// Freshen the payloads of a bound edge's substitution: each captured *term* has its type
-/// slots renamed through `cache`. Renames and an unkeyed join carry no term, so only
-/// [`crate::ccl::subst::Mapping::Discharge`] and keyed [`crate::ccl::subst::Mapping::Join`]
-/// entries are touched.
+/// Freshen the payloads of a bound edge's substitution: each captured *term* has the instance's
+/// binder names and its type slots renamed through `cache`. Renames and an unkeyed join carry no
+/// term, so only [`crate::ccl::subst::Mapping::Discharge`] and keyed
+/// [`crate::ccl::subst::Mapping::Join`] entries are touched.
 fn freshen_subst_payloads(
     solver: &mut Solver,
     lim: Level,
@@ -2996,9 +3007,9 @@ fn freshen_subst_payloads(
     let subst = if renames.is_empty() {
         subst.clone()
     } else {
-        subst.rename_names(&renames, crate::ccl::Ids::Fresh)
+        subst.rename_binders(&renames, crate::ccl::Ids::Fresh)
     };
-    freshen_subst_payload_terms(solver, lim, &subst, target, cache)
+    freshen_subst_payload_terms_renaming(solver, lim, &subst, &renames, target, cache)
 }
 
 /// [`freshen_subst_payloads`] with no binder renamed: the payloads' type slots and the witness
@@ -3010,10 +3021,50 @@ fn freshen_subst_payload_terms(
     target: FreshenLevel,
     cache: &mut FreshenCache,
 ) -> Subst {
+    let none = crate::ccl::scope::Renames::new();
+    freshen_subst_payload_terms_renaming(solver, lim, subst, &none, target, cache)
+}
+
+/// A payload's copy: the instance's names for the definition's binders it mentions, and its type
+/// slots freshened through `cache`. A payload shared by several substitutions is copied once per
+/// freshening, as a predicate is ([`freshen_refinement_predicate`]). `renames` holds the
+/// instance's name of every definition binder the payload mentions or none of them, and each
+/// binder's instance name is fixed for the freshening, so the copy depends on the payload and on
+/// whether renames apply.
+fn freshen_payload(
+    solver: &mut Solver,
+    lim: Level,
+    term: &Rc<TypedExpr>,
+    renames: &crate::ccl::scope::Renames,
+    target: FreshenLevel,
+    cache: &mut FreshenCache,
+) -> Rc<TypedExpr> {
+    let key = (Rc::as_ptr(term), !renames.is_empty());
+    if let Some((_, copy)) = cache.payloads.get(&key) {
+        return Rc::clone(copy);
+    }
+    let mut copy = term.clone_preserving_ids();
+    if !renames.is_empty() {
+        crate::ccl::scope::rename_names_in_term(&mut copy, renames, crate::ccl::Ids::Fresh);
+    }
+    freshen_expr_type_slots(solver, &mut copy, lim, target, cache);
+    let copy = Rc::new(copy);
+    cache
+        .payloads
+        .insert(key, (Rc::clone(term), Rc::clone(&copy)));
+    copy
+}
+
+fn freshen_subst_payload_terms_renaming(
+    solver: &mut Solver,
+    lim: Level,
+    subst: &Subst,
+    renames: &crate::ccl::scope::Renames,
+    target: FreshenLevel,
+    cache: &mut FreshenCache,
+) -> Subst {
     let mut subst = subst.clone();
-    subst.for_each_discharge_term_mut(&mut |t| {
-        freshen_expr_type_slots(solver, t, lim, target, cache)
-    });
+    subst.map_payload_terms(&mut |t| freshen_payload(solver, lim, t, renames, target, cache));
     // The witness half comes across too: its binders and the kinds it eliminates are this
     // instantiation's, and a discharge's type is freshened as any other type the bound carries.
     // Each kind an elimination names is freshened first, which also puts its binders' renames
