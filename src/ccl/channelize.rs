@@ -1,13 +1,12 @@
 //! Feed channelization — the feed-routing step of the unified phase.
 //!
 //! Eliminates `Defer`/`Feed`/`Define`/`ExprStmt` nodes by assembling each
-//! `defer` channel from its `<<` / `<<=` contributions and emitting each
-//! cluster of defers as one **mutually-scoped `Feed`-kind `LetRec` group** —
-//! the model's "feeds are the letrec's outputs" — so cross-channel references
-//! (`x <<= y`) need no binding order and a reference *cycle* among channels is
-//! rejected by the letrec causality rule (channels carry no guard, so a
-//! cycle has no well-founded solution). Recognition later flattens the acyclic
-//! group to dependency-ordered `let`s.
+//! `defer` channel from its `<<` / `<<=` contributions and binding each channel
+//! as a **`Feed`-kind `LetRec` group** of its own at its first reader, the model's
+//! "feeds are the letrec's outputs". The letrec causality rule rejects a reference
+//! *cycle* among channels (channels carry no guard, so a cycle has no well-founded
+//! solution), so the channels a cross-channel reference (`x <<= y`) relates bind in
+//! dependency order. Recognition later flattens each group to a `let`.
 //!
 //! Runs **immediately after [`crate::ccl::mut_elim::run`]** in
 //! [`crate::ccl::context::compile_program`], on a typed, inlined tree — but
@@ -64,7 +63,7 @@
 //! # Vocabulary
 //!
 //! Throughout this module, a **channel** is the expression that
-//! resolves a deferred binding: the value the cluster's letrec group
+//! resolves a deferred binding: the value its letrec group
 //! binds to `d_i`.  For a single `<<` feed the channel is
 //! that feed's value, lifted to `Fun(Unit, T)` at top level whatever `T`
 //! is; for multiple feeds it is their `++`-union; for feeds
@@ -85,11 +84,13 @@
 //!    `++` ([`TypedExprNode::Copair`]); lift scalar feeds
 //!    to `Fun(Unit, T)`; emit refined-source channels for filter-feed
 //!    Case shapes.
-//! 3. **Letrec emission.**  Bind the cluster's channels as one
-//!    `Feed`-kind `LetRec` group at the cluster wrap site
-//!    ([`bind_cluster_at_scope`]). Every channel is in scope of the
-//!    others, so the group needs no binding order.
-//!    [`check_letrec_causal`] rejects a reference cycle among them.
+//! 3. **Letrec emission.**  [`check_letrec_causal`] rejects a reference
+//!    cycle among the cluster's channels. Each channel then binds as a
+//!    `Feed`-kind `LetRec` group of its own, above the first expression
+//!    that reads it ([`bind_cluster_at_scope`]). The channels are placed
+//!    readers first ([`readers_first`]), so a channel binds above every
+//!    channel that reads it. The cluster's channels share no binding point:
+//!    one channel may read a binding that stands below another's first reader.
 //!
 //! There is deliberately no α-renaming step: uniquification runs before
 //! channelization, so a channel's captured free variable can never be shadowed
@@ -101,11 +102,10 @@
 //!
 //! Defers separated by intervening non-`Defer` lets (`let d_1 = D in
 //! let z = E in let d_2 = D in …`) form *separate* clusters.  Each
-//! is processed innermost-first.  When the outer cluster's
-//! [`bind_cluster_at_scope`] walks the post-inner-processing chain
-//! and finds a `Let` whose `bound_expr` references one of its own
-//! cluster names, the outer cluster's bindings are emitted at that
-//! `Let`'s position rather than at the body's terminal — so a defer
+//! is processed innermost-first.  When [`bind_cluster_at_scope`] places
+//! an outer cluster's channel in the post-inner-processing chain and finds
+//! a `Let` whose `bound_expr` references it, the channel is bound at that
+//! `Let`'s position rather than at the body's terminal, so a defer
 //! is always bound before any expression that mentions it.
 //!
 //! # Where to read more
@@ -2366,9 +2366,10 @@ fn place_element(ty: &Type) -> Option<Type> {
 
 /// Process a cluster of consecutive `let d_i = Defer in …` bindings.
 ///
-/// Walks `body` once per defer to extract its feeds/defines, then emits
-/// the channels as one `Feed`-kind letrec group ([`bind_cluster_at_scope`]),
-/// so both `x ≪= y; y ≪= [0, 1]` and `x ≪= [0, 1]; y ≪= x` are well scoped.
+/// Walks `body` once per defer to extract its feeds/defines, then binds
+/// each channel as a `Feed`-kind letrec group at its first reader, readers
+/// first ([`readers_first`]), so both `x ≪= y; y ≪= [0, 1]` and
+/// `x ≪= [0, 1]; y ≪= x` are well scoped.
 ///
 /// A single feed is the channel itself; multiple feeds union via
 /// [`TypedExprNode::Copair`]; a `Define` value is used directly; a top-level
@@ -2488,12 +2489,9 @@ fn channelize_cluster(
     // invariant in debug.
     #[cfg(debug_assertions)]
     assert_no_shadowed_captures(&rewritten, &channels);
-    // The cluster becomes a **mutually-scoped `Feed`-kind letrec group** —
-    // the model's "feeds are the letrec's outputs" — so binding order inside
-    // the group is immaterial. The letrec causality rule rejects a cycle:
-    // channels carry no guard, so a reference cycle among them
-    // (`x <<= y; y <<= x`) has no well-founded solution — the same law that
-    // governs overwrite recursion, applied by the same checker.
+    // The letrec causality rule rejects a reference cycle among the cluster's channels:
+    // channels carry no guard, so a cycle (`x <<= y; y <<= x`) has no well-founded solution,
+    // the same law that governs overwrite recursion, applied by the same checker.
     let mut group: Vec<(TypedBinding, Expr)> = Vec::with_capacity(defer_names.len());
     for (name, occurrence) in defer_names {
         if let Some(channel) = channels.remove(&name) {
@@ -2519,7 +2517,34 @@ fn channelize_cluster(
             .clone();
         return Err(ctx.at_declaration(DeferError::MutuallyRecursiveCycle(name)));
     }
-    Ok(bind_cluster_at_scope(rewritten, group))
+    // Each channel binds as a `Feed`-kind letrec group of its own, at its first reader
+    // ([`bind_cluster_at_scope`]): the declarations a cluster shares give its channels no
+    // common binding point, since one channel may read a binding the spine introduces below
+    // another channel's first reader. A channel placed before every channel it reads binds
+    // above it, because placement stops above a group that reads the channel being placed.
+    Ok(readers_first(group)
+        .into_iter()
+        .fold(rewritten, |placed, channel| {
+            bind_cluster_at_scope(placed, vec![channel])
+        }))
+}
+
+/// `channels` ordered so that each comes after every channel that reads it. The causality check
+/// leaves the references among them acyclic ([`check_letrec_causal`]).
+fn readers_first(mut channels: Vec<(TypedBinding, Expr)>) -> Vec<(TypedBinding, Expr)> {
+    let mut ordered = Vec::with_capacity(channels.len());
+    while !channels.is_empty() {
+        let unread = (0..channels.len())
+            .find(|&i| {
+                let name = &channels[i].0.name;
+                !channels.iter().enumerate().any(|(j, (_, channel))| {
+                    j != i && reads_cluster(channel, std::iter::once(name))
+                })
+            })
+            .expect("the causality check leaves the channels' references acyclic");
+        ordered.push(channels.remove(unread));
+    }
+    ordered
 }
 
 /// Debug invariant: channelization relies on **Barendregt uniqueness**
@@ -2801,17 +2826,17 @@ fn slot_contribution(
 }
 
 /// Walk `expr` through `Let` / `ExprStmt` bodies to the scope where the
-/// cluster's letrec group belongs, then emit it there
+/// letrec group of `group`'s channels belongs, then emit it there
 /// ([`emit_cluster_letrec`]). The bindings land at the body's
-/// terminal, *or* earlier — just above the first `Let` whose bound expression
-/// references a cluster name — so a cross-referencing defer is always bound
-/// before its use (the cross-cluster case in the module docs).
+/// terminal, *or* earlier — just above the first `Let` or `LetRec` whose bound
+/// expression references one of the channels — so a cross-referencing defer is
+/// always bound before its use (the cross-cluster case in the module docs).
 ///
 /// There is no shadow α-renaming: uniquification guarantees a channel's captured
 /// free variable is never rebound on this spine
 /// ([`assert_no_shadowed_captures`] checks it in debug).
 fn bind_cluster_at_scope(expr: Expr, group: Vec<(TypedBinding, Expr)>) -> Expr {
-    // Each node the cluster is placed under does what the cluster's channels do.
+    // Each node the group is placed under does what its channels do.
     bind_cluster_at_scope_in(expr, group).absorbing_children_capabilities()
 }
 
@@ -2936,11 +2961,9 @@ fn bind_cluster_at_scope_in(expr: Expr, group: Vec<(TypedBinding, Expr)>) -> Exp
     }
 }
 
-/// Wrap `inner` in the cluster's **`Feed`-kind letrec group** — every channel
-/// mutually in scope, so cross-channel references (`x <<= y`, in either
-/// direction) need no ordering. Recognition flattens the (causality-checked,
-/// therefore acyclic) group back to plain `let`s in dependency order for
-/// planning. An alias channel (`x <<= y`) leaves its binding typed by the
+/// Wrap `inner` in the **`Feed`-kind letrec group** `group`. Recognition
+/// flattens the (causality-checked, therefore acyclic) group to plain `let`s
+/// for planning. An alias channel (`x <<= y`) leaves its binding typed by the
 /// read's place type, whose rigid `ChanDom` the final [`erase_chan_domains`]
 /// substitution closes.
 fn emit_cluster_letrec(inner: Expr, group: Vec<(TypedBinding, Expr)>) -> Expr {
@@ -4305,12 +4328,10 @@ mod tests {
     // -----------------------------------------------------------------
 
     /// Cluster of three defers where channels reference each other in a
-    /// chain (`a` depends on `b` depends on `c`). The cluster is emitted as
-    /// one mutually-scoped `Feed`-kind letrec group — all three channels
-    /// bound together, order immaterial (recognition later flattens the
-    /// acyclic group to dependency-ordered lets).
+    /// chain (`a` depends on `b` depends on `c`). Each channel binds as a
+    /// `Feed`-kind letrec group of its own, above every channel that reads it.
     #[test]
-    fn run_three_defer_cluster_becomes_letrec_group() {
+    fn run_three_defer_cluster_binds_in_dependency_order() {
         // ```
         // a: Feed(_)
         // b: Feed(_)
@@ -4350,18 +4371,21 @@ mod tests {
         );
         let result = run(typed(with_a)).expect("cluster resolution should succeed");
         let s = symbolic(&result);
-        assert!(
-            s.contains("letrec"),
-            "cluster should be a letrec group: {s}"
-        );
-        let TypedExprNode::LetRec { bindings, .. } = &result.node else {
-            panic!("cluster should be emitted as a letrec group: {s}");
-        };
-        let names: Vec<&str> = bindings.iter().map(|(b, _)| b.name.base()).collect();
+        let mut names = Vec::new();
+        let mut at = &result;
+        while let TypedExprNode::LetRec { bindings, body } = &at.node {
+            names.push(
+                bindings
+                    .iter()
+                    .map(|(b, _)| b.name.base())
+                    .collect::<Vec<_>>(),
+            );
+            at = body;
+        }
         assert_eq!(
             names,
-            ["a", "b", "c"],
-            "all three channels bound in one group: {s}"
+            [["c"], ["b"], ["a"]],
+            "each channel bound on its own, above its readers: {s}"
         );
         assert!(!s.contains("defer"), "no Defer should remain: {s}");
     }
