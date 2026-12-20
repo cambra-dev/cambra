@@ -8210,7 +8210,7 @@ mod tests {
             };
             assert!(matches!(
                 fixture.targets().run(rows, &mut observer).unwrap(),
-                Ended::Paused(_)
+                Ended::Paused
             ));
             fixture.assert_run_cleared();
             assert_eq!(progress(&fixture.store), observer.observed.unwrap());
@@ -8245,7 +8245,7 @@ mod tests {
             };
             assert!(matches!(
                 targets.run(rows, &mut observer).unwrap(),
-                Ended::Done(_)
+                Ended::Done
             ));
             fixture.assert_run_cleared();
             assert!(progress(&fixture.store).0.is_terminal());

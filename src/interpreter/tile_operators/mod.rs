@@ -1900,16 +1900,15 @@ pub trait Breaker {
 
     fn finish_parallel_input(&self) {}
 
-    fn requires_ordered_input(&self) -> bool {
-        false
-    }
-
     /// The tiling of input `input`, which `consume_impl` pulls: what a morsel's guard is a guard of, and
     /// what a source pipeline's first morsels cut.
     fn input_tiling(&self, input: InputId) -> Tiling;
 
-    /// The guard this breaker has released of input `input`. Before the breaker's
-    /// [`finish`](Self::finish), a debug build checks that it covers the union of the guards of
+    /// The released region of `input` whose deliveries the dispatcher can skip.
+    /// An extraction waiting for its default reports an empty region even after it releases
+    /// its empty source. The default still needs a delivery through the same input.
+    ///
+    /// Before [`finish`](Self::finish), a debug build checks that the region covers the guards of
     /// every morsel the pipeline acknowledged, closed over the input's positions
     /// (`crate::interpreter::dispatcher::finish_pipeline`). A breaker releases what its input
     /// stated complete, so a region acknowledged and not released holds cells that never arrived,
