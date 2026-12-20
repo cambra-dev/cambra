@@ -40,6 +40,7 @@ pub type NodeId = *const TypedExpr;
 /// [`hash_free_var`]. This is what makes a subterm match its twin in another
 /// program regardless of how deeply each sits — the GumTree precondition.
 pub fn content_hash(e: &TypedExpr) -> ContentHash {
+    let _memo = HeldTermMemo::enter();
     ContentHash(hash_rel(
         e,
         &mut Vec::new(),
@@ -59,6 +60,7 @@ pub fn content_hash(e: &TypedExpr) -> ContentHash {
 /// resolves to, so a binding renamed between versions is invisible, and a
 /// same-spelled binding of something else is not mistaken for it.
 pub fn resolved_hash(e: &TypedExpr, scope: &[(&Name, u64)]) -> ContentHash {
+    let _memo = HeldTermMemo::enter();
     ContentHash(hash_rel(
         e,
         &mut Vec::new(),
@@ -72,6 +74,7 @@ pub fn resolved_hash(e: &TypedExpr, scope: &[(&Name, u64)]) -> ContentHash {
 /// Included fields and omitted type slots are specified in `src/ccl/design/diffing.md`,
 /// "Three hashes, three questions". Equal fingerprints do not prove equivalence.
 pub fn own_hash(e: &TypedExpr, scope: &[(&Name, u64)]) -> ContentHash {
+    let _memo = HeldTermMemo::enter();
     let free = FreeVars::ByBinder(scope);
     let env = &mut Vec::new();
     let wenv = &mut Vec::new();
@@ -354,7 +357,7 @@ fn hash_type<'a>(
         T::FamilyApp(app) => {
             app.param.spelling.hash(state);
             for a in &app.args {
-                hash_rel(&a.term, env, wenv, free).hash(state);
+                hash_held(&a.term, env, wenv, free).hash(state);
             }
         }
         // A declaration is identified by its module's path and its name, the same in
@@ -447,7 +450,7 @@ fn hash_type<'a>(
         // The projected sum is a term the type holds, hashed as a predicate is.
         T::WitnessProjection(p) => {
             p.position.hash(state);
-            hash_rel(&p.term, env, wenv, free).hash(state);
+            hash_held(&p.term, env, wenv, free).hash(state);
         }
         T::Tuple(tys) | T::OpenTuple(tys) => {
             tys.len().hash(state);
@@ -487,7 +490,7 @@ fn hash_type<'a>(
             hash_type(base, env, wenv, free, state);
             let mut predicates: Vec<u64> = refinements
                 .iter()
-                .map(|r| hash_rel(&r.predicate, env, wenv, free))
+                .map(|r| hash_held(&r.predicate, env, wenv, free))
                 .collect();
             predicates.sort_unstable();
             predicates.hash(state);
@@ -850,6 +853,83 @@ fn hash_payload<'a>(
             }
         }
     }
+}
+
+/// The hashes of the terms types hold, by the term's allocation and the scope it is hashed in,
+/// for the duration of one outermost hashing call. A held term is shared by every copy of the
+/// type that holds it, and the types of its own nodes hold terms in turn, so hashing each
+/// occurrence afresh hashes a term once per path to it, a number that grows exponentially with
+/// the nesting. A held term's hash depends on the term, the binders in scope (`env`, `wenv`) and
+/// how free variables resolve, which the key holds. The memo is dropped when the outermost call
+/// returns, so no address outlives the borrow it was taken from.
+struct HeldTermMemo {
+    outermost: bool,
+}
+
+/// [`HeldTermMemo`]'s key: the term's address, and fingerprints of the scope it is hashed in.
+type HeldTermKey = (*const TypedExpr, u64);
+
+thread_local! {
+    static HELD_TERM_HASHES: std::cell::RefCell<Option<HashMap<HeldTermKey, u64>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+impl HeldTermMemo {
+    fn enter() -> Self {
+        let outermost = HELD_TERM_HASHES.with(|m| {
+            let mut m = m.borrow_mut();
+            let outermost = m.is_none();
+            if outermost {
+                *m = Some(HashMap::new());
+            }
+            outermost
+        });
+        Self { outermost }
+    }
+}
+
+impl Drop for HeldTermMemo {
+    fn drop(&mut self) {
+        if self.outermost {
+            HELD_TERM_HASHES.with(|m| *m.borrow_mut() = None);
+        }
+    }
+}
+
+/// [`hash_rel`] of a term a type holds, through [`HeldTermMemo`].
+fn hash_held<'a>(
+    term: &'a TypedExpr,
+    env: &mut Vec<&'a Name>,
+    wenv: &mut Vec<crate::ccl::ty::WitnessId>,
+    free: FreeVars<'_>,
+) -> u64 {
+    let scope = {
+        let mut h = DefaultHasher::new();
+        env.hash(&mut h);
+        wenv.hash(&mut h);
+        match free {
+            FreeVars::BySpelling => 0u8.hash(&mut h),
+            FreeVars::ByBinder(binders) => {
+                1u8.hash(&mut h);
+                binders.as_ptr().hash(&mut h);
+                binders.len().hash(&mut h);
+            }
+        }
+        h.finish()
+    };
+    let key = (term as *const TypedExpr, scope);
+    if let Some(hit) =
+        HELD_TERM_HASHES.with(|m| m.borrow().as_ref().and_then(|m| m.get(&key).copied()))
+    {
+        return hit;
+    }
+    let hashed = hash_rel(term, env, wenv, free);
+    HELD_TERM_HASHES.with(|m| {
+        if let Some(m) = m.borrow_mut().as_mut() {
+            m.insert(key, hashed);
+        }
+    });
+    hashed
 }
 
 /// Hash one subtree under its positional binder environment and free-name policy.

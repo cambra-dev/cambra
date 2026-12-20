@@ -2583,11 +2583,27 @@ impl TypedExpr {
 
     /// Whether an argument list stands anywhere in this term, its types' quoted terms included.
     fn holds_an_argument_list(&self) -> bool {
-        let mut found = matches!(self.node, TypedExprNode::Arguments(_));
+        self.holds_an_argument_list_in(&mut std::collections::HashSet::new())
+    }
+
+    /// [`Self::holds_an_argument_list`], each held term visited once: a term a type holds is
+    /// shared by every copy of the type, and the types of its own nodes hold terms in turn, so a
+    /// walk that enters every occurrence visits a term once per path to it, a number that grows
+    /// exponentially with the nesting. `seen` holds the held terms already visited, none of
+    /// which holds an argument list, since the walk stops at the first one found.
+    fn holds_an_argument_list_in(&self, seen: &mut std::collections::HashSet<*const Self>) -> bool {
+        if matches!(self.node, TypedExprNode::Arguments(_)) {
+            return true;
+        }
+        let mut found = false;
         self.walk_type_slots(|ty| {
-            ty.walk_held_terms(&mut |t| found |= t.holds_an_argument_list());
+            ty.walk_held_terms(&mut |t| {
+                if !found && seen.insert(std::rc::Rc::as_ptr(t)) {
+                    found = t.holds_an_argument_list_in(seen);
+                }
+            });
         });
-        self.walk_children(|c| found |= c.holds_an_argument_list());
+        self.walk_children(|c| found = found || c.holds_an_argument_list_in(seen));
         found
     }
 

@@ -1,4 +1,5 @@
 use indoc::{formatdoc, indoc};
+use rstest_log::rstest;
 
 use super::helpers::{check_compile_error, check_scalar, check_sink};
 
@@ -1351,5 +1352,132 @@ fn a_map_cell_s_values_in_a_transaction() {
             n
         "#},
         Value::int(3),
+    );
+}
+
+/// A generator over the result of a helper the element calls. Inlining substitutes the element
+/// into the generator's dependent type, and the substituted term reads as the helper's body
+/// does: a `match` over an `Option` lambda elimination compiles to a fan-out over
+/// `variant_project`, which the normal form reads back as the `match` (`ccl_utils.rs`,
+/// `read_projected_fan_out`). A helper that ignores its argument leaves a dependent tuple that
+/// no component reads, which inlining restates as the plain tuple.
+#[rstest]
+#[case::a_helper_ignoring_its_argument(indoc! {r#"
+    def lines_of(c: String) => List(String):
+        box(["y"])
+
+    out << sum([1 for c in ["a", "b"] for i in lines_of(c)])
+"#}, "[(): 2]")]
+#[case::a_match_over_an_option(indoc! {r#"
+    def lines_of(o: Option(List(String))) => List(String):
+        match o:
+            case Option::some(xs):
+                xs
+            case Option::none:
+                box([])
+
+    opts = [Option::some(box(["x", "y"])), Option::none]
+    out << sum([1 for o in opts for i in lines_of(o)])
+"#}, "[(): 2]")]
+#[case::a_lookup_of_a_boxed_map(indoc! {r#"
+    m = box(map([("a", box(["x"]))]))
+
+    def lines_of(c: String) => List(String):
+        match m[c]:
+            case Option::some(cart):
+                cart
+            case Option::none:
+                box([])
+
+    out << sum([1 for c in ["a", "b"] for i in lines_of(c)])
+"#}, "[(): 1]")]
+#[case::a_lookup_of_a_cell(indoc! {r#"
+    carts: Cell(Map(String, List(String))) := box(map([("a", box(["x", "y"]))]))
+
+    def lines_of(c: String) => List(String) requires Transaction:
+        match carts[c]:
+            case Option::some(cart):
+                cart
+            case Option::none:
+                box([])
+
+    with begin():
+        out << sum([1 for c in ["a", "b"] for i in lines_of(c)])
+"#}, "[2]")]
+#[case::a_lookup_of_a_cell_over_its_keys(indoc! {r#"
+    carts: Cell(Map(String, List(String))) := box(map([("a", box(["x", "y"])), ("b", box(["z"]))]))
+
+    def lines_of(c: String) => List(String) requires Transaction:
+        match carts[c]:
+            case Option::some(cart):
+                cart
+            case Option::none:
+                box([])
+
+    with begin():
+        out << sum([1 for c in keys(carts) for i in lines_of(c)])
+"#}, "[3]")]
+#[case::a_lookup_of_an_empty_cell_over_its_keys(indoc! {r#"
+    carts: Cell(Map(String, List(String))) := empty_map()
+
+    def lines_of(c: String) => List(String) requires Transaction:
+        match carts[c]:
+            case Option::some(cart):
+                cart
+            case Option::none:
+                box([])
+
+    with begin():
+        out << sum([1 for c in keys(carts) for i in lines_of(c)])
+"#}, "[0]")]
+fn a_generator_over_a_helper_s_result(#[case] source: &str, #[case] expected: &str) {
+    check_sink(&format!("out = test_sink()\n{source}"), expected);
+}
+
+/// A map iterates its values. Entry iteration (`for k, v in m`) is `[Planned]`
+/// (`docs/chl-spec.md`, "4.6 `for` — iteration"). A pair binder over a map projects `.1` from a value that is not a
+/// tuple, which inference rejects. The rejected statement is recovered from, and its untyped
+/// nodes are not discharged into the inner generator's type (`infer/emit.rs`, `emit_apply`).
+#[rstest]
+#[case::a_pair_binder(indoc! {r#"
+    m = box(map([("c1", (lines=box(["a", "b"])))]))
+    sum([1 for c, cart in m for i in cart.lines])
+"#})]
+#[case::a_projection_of_the_element(indoc! {r#"
+    m = map([("c1", [1, 2])])
+    sum([i for kv in m for i in kv.1])
+"#})]
+fn a_pair_binder_over_a_map_is_rejected(#[case] source: &str) {
+    check_compile_error(source, "Type mismatch");
+}
+
+/// [`a_pair_binder_over_a_map_is_rejected`] over a map cell, read in a transaction.
+#[test]
+fn a_pair_binder_over_a_map_cell_is_rejected() {
+    let code = indoc! {r#"
+        carts: Cell(Map(String, {lines: List(String)})) := box(map([("c1", (lines=box(["a", "b"])))]))
+        out = test_sink()
+        with begin():
+            out << sum([1 for c, cart in carts for i in cart.lines])
+    "#};
+    match crate::it::differential::run_compiled(code) {
+        crate::it::differential::Compiled::Rejected(errors) => {
+            assert!(errors.contains("Type mismatch"), "{errors}")
+        }
+        other => panic!("expected the program to be rejected: {other}"),
+    }
+}
+
+/// The neighbour of [`a_pair_binder_over_a_map_is_rejected`] that iterates pairs: a list of
+/// them.
+#[test]
+fn a_pair_binder_over_a_list_of_pairs() {
+    check_sink(
+        indoc! {r#"
+            ps = [("c1", box([1, 2])), ("c2", box([4]))]
+            out = test_sink()
+            out << sum([i for c, xs in ps for i in xs])
+        "#},
+        "[(): 7]",
     );
 }

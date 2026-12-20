@@ -1678,6 +1678,7 @@ pub(super) fn emit_apply<C: Typing>(
     let list = argument_tuple(argument, false)
         .map(|(_, n)| n)
         .filter(|_| !matches!(function.node, TypedExprNode::Builtin(_)));
+    let recoveries_before = ctx.recoveries();
     let arguments = argument_tuple(argument, !ctx.reads_argument_lists()).filter(|_| {
         !matches!(
             function.node,
@@ -1767,6 +1768,12 @@ pub(super) fn emit_apply<C: Typing>(
         call_arity(function, &fn_ty, list)?;
     }
     borrowed_arguments(function, &fn_ty, argument, ctx)?;
+    // An argument holding a statement recovered from has untyped nodes, so it is not
+    // discharged into the codomain, as a `let`'s definition is not ([`emit_let`]). The program
+    // is already rejected; the application types as a failed statement does.
+    if ctx.recoveries() != recoveries_before {
+        return Ok(ctx.fresh());
+    }
     // The application's type is the function's codomain with its Pi binder
     // discharged to the argument (dependent application, design §5). `apply`
     // also pins the function/argument shapes with the one-way Apply edges

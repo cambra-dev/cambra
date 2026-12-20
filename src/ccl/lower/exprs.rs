@@ -100,7 +100,7 @@ pub(super) fn lower_call(
                 collection,
                 func.span,
                 ctx,
-                |collection, ctx| lower_groupby(collection, key_fn, func.span, ctx).0,
+                |collection, ctx| lower_groupby(collection, key_fn, true, func.span, ctx).0,
             ))
         }
         // set(xs) is a re-keying constructor ([`lower_rekeyed`];
@@ -595,10 +595,21 @@ fn bind_grouped(
 fn lower_groupby(
     collection: Expr,
     key_fn: Expr,
+    unbox: bool,
     span: Span,
     ctx: &mut LoweringContext,
 ) -> (Expr, Type) {
-    // Both operands are placed in the key domain and in the partition.
+    // Both operands are placed in the key domain and in the partition. A `groupby` the program
+    // writes reads its collection through `unbox`, as a comprehension reads its source: a
+    // group's domain is a refinement of the collection's positions, which for a sum are its
+    // witness, and the read names that witness through the bound collection rather than leaving
+    // it free. A re-keying constructor groups its argument's `elements`, which is no sum.
+    let collection = if unbox {
+        let unbox = ctx.tag_machinery(Expr::builtin(Builtin::Unbox), span, "lower.groupby");
+        ctx.tag_machinery(Expr::apply(collection, unbox), span, "lower.groupby")
+    } else {
+        collection
+    };
     let collection = MintedTerm::mint(collection);
     let key_fn = MintedTerm::mint(key_fn);
     let key_domain = {
@@ -685,7 +696,7 @@ fn rekeyed(
     sc: &'static str,
     ctx: &mut LoweringContext,
 ) -> Expr {
-    let (keyed, key_domain) = lower_groupby(elements, key_fn, span, ctx);
+    let (keyed, key_domain) = lower_groupby(elements, key_fn, false, span, ctx);
 
     let group_var = ctx.tag_machinery(Expr::var(group_binder), span, sc);
     let collapsed = collapse(group_var, span, ctx);
@@ -1533,26 +1544,26 @@ mod tests {
 
     #[rstest]
     // Variable collection and inline key lambda. The outer binder's domain is
-    // membership in what the key morphism `xs ≫ key` produces, and the `data_fun`
+    // membership in what the key morphism `xs ▷ unbox ≫ key` produces, and the `data_fun`
     // annotation on the lambda (not rendered here) is what makes it a collection.
     #[case(
         "groupby(xs, \\x -> x)",
-        "λ __gb_k : {_#0 | __elem ▷ ((xs ≫ (λ x → x)) ▷ collection_contains)} → cast(({_ | __elem ▷ xs ▷ (λ x → x) == __gb_k} ⤇ _), λ __gb_i → __gb_i ▷ xs)"
+        "λ __gb_k : {_#0 | __elem ▷ ((xs ▷ unbox ≫ (λ x → x)) ▷ collection_contains)} → cast(({_ | __elem ▷ (xs ▷ unbox) ▷ (λ x → x) == __gb_k} ⤇ _), λ __gb_i → __gb_i ▷ (xs ▷ unbox))"
     )]
     // List literal collection with a more complex key
     #[case(
         "groupby([1, 2, 3], \\x -> x // 2)",
-        "let __anf = [1, 2, 3]\nin λ __gb_k : {_#0 | __elem ▷ ((__anf ≫ (λ x → x // 2)) ▷ collection_contains)} → cast(({_ | __elem ▷ __anf ▷ (λ x → x // 2) == __gb_k} ⤇ _), λ __gb_i → __gb_i ▷ __anf)"
+        "let __anf = [1, 2, 3]\nin λ __gb_k : {_#0 | __elem ▷ ((__anf ▷ unbox ≫ (λ x → x // 2)) ▷ collection_contains)} → cast(({_ | __elem ▷ (__anf ▷ unbox) ▷ (λ x → x // 2) == __gb_k} ⤇ _), λ __gb_i → __gb_i ▷ (__anf ▷ unbox))"
     )]
     // Key is a variable reference (pre-defined function)
     #[case(
         "groupby(xs, key_fn)",
-        "λ __gb_k : {_#0 | __elem ▷ ((xs ≫ key_fn) ▷ collection_contains)} → cast(({_ | __elem ▷ xs ▷ key_fn == __gb_k} ⤇ _), λ __gb_i → __gb_i ▷ xs)"
+        "λ __gb_k : {_#0 | __elem ▷ ((xs ▷ unbox ≫ key_fn) ▷ collection_contains)} → cast(({_ | __elem ▷ (xs ▷ unbox) ▷ key_fn == __gb_k} ⤇ _), λ __gb_i → __gb_i ▷ (xs ▷ unbox))"
     )]
     // Keyed aggregation
     #[case(
         "[sum(x) for x in groupby(xs, key_fn)]",
-        "[Sum(x) for x in (λ __gb_k : {_#0 | __elem ▷ ((xs ≫ key_fn) ▷ collection_contains)} → cast(({_ | __elem ▷ xs ▷ key_fn == __gb_k} ⤇ _), λ __gb_i → __gb_i ▷ xs)) ▷ Iterable::elements]"
+        "[Sum(x) for x in (λ __gb_k : {_#0 | __elem ▷ ((xs ▷ unbox ≫ key_fn) ▷ collection_contains)} → cast(({_ | __elem ▷ (xs ▷ unbox) ▷ key_fn == __gb_k} ⤇ _), λ __gb_i → __gb_i ▷ (xs ▷ unbox))) ▷ Iterable::elements]"
     )]
     fn test_lower_groupby(#[case] code: &str, #[case] expected: &str) {
         let expr = parse_expr(code);

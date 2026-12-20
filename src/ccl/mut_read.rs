@@ -791,8 +791,8 @@ struct Definition {
     interval: (usize, usize),
 }
 
-/// Make every opaque `let` transparent, and restate each type that names one of its binders
-/// outside the binder's scope by the binder's definiens.
+/// Make every opaque `let` transparent, in the tree and in the terms its types hold, and restate
+/// each type that names one of its binders outside the binder's scope by the binder's definiens.
 ///
 /// Runs at the end of mutability elimination ([`crate::ccl::mut_elim::run`]). A read binder is
 /// opaque while inference runs because its definiens is a mutable variable, which no type may
@@ -815,20 +815,30 @@ struct Definition {
 pub(crate) fn reveal(root: &mut Expr) {
     let mut loops = HashSet::new();
     letrec_binders(root, &mut loops);
+    // A term a type holds is a copy of the tree's, and the two are compared by normal form, which
+    // discharges a transparent `let` and keeps an opaque one. A `let` is made transparent in
+    // both, or the copies stop denoting one term.
+    let memo = crate::ccl::ccl_utils::PredMemo::new();
+    crate::ccl::ccl_utils::walk_nodes_mut(root, &memo, &|_| true, &mut |e| match &mut e.node {
+        TypedExprNode::Let { binding, .. }
+            if binding.transparency == BindingTransparency::Opaque =>
+        {
+            binding.transparency = BindingTransparency::Transparent;
+            true
+        }
+        _ => false,
+    });
     fn collect(e: &mut Expr, loops: &mut HashSet<Name>) {
         if let TypedExprNode::Let {
             binding,
             bound_expr,
             ..
         } = &mut e.node
-        {
-            binding.transparency = BindingTransparency::Transparent;
-            if loops
+            && loops
                 .iter()
                 .any(|h| crate::ccl::ccl_utils::is_free(h, bound_expr))
-            {
-                loops.insert(binding.name.clone());
-            }
+        {
+            loops.insert(binding.name.clone());
         }
         e.walk_children_mut(|c| collect(c, loops));
     }

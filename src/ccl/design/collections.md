@@ -250,9 +250,12 @@ lookup binds the query key in its result type, where the group's domain reads it
 ### A group-by's collection is bound once
 
 Lowering binds a group-by's collection to an A-normalization temp and expands the group-by over
-that variable: `let __anf = 𝑐 in λ __gb_k : 𝐷 → cast(…, λ __gb_i → __gb_i ▷ __anf)`
+that variable: `let __anf = 𝑐 in λ __gb_k : 𝐷 → cast(…, λ __gb_i → __gb_i ▷ (__anf ▷ unbox))`
 (`lower/exprs.rs`, `bind_grouped`). The expansion places the collection in the key domain, in the
-groups' refinement and in the groups. Each copy is the variable, which every pass keeps as it
+groups' refinement and in the groups. Each place reads it through `unbox`, as a comprehension
+reads its source. A group's positions are the collection's, and for a sum they are its witness,
+which `unbox` names through the bound variable. A read of the sum itself leaves that witness free
+in the group's type. Each copy is the variable, which every pass keeps as it
 stands, so the copies stay one term. A-normalization floats the binding ahead of the statement,
 as it floats its own temps, so the binding scopes over every use of the group-by's value.
 

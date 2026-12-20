@@ -361,6 +361,13 @@ undeclared. That is a statement whose annotation fails on its own, `def f(x) => 
 with no `r` in scope. Each statement goes the two steps at most, and a run that recovers from no
 statement an earlier run did not, or recovers only from bare ones, is the last.
 
+A statement recovered from leaves untyped nodes in the expression around it, so emission discharges
+no term that holds one. A `let` whose definition holds one has no value to discharge, as a `let`
+whose definition did not type has none (`emit_let`). A `def` group member that holds one closes over
+nothing. An application whose argument holds one types as a fresh variable, as a failed statement
+does, rather than discharging the argument into its codomain (`emit_apply`). The program is already
+rejected, and the next run types the statement as a stand-in.
+
 Lowering stands the same placeholder in for a top-level statement it fails in, in any module
 (`stand_in_for_failed` in `lower/stmts.rs`). A usable annotation or declared mutable history
 survives a failed initializer; an annotation that itself fails to lower establishes no type.
@@ -1669,6 +1676,12 @@ give the same value at every argument the term is applied at.
   leaves `𝑔ᵢ`. A second leg guarded by the literal `true` has `true ∧ ¬𝑔₀`, which constant
   folding reduces to `¬𝑔₀`; that reads back as the guard `true`. A type holding a conditional
   chosen per row then compares equal to the point-free definition lambda elimination wrote for it;
+- an applied `match` that lambda elimination fanned out over its scrutinee's arms,
+  `𝑥 ▷ (⊔ᵢ (𝑠 ≫ variant_project(𝑐ᵢ) ≫ 𝑓ᵢ))`, reads back as `match 𝑥 ▷ 𝑠 { 𝑐ᵢ(𝑝) → 𝑝 ▷ 𝑓ᵢ }`.
+  The leg of an arm that reads the outer binder is `⟨id, 𝑠 ≫ variant_project(𝑐ᵢ)⟩ ≫ 𝑓ᵢ`, and its
+  arm reads back as `𝑐ᵢ(𝑝) → (𝑥, 𝑝) ▷ 𝑓ᵢ`. Every leg projects from the same scrutinee `𝑥 ▷ 𝑠`
+  (`ccl_utils::read_projected_fan_out`). A type holding a helper's `match` over a lookup then
+  compares equal to the point-free definition;
 - an applied form planning stages reads as the term it stages, since an application reaches only
   keys in its function's domain:
   - `𝑥 ▷ (𝑝 ▷ iterate)`, `𝑥 ▷ (𝑐 ▷ map_domain)`, an iteration source narrowed by a filter
@@ -4700,7 +4713,10 @@ generators"](ir.md#several-generators)). Its scheme keys the flattened collectio
 `(𝑘₁ : 𝛼₁) × … × 𝛼ₙ`, each `𝛼ᵢ` a variable standing under `𝑘₁ … 𝑘ᵢ₋₁`, so a generator whose source
 reads an outer element, as in `[x for xs in xss for x in xs]`, keys the result by a tuple whose
 component reads the outer key. The scheme builds the `DepTuple` whether or not a component reads
-an earlier one; compaction collapses it to the plain tuple where none does. The value `𝜈` stands
+an earlier one; compaction collapses it to the plain tuple where none does. Inlining β-reduces
+the terms a type holds, which can remove the last read of an earlier component, so it collapses
+such a tuple too (`ccl_utils::plain_tuples_where_independent`). In `[1 for c in cs for i in f(c)]`
+with `f(c) = box(["y"])`, the inner key's type reads `c` until `f` is inlined. The value `𝜈` stands
 under every key binder too, and the result reads it through the flattened tuple's projections,
 `(𝑝 : (𝑘₁ : 𝛼₁) × …) ⤇ 𝜈[𝑘ᵢ ↦ 𝑝.𝑖]`, which emission puts in at each use
 (`schemes::uncurried_value_at_its_tuple`). `channelize` keys a feed under nested loops by a

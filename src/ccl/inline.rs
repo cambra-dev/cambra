@@ -2142,7 +2142,7 @@ fn inline_in_type_predicates(
     scope: &mut BinderScope,
     memo: &PredMemo,
 ) {
-    walk_held_terms_mut(ty, memo, &(), &mut |pred, memo| {
+    let changed = walk_held_terms_mut(ty, memo, &(), &mut |pred, memo| {
         // A predicate the inlined binder does not occur in is reported
         // *unchanged*, so it keeps its origin `Rc` and stays pointer-shared with
         // its occurrences on other nodes rather than being reallocated at each
@@ -2154,6 +2154,10 @@ fn inline_in_type_predicates(
         *pred = inline_and_beta_reduce(old, name, lambda, scope, memo);
         true
     });
+    // The beta reduction can drop a dependent tuple's last read of an earlier component.
+    if changed {
+        crate::ccl::ccl_utils::plain_tuples_where_independent(ty);
+    }
 }
 
 /// Returns `true` when `expr` has `Var(name)` in the function position of its

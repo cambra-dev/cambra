@@ -1640,19 +1640,17 @@ fn a_declared_type_holding_a_map_is_invariant_in_its_key() {
     );
 }
 
-/// Not compiled yet: a map literal whose keys are records of two widths, under a key type that
-/// names the narrower one. The literal's keys join to `{x: Int}` before the key type is checked,
-/// so the key type admits them, and the two keys are one key of that type. Compilation panics
-/// instead of refusing the program at the literal's key join.
+/// A map literal whose keys are records of two widths, under a key type that names the narrower
+/// one, is refused: the key type's `==` takes `{x: Int}`, which the wider key is not.
 #[test]
-fn a_map_literal_with_keys_of_two_record_widths_panics() {
-    let msg = compile_panic(indoc! {r#"
-        m: Map({x: Int}, Int) = box(map([(x=1): 10, (x=1, y=2): 20]))
-        sum(m)
-    "#});
-    assert!(
-        msg.contains("substitution dropped the type of a replaced occurrence"),
-        "{msg}"
+fn a_map_literal_with_keys_of_two_record_widths_is_refused() {
+    check_compile_error(
+        indoc! {r#"
+            m: Map({x: Int}, Int) = box(map([(x=1): 10, (x=1, y=2): 20]))
+            sum(m)
+        "#},
+        "No Equatable instance for `==`: operand 1 is {x: {Int where _ == 1}, y: {Int where _ == \
+         2}}, but the only type accepted there is {x: Int}",
     );
 }
 

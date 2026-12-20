@@ -207,6 +207,154 @@ fn a_group_by_key_filters_a_binding_outside_it(#[case] code: &str, #[case] expec
     check_scalar(code, Value::int(expected));
 }
 
+/// A group-by over a collection whose type is a sum: a boxed map's values, and a map cell's
+/// values in a transaction. The group-by reads its collection through `unbox`, so a group's
+/// domain names the collection's witness through the bound collection
+/// (`src/ccl/design/collections.md`, "A group-by's collection is bound once").
+#[rstest]
+#[timeout(Duration::from_secs(60))]
+#[case::a_boxed_map(indoc! {r#"
+    m = box(map([("a", (sku="x", qty=2)), ("b", (sku="x", qty=3)), ("c", (sku="y", qty=5))]))
+    out = test_sink()
+    out << sum([sum([o.qty for o in g]) * 0 + 1 for g in groupby(values(m), \o -> o.sku)])
+"#}, "[(): 2]")]
+#[case::a_cell(indoc! {r#"
+    c: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 1), ("c", 2)]))
+    out = test_sink()
+    with begin():
+        out << sum([sum(g) for g in groupby(values(c), \v -> v)])
+"#}, "[4]")]
+fn a_group_by_over_a_sum(#[case] source: &str, #[case] expected: &str) {
+    check_sink(source, expected);
+}
+
+/// A group-by over the result of a group-by over a dependent generator's result.
+#[rstest]
+#[timeout(Duration::from_secs(60))]
+// Groups {2}, {3}, {4}, then one group of their sums.
+#[case::at_the_root(indoc! {r#"
+    xss = box([box([2, 3]), box([4])])
+    out = test_sink()
+    lines = [it for o in xss for it in o]
+    rev = [sum(g) for g in groupby(lines, \l -> l)]
+    out << sum([max(g) for g in groupby(rev, \t -> 0)])
+"#}, "[(): 4]")]
+// One group-by in a function: the sums of {2}, {3}, {4}.
+#[case::one_group_by_in_a_function(indoc! {r#"
+    xss = [box([2, 3]), box([4])]
+    out = test_sink()
+
+    def f(m: List(List(Int))) => Int:
+        lines = [it for o in m for it in o]
+        rev = [sum(g) for g in groupby(lines, \l -> l)]
+        sum(rev)
+
+    out << f(box(xss))
+"#}, "[(): 9]")]
+fn a_group_by_over_a_group_by(#[case] source: &str, #[case] expected: &str) {
+    check_sink(source, expected);
+}
+
+// The neighbour of `a_group_by_over_a_group_by` with both group-bys in a function panics in
+// scoping. Instantiating the function renames its binders, and a term a type holds binds the
+// group key `__gb_k` under a type that reads the outer binder of that name: some copy of a held
+// term is not freshened. The panic is in `retarget_held` (`src/ccl/scope.rs`), reached from
+// `rename_instance_binders` (`src/ccl/infer/solver/scheme.rs`). The copy is not yet found.
+#[test]
+#[should_panic(expected = "may read the outer binder of that name")]
+fn pin_a_group_by_over_a_group_by_in_a_function() {
+    check_sink(
+        indoc! {r#"
+            xss = [box([2, 3]), box([4])]
+            out = test_sink()
+
+            def f(m: List(List(Int))) => Int:
+                lines = [it for o in m for it in o]
+                rev = [sum(g) for g in groupby(lines, \l -> l)]
+                sum([max(g) for g in groupby(rev, \t -> 0)])
+
+            out << f(box(xss))
+        "#},
+        "[(): 4]",
+    );
+}
+
+// A storefront rollup as a plain function: three map cells, helpers that match on a lookup, a
+// generator over each order's items, a two-level group-by, a sum, a distinct and a max over
+// sums. It panics in scoping as `pin_a_group_by_over_a_group_by_in_a_function` does. A debug
+// build reaches the panic after about 12 s at a peak of 17 GB resident, which exhausts a CI
+// runner; `pin_a_group_by_over_a_group_by_in_a_function` pins the same panic in 0.2 s.
+#[test]
+#[ignore = "peaks at 17 GB resident in a debug build before the panic it pins"]
+#[should_panic(expected = "may read the outer binder of that name")]
+fn pin_the_storefront_as_a_plain_function() {
+    check_sink(
+        indoc! {r#"
+            orders: Cell(Map(String, {customer: String, items: List({sku: String, qty: Int}), status: String})) := empty_map()
+            products: Cell(Map(String, {price: Int, category: String})) := empty_map()
+            customers: Cell(Map(String, {region: String, tier: String})) := empty_map()
+            out = test_sink()
+
+            def price_of(sku: String) => Int requires Transaction:
+                match products[sku]:
+                    case Option::some(p):
+                        p.price
+                    case Option::none:
+                        0
+
+            def category_of(sku: String) => String requires Transaction:
+                match products[sku]:
+                    case Option::some(p):
+                        p.category
+                    case Option::none:
+                        ""
+
+            def region_of(customer: String) => String requires Transaction:
+                match customers[customer]:
+                    case Option::some(c):
+                        c.region
+                    case Option::none:
+                        ""
+
+            def storefront() => Map(String, {top: Int, active: Int}) requires Transaction:
+                live = [o for o in values(orders) if o.status != "cancelled"]
+                lines = [(region_of(o.customer), category_of(it.sku), it.qty * price_of(it.sku)) for o in live for it in o.items]
+                rev = [sum([l.2 for l in g]) for g in groupby(lines, \l -> (l.0, l.1))]
+                top = [max([t for t in g]) for g in groupby(rev, \t -> 0)]
+                pairs = [(region_of(o.customer), o.customer) for o in live]
+                active = [sum([1 for c in set([p.1 for p in g])]) for g in groupby(pairs, \p -> p.0)]
+                box([(top=0, active=n) for n in active])
+
+            with begin():
+                customers["u1"] := (region="eu", tier="a")
+                products["p"] := (price=3, category="toys")
+                orders["o1"] := (customer="u1", items=box([(sku="p", qty=2)]), status="paid")
+                out << storefront()
+        "#},
+        "[]",
+    );
+}
+
+// A group-by over a group-by over a map cell's values, in a transaction, compiles in about a
+// minute in a debug build. The terms the types hold nest once per group-by and per binding that
+// reads one, and the walks over held terms in planning visit a shared term once per path to it,
+// a number exponential in the nesting: `compile_refinement_predicates` and `lambda_elim` of the
+// predicates, `free_names`, `held::rewrite_held` and `references_binder_within`.
+#[test]
+#[ignore = "compiles in about a minute: the walks over held terms are exponential in their nesting"]
+fn pin_a_group_by_over_a_group_by_in_a_transaction() {
+    check_sink(
+        indoc! {r#"
+            orders: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2), ("c", 3)]))
+            out = test_sink()
+            with begin():
+                rev = [sum(g) for g in groupby(values(orders), \x -> x // 2)]
+                out << sum([sum(g) for g in groupby(rev, \t -> 0)])
+        "#},
+        "[6]",
+    );
+}
+
 // A group-by whose element type is a singleton refinement (`[1]`, `[1, 1]`) keys the same
 // as one whose elements only share a base type (`[1, 2]`). The singleton rides the group
 // key's lower bounds, which a domain's reading meets
