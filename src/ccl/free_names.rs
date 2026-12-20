@@ -616,4 +616,43 @@ mod tests {
         assert_eq!(count_in_type(&Name::elem(), &outer()), 1);
         assert_eq!(count_in_type(&Name::elem(), &own()), 0);
     }
+
+    /// Each node's marks are the keys [`count`] finds free in that node: a binder clears its
+    /// name's bit below it, a node's type slots set the bits of the names they read, and a
+    /// held term's nodes have no entry of their own.
+    #[test]
+    fn marks_answer_for_each_node_as_a_walk_of_the_node_does() {
+        let (x, y) = (Name::fresh("x"), Name::fresh("y"));
+        let keys = [x.clone(), y.clone()];
+        let read_x = TypedExpr::var(x.clone());
+        let read_y = TypedExpr::var("v").with_ty(equal_to(TypedExpr::var(y.clone()))());
+        let under = TypedExpr::lambda(
+            x.clone(),
+            Occurrence::mint(),
+            int(),
+            TypedExpr::tuple(vec![TypedExpr::var(x.clone()), TypedExpr::var(y.clone())]),
+        );
+        let root = TypedExpr::tuple(vec![read_x, read_y, under]);
+        let marks = marks(&keys, &root, EVERY_READ);
+        let mut nodes = Vec::new();
+        fn collect<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+            out.push(e);
+            e.walk_children(|c| collect(c, out));
+        }
+        collect(&root, &mut nodes);
+        assert_eq!(
+            marks.len(),
+            nodes.len(),
+            "every node of the tree, and only those"
+        );
+        for node in nodes {
+            let expected = keys
+                .iter()
+                .enumerate()
+                .filter(|(_, k)| count(k, node, EVERY_READ) > 0)
+                .fold(0u64, |bits, (i, _)| bits | (1 << i));
+            assert_eq!(marks[&(node as *const Expr)], expected);
+        }
+        assert_eq!(marks[&(&root as *const Expr)], 0b11);
+    }
 }

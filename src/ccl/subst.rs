@@ -328,6 +328,32 @@ impl Mapping {
     }
 }
 
+/// The one placed copy of the discharged term `t` that every held slot holding exactly an
+/// occurrence of the binder takes in this application, shared by allocation. `None` outside an
+/// application's memo, and for a copy that keeps ids. The slots hold one term, so its binders are
+/// bound in one place (`src/ccl/design/type-inference.md`, "Every binder is bound in one place").
+fn held_placement(vars: &mut dyn Vars, t: &Rc<TypedExpr>, ids: Ids) -> Option<Rc<TypedExpr>> {
+    if ids == Ids::Kept || matches!(t.node, TypedExprNode::Borrow(_)) {
+        return None;
+    }
+    let key = (Rc::as_ptr(t), ids);
+    if let Some((_, placed)) = vars.transport_memo()?.held.get(&key) {
+        return Some(Rc::clone(placed));
+    }
+    let placed = {
+        let _g = crate::ccl::provenance::enter(
+            t.node_id(),
+            "subst.held_placement",
+            crate::ccl::provenance::Nature::Machinery,
+        );
+        Rc::new(placed_copy(vars, t.copied(ids), ids))
+    };
+    if let Some(memo) = vars.transport_memo_mut().as_mut() {
+        memo.held.insert(key, (Rc::clone(t), Rc::clone(&placed)));
+    }
+    Some(placed)
+}
+
 /// A discharge's term as placed at one occurrence: a copy binding names of its own
 /// (`src/ccl/design/type-inference.md`, "Every binder is bound in one place"). An
 /// [`Ids::Kept`] copy keeps its names, since the source does not stay in the tree beside it.
@@ -1854,9 +1880,13 @@ impl Subst {
                 // binder it names, so does the key determine it, at its definition read at
                 // the key.
                 Some(Mapping::Discharge(t)) if b.joins_in(t) => b.join_through(vars, t, None),
-                Some(Mapping::Discharge(t)) => {
-                    Mapping::Discharge(Rc::new(b.apply_expr_in(vars, t)))
+                // A payload `b` does not act on is the composite's payload as it stands
+                // (`src/ccl/design/type-inference.md`, "A composed payload is shared when the
+                // later substitution does not act on it").
+                Some(Mapping::Discharge(t)) if !b.acts_on_held(vars, t) => {
+                    Mapping::Discharge(Rc::clone(t))
                 }
+                Some(Mapping::Discharge(t)) => Mapping::Discharge(applied_payload(vars, b, t)),
                 Some(Mapping::Join(None, site)) => Mapping::Join(None, *site),
                 Some(Mapping::Join(Some(t), site)) => b.join_through(vars, t, Some(*site)),
                 None => match b.binders.get(&k) {
@@ -2164,7 +2194,7 @@ impl Subst {
             Some(_) => None,
             None => crate::ccl::held_facts::known_substitution_reach(e),
         };
-        self.binders.keys().any(|k| {
+        let reach = self.binders.keys().any(|k| {
             if let Some((i, bits)) =
                 bits.and_then(|(m, bits)| Some((m.keys.iter().position(|x| x == k)?, bits)))
             {
@@ -2174,7 +2204,20 @@ impl Subst {
                 Some(names) if k.pi_bound_index().is_none() => names.contains(k),
                 _ => is_free(k, e) || crate::ccl::capabilities::names_in_tree(k, e),
             }
-        })
+        });
+        #[cfg(debug_assertions)]
+        if bits.is_some() && sampled_marks_check() {
+            let direct = self
+                .binders
+                .keys()
+                .any(|k| is_free(k, e) || crate::ccl::capabilities::names_in_tree(k, e));
+            assert_eq!(
+                reach, direct,
+                "a node's marks answer as a walk of the node itself does: a mark is read only at \
+                 a node its tree has not changed or dropped (`KeyMarks`)"
+            );
+        }
+        reach
     }
 
     /// [`Self::acts_on`] for a held term, whose reach is derived once per allocation.
@@ -3013,7 +3056,43 @@ impl Subst {
         if self.is_id() {
             return;
         }
-        self.rewrite_root(vars, e, &PredMemo::copying(self.ids));
+        with_transport_memo(vars, |vars| {
+            self.rewrite_root(vars, e, &PredMemo::copying(self.ids))
+        });
+    }
+
+    /// The term a held slot takes when it holds exactly an occurrence of a binder this
+    /// substitution discharges: one placed copy of the binder's term for the whole application,
+    /// shared by every such slot (`src/ccl/design/type-inference.md`, "A discharge shares its
+    /// term among the slots that hold only the binder"). `None` where the slot holds anything
+    /// else, or where the occurrence carries a read of its own that the copy would have to
+    /// absorb.
+    fn shared_held_replacement(
+        &self,
+        vars: &mut dyn Vars,
+        held: &Rc<TypedExpr>,
+    ) -> Option<Rc<TypedExpr>> {
+        let TypedExprNode::Var(n) = &held.node else {
+            return None;
+        };
+        let Some(Mapping::Discharge(t)) = self.binders.get(n) else {
+            return None;
+        };
+        if held.own_capabilities != crate::ccl::capabilities::Capabilities::none()
+            || matches!(t.node, TypedExprNode::Borrow(_))
+        {
+            return None;
+        }
+        let placed = held_placement(vars, t, self.ids)?;
+        // A projected sum keeps the sum's type: where the binder's term is typed only by a
+        // variable, the slot's own term types it better, and the slot is rebuilt instead.
+        if held.ty.peel_refinements().sum().is_some()
+            && placed.ty.peel_refinements().sum().is_none()
+        {
+            return None;
+        }
+        assert_preserves_typedness(&placed, &held.ty);
+        Some(placed)
     }
 
     /// [`Self::rewrite_expr_go`] over the whole of `e`, which reads which binders each node of `e`
@@ -3325,6 +3404,10 @@ impl Subst {
             Type::WitnessProjection(_) | Type::FamilyApp(_) => {
                 let s = self.in_data_domain();
                 for held in ty.held_terms_mut() {
+                    if let Some(shared) = s.shared_held_replacement(vars, held.held()) {
+                        held.replace_held(shared);
+                        continue;
+                    }
                     memo.rebuild(held, &s, |term| {
                         if !s.acts_on(vars, term) {
                             return false;
@@ -3816,6 +3899,10 @@ impl Subst {
                 if ty.held_terms().any(|t| s.acts_on_held(vars, t)) {
                     let projection = matches!(ty, Type::WitnessProjection(_));
                     for held in out.held_terms_mut() {
+                        if let Some(shared) = s.shared_held_replacement(vars, held.held()) {
+                            held.replace_held(shared);
+                            continue;
+                        }
                         let mut substituted = s.apply_expr_in(vars, held.held());
                         // **A projected sum keeps the sum's type.** A projection reads its
                         // witness's kind off its term's type
@@ -4568,11 +4655,7 @@ pub(crate) fn forget_in_types(expr: &mut TypedExpr, names: &HashSet<Name>) {
     if names.is_empty() {
         return;
     }
-    crate::util::ensure_sufficient_stack(|| {
-        expr.walk_type_slots_mut(|ty| *ty = forget_in_type(ty, names));
-        expr.walk_binders_mut(|b| forget_in_binder(b, names));
-        expr.walk_children_mut(|child| forget_in_types(child, names));
-    })
+    Forget::new(names).expr(expr);
 }
 
 /// [`forget_in_types`] for a binding held apart from the expression that binds it.
@@ -4580,10 +4663,7 @@ pub(crate) fn forget_in_binder(b: &mut TypedBinding, names: &HashSet<Name>) {
     if names.is_empty() {
         return;
     }
-    b.ty = forget_in_type(&b.ty, names);
-    if let Some(annotation) = &mut b.user_annotation {
-        annotation.ty = forget_in_type(&annotation.ty, names);
-    }
+    Forget::new(names).binder(b);
 }
 
 /// `ty` without each refinement whose predicate states one of `names` in a position only a term
@@ -4591,34 +4671,92 @@ pub(crate) fn forget_in_binder(b: &mut TypedBinding, names: &HashSet<Name>) {
 /// from the types of the terms it holds. Every other refinement stays, a collection's domain and a
 /// filter's predicate among them: the rules that derive those state any term.
 pub(crate) fn forget_in_type(ty: &Type, names: &HashSet<Name>) -> Type {
-    if names.is_empty() || !names.iter().any(|name| is_free_in_type(name, ty)) {
-        return ty.clone();
+    let mut ty = ty.clone();
+    if !names.is_empty() {
+        Forget::new(names).ty(&mut ty);
     }
-    let mut ty = without_refinements_stating(ty, names);
-    crate::ccl::ccl_utils::walk_held_terms_mut(&mut ty, &PredMemo::new(), &(), &mut |held, _| {
-        if !names.iter().any(|name| is_free(name, held)) {
-            return false;
-        }
-        forget_in_types(held, names);
-        true
-    });
     ty
 }
 
-fn without_refinements_stating(ty: &Type, names: &HashSet<Name>) -> Type {
+/// One walk of [`forget_in_types`]. Its memo gives each held term one rewrite for the whole walk,
+/// so a term shared across type slots stays one allocation, and a held term with nothing to drop
+/// keeps its allocation (`src/ccl/design/type-inference.md`, "One forgetting walk rewrites each
+/// held term once").
+struct Forget<'a> {
+    names: &'a HashSet<Name>,
+    memo: PredMemo<()>,
+}
+
+impl<'a> Forget<'a> {
+    fn new(names: &'a HashSet<Name>) -> Self {
+        Forget {
+            names,
+            memo: PredMemo::new(),
+        }
+    }
+
+    /// Whether anything was dropped.
+    fn expr(&self, expr: &mut TypedExpr) -> bool {
+        crate::util::ensure_sufficient_stack(|| {
+            let mut changed = false;
+            expr.walk_type_slots_mut(|ty| changed |= self.ty(ty));
+            expr.walk_binders_mut(|b| changed |= self.binder(b));
+            expr.walk_children_mut(|child| changed |= self.expr(child));
+            changed
+        })
+    }
+
+    fn binder(&self, b: &mut TypedBinding) -> bool {
+        let mut changed = self.ty(&mut b.ty);
+        if let Some(annotation) = &mut b.user_annotation {
+            changed |= self.ty(&mut annotation.ty);
+        }
+        changed
+    }
+
+    fn ty(&self, ty: &mut Type) -> bool {
+        if !self.names.iter().any(|name| is_free_in_type(name, ty)) {
+            return false;
+        }
+        let mut changed = drop_refinements_stating(ty, self.names);
+        changed |=
+            crate::ccl::ccl_utils::walk_held_terms_mut(ty, &self.memo, &(), &mut |held, _| {
+                if !self.names.iter().any(|name| is_free(name, held)) {
+                    return false;
+                }
+                self.expr(held)
+            });
+        changed
+    }
+}
+
+/// Drop from `ty` each refinement whose predicate states one of `names` where only a term a type
+/// may state stands ([`states_where_only_statable`]). Whether one was dropped.
+fn drop_refinements_stating(ty: &mut Type, names: &HashSet<Name>) -> bool {
     match ty {
-        Type::Refinement(base, refinements) => Type::refined(
-            without_refinements_stating(base, names),
-            refinements
+        Type::Refinement(base, refinements) => {
+            let mut changed = drop_refinements_stating(base, names);
+            if refinements
                 .iter()
-                .filter(|r| !states_where_only_statable(names, &r.predicate))
-                .cloned()
-                .collect(),
-        ),
+                .any(|r| states_where_only_statable(names, &r.predicate))
+            {
+                let kept: Vec<_> = refinements
+                    .iter()
+                    .filter(|r| !states_where_only_statable(names, &r.predicate))
+                    .cloned()
+                    .collect();
+                *ty = Type::refined(
+                    std::mem::replace(&mut **base, Type::Hole),
+                    kept.into_iter().collect(),
+                );
+                changed = true;
+            }
+            changed
+        }
         _ => {
-            let mut ty = ty.clone();
-            ty.walk_children_mut(|child| *child = without_refinements_stating(child, names));
-            ty
+            let mut changed = false;
+            ty.walk_children_mut(|child| changed |= drop_refinements_stating(child, names));
+            changed
         }
     }
 }
@@ -5316,6 +5454,47 @@ thread_local! {
 #[derive(Default)]
 pub struct TransportMemo {
     entries: HashMap<PredicateId, Vec<(Rc<TypedExpr>, Subst, crate::ccl::Refinement)>>,
+    /// The one placed copy of each discharged term this application puts in a held slot that
+    /// holds exactly an occurrence of the binder ([`Subst::shared_held_replacement`]), keyed by
+    /// the term's address and the copy's ids. The entry keeps the term alive, so its address
+    /// names it while the application runs.
+    held: HashMap<(*const TypedExpr, Ids), HeldPlacement>,
+    /// Each payload a composition read through a later substitution
+    /// ([`Subst::then`]), by the payload's address: the payload, kept alive, the later
+    /// substitution, and the result.
+    payloads: HashMap<*const TypedExpr, Vec<AppliedPayload>>,
+}
+
+/// A discharged term, kept alive, and its one placed copy ([`TransportMemo::held`]).
+type HeldPlacement = (Rc<TypedExpr>, Rc<TypedExpr>);
+
+/// A payload, kept alive, the substitution it was read through, and the result
+/// ([`TransportMemo::payloads`]).
+type AppliedPayload = (Rc<TypedExpr>, Subst, Rc<TypedExpr>);
+
+/// The payload `t` read through `b`, once per application for each `t` and `b`
+/// ([`TransportMemo::payloads`]). A payload is a template no tree holds, so the substitutions
+/// that compose it share the result.
+fn applied_payload(vars: &mut dyn Vars, b: &Subst, t: &Rc<TypedExpr>) -> Rc<TypedExpr> {
+    let hit = vars.transport_memo().and_then(|memo| {
+        memo.payloads
+            .get(&Rc::as_ptr(t))?
+            .iter()
+            .find(|(_, s, _)| s == b)
+            .map(|(_, _, r)| Rc::clone(r))
+    });
+    if let Some(hit) = hit {
+        return hit;
+    }
+    let applied = Rc::new(b.apply_expr_in(vars, t));
+    if let Some(memo) = vars.transport_memo_mut().as_mut() {
+        memo.payloads.entry(Rc::as_ptr(t)).or_default().push((
+            Rc::clone(t),
+            b.clone(),
+            Rc::clone(&applied),
+        ));
+    }
+    applied
 }
 
 /// Run `f`, a transport application ([`Subst::apply_type`], [`Subst::apply_expr`],
@@ -5419,6 +5598,20 @@ impl Drop for TransportMarks {
     fn drop(&mut self) {
         TRANSPORT_MARKS.with(|m| m.borrow_mut().pop());
     }
+}
+
+/// Whether this read of a mark is one of the reads [`Subst::binders_reach`] checks against a
+/// direct walk in debug builds: one in 16, since the direct walk is linear in the node's subtree
+/// and a check at every read would make the rewrite quadratic in the tree's depth.
+#[cfg(debug_assertions)]
+fn sampled_marks_check() -> bool {
+    thread_local! {
+        static READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    READS.with(|n| {
+        n.set(n.get().wrapping_add(1));
+        n.get() % 16 == 0
+    })
 }
 
 impl KeyMarks {
@@ -6667,6 +6860,29 @@ mod tests {
             combined.binders.get(&x).and_then(Mapping::var_target),
             Some(z)
         );
+    }
+
+    /// A composition keeps a payload the later half does not act on as the same allocation,
+    /// and rewrites one it acts on (`src/ccl/design/type-inference.md`, "A composed payload is
+    /// shared when the later substitution does not act on it").
+    #[test]
+    fn a_composition_shares_a_payload_the_later_half_does_not_act_on() {
+        let solver = &mut Solver::new();
+        let (x, y, z, w) = (
+            Name::raw("x"),
+            Name::raw("y"),
+            Name::raw("z"),
+            Name::raw("w"),
+        );
+        let a = Subst::discharge(x.clone(), TypedExpr::var(y.clone()));
+        let payload = |s: &Subst| match s.binders.get(&x) {
+            Some(Mapping::Discharge(t)) => Rc::clone(t),
+            other => panic!("expected a discharge, found {other:?}"),
+        };
+        let untouched = Subst::then(solver, &a, &Subst::rename(z, w.clone()));
+        assert!(Rc::ptr_eq(&payload(&a), &payload(&untouched)));
+        let renamed = Subst::then(solver, &a, &Subst::rename(y, w.clone()));
+        assert!(matches!(&payload(&renamed).node, TypedExprNode::Var(n) if *n == w));
     }
 
     #[cfg(debug_assertions)]
@@ -8733,6 +8949,122 @@ mod locally_nameless_tests {
             Rc::ptr_eq(&pred_rc(&ts[2]), &untouched),
             "an untouched predicate keeps its original Rc",
         );
+    }
+
+    /// A node's capability marks are the keys a capability at or below it names, and a node
+    /// whose subtree names none has an entry with no bit set.
+    #[test]
+    fn capability_marks_collect_the_names_below_each_node() {
+        let (x, y) = (Name::raw("x"), Name::raw("y"));
+        let keys = [x, y.clone()];
+        let mut named = TypedExpr::var("v");
+        named.own_capabilities = crate::ccl::capabilities::Capabilities::known(
+            crate::ccl::capabilities::CapabilitySet {
+                requires: [crate::ccl::capabilities::Requirement::read(y.clone())].into(),
+                ..Default::default()
+            },
+        );
+        named.capabilities = named.own_capabilities.clone();
+        let plain = TypedExpr::lit(Lit::int(1));
+        let root = TypedExpr::tuple(vec![named, plain]);
+        let mut marks = HashMap::new();
+        assert_eq!(capability_marks(&keys, &root, &mut marks), 0b10);
+        let TypedExprNode::Tuple(items) = &root.node else {
+            panic!("a tuple");
+        };
+        assert_eq!(marks[&(&items[0] as *const TypedExpr)], 0b10);
+        assert_eq!(marks[&(&items[1] as *const TypedExpr)], 0);
+        assert_eq!(marks[&(&root as *const TypedExpr)], 0b10);
+    }
+
+    /// One application places one copy of a discharged term in every witness projection that
+    /// reads exactly the binder, and leaves a projection reading anything else to its own
+    /// rebuild (`src/ccl/design/type-inference.md`, "A discharge shares its term among the slots
+    /// that hold only the binder").
+    #[test]
+    fn a_discharge_places_one_copy_in_the_projections_reading_only_its_binder() {
+        let solver = &mut Solver::new();
+        let (x, y) = (Name::raw("x"), Name::raw("y"));
+        let projection = |term: TypedExpr| {
+            Type::WitnessProjection(crate::ccl::ty::WitnessProjection::new(Rc::new(term), 0))
+        };
+        let ty = Type::Tuple(vec![
+            projection(TypedExpr::var(x.clone())),
+            projection(TypedExpr::var(x.clone())),
+            projection(TypedExpr::apply(
+                TypedExpr::var(x.clone()),
+                TypedExpr::proj_index(0),
+            )),
+        ]);
+        let subst = Subst::discharge(x, TypedExpr::var(y.clone()));
+        let Type::Tuple(ts) = subst.apply_type_in(solver, &ty) else {
+            panic!("the substitution preserves the tuple");
+        };
+        let term = |t: &Type| {
+            let Type::WitnessProjection(p) = t else {
+                panic!("expected a witness projection");
+            };
+            Rc::clone(&p.term)
+        };
+        assert!(Rc::ptr_eq(&term(&ts[0]), &term(&ts[1])));
+        assert!(matches!(&term(&ts[0]).node, TypedExprNode::Var(n) if *n == y));
+        assert!(matches!(&term(&ts[2]).node, TypedExprNode::Apply { .. }));
+        assert!(is_free(&y, &term(&ts[2])));
+    }
+
+    /// Forgetting a name rewrites a predicate shared across type slots once, so the slots hold
+    /// one rewritten allocation, and a predicate with nothing to drop keeps its allocation
+    /// (`src/ccl/design/type-inference.md`, "One forgetting walk rewrites each held term once").
+    #[test]
+    fn forgetting_a_name_keeps_one_allocation_per_shared_predicate() {
+        let (x, y) = (Name::raw("x"), Name::raw("y"));
+        // `y : {Int | __elem ≡ x}`: the refinement states `x`, so forgetting `x` drops it.
+        let states_x = Type::refined_one(
+            int(),
+            Refinement::born(Rc::new(TypedExpr::binop(
+                TypedExpr::var(Name::elem()),
+                crate::ccl::BinOpKind::Compare(crate::ccl::CompareKind::SameValue),
+                TypedExpr::var(x.clone()),
+            ))),
+        );
+        // `{Int | __elem == y}`, with `y` typed as above.
+        let shared = Rc::new(TypedExpr::binop(
+            TypedExpr::var(Name::elem()),
+            crate::ccl::BinOpKind::Compare(crate::ccl::CompareKind::Equals),
+            TypedExpr::var(y).with_ty(states_x),
+        ));
+        let untouched = Rc::new(TypedExpr::lit(Lit::int(1)));
+        let slot = |r: &Rc<TypedExpr>| Type::refined_one(int(), Refinement::sharing(r));
+        let ty = Type::Tuple(vec![slot(&shared), slot(&shared), slot(&untouched)]);
+        let forgotten = forget_in_type(&ty, &HashSet::from([x.clone()]));
+        let Type::Tuple(ts) = &forgotten else {
+            panic!("forgetting preserves the tuple");
+        };
+        let pred_rc = |t: &Type| {
+            let Type::Refinement(_, refinements) = t else {
+                panic!("expected refinement");
+            };
+            Rc::clone(&refinements.sole().expect("one refinement").predicate)
+        };
+        assert!(
+            !Rc::ptr_eq(&pred_rc(&ts[0]), &shared),
+            "the shared predicate was rewritten"
+        );
+        assert!(
+            Rc::ptr_eq(&pred_rc(&ts[0]), &pred_rc(&ts[1])),
+            "both slots hold one rewritten allocation",
+        );
+        assert!(
+            !is_free_in_type(&x, &forgotten),
+            "the refinement stating `x` was dropped"
+        );
+        assert!(
+            Rc::ptr_eq(&pred_rc(&ts[2]), &untouched),
+            "a predicate with nothing to drop keeps its allocation",
+        );
+        // A type that does not state `x` is left as it stands.
+        let kept = Type::Tuple(vec![slot(&untouched), slot(&untouched)]);
+        assert_eq!(forget_in_type(&kept, &HashSet::from([x])), kept);
     }
 
     /// A term binder inside a predicate shadows the function being closed: the

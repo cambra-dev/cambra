@@ -1184,12 +1184,13 @@ impl Renamer<'_> {
     fn retarget_held(&mut self, term: &mut TypedExpr, slots: &SlotScope<'_>) -> bool {
         let reads = crate::ccl::free_names::names(term, crate::ccl::free_names::EVERY_READ);
         let own = bound_names(term);
-        #[cfg(debug_assertions)]
-        {
+        // Only a name the term both binds and reads free can be read from outside it, so the
+        // value walk runs only when one exists: a stamped mention of a term's own binder.
+        if own.iter().any(|n| reads.contains(n)) {
             let from_outside =
                 crate::ccl::free_names::names(term, crate::ccl::free_names::VALUE_READS);
             let both: Vec<&Name> = own.iter().filter(|n| from_outside.contains(*n)).collect();
-            debug_assert!(
+            assert!(
                 both.is_empty(),
                 "a held term binds {both:?} and reads them from outside: each binder is bound in \
                  one place"
