@@ -1300,6 +1300,198 @@ fn keyed_writes_from_two_sites_at_distinct_keys_both_land() {
 }
 
 // ---------------------------------------------------------------------------
+// A loop of transactions over a feed
+//
+// One loop feeds a `Feed` and a second loop runs a transaction per element of it. The
+// consumer's store reads the feed's channel, and a channel declared next to it can read the
+// consumer's store, as the `stdout` a later `await_final` writes to does, so channelization
+// binds each channel at its own first reader rather than the whole cluster at the first.
+// ---------------------------------------------------------------------------
+
+/// Transactions over a feed write a cell that `await_final` reads, whether the feed is filled by
+/// a loop over a literal, by transactions, or copied into a list first, in the default realm or
+/// a named one, and through two stages of feeds. The sink `out` is declared beside the feed, and
+/// its channel reads the store of the loop that consumes the feed.
+#[rstest]
+#[case::fed_from_a_literal_loop(
+    indoc! {r#"
+        out = test_sink()
+        mirror: Cell(Int) := 0
+        changes: Feed(Int)
+        for x in [1, 2, 3]:
+            changes << x
+        for c in changes:
+            with begin():
+                mirror += c
+        out << await_final(mirror)
+    "#},
+    6
+)]
+#[case::fed_from_transactions(
+    indoc! {r#"
+        src: Cell(Int) := 0
+        out = test_sink()
+        mirror: Cell(Int) := 0
+        changes: Feed(Int)
+        for x in [1, 2, 3]:
+            with begin():
+                src += x
+                changes << x
+        for c in changes:
+            with begin():
+                mirror += c * 10
+        out << await_final(src) + await_final(mirror)
+    "#},
+    66
+)]
+#[case::copied_into_a_list(
+    indoc! {r#"
+        out = test_sink()
+        mirror: Cell(Int) := 0
+        changes: Feed(Int)
+        for x in [1, 2, 3]:
+            changes << x
+        saved = [c for c in changes]
+        for c in saved:
+            with begin():
+                mirror += c
+        out << await_final(mirror)
+    "#},
+    6
+)]
+#[case::in_a_named_realm(
+    indoc! {r#"
+        import std::txn
+        type Analytics = {}
+        instance txn::Realm(Analytics)
+        out = test_sink()
+        src: Cell(Int) := 0
+        mirror: Cell(Int, Analytics) := 0
+        changes: Feed(Int)
+        for x in [1, 2, 3]:
+            with begin():
+                src += x
+                changes << x
+        for c in changes:
+            with begin(Analytics):
+                mirror += c * 10
+        out << await_final(src) + await_final(mirror)
+    "#},
+    66
+)]
+#[case::two_stages(
+    indoc! {r#"
+        out = test_sink()
+        src: Cell(Int) := 0
+        mid: Cell(Int) := 0
+        last: Cell(Int) := 0
+        first: Feed(Int)
+        second: Feed(Int)
+        for x in [1, 2, 3]:
+            with begin():
+                src += x
+                first << x
+        for a in first:
+            with begin():
+                mid += a
+                second << a * 10
+        for b in second:
+            with begin():
+                last += b
+        out << await_final(src) * 10000 + await_final(mid) * 100 + await_final(last)
+    "#},
+    60660
+)]
+fn transactions_over_a_feed(#[case] code: &str, #[case] expected: i64) {
+    check_sink(code, &format!("[(): {expected}]"));
+}
+
+/// A transaction over a feed that itself feeds rides its reply on its commit, keyed by the
+/// consumed feed's positions.
+#[test]
+fn a_transaction_over_a_feed_feeds_on_its_commit() {
+    let source = indoc! {r#"
+        total: Cell(Int) := 0
+        out = test_sink()
+        changes: Feed(Int)
+        for x in [1, 2, 3]:
+            changes << x
+        for c in changes:
+            with begin():
+                total += c
+                out << c * 100
+    "#};
+    check_sink(source, "[100, 200, 300]");
+}
+
+/// **A feed carries no commit order.** The consumer's transactions commit in an order the engine
+/// picks (`docs/chl-spec.md`, "8.5 Ordering and concurrency": commit order is not position order),
+/// and the feed's elements are keyed by the feeding loop's positions under each feeding site, not
+/// by the commits that sent them. So a consumer that installs each element (`mirror := c`) may
+/// finish on an element that is not the producer's last commit: the engine applies one site's
+/// elements before the other's, and here leaves `mirror` at 1 while `src` ends at 3. Both are
+/// serializations the language allows. The producer's `if` and `else` feed the same value: the two
+/// branches exist to make two feeding sites.
+///
+/// A consumer that depends on the producer's commit order carries it in the element: the
+/// producer feeds a counter it reads in its transaction, and the consumer keeps the element of the
+/// highest rank, which every serialization agrees on.
+#[rstest]
+#[case::installs_each_element(
+    indoc! {r#"
+        src: Cell(Int) := 0
+        mirror: Cell(Int) := 0
+        changes: Feed(Int)
+        for x in [1, 2]:
+            with begin():
+                src += x
+                if x == 2:
+                    changes << src
+                else:
+                    changes << src
+        for c in changes:
+            with begin():
+                mirror := c
+        await_final(src) * 10 + await_final(mirror)
+    "#},
+    &[31, 33]
+)]
+#[case::keeps_the_highest_commit_rank(
+    indoc! {r#"
+        src: Cell(Int) := 0
+        rank: Cell(Int) := 0
+        mirror: Cell(Int) := 0
+        applied: Cell(Int) := 0
+        changes: Feed({value: Int, rank: Int})
+        for x in [1, 2]:
+            with begin():
+                src += x
+                rank += 1
+                if x == 2:
+                    changes << (value=src, rank=rank)
+                else:
+                    changes << (value=src, rank=rank)
+        for c in changes:
+            with begin():
+                if c.rank > applied:
+                    applied := c.rank
+                    mirror := c.value
+        await_final(src) * 10 + await_final(mirror)
+    "#},
+    &[33]
+)]
+fn a_feed_carries_no_commit_order(#[case] code: &str, #[case] allowed: &[i64]) {
+    let Tile::Scalar(ColumnValue::Ints(values)) = run_pipeline(code) else {
+        panic!("expected one Int");
+    };
+    let value = values.as_small().unwrap()[0];
+    assert!(
+        allowed.contains(&value),
+        "{value} is not among the serializations {allowed:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // `await_final`: the terminal read
 //
 // The cases above use it as their result, so its ordinary path is covered

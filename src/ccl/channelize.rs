@@ -81,11 +81,17 @@
 //!    `++` ([`TypedExprNode::Copair`]); lift scalar feeds
 //!    to `Fun(Unit, T)`; emit refined-source channels for filter-feed
 //!    Case shapes.
-//! 3. **Letrec emission.**  Bind the cluster's channels as one
-//!    `Feed`-kind `LetRec` group at the cluster wrap site
-//!    ([`bind_cluster_at_scope`]). Every channel is in scope of the
-//!    others, so the group needs no binding order.
-//!    [`check_letrec_causal`] rejects a reference cycle among them.
+//! 3. **Letrec emission.**  Partition the cluster's channels into parts,
+//!    each a set of channels that read each other ([`placement_parts`]), and
+//!    bind each part as one `Feed`-kind `LetRec` group above the first spine
+//!    binding that reads one of its channels ([`bind_cluster_at_scope`]).
+//!    Every channel of a part is in scope of the others, so the group needs
+//!    no binding order, and [`check_letrec_causal`] rejects a reference cycle
+//!    among them. A part read by another is placed after it, so it lands
+//!    above that part's group. A part is bound no higher than its first
+//!    reader, because a channel can read a recurrence group further down the
+//!    spine, which has no copy to take along: a `stdout` declared beside a
+//!    feed that a loop of transactions consumes reads that loop's store.
 //!
 //! There is deliberately no α-renaming step: uniquification runs before
 //! channelization, so a channel's captured free variable can never be shadowed
@@ -114,7 +120,7 @@
 
 use crate::ccl::Occurrence;
 use crate::ccl::RecordEntry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use std::rc::Rc;
@@ -1179,6 +1185,11 @@ pub fn run_requiring(expr: Expr, required: &HashSet<Name>) -> Result<Expr, Locat
 }
 
 fn run_memoized(expr: Expr, required: &HashSet<Name>) -> Result<Expr, Located<DeferError>> {
+    // Placing a channel is an argument that every name it reads stays in scope
+    // ([`placement_parts`], [`under_spine`]); nothing in the shapes built enforces it. A
+    // reference that escaped its binder survives the strict typecheck and surfaces as an
+    // unrecognised variable in op-conversion, so the pass's post-condition is checked here.
+    let free_before = crate::ccl::ccl_utils::free_names_in_value(&expr);
     let mut bound = HashMap::new();
     feed_bindings(&expr, &mut bound);
     let mut ctx = ChannelizeCtx::new(required);
@@ -1219,6 +1230,16 @@ fn run_memoized(expr: Expr, required: &HashSet<Name>) -> Result<Expr, Located<De
         !matches!(item, crate::ccl::capabilities::Capability::Requires(r)
             if *r == crate::ccl::capabilities::Requirement::observe_world())
     });
+    let escaped: Vec<String> = crate::ccl::ccl_utils::free_names_in_value(&rewritten)
+        .difference(&free_before)
+        .map(Name::to_string)
+        .collect();
+    assert!(
+        escaped.is_empty(),
+        "channelize: {} escaped its binder — a channel was bound outside the scope of a \
+         binding it reads, or above a reader of it",
+        escaped.join(", ")
+    );
     Ok(rewritten)
 }
 
@@ -2379,9 +2400,17 @@ fn place_element(ty: &Type) -> Option<Type> {
 
 /// Process a cluster of consecutive `let d_i = Defer in …` bindings.
 ///
-/// Walks `body` once per defer to extract its feeds/defines, then emits
-/// the channels as one `Feed`-kind letrec group ([`bind_cluster_at_scope`]),
-/// so both `x ≪= y; y ≪= [0, 1]` and `x ≪= [0, 1]; y ≪= x` are well scoped.
+/// Walks `body` once per defer to extract its feeds/defines, then places the channels
+/// ([`place_cluster_part`]) part by part, as `Feed`-kind letrec groups
+/// ([`bind_cluster_at_scope`]), so both `x ≪= y; y ≪= [0, 1]` and `x ≪= [0, 1]; y ≪= x` are
+/// well scoped.
+///
+/// A part is a set of channels that read each other ([`placement_parts`]). Each part is bound
+/// above the first spine binding that reads one of its channels, and no higher: a channel
+/// reads the bindings its contributions read, and a binding a recurrence computes has no copy
+/// a channel bound above it could take ([`Contribution::bind_group`]). Binding the whole
+/// cluster at its first reader would put a channel that reads a store, such as a feed of an
+/// `await_final` value, above the store that a loop consuming its cluster-mate feeds.
 ///
 /// A single feed is the channel itself; multiple feeds union via
 /// [`TypedExprNode::Copair`]; a `Define` value is used directly; a top-level
@@ -2396,11 +2425,10 @@ fn channelize_cluster(
 ) -> Result<Expr, Located<DeferError>> {
     // Extract feeds/defines for each defer.  `rewritten` accumulates the
     // body's Feed/Define replacements as we process each defer in turn.
-    let mut channels: HashMap<Name, Expr> = HashMap::new();
     let recursive = recursive_values(&body);
     let spine = spine_binders(&body);
     let mut rewritten = body;
-    let mut extracted = Vec::with_capacity(defer_names.len());
+    let mut extracted: HashMap<Name, Extracted> = HashMap::with_capacity(defer_names.len());
     for (name, _) in defer_names.iter().rev() {
         // Process innermost defer first so its feeds are picked up before
         // the outer defer's walk; the outer walk wouldn't see them anyway
@@ -2420,10 +2448,178 @@ fn channelize_cluster(
             &mut define,
             false,
         )?;
-        extracted.push((name, feeds, define));
+        extracted.insert(name.clone(), Extracted { feeds, define });
     }
-    let escaped = spine_after_cluster(&rewritten, defer_names.iter().map(|(name, _)| name));
-    for (name, feeds, define) in extracted {
+    let order: Vec<Name> = defer_names.iter().map(|(name, _)| name.clone()).collect();
+    let mut occurrences: HashMap<Name, Occurrence> = defer_names.into_iter().collect();
+    for part in placement_parts(&rewritten, &order, &extracted) {
+        let part: Vec<(Name, Occurrence, Extracted)> = part
+            .into_iter()
+            .map(|name| {
+                let occurrence = occurrences.remove(&name).expect("each defer in one part");
+                let extracted = extracted.remove(&name).expect("each defer extracted once");
+                (name, occurrence, extracted)
+            })
+            .collect();
+        rewritten = place_cluster_part(part, chan_names, elements, rewritten, ctx)?;
+    }
+    debug_assert!(
+        occurrences.is_empty() && extracted.is_empty(),
+        "channelize: every defer of a cluster is placed in exactly one part"
+    );
+    Ok(rewritten)
+}
+
+/// What [`extract_for_defer`] took out of a cluster's body for one defer: its feeds'
+/// contributions, or its define.
+struct Extracted {
+    feeds: Vec<Contribution>,
+    define: Option<(NodeId, Expr)>,
+}
+
+impl Extracted {
+    /// Every name the contributions or the define read, in term or type.
+    fn reads(&self) -> BTreeSet<Name> {
+        let mut names = BTreeSet::new();
+        for contribution in &self.feeds {
+            names.extend(crate::ccl::ccl_utils::free_reads(&contribution.value.value));
+            names.extend(crate::ccl::subst::type_free_vars(&contribution.value.row));
+        }
+        if let Some((_, define)) = &self.define {
+            names.extend(crate::ccl::free_names::names(
+                define,
+                crate::ccl::free_names::EVERY_READ,
+            ));
+        }
+        names
+    }
+}
+
+/// The cluster's channels partitioned into the parts [`channelize_cluster`] places one at a
+/// time, each in the order the parts must be placed.
+///
+/// Channel `𝑥` reads channel `𝑦` when a contribution to `𝑥` reads `𝑦`, or reads a binding on
+/// the cluster's spine that reads `𝑦`, directly or through earlier spine bindings: a channel
+/// bound above that binding takes a copy of it ([`under_spine`]). A part is a strongly
+/// connected component of that relation, and a reference cycle within one is refused by the
+/// causality check on its group. A part comes before every part it reads, so that placing a
+/// part finds each part that reads it already bound on the spine
+/// ([`bind_cluster_at_scope`] binds a part above the first group that reads it). Parts no
+/// relation orders keep the declaration order.
+fn placement_parts(
+    body: &Expr,
+    order: &[Name],
+    extracted: &HashMap<Name, Extracted>,
+) -> Vec<Vec<Name>> {
+    let cluster: HashSet<&Name> = order.iter().collect();
+    // The cluster's channels each spine binder reads, through the spine bindings before it.
+    let mut spine_reads: HashMap<Name, BTreeSet<Name>> = HashMap::new();
+    let note = |binder: &Name,
+                definition: &Expr,
+                spine_reads: &mut HashMap<Name, BTreeSet<Name>>| {
+        let mut reads = BTreeSet::new();
+        for read in crate::ccl::free_names::names(definition, crate::ccl::free_names::EVERY_READ) {
+            if cluster.contains(&read) {
+                reads.insert(read);
+            } else if let Some(through) = spine_reads.get(&read) {
+                reads.extend(through.iter().cloned());
+            }
+        }
+        spine_reads.insert(binder.clone(), reads);
+    };
+    let mut at = body;
+    loop {
+        match &at.node {
+            TypedExprNode::Let {
+                binding,
+                bound_expr,
+                body,
+            } => {
+                note(&binding.name, bound_expr, &mut spine_reads);
+                at = body;
+            }
+            TypedExprNode::LetRec { bindings, body } => {
+                for (binding, definition) in bindings {
+                    note(&binding.name, definition, &mut spine_reads);
+                }
+                at = body;
+            }
+            TypedExprNode::ExprStmt { body, .. } => at = body,
+            _ => break,
+        }
+    }
+    let reads: HashMap<&Name, BTreeSet<&Name>> = order
+        .iter()
+        .map(|name| {
+            let mut channels = BTreeSet::new();
+            for read in extracted[name].reads() {
+                if let Some(channel) = order.iter().find(|c| **c == read) {
+                    channels.insert(channel);
+                } else if let Some(through) = spine_reads.get(&read) {
+                    channels.extend(order.iter().filter(|c| through.contains(*c)));
+                }
+            }
+            (name, channels)
+        })
+        .collect();
+    // Reachability over the relation; a cluster holds a handful of defers.
+    let reaches = |from: &Name, to: &Name| -> bool {
+        let mut seen: HashSet<&Name> = HashSet::new();
+        let mut stack = vec![from];
+        while let Some(at) = stack.pop() {
+            for next in &reads[at] {
+                if *next == to {
+                    return true;
+                }
+                if seen.insert(next) {
+                    stack.push(next);
+                }
+            }
+        }
+        false
+    };
+    let mut parts: Vec<Vec<Name>> = Vec::new();
+    let mut placed: HashSet<&Name> = HashSet::new();
+    for name in order {
+        if placed.contains(name) {
+            continue;
+        }
+        let part: Vec<&Name> = order
+            .iter()
+            .filter(|other| *other == name || (reaches(name, other) && reaches(other, name)))
+            .collect();
+        placed.extend(part.iter().copied());
+        parts.push(part.into_iter().cloned().collect());
+    }
+    // A part goes before every part it reads: repeatedly take the first part that no
+    // remaining part reads.
+    let mut ordered = Vec::with_capacity(parts.len());
+    while !parts.is_empty() {
+        let next = (0..parts.len())
+            .find(|&i| {
+                !parts.iter().enumerate().any(|(j, other)| {
+                    j != i && other.iter().any(|o| parts[i].iter().any(|p| reaches(o, p)))
+                })
+            })
+            .expect("the parts of a cluster are acyclic: a cycle is one part");
+        ordered.push(parts.remove(next));
+    }
+    ordered
+}
+
+/// Assemble the channels of one part of a cluster ([`placement_parts`]) and bind them as one
+/// `Feed`-kind letrec group above the first spine binding that reads one of them
+/// ([`bind_cluster_at_scope`]).
+fn place_cluster_part(
+    part: Vec<(Name, Occurrence, Extracted)>,
+    chan_names: &HashMap<Name, Name>,
+    elements: &HashMap<Name, Type>,
+    rewritten: Expr,
+    ctx: &mut ChannelizeCtx,
+) -> Result<Expr, Located<DeferError>> {
+    let escaped = spine_after_cluster(&rewritten, part.iter().map(|(name, _, _)| name));
+    let mut group: Vec<(TypedBinding, Expr)> = Vec::with_capacity(part.len());
+    for (name, occurrence, Extracted { feeds, define }) in part {
         let (sites, feeds): (Vec<_>, Vec<Expr>) = feeds
             .into_iter()
             .map(|contribution| under_spine(contribution, &escaped))
@@ -2443,12 +2639,12 @@ fn channelize_cluster(
             )
             .unzip();
         let channel = match (feeds.is_empty(), define) {
-            (true, None) if ctx.required.contains(name) => {
+            (true, None) if ctx.required.contains(&name) => {
                 return Err(ctx.at_declaration(DeferError::NoFeedOrDefine(name.clone())));
             }
-            (true, None) => empty_channel(name, elements.get(name), ctx)?,
+            (true, None) => empty_channel(&name, elements.get(&name), ctx)?,
             (true, Some((_, d))) => d,
-            (false, None) => combine_feed_values(feeds, &sites, elements.get(name)),
+            (false, None) => combine_feed_values(feeds, &sites, elements.get(&name)),
             (false, Some((define_id, _))) => {
                 return Err(Located::new(
                     DeferError::FeedsAndDefinesMixed(name.clone()),
@@ -2456,63 +2652,54 @@ fn channelize_cluster(
                 ));
             }
         };
-        channels.insert(name.clone(), channel);
-    }
-    // Record each channel's concrete domain under its nominal name — the
-    // *channel-domain name off the defer's place type* (`chan_names`), not
-    // the term binder name: a specialization clone's binder is uid-shared
-    // across specializations while its place type carries the per-instantiation
-    // freshened name consumer types reference. The domain comes off the
-    // assembled channel's constructed type (`Fun`), or — for an alias channel
-    // that is itself a defer read (`x <<= y` leaves `Var(y) : feed(…)`) — off
-    // the read's place type, whose domain is the referenced channel's own
-    // `ChanDom` (closed later).
-    for (name, _) in &defer_names {
-        if let Some(ch) = channels.get(name) {
-            let key = chan_names
-                .get(name)
-                .cloned()
-                .unwrap_or_else(|| name.clone());
-            // A non-function channel type records no domain; any consumer
-            // still holding its `ChanDom` surfaces at the debug residue
-            // assert / strict wall.
-            if let Some(dom) = ch.ty.read_view().domain() {
-                if let Some(k) = ch.ty.fun_kind() {
-                    ctx.channel_kinds.push((key.clone(), k.clone()));
-                }
-                ctx.resolved_domains.push((key, dom));
+        // Record each channel's concrete domain under its nominal name — the
+        // *channel-domain name off the defer's place type* (`chan_names`), not
+        // the term binder name: a specialization clone's binder is uid-shared
+        // across specializations while its place type carries the per-instantiation
+        // freshened name consumer types reference. The domain comes off the
+        // assembled channel's constructed type (`Fun`), or — for an alias channel
+        // that is itself a defer read (`x <<= y` leaves `Var(y) : feed(…)`) — off
+        // the read's place type, whose domain is the referenced channel's own
+        // `ChanDom` (closed later).
+        let key = chan_names
+            .get(&name)
+            .cloned()
+            .unwrap_or_else(|| name.clone());
+        // A non-function channel type records no domain; any consumer
+        // still holding its `ChanDom` surfaces at the debug residue
+        // assert / strict wall.
+        if let Some(dom) = channel.ty.read_view().domain() {
+            if let Some(k) = channel.ty.fun_kind() {
+                ctx.channel_kinds.push((key.clone(), k.clone()));
             }
+            ctx.resolved_domains.push((key, dom));
         }
+        group.push((
+            TypedBinding {
+                parameter_mode: Default::default(),
+                name,
+                occurrence,
+                ty: channel.ty.clone(),
+                user_annotation: None,
+                transparency: BindingTransparency::Transparent,
+                site: None,
+            },
+            channel,
+        ));
     }
     // Uniquification runs before channelization, so a channel's captured free
     // variable is never shadowed by a `Let` on the wrap-to-feed spine (a body
     // binder and a captured outer variable never share a `uid`). Enforce that
     // invariant in debug.
     #[cfg(debug_assertions)]
-    assert_no_shadowed_captures(&rewritten, &channels);
-    // The cluster becomes a **mutually-scoped `Feed`-kind letrec group** —
+    assert_no_shadowed_captures(&rewritten, group.iter().map(|(_, channel)| channel));
+    // The part becomes a **mutually-scoped `Feed`-kind letrec group** —
     // the model's "feeds are the letrec's outputs" — so binding order inside
     // the group is immaterial. The letrec causality rule rejects a cycle:
     // channels carry no guard, so a reference cycle among them
     // (`x <<= y; y <<= x`) has no well-founded solution — the same law that
-    // governs overwrite recursion, applied by the same checker.
-    let mut group: Vec<(TypedBinding, Expr)> = Vec::with_capacity(defer_names.len());
-    for (name, occurrence) in defer_names {
-        if let Some(channel) = channels.remove(&name) {
-            group.push((
-                TypedBinding {
-                    parameter_mode: Default::default(),
-                    name,
-                    occurrence,
-                    ty: channel.ty.clone(),
-                    user_annotation: None,
-                    transparency: BindingTransparency::Transparent,
-                    site: None,
-                },
-                channel,
-            ));
-        }
-    }
+    // governs overwrite recursion, applied by the same checker. A cycle is
+    // within one part by construction ([`placement_parts`]).
     if let Err(errs) = check_letrec_causal(&group) {
         let name = errs[0]
             .cycle
@@ -2535,11 +2722,11 @@ fn channelize_cluster(
 /// un-freshened `inline` duplication); catch it loudly here rather than silently
 /// mis-scoping a channel.
 #[cfg(debug_assertions)]
-fn assert_no_shadowed_captures(body: &Expr, channels: &HashMap<Name, Expr>) {
+fn assert_no_shadowed_captures<'a>(body: &Expr, channels: impl Iterator<Item = &'a Expr> + Clone) {
     // Scope-aware in types too: a node's type stands where the node does, so a dependent
     // type under a `let` names the `let`'s binder without capturing it.
-    let channel_fvs: std::collections::BTreeSet<Name> = channels
-        .values()
+    let channel_fvs: BTreeSet<Name> = channels
+        .clone()
         .flat_map(crate::ccl::ccl_utils::free_names)
         .collect();
     let body_fvs = crate::ccl::ccl_utils::free_names(body);
@@ -2549,7 +2736,6 @@ fn assert_no_shadowed_captures(body: &Expr, channels: &HashMap<Name, Expr>) {
     // one is the reference the design admits outside its scope, not a capture. Only a read
     // of it in a channel's term is.
     let read: HashSet<Name> = channels
-        .values()
         .flat_map(crate::ccl::ccl_utils::free_names_in_value)
         .collect();
     fn walk(e: &Expr, protected: &HashSet<Name>, read: &HashSet<Name>) {
@@ -4469,12 +4655,12 @@ mod tests {
     // -----------------------------------------------------------------
 
     /// Cluster of three defers where channels reference each other in a
-    /// chain (`a` depends on `b` depends on `c`). The cluster is emitted as
-    /// one mutually-scoped `Feed`-kind letrec group — all three channels
-    /// bound together, order immaterial (recognition later flattens the
-    /// acyclic group to dependency-ordered lets).
+    /// chain (`a` depends on `b` depends on `c`). No two channels read each
+    /// other, so each is a part of its own ([`placement_parts`]), bound as a
+    /// `Feed`-kind letrec group above its first reader: `c` above `b`'s group,
+    /// `b` above `a`'s.
     #[test]
-    fn run_three_defer_cluster_becomes_letrec_group() {
+    fn run_three_defer_cluster_becomes_letrec_groups_in_dependency_order() {
         // ```
         // a: Feed(_)
         // b: Feed(_)
@@ -4518,14 +4704,16 @@ mod tests {
             s.contains("letrec"),
             "cluster should be a letrec group: {s}"
         );
-        let TypedExprNode::LetRec { bindings, .. } = &result.node else {
-            panic!("cluster should be emitted as a letrec group: {s}");
-        };
-        let names: Vec<&str> = bindings.iter().map(|(b, _)| b.name.base()).collect();
+        let mut groups: Vec<Vec<&str>> = Vec::new();
+        let mut at = &result;
+        while let TypedExprNode::LetRec { bindings, body } = &at.node {
+            groups.push(bindings.iter().map(|(b, _)| b.name.base()).collect());
+            at = body;
+        }
         assert_eq!(
-            names,
-            ["a", "b", "c"],
-            "all three channels bound in one group: {s}"
+            groups,
+            [["c"], ["b"], ["a"]],
+            "each channel bound above its reader: {s}"
         );
         assert!(!s.contains("defer"), "no Defer should remain: {s}");
     }

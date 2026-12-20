@@ -410,6 +410,38 @@ fn stdout_reads_the_committed_contributions_of_a_feed() {
     cli::assert_stdout_lines(&output.stdout, &["caught", "committed"]);
 }
 
+/// A transaction per element of a feed writes standard output on its commit, and a later
+/// `await_final` of the cell those transactions write writes it too. The consumer's store reads
+/// the feed's channel, and the `stdout` channel reads that store.
+#[test]
+fn stdout_writes_inside_transactions_over_a_feed() {
+    let output = run_with(
+        "stdout-over-a-feed",
+        indoc! {r#"
+            import std::io::stdout use writeln
+            import std::string
+            total: Cell(Int) := 0
+            changes: Feed(Int)
+            for x in [1, 2, 3]:
+                changes << x
+            for c in changes:
+                with begin():
+                    total += c
+                    writeln("applied " + string::from_int(c))
+            writeln("total " + string::from_int(await_final(total)))
+        "#},
+        Some("1"),
+        "",
+    );
+    let output = String::from_utf8(output.stdout).expect("stdout is UTF-8");
+    let mut lines: Vec<_> = output.split_inclusive('\n').collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        ["applied 1\n", "applied 2\n", "applied 3\n", "total 6\n"]
+    );
+}
+
 /// A write to standard output inside a `with begin():` block rides the block's commit, so the
 /// write of an attempt that raises never reaches standard output (`docs/chl-spec.md`, "Output
 /// outside the program").

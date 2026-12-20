@@ -1668,14 +1668,15 @@ fn a_loop_over_a_feed_fed_from_a_source_writes_a_cell() {
 
 /// BUG: a loop over a feed whose elements are appended inside transactions writing the same cell
 /// fails in op-conversion. Both loops' transactions share one store, and the reading writer's
-/// source is the feed's channel, so the channel reads the store's tap `__to_jobs_0`. `channelize`
-/// binds the channel at the feed's declaration, above the store's `letrec` that binds the tap, and
-/// op-conversion meets the tap as an unbound variable. The feeding transactions add 100 twice and
+/// source is the feed's channel, so the channel reads the store's tap `__to_jobs_0`. The store's
+/// `letrec` both binds the tap and reads the channel, so no place on the spine is below the one and
+/// above the other: `channelize` binds the channel above the store, and its post-condition reports
+/// the tap escaping its binder. The feeding transactions add 100 twice and
 /// the reading ones 3 + 4, so the answer is `207`. Iterating a comprehension over the feed,
 /// `for job in [j for j in jobs]:`, fails the same way.
 /// Remove `should_panic` when fixed; the assertion then checks the language result.
 #[test]
-#[should_panic(expected = "unrecognised Var(__to_jobs")]
+#[should_panic(expected = "channelize: __to_jobs_0 escaped its binder")]
 fn bug_a_loop_over_a_feed_fed_in_transactions_of_the_same_cell() {
     check_scalar(
         indoc! {"
@@ -2487,14 +2488,14 @@ for i in [1, 2, 3]:
 /// Channelize binds the channel above its first reader, `total`, which sits
 /// above the loop's `letrec __hist`, so the channel
 /// `__hist ≫ … ≫ .__to_events_0 ≫ …` refers to `__hist` outside its scope and
-/// op conversion rejects it. With `total` bound below the loop it compiles.
+/// channelize's post-condition rejects it. With `total` bound below the loop it compiles.
 /// Once channelize places the channel below the loop history it captures, this
 /// returns `9` and the `should_panic` comes off.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 // Pinned on the failure rather than deferred: an `#[ignore]` reports the same green whether
 // the gap closed, regressed, or went away, and nothing runs ignored tests here.
-#[should_panic(expected = "unrecognised Var(__hist) in λ-free CCL")]
+#[should_panic(expected = "channelize: __hist escaped its binder")]
 fn loop_feeds_a_channel_read_above_it() {
     check_scalar(
         indoc! {"
@@ -2518,13 +2519,13 @@ fn loop_feeds_a_channel_read_above_it() {
 /// `6`, `fed` is `3 × 6 = 18`, and the program returns `24`.
 ///
 /// Channelize places this channel as it does in
-/// `loop_feeds_a_channel_read_above_it`, and op conversion rejects it the same
-/// way. Moving `total` below the loop does not apply here, because the loop
+/// `loop_feeds_a_channel_read_above_it`, and channelize's post-condition rejects
+/// it the same way. Moving `total` below the loop does not apply here, because the loop
 /// reads `total`.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 // Pinned on the failure, as `loop_feeds_a_channel_read_above_it` is.
-#[should_panic(expected = "unrecognised Var(__hist) in λ-free CCL")]
+#[should_panic(expected = "channelize: __hist escaped its binder")]
 fn loop_adds_the_total_of_its_own_feed() {
     check_scalar(
         indoc! {"

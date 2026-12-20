@@ -1832,6 +1832,36 @@ fn a_comprehension_over_each_group_of_a_group_by(#[case] row: &str, #[case] expe
     );
 }
 
+/// A correlated comprehension over a collection unboxed from a sum and bound by a `let`: the
+/// values of a boxed map, or of a cell's final content. The inner generator ranges over the
+/// unboxed witness and reads the outer element, so it composes through strength like a generator
+/// over the `unbox` itself. Over a cell's final content the generator's source is the `let`'s
+/// variable, whose term no longer shows the `unbox`.
+#[rstest]
+#[case::a_boxed_map(indoc! {r#"
+    m = box(map([("1", (k="a", p=1)), ("2", (k="a", p=2)), ("3", (k="b", p=3))]))
+    fo = [v for v in values(m)]
+"#})]
+#[case::a_cell_s_final_content(indoc! {r#"
+    m: Cell(Map(Int, {k: String, p: Int})) := empty_map()
+    for x in [1, 2, 3]:
+        with begin():
+            m[x] := (k="a" if x < 3 else "b", p=x)
+    fo = [v for v in values(await_final(m))]
+"#})]
+fn a_correlated_comprehension_over_an_unboxed_collection(#[case] binding: &str) {
+    check_sink(
+        &indoc::formatdoc!(
+            r#"
+            out = test_sink()
+            {binding}
+            out << sum([max([o.p if o.k == q.k else 0 for o in fo]) for q in fo])
+            "#
+        ),
+        "[(): 7]",
+    );
+}
+
 /// An inner comprehension reading only the outer element, one level further in. The enclosing
 /// value holds the group inside the pair with `z`. Refinement erasure removes the refinement the
 /// filter on `x` put on that pair, so `collection_typed_at` (`src/ccl/planning/correlated.rs`)
