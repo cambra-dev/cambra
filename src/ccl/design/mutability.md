@@ -3409,10 +3409,8 @@ An item's value is final at its commit
 A block that mentions no root cell has nothing to commit: it is unwrapped to
 `let x = block in rest`.
 
-`strip` keys a block by the `For` around it, and a lambda's body runs once per application rather
-than once per position of that loop. A block in value position under a lambda is refused before the
-phase (`refuse_valued_blocks_under_lambdas`): one in a comprehension, which lowers to a function over
-its items, or in another function value, a call inlined into either included.
+`strip` keys a block by the loop around it, a `For` or a comprehension ([A block in a
+comprehension](#a-block-in-a-comprehension)).
 
 A block in value position in a loop that reads an induction accumulator the loop writes, or a
 binding computed from one, is refused at the block before the phase
@@ -3480,6 +3478,33 @@ on.
   loop. That value is over the singleton, which a source over the loop's positions cannot carry.
 - A block or condition reading a binding whose value writes, feeds, declares a channel or holds a
   loop or a block, which a copy would repeat.
+
+### A block in a comprehension
+
+A comprehension over one source is a loop over that source, and `strip` keys a site in its element
+on it as on a `For` (`transact_phase::comprehension`). Inference leaves the comprehension as the
+data function `λ 𝜉 → 𝜉 ▷ 𝑆 ▷ (λ 𝑥 → 𝑒)` (`crate::ccl::comprehension`), whose element `𝑒` runs once
+per position `𝜉` of `𝑆` at the item `𝑥` there. A site in `𝑒` runs over `𝑆` with `𝑥` its item
+binder, and a block in value position is read at `𝜉` ([A block in value
+position](#a-block-in-value-position)).
+
+A filtered comprehension is the map under a cast to a domain refined by `__elem ▷ 𝑆 ▷ (λ 𝑥′ → 𝑔)`.
+The predicate holds at a position exactly when the filter `𝑔` holds of the item there, so `𝑔`, with
+`𝑥′` renamed to `𝑥`, is a condition around the element, and the site's source is gated on it as in
+a branch ([A block in a branch](#a-block-in-a-branch)). A cast holding any other refinement is not
+read as a filter.
+
+A site runs once per position of the one loop it is keyed on. A site under a lambda other than a
+comprehension's element is refused before the phase (`refuse_sites_outside_one_loop`), and so is a
+site in a loop nested in another loop, a comprehension counting as a loop. Both include a site that
+an inlined call puts there. A lambda's body runs once per application, and a site in an inner loop
+runs once per pair of an outer and an inner position. A comprehension over several generators nests
+one map per generator under `uncurry`, so a site in its element is in a nested loop.
+
+A transaction in a comprehension's filter is refused (`refuse_transactions_in_filters`). The filter
+is a refinement predicate, which planning compiles where each copy of its type stands, and nothing
+gives a predicate's transaction a site. The predicate reads a copy of the comprehension's source,
+so a source that runs a transaction is refused with it.
 
 ### A block reading another block's value
 
