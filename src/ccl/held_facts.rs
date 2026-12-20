@@ -39,6 +39,14 @@ impl<Q: std::hash::Hash + Eq, V: Clone> Table<Q, V> {
             .map(|(_, v)| v.clone())
     }
 
+    /// The fact about the term at `term`'s address, if the table holds one: the allocation the
+    /// entry's `Weak` pins is the only one at that address, so a live term there is the entry's.
+    fn get_at(&self, term: &TypedExpr, question: Q) -> Option<V> {
+        self.entries
+            .get(&(term as *const TypedExpr, question))
+            .map(|(_, v)| v.clone())
+    }
+
     fn insert(&mut self, term: &Rc<TypedExpr>, question: Q, value: V) {
         self.entries
             .insert((Rc::as_ptr(term), question), (Rc::downgrade(term), value));
@@ -50,34 +58,31 @@ struct Facts {
     /// The names a held term reads free, relative to the term, by whether its type slots and its
     /// writes count ([`crate::ccl::free_names::Reads`]).
     free_names: Table<(bool, bool), Rc<BTreeSet<Name>>>,
+    /// The names through which a substitution can act on a held term (`crate::ccl::subst`,
+    /// `Subst::binders_reach`).
+    substitution_reach: Table<(), Rc<BTreeSet<Name>>>,
+    /// Whether a type slot of a held term, or of a term it holds, holds an inference variable
+    /// (`crate::ccl::subst`, `holds_infer_var`).
+    holds_infer_var: Table<(), bool>,
     /// A held term's normal form, where it is the same in every run.
     normal_forms: Table<(), Rc<TypedExpr>>,
-    /// The Pi conversions that leave a held term as it is.
-    pi_keeps: Table<PiQuestion, ()>,
+    /// The closings of Pi references that leave a held term as it is.
+    close_keeps: Table<CloseQuestion, ()>,
     /// The binders outside a held term that it reads by Pi index (`crate::ccl::subst`,
     /// `outward_pi_reach`).
     pi_reach: Table<(), Rc<BTreeSet<u32>>>,
 }
 
-/// Which conversion of Pi references a walk performs, as far as whether it changes a term
-/// depends on it (`crate::ccl::subst`, `PiWalk`). An opening changes a term exactly where the term
-/// reads the binder being opened, whatever it opens the binder to, so every opening is one class.
-/// A shift changes the references past its depth. A closing changes the reads of the names of
-/// the functions it closes over.
+/// A closing of Pi references over a held term where it stands (`crate::ccl::subst`, `PiWalk`):
+/// the functions it closes over, the term's Pi depth, and the names shadowing one of those
+/// functions there. Whether a closing changes the term is a function of the term and of these:
+/// it rewrites the reads of the closed functions' names that no shadowing binder takes, at an
+/// index that the depth fixes, and the projections of whole-input references, which every
+/// closing rewrites.
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) enum PiClass {
-    Open,
-    Shift(i32),
-    Close(Vec<crate::ccl::ty::FunBinder>),
-}
-
-/// A conversion of a held term where it stands: its class, the term's Pi depth and element depth,
-/// and the names shadowing a closed function there.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) struct PiQuestion {
-    pub class: PiClass,
+pub(crate) struct CloseQuestion {
+    pub enclosing: Vec<crate::ccl::ty::FunBinder>,
     pub depth: u32,
-    pub elems: u32,
     pub shadow: Vec<Name>,
 }
 
@@ -98,8 +103,10 @@ impl Scope {
             if outermost {
                 *f = Some(Facts {
                     free_names: Table::new(),
+                    substitution_reach: Table::new(),
+                    holds_infer_var: Table::new(),
                     normal_forms: Table::new(),
-                    pi_keeps: Table::new(),
+                    close_keeps: Table::new(),
                     pi_reach: Table::new(),
                 });
             }
@@ -136,6 +143,46 @@ pub(crate) fn free_names(
     derived
 }
 
+/// The names through which a substitution can act on `term`, from the table or from `derive`,
+/// which the table then holds.
+pub(crate) fn substitution_reach(
+    term: &Rc<TypedExpr>,
+    derive: impl FnOnce() -> Rc<BTreeSet<Name>>,
+) -> Rc<BTreeSet<Name>> {
+    if let Some(known) = FACTS.with(|f| f.borrow().as_ref()?.substitution_reach.get(term, ())) {
+        return known;
+    }
+    let derived = derive();
+    FACTS.with(|f| {
+        if let Some(facts) = f.borrow_mut().as_mut() {
+            facts
+                .substitution_reach
+                .insert(term, (), Rc::clone(&derived));
+        }
+    });
+    derived
+}
+
+/// [`substitution_reach`] of the held term at `term`'s address, if the table holds it.
+pub(crate) fn known_substitution_reach(term: &TypedExpr) -> Option<Rc<BTreeSet<Name>>> {
+    FACTS.with(|f| f.borrow().as_ref()?.substitution_reach.get_at(term, ()))
+}
+
+/// Whether `term` holds an inference variable, from the table or from `derive`, which the
+/// table then holds.
+pub(crate) fn holds_infer_var(term: &Rc<TypedExpr>, derive: impl FnOnce() -> bool) -> bool {
+    if let Some(known) = FACTS.with(|f| f.borrow().as_ref()?.holds_infer_var.get(term, ())) {
+        return known;
+    }
+    let derived = derive();
+    FACTS.with(|f| {
+        if let Some(facts) = f.borrow_mut().as_mut() {
+            facts.holds_infer_var.insert(term, (), derived);
+        }
+    });
+    derived
+}
+
 /// `term`'s normal form if the table holds it.
 pub(crate) fn normal_form(term: &Rc<TypedExpr>) -> Option<Rc<TypedExpr>> {
     FACTS.with(|f| f.borrow().as_ref()?.normal_forms.get(term, ()))
@@ -150,20 +197,20 @@ pub(crate) fn record_normal_form(term: &Rc<TypedExpr>, normal: &Rc<TypedExpr>) {
     });
 }
 
-/// Whether the conversion `question` is known to leave `term` as it is.
-pub(crate) fn pi_keeps(term: &Rc<TypedExpr>, question: &PiQuestion) -> bool {
+/// Whether the closing `question` is known to leave `term` as it is.
+pub(crate) fn close_keeps(term: &Rc<TypedExpr>, question: &CloseQuestion) -> bool {
     FACTS.with(|f| {
         f.borrow()
             .as_ref()
-            .is_some_and(|facts| facts.pi_keeps.get(term, question.clone()).is_some())
+            .is_some_and(|facts| facts.close_keeps.get(term, question.clone()).is_some())
     })
 }
 
-/// Record that the conversion `question` leaves `term` as it is.
-pub(crate) fn record_pi_keeps(term: &Rc<TypedExpr>, question: PiQuestion) {
+/// Record that the closing `question` leaves `term` as it is.
+pub(crate) fn record_close_keeps(term: &Rc<TypedExpr>, question: CloseQuestion) {
     FACTS.with(|f| {
         if let Some(facts) = f.borrow_mut().as_mut() {
-            facts.pi_keeps.insert(term, question, ());
+            facts.close_keeps.insert(term, question, ());
         }
     });
 }

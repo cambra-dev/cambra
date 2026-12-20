@@ -2095,6 +2095,10 @@ impl Subst {
         // non-dependent application, `x` not occurring in `e`) takes this
         // path, which is what keeps vacuous transport from copying terms or
         // rebuilding predicate terms into fresh `Rc`s.
+        //
+        // The check at `e` and the checks below it read which binders each node reaches off one
+        // walk of `e`.
+        let _marks = KeyMarks::enter_transport(self, e);
         if !self.acts_on(vars, e) {
             let _g = crate::ccl::provenance::enter(
                 e.node_id(),
@@ -2138,11 +2142,7 @@ impl Subst {
         if !self.elims.is_empty() {
             return self.without_elim(vars).acts_on(vars, e);
         }
-        if self
-            .binders
-            .keys()
-            .any(|k| is_free(k, e) || crate::ccl::capabilities::names_in_tree(k, e))
-        {
+        if self.binders_reach(e, current_marks().as_deref()) {
             return true;
         }
         if !self.witnesses.is_empty() && {
@@ -2152,6 +2152,35 @@ impl Subst {
             return true;
         }
         self.acts_on_a_var_in_expr(vars, e)
+    }
+
+    /// Whether a binder this substitution maps is free in `e`, or named by a capability of a node
+    /// in `e` or of a function type it carries: the term half of [`Self::acts_on`]. `marks`,
+    /// where it holds an entry for `e`, answers for the binders it was taken for; a binder it was
+    /// not taken for is asked of `e` directly.
+    fn binders_reach(&self, e: &TypedExpr, marks: Option<&KeyMarks>) -> bool {
+        let bits = marks.and_then(|m| Some((m, *m.marks.get(&(e as *const TypedExpr))?)));
+        let held = match bits {
+            Some(_) => None,
+            None => crate::ccl::held_facts::known_substitution_reach(e),
+        };
+        self.binders.keys().any(|k| {
+            if let Some((i, bits)) =
+                bits.and_then(|(m, bits)| Some((m.keys.iter().position(|x| x == k)?, bits)))
+            {
+                return bits & (1 << i) != 0;
+            }
+            match &held {
+                Some(names) if k.pi_bound_index().is_none() => names.contains(k),
+                _ => is_free(k, e) || crate::ccl::capabilities::names_in_tree(k, e),
+            }
+        })
+    }
+
+    /// [`Self::acts_on`] for a held term, whose reach is derived once per allocation.
+    fn acts_on_held(&self, vars: &mut dyn Vars, term: &Rc<TypedExpr>) -> bool {
+        substitution_reach(term);
+        self.acts_on(vars, term)
     }
 
     /// Whether a type slot at or below `e`, a predicate's own slots included, holds a variable
@@ -2984,7 +3013,17 @@ impl Subst {
         if self.is_id() {
             return;
         }
-        self.rewrite_expr_go(vars, e, &PredMemo::copying(self.ids));
+        self.rewrite_root(vars, e, &PredMemo::copying(self.ids));
+    }
+
+    /// [`Self::rewrite_expr_go`] over the whole of `e`, which reads which binders each node of `e`
+    /// reaches off one walk of `e` made before the rewrite changes anything.
+    fn rewrite_root(&self, vars: &mut dyn Vars, e: &mut TypedExpr, memo: &PredMemo<Subst>) {
+        if !self.binders_reach(e, None) {
+            return;
+        }
+        let marks = KeyMarks::of(self, e);
+        self.rewrite_expr_go(vars, e, memo, marks.as_ref());
     }
 
     /// [`Self::rewrite_expr_in`] outside every typing run, through
@@ -3110,15 +3149,20 @@ impl Subst {
         Self::discharge_env_in_binder_in(&mut Closed::default(), b, env)
     }
 
-    fn rewrite_expr_go(&self, vars: &mut dyn Vars, e: &mut TypedExpr, memo: &PredMemo<Subst>) {
+    /// `marks` was taken of the tree `e` is in before the rewrite began: every node it holds an
+    /// entry for that the walk reaches is one the rewrite has not yet changed, since the walk
+    /// descends into a node's children before changing them and returns at a node it replaces.
+    fn rewrite_expr_go(
+        &self,
+        vars: &mut dyn Vars,
+        e: &mut TypedExpr,
+        memo: &PredMemo<Subst>,
+        marks: Option<&KeyMarks>,
+    ) {
         // Inert subtree (no substituted binder free in value or type slots):
         // leave it untouched — predicates in particular stay un-rebuilt,
         // mirroring the transport mode's `Rc`-sharing guarantee.
-        if !self
-            .binders
-            .keys()
-            .any(|k| is_free(k, e) || crate::ccl::capabilities::names_in_tree(k, e))
-        {
+        if !self.binders_reach(e, marks) {
             return;
         }
         // A projection of a binder discharged to a tuple former is that former's component,
@@ -3204,7 +3248,7 @@ impl Subst {
                     scoped.assert_no_capture(b);
                 }
             }
-            ScopedItemMut::Child(child) => scoped.rewrite_expr_go(vars, child, memo),
+            ScopedItemMut::Child(child) => scoped.rewrite_expr_go(vars, child, memo, marks),
             // A place node's write target is a *use* of the binder that
             // introduced it, so a var-shaped mapping retargets it. (A `Var`
             // occurrence the substitution maps never reaches here — it was
@@ -3285,7 +3329,7 @@ impl Subst {
                         if !s.acts_on(vars, term) {
                             return false;
                         }
-                        s.rewrite_expr_go(vars, term, memo);
+                        s.rewrite_root(vars, term, memo);
                         true
                     });
                 }
@@ -3372,7 +3416,7 @@ impl Subst {
                             // scan run once per distinct predicate, not per occurrence.
                             return false;
                         }
-                        restricted.rewrite_expr_go(vars, pred, memo);
+                        restricted.rewrite_root(vars, pred, memo);
                         // Keep the predicate marker-free: a substituted collection may
                         // carry a term-tree `iterate` marker that must not leak into a
                         // type (see `strip_iterate_markers` and the `force_refinement`
@@ -3520,7 +3564,7 @@ impl Subst {
         if let Some(answer) = transport_memo_get(vars, &r.predicate, &restricted) {
             return answer;
         }
-        let answer = if restricted.acts_on(vars, &r.predicate) {
+        let answer = if restricted.acts_on_held(vars, &r.predicate) {
             let rewritten = restricted.force_acting_refinement(vars, r);
             // Check discharged names in the predicate's scope. Its element indices are one
             // deeper, and a replacement may introduce a name from the destination scope.
@@ -3769,7 +3813,7 @@ impl Subst {
             Type::WitnessProjection(_) | Type::FamilyApp(_) => {
                 let s = self.in_data_domain();
                 let mut out = ty.clone();
-                if ty.held_terms().any(|t| s.acts_on(vars, t)) {
+                if ty.held_terms().any(|t| s.acts_on_held(vars, t)) {
                     let projection = matches!(ty, Type::WitnessProjection(_));
                     for held in out.held_terms_mut() {
                         let mut substituted = s.apply_expr_in(vars, held.held());
@@ -5341,6 +5385,112 @@ pub(crate) fn with_conversion_memo<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// For each node of a term tree, which of a substitution's binders it reaches: the binders free
+/// in it ([`crate::ccl::free_names::marks`]) and the binders a capability of a node in it, or of
+/// a function type it carries, names ([`crate::ccl::capabilities::names_in_tree`]). Bit `𝑖`
+/// stands for `keys[𝑖]`.
+///
+/// A substitution's walk asks at every node whether the substitution reaches it, and asking each
+/// node afresh walks the subtree below it, which is quadratic in the tree's depth. The marks
+/// answer every node from one walk. An entry is keyed by the node's address, which is the
+/// node's while the tree is neither changed nor dropped: the transport walk reads a tree it
+/// borrows ([`KeyMarks::enter_transport`]), and the rewrite walk reads only nodes it has not yet
+/// changed (`Subst::rewrite_expr_go`).
+pub(crate) struct KeyMarks {
+    keys: Vec<Name>,
+    marks: HashMap<*const TypedExpr, u64>,
+}
+
+thread_local! {
+    /// The marks of the tree each transport walk in progress reads, innermost last.
+    static TRANSPORT_MARKS: std::cell::RefCell<Vec<Rc<KeyMarks>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The marks of the innermost transport walk in progress.
+fn current_marks() -> Option<Rc<KeyMarks>> {
+    TRANSPORT_MARKS.with(|m| m.borrow().last().cloned())
+}
+
+/// Pops the marks [`KeyMarks::enter_transport`] pushed.
+struct TransportMarks;
+
+impl Drop for TransportMarks {
+    fn drop(&mut self) {
+        TRANSPORT_MARKS.with(|m| m.borrow_mut().pop());
+    }
+}
+
+impl KeyMarks {
+    /// The marks of `root`'s tree for `subst`'s binders, where they can be marked: at most 64
+    /// binders, none of them a Pi reference.
+    fn of(subst: &Subst, root: &TypedExpr) -> Option<KeyMarks> {
+        let keys: Vec<Name> = subst.binders.keys().cloned().collect();
+        if keys.len() > 64 || keys.iter().any(|k| k.pi_bound_index().is_some()) {
+            return None;
+        }
+        let mut marks =
+            crate::ccl::free_names::marks(&keys, root, crate::ccl::free_names::EVERY_READ);
+        capability_marks(&keys, root, &mut marks);
+        Some(KeyMarks { keys, marks })
+    }
+
+    /// Make `root`'s marks the ones the transport checks read until the guard drops, unless the
+    /// innermost transport walk's marks already cover `root` and `subst`'s binders. `root` is
+    /// borrowed for the guard's life, so no node of its tree is changed or dropped while the
+    /// marks are read.
+    fn enter_transport(subst: &Subst, root: &TypedExpr) -> Option<TransportMarks> {
+        let covered = current_marks().is_some_and(|m| {
+            m.marks.contains_key(&(root as *const TypedExpr))
+                && subst.binders.keys().all(|k| m.keys.contains(k))
+        });
+        if covered {
+            return None;
+        }
+        let marks = Rc::new(KeyMarks::of(subst, root)?);
+        TRANSPORT_MARKS.with(|m| m.borrow_mut().push(marks));
+        Some(TransportMarks)
+    }
+}
+
+/// The names through which a substitution can act on the held term `term`: those it reads free
+/// and those a capability in it names (`Subst::binders_reach`), derived once per allocation.
+fn substitution_reach(term: &Rc<TypedExpr>) -> Rc<BTreeSet<Name>> {
+    crate::ccl::held_facts::substitution_reach(term, || {
+        let mut names = crate::ccl::free_names::names(term, crate::ccl::free_names::EVERY_READ);
+        crate::ccl::capabilities::add_names_in_tree(term, &mut names);
+        Rc::new(names)
+    })
+}
+
+/// Add to `marks` the bit of each key a capability of a node, or of a function type the node
+/// carries, names at or below the node; the bits of the node's subtree.
+fn capability_marks(
+    keys: &[Name],
+    e: &TypedExpr,
+    marks: &mut HashMap<*const TypedExpr, u64>,
+) -> u64 {
+    fn in_type(keys: &[Name], ty: &Type) -> u64 {
+        let mut bits = 0;
+        if let Type::Fun { capabilities, .. } = ty {
+            bits |= named(keys, capabilities);
+        }
+        ty.walk_children(|child| bits |= in_type(keys, child));
+        bits
+    }
+    fn named(keys: &[Name], capabilities: &crate::ccl::capabilities::Capabilities) -> u64 {
+        keys.iter()
+            .enumerate()
+            .filter(|(_, k)| capabilities.names(k))
+            .fold(0, |bits, (i, _)| bits | (1 << i))
+    }
+    let mut bits = named(keys, &e.capabilities) | named(keys, &e.own_capabilities);
+    e.walk_type_slots(|ty| bits |= in_type(keys, ty));
+    e.walk_children(|child| bits |= capability_marks(keys, child, marks));
+    *marks.entry(e as *const TypedExpr).or_default() |= bits;
+    bits
+}
+
 /// Which conversion a [`PiWalk`] performs.
 enum PiMode<'a> {
     /// `Var(n)` where `n` names an enclosing function becomes `Var(PiBound(k))`,
@@ -5364,7 +5514,8 @@ enum PiMode<'a> {
 }
 
 /// Whether a type slot of `e` or of a node below it holds an inference variable, a held
-/// term's slots included. A held term shared by allocation is walked once.
+/// term's slots included. A held term shared by allocation is walked once per walk, and its
+/// answer is derived once per allocation ([`crate::ccl::held_facts::holds_infer_var`]).
 fn holds_infer_var(e: &TypedExpr) -> bool {
     holds_infer_var_in(e, &mut HashSet::new())
 }
@@ -5377,7 +5528,11 @@ fn holds_infer_var_in(e: &TypedExpr, seen: &mut HashSet<*const TypedExpr>) -> bo
             return;
         }
         t.walk_held_terms(&mut |q| {
-            found = found || (seen.insert(Rc::as_ptr(q)) && holds_infer_var_in(q, seen));
+            found = found
+                || (seen.insert(Rc::as_ptr(q))
+                    && crate::ccl::held_facts::holds_infer_var(q, || {
+                        holds_infer_var_in(q, &mut HashSet::new())
+                    }));
         });
     });
     found || e.any_child(|c| holds_infer_var_in(c, seen))
@@ -5631,6 +5786,33 @@ impl<'a> PiWalk<'a> {
         }
     }
 
+    /// Whether this walk leaves the held term `term`, standing at Pi depth `depth`, as it is.
+    ///
+    /// An opening rewrites exactly the references to the binder at `depth` and a shift the
+    /// references at or past it, whatever the target or the amount: the walk counts a change at
+    /// each such reference, in a term or in a capability key, and at nothing else. So both are
+    /// decided by the binders the term reads from outside ([`outward_pi_reach`]), which is
+    /// derived once per allocation. A closing rewrites the reads of the names it closes over and
+    /// the projections of whole-input references; whether it changes a term is recorded per
+    /// closing ([`crate::ccl::held_facts::CloseQuestion`]) the first time the term is walked.
+    fn keeps(
+        &self,
+        term: &Rc<TypedExpr>,
+        depth: u32,
+        close: Option<&crate::ccl::held_facts::CloseQuestion>,
+    ) -> bool {
+        match &self.mode {
+            PiMode::Open(_) | PiMode::OpenComponents(_) => {
+                !outward_pi_reach(term, &mut HashMap::new()).contains(&depth)
+            }
+            PiMode::Shift(_) => outward_pi_reach(term, &mut HashMap::new())
+                .range(depth..)
+                .next()
+                .is_none(),
+            PiMode::Close(_) => close.is_some_and(|q| crate::ccl::held_facts::close_keeps(term, q)),
+        }
+    }
+
     /// Convert a term a type holds — a refinement's predicate or a projection's sum — once
     /// per pass, every occurrence re-pointed at the one conversion.
     fn held(
@@ -5650,19 +5832,13 @@ impl<'a> PiWalk<'a> {
                 self.ids,
             )
         });
-        let question = crate::ccl::held_facts::PiQuestion {
-            class: match &self.mode {
-                PiMode::Close(enclosing) => {
-                    crate::ccl::held_facts::PiClass::Close(enclosing.to_vec())
-                }
-                PiMode::Open(_) | PiMode::OpenComponents(_) => {
-                    crate::ccl::held_facts::PiClass::Open
-                }
-                PiMode::Shift(by) => crate::ccl::held_facts::PiClass::Shift(*by),
-            },
-            depth,
-            elems: self.elems,
-            shadow: shadow.clone(),
+        let close_question = match &self.mode {
+            PiMode::Close(enclosing) => Some(crate::ccl::held_facts::CloseQuestion {
+                enclosing: enclosing.to_vec(),
+                depth,
+                shadow: shadow.clone(),
+            }),
+            PiMode::Open(_) | PiMode::OpenComponents(_) | PiMode::Shift(_) => None,
         };
         let key = (Rc::as_ptr(r.held()), depth, self.elems, shadow);
         let from_pass = pass_key.as_ref().and_then(|k| {
@@ -5704,8 +5880,8 @@ impl<'a> PiWalk<'a> {
         // `PredMemo::rebuild` uses for its deriving branch. Without the guard the
         // fresh ids are minted with nothing recording, and surface as dangling
         // parents once a later recorded rewrite names the converted root.
-        // A conversion known to change nothing here is not walked again.
-        if crate::ccl::held_facts::pi_keeps(r.held(), &question) {
+        // A conversion known to change nothing here is not walked.
+        if self.keeps(r.held(), depth, close_question.as_ref()) {
             self.memo.insert(key, Rc::clone(r.held()));
             return;
         }
@@ -5721,8 +5897,10 @@ impl<'a> PiWalk<'a> {
             self.expr(vars, &mut pred, depth);
             (pred, before)
         };
-        if self.changed == before {
-            crate::ccl::held_facts::record_pi_keeps(r.held(), question);
+        if self.changed == before
+            && let Some(question) = close_question
+        {
+            crate::ccl::held_facts::record_close_keeps(r.held(), question);
         }
         let done = if self.changed > before {
             // Occurrences that shared the original re-share the conversion
@@ -8675,6 +8853,78 @@ mod locally_nameless_tests {
         });
         assert_eq!(predicate_of(&kept).node_id(), root);
         assert_ne!(predicate_of(&fresh).node_id(), root);
+    }
+
+    /// Whether an opening leaves a held term as it is does not depend on what the binder opens
+    /// to: within one compile, a predicate reading its binder converts at every target it is
+    /// opened at, and one that reads no binder keeps its allocation at each.
+    #[test]
+    fn an_opening_converts_a_reading_predicate_at_every_target() {
+        let _facts = crate::ccl::held_facts::Scope::enter();
+        let k = Name::fresh("k");
+        let reading = close_pi_binder(
+            &mut Solver::new(),
+            &k,
+            &refined(equals(
+                TypedExpr::var(Name::elem()),
+                TypedExpr::var(k.clone()),
+            )),
+            Ids::Fresh,
+        );
+        let other = Name::fresh("o");
+        let not_reading = refined(equals(TypedExpr::var(Name::elem()), TypedExpr::var(other)));
+        for to in [Name::fresh("a"), Name::fresh("b")] {
+            let target = Mapping::Rename(to.clone());
+            let opened = open_pi_binder(&target, &int(), &reading, Ids::Fresh);
+            assert!(
+                crate::ccl::free_names::names(
+                    predicate_of(&opened),
+                    crate::ccl::free_names::EVERY_READ
+                )
+                .contains(&to),
+                "the opening at `{to:?}` reads `{to:?}`"
+            );
+            let kept = open_pi_binder(&target, &int(), &not_reading, Ids::Fresh);
+            assert!(Rc::ptr_eq(
+                &held_predicate(&kept),
+                &held_predicate(&not_reading)
+            ));
+        }
+    }
+
+    /// A shift leaves a predicate reading no binder past its depth as it is, and moves one that
+    /// does, whatever the amount.
+    #[test]
+    fn a_shift_moves_exactly_the_references_past_its_depth() {
+        let _facts = crate::ccl::held_facts::Scope::enter();
+        let k = Name::fresh("k");
+        let reading = close_pi_binder(
+            &mut Solver::new(),
+            &k,
+            &refined(equals(
+                TypedExpr::var(Name::elem()),
+                TypedExpr::var(k.clone()),
+            )),
+            Ids::Fresh,
+        );
+        for by in [1, 2] {
+            let shifted = weaken_pi_binders(&mut Solver::new(), &reading, by).into_owned();
+            assert!(!Rc::ptr_eq(
+                &held_predicate(&shifted),
+                &held_predicate(&reading)
+            ));
+            assert_eq!(
+                outward_pi_reach(&held_predicate(&shifted), &mut HashMap::new())
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                vec![by]
+            );
+        }
+    }
+
+    fn held_predicate(ty: &Type) -> Rc<TypedExpr> {
+        Rc::clone(&ty.refinements().first().expect("a refined type").predicate)
     }
 }
 

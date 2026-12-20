@@ -1171,18 +1171,33 @@ impl Renamer<'_> {
     /// Retarget a held term's references by `slots`, and freshen what it binds: the rebuilt
     /// term is a copy of the held one.
     ///
-    /// A name the term binds is retargeted only where the term also reads it as a value from
-    /// outside. A type stamped inside the term may name one of the term's own binders, as a
-    /// lambda's function type names its parameter in its codomain. That mention reads the
-    /// term's binder, not an outer one, so `slots` does not apply to it. Retargeting it would
-    /// make the outer binder of that name appear shadowed by the term's own.
+    /// A name the term binds is not retargeted. A type stamped inside the term may name one of
+    /// the term's own binders outside that binder's scope, as a function type stamped on a node
+    /// above a lambda names the lambda's parameter. That mention reads the term's binder, not an
+    /// outer one, so `slots` does not apply to it. Retargeting it would make the outer binder of
+    /// that name appear shadowed by the term's own.
+    ///
+    /// The term reads no name it binds from outside it: each binder is bound in one place
+    /// (`src/ccl/design/type-inference.md`, "Every binder is bound in one place"), so an outer
+    /// binder and one of the term's never share a name. Where they did, a stamped mention would
+    /// not say which binder it reads.
     fn retarget_held(&mut self, term: &mut TypedExpr, slots: &SlotScope<'_>) -> bool {
         let reads = crate::ccl::free_names::names(term, crate::ccl::free_names::EVERY_READ);
         let own = bound_names(term);
-        let from_outside = crate::ccl::free_names::names(term, crate::ccl::free_names::VALUE_READS);
+        #[cfg(debug_assertions)]
+        {
+            let from_outside =
+                crate::ccl::free_names::names(term, crate::ccl::free_names::VALUE_READS);
+            let both: Vec<&Name> = own.iter().filter(|n| from_outside.contains(*n)).collect();
+            debug_assert!(
+                both.is_empty(),
+                "a held term binds {both:?} and reads them from outside: each binder is bound in \
+                 one place"
+            );
+        }
         let scoped: Renames = reads
             .iter()
-            .filter(|n| !own.contains(n) || from_outside.contains(*n))
+            .filter(|n| !own.contains(n))
             .filter_map(|n| slots.get(n).map(|to| (n.clone(), to.clone())))
             .collect();
         let changed = rename(term, None, scoped, &Renames::new(), self.ids);
@@ -1322,6 +1337,80 @@ mod tests {
         };
         let mut e = TypedExpr::tuple(vec![lambda(), lambda()]);
         freshen_bound_names(&mut e, crate::ccl::Ids::Fresh);
+    }
+
+    /// `{Int | __elem == 𝑟}`.
+    fn equal_to(read: TypedExpr) -> Type {
+        Type::refined_one(
+            Type::Base(crate::ccl::BaseType::Int),
+            crate::ccl::Refinement::born(Rc::new(TypedExpr::binop(
+                TypedExpr::var(Name::elem()),
+                crate::ccl::BinOpKind::Compare(crate::ccl::CompareKind::Equals),
+                read,
+            ))),
+        )
+    }
+
+    /// A held term `(λ 𝑥 → 𝑥, 𝑧)` whose tuple is typed by a refinement naming `𝑥`, outside the
+    /// lambda's scope, as a type stamped from a body names what the body binds.
+    fn binds_and_stamps(x: &Name, z: &Name) -> TypedExpr {
+        let lambda = TypedExpr::lambda(
+            x.clone(),
+            Occurrence::mint(),
+            Type::Hole,
+            TypedExpr::var(x.clone()),
+        );
+        TypedExpr::tuple(vec![lambda, TypedExpr::var(z.clone())])
+            .with_ty(equal_to(TypedExpr::var(x.clone())))
+    }
+
+    /// Renaming the names a type reads retargets a held term's reads from outside and leaves a
+    /// stamped mention of the term's own binder naming that binder.
+    #[test]
+    fn a_held_term_keeps_the_stamped_mention_of_its_own_binder() {
+        let (x, y, z, w) = (
+            Name::fresh("x"),
+            Name::fresh("y"),
+            Name::fresh("z"),
+            Name::fresh("w"),
+        );
+        let mut ty = Type::refined_one(
+            Type::Base(crate::ccl::BaseType::Int),
+            crate::ccl::Refinement::born(Rc::new(binds_and_stamps(&x, &z))),
+        );
+        let renames: Renames = [(x, y.clone()), (z, w.clone())].into_iter().collect();
+        assert!(rename_names_in_type(
+            &mut ty,
+            &renames,
+            crate::ccl::Ids::Fresh
+        ));
+        let held = &ty.refinements()[0].predicate;
+        let reads = crate::ccl::free_names::names(held, crate::ccl::free_names::EVERY_READ);
+        assert!(reads.contains(&w), "the read from outside is retargeted");
+        // The rebuilt term is a copy, so it binds a fresh name, and the mention follows it.
+        let own = bound_names(held);
+        assert_eq!(own.len(), 1);
+        let mentioned = crate::ccl::free_names::names_in_type(&held.ty);
+        assert!(
+            mentioned.contains(&own[0]) && !mentioned.contains(&y),
+            "the stamped mention names the term's own binder, not the outer rename's target"
+        );
+    }
+
+    /// A held term that binds a name it also reads from outside breaks the one-binding-site
+    /// rule, and a stamped mention of that name would not say which binder it reads.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "and reads them from outside: each binder is bound in one place")]
+    fn a_held_term_never_binds_a_name_it_reads_from_outside() {
+        let (x, y) = (Name::fresh("x"), Name::fresh("y"));
+        let mixed = TypedExpr::tuple(vec![binds_and_stamps(&x, &x), TypedExpr::var(x.clone())]);
+        let mut ty = Type::refined_one(
+            Type::Base(crate::ccl::BaseType::Int),
+            crate::ccl::Refinement::born(Rc::new(mixed)),
+        );
+        let renames: Renames = [(x, y)].into_iter().collect();
+        rename_names_in_type(&mut ty, &renames, crate::ccl::Ids::Fresh);
     }
 
     use super::*;

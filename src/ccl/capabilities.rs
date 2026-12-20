@@ -1111,7 +1111,36 @@ pub fn names_in_tree(name: &Name, expr: &crate::ccl::Expr) -> bool {
     found || expr.any_child(|child| names_in_tree(name, child))
 }
 
+/// Add to `out` every name [`names_in_tree`] finds in `expr`.
+pub(crate) fn add_names_in_tree(expr: &crate::ccl::Expr, out: &mut BTreeSet<Name>) {
+    fn in_type(ty: &crate::ccl::Type, out: &mut BTreeSet<Name>) {
+        if let crate::ccl::Type::Fun { capabilities, .. } = ty {
+            capabilities.add_names(out);
+        }
+        ty.walk_children(|child| in_type(child, out));
+    }
+    expr.capabilities.add_names(out);
+    expr.own_capabilities.add_names(out);
+    expr.walk_type_slots(|ty| in_type(ty, out));
+    expr.walk_children(|child| add_names_in_tree(child, out));
+}
+
 impl Capabilities {
+    /// Add to `out` each name [`Self::names`] answers for.
+    pub(crate) fn add_names(&self, out: &mut BTreeSet<Name>) {
+        match self.repr() {
+            Repr::Children(children) => children
+                .parts
+                .iter()
+                .for_each(|(part, _)| part.add_names(out)),
+            _ => {
+                if let Some(set) = self.stated_set() {
+                    out.extend(set.names().into_iter().cloned());
+                }
+            }
+        }
+    }
+
     /// Whether a written or known capability names `name`, including exclusions from tops.
     pub fn names(&self, name: &Name) -> bool {
         match self.repr() {
