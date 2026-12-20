@@ -321,6 +321,34 @@ fn a_module_whose_functions_take_readings_is_imported(#[case] stamps: &str, #[ca
             stock := stock + sum([random::next() for m in [10, 20]])
     await_final(stock) != 0
 "})]
+#[case::a_transaction_under_a_condition_on_a_reading(indoc! {"
+    import std::random
+    stock: Cell(Int) := 0
+    for n in [1, 2, 3]:
+        if random::next() != 0:
+            with begin():
+                stock := stock + n
+    await_final(stock) == 6
+"})]
+#[case::a_transaction_in_a_nested_loop(indoc! {"
+    import std::random
+    stock: Cell(Int) := 0
+    for n in [1, 2]:
+        for m in [10, 20]:
+            with begin():
+                stock := random::next()
+    await_final(stock) != 0
+"})]
+#[case::a_transaction_in_a_nested_loop_under_a_condition_on_a_reading(indoc! {"
+    import std::random
+    stock: Cell(Int) := 0
+    for n in [1, 2]:
+        for m in [10, 20]:
+            if random::next() != 0:
+                with begin():
+                    stock := stock + m
+    await_final(stock) == 60
+"})]
 #[timeout(Duration::from_secs(10))]
 fn a_reading_in_a_writer(#[case] root: &str) {
     check_program_scalar(&with_random(root), Value::Bool(true));

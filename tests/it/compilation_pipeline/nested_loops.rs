@@ -6,14 +6,11 @@
 //! level (seed from the enclosing accumulator's previous value, write back the inner
 //! final), and a case that needs its own rule says the representation is wrong.
 //!
-//! Every case states the value it must answer, including the six that do not compile
-//! yet, because computing a value afterwards would let the implementation choose its own.
-//! Those six **pin the error they reach** rather than being ignored: a pinned failure
-//! catches a change in how a case fails, which an ignored one cannot.
-//!
-//! Two of the six are the nest's own — a `with begin():` inside one has no commit site
-//! the nested `Transact` keys. The other four are not about nesting at all, and each gives the
-//! program without a nested loop that fails the same way.
+//! Every case states the value it must answer, including those that do not compile yet,
+//! because computing a value afterwards would let the implementation choose its own. Those
+//! **pin the error they reach** rather than being ignored: a pinned failure catches a change
+//! in how a case fails, which an ignored one cannot. A case whose failure is not about nesting
+//! gives the program without a nested loop that fails the same way.
 
 use std::time::Duration;
 
@@ -591,47 +588,141 @@ fn collections_whose_tuple_keys_differ_in_a_component_are_refused(#[case] code: 
 // Crossed with the commit store
 // ---------------------------------------------------------------------------
 
-/// A nested loop whose inner body writes a **transactional** mutable variable is
-/// refused, and the refusal is pinned because the alternative is a wrong answer rather
-/// than a loud one.
-///
-/// A commit site is keyed on the loop enclosing it — `transact_phase` strips each
-/// `Begin` against that one loop — and the accumulator scan does not enter a `with`
-/// block, so an inner loop around a transaction contributes no accumulator and its own
-/// iteration is simply lost. The program then commits one outer row's writes and
-/// answers 30 where 60 is right. When a nested `Transact` keys its own commit sites this
-/// becomes a value test expecting 60. The refusal holds whatever the enclosing loop does,
-/// including only feeding.
-#[rstest]
-#[case::in_a_mutation_loop(indoc! {r"
-    t: Cell(Int) := 0
-    for x in [1, 2]:
-        for y in [10, 20]:
-            with begin():
-                t := t + y
-    await_final(t)
-"})]
-#[case::in_a_loop_with_no_accumulator(indoc! {"
-    pool: Cell(Int) := 100
-    out: Feed(_)
-    for i in [1, 2]:
-        for r in [10, 20]:
-            left = with begin():
-                pool := pool - r
-                pool
-            out << left
-    out
-"})]
-fn a_nested_loop_around_a_transaction_is_refused(#[case] code: &str) {
-    check_compile_error(
-        code,
-        "a `with begin():` transaction inside a nested `for` is not supported",
+/// A transaction in a nested loop commits once per pair of an outer and an inner position: its
+/// site is keyed on the tuple of the loops' positions. An engine keying it on one loop would
+/// commit one row's writes and answer 30.
+#[test]
+fn a_transaction_in_a_nested_loop_commits_at_every_pair() {
+    check_scalar(
+        indoc! {r"
+            t: Cell(Int) := 0
+            for x in [1, 2]:
+                for y in [10, 20]:
+                    with begin():
+                        t := t + y
+            await_final(t)
+        "},
+        Value::int(60),
     );
 }
 
-/// The same transaction one level out, which is what the refusal above points at: a
-/// single loop around a commit site sequences it, and the answer is the sum of its
-/// writes.
+/// The value of a block in a nested loop is read at the tuple of the loops' positions, so each
+/// pair feeds its own: 10·1 + 20·1 + 10·2 + 20·2. The block's value reads no cell, as the loop
+/// orders no two of its commits.
+#[test]
+fn a_block_value_in_a_nested_loop_is_read_at_its_pair() {
+    check_sink(
+        indoc! {r"
+            pool: Cell(Int) := 100
+            kept: Feed(Int)
+            for i in [1, 2]:
+                for r in [10, 20]:
+                    left = with begin():
+                        pool := pool - r
+                        r * i
+                    kept << left
+            out = test_sink()
+            out << sum(kept)
+        "},
+        "[(): 90]",
+    );
+}
+
+/// An inner loop whose positions depend on the outer loop's item, as a boxed row's do: the site's
+/// positions are the pairs of a row's position and a position in that row, 1 + 2 + 3.
+#[test]
+fn a_transaction_in_a_loop_over_each_boxed_row() {
+    check_scalar(
+        indoc! {r"
+            pool: Cell(Int) := 100
+            for row in [box([1, 2]), box([3])]:
+                for v in row:
+                    with begin():
+                        pool := pool - v
+            await_final(pool)
+        "},
+        Value::int(94),
+    );
+}
+
+/// Three loops key a site on the triple of their positions: each of the four pairs adds
+/// `x·y` twice and 1 once.
+#[test]
+fn a_transaction_in_three_nested_loops_commits_at_every_triple() {
+    check_scalar(
+        indoc! {r"
+            t: Cell(Int) := 0
+            for x in [1, 2]:
+                for y in [10, 20]:
+                    for z in [0, 1]:
+                        with begin():
+                            t := t + x * y + z
+            await_final(t)
+        "},
+        Value::int(184),
+    );
+}
+
+/// A site in an inner loop reads a binding of the outer loop's body, computed from the outer
+/// item: (10 + 20) + (20 + 40).
+#[test]
+fn a_transaction_in_a_nested_loop_reads_a_binding_of_the_outer_body() {
+    check_scalar(
+        indoc! {r"
+            pool: Cell(Int) := 100
+            for x in [1, 2]:
+                m = x * 10
+                for y in [1, 2]:
+                    with begin():
+                        pool := pool - m * y
+            await_final(pool)
+        "},
+        Value::int(10),
+    );
+}
+
+/// A site in an inner loop reads the value of a block in the outer loop's body at the outer
+/// position of its pair, once that block has committed there: (1 + 10 + 20) + (2 + 20 + 40).
+#[test]
+fn a_transaction_in_a_nested_loop_reads_an_outer_blocks_value() {
+    check_scalar(
+        indoc! {r"
+            pool: Cell(Int) := 100
+            for x in [1, 2]:
+                v = with begin():
+                    pool := pool - x
+                    x
+                for y in [10, 20]:
+                    with begin():
+                        pool := pool - v * y
+            await_final(pool)
+        "},
+        Value::int(7),
+    );
+}
+
+/// A site in a nested loop reads the final value of an accumulator a completed loop wrote, the
+/// same value at every pair: 4 · 6.
+#[test]
+fn a_transaction_in_a_nested_loop_reads_a_completed_loops_accumulator() {
+    check_scalar(
+        indoc! {r"
+            pool: Cell(Int) := 100
+            t := 0
+            for z in [1, 2, 3]:
+                t += z
+            for x in [1, 2]:
+                for y in [10, 20]:
+                    with begin():
+                        pool := pool - t
+            await_final(pool)
+        "},
+        Value::int(76),
+    );
+}
+
+/// The same transaction one level out: a single loop around a commit site sequences it, and the
+/// answer is the sum of its writes.
 #[test]
 fn a_flat_loop_around_a_transaction_still_commits() {
     check_scalar(
@@ -719,25 +810,167 @@ fn a_statement_may_follow_the_inner_loop() {
     );
 }
 
-/// The commit store meeting an induction accumulator inside one nest: the transaction reads
-/// `cnt`, which advances at the outer level, so the decision needs a cross-domain read
-/// at a position the nest names rather than a single loop's. Refused with the rest of
-/// the transactional nest cases; the value is what it should answer — 100 − (10+20)·1 −
-/// (10+20)·2.
-#[test]
-fn a_commit_site_reading_an_outer_accumulator_is_refused() {
-    check_compile_error(
-        indoc! {r"
-            pool: Cell(Int) := 100
-            cnt := 0
-            for x in [1, 2]:
-                cnt += 1
+/// A transaction in nested loops reads an accumulator of the loops around it at its tuple of
+/// positions: the value the accumulator has where the read stands, whichever loop writes it and
+/// whatever the loops write after the read. Each case states what it answers: the pool, and where
+/// the loops' code reads the accumulator too, the pool · 1000 plus the accumulator.
+#[rstest]
+#[case::written_by_the_outer_loop(
+    indoc! {r"
+        for x in [1, 2]:
+            n += x
+            for y in [10, 20]:
+                with begin():
+                    pool := pool - n * y
+        await_final(pool)
+    "},
+    100 - 30 - 3 * 30
+)]
+#[case::written_by_the_inner_loop(
+    indoc! {r"
+        for x in [1, 2]:
+            for y in [10, 20]:
+                n += 1
+                with begin():
+                    pool := pool - n
+        await_final(pool)
+    "},
+    100 - 1 - 2 - 3 - 4
+)]
+#[case::written_after_the_inner_loop(
+    indoc! {r"
+        for x in [1, 2]:
+            n += 1
+            for y in [10, 20]:
+                with begin():
+                    pool := pool - n
+            n += 5
+        await_final(pool)
+    "},
+    100 - 1 - 1 - 7 - 7
+)]
+#[case::written_after_the_read_in_the_inner_loop(
+    indoc! {r"
+        for x in [1, 2]:
+            for y in [10, 20]:
+                with begin():
+                    pool := pool - n
+                n += y
+        p = await_final(pool)
+        p * 1000 + n
+    "},
+    (100 - 10 - 30 - 40) * 1000 + 60
+)]
+#[case::written_by_the_block(
+    indoc! {r"
+        for x in [1, 2]:
+            for y in [10, 20]:
+                with begin():
+                    pool := pool - n
+                    n += 1
+        p = await_final(pool)
+        p * 1000 + n
+    "},
+    (100 - 1 - 2 - 3) * 1000 + 4
+)]
+#[case::by_the_middle_of_three_loops(
+    indoc! {r"
+        for a in [1, 2]:
+            for b in [1, 2]:
+                n += b
+                for c in [1, 2]:
+                    with begin():
+                        pool := pool - n * c
+        await_final(pool)
+    "},
+    100 - 3 * (1 + 3 + 4 + 6)
+)]
+#[case::in_a_condition_around_the_inner_loop(
+    indoc! {r"
+        for x in [1, 2]:
+            n += x
+            if n > 1:
                 for y in [10, 20]:
                     with begin():
-                        pool := pool - y * cnt
-            await_final(pool)
-        "},
-        "a `with begin():` transaction inside a nested `for` is not supported",
+                        pool := pool - y
+        await_final(pool)
+    "},
+    100 - 30
+)]
+#[case::in_a_condition_in_the_inner_loop(
+    indoc! {r"
+        for x in [1, 2]:
+            n += x
+            for y in [10, 20]:
+                if n > 1:
+                    with begin():
+                        pool := pool - y
+        await_final(pool)
+    "},
+    100 - 30
+)]
+#[case::in_a_condition_the_loop_reads_too(
+    indoc! {r"
+        m := 0
+        for x in [1, 2]:
+            n += x
+            if n > 1:
+                m += 1
+                for y in [10, 20]:
+                    with begin():
+                        pool := pool - y
+        p = await_final(pool)
+        p * 1000 + m
+    "},
+    (100 - 30) * 1000 + 1
+)]
+#[case::in_a_binding_the_loop_reads_too(
+    indoc! {r"
+        m := 0
+        for x in [1, 2]:
+            n += x
+            b = n * 2
+            m += b
+            for y in [10, 20]:
+                with begin():
+                    pool := pool - b
+        p = await_final(pool)
+        p * 1000 + m
+    "},
+    (100 - 2 * 2 - 2 * 6) * 1000 + 8
+)]
+#[case::in_the_inner_loop_source(
+    indoc! {r"
+        for x in [1, 2]:
+            n += 1
+            for y in [v * n for v in [10, 20]]:
+                with begin():
+                    pool := pool - y
+            n += 5
+        await_final(pool)
+    "},
+    100 - 30 - 7 * 30
+)]
+#[case::in_a_binding_the_inner_loop_source_reads(
+    indoc! {r"
+        for x in [1, 2]:
+            n += 1
+            k = n * 10
+            for y in [v + k for v in [1, 2]]:
+                with begin():
+                    pool := pool - y
+            n += 5
+        await_final(pool)
+    "},
+    100 - 23 - 143
+)]
+fn a_transaction_in_a_nested_loop_reads_the_loops_accumulator(
+    #[case] loops: &str,
+    #[case] answer: i64,
+) {
+    check_scalar(
+        &format!("pool: Cell(Int) := 100\nn := 0\n{loops}"),
+        Value::int(answer),
     );
 }
 
@@ -2199,13 +2432,12 @@ fn a_constant_guard_operand_leaves_the_sum_unchanged(#[case] guard: &str, #[case
 // A transaction beneath a branch of an inner loop's body
 // ---------------------------------------------------------------------------
 //
-// Lowering refuses an inner loop whose body holds a `with` block anywhere beneath it, because
-// the nested `Transact` would otherwise drop the inner iteration and answer short. These place
-// the block under a branch or an arm rather than at the body's top level, in a statement or in
-// an `if` or `match` on an assignment's right-hand side.
+// A site in a nested loop runs at the pairs of positions where the branches around it hold, in a
+// statement or in an `if` or `match` on an assignment's right-hand side.
 
-/// A transaction under a branch or an arm of an inner loop's body is refused as one at the
-/// body's top level is, whether the `if` or `match` is a statement or a value.
+/// A transaction under a branch or an arm of an inner loop's body commits at the pairs where its
+/// condition holds, whether the `if` or `match` is a statement or a value: `y = 20` alone passes
+/// the `if`, at both outer positions, and every pair passes the arm.
 #[rstest]
 #[case::under_an_if(indoc! {r"
     t: Cell(Int) := 0
@@ -2215,7 +2447,7 @@ fn a_constant_guard_operand_leaves_the_sum_unchanged(#[case] guard: &str, #[case
                 with begin():
                     t := t + y
     await_final(t)
-"})]
+"}, 40)]
 #[case::under_a_match_arm(indoc! {r"
     t: Cell(Int) := 0
     for x in [1, 2]:
@@ -2227,7 +2459,7 @@ fn a_constant_guard_operand_leaves_the_sum_unchanged(#[case] guard: &str, #[case
                 case `none:
                     ()
     await_final(t)
-"})]
+"}, 60)]
 #[case::under_a_value_position_if(indoc! {r"
     t: Cell(Int) := 0
     cnt := 0
@@ -2241,7 +2473,7 @@ fn a_constant_guard_operand_leaves_the_sum_unchanged(#[case] guard: &str, #[case
                 else:
                     0
     await_final(t)
-"})]
+"}, 40)]
 #[case::under_a_value_position_match_arm(indoc! {r"
     t: Cell(Int) := 0
     cnt := 0
@@ -2256,16 +2488,16 @@ fn a_constant_guard_operand_leaves_the_sum_unchanged(#[case] guard: &str, #[case
                 case `none:
                     0
     await_final(t)
-"})]
-fn a_transaction_beneath_a_branch_of_a_nested_loop_is_refused(#[case] program: &str) {
-    check_compile_error(
-        program,
-        "a `with begin():` transaction inside a nested `for` is not supported",
-    );
+"}, 60)]
+fn a_transaction_beneath_a_branch_of_a_nested_loop_commits_where_it_holds(
+    #[case] program: &str,
+    #[case] expected: i64,
+) {
+    check_scalar(program, Value::int(expected));
 }
 
-/// A single loop whose body holds a transaction under a value-position `if` compiles, because the
-/// refusal above covers a nested `for` only. Only `y = 20` passes the guard, so `t` ends at 20.
+/// A single loop whose body holds a transaction under a value-position `if`. Only `y = 20` passes
+/// the guard, so `t` ends at 20.
 #[test]
 fn a_transaction_under_a_value_position_if_of_a_single_loop_runs() {
     check_scalar(
