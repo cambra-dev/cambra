@@ -318,6 +318,26 @@ fn a_filter_reading_a_transactions_value_runs_inside_its_store() {
     check_sink(source, "[(): 5]");
 }
 
+/// A transaction in the right operand of `and` or `or` commits only where the left operand leaves
+/// the result open: `take` runs for 2 and 3 alone.
+#[rstest]
+#[case::and("x > 1 and take(x) > 2")]
+#[case::or("x < 2 or take(x) > 2")]
+fn a_transaction_in_a_right_operand_commits_only_where_it_runs(#[case] test: &str) {
+    let source = formatdoc! {r#"
+        out = test_sink()
+        pool: Cell(Int) := 100
+        def take(x):
+            with begin():
+                pool := pool - x
+            x
+        for x in [1, 2, 3]:
+            _ = {test}
+        out << await_final(pool)
+    "#};
+    check_sink(&source, "[(): 95]");
+}
+
 /// A nested guard holding a partial op its enclosing guard protects. The commit gate and the
 /// feed's fire path read the inner guard only where the outer one holds.
 #[test]
