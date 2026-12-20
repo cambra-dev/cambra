@@ -742,7 +742,10 @@ for x in a ++ b:
 ```
 
 A write to a local mutable variable bound outside the loop orders it wherever the write
-stands, beside a block or inside one. The iterations of every other loop are unordered.
+stands, beside a block or inside one. A loop inside a `with begin():` block that writes a cell is
+ordered as well: inside the transaction the cell's value is local to it, and the loop accumulates
+into that value ([8.2 Transactions](#82-transactions-with-begin)). The iterations of every other
+loop are unordered.
 
 An ordered loop runs its iterations one after another, in its source's **position order**:
 
@@ -2162,7 +2165,9 @@ generator's implicit result collection.
 *before* the loop — a pre-loop `:=`, a function argument, or any binding from an enclosing frame —
 is an **accumulator update**, not a per-iteration shadow. A write to a root cell inside
 a `with begin():` block is not one: it commits in commit order (§8.5), so it orders no loop
-([Ordered loops](#ordered-loops)). It introduces an inter-iteration data dependency that **forces
+([Ordered loops](#ordered-loops)). A loop inside a block does carry the cells it writes: each
+cell's value in the transaction is that loop's accumulator
+([8.2 Transactions](#82-transactions-with-begin)). An accumulator update introduces an inter-iteration data dependency that **forces
 the loop to run sequentially**, in its source's position order ([Ordered loops](#ordered-loops)):
 
 - Before the loop, the name has its outer value.
@@ -5976,6 +5981,26 @@ for req in incr_reqs:
   block** (rejected with a diagnostic). Write it after the block, or, if
   it should be shared across the transaction, declare it `Cell(…)`
   and write it on the spine.
+- **A `for` loop in a block is an ordered loop over the transaction's own value of each cell it
+  writes.** Its iterations run in its source's key order. Each iteration reads the writes of the
+  statements before the loop and of the earlier iterations, and the statements after the loop read
+  its last iteration's writes ([Ordered loops](#ordered-loops)). The block commits once, with the
+  loop's writes among its own, and an exception that escapes the block discards them with the rest.
+  A loop in a function the block calls, writing a cell the function names or a borrowed parameter,
+  is the same loop.
+
+  ```python
+  with begin():
+      old = carts[c].unwrap_or(box([]))
+      carts[c] := new_lines
+      for i in old:
+          index.remove((i, c))
+      for i in new_lines:
+          index[(i, c)] := 1
+  ```
+
+  **[Interim]** A cell that a loop in the block writes is validated and committed whole, so its
+  footprint is the whole cell rather than the entries the loop names.
 
 **Scope transactions minimally.** Only the operations that must be atomic
 go inside `with begin():` — input validation before it, response

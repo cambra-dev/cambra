@@ -6671,9 +6671,33 @@ fn convert_nested_store_read(
     ctx: &mut OpConversionContext,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
     let mut op = convert_store_read(read.at, &read.store, &read.field, ctx)?;
-    for step in read.steps {
-        op = convert_lifted(step, Some(op), ctx)?;
+    if read.steps.is_empty() {
+        return Ok(op);
     }
+    // The steps take the history's values, which stand beneath every level of the read
+    // but the value's own: the enclosing rows and the inner history's positions. The level
+    // the read is converted at need not count the enclosing rows, so it does not fix theirs.
+    let value_levels = ctx
+        .lookup_store(&read.store)
+        .and_then(|info| info.keys.get(&read.field))
+        .map_or(0, |key| Tiling::from_extent(&key.value_extent).levels());
+    let values = CurryLevel::new(
+        CurryLevel::values_of(op.tiling())
+            .index()
+            .checked_sub(value_levels)
+            .expect("a nested store read holds its values beneath its positions"),
+    );
+    let enclosing = ctx.level.replace(values);
+    for step in read.steps {
+        match convert_as_chain(step, Some(op), ctx) {
+            Ok(next) => op = next,
+            Err(e) => {
+                ctx.level = enclosing;
+                return Err(e);
+            }
+        }
+    }
+    ctx.level = enclosing;
     Ok(op)
 }
 

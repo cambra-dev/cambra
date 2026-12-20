@@ -501,6 +501,7 @@ pub(super) fn lower_final_stmt(
             // Build outer bindings: caller's bindings + all names from rest.
             let mut scope = outer_bindings.clone();
             collect_stmt_names(preceding, &mut scope);
+            let scope = ctx.with_root_cells(&scope);
             // A pattern binder lowers as the plain-name loop it means (`ForPattern`).
             let pattern = ForPattern::of(target, for_body, ctx);
             let (target, for_body, scope) = match &pattern {
@@ -1149,6 +1150,7 @@ pub(super) fn lower_middle_stmt(
         } => {
             let mut scope = outer_bindings.clone();
             collect_stmt_names(preceding, &mut scope);
+            let scope = ctx.with_root_cells(&scope);
             // A pattern binder lowers as the plain-name loop it means (`ForPattern`).
             let pattern = ForPattern::of(target, for_body, ctx);
             let (target, for_body, scope) = match &pattern {

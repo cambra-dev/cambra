@@ -229,7 +229,7 @@ fn lower_tx_block_scoped(
     } else {
         ctx.tag_machinery(Expr::lit(Lit::Unit), block_span, "lower.txn_unit")
     };
-    for (_, stmt) in contributing {
+    for (i, stmt) in contributing {
         chain = match &stmt.node {
             // `balance := value` — the root cell write. `:=` is the
             // sole variable-write operator; `write_or_let` gates it (a write to a
@@ -376,6 +376,15 @@ fn lower_tx_block_scoped(
                     "nested `with begin():` transactions are not supported",
                 ));
             }
+            // `for x in xs: …` — an ordered loop over the transaction-local values: the
+            // nested recurrence a loop inside a loop body is, with the cells it writes as
+            // its accumulators (`src/ccl/design/mutability.md`, "A loop in a transaction").
+            ChlStmt::For { target, iter, body } => {
+                let mut scope = outer_bindings.clone();
+                collect_stmt_names(&stmts[..i], &mut scope);
+                let inner = lower_tx_loop(target, iter, body, &scope, stmt.span, ctx)?;
+                ctx.tag_machinery(Expr::expr_stmt(inner, chain), stmt.span, "lower.stmt_seq")
+            }
             // A statement the parser could not read fails the block, which its parse error
             // reports.
             ChlStmt::Error { .. } => return Err(LoweringError::parse_hole(stmt.span)),
@@ -391,7 +400,7 @@ fn lower_tx_block_scoped(
                 return Err(LoweringError::unsupported(
                     stmt.span,
                     "a `with begin():` block supports mutable writes (`x := …`, `x += …`), \
-                     local bindings (`x = …`), `if cond:` guards, `match` dispatch, \
+                     local bindings (`x = …`), `if cond:` guards, `match` dispatch, `for` loops, \
                      `raise` and `try`, and feeds (`out << e`). A declaration goes above the block, \
                      `@LoadFrom` included: its value is the predecessor's, read once \
                      at the swap",

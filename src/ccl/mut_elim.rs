@@ -2182,7 +2182,7 @@ pub(crate) struct FeedSite {
     fire: Expr,
     /// How many loop levels `value` already holds, curried outermost first: 0 for a
     /// value fed here, one per loop for an inner loop's whole tap collection.
-    levels: usize,
+    pub(crate) levels: usize,
     /// The site of the feed the values came from ([`crate::ccl::site`]).
     pub(crate) fed_at: Option<Rc<crate::ccl::site::Site>>,
 }
@@ -3574,6 +3574,18 @@ pub(crate) fn keeps(value: &Expr) -> bool {
         )
 }
 
+/// Whether `value` is a variable or a chain of projections out of one, `__p.2.0`: a read of a
+/// part of a value already bound, which costs nothing to repeat.
+fn is_projection_path(value: &Expr) -> bool {
+    match &value.node {
+        TypedExprNode::Var(_) => true,
+        TypedExprNode::Apply { argument, function } => {
+            matches!(function.node, TypedExprNode::Proj(_)) && is_projection_path(argument)
+        }
+        _ => false,
+    }
+}
+
 /// Bind `value`, what the mutable variable `name` holds after its declaration, a write or a
 /// merge, to a fresh binder in `kept`, and return the read of it the environment holds:
 /// inlined, each value that reads `name` twice doubles what follows it. A value [`keeps`]
@@ -3670,18 +3682,38 @@ pub(crate) struct WriterWalk<'a> {
     declared: &'a Declared,
 }
 
+/// The variables a transaction's block writes only by projected assignments it makes once
+/// each, which the decision carries as edits rather than as a whole value. A variable a loop
+/// in the block writes is not one: the loop folds it as an accumulator, and the decision
+/// writes its final value whole.
 fn projected_roots(block: &Expr) -> HashSet<Name> {
-    fn visit(expr: &Expr, roots: &mut HashSet<Name>) {
-        if let TypedExprNode::MutWrite { place, .. } = &expr.node
-            && !place.is_whole()
-        {
-            roots.insert(place.binding_name().clone());
+    fn visit(expr: &Expr, roots: &mut HashSet<Name>, looped: &mut HashSet<Name>) {
+        match &expr.node {
+            TypedExprNode::MutWrite { place, .. } if !place.is_whole() => {
+                roots.insert(place.binding_name().clone());
+            }
+            TypedExprNode::For { body, .. } => {
+                let mut written = HashSet::new();
+                collect_write_targets(body, &mut written);
+                looped.extend(written);
+            }
+            _ => {}
         }
-        expr.walk_children(|c| visit(c, roots));
+        expr.walk_children(|c| visit(c, roots, looped));
     }
     let mut roots = HashSet::new();
-    visit(block, &mut roots);
+    let mut looped = HashSet::new();
+    visit(block, &mut roots, &mut looped);
+    roots.retain(|r| !looped.contains(r));
     roots
+}
+
+/// Every variable a `MutWrite` in `expr` names.
+fn collect_write_targets(expr: &Expr, out: &mut HashSet<Name>) {
+    if let TypedExprNode::MutWrite { place, .. } = &expr.node {
+        out.insert(place.binding_name().clone());
+    }
+    expr.walk_children(|c| collect_write_targets(c, out));
 }
 
 fn edit_record(entries: Vec<(Label, Expr)>) -> Expr {
@@ -4087,6 +4119,7 @@ impl<'a> WriterWalk<'a> {
                         if inner_accs.is_empty() && !feeds(&inner_body) {
                             return self.walk_chain(*body, kept);
                         }
+                        let iter = self.bind_sum_source(*iter, kept);
                         let fold = fold_induction_loop(
                             &position,
                             &target,
@@ -4145,6 +4178,7 @@ impl<'a> WriterWalk<'a> {
                             // was discharged into above, and its type can read this level's
                             // binders as well, a fed row filtered by this loop's variable say.
                             let view = view.discharge_env(&self.env);
+                            let view = self.bind_feed_view(view, kept);
                             self.feed(defer, view, site, levels, fed_at);
                         }
                         self.walk_chain(*body, kept)
@@ -4179,6 +4213,50 @@ impl<'a> WriterWalk<'a> {
                 }
             }
         }
+    }
+
+    /// An inner loop's source, bound to a fresh name in `kept` where it is a sum this walk
+    /// computes: `for x in 𝑒` with `𝑒` reading what the writer computes, such as an entry of
+    /// a snapshot (`carts[c]`), becomes `let __src = 𝑒` ahead of a loop over `__src`.
+    ///
+    /// A loop over a sum ranges over the sum's witness projected through its source
+    /// ([`loop_domain`]), so the inner history's type holds the source term. Bound, the type
+    /// holds the binder, and `lambda_elim` carries a collection bound from the parameter
+    /// beside the parameter, so the domain stays a projection of the writer's argument. A
+    /// source that reads only parts of the writer's parameter needs no binding, such as a sum
+    /// chosen by an enclosing loop's binder.
+    fn bind_sum_source(&mut self, iter: Expr, kept: &mut Vec<Kept>) -> Expr {
+        let reads_computed = self.env.iter().any(|(name, value)| {
+            !is_projection_path(value) && crate::ccl::ccl_utils::count_free(name, &iter) > 0
+        });
+        if source_fun(&iter.ty).sum().is_none() || !reads_computed {
+            return iter;
+        }
+        let source =
+            Subst::discharge_env_in_place(iter.duplicate(), &self.env, crate::ccl::Ids::Fresh);
+        if is_projection_path(&source) {
+            return iter;
+        }
+        let name = Name::fresh("__src");
+        let ty = source.ty.clone();
+        kept.push(Kept::Let(None, binding(name.clone(), ty.clone()), source));
+        tvar(&name, ty)
+    }
+
+    /// Bind an inner loop's feed view, a read of the inner history, beside the inner loop's
+    /// final reads, and return the feed of the bound name. Bound there, the read is taken
+    /// from the writer's parameter where the history is in scope. Left in the feed, it is read
+    /// wherever the decision places the tap, under a guard on the block's outcome or behind
+    /// the value the parameter is zipped with, which letrec recognition does not take apart.
+    fn bind_feed_view(&mut self, view: FeedValue, kept: &mut Vec<Kept>) -> FeedValue {
+        let name = Name::fresh("__inner_tap");
+        let ty = view.value.ty.clone();
+        kept.push(Kept::Let(
+            None,
+            binding(name.clone(), ty.clone()),
+            view.value,
+        ));
+        FeedValue::new(tvar(&name, ty), view.row)
     }
 
     /// Walk a writing `if` or `match` in value position as [`Self::walk_case`] does a
@@ -5010,13 +5088,23 @@ fn copy_into_inner_writers(e: &mut Expr, scope: &mut Vec<Kept>, in_history: bool
         return;
     }
     if in_history && has_own_domain(e) {
+        // Only a read of the value is evaluated where op-conversion lifts it. A binding read
+        // only in a type stays in scope where the `let` stands, and substituting into the
+        // type would change it under the nodes above, which recorded it. A feed's or a
+        // write's target is a place, not a read of a value.
+        const TERM_READS: crate::ccl::free_names::Reads = crate::ccl::free_names::Reads {
+            types: false,
+            writes: false,
+        };
         let copies: HashMap<Name, Expr> = scope
             .iter()
             .filter_map(|entry| match entry {
-                Kept::Let(_, b, _) if reads(&b.name, e) => Some((
-                    b.name.clone(),
-                    close_over(tvar(&b.name, b.ty.clone()), scope),
-                )),
+                Kept::Let(_, b, _) if crate::ccl::free_names::count(&b.name, e, TERM_READS) > 0 => {
+                    Some((
+                        b.name.clone(),
+                        close_over(tvar(&b.name, b.ty.clone()), scope),
+                    ))
+                }
                 _ => None,
             })
             .collect();
