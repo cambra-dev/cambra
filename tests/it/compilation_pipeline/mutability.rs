@@ -575,7 +575,7 @@ fn ordered_parts_of_a_statement_share_a_written_place(
     r: Mut(Map(Int, {x: Int})) := box(map([(1, (x=2))]))
     r[1]!.x := 3
     r
-"#}, "proof that the key is present")]
+"#}, "a value read with no case for `Option::none`")]
 fn projected_writes_reject_invalid_targets(#[case] program: &str, #[case] message: &str) {
     expect_place_error(program, message);
 }
@@ -4366,15 +4366,15 @@ fn a_mut_parameter_writes_whatever_the_result(#[case] code: &str, #[case] value:
     check_scalar(code, Value::int(value));
 }
 
-/// A compound write reads the entry it replaces, so a partial map needs its key present, as a
-/// path continuing past the index does; a loop over such a map used to panic the compiler.
+/// A compound write `c[k]! += n` is `c[k] := c[k]! + n`, so a partial map needs its key shown
+/// present, as the read `c[k]!` does. A loop over such a map used to panic the compiler.
 #[rstest]
 #[case::in_a_loop(
     "counts: Mut(Map(String, Int)) := empty_map()\nfor w in [\"a\", \"b\"]:\n    counts[w]! += 1\nlen(counts)"
 )]
 #[case::at_top_level("m: Mut(Map(Int, Int)) := empty_map()\nm[0]! += 7\nlen(m)")]
 fn a_compound_write_to_a_partial_map_entry_needs_its_key_present(#[case] program: &str) {
-    expect_compile_error(program, "needs a proof that the key is present in this map");
+    expect_compile_error(program, "a value read with no case for `Option::none`");
 }
 
 /// `await_final` names a root cell, so a parameter lent a projected place of one is refused.

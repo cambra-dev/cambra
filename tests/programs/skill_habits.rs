@@ -1029,6 +1029,38 @@ const ROWS: &[Row] = &[
         ],
     ),
     row(
+        "`index.setdefault(k, set()).add(x)`, `counts[k] += 1`",
+        &[
+            refused(
+                indoc! {r#"
+                    import std::io::stdout
+                    import std::string
+                    index: Cell(Map(String, Set(String))) := empty_map()
+                    with begin():
+                        index["k"]!["x"] := ()
+                    stdout::writeln(string::from_int(sum([1 for s in values(await_final(index)) for e in s])))
+                "#},
+                "a value read with no case for `Option::none`",
+            ),
+            writes(
+                indoc! {r#"
+                    import std::io::stdout
+                    import std::string
+                    index: Cell(Map(String, Set(String))) := empty_map()
+                    for (k, x) in [("a", "x"), ("a", "y"), ("b", "x")]:
+                        with begin():
+                            match index[k]:
+                                case Option::some(s):
+                                    index[k]![x] := ()
+                                case Option::none:
+                                    index[k] := box(set([x for u in [()]]))
+                    stdout::writeln(string::from_int(sum([1 for s in values(await_final(index)) for e in s])))
+                "#},
+                &["3"],
+            ),
+        ],
+    ),
+    row(
         "`while`",
         &[refused(
             indoc! {"

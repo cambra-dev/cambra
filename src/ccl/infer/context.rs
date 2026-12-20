@@ -2497,15 +2497,7 @@ impl InferCtx {
                     FootprintStep::Field(field) => projected_field_type(&ty, base, field, at),
                     FootprintStep::Index(Some(key)) => {
                         let key_ty = self.written_key_type(key, lexical_name)?;
-                        projected_entry_type(
-                            &ty,
-                            &key_ty,
-                            base,
-                            PathAccess::Capability,
-                            false,
-                            at,
-                            self,
-                        )
+                        projected_entry_type(&ty, &key_ty, base, PathAccess::Capability, at, self)
                     }
                     FootprintStep::Index(None) => Err(self.raise(InferError::Unsupported(
                         "a written cell capability key must identify an exact entry".into(),
@@ -4280,21 +4272,13 @@ impl InferCtx {
         use crate::ccl::place::FootprintStep;
         let mut content = content;
         let at = self.current_node_id;
-        for (i, step) in region.path.iter().enumerate() {
+        for step in &region.path {
             check_projected_container(&content, at)?;
             content = match step {
                 FootprintStep::Field(key) => projected_field_type(&content, &name, key, at)?,
                 FootprintStep::Index(Some(key)) => {
                     let ty = self.written_key_type(key, lexical_name)?;
-                    projected_entry_type(
-                        &content,
-                        &ty,
-                        &name,
-                        PathAccess::Capability,
-                        i + 1 == region.path.len(),
-                        at,
-                        self,
-                    )?
+                    projected_entry_type(&content, &ty, &name, PathAccess::Capability, at, self)?
                 }
                 FootprintStep::Index(None) => {
                     return Err(self.raise(InferError::Unsupported(
@@ -6357,8 +6341,12 @@ impl Typing for InferCtx {
             if !name.is_anf_temp() || !crate::ccl::ccl_utils::is_free(name, &term) {
                 continue;
             }
+            // A temporary whose term reads a place, such as a call lent `&calls`, stays a name:
+            // a refinement would otherwise carry the loan, and the discharge at the scope's exit
+            // drops the refinement stating it (`subst::forget_in_types`).
             if let Some(ScopeExit::Discharge(discharged)) =
                 self.scope_exits.get(name).and_then(|e| e.last())
+                && !crate::ccl::infer::solver::smt::reads_place(discharged)
             {
                 let subst = Subst::discharge(name.clone(), discharged.clone())
                     .copying(crate::ccl::Ids::Kept);

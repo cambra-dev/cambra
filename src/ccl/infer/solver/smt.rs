@@ -667,7 +667,14 @@ impl Path {
     fn of_with(e: &TypedExpr, atom: &mut dyn FnMut(&TypedExpr) -> Option<Root>) -> Option<Self> {
         crate::util::ensure_sufficient_stack(|| {
             match &e.node {
-                TypedExprNode::Var(name) => Some(Path::root(name.clone())),
+                TypedExprNode::Var(name) => Some(
+                    atom(e)
+                        .map(|root| Path {
+                            root,
+                            keys: Vec::new(),
+                        })
+                        .unwrap_or_else(|| Path::root(name.clone())),
+                ),
                 // A field or position read is `Apply(Proj(k), r)`, so a chain of them
                 // is a chain of `Apply`s and the keys accumulate innermost-first.
                 TypedExprNode::Apply { function, argument } => {
@@ -767,12 +774,49 @@ pub(crate) fn type_may_state(e: &TypedExpr) -> bool {
                             | Builtin::CtorPayload(_)
                             | Builtin::Box
                             | Builtin::LookupChecked
+                            | Builtin::Insert
                     )
             ) && type_may_state(argument)
         }
         _ => false,
     })
 }
+
+/// `e` with each A-normalization temporary replaced by its definition, and each name a
+/// transparent binding defines as a bare name replaced by that name, transitively. A copy and
+/// a temporary each denote the value of what defines them, so a term read through either is
+/// the term read through the definition. The definitions are bound outside `e`, so the
+/// replacement captures no name.
+fn dealias(mut e: TypedExpr, scope: &dyn ScopeEnv) -> TypedExpr {
+    fn go(e: &mut TypedExpr, scope: &dyn ScopeEnv, depth: usize) {
+        crate::util::ensure_sufficient_stack(|| {
+            if let TypedExprNode::Var(name) = &e.node {
+                if depth < DEALIAS_DEPTH
+                    && let Some(definition) = scope.definition(name)
+                    && (name.is_anf_temp() || matches!(definition.node, TypedExprNode::Var(_)))
+                {
+                    let ty = e.ty.clone();
+                    *e = definition.clone_preserving_ids();
+                    if matches!(e.node, TypedExprNode::Var(_)) {
+                        e.ty = ty;
+                    }
+                    go(e, scope, depth + 1);
+                }
+                return;
+            }
+            e.map_children(|mut child| {
+                go(&mut child, scope, depth);
+                child
+            });
+        })
+    }
+    go(&mut e, scope, 0);
+    e
+}
+
+/// How many definitions [`dealias`] follows through one name: a bound on a chain the scope
+/// should never close into a cycle.
+const DEALIAS_DEPTH: usize = 64;
 
 /// A guard that can be restated as a fact while checking its arm's body.
 pub(crate) fn guard_facts(
@@ -782,14 +826,112 @@ pub(crate) fn guard_facts(
     if matches!(guard.node, TypedExprNode::Lit(Lit::Bool(true))) {
         return Vec::new();
     }
-    let guard = crate::ccl::ccl_utils::normal_form_in(vars, guard);
-    (type_may_state(&guard) && !reads_place(&guard))
-        .then_some(guard)
-        .into_iter()
-        .collect()
+    let guard = ctor_tests(crate::ccl::ccl_utils::normal_form_in(vars, guard));
+    let mut facts = Vec::new();
+    conjuncts(guard, &mut facts);
+    facts.retain(|fact| type_may_state(fact) && !reads_place(fact));
+    facts
 }
 
-fn reads_place(e: &TypedExpr) -> bool {
+/// Push the conjuncts of the Boolean `e` onto `out`: a guard-only `{ 𝑐 → 𝑏; true → false }`
+/// holds exactly where `𝑐` and `𝑏` both do, so each is a conjunct; any other term is one.
+///
+/// That `Case` is the guard of an arm nested in another arm once the transact phase has
+/// flattened a block's writes to one guard each: the inner arm's guard holds only under the
+/// outer one. Splitting it keeps each part a fact by itself, where the whole `Case` is not a
+/// term a type states (`type_may_state`), so neither part would reach the solver.
+fn conjuncts(e: TypedExpr, out: &mut Vec<TypedExpr>) {
+    if let TypedExprNode::Case {
+        scrutinee: None,
+        branches,
+        ..
+    } = &e.node
+        && let [first, rest] = branches.as_slice()
+        && first.pattern.is_none()
+        && rest.pattern.is_none()
+        && matches!(rest.guard.node, TypedExprNode::Lit(Lit::Bool(true)))
+        && matches!(rest.body.node, TypedExprNode::Lit(Lit::Bool(false)))
+    {
+        conjuncts(first.guard.clone_preserving_ids(), out);
+        conjuncts(first.body.clone_preserving_ids(), out);
+        return;
+    }
+    if !matches!(e.node, TypedExprNode::Lit(Lit::Bool(true))) {
+        out.push(e);
+    }
+}
+
+/// `e` with each tag test `𝑥 ▷ variant_is(𝑡)` of a nominal `𝑥` restated as the constructor
+/// test `𝑥 ▷ ctor_is(𝐷::𝑐)` of the constructor `𝑐` whose tag is `𝑡`, and each payload projection
+/// `𝑥 ▷ variant_project(𝑡)` as the payload read `𝑥 ▷ ctor_payload(𝐷::𝑐)`. A `match` over a nominal
+/// value becomes a guard over its tag after inference (`ccl_utils::tag_case_to_guard_case_in`),
+/// and the arm's fact is the same test.
+///
+/// Likewise each one-arm `match 𝑥 { 𝑡(𝑝) → 𝑝 }` of a nominal `𝑥`, which is how
+/// `ccl_utils::normal_form_in` reads back a payload projection `𝑥 ▷ variant_project(𝑡)`, is
+/// restated as the payload read `𝑥 ▷ ctor_payload(𝐷::𝑐)`. That read is a path the encoding
+/// keys a constant by (`Path::of_with`), so a lookup keyed by an outer arm's payload is the
+/// same atom in the inner arm's fact and in the `!` it proves.
+pub(crate) fn ctor_tests(mut e: TypedExpr) -> TypedExpr {
+    crate::util::ensure_sufficient_stack(|| {
+        if let TypedExprNode::Case {
+            scrutinee: Some(scrutinee),
+            branches,
+            ..
+        } = &e.node
+            && let [arm] = branches.as_slice()
+            && let Some(pattern) = &arm.pattern
+            && matches!(arm.guard.node, TypedExprNode::Lit(Lit::Bool(true)))
+            && matches!(&arm.body.node, TypedExprNode::Var(n) if *n == pattern.binding.name)
+            && let Type::Nominal(decl, _) = scrutinee.ty.peel_refinements()
+            && let Some(ctor) = decl
+                .body()
+                .ctors
+                .iter()
+                .find(|c| decl.tag(&c.name) == pattern.tag())
+        {
+            let builtin = Builtin::CtorPayload(crate::ccl::CtorRef {
+                decl: std::rc::Rc::clone(decl),
+                ctor: ctor.name.clone(),
+            });
+            let function = TypedExpr::throwaway(TypedExprNode::Builtin(builtin))
+                .with_ty(Type::fun(scrutinee.ty.clone(), e.ty.clone()));
+            let argument = ctor_tests((**scrutinee).clone_preserving_ids());
+            return TypedExpr::preserve(
+                e.node_id(),
+                TypedExprNode::Apply {
+                    argument: Box::new(argument),
+                    function: Box::new(function),
+                },
+            )
+            .with_ty(e.ty.clone());
+        }
+        if let TypedExprNode::Apply { function, argument } = &mut e.node
+            && let TypedExprNode::Builtin(
+                Builtin::VariantIs(FieldKey::Name(tag))
+                | Builtin::VariantProject(FieldKey::Name(tag)),
+            ) = &function.node
+            && let Type::Nominal(decl, _) = argument.ty.peel_refinements()
+            && let Some(ctor) = decl.body().ctors.iter().find(|c| decl.tag(&c.name) == *tag)
+        {
+            let ctor = crate::ccl::CtorRef {
+                decl: std::rc::Rc::clone(decl),
+                ctor: ctor.name.clone(),
+            };
+            let builtin = match &function.node {
+                TypedExprNode::Builtin(Builtin::VariantIs(_)) => Builtin::CtorIs(ctor),
+                _ => Builtin::CtorPayload(ctor),
+            };
+            let ty = function.ty.clone();
+            **function = TypedExpr::preserve(function.node_id(), TypedExprNode::Builtin(builtin))
+                .with_ty(ty);
+        }
+        e.map_children(ctor_tests);
+        e
+    })
+}
+
+pub(crate) fn reads_place(e: &TypedExpr) -> bool {
     crate::util::ensure_sufficient_stack(|| e.ty.is_place() || e.any_child(reads_place))
 }
 
@@ -1424,18 +1566,34 @@ impl<'a> Encode<'a> {
     /// The path `e` addresses, rooted at a name or at a checked lookup ([`Root::Lookup`]).
     fn path_of(&mut self, e: &TypedExpr) -> Option<Path> {
         let atoms = &mut self.atoms;
+        let scope = self.scope;
         Path::of_with(e, &mut |term| {
-            let TypedExprNode::Apply { function, argument } = &term.node else {
-                return None;
+            // A temporary bound to a checked lookup is that lookup.
+            let defined;
+            let term = match &term.node {
+                TypedExprNode::Var(name) if name.is_anf_temp() => {
+                    defined = scope.definition(name)?;
+                    defined.as_ref()
+                }
+                _ => term,
             };
-            if !matches!(
-                function.node,
-                TypedExprNode::Builtin(Builtin::LookupChecked)
-            ) || !type_may_state(argument)
-                || reads_an_element(argument)
+            if !matches!(&term.node, TypedExprNode::Apply { function, .. }
+                if matches!(function.node, TypedExprNode::Builtin(Builtin::LookupChecked)))
             {
                 return None;
             }
+            // A key read out of an option's payload is the same read however it is spelled
+            // (`ctor_tests`).
+            let term = ctor_tests(term.clone_preserving_ids());
+            let TypedExprNode::Apply { argument, .. } = &term.node else {
+                unreachable!("a checked lookup is an application")
+            };
+            if !type_may_state(argument) || reads_an_element(argument) {
+                return None;
+            }
+            // One lookup read through two copies of one value is one atom: an A-normalization
+            // temporary bound to a bare name denotes that name.
+            let term = &dealias(term, scope);
             let index = match atoms
                 .iter()
                 .position(|atom| crate::ccl::ty::eq_term_modulo_ty_slots(atom, term))

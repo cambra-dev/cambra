@@ -4494,9 +4494,10 @@ fn unstatable(
 ///
 /// A discharge runs this for each name whose term a type may not state
 /// ([`type_may_state`](crate::ccl::infer::solver::smt::type_may_state)), before it substitutes
-/// the term. Three rules state a term of the program in a type, and each states it only when a
+/// the term. Four rules state a term of the program in a type, and each states it only when a
 /// type may state it: a constructor's payload ([`ctor_refinements`]), a `match`'s scrutinee
-/// ([`arm_facts`]) and a `match`'s arm bodies (its derived refinement). A check after the
+/// ([`arm_facts`]), a `match`'s arm bodies (its derived refinement) and a checked lookup's key
+/// (`Typing::lookup_operand_term`). A check after the
 /// discharge derives none of their refinements about such a term, so the recorded types must
 /// state none either. The grammar is closed under substituting a term in it for a name, so a
 /// discharge of a term a type may state needs nothing dropped
@@ -4563,9 +4564,10 @@ fn without_refinements_stating(ty: &Type, names: &HashSet<Name>) -> Type {
     }
 }
 
-/// Whether `predicate` reads one of `names` in an operand of `≡` or in the argument of a
-/// constructor observer (`ctor_is`, `ctor_payload`). Only the rules that state what a type may
-/// state build those forms over a term of the program ([`forget_in_types`]); a predicate reading
+/// Whether `predicate` reads one of `names` in an operand of `≡`, in the argument of a
+/// constructor observer (`ctor_is`, `ctor_payload`) or in a membership's key. Only the rules
+/// that state what a type may state build those forms over a term of the program
+/// ([`forget_in_types`]); a predicate reading
 /// the refinement's element there, as `__elem ▷ ctor_is(Option::none)`, reads none of `names`.
 fn states_where_only_statable(names: &HashSet<Name>, predicate: &TypedExpr) -> bool {
     use crate::ccl::{BinOpKind, Builtin, CompareKind};
@@ -4581,6 +4583,8 @@ fn states_where_only_statable(names: &HashSet<Name>, predicate: &TypedExpr) -> b
             right,
             ..
         } => reads(left) || reads(right),
+        // A checked lookup states its key's membership.
+        TypedExprNode::Member { key, .. } => reads(key),
         TypedExprNode::Apply { function, argument }
             if matches!(
                 function.node,

@@ -1814,6 +1814,16 @@ pub(super) fn lower_unwrap(
     if matches!(target.node, TypedExprNode::Error) {
         return Ok(target);
     }
+    unwrap_option(target, span, ctx)
+}
+
+/// `target!`, of an already lowered `target`: the `match` whose one arm is `Option::some`'s,
+/// with `Option::none` stated unreachable.
+pub(super) fn unwrap_option(
+    target: Expr,
+    span: Span,
+    ctx: &mut LoweringContext,
+) -> Result<Expr, LoweringError> {
     let decl = std_option_decl(span, ctx)?;
     let none = decl.tag(V_NONE.name());
     let label = "lower.unwrap";

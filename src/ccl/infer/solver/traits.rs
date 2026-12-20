@@ -3991,6 +3991,30 @@ impl TraitObligation {
             Some(proof) => proof.as_ref(),
             None => &super::smt::NoScope,
         };
+        // The key flows into the proof's key variable, so a bound on it reaches the key's own
+        // type. A domain that reads a name the key's scope does not bind, such as a temporary
+        // naming the collection inside a loop over the keys, cannot bound the key: the
+        // membership is unproven there, and is refused as the bound would be.
+        let key_scope = proof
+            .as_ref()
+            .and_then(|proof| match &proof.key.ty {
+                Type::Infer(v) => Some(v.telescope.clone()),
+                _ => None,
+            })
+            .or_else(|| match &key {
+                Type::Infer(v) => Some(v.telescope.clone()),
+                _ => None,
+            });
+        if let Some(telescope) = key_scope
+            && crate::ccl::subst::type_free_vars(&expected)
+                .iter()
+                .any(|name| !telescope.contains(name))
+        {
+            return Err(ConstrainError::Mismatch {
+                lhs: Box::new(key.clone()),
+                rhs: Box::new(expected),
+            });
+        }
         super::constrain::constrain_subtype_in(solver, &key, &expected, cache, scope)
     }
 

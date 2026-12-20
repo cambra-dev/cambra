@@ -10360,3 +10360,359 @@ fn direct_path_idle_assignment_leaves_the_map_unchanged() {
         Value::int(8),
     );
 }
+
+// ---------------------------------------------------------------------------
+// Paths through a partial map's entry (`m[k]!`)
+//
+// A `!` step through a partial map's entry is a checked read: the compiler accepts it where the
+// facts in scope prove the key present, and refuses it as a type error at the `!` otherwise
+// (`docs/chl-spec.md`, "Projected writes"). A `match` on the entry's lookup proves it in the `some`
+// arm. The write is an entry edit at each level of the path.
+// ---------------------------------------------------------------------------
+
+/// The `Type` of every ordered write packet the executable writers of `code` carry.
+fn executable_write_packets(code: &str) -> Vec<Type> {
+    use cambra::ccl::{
+        Expr, TypedExprNode,
+        context::{Phase, compile_to},
+    };
+    fn collect(expr: &Expr, packets: &mut Vec<Type>) {
+        if let TypedExprNode::Transact { writers, .. } = &expr.node {
+            for writer in writers {
+                let Some(Type::Record(fields)) = writer.body.ty.codomain() else {
+                    panic!("a writer's decision is a record")
+                };
+                let Some((_, Type::Record(slots))) = fields
+                    .into_iter()
+                    .find(|(k, _)| *k == cambra::ccl::F_WRITES)
+                else {
+                    panic!("a writer's decision has its writes")
+                };
+                for (_, packet) in slots {
+                    let Type::Tuple(ordered) = packet else {
+                        panic!("a projected root's writes are an ordered packet")
+                    };
+                    packets.extend(ordered);
+                }
+            }
+        }
+        expr.walk_children(|child| collect(child, packets));
+    }
+    let mut plan = compile_to(&LoadedProgram::test(code), Phase::Planning).expect("plan");
+    cambra::ccl::mut_elim::lower_executable_writes(&mut plan).expect("executable writes");
+    let mut packets = Vec::new();
+    collect(&plan, &mut packets);
+    packets
+}
+
+/// The fired payload of a conditional write slot: the record `(index:, edit:)` of an entry edit.
+fn fired_edit(slot: &Type) -> Option<&[(cambra::ccl::Label, Type)]> {
+    let Type::Variant(arms, _) = slot else {
+        return None;
+    };
+    arms.iter().find_map(|(_, arm)| match arm {
+        Type::Record(fields) => Some(fields.as_slice()),
+        _ => None,
+    })
+}
+
+/// The edit an entry edit applies at its index, where `fields` is `(index:, edit:)`.
+fn entry_edit(fields: &[(cambra::ccl::Label, Type)]) -> Option<&[(cambra::ccl::Label, Type)]> {
+    if fields.len() != 2 || !fields.iter().any(|(k, _)| k.runtime_key() == "index") {
+        return None;
+    }
+    fields.iter().find_map(|(k, ty)| match ty {
+        Type::Record(edit) if k.runtime_key() == "edit" => Some(edit.as_slice()),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_write_through_a_present_entry_edits_the_entry_of_the_entry() {
+    let code = indoc! {r#"
+        index: Cell(Map(String, Set(String))) := empty_map()
+        with begin():
+            match index["k"]:
+                case Option::some(s):
+                    index["k"]!["x"] := ()
+                case Option::none:
+                    index["k"] := box(set(["x"]))
+        sum([1 for s in values(await_final(index)) for e in s])
+    "#};
+    let plans = planned_entry_accesses(code);
+    assert_eq!(plans.len(), 1);
+    assert_eq!(
+        planned_map_entries(plans[0].as_ref(), "reads", "index"),
+        Some(1)
+    );
+    assert_eq!(
+        planned_map_entries(plans[0].as_ref(), "writes", "index"),
+        Some(1)
+    );
+    let packets = executable_write_packets(code);
+    let nested = packets
+        .iter()
+        .filter_map(fired_edit)
+        .filter_map(entry_edit)
+        .filter_map(entry_edit)
+        .collect::<Vec<_>>();
+    let [inner] = nested.as_slice() else {
+        panic!("one slot edits an entry of an entry: {packets:?}")
+    };
+    assert!(
+        matches!(inner, [(k, _)] if k.runtime_key() == "replace"),
+        "the inner entry is replaced, the inner set is not rebuilt: {inner:?}"
+    );
+    check_scalar(code, Value::int(1));
+}
+
+#[test]
+fn a_hand_maintained_inverted_index_matches_the_one_computed_from_scratch() {
+    check_scalar(
+        indoc! {r#"
+        orders: Cell(Map(String, String)) := empty_map()
+        index: Cell(Map(String, Set(String))) := empty_map()
+        for e in [("o1", "a"), ("o2", "b"), ("o3", "a"), ("o4", "c"), ("o5", "a")]:
+            with begin():
+                orders[e.0] := e.1
+                match index[e.1]:
+                    case Option::some(s):
+                        index[e.1]![e.0] := ()
+                    case Option::none:
+                        index[e.1] := box(set([e.0 for u in [()]]))
+        final_orders = await_final(orders)
+        final_index = await_final(index)
+        indexed = sum([1 for s in values(final_index) for x in s])
+        from_scratch = sum([1 for sku in values(final_orders)])
+        indexed * 100 + from_scratch * 10 + sum([1 for s in values(final_index)])
+    "#},
+        Value::int(553),
+    );
+}
+
+#[test]
+fn a_compound_write_through_a_present_entry() {
+    check_scalar(
+        indoc! {r#"
+        c: Cell(Map(String, Int)) := box(map([("k", 3)]))
+        for x in [1, 2]:
+            with begin():
+                match c["k"]:
+                    case Option::some(s):
+                        c["k"]! += x
+                    case Option::none:
+                        c["k"] := 0
+        sum(await_final(c))
+    "#},
+        Value::int(6),
+    );
+}
+
+#[test]
+fn a_checked_read_in_the_arm_that_proves_the_key_present() {
+    check_scalar(
+        indoc! {r#"
+        c: Cell(Map(String, Int)) := box(map([("k", 3)]))
+        with begin():
+            match c["k"]:
+                case Option::some(s):
+                    c["k"] := c["k"]! + 1
+                case Option::none:
+                    c["k"] := 0
+        sum(await_final(c))
+    "#},
+        Value::int(4),
+    );
+}
+
+#[test]
+fn a_compound_entry_write_after_a_write_to_another_entry() {
+    check_scalar(
+        indoc! {r#"
+        m: Cell(Map(String, Int)) := box(map([("b", 5)]))
+        with begin():
+            m["a"] := 1
+            match m["b"]:
+                case Option::some(s):
+                    m["b"]! += 1
+                case Option::none:
+                    m["b"] := 0
+        sum(await_final(m))
+    "#},
+        Value::int(7),
+    );
+}
+
+#[test]
+fn an_entry_keyed_by_an_outer_arm_s_payload() {
+    // `prev` is read out of `orders[e.0]`'s payload, and the inner arm proves `index[prev]`
+    // present: both facts name the same lookup however the payload read is spelled.
+    check_scalar(
+        indoc! {r#"
+        orders: Cell(Map(String, String)) := empty_map()
+        index: Cell(Map(String, Map(String, Int))) := empty_map()
+        for e in [("o1", "a"), ("o2", "a"), ("o1", "b")]:
+            with begin():
+                match orders[e.0]:
+                    case Option::some(prev):
+                        match index[prev]:
+                            case Option::some(s):
+                                index[prev]![e.0] := 7
+                            case Option::none:
+                                index[prev] := box(map([(e.0, 1) for u in [()]]))
+                    case Option::none:
+                        orders[e.0] := e.1
+                orders[e.0] := e.1
+        sum([b for s in values(await_final(index)) for b in values(s)])
+    "#},
+        Value::int(1),
+    );
+}
+
+#[test]
+fn a_write_through_an_entry_nothing_proves_present_is_refused_at_the_bang() {
+    check_compile_error(
+        indoc! {r#"
+        index: Cell(Map(String, Set(String))) := empty_map()
+        with begin():
+            index["k"]!["x"] := ()
+        sum([1 for s in values(await_final(index)) for e in s])
+    "#},
+        "a value read with no case for `Option::none`",
+    );
+}
+
+// PIN: a `!` path write after an earlier write to the same map in the block. The block reads the
+// map back after the first write, so the transact phase spells the second write as the updated
+// value (`mut_elim::update_at_path`), which reads the intermediate entry as a total application
+// of the map. That is typed only for a map whose domain is explicit; for a partial map the read
+// is the checked lookup the `!` proved. Moving an order between two skus is this shape.
+#[test]
+#[should_panic(expected = "post-transact produced an invalid tree")]
+fn pin_a_path_write_through_an_entry_after_another_write_to_the_map() {
+    check_scalar(
+        indoc! {r#"
+        index: Cell(Map(String, Map(String, Int))) := box(map([("b", empty_map())]))
+        with begin():
+            index["a"] := empty_map()
+            match index["b"]:
+                case Option::some(s):
+                    index["b"]!["y"] := 1
+                case Option::none:
+                    index["b"] := empty_map()
+        sum([b for s in values(await_final(index)) for b in values(s)])
+    "#},
+        Value::int(1),
+    );
+}
+
+// PIN: a `++` whose operands read the transaction's snapshot. Lambda elimination lifts it to
+// `(f, g) ▷ zip ≫ copair`, a copairing beneath the transaction's level, and the tagged union
+// merges only at the outermost level.
+#[test]
+fn pin_a_concatenation_computed_per_transaction() {
+    check_compile_error(
+        indoc! {r#"
+        m: Cell(Map(String, Int)) := box(map([("a", 3)]))
+        best: Cell(Int) := 0
+        with begin():
+            best := max([0] ++ [v for v in values(m)])
+        await_final(best)
+    "#},
+        "a copairing beneath a standing level",
+    );
+}
+
+#[test]
+fn a_map_rebuilt_from_a_cell_s_values_in_a_transaction() {
+    check_scalar(
+        indoc! {r#"
+        src: Cell(Map(String, String)) := box(map([("a", "x")]))
+        out: Cell(Map(String, String)) := empty_map()
+        with begin():
+            out := box(map([(e, e) for e in values(src)]))
+        sum([1 for v in values(await_final(out))])
+    "#},
+        Value::int(1),
+    );
+}
+
+// PIN: a list literal whose elements are collections built by `set(…)` or `map(…)`. The element
+// lowers to a group-by computation, and op-conversion takes a collection-valued element only
+// written out as a list literal (`src/ccl/design/collections.md`,
+// "Constructor lowering: runtime `groupby` now, constant-folding later").
+#[test]
+fn pin_a_nested_map_literal() {
+    check_compile_error(
+        indoc! {r#"
+        index: Cell(Map(String, Map(String, String))) := box(map([("k", box(map([("x", "1")])))]))
+        sum([1 for s in values(await_final(index)) for v in values(s)])
+    "#},
+        "a collection-valued list element must be written out as a list literal",
+    );
+}
+
+#[test]
+fn the_inner_set_is_counted_in_the_arm_that_reads_it() {
+    // Emptiness is `sum([1 for e in s]) == 0`: no `len` or `is_empty` exists yet.
+    check_scalar(
+        indoc! {r#"
+        index: Cell(Map(String, Set(String))) := empty_map()
+        sizes: Cell(Map(String, Int)) := empty_map()
+        for (k, x) in [("a", "x"), ("a", "y"), ("b", "x")]:
+            with begin():
+                match index[k]:
+                    case Option::some(s):
+                        index[k]![x] := ()
+                        sizes[k] := 1 if sum([1 for e in s]) == 0 else sum([1 for e in s]) + 1
+                    case Option::none:
+                        index[k] := box(set([x for u in [()]]))
+                        sizes[k] := 1
+        sum(await_final(sizes))
+    "#},
+        Value::int(3),
+    );
+}
+
+#[test]
+fn lookups_keyed_by_the_inner_set_read_in_its_arm() {
+    // The second transaction to commit reads the first one's element, whichever it is.
+    check_scalar(
+        indoc! {r#"
+        index: Cell(Map(String, Set(String))) := empty_map()
+        price: Cell(Map(String, Int)) := box(map([("x", 3), ("y", 9)]))
+        best: Cell(Int) := 0
+        for (k, x) in [("a", "x"), ("a", "y")]:
+            with begin():
+                match index[k]:
+                    case Option::some(s):
+                        index[k]![x] := ()
+                        best := sum([price[e].unwrap_or(0) for e in keys(s)]) + price[x].unwrap_or(0)
+                    case Option::none:
+                        index[k] := box(set([x for u in [()]]))
+        await_final(best)
+    "#},
+        Value::int(12),
+    );
+}
+
+// PIN: an inner map rebuilt from its own entries in a `match` arm. Planning meets a dependent
+// tuple whose second component is the filtered inner map, which is not a membership reading the
+// first.
+#[test]
+fn pin_an_inner_map_rebuilt_in_its_arm() {
+    check_compile_error(
+        indoc! {r#"
+        idx: Cell(Map(String, Map(String, String))) := empty_map()
+        for x in ["a", "b", "c", "a"]:
+            with begin():
+                match idx["k"]:
+                    case Option::some(s):
+                        idx["k"] := box(map([(e, e) for e in values(s) if e != x] ++ [(x, x) for u in [()]]))
+                    case Option::none:
+                        idx["k"] := box(map([(x, x) for u in [()]]))
+        sum([1 for m in values(await_final(idx)) for k in values(m)])
+    "#},
+        "a dependent tuple whose second component",
+    );
+}

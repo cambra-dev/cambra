@@ -546,15 +546,25 @@ same option tile at runtime.
 A guard supplies a fact to its own arm's body when a type may state it and it reads no mutable
 variable (`smt::guard_facts`). A type may state names, literals, tuples, lists, records,
 constructor applications, operators, projections, and applications of `ctor_is`, `ctor_payload`,
-`box` and the checked lookup (`smt::type_may_state`). A `match` arm supplies its arm facts instead
-([Arm facts](type-inference.md#arm-facts)).
+`box`, `insert` and the checked lookup (`smt::type_may_state`). A `match` arm supplies its arm facts
+instead ([Arm facts](type-inference.md#arm-facts)).
+
+A tag test or a payload projection of an `Option` is read as `ctor_is` or `ctor_payload`
+(`smt::ctor_tests`). After inference a `match` becomes a guard over its scrutinee's tag, and the
+transaction phase reads a pattern's payload as a projection, so these are the spellings an arm's
+fact and the lookup it proves take in a later check. A guard `{ 𝑐 → 𝑏; true → false }`, which the
+transaction phase builds for an arm nested in another, supplies `𝑐` and `𝑏` as two facts. A read
+after a write in the same transaction reads the written map as `(𝑐, 𝑘, 𝑣) ▷ insert`, which is why
+a type may state `insert`: a fact about that map's entry and the `!` it proves name one lookup.
 
 These prove `c[k]!` in the arm they guard:
 
 - a comparison bounding the key, alone or in a conjunction: `xs[k]! if 0 <= k and k < 3 else 0`,
   `m[k]! if k == 2 else 0`;
 - a name bound to such a comparison: `ok = 0 <= k and k < 3` then `xs[k]! if ok else 0`;
-- a `match` on the lookup's result: `case Option::some(_): r!`.
+- a `match` on the lookup's result: `case Option::some(_): r!`, including a write path through
+  the entry, `case Option::some(_): c[k]![x] := v`, and a key read out of an enclosing arm's
+  payload, `case Option::some(p): match c[p]: case Option::some(_): c[p]! += 1`.
 
 These supply no fact:
 
