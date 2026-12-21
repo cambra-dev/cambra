@@ -396,16 +396,23 @@ impl<'t> Parser<'t> {
         Some(joined.map_or(Comparison::Decided(equals), Comparison::Computed))
     }
 
-    /// Extend an input field path. Projections of computed products are not recognized here;
-    /// any such projection left after simplification ends the prefix.
+    /// A projection extends an input path or selects the symbolic arm of a computed
+    /// product. The latter needs no intermediate record column.
     fn project(v: Val, key: &ProjKey) -> Option<Val> {
-        let Val::Read(mut path, extent) = v else {
-            return None;
-        };
-        let name = key.runtime_key();
-        let field = extent.record_fields()?.get(&name)?.clone();
-        path.push(name);
-        Some(Val::Read(path, field))
+        match v {
+            Val::Read(mut path, extent) => {
+                let name = key.runtime_key();
+                let field = extent.record_fields()?.get(&name)?.clone();
+                path.push(name);
+                Some(Val::Read(path, field))
+            }
+            Val::Tuple(items) => items.into_iter().nth(key.tuple_index()?),
+            Val::Record(fields) => {
+                let name = key.runtime_key();
+                fields.into_iter().find(|(k, _)| *k == name).map(|(_, v)| v)
+            }
+            _ => None,
+        }
     }
 
     /// Read `e` as a function applied to `cur`.
