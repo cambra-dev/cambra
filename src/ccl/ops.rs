@@ -445,10 +445,9 @@ impl UnaryOpKind {
     }
 }
 
-/// Built-in primitive functions of CCL.
+/// A function the compiler supplies, which CCL names by an enum variant.
 ///
-/// A pass recognises a built-in by its variant, not by a name. Lowering emits
-/// built-ins before type inference, and later passes emit more after it. The
+/// Lowering emits built-ins before type inference, and later passes emit more after it. The
 /// `# Typing` section below says which built-ins inference types and how the
 /// rest are typed.
 ///
@@ -464,15 +463,12 @@ impl UnaryOpKind {
 ///   `Arg ⇒ (𝐴 ⇒ 𝐵)`. One that names its parameter *in the enum variant*
 ///   (`variant_project(c)`, `variant_wrap(c)`) instead appears bare, and its
 ///   type is the uncurried `𝐴 ⇒ 𝐵`.
-/// - The handful of built-ins that *are* visible to inference (the binary
-///   operators, the aggregations, `final_or_default`, `get_prev_seq`,
-///   `get_prev_txn`, `await_final`) additionally carry a polymorphic scheme in
-///   [`OperatorSchemes`](crate::ccl::infer::OperatorSchemes), which is the
-///   authority for those. The rest are minted post-inference: their type is
-///   stamped on the node at emission, and the post-phase CHECK-mode
-///   `typecheck` trusts the stamp.
-/// - A primitive ([`Builtin::Primitive`]) is visible to inference too, and carries no scheme:
-///   lowering stamps on its node the type its `@Builtin def` declares, and inference reads that.
+/// - Inference types every built-in that reaches it: by the scheme
+///   [`OperatorSchemes`](crate::ccl::infer::OperatorSchemes)' `builtin` returns for it, by
+///   `unbox`'s own rule (see its variant), or else from the type stamped on its node, which for a
+///   primitive ([`Builtin::Primitive`]) is the type its `@Builtin def` declares. A built-in minted
+///   after inference stamps its type at emission. The post-phase CHECK-mode `typecheck` trusts that
+///   stamp, except on `strength_over` and `unbox`, whose rules it checks.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Builtin {
     // Categorical combinators (introduced by lambda elimination).
