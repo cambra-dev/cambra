@@ -886,7 +886,7 @@ pub(crate) fn one_key_store(
     let decided = positions.clone();
     Tile::Store {
         base_tick: None,
-        state: Box::new(Tile::record(HashMap::from([(
+        state: Arc::new(Tile::record(HashMap::from([(
             SmolStr::from(key),
             Tile::data_function(
                 Tile::Scalar(ColumnValue::UInts(positions)),
@@ -899,7 +899,7 @@ pub(crate) fn one_key_store(
             SmolStr::from(key),
             Tile::Scalar(ColumnValue::Units(0)),
         )]))),
-        decided: Box::new(one_row_decided(Tile::Scalar(ColumnValue::UInts(decided)))),
+        decided: Arc::new(one_row_decided(Tile::Scalar(ColumnValue::UInts(decided)))),
         frontier: Box::new(one_row_decided(Tile::Scalar(ColumnValue::UInts(
             watermark.into_iter().collect(),
         )))),

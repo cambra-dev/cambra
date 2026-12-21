@@ -6415,9 +6415,12 @@ fn convert_cell_history(
     let store = ctx
         .lookup_store(&source.expect("a cell has storage"))
         .unwrap();
-    let fan = store.fan.view(StoreOutput::History(
-        keys.iter().map(|k| k.runtime_key.clone()).collect(),
-    ));
+    let fan = store
+        .fan
+        .view(match (edit_extent.as_ref(), keys.as_slice()) {
+            (Some(_), [key]) => StoreOutput::MapHistory(key.runtime_key.clone()),
+            _ => StoreOutput::History(keys.iter().map(|k| k.runtime_key.clone()).collect()),
+        });
     // A projection of the edits has the same owner and feedback lifetime as
     // a projection of the resulting values. Never retain our own clock.
     let slot = if ctx.feedback.contains(&(fan.id(), argument.node_id())) {

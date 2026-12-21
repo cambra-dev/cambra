@@ -35,7 +35,7 @@ fn eligible_prefix(
     let mut hi = ticks.len();
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        if let Some(StoreRow::Edit(_, Some(at))) = changes.store_row(mid)
+        if let Some(StoreRow::Edit(_, Some(at), _)) = changes.store_row(mid)
             && now.saturating_duration_since(*at) < age
         {
             hi = mid;
@@ -55,15 +55,10 @@ impl Source for Deadlines {
         let Some(store) = (self.publication)() else {
             return Projection::Nothing;
         };
-        let Tile::Store { closures, .. } = store.as_ref() else {
+        let decided = map_history_prefix(&store, &self.key);
+        if decided == Predicate::False {
             return Projection::Nothing;
-        };
-        let end = closures.at(0);
-        let decided = if end.terminal || end.closed_keys.contains(&self.key) {
-            Predicate::True
-        } else {
-            store.to_guard().whole_keys()
-        };
+        }
         Projection::admitting(self.eligible(&store, &decided, Instant::now()))
     }
 }
@@ -77,8 +72,9 @@ mod tests {
         let now = Instant::now();
         let age = Duration::from_millis(1);
         let ticks = Tile::from_uints(vec![3, 7]);
-        let changes =
-            StoreRow::tile([now, now + age].map(|at| StoreRow::Edit(Change::Remove, Some(at))));
+        let changes = StoreRow::tile(
+            [now, now + age].map(|at| StoreRow::Edit(Change::Remove, Some(at), None)),
+        );
         let prefix = |when| eligible_prefix(&ticks, &changes, &Predicate::True, age, when);
         assert!(prefix(now).contains(&Value::UInt(2)));
         assert!(!prefix(now).contains(&Value::UInt(3)));

@@ -289,9 +289,9 @@ impl Tiling {
             // nested store's collection of them at one per enclosing row.
             Tiling::Store { domain, codomain } => Tile::Store {
                 base_tick: None,
-                state: Box::new(self.empty_store_state(rows)),
+                state: std::sync::Arc::new(self.empty_store_state(rows)),
                 base: Box::new(codomain.empty_at_rows(rows)),
-                decided: Box::new(Tile::grouped(
+                decided: std::sync::Arc::new(Tile::grouped(
                     vec![0; rows],
                     Tile::from_values(Vec::new(), domain),
                     Box::new(Tile::Scalar(ColumnValue::Units(0))),

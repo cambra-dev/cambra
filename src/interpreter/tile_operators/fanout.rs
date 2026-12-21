@@ -561,7 +561,12 @@ impl Cycle {
         )
     }
 
-    pub(crate) fn view_outputs(&self) -> Vec<crate::interpreter::dispatcher::Output> {
+    /// View ports persist across plans. Only live subscribers that can still request
+    /// map rows need their before images, shared by all subscriptions of that key.
+    pub(crate) fn plan_views(
+        &self,
+        outputs: &mut Vec<crate::interpreter::dispatcher::Output>,
+    ) -> std::collections::HashSet<Value> {
         let shared = self.shared.upgrade().expect(DEAD_RECURRENCE);
         let state = shared.read().unwrap_or_else(PoisonError::into_inner);
         let views = &state
@@ -570,23 +575,28 @@ impl Cycle {
             .expect("a store fan-out is cyclic")
             .views;
         // Group once per plan. Walking one output then visits only its subscribers.
+        let mut observed = std::collections::HashSet::new();
         let mut readers: Vec<_> = views.iter().map(|_| Vec::new()).collect();
         for slot in &state.slots {
             if slot.port != 0 && slot.live() {
                 readers[slot.port - 1].push(slot.subscriber.clone());
+                if let StoreOutput::MapHistory(key) = &*views[slot.port - 1]
+                    && !slot.release.is_universal()
+                {
+                    observed.insert(key.clone());
+                }
             }
         }
-        views
-            .iter()
-            .zip(readers)
-            .map(|(view, slots)| crate::interpreter::dispatcher::Output {
+        outputs.extend(views.iter().zip(readers).map(|(view, slots)| {
+            crate::interpreter::dispatcher::Output {
                 tiling: view.tiling(&self.tiling),
                 downstream: Arc::new(FanOutInput {
                     shared: self.shared.clone(),
                     slots: Some(slots),
                 }),
-            })
-            .collect()
+            }
+        }));
+        observed
     }
 
     /// Make `tile` the snapshot a re-entrant pull of the fan-out is answered from, as a

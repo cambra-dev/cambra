@@ -3477,7 +3477,7 @@ pub(crate) mod test_helpers {
             if let Tile::Store { decided, .. } = &mut tile
                 && let Tile::DataFunction {
                     domain_predicate, ..
-                } = &mut **decided
+                } = std::sync::Arc::make_mut(decided)
             {
                 *domain_predicate = Predicate::True;
             }

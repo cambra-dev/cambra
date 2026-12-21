@@ -47,7 +47,7 @@ mod change;
 mod commit_log;
 pub(crate) mod map_pages;
 use commit_log::CommitLog;
-use map_pages::{MapRoot, MapSeed};
+use map_pages::{Before, MapRoot, MapSeed};
 mod deadlines;
 mod replies;
 use crate::interpreter::types::Change;
@@ -520,9 +520,7 @@ impl CommitEngine {
     pub fn held_values(&self) -> usize {
         self.base.len()
             + match &self.history {
-                History::Transaction(log) => {
-                    log.commits.len() + log.commits.iter().map(Vec::len).sum::<usize>()
-                }
+                History::Transaction(log) => log.held_values(),
                 History::Induction(h) => {
                     h.decided_positions.len() + h.changes.values().map(BTreeMap::len).sum::<usize>()
                 }
@@ -544,6 +542,13 @@ impl CommitEngine {
             log.retire(floor)
         }
     }
+    fn observe_maps(&mut self, keys: std::collections::HashSet<Value>) -> bool {
+        let History::Transaction(log) = &mut self.history else {
+            unreachable!("only transactions expose map histories")
+        };
+        log.observe(keys, &self.base)
+    }
+
     fn transactions(&self) -> &CommitLog {
         let History::Transaction(log) = &self.history else {
             panic!("only transactions use the commit clock")
@@ -569,7 +574,7 @@ impl CommitEngine {
     #[cfg(test)]
     fn records<'a>(&'a self, key: &'a Value) -> BTreeMap<Position, &'a Change> {
         self.transactions()
-            .iter(key)
+            .through(key, u64::MAX)
             .map(|(t, c)| (Position::new(Value::UInt(t)), c))
             .collect()
     }
@@ -701,14 +706,7 @@ impl CommitEngine {
                 }
             }
             History::Transaction(log) => {
-                let mut it = writes.into_iter();
-                let mut row = Vec::new();
-                if let Some(first) = it.next() {
-                    row.reserve_exact(1 + it.size_hint().0);
-                    row.push(first);
-                    row.extend(it);
-                }
-                log.append(position, row, &self.base);
+                log.append(position, writes, &self.base);
             }
         }
     }
@@ -1194,9 +1192,9 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
             for (_, engine) in engines {
                 starts.push(positions.len());
                 if let History::Transaction(log) = &engine.history {
-                    for (t, v) in log.iter(&runtime) {
+                    for (t, v, before) in log.rows(&runtime, u64::MAX) {
                         positions.push(Value::UInt(t));
-                        written.push((v, log.committed_at(t)));
+                        written.push((v, log.committed_at(t), before));
                     }
                     continue;
                 }
@@ -1208,7 +1206,7 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
                     .flatten()
                 {
                     positions.push(pos.value().clone());
-                    written.push((v, None));
+                    written.push((v, None, None));
                 }
             }
             // A base column is read **per row**, so it holds one value per row — or none
@@ -1241,15 +1239,15 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
                 base_fields.insert(key.clone(), Tile::from_values(bases, &value_extent));
             }
             let changes = match &value_extent {
-                Extent::Function { .. } | Extent::Union(_) | Extent::Record(_) => StoreRow::tile(
-                    written
-                        .into_iter()
-                        .map(|(edit, at)| StoreRow::Edit(edit.clone(), at)),
-                ),
+                Extent::Function { .. } | Extent::Union(_) | Extent::Record(_) => {
+                    StoreRow::tile(written.into_iter().map(|(edit, at, before)| {
+                        StoreRow::Edit(edit.clone(), at, before.cloned())
+                    }))
+                }
                 _ => Tile::from_values(
                     written
                         .into_iter()
-                        .map(|(edit, _)| edit.to_tile(&value_extent))
+                        .map(|(edit, ..)| edit.to_tile(&value_extent))
                         .collect(),
                     &value_extent,
                 ),
@@ -1271,7 +1269,7 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
         .map(|(_, engine)| engine.positions().collect())
         .collect();
     Tile::Store {
-        state: Box::new(Tile::record(state)),
+        state: std::sync::Arc::new(Tile::record(state)),
         base: Box::new(Tile::record(base_fields)),
         base_tick: engines.first().and_then(|(_, e)| match &e.history {
             History::Transaction(log) => Some(
@@ -1284,7 +1282,7 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
             ),
             _ => None,
         }),
-        decided: Box::new(decided_positions_tile(&decided, &domain, decided_through)),
+        decided: std::sync::Arc::new(decided_positions_tile(&decided, &domain, decided_through)),
         frontier: Box::new(store_frontier_rows(
             engines
                 .iter()
@@ -1543,6 +1541,8 @@ pub enum StoreOutput {
     Final(Value),
     /// The decided prefix of a cell and the closure of all its storage keys.
     History(Vec<Value>),
+    /// An edit or transition projection of one map, including the prior bindings.
+    MapHistory(Value),
 }
 
 /// The decision position for the initial snapshot (`None`) or a proposal step.
@@ -1554,8 +1554,10 @@ impl StoreOutput {
     /// A late reader of a cell needs its earlier writes until it has released them.
     /// An unrelated write, or a decision that wrote nothing, cannot strand that reader.
     pub(crate) fn holds_history(&self, tile: &Tile, release: &TileGuard) -> bool {
-        let Self::History(keys) = self else {
-            return false;
+        let keys = match self {
+            Self::History(keys) => keys.as_slice(),
+            Self::MapHistory(key) => std::slice::from_ref(key),
+            _ => return false,
         };
         let released = release.whole_keys();
         keys.iter().any(|key| {
@@ -1568,7 +1570,7 @@ impl StoreOutput {
     pub(crate) fn tiling(&self, clock: &Tiling) -> Tiling {
         match self {
             Self::Final(_) => seed_input_tiling(),
-            Self::Decisions(_) | Self::History(_) => clock.clone(),
+            Self::Decisions(_) | Self::History(_) | Self::MapHistory(_) => clock.clone(),
         }
     }
 
@@ -1593,6 +1595,9 @@ impl StoreOutput {
                     last,
                 ))))
             }
+            Self::MapHistory(key) if !end.terminal && !end.closed_keys.contains(key) => {
+                store.complete_in_state(state)
+            }
             Self::History(keys)
                 if !end.terminal && !keys.iter().all(|k| end.closed_keys.contains(k)) =>
             {
@@ -1612,12 +1617,19 @@ impl BreakingProducer for CommitProducer {
             .into_iter()
             .chain(self.outputs.iter().cloned())
             .collect();
-        let state = self
+        let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Planning sees the final live slots, including a reader attached to a retained
+        // store. Republish any newly constructed or retired metadata before the first pull.
         if let Some(cycle) = &state.breaker.cycle {
-            outputs.extend(cycle.view_outputs());
+            let keys = cycle.plan_views(&mut outputs);
+            let changed = state.engine.write().unwrap().observe_maps(keys);
+            if changed && state.breaker.snapshot.is_some() {
+                let tile = self.render_store(&mut state);
+                state.breaker.publish(tile);
+            }
         }
         outputs
     }
@@ -2544,7 +2556,7 @@ fn changelog<'a>(tile: &'a Tile, key: &Value) -> Option<(&'a Tile, &'a Tile)> {
 
 fn changelog_change(values: &Tile, i: usize) -> Cow<'_, Change> {
     if let Some(row) = values.store_row(i) {
-        let StoreRow::Edit(edit, _) = row else {
+        let StoreRow::Edit(edit, ..) = row else {
             unreachable!("a store history contains individual edits")
         };
         return Cow::Borrowed(edit);
@@ -4563,95 +4575,131 @@ pub(crate) enum MapProjection {
     Transitions,
 }
 
-fn apply_map_change(
-    map: &mut MapRoot,
-    change: &Change,
-    mut visit: impl FnMut(&Value, Option<&Value>, Option<&Value>),
-) {
-    match change {
-        Change::Entries(edits) => map.apply_entries(edits, |key, previous, updated| {
-            visit(key, previous, updated.get(key))
-        }),
-        Change::Replace(Value::Function(rows)) => {
-            let before = std::mem::replace(map, MapRoot::from(rows.clone()));
-            for row in rows {
-                visit(&row.input, before.get(&row.input), Some(&row.output));
-            }
-            for (key, old) in before.iter() {
-                if map.get(key).is_none() {
-                    visit(key, Some(old), None);
-                }
-            }
-        }
-        _ => unreachable!("a map receives a replacement or entry edits"),
+#[cfg(test)]
+thread_local! {
+    static SEEK_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static VISITED_EDITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A transaction publication states the whole decided prefix, including gaps. Every
+/// retained write lies inside it, so neither pulls nor timer polls have to rediscover
+/// that prefix by taking the union of all the store's tick columns.
+fn map_history_prefix(store: &Tile, key: &Value) -> Predicate {
+    let Tile::Store {
+        closures, decided, ..
+    } = store
+    else {
+        return Predicate::False;
+    };
+    let end = closures.at(0);
+    if end.terminal || end.closed_keys.contains(key) {
+        Predicate::True
+    } else {
+        decided.completion_at(CurryLevel::OUTERMOST)
     }
 }
 
-/// Replay the changed entries on a private root sharing the checkpoint's pages. An entry
-/// commit visits only its own keys. A whole replacement charges both maps, recording a
-/// removal for each previous key absent from the new map.
+/// The log is sparse in the transaction clock. Intervals are disjoint and ascending.
+/// Seek both ends, including when an endpoint names a tick that did not write this key.
+fn selected_ticks(ticks: &[u64], wanted: &Predicate, mut visit: impl FnMut(usize)) {
+    use intervalsets::Bounding;
+    let boundary = |at: &Value, inclusive| {
+        ticks.partition_point(|&tick| {
+            #[cfg(test)]
+            SEEK_PROBES.set(SEEK_PROBES.get() + 1);
+            let value = Value::UInt(tick);
+            value < *at || (inclusive && value == *at)
+        })
+    };
+    match wanted {
+        Predicate::True => (0..ticks.len()).for_each(visit),
+        Predicate::False => {}
+        Predicate::Intervals(set) => {
+            for run in set.intervals() {
+                let lo = run
+                    .left()
+                    .map_or(0, |b| boundary(b.value(), !b.is_closed()));
+                let hi = run
+                    .right()
+                    .map_or(ticks.len(), |b| boundary(b.value(), b.is_closed()));
+                (lo..hi).for_each(&mut visit);
+            }
+        }
+        _ => unreachable!("a transaction clock has scalar positions"),
+    }
+}
+
+/// Each write carries its own predecessor, including when intervening writes are
+/// absent from this pull. An equal write advances a deferred cursor without emitting
+/// a transition.
 fn committed_edits(
     store: &Tile,
     key: &Value,
-    positions: &[Position],
+    wanted: &Predicate,
     transitions: bool,
-) -> Vec<Option<Value>> {
+) -> (Vec<Position>, Vec<Value>) {
     use crate::ccl::{FieldKey, V_NONE, V_SOME};
     use crate::interpreter::FuncBinding;
-    if positions.is_empty() {
-        return Vec::new();
-    }
-    let (_, values) = changelog(store, key).expect("a tick has a change");
-    let Some(StoreRow::Map(seed)) = store
-        .store_base(&store_key_name(key).unwrap())
-        .and_then(|base| base.store_row(0))
-    else {
-        unreachable!("an edit history reads a map")
+    let mut positions = Vec::new();
+    let mut changes = Vec::new();
+    let Some((ticks, values)) = changelog(store, key) else {
+        return (positions, changes);
     };
-    let mut map = seed.base.clone();
+    let Tile::Scalar(ColumnValue::UInts(ticks)) = ticks else {
+        unreachable!("a map history uses the transaction clock");
+    };
     let option = |v: Option<&Value>| Value::Union {
         tag: FieldKey::Name(if v.is_some() { V_SOME } else { V_NONE }),
         inner: Box::new(v.cloned().unwrap_or(Value::Unit)),
     };
-    positions
-        .iter()
-        .enumerate()
-        .map(|(i, pos)| {
-            let mut edits = Vec::new();
-            apply_map_change(&mut map, &changelog_change(values, i), |key, old, new| {
-                let output = if transitions {
-                    if old == new {
-                        return;
-                    }
-                    Value::Record(HashMap::from([
-                        ("key".into(), key.clone()),
-                        ("old".into(), option(old)),
-                        ("new".into(), option(new)),
-                    ]))
-                } else {
-                    option(new)
-                };
-                edits.push(FuncBinding {
-                    input: key.clone(),
-                    output,
-                });
+    selected_ticks(ticks, wanted, |i| {
+        let mut edits = Vec::new();
+        #[cfg(test)]
+        VISITED_EDITS.set(VISITED_EDITS.get() + 1);
+        let Some(StoreRow::Edit(change, _, Some(before))) = values.store_row(i) else {
+            unreachable!("an observed map write has a predecessor")
+        };
+        before.visit(change, |key, old, new| {
+            let output = if transitions {
+                if old == new {
+                    return;
+                }
+                Value::Record(HashMap::from([
+                    ("key".into(), key.clone()),
+                    ("old".into(), option(old)),
+                    ("new".into(), option(new)),
+                ]))
+            } else {
+                option(new)
+            };
+            edits.push(FuncBinding {
+                input: key.clone(),
+                output,
             });
-            if transitions {
-                return (!edits.is_empty()).then_some(Value::Function(edits));
+        });
+        let tick = Value::UInt(ticks[i]);
+        if transitions {
+            if edits.is_empty() {
+                return;
             }
-            Some(Value::Record(HashMap::from([
-                (tuple_field(0), pos.value().clone()),
+            changes.push(Value::Function(edits));
+        } else {
+            changes.push(Value::Record(HashMap::from([
+                (tuple_field(0), tick.clone()),
                 (tuple_field(1), Value::Function(edits)),
-            ])))
-        })
-        .collect()
+            ])));
+        }
+        positions.push(Position::new(tick));
+    });
+    (positions, changes)
 }
 
 impl StoreRead {
     fn fold(&self, store: &Tile, positions: &[Position]) -> Vec<Option<Value>> {
         match self {
-            Self::Edits(key, _) => committed_edits(store, key, positions, false),
-            Self::Transitions(key) => committed_edits(store, key, positions, true),
+            Self::Edits(..) | Self::Transitions(_) => {
+                unreachable!("map edits are read at selected ticks")
+            }
             Self::Induction { key, carry_forward } => {
                 fold_changelog_key_ascending(store, positions.iter().cloned(), key, *carry_forward)
             }
@@ -5042,101 +5090,115 @@ impl TileProducer for StoreDenseReadProducer {
                  {store:?}"
             )
         };
-        // The store records its positions in the order it was driven, which is
-        // ascending; a release compacts off the front and never reorders. Sorting is
-        // therefore a no-op here and is asserted rather than performed — the output
-        // domain must be position-ordered, because a co-iterated read aligns with its
-        // source by domain value through `zip_arms_at`.
-        let sorted: Vec<Position> = match &self.read {
-            StoreRead::Induction { .. } => store_decided_positions(decided, 0),
-            StoreRead::Edits(key, _) | StoreRead::Transitions(key) => changelog(&store, key)
-                .map(|(ticks, _)| {
-                    (0..ticks.len())
-                        .map(|i| Position::new(ticks.index_at(i)))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            StoreRead::Committed(parts) => {
-                let mut written = BTreeSet::new();
-                for (key, _) in parts {
-                    if let Some((ticks, _)) = changelog(&store, key) {
-                        written.extend((0..ticks.len()).map(|i| Position::new(ticks.index_at(i))));
-                    }
-                }
-                written.into_iter().collect()
+        let domain_predicate = match &self.read {
+            StoreRead::Edits(key, _) | StoreRead::Transitions(key) => {
+                map_history_prefix(&store, key)
             }
-        };
-        debug_assert!(
-            sorted.windows(2).all(|w| w[0] < w[1]),
-            "a store records its decided positions in the order it ran them: {sorted:?}"
-        );
-        // Fold `key` at every position in one ascending pass (the shared
-        // [`fold_changelog_key_ascending`]): an accumulator carries the latest write
-        // ≤ that position (every position resolves — the seed stands below the
-        // first); a reply tap yields a value only where that position actually wrote
-        // it, so a non-firing position is omitted (the feed's per-position stream
-        // over exactly the fired positions). One O(changes + positions) pass, not an
-        // O(changes)-per-position re-scan.
-        let closed = matches!((&self.read, &store),
-            (StoreRead::Committed(parts), Tile::Store { closures, .. })
-                if parts.iter().all(|(key, _)| closures.at(0).closed_keys.contains(key)))
-            || matches!((&self.read, &store),
-                (StoreRead::Edits(key,_) | StoreRead::Transitions(key), Tile::Store {closures,..}) if closures.at(0).closed_keys.contains(key));
-        let domain_predicate = if closed {
-            Predicate::True
-        } else {
-            match store.to_guard() {
+            StoreRead::Committed(parts)
+                if matches!(&store, Tile::Store { closures, .. }
+                if parts.iter().all(|(key, _)| closures.at(0).closed_keys.contains(key))) =>
+            {
+                Predicate::True
+            }
+            _ => match store.to_guard() {
                 TileGuard::Function(FunctionGuard::Domain(decided)) => decided,
                 other => unreachable!("a flat store's guard names its positions: {other:?}"),
-            }
+            },
         };
-        let mut sorted = sorted;
-        let domain_predicate = if let Some((_, timer)) = &self.timer {
-            let eligible = timer.eligible(&store, &domain_predicate, std::time::Instant::now());
-            sorted.truncate(sorted.partition_point(|p| eligible.contains(p.value())));
-            eligible
-        } else {
-            domain_predicate
-        };
-        let folded = self.read.fold(&store, &sorted);
-        debug_assert!(
-            !matches!(
-                self.read,
-                StoreRead::Induction {
-                    carry_forward: true,
-                    ..
-                }
-            ) || folded.iter().all(Option::is_some),
-            "the store's seed gives every accumulator a value, so the carry fold always resolves"
-        );
-        // The released positions are folded, so a carry is built across them, and dropped
-        // here: a consumer that has taken a position must not be handed it again, and the
-        // store keeps the position until *every* reader has released it. The release is
-        // exact, so a position below a released one that the consumer has not taken stays.
-        // A pull at a region of positions is answered there, less what the read released,
-        // as every pull is (`Tile::within`).
         let obsolete = self.obsolete_guard();
         let released = obsolete.whole_keys();
         let pulled = match Projection::of(&projection_guard) {
             Ok(Projection::Keys { level, keys }) if level == CurryLevel::OUTERMOST => Some(keys),
             _ => None,
         };
-        let mut kept: Vec<Position> = Vec::with_capacity(sorted.len());
-        let mut values: Vec<Value> = Vec::with_capacity(sorted.len());
-        for (p, v) in sorted.iter().zip(folded) {
-            if !domain_predicate.contains(p.value())
-                || released.contains(p.value())
-                || pulled
-                    .as_ref()
-                    .is_some_and(|keys| !keys.contains(p.value()))
-            {
-                continue;
+        let domain_predicate = if let Some((_, timer)) = &self.timer {
+            timer.eligible(&store, &domain_predicate, std::time::Instant::now())
+        } else {
+            domain_predicate
+        };
+        let (kept, values) = if let StoreRead::Edits(key, _) | StoreRead::Transitions(key) =
+            &self.read
+        {
+            let mut wanted = domain_predicate.minus(&released);
+            // A request inside a change needs the ticks its paths traverse. The final
+            // restriction below still selects the precise fields or entries requested.
+            match projection.above(CurryLevel::new(1)) {
+                Projection::Nothing => wanted = Predicate::False,
+                Projection::Keys { keys, .. } => wanted = wanted.intersect(&keys),
+                _ => {}
             }
-            if let Some(v) = v {
-                kept.push(p.clone());
-                values.push(v);
+            committed_edits(
+                &store,
+                key,
+                &wanted,
+                matches!(self.read, StoreRead::Transitions(_)),
+            )
+        } else {
+            // The store records its positions in the order it was driven, which is
+            // ascending; a release compacts off the front and never reorders. Sorting is
+            // therefore a no-op here and is asserted rather than performed — the output
+            // domain must be position-ordered, because a co-iterated read aligns with its
+            // source by domain value through `zip_arms_at`.
+            let sorted: Vec<Position> = match &self.read {
+                StoreRead::Induction { .. } => store_decided_positions(decided, 0),
+                StoreRead::Edits(..) | StoreRead::Transitions(_) => unreachable!(),
+                StoreRead::Committed(parts) => {
+                    let mut written = BTreeSet::new();
+                    for (key, _) in parts {
+                        if let Some((ticks, _)) = changelog(&store, key) {
+                            written
+                                .extend((0..ticks.len()).map(|i| Position::new(ticks.index_at(i))));
+                        }
+                    }
+                    written.into_iter().collect()
+                }
+            };
+            debug_assert!(
+                sorted.windows(2).all(|w| w[0] < w[1]),
+                "a store records its decided positions in the order it ran them: {sorted:?}"
+            );
+            // Fold `key` at every position in one ascending pass (the shared
+            // [`fold_changelog_key_ascending`]): an accumulator carries the latest write
+            // ≤ that position (every position resolves — the seed stands below the
+            // first); a reply tap yields a value only where that position actually wrote
+            // it, so a non-firing position is omitted (the feed's per-position stream
+            // over exactly the fired positions). One O(changes + positions) pass, not an
+            // O(changes)-per-position re-scan.
+            let folded = self.read.fold(&store, &sorted);
+            debug_assert!(
+                !matches!(
+                    self.read,
+                    StoreRead::Induction {
+                        carry_forward: true,
+                        ..
+                    }
+                ) || folded.iter().all(Option::is_some),
+                "the store's seed gives every accumulator a value, so the carry fold always resolves"
+            );
+            // The released positions are folded, so a carry is built across them, and dropped
+            // here: a consumer that has taken a position must not be handed it again, and the
+            // store keeps the position until *every* reader has released it. The release is
+            // exact, so a position below a released one that the consumer has not taken stays.
+            // A pull at a region of positions is answered there, less what the read released,
+            // as every pull is (`Tile::within`).
+            let mut kept: Vec<Position> = Vec::with_capacity(sorted.len());
+            let mut values: Vec<Value> = Vec::with_capacity(sorted.len());
+            for (p, v) in sorted.iter().zip(folded) {
+                if !domain_predicate.contains(p.value())
+                    || released.contains(p.value())
+                    || pulled
+                        .as_ref()
+                        .is_some_and(|keys| !keys.contains(p.value()))
+                {
+                    continue;
+                }
+                if let Some(v) = v {
+                    kept.push(p.clone());
+                    values.push(v);
+                }
             }
-        }
+            (kept, values)
+        };
         let positions = Tile::from_values(
             kept.into_iter().map(|p| p.into_value()).collect(),
             &self.domain,
@@ -9046,6 +9108,340 @@ mod tests {
         }
     }
 
+    /// A resumed clock knows a prefix whose rows are absent. A cold clock can be
+    /// waiting for its first seed. The fast prefix must agree with the full store
+    /// guard in both states and after the last retained write has been reclaimed.
+    #[test]
+    fn map_projections_keep_prefixes_across_open_resume_and_full_release() {
+        let key = acct("map");
+        let integer = Extent::Base(BaseType::Int);
+        let tiling = full_store_tiling(
+            commit_clock_domain(),
+            HashMap::from([("map".into(), Tiling::Scalar(map_extent(&integer, &integer)))]),
+        );
+        let check = |tile: Tile, through: Option<u64>, written: &[u64]| {
+            let prefix = map_history_prefix(&tile, &key);
+            assert_eq!(prefix, tile.to_guard().whole_keys());
+            if let Some(t) = through {
+                assert!(prefix.contains(&Value::UInt(t)));
+                assert!(!prefix.contains(&Value::UInt(t + 1)));
+            } else {
+                assert_eq!(prefix, Predicate::False);
+            }
+            for transitions in [true, false] {
+                let (ticks, _) = committed_edits(&tile, &key, &prefix, transitions);
+                assert_eq!(ticks, written.iter().copied().map(pos).collect::<Vec<_>>());
+            }
+        };
+        check(tiling.empty_tile(), None, &[]);
+        check(
+            CommitEngine::unopened().render_full_store_tile(&tiling),
+            None,
+            &[],
+        );
+        for previous in [0, 29] {
+            let mut engine =
+                CommitEngine::resumed(HashMap::from([(key.clone(), int_map(&[]))]), previous);
+            engine.observe_maps([key.clone()].into());
+            check(engine.render_full_store_tile(&tiling), Some(previous), &[]);
+            engine.write_at(&pos(previous + 1), []);
+            check(
+                engine.render_full_store_tile(&tiling),
+                Some(previous + 1),
+                &[],
+            );
+            let at = previous + 2;
+            engine.write_at(
+                &pos(at),
+                [(key.clone(), Change::bindings(vec![(int(1), Some(int(1)))]))],
+            );
+            check(engine.render_full_store_tile(&tiling), Some(at), &[at]);
+            engine.gc_released_prefix(&pos(at));
+            check(engine.render_full_store_tile(&tiling), Some(at), &[]);
+        }
+    }
+
+    #[test]
+    fn map_projections_backfill_live_slots_and_retire_unused_images() {
+        let key = acct("map");
+        let other = acct("unobserved");
+        let integer = Extent::Base(BaseType::Int);
+        let tiling = Tiling::Scalar(map_extent(&integer, &integer));
+        let fan = FanOut::new_cyclic(Arc::new(CommitOperator::new(
+            HashMap::from([
+                (key.clone(), int_map(&[(1, 0)])),
+                (other.clone(), int_map(&[])),
+            ]),
+            HashMap::from([
+                ("map".into(), tiling.clone()),
+                ("unobserved".into(), tiling),
+            ]),
+            vec![],
+            vec![],
+        )));
+        let subscribe = |view| {
+            fan.view(view).slot().subscribe(
+                fan.tiling().universal_guard(),
+                Box::new(|| {}),
+                &mut SubscribeContext::new(),
+            )
+        };
+        let history = subscribe(StoreOutput::History(vec![key.clone()]));
+        let cell = fan.store().unwrap();
+        {
+            let borrow = cell.write();
+            let producer = borrow.as_transaction_store().unwrap();
+            producer.outputs();
+            let mut state = producer.state.lock().unwrap();
+            {
+                let mut engine = state.engine.write().unwrap();
+                for t in 1..=3 {
+                    engine.write_at(
+                        &pos(t),
+                        [key.clone(), other.clone()]
+                            .map(|k| (k, Change::bindings(vec![(int(1), Some(int(t as i64)))]))),
+                    );
+                }
+                engine.gc_released_prefix(&pos(1));
+            }
+            let tile = producer.render_store(&mut state);
+            state.breaker.publish(tile);
+        }
+        let images = || {
+            cell.write().as_transaction_store().unwrap().outputs();
+            let snapshot = history.get(history.tiling().universal_guard());
+            let column = |k| {
+                let (ticks, values) = changelog(&snapshot, k).unwrap();
+                assert_eq!(ticks, &Tile::from_uints(vec![2, 3]));
+                (0..2)
+                    .filter_map(|i| match values.store_row(i) {
+                        Some(StoreRow::Edit(_, _, before)) => before.clone(),
+                        _ => unreachable!(),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert!(column(&other).is_empty());
+            column(&key)
+        };
+        assert!(images().is_empty());
+        let retained = || {
+            let borrow = cell.read();
+            let state = borrow.as_transaction_store().unwrap().state.lock().unwrap();
+            state.engine.read().unwrap().held_values()
+        };
+        let baseline = retained();
+        fan.reopen();
+        let first = subscribe(StoreOutput::MapHistory(key.clone()));
+        fan.settle_handover();
+        let saved = images();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(retained(), baseline + 2);
+        assert_eq!(*saved[0], Before::Entries(vec![Some(int(1))]));
+        assert_eq!(*saved[1], Before::Entries(vec![Some(int(2))]));
+        fan.reopen();
+        let second = subscribe(StoreOutput::MapHistory(key.clone()));
+        fan.settle_handover();
+        drop(first);
+        assert!(Arc::ptr_eq(&images()[0], &saved[0]));
+        assert_eq!(retained(), baseline + 2);
+        second.release(second.tiling().universal_guard());
+        assert!(images().is_empty());
+        drop(second);
+        fan.reopen();
+        fan.settle_handover();
+        assert!(images().is_empty());
+        assert_eq!(Arc::strong_count(&saved[0]), 1);
+        assert_eq!(retained(), baseline);
+    }
+
+    #[test]
+    fn map_projections_nested_edits_keep_their_own_bases_across_delays_and_release() {
+        use crate::interpreter::FuncBinding;
+        use std::time::{Duration, Instant};
+        let key = acct("map");
+        let record = |left, right| {
+            Value::Record(HashMap::from([
+                ("a".into(), int(left)),
+                ("b".into(), int(right)),
+            ]))
+        };
+        let initial = Value::Function(vec![FuncBinding {
+            input: int(7),
+            output: record(1, 2),
+        }]);
+        let mut engine = CommitEngine::new(HashMap::from([(key.clone(), initial)]));
+        engine.observe_maps([key.clone()].into());
+        engine
+            .transactions()
+            .date_commits
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let integer = Extent::Base(BaseType::Int);
+        let value = Extent::Record(HashMap::from([
+            ("a".into(), integer.clone()),
+            ("b".into(), integer.clone()),
+        ]));
+        let tiling = full_store_tiling(
+            commit_clock_domain(),
+            HashMap::from([("map".into(), Tiling::Scalar(map_extent(&integer, &value)))]),
+        );
+        let update = |field: &str, n| {
+            Change::Entries(
+                [(
+                    int(7),
+                    Change::Fields([(field.into(), Change::Replace(int(n)))].into()),
+                )]
+                .into(),
+            )
+        };
+        engine.write_at(&pos(1), [(key.clone(), update("a", 3))]);
+        engine.write_at(&pos(2), []);
+        engine.write_at(&pos(3), [(key.clone(), update("b", 4))]);
+        let stamp = engine.transactions().committed_at(3).unwrap();
+        let age = Duration::from_secs(10);
+        let timer = deadlines::Deadlines {
+            age,
+            key: key.clone(),
+            publication: Box::new(|| None),
+        };
+        let query = Predicate::point(Value::UInt(3));
+        for through in [0, 1, 2] {
+            engine.gc_released_prefix(&pos(through));
+            let tile = engine.render_full_store_tile(&tiling);
+            let select =
+                |now: Instant| query.intersect(&timer.eligible(&tile, &Predicate::True, now));
+            VISITED_EDITS.set(0);
+            assert!(
+                committed_edits(&tile, &key, &select(stamp), true)
+                    .0
+                    .is_empty()
+            );
+            assert_eq!(VISITED_EDITS.get(), 0);
+            let (ticks, values) = committed_edits(&tile, &key, &select(stamp + age), true);
+            assert_eq!(ticks, [pos(3)]);
+            assert_eq!(VISITED_EDITS.get(), 1);
+            let Value::Function(rows) = &values[0] else {
+                unreachable!()
+            };
+            let Value::Record(fields) = &rows[0].output else {
+                unreachable!()
+            };
+            for (name, expected) in [("old", record(3, 2)), ("new", record(3, 4))] {
+                let Value::Union { inner, .. } = &fields[name] else {
+                    unreachable!()
+                };
+                assert_eq!(**inner, expected);
+            }
+        }
+        engine.gc_released_prefix(&pos(3));
+        assert!(engine.transactions().commits.is_empty());
+        assert!(engine.transactions().committed_at(3).is_none());
+    }
+
+    #[test]
+    fn map_projections_seek_past_a_slow_readers_retained_prefix() {
+        use crate::ccl::{V_NONE, V_SOME};
+        let key = acct("map");
+        let integer = Extent::Base(BaseType::Int);
+        let option = Extent::Union(TagMap::from_arms(vec![
+            (FieldKey::Name(V_NONE), Extent::Base(BaseType::Unit)),
+            (FieldKey::Name(V_SOME), integer.clone()),
+        ]));
+        let transition = Extent::Record(HashMap::from([
+            ("key".into(), integer.clone()),
+            ("old".into(), option.clone()),
+            ("new".into(), option.clone()),
+        ]));
+        let guard = |p| TileGuard::Function(FunctionGuard::Domain(p));
+        for n in [64, 1024] {
+            let store = Arc::new(CommitOperator::new(
+                HashMap::from([(key.clone(), int_map(&[(1, 0)]))]),
+                HashMap::from([("map".into(), Tiling::Scalar(map_extent(&integer, &integer)))]),
+                vec![vec![]],
+                vec![vec![key.clone()]],
+            ));
+            store.writer_input_setter(0)(Arc::new(ItemSource::new(&[])));
+            let fan = FanOut::new_cyclic(store);
+            let subscribe = |kind, extent| {
+                let view = fan.view(StoreOutput::MapHistory(key.clone()));
+                let op = Arc::new(StoreDenseRead::edits(
+                    view.slot(),
+                    key.clone(),
+                    kind,
+                    view.publication(),
+                    extent,
+                ));
+                let guard = op.tiling().universal_guard();
+                op.subscribe(guard, Box::new(|| {}), &mut SubscribeContext::new())
+            };
+            let slow = subscribe(
+                MapProjection::Transitions,
+                map_extent(&integer, &transition),
+            );
+            let fast = subscribe(
+                MapProjection::Edits { delay: 0 },
+                Extent::Record(HashMap::from([
+                    (tuple_field(0), Extent::UInt),
+                    (tuple_field(1), map_extent(&integer, &option)),
+                ])),
+            );
+            let cell = fan.store().unwrap();
+            {
+                let borrow = cell.write();
+                let producer = borrow.as_transaction_store().unwrap();
+                producer.outputs();
+                let mut state = producer.state.lock().unwrap();
+                {
+                    let mut engine = state.engine.write().unwrap();
+                    for t in 1..=n {
+                        let writes = (t != 3).then(|| {
+                            (
+                                key.clone(),
+                                Change::bindings(vec![(int(1), Some(int(t.min(n - 1) as i64)))]),
+                            )
+                        });
+                        engine.write_at(&pos(t), writes);
+                    }
+                }
+                let tile = producer.render_store(&mut state);
+                state.breaker.publish(tile);
+            }
+            let pull = |reader: &dyn TileProducer, keys: Predicate, expected: &[u64], work| {
+                VISITED_EDITS.set(0);
+                SEEK_PROBES.set(0);
+                let tile = reader.get(guard(keys.clone()));
+                let prefix = tile.completion_at(CurryLevel::OUTERMOST);
+                assert!(!prefix.contains(&Value::UInt(n + 1)));
+                if keys.contains(&Value::UInt(3)) {
+                    assert!(
+                        prefix.contains(&Value::UInt(3)),
+                        "a skipped tick is decided"
+                    );
+                }
+                let actual = tile
+                    .live_keys()
+                    .unwrap()
+                    .map(|(_, v)| v.as_uint())
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected);
+                eprintln!(
+                    "retained={n} actual={actual:?} visits={} comparisons={}",
+                    VISITED_EDITS.get(),
+                    SEEK_PROBES.get()
+                );
+                assert_eq!(VISITED_EDITS.get(), work);
+                assert!(SEEK_PROBES.get() <= 8 * (n.ilog2() as usize + 2));
+            };
+            fast.release(guard(Predicate::at_or_below(Value::UInt(n - 1))));
+            pull(&*fast, Predicate::True, &[n], 1);
+            pull(&*slow, Predicate::point(Value::UInt(3)), &[], 0);
+            pull(&*slow, Predicate::point(Value::UInt(n + 1)), &[], 0);
+            let sparse = Predicate::from_column_value(&Tile::from_uints(vec![1, 3, n - 1, n]));
+            pull(&*slow, sparse.clone(), &[1, n - 1], 3);
+            slow.release(guard(Predicate::point(Value::UInt(n - 1))));
+            pull(&*slow, sparse, &[1], 2);
+        }
+    }
+
     /// The second transition sees the replacement, and after releasing the first
     /// commit it sees the same binding in the checkpoint. Key 3 never changes.
     #[test]
@@ -9067,6 +9463,7 @@ mod tests {
                 }),
             )]),
         );
+        engine.observe_maps([key.clone()].into());
         let replaced = int_map(&[(2, 8), (3, 6), (4, 10)]);
         engine.write_at(&pos(1), [(key.clone(), Change::Replace(replaced.clone()))]);
         engine.write_at(&pos(2), [(key.clone(), Change::Replace(replaced))]);
@@ -9095,12 +9492,15 @@ mod tests {
             None,
             Some(Value::Function(vec![row(2, Some(8), Some(12))])),
         ];
-        let read = StoreRead::Transitions(key);
+
         for released in 0..=3 {
             engine.gc_released_prefix(&pos(released));
-            let positions: Vec<_> = ((released + 1)..=3).map(pos).collect();
             let tile = engine.render_full_store_tile(&tiling);
-            assert_eq!(read.fold(&tile, &positions), expected[released as usize..]);
+            let (ticks, rows) = committed_edits(&tile, &key, &Predicate::True, true);
+            let actual = ticks.into_iter().zip(rows).collect::<HashMap<_, _>>();
+            for tick in released + 1..=3 {
+                assert_eq!(actual.get(&pos(tick)), expected[tick as usize - 1].as_ref());
+            }
         }
     }
 
@@ -9110,7 +9510,7 @@ mod tests {
             let mut map: MapRoot = (0..n).map(|k| (int(k), int(k))).collect();
             let change = Change::bindings(vec![(int(0), Some(int(7)))]);
             let mut visited = Vec::new();
-            apply_map_change(&mut map, &change, |k, old, new| {
+            Before::apply(&mut map, &change).visit(&change, |k, old, new| {
                 visited.push((k.clone(), old.cloned(), new.cloned()));
             });
             assert_eq!(visited, vec![(int(0), Some(int(0)), Some(int(7)))]);
@@ -13933,11 +14333,11 @@ mod tests {
             .collect();
         let tile = Tile::Store {
             base_tick: None,
-            state: Box::new(Tile::record(state)),
+            state: Arc::new(Tile::record(state)),
             base: Box::new(Tile::record(base_record)),
             // The domain a hand-built store stands over: its change positions, since
             // these fixtures record no carry.
-            decided: Box::new(one_row_decided(Tile::from_uints(
+            decided: Arc::new(one_row_decided(Tile::from_uints(
                 entries.iter().map(|(t, _)| *t).collect(),
             ))),
             frontier: Box::new(one_row_decided(match frontier.as_at_or_below() {
@@ -14231,9 +14631,9 @@ mod tests {
         };
         let store = |state: Tile| Tile::Store {
             base_tick: None,
-            state: Box::new(state),
+            state: Arc::new(state),
             base: Box::new(Tile::record(HashMap::new())),
-            decided: Box::new(one_row_decided(Tile::from_uints(vec![]))),
+            decided: Arc::new(one_row_decided(Tile::from_uints(vec![]))),
             frontier: Box::new(one_row_decided(Tile::from_uints(vec![]))),
             closures: crate::interpreter::StoreClosures::uniform(false),
             attempts: Vec::new(),
@@ -14248,9 +14648,9 @@ mod tests {
         // A position decided above the frontier, and one decided with no frontier at all.
         let decided_through = |decided: Vec<u64>, frontier: Vec<u64>| Tile::Store {
             base_tick: None,
-            state: Box::new(Tile::record(HashMap::new())),
+            state: Arc::new(Tile::record(HashMap::new())),
             base: Box::new(Tile::record(HashMap::new())),
-            decided: Box::new(one_row_decided(Tile::from_uints(decided))),
+            decided: Arc::new(one_row_decided(Tile::from_uints(decided))),
             frontier: Box::new(one_row_decided(Tile::from_uints(frontier))),
             closures: crate::interpreter::StoreClosures::uniform(false),
             attempts: Vec::new(),

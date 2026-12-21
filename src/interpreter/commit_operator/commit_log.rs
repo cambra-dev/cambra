@@ -1,6 +1,13 @@
 //! One dense transaction queue owns all variable edits. Validation outlives the released edits.
 use super::*;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
+
+pub(super) struct Write {
+    key: Value,
+    change: Change,
+    before: Option<Arc<Before>>,
+}
 
 #[derive(Default)]
 pub(super) struct CommitLog {
@@ -8,9 +15,10 @@ pub(super) struct CommitLog {
     pub(super) floor: u64,
     first_tick: u64,
     /// Only a delayed reader asks for these. Each stamp retires with the row it dates.
-    pub(super) date_commits: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) date_commits: Arc<std::sync::atomic::AtomicBool>,
     dates: VecDeque<(u64, std::time::Instant)>,
-    pub(super) commits: VecDeque<Vec<(Value, Change)>>,
+    pub(super) commits: VecDeque<Vec<Write>>,
+    observed: HashSet<Value>,
 }
 
 /// A cell can have a write in the base and a newer one in the queue.
@@ -72,10 +80,41 @@ impl CommitLog {
             .get(tick.checked_sub(first)? as usize)
             .map(|entry| entry.1)
     }
+    /// Replanning can attach the first observer to a live map. Reconstruct its images
+    /// once from the same checkpoint used by ordinary reads. A second observer shares
+    /// the images. Dropping the last one releases them even if another cell pins the log.
+    pub(super) fn observe(
+        &mut self,
+        keys: HashSet<Value>,
+        base: &HashMap<Value, CellValue>,
+    ) -> bool {
+        if self.observed == keys {
+            return false;
+        }
+        let mut roots = HashMap::new();
+        let mut changed = false;
+        for write in self.commits.iter_mut().flatten() {
+            if !keys.contains(&write.key) {
+                changed |= write.before.take().is_some();
+            } else if !self.observed.contains(&write.key) {
+                let root = roots
+                    .entry(&write.key)
+                    .or_insert_with(|| match base.get(&write.key) {
+                        Some(CellValue::Map(root)) => root.clone(),
+                        _ => MapRoot::from(Vec::new()),
+                    });
+                write.before = Some(Before::apply(root, &write.change));
+                changed = true;
+            }
+        }
+        self.observed = keys;
+        changed
+    }
+
     pub(super) fn append(
         &mut self,
         p: &Position,
-        writes: Vec<(Value, Change)>,
+        writes: impl IntoIterator<Item = (Value, Change)>,
         base: &HashMap<Value, CellValue>,
     ) {
         let t = p.value().as_uint();
@@ -84,7 +123,21 @@ impl CommitLog {
             self.first_tick + self.commits.len() as u64,
             "every successful transaction advances the dense clock once"
         );
-        for (key, change) in &writes {
+        // The proposal's iterator knows its length. Reserve the exact number of writes
+        // once, even for the common single-key transaction.
+        let input = writes.into_iter();
+        let mut writes = Vec::with_capacity(input.size_hint().0);
+        writes.extend(input.map(|(key, change)| Write {
+            key,
+            change,
+            before: None,
+        }));
+        for Write {
+            key,
+            change,
+            before,
+        } in &mut writes
+        {
             let cell = self.cells.entry(key.clone()).or_default();
             cell.retained = Some(p.clone());
             if matches!(
@@ -96,7 +149,11 @@ impl CommitLog {
                     Some(CellValue::Map(base)) => base.clone(),
                     _ => MapRoot::from(Vec::new()),
                 });
-                root.apply(change);
+                if self.observed.contains(key) {
+                    *before = Some(Before::apply(root, change));
+                } else {
+                    root.apply(change);
+                }
                 if t <= self.floor {
                     continue;
                 }
@@ -119,6 +176,22 @@ impl CommitLog {
         }
         self.commits.push_back(writes);
     }
+    pub(super) fn held_values(&self) -> usize {
+        self.commits.len()
+            + self
+                .commits
+                .iter()
+                .flatten()
+                .map(|write| {
+                    1 + match write.before.as_deref() {
+                        Some(Before::Entries(values)) => values.len(),
+                        Some(Before::Whole(_)) => 1,
+                        None => 0,
+                    }
+                })
+                .sum::<usize>()
+    }
+
     pub(super) fn changed_keys(&self) -> impl Iterator<Item = &Value> {
         self.cells
             .iter()
@@ -131,17 +204,18 @@ impl CommitLog {
     fn versions(&self, key: &Value) -> Option<&Versions> {
         self.cells.get(key)?.map.as_deref()
     }
-    pub(super) fn iter<'a>(
-        &'a self,
-        key: &'a Value,
-    ) -> impl DoubleEndedIterator<Item = (u64, &'a Change)> {
-        self.through(key, u64::MAX)
-    }
     pub(super) fn through<'a>(
         &'a self,
         key: &'a Value,
         tick: u64,
     ) -> impl DoubleEndedIterator<Item = (u64, &'a Change)> {
+        self.rows(key, tick).map(|(t, change, _)| (t, change))
+    }
+    pub(super) fn rows<'a>(
+        &'a self,
+        key: &'a Value,
+        tick: u64,
+    ) -> impl DoubleEndedIterator<Item = (u64, &'a Change, Option<&'a Arc<Before>>)> {
         let count = tick.checked_sub(self.first_tick).map_or(0, |index| {
             index.saturating_add(1).min(self.commits.len() as u64) as usize
         });
@@ -149,9 +223,13 @@ impl CommitLog {
             .range(..count)
             .enumerate()
             .filter_map(move |(i, w)| {
-                w.iter()
-                    .find(|(k, _)| k == key)
-                    .map(|(_, v)| (self.first_tick + i as u64, v))
+                w.iter().find(|write| &write.key == key).map(|write| {
+                    (
+                        self.first_tick + i as u64,
+                        &write.change,
+                        write.before.as_ref(),
+                    )
+                })
             })
     }
     /// Every retained write advances its version, including a removal or an
@@ -249,7 +327,7 @@ impl CommitLog {
             self.first_tick = tick
                 .checked_add(1)
                 .expect("the next tick fits the commit clock");
-            for (key, change) in row {
+            for Write { key, change, .. } in row {
                 let p = Position::new(Value::UInt(tick));
                 let cell = self
                     .cells
