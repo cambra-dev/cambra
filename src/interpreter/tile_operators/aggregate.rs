@@ -1445,9 +1445,12 @@ impl MapAggregateProducer {
         drop(state);
         self.input.release(released);
         if let Some(pushes) = pushes {
-            pushes.publish(0, &complete, Some(&self.obsolete_guard()), |new, rows| {
-                self.morsels(new, rows)
-            });
+            pushes.publish_with_initial(
+                0,
+                &complete,
+                || Some(self.obsolete_guard()),
+                |new, rows| self.morsels(new, rows),
+            );
         }
     }
 }

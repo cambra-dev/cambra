@@ -1612,16 +1612,16 @@ mod tests {
         let d = with_outputs(vec![vec![], vec![0]], &[output(1, rows.clone())]);
         let source = PipelineId(0);
         let mut late = d.pushes(source);
-        late.publish(0, &keys_between(2, 5), None, |g, _| vec![g.clone()]);
+        late.publish(0, &keys_between(2, 5), |g, _| vec![g.clone()]);
         let mut early = d.pushes(source);
-        early.publish(0, &keys_between(0, 3), None, |g, _| {
+        early.publish(0, &keys_between(0, 3), |g, _| {
             assert_eq!(g, &keys_between(0, 1));
             vec![g.clone()]
         });
         d.land(early);
         let mut last = d.pushes(source);
         let all = rows.universal_guard();
-        last.publish(0, &all, None, |g, _| {
+        last.publish(0, &all, |g, _| {
             assert_eq!(g, &guard_minus(&all, &keys_between(0, 5)));
             vec![g.clone()]
         });
@@ -1647,13 +1647,13 @@ mod tests {
         let mut stale = d.pushes(source);
         let older = keys_between(0, 4);
         let mut first = d.pushes(source);
-        first.publish(0, &keys_between(0, 9), None, |g, _| vec![g.clone()]);
-        stale.publish(0, &older, None, |_, _| {
+        first.publish(0, &keys_between(0, 9), |g, _| vec![g.clone()]);
+        stale.publish(0, &older, |_, _| {
             panic!("a stale snapshot has no fresh keys")
         });
         d.land(stale);
         let mut next = d.pushes(source);
-        next.publish(0, &keys_between(0, 11), None, |g, _| vec![g.clone()]);
+        next.publish(0, &keys_between(0, 11), |g, _| vec![g.clone()]);
         d.land(next);
         let suffix = d.claim_morsel(PipelineId(1)).unwrap();
         assert_eq!(suffix.guard, keys_between(10, 11));
@@ -1675,14 +1675,14 @@ mod tests {
         let all = rows.universal_guard();
         let lower = keys_between(0, 4);
         let mut delayed = d.pushes(source);
-        delayed.publish(0, &lower, None, |g, _| vec![g.clone()]);
+        delayed.publish(0, &lower, |g, _| vec![g.clone()]);
         let start = std::sync::Barrier::new(4);
         thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| {
                     let mut pushes = d.pushes(source);
                     start.wait();
-                    pushes.publish(0, &all, None, |g, _| vec![g.clone()]);
+                    pushes.publish(0, &all, |g, _| vec![g.clone()]);
                     d.land(pushes);
                 });
             }
@@ -1717,9 +1717,9 @@ mod tests {
         let scalar_reader = PipelineId(2);
         let sparse = keys_between(1, 1).union(&keys_between(3, 3));
         let mut first = d.pushes(source);
-        first.publish(0, &sparse, None, |g, _| vec![g.clone()]);
+        first.publish(0, &sparse, |g, _| vec![g.clone()]);
         let mut last = d.pushes(source);
-        last.publish(0, &rows.universal_guard(), None, |g, _| vec![g.clone()]);
+        last.publish(0, &rows.universal_guard(), |g, _| vec![g.clone()]);
         d.land(last);
         assert!(
             !d.states[1].queue.is_closed(),
@@ -1751,8 +1751,8 @@ mod tests {
         d.begin_finish(row_reader);
         d.finish(d.pushes(row_reader));
         let mut repeated = d.pushes(source);
-        repeated.publish(0, &sparse, None, |g, _| vec![g.clone()]);
-        repeated.publish(1, &scalar.universal_guard(), None, |g, _| vec![g.clone()]);
+        repeated.publish(0, &sparse, |g, _| vec![g.clone()]);
+        repeated.publish(1, &scalar.universal_guard(), |g, _| vec![g.clone()]);
         d.land(repeated);
         assert!(d.states[0].progress().readers.is_empty());
         assert!(
@@ -1779,6 +1779,44 @@ mod tests {
     }
 
     #[test]
+    fn first_publication_seeds_only_offered_positions_and_lands_before_closing() {
+        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        let rows = Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
+        let d = with_outputs(vec![vec![], vec![0]], &[output(1, rows.clone())]);
+        let mut first = d.pushes(PipelineId(0));
+        first.publish_with_initial(
+            0,
+            &rows.empty_guard(),
+            || panic!("empty offer"),
+            |_, _| unreachable!(),
+        );
+        let part = keys_between(2, 4);
+        first.publish_with_initial(
+            0,
+            &part,
+            || Some(rows.universal_guard()),
+            |_, _| panic!("fully released"),
+        );
+        let mut last = d.pushes(PipelineId(0));
+        last.publish_with_initial(
+            0,
+            &rows.universal_guard(),
+            || panic!("already initialized"),
+            |g, _| vec![g.clone()],
+        );
+        d.land(last);
+        let m = d.claim_morsel(PipelineId(1)).unwrap();
+        assert_eq!(m.guard, guard_minus(&rows.universal_guard(), &part));
+        d.acknowledge(m);
+        assert!(
+            !d.ready_to_finish(1),
+            "the first empty delivery is still in flight"
+        );
+        d.land(first);
+        assert!(d.ready_to_finish(1));
+    }
+
+    #[test]
     fn released_positions_close_without_an_extra_delivery() {
         use crate::interpreter::tile_operators::test_helpers::keys_between;
         let scalar = Tiling::cells(Extent::Base(BaseType::Int));
@@ -1790,13 +1828,17 @@ mod tests {
         let mut p = d.pushes(PipelineId(0));
         let held = keys_between(2, 3);
         let all = rows.universal_guard();
-        let released = guard_minus(&all, &held);
-        p.publish(0, &all, Some(&released), |g, _| vec![g.clone()]);
+        p.publish_with_initial(
+            0,
+            &all,
+            || Some(guard_minus(&all, &held)),
+            |g, _| vec![g.clone()],
+        );
         assert!(!d.states[1].queue.is_closed(), "held keys remain in flight");
         d.land(p);
         assert!(d.states[1].queue.is_closed());
         let mut stale = d.pushes(PipelineId(0));
-        stale.publish(0, &rows.universal_guard(), None, |_, _| {
+        stale.publish(0, &rows.universal_guard(), |_, _| {
             panic!("a delayed observation never republishes released positions")
         });
         d.land(stale);
@@ -1807,10 +1849,18 @@ mod tests {
         assert!(!d.ready_to_finish(2));
         let all = Tiling::cells(Extent::Base(BaseType::Int)).universal_guard();
         let mut last = d.pushes(PipelineId(0));
-        last.publish(1, &all, Some(&all), |_, _| {
-            panic!("the reader released all values")
-        });
+        last.publish_with_initial(
+            1,
+            &all,
+            || Some(all.clone()),
+            |_, _| panic!("the reader released all values"),
+        );
+        assert!(
+            !d.ready_to_finish(2),
+            "the release alone cannot close an in-flight port"
+        );
         d.land(last);
+        assert!(d.claim_morsel(PipelineId(2)).is_none());
         assert!(
             d.ready_to_finish(2),
             "a fully released output needs no notification"
@@ -1829,7 +1879,7 @@ mod tests {
         assert!(!d.only_arrivals_remain(reader));
         assert!(!d.ready_to_finish(1));
         let mut pushes = d.pushes(PipelineId(0));
-        pushes.publish(0, &scalar.universal_guard(), None, |g, _| vec![g.clone()]);
+        pushes.publish(0, &scalar.universal_guard(), |g, _| vec![g.clone()]);
         d.land(pushes);
         let m = d
             .claim_morsel(reader)
@@ -1845,7 +1895,7 @@ mod tests {
         let reader = PipelineId(1);
         d.take_arrivals(reader);
         let mut opening = d.pushes(PipelineId(0));
-        opening.publish(0, &scalar.universal_guard(), None, |g, _| vec![g.clone()]);
+        opening.publish(0, &scalar.universal_guard(), |g, _| vec![g.clone()]);
         d.land(opening);
         assert!(d.only_arrivals_remain(reader));
         let inherited: SharedConsumer = Arc::new(Entry::new(reader, scalar));
@@ -1870,7 +1920,7 @@ mod tests {
         let rows = Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
         let d = with_outputs(vec![vec![], vec![0]], &[output(1, rows.clone())]);
         let mut pushes = d.pushes(PipelineId(0));
-        pushes.publish(0, &rows.universal_guard(), None, |g, n| {
+        pushes.publish(0, &rows.universal_guard(), |g, n| {
             crate::interpreter::tile_operators::cut_at_keys(
                 g,
                 [Value::UInt(0), Value::UInt(3), Value::UInt(7)],
@@ -1907,7 +1957,7 @@ mod tests {
         );
         let source = PipelineId(0);
         let mut opening = d.pushes(source);
-        opening.publish(0, &scalar.universal_guard(), None, |g, _| vec![g.clone()]);
+        opening.publish(0, &scalar.universal_guard(), |g, _| vec![g.clone()]);
         d.land(opening);
         assert!(
             d.states[1].queue.is_closed(),
@@ -1932,9 +1982,7 @@ mod tests {
         );
         for port in 0..2 {
             let mut pushes = d.pushes(PipelineId(0));
-            pushes.publish(port, &scalar.universal_guard(), None, |g, _| {
-                vec![g.clone()]
-            });
+            pushes.publish(port, &scalar.universal_guard(), |g, _| vec![g.clone()]);
             d.land(pushes);
             let m = d
                 .claim_morsel(PipelineId(1))

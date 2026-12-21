@@ -1468,10 +1468,10 @@ impl Pushes<'_> {
         let complete = breaker.complete();
         let spelled = spelled_part(&complete).unwrap_or_else(|| breaker.tiling().empty_guard());
         self.unspelled = Projection::of(&complete).is_err() && !complete.is_empty();
-        self.publish(
+        self.publish_with_initial(
             0,
             &spelled,
-            Some(&breaker.obsolete_guard()),
+            || Some(breaker.obsolete_guard()),
             |guard, rows| breaker.morsels(guard, rows),
         );
     }
@@ -1482,7 +1482,18 @@ impl Pushes<'_> {
         &mut self,
         port: usize,
         offered: &TileGuard,
-        obsolete: Option<&TileGuard>,
+        cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
+    ) {
+        self.publish_with_initial(port, offered, || None, cut);
+    }
+
+    /// The first nonempty publication includes completed positions released before startup.
+    /// The reservation covers them even if the reader needs no morsels.
+    pub(crate) fn publish_with_initial(
+        &mut self,
+        port: usize,
+        offered: &TileGuard,
+        released: impl FnOnce() -> Option<TileGuard>,
         cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
     ) {
         if offered.is_empty() || !self.has_readers() {
@@ -1498,6 +1509,7 @@ impl Pushes<'_> {
             offered.check_from(&output.tiling),
             "completion uses its output's coordinates"
         );
+        let first = publication.announced.is_none();
         let region = match &publication.announced {
             Some(before) => guard_minus(offered, before),
             None => offered.clone(),
@@ -1515,13 +1527,16 @@ impl Pushes<'_> {
         });
         publication.in_flight += 1;
         drop(progress);
-        // Release changes which morsels a reader needs. The reservation still
-        // covers the full region and can close a feed without delivering a row.
-        let region = match obsolete {
-            Some(obsolete) => {
-                crate::interpreter::tile_operators::for_delivery(region, obsolete, &output.tiling)
-            }
-            None => region,
+        // A first offer C seeds the announcement with C ∩ R and reserves C ∖ R.
+        // Together they cover C. Record C under the lock, then read R outside it.
+        let region = if first
+            && let Some(previous) = released()
+            && !previous.is_empty()
+        {
+            let initial = region.intersect(&previous);
+            guard_minus(&region, &initial)
+        } else {
+            region
         };
         let morsels = if region.is_empty() {
             Vec::new()
@@ -1545,7 +1560,7 @@ impl Pushes<'_> {
             return;
         }
         let mut fresh = false;
-        self.publish(0, guard, None, |delta, rows| {
+        self.publish(0, guard, |delta, rows| {
             fresh = delta == guard;
             cut(delta, rows)
         });
@@ -2301,9 +2316,7 @@ mod tests {
             }],
         );
         let mut pushes = dispatcher.pushes(PipelineId(1));
-        pushes.publish(0, &indices_between(0, 0), None, |guard, _| {
-            vec![guard.clone()]
-        });
+        pushes.publish(0, &indices_between(0, 0), |guard, _| vec![guard.clone()]);
 
         dispatcher.finish(pushes);
         assert!(dispatcher.only_arrivals_remain(reader));

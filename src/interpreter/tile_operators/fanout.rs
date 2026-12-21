@@ -2199,10 +2199,10 @@ impl MemoProducer {
         drop(cache);
         self.input.release(released);
         let Some(pushes) = pushes else { return };
-        pushes.publish(
+        pushes.publish_with_initial(
             0,
             &delta,
-            Some(&self.obsolete_guard()),
+            || Some(self.obsolete_guard()),
             |new, rows| match cut {
                 MemoCut::InputKeys(keys) => cut_at_keys(
                     new,
@@ -4957,10 +4957,9 @@ mod consuming_tests {
         );
     }
 
-    /// A memo released beneath its keys, over an open range of positions, holds paths beneath its
-    /// outermost keys, and its push of them lands in its reader as a region at their level.
+    /// A wake for the whole collection can restate the released prefix.
     #[test]
-    fn a_push_beneath_the_outermost_keys_lands_at_their_level() {
+    fn a_wide_wake_preserves_the_unreleased_inner_values_and_progress() {
         use crate::interpreter::tile_operators::growing::{NestedInput, nested_tiling};
         let mut memo =
             MemoProducer::over(Box::new(NestedInput::over(&source(0..4))), &nested_tiling());
@@ -4976,10 +4975,29 @@ mod consuming_tests {
         else {
             panic!("the reader is queued the push")
         };
-        let level = Projection::of(&morsel.guard)
-            .expect("a push names a projection")
-            .level();
-        assert_eq!(level, Some(CurryLevel::new(1)), "{:?}", morsel.guard);
+        let narrow = memo.final_guard();
+        let wide = morsel.guard;
+        let old = memo.get(narrow.clone());
+        let new = memo.get(wide.clone());
+
+        assert_eq!(new.row_paths_at(2), old.row_paths_at(2));
+        assert_eq!(new.row_paths_at(2).len(), 4);
+        assert!(new.row_paths_at(2).iter().all(|p| p[1] == Value::UInt(2)));
+        assert_eq!(
+            wide, narrow,
+            "the opening notification preserves the inner projection"
+        );
+        assert_eq!(
+            Projection::of(&narrow).unwrap().level(),
+            Some(CurryLevel::new(1))
+        );
+        assert_eq!(
+            guard_minus(&new.to_guard(), &memo.obsolete_guard()),
+            old.to_guard()
+        );
+        let mut restricted = new;
+        restricted.restrict_to(&Projection::of(&narrow).unwrap(), &nested_tiling());
+        assert_eq!(restricted, old);
     }
 
     /// A memo released position by position through the last position of a row, over a finite
@@ -5031,7 +5049,17 @@ mod consuming_tests {
                 )),
             ))))
         };
+        let narrow = memo.get(memo.final_guard());
+        let wide = memo.get(memo.complete());
+
+        assert_eq!(wide.row_paths_at(2), narrow.row_paths_at(2));
+        assert_eq!(wide.row_paths_at(2).len(), 2);
         let held = memo.final_guard();
+        let delta = guard_minus(&wide.to_guard(), &memo.obsolete_guard());
+        assert!(delta.subsumes(&narrow.to_guard()) && narrow.to_guard().subsumes(&delta));
+        let mut restricted = wide;
+        restricted.restrict_to(&Projection::of(&held).unwrap(), &tiling);
+        assert_eq!(restricted, narrow);
         let positions = row_0(Predicate::at_or_below(Value::index(1)));
         assert!(
             held.intersect(&positions).is_empty(),

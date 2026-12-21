@@ -1419,7 +1419,7 @@ impl BreakingProducer for InductionStoreProducer {
             return;
         }
         let progress = self.progress();
-        pushes.publish(0, &progress, None, |delta, _| vec![delta.clone()]);
+        pushes.publish(0, &progress, |delta, _| vec![delta.clone()]);
     }
 
     fn retires_on_complete(&self) -> bool {
@@ -1658,7 +1658,7 @@ impl BreakingProducer for CommitProducer {
             })
         };
         for (port, region) in regions.iter().enumerate() {
-            pushes.publish(first + port, region, None, |delta, _| vec![delta.clone()]);
+            pushes.publish(first + port, region, |delta, _| vec![delta.clone()]);
         }
     }
 

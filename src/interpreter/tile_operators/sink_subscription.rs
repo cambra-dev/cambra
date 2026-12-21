@@ -247,8 +247,18 @@ impl Breaker for SinkConsumer {
         let tile = producer.get(guard);
         let release = crate::interpreter::sinks::sink_release(self.sink.target.as_ref(), &tile);
         let id = producer.producer_id();
+        // A reclaimed collection can still state the keys its reader released.
+        // A new gap has no values but advances the reader's release.
+        let redundant = tile.is_empty()
+            && if release.is_empty() {
+                !tile.is_terminal()
+            } else {
+                producer.obsolete_guard().subsumes(&release)
+            };
         drop(slot);
-        self.deliver(tile, &release);
+        if !redundant {
+            self.deliver(tile, &release);
+        }
         self.release_delivery(id, release);
     }
 
@@ -385,15 +395,60 @@ mod tests {
 
     /// An answer that states nothing complete releases nothing, so the sink is not done.
     #[test]
-    fn an_answer_stating_nothing_releases_nothing() {
+    fn an_unknown_scalar_neither_calls_the_sink_nor_advances_release() {
         let tiling = Tiling::cells(Extent::Base(BaseType::Int));
         let (breaker, sink) = sink_over(tiling.empty_tile());
         breaker.consume_in_pipeline(
             InputId::ONLY,
             breaker.input_tiling(InputId::ONLY).universal_guard(),
         );
-        assert_eq!(sink.0.load(Ordering::SeqCst), 1);
+        assert_eq!(sink.0.load(Ordering::SeqCst), 0);
         assert!(!breaker.input_released(InputId::ONLY).is_universal());
+    }
+
+    #[test]
+    fn a_repeated_pull_after_a_gap_never_repeats_the_callback() {
+        let tiling = Tiling::data_function(
+            Extent::Base(BaseType::Int),
+            Tiling::cells(Extent::Base(BaseType::Int)),
+        );
+        let answer = input(vec![], Predicate::point(Value::int(7)));
+        let (spy, script) = ProjectionSpy::scripted(answer, tiling);
+        let producer: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
+        let sink = Arc::new(Recording::default());
+        let breaker = SinkConsumer::over(producer, sink.clone());
+        breaker.consume_in_pipeline(InputId::ONLY, keys(vec![7]));
+        assert_eq!(breaker.input_released(InputId::ONLY), keys(vec![7]));
+        *script.write().unwrap() = input(vec![], Predicate::False);
+        breaker.consume_in_pipeline(InputId::ONLY, keys(vec![7]));
+        let handed = sink.0.lock().unwrap();
+        assert_eq!(handed.len(), 1, "the sink observes a decided gap once");
+        assert!(handed[0].is_empty());
+        assert_eq!(handed[0].to_guard(), keys(vec![7]));
+    }
+
+    #[test]
+    fn a_repeated_pull_after_a_gap_in_a_memo_never_repeats_the_callback() {
+        let tiling = Tiling::data_function(
+            Extent::Base(BaseType::Int),
+            Tiling::cells(Extent::Base(BaseType::Int)),
+        );
+        let answer = input(vec![], Predicate::point(Value::int(7)));
+        let memo = MemoProducer::over(
+            Box::new(TestTileProducer::new(answer, tiling.clone())),
+            &tiling,
+        );
+        memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+        let producer: ProducerSlot = Arc::new(RwLock::new(Some(share_breaker(memo))));
+        let sink = Arc::new(Recording::default());
+        let breaker = SinkConsumer::over(producer, sink.clone());
+        breaker.consume_in_pipeline(InputId::ONLY, keys(vec![7]));
+        assert_eq!(breaker.input_released(InputId::ONLY), keys(vec![7]));
+        breaker.consume_in_pipeline(InputId::ONLY, keys(vec![7]));
+        let handed = sink.0.lock().unwrap();
+        assert_eq!(handed.len(), 1, "the sink observes a decided gap once");
+        assert!(handed[0].is_empty());
+        assert_eq!(handed[0].to_guard(), keys(vec![7]));
     }
 
     /// A sink is handed only the rows its producer's answer holds live, and the producer is

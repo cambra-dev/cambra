@@ -177,7 +177,6 @@ impl BreakingProducer for Scripted {
             pushes.publish(
                 port + usize::from(self.base().downstream.is_some()),
                 &output.tiling.universal_guard(),
-                None,
                 |g, _| vec![g.clone()],
             );
         }
@@ -1616,4 +1615,58 @@ fn planning_rejects_a_consumer_that_hides_a_notification_route() {
             Arc::new(Scripted::holding(ints().universal_guard())),
         ],
     );
+}
+
+#[test]
+fn nested_sums_after_an_inner_release_match_a_single_pull() {
+    use super::test_helpers::ConsumeInPipeline;
+    for count in [1, 2, 3] {
+        for size in [1, 3, UNBOUNDED] {
+            let outcome = |mode: usize| {
+                let base = breaker_with_readers(
+                    MemoProducer::over(
+                        Box::new(NestedInput::over(&source(SPARSE))),
+                        &nested_tiling(),
+                    ),
+                    &[1],
+                );
+                let sums = map_aggregate_over(
+                    Box::new(ReadsBreaker::of(&base)),
+                    &sums_tiling(),
+                    AggregateKind::Sum,
+                    &[],
+                );
+                let sum = test_helpers::first_breaker(&*sums).unwrap();
+                base.consume_in_pipeline(InputId::ONLY, nested_tiling().universal_guard());
+                if mode != 0 {
+                    let prefix = TileGuard::Function(FunctionGuard::Codomain(Box::new(
+                        keys_between(0, count - 1),
+                    )));
+                    sum.consume_in_pipeline(InputId::ONLY, prefix);
+                }
+                let rest = if mode == 1 {
+                    base.final_guard()
+                } else {
+                    base.complete()
+                };
+                for part in base.morsels(&rest, size) {
+                    sum.consume_in_pipeline(InputId::ONLY, part);
+                }
+                let answer = sum.get(sums_tiling().universal_guard());
+                (sum.complete(), answer.to_guard(), rows_only(answer))
+            };
+            let reference = outcome(0);
+            assert!(reference.0.is_universal());
+            assert_eq!(
+                outcome(1),
+                reference,
+                "exact suffix after {count} at size {size}"
+            );
+            assert_eq!(
+                outcome(2),
+                reference,
+                "wide wake after {count} at size {size}"
+            );
+        }
+    }
 }
