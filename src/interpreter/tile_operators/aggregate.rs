@@ -986,6 +986,11 @@ pub(crate) struct MapAggregateState {
     accumulators: HashMap<Vec<Value>, GroupAccumulator>,
     keys_with_nothing_beneath: HashSet<Vec<Value>>,
     stated: Option<Stated>,
+    /// The answers' statement united and settled as `stated` is, without compaction: the
+    /// representation `consume_input` checks the compacted `stated` against on every consume
+    /// (`Stated::check_against`).
+    #[cfg(debug_assertions)]
+    uncompacted: Option<Stated>,
 }
 
 /// A map-aggregate over `input` that nothing subscribed, folding each group with `kind` into the
@@ -1023,6 +1028,8 @@ impl MapAggregateState {
             accumulators: HashMap::new(),
             keys_with_nothing_beneath: HashSet::new(),
             stated: None,
+            #[cfg(debug_assertions)]
+            uncompacted: None,
         }
     }
     fn fold(&mut self, input_tile: &Tile, tiling: &Tiling, obsolete: &TileGuard) -> Stated {
@@ -1225,15 +1232,20 @@ impl MapAggregateState {
 /// What the answers of a map aggregate's input state about completeness: the outermost keys
 /// that are complete, each level's, the folded level's, and the groups that are, over whole
 /// paths.
+#[derive(Clone, Debug)]
 struct Stated {
     /// Each enclosing collection level, outermost first.
     levels: Vec<StatedLevel>,
-    /// The folded level's statement: the elements no answer will add to, over whole paths.
+    /// The folded level's statement: the elements no answer will add to, over whole paths. Once
+    /// compacted ([`Stated::compacted`]) it is the answers' statement united with every element
+    /// of a complete group, held with each complete group's elements as one arm.
     elements: Predicate,
+    /// The complete groups, over their whole paths.
     complete: Predicate,
 }
 
 /// An enclosing level's explicit completion and the evidence used to merge its follow flag.
+#[derive(Clone, Debug)]
 struct StatedLevel {
     predicate: Predicate,
     follows: FollowEvidence,
@@ -1266,6 +1278,7 @@ impl Stated {
             other.levels.len(),
             "two answers of one map aggregate's input have the same enclosing levels"
         );
+        count_statement_work(top_arms(&self.elements) + top_arms(&other.elements));
         let mut levels = Vec::with_capacity(self.levels.len());
         let mut left_whole = self.elements.is_true();
         let mut right_whole = other.elements.is_true();
@@ -1319,6 +1332,7 @@ impl Stated {
                         depth,
                         "a group's path names a key at every level above the folded one"
                     );
+                    count_statement_work(top_arms(&self.complete) + top_arms(&self.elements));
                     !self.complete.contains_path(path) && self.elements.within(path, 0).is_true()
                 })
                 .map(|path| Predicate::exactly(path))
@@ -1337,6 +1351,191 @@ impl Stated {
             .expect("a map aggregate folds beneath at least one level");
         at_groups.predicate = at_groups.predicate.union(&whole);
         self
+    }
+
+    /// This statement with every element of a complete group stated complete, held compacted:
+    /// no arm qualified by groups names a complete group, and one arm qualified by `complete`
+    /// names every element of a complete group. The compacted `elements` names exactly the
+    /// region of the answers' statements united with every element of a complete group.
+    ///
+    /// The added region is true by the completeness contract
+    /// (`src/interpreter/design-operators.md`, "The completeness contract"): the descendants of a
+    /// complete path are complete at every depth. A group is in `complete` only where an answer
+    /// stated a path on it complete ([`Tile::completion_at`]) or [`settled`](Self::settled) found
+    /// every element under it stated complete. A debug build checks the contract on each answer
+    /// the input gives (`completeness_violation`, which reads a statement through
+    /// [`Predicate::descend`]).
+    ///
+    /// Closing feeds back into `settled`, which reads `elements`, and settles no group the
+    /// answers and the contract leave open:
+    ///
+    /// - A held group outside `complete` reads only the arms whose groups contain it
+    ///   ([`Predicate::within`]). The added arm's groups are `complete`, and taking `complete` out
+    ///   of an arm's groups keeps every other group it names.
+    /// - [`Predicate::rows_whole_beneath`] returns the groups of the added arm, which are
+    ///   complete. It unites the keys of two arms only where one arm's groups contain the
+    ///   other's, so the added arm adds keys only to groups that are complete. An arm with
+    ///   `complete` taken out of its groups still names only groups that an answer stated its keys
+    ///   under.
+    /// - A level whose keys follow the level beneath closes once `elements` is `True`. Every
+    ///   element of every group is then stated complete by an answer or by the contract, so the
+    ///   level gains no key.
+    ///
+    /// The argument holds at every depth: `complete` and the arms' groups are whole paths, so a
+    /// group that only an enclosing level states complete is in `complete` like any other.
+    ///
+    /// The compacted `elements` holds no arm per complete group, so its size follows the open
+    /// groups and the size of `complete`, not the number of groups the answers ever stated. An
+    /// unqualified arm states its keys under every group and is kept whole.
+    fn compacted(mut self) -> Stated {
+        if !self.complete.is_false() && !self.elements.is_true() {
+            self.elements = without_groups(&self.elements, &self.complete).union(
+                &Predicate::qualified(self.complete.clone(), Predicate::True),
+            );
+        }
+        self
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Stated {
+    /// Panics unless this statement, compacted, is `uncompacted` as the contract closes it:
+    /// `uncompacted` is the answers' statement united and settled as this one is, with no
+    /// element of a complete group added. The expected statement adds to `uncompacted`'s
+    /// elements every element of the groups `complete_before` names, the groups complete before
+    /// this consume, then settles it over `groups`, the held groups' paths, then adds every
+    /// element of the groups it calls complete: the steps `consume_input` takes, over the
+    /// uncompacted representation, with the contract's region read through
+    /// [`Predicate::descend`].
+    ///
+    /// Every observable the operator derives from the statement is compared as a region: the
+    /// complete groups, which decide the held groups that are settled; each level's statement,
+    /// which the output states; each level's follow evidence; the region published as final
+    /// ([`final_region`](Self::final_region)); and the elements.
+    fn check_against(
+        &self,
+        uncompacted: &Stated,
+        complete_before: &Predicate,
+        groups: &HashMap<Vec<Value>, GroupAccumulator>,
+        tiling: &Tiling,
+    ) {
+        let same = |a: &Predicate, b: &Predicate| a.subsumes(b) && b.subsumes(a);
+        let mut expected = Stated {
+            levels: uncompacted.levels.clone(),
+            elements: uncompacted.elements.union(&complete_before.descend(1)),
+            complete: uncompacted.complete.clone(),
+        }
+        .settled(groups.keys());
+        expected.elements = expected.elements.union(&expected.complete.descend(1));
+        let mismatch = |what: &str,
+                        compacted: &dyn std::fmt::Debug,
+                        closed: &dyn std::fmt::Debug| {
+            panic!(
+                "a compacted map aggregate statement names the {what} the uncompacted one names \
+                 closed over the complete groups: {compacted:?} against {closed:?}, from \
+                 {uncompacted:?}"
+            )
+        };
+        if !same(&self.complete, &expected.complete) {
+            mismatch("complete groups", &self.complete, &expected.complete);
+        }
+        assert_eq!(
+            self.levels.len(),
+            expected.levels.len(),
+            "a compacted map aggregate statement has the uncompacted one's levels"
+        );
+        for (level, (compacted, closed)) in self.levels.iter().zip(&expected.levels).enumerate() {
+            if !same(&compacted.predicate, &closed.predicate) {
+                mismatch(
+                    &format!("statement of level {level}"),
+                    &compacted.predicate,
+                    &closed.predicate,
+                );
+            }
+            if compacted.follows != closed.follows {
+                mismatch(
+                    &format!("follow evidence of level {level}"),
+                    &compacted.follows,
+                    &closed.follows,
+                );
+            }
+        }
+        let (published, expected_published) =
+            (self.final_region(tiling), expected.final_region(tiling));
+        if !(published.subsumes(&expected_published) && expected_published.subsumes(&published)) {
+            mismatch("final region", &published, &expected_published);
+        }
+        if !same(&self.elements, &expected.elements) {
+            mismatch("elements", &self.elements, &expected.elements);
+        }
+    }
+}
+
+/// `elements`, a statement of the folded level over whole paths, with the groups `groups` taken
+/// out of every arm qualified by group. An unqualified arm is kept as it is.
+///
+/// Every arm qualified by group is a top-level arm: `elements` is one arm or an `Or` of arms,
+/// and an `Or` nests no `Or` ([`Predicate::Or`]). A `Qualified` arm's `enclosing` holds the
+/// groups, itself qualified where they sit beneath enclosing levels, and its `here` holds keys of
+/// the folded level and is never qualified ([`Predicate::contains_path`] reads `here` with
+/// [`Predicate::contains`], which refuses a qualified predicate).
+fn without_groups(elements: &Predicate, groups: &Predicate) -> Predicate {
+    match elements {
+        Predicate::Or(arms) => {
+            count_statement_work(arms.len());
+            Predicate::union_all(
+                arms.iter()
+                    .map(|arm| {
+                        debug_assert!(
+                            !matches!(arm, Predicate::Or(_)),
+                            "an `Or` of a folded level's statement nests no `Or`: {elements:?}"
+                        );
+                        without_groups(arm, groups)
+                    })
+                    .collect(),
+            )
+        }
+        Predicate::Qualified { enclosing, here } => {
+            debug_assert!(
+                !here.qualifies(),
+                "the keys a folded level's arm admits under its groups name no enclosing path: \
+                 {elements:?}"
+            );
+            Predicate::qualified(enclosing.minus(groups), (**here).clone())
+        }
+        unqualified => unqualified.clone(),
+    }
+}
+
+// Test-only count of the arms the statement's work on a consume visits: the elements of each side
+// of `Stated::union`, the complete groups and the elements per held group `Stated::settled` reads,
+// and the arms `without_groups` visits.
+#[cfg(test)]
+thread_local! {
+    static STATEMENT_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn count_statement_work(_arms: usize) {
+    #[cfg(test)]
+    STATEMENT_WORK.with(|work| work.set(work.get() + _arms));
+}
+
+/// `work` run without counting toward the statement's work, for the debug build's check.
+#[cfg(debug_assertions)]
+fn uncounted<T>(work: impl FnOnce() -> T) -> T {
+    #[cfg(test)]
+    let counted = STATEMENT_WORK.with(std::cell::Cell::get);
+    let result = work();
+    #[cfg(test)]
+    STATEMENT_WORK.with(|work| work.set(counted));
+    result
+}
+
+/// How many arms `predicate` holds at its top: an `Or`'s arms, or one.
+fn top_arms(predicate: &Predicate) -> usize {
+    match predicate {
+        Predicate::Or(arms) => arms.len(),
+        _ => 1,
     }
 }
 
@@ -1436,10 +1635,36 @@ impl MapAggregateProducer {
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         let stated = state.fold(&tile, self.tiling(), &self.obsolete_guard());
         let before = state.stated.take();
+        #[cfg(debug_assertions)]
+        let (uncompacted, complete_before) = uncounted(|| {
+            let uncompacted = match state.uncompacted.take() {
+                Some(uncompacted) => uncompacted
+                    .union(&stated)
+                    .settled(state.accumulators.keys()),
+                None => stated.clone(),
+            };
+            let complete_before = before
+                .as_ref()
+                .map_or(Predicate::False, |before| before.complete.clone());
+            (uncompacted, complete_before)
+        });
         let after = match &before {
             Some(before) => before.union(&stated).settled(state.accumulators.keys()),
             None => stated,
-        };
+        }
+        .compacted();
+        #[cfg(debug_assertions)]
+        {
+            uncounted(|| {
+                after.check_against(
+                    &uncompacted,
+                    &complete_before,
+                    &state.accumulators,
+                    self.tiling(),
+                )
+            });
+            state.uncompacted = Some(uncompacted);
+        }
         let complete = after.final_region(self.tiling());
         state.stated = Some(after);
         drop(state);
@@ -5083,5 +5308,437 @@ impl GroupAccumulator {
             (held, value) if value.rows() != 0 => debug_assert_eq!(*held, value),
             _ => {}
         }
+    }
+}
+
+/// The compacted statement of a map aggregate (`Stated::compacted`): the groups it settles, the
+/// contract that makes its added region true, and its size. A debug build checks every consume
+/// against the uncompacted statement (`Stated::check_against`).
+#[cfg(test)]
+mod stated_compaction_tests {
+    use super::*;
+    use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
+    use crate::interpreter::{BaseType, Extent, FunctionGuard, Tile};
+
+    fn point(k: u64) -> Predicate {
+        Predicate::point(Value::UInt(k))
+    }
+
+    fn below(k: u64) -> Predicate {
+        Predicate::at_or_below(Value::UInt(k))
+    }
+
+    fn values(path: &[u64]) -> Vec<Value> {
+        path.iter().map(|&k| Value::UInt(k)).collect()
+    }
+
+    /// Integer elements keyed by `UInt` beneath `depth` levels of `UInt` keys.
+    fn input_tiling(depth: usize) -> Tiling {
+        (0..depth).fold(
+            Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int))),
+            |inner, _| Tiling::data_function(Extent::UInt, inner),
+        )
+    }
+
+    /// A sum per group beneath `depth` levels of `UInt` keys.
+    fn output_tiling(depth: usize) -> Tiling {
+        (0..depth).fold(
+            Tiling::Aggregation {
+                kind: AggregateKind::Sum,
+                accumulator: Box::new(Tiling::cells(Extent::Base(BaseType::Int))),
+            },
+            |inner, _| Tiling::data_function(Extent::UInt, inner),
+        )
+    }
+
+    /// One group of an answer: its path, its elements as `(key, value)`, and what the answer
+    /// states of its elements.
+    struct Group {
+        path: Vec<u64>,
+        elements: Vec<(u64, i64)>,
+        stated: Predicate,
+    }
+
+    fn group(path: &[u64], elements: &[(u64, i64)], stated: Predicate) -> Group {
+        Group {
+            path: path.to_vec(),
+            elements: elements.to_vec(),
+            stated,
+        }
+    }
+
+    /// An answer holding `groups`, in path order, whose levels state `levels`, outermost first,
+    /// each over whole paths.
+    fn answer(groups: &[Group], levels: &[Predicate]) -> Tile {
+        let depth = levels.len();
+        let prefixes: Vec<Vec<&[u64]>> = (1..=depth)
+            .map(|len| {
+                let mut at: Vec<&[u64]> = groups.iter().map(|g| &g.path[..len]).collect();
+                at.dedup();
+                at
+            })
+            .collect();
+        let mut row_starts = Vec::new();
+        let (mut keys, mut elements) = (Vec::new(), Vec::new());
+        for group in groups {
+            row_starts.push(keys.len());
+            keys.extend(group.elements.iter().map(|&(k, _)| k));
+            elements.extend(group.elements.iter().map(|&(_, v)| v));
+        }
+        let stated = Predicate::union_all(
+            groups
+                .iter()
+                .map(|g| {
+                    Predicate::qualified(Predicate::exactly(&values(&g.path)), g.stated.clone())
+                })
+                .collect(),
+        );
+        let mut tile = Tile::grouped(
+            row_starts,
+            Tile::from_uints(keys),
+            Box::new(Tile::Scalar(ColumnValue::ints(elements))),
+            stated,
+            BitSet::new(),
+        );
+        for level in (0..depth).rev() {
+            let here = &prefixes[level];
+            let row_starts = match level {
+                0 => vec![0],
+                _ => prefixes[level - 1]
+                    .iter()
+                    .map(|parent| {
+                        here.iter()
+                            .position(|p| p.starts_with(parent))
+                            .expect("a parent has a child")
+                    })
+                    .collect(),
+            };
+            tile = Tile::grouped(
+                row_starts,
+                Tile::from_uints(here.iter().map(|p| *p.last().expect("a key")).collect()),
+                Box::new(tile),
+                levels[level].clone(),
+                BitSet::new(),
+            );
+        }
+        tile
+    }
+
+    /// A sum per group over a scripted input, consuming each of `answers` in turn.
+    struct Sums {
+        depth: usize,
+        producer: MapAggregateProducer,
+        script: Arc<RwLock<Tile>>,
+    }
+
+    impl Sums {
+        fn new(depth: usize) -> Self {
+            let (input, script) =
+                ScriptedProducer::new(input_tiling(depth).empty_tile(), input_tiling(depth));
+            Self {
+                depth,
+                producer: MapAggregateProducer::new(
+                    ProducerBase::unowned(MapAggregateProducer::alloc_id(), &output_tiling(depth)),
+                    Box::new(input),
+                    AggregateKind::Sum,
+                ),
+                script,
+            }
+        }
+
+        fn consume(&self, answer: Tile) {
+            *self.script.write().unwrap_or_else(PoisonError::into_inner) = answer;
+            self.producer
+                .consume_in_pipeline(InputId::ONLY, input_tiling(self.depth).universal_guard());
+        }
+
+        fn state(&self) -> std::sync::RwLockReadGuard<'_, MapAggregateState> {
+            self.producer
+                .state
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+        }
+
+        /// Each group the aggregate holds, in path order: its path, its sum, and whether it is
+        /// settled.
+        fn held(&self) -> Vec<(Vec<u64>, i64, bool)> {
+            let state = self.state();
+            let complete = &state.stated.as_ref().expect("consumed").complete;
+            let mut held: Vec<(Vec<u64>, i64, bool)> = state
+                .accumulators
+                .iter()
+                .map(|(path, acc)| {
+                    let Tile::Scalar(ColumnValue::Ints(sum)) = acc.tile() else {
+                        panic!("an integer sum, got {:?}", acc.tile())
+                    };
+                    let keys = path
+                        .iter()
+                        .map(|k| match k {
+                            Value::UInt(k) => *k,
+                            other => panic!("a `UInt` key, got {other:?}"),
+                        })
+                        .collect();
+                    let sum = sum.as_small().expect("small sums")[0];
+                    (keys, sum, complete.contains_path(path))
+                })
+                .collect();
+            held.sort();
+            held
+        }
+
+        /// Whether the statement calls the group at `path` complete, held or not.
+        fn complete_at(&self, path: &[u64]) -> bool {
+            self.state()
+                .stated
+                .as_ref()
+                .expect("consumed")
+                .complete
+                .contains_path(&values(path))
+        }
+
+        /// How many top-level arms the elements' statement and the complete groups hold.
+        fn sizes(&self) -> (usize, usize) {
+            let state = self.state();
+            let stated = state.stated.as_ref().expect("consumed");
+            (top_arms(&stated.elements), top_arms(&stated.complete))
+        }
+    }
+
+    fn settled(path: &[u64], sum: i64) -> (Vec<u64>, i64, bool) {
+        (path.to_vec(), sum, true)
+    }
+
+    fn open(path: &[u64], sum: i64) -> (Vec<u64>, i64, bool) {
+        (path.to_vec(), sum, false)
+    }
+
+    /// A group's elements stated in two parts, the later elements first, settle the group once
+    /// both have arrived; a sibling stated whole in the first answer settles at once.
+    #[test]
+    fn a_group_stated_in_pieces_out_of_order_settles_once_they_cover_it() {
+        let sums = Sums::new(1);
+        sums.consume(answer(
+            &[
+                group(&[0], &[(3, 4), (4, 5)], Predicate::True.minus(&below(2))),
+                group(&[1], &[(0, 10)], Predicate::True),
+            ],
+            &[Predicate::False],
+        ));
+        assert_eq!(sums.held(), vec![open(&[0], 9), settled(&[1], 10)]);
+        sums.consume(answer(
+            &[group(&[0], &[(0, 1), (1, 2), (2, 3)], below(2))],
+            &[Predicate::False],
+        ));
+        assert_eq!(sums.held(), vec![settled(&[0], 15), settled(&[1], 10)]);
+    }
+
+    /// A settled group's statement is compacted away while a sibling group is stated in parts by
+    /// later answers; the sibling settles once its parts cover it, and an empty group stated whole
+    /// settles with the sum of nothing.
+    #[test]
+    fn a_sibling_of_a_settled_group_settles_from_later_parts() {
+        let sums = Sums::new(1);
+        sums.consume(answer(
+            &[group(&[0], &[(0, 1)], Predicate::True)],
+            &[Predicate::False],
+        ));
+        assert_eq!(sums.held(), vec![settled(&[0], 1)]);
+        sums.consume(answer(
+            &[group(&[1], &[(0, 2)], below(0))],
+            &[Predicate::False],
+        ));
+        assert_eq!(sums.held(), vec![settled(&[0], 1), open(&[1], 2)]);
+        sums.consume(answer(
+            &[
+                group(&[1], &[(1, 3)], Predicate::True.minus(&below(0))),
+                group(&[2], &[], Predicate::True),
+            ],
+            &[Predicate::False],
+        ));
+        assert_eq!(
+            sums.held(),
+            vec![settled(&[0], 1), settled(&[1], 5), settled(&[2], 0)]
+        );
+    }
+
+    /// Beneath two levels, a group that only the outer level states complete settles, and the
+    /// elements the compaction adds under it settle nothing beside it. One arm states the keys
+    /// past 2 under both the complete group `(0, 0)` and the open group `(1, 0)`; once `(0, 0)`'s
+    /// elements are all stated complete, that arm and the added one together state every key
+    /// under `(0, 0)` and still leave key 2 of `(1, 0)` open through the next consume, which
+    /// settles from the compacted statement. A group under the complete outer key that has not
+    /// arrived is complete, and one under the open key is not.
+    #[test]
+    fn a_group_completed_by_an_enclosing_level_settles_no_open_group_beside_it() {
+        let past_two = Predicate::True.minus(&below(2));
+        let both =
+            Predicate::exactly(&values(&[0, 0])).union(&Predicate::exactly(&values(&[1, 0])));
+        let sums = Sums::new(2);
+        let mut first = answer(
+            &[
+                group(&[0, 0], &[(0, 1)], Predicate::False),
+                group(&[1, 0], &[(0, 10), (1, 10), (3, 10)], below(1)),
+            ],
+            &[point(0), Predicate::False],
+        );
+        // The arm qualified by both groups, which `answer` states per group.
+        let Tile::DataFunction {
+            domain_predicate, ..
+        } = first.values_at_mut(CurryLevel::new(2))
+        else {
+            unreachable!("the elements are a collection")
+        };
+        *domain_predicate = domain_predicate.union(&Predicate::qualified(both, past_two));
+        sums.consume(first);
+        assert_eq!(sums.held(), vec![settled(&[0, 0], 1), open(&[1, 0], 30)]);
+        assert!(sums.complete_at(&[0, 5]) && !sums.complete_at(&[1, 1]));
+        // A consume settles the groups from the statement the previous one compacted.
+        sums.consume(answer(
+            &[group(&[1, 0], &[], Predicate::False)],
+            &[Predicate::False, Predicate::False],
+        ));
+        assert_eq!(sums.held(), vec![settled(&[0, 0], 1), open(&[1, 0], 30)]);
+        sums.consume(answer(
+            &[group(&[1, 0], &[(2, 10)], point(2))],
+            &[Predicate::False, Predicate::False],
+        ));
+        assert_eq!(sums.held(), vec![settled(&[0, 0], 1), settled(&[1, 0], 40)]);
+        assert!(!sums.complete_at(&[1, 1]));
+    }
+
+    /// The contract that makes the compacted region true: once a level states a path complete,
+    /// an answer that adds an element beneath it, at any depth, is reported
+    /// (`completeness_violation`). An element added beneath an outer key stated complete, two
+    /// levels down, is reported; the same element beneath an open key is not.
+    #[test]
+    fn an_element_added_beneath_a_complete_group_at_depth_is_reported() {
+        let tile = |elements: &[(u64, i64)], outer: Predicate| {
+            answer(
+                &[group(&[0, 0], elements, Predicate::False)],
+                &[outer, Predicate::False],
+            )
+        };
+        let released = input_tiling(2).empty_guard();
+        let (last, grown) = (tile(&[(0, 1)], point(0)), tile(&[(0, 1), (1, 2)], point(0)));
+        let violation = completeness_violation("complete", &last, &grown, &released)
+            .expect("an element added beneath a complete group is reported");
+        assert!(
+            violation.contains("beneath a path it had called complete"),
+            "{violation}"
+        );
+        let (last, grown) = (
+            tile(&[(0, 1)], Predicate::False),
+            tile(&[(0, 1), (1, 2)], Predicate::False),
+        );
+        assert_eq!(
+            completeness_violation("open", &last, &grown, &released,),
+            None
+        );
+    }
+
+    /// An arm whose groups are all complete leaves nothing: its groups less the complete ones are
+    /// empty, and `Predicate::qualified` over empty groups is `False`, at one level and at two.
+    #[test]
+    fn an_arm_of_complete_groups_compacts_to_nothing() {
+        assert_eq!(
+            Predicate::qualified(point(1).minus(&below(3)), Predicate::True),
+            Predicate::False
+        );
+        let nested = Predicate::exactly(&values(&[0, 1]));
+        let complete = Predicate::qualified(point(0), below(3));
+        assert!(nested.minus(&complete).is_false());
+        assert_eq!(
+            Predicate::qualified(nested.minus(&complete), below(5)),
+            Predicate::False
+        );
+        let elements = Predicate::flatten_or(vec![
+            Predicate::qualified(nested.clone(), below(5)),
+            Predicate::qualified(Predicate::exactly(&values(&[2, 1])), below(5)),
+        ]);
+        assert_eq!(
+            without_groups(&elements, &complete),
+            Predicate::qualified(Predicate::exactly(&values(&[2, 1])), below(5))
+        );
+        assert_eq!(
+            without_groups(&Predicate::qualified(nested, below(5)), &complete),
+            Predicate::False
+        );
+    }
+
+    /// The check a debug build runs on every consume refuses a statement that names elements
+    /// no answer and no complete group names.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "names the elements the uncompacted one names")]
+    fn the_check_refuses_an_overstated_statement() {
+        let sums = Sums::new(1);
+        sums.consume(answer(
+            &[group(&[0], &[(0, 1)], below(0))],
+            &[Predicate::False],
+        ));
+        let state = sums.state();
+        let uncompacted = state.uncompacted.clone().expect("checked");
+        let mut overstated = state.stated.clone().expect("consumed");
+        overstated.elements = overstated
+            .elements
+            .union(&Predicate::qualified(point(0), point(1)));
+        overstated.check_against(
+            &uncompacted,
+            &Predicate::False,
+            &state.accumulators,
+            &output_tiling(1),
+        );
+    }
+
+    /// Settled groups leave no arm of their own in the statement, and the work of a consume does
+    /// not grow with the groups settled before it. Each answer settles group `g` through the
+    /// enclosing level and states the first element of group `g + 1`, which stays open, and each
+    /// states its groups' elements through a bound of its own, which no union of arms joins. A
+    /// consumer releases each settled group, as one downstream of the aggregate does.
+    #[rstest::rstest]
+    #[case(40)]
+    #[case(400)]
+    fn the_statement_and_the_work_of_a_consume_follow_the_open_groups(#[case] n: u64) {
+        let sums = Sums::new(1);
+        sums.consume(answer(
+            &[group(&[0], &[(0, 1)], below(0))],
+            &[Predicate::False],
+        ));
+        let mut work = Vec::new();
+        for g in 0..n {
+            let elements: Vec<(u64, i64)> = (1..=g).map(|k| (k, 1)).collect();
+            let before = STATEMENT_WORK.with(std::cell::Cell::get);
+            sums.consume(answer(
+                &[
+                    group(&[g], &elements, below(g)),
+                    group(&[g + 1], &[(0, 1)], below(0)),
+                ],
+                &[below(g)],
+            ));
+            work.push(STATEMENT_WORK.with(std::cell::Cell::get) - before);
+            assert_eq!(
+                sums.held(),
+                vec![settled(&[g], g as i64 + 1), open(&[g + 1], 1)]
+            );
+            let (elements, complete) = sums.sizes();
+            let open_groups = 1;
+            assert!(
+                elements <= open_groups + complete,
+                "the elements' statement holds an arm per open group and per arm of the complete \
+                 groups: {elements} arms, {complete} complete"
+            );
+            sums.producer
+                .release(TileGuard::Function(FunctionGuard::Domain(point(g))));
+        }
+        #[cfg(debug_assertions)]
+        assert!(
+            top_arms(&sums.state().uncompacted.as_ref().expect("checked").elements) as u64 >= n,
+            "the uncompacted statement holds an arm per group"
+        );
+        let last = *work.last().expect("consumed");
+        assert!(
+            work[1..].iter().all(|&w| w == last) && last <= 32,
+            "a consume's work does not grow with the groups settled before it: {work:?}"
+        );
     }
 }

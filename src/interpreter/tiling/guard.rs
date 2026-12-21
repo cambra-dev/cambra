@@ -728,6 +728,20 @@ fn without_paths(guard: &TileGuard, above: &[Predicate]) -> TileGuard {
     }
 }
 
+/// `guard` as chains of codomain steps each ending in one guard, so arms naming the same place
+/// merge and the covered ones are found. A codomain step over an `Or` is the `Or` of that step
+/// over each arm, which is how it becomes chains.
+fn chains(guard: TileGuard) -> Vec<TileGuard> {
+    match guard {
+        TileGuard::Or(arms) => arms.into_iter().flat_map(chains).collect(),
+        TileGuard::Function(FunctionGuard::Codomain(inner)) => chains(*inner)
+            .into_iter()
+            .map(|arm| TileGuard::Function(FunctionGuard::Codomain(Box::new(arm))))
+            .collect(),
+        other => vec![other],
+    }
+}
+
 /// `arms`, each at most one per place, without what a shallower domain arm names whole
 /// ([`Predicate::without_covered`]). An arm left naming nothing is dropped, unless every
 /// arm is.
@@ -810,20 +824,21 @@ impl TileGuard {
     /// matching shapes and prune covered inner domains. Return one arm without an `Or` wrapper.
     /// Panics for no arms. See `src/interpreter/design-operators.md`, "Guard normalization".
     pub(crate) fn flatten_or(arms: Vec<TileGuard>) -> TileGuard {
-        // Every arm is a chain of codomain steps ending in one guard, so arms naming the same
-        // place merge and the covered ones are found. A codomain step over an `Or` is
-        // the `Or` of that step over each arm, which is how it becomes chains.
-        fn chains(guard: TileGuard) -> Vec<TileGuard> {
-            match guard {
-                TileGuard::Or(arms) => arms.into_iter().flat_map(chains).collect(),
-                TileGuard::Function(FunctionGuard::Codomain(inner)) => chains(*inner)
-                    .into_iter()
-                    .map(|arm| TileGuard::Function(FunctionGuard::Codomain(Box::new(arm))))
-                    .collect(),
-                other => vec![other],
-            }
-        }
         let mut flat: Vec<TileGuard> = arms.into_iter().flat_map(chains).flat_map(lift).collect();
+        // Every pass of `normalize_lifted` leaves one arm as it is: the universal and empty checks
+        // return or keep it, it has no other arm to merge with, and `without_covered_arms` covers
+        // a deeper domain arm only by a shallower one. `flatten_or_of_one_arm_skips_no_pass`
+        // checks this over nested shapes.
+        if flat.len() == 1 {
+            return flat.pop().expect("one arm");
+        }
+        Self::normalize_lifted(flat)
+    }
+
+    /// The arms of [`flatten_or`](Self::flatten_or), each a chain already lifted, combined:
+    /// a universal arm alone, no empty arm unless every arm is, arms at one place merged, and
+    /// deeper domain arms pruned of what shallower ones name whole.
+    fn normalize_lifted(mut flat: Vec<TileGuard>) -> TileGuard {
         if let Some(everything) = flat.iter().find(|arm| arm.is_universal()) {
             return everything.clone();
         }
@@ -2176,6 +2191,67 @@ mod tests {
 
     fn codomain(inner: TileGuard) -> TileGuard {
         TileGuard::Function(FunctionGuard::Codomain(Box::new(inner)))
+    }
+
+    /// A lone arm left after lifting is returned by `flatten_or` without the passes that combine
+    /// arms; each of those passes leaves one arm as it is. Over lone arms of nested shapes the
+    /// shortcut answers what `normalize_lifted`, every pass run, answers.
+    #[test]
+    fn flatten_or_of_one_arm_skips_no_pass() {
+        let p = |k: u64| Predicate::point(Value::UInt(k));
+        let below = |k: u64| Predicate::at_or_below(Value::UInt(k));
+        let field = |name: &str, guard: TileGuard| {
+            TileGuard::Record(HashMap::from([
+                (name.into(), guard),
+                ("other".into(), TileGuard::Scalar(Predicate::False)),
+            ]))
+        };
+        let nested_qualified = Predicate::qualified(at(0, p(1)), below(4));
+        let arms = vec![
+            domain(Predicate::True),
+            domain(Predicate::False),
+            domain(p(3)),
+            domain(Predicate::flatten_or(vec![at(0, below(2)), at(1, p(7))])),
+            codomain(domain(at(2, below(3)))),
+            codomain(domain(Predicate::flatten_or(vec![
+                at(2, below(3)),
+                at(5, Predicate::True.minus(&below(8))),
+            ]))),
+            codomain(codomain(domain(nested_qualified.clone()))),
+            codomain(codomain(domain(Predicate::qualified(
+                at(0, p(1)),
+                Predicate::True,
+            )))),
+            codomain(TileGuard::Scalar(at(1, Predicate::True))),
+            codomain(TileGuard::Scalar(Predicate::qualified(
+                below(6),
+                Predicate::True,
+            ))),
+            codomain(field("xs", domain(at(3, below(2))))),
+            codomain(field("xs", codomain(domain(nested_qualified)))),
+            codomain(TileGuard::Record(HashMap::from([
+                ("a".into(), domain(at(1, Predicate::True))),
+                ("b".into(), TileGuard::Scalar(at(2, Predicate::True))),
+            ]))),
+            codomain(codomain(TileGuard::Aggregation(Predicate::qualified(
+                at(0, p(2)),
+                Predicate::True,
+            )))),
+        ];
+        let mut lone = 0;
+        for arm in arms {
+            let lifted: Vec<TileGuard> = chains(arm.clone()).into_iter().flat_map(lift).collect();
+            if lifted.len() != 1 {
+                continue;
+            }
+            lone += 1;
+            assert_eq!(
+                TileGuard::flatten_or(vec![arm.clone()]),
+                TileGuard::normalize_lifted(lifted),
+                "the shortcut and every pass agree on {arm:?}"
+            );
+        }
+        assert!(lone >= 10, "most cases lift to one arm: {lone}");
     }
 
     /// What a sequential drive releases: the rows before the running one whole, and the

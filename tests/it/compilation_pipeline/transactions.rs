@@ -12348,6 +12348,136 @@ fn with_feed_sink(code: &str) -> String {
     )
 }
 
+/// Lookups of a map after its edits at a key that reads a cell the block writes between them
+/// resolve each at the key's value where it stands. The resolved lookups are memoized by their key
+/// term (`WriterWalk::resolve_keyed_under` in `src/ccl/mut_elim.rs`). Each read of `i` after a
+/// write reads the write's own binding, so no two of the key terms are one term. A mutable local
+/// declared inside the block is refused as unbound, so a cell stands for the key variable here.
+#[test]
+fn lookups_at_a_key_written_between_them_resolve_at_each_value() {
+    let code = indoc! {r#"
+        def size_of(s: Option(Map(Int, Int))) => Int:
+            match s:
+                case Option::some(m):
+                    sum([1 for x in values(m)])
+                case Option::none:
+                    0
+        members: Cell(Map(Int, Map(Int, Int))) := empty_map()
+        i: Cell(Int) := 0
+        out = test_sink()
+        for e in [1, 2]:
+            with begin():
+                i := 0
+                members[0] := box(map([(e, e) for u in [()]]))
+                members[1] := box(map([(x, x) for x in [1, 2]]))
+                a = size_of(members[i])
+                i := i + 1
+                b = size_of(members[i])
+                i := i + 1
+                out << a * 100 + b * 10 + size_of(members[i])
+    "#};
+    assert_eq!(
+        planned_point_reads(&with_feed_sink(code)),
+        vec![vec!["members".to_string()]]
+    );
+    check_sink(code, "[120, 120]");
+}
+
+/// A lookup after an edit of a map keyed by tuples compares the edit's key with the looked-up one
+/// as the map's keys compare (`edit.index == key`, the language's equality): the lookup at each
+/// edited key reads its edit, the key with its components swapped included, and the lookup at a key
+/// no edit names reads the snapshot.
+#[test]
+fn a_lookup_after_an_edit_of_a_tuple_keyed_map_matches_the_edited_key() {
+    let code = indoc! {r#"
+        def size_of(s: Option(Map(Int, Int))) => Int:
+            match s:
+                case Option::some(m):
+                    sum([1 for x in values(m)])
+                case Option::none:
+                    0
+        members: Cell(Map({Int, Int}, Map(Int, Int))) := empty_map()
+        out = test_sink()
+        for e in [1, 2]:
+            with begin():
+                members[(2, 1)] := box(map([(x, x) for x in [1, 2]]))
+                members[(1, 2)] := box(map([(e, e) for u in [()]]))
+                out << size_of(members[(1, 2)]) * 100 + size_of(members[(2, 1)]) * 10 + size_of(members[(2, 2)])
+    "#};
+    check_sink(code, "[120, 120]");
+}
+
+/// A lookup in a write's place or value is observed where the walk stands
+/// (`WriterWalk::observe_lookups` in `src/ccl/mut_elim.rs`): A-normalization binds the place's
+/// lookup before the write, and the walk observes the value's. A key built in place, a tuple here,
+/// is observed where its lookup evaluates it, so these lookups are the walk's to observe. A lookup
+/// the walk misses, one whose key reads a binding of the comprehension around it, leaves its slot
+/// short, so the map has no read plan and the store validates it whole rather than not at all.
+/// Each pair of writers below reads the other's entry of `prices` in a write to `prices`. Serially
+/// exactly one of the two reads the other's write, so the second commit of each pair is refused:
+/// in the place, one writer of each pair writes a new entry; in the value, one writes `2`.
+#[rstest]
+#[case::in_the_place("prices[(k + 10 * prices[(OTHER, 0)].unwrap_or(0), 0)] := 1", Some((0, 1)), 906)]
+#[case::in_the_value("prices[(k, 0)] := prices[(OTHER, 0)].unwrap_or(0) + 1", Some((0, 1)), 609)]
+#[case::missed_in_a_comprehension(
+    "prices[(k, 0)] := sum([prices[(OTHER + j, 0)].unwrap_or(0) for j in [0]]) + 1",
+    None,
+    609
+)]
+fn a_lookup_in_a_write_validates_its_map(
+    #[case] write: &str,
+    #[case] observations: Option<(usize, usize)>,
+    #[case] expected: i64,
+) {
+    let (first, second) = (
+        write.replace("OTHER", "k + 1"),
+        write.replace("OTHER", "k - 1"),
+    );
+    let code = formatdoc! {r#"
+        prices: Cell(Map({{Int, Int}}, Int)) := box(map([((k, 0), 0) for k in [2, 3, 4, 5, 6, 7]]))
+        for x in [1, 2, 3]:
+            k = x * 2
+            with begin():
+                {first}
+        for y in [1, 2, 3]:
+            k = y * 2 + 1
+            with begin():
+                {second}
+        f = await_final(prices)
+        sum([1 for v in values(f)]) * 100 + sum(values(f))
+    "#};
+    let plans = planned_entry_accesses(&code);
+    assert_eq!(plans.len(), 2);
+    for plan in plans.iter().map(Option::as_ref) {
+        assert_eq!(planned_observations(plan, "reads", "prices"), observations);
+    }
+    check_scalar(&code, Value::int(expected));
+}
+
+/// Pins the refusal of a second write through `m[k]!` after a write through `m[k]!` in the arm
+/// that proves `k` present. Inference does not carry the arm's fact `k ∈ keys(m)` past the first
+/// write, so the second write's checked read asks for a case for `Option::none`. The refusal comes
+/// from inference, before the writer walk drops refinements that read an edited root
+/// (`subst::forget_reads_in_types`).
+#[test]
+#[should_panic(expected = "a value read with no case for `Option::none`")]
+fn pin_a_second_write_through_an_entry_after_an_edit_is_refused() {
+    let code = indoc! {r#"
+        members: Cell(Map(Int, Map(Int, Int))) := empty_map()
+        for e in [(1, 10), (2, 20), (1, 30)]:
+            k = e.0
+            with begin():
+                match members[k]:
+                    case Option::some(g):
+                        members[k]![e.1] := e.1
+                        members[k]![e.1 + 1] := 1
+                    case Option::none:
+                        members[k] := box(map([(e.1, e.1) for u in [()]]))
+        sum([v for m in values(await_final(members)) for v in values(m)])
+    "#};
+    check_scalar(code, Value::int(10 + 20 + 30 + 1));
+}
+
 /// A lookup after a loop that writes the map is not resolved through the loop's edits
 /// (`keyed_read_back` in `src/ccl/mut_elim.rs`): the loop folds the map as an accumulator, and the
 /// lookup reads its final value.
