@@ -628,68 +628,39 @@ impl Predicate {
     /// none alone answers `None` — so a caller needing the exact answer asks
     /// [`subsumes`](Self::subsumes).
     pub fn as_bool(&self) -> Option<bool> {
-        match self {
-            Predicate::False => Some(false),
-            Predicate::True => Some(true),
-            Predicate::Record(RecordPredicate::Factorized(m))
-                if m.iter().all(|(_, p)| p.is_true()) =>
-            {
-                Some(true)
-            }
-            // A record's fields are an AND, so one empty field admits nothing however
-            // much the others admit. Reading only an all-empty record as empty leaves a
-            // predicate admitting nothing looking like one that admits something, and
-            // every simplification that tests for emptiness then declines to make itself.
-            Predicate::Record(RecordPredicate::Factorized(m))
-                if m.iter().any(|(_, p)| p.is_false()) =>
-            {
-                Some(false)
-            }
-            Predicate::Record(RecordPredicate::Indexed(index)) => {
-                index.is_universal().then_some(true)
-            }
-            Predicate::Intervals(i) if i.is_empty() => Some(false),
-            Predicate::Intervals(i) if is_whole(i, sample(i).and_then(type_range).as_ref()) => {
-                Some(true)
-            }
-            // Or is true if any arm is true; false if all arms are false.
-            Predicate::Or(arms) => {
-                if arms.iter().any(|p| p.as_bool() == Some(true)) {
-                    Some(true)
-                } else if arms.iter().all(|p| p.as_bool() == Some(false)) {
-                    Some(false)
-                } else {
-                    None
-                }
-            }
-            // True or false where every named tag says what `rest` does, which the canonical
-            // form collapses; a union naming a tag that differs from `rest` is neither.
-            Predicate::Union { tags, rest } => {
-                match tags.values().all(|p| p.as_bool() == Some(*rest)) {
-                    true => Some(*rest),
-                    false => None,
-                }
-            }
-            // Componentwise, so one empty side empties it, as for a record.
-            Predicate::Qualified { enclosing, here } if enclosing.is_false() || here.is_false() => {
-                Some(false)
-            }
-            _ => None,
+        if self.is_false() {
+            Some(false)
+        } else {
+            self.is_true().then_some(true)
         }
     }
 
-    // Returns whether `self` is equivalent to Predicate::True
+    /// Whether the representation shows that every value is admitted.
     pub fn is_true(&self) -> bool {
-        self.as_bool().unwrap_or(false)
+        match self {
+            Self::True => true,
+            Self::False | Self::Qualified { .. } => false,
+            Self::Record(RecordPredicate::Factorized(fields)) => fields.values().all(Self::is_true),
+            Self::Record(RecordPredicate::Indexed(index)) => index.is_universal(),
+            Self::Intervals(i) => is_whole(i, sample(i).and_then(type_range).as_ref()),
+            Self::Or(arms) => arms.iter().any(Self::is_true),
+            Self::Union { tags, rest } => *rest && tags.values().all(Self::is_true),
+        }
     }
 
-    // Returns whether `self` is equivalent to Predicate::False
+    /// Whether the predicate admits no value. An empty index is represented by
+    /// False. One empty field suffices to make a product empty.
     pub fn is_false(&self) -> bool {
-        // An empty trie result is represented by False. Inspecting its dictionary
-        // is only needed to decide whether a nonempty index covers its whole domain.
         match self {
-            Self::Record(RecordPredicate::Indexed(_)) => false,
-            _ => self.as_bool() == Some(false),
+            Self::False => true,
+            Self::True | Self::Record(RecordPredicate::Indexed(_)) => false,
+            Self::Record(RecordPredicate::Factorized(fields)) => {
+                fields.values().any(Self::is_false)
+            }
+            Self::Intervals(i) => i.is_empty(),
+            Self::Or(arms) => arms.iter().all(Self::is_false),
+            Self::Union { tags, rest } => !*rest && tags.values().all(Self::is_false),
+            Self::Qualified { enclosing, here } => enclosing.is_false() || here.is_false(),
         }
     }
 
