@@ -2279,6 +2279,7 @@ impl Breaker for MemoProducer {
     }
 
     fn finish(&self, _: InputId, pushes: &mut Pushes<'_>) {
+        let before = self.complete();
         // Every input pipeline is closed and every claim is integrated, so the input adds no key
         // and no reader asks for more of a value than the cache took: the cache holds every key
         // complete. A reader of one field of a record leaves the others unconsumed, so the
@@ -2294,7 +2295,7 @@ impl Breaker for MemoProducer {
         {
             *domain_predicate = Predicate::True;
         }
-        pushes.push_final(self);
+        pushes.changed_output(self, &before, &self.complete());
     }
 
     fn finish_parallel_input(&self) {
@@ -4420,8 +4421,7 @@ mod projection_tests {
         );
     }
 
-    /// `finish` queues no wake. A consume that finds nothing new, on a memo whose input has
-    /// drained, queues none either, so the queue is empty throughout.
+    /// A newly placed reader receives the cached answer once, even after two identical pulls.
     #[test]
     fn finish_preserves_the_cached_answer() {
         let (mut memo, _, _) = memo_over_stream();
@@ -4429,10 +4429,18 @@ mod projection_tests {
         memo.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         push_to(&mut memo, &[1]);
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX).with_source(&memo);
+        let mut opening = dispatcher.pushes(PipelineId(0));
+        memo.push_output(&mut opening);
+        dispatcher.land(opening);
+        let cached = dispatcher
+            .claim_any_morsel()
+            .expect("the opening replays the cached answer");
+        assert_eq!(cached.guard, memo.complete());
+        dispatcher.acknowledge(cached);
         dispatcher.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
         assert!(
-            dispatcher.claim_any_morsel().is_some(),
-            "finish pushed a morsel"
+            dispatcher.claim_any_morsel().is_none(),
+            "finish never republishes a completed cache"
         );
     }
 
@@ -5138,10 +5146,9 @@ mod consuming_tests {
     // Wakes
     // ------------------------------------------------------------------------------------
 
-    /// Notifications reach the consumer once; consuming and finishing publish morsels without
-    /// sending another notification.
+    /// A newly placed reader gets the cache without another notification from the source.
     #[test]
-    fn notification_is_delivered_once_and_consumption_publishes_morsels() {
+    fn notification_is_delivered_once_and_the_opening_replays_the_cache() {
         use crate::interpreter::notifications::forwarding_consumer_keeping_keys;
 
         let woken = Arc::new(Cell::new(0));
@@ -5170,10 +5177,18 @@ mod consuming_tests {
         memo.get(All.guard());
         push_to(&mut memo, &[1]);
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX).with_source(&memo);
+        let mut opening = dispatcher.pushes(PipelineId(0));
+        memo.push_output(&mut opening);
+        dispatcher.land(opening);
+        let cached = dispatcher
+            .claim_any_morsel()
+            .expect("the opening replays the cached answer");
+        assert_eq!(cached.guard, memo.complete());
+        dispatcher.acknowledge(cached);
         dispatcher.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
         assert!(
-            dispatcher.claim_any_morsel().is_some(),
-            "finish pushed a morsel"
+            dispatcher.claim_any_morsel().is_none(),
+            "finish never republishes a completed cache"
         );
     }
 

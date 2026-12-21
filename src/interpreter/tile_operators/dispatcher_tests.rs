@@ -291,7 +291,10 @@ fn a_partly_released_breaker_returns_only_what_is_left() {
     memo.consume_impl(InputId::ONLY, ints().universal_guard());
     memo.release(indices_between(2, 3));
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&*memo);
-    dispatcher.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
+    dispatcher.finish_by_hand(PipelineId(0), |pushes| {
+        memo.push_output(pushes);
+        memo.finish(InputId::ONLY, pushes)
+    });
     let morsel = dispatcher
         .claim_any_morsel()
         .expect("one morsel for the reader");
@@ -433,6 +436,9 @@ fn finish_with_a_morsel_queued_panics() {
         Arc::new(Scripted::holding(ints().universal_guard())),
     ];
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&*breakers[0]);
+    let mut opening = dispatcher.pushes(PipelineId(0));
+    breakers[0].push_output(&mut opening);
+    dispatcher.land(opening);
     breakers[0].consume_impl(InputId::ONLY, ints().universal_guard());
     dispatcher.close(PipelineId(0));
     finish_pipeline(&dispatcher, &breakers, PipelineId(0));
@@ -850,7 +856,10 @@ fn a_partly_released_source_returns_what_is_left_across_morsels() {
     memo.consume_impl(InputId::ONLY, ints().universal_guard());
     memo.release(indices_between(2, 3));
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 2).with_source(&*memo);
-    dispatcher.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
+    dispatcher.finish_by_hand(PipelineId(0), |pushes| {
+        memo.push_output(pushes);
+        memo.finish(InputId::ONLY, pushes)
+    });
     let mut morsels = Vec::new();
     while let Some(morsel) = dispatcher.claim_any_morsel() {
         morsels.push(morsel.guard);
@@ -936,9 +945,7 @@ fn overlapping_morsels_are_refused() {
     let mut breaker = Scripted::cutting(ints().universal_guard(), cut);
     push_to(&mut breaker, &[1]);
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1).with_source(&breaker);
-    dispatcher.finish_by_hand(PipelineId(0), |pushes| {
-        breaker.finish(InputId::ONLY, pushes)
-    });
+    dispatcher.finish_by_hand(PipelineId(0), |pushes| breaker.push_output(pushes));
 }
 
 /// A pipeline that would consume a region twice is refused: a guard pushed twice names the region
@@ -966,7 +973,7 @@ fn a_final_guard_pushed_twice_is_pushed_once() {
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&breaker);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         for _ in 0..2 {
-            breaker.finish(InputId::ONLY, pushes);
+            breaker.push_output(pushes);
         }
     });
     let pushed: Vec<_> = std::iter::from_fn(|| dispatcher.claim_any_morsel())
@@ -1022,8 +1029,7 @@ fn a_map_aggregate_pushes_its_groups_in_morsels() {
     }
 }
 
-/// Whether `reader` consumes nothing before `pipeline` has finished: the grouped breakers push
-/// only at their finish ([`BreakingProducer::pushes_while_consuming`]).
+/// Whether `reader` consumes nothing before `pipeline` has finished.
 fn read_after_finish(events: &[Event], pipeline: usize, reader: usize) -> bool {
     let finished = events.iter().position(|event| *event == finished(pipeline));
     let first = events.iter().position(
@@ -1047,9 +1053,7 @@ fn ordered_reader() -> (Dispatcher, Vec<BreakerHandle>) {
     let mut dispatcher =
         Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&*breakers[0]);
     dispatcher.order(PipelineId(1));
-    dispatcher.finish_by_hand(PipelineId(0), |pushes| {
-        breakers[0].finish(InputId::ONLY, pushes)
-    });
+    dispatcher.finish_by_hand(PipelineId(0), |pushes| breakers[0].push_output(pushes));
     (dispatcher, breakers)
 }
 
@@ -1404,9 +1408,7 @@ fn a_push_lands_restated_by_the_chain_and_past_the_gate() {
     let arm = forwarding_consumer_tagging(&shared, FieldKey::Index(1));
     scripted.base_mut().pushing_to(Arc::new(Boxed(arm)));
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&scripted);
-    dispatcher.finish_by_hand(PipelineId(0), |pushes| {
-        scripted.finish(InputId::ONLY, pushes)
-    });
+    dispatcher.finish_by_hand(PipelineId(0), |pushes| scripted.push_output(pushes));
     let queued: Vec<TileGuard> = std::iter::from_fn(|| dispatcher.claim_any_morsel())
         .map(|morsel| morsel.guard)
         .collect();
@@ -1433,9 +1435,7 @@ fn a_push_naming_every_tag_whole_lands_universal() {
     let path = forwarding_consumer_keeping_keys(&shared);
     scripted.base_mut().pushing_to(Arc::new(Boxed(path)));
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&scripted);
-    dispatcher.finish_by_hand(PipelineId(0), |pushes| {
-        scripted.finish(InputId::ONLY, pushes)
-    });
+    dispatcher.finish_by_hand(PipelineId(0), |pushes| scripted.push_output(pushes));
     let queued: Vec<TileGuard> = std::iter::from_fn(|| dispatcher.claim_any_morsel())
         .map(|morsel| morsel.guard)
         .collect();
@@ -1527,9 +1527,7 @@ fn a_push_that_re_enters_its_chain_fails_the_run() {
     let path = forwarding_consumer_keeping_keys(&shared);
     scripted.base_mut().pushing_to(Arc::new(Boxed(path)));
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&scripted);
-    dispatcher.finish_by_hand(PipelineId(0), |pushes| {
-        scripted.finish(InputId::ONLY, pushes)
-    });
+    dispatcher.finish_by_hand(PipelineId(0), |pushes| scripted.push_output(pushes));
 }
 
 /// A push reaches every live slot of a fan-out, past the fan-out's own gate, so each pipeline
@@ -1558,9 +1556,7 @@ fn a_push_reaches_every_slot_of_a_fan_out() {
     scripted.base_mut().pushing_to(Arc::new(Through(input)));
     let dispatcher =
         Dispatcher::new(vec![vec![], vec![0], vec![0]], UNBOUNDED).with_source(&scripted);
-    dispatcher.finish_by_hand(PipelineId(0), |pushes| {
-        scripted.finish(InputId::ONLY, pushes)
-    });
+    dispatcher.finish_by_hand(PipelineId(0), |pushes| scripted.push_output(pushes));
     let mut queued: Vec<(usize, TileGuard)> = std::iter::from_fn(|| dispatcher.claim_any_morsel())
         .map(|morsel| (morsel.pipeline.0, morsel.guard))
         .collect();

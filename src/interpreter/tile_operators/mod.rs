@@ -1871,15 +1871,8 @@ pub trait Breaker {
 
     /// Consume one morsel and buffer its incremental publications before acknowledgement.
     /// A breaker with concurrent, incremental output records completion in its native state.
-    fn consume_for_dispatch(&self, input: InputId, guard: TileGuard, pushes: &mut Pushes<'_>) {
-        let producer = self.as_producer().filter(|p| p.pushes_while_consuming());
-        if let Some(producer) = producer {
-            pushes.begin(producer);
-        }
+    fn consume_for_dispatch(&self, input: InputId, guard: TileGuard, _: &mut Pushes<'_>) {
         self.consume_impl(input, guard);
-        if let Some(producer) = producer {
-            producer.push_output(pushes);
-        }
     }
 
     fn finish_parallel_input(&self) {}
@@ -1904,26 +1897,17 @@ pub trait Breaker {
     /// that answers `None` pushes nothing, after a consume or at a finish.
     fn as_producer(&self) -> Option<&dyn BreakingProducer>;
 
-    /// The pipeline finishes once it has consumed every morsel and can receive no more.
-    /// The default calls [`BreakingProducer::push_output`] to reserve any remaining completion.
-    /// A final notification can name a released region. The pull withholds its values.
-    ///
-    /// # Panics
-    ///
-    /// Panics if [`guard_minus`] cannot express the newly completed region.
+    /// Finish publishes any new decisions caused by closing the input.
     fn finish(&self, _input: InputId, pushes: &mut Pushes<'_>) {
         if let Some(producer) = self.as_producer() {
-            producer.push_output(pushes);
+            pushes.check_final(producer);
         }
     }
 }
 
-/// A pipeline breaker that consumes its input into state and answers reads from that state.
-/// `complete` states which output is immutable. After each consume, the driver publishes
-/// progress where [`pushes_while_consuming`](Self::pushes_while_consuming) permits it; otherwise
-/// it publishes in a later pass. The dispatcher calls [`Breaker::finish`] after the queue closes
-/// and every morsel is acknowledged.
-/// A placed producer's [`get_impl`](TileProducer::get_impl) reads state without pulling its input.
+/// A pipeline breaker that consumes input into state and answers reads from that state.
+/// The opening poll replays the producer's current completion. Each consume and finish
+/// buffers its own changes before the worker acknowledges the operation.
 pub trait BreakingProducer: TileProducer + Breaker {
     /// Each subscription domain in the order used by publication.
     fn outputs(&self) -> Vec<crate::interpreter::dispatcher::Output> {
@@ -1932,7 +1916,7 @@ pub trait BreakingProducer: TileProducer + Breaker {
             .collect()
     }
 
-    /// Announce readable output to the current plan, on subscription and as the output advances.
+    /// Replays current completion when the plan installs its readers.
     fn push_output(&self, pushes: &mut Pushes<'_>) {
         pushes.push_final(self);
     }
@@ -1966,13 +1950,6 @@ pub trait BreakingProducer: TileProducer + Breaker {
             false => guard_minus(&held, obsolete),
         };
         left.closed_keeping_row_ends(tiling)
-    }
-
-    /// Whether a driver publishes this producer's output after each consume. The default
-    /// answers `true`. A producer whose publication waits for pipeline completion returns
-    /// `false`; its output is published through [`finish`](Breaker::finish).
-    fn pushes_while_consuming(&self) -> bool {
-        true
     }
 
     /// The placement of the entry at input `input`, which a planner sets to that input's

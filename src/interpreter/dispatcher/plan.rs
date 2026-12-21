@@ -1614,16 +1614,14 @@ mod tests {
         let mut late = d.pushes(source);
         late.publish(0, &keys_between(2, 5), |g, _| vec![g.clone()]);
         let mut early = d.pushes(source);
-        early.before = vec![Some(keys_between(2, 5))];
-        early.publish(0, &keys_between(0, 3), |g, _| {
+        early.change(0, &keys_between(2, 5), &keys_between(0, 3), |g, _| {
             assert_eq!(g, &keys_between(0, 1));
             vec![g.clone()]
         });
         d.land(early);
         let mut last = d.pushes(source);
         let all = rows.universal_guard();
-        last.before = vec![Some(keys_between(0, 5))];
-        last.publish(0, &all, |g, _| {
+        last.change(0, &keys_between(0, 5), &all, |g, _| {
             assert_eq!(g, &guard_minus(&all, &keys_between(0, 5)));
             vec![g.clone()]
         });
@@ -1650,14 +1648,14 @@ mod tests {
         let older = keys_between(0, 4);
         let mut first = d.pushes(source);
         first.publish(0, &keys_between(0, 9), |g, _| vec![g.clone()]);
-        stale.before = vec![Some(keys_between(0, 9))];
-        stale.publish(0, &older, |_, _| {
+        stale.change(0, &keys_between(0, 9), &older, |_, _| {
             panic!("a stale snapshot has no fresh keys")
         });
         d.land(stale);
         let mut next = d.pushes(source);
-        next.before = vec![Some(keys_between(0, 9))];
-        next.publish(0, &keys_between(0, 11), |g, _| vec![g.clone()]);
+        next.change(0, &keys_between(0, 9), &keys_between(0, 11), |g, _| {
+            vec![g.clone()]
+        });
         d.land(next);
         let suffix = d.claim_morsel(PipelineId(1)).unwrap();
         assert_eq!(suffix.guard, keys_between(10, 11));
@@ -1686,8 +1684,7 @@ mod tests {
                 scope.spawn(|| {
                     let mut pushes = d.pushes(source);
                     start.wait();
-                    pushes.before = vec![Some(lower.clone())];
-                    pushes.publish(0, &all, |g, _| vec![g.clone()]);
+                    pushes.change(0, &lower, &all, |g, _| vec![g.clone()]);
                     d.land(pushes);
                 });
             }
@@ -1724,8 +1721,7 @@ mod tests {
         let mut first = d.pushes(source);
         first.publish(0, &sparse, |g, _| vec![g.clone()]);
         let mut last = d.pushes(source);
-        last.before = vec![Some(sparse.clone())];
-        last.publish(0, &rows.universal_guard(), |g, _| vec![g.clone()]);
+        last.change(0, &sparse, &rows.universal_guard(), |g, _| vec![g.clone()]);
         d.land(last);
         assert!(
             !d.states[1].queue.is_closed(),
@@ -1794,8 +1790,7 @@ mod tests {
         let part = keys_between(2, 4);
         first.publish(0, &part, |g, _| vec![g.clone()]);
         let mut last = d.pushes(PipelineId(0));
-        last.before = vec![Some(part.clone())];
-        last.publish(0, &rows.universal_guard(), |g, _| vec![g.clone()]);
+        last.change(0, &part, &rows.universal_guard(), |g, _| vec![g.clone()]);
         d.land(last);
         let m = d.claim_morsel(PipelineId(1)).unwrap();
         assert_eq!(m.guard, guard_minus(&rows.universal_guard(), &part));

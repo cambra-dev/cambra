@@ -503,6 +503,12 @@ impl TileProducer for ExtractAggregateProducer {
 }
 
 impl Breaker for ExtractAggregateProducer {
+    fn consume_for_dispatch(&self, _: InputId, guard: TileGuard, pushes: &mut Pushes<'_>) {
+        if self.try_extract(guard) {
+            pushes.publish(0, &self.tiling().universal_guard(), |g, _| vec![g.clone()]);
+        }
+    }
+
     fn input_tiling(&self, _: InputId) -> Tiling {
         self.input.tiling().clone()
     }
@@ -515,11 +521,17 @@ impl Breaker for ExtractAggregateProducer {
         Some(self)
     }
 
+    fn consume_impl(&self, _: InputId, guard: TileGuard) {
+        self.try_extract(guard);
+    }
+}
+
+impl ExtractAggregateProducer {
     /// Pulls the input at `guard`, a guard of the aggregation, and extracts its value once the
     /// input is terminal. A terminal input is released at what it stated, which is all of it. A
     /// partial one states nothing releasable, so it is left for the next consume. Once the value
     /// is extracted, or the output released, the input is not pulled again.
-    fn consume_impl(&self, _: InputId, guard: TileGuard) {
+    fn try_extract(&self, guard: TileGuard) -> bool {
         let mut state_guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = &mut *state_guard;
 
@@ -532,16 +544,18 @@ impl Breaker for ExtractAggregateProducer {
             || self.obsolete_guard().is_universal()
             || guard.projection(&self.input.name()) == Projection::Nothing
         {
-            return;
+            return false;
         }
         let input_result = self.input.get(guard);
         let upstream_guard = input_result.to_guard();
         let value = self.extract(input_result);
-        if !value.is_empty() {
+        let ready = !value.is_empty();
+        if ready {
             state.extracted = value;
             state.complete = true;
         }
         self.input.release(upstream_guard);
+        ready
     }
 }
 
@@ -1476,6 +1490,7 @@ impl Breaker for MapAggregateProducer {
     /// beneath the groups' keys states only the members it reached, so without this a group
     /// whose last statement was partial would stay open, held back as undecided above.
     fn finish(&self, _: InputId, pushes: &mut Pushes<'_>) {
+        let before = self.complete();
         debug_assert!(
             self.obsolete_guard().is_universal() || self.input.obsolete_guard().is_universal(),
             "{} states every group complete only after its input was released whole",
@@ -1493,7 +1508,7 @@ impl Breaker for MapAggregateProducer {
             stated.elements = Predicate::True;
             stated.complete = Predicate::True;
         }
-        pushes.push_final(self);
+        pushes.changed_output(self, &before, &self.complete());
     }
 
     fn input_tiling(&self, _: InputId) -> Tiling {

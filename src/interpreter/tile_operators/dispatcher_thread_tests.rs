@@ -414,6 +414,10 @@ impl TileProducer for ScriptBreaker {
 }
 
 impl Breaker for ScriptBreaker {
+    fn finish(&self, _: InputId, pushes: &mut Pushes<'_>) {
+        self.push_output(pushes);
+    }
+
     fn consume_impl(&self, _: InputId, guard: TileGuard) {
         self.consumed
             .fetch_or(mask_of(&guard), std::sync::atomic::Ordering::Relaxed);
@@ -438,11 +442,6 @@ impl BreakingProducer for ScriptBreaker {
             self.consumed.load(std::sync::atomic::Ordering::Relaxed),
             self.keep,
         ))
-    }
-
-    /// The workers push a pipeline's held keys at its finish, so the single-threaded run does too.
-    fn pushes_while_consuming(&self) -> bool {
-        false
     }
 }
 
@@ -1542,11 +1541,10 @@ fn pushed_from_several_threads(seed: u64, threads: usize) {
                             dispatcher.acknowledge(morsel);
                         }
                         Next::Finish { pipeline, .. } => {
-                            let mut pushes = dispatcher.pushes(pipeline);
+                            let pushes = dispatcher.pushes(pipeline);
                             if pipeline == PipelineId(0) {
                                 jitter(&mut rng);
-                                pushes.begin(&breaker);
-                                pushes.push_final(&breaker);
+                                assert_eq!(breaker.consumed.load(SeqCst), u64::MAX);
                             }
                             dispatcher.finish(pushes);
                         }

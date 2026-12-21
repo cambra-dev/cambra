@@ -792,8 +792,6 @@ impl Dispatcher {
             dispatcher: self,
             pipeline: pipeline.0,
             pending: Vec::new(),
-            before: Vec::new(),
-            capturing: false,
             unspelled: false,
         }
     }
@@ -1413,8 +1411,6 @@ pub struct Pushes<'d> {
     dispatcher: &'d Dispatcher,
     pipeline: usize,
     pending: Vec<Push>,
-    before: Vec<Option<TileGuard>>,
-    capturing: bool,
     /// Whether the breaker completed a region no projection spells, which no push names yet
     /// ([`push_final`](Self::push_final)). A finish leaves none.
     unspelled: bool,
@@ -1476,34 +1472,51 @@ impl Pushes<'_> {
         self.publish(0, &spelled, |guard, rows| breaker.morsels(guard, rows));
     }
 
-    /// Captures the output of a serial breaker for the duration of one state transition.
-    pub(crate) fn begin(&mut self, producer: &dyn BreakingProducer) {
-        self.capturing = true;
-        producer.push_output(self);
-        self.capturing = false;
-        self.unspelled = false;
+    /// A driver that has already published its last delta still checks the final projection.
+    pub(crate) fn check_final(&mut self, producer: &dyn BreakingProducer) {
+        if self.has_readers() && producer.base().downstream.is_some() {
+            let g = producer.complete();
+            self.unspelled = !g.is_empty() && Projection::of(&g).is_err();
+        }
     }
 
+    /// Publishes an opening snapshot or a one-time result.
     pub fn publish(
         &mut self,
         port: usize,
-        offered: &TileGuard,
+        region: &TileGuard,
         cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
     ) {
-        if offered.is_empty() || !self.has_readers() {
+        self.delta(port, region, region.is_universal(), cut);
+    }
+
+    /// The caller holds both statements at the transition that replaces one with the other.
+    pub(crate) fn change(
+        &mut self,
+        port: usize,
+        before: &TileGuard,
+        after: &TileGuard,
+        cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
+    ) {
+        self.delta(port, &guard_minus(after, before), after.is_universal(), cut);
+    }
+
+    /// A later statement can make a previously unprojectable field addressable.
+    pub(crate) fn changed_output<B: BreakingProducer + ?Sized>(
+        &mut self,
+        breaker: &B,
+        before: &TileGuard,
+        after: &TileGuard,
+    ) {
+        if !self.has_readers() || breaker.base().downstream.is_none() {
             return;
         }
-        if self.capturing {
-            self.before.resize_with(self.output_count(), || None);
-            // Terminal outputs already have a single transition bit on their port.
-            self.before[port] = (!offered.is_universal()).then(|| offered.clone());
-            return;
-        }
-        let delta = match self.before.get(port).and_then(Option::as_ref) {
-            Some(before) => guard_minus(offered, before),
-            None => offered.clone(),
-        };
-        self.delta(port, &delta, offered.is_universal(), cut);
+        let project =
+            |g: &TileGuard| spelled_part(g).unwrap_or_else(|| breaker.tiling().empty_guard());
+        self.unspelled = Projection::of(after).is_err() && !after.is_empty();
+        self.change(0, &project(before), &project(after), |new, rows| {
+            breaker.morsels(new, rows)
+        });
     }
 
     pub(crate) fn delta(
@@ -2178,9 +2191,6 @@ fn finish_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, pipeline: Pipelin
             });
         }
         let mut pushes = dispatcher.pushes(pipeline);
-        if let Some(producer) = breaker.as_producer().filter(|p| p.pushes_while_consuming()) {
-            pushes.begin(producer);
-        }
         breaker.finish(input, &mut pushes);
         dispatcher.ensure(!pushes.unspelled, || {
             format!(
