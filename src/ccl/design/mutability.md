@@ -2926,6 +2926,34 @@ or writes a key is not merged, since those statements have no reading in value p
 (`push_binding_into_case`). A statement `Case` becomes the body of a loop over the top position
 ([The top position](#the-top-position)).
 
+#### Variables no loop carries
+
+After inlining, `mut_elim::eliminate_sequential_variables` eliminates each mutable variable that no
+loop carries. It runs the letrec phase's rewrite (`mut_elim::rewrite`) and leaves every loop: the
+declaration becomes a `let` of the seed, a write a shadowing `let` (`normalize_bare_write`), and a
+writing `if` or `match` one merged value (`merge_writing_case`). The transaction phase copies the
+bindings ahead of a `with begin():` block in a loop's body into the block's site
+(`transact_phase::strip`), and it has no copy for a declaration. A variable that a loop's body
+declares is an inlined call's own: lowering refuses a declaration the program writes there.
+
+A variable is eliminated when three conditions hold (`mut_elim::sequential_variables`):
+
+- it is not a cell;
+- `await_final` reads it nowhere;
+- each of its writes stands on its declaration's statement spine, or in a branch of an `if` or
+  `match` there that merges in place and writes only such variables.
+
+The pass first puts every write on a spine as the transaction phase does
+(`transact_phase::flatten_begin_bodies`, `put_writes_on_spines`). It then restates the eliminated
+variables' writes at their value types (`view_values_at`, `rewrite_projected_writes`), as the
+transaction phase restates every other variable's. Inference settles the tree again after
+inlining, and nothing determines an eliminated variable's domain, so the pass erases the
+variables' histories from every type.
+
+A variable stays declared when a loop writes it, or a branch that feeds, defines, runs a loop or a
+transaction, or writes a key. A block in a loop's body or a branch that reads such a variable is
+refused (`transact_phase::refuse_conditional_sites`).
+
 #### The top position
 
 A scope outside every loop, the top level or a function body, runs once, so it has one position,
