@@ -138,8 +138,9 @@ does the walk behind the binder conversions (`open_pi_binder`, `close_pi_binder`
 built on them). Each copy they make follows it, a substitution derived from another carries it, and
 the memos of their results key on it. An instantiation of a family keeps the IDs of the template it
 copies: `NominalDecl::instantiate` opens, substitutes and closes the declaration's types with
-`Ids::Kept`, and `generalize::substitute_go` discharges a family parameter's instance with them, as
-`subst::discharge_binders` discharges a family's arguments into its body. The following
+`Ids::Kept`, as `subst::discharge_binders` discharges a family's arguments into its body.
+In a generalized type, `generalize::substitute_go` shares the argument's unchanged terms and
+uses `Ids::Fresh` for copies when discharging a family instance. The following
 rewrites for messages or checks keep them too: the respelling of an error raised in a dropped
 definition (`typecheck_discarded_definition`), and the rename that gives a slot's predicate its
 binder for a check (`check_slot_predicates`). So does each bound delivered to a trait

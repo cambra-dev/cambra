@@ -2398,11 +2398,33 @@ fn pin_regroup_boxed_totals_beside_the_source() {
     );
 }
 
-// PIN: grouping those totals a second time by the order's status exceeds the
-// memory budget. The larger of the two group sums is 3 and the status adds 1.
-#[ignore = "over 10 GiB in debug; see a_tuple_group_over_filtered_orders_and_items"]
+/// Both the second grouping and the total read the filtered orders. The two uses
+/// meet at a generic consumer whose argument has type slots of its own.
 #[test]
-fn pin_a_second_group_over_filtered_orders_and_items() {
+fn two_groups_beside_their_filtered_input() {
+    check_sink(
+        indoc! {r#"
+            orders: Cell(Map(Int, Int)) := empty_map()
+            out = test_sink()
+            def totals() => Int requires Transaction:
+                live = [o for o in values(orders) if o > 0]
+                rows = [sum(g) for g in groupby(live, \l -> l)]
+                top = [max(g) for g in groupby(rows, \r -> r)]
+                sum(top) + sum(live)
+            with begin():
+                orders[1] := 1
+                orders[2] := 2
+                orders[3] := 3
+                out << totals()
+        "#},
+        "[12]",
+    );
+}
+
+/// Group the item totals a second time by status. The larger of the two group
+/// sums is 3 and the status adds 1.
+#[test]
+fn a_second_group_over_filtered_orders_and_items() {
     check_sink(
         indoc! {r#"
             orders: Cell(Map(Int, {items: List(Int), status: Int})) := empty_map()
