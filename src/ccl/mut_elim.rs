@@ -3964,12 +3964,22 @@ fn reads_value_of(name: &Name, e: &Expr) -> bool {
 /// binding the terms no longer read. A predicate in an evaluated domain needs the root's
 /// value too ([`evaluated_domains`]).
 fn keyed_read_back(block: &Expr, candidates: &HashSet<Name>) -> HashSet<Name> {
+    // The writer records a copy and the edits that precede it only at a let it walks.
+    // A let inside an operand, such as an inlined call in a write value, is not walked.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Position {
+        Statement,
+        Operand,
+        Nested,
+    }
+    use Position::{Nested, Operand, Statement};
     fn visit(
         e: &Expr,
         tracked: &mut HashMap<Name, Name>,
         refused: &mut HashSet<Name>,
-        nested: bool,
+        position: Position,
     ) {
+        let operand = if position == Nested { Nested } else { Operand };
         if !tracked.is_empty() {
             evaluated_domains(e, |ty| {
                 for name in crate::ccl::subst::type_free_vars(ty) {
@@ -3991,10 +4001,10 @@ fn keyed_read_back(block: &Expr, candidates: &HashSet<Name>) -> HashSet<Name> {
                     && let TypedExprNode::Var(name) = &collection.node
                     && let Some(root) = tracked.get(name)
                 {
-                    if nested {
+                    if position == Nested {
                         refused.insert(root.clone());
                     }
-                    visit(key, tracked, refused, nested);
+                    visit(key, tracked, refused, operand);
                     return;
                 }
             }
@@ -4012,41 +4022,66 @@ fn keyed_read_back(block: &Expr, candidates: &HashSet<Name>) -> HashSet<Name> {
                 if let TypedExprNode::Var(name) = &bound_expr.node
                     && let Some(root) = tracked.get(name).cloned()
                 {
-                    if nested {
+                    if position != Statement {
                         refused.insert(root.clone());
                     }
                     tracked.insert(binding.name.clone(), root);
-                    visit(body, tracked, refused, nested);
-                    return;
+                } else {
+                    visit(bound_expr, tracked, refused, operand);
                 }
-            }
-            TypedExprNode::For { iter, body, .. } => {
-                visit(iter, tracked, refused, nested);
-                visit(body, tracked, refused, true);
+                visit(body, tracked, refused, position);
                 return;
             }
-            TypedExprNode::ExprStmt { expr, body }
-                if crate::ccl::ccl_utils::loop_parts(expr).is_some()
-                    || matches!(expr.node, TypedExprNode::Compose(_)) =>
-            {
-                visit(expr, tracked, refused, true);
-                visit(body, tracked, refused, nested);
+            TypedExprNode::MutDecl { init, body, .. } => {
+                visit(init, tracked, refused, operand);
+                visit(body, tracked, refused, position);
+                return;
+            }
+            TypedExprNode::For { iter, body, .. } => {
+                visit(iter, tracked, refused, operand);
+                visit(body, tracked, refused, Nested);
+                return;
+            }
+            TypedExprNode::ExprStmt { expr, body } => {
+                let effect = if crate::ccl::ccl_utils::loop_parts(expr).is_some()
+                    || matches!(expr.node, TypedExprNode::Compose(_))
+                {
+                    Nested
+                } else {
+                    position
+                };
+                visit(expr, tracked, refused, effect);
+                visit(body, tracked, refused, position);
+                return;
+            }
+            TypedExprNode::Case {
+                scrutinee,
+                branches,
+                ..
+            } if position == Statement => {
+                if let Some(scrutinee) = scrutinee {
+                    visit(scrutinee, tracked, refused, Operand);
+                }
+                for branch in branches {
+                    visit(&branch.guard, tracked, refused, Operand);
+                    visit(&branch.body, tracked, refused, Statement);
+                }
                 return;
             }
             _ if has_own_domain(e) => {
-                e.walk_children(&mut |c| visit(c, tracked, refused, true));
+                e.walk_children(&mut |c| visit(c, tracked, refused, Nested));
                 return;
             }
             _ => {}
         }
-        e.walk_children(&mut |c| visit(c, tracked, refused, nested));
+        e.walk_children(&mut |c| visit(c, tracked, refused, operand));
     }
     let mut tracked: HashMap<Name, Name> = candidates
         .iter()
         .map(|root| (root.clone(), root.clone()))
         .collect();
     let mut refused = HashSet::new();
-    visit(block, &mut tracked, &mut refused, false);
+    visit(block, &mut tracked, &mut refused, Statement);
     candidates
         .iter()
         .filter(|root| !refused.contains(*root))
@@ -4813,6 +4848,26 @@ impl<'a> WriterWalk<'a> {
         observed
     }
 
+    /// A let whose value is demanded on every path below it supplies a safe key here, even
+    /// when only some paths use its lookup. Observe each map once for all free occurrences of
+    /// this immutable name in the body. Edits can change the lookup's result but validation
+    /// always compares the entry at the original snapshot.
+    fn observe_bound_key(&mut self, name: &Name, body: &Expr, site: StmtSite) {
+        let mut seen = HashSet::new();
+        for key in entry_accesses::uses_of_key(body, name) {
+            if let Some(observer) = self.observations.lookups.remove(&key.node_id())
+                && seen.insert(observer.slot.clone())
+            {
+                let key = Subst::discharge_env_in_place(
+                    key.duplicate(),
+                    &self.env,
+                    crate::ccl::Ids::Fresh,
+                );
+                self.feed_observation(&observer, key, site);
+            }
+        }
+    }
+
     /// Drop the planned lookups in `later`, a guard of a statement `Case` after its first,
     /// whose slot and key term are those of an observation `first` fed. The guards are
     /// evaluated in one environment, so the same key term names the same entry, which the
@@ -4898,11 +4953,13 @@ impl<'a> WriterWalk<'a> {
                 // binding no term of the rest reads contributes nothing to the decision, so its
                 // lookups need no observation: the checked read lowering binds beside a write
                 // through an entry is read by the write's types alone.
+                let mut demanded_key = None;
                 if !self.observations.lookups.is_empty() {
                     if crate::ccl::ccl_utils::count_free_in_value(&binding.name, &body) == 0 {
                         self.drop_lookups_in(&bound_expr);
                     } else if entry_accesses::demanded(&body).contains(&binding.name) {
                         self.observe_lookups(&bound_expr, StmtSite::new(stmt_id, stmt_id));
+                        demanded_key = Some(binding.name.clone());
                     }
                 }
                 if let TypedExprNode::Var(read) = &bound_expr.node {
@@ -4936,6 +4993,11 @@ impl<'a> WriterWalk<'a> {
                     kept.push(Kept::Let(Some(stmt_id), binding, bound));
                 } else {
                     self.env.insert(binding.name, bound);
+                }
+                if let Some(name) = demanded_key
+                    && !self.observations.lookups.is_empty()
+                {
+                    self.observe_bound_key(&name, &body, StmtSite::new(stmt_id, stmt_id));
                 }
                 self.walk_chain(*body, kept)
             }

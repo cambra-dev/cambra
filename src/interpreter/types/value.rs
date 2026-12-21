@@ -15,7 +15,7 @@ use crate::interpreter::{
 use crate::pretty_graph::fmt_binop;
 use crate::util::fmt_record;
 
-use super::{ColumnValue, FuncBinding, RowIndex, bindings_are_list, uint_of_row};
+use super::{ColumnValue, FuncBinding, RowIndex, StoreRow, bindings_are_list, uint_of_row};
 use crate::interpreter::tile_operators::{materialize_collections, open_collections};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -227,9 +227,7 @@ impl FunctionDef {
                 let values = fields.remove(&tuple_field(2)).expect("insert: no value");
                 Tile::Scalar(ColumnValue::Variants(
                     (0..maps.len())
-                        .map(|i| {
-                            insert_binding(maps.index_at(i), keys.index_at(i), values.index_at(i))
-                        })
+                        .map(|i| edit_map(&maps, i, keys.index_at(i), Some(values.index_at(i))))
                         .collect(),
                 ))
             }
@@ -240,7 +238,7 @@ impl FunctionDef {
                 let keys = fields.remove(&tuple_field(1)).expect("remove: no key");
                 Tile::Scalar(ColumnValue::Variants(
                     (0..maps.len())
-                        .map(|i| remove_binding(maps.index_at(i), &keys.index_at(i)))
+                        .map(|i| edit_map(&maps, i, keys.index_at(i), None))
                         .collect(),
                 ))
             }
@@ -360,6 +358,18 @@ impl FunctionDef {
     }
 }
 
+/// Preserve a shared map through a row's edits. Reading it with `index_at` would expand
+/// the snapshot into every binding before the next lookup selects one.
+fn edit_map(maps: &Tile, row: usize, key: Value, value: Option<Value>) -> Value {
+    if let Some(StoreRow::Snapshot(root)) = maps.store_row(row) {
+        return Value::Store(Box::new(StoreRow::Snapshot(root.edited(key, value))));
+    }
+    match value {
+        Some(value) => insert_binding(maps.index_at(row), key, value),
+        None => remove_binding(maps.index_at(row), &key),
+    }
+}
+
 /// `m` with `key` bound to `value` — replacing an existing binding, appending a new one.
 ///
 /// A map value is a [`Value::Function`] binding list, so a key is present at most once and
@@ -437,7 +447,7 @@ pub enum Value {
         private_interfaces,
         reason = "only the interpreter constructs store rows"
     )]
-    Store(Box<super::StoreRow>),
+    Store(Box<StoreRow>),
 }
 
 impl PartialEq for Value {
@@ -1508,6 +1518,28 @@ mod tests {
             ])))
         );
         assert_eq!(*codomain, Tile::Scalar(ColumnValue::ints(vec![2, 3])));
+    }
+
+    #[test]
+    fn a_shared_map_keeps_each_version_through_insert_and_remove() {
+        let initial = StoreRow::Snapshot([(Value::int(1), Value::int(10))].into_iter().collect());
+        let snapshot = StoreRow::tile([initial]);
+        let key = Tile::Scalar(ColumnValue::ints(vec![1]));
+        let written = FunctionDef::Insert.apply(Tile::record(HashMap::from([
+            (tuple_field(0), snapshot.clone()),
+            (tuple_field(1), key.clone()),
+            (tuple_field(2), Tile::Scalar(ColumnValue::ints(vec![20]))),
+        ])));
+        let removed = FunctionDef::Remove.apply(Tile::record(HashMap::from([
+            (tuple_field(0), written.clone()),
+            (tuple_field(1), key),
+        ])));
+        for (tile, expected) in [(snapshot, Some(10)), (written, Some(20)), (removed, None)] {
+            let Some(StoreRow::Snapshot(root)) = tile.store_row(0) else {
+                panic!("each edit preserves a root");
+            };
+            assert_eq!(root.get(&Value::int(1)).cloned(), expected.map(Value::int));
+        }
     }
 
     /// `remove` over a column of map values drops the key's binding from each.

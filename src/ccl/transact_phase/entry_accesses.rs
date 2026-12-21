@@ -243,6 +243,42 @@ pub(crate) fn demanded(term: &Expr) -> HashSet<Name> {
     })
 }
 
+/// The free uses of an immutable key in the value of a body. The checked read that types
+/// a write through an entry can mention the key in the definition of an unused binding.
+/// Such a read needs no observation.
+pub(crate) fn uses_of_key<'t>(body: &'t Expr, key: &Name) -> Vec<&'t Expr> {
+    fn visit<'t>(term: &'t Expr, key: &Name, uses: &mut Vec<&'t Expr>) {
+        use crate::ccl::scope::{ScopedItem, for_each_scoped_item};
+        stacker::maybe_grow(512 * 1024, 1024 * 1024, || {
+            if matches!(&term.node, Node::Var(n) if n == key) {
+                uses.push(term);
+            }
+            for_each_scoped_item(term, &mut |item| {
+                if let ScopedItem::Child { expr, binders } = item
+                    && !binders.shadows(key)
+                {
+                    let start = uses.len();
+                    visit(expr, key, uses);
+                    if uses.len() > start
+                        && let Node::Let {
+                            binding,
+                            bound_expr,
+                            body,
+                        } = &term.node
+                        && expr.node_id() == bound_expr.node_id()
+                        && !crate::ccl::ccl_utils::is_free_in_value(&binding.name, body)
+                    {
+                        uses.truncate(start);
+                    }
+                }
+            });
+        });
+    }
+    let mut uses = Vec::new();
+    visit(body, key, &mut uses);
+    uses
+}
+
 /// The subterms of `term` among `wanted` that evaluating `term` evaluates on every path, by
 /// the positions [`demanded`] reads, each with whether its free names are all bound outside
 /// `term`.

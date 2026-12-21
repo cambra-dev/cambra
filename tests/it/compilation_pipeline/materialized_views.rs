@@ -16,7 +16,9 @@ use indoc::{formatdoc, indoc};
 use rstest_log::rstest;
 
 use super::helpers::*;
-use super::transactions::{planned_entry_accesses, planned_map_entries, planned_observations};
+use super::transactions::{
+    planned_entry_accesses, planned_map_entries, planned_observations, planned_point_reads,
+};
 
 /// `code` feeds `out` the values `expected`, materialized and recomputed alike.
 fn check_view(code: &str, expected: &str) {
@@ -1851,22 +1853,26 @@ fn a_grouped_write_plans_its_hidden_entries(
     assert_eq!(hidden_observations(view, cell), Some((0, fed)));
 }
 
-// PIN: validation still covers the whole map for these keyed reads. Each map has its own
-// case so that an entry plan for one cannot be masked by a missing plan for another.
+/// A lookup can read an entry from a shared root independently of whether the store can
+/// validate that entry alone. Check both properties on each map in the maintaining writer.
 #[rstest]
-#[case::group_sum(0, "view'0")]
-#[case::group_min(1, "view'members")]
-#[case::lookup_index(2, "view'index_orders")]
-#[case::lookup_count(2, "view'index_orders_count")]
-#[should_panic(expected = "has no entry plan for its reads")]
-fn pin_a_maintenance_transaction_reads_each_hidden_map_by_entry(
+#[case::group_sum(0, "view'0", (0, 2))]
+#[case::group_min(1, "view'members", (0, 2))]
+#[case::lookup_index(2, "view'index_orders", (1, 1))]
+#[case::lookup_count(2, "view'index_orders_count", (1, 1))]
+fn a_maintenance_transaction_reads_each_hidden_map_by_entry(
     #[case] view: usize,
     #[case] cell: &str,
+    #[case] expected: (usize, usize),
 ) {
+    let points = planned_point_reads(&a_single_write_of(view));
     assert!(
-        hidden_observations(view, cell).is_some(),
-        "`{cell}` has no entry plan for its reads"
+        points
+            .iter()
+            .any(|writer| writer.iter().any(|key| key == cell)),
+        "{cell} in {points:?}"
     );
+    assert_eq!(hidden_observations(view, cell), Some(expected));
 }
 
 /// The members of each group, seeded from a cell that starts with entries, hold the group's own
@@ -2797,6 +2803,27 @@ fn a_reentered_write_sits_between_its_removal_and_insertion_loops() {
     assert!(
         seen.get(at + 1).is_some_and(writes_view),
         "events: {seen:?}"
+    );
+}
+
+// PIN: The inferred type of the feed through `unwrap_or` mentions temporaries bound
+// inside the grouped view.
+#[test]
+#[should_panic(expected = "Scope violation (compiler bug")]
+fn pin_a_grouped_view_read_with_a_default() {
+    check_sink(
+        indoc! {r#"
+            out = test_sink()
+            orders: Cell(Map(Int, {sku: Int, qty: Int})) := empty_map()
+            @Materialize
+            def sums() => Map(Int, Int) requires Transaction:
+                box([sum([o.qty for o in g]) for g in groupby([o for o in values(orders) if o.qty > 1], \o -> o.sku)])
+            for q in [2, 4, 1, 3]:
+                with begin():
+                    orders[1] := (sku=1, qty=q)
+                    out << sums()[1].unwrap_or(0)
+        "#},
+        "[2, 4, 0, 3]",
     );
 }
 

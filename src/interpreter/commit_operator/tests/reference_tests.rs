@@ -404,6 +404,51 @@ fn point_snapshot(store: &mut DispatchedStore) -> Tile {
     tile
 }
 
+fn grouped_entry_edits(read: &str, reply: &str) {
+    let mut store = DispatchedStore::new(&indoc::formatdoc! {r#"
+        out = test_sink()
+        orders: Cell(Map(Int, {{sku: Int, qty: Int}})) := empty_map()
+        @Materialize
+        def sums() => Map(Int, Int) requires Transaction:
+            box([sum([o.qty for o in g]) for g in groupby([o for o in values(orders) if o.qty > 1], \o -> o.sku)])
+        def qty_of(k: Int) => Int requires Transaction:
+            match sums()[k]:
+                case Option::some(n): n
+                case Option::none: 0
+        for q in [2, 4, 1, 3]:
+            with begin():
+                orders[1] := (sku=1, qty=q)
+                {read}
+                out << {reply}
+    "#});
+    let tile = point_snapshot(&mut store);
+    let Some(StoreRow::Map(map)) = tile.store_base("sums'0").unwrap().store_row(0) else {
+        panic!("the transaction publishes a map root")
+    };
+    assert_eq!(map.current.get(&int(1)), Some(&int(3)));
+}
+
+#[test]
+fn grouped_entry_edits_do_not_materialize_the_map() {
+    grouped_entry_edits("_ = sums()", "q");
+}
+
+// PIN: Inference specializes the view at the direct call and again inside the helper.
+#[test]
+#[should_panic(expected = "each materialized view is bound at most once after inference")]
+fn pin_a_view_called_directly_and_through_a_helper() {
+    grouped_entry_edits("_ = sums()", "qty_of(1)");
+}
+
+// PIN: A call that reads the result after the write carries whole-map capabilities for
+// the source and result. Only the build without debug assertions counts materializations.
+#[test]
+#[cfg(not(debug_assertions))]
+#[should_panic(expected = "point reads never expand a map root")]
+fn pin_grouped_entry_edits_with_a_lookup_through_a_call() {
+    grouped_entry_edits("", "qty_of(1)");
+}
+
 #[test]
 fn entry_increments_do_not_materialize_the_map() {
     let mut store = DispatchedStore::new(indoc::indoc! {"

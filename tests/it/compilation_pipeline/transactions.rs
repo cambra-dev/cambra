@@ -9642,7 +9642,7 @@ pub(super) fn planned_entry_accesses(code: &str) -> Vec<Option<Type>> {
 
 /// The roots each writer of `code` delivers as shared roots read at points (`point_reads`), as
 /// runtime keys, in writer order.
-fn planned_point_reads(code: &str) -> Vec<Vec<String>> {
+pub(super) fn planned_point_reads(code: &str) -> Vec<Vec<String>> {
     use cambra::ccl::{
         Expr, TypedExprNode,
         context::{Phase, compile_to},
@@ -10173,6 +10173,22 @@ fn a_guarded_entry_write_with_a_partial_key_plans_no_candidates() {
     "[1: 0, 2: 0]",
     30
 )]
+#[case::conditionally_used_lookup(
+    indoc! {r#"
+        if k > 1:
+            j = 2 // (k - 1)
+            old = or_zero(stock[j])
+            next = old + 1
+            if j > 1:
+                stock[j] := next
+            else:
+                stock.remove(j)
+    "#},
+    Some((0, 1)),
+    None,
+    "[2: 21]",
+    0
+)]
 #[case::key_read_from_an_entry(
     indoc! {r#"
         j = or_zero(stock[k])
@@ -10256,6 +10272,56 @@ fn entry_accesses_are_planned_wherever_they_stand(
     );
     assert_eq!(rendered, stock);
     check_scalar(&format!("{code}await_final(total)\n"), Value::int(total));
+}
+
+/// The match tests the entry before it reads the payload under an aggregate. The guard and
+/// the projection of the payload select the same entry.
+#[test]
+fn a_branch_local_entry_supplies_an_aggregate() {
+    let code = indoc! {r#"
+        groups: Cell(Map(Int, Map(Int, Int))) := box(map([(1, box(map([(2, 30)]))) for u in [()]]))
+        total: Cell(Int) := 0
+        for k in [0, 1, 2]:
+            with begin():
+                if k > 0:
+                    j = 2 // k
+                    match groups[j]:
+                        case Option::some(group):
+                            total += sum([v for v in values(group)])
+                        case Option::none:
+                            total += 1
+        await_final(total)
+    "#};
+    let plans = planned_entry_accesses(code);
+    assert_eq!(
+        planned_observations(plans[0].as_ref(), "reads", "groups"),
+        Some((0, 1))
+    );
+    check_scalar(code, Value::int(31));
+}
+
+/// The calls also carry an access to an unspecified entry of each map. Renaming the
+/// computed keys when flattening must leave those additional accesses intact.
+#[test]
+fn flattening_an_inlined_call_preserves_unspecified_entry_reads() {
+    let code = indoc! {r#"
+        stock: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20)]))
+        sold: Cell(Map(Int, Int)) := box(map([(1, 3)]))
+        total: Cell(Int) := 0
+        def add(have: Mut(Map(Int, Int)), gone: Mut(Map(Int, Int)), k: Int):
+            j = k + 1
+            total += have[j].unwrap_or(0) - gone[j].unwrap_or(0)
+        for k in [0]:
+            with begin():
+                add(&stock, &sold, k)
+                add(&stock, &sold, k + 1)
+        await_final(total)
+    "#};
+    let plans = planned_entry_accesses(code);
+    for map in ["stock", "sold"] {
+        assert_eq!(planned_observations(plans[0].as_ref(), "reads", map), None);
+    }
+    check_scalar(code, Value::int(27));
 }
 
 /// A map keyed by a recursive nominal type is refused, so entry-access planning never meets a
@@ -10403,9 +10469,13 @@ fn entry_commits_refuse_write_skew_through_keys_computed_in_branches() {
     }
 }
 
-#[test]
-fn a_guarded_lookup_can_keep_whole_map_validation() {
-    let code = indoc! {r#"
+/// The lookup is conditional even when a preceding edit supplies the key's new value.
+/// Resolving the lookup must leave the division under its guard.
+#[rstest]
+#[case::snapshot("", 10)]
+#[case::after_an_edit("stock[5] := 7", 8)]
+fn a_guarded_lookup_can_keep_whole_map_validation(#[case] edit: &str, #[case] expected: i64) {
+    let code = formatdoc! {r#"
         def or_zero(o: Option(Int)) => Int:
             match o:
                 case Option::some(v): v
@@ -10414,11 +10484,16 @@ fn a_guarded_lookup_can_keep_whole_map_validation() {
         count: Cell(Int) := 0
         for divisor in [0, 2]:
             with begin():
+                {edit}
                 count := count + (or_zero(stock[10 // divisor]) if divisor > 0 else 1)
         await_final(count)
     "#};
-    assert_eq!(planned_entry_accesses(code), [None]);
-    check_scalar(code, Value::int(10));
+    let plans = planned_entry_accesses(&code);
+    assert_eq!(
+        planned_observations(plans[0].as_ref(), "reads", "stock"),
+        None
+    );
+    check_scalar(&code, Value::int(expected));
 }
 
 #[test]
@@ -11969,6 +12044,28 @@ fn pin_a_map_read_back_after_a_computed_collection_entry_write() {
     "#},
         Value::int(8),
     );
+}
+
+/// The helper copies the map inside an operand of the increment. That copy must see the
+/// preceding write even though the writer never walks the helper as a statement.
+#[test]
+fn a_collection_entry_read_through_an_inlined_operand_sees_the_edit() {
+    let code = indoc! {r#"
+        groups: Cell(Map(Int, Map(Int, Int))) := empty_map()
+        def amount(k: Int) => Int requires Transaction:
+            match groups[k]:
+                case Option::some(group):
+                    sum([v for v in values(group)])
+                case Option::none:
+                    0
+        total: Cell(Int) := 0
+        for key in [1, 2]:
+            with begin():
+                groups[key] := box(map([(5, 3)]))
+                total += amount(key)
+        await_final(total)
+    "#};
+    check_scalar(code, Value::int(6));
 }
 
 /// A block that writes a whole collection-valued entry and then reads the map back. The map
