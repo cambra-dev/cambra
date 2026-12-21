@@ -1160,8 +1160,9 @@ or separate eligibility rule for collection-producing UDFs.
 
 Every let RHS is emitted one level deeper, whether or not it is generalized. A `PolyScheme`
 records the cutoff level. Instantiation freshens variables above that cutoff and preserves
-captured variables at or below it. Each generalized `Var` use receives its own instantiation
-during emission.
+captured variables at or below it. A variable one level above the cutoff is copied at the use's
+level, and a deeper variable keeps its depth below that (`FreshenLevel::At`). Each generalized
+`Var` use receives its own instantiation during emission.
 
 Later compiler passes consume monomorphic expressions. `coalesce_node` therefore specializes a
 generalized binding when it reaches a use, rather than leaving a universal type for later passes.
@@ -1239,7 +1240,7 @@ is decided. Its variables stand where the definition's did, extended through the
 (`FreshenCache::entered_binders`). The clone walk retains the scope entries through that binder,
 including the specialization frames for functions called from held predicates. A variable the clone
 mints for one of the definition's own type parameters has no original to inherit a scope from. It
-stands in the scope emission recorded for the definition (`InferCtx::definition_telescopes`), with
+stands in the scope emission recorded for the definition (`InferCtx::definition_scopes`), with
 the same binders entered (`FreshenCache::param_telescope`). The clone is recorded on
 `CoalesceCtx::placed` with its binder. The walk leaving the binder's body splices the placed clones
 around that body (`splice_placed`). A generalized binding's own specializations enclose the placed
@@ -2802,7 +2803,7 @@ for two binders. Every binding site inference sees binds a name that no other si
   (`FreshenCache::name_definition_binders`), and `scope::rename_binders` renames them in the
   tree. Each type slot of the clone reads a variable the clone shares with the definition as its
   suspension under the renames. What coalescing records of a binding by its name
-  (`definition_telescopes`, `bound_at_annotation`, `instance_functions`) is recorded again under
+  (`definition_scopes`, `bound_at_annotation`, `instance_functions`) is recorded again under
   the clone's name (`specialize_use`).
 - A copy shares its origin's inference variables, and a variable's telescope names the origin's
   binders. A discharge copy placed during inference is therefore well scoped only while no
@@ -5348,18 +5349,43 @@ This is the gap [Checking a definition alone](#checking-a-definition-alone) name
 
 #### An operand nothing reaches is judged by its resolution
 
-Narrowing acts on what flows into an operand, so an operand bounded only from above is offered
-nothing and its obligations stay undecided, while coalesce resolves the variable to its upper bound.
-A loop's positions are such an operand: inference sees them only as the domain of the collection the
-loop iterates, so the key type reaches the position variable as an upper bound. After the sweep,
-`deliver_resolutions` offers each watched variable with no lower bound the type it resolves to, and
-the obligation judges it as one that arrived: a record the loop's positions resolve to fails
-`Orderable` there. A variable that stays a variable is offered nothing. The pass runs after the
-sweep, whose deposits are upper bounds too, and before the emission seal, since it narrows a
-definition's obligations. It runs again over a specialization clone's variables once the pin has
-tied them to the use's types (`specialize_use`): the pin can bound an operand from above alone, and
-coalescing reads the clone's obligations' answers ([A call reads its obligation's
-answer](#a-call-reads-its-obligations-answer)).
+A definition can answer a trait requirement once if the operand has the same type at every use.
+If a call can determine the type through an argument or its expected result, each call answers
+its own copy of the requirement ([Requirements are generalized](#requirements-are-generalized)).
+
+For example, in `def same(d, s)`, reading `d.port` requires a record with a `port` field. A call
+can pass `(port=80, host=7)` and `(port=80, host=9)`. At that call, `d == s` compares both fields
+and returns `false`. If the body uses `d < s` instead, the call fails because records have no order.
+
+A generalized definition records its scheme's level on each variable that its type names above
+that level (`PolyScheme::mark_generalized`, `InferVar::generalized_above`). `use_dependent_vars`
+starts at each recorded variable. It follows lower and upper bounds and the variables that share a
+trait obligation, including its operands and associated types. It visits only variables above the
+recorded level. It leaves each variable it reaches for the use to decide. For example, a call that
+supplies a collection also determines the type of each element in a comprehension over that
+collection.
+
+A variable with only an upper bound receives no value during narrowing. For example, the key type
+of a collection can reach a loop's position variable only as an upper bound. After the requirement
+sweep adds its upper bounds and before emission seals the obligations, `deliver_resolutions` offers
+each remaining watched variable with no lower bound the type it resolves to. It skips variables
+that still have no determined type.
+
+`specialize_use` runs the same check after it ties a copy of the definition to the call's types.
+The call can supply only an upper bound, and [coalescing reads the copy's
+answers](#a-call-reads-its-obligations-answer).
+
+A copy of a definition holds a copy of each generalized definition nested in it, and that copy is
+still generic. The copy of a variable carries each level recorded on the original above the copied
+definition's own level, at the level the copy gives it (`Copied::copy_recorded`). The copied
+definition's own level is not carried: the copy is one use's, which decides its variables. An
+instantiation mints the definition's own variables at the use's level, and a deeper variable keeps
+its depth below them (`FreshenLevel::At`), so a carried level still separates the nested
+definition's variables from the use's. If `outer` defines a generic `inner`, an instantiation of
+`outer` and a specialization of `outer` each leave the variables of `inner` for a call to `inner`
+to decide. An instantiation reaches `inner` whether or not `outer` calls it: the binding of
+`inner` leaves its definition as a discharge payload on a bound of `outer`'s type
+(`freshen_subst_payloads`).
 
 #### The unit is a place, not a variable
 

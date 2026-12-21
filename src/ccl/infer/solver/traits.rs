@@ -4996,31 +4996,82 @@ fn group_operand_failures(
         .collect()
 }
 
-/// Offer each of `vars` that is watched and that no contribution reached the type it resolves
-/// to, and answer the first obligation that refuses it with the node that placed it.
-///
-/// **The check delivery cannot make.** Narrowing acts on what flows into an operand, so an
-/// operand bounded only from above is never offered anything and its obligations stay
-/// undecided, while coalesce resolves the variable to its upper bound. A loop's positions are
-/// such an operand: inference sees them only as the domain of the collection the loop
-/// iterates, so the key type reaches the position variable as an upper bound
-/// (`docs/chl-spec.md`, "Ordered loops"). A variable that resolves to a determined type is
-/// offered it here as a contribution, and the obligation judges it as it would one that
-/// arrived; one that stays a variable is offered nothing.
-///
-/// Runs over the program's variables after [`resolve_operand_requirements`], whose deposits are
-/// upper bounds too, and before the emission seal, since it narrows a definition's
-/// obligations. It runs again over a specialization clone's variables once the pin has tied
-/// them to the use's types (`infer::solve::specialize_use`), since coalescing reads the
-/// answers of the clone's obligations.
-pub fn deliver_resolutions<'v>(
+/// A use can determine any variable of `vars` connected, above a generalized definition's
+/// cutoff, to a variable its type names ([`InferVar::generalized_above`]).
+/// Visit smaller cutoffs first. A smaller cutoff allows every path a larger cutoff allows,
+/// so each variable and each obligation needs only one visit.
+fn use_dependent_vars(
+    solver: &Solver,
+    vars: &[Rc<InferVar>],
+) -> std::collections::HashSet<InferVarId> {
+    let mut roots: Vec<(crate::ccl::Level, &Rc<InferVar>)> = vars
+        .iter()
+        .flat_map(|v| {
+            v.generalized_above(solver)
+                .iter()
+                .map(move |cutoff| (*cutoff, v))
+        })
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    if roots.is_empty() {
+        return seen;
+    }
+    roots.sort_by_key(|(cutoff, _)| *cutoff);
+    // An obligation can watch more variables than its recorded operands name.
+    let mut watchers = HashMap::new();
+    for v in vars {
+        for (obligation, _) in v.watches(solver) {
+            watchers
+                .entry(obligation.uid)
+                .or_insert_with(Vec::new)
+                .push(Rc::clone(v));
+        }
+    }
+    let mut pending = Vec::new();
+    for (cutoff, root) in roots {
+        pending.push(Rc::clone(root));
+        while let Some(v) = pending.pop() {
+            if v.level(solver) <= cutoff || !seen.insert(v.uid) {
+                continue;
+            }
+            let bounds = v.bounds(solver);
+            for bound in bounds.lower().iter().chain(bounds.upper().iter()) {
+                bound
+                    .ty
+                    .walk_infer_vars(&mut |u| pending.push(Rc::clone(u)));
+            }
+            for (obligation, _) in v.watches(solver) {
+                if let Some(others) = watchers.remove(&obligation.uid) {
+                    pending.extend(others);
+                    for ty in obligation
+                        .watched_operands()
+                        .iter()
+                        .chain(&obligation.assoc_types())
+                    {
+                        ty.walk_infer_vars(&mut |u| pending.push(Rc::clone(u)));
+                    }
+                }
+            }
+        }
+    }
+    seen
+}
+
+/// Offer a watched variable its resolution only if no lower bound reaches it and no
+/// use can determine it. A copy of a definition still contains generic nested definitions
+/// (`src/ccl/design/type-inference.md`, "An operand nothing reaches is judged by its resolution").
+pub(in crate::ccl::infer) fn deliver_resolutions(
     solver: &mut Solver,
-    vars: impl IntoIterator<Item = &'v Rc<InferVar>>,
+    vars: &[Rc<InferVar>],
     cache: &mut ConstrainCache,
     resolve: impl Fn(&mut Solver, &Type) -> Option<Type>,
 ) -> Result<(), (ConstrainError, provenance::NodeId)> {
+    let deferred = use_dependent_vars(solver, vars);
     let mut repeated = BTreeMap::new();
     for var in vars {
+        if deferred.contains(&var.uid) {
+            continue;
+        }
         deliver_resolution(solver, var, cache, &resolve)?;
         for (obligation, _) in var.watches(solver) {
             if obligation

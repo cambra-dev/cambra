@@ -3199,3 +3199,184 @@ fn structural_iterable_is_summonable_without_any_rows() {
 fn indexable_values_wait_for_the_collection(#[case] code: &str, #[case] expected: &str) {
     super::helpers::check_sink(code, expected);
 }
+
+/// `==` on two parameters compares every field of the records a call passes, including a
+/// field the function never reads (`src/ccl/design/type-inference.md`, "An operand nothing
+/// reaches is judged by its resolution").
+#[rstest]
+#[case::equal("(version=3, owner=1)", 3)]
+#[case::differing_in_a_field_the_function_does_not_read("(version=3, owner=2)", 0)]
+fn equality_on_parameters_compares_whole_records(#[case] b: &str, #[case] expected: i64) {
+    let program = formatdoc! {"
+        def version_if_equal(a, b):
+            a.version if a == b else 0
+        version_if_equal((version=3, owner=1), {b})
+    "};
+    check_scalar(&program, Value::int(expected));
+}
+
+/// The comparison reads the whole record wherever the function stands and however it is called.
+#[rstest]
+#[case::a_record_nested_in_a_record(indoc! {"
+    def same(d, s):
+        x = d.inner.port + s.inner.port
+        x if d == s else 0
+    same((inner=defaults, k=1), (inner=other, k=1))
+"})]
+#[case::the_function_passed_as_a_value(indoc! {"
+    def same(d, s):
+        x = d.port + s.port
+        x if d == s else 0
+    def apply(f, a, b):
+        f(a, b)
+    apply(same, defaults, other)
+"})]
+#[case::a_nested_definition(indoc! {"
+    def outer(a, b):
+        def inner(d, s):
+            d.port if d == s else 0
+        inner(a, b)
+    outer(defaults, other)
+"})]
+#[case::an_applied_lambda(r"(\d, s -> (d.port if d == s else 0))(defaults, other)")]
+fn equality_on_parameters_differing_in_an_unread_field(#[case] body: &str) {
+    let records = indoc! {"
+        defaults = (port=80, host=7)
+        other = (port=80, host=9)
+    "};
+    check_scalar(&format!("{records}{body}"), Value::int(0));
+}
+
+#[rstest]
+#[case::ordering("1 if d < s else 0", "No Orderable instance for this call")]
+#[case::adding("d + s", "No Addable instance for this call")]
+fn a_record_argument_is_refused_at_the_call(#[case] body: &str, #[case] message: &str) {
+    let definition = formatdoc! {"
+        def f(d, s):
+            x = d.port
+            {body}
+    "};
+    check_scalar(&format!("{definition}1"), Value::int(1));
+    check_compile_error(&format!("{definition}f((port=80), (port=90))"), message);
+}
+
+/// A copy of `outer` holds a copy of `inner` that is still generic: no call decides its
+/// parameters, so `d < s` is not judged at the record type `d.port` requires
+/// (`src/ccl/design/type-inference.md`, "An operand nothing reaches is judged by its resolution").
+#[rstest]
+#[case::called(indoc! {"
+    def outer(a, b):
+        def inner(d, s):
+            x = d.port
+            1 if d < s else 0
+        a.port + b.port
+    outer(defaults, other)
+"}, 160)]
+#[case::called_from_a_generalized_definition(indoc! {"
+    def outer(a, b):
+        def inner(d, s):
+            x = d.port
+            1 if d < s else 0
+        a.port + b.port
+    def twice(p, q):
+        outer(p, q) + outer(q, p)
+    twice(defaults, other)
+"}, 320)]
+#[case::passed_as_a_value(indoc! {"
+    def outer(a, b):
+        def inner(d, s):
+            x = d.port
+            1 if d < s else 0
+        a.port + b.port
+    def apply(f, a, b):
+        f(a, b)
+    apply(outer, defaults, other)
+"}, 160)]
+#[case::nested_twice(indoc! {"
+    def outer(a, b):
+        def middle(m, n):
+            def inner(d, s):
+                x = d.port
+                1 if d < s else 0
+            m.port + n.port
+        middle(a, b)
+    outer(defaults, other)
+"}, 160)]
+#[case::in_a_method(indoc! {"
+    type Counter = Int
+    def Counter::total(self, a, b):
+        def inner(d, s):
+            x = d.port
+            1 if d < s else 0
+        a.port + b.port + self.extract()
+    Counter::new(1).total(defaults, other)
+"}, 161)]
+fn a_nested_definition_nothing_calls_waits_for_a_call(#[case] body: &str, #[case] expected: i64) {
+    let records = indoc! {"
+        defaults = (port=80, host=7)
+        other = (port=80, host=9)
+    "};
+    check_scalar(&format!("{records}{body}"), Value::int(expected));
+}
+
+/// A call to the nested definition decides its parameters, and a record there has no order.
+#[test]
+fn a_record_argument_to_a_nested_definition_is_refused_at_its_call() {
+    check_compile_error(
+        indoc! {"
+            def outer(a, b):
+                def inner(d, s):
+                    x = d.port
+                    1 if d < s else 0
+                inner(a, b)
+            outer((port=80), (port=90))
+        "},
+        "No Orderable instance for this call",
+    );
+}
+
+#[test]
+fn each_call_compares_its_own_record_fields() {
+    check_scalar(
+        indoc! {"
+            def same(d, s):
+                d.port if d == s else 0
+            a = same((port=80), (port=80))
+            b = same((port=80, host=7), (port=80, host=9))
+            (a, b)
+        "},
+        make_tuple(&[Value::int(80), Value::int(0)]),
+    );
+}
+
+#[test]
+fn a_call_determines_the_record_type_of_a_comprehension_element() {
+    check_scalar(
+        indoc! {"
+            xs = [(port=80, host=7), (port=80, host=9)]
+            def count(d):
+                sum([r.port if r == r else 0 for r in d])
+            count(xs)
+        "},
+        Value::int(160),
+    );
+}
+
+#[test]
+fn equality_on_options_compares_fields_the_sum_does_not_read() {
+    let program = indoc! {"
+        defaults = (port=80, host=7)
+        other = (port=80, host=9)
+        def port(o):
+            match o:
+                case Option::some(r):
+                    r.port
+                case Option::none:
+                    0
+        def same(d, s):
+            x = port(d) + port(s)
+            x if d == s else 0
+        same(Option::some(defaults), Option::some(other))
+    "};
+    check_scalar(program, Value::int(0));
+}

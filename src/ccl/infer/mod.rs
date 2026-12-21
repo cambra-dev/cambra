@@ -1893,7 +1893,7 @@ fn attempt_run(
         &mut sub_ctx.solver,
         expr,
         std::mem::take(&mut sub_ctx.bound_at_annotation),
-        std::mem::take(&mut sub_ctx.definition_telescopes),
+        std::mem::take(&mut sub_ctx.definition_scopes),
         Rc::clone(&sub_ctx.instances),
     );
     let failed = |errors| RunFailure {
