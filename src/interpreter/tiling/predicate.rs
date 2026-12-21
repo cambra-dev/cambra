@@ -772,6 +772,50 @@ impl Predicate {
             }
             // U ∖ Intervals(s): everything not in s — representable as the complement.
             (s, Predicate::Intervals(i)) if s.is_true() => Predicate::intervals(i.complement()),
+            // (A ∪ C) ∖ (B ∪ C) = (A ∖ B) ∖ C. Subtracting B first keeps a
+            // fragmented C out of the intermediate result. Neither union has
+            // to contain the other, and the arms can appear in either order.
+            (Predicate::Or(left), Predicate::Or(right)) => {
+                let mut shared = vec![false; right.len()];
+                let remaining: Vec<_> = left
+                    .iter()
+                    .filter(|arm| {
+                        if let Some(i) = right.iter().position(|r| r == *arm) {
+                            shared[i] = true;
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .collect();
+                if remaining.is_empty() {
+                    return Predicate::False;
+                }
+                if remaining.len() == left.len() {
+                    return Self::restrict_arms(left, |arm| arm.minus(other));
+                }
+                let ordered = [false, true].into_iter().flat_map(|common| {
+                    right
+                        .iter()
+                        .zip(&shared)
+                        .filter_map(move |(arm, &matched)| (matched == common).then_some(arm))
+                });
+                Self::normalize_changes(remaining.into_iter().filter_map(|arm| {
+                    let mut subtract = ordered.clone();
+                    let mut part =
+                        arm.minus(subtract.next().expect("a union has at least one arm"));
+                    for r in subtract {
+                        if part.is_false() {
+                            return None;
+                        }
+                        part = part.minus(r);
+                    }
+                    (!part.is_false()).then(|| {
+                        let changed = part != *arm;
+                        (part, changed)
+                    })
+                }))
+            }
             // Or ∖ p: distribute the subtraction over each arm.
             (Predicate::Or(arms), _) => Self::restrict_arms(arms, |a| a.minus(other)),
             (s, Predicate::Or(arms)) => {
@@ -4241,6 +4285,76 @@ mod tests {
             left.union(&right),
             record_pred(&[("a", pt(0).union(&pt(1))), ("b", Predicate::True)])
         );
+    }
+
+    #[test]
+    fn subtracting_unions_excludes_the_shared_arm_in_either_order() {
+        let pt = |n| Predicate::point(Value::UInt(n));
+        let shared = record_pred(&[("a", Predicate::True), ("b", pt(1).union(&pt(3)))]);
+        let along = |a| record_pred(&[("a", a), ("b", Predicate::True)]);
+        let left = along(pt(0).union(&pt(2)));
+        let right = along(pt(2).union(&pt(4)));
+        let expected = along(pt(0)).minus(&shared);
+        let orders = |p: &Predicate| {
+            [
+                Predicate::Or(vec![shared.clone(), p.clone()]),
+                Predicate::Or(vec![p.clone(), shared.clone()]),
+            ]
+        };
+        for x in orders(&left) {
+            for y in orders(&right) {
+                let difference = x.minus(&y);
+                assert!(difference.subsumes(&expected) && expected.subsumes(&difference));
+                assert!(x.minus(&x).is_false());
+            }
+        }
+    }
+
+    #[test]
+    fn union_difference_preserves_overlaps_with_shared_arms() {
+        let points =
+            |x, y| Predicate::point(Value::UInt(x)).union(&Predicate::point(Value::UInt(y)));
+        let arm = |a, b| record_pred(&[("a", a), ("b", b)]);
+        let arms = [
+            arm(points(0, 1), points(0, 2)),
+            arm(points(1, 2), points(1, 2)),
+            arm(points(2, 3), points(2, 3)),
+            arm(points(0, 3), points(1, 3)),
+            arm(points(0, 2), points(0, 3)),
+        ];
+        let union = |mask: u32| {
+            Predicate::Or(
+                arms.iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .map(|(_, a)| a.clone())
+                    .collect(),
+            )
+        };
+        for x in (0u32..32).filter(|m| m.count_ones() >= 2) {
+            let left = union(x);
+            for y in (0u32..32).filter(|m| m.count_ones() >= 2) {
+                let mut right = union(y);
+                if let Predicate::Or(v) = &mut right {
+                    v.reverse();
+                }
+                let diff = left.minus(&right);
+                for a in 0..5 {
+                    for b in 0..5 {
+                        let v = Value::Record(
+                            [("a".into(), Value::UInt(a)), ("b".into(), Value::UInt(b))]
+                                .into_iter()
+                                .collect(),
+                        );
+                        assert_eq!(
+                            diff.contains(&v),
+                            left.contains(&v) && !right.contains(&v),
+                            "left {x} right {y} at ({a}, {b})"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
