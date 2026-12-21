@@ -2701,7 +2701,7 @@ impl ProductProducer {
         };
         let outer_values = outer.values_at(paired);
         let outer_is_leaf_expanded = matches!(self.second, Paired::Value { depth } if depth > 1)
-            && matches!(outer_values, Tile::Scalar(_));
+            && scalar_only(outer_values);
         let mut left = match self.second {
             Paired::Value { depth } if outer_is_leaf_expanded => {
                 let starts = row_starts.iter().copied();
@@ -2715,9 +2715,11 @@ impl ProductProducer {
                 outer_values.select_rows(&positions)
             }
         };
-        left.map_level_predicates(&mut |depth, pred| {
-            pred.with_level_inserted(depth + paired.index(), paired.index())
-        });
+        if !outer_is_leaf_expanded {
+            left.map_level_predicates(&mut |depth, pred| {
+                pred.with_level_inserted(depth + paired.index(), paired.index())
+            });
+        }
         let pairs = match self.second {
             Paired::Key => Tile::tuple(vec![left, (*domain).clone()]),
             Paired::Value { depth } => {
@@ -4989,9 +4991,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn product_cross_product_at_depth_three_keeps_empty_groups() {
-        use crate::interpreter::tile_operators::test_helpers::{ProjectionSpyOp, ints_by_position};
+    #[rstest::rstest]
+    #[case::scalar(false)]
+    #[case::record_with_absent_field(true)]
+    fn product_cross_product_at_depth_three_keeps_empty_groups(#[case] record: bool) {
+        use crate::interpreter::tile_operators::test_helpers::ProjectionSpyOp;
 
         let int = || Tiling::cells(Extent::Base(BaseType::Int));
         let grouped = |starts, keys, values, complete| {
@@ -5015,11 +5019,43 @@ mod tests {
         let inner = grouped(vec![0], vec![0, 1, 2], groups, Predicate::False);
         let inner_tiling =
             (0..3).fold(int(), |value, _| Tiling::data_function(Extent::UInt, value));
+        let ints = |values| Tile::Scalar(ColumnValue::ints(values));
+        let record_with_discount = |prices, discounts, absent_rows: &[usize]| Tile::Record {
+            fields: [
+                ("price".into(), ints(prices)),
+                ("discount".into(), ints(discounts)),
+            ]
+            .into(),
+            absent: [(
+                "discount".into(),
+                BitSet::from_iter(absent_rows.iter().copied()),
+            )]
+            .into(),
+        };
+        let (outer_values, outer_element, outer_complete, expected_left) = if record {
+            (
+                record_with_discount(vec![5, 6], vec![2], &[1]),
+                Tiling::Record([("price".into(), int()), ("discount".into(), int())].into()),
+                Predicate::point(Value::index(0)),
+                record_with_discount(vec![5, 5, 5, 6, 6, 6], vec![2, 2, 2], &[3, 4, 5]),
+            )
+        } else {
+            (
+                ints(vec![5, 6]),
+                int(),
+                Predicate::True,
+                ints(vec![5, 5, 5, 6, 6, 6]),
+            )
+        };
+        let outer = Tile::data_function(
+            Tile::from_indices([0, 1]),
+            Box::new(outer_values),
+            outer_complete,
+            BitSet::new(),
+        );
+        let outer_tiling = Tiling::data_function(Extent::all_indices(), outer_element);
         let product = Arc::new(Product::values_at(
-            Arc::new(Constant::collection(
-                ints_by_position(&[5, 6], true),
-                Tiling::data_function(Extent::all_indices(), int()),
-            )),
+            Arc::new(ProjectionSpyOp::new(outer, outer_tiling).0),
             Arc::new(ProjectionSpyOp::new(inner, inner_tiling).0),
             CurryLevel::new(1),
             3,
@@ -5040,7 +5076,7 @@ mod tests {
                     Value::UInt(0),
                 ]
             };
-            assert!(complete.contains_path(&path(0, 6)));
+            assert_eq!(complete.contains_path(&path(0, 6)), !record || row == 0);
             assert!(!complete.contains_path(&path(2, 8)));
         }
 
@@ -5075,7 +5111,7 @@ mod tests {
         assert_eq!(
             level,
             &Tile::tuple(vec![
-                Tile::Scalar(ColumnValue::ints(vec![5, 5, 5, 6, 6, 6])),
+                expected_left,
                 Tile::Scalar(ColumnValue::ints(vec![10, 11, 20, 10, 11, 20])),
             ])
         );
