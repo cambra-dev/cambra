@@ -844,15 +844,23 @@ fn letrec_binders(e: &Expr, out: &mut HashSet<Name>) {
 /// the value refines is a collection over some subset of the domain's base, which only a term
 /// builds (`src/ccl/design/type-inference.md`, "Only a term builds a sum"). Two values carry
 /// such a type out: a `letrec`'s or `let`'s own result, and a value fed to a channel declared
-/// outside the scope. `channels` holds the channels whose place type changed, by name, with
-/// that place type: every reference to the channel's place in its scope is stated at it.
+/// outside the scope. `channels` holds the channels whose binding's place type changed, by name
+/// ([`Restated`]): every reference to the channel's place in its scope is stated at the new
+/// place type.
 fn hide_at_loop_exits(
     e: &mut Expr,
     scope: &mut Vec<Name>,
     loops: &HashSet<Name>,
-    channels: &mut HashMap<Name, Type>,
+    channels: &mut HashMap<Name, Restated>,
 ) {
-    let mut changed = false;
+    // Only the binding's own type restates the channel: another slot of the same `let`, such as
+    // its result type, hides what the body computes and leaves the channel's place as it was.
+    let channel_before = match &e.node {
+        TypedExprNode::Let { binding, .. } if binding.ty.as_feed().is_some() => {
+            Some(binding.ty.clone())
+        }
+        _ => None,
+    };
     e.walk_type_slots_mut(|ty| {
         if !channels.is_empty() {
             *ty = places_restated(ty, channels);
@@ -863,15 +871,20 @@ fn hide_at_loop_exits(
             .any(out_of_scope)
         {
             *ty = hidden(ty, &out_of_scope);
-            changed = true;
         }
     });
     let id = e.node_id();
-    if changed
+    if let Some(from) = channel_before
         && let TypedExprNode::Let { binding, .. } = &e.node
-        && binding.ty.as_feed().is_some()
+        && binding.ty != from
     {
-        channels.insert(binding.name.clone(), binding.ty.clone());
+        channels.insert(
+            binding.name.clone(),
+            Restated {
+                from,
+                to: binding.ty.clone(),
+            },
+        );
     }
     let depth = scope.len();
     crate::ccl::scope::for_each_scoped_item_mut(e, &mut |item| match item {
@@ -900,7 +913,7 @@ fn hide_at_loop_exits(
             }
         }
         TypedExprNode::Feed { name, value, .. } => {
-            if let Some((_, row)) = channels.get(name).and_then(Type::as_feed)
+            if let Some((_, row)) = channels.get(name).and_then(|r| r.to.as_feed())
                 && value.ty != *row
             {
                 box_at(value, row.clone());
@@ -916,21 +929,33 @@ fn reads_any(ty: &Type, names: &[Name]) -> bool {
     names.iter().any(|n| free.contains(n))
 }
 
-/// Restate a channel's references and collection reads at its assembled row type.
-fn places_restated(ty: &Type, channels: &HashMap<Name, Type>) -> Type {
+/// A channel whose binding's place type [`hide_at_loop_exits`] changed: `from` is the place type
+/// the binding had, and `to` the one it has.
+struct Restated {
+    from: Type,
+    to: Type,
+}
+
+/// Restate each reference to a restated channel's place, and each read of its collection, at the
+/// channel's new place type ([`Restated`]).
+///
+/// A reference is a slot holding the binding's old place type or its read view. Another data
+/// function over the channel's domain, such as a projection of its rows, keeps its own type.
+fn places_restated(ty: &Type, channels: &HashMap<Name, Restated>) -> Type {
     if let Type::Fun {
         domain,
         fun_kind: crate::ccl::FunKind::Data(_),
         ..
     } = ty.read_value_type().peel_refinements()
         && let Type::ChanDom(name, _) = domain.peel_refinements()
-        && let Some(place_ty) = channels.get(name)
+        && let Some(Restated { from, to }) = channels.get(name)
     {
-        return if ty.is_place() {
-            place_ty.clone()
-        } else {
-            place_ty.read_value_type().clone()
-        };
+        if ty == from {
+            return to.clone();
+        }
+        if ty == from.read_value_type() {
+            return to.read_value_type().clone();
+        }
     }
     let mut out = ty.clone();
     out.walk_children_mut(|c| *c = places_restated(c, channels));

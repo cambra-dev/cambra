@@ -32,17 +32,31 @@ use indoc::{formatdoc, indoc};
 /// Assert `code` fails to compile with an error whose rendering contains
 /// `needle` (pins the specific failure).
 fn check_compile_error(code: &str, needle: &str) {
-    let mut ctx = GlobalContext::default();
-    let loaded = LoadedProgram::from_text("<transactional-test>", code);
-    let err = match compile_program(&mut ctx, &loaded) {
-        Ok(_) => panic!("expected a compile error containing {needle:?}; program compiled"),
-        Err(e) => e,
-    };
-    let rendered = render_errors(&err, loaded.sources());
+    let rendered = compile_errors(code);
     assert!(
         rendered.contains(needle),
         "expected compile error to contain {needle:?}; got:\n{rendered}"
     );
+}
+
+/// `code`, which the language accepts, is refused as a compiler gap: an internal error
+/// containing `needle`.
+fn check_gap(code: &str, needle: &str) {
+    let rendered = compile_errors(code);
+    assert!(
+        rendered.contains("internal compiler error in lowering") && rendered.contains(needle),
+        "expected an internal error containing {needle:?}; got:\n{rendered}"
+    );
+}
+
+/// The rendered errors of `code`, which must not compile.
+fn compile_errors(code: &str) -> String {
+    let mut ctx = GlobalContext::default();
+    let loaded = LoadedProgram::from_text("<transactional-test>", code);
+    match compile_program(&mut ctx, &loaded) {
+        Ok(_) => panic!("expected a compile error; program compiled"),
+        Err(e) => render_errors(&e, loaded.sources()),
+    }
 }
 
 // NOTE — **`await_final` pins when these reads happen, not the order the commits
@@ -869,7 +883,7 @@ fn progress_feed_grant_deny() {
 }
 
 /// Replies from two `with begin():` sites join into one channel whose arms are each keyed by
-/// their own site's items: the loop's positions, and the standalone block's singleton.
+/// their own site's positions: the loop's, and the top position of the standalone block.
 #[test]
 fn reply_union_over_two_sites_is_keyed_by_item() {
     let mut ctx = GlobalContext::default();
@@ -889,10 +903,7 @@ fn reply_union_over_two_sites_is_keyed_by_item() {
             out
         "#},
     );
-    assert_eq!(
-        ast.ty.to_string(),
-        "({`out<<{0..2} | `out<<#1{0..1}} ⤇ Int)"
-    );
+    assert_eq!(ast.ty.to_string(), "({`out<<{0..2} | `out<<#1} ⤇ Int)");
 }
 
 // ---------------------------------------------------------------------------
@@ -1946,7 +1957,7 @@ fn writer_source_depending_on_its_own_store_s_await_rejected() {
                     b := b + r
             await_final(b)
         "#},
-        "iteration source depends on `await_final(a)`",
+        "inputs depend on `await_final(a)`",
     );
 }
 
@@ -1995,7 +2006,7 @@ fn writer_body_depending_on_an_await_laundered_through_an_accumulator_rejected()
                     b := b + acc
             await_final(b)
         "#},
-        "body depends on `await_final(a)`",
+        "inputs depend on `await_final(a)`",
     );
 }
 
@@ -3115,13 +3126,13 @@ fn induction_write_inside_begin_block_rejected() {
 }
 
 /// A *guarded* induction write in a **mixed** block — one whose transaction *does* commit a
-/// root cell — is rejected. `check_no_induction_only_transactions`
-/// passes (the transaction commits `total`), but the guarded `cnt += 1` is not liftable
-/// by `partition_spine` and would be silently dropped from the decision record.
-/// A dedicated pre-check (`check_no_guarded_induction_write_in_txn`) catches it.
+/// root cell. `check_no_induction_only_transactions` passes (the transaction commits
+/// `total`), but staging leaves the guarded `cnt += 1` in the block, where the decision
+/// record has no slot for it: a compiler gap, refused as one
+/// (`check_no_guarded_induction_write_in_txn`).
 #[test]
-fn guarded_induction_write_in_mixed_block_rejected() {
-    check_compile_error(
+fn guarded_induction_write_in_mixed_block_is_a_gap() {
+    check_gap(
         indoc! {r#"
             total: Cell(Int) := 0
             cnt: Mut(Int) := 0
@@ -3132,19 +3143,17 @@ fn guarded_induction_write_in_mixed_block_rejected() {
                         cnt := cnt + 1
             cnt
         "#},
-        "guarded induction write inside a transaction is not supported",
+        "is written under an `if` or a `match` arm inside",
     );
 }
 
-/// An induction write inside a mixed block whose value reads a binding made
-/// before a write the lift crosses is rejected. `partition_spine` lifts
-/// `cnt2 := cnt2 + y` onto the enclosing loop carrying `y`'s definiens, which
-/// would put `y`'s read of `cnt` after `cnt := cnt + 1` and report 10, 20, 30
-/// instead of 0, 10, 20. A dedicated pre-check
-/// (`check_no_induction_write_reading_past_a_write`) catches it.
+/// An induction write inside a mixed block reads a binding made before a write in the
+/// same block: staging moves the binding, the write and the induction write out of the
+/// block in order, so `y` reads `cnt` before `cnt := cnt + 1` and `cnt2` adds 0, 10
+/// and 20.
 #[test]
-fn induction_write_reading_past_a_lifted_write_rejected() {
-    check_compile_error(
+fn induction_write_reading_a_binding_made_before_a_write() {
+    check_scalar(
         indoc! {r#"
             store: Cell(Int) := 0
             cnt: Mut(Int) := 0
@@ -3157,30 +3166,27 @@ fn induction_write_reading_past_a_lifted_write_rejected() {
                     cnt2 := cnt2 + y
             cnt2
         "#},
-        "reads a value bound before `cnt` was written in the same block",
+        Value::int(30),
     );
 }
 
-/// The same rejection through a **key**: a lifted keyed write's key rides the
-/// discharge the value does, so `k`, bound before `cnt := cnt + 10`, would key
-/// the write at 15 and 25 rather than 5 and 15.
+/// The same through a **key**: `k`, bound before `cnt := cnt + 10`, keys the writes at
+/// 5 and 15.
 #[test]
-fn induction_keyed_write_reading_past_a_lifted_write_rejected() {
-    check_compile_error(
-        indoc! {r#"
-            store: Cell(Int) := 0
-            cnt: Mut(Int) := 5
-            m: Mut(Map(Int, Int)) := box(map([(0, 0)]))
-            for x in [1, 2]:
-                with begin():
-                    store := store + x
-                    k = cnt
-                    cnt := cnt + 10
-                    m[k] := x
-            m
-        "#},
-        "reads a value bound before `cnt` was written in the same block",
-    );
+fn induction_keyed_write_reading_a_binding_made_before_a_write() {
+    let value = final_mut_var_value(indoc! {r#"
+        store: Cell(Int) := 0
+        cnt: Mut(Int) := 5
+        m: Mut(Map(Int, Int)) := box(map([(0, 0)]))
+        for x in [1, 2]:
+            with begin():
+                store := store + x
+                k = cnt
+                cnt := cnt + 10
+                m[k] := x
+        m
+    "#});
+    assert_eq!(map_entries_int(&value), vec![(0, 0), (5, 1), (15, 2)]);
 }
 
 /// C3: a write to a root cell *outside* any `with begin():` block
@@ -6508,9 +6514,8 @@ fn mixed_txn_and_induction_store_accumulates() {
 
 /// Stage-2 interop: the induction write sits *physically inside* the `with
 /// begin():` block (`store := store + r; cnt := cnt + 1`), the literal
-/// worked-example form. `transact_phase` partitions the transaction by mutable variable domain —
-/// the mutable variable write forms the commit decision; the induction `cnt` write is
-/// lifted onto the enclosing loop as its own recurrence — so the result matches
+/// worked-example form. Staging moves the `cnt` write out of the block, before its
+/// transaction, so the commit decision writes `store` alone and the result matches
 /// the sibling form: `resps << cnt` yields the request-indexed running total.
 #[test]
 fn mixed_txn_and_induction_write_inside_block() {
@@ -6531,8 +6536,8 @@ fn mixed_txn_and_induction_write_inside_block() {
 }
 
 /// Stage-2 interop, mutable variable side: with the induction write inside the block, the
-/// mutable variable still accumulates transactionally (0 + 10 + 20 + 30 = 60) and the
-/// lifted induction `cnt` stays out of the atomic commit.
+/// mutable variable still accumulates transactionally (0 + 10 + 20 + 30 = 60), and `cnt`,
+/// whose write staging moves out of the block, stays out of the atomic commit.
 #[test]
 fn mixed_txn_and_induction_write_inside_block_store_accumulates() {
     check_tile(
@@ -6549,13 +6554,10 @@ fn mixed_txn_and_induction_write_inside_block_store_accumulates() {
     );
 }
 
-/// Lifting `cnt := cnt + 1` out of a transaction leaves the transaction no read of `cnt`.
-/// A-normalization binds the read (`let __anf ^= cnt in cnt := __anf + 1`) and the lift carries
-/// that value out with the write, so leaving the binding behind would make the transactional
-/// remainder claim a read it no longer makes, and `fold_cross_domain_loops` would fold every loop
-/// writing `cnt` into a cross-domain letrec for an accumulator no commit decision reads.
-/// `partition_spine` drops the binding instead. `cnt` counts 2 increments written inside the
-/// `with begin():` block and 2 from the sibling loop.
+/// Moving `cnt := cnt + 1` out of a transaction leaves the transaction no read of `cnt`.
+/// A-normalization binds the read (`let __anf ^= cnt in cnt := __anf + 1`), and the read leaves
+/// the block with the write, so the block's request carries no value of `cnt`. `cnt` counts 2
+/// increments written inside the `with begin():` block and 2 from the sibling loop.
 #[test]
 fn induction_write_in_block_leaves_no_read_of_its_accumulator() {
     check_tile(
@@ -6574,13 +6576,11 @@ fn induction_write_in_block_leaves_no_read_of_its_accumulator() {
     );
 }
 
-/// The same drop with the sibling loop's own `with begin():` block: each loop
-/// lifts a write to the shared `cnt`, and neither transaction reads it. Both folds
-/// name the one accumulator, so a stale read-binding leaves `cnt` free at the
-/// top and `splice_stores`' escape check reports it. `store` accumulates
-/// 1 + 2 + 3 + 4 = 10.
+/// The same with the sibling loop's own `with begin():` block: staging moves each loop's
+/// write to the shared `cnt` out of its block, and neither transaction reads `cnt`.
+/// `store` accumulates 1 + 2 + 3 + 4 = 10.
 #[test]
-fn two_txn_loops_lifting_writes_to_one_accumulator() {
+fn two_txn_loops_writing_one_accumulator_in_their_blocks() {
     check_tile(
         indoc! {r#"
             store: Cell(Int) := 0
@@ -6599,12 +6599,10 @@ fn two_txn_loops_lifting_writes_to_one_accumulator() {
     );
 }
 
-/// The lift preserves the relative order of the writes it moves, so a value bound
-/// after the write it reads travels unchanged. `y` is bound after `cnt := cnt + 1`,
-/// so it reads the post-increment `cnt` at the lift destination just as it did in
-/// the block, and `cnt2` accumulates 10 + 20 + 30 = 60.
-/// `induction_write_reading_past_a_lifted_write_rejected` is the same program with
-/// that binding before the write.
+/// Staging moves the writes and the binding out of the block in order, so a value bound
+/// after the write it reads reads the post-increment `cnt`, and `cnt2` accumulates
+/// 10 + 20 + 30 = 60. `induction_write_reading_a_binding_made_before_a_write` is the same
+/// program with that binding before the write.
 #[test]
 fn induction_write_reads_a_binding_made_after_the_write() {
     check_tile(
@@ -6625,9 +6623,8 @@ fn induction_write_reads_a_binding_made_after_the_write() {
 }
 
 /// Stage-3 cross-domain read: a commit decision reads an induction accumulator at
-/// its request position (`store := store + cnt` inside the block). The accumulator
-/// is threaded through the writer source (a `zip` of the loop iter and `cnt`'s
-/// per-position view) and the commit engine co-iterates it — so `cnt` = 1,2,3 and
+/// its request position (`store := store + cnt` inside the block). The block's request
+/// carries `cnt`'s value at its position, so `cnt` = 1,2,3 and
 /// the mutable variable accumulates 0 + 1 + 2 + 3 = 6. `cnt` sequences on the request loop
 /// (its own domain), independent of the commit clock.
 #[test]
@@ -6648,17 +6645,10 @@ fn commit_decision_reads_induction_accumulator() {
 
 /// Cross-domain read, **broadcast** side: the commit decision reads an induction
 /// accumulator written by a *different, completed* loop (`cnt` accumulates over
-/// `[1,2,3]` → 3; the txn loop over `[10,20]` reads it). Unlike the co-indexed
-/// case above (same loop → request-indexed `zip`), a different loop's accumulator
-/// has no per-request correspondence, so its final value is broadcast into every
-/// transaction. Observed via a reply **inside the transaction** (commit-ordered) — not a trailing
+/// `[1,2,3]` → 3; the txn loop over `[10,20]` reads it). The read stands after that
+/// loop, so every request carries its final value. Observed via a reply **inside the transaction** (commit-ordered) — not a trailing
 /// block's read, which reads at whatever place the engine gives it — so the committed
 /// values are deterministic: `pool` draws down `100 → 97 → 94` over items 0, 1.
-/// Exercises the writer's deferred-wakeup convergence: the broadcast `cnt`'s
-/// `ExtractFinal` is empty until its loop's own cycle drains, so the writer
-/// re-arms itself on the wakeup queue each not-ready pull rather than deadlocking
-/// on a commit frontier that does not advance; the reply inside the transaction demands each
-/// commit and drives that convergence.
 #[test]
 fn commit_decision_reads_cross_loop_accumulator_broadcast() {
     check_tile(
@@ -7787,14 +7777,13 @@ fn match_arm_reply_inside_a_transaction_block() {
     );
 }
 
-/// A guarded *induction* write inside a block is rejected through a `match` arm as
+/// A guarded *induction* write inside a block is refused through a `match` arm as
 /// through an `if` arm. Without the arm the write escapes the pre-strip check and
-/// reaches `transact_phase`'s unrecorded-write-key panic, so the rejection is what
-/// keeps a real diagnostic in front of the author.
+/// reaches `transact_phase`'s unrecorded-write-key panic.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-fn guarded_induction_write_in_a_match_arm_is_rejected() {
-    check_compile_error(
+fn guarded_induction_write_in_a_match_arm_is_a_gap() {
+    check_gap(
         indoc! {"
             bal: Cell(Int) := 0
             cnt := 0
@@ -8076,6 +8065,23 @@ fn a_block_value_in_a_list_is_refused() {
     for r in [10, 20]:
         out << take(r)
 "}, "[180, 140]")]
+// A branch in a function each iteration calls, one of whose arms ends in a value computed from a
+// block's and the other in a value computed without one: the loop splits at the read, after the
+// branch has recorded the arm it ran.
+#[case::a_branch_in_a_call_one_arm_reading_a_block(indoc! {"
+    pool: Cell(Int) := 100
+    def f(r):
+        if r > 15:
+            v = with begin():
+                pool := pool - r
+                pool
+            v * 2
+        else:
+            r + 1
+    out = test_sink()
+    for r in [10, 20]:
+        out << f(r)
+"}, "[11, 160]")]
 // Over a concatenation, whose positions have no order: the blocks' transactions order no
 // loop, and each position keeps its own value.
 #[case::over_a_concatenation(indoc! {"
@@ -8099,6 +8105,72 @@ fn a_block_value_in_a_list_is_refused() {
 "}, "[(): 12]")]
 fn a_block_value_in_a_loop(#[case] code: &str, #[case] expected: &str) {
     check_sink(code, expected);
+}
+
+/// A block in a loop nested in a branch of another loop: written there, through a comprehension,
+/// and through a comprehension in an arm of a called function. The inner loop runs only at the
+/// positions where the branch holds, so the stage channel its requests ride has those positions
+/// alone, and the store takes 10 and 20 once.
+#[rstest]
+#[case::a_nested_loop(indoc! {"
+    for x in [1, 2]:
+        if x > 1:
+            for s in [10, 20]:
+                with begin():
+                    pool := pool - s
+"})]
+#[case::a_comprehension(indoc! {"
+    for x in [1, 2]:
+        if x > 1:
+            _ = sum([take(s) for s in [10, 20]])
+"})]
+#[case::a_comprehension_in_an_arm_of_a_call(indoc! {"
+    def f(x):
+        if x > 1:
+            sum([take(s) for s in [10, 20]])
+        else:
+            0
+    for x in [1, 2]:
+        _ = f(x)
+"})]
+fn a_block_in_a_loop_nested_in_a_branch(#[case] body: &str) {
+    check_tile(
+        &formatdoc! {"
+            pool: Cell(Int) := 100
+            def take(n):
+                with begin():
+                    pool := pool - n
+                n
+            {body}
+            await_final(pool)
+        "},
+        Tile::Scalar(ColumnValue::ints(vec![70])),
+    );
+}
+
+/// A loop accumulates the value of a branch in a call, one arm of which reads a block's value. The
+/// accumulator is written after the loop splits at the read, and used nowhere before it:
+/// 10 + 40 + 60.
+#[test]
+fn a_loop_accumulates_a_branch_reading_a_block() {
+    check_scalar(
+        indoc! {"
+            pool: Cell(Int) := 100
+            total := 0
+            def f(r):
+                if r > 15:
+                    v = with begin():
+                        pool := pool - r
+                        r
+                    v * 2
+                else:
+                    r
+            for r in [10, 20, 30]:
+                total := total + f(r)
+            total
+        "},
+        Value::int(110),
+    );
 }
 
 /// A feed whose positions depend on a block's value: fed in a loop iterating a block's values,
@@ -8575,8 +8647,8 @@ fn a_block_value_in_a_branch(#[case] code: &str, #[case] expected: &[&str]) {
 }
 
 /// A feed inside a block in a branch whose condition reads a binding around it: the reply is
-/// keyed by the singleton's item, and the store's types never name the binding, since the site
-/// gates its source on the condition.
+/// keyed by the top position, as a feed outside every loop is, and the store's types never name
+/// the binding.
 #[test]
 fn a_feed_in_a_block_under_a_condition_on_a_binding() {
     check_sink(
@@ -8590,7 +8662,7 @@ fn a_feed_in_a_block_under_a_condition_on_a_binding() {
                     out << pool
             out << 0
         "},
-        "[`out<<(0): 97, `out<<#1(()): 0]",
+        "[`out<<(()): 97, `out<<#1(()): 0]",
     );
 }
 
@@ -8680,6 +8752,20 @@ fn a_block_value_in_a_branch_feeds_an_accumulator() {
                 log := log + 1
     await_final(log)
 "}, 2)]
+// A block reads the total of a feed of an earlier block's values, both blocks writing the same
+// variable: the feed's channel reads the store's replies and joins its group. The values fed are
+// 99 and 97, or 98 and 97, and either way the last block takes 19 from 97.
+#[case::the_same_variable_through_a_feed(indoc! {"
+    vals: Feed(Int)
+    for x in [1, 2]:
+        a = with begin():
+            pool := pool - x
+            pool
+        vals << a
+    with begin():
+        pool := pool - sum(vals) // 10
+    await_final(pool)
+"}, 78)]
 fn a_block_reading_another_blocks_value(#[case] code: &str, #[case] expected: i64) {
     check_scalar(
         &format!("pool: Cell(Int) := 100\nlog: Cell(Int) := 0\n{code}\n"),
@@ -8687,24 +8773,108 @@ fn a_block_reading_another_blocks_value(#[case] code: &str, #[case] expected: i6
     );
 }
 
-/// A block reading another block's value over a concatenation is not compiled yet: the later
-/// site's source carries the earlier block's values per part of the concatenation, which no
-/// tagged form of a fed source builds. It is refused as an internal error.
+/// A block reads another block's value over a concatenation: the later block's request reads the
+/// value at the position of the concatenation where it stands. `q` sums `p` after each commit,
+/// whose order fixes the total.
 #[test]
-fn a_block_reading_another_blocks_value_over_a_concatenation_is_refused() {
-    check_compile_error(
+fn a_block_reading_another_blocks_value_over_a_concatenation() {
+    crate::it::differential::check_dispatched_outcomes(
         indoc! {"
             p: Cell(Int) := 0
             q: Cell(Int) := 0
+            out = test_sink()
             for x in [1, 2] ++ [3]:
                 v = with begin():
                     p := p + x
                     p
                 with begin():
                     q := q + v
-            await_final(q)
+            out << await_final(q)
         "},
-        "no tagged fed form is built yet",
+        &["[(): 10]", "[(): 11]", "[(): 13]", "[(): 14]"],
+    );
+}
+
+/// A block's request on one variable's store reads a block's value on a second store, whose request
+/// reads a block's value on the first. The requests make the two stores' groups one cycle, which
+/// the compiler does not merge: a compiler gap, refused as one.
+#[test]
+fn blocks_reading_values_back_and_forth_across_two_stores_is_a_gap() {
+    check_gap(
+        indoc! {"
+        p: Cell(Int) := 100
+        q: Cell(Int) := 0
+        for x in [1, 2]:
+            a = with begin():
+                p := p - x
+                p
+            b = with begin():
+                q := q + a
+                q
+            with begin():
+                p := p - b // 100
+        await_final(p) * 1000 + await_final(q)
+    "},
+        "is on a cycle through two recursive groups",
+    );
+}
+
+/// A loop variable used before a block and written after the read of the block's value passes
+/// its value through the block: a compiler gap, refused as one.
+#[test]
+fn a_loop_variable_passing_through_a_block_is_a_gap() {
+    check_gap(
+        indoc! {"
+            pool: Cell(Int) := 100
+            t := 0
+            for y in [10, 20]:
+                t += y
+                a = with begin():
+                    pool := pool - t
+                    pool
+                t += a
+            await_final(pool)
+        "},
+        "which passes the variable's value through the block",
+    );
+}
+
+/// A variable that is not a cell, written in a block from what the transaction reads: the write
+/// leaves the block, and its value is known only once the transaction commits. A compiler gap,
+/// refused as one.
+#[test]
+fn a_variable_written_in_a_block_from_what_its_transaction_reads_is_a_gap() {
+    check_gap(
+        indoc! {"
+            pool: Cell(Int) := 100
+            cnt := 0
+            for r in [1, 2]:
+                with begin():
+                    pool := pool - r
+                    cnt := cnt + pool
+            cnt
+        "},
+        "is written in a `with begin():` block from what the transaction reads",
+    );
+}
+
+/// A block feeding a channel declared in the loop around it, one channel per position: staging
+/// does not route a block's feed to such a channel. A compiler gap, refused as one.
+#[test]
+fn a_block_feeding_a_channel_declared_in_its_loop_is_a_gap() {
+    check_gap(
+        indoc! {"
+        t: Cell(Int) := 0
+        sums: Feed(Int)
+        for r in [1, 2]:
+            o: Feed(_)
+            with begin():
+                t := t + r
+                o << t
+            sums << sum(o)
+        sum(sums)
+    "},
+        "a channel declared in a loop or a branch around the block",
     );
 }
 
@@ -8962,7 +9132,6 @@ fn a_transaction_in_a_nested_loop_commits_at_every_pair(#[case] nest: &str) {
 /// comprehension stands, before the loop writes it again: `acc` is 1 and then 103.
 #[rstest]
 #[case::in_its_element("_ = sum([take(acc * s) for s in [10, 20]])", 100 - 30 - 103 * 30)]
-#[case::in_its_filter("_ = sum([take(acc * s) for s in [10, 20] if acc > 1])", 100 - 103 * 30)]
 #[case::over_two_generators_with_a_filter(
     "_ = sum([take(acc * r * s) for r in [1, 2] for s in [10, 20] if r * s > 10])",
     100 - 80 - 103 * 80
@@ -8991,6 +9160,29 @@ fn a_transaction_in_a_comprehension_reads_its_loops_accumulator(
     check_scalar(&source, Value::int(pool));
 }
 
+/// A comprehension holding a block is a loop over the comprehension's domain, so a filter reading
+/// an accumulator of a loop around it is a loop whose source reads the accumulator: a compiler
+/// gap, refused as one.
+#[test]
+fn a_transaction_in_a_comprehension_filtered_on_its_loops_accumulator_is_a_gap() {
+    check_gap(
+        indoc! {r#"
+        pool: Cell(Int) := 100
+        def take(n):
+            with begin():
+                pool := pool - n
+            n
+        acc := 0
+        for x in [1, 2]:
+            acc += x
+            _ = sum([take(acc * s) for s in [10, 20] if acc > 1])
+            acc += 100
+        await_final(pool)
+    "#},
+        "a loop whose source reads a mutable variable the loops write",
+    );
+}
+
 /// A filter over several generators conditions the innermost element on the tuple of their
 /// items: the pairs whose product passes take 2 + 2 + 4.
 #[test]
@@ -9007,68 +9199,57 @@ fn a_transaction_in_a_filtered_comprehension_over_two_generators() {
     check_scalar(source, Value::int(92));
 }
 
-/// A block in value position in a loop that reads an accumulator the loop or a loop around it
-/// writes, or a binding computed from one, is refused at the block: its store would read the loops
-/// while the loops read the store.
+/// A block in value position in a loop reads an accumulator that the loop or a loop around it
+/// writes, or a binding computed from one: the request carries the accumulator's value at the
+/// block's position, and the block's value is what its transaction commits there. Each order of
+/// the commits gives its own values.
 #[rstest]
 #[case::an_accumulator_of_the_loop(
     indoc! {"
         pool: Cell(Int) := 100
-        out: Feed(_)
+        out = test_sink()
         acc := 0
-        for r in [10, 20, 30]:
+        for r in [10, 20]:
             acc += r
             got = with begin():
                 pool := pool - acc
                 pool
             out << got
-        out
     "},
-    "reads a variable a loop around it accumulates into"
+    &["[90, 60]", "[60, 70]"]
 )]
 #[case::a_binding_computed_from_an_accumulator(
     indoc! {"
         pool: Cell(Int) := 100
-        out: Feed(_)
+        out = test_sink()
         acc := 0
-        for r in [10, 20, 30]:
+        for r in [10, 20]:
             acc += r
             d = acc * 2
             got = with begin():
                 pool := pool - d
                 pool
             out << got
-        out
     "},
-    "reads a variable a loop around it accumulates into, or a binding computed from one"
+    &["[80, 20]", "[20, 40]"]
 )]
 #[case::an_accumulator_of_an_outer_loop(
     indoc! {"
         pool: Cell(Int) := 100
-        out: Feed(_)
+        out = test_sink()
         acc := 0
         for r in [10, 20]:
             acc += r
             for s in [1, 2]:
                 got = with begin():
                     pool := pool - acc * s
-                    pool
+                    acc * s
                 out << got
-        out
     "},
-    "reads a variable a loop around it accumulates into"
+    &["[(_0: 0, _1: 0): 10, (_0: 0, _1: 1): 20, (_0: 1, _1: 0): 30, (_0: 1, _1: 1): 60]"]
 )]
-fn a_block_value_reading_its_loop_is_refused_at_the_block(
-    #[case] code: &str,
-    #[case] needle: &str,
-) {
-    let message = compile_panic(code);
-    assert!(
-        message.contains(needle)
-            && message.contains("with begin():")
-            && !message.contains("internal compiler error"),
-        "{message}"
-    );
+fn a_block_value_reads_its_loops_accumulator(#[case] code: &str, #[case] outcomes: &[&str]) {
+    crate::it::differential::check_dispatched_outcomes(code, outcomes);
 }
 
 /// A function body ending in a block has the block's value, as one ending in an `if` has the `if`'s
@@ -9128,7 +9309,7 @@ fn a_block_value_reading_its_loop_is_refused_at_the_block(
         with begin():
             out << pool
     "},
-    &["[90]"]
+    &["[(): 90]"]
 )]
 fn a_function_ending_in_a_block_has_its_value(#[case] code: &str, #[case] outcomes: &[&str]) {
     crate::it::differential::check_dispatched_outcomes(code, outcomes);
@@ -9154,8 +9335,8 @@ fn a_function_ending_in_a_bound_block_value_or_a_feed() {
             spend(20)
         "},
         &[
-            "[`out<<(()): 90, `spend()/spend.out<<(0): 70]",
-            "[`out<<(()): 70, `spend()/spend.out<<(0): 80]",
+            "[`out<<(()): 90, `spend()/spend.out<<(()): 70]",
+            "[`out<<(()): 70, `spend()/spend.out<<(()): 80]",
         ],
     );
 }
@@ -9305,21 +9486,27 @@ fn a_feed_under_a_condition_on_a_block_value() {
     );
 }
 
-/// A block reading a channel its loop declares is refused: a copy of the declaring binding into
-/// the block's site would be a second channel (`has_effect` in `refuse_conditional_sites`). The
-/// declaration causes nothing, so the refusal rests on the binding's value holding a `Defer`.
-#[test]
-fn a_block_reading_a_channel_its_loop_declares_is_refused() {
-    check_compile_error(
-        indoc! {"
-            t: Cell(Int) := 0
-            for r in [1, 2]:
-                o: Feed(_)
-                with begin():
-                    t := t + sum(o) + r
-            await_final(t)
-        "},
-        "reading or under a condition reading a binding in its loop or branch",
+/// A block reads a channel its loop declares: the channel's contents leave the block as a value,
+/// which the request carries. `o` collects `r` and `2r`, so the commits add 3 + 1 and 6 + 2.
+#[rstest]
+#[case::fed_by_an_inner_loop(indoc! {"
+    for r in [1, 2]:
+        o: Feed(_)
+        for x in [1, 2]:
+            o << x * r
+        with begin():
+            t := t + sum(o) + r
+"}, 12)]
+#[case::never_fed(indoc! {"
+    for r in [1, 2]:
+        o: Feed(_)
+        with begin():
+            t := t + sum(o) + r
+"}, 3)]
+fn a_block_reads_a_channel_its_loop_declares(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(
+        &format!("t: Cell(Int) := 0\n{code}\nawait_final(t)\n"),
+        Value::int(expected),
     );
 }
 
@@ -9416,9 +9603,9 @@ fn a_block_reads_a_variable_its_inlined_call_declares(#[case] body: &str, #[case
     );
 }
 
-/// A block reading a variable that its loop's body declares, where a loop or a branch that also
-/// outputs writes the variable, is refused: the variable is left after inlining, and its value
-/// has no copy for the block's site (`has_effect` in `refuse_conditional_sites`).
+/// A block reads a variable that its loop's body declares, where a loop or a branch that also
+/// outputs writes the variable: the variable's value at the block is what the request carries.
+/// The first case takes 6 and 12, the second 1 and 20.
 #[rstest]
 #[case::accumulated_by_an_inner_loop(indoc! {"
     def handle(r):
@@ -9427,26 +9614,28 @@ fn a_block_reads_a_variable_its_inlined_call_declares(#[case] body: &str, #[case
             n := n + x * r
         with begin():
             pool := pool - n
-"})]
-#[case::written_in_a_branch_that_outputs(indoc! {r#"
+"}, 82)]
+#[case::written_in_a_branch_that_outputs(indoc! {"
     def handle(r):
         n := r
         if r > 1:
             n := n * 10
-            stdout::writeln("big")
+            with begin():
+                log := log + 1
         with begin():
             pool := pool - n
-"#})]
-fn a_block_reading_a_variable_its_loop_declares_is_refused(#[case] handle: &str) {
-    check_compile_error(
+"}, 79)]
+fn a_block_reads_a_variable_its_loop_declares(#[case] handle: &str, #[case] expected: i64) {
+    check_tile(
         &formatdoc! {"
-            import std::io::stdout
             pool: Cell(Int) := 100
+            log: Cell(Int) := 0
             {handle}
             for r in [1, 2]:
                 handle(r)
+            await_final(pool)
         "},
-        "or a variable declared there and written in a loop, or in a branch that also outputs",
+        Tile::Scalar(ColumnValue::ints(vec![expected])),
     );
 }
 

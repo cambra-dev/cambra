@@ -1946,9 +1946,11 @@ its keys. The operator validates proposals and serializes commits on the store's
   proposal and publishes the latest outcome for each writer. The proposal carries its item's
   source position. Writer inputs are
   wired after construction through a cyclic `FanOut`, so each driver reads the published store
-  snapshot. A writer's source may read another writer's item-keyed tap (`WriterSite::fed_back`):
-  `build_commit_store` reads the item collection through a weak recurrence
-  slot. The tap's key closes when that writer finishes, independent of the reading writer.
+  snapshot. A writer's source may read a value the store computes from another writer's
+  item-keyed tap (the `Transact`'s `fed_back`): `build_commit_store` reads the tap's item
+  collection through a weak recurrence slot, and converts each computed value once, before the
+  first writer whose source can read it. The tap's key closes when that writer finishes,
+  independent of the reading writer.
 - **`TransactDriver` / `TransactDriverProducer`** — one per `with begin():` site: it owns the
   transaction source, folds `(frontier, snapshot)` for the site's read keys out of the cyclic store,
   and produces the decision body's `(snap…, item)` input. A row is emitted once per `(item,
@@ -1967,8 +1969,8 @@ its keys. The operator validates proposals and serializes commits on the store's
   Each consumption decides the driver's newest live position and appends a `{snap, writes,
   pos}` proposal with `entry_accesses` for planned map entries. The driver supplies `pos`, the
   item's source position (`F_ITEM_POSITION`). When the decision also reads an
-  induction accumulator, that value arrives co-iterated in the writer *source* or broadcast as a
-  constant — see
+  induction accumulator, that value arrives in the writer's source item, which the block's
+  request carries — see
   [mutability.md](../ccl/design/mutability.md#reading-an-induction-accumulator-in-a-commit-decision),
   "Reading an induction accumulator in a commit decision".
 

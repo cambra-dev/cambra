@@ -935,27 +935,6 @@ fn refused(#[case] code: &str, #[case] needle: &str) {
     "an exception raised inside a Lambda",
     "raise x"
 )]
-// Each iteration of a loop an exception escapes runs where no earlier one raised, which a
-// block's site cannot carry yet.
-#[case::a_loop_of_blocks_an_exception_escapes(
-    indoc! {"
-        pool: Cell(Int) := 100
-        out: Feed(_)
-        r = try:
-                for x in [1, 2]:
-                    with begin():
-                        pool := pool - x
-                        if pool < 99:
-                            raise 7
-                0
-            except Int as e:
-                e
-        out << r
-        out
-    "},
-    "in a loop an exception escapes, is not compiled yet",
-    "with begin():"
-)]
 fn refused_at_its_source(#[case] code: &str, #[case] needle: &str, #[case] source: &str) {
     let message = compile_panic(code);
     assert!(
@@ -1469,21 +1448,9 @@ fn escaping_a_block(#[case] code: &str, #[case] expected: i64) {
     check_scalar(&format!("{defs}{code}"), Value::int(expected));
 }
 
-/// A block an exception escapes whose abort is not compiled, and one in a loop an exception
-/// escapes, which runs only where no earlier iteration raised, a condition on the loop's state,
-/// are refused rather than committed on every path.
+/// A block an exception escapes whose abort is not compiled is refused rather than committed on
+/// every path.
 #[rstest]
-#[case::an_exception_escaping_a_loop_of_blocks(indoc! {"
-    y = try:
-            for r in [10, 20, 5]:
-                with begin():
-                    pool := pool - r
-                    check(r)
-            0
-        except Int as e:
-            e
-    await_final(pool) + y
-"}, "in a loop an exception escapes, is not compiled yet")]
 #[case::an_induction_write_in_the_block(indoc! {"
     n := 0
     for r in [10, 20, 5]:
@@ -1515,6 +1482,50 @@ fn escaping_a_block_refused(#[case] code: &str, #[case] needle: &str) {
         pool: Cell(Int) := 100
     "};
     check_compile_error(&format!("{defs}{code}"), needle);
+}
+
+/// A loop of blocks that an exception escapes runs each block only where no earlier iteration
+/// raised, so the loop's state passes through its blocks: a compiler gap, refused as one.
+#[rstest]
+#[case::a_check_after_the_write(indoc! {"
+    def check(v):
+        if v > 15:
+            raise v
+    pool: Cell(Int) := 100
+    y = try:
+            for r in [10, 20, 5]:
+                with begin():
+                    pool := pool - r
+                    check(r)
+            0
+        except Int as e:
+            e
+    await_final(pool) + y
+"})]
+#[case::a_raise_on_the_committed_value(indoc! {"
+    pool: Cell(Int) := 100
+    out: Feed(_)
+    r = try:
+            for x in [1, 2]:
+                with begin():
+                    pool := pool - x
+                    if pool < 99:
+                        raise 7
+            0
+        except Int as e:
+            e
+    out << r
+    out
+"})]
+fn a_loop_of_blocks_an_exception_escapes_is_a_gap(#[case] code: &str) {
+    let message = compile_panic(code);
+    assert!(
+        message.contains("internal compiler error in lowering")
+            && message.contains(
+                "which passes the loop's state through the block; that is not staged yet"
+            ),
+        "{message}"
+    );
 }
 
 /// An exception escaping a block that only reads sends none of its outputs, as a writing

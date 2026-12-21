@@ -6829,6 +6829,7 @@ mod tests {
                 writers: Vec::new(),
                 domain: row.clone(),
                 parameter: Some(row.clone()),
+                fed_back: Vec::new(),
             }),
             TypedExpr::new(TypedExprNode::TraitFn {
                 trait_: Rc::new(crate::ccl::lower::std_instances()).std_trait(StdTrait::Addable),

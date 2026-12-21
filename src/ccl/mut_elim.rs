@@ -1828,8 +1828,29 @@ pub(crate) fn eliminate_sequential_variables(expr: Expr) -> Expr {
     crate::ccl::capabilities::discharge(&mut out, &|c| {
         c.variable().is_some_and(|n| declared.declares(n))
     });
+    // A variable the rewrite keeps may share its history type with an eliminated one: that type
+    // still states it.
+    let mut kept = Vec::new();
+    histories_of_kept(&out, &mut kept);
+    let histories: Vec<Type> = histories
+        .into_iter()
+        .filter(|h| !kept.contains(h))
+        .collect();
     erase_histories(&mut out, &histories);
     out
+}
+
+/// The types of the variables declared in `expr` that are not cells.
+fn histories_of_kept(e: &Expr, out: &mut Vec<Type>) {
+    if let TypedExprNode::MutDecl {
+        storage, binding, ..
+    } = &e.node
+        && !storage.is_cell()
+        && !out.contains(&binding.ty)
+    {
+        out.push(binding.ty.clone());
+    }
+    e.walk_children(|c| histories_of_kept(c, out));
 }
 
 /// The types of the variables `names` declared in `expr`: each a history ([`Type::History`]).
@@ -3170,16 +3191,9 @@ impl AccumulatorVariable {
     }
 }
 
-/// An induction loop folded into a single decision-factored history binding,
-/// *without* touching the continuation — the reusable core shared by the
-/// induction path ([`transform_loop`], which wraps it in a nested `LetRec`) and
-/// the transaction path ([`crate::ccl::transact_phase`], which merges the
-/// `binding` into a shared store letrec over the commit order, so a commit decision can read an
-/// induction accumulator at its request position — the `cnt(r)` cross-domain
-/// read). The caller applies `renames` to its continuation, recurses, prepends
-/// `reads`, and hoists `feed_views`. The `hist`/type/`accs` fields let the
-/// transaction phase synthesize a per-position accumulator read
-/// (`__hist ≫ .writes ≫ .acc` applied at a position).
+/// An induction loop folded into a single decision-factored history binding, without touching
+/// the continuation. The caller applies `renames` to its continuation, recurses, prepends `reads`,
+/// and hoists `feed_views`.
 pub(crate) struct InductionFold {
     /// `(__hist, λ r → …)` — the guarded induction history binding.
     pub binding: (TypedBinding, Expr),
@@ -3193,40 +3207,12 @@ pub(crate) struct InductionFold {
     /// For each of `feed_views`, the element predicate stating the condition the feed fires
     /// under at the loop's position, where one states it ([`restriction_at_position`]).
     pub restrictions: Vec<Option<Expr>>,
-    /// The history binder and its shape, for per-position accumulator reads.
+    /// The history binder.
     pub hist: Name,
-    pub hist_ty: Type,
-    pub decision_ty: Type,
     /// Accumulating variables in first-write order. The order is the layout; a
     /// variable's slot in the write set is named by its `field_key`
     /// (`writes.acc`), not by its position here.
     pub accs: Vec<AccumulatorVariable>,
-}
-
-impl InductionFold {
-    /// `__hist ≫ .writes ≫ .acc ≫ fired : domain ⇒ vty` — accumulator `i`'s writes,
-    /// read by the name it declares rather than by `i`.
-    /// A per-position cross-domain read of that accumulator (`acc(pos)`) is this
-    /// applied at `pos`; the transaction phase uses it to resolve a `commits(r)`
-    /// decision that reads an induction accumulator at its request position.
-    ///
-    /// The view is the slot's product, so the recording is the accumulating
-    /// variable's: one slot's stream, named on the statement that writes it.
-    /// Opening it here rather than at the call site is what puts it on the write
-    /// statement at all — the caller is `transact_phase`, which holds the
-    /// enclosing `transact.cross_domain_fold` recording on the loop statement and
-    /// has no access to [`AccumulatorVariable`]'s writes.
-    pub(crate) fn acc_view(&self, i: usize) -> Expr {
-        let acc = &self.accs[i];
-        let _g = acc.enter(ACCUMULATOR_LABEL, provenance::Nature::Expansion);
-        writes_key_view(
-            &self.hist,
-            &self.hist_ty,
-            &self.decision_ty,
-            &acc.name.field_key(),
-            &acc.ty,
-        )
-    }
 }
 
 /// See [`InductionFold`]. A loop with no accumulator folds to a map over its source.
@@ -3566,8 +3552,6 @@ pub(crate) fn fold_induction_loop(
         feed_views,
         restrictions,
         hist: h,
-        hist_ty,
-        decision_ty,
         accs,
     }
 }
@@ -3701,10 +3685,13 @@ impl Declared {
     }
 
     /// Record `name`, bound to `value`, as a value a recursive group computes where `value`
-    /// holds a recurrence or reads such a value: what `channelize` counts as one
-    /// (`channelize::recursive_values`).
+    /// declares a channel, holds a recurrence or reads such a value: what `channelize` counts as
+    /// one (`channelize::recursive_values`).
     fn bind(&mut self, name: &Name, value: &Expr) {
-        if crate::ccl::channelize::holds_recurrence(value) || self.reads_recursive(value) {
+        if matches!(value.node, TypedExprNode::Defer)
+            || crate::ccl::channelize::holds_recurrence(value)
+            || self.reads_recursive(value)
+        {
             self.recursive.insert(name.clone());
         }
     }
@@ -6150,184 +6137,6 @@ mod tests {
         // Assert through the real checker rather than a local copy of its walk:
         // uniqueness within a tree is one invariant with one implementation.
         crate::ccl::context::check_unique_node_ids(&out, "flatten_spine");
-    }
-
-    /// **An accumulator's cross-domain view is recorded against the statement
-    /// that writes it, not against the recording its caller holds.**
-    /// [`InductionFold::acc_view`] is called from
-    /// `transact_phase::fold_cross_domain_loops`, which has
-    /// `transact.cross_domain_fold` open on the *loop* statement — so a view
-    /// minted with no recording of its own resolves to the loop, and the write
-    /// that produced the accumulator answers with nothing about the stream a
-    /// transaction reads it through. The nested recording is what splits it, the
-    /// same rule the slot machinery follows (`src/ccl/design/provenance.md`,
-    /// "Where to open a recording").
-    ///
-    /// Asserted here rather than through a compiled program because the products
-    /// are five nodes of a shape the fold also builds for the trailing final read
-    /// — reachable in a pane pair, indistinguishable from their neighbours once
-    /// there. The parent of a mint is what changed, so the parent is what this
-    /// reads.
-    #[test]
-    fn a_cross_domain_view_is_recorded_against_the_write_statement() {
-        use crate::ccl::context::Phase;
-        use crate::ccl::provenance::{PhaseScope, TableSession};
-
-        let (tree, ..) = direct_mirror_sum();
-        let declared = Declared::of(&tree);
-        let TypedExprNode::MutDecl { body: stmt, .. } = tree.node else {
-            unreachable!("`direct_mirror_sum` is a `MutDecl`")
-        };
-        let loop_stmt_id = stmt.node_id();
-        let TypedExprNode::ExprStmt { expr: effect, .. } = stmt.node else {
-            unreachable!("the introduction's body is the loop statement")
-        };
-        let TypedExprNode::For {
-            position,
-            target,
-            iter,
-            body,
-        } = effect.node
-        else {
-            unreachable!("the statement's effect is the loop")
-        };
-        // The write statement inside the loop body, and the marker that is its
-        // effect — the two nodes the recording names and blames.
-        let write_stmt_id = body.node_id();
-        let TypedExprNode::ExprStmt { expr: write, .. } = &body.node else {
-            unreachable!("the loop body is one write statement")
-        };
-        let write_id = write.node_id();
-
-        let session = TableSession::install();
-        let view_ids = {
-            let _scope = PhaseScope::enter(Phase::Transact);
-            // The recording the transaction phase holds across the call, named on
-            // the loop statement. Without one the mints would land nowhere and the
-            // assertion below would pass for the wrong reason.
-            let _enclosing = provenance::enter(
-                loop_stmt_id,
-                "transact.cross_domain_fold",
-                provenance::Nature::Expansion,
-            );
-            let fold = fold_induction_loop(&position, &target, &iter, *body, &declared);
-            let view = fold.acc_view(0);
-            let mut ids = Vec::new();
-            fn collect(e: &Expr, out: &mut Vec<NodeId>) {
-                out.push(e.node_id());
-                e.walk_children(|c| collect(c, out));
-            }
-            collect(&view, &mut ids);
-            ids
-        };
-        let table = session.into_table();
-
-        assert!(!view_ids.is_empty(), "the view is a tree of minted nodes");
-        for id in view_ids {
-            assert_eq!(
-                table.parents(id),
-                [write_stmt_id],
-                "a view node descends from the write statement, not from {loop_stmt_id:?}",
-            );
-            assert_eq!(
-                table.blame(id),
-                [write_id],
-                "and blames the `MutWrite`, so either node answers with it",
-            );
-            assert_eq!(
-                table.tag(id).map(|t| t.label),
-                Some(ACCUMULATOR_LABEL),
-                "under the accumulator's own label",
-            );
-        }
-    }
-    /// **Every write to an accumulating variable answers with its slot's
-    /// products.** The slot belongs to the variable, so a body that writes it
-    /// twice records the products against the first write and blames the second.
-    /// Only the first is ancestry: a later write's value becomes a binding of the
-    /// writer body ([`WriterWalk`]) rather than a product of the slot. Blame is the
-    /// relation for a node a product is about rather than descended from
-    /// (`src/ccl/design/provenance.md`, "Where to open a recording").
-    #[test]
-    fn a_repeat_write_blames_the_slot_it_shares() {
-        use crate::ccl::context::Phase;
-        use crate::ccl::provenance::{PhaseScope, TableSession};
-
-        let (tree, ..) = mirror_sum_writing(2);
-        let declared = Declared::of(&tree);
-        let TypedExprNode::MutDecl { body: stmt, .. } = tree.node else {
-            unreachable!("`mirror_sum_writing` is a `MutDecl`")
-        };
-        let loop_stmt_id = stmt.node_id();
-        let TypedExprNode::ExprStmt { expr: effect, .. } = stmt.node else {
-            unreachable!("the introduction's body is the loop statement")
-        };
-        let TypedExprNode::For {
-            position,
-            target,
-            iter,
-            body,
-        } = effect.node
-        else {
-            unreachable!("the statement's effect is the loop")
-        };
-        // Both write statements, in spine order — the order `collect_writes`
-        // walks, so the first is the one the recording names.
-        let TypedExprNode::ExprStmt {
-            expr: first_write,
-            body: rest,
-        } = &body.node
-        else {
-            unreachable!("the loop body is a write statement")
-        };
-        let (first_stmt_id, first_write_id) = (body.node_id(), first_write.node_id());
-        let TypedExprNode::ExprStmt {
-            expr: second_write, ..
-        } = &rest.node
-        else {
-            unreachable!("the loop body's second statement is the repeat write")
-        };
-        let (second_stmt_id, second_write_id) = (rest.node_id(), second_write.node_id());
-
-        let session = TableSession::install();
-        let view_ids = {
-            let _scope = PhaseScope::enter(Phase::Transact);
-            let _enclosing = provenance::enter(
-                loop_stmt_id,
-                "transact.cross_domain_fold",
-                provenance::Nature::Expansion,
-            );
-            let fold = fold_induction_loop(&position, &target, &iter, *body, &declared);
-            assert_eq!(fold.accs.len(), 1, "two writes to one variable is one slot");
-            assert_eq!(
-                fold.accs[0].writes.len(),
-                2,
-                "and the variable holds both write statements"
-            );
-            let view = fold.acc_view(0);
-            let mut ids = Vec::new();
-            fn collect(e: &Expr, out: &mut Vec<NodeId>) {
-                out.push(e.node_id());
-                e.walk_children(|c| collect(c, out));
-            }
-            collect(&view, &mut ids);
-            ids
-        };
-        let table = session.into_table();
-
-        assert!(!view_ids.is_empty(), "the view is a tree of minted nodes");
-        for id in view_ids {
-            assert_eq!(
-                table.parents(id),
-                [first_stmt_id],
-                "a view node descends from the first write statement alone",
-            );
-            assert_eq!(
-                table.blame(id),
-                [first_write_id, second_stmt_id, second_write_id],
-                "and blames the first write's marker and both of the second's nodes",
-            );
-        }
     }
 
     /// A literal-`true` side of `pi ∧ path` collapses to the other side, and two guards
