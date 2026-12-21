@@ -1015,6 +1015,10 @@ A-normalization binding used once into that use, exposing the chain to both pass
 
 ### Committed cell histories
 
+After inlining, a read through a reference dispatches on its address just as a dereference
+does. Each arm reads the history or final value of one root. This puts each use in the
+ordinary transaction analysis before the stores are partitioned.
+
 `𝑥 ▷ history` becomes a read of the cell's history binding in the transaction recurrence.
 A split product supplies its component bindings together. A cell with no writer yields the
 empty map. The [history reader](../../interpreter/design-operators.md#committed-cell-histories)

@@ -1129,7 +1129,7 @@ pub struct Filter {
 /// What a [`Filter`] decides its keys by. `S` is the second stream: the predicate operator
 /// in a [`Filter`], and its producer once subscribed.
 enum FilterPredicate<S> {
-    /// A second stream: a function value, or a collection with `Bool` beneath.
+    /// A second stream: a scalar gate, a function value, or a collection with `Bool` beneath.
     Stream(S),
     /// A program over the column of the input's values beneath the masked level.
     Program(ScalarProgram),
@@ -1200,7 +1200,7 @@ impl<S> FilterPredicate<S> {
 impl Filter {
     /// Retain the keys of `input` at `level` where `predicate` holds.
     ///
-    /// Panics unless `predicate` answers exactly the keys at `level`: a function value only
+    /// Panics unless `predicate` answers exactly the keys at `level`: a scalar gate or function only
     /// at the outermost level, and a collection whose innermost level is `level`, of an
     /// input that holds it.
     pub fn new_at(
@@ -1424,8 +1424,11 @@ impl TileProducer for FilterProducer {
             FilterPredicate::Stream(predicate) if predicate.tiling().is_data_function() => {
                 predicate
             }
-            // A function predicate is read whole. Only its data input has rows to release.
-            FilterPredicate::Stream(_) => {
+            // A scalar predicate is read whole. Only its data input has rows to release.
+            FilterPredicate::Stream(predicate) => {
+                if guard.is_universal() {
+                    predicate.release(predicate.tiling().universal_guard());
+                }
                 self.input.release(guard);
                 return;
             }
@@ -1498,6 +1501,27 @@ impl FilterProducer {
         let pred_guard = guard_for(predicate.tiling());
         let i_guard = guard_for(self.input.tiling());
         let predicate_result = predicate.get(pred_guard);
+        // A scalar Boolean states the same answer at every outer key, including
+        // positions the input has not reached. A false gate closes this projection
+        // even when the input is live. A pending gate uses the ordinary withholding
+        // rule below so keys the input excludes remain settled.
+        if let Tile::Scalar(ColumnValue::Bools(values)) = &predicate_result
+            && let [gate] = values.as_slice()
+        {
+            if *gate {
+                return self.input.get(i_guard);
+            }
+            let mut empty = self.tiling().empty_tile();
+            let Tile::DataFunction {
+                domain_predicate, ..
+            } = &mut empty
+            else {
+                unreachable!("a filter masks a collection")
+            };
+            *domain_predicate = Predicate::True;
+            empty.restrict_to(projection, self.tiling());
+            return empty;
+        }
         let input_result = self.input.get(i_guard);
 
         match (predicate_result, input_result) {
@@ -4587,6 +4611,46 @@ mod filter_projection_tests {
     use bit_set::BitSet;
 
     const ROWS: u64 = 8;
+
+    #[test]
+    fn a_false_gate_settles_only_the_requested_keys_without_pulling_the_input() {
+        let tiling = Tiling::data_function(
+            Extent::uint_range(ROWS),
+            Tiling::cells(Extent::Base(BaseType::Int)),
+        );
+        let (input, input_pulled, input_released) =
+            ProjectionSpy::new(tiling.empty_tile(), tiling.clone());
+        let scalar = Tiling::cells(Extent::Base(BaseType::Bool));
+        let (gate, _, gate_released) = ProjectionSpy::new(
+            Tile::Scalar(ColumnValue::Bools(vec![false])),
+            scalar.clone(),
+        );
+        let mut filter = FilterProducer {
+            base: ProducerBase::unowned(FilterProducer::alloc_id(), &tiling),
+            input: Box::new(input),
+            predicate: FilterPredicate::Stream(Box::new(gate)),
+            level: CurryLevel::OUTERMOST,
+        };
+        let requested = indices_between(2, 5);
+        let answer = filter.read_in_pipeline(requested.clone());
+        assert!(answer.is_empty());
+        let Tile::DataFunction {
+            domain_predicate, ..
+        } = answer
+        else {
+            panic!("a filtered collection")
+        };
+        assert_eq!(
+            TileGuard::Function(FunctionGuard::Domain(domain_predicate)),
+            requested
+        );
+        assert!(input_pulled.read().unwrap().is_empty());
+        filter.release(requested.clone());
+        assert_eq!(*input_released.read().unwrap(), [requested]);
+        assert!(gate_released.read().unwrap().is_empty());
+        filter.release(tiling.universal_guard());
+        assert_eq!(*gate_released.read().unwrap(), [scalar.universal_guard()]);
+    }
 
     /// `[x for x in xs if x % 2 == 0]` over `xs = [0, 10, 20, …]`, the predicate stream holding
     /// the answer at each position: even positions pass.

@@ -822,6 +822,11 @@ pub enum Builtin {
     CellAddress(std::rc::Rc<CellAddress>),
     /// Read the cell at an opaque reference's address in the supplied transaction.
     CellDeref(std::rc::Rc<crate::ccl::nominal::NominalDecl>),
+    /// Read committed versions through an address. Each possible target becomes
+    /// an ordinary [`Self::History`] read after inlining.
+    RefHistory(std::rc::Rc<crate::ccl::nominal::NominalDecl>),
+    /// Await the selected address's final value, as [`Self::AwaitFinal`] does for a name.
+    RefFinal(std::rc::Rc<crate::ccl::nominal::NominalDecl>),
 
     /// `copair : (Fun(A, B), Fun(C, D)) → Fun(Variant({.0: A, .1: C}), dedup(B, D))`
     ///
@@ -1190,6 +1195,8 @@ impl Builtin {
             Self::HistoryRead => "history_read",
             Self::CellRef(_) | Self::CellAddress(_) => "ref",
             Self::CellDeref(_) => "deref",
+            Self::RefHistory(_) => "history",
+            Self::RefFinal(_) => "await_final",
             Self::Copair => "copair",
             Self::FinalRead => "final_read",
             // The arm index is rendered by `symbolic` (a `&'static str` cannot

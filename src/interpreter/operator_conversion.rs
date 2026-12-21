@@ -2708,8 +2708,7 @@ fn convert_impl_inner(
             if is_trivially_true_predicate(predicate) {
                 return Ok(pred_input);
             }
-            let pred_op = convert_impl(predicate, Some(pred_input), ctx)?;
-            Ok(Arc::new(Restrict::new(pred_op)))
+            restrict_domain(predicate, pred_input, ctx)
         }
 
         // restrict(p): mid-chain filter form.  Requires `input=Some(_)`;
@@ -2720,8 +2719,7 @@ fn convert_impl_inner(
             if as_builtin(function) == Some(Builtin::Restrict) =>
         {
             let upstream = expect_input(input, "restrict")?;
-            let pred_op = convert_impl(argument, Some(upstream), ctx)?;
-            Ok(Arc::new(Restrict::new(pred_op)))
+            restrict_domain(argument, upstream, ctx)
         }
 
         // filter_values(p): the **value-preserving** mid-chain filter. Requires `input=Some(_)`,
@@ -6873,6 +6871,25 @@ fn nested_store_read_of<'a>(
         }
         _ => None,
     }
+}
+
+/// A constant gate decides the entire domain at once. Broadcasting it to each
+/// input key first would lose the evidence for keys that have yet to arrive.
+fn restrict_domain(
+    predicate: &Expr,
+    input: Arc<dyn TileOperator>,
+    ctx: &mut OpConversionContext,
+) -> Result<Arc<dyn TileOperator>, ConversionError> {
+    if let Some(gate) = is_const(predicate) {
+        let gate = convert_impl(gate, None, ctx)?;
+        return Ok(Arc::new(Filter::new_at(
+            Arc::new(MapDomain::new(input)),
+            gate,
+            CurryLevel::OUTERMOST,
+        )));
+    }
+    let predicate = convert_impl(predicate, Some(input), ctx)?;
+    Ok(Arc::new(Restrict::new(predicate)))
 }
 
 /// Returns `Some(x)` if `expr` is `x ▷ const` where `x` has scalar CCL type.

@@ -2300,12 +2300,13 @@ The scalar value-`Case` C-form
 (`(unit | π̂ ≫ const 𝑒) ⧺ …`) and the data-collection gate fan-out
 (`zs = xs if c else ys`) restrict a domain by a predicate that is *constant in
 the element* — the gate is the arm's first-match path condition, not a function
-of the position.  These compile through the ordinary `Restrict` path with no new
-operator: a `const(c)` gate with a non-literal `c` is *not* matched by
-`is_trivially_true_predicate` (which recognises only a literal `true`), so it
-yields a real `Restrict` that gates the whole extent — empty when the gate is
-false, identity when true — over both `Units(1)` one-shot drivers and full
-extents.
+of the position. A restriction by `const(𝑝)` filters the domain identity by the scalar
+`𝑝`. A true gate passes the requested keys through. A false gate proves every requested
+key absent without pulling the input, even if the input is live. This lets a conditional
+collection close when the selected arm closes. While the gate is pending, keys already
+ruled out by the input stay absent and the other keys stay open. Each pull reads the gate
+whole. Releases reach the domain at their stated keys and reach the gate when the whole
+result is released.
 
 ### Let-bindings and `BindingKind`
 

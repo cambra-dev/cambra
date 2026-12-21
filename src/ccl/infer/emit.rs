@@ -1481,6 +1481,7 @@ fn emit_reference<C: Typing>(
     operand: &mut Expr,
     decl: &std::rc::Rc<crate::ccl::nominal::NominalDecl>,
     projected: bool,
+    at: &str,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
     let actual = emit_value_read(operand, ctx)?;
@@ -1491,7 +1492,7 @@ fn emit_reference<C: Typing>(
     ) {
         (Some(Type::Nominal(found, args)), _) if found == decl => args.clone(),
         (_, Type::Infer(_)) if projected => {
-            // A writable path needs the content shape where it is typed. The
+            // A writable path needs the content shape and history needs the clock. The
             // invariant content and realm may be known even while the address
             // set is still inferred. Pinning them through the ordinary Ref edge
             // verifies the resolved shape against the operand.
@@ -1529,7 +1530,7 @@ fn emit_reference<C: Typing>(
         ctx.require_sub(&active, realm, &at)?;
     }
     let expected = Type::Nominal(decl.clone(), args);
-    ctx.require_sub(&actual, &expected, &|| "dereference of a reference".into())?;
+    ctx.require_sub(&actual, &expected, &|| at.into())?;
     Ok(expected)
 }
 
@@ -1542,7 +1543,13 @@ pub(super) fn emit_reference_place<C: Typing>(
     let crate::ccl::place::PlaceRoot::Reference { operand, decl } = &mut place.root else {
         unreachable!("reference root")
     };
-    let ty = emit_reference(operand, decl, !place.path.is_empty(), ctx)?;
+    let ty = emit_reference(
+        operand,
+        decl,
+        !place.path.is_empty(),
+        "dereference of a reference",
+        ctx,
+    )?;
     place.root_ty = Some(Box::new(ty.clone()));
     let (_, realm, _) = place.reference_types().expect("typed reference root");
     ctx.record_capability(Capability::Requires(Requirement::transaction_in(realm)));
@@ -1601,8 +1608,39 @@ pub(super) fn emit_apply<C: Typing>(
         argument.ty = Type::Base(BaseType::Unit);
         return Ok(reference);
     }
+    if let TypedExprNode::Builtin(
+        crate::ccl::Builtin::RefHistory(decl) | crate::ccl::Builtin::RefFinal(decl),
+    ) = &function.node
+    {
+        let expected = emit_reference(
+            argument,
+            decl,
+            true,
+            "a history operand that is not declared as a root cell",
+            ctx,
+        )?;
+        let (value, realm, _) = expected.reference_parts().expect("a Ref operand");
+        let result = if matches!(
+            function.node,
+            TypedExprNode::Builtin(crate::ccl::Builtin::RefHistory(_))
+        ) {
+            // A transaction clock is a closed atom. Its realm must already be
+            // known here even if the set of possible addresses is still open.
+            let realm = super::solve::resolve_var_type(ctx.solver(), realm)
+                .ok()
+                .filter(|ty| !ty.holds_type(&|t| matches!(t, Type::Infer(_) | Type::Undetermined(_))))
+                .ok_or_else(|| ctx.raise(InferError::Unsupported(
+                    "history needs the reference's realm here. Annotate the parameter with its Ref type".into()
+                )))?;
+            Type::map_of(Type::txn(realm), value.clone())
+        } else {
+            value.clone()
+        };
+        function.ty = Type::fun(expected, result.clone());
+        return Ok(result);
+    }
     if let TypedExprNode::Builtin(crate::ccl::Builtin::CellDeref(decl)) = &function.node {
-        let expected = emit_reference(argument, decl, false, ctx)?;
+        let expected = emit_reference(argument, decl, false, "dereference of a reference", ctx)?;
         let Type::Nominal(_, args) = &expected else {
             unreachable!()
         };

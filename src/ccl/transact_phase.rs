@@ -3612,6 +3612,12 @@ pub fn check_await_final_linearity(expr: &Expr) -> Result<(), Located<String>> {
             TypedExprNode::Apply { argument, function }
                 if matches!(&function.node, TypedExprNode::Builtin(Builtin::AwaitFinal)) =>
             {
+                if in_block {
+                    return Err(Located::new(
+                        "await_final inside a transaction would wait on the commit history that transaction extends".into(),
+                        e.node_id(),
+                    ));
+                }
                 let TypedExprNode::Var(var) = &argument.node else {
                     return Err(Located::new(
                         "await_final's operand must be a bare mutable variable reference"

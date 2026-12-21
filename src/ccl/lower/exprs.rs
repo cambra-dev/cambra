@@ -218,128 +218,56 @@ pub(super) fn lower_call(
             let input = lower_expr(&args[0], ctx)?;
             Ok(Expr::aggregate(input, kind))
         }
-        Some(SurfaceBuiltin::History) => {
+        // A root names its place without reading the current snapshot. A reference
+        // is an ordinary value. Once inlined, its address selects a direct read.
+        Some(b @ (SurfaceBuiltin::History | SurfaceBuiltin::AwaitFinal)) => {
+            let history = b == SurfaceBuiltin::History;
             let [arg] = args else {
                 return Err(LoweringError::unsupported(
                     func.span,
-                    "history takes one root cell",
+                    if history {
+                        "history takes one root cell or reference".to_string()
+                    } else {
+                        format!("await_final requires {}", b.arity())
+                    },
                 ));
             };
             if ctx.in_tx_body {
                 return Err(LoweringError::unsupported(
                     func.span,
-                    "history is read outside a transaction",
-                ));
-            }
-            let name = match &arg.node {
-                ChlExpr::Name(id) if ctx.is_root_cell(id.as_str()) => Name::raw(id.as_str()),
-                ChlExpr::Qualified(q) => {
-                    let Some(member) = ctx.member(q, arg.span)? else {
-                        return Ok(Expr::error());
-                    };
-                    member.name.raw()
-                }
-                _ => {
-                    return Err(LoweringError::unsupported(
-                        arg.span,
-                        "history takes a root cell by name",
-                    ));
-                }
-            };
-            let cell = ctx.tag_image(Expr::var(name), arg.span);
-            let history = ctx.tag_image(Expr::builtin(Builtin::History), func.span);
-            Ok(Expr::apply(cell, history))
-        }
-        // `await_final(x)` — the terminal read of a root cell: `x`'s
-        // final committed value once its whole commit history completes (CHL spec,
-        // "`await_final`"). Lowers to `x ▷ await_final` — the place applied to the
-        // reducing builtin; `transact_phase` replaces it with `final_or_default`
-        // over the mutable variable's history binding.
-        //
-        // The argument is resolved **by name**, like a write's target and unlike an
-        // ordinary call argument: `await_final` reduces the mutable variable's history rather
-        // than consuming a value, so the operand is a place position and never goes
-        // through the value-reading `lower_expr` (whose gate on reads outside a
-        // transaction would reject the very read this is).
-        Some(SurfaceBuiltin::AwaitFinal) => {
-            // The slice pattern below states await_final's arity.
-            const _: () = assert!(matches!(
-                SurfaceBuiltin::AwaitFinal.arity(),
-                chl_parser::Arity::Exact(1)
-            ));
-            let [arg] = args else {
-                return Err(LoweringError::unsupported(
-                    func.span,
-                    format!(
-                        "await_final requires {}",
-                        SurfaceBuiltin::AwaitFinal.arity()
-                    ),
-                ));
-            };
-            // Another module's public mutable variable is named through its qualifier, and its
-            // history type is checked where the await's scheme is instantiated.
-            if let ChlExpr::Qualified(q) = &arg.node {
-                if ctx.in_tx_body {
-                    return Err(LoweringError::unsupported(
-                        func.span,
+                    if history {
+                        "history is read outside a transaction"
+                    } else {
                         "await_final inside a `with begin():` block would wait on the commit \
                          history that transaction extends; a transaction reads a variable bare, \
-                         as a snapshot",
-                    ));
-                }
-                let Some(member) = ctx.member(q, arg.span)? else {
-                    return Ok(Expr::error());
-                };
-                let mut_var = ctx.tag_image(Expr::var(member.name.raw()), arg.span);
-                let await_fn = ctx.tag_image(Expr::builtin(Builtin::AwaitFinal), func.span);
-                return Ok(Expr::apply(mut_var, await_fn));
-            }
-            let ChlExpr::Name(id) = &arg.node else {
-                return Err(LoweringError::unsupported(
-                    arg.span,
-                    "await_final takes a root cell by name",
+                         as a snapshot"
+                    },
                 ));
+            }
+            let (operand, operation) = if let ChlExpr::Name(id) = &arg.node
+                && ctx.is_root_cell(id.as_str())
+            {
+                (
+                    ctx.tag_image(Expr::var(Name::raw(id.as_str())), arg.span),
+                    if history {
+                        Builtin::History
+                    } else {
+                        Builtin::AwaitFinal
+                    },
+                )
+            } else {
+                let decl = Rc::clone(&ctx.ref_decl.0);
+                (
+                    lower_expr(arg, ctx)?,
+                    if history {
+                        Builtin::RefHistory(decl)
+                    } else {
+                        Builtin::RefFinal(decl)
+                    },
+                )
             };
-            let name = id.as_str();
-            if ctx.unreadable.contains(name) && !ctx.root_cells.contains(name) {
-                return Err(LoweringError::parse_hole(arg.span));
-            }
-            if !ctx.is_root_cell(name) {
-                return Err(LoweringError::unsupported(
-                    arg.span,
-                    format!(
-                        "`{name}` is not declared as a root cell, so it has no commit history to \
-                         await. `await_final` applies to a `{name}: Cell(V) := …` declaration; an \
-                         induction accumulator's final value is read by naming it after its loop"
-                    ),
-                ));
-            }
-            // Inside a `with begin():` block the await would be a read of the very
-            // history that transaction extends — a transaction waiting on its own
-            // completion. The snapshot read (a bare `x`) is the only mutable variable read a
-            // transaction has.
-            if ctx.in_tx_body {
-                return Err(LoweringError::unsupported(
-                    func.span,
-                    format!(
-                        "await_final(`{name}`) inside a `with begin():` block would wait on the \
-                         commit history that transaction extends; a transaction reads `{name}` \
-                         bare, as a snapshot"
-                    ),
-                ));
-            }
-            // The *linearity* rule — the await consumes the mutable variable, so no
-            // later read or write may name it, and no mutable variable may be awaited
-            // twice — is not checkable here: `lower_stmts_inner` builds its statement
-            // chain right-to-left, so lowering visits the tail before the statements
-            // it follows. It is `transact_phase::check_await_final_linearity`, on the
-            // typed tree whose continuation spine runs in source order and where
-            // mutable variable identity is exact. A later `with begin():` block is
-            // only rejected by it if that block names the awaited mutable variable;
-            // blocks over other mutable variables are ordinary.
-            let mut_var = ctx.tag_image(Expr::var(name.to_string()), arg.span);
-            let await_fn = ctx.tag_image(Expr::builtin(Builtin::AwaitFinal), func.span);
-            Ok(Expr::apply(mut_var, await_fn))
+            let function = ctx.tag_image(Expr::builtin(operation), func.span);
+            Ok(Expr::apply(operand, function))
         }
         Some(SurfaceBuiltin::Ref) => {
             let [arg] = args else {

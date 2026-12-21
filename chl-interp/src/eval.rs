@@ -823,6 +823,19 @@ impl Interp {
         }
     }
 
+    fn observed_cell(&mut self, arg: &Spanned<Expr>) -> Result<Option<MutPlace>, Error> {
+        if let Expr::Name(name) = &arg.node
+            && let Ok(place) = self.root_cell_of_ref(name)
+        {
+            return Ok(Some(place));
+        }
+        let value = self.eval(arg)?;
+        if matches!(value, Value::Pending) {
+            return Ok(None);
+        }
+        self.resolve_reference(value).map(|(_, place)| Some(place))
+    }
+
     fn resolve_reference(&self, value: Value) -> Result<(String, MutPlace), Error> {
         let Value::Nominal { ty, ctor, payload } = value else {
             return err("dereference requires a Ref value");
@@ -3527,11 +3540,8 @@ impl Interp {
             // `await_final` consumes its variable (`docs/chl-spec.md`, "8.6 `await_final`"): no
             // write may name it afterwards, so its current value is its final one.
             Some(SurfaceBuiltin::History) => {
-                let Expr::Name(n) = &args[0].node else {
-                    return err("history takes a root cell by name");
-                };
-                let Some(place) = self.mut_place(n) else {
-                    return err("history takes a root cell by name");
+                let Some(place) = self.observed_cell(&args[0])? else {
+                    return Ok(Value::Pending);
                 };
                 if self.txn.is_some() || !place.cell.borrow().txn {
                     return err("history reads a root cell outside a transaction");
@@ -3551,11 +3561,8 @@ impl Interp {
                 Ok(Value::Collection(collection(entries.clone())?))
             }
             Some(SurfaceBuiltin::AwaitFinal) => {
-                let Expr::Name(n) = &args[0].node else {
-                    return err("`await_final` takes a mutable variable");
-                };
-                let Some(cell) = self.mut_place(n) else {
-                    return err(format!("`{n}` is not a mutable variable"));
+                let Some(cell) = self.observed_cell(&args[0])? else {
+                    return Ok(Value::Pending);
                 };
                 read_path(cell.cell.borrow().value.clone(), &cell.path)
             }

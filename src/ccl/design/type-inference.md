@@ -1692,7 +1692,9 @@ give the same value at every argument the term is applied at.
   - `(𝐹, 𝑔) ▷ curry_over` reads as `𝑔 ▷ curry`, `𝑎 ▷ (𝑓 ▷ strength_over)` as
     `λ 𝑘 → (𝑎, 𝑘 ▷ (𝑎 ▷ 𝑓))`, and `𝑥 ▷ (𝑐 ▷ map(𝑔))` as `(𝑥 ▷ 𝑐) ▷ 𝑔`;
 - a `Realized` node reads as the conditional it realizes, which realization keeps on the node
-  (`TypedExprNode::Realized`'s `staged`). Its gated legs are not read back: realization changes
+  (`TypedExprNode::Realized`'s `staged`). A predicate discharging an enclosing transparent
+  binding reads this conditional before substitution, so the binding reaches the guard even
+  when its corresponding leg has folded away. Its gated legs are not read back: realization changes
   the representation, from a sum to gated legs, and constant folding rewrites the gates
   ([A realized conditional is typed as its sum](#a-realized-conditional-is-typed-as-its-sum));
 - a projection out of a tuple or record former reads the component.

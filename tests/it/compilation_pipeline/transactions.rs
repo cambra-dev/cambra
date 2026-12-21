@@ -13527,8 +13527,10 @@ fn cell_history(#[case] source: &str, #[case] expected: &str) {
     check_sink(source, expected);
 }
 
-#[test]
-fn cell_history_prefix_and_a_loop_advance_while_the_source_is_live() {
+#[rstest]
+#[case::direct("n")]
+#[case::ref_history("ref(n)")]
+fn cell_history_prefix_and_a_loop_advance_while_the_source_is_live(#[case] operand: &str) {
     let code = indoc! {r#"
         n: Cell(Int) := 1
         other: Cell(Int) := 0
@@ -13538,10 +13540,11 @@ fn cell_history_prefix_and_a_loop_advance_while_the_source_is_live() {
                 if x != 2:
                     n += x
         updates: Feed(_)
-        for v in history(n):
+        for v in history(operand):
             updates << v * 2
-        (history(n), updates)
-    "#};
+        (history(operand), updates)
+    "#}
+    .replace("operand", operand);
     let mut ctx = GlobalContext::default();
     let src = TestDataSource::new(
         "source1",
@@ -13549,7 +13552,7 @@ fn cell_history_prefix_and_a_loop_advance_while_the_source_is_live() {
         Extent::Base(BaseType::Int),
     );
     ctx.register_source(src.clone());
-    let loaded = LoadedProgram::test(code);
+    let loaded = LoadedProgram::test(&code);
     let mut runner = crate::it::serving::ProgramRunner::new(
         compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded),
     );
@@ -13698,10 +13701,9 @@ fn cell_history_lookup_in_the_same_realm() {
 fn cell_history_requires_a_root() {
     check_compile_error(
         indoc! {r#"
-        a: Cell(Int) := 0
-        history(ref(a))
+        history(42)
     "#},
-        "history takes a root cell by name",
+        "is not declared as a root cell",
     );
     check_compile_error(
         indoc! {r#"
@@ -14025,4 +14027,325 @@ fn a_returned_map_keeps_a_declared_reference_read() {
     );
     assert!(planned_point_reads(code)[0].is_empty());
     check_scalar(code, Value::int(30));
+}
+
+#[rstest]
+#[case::writer_free(indoc!{r#"
+    a: Cell(Int) := 7
+    out = test_sink()
+    out << (history(ref(a)), await_final(ref(a)))
+"#}, "[(): (_0: [], _1: 7)]")]
+#[case::selected_after_writes(indoc!{r#"
+    a: Cell(Int) := 5
+    b: Cell(Int) := 0
+    flag: Cell(Int) := 1
+    for n in [1, 1, 1]:
+        with begin():
+            b += n
+            if b != 2:
+                a += n
+                a += n
+    with begin():
+        flag += 1
+    r = ref(a) if await_final(flag) == 2 else ref(b)
+    out = test_sink()
+    out << (history(r), await_final(r))
+"#}, "[(): (_0: [1: 7, 3: 9], _1: 9)]")]
+#[case::through_parameter(indoc!{r#"
+    a: Cell(Int) := 1
+    b: Cell(Int) := 5
+    def observe(r: Ref(Int)):
+        (history(r), await_final(r))
+    with begin():
+        a += 1
+        b += 3
+    out = test_sink()
+    out << observe(ref(b))
+"#}, "[(): (_0: [1: 8], _1: 8)]")]
+#[case::each_reference(indoc!{r#"
+    a: Cell(Int) := 1
+    b: Cell(Int) := 5
+    with begin():
+        a += 1
+        b += 3
+    out = test_sink()
+    out << [sum([v for v in history(r)]) for r in [ref(a), ref(b)]]
+"#}, "[(): [2, 8]]")]
+fn ref_history(#[case] source: &str, #[case] expected: &str) {
+    check_sink(source, expected);
+}
+
+#[test]
+fn ref_history_consumes_the_target_only_on_await() {
+    check_compile_error(
+        indoc! {r#"
+        a: Cell(Int) := 1
+        r = ref(a)
+        final = await_final(r)
+        (history(a), final)
+    "#},
+        "unreferenceable",
+    );
+    check_compile_error(
+        indoc! {r#"
+        a: Cell(Int) := 1
+        r = ref(a)
+        final = await_final(a)
+        (history(r), final)
+    "#},
+        "unreferenceable",
+    );
+}
+
+#[test]
+fn ref_history_refuses_unrelated_clocks() {
+    check_compile_error(
+        indoc! {r#"
+        a: Cell(Int) := 1
+        b: Cell(Int) := 2
+        with begin():
+            a += 1
+        with begin():
+            b += 1
+        [history(r) for r in [ref(a), ref(b)]]
+    "#},
+        "independent transaction stores",
+    );
+}
+
+#[rstest]
+#[case::finite(1, true)]
+#[case::live(0, false)]
+fn ref_history_closes_only_for_the_selected_cell(#[case] select: i64, #[case] terminal: bool) {
+    let code = indoc! {r#"
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
+        flag: Cell(Int) := 0
+        with begin():
+            a += 2
+            b += 3
+        for x in source1():
+            with begin():
+                b += x
+        with begin():
+            flag += select
+        r = ref(a) if await_final(flag) == 1 else ref(b)
+        (history(r), await_final(r))
+    "#}
+    .replace("select", &select.to_string());
+    let mut ctx = GlobalContext::default();
+    let src = TestDataSource::new(
+        "source1",
+        Type::Base(BaseType::Int),
+        Extent::Base(BaseType::Int),
+    );
+    ctx.register_source(src.clone());
+    let loaded = LoadedProgram::test(&code);
+    let mut runner = crate::it::serving::ProgramRunner::new(
+        compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded),
+    );
+    let Tile::Record { fields, .. } = runner.run() else {
+        panic!("expected a history and final value")
+    };
+    assert_eq!(fields["_0"].is_terminal(), terminal);
+    assert_eq!(fields["_1"].is_terminal(), terminal);
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    assert!(runner.run().is_terminal());
+}
+
+#[test]
+fn ref_history_of_a_public_address() {
+    let inventory = indoc! {"
+        stock: Cell(Int) := 4
+        pub address = ref(stock)
+        with begin():
+            stock += 2
+    "};
+    let root = indoc! {"
+        run inventory
+        sum([v for v in history(inventory::address)]) + await_final(inventory::address)
+    "};
+    check_program_scalar(
+        &super::modules::program(root, &[("inventory", inventory)]),
+        Value::int(12),
+    );
+}
+
+#[test]
+fn ref_history_keeps_the_targets_realm() {
+    check_compile_error(
+        indoc! {r#"
+        import std::txn
+        type Audit = {}
+        instance txn::Realm(Audit)
+        a: Cell(Int) := 0
+        b: Cell(Int, Audit) := 0
+        with begin():
+            a += 1
+        with begin(Audit):
+            b += 2
+        h = history(ref(b))
+        [h[k] for k in keys(history(ref(a)))]
+    "#},
+        "Txn",
+    );
+}
+
+#[test]
+fn ref_history_retains_earlier_versions_for_late_requests() {
+    let code = indoc! {r#"
+        a: Cell(Int) := 1
+        b: Cell(Int) := 5
+        for n in [1, 1]:
+            with begin():
+                a += n
+                b += n
+        result: Feed(_)
+        for x in source1():
+            r = ref(a) if x == 0 else ref(b)
+            result << sum([v for v in history(r)])
+        result
+    "#};
+    let mut ctx = GlobalContext::default();
+    let src = TestDataSource::new(
+        "source1",
+        Type::Base(BaseType::Int),
+        Extent::Base(BaseType::Int),
+    );
+    ctx.register_source(src.clone());
+    let loaded = LoadedProgram::test(code);
+    let mut runner = crate::it::serving::ProgramRunner::new(
+        compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded),
+    );
+    assert!(!runner.run().is_terminal());
+    for (i, expected) in [5, 13, 5].into_iter().enumerate() {
+        let pos = Value::UInt(i as u64);
+        {
+            let mut input = src.write().unwrap_or_else(PoisonError::into_inner);
+            input.add_data(&[(pos.clone(), Value::int((i % 2) as i64))]);
+            input.set_yield_predicate(Predicate::at_or_below(pos));
+        }
+        let mut tile = runner.run();
+        tile.compact();
+        let Tile::DataFunction {
+            domain, codomain, ..
+        } = &tile
+        else {
+            panic!("expected a result collection, got {tile:?}")
+        };
+        let row = (0..domain.len())
+            .find(|&j| domain.index_at(j) == Value::UInt(i as u64))
+            .expect("a late request receives the whole selected history");
+        assert_eq!(codomain.index_at(row), Value::int(expected), "{tile:?}");
+    }
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    assert!(runner.run().is_terminal());
+}
+
+#[test]
+fn ref_history_await_inside_a_call_still_requires_an_outside_read() {
+    check_compile_error(
+        indoc! {r#"
+        a: Cell(Int) := 1
+        b: Cell(Int) := 0
+        def finish(r: Ref(Int)):
+            await_final(r)
+        with begin():
+            b += finish(ref(a))
+        await_final(b)
+    "#},
+        "would wait on the commit history that transaction extends",
+    );
+}
+
+#[test]
+fn ref_history_requires_a_known_realm_for_the_clock() {
+    check_compile_error(
+        indoc! {r#"
+        a: Cell(Int) := 5
+        def versions(r):
+            history(r)
+        with begin():
+            a += 1
+        versions(ref(a))
+    "#},
+        "history needs the reference's realm",
+    );
+}
+
+#[test]
+fn ref_history_a_loop_over_a_named_choice() {
+    check_sink(
+        indoc! {r#"
+        a: Cell(Int) := 5
+        b: Cell(Int) := 0
+        for n in [1, 1, 1]:
+            with begin():
+                b += n
+                if b != 2:
+                    a += n
+                    a += n
+        r = ref(a) if True else ref(b)
+        h = history(r)
+        out = test_sink()
+        for v in h:
+            out << v
+    "#},
+        "[1: 7, 3: 9]",
+    );
+}
+
+/// Pin the current distinction while the rule for taking an address after an
+/// await is open. A fresh address and a saved one both denote the same site.
+/// Neither allows another observation.
+#[test]
+fn ref_history_address_identity_after_an_await() {
+    check_scalar(
+        indoc! {r#"
+        a: Cell(Int) := 7
+        r = ref(a)
+        v = await_final(a)
+        s = ref(a)
+        v if s == r else 0
+    "#},
+        Value::int(7),
+    );
+    check_compile_error(
+        indoc! {r#"
+        a: Cell(Int) := 7
+        v = await_final(a)
+        (v, history(ref(a)))
+    "#},
+        "unreferenceable",
+    );
+    check_compile_error(
+        indoc! {r#"
+        a: Cell(Int) := 7
+        r = ref(a)
+        v = await_final(r)
+        (v, await_final(r))
+    "#},
+        "unreferenceable",
+    );
+}
+
+#[test]
+fn ref_history_an_unused_read_does_not_retain_versions() {
+    let peak = peak_held_values(
+        indoc! {r#"
+        a: Cell(Int) := 0
+        for x in source1():
+            with begin():
+                a += x
+        r = ref(a)
+        unused = history(r)
+        await_final(r)
+    "#},
+        64,
+    );
+    assert!(peak["Commit"] <= 7, "{peak:?}");
 }

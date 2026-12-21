@@ -1187,14 +1187,17 @@ it orders its elements by the commits of its own loop.
 
 ### history and await_final
 
-A directly named root cell of realm `𝑅` has history
+A root cell of realm `𝑅` has history
 `Σ (σ : LosslessSubtypesOf(Txn(𝑅))). σ ⤇ 𝑉`. The witness gives the subset of positions that
 write this cell. Different cells can have different subsets of the same clock. The seed has
 no commit position. A cell with no writer has an empty history.
 
-**Current limits.** Both reads require a directly named cell. Independent stores have
-independent clocks. A program that observes histories from two such stores in one realm
-is refused until those clocks share positions.
+**Current limits.** Independent stores have independent clocks. A program that observes
+histories from two such stores in one realm is refused until those clocks share positions.
+The check includes every possible target of a reference. An await consumes each possible
+target for the later-use check. At runtime only the selected cell determines completion.
+The clock `Txn(𝑅)` is a closed type. If a parameter's realm is still unknown at a call
+to `history`, declare its `Ref` type on the parameter.
 
 `history(𝑥)` on a cell `𝑥: Cell(𝑉, 𝑅)`, named directly or through a `Ref`, is a collection keyed by
 commit position, with one element per commit that writes `𝑥`. The element at a commit's position in
@@ -1202,8 +1205,9 @@ commit position, with one element per commit that writes `𝑥`. The element at 
 and causal recursion](#the-model-histories-and-causal-recursion)) as a value, and the cell's change
 log, which a deferred materialized view consumes, deriving each change from two consecutive
 elements. It is a value, so it is read outside any transaction, and its elements are delivered as
-the commits happen. `await_final(𝑥)` is its last element. Both accept a `Ref`. A loop that reads
-either is a consumer of the cell and keeps it alive ([Types](#types)).
+the commits happen. `await_final(𝑥)` returns its last element if there is one and the initializer
+otherwise. Both accept a `Ref`. A loop that reads either is a consumer of the cell and keeps it
+alive ([Types](#types)).
 
 Only a cell has `history`. A deferred collection's contributions have no order, and a history of one
 would make the engine order contributors that otherwise run in parallel.
@@ -1951,10 +1955,11 @@ write, borrow or `with begin():`, and calls only primitives, trait functions tha
 other such functions (`mut_scope::functions_writing_nothing`). `std::keys` is one, so `keys(x)` in a
 block reads the segment's binder rather than ending the segment.
 
-A binding of `await_final(x)` is opaque as well, whether A-normalization hoisted it or the source
-wrote it. Its value reads `x` as a sampled read does, so a transparent binder would put `x` back
-into a type lifted out of its scope. It opens no segment: its value is the one the writes settle to,
-not the one the block holds at that point.
+A binding of `await_final(x)` or `history(x)` is opaque as well, whether A-normalization hoisted
+it or the source wrote it. A transparent binder would put `x` back into a type lifted out of
+its scope. A read through a reference also needs an opaque binding because resolving the
+address introduces the root names. Its operand is a value and may itself need a sampled read.
+Reading the committed versions opens no segment on the selected root.
 
 A binder `mut_read` minted is substituted back immediately after inference, except where a type
 spells it: a binding on a writer's spine is an operator in the graph, and the phases below recognize
@@ -4145,9 +4150,13 @@ operation"](#a-mutable-variable-read-is-an-explicit-operation)). `Builtin::Await
 lowering resolves 𝑥 by name, as it does a write target, rather than through the value-reading path,
 which would make it a read requiring `Transaction` outside a block.
 
-**Four rules, in three places.** Two are order-independent and belong at lowering: the operand must
-be a root cell named directly, and the await may not sit inside a `with begin():`
-block. The other two need the inlined tree in source order — lowering folds its statement chain
+For a reference, the operand is an ordinary value. Given `𝑟: Ref(𝑉, 𝑅, 𝐴)`, dispatch on the
+address in `𝐴` selects a direct read of the named cell. Each arm has the same result type.
+Each history arm binds its own subset of the clock `Txn(𝑅)`. Dispatch selects the cell's
+entire history, including commits that preceded the choice.
+
+Lowering rejects either read inside a `with begin():` block. Inference checks the operand.
+Two further rules need the inlined tree in source order — lowering folds its statement chain
 right-to-left, and a callee's mention becomes a read, a write, or a `Begin` only once inlined:
 
 - `check_await_final_linearity`, post-inline beside the other transaction pre-checks — the mutable
