@@ -5600,7 +5600,6 @@ impl TileOperator for InductionDriver {
                         Predicate::at_or_below_in(position.value().clone(), &self.positions)
                     })
                     .collect(),
-                source_absent: Predicate::False,
                 rendered,
             }),
         })
@@ -5612,37 +5611,49 @@ fn one_component(position: Position) -> Path {
     Path::from(vec![position.into_value()])
 }
 
-/// What the driver last read off its source: the undelivered items by path, and every path
-/// the source held then.
-///
-/// The driver reads the source when it has news and answers every other pull from this, so
-/// a pull that emits one position costs that position rather than the rows still to come.
-/// Both maps shed what the driver passes: the induction driver's emitted position leaves
-/// `items`, and a release leaves both.
+/// Both drivers retain pending items across source reads. Induction removes
+/// an item when it emits the position. A transaction keeps it through retries
+/// until the store confirms the commit.
 #[derive(Default)]
 struct DecodedSource {
     /// The items the source delivers, in drive order ([`decode_source_paths`]).
     items: BTreeMap<Path, Tile>,
-    /// Every path of the positions level the source held, rows it marks deleted included.
+    /// Induction tracks held paths, including deleted rows, until release.
     held: BTreeSet<Path>,
     /// Whether the source said it will add nothing more.
     terminal: bool,
 }
 
 impl DecodedSource {
-    /// What `src` holds, with `levels_above` collection levels standing above its positions.
-    fn read(src: &Tile, levels_above: usize) -> Self {
-        Self {
-            items: decode_source_paths(src, levels_above + 1)
-                .into_iter()
-                .collect(),
-            held: src
-                .paths_at(CurryLevel::new(levels_above))
-                .into_iter()
-                .map(Path::from)
-                .collect(),
-            terminal: src.is_terminal(),
+    /// Each delivery replaces the items it names. Positions waiting beyond a gap
+    /// stay in the map until the driver emits them.
+    fn read_new(
+        &mut self,
+        source: &dyn TileProducer,
+        levels_above: usize,
+        news: Projection,
+        known: Option<&Predicate>,
+    ) -> Option<Tile> {
+        if news == Projection::Nothing {
+            return None;
         }
+        // An update within an item requires that item's whole value.
+        let positions = news.rows().above(CurryLevel::new(levels_above + 1));
+        let fresh = match known {
+            Some(known) => positions.minus(&Projection::keys_at(
+                CurryLevel::new(levels_above),
+                known.clone(),
+            )),
+            None => positions,
+        };
+        if fresh == Projection::Nothing {
+            return None;
+        }
+        let src = source.get(fresh.guard(source.tiling()));
+        self.items
+            .extend(decode_source_paths(&src, levels_above + 1));
+        self.terminal |= src.is_terminal();
+        Some(src)
     }
 
     /// The smallest delivered path above `after`.
@@ -5675,9 +5686,9 @@ struct InductionDriverProducer {
 struct InductionDriverState {
     store_producer: Box<dyn TileProducer>,
     source_producer: Box<dyn TileProducer>,
-    /// Whether the source has notified since it was last read.
+    /// Regions the source has announced since the last pull.
     source_news: crate::interpreter::tile_operators::Arrivals,
-    /// The source as of its last read.
+    /// Pending items and held paths accumulated across source reads.
     source: DecodedSource,
     /// `None` for a drive whose body takes the position alone.
     nested: Option<NestedDrive<Box<dyn TileProducer>>>,
@@ -5709,8 +5720,6 @@ struct InductionDriverState {
     /// has released it, and the store can fold that row's last position after the
     /// release: the row's completeness is read here, not off the source's latest tile.
     source_complete: Vec<Predicate>,
-    /// Positions of a flat source proven absent, independent of the emission cursor.
-    source_absent: Predicate,
     /// What the last consume rendered.
     rendered: Tile,
 }
@@ -5844,7 +5853,7 @@ impl TileProducer for InductionDriverProducer {
         Restates::Every
     }
 
-    /// A step reads its source, the store and the nested inputs whole.
+    /// An output pull reads the rendered tile. Only a driver step pulls its inputs.
     fn input_level(&self, _role: &str, _level: CurryLevel) -> Option<CurryLevel> {
         None
     }
@@ -5953,38 +5962,32 @@ impl InductionDriverProducer {
             return self.render(state, true, &[], &Predicate::False);
         }
         let levels_above = state.window.levels_above();
-        // How many levels stand above the positions is the drive's own statement
-        // ([`NestedBody::rows`]), not a count of the source's levels: an item that is itself a
-        // collection — a nest whose elements are collections — carries its own levels
-        // beneath the positions, and counting those names a path one level too deep.
-        //
-        // The source is read when it has notified, and not otherwise: a tile only grows
-        // between its notifications and the drive's own releases, so the last read still
-        // answers. Without this each pull decodes every row not yet emitted, and a loop
-        // over `n` rows costs `n²`.
-        if state.source_news.take() != Projection::Nothing {
-            let src = state
-                .source_producer
-                .get(state.source_producer.tiling().universal_guard());
-            state.source = DecodedSource::read(&src, levels_above);
+        let mut gaps = Predicate::False;
+        if let Some(src) = state.source.read_new(
+            &*state.source_producer,
+            levels_above,
+            state.source_news.take(),
+            state.source_complete.get(levels_above),
+        ) {
+            state.source.held.extend(
+                src.paths_at(CurryLevel::new(levels_above))
+                    .into_iter()
+                    .map(Path::from),
+            );
             if levels_above == 0 {
                 let Tile::DataFunction { domain, .. } = &src else {
                     unreachable!("a drive's source is a collection")
                 };
-                state.source_absent = state.source_absent.union(
-                    &src.level_statement()
-                        .minus(&Predicate::from_column_value(domain)),
-                );
+                gaps = src
+                    .level_statement()
+                    .minus(&Predicate::from_column_value(domain));
             }
-            // The rows of one level the source will gain no more items beneath — one of the
-            // two halves of a row being answerable as a whole, `rows_without_pending_positions` below being
-            // the other. Read at the level itself: a standing level's rows are not the level
-            // beneath's. The level is read through the levels above it (`Tile::completion_at`),
-            // because a merge drops a statement beneath a path an enclosing level states.
+            // A held value can settle a path that no statement names. A later
+            // pull can close the rest of the row without repeating that value.
             for level in 0..state.source_producer.tiling().levels() {
                 let level_at = CurryLevel::new(level);
                 if let Tile::DataFunction { .. } = src.values_at(level_at) {
-                    let complete = src.completion_at(level_at);
+                    let complete = src.complete_paths_at(level_at);
                     match state.source_complete.get_mut(level) {
                         Some(known) => *known = known.union(&complete),
                         None => state.source_complete.push(complete),
@@ -6107,8 +6110,13 @@ impl InductionDriverProducer {
         // A driver's row is complete once its source has closed the row and its last
         // position has been emitted. The store decides that position when the body supplies
         // its value, just as it does for the final position of the whole source.
-        let pending_positions =
-            unissued_positions(state.source.items.keys(), state.emitted_through.as_ref());
+        // A flat loop has no enclosing row to close. Its next pending position
+        // suffices to decide how far the driver can release.
+        let pending_positions = if levels_above == 0 {
+            Vec::new()
+        } else {
+            unissued_positions(state.source.items.keys(), state.emitted_through.as_ref())
+        };
         let complete_rows: Vec<Predicate> = (0..levels_above)
             .map(|level| {
                 source_complete_at(CurryLevel::new(level))
@@ -6135,7 +6143,7 @@ impl InductionDriverProducer {
         let read_past = match levels_above {
             0 => {
                 let complete = source_complete_at(CurryLevel::OUTERMOST);
-                match &pending {
+                let prefix = match &pending {
                     Some(next) => complete.intersect(&Predicate::below_in(
                         next[0].clone(),
                         &state
@@ -6145,11 +6153,13 @@ impl InductionDriverProducer {
                             .expect("a drive's source is a collection"),
                     )),
                     None => complete,
-                }
+                };
+                // The previous output still states gaps beyond the prefix even after
+                // the source has reclaimed them. Only new gaps need a release.
+                prefix.union(&state.rendered.level_statement()).union(&gaps)
             }
             _ => Predicate::False,
         };
-        let read_past = read_past.union(&state.source_absent);
         // The filtered rows this drive has read past, at every depth: the highest path the
         // source holds, deleted rows included, below the next one to run, where the source
         // calls it complete along with every path before it (the source states
@@ -6185,12 +6195,10 @@ impl InductionDriverProducer {
                 state.source_producer.release(rows);
             }
         }
-        if !state.source_absent.is_false() {
+        if !gaps.is_false() {
             state
                 .source_producer
-                .release(TileGuard::Function(FunctionGuard::Domain(
-                    state.source_absent.clone(),
-                )));
+                .release(TileGuard::Function(FunctionGuard::Domain(gaps)));
         }
         self.render(state, done, &complete_rows, &read_past)
     }
@@ -6461,6 +6469,7 @@ impl TileOperator for TransactDriver {
                     .map_or(Predicate::False, for_items),
                 source_producer: inputs.source_producer,
                 source_news: inputs.source_news,
+                source_complete: Predicate::False,
                 source: DecodedSource::default(),
                 // A retry takes a fresh step at the same source position.
                 window: DriverWindow {
@@ -6507,9 +6516,11 @@ struct TransactionDriverState {
     rendered: Tile,
     store_producer: Box<dyn TileProducer>,
     source_producer: Box<dyn TileProducer>,
-    /// Whether a notification or consuming delivery requires decoding the source again.
+    /// Positions announced since the last source pull.
     source_news: crate::interpreter::tile_operators::Arrivals,
-    /// The source as of its last read, with a position a path of one component.
+    /// Decided positions include items still waiting for validation.
+    source_complete: Predicate,
+    /// Pending items stay available across source deliveries and retries.
     source: DecodedSource,
     /// Source positions known to have no future attempt, projected onto attempt keys.
     /// The store already decides committed items when it validates their proposals.
@@ -6563,67 +6574,50 @@ impl TransactDriverProducer {
 
 impl TransactDriverProducer {
     fn advance(&self, state: &mut TransactionDriverState) -> Tile {
-        // Read the source after a notification or consuming delivery. Between those arrivals
-        // and the drive's own releases its tile does not grow, so the last decode still answers.
-        // A release removes what the driver has finished with. The drive
-        // releases each finished item's exact key (`release_impl`), which is why
-        // an item is named by its domain position rather than by a column index. Without the
-        // cache each pull decodes and sorts every item not yet released.
-        // A source released whole is not pulled again: the release promised it nothing more.
-        if state.source_news.take() != Projection::Nothing
+        let news = state.source_news.take();
+        if news != Projection::Nothing
+            && !state.source.terminal
             && !state.source_producer.obsolete_guard().is_universal()
         {
-            let src = state
-                .source_producer
-                .get(state.source_producer.tiling().universal_guard());
-            state.source = DecodedSource::read(&src, 0);
-            // A level whose keys follow the level beneath is complete once that level is
-            // (`src/interpreter/design-operators.md`, "Keys that follow the level beneath").
-            let source_complete = match &src {
-                Tile::DataFunction { .. } => src.level_statement(),
-                _ => Predicate::False,
-            };
             let released = state.source_producer.obsolete_guard().whole_keys();
-            // A source may honour a release a pull late, so a read can still show what the
-            // drive has already released.
-            state
-                .source
-                .items
-                .retain(|path, _| !released.contains(&path[0]));
-            state
-                .source
-                .held
-                .retain(|path| !released.contains(&path[0]));
-            // Every decided position with no delivered item is finished without an attempt.
-            let pending = state
-                .source
-                .items
-                .keys()
-                .map(|path| Predicate::point(path[0].clone()))
-                .collect::<Predicate>();
-            // A terminal tile decides the entire key universe. Until this drive is exhausted,
-            // release only its held absent keys: releasing the complement of pending items would
-            // become universal on the last ack, before a pull observes exhaustion. Registration
-            // during reload distinguishes that early stop from a source released whole.
-            let complete = if state.source.terminal {
-                // Even positions outside the retained rows can no longer produce an attempt.
-                state.past = for_items(source_complete.minus(&pending));
-                state
-                    .source
-                    .held
-                    .iter()
-                    .map(|path| Predicate::point(path[0].clone()))
-                    .collect::<Predicate>()
-            } else {
-                source_complete
-            };
-            let gaps = complete.minus(&pending).minus(&released);
-            if !gaps.is_false() {
-                state
-                    .source_producer
-                    .release(TileGuard::Function(FunctionGuard::Domain(gaps)));
-                if !state.source.terminal {
-                    state.past = for_items(state.source_producer.obsolete_guard().whole_keys());
+            if state.source_complete.is_false() {
+                // A reloaded driver starts at the release of its previous subscription.
+                state.source_complete = released.clone();
+            }
+            if let Some(src) = state.source.read_new(
+                &*state.source_producer,
+                0,
+                news,
+                Some(&state.source_complete),
+            ) {
+                let statement = src.level_statement();
+                state.source_complete = state.source_complete.union(&src.complete_keys());
+                let extent = state.source_producer.tiling().domain_extent();
+                state.source.terminal |= state.source_complete.covers_extent(extent.as_ref());
+                // Only this pull's statement can introduce gaps. An older item
+                // still awaiting validation can be absent from this pull.
+                let present = src
+                    .live_keys()
+                    .expect("a transaction source is a collection")
+                    .map(|(_, key)| Predicate::point(key))
+                    .collect::<Predicate>();
+                let gaps = statement.minus(&present);
+                let release = if state.source.terminal {
+                    // Reload distinguishes exhaustion from acknowledging the last
+                    // item. Only held deletions are released before exhaustion.
+                    state.past = for_items(released.union(&gaps));
+                    let Tile::DataFunction { domain, .. } = &src else {
+                        unreachable!()
+                    };
+                    Predicate::from_column_value(domain).minus(&present)
+                } else {
+                    gaps
+                };
+                if !release.is_false() {
+                    self.release_source_region(state, release);
+                    if !state.source.terminal {
+                        state.past = for_items(state.source_producer.obsolete_guard().whole_keys());
+                    }
                 }
             }
         }
@@ -6646,7 +6640,6 @@ impl TransactDriverProducer {
             if outcome.committed {
                 let path = one_component(item.clone());
                 state.source.items.remove(&path);
-                state.source.held.remove(&path);
                 self.release_source_region(state, Predicate::point(item.into_value()));
             } else {
                 debug_assert!(
@@ -6746,11 +6739,9 @@ impl TransactDriverProducer {
         // Exhaustion requires every source item to have committed and the source to have closed.
         // Acknowledging the last tagged item can itself make the release
         // universal. No further store or source notification need follow.
-        // The source is *complete* only when its tile is terminal. A batch source
-        // (a list) is terminal on the first pull; a live source (an HTTP request
-        // stream) never is, so a momentarily drained one must not read as done. A source
-        // released whole is complete for this drive as well: a drive that replaces one that
-        // finished starts at its release, promises to read nothing more, and pulls nothing.
+        // A terminal tile or accumulated statements covering the source extent
+        // close the source. An empty live batch alone leaves it open. A driver
+        // that inherits a whole release on reload has nothing left to read.
         let source_complete =
             state.source.terminal || state.source_producer.obsolete_guard().is_universal();
         let exhausted = source_complete && next_item.is_none() && state.pending_attempt.is_none();
@@ -9357,9 +9348,8 @@ mod tests {
         }
     }
 
-    /// A live loop source whose rows a filter has removed: every row of `items` is marked
-    /// deleted, the source calls them complete, and the tile is not terminal. It records
-    /// every release it receives.
+    /// A filtered live source records every release it receives. The default
+    /// fixture marks every row deleted and complete while the source stays open.
     struct FilteredLiveSource {
         tiling: Tiling,
         tile: Tile,
@@ -9433,11 +9423,7 @@ mod tests {
         }
     }
 
-    /// The induction driver releases the rows a filter removed once it reads past them, as
-    /// the transaction driver does: no decision is emitted for one, so no store release ever
-    /// reaches it. Over a live source filtered to nothing, it releases both rows.
-    #[test]
-    fn induction_driver_releases_filtered_rows_it_reads_past() {
+    fn filtered_induction(source: FilteredLiveSource) -> (Arc<FanOut>, Box<dyn TileProducer>) {
         let acc = acct("acc");
         let store = InductionStore::new(
             vec![(acc.clone(), Arc::new(Constant::new(int(0), value_extent())))],
@@ -9448,8 +9434,6 @@ mod tests {
         );
         let set_body = store.body_input_setter();
         let fan = Arc::new(FanOut::new_cyclic(Arc::new(store)));
-        let source = FilteredLiveSource::new(&[10, 20]);
-        let released = source.released.clone();
         let driver = InductionDriver::new(
             fan.slot(),
             Arc::new(source),
@@ -9464,7 +9448,60 @@ mod tests {
         let op = fan.slot();
         let guard = op.tiling().universal_guard();
         let mut cx = SubscribeContext::new();
-        let _producer = op.clone().subscribe(guard, Box::new(|| {}), &mut cx);
+        (fan, op.subscribe(guard, Box::new(|| {}), &mut cx))
+    }
+
+    #[test]
+    fn induction_states_a_gap_beyond_a_pending_item_without_releasing_it_again() {
+        let source = FilteredLiveSource {
+            tiling: Tiling::data_function(Extent::UInt, Tiling::cells(value_extent())),
+            tile: Tile::data_function(
+                Tile::from_uints(vec![0, 2]),
+                Box::new(Tile::from_ints(vec![10, 20])),
+                Predicate::at_or_below(Value::UInt(2)).union(&Predicate::point(Value::UInt(4))),
+                BitSet::new(),
+            ),
+            released: Arc::default(),
+        };
+        let released = source.released.clone();
+        let (fan, _reader) = filtered_induction(source);
+        step_induction(&fan, &Extent::UInt, 0..0);
+        let drive = drive_of(&fan);
+        for _ in 0..2 {
+            drive.consume_in_pipeline(
+                InputId::ONLY,
+                drive.input_tiling(InputId::ONLY).universal_guard(),
+            );
+            let complete = drive
+                .get_impl(drive.tiling().universal_guard())
+                .level_statement();
+            for key in 0..=4 {
+                assert_eq!(
+                    complete.contains(&Value::UInt(key)),
+                    matches!(key, 0 | 1 | 4),
+                    "the emitted position and proven gaps stay complete at {key}"
+                );
+            }
+        }
+        let releases = released.read().unwrap();
+        assert_eq!(
+            releases
+                .iter()
+                .filter(|guard| guard.covers_path(&[Value::UInt(4)]))
+                .count(),
+            1,
+            "a wake without source news does not release the scattered gap again"
+        );
+    }
+
+    /// The induction driver releases the rows a filter removed once it reads past them, as
+    /// the transaction driver does: no decision is emitted for one, so no store release ever
+    /// reaches it. Over a live source filtered to nothing, it releases both rows.
+    #[test]
+    fn induction_driver_releases_filtered_rows_it_reads_past() {
+        let source = FilteredLiveSource::new(&[10, 20]);
+        let released = source.released.clone();
+        let (fan, _reader) = filtered_induction(source);
         step_induction(&fan, &Extent::UInt, 0..2);
         let both = |g: &TileGuard| (0..2).all(|p| g.covers_path(&[Value::UInt(p)]));
         assert!(
@@ -11664,6 +11701,89 @@ mod tests {
         );
     }
 
+    #[rstest]
+    fn transaction_source_closure_keeps_an_earlier_item_waiting_for_its_seed(
+        #[values(false, true)] bounded: bool,
+    ) {
+        use crate::interpreter::tile_operators::test_helpers::{NotifyingOp, notify_input};
+        let tiling = store_tiling(&["pool"]);
+        let empty = CommitEngine::unopened();
+        let (store, _, seed, _) =
+            NotifyingOp::scripted(empty.render_full_store_tile(&tiling), tiling.clone());
+        let extent = if bounded {
+            Extent::uint_range(3)
+        } else {
+            Extent::UInt
+        };
+        let source_tiling = Tiling::data_function(extent.clone(), Tiling::cells(value_extent()));
+        let tile = Tile::data_function(
+            Tile::from_values(vec![extent.position(0), extent.position(2)], &extent),
+            Box::new(Tile::from_ints(vec![10, 30])),
+            // The held scalar alone settles position zero.
+            Predicate::True.minus(&Predicate::point(extent.position(0))),
+            BitSet::new(),
+        );
+        let (source, news, _, reads) = NotifyingOp::scripted(tile, source_tiling);
+        let driver = Arc::new(TransactDriver::new(
+            Arc::new(store),
+            0,
+            Arc::new(source),
+            vec![acct("pool")],
+            &[],
+            vec![value_extent()],
+            value_extent(),
+            None,
+        ));
+        let mut reader = driver.clone().subscribe(
+            driver.tiling().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+        let first = Predicate::point(extent.position(0));
+        for _ in 0..2 {
+            notify_input(&news, &Projection::admitting(first.clone()));
+            assert!(advance_drive(&mut reader).is_empty());
+        }
+        let closing = if bounded {
+            Predicate::at_or_below(extent.position(2))
+        } else {
+            Predicate::True
+        };
+        notify_input(&news, &Projection::admitting(closing.clone()));
+        let pending = advance_drive(&mut reader);
+        let finished = finished_items(&pending.level_statement());
+        assert!(
+            !finished.contains(&extent.position(0)),
+            "the earlier item still needs an attempt"
+        );
+        assert!(
+            finished.contains(&extent.position(1)),
+            "the closing pull settles the gap"
+        );
+        assert!(
+            !finished.contains(&extent.position(2)),
+            "the later item still needs an attempt"
+        );
+        notify_input(&news, &Projection::Everything);
+        let repeated = advance_drive(&mut reader);
+        assert!(
+            finished_items(&repeated.level_statement()).contains(&extent.position(1)),
+            "a repeated notification preserves a finished gap"
+        );
+        *seed.write().unwrap() =
+            CommitEngine::new(balances(&[("pool", 100)])).render_full_store_tile(&tiling);
+        let attempt = advance_drive(&mut reader);
+        let (row, fields) = driver_row(
+            &attempt,
+            &attempt_key(0, &Position::new(extent.position(0)), &pos(0)),
+        );
+        assert_eq!(fields[&tuple_field(1)].index_at(row), Value::int(10));
+        let reads = reads.read().unwrap();
+        assert_eq!(reads.len(), 2, "repeat and seed wakes reuse decoded items");
+        assert_eq!(reads[0].whole_keys(), first);
+        assert_eq!(reads[1].whole_keys(), closing.minus(&first));
+    }
+
     #[test]
     fn a_pending_read_cannot_substitute_the_item_for_a_missing_seed() {
         use crate::interpreter::tile_operators::test_helpers::NotifyingOp;
@@ -12604,8 +12724,10 @@ mod tests {
         fn base_mut(&mut self) -> &mut ProducerBase {
             &mut self.base
         }
-        fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
-            honoring_release(&self.tile, &self.obsolete_guard())
+        fn get_impl(&self, guard: TileGuard) -> Tile {
+            let mut tile = honoring_release(&self.tile, &self.obsolete_guard());
+            tile.restrict_to(&guard.projection_for(self), self.tiling());
+            tile
         }
         fn release_impl(&self, _obsolete_guard: TileGuard) {}
     }
@@ -13304,6 +13426,213 @@ mod tests {
         // An undecided store (nothing committed yet) has no current value.
         let undecided = store_tile(&["alice"], &[("alice", 100)], &[], Predicate::False);
         assert_eq!(store_current(&undecided, &acct("alice")), None);
+    }
+
+    #[test]
+    fn induction_pulls_only_the_missing_positions_and_keeps_items_beyond_a_gap() {
+        use crate::interpreter::tile_operators::test_helpers::ProjectionSpy;
+        let tiling = Tiling::data_function(Extent::UInt, Tiling::cells(value_extent()));
+        let tile = Tile::data_function(
+            Tile::from_uints(vec![0, 1, 2]),
+            Box::new(Tile::from_ints(vec![10, 20, 30])),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let (source, reads, _) = ProjectionSpy::new(tile, tiling);
+        let mut pending = DecodedSource::default();
+        let point = |k| Predicate::point(Value::UInt(k));
+        let sparse = point(0).union(&point(2));
+        let first = Projection::admitting(sparse.clone());
+        pending.read_new(&source, 0, first.clone(), None).unwrap();
+        let key = |k| Path::from(vec![Value::UInt(k)]);
+        assert_eq!(
+            pending.items.remove(&key(0)),
+            Some(Tile::from_ints(vec![10]))
+        );
+        pending.forget_through(&key(0));
+        assert!(pending.read_new(&source, 0, first, Some(&sparse)).is_none());
+        let last = pending
+            .read_new(&source, 0, Projection::Everything, Some(&sparse))
+            .unwrap();
+        let reads = reads.read().unwrap();
+        assert_eq!(
+            reads.len(),
+            2,
+            "a repeated notification needs no source read"
+        );
+        assert_eq!(reads[0].whole_keys(), sparse);
+        assert_eq!(reads[1].whole_keys(), Predicate::True.minus(&sparse));
+        assert!(
+            sparse.union(&last.level_statement()).is_true(),
+            "the closing read settles the gap and the tail"
+        );
+        assert_eq!(
+            pending.items.keys().cloned().collect::<Vec<_>>(),
+            [key(1), key(2)]
+        );
+        assert_eq!(pending.items[&key(2)], Tile::from_ints(vec![30]));
+    }
+
+    #[test]
+    fn a_nested_drive_closes_over_a_held_scalar_and_its_later_complement() {
+        use crate::interpreter::tile_operators::test_helpers::{NotifyingOp, notify_input};
+        let acc = acct("acc");
+        let uint = Extent::UInt;
+        let pair = Extent::Record(HashMap::from([
+            (tuple_field(0), uint.clone()),
+            (tuple_field(1), uint.clone()),
+        ]));
+        let tiling = nested_store_tiling(uint.clone(), uint.clone(), store_values(&["acc"]));
+        let mut engines = Engines::unopened(&tiling);
+        engines.store_at(&[Value::UInt(0)], &mut || {
+            CommitEngine::seeded_at(None, HashMap::from([(acc.clone(), int(0))]))
+        });
+        let store = ItemSource {
+            tile: render_engines(&engines, &tiling, &[Predicate::False, Predicate::False]),
+            tiling,
+        };
+        let (nested, inner) =
+            InductionDriver::nested_parts(Arc::new(ItemSource::new(&[100])), Vec::new(), &pair);
+        let tiling = Tiling::data_function(
+            uint.clone(),
+            Tiling::data_function(uint, Tiling::cells(value_extent())),
+        );
+        let held = Predicate::exactly(&position_path(&[0, 2]));
+        let rest = Predicate::True.minus(&held);
+        let tile = Tile::data_function(
+            Tile::from_uints(vec![0]),
+            Box::new(Tile::grouped(
+                vec![0],
+                Tile::from_uints(vec![2]),
+                Box::new(Tile::from_ints(vec![10])),
+                rest.clone(),
+                BitSet::new(),
+            )),
+            Predicate::True.minus(&Predicate::point(Value::UInt(0))),
+            BitSet::new(),
+        );
+        assert!(tile.is_terminal());
+        let (source, news) = NotifyingOp::new(tile, tiling);
+        let driver = Arc::new(InductionDriver::new(
+            Arc::new(store),
+            Arc::new(source),
+            Some(nested),
+            vec![acc],
+            vec![value_extent()],
+            value_extent(),
+            inner,
+            None,
+        ));
+        let mut reader = driver.clone().subscribe(
+            driver.tiling().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+        let deliver = |keys| notify_input(&news, &Projection::keys_at(CurryLevel::new(1), keys));
+        deliver(held);
+        assert!(consume_and_read(&mut reader).is_empty());
+        deliver(rest);
+        let output = consume_and_read(&mut reader);
+        assert_eq!(
+            output.paths_at(CurryLevel::new(1)),
+            [vec![Value::UInt(0), Value::UInt(2)]]
+        );
+        assert!(
+            output.is_terminal(),
+            "the two reads cover every position: {output:?}"
+        );
+    }
+
+    #[test]
+    fn settling_an_inner_key_excludes_it_only_in_its_enclosing_row() {
+        use crate::interpreter::tile_operators::test_helpers::ProjectionSpy;
+
+        let first = position_path(&[0, 2]);
+        let second = position_path(&[1, 2]);
+        let known = Predicate::exactly(&first);
+        let both = known.union(&Predicate::exactly(&second));
+        let tiling = Tiling::data_function(
+            Extent::UInt,
+            Tiling::data_function(Extent::UInt, Tiling::cells(value_extent())),
+        );
+        let tile = Tile::data_function(
+            Tile::from_uints(vec![0, 1]),
+            Box::new(Tile::grouped(
+                vec![0, 1],
+                Tile::from_uints(vec![2, 2]),
+                Box::new(Tile::from_ints(vec![10, 20])),
+                both.clone(),
+                BitSet::new(),
+            )),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let (source, reads, _) = ProjectionSpy::new(tile, tiling);
+        let mut pending = DecodedSource::default();
+        let positions = |keys| Projection::keys_at(CurryLevel::new(1), keys);
+        pending
+            .read_new(&source, 1, positions(known.clone()), None)
+            .unwrap();
+        assert_eq!(pending.items.len(), 1);
+        pending
+            .read_new(&source, 1, positions(both), Some(&known))
+            .unwrap();
+        let reads = reads.read().unwrap();
+        assert!(
+            !reads[1].covers_path(&first),
+            "a settled path needs no second pull"
+        );
+        assert!(
+            reads[1].covers_path(&second),
+            "the other row still needs its item"
+        );
+        assert_eq!(pending.items[&first], Tile::from_ints(vec![10]));
+        assert_eq!(pending.items[&second], Tile::from_ints(vec![20]));
+    }
+
+    #[test]
+    fn induction_rereads_the_whole_pending_item_when_a_child_arrives() {
+        use crate::interpreter::tile_operators::test_helpers::ProjectionSpy;
+
+        let tiling = Tiling::data_function(
+            Extent::UInt,
+            Tiling::data_function(Extent::UInt, Tiling::cells(value_extent())),
+        );
+        let item = |keys: Vec<u64>| {
+            Tile::data_function(
+                Tile::from_uints(keys.clone()),
+                Box::new(Tile::from_ints(vec![1; keys.len()])),
+                Predicate::False,
+                BitSet::new(),
+            )
+        };
+        let delivery = |keys| {
+            Tile::data_function(
+                Tile::from_uints(vec![2]),
+                Box::new(item(keys)),
+                Predicate::False,
+                BitSet::new(),
+            )
+        };
+        let (source, script) = ProjectionSpy::scripted(delivery(vec![10]), tiling);
+        let mut pending = DecodedSource::default();
+        let child = |key| {
+            Projection::keys_at(
+                CurryLevel::new(1),
+                Predicate::exactly(&position_path(&[2, key])),
+            )
+        };
+        pending.read_new(&source, 0, child(10), None).unwrap();
+        let path = position_path(&[2]);
+        assert_eq!(pending.items[&path], item(vec![10]));
+        *script.write().unwrap() = delivery(vec![10, 20]);
+        pending.read_new(&source, 0, child(20), None).unwrap();
+        assert_eq!(
+            source.pulled.read().unwrap()[1].whole_keys(),
+            Predicate::point(Value::UInt(2)),
+            "a child update requests the entire pending position"
+        );
+        assert_eq!(pending.items[&path], item(vec![10, 20]));
     }
 
     #[test]
