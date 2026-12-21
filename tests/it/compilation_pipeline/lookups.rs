@@ -1304,13 +1304,9 @@ fn a_cell_s_keys_as_a_transaction_s_value_gap(#[case] expression: &str) {
     );
 }
 
-/// A `Map` cell rebuilt from its own keys inside a transaction. Lambda elimination compiles
-/// it; planning refuses the group-by that `map` becomes under the transaction's writer, because
-/// its key is the `(key, value)` pair read at the loop's binder and `converse` does not invert a
-/// record tile.
+/// Rebuilding a map from its keys groups the computed pairs inside the transaction.
 #[test]
-#[should_panic(expected = "converse` does not invert a record tile")]
-fn a_map_cell_rebuilt_from_its_keys_in_a_transaction_gap() {
+fn a_map_cell_rebuilt_from_its_keys_in_a_transaction() {
     check_sink(
         indoc! {r#"
             c: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))

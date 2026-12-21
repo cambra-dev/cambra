@@ -1331,8 +1331,8 @@ Each pin is a test in `tests/it/compilation_pipeline/materialized_views.rs`.
 | `pin_a_group_by_over_a_generator_through_a_cell_lookup_in_a_function` | lambda elimination | the plain function of the inverted index |
 | `pin_a_group_by_over_a_generator_through_a_cell_lookup_in_a_transaction` | planning | the inverted index, written in a transaction |
 | `pin_a_generator_over_a_boxed_maps_lookup_at_its_keys` | an inference panic | a generator over a boxed map's lookup at each of its keys |
+| `pin_the_plain_storefront` | post-lambda-elimination scope check | the whole plain storefront |
 | `pin_a_guarded_generator_over_a_cell_before_a_dependent_generator` | an inference scope violation | the composite's `lines` |
-| `pin_a_generator_over_the_lists_of_an_empty_map` | operator conversion | a sum over two generators over a cell that starts empty: its seed |
 | `pin_a_helper_summing_a_looked_up_records_list` | operator conversion | a helper summing a looked-up record's list |
 | `pin_a_group_by_over_a_filtered_cell_sums_every_group_alike` | a wrong answer | the plain function of a group-by over a filtered cell |
 | `pin_a_group_by_over_a_filtered_cell_fed_to_a_sink` | scoping | the same group-by fed to a sink in a transaction |
@@ -1345,15 +1345,15 @@ Each pin is a test in `tests/it/compilation_pipeline/materialized_views.rs`.
 | `pin_a_join_over_a_cell_initialised_from_a_comprehension` | operator conversion | a lookup join whose looked-up cell is initialised from a comprehension |
 | `pin_a_comprehension_with_two_generators_and_an_equality_filter` | planning | an equi-join over a refined product domain |
 | `pin_a_filtered_outer_generator_with_an_inner_sum` | operator conversion | the domain of the inner map under a filter |
-| `pin_a_group_by_with_a_tuple_key_in_a_transaction` | planning | inversion of a tuple key |
 | `pin_a_function_bound_in_a_transaction_writes_a_cell` | lowering | maintenance bound once per transaction |
 | `pin_a_maintenance_transaction_reads_each_hidden_map_by_entry` | entry-access planning | a read plan by entry for each hidden map ([Operational cost](#operational-cost)) |
 | `pin_a_view_filtered_by_a_lookup_at_a_constant_key` | the run | a filter looking a cell up at a constant key, re-entered ([Re-entry](#re-entry)) |
 | `pin_a_cell_of_a_thousand_record_literals_compiles_quickly` | compile time, about 107 s | a cell initialised with 1,000 records |
 | `pin_a_map_literal_of_a_thousand_pairs_compiles_quickly` | compile time, about 23 s | a cell initialised with a map of 1,000 pairs |
 
-The two compile-time pins are `#[ignore]`d. The compile times are release
-builds.
+The two compile-time pins use release builds. They and the plain storefront are
+`#[ignore]`d. The storefront takes over 60 seconds and 5 GB in a test build before the
+scope check fails.
 
 Lambda elimination turns a data lambda whose own parameter is refined by an enclosing lambda's
 parameter, and whose body does not read that parameter, into one `const` collection, and drops the

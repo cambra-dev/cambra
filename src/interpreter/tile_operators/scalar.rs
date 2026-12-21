@@ -49,8 +49,8 @@ impl Constant {
         Self::of(tile, tiling)
     }
 
-    /// A constant **collection** over a bindings table: one level keyed by the table's own
-    /// domain.
+    /// A constant **collection** over a bindings table. Each output holds its collections
+    /// as groups under its key. The extent supplies their levels even for an empty table.
     ///
     /// Every operator downstream derives its tiling from its input's, so this is what
     /// decides whether the table or its outputs are what a consumer iterates. A
@@ -62,30 +62,15 @@ impl Constant {
     /// Which of the two a constant is cannot be read off the value, so the call site states
     /// it.
     pub fn from_bindings(bindings: Value, extent: Extent) -> Self {
-        let (Value::Function(table), Extent::Function { domain, codomain }) = (&bindings, &extent)
-        else {
-            panic!(
-                "a collection constant is a bindings table at a function extent, got {bindings:?} \
-                 at {extent}"
-            );
-        };
-        let (keys, values): (Vec<Value>, Vec<Value>) = table
-            .iter()
-            .map(|b| (b.input.clone(), b.output.clone()))
-            .unzip();
-        // `Predicate::True` because a constant is decided in full on the pull that yields it:
-        // the bindings are the whole collection, so there is no key it has yet to answer.
-        let tile = Tile::data_function(
-            Tile::from_values(keys, domain),
-            Box::new(Tile::from_values(values, codomain)),
-            Predicate::True,
-            BitSet::new(),
+        assert!(
+            matches!(bindings, Value::Function(_)) && matches!(extent, Extent::Function { .. }),
+            "a collection constant is a bindings table at a function extent, got {bindings:?} \
+             at {extent}"
         );
-        let tiling = Tiling::DataFunction {
-            domain: (**domain).clone(),
-            codomain: Box::new(Tiling::cells((**codomain).clone())),
-        };
-        Self::of(tile, tiling)
+        Self::of(
+            stored_value_tile(vec![bindings], &extent),
+            Tiling::from_extent(&extent),
+        )
     }
 
     fn of(tile: Tile, tiling: Tiling) -> Self {
@@ -1296,6 +1281,40 @@ mod nested_projection_tests {
 mod tests {
     use super::*;
     use crate::interpreter::tile_operators::test_helpers::{ReleaseSpy, TestTileProducer};
+
+    /// The first key holds an empty list. The second holds one item, at its own index zero.
+    #[test]
+    fn a_constant_keeps_each_lists_items_under_its_key() {
+        use crate::interpreter::FuncBinding;
+
+        let binding = |index, output| FuncBinding {
+            input: Value::index(index),
+            output,
+        };
+        let table = Value::Function(vec![
+            binding(0, Value::Function(vec![])),
+            binding(1, Value::Function(vec![binding(0, Value::int(7))])),
+        ]);
+        let extent = Extent::Function {
+            domain: Box::new(Extent::uint_range(2)),
+            codomain: Box::new(Extent::Function {
+                domain: Box::new(Extent::uint_range(1)),
+                codomain: Box::new(Extent::Base(BaseType::Int)),
+            }),
+        };
+        let constant = Constant::from_bindings(table, extent);
+        let items = constant.tile.values_at(CurryLevel::new(1));
+        assert_eq!(
+            *items,
+            Tile::grouped(
+                vec![0, 0],
+                Tile::from_indices(vec![0]),
+                Box::new(Tile::from_ints(vec![7])),
+                Predicate::True,
+                BitSet::new(),
+            )
+        );
+    }
 
     /// A test operator that yields one fixed tile, so a `VariantProject`/union
     /// chain can be `subscribe`d and driven end-to-end.
