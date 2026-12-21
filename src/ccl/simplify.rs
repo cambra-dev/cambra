@@ -21,9 +21,9 @@
 //! [`TypedExprNode::Compose`] and fire on the first matching pair.
 //!
 //! The **Iteration-guarded?** column flags whether a rule is gated on
-//! [`is_iteration`].  A rule is *unguarded* (✓ — always safe) iff it
-//! preserves every sub-expression of the input (and therefore every
-//! `iterate` inside any of them).  A *guarded* rule (✗) drops or relocates a
+//! [`is_iteration`]. An unguarded rule (✓) preserves every `iterate` source.
+//! A rule can discard a sub-expression after establishing it contains no source.
+//! A guarded rule (✗) drops or relocates a
 //! sub-expression whose purity it cannot verify; it must not fire on a
 //! sub-tree containing an `iterate`, because an `Apply(_, Iterate)` at a
 //! chain head *is* the iteration source for everything downstream — dropping

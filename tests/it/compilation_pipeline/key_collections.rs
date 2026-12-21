@@ -74,11 +74,11 @@ fn a_correlated_inner_source_keys_by_the_iteration(
     );
 }
 
-/// A collection bound by a `let` may hold anything, so its keys are not the collection and
-/// `map_domain` stays.
+/// When the body looks up every inner key in the same bound collection, strength pairs the
+/// collection's values by looking up its keys before strength.
 #[rstest]
 #[timeout(Duration::from_secs(10))]
-fn a_bound_collection_keeps_its_map_domain() {
+fn strength_pairs_the_values_of_a_bound_collection() {
     let (term, result) = plan_and_run(indoc! {r#"
         xs = [1, 2, 3]
         [sum([x + i for x in xs]) for i in [1, 2]]
@@ -87,7 +87,7 @@ fn a_bound_collection_keeps_its_map_domain() {
         term,
         indoc! {"
             let xs : (0..3 ⤇ Int) = iterate ≫ [1, 2, 3]
-            in iterate ≫ [1, 2] ≫ xs ▷ map_domain ▷ const ▷ strength_over ≫ ((.1 ≫ xs, .0) ▷ zip ≫ add) ▷ map ≫ sum"}
+            in iterate ≫ [1, 2] ≫ (xs ▷ map_domain ≫ xs) ▷ const ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map ≫ sum"}
         .trim_end()
     );
     assert_eq!(
