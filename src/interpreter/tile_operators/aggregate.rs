@@ -2110,13 +2110,12 @@ mod tests {
             )),
         )));
         producer.release(key_two.clone());
-        assert!(
-            released
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .contains(&key_two),
-            "the per-key release must reach the input, got {:?}",
-            released.read().unwrap_or_else(PoisonError::into_inner)
+        let releases = released.read().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(releases.len(), 2);
+        assert_eq!(
+            releases[1],
+            releases[0].union(&key_two),
+            "the input gains exactly the released group"
         );
     }
 

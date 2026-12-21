@@ -5261,3 +5261,55 @@ fn a_reload_waits_for_a_whole_transaction_cell_before_resuming_its_writer() {
         "the edited writer processes the waiting item once"
     );
 }
+
+/// Two reloads cut the loop while its source has decided gaps beyond the consumed prefix.
+/// The marked suffix identifies which version folded each element.
+#[test]
+fn a_fold_resumes_twice_with_gaps_ahead_of_its_cursor() {
+    use cambra::interpreter::Predicate;
+    let values: Vec<_> = ('a'..='l')
+        .map(|c| Value::String(c.to_string().into()))
+        .collect();
+    let mut ctx = GlobalContext::default();
+    let source = source_prefix(&mut ctx, &values, 5, cambra::ccl::BaseType::String);
+    let gaps = Predicate::point(Value::uint_from_row(7))
+        .union(&Predicate::point(Value::uint_from_row(10)));
+    let through = |i| Predicate::at_or_below(Value::uint_from_row(i)).union(&gaps);
+    let publish = |indices: &[usize], statement| {
+        let rows: Vec<_> = indices
+            .iter()
+            .map(|&i| (Value::uint_from_row(i), values[i].clone()))
+            .collect();
+        let mut input = source.write().unwrap();
+        input.add_data(&rows);
+        input.set_yield_predicate(statement);
+    };
+    let program = |mark: &str| {
+        format!(
+            indoc! {r#"
+                xs = source1()
+                n := ""
+                for x in xs:
+                    n := n + x + "{mark}"
+                n
+            "#},
+            mark = mark
+        )
+    };
+    publish(&[], through(4));
+    let mut live = LiveProgram::start_text(&mut ctx, &program("")).expect("compiles");
+    for (at, mark) in [(4, "!"), (6, "?")] {
+        super::serving::run_branch_to_idle(&mut live, MAIN_BRANCH);
+        assert_eq!(source.read().unwrap().get_released_predicate(), through(at));
+        live.reload_text(&mut ctx, MAIN_BRANCH, &program(mark))
+            .expect("same loop and input");
+        if at == 4 {
+            publish(&[5, 6], through(6));
+        }
+    }
+    publish(&[8, 9, 11], Predicate::True);
+    assert_eq!(
+        drive_main_to_terminal(&mut ctx, &mut live),
+        "abcdef!g!i?j?l?"
+    );
+}

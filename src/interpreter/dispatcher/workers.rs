@@ -1266,7 +1266,10 @@ mod tests {
         memo.consume_in_pipeline(InputId::ONLY, ty.universal_guard());
         let last = releases.read().unwrap().last().unwrap().clone();
         assert!(last.subsumes(&sum.union(&account)));
-        assert!(last.intersect(&first).is_empty());
+        assert!(
+            last.subsumes(&first),
+            "a later release retains the first customer"
+        );
         let ready = in_a_run(|| memo.get(sum));
         let Tile::Record { fields, .. } = ready.deepest_values() else {
             unreachable!()

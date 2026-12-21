@@ -865,28 +865,6 @@ impl TileProducer for MapResultProducer {
         released_over_keys(self, &*self.input, self.level.index())
     }
 
-    fn release_cumulative(&self, guard: TileGuard, prefix: Option<TileGuard>) {
-        if self.level == CurryLevel::OUTERMOST || guard.is_universal() {
-            if let Some(prefix) = prefix {
-                self.release(prefix);
-            }
-            self.release(guard);
-            return;
-        }
-        #[cfg(debug_assertions)]
-        self.base.authorize_release(&guard);
-        // An identity lookup releases the same keys on both subscriptions.
-        if self.projection_reaches_function() {
-            self.function
-                .release_cumulative(guard.clone(), prefix.clone());
-        }
-        self.input.release_cumulative(guard, prefix);
-        if self.obsolete_guard().is_universal() {
-            self.function
-                .release(self.function.tiling().universal_guard());
-        }
-    }
-
     fn forward_release(&self, guard: TileGuard) {
         if self.level == CurryLevel::OUTERMOST {
             accumulate_release(self, guard);

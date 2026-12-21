@@ -1851,7 +1851,10 @@ mod projection_tests {
         rotated.release(field_is(0, 1, 3));
         assert_eq!(
             *released.read().unwrap_or_else(PoisonError::into_inner),
-            [field_is(2, 9, 3), field_is(1, 1, 3)]
+            [
+                field_is(2, 9, 3),
+                field_is(2, 9, 3).union(&field_is(1, 1, 3))
+            ]
         );
     }
 

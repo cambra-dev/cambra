@@ -407,7 +407,10 @@ impl InputModel {
     fn record(&mut self, keys: Predicate) {
         self.releases.push(match self.drained() {
             true => Predicate::True,
-            false => keys,
+            false => self
+                .releases
+                .last()
+                .map_or_else(|| keys.clone(), |prev| prev.union(&keys)),
         });
     }
 

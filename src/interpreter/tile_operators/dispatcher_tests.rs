@@ -804,7 +804,10 @@ fn a_source_over_a_range_starts_with_morsels_of_rows_positions() {
     let (_, before) = morsels.split_last().expect("three morsels");
     let released: Vec<_> = before
         .iter()
-        .cloned()
+        .scan(ints().empty_guard(), |all, part| {
+            *all = all.union(part);
+            Some(all.clone())
+        })
         .chain([ints().universal_guard()])
         .collect();
     assert_eq!(

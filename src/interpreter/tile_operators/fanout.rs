@@ -1491,7 +1491,7 @@ struct FanOutProducer {
     base: ProducerBase,
     /// A recurrence holds its fan-out weakly because the store owns the recurrence.
     hold: FanHold,
-    /// Anonymous producers can release without locking the slots again to record reload history.
+    /// A named slot can pass its release to a successor on reload.
     named: bool,
     /// A slot joining an existing stream can inherit an independent release.
     starts_empty: bool,
@@ -1571,24 +1571,16 @@ fn settle_output(shared: &Arc<RwLock<FanOutShared>>, tiling: &Tiling) {
 impl TileProducer for FanOutProducer {
     impl_producer_base!();
 
-    /// Record the release as the reader gave it. The release delivered to `release_impl`
-    /// can already include the keys this reader inherited.
-    fn forward_release(&self, obsolete_guard: TileGuard) {
-        if !self.named {
-            accumulate_release(self, obsolete_guard);
-            return;
-        }
-        accumulate_release(self, obsolete_guard.clone());
-        let shared_rc = self.shared();
-        let mut shared = shared_rc.write().unwrap_or_else(PoisonError::into_inner);
-        let index = self.index();
-        let tiling = self.tiling();
-        let history = shared.slots[index]
-            .history
-            .as_mut()
-            .expect("a named subscription has reader history");
-        history.acknowledged =
-            advancing_release(&history.acknowledged, &obsolete_guard).closed_over(tiling);
+    fn forward_release(&self, guard: TileGuard) {
+        assert!(
+            guard.check_from(self.tiling()),
+            "a release matches the subscription tiling"
+        );
+        let guard = match guard {
+            TileGuard::Function(FunctionGuard::Domain(_)) => guard,
+            other => TileGuard::flatten_or(vec![other]),
+        };
+        self.release_impl(guard);
     }
 
     fn snapshot_read(&self) -> Option<SnapshotRead> {
@@ -1882,61 +1874,23 @@ impl TileProducer for FanOutProducer {
     }
 
     fn release_impl(&self, obsolete_guard: TileGuard) {
-        self.release_slot(obsolete_guard, SlotUpdate::Increment);
-    }
-
-    fn release_cumulative(&self, guard: TileGuard, prefix: Option<TileGuard>) {
-        if !self.starts_empty {
-            if let Some(prefix) = prefix {
-                self.release(prefix);
-            }
-            self.release(guard);
-            return;
-        }
-        assert!(
-            guard.check_from(self.tiling()),
-            "a cumulative release matches the slot tiling"
-        );
-        #[cfg(debug_assertions)]
-        self.base.authorize_release(&guard);
-        let guard = guard.closed_over(self.tiling());
-        {
-            let mut record = self
+        let shared_rc = self.shared();
+        let mut shared = shared_rc.write().unwrap_or_else(PoisonError::into_inner);
+        let index = self.index();
+        // A slot accepts one cumulative statement. Serialize independent
+        // increments here so a late callback cannot undo another worker's release.
+        let slot = &mut shared.slots[index];
+        let tiling = self.tiling();
+        // A current-values slot can also reclaim an old snapshot at publication.
+        // That progress belongs to the store. Only the reader advances its own record.
+        let accumulated = {
+            let mut reader = self
                 .base
                 .release_record()
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
-            debug_assert!(
-                guard.subsumes(&record),
-                "a serial reader retains every earlier release"
-            );
-            *record = guard.clone();
-        }
-        self.release_slot(guard, SlotUpdate::Cumulative { prefix });
-    }
-}
-
-enum SlotUpdate {
-    Increment,
-    Cumulative { prefix: Option<TileGuard> },
-}
-
-impl FanOutProducer {
-    fn release_slot(&self, obsolete_guard: TileGuard, update: SlotUpdate) {
-        let shared_rc = self.shared();
-        let mut shared = shared_rc.write().unwrap_or_else(PoisonError::into_inner);
-        let index = self.index();
-        // A cumulative statement can replace the slot, but independent
-        // increments must preserve every region the slot has released.
-        let slot = &mut shared.slots[index];
-        let accumulated = if matches!(update, SlotUpdate::Cumulative { .. }) {
-            debug_assert!(
-                obsolete_guard.subsumes(&slot.release),
-                "a cumulative slot release preserves all released keys"
-            );
-            obsolete_guard.clone()
-        } else {
-            advancing_release(&slot.release, &obsolete_guard)
+            *reader = advancing_release(&reader, &obsolete_guard).closed_over(tiling);
+            reader.clone()
         };
         trace!(
             "{} slot {index} accumulate {:?} + {obsolete_guard:?} = {accumulated:?}",
@@ -1966,20 +1920,25 @@ impl FanOutProducer {
             // that releases the last position included, and the universal guard names no position.
             // Over a finite range of positions everything is through the range's last position,
             // which is where a drive that finished stands.
-            let finished = obsolete_guard
+            let finished = accumulated
                 .is_universal()
                 .then(|| domain.as_ref().and_then(last_position_of_range))
                 .flatten();
-            let position = if let SlotUpdate::Cumulative { prefix } = update {
-                history.acknowledged = accumulated.clone();
-                prefix.as_ref().and_then(through).max(through(&accumulated))
+            history.acknowledged = if self.starts_empty {
+                accumulated.clone()
             } else {
-                through(&accumulated).max(through(&obsolete_guard))
-            }
-            .max(finished);
+                advancing_release(&history.acknowledged, &obsolete_guard).closed_over(tiling)
+            };
+            let position = through(&accumulated)
+                .max(through(&obsolete_guard))
+                .max(finished);
             history.position = history.position.clone().max(position);
         }
-        slot.release = accumulated;
+        slot.release = if slot.current_values {
+            advancing_release(&slot.release, &accumulated)
+        } else {
+            accumulated
+        };
         drop(shared);
         release_shared(&shared_rc);
     }
@@ -2022,7 +1981,7 @@ fn release_shared(shared_rc: &Arc<RwLock<FanOutShared>>) {
     *shared.read_since_release.get_mut() = false;
     let release = if intersection == shared.released {
         // An ordinary input may have discovered more members of a released group.
-        // An empty callback reclaims them without widening the shared release.
+        // Repeating the release reclaims them without widening the shared guard.
         // At a recurrence an unchanged guard must stop the release cycle.
         if !read || shared.reentrancy.is_some() {
             return;
@@ -2039,20 +1998,12 @@ fn release_shared(shared_rc: &Arc<RwLock<FanOutShared>>) {
             let producer = producer.write().unwrap_or_else(PoisonError::into_inner);
             // Workers can reach this lock in a different order than they updated
             // the slots. Sample the latest intersection while owning the input.
-            if matches!(release, Some(TileGuard::Function(FunctionGuard::Domain(_)))) {
-                let latest = shared_rc
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .released
-                    .clone();
-                if matches!(latest, TileGuard::Function(FunctionGuard::Domain(_))) {
-                    producer.release_cumulative(latest, None);
-                } else {
-                    producer.release(latest);
-                }
-            } else {
-                producer.release(release.unwrap_or_else(|| producer.tiling().empty_guard()));
-            }
+            let latest = shared_rc
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .released
+                .clone();
+            producer.release(latest);
         }
         Some(Inner::Store(cell)) => {
             cell.release(release.expect("an unchanged cyclic release stops at the store"))
@@ -3001,6 +2952,23 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_releases_preserve_every_acknowledged_position() {
+        let fan = keyed_fan();
+        let name = a_reader();
+        let reader = read_by(&fan, name, None, &mut SubscribeContext::new());
+        std::thread::scope(|scope| {
+            let reader = &reader;
+            for k in [1, 3, 5, 7] {
+                scope.spawn(move || reader.release(released_points(&[k])));
+            }
+        });
+        let expected = released_points(&[1, 3, 5, 7]);
+        assert_eq!(reader.obsolete_guard(), expected);
+        assert_eq!(fan.released_by(name), Some(expected.clone()));
+        assert_eq!(fan.shared.read().unwrap().released, expected);
+    }
+
+    #[test]
     fn a_cumulative_reader_keeps_the_prefix_beside_gaps_across_reload() {
         let fan = keyed_fan();
         let mut cx = SubscribeContext::new();
@@ -3010,7 +2978,8 @@ mod tests {
         for at in [2, 4] {
             let prefix = released_through(at);
             let all = prefix.union(&released_points(&[7, 10]));
-            reader.release_cumulative(all.clone(), Some(prefix));
+            reader.release(prefix);
+            reader.release(all.clone());
             assert_eq!(fan.released_by(fast), Some(all.clone()));
             assert_eq!(reader.obsolete_guard(), all);
             assert_eq!(
@@ -3024,7 +2993,7 @@ mod tests {
         fan.reopen();
         let next = a_reader();
         let rebuilt = read_by(&fan, next, Some(fast), &mut cx);
-        rebuilt.release_cumulative(released_through(6), None);
+        rebuilt.release(released_through(6));
         assert_eq!(
             fan.released_by(next),
             Some(released_through(6).union(&released_points(&[7, 10])))
@@ -4917,7 +4886,10 @@ mod consuming_tests {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .released,
-            vec![indices_between(1, 2), indices_between(7, 9)]
+            vec![
+                indices_between(1, 2),
+                indices_between(1, 2).union(&indices_between(7, 9))
+            ]
         );
     }
 
@@ -4941,8 +4913,8 @@ mod consuming_tests {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .released,
-            vec![indices_between(2, 5), indices_between(4, 8)],
-            "the input is released at each guard consumed"
+            vec![indices_between(2, 5), indices_between(2, 8)],
+            "the input release covers every guard consumed"
         );
     }
 
