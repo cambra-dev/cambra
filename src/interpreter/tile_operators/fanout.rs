@@ -2047,12 +2047,20 @@ impl TileOperator for Memo {
     }
 }
 
+#[derive(Debug)]
+struct MemoCache {
+    tile: Tile,
+    /// Whole-key releases since the last compaction. The producer's release
+    /// record says exactly which rows to omit from answers.
+    pending: usize,
+}
+
 pub(crate) struct MemoProducer {
     base: ProducerBase,
     input: Box<dyn TileProducer>,
     // shared-state-ok: this producer's own state, which `get`, `consume_impl` and `release` change
     // through `&self` on any worker thread; no other operator holds it.
-    cached_tile: RwLock<Tile>,
+    cached_tile: RwLock<MemoCache>,
     // shared-state-ok: held shared by each consume while it reads the input and exclusively by a
     // release of the input, so a release waits for the consumes in flight; no other operator
     // holds it.
@@ -2066,7 +2074,10 @@ impl MemoProducer {
         Self {
             base,
             input,
-            cached_tile: RwLock::new(cached_tile),
+            cached_tile: RwLock::new(MemoCache {
+                tile: cached_tile,
+                pending: 0,
+            }),
             reading_input: RwLock::new(()),
         }
     }
@@ -2085,7 +2096,13 @@ impl MemoProducer {
                 .cached_tile
                 .read()
                 .unwrap_or_else(PoisonError::into_inner);
-            projection.gather(std::borrow::Cow::Borrowed(&*cache), self.tiling())
+            let mut answer =
+                projection.gather(std::borrow::Cow::Borrowed(&cache.tile), self.tiling());
+            if cache.pending != 0 {
+                answer.remove_guarded_stated(self.obsolete_guard());
+                answer.compact();
+            }
+            answer
         };
         projection.finish(&mut answer, self.tiling());
         answer
@@ -2179,18 +2196,20 @@ impl MemoProducer {
             }
         }
         let mut cache = locked.unwrap_or_else(write_cache);
-        let delta = cache.append(input, &projection, self.tiling(), &self.obsolete_guard());
+        let delta = cache
+            .tile
+            .append(input, &projection, self.tiling(), &self.obsolete_guard());
 
         if let Projection::Keys { level, keys } = &projection {
-            let complete = if matches!(cache.deepest_values(), Tile::Scalar(_)) {
-                let stated = cache.completion_at(*level);
+            let complete = if matches!(cache.tile.deepest_values(), Tile::Scalar(_)) {
+                let stated = cache.tile.completion_at(*level);
                 debug_assert!(
-                    stated.subsumes(&cache.complete_paths_at(*level)),
+                    stated.subsumes(&cache.tile.complete_paths_at(*level)),
                     "a scalar memo states every held path before input release"
                 );
                 stated
             } else {
-                cache.complete_paths_at(*level)
+                cache.tile.complete_paths_at(*level)
             }
             .intersect(keys);
             released =
@@ -2276,10 +2295,11 @@ impl Breaker for MemoProducer {
         // are records.
         if let Tile::DataFunction {
             domain_predicate, ..
-        } = &mut *self
+        } = &mut self
             .cached_tile
             .write()
             .unwrap_or_else(PoisonError::into_inner)
+            .tile
         {
             *domain_predicate = Predicate::True;
         }
@@ -2314,6 +2334,7 @@ impl BreakingProducer for MemoProducer {
             .cached_tile
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .tile
             .to_guard();
         let released = self.obsolete_guard();
         if released.is_empty() {
@@ -2337,7 +2358,13 @@ impl TileProducer for MemoProducer {
             .cached_tile
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        let keys = cache.live_keys().into_iter().flatten();
+        let withheld = (cache.pending != 0).then(|| self.obsolete_guard().touched_keys());
+        let keys = cache
+            .tile
+            .live_keys()
+            .into_iter()
+            .flatten()
+            .filter(|(_, key)| withheld.as_ref().is_none_or(|p| !p.contains(key)));
         cut_at_keys(guard, keys.map(|(_, key)| key), rows, self.tiling())
     }
 
@@ -2346,6 +2373,7 @@ impl TileProducer for MemoProducer {
             self.cached_tile
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
+                .tile
                 .cell_count(),
         )
     }
@@ -2385,15 +2413,28 @@ impl TileProducer for MemoProducer {
             .cached_tile
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        // Releasing complementary fields can complete the release of their row. Apply
-        // the accumulated guard so a later whole-row read cannot return its bare key.
-        let release = if matches!(guard, TileGuard::Function(FunctionGuard::Domain(_))) {
-            guard.clone()
+        // A release still reaches the input immediately. For large flat
+        // collections, batch the scans that physically remove the released rows.
+        let defer = matches!(&guard, TileGuard::Function(FunctionGuard::Domain(_)))
+            && matches!(&cache.tile, Tile::DataFunction {domain, codomain, ..}
+                if domain.len() >= 256 && matches!(codomain.as_ref(), Tile::Scalar(_))
+                && cache.pending + 1 < (domain.len() / 4).min(256))
+            && !self.obsolete_guard().is_universal();
+        if defer {
+            cache.pending += 1;
         } else {
-            self.obsolete_guard()
-        };
-        cache.remove_guarded_stated(release);
-        cache.compact();
+            // Include earlier deferred releases and complementary field releases.
+            let release = if cache.pending == 0
+                && matches!(guard, TileGuard::Function(FunctionGuard::Domain(_)))
+            {
+                guard.clone()
+            } else {
+                self.obsolete_guard()
+            };
+            cache.tile.remove_guarded_stated(release);
+            cache.tile.compact();
+            cache.pending = 0;
+        }
         drop(cache);
         self.input.release(guard);
     }
@@ -4578,7 +4619,7 @@ mod consuming_tests {
     fn statement(memo: &MemoProducer) -> Predicate {
         let Tile::DataFunction {
             domain_predicate, ..
-        } = &*memo.cached_tile.read().unwrap()
+        } = &memo.cached_tile.read().unwrap().tile
         else {
             panic!("a collection, got {:?}", memo.cached_tile)
         };
@@ -4647,6 +4688,40 @@ mod consuming_tests {
         );
     }
 
+    #[test]
+    fn memo_hides_released_keys_before_compacting_and_keeps_completion() {
+        use crate::interpreter::tile_operators::test_helpers::{
+            ScriptedProducer, ints_by_position,
+        };
+        use crate::interpreter::{BaseType, Extent};
+        let ty = Tiling::data_function(
+            Extent::uint_range(512),
+            Tiling::cells(Extent::Base(BaseType::Int)),
+        );
+        let values = (0..512).map(value).collect::<Vec<_>>();
+        let (input, _) = ScriptedProducer::new(ints_by_position(&values, true), ty.clone());
+        let memo = MemoProducer::over(Box::new(input), &ty);
+        memo.consume_in_pipeline(InputId::ONLY, indices_between(0, 383));
+        memo.release(indices_between(1, 1));
+        assert_eq!(entries(&memo.cached_tile.read().unwrap().tile).len(), 384);
+        assert!(entries(&memo.get(indices_between(1, 1))).is_empty());
+        assert_eq!(entries(&memo.get(indices_between(0, 2))), rows_of([0, 2]));
+        memo.consume_in_pipeline(InputId::ONLY, indices_between(384, 511));
+        let answer = memo.get(ty.universal_guard());
+        assert_eq!(entries(&answer), rows_of((0..512).filter(|k| *k != 1)));
+        assert!(answer.level_statement().contains(&Value::index(1)));
+        for i in 2..=128 {
+            memo.release(indices_between(i, i));
+        }
+        assert_eq!(
+            entries(&memo.cached_tile.read().unwrap().tile),
+            rows_of(std::iter::once(0).chain(129..512))
+        );
+        memo.release(indices_between(130, 130));
+        memo.release(ty.universal_guard());
+        assert!(entries(&memo.cached_tile.read().unwrap().tile).is_empty());
+    }
+
     /// A consume at some keys merges what the input answered for them, states
     /// complete those keys and no others, and releases the input at them once.
     #[test]
@@ -4657,7 +4732,10 @@ mod consuming_tests {
 
         memo.consume_in_pipeline(InputId::ONLY, region.guard());
 
-        assert_eq!(entries(&memo.cached_tile.read().unwrap()), rows_of(2..=5));
+        assert_eq!(
+            entries(&memo.cached_tile.read().unwrap().tile),
+            rows_of(2..=5)
+        );
         let stated = statement(&memo);
         assert!(same_region(&stated, &keys_predicate(2, 5)), "{stated:?}");
         for outside in [0, 1, 6, 9] {
@@ -4685,7 +4763,7 @@ mod consuming_tests {
             memo.consume_in_pipeline(InputId::ONLY, region.guard());
         }
         assert_eq!(
-            entries(&memo.cached_tile.read().unwrap()),
+            entries(&memo.cached_tile.read().unwrap().tile),
             rows_of([1, 2, 7, 8, 9])
         );
         let stated = statement(&memo);
@@ -4713,7 +4791,10 @@ mod consuming_tests {
         for region in [Keys(2, 5), Keys(4, 8)] {
             memo.consume_in_pipeline(InputId::ONLY, region.guard());
         }
-        assert_eq!(entries(&memo.cached_tile.read().unwrap()), rows_of(2..=8));
+        assert_eq!(
+            entries(&memo.cached_tile.read().unwrap().tile),
+            rows_of(2..=8)
+        );
         let stated = statement(&memo);
         assert!(same_region(&stated, &keys_predicate(2, 8)), "{stated:?}");
         assert_eq!(
@@ -4733,7 +4814,10 @@ mod consuming_tests {
         let source = source(0..10);
         let memo = memo_over(&source);
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
-        assert_eq!(entries(&memo.cached_tile.read().unwrap()), rows_of(0..10));
+        assert_eq!(
+            entries(&memo.cached_tile.read().unwrap().tile),
+            rows_of(0..10)
+        );
         assert!(same_region(&statement(&memo), &Predicate::True));
         assert_eq!(memo.final_guard(), ints().universal_guard());
     }
@@ -4751,7 +4835,7 @@ mod consuming_tests {
                 .pulled
                 .is_empty()
         );
-        assert!(entries(&memo.cached_tile.read().unwrap()).is_empty());
+        assert!(entries(&memo.cached_tile.read().unwrap().tile).is_empty());
     }
 
     /// A growing input states complete only the keys it holds, so the release leaves a key it
@@ -4779,7 +4863,10 @@ mod consuming_tests {
             .rows
             .insert(3, value(3));
         memo.consume_in_pipeline(InputId::ONLY, Keys(0, 5).guard());
-        assert_eq!(entries(&memo.cached_tile.read().unwrap()), rows_of(0..=5));
+        assert_eq!(
+            entries(&memo.cached_tile.read().unwrap().tile),
+            rows_of(0..=5)
+        );
         let second = predicate(
             source
                 .read()
@@ -4814,7 +4901,7 @@ mod consuming_tests {
         memo.consume_in_pipeline(InputId::ONLY, Keys(0, 3).guard());
         memo.release(Keys(0, 3).guard());
         memo.consume_in_pipeline(InputId::ONLY, Keys(0, 3).guard());
-        assert!(entries(&memo.cached_tile.read().unwrap()).is_empty());
+        assert!(entries(&memo.cached_tile.read().unwrap().tile).is_empty());
         assert!(entries(&memo.get(Keys(0, 3).guard())).is_empty());
     }
 
@@ -4842,13 +4929,13 @@ mod consuming_tests {
         let memo = memo_over(&source(0..10));
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
         let before = (
-            entries(&memo.cached_tile.read().unwrap()),
+            entries(&memo.cached_tile.read().unwrap().tile),
             memo.final_guard(),
         );
         memo.release(ints().empty_guard());
         assert_eq!(
             (
-                entries(&memo.cached_tile.read().unwrap()),
+                entries(&memo.cached_tile.read().unwrap().tile),
                 memo.final_guard()
             ),
             before
@@ -4881,7 +4968,7 @@ mod consuming_tests {
             &Predicate::True.minus(&keys_predicate(2, 3))
         ));
         assert_eq!(
-            entries(&memo.cached_tile.read().unwrap()),
+            entries(&memo.cached_tile.read().unwrap().tile),
             rows_of([0, 1, 4, 5, 6, 7, 8, 9])
         );
     }
@@ -4906,7 +4993,7 @@ mod consuming_tests {
         assert_eq!(guard, (0..KEYS).filter(|k| ![2, 3].contains(k)).collect());
         assert!(guard.contains(&9), "the row added later");
         assert_eq!(
-            entries(&memo.cached_tile.read().unwrap()),
+            entries(&memo.cached_tile.read().unwrap().tile),
             rows_of([0, 1, 4, 5, 9])
         );
     }
@@ -4918,7 +5005,7 @@ mod consuming_tests {
         let source = source([]);
         let memo = memo_over(&source);
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
-        assert!(entries(&memo.cached_tile.read().unwrap()).is_empty());
+        assert!(entries(&memo.cached_tile.read().unwrap().tile).is_empty());
         assert_eq!(memo.final_guard(), ints().universal_guard());
     }
 
@@ -5272,7 +5359,7 @@ mod consuming_tests {
         fn check(&mut self) {
             let trace = &self.trace;
             assert_eq!(
-                entries(&self.consuming.cached_tile.read().unwrap()),
+                entries(&self.consuming.cached_tile.read().unwrap().tile),
                 rows_of(self.cache.iter().copied()),
                 "{trace}: the cache"
             );
