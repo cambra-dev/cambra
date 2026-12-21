@@ -18,6 +18,7 @@ pub(super) fn rewrite_pair(site: provenance::NodeId, strength: &mut Expr, map: &
         provenance::Nature::Machinery,
     );
     let rewritten = pair_collection_values(strength, map)
+        .or_else(|| push_computed_lookup(strength, map))
         .or_else(|| factor(strength, map, Side::Inner))
         .or_else(|| factor(strength, map, Side::Outer));
     let Some((pushed, residual)) = rewritten else {
@@ -470,6 +471,76 @@ fn pair_collection_values(strength: &Expr, map: &Expr) -> Option<(Expr, Expr)> {
     rebuild_pair(strength, map, source, operand, body, Side::Inner, &value)
 }
 
+/// Apply a shared lookup to the computed values before strength. The mapped body
+/// must start by looking up its inner value, so a missing entry omits the same inner key
+/// for every outer row. The source keeps its own key type and the outer part stays in place.
+fn push_computed_lookup(strength: &Expr, map: &Expr) -> Option<(Expr, Expr)> {
+    let Node::Apply { argument, function } = &strength.node else {
+        return None;
+    };
+    if !is_builtin(function, Builtin::StrengthOver) {
+        return None;
+    }
+    let operand = quantified_body(&function.ty).domain()?;
+    let StrengthOperands {
+        source,
+        source_ty,
+        part,
+    } = strength_operands(argument, &operand)?;
+    let Node::Apply {
+        argument: values,
+        function,
+    } = &source.node
+    else {
+        return None;
+    };
+    if !is_builtin(function, Builtin::Const)
+        || !matches!(values.node, Node::Compose(_))
+        || !values.ty.is_collection()
+        || !is_pure_non_dependent(values)
+    {
+        return None;
+    }
+    let Node::Apply {
+        argument: body,
+        function,
+    } = &map.node
+    else {
+        return None;
+    };
+    if !is_builtin(function, Builtin::Map) || is_dependent(quantified_body(&map.ty)) {
+        return None;
+    }
+    let Node::Compose(steps) = &body.node else {
+        return None;
+    };
+    let [inner, lookup, tail @ ..] = steps.as_slice() else {
+        return None;
+    };
+    if !Side::Inner.reads(inner)
+        || !matches!(lookup.node, Node::Var(_))
+        || !lookup.ty.is_collection()
+        || !is_pure_non_dependent(lookup)
+        || lookup.ty.domain()? != values.ty.codomain()?
+    {
+        return None;
+    }
+
+    let value = lookup.ty.codomain()?;
+    // A scalar lookup has no partially delivered group. Moving a collection-valued
+    // lookup through strength would change when a partial group becomes visible.
+    // The result also crosses type frames, so only move an unrefined primitive.
+    if !matches!(value, Type::Base(_)) {
+        return None;
+    }
+    let body = residual(body, Side::Inner, &value, &|_| Some((None, tail)))?;
+    let source = mapped_source(source, lookup, &value)?;
+    let source_ty = source_type(source_ty, &value)?;
+    let part = part.map(|(part, ty)| (part.duplicate(), ty.clone()));
+    let (source, operand) = strength_argument(source, source_ty, part);
+    rebuild_pair(strength, map, source, operand, body, Side::Inner, &value)
+}
+
 type PairedRead<'a> = (Option<(usize, Type)>, &'a [Expr]);
 
 /// Rebuild the eager reads on the new pair. An unsupported read abandons the candidate
@@ -880,6 +951,129 @@ mod tests {
             "(xs ≫ neg) ▷ const ▷ strength_over ≫ .1 ▷ map ≫ ys ▷ const ▷ strength_over ≫ .1 ▷ map"
         );
         crate::ccl::planning::std_checker().check(&term).unwrap();
+    }
+
+    #[test]
+    fn factoring_exposes_a_second_collection_lookup_on_the_same_strength() {
+        use crate::ccl::ccl_utils::{make_iterate, trivially_true_predicate};
+        use crate::ccl::{Lit, Name, Occurrence};
+        use crate::interpreter::operator_conversion::{OpConversionContext, convert_to_operators};
+        use crate::interpreter::tile_operators::test_helpers::{ReadInPipeline, consume_breakers};
+        use crate::interpreter::{SubscribeContext, Value};
+
+        let keys = Type::UIntRange(3);
+        let collection = data_fun_ty(keys.clone(), int_ty());
+        let xs = Expr::var(Name::from("xs")).with_ty(collection.clone());
+        let ys = Expr::var(Name::from("ys")).with_ty(data_fun_ty(int_ty(), int_ty()));
+        let key_set = data_fun_ty(keys.clone(), keys.clone());
+        let domain = apply_primitive(xs.duplicate(), Builtin::MapDomain, key_set.clone());
+        let source = apply_primitive(domain, Builtin::Const, fun_ty(int_ty(), key_set));
+        let strength = strength_over(source, &FunKind::Compute);
+        let paired = strength.ty.codomain().unwrap();
+        let row = paired.codomain().unwrap();
+        let key = Expr::proj_index(1).with_ty(fun_ty(row.clone(), keys));
+        let neg = Expr::builtin(Builtin::Neg).with_ty(fun_ty(int_ty(), int_ty()));
+        let body = Expr::compose(vec![key, xs, neg, ys]).with_ty(fun_ty(row, int_ty()));
+        let map = apply_primitive(body, Builtin::Map, fun_ty(paired, collection.clone()));
+        let mut term =
+            Expr::compose(vec![strength, map]).with_ty(fun_ty(int_ty(), collection.clone()));
+        let original = term.duplicate();
+
+        let mut traced = term.duplicate();
+        let rewrite = |term: &mut Expr| {
+            let site = term.node_id();
+            let Node::Compose(steps) = &mut term.node else {
+                unreachable!()
+            };
+            let [strength, map] = steps.as_mut_slice() else {
+                unreachable!()
+            };
+            rewrite_pair(site, strength, map)
+        };
+        assert_eq!(
+            symbolic(&traced),
+            "xs ▷ map_domain ▷ const ▷ strength_over ≫ (.1 ≫ xs ≫ neg ≫ ys) ▷ map"
+        );
+        assert!(rewrite(&mut traced));
+        assert_eq!(
+            symbolic(&traced),
+            "xs ▷ const ▷ strength_over ≫ (.1 ≫ neg ≫ ys) ▷ map"
+        );
+        assert!(rewrite(&mut traced));
+        let factored = "(xs ≫ neg) ▷ const ▷ strength_over ≫ (.1 ≫ ys) ▷ map";
+        assert_eq!(symbolic(&traced), factored);
+        let before_lookup = traced.duplicate();
+        assert!(rewrite(&mut traced));
+        assert_eq!(
+            symbolic(&traced),
+            "(xs ≫ neg ≫ ys) ▷ const ▷ strength_over ≫ .1 ▷ map"
+        );
+        assert!(!rewrite(&mut traced));
+
+        run(&mut term);
+        assert_eq!(term, traced);
+        crate::ccl::planning::std_checker().check(&term).unwrap();
+
+        let list = |values: &[i64]| {
+            let keys = Type::UIntRange(values.len().try_into().unwrap());
+            let ty = data_fun_ty(keys.clone(), int_ty());
+            let values = Expr::list(
+                values
+                    .iter()
+                    .map(|&v| Expr::lit(Lit::int(v)).with_ty(int_ty()))
+                    .collect(),
+            )
+            .with_ty(ty.clone());
+            compose([make_iterate(trivially_true_predicate(keys)), values], ty)
+        };
+        let evaluate = |term: Expr, ys_keys: &[i64]| {
+            // Invert the list to get a collection keyed by Int. Its single position
+            // under each key is the value returned by the lookup.
+            let groups = data_fun_ty(
+                int_ty(),
+                data_fun_ty(Type::UIntRange(ys_keys.len().try_into().unwrap()), int_ty()),
+            );
+            let ys_groups = apply_primitive(list(ys_keys), Builtin::Converse, groups.clone());
+            let ys_ty = data_fun_ty(int_ty(), int_ty());
+            let sole =
+                Expr::builtin(Builtin::Sole).with_ty(fun_ty(groups.codomain().unwrap(), int_ty()));
+            let map = apply_primitive(sole, Builtin::Map, fun_ty(groups, ys_ty.clone()));
+            let ys = compose([ys_groups, map], ys_ty);
+            let output = data_fun_ty(Type::UIntRange(2), collection.clone());
+            let applied = compose([list(&[4, 5]), term], output.clone());
+            let bound_ys =
+                Expr::let_bind("ys", Occurrence::mint(), ys, applied).with_ty(output.clone());
+            let root = Expr::let_bind("xs", Occurrence::mint(), list(&[-1, -2, -1]), bound_ys)
+                .with_ty(output);
+            let op = convert_to_operators(&root, &mut OpConversionContext::new()).unwrap();
+            let guard = op.tiling().universal_guard();
+            let mut producer =
+                op.subscribe(guard.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+            consume_breakers(&*producer);
+            let mut tile = producer.read_in_pipeline(guard);
+            tile.compact();
+            tile
+        };
+        for (keys, surviving_positions) in [(&[1, 3][..], &[0, 2][..]), (&[3][..], &[][..])] {
+            let before = evaluate(original.duplicate(), keys);
+            let after = evaluate(term.duplicate(), keys);
+            assert!(before.is_terminal());
+            assert!(after.is_terminal());
+            assert_eq!(before, after);
+            assert_eq!(evaluate(before_lookup.duplicate(), keys), after);
+            assert_eq!(
+                after.row_paths_at(1),
+                vec![vec![Value::index(0)], vec![Value::index(1)]]
+            );
+            let expected: Vec<_> = (0..2)
+                .flat_map(|row| {
+                    surviving_positions
+                        .iter()
+                        .map(move |&i| vec![Value::index(row), Value::index(i)])
+                })
+                .collect();
+            assert_eq!(after.row_paths_at(2), expected);
+        }
     }
 
     #[rstest::rstest]

@@ -891,8 +891,15 @@ pushdown pairs values directly with `𝐶 ▷ const`. The two sources have the s
 pushdown rule works on the values when the strength walk revisits the rebuilt pair. A raw key
 read or a lookup of a different collection keeps the key-based source.
 
-Operations after the chosen prefix stay in the mapped body. A plain field read, a conditional
-read, or a narrowing in the body keeps the original plan.
+A shared source of computed inner values can also absorb a lookup at the start of the entire
+mapped body. When that body starts with `.1 ≫ 𝐿` for a pure, non-dependent collection binding
+`𝐿` returning an unrefined primitive, strength pairs the results of the lookup. A missing
+entry omits the same inner key for every outer row. On the rebuilt strength after scalar factoring,
+`(𝐶 ≫ 𝑓) ▷ const ▷ strength_over ≫ (.1 ≫ 𝐿) ▷ map` becomes
+`(𝐶 ≫ 𝑓 ≫ 𝐿) ▷ const ▷ strength_over ≫ .1 ▷ map`.
+
+Operations after the chosen prefix stay in the mapped body. Scalar and aggregate factoring
+leave plain field reads, conditional reads, and bodies that narrow keys in place.
 Each collection keeps its key binder and function kind. The strength builtin's input and
 result share its quantifier, and each retargeted body node keeps its own. An inner source whose result
 type depends on the enclosing row keeps its original collection type.
