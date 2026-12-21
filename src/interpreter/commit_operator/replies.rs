@@ -124,15 +124,14 @@ impl FanOutPort {
         let delta = TileGuard::Function(FunctionGuard::Domain(
             after.minus(&self.reply().progress.visible()),
         ));
-        pushes.delta(port, &delta, after.is_true(), |region, rows| {
-            self.cut(region, rows)
-        });
+        pushes.delta(port, &delta, after.is_true());
     }
+
     pub(super) fn push(&self, port: usize, pushes: &mut Deltas) {
         let complete = TileGuard::Function(FunctionGuard::Domain(self.reply().progress.visible()));
-        pushes.publish(port, &complete, |region, rows| self.cut(region, rows));
+        pushes.publish(port, &complete);
     }
-    fn cut(&self, region: &TileGuard, rows: usize) -> Vec<TileGuard> {
+    pub(super) fn cut(&self, region: &TileGuard, rows: usize) -> Vec<TileGuard> {
         let tiling = self.tiling();
         let requested = region.touched_keys();
         if requested

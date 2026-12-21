@@ -990,10 +990,11 @@ mod tests {
         memo.base_mut()
             .pushing_to(Arc::new(Entry::new(sink, tiling.clone())));
         let d = Dispatcher::new(vec![vec![], vec![0]], 1).with_source(&memo);
-        let pushes = in_a_run(|| {
+        let mut pushes = in_a_run(|| {
             memo.release(b.into());
-            memo.consume(InputId::ONLY, a.clone(), d.layout(PipelineId(0)))
+            memo.consume(InputId::ONLY, a.clone())
         });
+        d.partition(PipelineId(0), &memo, &mut pushes);
         d.land(PipelineId(0), pushes);
         let arrived = d.claim_morsel(sink).unwrap();
         assert_eq!(arrived.guard, a);
@@ -1014,15 +1015,17 @@ mod tests {
         let d = Dispatcher::new(vec![vec![], vec![0]], 1).with_source(&memo);
         d.admit(PipelineId(0), &a);
         let held = d.claim_morsel(PipelineId(0)).unwrap();
-        let delayed = in_a_run(|| memo.consume(InputId::ONLY, a.clone(), d.layout(PipelineId(0))));
+        let mut delayed = in_a_run(|| memo.consume(InputId::ONLY, a.clone()));
         in_a_run(|| memo.release(a.clone().into()));
-        let next = in_a_run(|| memo.consume(InputId::ONLY, b.clone(), d.layout(PipelineId(0))));
+        let mut next = in_a_run(|| memo.consume(InputId::ONLY, b.clone()));
+        d.partition(PipelineId(0), &memo, &mut next);
         d.land(PipelineId(0), next);
         let sibling = d.claim_morsel(sink).unwrap();
         assert_eq!(sibling.guard, b);
         row.restrict_to(&Projection::of(&b).unwrap(), &tiling);
         assert_eq!(in_a_run(|| memo.get(b)), row);
         d.acknowledge(sibling);
+        d.partition(PipelineId(0), &memo, &mut delayed);
         d.deliver(held, delayed);
         let late = d.claim_morsel(sink).unwrap();
         assert_eq!(late.guard, a);
@@ -1056,14 +1059,14 @@ mod tests {
         if already_started {
             let mut opening = d.deltas(PipelineId(0));
             use crate::interpreter::tile_operators::test_helpers::indices_between;
-            opening.publish(0, &indices_between(6, 6), |g, _| vec![g.clone()]);
+            opening.publish(0, &indices_between(6, 6));
             d.land(PipelineId(0), opening);
             d.acknowledge(d.claim_morsel(sink).unwrap());
         }
         thread::scope(|threads| {
             threads.spawn(|| {
-                let pushes =
-                    in_a_run(|| memo.consume(InputId::ONLY, a.clone(), d.layout(PipelineId(0))));
+                let mut pushes = in_a_run(|| memo.consume(InputId::ONLY, a.clone()));
+                d.partition(PipelineId(0), &memo, &mut pushes);
                 d.land(PipelineId(0), pushes);
             });
             cached.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1081,7 +1084,8 @@ mod tests {
             );
             d.acknowledge(stale);
         }
-        let pushes = in_a_run(|| memo.consume(InputId::ONLY, b.clone(), d.layout(PipelineId(0))));
+        let mut pushes = in_a_run(|| memo.consume(InputId::ONLY, b.clone()));
+        d.partition(PipelineId(0), &memo, &mut pushes);
         d.land(PipelineId(0), pushes);
         let sibling = d
             .claim_morsel(sink)
@@ -1677,7 +1681,7 @@ mod tests {
         let all = ints().universal_guard();
         d.admit(PipelineId(0), &prefix);
         let held = d.claim_morsel(PipelineId(0)).unwrap();
-        let delayed = memo.consume(InputId::ONLY, held.guard.clone(), d.layout(PipelineId(0)));
+        let mut delayed = memo.consume(InputId::ONLY, held.guard.clone());
         source.write().unwrap().closed = true;
         thread::scope(|threads| {
             let (d, memo) = (&d, &memo);
@@ -1692,7 +1696,8 @@ mod tests {
                     .claim_morsel(PipelineId(0))
                     .expect("the suffix is disjoint from the delayed prefix");
                 threads.spawn(move || {
-                    let pushes = memo.consume(InputId::ONLY, part, d.layout(PipelineId(0)));
+                    let mut pushes = memo.consume(InputId::ONLY, part);
+                    d.partition(PipelineId(0), memo, &mut pushes);
                     d.deliver(claim, pushes);
                 });
             }
@@ -1711,6 +1716,7 @@ mod tests {
             !d.states[1].queue.is_closed(),
             "the prefix is still in flight"
         );
+        d.partition(PipelineId(0), &memo, &mut delayed);
         d.deliver(held, delayed);
         let m = d.claim_morsel(reader).unwrap();
         assert_eq!(m.guard, prefix);
@@ -1736,7 +1742,8 @@ mod tests {
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 2).with_source(&memo);
         let requested = indices_between(0, 5);
         let consume = |guard| {
-            let pushes = memo.consume(InputId::ONLY, guard, dispatcher.layout(PipelineId(0)));
+            let mut pushes = memo.consume(InputId::ONLY, guard);
+            dispatcher.partition(PipelineId(0), &memo, &mut pushes);
             dispatcher.land(PipelineId(0), pushes);
             let mut received = Vec::new();
             while let Next::Morsel(morsel) = dispatcher.try_claim(Some(PipelineId(1))) {
@@ -1752,11 +1759,113 @@ mod tests {
         );
         assert!(consume(requested.clone()).is_empty());
         source.write().unwrap().closed = true;
-        let absent = point(1).union(&point(3)).union(&point(5));
-        assert_eq!(consume(requested.clone()), vec![absent]);
+        assert_eq!(
+            consume(requested.clone()),
+            vec![point(1).union(&point(3)), point(5)],
+            "the same position target partitions absent keys exactly once"
+        );
+        assert!(consume(requested.clone()).is_empty());
         // Completing the remaining positions closes the whole finite collection.
         let rest = guard_minus(&ints().universal_guard(), &requested);
         assert_eq!(consume(indices_between(6, 11)), vec![rest]);
+    }
+
+    #[test]
+    fn incremental_memo_cuts_count_positions_across_runs_without_held_keys() {
+        use super::*;
+        use crate::interpreter::tile_operators::{
+            MemoProducer,
+            growing::{Input, growing_source, ints},
+            test_helpers::indices_between,
+        };
+        let source = growing_source([]);
+        let memo = MemoProducer::over(Box::new(Input::over(&source)), &ints());
+        let points = indices_between(0, 0).union(&indices_between(10, 10));
+        assert_eq!(
+            memo.change_morsels(0, &points, 2),
+            vec![points.clone()],
+            "holes between disjoint runs do not consume the target"
+        );
+        assert_eq!(
+            memo.change_morsels(0, &points, 1),
+            vec![indices_between(0, 0), indices_between(10, 10)],
+            "a cut counts completed positions even without cached rows"
+        );
+        let run = indices_between(0, 11);
+        let pieces = memo.change_morsels(0, &run, 1);
+        assert_eq!(
+            pieces,
+            (0..12).map(|i| indices_between(i, i)).collect::<Vec<_>>(),
+            "a one-row morsel names one position throughout the run"
+        );
+        assert_eq!(
+            partition_gap(&run, &pieces),
+            None,
+            "all positions are covered exactly once"
+        );
+    }
+
+    #[test]
+    fn the_dispatcher_cuts_a_returned_terminal_memo_region_after_release() {
+        use super::*;
+        use crate::interpreter::tile_operators::{
+            MemoProducer,
+            growing::{Input, growing_source, ints},
+            test_helpers::{indices_between, push_to},
+        };
+        let source = growing_source([0, 2, 4, 6]);
+        source.write().unwrap().closed = true;
+        let mut memo = MemoProducer::over(Box::new(Input::over(&source)), &ints());
+        push_to(&mut memo, &[1]);
+        let d = Dispatcher::new(vec![vec![], vec![0]], 1).with_source(&memo);
+        let all = ints().universal_guard();
+        let mut change = memo.consume(InputId::ONLY, all.clone());
+        assert_eq!(
+            change.pending.len(),
+            1,
+            "consume returns the entire completed region"
+        );
+        assert!(change.pending[0].terminal, "the input is closed");
+        in_a_run(|| memo.release(indices_between(0, 1).into()));
+        let mut opening = Deltas::default();
+        memo.push_output(&mut opening);
+        d.partition_snapshot(PipelineId(0), &memo, &mut opening);
+        assert_eq!(
+            opening.pending.len(),
+            3,
+            "an opening distributes the three retained keys"
+        );
+        d.partition(PipelineId(0), &memo, &mut change);
+        assert_eq!(
+            change.pending.len(),
+            1,
+            "a universal change stays whole after release"
+        );
+        assert!(change.pending[0].terminal, "the change closes the output");
+        assert_eq!(
+            change.pending[0].guard, all,
+            "a change covers gaps and released positions"
+        );
+        let change = opening;
+        assert_eq!(
+            change.pending.len(),
+            3,
+            "the remaining three keys determine the cuts"
+        );
+        let mut seen = ints().empty_guard();
+        for (i, piece) in change.pending.iter().enumerate() {
+            assert_eq!(
+                piece.terminal,
+                i == 2,
+                "only the last piece carries terminality"
+            );
+            assert!(
+                seen.intersect(&piece.guard).is_empty(),
+                "each position lands once"
+            );
+            seen = seen.union(&piece.guard);
+        }
+        assert_eq!(seen, all, "cuts still cover released keys and absent gaps");
     }
 
     /// The first handler holds its schedule and its store until a distinct worker enters the

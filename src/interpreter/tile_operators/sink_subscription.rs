@@ -239,13 +239,8 @@ impl Breaker for SinkConsumer {
     /// nothing a read before its finish could bring forward.
     ///
     /// Only the dispatcher pulls this subscription.
-    fn consume(
-        &self,
-        _: InputId,
-        guard: TileGuard,
-        layout: crate::interpreter::dispatcher::OutputLayout,
-    ) -> Deltas {
-        let deltas = layout.deltas();
+    fn consume(&self, _: InputId, guard: TileGuard) -> Deltas {
+        let deltas = Deltas::default();
         // `get` and `release` take the producer shared, so workers consume several morsels at
         // once.
         let slot = Self::reading(&self.producer);

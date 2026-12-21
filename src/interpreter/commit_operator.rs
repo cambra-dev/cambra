@@ -1384,24 +1384,21 @@ impl Breaker for InductionStoreProducer {
 
     /// Re-read all dependencies on a change to the body or a seed. A seed can settle
     /// after the body has released the entire region named by the wake.
-    fn consume(
-        &self,
-        _: InputId,
-        _: TileGuard,
-        layout: crate::interpreter::dispatcher::OutputLayout,
-    ) -> Deltas {
-        let mut deltas = layout.deltas();
+    fn consume(&self, _: InputId, _: TileGuard) -> Deltas {
+        let mut deltas = Deltas::default();
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let old = deltas.has_readers().then(|| self.progress_in(&state));
+        let old = self
+            .base()
+            .downstream
+            .is_some()
+            .then(|| self.progress_in(&state));
         let tile = self.step(&mut state);
         state.breaker.publish(tile);
         if let Some(old) = old {
-            deltas.change(0, &old, &self.progress_in(&state), |delta, _| {
-                vec![delta.clone()]
-            });
+            deltas.change(0, &old, &self.progress_in(&state));
         }
         deltas
     }
@@ -1429,9 +1426,11 @@ impl BreakingProducer for InductionStoreProducer {
     }
 
     fn push_output(&self, pushes: &mut Deltas) {
-        if pushes.has_readers() {
-            pushes.publish(0, &self.progress(), |delta, _| vec![delta.clone()]);
+        if self.base.downstream.is_none() {
+            return;
         }
+        let progress = self.progress();
+        pushes.publish(0, &progress);
     }
 
     fn retires_on_complete(&self) -> bool {
@@ -1566,13 +1565,8 @@ impl Breaker for CommitProducer {
         );
     }
 
-    fn consume(
-        &self,
-        _: InputId,
-        guard: TileGuard,
-        layout: crate::interpreter::dispatcher::OutputLayout,
-    ) -> Deltas {
-        let mut deltas = layout.deltas();
+    fn consume(&self, _: InputId, guard: TileGuard) -> Deltas {
+        let mut deltas = Deltas::default();
         self.validate_and_publish(&guard, &mut deltas);
         deltas
     }
@@ -1637,6 +1631,15 @@ impl PortData {
 }
 
 impl BreakingProducer for CommitProducer {
+    fn output_morsels(&self, port: usize, region: &TileGuard, rows: usize) -> Vec<TileGuard> {
+        if let Some(i) = port.checked_sub(usize::from(self.base().downstream.is_some()))
+            && let Some(tap) = self.taps.get(i)
+        {
+            return tap.cut(region, rows);
+        }
+        vec![region.clone()]
+    }
+
     fn outputs(&self) -> Vec<crate::interpreter::dispatcher::Output> {
         let mut outputs: Vec<_> = crate::interpreter::dispatcher::Output::from_producer(self)
             .into_iter()
@@ -1653,38 +1656,24 @@ impl BreakingProducer for CommitProducer {
     }
 
     fn push_output(&self, pushes: &mut Deltas) {
-        if !pushes.has_readers() {
-            return;
+        // Every open store publishes tick zero. The first publication in a new plan also
+        // announces keys closed before its readers were placed.
+        for (port, tap) in self.taps.iter().enumerate() {
+            tap.push(port + usize::from(self.base().downstream.is_some()), pushes);
         }
-        let clock = usize::from(self.base.downstream.is_some());
-        if clock != 0 {
-            pushes.push_final(self);
-        }
-        for (i, tap) in self.taps.iter().enumerate() {
-            tap.push(clock + i, pushes);
-        }
-        let start = clock + self.taps.len();
-        if start == pushes.output_count() {
-            return;
-        }
-        // Take all decision and closure statements from one snapshot. A reload
-        // can append ports after planning. Only the planned prefix participates.
+        pushes.push_final(self);
+
+        let first = self.taps.len() + usize::from(self.base().downstream.is_some());
         let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(cycle) = &state.breaker.cycle else {
-            return;
-        };
-        let regions: Vec<_> = cycle.ports(|ports| {
-            ports[..pushes.output_count() - start]
-                .iter()
-                .map(|port| port.data.complete(self, &state))
-                .collect()
-        });
-        drop(state);
-        for (i, region) in regions.into_iter().enumerate() {
-            pushes.publish(start + i, &region, |delta, _| vec![delta.clone()]);
+        if let Some(cycle) = &state.breaker.cycle {
+            cycle.ports(|views| {
+                for (port, view) in views.iter().enumerate() {
+                    pushes.publish(first + port, &view.data.complete(self, &state));
+                }
+            });
         }
     }
 
@@ -1743,7 +1732,7 @@ impl CommitProducer {
             }
         }
         let tile = self.render_store(&mut state);
-        if pushes.has_readers() {
+        {
             self.buffer_changes(&state, &tile, &state.writer_terminal, pushes);
         }
         state.breaker.publish(tile);
@@ -1759,15 +1748,10 @@ impl CommitProducer {
         terminal: &[bool],
         pushes: &mut Deltas,
     ) {
-        if !pushes.has_readers() {
-            return;
-        }
         let old = state.breaker.snapshot.as_ref();
         let base = usize::from(self.base().downstream.is_some());
         if base != 0 {
-            pushes.change(0, &self.clock(old), &self.clock(Some(next)), |delta, _| {
-                vec![delta.clone()]
-            });
+            pushes.change(0, &self.clock(old), &self.clock(Some(next)));
         }
         let Tile::Store { closures, .. } = next else {
             unreachable!()
@@ -1780,14 +1764,12 @@ impl CommitProducer {
         let first = base + self.taps.len();
         if let Some(cycle) = &state.breaker.cycle {
             cycle.ports(|views| {
-                for (port, view) in views.iter().take(pushes.output_count() - first).enumerate() {
+                for (port, view) in views.iter().enumerate() {
                     // A previously closed view has already sealed its port. An open
                     // view's prior position follows from the previous snapshot.
                     let before = view.data.region(self, old, |_| false);
                     let after = view.data.region(self, Some(next), |i| terminal[i]);
-                    pushes.change(first + port, &before, &after, |delta, _| {
-                        vec![delta.clone()]
-                    });
+                    pushes.change(first + port, &before, &after);
                 }
             });
         }
@@ -6005,19 +5987,14 @@ impl Breaker for InductionDriverProducer {
         Some(self)
     }
 
-    fn consume(
-        &self,
-        _: InputId,
-        _: TileGuard,
-        layout: crate::interpreter::dispatcher::OutputLayout,
-    ) -> Deltas {
-        let mut deltas = layout.deltas();
+    fn consume(&self, _: InputId, _: TileGuard) -> Deltas {
+        let mut deltas = Deltas::default();
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let next = self.step(&mut state);
-        if deltas.has_readers() {
+        if self.base().downstream.is_some() {
             let before = state.rendered.to_guard();
             let after = next.to_guard();
             state.rendered = next;
@@ -6896,13 +6873,8 @@ impl Breaker for TransactDriverProducer {
         Some(self)
     }
 
-    fn consume(
-        &self,
-        _: InputId,
-        _: TileGuard,
-        layout: crate::interpreter::dispatcher::OutputLayout,
-    ) -> Deltas {
-        let mut deltas = layout.deltas();
+    fn consume(&self, _: InputId, _: TileGuard) -> Deltas {
+        let mut deltas = Deltas::default();
         let mut state_guard = self
             .state
             .lock()
@@ -6910,7 +6882,7 @@ impl Breaker for TransactDriverProducer {
         let state = &mut *state_guard;
 
         let next = self.advance(state);
-        if deltas.has_readers() {
+        if self.base().downstream.is_some() {
             deltas.changed_output(self, &state.rendered.to_guard(), &next.to_guard());
         }
         state.rendered = next;
@@ -7732,13 +7704,8 @@ impl Breaker for TransactWriterProducer {
         Some(self)
     }
 
-    fn consume(
-        &self,
-        _: InputId,
-        _: TileGuard,
-        layout: crate::interpreter::dispatcher::OutputLayout,
-    ) -> Deltas {
-        let mut deltas = layout.deltas();
+    fn consume(&self, _: InputId, _: TileGuard) -> Deltas {
+        let mut deltas = Deltas::default();
         let mut state_guard = self
             .state
             .lock()
@@ -7809,9 +7776,9 @@ impl Breaker for TransactWriterProducer {
                 .body_producer
                 .release(state.body_producer.tiling().universal_guard().into());
         }
-        if deltas.has_readers() {
+        if self.base().downstream.is_some() {
             let delta = TileGuard::Function(FunctionGuard::Domain(state.complete.minus(&previous)));
-            deltas.delta(0, &delta, state.complete.is_true(), |g, _| vec![g.clone()]);
+            deltas.delta(0, &delta, state.complete.is_true());
         }
         deltas
     }
@@ -11306,8 +11273,9 @@ mod tests {
                 });
         }
         let publish = |plan: &Dispatcher| {
-            let mut pushes = plan.deltas(PipelineId(0));
+            let mut pushes = Deltas::default();
             producer.push_output(&mut pushes);
+            plan.partition(PipelineId(0), producer, &mut pushes);
             plan.land(PipelineId(0), pushes);
         };
         publish(&old);

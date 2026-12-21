@@ -67,7 +67,10 @@ impl Morsel {
             self.pipeline.0,
             self.guard
         );
-        let deltas = breaker.consume(input, self.guard.clone(), dispatcher.layout(self.pipeline));
+        let mut deltas = breaker.consume(input, self.guard.clone());
+        if let Some(producer) = breaker.as_producer() {
+            dispatcher.partition(self.pipeline, producer, &mut deltas);
+        }
         dispatcher.states[self.pipeline.0].retire_if_complete(breaker);
         deltas
     }
@@ -792,15 +795,77 @@ impl Dispatcher {
         self.infos[pipeline.0].concurrent = false;
     }
 
-    pub(crate) fn layout(&self, pipeline: PipelineId) -> OutputLayout {
-        OutputLayout {
-            ports: self.infos[pipeline.0].outputs.len(),
-            rows: self.morsel_rows,
-        }
+    #[cfg(test)]
+    pub(crate) fn target_rows(&self) -> usize {
+        self.morsel_rows
     }
 
-    pub fn deltas(&self, pipeline: PipelineId) -> Deltas {
-        self.layout(pipeline).deltas()
+    #[cfg(test)]
+    pub(crate) fn deltas(&self, _: PipelineId) -> Deltas {
+        Deltas::default()
+    }
+
+    /// The breaker has returned its change and released its state lock.
+    pub(crate) fn partition(
+        &self,
+        pipeline: PipelineId,
+        producer: &dyn BreakingProducer,
+        deltas: &mut Deltas,
+    ) {
+        self.partition_with(pipeline, deltas, |port, guard| {
+            producer.change_morsels(port, guard, self.morsel_rows)
+        });
+    }
+
+    /// A new reader starts with the producer's retained output.
+    pub(crate) fn partition_snapshot(
+        &self,
+        pipeline: PipelineId,
+        producer: &dyn BreakingProducer,
+        deltas: &mut Deltas,
+    ) {
+        self.partition_with(pipeline, deltas, |port, guard| {
+            producer.output_morsels(port, guard, self.morsel_rows)
+        });
+    }
+
+    fn partition_with(
+        &self,
+        pipeline: PipelineId,
+        deltas: &mut Deltas,
+        cut: impl Fn(usize, &TileGuard) -> Vec<TileGuard>,
+    ) {
+        let outputs = &self.infos[pipeline.0].outputs;
+        // A live edit can append views after the running plan selected its ports.
+        deltas.pending.retain(|d| d.port < outputs.len());
+        let mut i = 0;
+        while i < deltas.pending.len() {
+            let Delta {
+                port,
+                guard,
+                terminal,
+            } = &deltas.pending[i];
+            let pieces = cut(*port, guard);
+            debug_assert!(
+                partition_gap(guard, &pieces).is_none(),
+                "output morsels partition the completed region: {}",
+                partition_gap(guard, &pieces).unwrap_or_default()
+            );
+            let n = pieces.len();
+            assert!(n > 0, "a nonempty output delta has at least one morsel");
+            if n > 1 {
+                let (port, terminal) = (*port, *terminal);
+                deltas.pending.splice(
+                    i..=i,
+                    pieces.into_iter().enumerate().map(|(j, guard)| Delta {
+                        port,
+                        guard,
+                        terminal: terminal && j + 1 == n,
+                    }),
+                );
+            }
+            i += n;
+        }
     }
 
     /// The handle a worker thread holds while it claims: when the thread panics, dropping the
@@ -1191,7 +1256,7 @@ impl Dispatcher {
         if self.has_failed() {
             return None;
         }
-        if pending.is_empty() {
+        if pending.is_empty() || self.infos[p].outputs.is_empty() {
             return None;
         }
         self.ensure(
@@ -1209,7 +1274,7 @@ impl Dispatcher {
         let state = &self.states[pipeline];
         for Delta {
             port,
-            morsels,
+            guard,
             terminal,
         } in pending
         {
@@ -1237,7 +1302,7 @@ impl Dispatcher {
                 }
             }
             let target = &self.infos[pipeline].outputs[*port].downstream;
-            for guard in morsels {
+            {
                 debug_assert!(
                     guard.check_from(&self.infos[pipeline].outputs[*port].tiling),
                     "delivery uses the output coordinates"
@@ -1450,41 +1515,18 @@ impl Drop for Worker<'_> {
     }
 }
 
-/// Fixed output ports and the target number of rows in a morsel.
-#[derive(Clone, Copy)]
-pub struct OutputLayout {
-    ports: usize,
-    rows: usize,
-}
-
-impl OutputLayout {
-    #[cfg(test)]
-    pub(crate) fn without_readers() -> Self {
-        Self {
-            ports: 0,
-            rows: usize::MAX,
-        }
-    }
-    pub(crate) fn deltas(self) -> Deltas {
-        Deltas {
-            layout: self,
-            pending: Vec::new(),
-        }
-    }
-}
-
 /// Owned changes that can be delivered after the producer releases its state.
 #[must_use]
+#[derive(Default)]
 pub struct Deltas {
-    layout: OutputLayout,
     pending: Vec<Delta>,
 }
 
-/// One output change, partitioned for its readers.
+/// One changed region of a single output.
 struct Delta {
     terminal: bool,
     port: usize,
-    morsels: Vec<TileGuard>,
+    guard: TileGuard,
 }
 
 impl Dispatcher {
@@ -1500,25 +1542,10 @@ impl Dispatcher {
 }
 
 impl Deltas {
-    pub(crate) fn output_count(&self) -> usize {
-        self.layout.ports
-    }
-    pub(crate) fn has_readers(&self) -> bool {
-        self.layout.ports != 0
-    }
-    pub(crate) fn morsel_rows(&self) -> usize {
-        self.layout.rows
-    }
-
     /// Records a snapshot that a projection can name. A notification can name released rows.
     /// The subscription withholds their values when the reader pulls.
-    ///
-    /// # Panics
-    ///
-    /// Panics if [`guard_minus`] cannot express the exact difference. Debug builds also
-    /// check that the morsels partition the region for delivery ([`partition_gap`]).
     pub fn push_final<B: BreakingProducer + ?Sized>(&mut self, breaker: &B) {
-        if !self.has_readers() || breaker.base().downstream.is_none() {
+        if breaker.base().downstream.is_none() {
             return;
         }
         // A collection field of a record can be complete through only some rows.
@@ -1526,28 +1553,17 @@ impl Deltas {
         // Finish checks that the entire region has a spelling.
         let complete = breaker.complete();
         let spelled = spelled_part(&complete).unwrap_or_else(|| breaker.tiling().empty_guard());
-        self.publish(0, &spelled, |guard, rows| breaker.morsels(guard, rows));
+        self.publish(0, &spelled);
     }
 
     /// Publishes an opening snapshot or a one-time result.
-    pub fn publish(
-        &mut self,
-        port: usize,
-        region: &TileGuard,
-        cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
-    ) {
-        self.delta(port, region, region.is_universal(), cut);
+    pub fn publish(&mut self, port: usize, region: &TileGuard) {
+        self.delta(port, region, region.is_universal());
     }
 
     /// The caller holds both statements at the transition that replaces one with the other.
-    pub(crate) fn change(
-        &mut self,
-        port: usize,
-        before: &TileGuard,
-        after: &TileGuard,
-        cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
-    ) {
-        self.delta(port, &guard_minus(after, before), after.is_universal(), cut);
+    pub(crate) fn change(&mut self, port: usize, before: &TileGuard, after: &TileGuard) {
+        self.delta(port, &guard_minus(after, before), after.is_universal());
     }
 
     /// A later statement can make a previously unprojectable field addressable.
@@ -1557,57 +1573,49 @@ impl Deltas {
         before: &TileGuard,
         after: &TileGuard,
     ) {
-        if !self.has_readers() || breaker.base().downstream.is_none() {
+        if breaker.base().downstream.is_none() {
             return;
         }
         let project =
             |g: &TileGuard| spelled_part(g).unwrap_or_else(|| breaker.tiling().empty_guard());
-        self.change(0, &project(before), &project(after), |new, rows| {
-            breaker.morsels(new, rows)
-        });
+        self.change(0, &project(before), &project(after));
     }
 
-    pub(crate) fn delta(
-        &mut self,
-        port: usize,
-        region: &TileGuard,
-        terminal: bool,
-        cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
-    ) {
-        if region.is_empty() || !self.has_readers() {
-            return;
+    pub(crate) fn delta(&mut self, port: usize, region: &TileGuard, terminal: bool) {
+        if !region.is_empty() {
+            self.pending.push(Delta {
+                port,
+                guard: region.clone(),
+                terminal,
+            });
         }
-        assert!(port < self.layout.ports, "a delta names a planned output");
-        let morsels = cut(region, self.layout.rows);
-        debug_assert!(
-            partition_gap(region, &morsels).is_none(),
-            "the morsels of a pushed guard partition it: {}",
-            partition_gap(region, &morsels).unwrap_or_default()
-        );
-        self.pending.push(Delta {
-            port,
-            morsels,
-            terminal,
-        });
     }
     #[cfg(test)]
     pub(crate) fn push(
         &mut self,
         guard: &TileGuard,
+        rows: usize,
         cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
     ) {
-        if !self.has_readers() || guard.is_empty() {
+        if guard.is_empty() {
             return;
         }
         debug_assert!(
             self.pending
                 .iter()
                 .filter(|d| d.port == 0)
-                .flat_map(|d| &d.morsels)
-                .all(|prior| prior.intersect(guard).is_empty()),
+                .all(|d| d.guard.intersect(guard).is_empty()),
             "a scripted reader consumes each region once"
         );
-        self.publish(0, guard, cut);
+        let pieces = cut(guard, rows);
+        debug_assert!(
+            partition_gap(guard, &pieces).is_none(),
+            "scripted morsels partition their region"
+        );
+        let n = pieces.len();
+        for (i, piece) in pieces.iter().enumerate() {
+            self.delta(0, piece, guard.is_universal() && i + 1 == n);
+        }
     }
 }
 
@@ -2004,9 +2012,10 @@ pub fn run(dispatcher: &mut Dispatcher, breakers: &[BreakerHandle]) {
         dispatcher.plan_outputs(&mut handles(breakers));
         // Like the compiled plan, a direct run replays existing completion before consumption.
         for (i, breaker) in breakers.iter().enumerate() {
-            let mut pushes = dispatcher.deltas(PipelineId(i));
-            if pushes.has_readers() {
+            let mut pushes = Deltas::default();
+            if !dispatcher.infos[i].outputs.is_empty() {
                 breaker.push_output(&mut pushes);
+                dispatcher.partition_snapshot(PipelineId(i), &**breaker, &mut pushes);
                 dispatcher.land(PipelineId(i), pushes);
             }
         }
@@ -2028,9 +2037,9 @@ pub(crate) fn in_pipeline_for_test<R>(work: impl FnOnce() -> R) -> R {
         fn as_producer(&self) -> Option<&dyn BreakingProducer> {
             None
         }
-        fn consume(&self, _: InputId, _: TileGuard, layout: OutputLayout) -> Deltas {
+        fn consume(&self, _: InputId, _: TileGuard) -> Deltas {
             *self.result.borrow_mut() = Some(self.work.borrow_mut().take().expect("one command")());
-            layout.deltas()
+            Deltas::default()
         }
         fn input_tiling(&self, _: InputId) -> Tiling {
             Tiling::cells(Extent::Base(crate::interpreter::BaseType::Unit))
@@ -2207,20 +2216,16 @@ fn finish_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, pipeline: Pipelin
                 )
             });
         }
-        let mut pushes = dispatcher.deltas(pipeline);
+        let mut pushes = Deltas::default();
         breaker.finish(input, &mut pushes);
-        if let Some(producer) = breaker.as_producer()
-            && producer.base().downstream.is_some()
-        {
-            let complete = producer.complete();
-            dispatcher.ensure(
-                complete.is_empty() || Projection::of(&complete).is_ok(),
-                || {
-                    format!(
-                        "pipeline {p} finishes with a projection for every completed output region"
-                    )
-                },
-            );
+        if let Some(producer) = breaker.as_producer() {
+            if producer.base().downstream.is_some() {
+                let complete = producer.complete();
+                dispatcher.ensure(complete.is_empty() || Projection::of(&complete).is_ok(), || {
+                    format!("pipeline {p} finishes with a projection for every completed output region")
+                });
+            }
+            dispatcher.partition(pipeline, producer, &mut pushes);
         }
         finished = Some(pushes);
     });
@@ -2358,7 +2363,7 @@ mod tests {
             }],
         );
         let mut pushes = dispatcher.deltas(PipelineId(1));
-        pushes.publish(0, &indices_between(0, 0), |guard, _| vec![guard.clone()]);
+        pushes.publish(0, &indices_between(0, 0));
 
         dispatcher.finish(PipelineId(1), pushes);
         assert!(dispatcher.only_arrivals_remain(reader));
