@@ -759,9 +759,10 @@ pub(super) fn lower_middle_stmt(
                 return lower_stdout_feed(target, annotation, stmt.span, body, ctx);
             }
             match HttpBuiltin::supplied_by(&module, &name) {
-                Some(builtin @ (HttpBuiltin::Requests | HttpBuiltin::Responses)) => {
-                    lower_http_builtin(builtin, target, annotation, stmt.span, body, ctx)
-                }
+                Some(
+                    builtin
+                    @ (HttpBuiltin::Requests | HttpBuiltin::Responses | HttpBuiltin::Events),
+                ) => lower_http_builtin(builtin, target, annotation, stmt.span, body, ctx),
                 _ => Err(LoweringError::unsupported(
                     *at,
                     format!("the compiler supplies no value `{module}::{name}`"),

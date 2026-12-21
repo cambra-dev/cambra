@@ -103,12 +103,18 @@ implemented, or syntax copied from a program that does not compile.
 - **A function writes a caller's variable or feed only through a borrow.** The call passes `&x`:
   `bump(&total, n)`, `emit(&out, v)`. An argument without `&` is a copy of the value
   ([Places and values](../../../docs/chl-spec.md#places-and-values)).
-- **An HTTP route is one run of `std::http::serve`.**
+- **A request/response route is one run of `std::http::serve`.**
   `run std::http::serve(port="8080", method="POST", path="/echo") as route` takes string constants.
   With `import std::http`, `route::respond([http::ok_text(r.body()) for r in route::requests])`
   returns each request's body as a text response ([7.3 Sources](../../../docs/chl-spec.md#73-sources)).
   `http::path(r.target())` is the path before the `?`. `http::query_param(r.target(), name)` and
   `http::form_field(r.body(), name)` are each an `Option(String)` of the first value of `name`.
+- **[Interim] Broadcast a String to every connected client.**
+  `import std::http::events(port="8080", path="/events") as live` opens a GET route.
+  Use a separate port from `std::http::serve`. No cross-origin access headers are added.
+  Call `live::send(text)` once per message. Keep an input open while serving.
+  The route is public on all IPv4 interfaces. Slow clients can disconnect.
+  Reconnects get no replay.
 - **String functions are in `std::string`.** After `import std::string`: `string::len(s)` counts
   characters, `string::from_int(n)` writes an `Int`, `string::parse_int(s)` is an `Option(Int)`,
   `string::slice(s, start, end)` takes characters by position as Python's `s[start:end]` does, and

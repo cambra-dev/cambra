@@ -198,6 +198,12 @@ The exported `Reqs` alias consequently names the same source domain as the run's
 Renaming a source for a run prefixes its type's spelling with the run's name, so a diagnostic
 prints `server::Reqs` (`SourceName`).
 
+The **[Interim]** `std::http::events` module uses the same route templates and
+constant substitution. The module binds only a sink, so it is imported. Imports with
+identical arguments share one sink. The method is GET. Its private `Feed(String)` is
+an output sink, like standard output. The feed is independent of request keys, so
+there is no request source or response-domain obligation.
+
 `std::io::stdin` declares `StdinPositions` and the builtin `lines()` function.
 Lowering registers the process's source once. The function's body is a `Source` node, which
 requires `ObserveWorld` when called. All calls address the same source, including replacement

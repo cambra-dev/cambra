@@ -1,0 +1,6 @@
+import std::http
+import std::http::events(port="8080", path="/events") as live
+run std::http::serve(port="8081", method="POST", path="/publish") as input
+for req in input::requests:
+    live::send(req.body())
+input::respond([http::ok_text("published") for req in input::requests])

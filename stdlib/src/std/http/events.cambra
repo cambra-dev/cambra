@@ -1,0 +1,21 @@
+# Server-sent text events on one public GET route, open on all IPv4 interfaces.
+# Import with a port and path. All clients on this route receive the same future messages.
+# Use a separate port from ordinary HTTP routes. No cross-origin headers are added.
+# No events are replayed. A slow client can be disconnected. Keep an input open while serving.
+# Example:
+#     import std::io::stdin
+#     import std::http::events(port="8080", path="/events") as live
+#     for line in stdin::lines():
+#         live::send(line)
+# Status: implemented, interim.
+
+const param port: String
+const param path: String
+
+@Builtin
+_events: Feed(String)
+
+# Broadcasts one UTF-8 message. CR, LF and CRLF line breaks arrive as LF.
+# A message over 64 KiB of UTF-8 disconnects all current clients.
+pub def send(text: String) causes only AffectWorld:
+    _events << text

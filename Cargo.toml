@@ -61,6 +61,12 @@ log = "0.4.29"
 env_logger = "0.11.9"
 indexmap = "2"
 tiny_http = { package = "teeny-http", version = "0.12.1" }
+# Cancellable HTTP/1 event streams on dedicated listeners.
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio = { version = "1", features = ["rt", "macros", "net", "sync", "time"] }
+http-body-util = "0.1"
+futures-util = { version = "0.3", default-features = false }
 bit-set = "0.8.0"
 # Decides refinement-entailment queries in process (`src/ccl/infer/solver/smt.rs`) with Z3
 # built from source and linked statically (`vendored`: cmake and a C++ compiler at build time,

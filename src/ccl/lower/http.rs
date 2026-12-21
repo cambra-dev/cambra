@@ -1,4 +1,4 @@
-//! The `@Builtin` declarations of the embedded `std::http::serve`: a route's request key type,
+//! The embedded HTTP modules supply a route's request key type,
 //! its request source, and its response Feed. The module's `const` parameters `port`, `method`
 //! and `path` give the route's address, and the route's sink is recorded outside the pure CCL
 //! tree.
@@ -14,7 +14,7 @@ use std::sync::PoisonError;
 /// The module that declares HTTP routes.
 const HTTP_SERVE_MODULE: &str = "std::http::serve";
 
-/// What the compiler supplies for one of `std::http::serve`'s `@Builtin` declarations.
+/// What the compiler supplies for an HTTP `@Builtin` declaration.
 pub(super) enum HttpBuiltin {
     /// `Reqs`, the type of a request's key: the route source's key type.
     Keys,
@@ -22,6 +22,15 @@ pub(super) enum HttpBuiltin {
     Requests,
     /// `_responses`, the Feed the route's responses go to.
     Responses,
+    /// A public stream of text messages, independent of request keys.
+    Events,
+}
+
+/// The kind of output at this address survives route instantiation and reload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RouteKind {
+    Responses,
+    Events,
 }
 
 impl HttpBuiltin {
@@ -31,6 +40,7 @@ impl HttpBuiltin {
             (HTTP_SERVE_MODULE, "Reqs") => Some(Self::Keys),
             (HTTP_SERVE_MODULE, "_requests") => Some(Self::Requests),
             (HTTP_SERVE_MODULE, "_responses") => Some(Self::Responses),
+            ("std::http::events", "_events") => Some(Self::Events),
             _ => None,
         }
     }
@@ -39,9 +49,17 @@ impl HttpBuiltin {
 /// The route the module being lowered serves, with the address its `const` parameters `port`,
 /// `method` and `path` give it, or `None` where one has no value to read here: its own
 /// diagnostic reports it. `at` is the `@Builtin` declaration that reads the address.
-fn module_route(at: Span, ctx: &mut LoweringContext) -> Result<Option<HttpRoute>, LoweringError> {
+fn module_route(
+    at: Span,
+    kind: RouteKind,
+    ctx: &mut LoweringContext,
+) -> Result<Option<HttpRoute>, LoweringError> {
     let mut terms = Vec::new();
     for param in ["port", "method", "path"] {
+        if kind == RouteKind::Events && param == "method" {
+            terms.push(ConstTerm::Lit(Lit::String("GET".into())));
+            continue;
+        }
         let name = Spanned::new(at, ChlExpr::Name(param.into()));
         match ctx.required_const(at, |ctx| ctx.const_term(&name, at.start)) {
             Ok(term) => terms.push(term),
@@ -55,9 +73,10 @@ fn module_route(at: Span, ctx: &mut LoweringContext) -> Result<Option<HttpRoute>
             ConstTerm::Lit(Lit::String(p)),
             ConstTerm::Lit(Lit::String(m)),
             ConstTerm::Lit(Lit::String(t)),
-        ) => HttpRoute::fixed(p, m, t).map_err(|e| LoweringError::unsupported(at, e))?,
+        ) => HttpRoute::fixed(p, m, t, kind).map_err(|e| LoweringError::unsupported(at, e))?,
         // One name per module: every declaration of the module reads the same route.
         _ => HttpRoute {
+            kind,
             source_name: format!("__http_route_{}", at.file.index()),
             address: RouteAddress::Constant { port, method, path },
         },
@@ -72,7 +91,7 @@ pub(super) fn declare_http_keys(
     span: Span,
     ctx: &mut LoweringContext,
 ) -> Result<(), LoweringError> {
-    if let Some(route) = module_route(span, ctx)? {
+    if let Some(route) = module_route(span, RouteKind::Responses, ctx)? {
         ctx.declare_type_alias(
             name.node.as_str(),
             span,
@@ -98,7 +117,12 @@ pub(super) fn lower_http_builtin(
     body: Expr,
     ctx: &mut LoweringContext,
 ) -> Result<Expr, LoweringError> {
-    let Some(route) = module_route(span, ctx)? else {
+    let kind = if matches!(builtin, HttpBuiltin::Events) {
+        RouteKind::Events
+    } else {
+        RouteKind::Responses
+    };
+    let Some(route) = module_route(span, kind, ctx)? else {
         return Ok(body);
     };
     match builtin {
@@ -127,7 +151,7 @@ pub(super) fn lower_http_builtin(
                 span,
             ))
         }
-        HttpBuiltin::Responses => {
+        HttpBuiltin::Responses | HttpBuiltin::Events => {
             let (name, occurrence, channel, annotation) =
                 sink_feed_declaration(target, annotation, span, ctx)?;
             ctx.declared_sinks.push(DeclaredSink::Http {
@@ -144,10 +168,11 @@ pub(super) fn lower_http_builtin(
     }
 }
 
-/// The address a run of `std::http::serve` serves, and the name of the source its requests
-/// arrive on.
+/// An address and its canonical name. For a request/response route, the same
+/// name identifies the source of its requests.
 #[derive(Debug, Clone)]
 pub(super) struct HttpRoute {
+    pub(super) kind: RouteKind,
     source_name: String,
     address: RouteAddress,
 }
@@ -184,7 +209,7 @@ impl HttpRoute {
     /// The route at the address `port`, `method` and `path`, or why it has none: a port is a
     /// number below 65536, a method an HTTP token, and a path an absolute URI path, which the
     /// route holds in normal form.
-    fn fixed(port: &str, method: &str, path: &str) -> Result<HttpRoute, String> {
+    fn fixed(port: &str, method: &str, path: &str, kind: RouteKind) -> Result<HttpRoute, String> {
         let port_u16: u16 = port
             .parse()
             .map_err(|_| format!("an HTTP port is a number below 65536, got {port:?}"))?;
@@ -192,6 +217,7 @@ impl HttpRoute {
         // Equivalent spellings of a path are one route, so the route is keyed by the normal form.
         let path = crate::interpreter::http_server::route_path(path)?;
         Ok(HttpRoute {
+            kind,
             source_name: http_requests_source_name(port_u16, method, &path),
             address: RouteAddress::Fixed {
                 port: port_u16,
@@ -242,7 +268,7 @@ impl HttpRoute {
                     ConstTerm::Lit(Lit::String(p)),
                     ConstTerm::Lit(Lit::String(m)),
                     ConstTerm::Lit(Lit::String(t)),
-                ) => HttpRoute::fixed(p, m, t)?,
+                ) => HttpRoute::fixed(p, m, t, self.kind)?,
                 _ => {
                     if let Some(other) = [&port, &method, &path].into_iter().find(|t| {
                         t.params().is_empty() && !matches!(t, ConstTerm::Lit(Lit::String(_)))
@@ -254,6 +280,7 @@ impl HttpRoute {
                     let identity =
                         http_route_id(&route_key(&port), &route_key(&method), &route_key(&path));
                     HttpRoute {
+                        kind: self.kind,
                         source_name: format!("__http_route_{identity}"),
                         address: RouteAddress::Constant { port, method, path },
                     }
@@ -350,7 +377,9 @@ impl LoweringContext {
         for sink in sinks {
             match sink {
                 DeclaredSink::Http { route, .. } => {
-                    if !self.sources.contains_key(&route.source_name) {
+                    if route.kind == RouteKind::Responses
+                        && !self.sources.contains_key(&route.source_name)
+                    {
                         self.declare_unopened_route(&route.source_name);
                         match &route.address {
                             RouteAddress::Constant { .. } => {
@@ -380,6 +409,7 @@ impl LoweringContext {
         run: Option<&(RunPath, Span)>,
     ) -> Result<Arc<dyn DataSink>, LoweringError> {
         let HttpRoute {
+            kind,
             source_name,
             address,
         } = route;
@@ -438,34 +468,55 @@ impl LoweringContext {
         // `HttpServerDataSource` keeps the listener, the routing-table entry and the requests
         // buffered behind it, so a replacement version continues where the running one stopped.
         if let Some(existing) = self.http_routes.get(source_name) {
+            if existing.kind != *kind {
+                return Err(LoweringError::unsupported(
+                    run.map_or(span, |(_, at)| *at),
+                    format!(
+                        "{} already serves a different kind of HTTP output. Retire the old route before changing it between responses and events",
+                        route.describe()
+                    ),
+                ));
+            }
             return Ok(existing.sink.clone());
         }
         Ok(match self.endpoints {
             Endpoints::Inherited => {
-                self.declare_unopened_route(source_name);
+                if *kind == RouteKind::Responses {
+                    self.declare_unopened_route(source_name);
+                }
                 Arc::new(UnopenedRouteSink)
             }
             Endpoints::BindPort => {
-                self.bind_port(*port, span)?;
-                self.declare_unopened_route(source_name);
+                self.bind_port(*port, *kind, run.map_or(span, |(_, at)| *at))?;
+                if *kind == RouteKind::Responses {
+                    self.declare_unopened_route(source_name);
+                }
                 Arc::new(UnopenedRouteSink)
             }
             Endpoints::Open => {
-                let server = self.bind_port(*port, span)?;
-                let source_obj = Arc::new(std::sync::RwLock::new(HttpServerDataSource::new(
-                    &server,
-                    method.clone(),
-                    path.clone(),
-                    source_name.clone(),
-                )));
-                let sink: Arc<dyn DataSink> = source_obj
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .sink();
-                self.sources.insert(source_name.clone(), source_obj.into());
+                let server = self.bind_port(*port, *kind, run.map_or(span, |(_, at)| *at))?;
+                let sink: Arc<dyn DataSink> = match server.as_ref() {
+                    HttpListener::Events(server) => server.register(path.clone()),
+                    HttpListener::Responses(server) => {
+                        let source_obj =
+                            Arc::new(std::sync::RwLock::new(HttpServerDataSource::new(
+                                server,
+                                method.clone(),
+                                path.clone(),
+                                source_name.clone(),
+                            )));
+                        let sink: Arc<dyn DataSink> = source_obj
+                            .read()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .sink();
+                        self.sources.insert(source_name.clone(), source_obj.into());
+                        sink
+                    }
+                };
                 self.http_routes.insert(
                     source_name.clone(),
                     LoweredRoute {
+                        kind: *kind,
                         sink: sink.clone(),
                         port: *port,
                         method: method.clone(),
@@ -477,16 +528,33 @@ impl LoweringContext {
         })
     }
 
-    /// The listener on `port`, bound if this context holds none. One [`SharedHttpServer`] serves
-    /// every route on a port.
-    fn bind_port(&mut self, port: u16, span: Span) -> Result<Arc<SharedHttpServer>, LoweringError> {
+    /// Bind once per port, including during the preflight that precedes reload.
+    fn bind_port(
+        &mut self,
+        port: u16,
+        kind: RouteKind,
+        span: Span,
+    ) -> Result<Arc<HttpListener>, LoweringError> {
         if let std::collections::hash_map::Entry::Vacant(e) = self.shared_servers.entry(port) {
-            let server = SharedHttpServer::new(port).map_err(|e| {
+            let server = match kind {
+                RouteKind::Events => EventServer::new(port).map(HttpListener::Events),
+                RouteKind::Responses => SharedHttpServer::new(port).map(HttpListener::Responses),
+            }
+            .map_err(|e| {
                 LoweringError::unsupported(span, format!("failed to bind HTTP port {port}: {e}"))
             })?;
             e.insert(Arc::new(server));
         }
-        Ok(self.shared_servers[&port].clone())
+        let server = self.shared_servers[&port].clone();
+        if matches!(server.as_ref(), HttpListener::Events(_)) != (kind == RouteKind::Events) {
+            return Err(LoweringError::unsupported(
+                span,
+                format!(
+                    "HTTP port {port} is in use. Event streams and ordinary HTTP routes need separate ports"
+                ),
+            ));
+        }
+        Ok(server)
     }
 
     /// Give the route named `source_name` an [`UnopenedRoute`] as its source, which no listener's
