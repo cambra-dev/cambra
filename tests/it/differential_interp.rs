@@ -1706,3 +1706,65 @@ fn a_filter_reads_a_mutable_variable_after_the_loop_that_writes_it() {
         out << [z for z in [1, 2, 3, 4] if z > acc]
     "#});
 }
+
+#[test]
+fn a_cell_history_has_one_version_per_writing_commit() {
+    agree(indoc! {r#"
+        a: Cell(Int) := 5
+        b: Cell(Int) := 0
+        for n in [1, 1, 1]:
+            with begin():
+                b += n
+                if b != 2:
+                    a += n
+                    a += n
+        out = test_sink()
+        out << (history(a), history(b))
+    "#});
+}
+
+#[test]
+fn a_cell_history_omits_aborted_transactions() {
+    agree(indoc! {r#"
+        a: Cell(Int) := 0
+        out = test_sink()
+        for n in [1, 1, 1]:
+            try:
+                with begin():
+                    a += n
+                    if a == 2:
+                        raise n
+            except Int:
+                pass
+        out << history(a)
+    "#});
+}
+
+#[test]
+fn a_cell_history_with_no_unique_commit_order_is_not_judgeable() {
+    for program in [
+        indoc! {r#"
+            a: Cell(Int) := 0
+            out = test_sink()
+            for x in [1, 2]:
+                with begin():
+                    a += x
+            out << history(a)
+        "#},
+        indoc! {r#"
+            a: Cell(Int) := 0
+            out = test_sink()
+            with begin():
+                a += 1
+            with begin():
+                a += 2
+            out << history(a)
+        "#},
+    ] {
+        let err = run_interpreted(program).unwrap_err();
+        assert!(
+            err.contains("not judgeable") && err.contains("commit"),
+            "{err}"
+        );
+    }
+}

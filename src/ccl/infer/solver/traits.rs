@@ -1421,6 +1421,7 @@ pub(crate) fn compares_by_value_given(
     let pair = [ty.clone(), ty.clone()];
     let mut each = |t: &Type| compares_by_value_given(solver, trait_, t, instances, parameter);
     match &ty {
+        Type::Txn(_) => trait_.is_structural(),
         Type::Tuple(_) | Type::Record(_) if !trait_.admits_product(&ty) => false,
         Type::Tuple(elems) => elems.iter().all(each),
         Type::Record(fields) => fields.iter().all(|(_, t)| each(t)),
@@ -6327,6 +6328,36 @@ impl CollectionComparison {
     }
 }
 
+/// The positions compared by equality, order and checked lookup can be projected
+/// from different sparse key sets. They compare at the realm of their bounds.
+pub(crate) fn incompatible_positions(
+    solver: &mut Solver,
+    left: &Type,
+    right: &Type,
+) -> Option<(Type, Type)> {
+    match (left.peel_refinements(), right.peel_refinements()) {
+        (Type::Tuple(a), Type::Tuple(b)) => {
+            return a
+                .iter()
+                .zip(b)
+                .find_map(|(a, b)| incompatible_positions(solver, a, b));
+        }
+        (Type::Record(a), Type::Record(b)) => {
+            return a.iter().find_map(|(name, a)| {
+                b.iter()
+                    .find(|(n, _)| n == name)
+                    .and_then(|(_, b)| incompatible_positions(solver, a, b))
+            });
+        }
+        (Type::Txn(_) | Type::WitnessProjection(_), _)
+        | (_, Type::Txn(_) | Type::WitnessProjection(_)) => {}
+        _ => return None,
+    }
+    let a = super::constrain::comparison_type(solver, left);
+    let b = super::constrain::comparison_type(solver, right);
+    ((a.is_txn() || b.is_txn()) && a != b).then_some((a, b))
+}
+
 pub(crate) fn lookup_comparison_types(
     solver: &mut Solver,
     collection: &Type,
@@ -6551,6 +6582,12 @@ pub fn entailed(
             && assoc_agrees(solver, &|n| a.assoc_ty(n).cloned())
     }) {
         return true;
+    }
+    if requirement.trait_.is_structural()
+        && let [a, b] = args.as_slice()
+        && a.is_txn()
+    {
+        return a == b;
     }
     if requirement.trait_.admits_variant()
         && let [a, b] = args.as_slice()

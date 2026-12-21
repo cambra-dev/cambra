@@ -798,13 +798,17 @@ pub enum Builtin {
     /// [`crate::ccl::infer::OperatorSchemes`]. Lowering requires a declared transactional place.
     ///
     /// This is the only surface term that waits for a `Txn` history's
-    /// *completeness*, and the only read of one outside a `with begin():` block. It is a
+    /// *completeness*. It is a
     /// surface marker in the sense the `For` /
     /// `Begin` / `MutWrite` nodes are: [`crate::ccl::transact_phase`] consumes it,
     /// replacing each occurrence with [`Self::FinalRead`] over the mutable variable's
     /// history binding. So it never reaches op-conversion, and its arm there is a
     /// deliberate error like [`Self::BeginTxn`]'s.
     AwaitFinal,
+    /// `history : Mut(𝑉, Txn(𝑅)) ⇒ Map(Txn(𝑅), 𝑉)` names a root cell's committed versions.
+    History,
+    /// A sparse read of one history binding or the component histories of a product.
+    HistoryRead,
 
     /// `ref(x)`: names a declared cell without reading its content. Inference types it from the
     /// cell's place and leaves [`Self::CellAddress`] in its place.
@@ -1140,7 +1144,7 @@ pub struct CellAddress {
 
 impl Builtin {
     pub(crate) fn takes_cell_name(&self) -> bool {
-        matches!(self, Self::AwaitFinal | Self::CellRef(_))
+        matches!(self, Self::AwaitFinal | Self::History | Self::CellRef(_))
     }
 
     /// Stable, source-style display name for this built-in, used by
@@ -1182,6 +1186,8 @@ impl Builtin {
             Self::PlaceWrites => "place_writes",
             Self::BeginTxn { .. } => "begin",
             Self::AwaitFinal => "await_final",
+            Self::History => "history",
+            Self::HistoryRead => "history_read",
             Self::CellRef(_) | Self::CellAddress(_) => "ref",
             Self::CellDeref(_) => "deref",
             Self::Copair => "copair",

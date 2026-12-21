@@ -156,6 +156,7 @@ pub struct OperatorSchemes {
     /// `∀τ ν. Mut(ν, τ) → ν` — the terminal read of a root cell
     /// ([`Builtin::AwaitFinal`]). Lowering admits only a declared transactional place.
     await_final: PolyScheme,
+    history: PolyScheme,
     /// `∀ι κ. (ι ⤇ κ) ⇒ (κ ⇒ Bool)` — [`Builtin::CollectionContains`], the
     /// characteristic predicate of a collection's outputs. Inline-built because `κ` is
     /// shared between the argument's codomain and the result's domain, and that sharing
@@ -408,6 +409,13 @@ impl OperatorSchemes {
 
         let clock = fresh_var(solver, BODY_LEVEL);
         let nu = fresh_var(solver, BODY_LEVEL);
+        let history = PolyScheme::poly(
+            SCHEME_LEVEL,
+            fun(
+                Type::mutable(clock.clone(), nu.clone()),
+                Type::map_of(clock.clone(), nu.clone()),
+            ),
+        );
         let await_final = PolyScheme::poly(SCHEME_LEVEL, fun(Type::mutable(clock, nu.clone()), nu));
 
         Self {
@@ -426,6 +434,7 @@ impl OperatorSchemes {
             get_prev_seq,
             get_prev_txn,
             await_final,
+            history,
         }
     }
 
@@ -514,6 +523,7 @@ impl OperatorSchemes {
             Builtin::GetPrevSeq => &self.get_prev_seq,
             Builtin::GetPrevTxn => &self.get_prev_txn,
             Builtin::AwaitFinal => &self.await_final,
+            Builtin::History => &self.history,
             _ => return None,
         };
         Some(Cow::Borrowed(stored))

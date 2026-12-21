@@ -5245,6 +5245,15 @@ termination proofs for logic programs (Bezem's recurrent programs; De Schreye an
   dictionaries and Rust's auto traits do: it ends only a chain that repeats a goal, not one that
   grows.
 
+### Comparing commit positions
+
+Two positions compare for equality and order when they name the same realm. The stamp pass
+compares their resolved position types, including the keys of a checked lookup. Before
+that pass a key can still name a projection whose witness has no resolved upper bound.
+A history's domain projects a witness ranging over lossless subtypes of
+`Txn(𝑅)`, so its positions compare at `Txn(𝑅)` without claiming that two histories have
+the same set of positions.
+
 ### A product is answered off the table
 
 `Equatable` holds of two tuples or records of the same shape when each field's components are

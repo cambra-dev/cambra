@@ -7502,6 +7502,8 @@ fn cmp_builtins(a: &crate::ccl::Builtin, b: &crate::ccl::Builtin) -> std::cmp::O
             B::CellDeref(_) => 49,
             B::PlaceWrites => 50,
             B::Remove => 51,
+            B::History => 52,
+            B::HistoryRead => 53,
         }
     }
     match (a, b) {

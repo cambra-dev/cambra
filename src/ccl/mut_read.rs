@@ -348,7 +348,7 @@ fn spine(expr: Expr, muts: &Muts, open: &mut Open) -> Expr {
 /// Whether `e` is `x ▷ await_final` for a mutable variable `x` in `muts`.
 fn is_await_final_of_mut(e: &Expr, muts: &Muts) -> bool {
     matches!(&e.node, TypedExprNode::Apply { function, argument }
-        if matches!(function.node, TypedExprNode::Builtin(crate::ccl::Builtin::AwaitFinal))
+        if matches!(function.node, TypedExprNode::Builtin(crate::ccl::Builtin::AwaitFinal | crate::ccl::Builtin::History))
             && is_mut_var(argument, muts))
 }
 
@@ -860,6 +860,23 @@ pub(crate) fn reveal(root: &mut Expr) {
     }
 }
 
+/// A channel's nominal domain can stand for a position projected from a value built by
+/// a recurrence. Channel assembly reveals that dependence after the first exit check.
+pub(crate) fn close_resolved_domains(root: &mut Expr, domains: &HashMap<Name, Type>) {
+    let reads: HashSet<_> = domains
+        .values()
+        .flat_map(crate::ccl::subst::type_free_vars)
+        .collect();
+    if reads.is_empty() {
+        return;
+    }
+    let mut loops = HashSet::new();
+    letrec_binders(root, &mut loops);
+    if !loops.is_disjoint(&reads) {
+        hide_at_loop_exits(root, &mut Vec::new(), &loops, &mut HashMap::new());
+    }
+}
+
 /// Number `e`'s nodes in [`reveal_go`]'s visiting order, recording at each node's index the
 /// last index under it, and record each `let` a loop did not compute in `definiens`.
 fn number(e: &mut Expr, loops: &HashSet<Name>, definiens: &mut Definiens, last: &mut Vec<usize>) {
@@ -1092,6 +1109,33 @@ fn hidden(ty: &Type, out_of_scope: &dyn Fn(&Name) -> bool) -> Type {
     let kept = |rs: &crate::ccl::RefinementSet| -> crate::ccl::RefinementSet {
         rs.iter().filter(|r| !reads(r)).cloned().collect()
     };
+    // A comprehension with several generators has a product of projected
+    // domains. Hide each escaping projection at the collection that binds it.
+    fn bind_projections(
+        ty: &mut Type,
+        outside: &dyn Fn(&Name) -> bool,
+        bound: &mut Vec<(Type, crate::ccl::ty::Witness)>,
+    ) {
+        if let Type::WitnessProjection(p) = &*ty
+            && crate::ccl::subst::type_free_vars(ty).iter().any(outside)
+        {
+            let id = if let Some((_, w)) = bound.iter().find(|(t, _)| t == ty) {
+                *w.id()
+            } else {
+                let w = crate::ccl::ty::Witness::mint(
+                    p.witness()
+                        .expect("a projection names a witness")
+                        .type_kind(),
+                );
+                let id = *w.id();
+                bound.push((ty.clone(), w));
+                id
+            };
+            *ty = Type::WitnessRef(id);
+        } else {
+            ty.walk_children_mut(|child| bind_projections(child, outside, bound));
+        }
+    }
     match ty {
         Type::Fun {
             binder,
@@ -1113,6 +1157,18 @@ fn hidden(ty: &Type, out_of_scope: &dyn Fn(&Name) -> bool) -> Type {
             )
         }
         Type::Refinement(base, rs) => Type::refined(hidden(base, out_of_scope), kept(rs)),
+        Type::Fun { fun_kind, .. } if fun_kind.resolved().is_data() => {
+            let mut out = ty.clone();
+            out.walk_children_mut(|c| *c = hidden(c, out_of_scope));
+            let mut bound = Vec::new();
+            if let Type::Fun { domain, .. } = &mut out {
+                bind_projections(domain, out_of_scope, &mut bound);
+            }
+            for (_, witness) in bound.into_iter().rev() {
+                out = Type::sum_binding(witness, out);
+            }
+            out
+        }
         _ => {
             let mut out = ty.clone();
             out.walk_children_mut(|c| *c = hidden(c, out_of_scope));

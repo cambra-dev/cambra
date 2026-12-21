@@ -13433,3 +13433,444 @@ fn a_group_maximum_in_a_loop_at_the_outer_position() {
     "#};
     check_sink(code, "[[1: 1], [1: 1]]");
 }
+
+// The batch loops below use identical inputs. Where a step needs its place
+// in the serialization, it reads a counter in the same transaction.
+#[rstest]
+#[case::writer_free(indoc!{r#"
+    n: Cell(Int) := 9
+    out = test_sink()
+    out << history(n)
+"#}, "[(): []]")]
+#[case::exception(indoc!{r#"
+    n: Cell(Int) := 1
+    out = test_sink()
+    for i in [1, 1, 1]:
+        try:
+            with begin():
+                n += i
+                if n == 3:
+                    raise i
+        except Int:
+            pass
+    out << history(n)
+"#}, "[(): [1: 2]]")]
+#[case::denial(indoc!{r#"
+    n: Cell(Int) := 1
+    out = test_sink()
+    for i in [1, 1, 1]:
+        with begin():
+            if n != 2:
+                n += i
+    out << history(n)
+"#}, "[(): [1: 2]]")]
+#[case::one_write_per_commit(indoc!{r#"
+    n: Cell(Int) := 1
+    out = test_sink()
+    for i in [1, 1, 1]:
+        with begin():
+            n += i
+            n += i
+    out << history(n)
+"#}, "[(): [1: 3, 2: 5, 3: 7]]")]
+#[case::sparse(indoc!{r#"
+    n: Cell(Int) := 0
+    other: Cell(Int) := 0
+    out = test_sink()
+    for step in [1, 1, 1]:
+        with begin():
+            other += step
+            if other != 2:
+                n += other
+    out << (history(n), history(other))
+"#}, "[(): (_0: [1: 1, 3: 4], _1: [1: 1, 2: 2, 3: 3])]")]
+#[case::product(indoc!{r#"
+    n: Cell({a: Int, b: Int}) := (a=2, b=5)
+    out = test_sink()
+    t: Cell(Int) := 0
+    for step in [1, 1, 1]:
+        with begin():
+            t += step
+            i = t
+            if i != 2:
+                n.a += i
+            if i != 1:
+                n.b += i
+    out << history(n)
+"#}, "[(): [1: (a: 3, b: 5), 2: (a: 3, b: 7), 3: (a: 6, b: 10)]]")]
+#[case::edits(indoc!{r#"
+    m: Cell(Map(Int, Int)) := empty_map()
+    out = test_sink()
+    t: Cell(Int) := 0
+    for step in [1, 1]:
+        with begin():
+            t += step
+            i = t
+            m[8] := i
+            m[i] := i * 2
+    out << history(m)
+"#}, "[(): [1: [1: 2, 8: 1], 2: [1: 2, 2: 4, 8: 2]]]")]
+#[case::sum(indoc!{r#"
+    n: Cell(Int) := 3
+    out = test_sink()
+    for i in [1, 1]:
+        with begin():
+            n += i
+    out << sum([v for v in history(n)])
+"#}, "[(): 9]")]
+fn cell_history(#[case] source: &str, #[case] expected: &str) {
+    check_sink(source, expected);
+}
+
+#[test]
+fn cell_history_prefix_and_a_loop_advance_while_the_source_is_live() {
+    let code = indoc! {r#"
+        n: Cell(Int) := 1
+        other: Cell(Int) := 0
+        for x in source1():
+            with begin():
+                other += x
+                if x != 2:
+                    n += x
+        updates: Feed(_)
+        for v in history(n):
+            updates << v * 2
+        (history(n), updates)
+    "#};
+    let mut ctx = GlobalContext::default();
+    let src = TestDataSource::new(
+        "source1",
+        Type::Base(BaseType::Int),
+        Extent::Base(BaseType::Int),
+    );
+    ctx.register_source(src.clone());
+    let loaded = LoadedProgram::test(code);
+    let mut runner = crate::it::serving::ProgramRunner::new(
+        compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded),
+    );
+    for i in 1..=3 {
+        let pos = Value::UInt(i - 1);
+        {
+            let mut input = src.write().unwrap_or_else(PoisonError::into_inner);
+            input.add_data(&[(pos.clone(), Value::int(i as i64))]);
+            input.set_yield_predicate(Predicate::at_or_below(pos));
+        }
+        let tile = runner.run();
+        let Tile::Record { fields, .. } = &tile else {
+            panic!("expected both history and loop output, got {tile:?}")
+        };
+        for (field, scale) in [("_0", 1), ("_1", 2)] {
+            let Tile::DataFunction {
+                domain,
+                codomain,
+                domain_predicate,
+                ..
+            } = &fields[field]
+            else {
+                panic!("expected a collection, got {tile:?}")
+            };
+            assert_eq!(domain.len(), if i == 3 { 2 } else { 1 }, "{tile:?}");
+            assert_eq!(domain.index_at(0), Value::UInt(1));
+            assert_eq!(codomain.index_at(0), Value::int(2 * scale));
+            if i == 3 {
+                assert_eq!(domain.index_at(1), Value::UInt(3));
+                assert_eq!(codomain.index_at(1), Value::int(5 * scale));
+            }
+            assert!(domain_predicate.contains(&Value::UInt(i)), "{tile:?}");
+            assert!(!domain_predicate.contains(&Value::UInt(i + 1)), "{tile:?}");
+        }
+    }
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    assert!(runner.run().is_terminal());
+}
+
+#[test]
+fn cell_history_closes_without_its_live_store_mate() {
+    let code = indoc! {r#"
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
+        for x in [1, 2]:
+            with begin():
+                a += x
+                b += x
+        for x in source1():
+            with begin():
+                b += x
+        (history(a), history(b))
+    "#};
+    let mut ctx = GlobalContext::default();
+    let src = TestDataSource::new(
+        "source1",
+        Type::Base(BaseType::Int),
+        Extent::Base(BaseType::Int),
+    );
+    ctx.register_source(src);
+    let loaded = LoadedProgram::test(code);
+    let mut runner = crate::it::serving::ProgramRunner::new(
+        compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded),
+    );
+    let Tile::Record { fields, .. } = runner.run() else {
+        panic!("expected two histories")
+    };
+    assert!(fields["_0"].is_terminal());
+    assert!(!fields["_1"].is_terminal());
+}
+
+#[test]
+fn cell_history_refuses_unrelated_clocks_in_one_realm() {
+    check_compile_error(
+        indoc! {r#"
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
+        with begin():
+            a += 1
+        with begin():
+            b += 1
+        (history(a), history(b))
+    "#},
+        "independent transaction stores",
+    );
+}
+
+#[test]
+fn cell_history_realm_keys_are_distinct() {
+    check_compile_error(
+        indoc! {r#"
+        import std::txn
+        type Audit = {}
+        instance txn::Realm(Audit)
+        a: Cell(Int) := 0
+        b: Cell(Int, Audit) := 0
+        with begin():
+            a += 1
+        with begin(Audit):
+            b += 2
+        h = history(b)
+        [h[k] for k in keys(history(a))]
+    "#},
+        "Txn",
+    );
+}
+
+#[test]
+fn cell_history_cross_realm_comparison() {
+    check_compile_error(
+        indoc! {r#"
+        import std::txn
+        type Audit = {}
+        instance txn::Realm(Audit)
+        a: Cell(Int) := 0
+        b: Cell(Int, Audit) := 0
+        with begin():
+            a += 1
+        with begin(Audit):
+            b += 2
+        [i == j for i in keys(history(a)) for j in keys(history(b))]
+    "#},
+        "Txn",
+    );
+}
+#[test]
+fn cell_history_lookup_in_the_same_realm() {
+    check_sink(
+        indoc! {r#"
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
+        out = test_sink()
+        with begin():
+            a += 1
+            b += 2
+        h = history(b)
+        out << [h[k] for k in keys(history(a))]
+    "#},
+        "[(): [1: Option::some(2)]]",
+    );
+}
+
+#[test]
+fn cell_history_requires_a_root() {
+    check_compile_error(
+        indoc! {r#"
+        a: Cell(Int) := 0
+        history(ref(a))
+    "#},
+        "history takes a root cell by name",
+    );
+    check_compile_error(
+        indoc! {r#"
+        a: Cell(Int) := 0
+        with begin():
+            a += sum([v for v in history(a)])
+    "#},
+        "history is read outside a transaction",
+    );
+    check_compile_error(
+        indoc! {r#"
+        a: Cell(Int) := 0
+        final = await_final(a)
+        (history(a), final)
+    "#},
+        "unreferenceable",
+    );
+}
+
+#[test]
+fn cell_history_keys_compare_by_commit_order() {
+    check_sink(
+        indoc! {r#"
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
+        out = test_sink()
+        for n in [1, 1]:
+            with begin():
+                a += 1
+                if a == 2:
+                    b += n
+        out << [(i == j, i < j) for i in keys(history(a)) for j in keys(history(b))]
+    "#},
+        "[(): [(_0: 1, _1: 2): (_0: false, _1: true), (_0: 2, _1: 2): (_0: true, _1: false)]]",
+    );
+}
+
+#[test]
+fn cell_history_never_equates_a_tick_with_an_integer() {
+    check_compile_error(
+        indoc! {r#"
+        a: Cell(Int) := 0
+        with begin():
+            a += 1
+        [k == 1 for k in keys(history(a))]
+    "#},
+        "Txn",
+    );
+}
+
+#[test]
+fn cell_history_orders_a_loop_by_commit_position() {
+    check_scalar(
+        indoc! {r#"
+        a: Cell(Int) := 0
+        for x in [1, 1, 1]:
+            with begin():
+                a += x
+        acc := 0
+        for v in history(a):
+            acc := 10 * acc + v
+        acc
+    "#},
+        Value::int(123),
+    );
+}
+
+#[test]
+fn cell_history_unread_does_not_pin_the_store() {
+    let peak = peak_held_values(
+        indoc! {r#"
+        a: Cell(Int) := 0
+        for x in source1():
+            with begin():
+                a += x
+        unused = history(a)
+        await_final(a)
+    "#},
+        64,
+    );
+    assert!(peak["Commit"] <= 7, "{peak:?}");
+}
+
+#[test]
+fn cell_history_keys_crossing_a_store_scope() {
+    let result = run_pipeline(indoc! {r#"
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
+        with begin():
+            a += 1
+            b += 2
+        h = history(b)
+        [h[k] for k in keys(history(a))]
+    "#});
+    assert!(result.is_terminal());
+}
+
+#[test]
+fn cell_history_cannot_feed_its_own_store() {
+    check_compile_error(
+        indoc! {r#"
+        a: Cell(Int) := 0
+        with begin():
+            a += 1
+        for x in history(a):
+            with begin():
+                a += x
+    "#},
+        "iteration source depends on `history(a)`",
+    );
+}
+
+#[test]
+fn cell_history_after_inlining_is_read_outside_the_block() {
+    check_compile_error(
+        indoc! {r#"
+        a: Cell(Int) := 0
+        def versions():
+            history(a)
+        with begin():
+            a += sum([v for v in versions()])
+    "#},
+        "history is read outside a transaction",
+    );
+}
+
+#[test]
+fn cell_history_drives_a_different_store() {
+    check_scalar(
+        indoc! {r#"
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
+        for step in [1, 1, 1]:
+            with begin():
+                a += step
+        for x in history(a):
+            with begin():
+                b += x
+        await_final(b)
+    "#},
+        Value::int(6),
+    );
+}
+
+#[test]
+fn cell_history_compound_positions_keep_their_realms() {
+    check_compile_error(
+        indoc! {r#"
+        import std::txn
+        type Audit = {}
+        instance txn::Realm(Audit)
+        a: Cell(Int) := 0
+        b: Cell(Int, Audit) := 0
+        with begin():
+            a += 1
+        with begin(Audit):
+            b += 2
+        [(i, 1) == (j, 1) for i in keys(history(a)) for j in keys(history(b))]
+    "#},
+        "Txn",
+    );
+}
+
+#[test]
+fn a_transaction_writer_iterates_over_a_boxed_map() {
+    check_scalar(
+        indoc! {r#"
+        m = box(map([(8, 3), (5, 4)]))
+        n: Cell(Int) := 0
+        for x in m:
+            with begin():
+                n += x
+        await_final(n)
+    "#},
+        Value::int(7),
+    );
+}

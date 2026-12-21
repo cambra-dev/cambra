@@ -309,6 +309,24 @@ impl CheckCtx {
             }
             return Ok(None);
         }
+        if trait_.is_structural()
+            && let [left, right] = operand_types
+            && let Some((a, b)) = crate::ccl::infer::solver::traits::incompatible_positions(
+                &mut self.solver,
+                left,
+                right,
+            )
+        {
+            let located = self.raise(InferError::NoTraitInstance {
+                trait_: trait_.to_string(),
+                position: 1,
+                found: Box::new(b),
+                accepted: vec![a],
+                at: at(),
+            });
+            self.errors.push(located);
+            return Ok(None);
+        }
         // A nominal type compares by value where the program declares the instance.
         if trait_.is_structural()
             && let [one, other] = operand_types
