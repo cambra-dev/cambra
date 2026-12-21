@@ -893,6 +893,8 @@ pub struct ReuseTally {
 
 /// One `Let` binding in scope during conversion.
 pub(crate) struct LetBinding {
+    /// A reply binding selects the payload at each reader of the store's shared buffer.
+    reply_projection: Option<Box<(FieldKey, Extent)>>,
     /// The fan-out every use of the binding branches off.
     pub(crate) fan: Arc<FanOut>,
     /// Whether the binding was compiled inside an iteration scope.
@@ -1264,6 +1266,11 @@ records one and the only site a `Transact` reaches"
         };
         let node = bound_expr.node_id();
         self.reuse.bound += 1;
+        let reply = if kind == BindingKind::Free {
+            self.projected_reply(bound_expr)?
+        } else {
+            None
+        };
         let correspondent = (kind == BindingKind::Free && self.reads_only_kept(bound_expr))
             .then(|| self.correspondent(bound_expr))
             .flatten();
@@ -1285,6 +1292,7 @@ records one and the only site a `Transact` reaches"
             self.scopes.bind(
                 name.clone(),
                 LetBinding {
+                    reply_projection: reply.map(|(_, projection)| projection),
                     fan,
                     kind,
                     depth,
@@ -1310,8 +1318,13 @@ records one and the only site a `Transact` reaches"
         // A definiens is a chain, so it fuses as a chain's prefix does: a conditional the body
         // matches on is computed in one program even where the arms reading the variable do not
         // fuse with it.
-        let bound_op = convert_as_chain(bound_expr, bound_input, self)?;
-        let fan = Arc::new(FanOut::new(Arc::new(Memo::new(bound_op))));
+        let (fan, reply_projection) = match reply {
+            Some((readers, projection)) => (readers, Some(projection)),
+            None => {
+                let bound_op = convert_as_chain(bound_expr, bound_input, self)?;
+                (Arc::new(FanOut::new(Arc::new(Memo::new(bound_op)))), None)
+            }
+        };
         // An `Aligned` operator is offered to the next version even though it
         // will not be kept: the offer is keyed by the node, and declining is the
         // reader's decision, made where the operator would be taken.
@@ -1320,6 +1333,7 @@ records one and the only site a `Transact` reaches"
         self.scopes.bind(
             name.clone(),
             LetBinding {
+                reply_projection,
                 fan,
                 kind,
                 depth,
@@ -1328,6 +1342,31 @@ records one and the only site a `Transact` reaches"
             },
         );
         Ok(())
+    }
+
+    /// Only a direct projection of a transaction reply shares its buffer. A reader
+    /// releases the same item positions through the projection and keeps its own
+    /// slot identity across reloads.
+    fn projected_reply(
+        &self,
+        expr: &Expr,
+    ) -> Result<Option<(Arc<FanOut>, Box<(FieldKey, Extent)>)>, ConversionError> {
+        if let TypedExprNode::Compose(steps) = &expr.node
+            && let [read, project] = steps.as_slice()
+            && let TypedExprNode::Builtin(Builtin::VariantProject(tag)) = &project.node
+            && let Some((store, field)) = as_store_read(read, self)
+            && let Some(tap) = self
+                .lookup_store(&store)
+                .and_then(|s| s.keys.get(&field))
+                .and_then(|k| k.by_item.as_ref())
+            && let Some(payload) = project.ty.codomain()
+        {
+            return Ok(Some((
+                tap.readers.clone(),
+                Box::new((tag.clone(), self.extent_of(&payload)?)),
+            )));
+        }
+        Ok(None)
     }
 
     /// What the previous version holds at the node `term` corresponds to, or
@@ -3077,7 +3116,10 @@ fn convert_impl_inner(
                     "unrecognised Var({name}) in λ-free CCL"
                 )));
             };
-            let op = ctx.slot_read_by(&binding.fan, expr);
+            let mut op = ctx.slot_read_by(&binding.fan, expr);
+            if let Some((tag, extent)) = binding.reply_projection.as_deref() {
+                op = Arc::new(VariantProject::new(op, tag.clone(), extent.clone()));
+            }
             let depth = binding.depth;
             match binding.kind {
                 // A free binding is a standalone function: under an iteration it is applied
@@ -4424,6 +4466,7 @@ fn build_commit_store(
             let fan = Arc::new(tap.readers.published_by(&store_fan, true));
             scope.rebuilt.insert(fed.name.clone());
             let binding = LetBinding {
+                reply_projection: None,
                 fan,
                 kind: BindingKind::Free,
                 depth: scope.iterations.len(),

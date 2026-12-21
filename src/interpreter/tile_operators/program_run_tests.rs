@@ -6548,3 +6548,59 @@ fn a_transaction_waits_for_each_whole_cell_it_touches(
         Value::int(expected)
     );
 }
+
+#[test]
+fn readers_project_the_same_reply_buffer_without_a_second_cache() {
+    use crate::interpreter::operator_graph::GraphNode;
+    for (count, result) in [
+        (1, "sum(replies)"),
+        (2, "sum(replies) + sum([v * 2 for v in replies])"),
+    ] {
+        let source = indoc::formatdoc! {"
+            out = test_sink()
+            pool: Cell(Int) := 0
+            replies: Feed(_)
+            for x in [1,2,3]:
+                with begin():
+                    pool := pool + x
+                    replies << pool
+            out << {result}
+        "};
+        let graph = operator_graph(&source, false);
+        let inputs_of = |kind| {
+            graph
+                .nodes()
+                .iter()
+                .filter_map(move |node| match node {
+                    GraphNode::Operator {
+                        kind: k,
+                        id,
+                        inputs,
+                        ..
+                    } if *k == kind => Some((*id, inputs)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let replies = inputs_of("ReplyRead");
+        assert_eq!(replies.len(), 1, "all readers share the store reply buffer");
+        let slots = inputs_of("FanOutSlot");
+        let projections = inputs_of("VariantProject");
+        assert_eq!(projections.len(), count, "each reader has a projection");
+        for (project, inputs) in projections {
+            assert!(
+                slots
+                    .iter()
+                    .any(|(slot, edges)| *slot == inputs[0].subscribed
+                        && edges.iter().any(|edge| edge.subscribed == replies[0].0)),
+                "each projection reads a slot of the same reply fan-out"
+            );
+            assert!(
+                inputs_of("Memo")
+                    .iter()
+                    .all(|(_, edges)| edges[0].subscribed != project),
+                "the projected reply has no second cache"
+            );
+        }
+    }
+}
