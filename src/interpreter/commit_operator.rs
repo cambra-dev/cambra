@@ -144,7 +144,7 @@ impl EntryAccesses {
     /// The body pairs each possible key with its binding at the original tick.
     /// A missing binding is an observation too. The same key can occur on both paths.
     fn from_value(value: Value) -> (Self, EntryBindings) {
-        use crate::ccl::{FieldKey, V_NONE, V_SOME};
+        use crate::ccl::{FieldKey, V_FIRED, V_IDLE, V_NONE, V_SOME};
         let Value::Record(mut fields) = value else {
             unreachable!("entry accesses form a record");
         };
@@ -167,7 +167,21 @@ impl EntryAccesses {
                     };
                     let mut keys = Vec::with_capacity(fields.len());
                     for i in 0..fields.len() {
-                        let Some(Value::Record(mut pair)) = fields.remove(&tuple_field(i)) else {
+                        // An observation fed where the block evaluates its key is a tap:
+                        // `fired` where that evaluation happened, `idle` elsewhere.
+                        let observation = match fields.remove(&tuple_field(i)) {
+                            Some(Value::Union {
+                                tag: FieldKey::Name(tag),
+                                inner,
+                            }) if tag == V_FIRED => *inner,
+                            Some(Value::Union {
+                                tag: FieldKey::Name(tag),
+                                ..
+                            }) if tag == V_IDLE => continue,
+                            Some(observation) => observation,
+                            None => unreachable!("planned entries form a tuple"),
+                        };
+                        let Value::Record(mut pair) = observation else {
                             unreachable!("each planned key carries a checked lookup")
                         };
                         let input = pair
@@ -8650,6 +8664,92 @@ mod tests {
             base.shares_root(&published),
             "a full map release reuses the published root"
         );
+    }
+
+    /// An entry observation fed under a branch's path validates only where it fired. Two
+    /// decisions read the map at the snapshot a concurrent commit to entry 2 follows: the one
+    /// whose observation of entry 2 fired is stale, and the one whose observation of entry 2 is
+    /// idle commits.
+    #[test]
+    fn fed_entry_observations_validate_only_where_they_fired() {
+        use crate::ccl::{F_ENTRY_READS, V_SOME};
+        let key = acct("map");
+        let initial = int_map(&[(1, 10), (2, 20)]);
+        let mut engine = CommitEngine::new(HashMap::from([(key.clone(), initial.clone())]));
+        let concurrent = EntryAccesses {
+            reads: HashMap::from([(key.clone(), Vec::new())]),
+            writes: HashMap::from([(key.clone(), vec![int(2)])]),
+        };
+        assert_eq!(
+            engine.attempt_with_entry_accesses(
+                Proposal {
+                    snapshot: pos(0),
+                    reads: HashMap::from([(key.clone(), initial.clone())]),
+                    writes: HashMap::from([(key.clone(), int_map(&[(1, 10), (2, 21)]))]),
+                },
+                &concurrent,
+            ),
+            CommitOutcome::Committed { ts: pos(1) },
+        );
+        let observation = |entry: i64, value: i64| {
+            Value::Record(HashMap::from([
+                (tuple_field(0), int(entry)),
+                (
+                    tuple_field(1),
+                    Value::Union {
+                        tag: FieldKey::Name(V_SOME),
+                        inner: Box::new(int(value)),
+                    },
+                ),
+            ]))
+        };
+        let tap = |fired: Option<Value>| match fired {
+            Some(observation) => Value::Union {
+                tag: FieldKey::Name(V_FIRED),
+                inner: Box::new(observation),
+            },
+            None => Value::Union {
+                tag: FieldKey::Name(V_IDLE),
+                inner: Box::new(Value::Unit),
+            },
+        };
+        let decision = |observations: Vec<Value>| {
+            let tuple = observations
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| (tuple_field(i), v))
+                .collect();
+            Value::Record(HashMap::from([(
+                F_ENTRY_READS.runtime_key(),
+                Value::Record(HashMap::from([(
+                    store_key_name(&key).unwrap(),
+                    Value::Record(tuple),
+                )])),
+            )]))
+        };
+        for (observations, outcome) in [
+            (
+                vec![tap(Some(observation(2, 20))), observation(1, 10)],
+                CommitOutcome::Stale,
+            ),
+            (
+                vec![tap(None), tap(Some(observation(1, 10)))],
+                CommitOutcome::Committed { ts: pos(2) },
+            ),
+        ] {
+            let (accesses, _) = EntryAccesses::from_value(decision(observations));
+            assert_eq!(
+                engine.attempt_with_entry_accesses(
+                    Proposal {
+                        snapshot: pos(0),
+                        reads: HashMap::from([(key.clone(), initial.clone())]),
+                        writes: HashMap::new(),
+                    },
+                    &accesses,
+                ),
+                outcome,
+            );
+        }
     }
 
     #[test]

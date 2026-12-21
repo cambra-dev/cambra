@@ -2679,18 +2679,86 @@ the cell's declaration identity and projects the carried value when seeding its 
 
 ### Map entry commits
 
-A transaction can validate and update an entry of a materialized map keyed by `Int`, `String` or
-`Bool`. Any other cell, an array included, validates and commits its whole value at each commit,
-whatever positions its writers name. `transact_phase::entry_accesses` takes each map's entry keys
-from the block capabilities that also select its storage keys. Projected cell
-writes retain their typed paths until the planner runs.
-A literal key becomes a constant in the decision. For a computed write on the block's statement
-spine, the planner binds the path's index operand once and uses that binding in the decision's entry
-keys. The assignment uses the same binding. A computed read reuses
-its key binding when the block's selections ([A read requires the parts its uses
-select](#a-read-requires-the-parts-its-uses-select)) reach a lookup that the decision evaluates and
-the key is in scope at the decision. Inference recorded the same selections on the read's mention,
-and planning refuses to name an entry where inference recorded the whole value.
+A transaction can validate and update an entry of a materialized map whose key type is an entry
+key. An entry key is plain data, whose runtime value identifies an entry by structural equality: a
+primitive, a tuple, a record or a variant of entry keys, or a nominal type whose representation is
+one (`entry_accesses::is_entry_key`). A function, an abstract parameter or an unsolved type is not.
+This rule concerns runtime values. The checked-lookup key rule (`__LookupKey`) is separate and asks
+inference for an `Equatable` instance at the key type. Any other cell, an array included,
+validates and commits its whole value at each commit, whatever positions its writers name.
+
+`transact_phase::entry_accesses` plans each map's entry reads and entry writes independently. The
+keys come from the block capabilities that also select its storage keys. Projected cell writes
+retain their typed paths until the planner runs.
+
+An observation is the pair `(𝑘, (𝑠, 𝑘) ▷ lookup?)` of a key and its binding at the writer's
+snapshot `𝑠`. The decision carries each observation in one of two forms:
+
+- An observation the decision evaluates. The key is a literal, a name bound around the block, a
+  spine binding of a variable or a literal, or a spine binding the block evaluates on every path
+  (`entry_accesses::demanded`). The planner evaluates such a key at the decision at any of its
+  occurrences. A computed write on the statement spine binds its index operand once, and the
+  assignment and the decision share that binding.
+- An observation fed where the block evaluates the key. The writer walk feeds it into a slot of
+  the map, as a write feeds an edit slot, under the path of the statement it stands in. The slot's
+  observations leave the decision as taps, each `` `fired `` where its path holds and `` `idle ``
+  elsewhere. A key computed inside a branch, a key read from another entry (`revenue[old.sku]`)
+  and a key built in place (`m[(k, "x")]`) take this form.
+
+Edit slots and observation slots are one mechanism. A slot is a feed the writer walk makes under
+the path of the statement it stands in, and the decision collects a slot's feeds as taps rather
+than as replies. An edit slot's taps form the root's `PlaceWrites` packet; an observation slot's
+taps form the map's tuple in `entry_accesses`. A loop in the block feeds an edit slot one
+collection-valued tap, its history's edits over the loop's positions
+([A loop in a transaction](#a-loop-in-a-transaction)). An observation slot holds one tap per
+lookup the walk reaches; a lookup inside a loop is not reached
+([Entry reads in a loop](#entry-reads-in-a-loop-planned)).
+
+The walk feeds a lookup's observation only where the block evaluates the lookup on every path
+through the statement it stands in: a `let` whose rest demands its binder, a write's or a feed's
+value, or a statement `if`'s first guard. A decision field evaluates its operands wherever the
+decision exists, so an observation fed anywhere else could evaluate a partial key (`10 // d`) the
+block does not. Each slot names the lookups and writes it must reach. A slot that misses one is
+dropped, and its map keeps whole-map validation.
+
+The block's selections ([A read requires the parts its uses
+select](#a-read-requires-the-parts-its-uses-select)) name each lookup's key. Inference recorded the
+same selections on the read's mention, and planning refuses to name an entry where inference
+recorded the whole value.
+
+#### Validation is sound when every dependency is observed
+
+A commit validates a map with a read plan by its observed entries alone. The commit is serializable
+when the observations of each map include every entry whose snapshot binding the decision depends
+on. Every lookup that reaches the decision either has an observation in the plan or leaves its map
+without a read plan. A decision that reads a map whole has no read plan for it.
+
+A write needs no observation of its own when it reaches the store as an entry edit. The edits of a
+projected root (`m[𝑘] := 𝑣`) are blind writes: their keys and values depend only on the decision's
+observed reads, and a commit applies them over whatever the entries hold. So a guarded write of a
+projected root has no write plan, and its map keeps its read plan. A write planned as a whole
+replacement is different. The writer diffs the replacement against the snapshot at the planned
+candidates and commits only the entries that differ. It observes every candidate of a fired map,
+including those a branch that did not fire would have written, so an unchanged candidate that a
+concurrent commit changed makes the attempt stale. A literal key and a computed key on the
+statement spine are planned as candidates.
+
+A loop's entry assignments are blind edits as well, and need no observation. A loop that reads a
+cell it writes folds the cell as an accumulator, whose seed is the whole snapshot, so the cell has
+no read plan and keeps whole-cell validation.
+
+`EntryAccesses::from_value` in `src/interpreter/commit_operator.rs` decodes the observations and
+skips each `` `idle `` tap. `EntryAccesses::project` adds the candidates of each fired map, and
+`CommitEngine::attempt_static` checks the observed entries of each map changed since the snapshot.
+
+Validation and delivery are separate. A read plan validates a map by its observed entries
+whatever else the block does to it. The writer delivers the snapshot of a projected root as a
+shared root unless the block writes the root whole, or reads it back and its entries are
+collections. A root written whole has its whole value inside the decision beside the value built
+from the snapshot, which a shared root cannot meet
+([design-operators.md](../../interpreter/design-operators.md#ready-transaction-decisions)).
+`a_whole_write_in_one_branch_beside_entry_accesses_in_the_other` and
+`unwrap_or_on_an_entry_of_a_map_of_maps` check the two cases.
 
 For a write such as `m[i].count := n`, the transaction walk keeps the typed place
 and emits the evaluated index, the field name and the new count. Each assignment
@@ -2709,17 +2777,14 @@ is `(replace: 𝑣)`. The store decodes it as `Change::Remove` at the entry
 `m[k] := 𝑣`'s is. A removal of an absent entry changes nothing. A later assignment to the same
 entry in one transaction replaces the removal.
 
-The decision carries the evaluated keys in its `entry_accesses` field. Each retry evaluates
-the decision against its own snapshot and carries that attempt's keys into the proposal.
-Whole-map accesses and accesses whose keys cannot be captured at the decision use whole-map
-validation. A replacement that uses any part of a map snapshot validates the full snapshot
-when the planner cannot identify every written entry.
+The decision carries the observations in its `entry_accesses` field. Each retry evaluates the
+decision against its own snapshot and carries that attempt's observations into the proposal.
+Whole-map accesses use whole-map validation.
 
 The store checks the last write tick of each observed entry against the attempt's snapshot.
 A later assignment, removal or whole-map replacement invalidates the read, even when the value
-is unchanged. A whole-map replacement also covers absent entries. The writer validates all
-candidate keys of a fired map, including the ones a conditional branch did not write.
-Only executed writes advance entry versions.
+is unchanged. A whole-map replacement also covers absent entries. Only executed writes advance
+entry versions.
 
 The changelog records each nested change at its commit tick. A whole-map write records
 a replacement. Snapshot reads fold the entry edits over the seed or the latest replacement.
@@ -2783,9 +2848,9 @@ A loop's assignment that replaces or removes one entry reads nothing of the map,
 not observe its key. Its edit applies to the entry as it stands at the commit, and two blocks whose
 loops write disjoint entries of one map both commit from one snapshot. A cell whose entries the
 block only assigns this way, reading none of it, is not in the writer's read keys at all
-(`mut_elim::entry_assigned_roots`, `txn_keys`). Where the block also reads the cell on its spine, the
-decision's `entry_accesses` observes the entries those reads name and none of the loop's
-(`Captures::writes`).
+(`mut_elim::entry_assigned_roots`, `txn_keys`). Where the block also reads the cell outside the
+loop, the decision's read plan observes the entries those reads name, and the loop's edits add no
+observation ([Map entry commits](#map-entry-commits)).
 
 A cell a loop writes keeps a whole-value commit, with the loop folding it as an accumulator, where:
 
@@ -2803,6 +2868,32 @@ commit by the first rule above. Lowering binds the checked read `m[k]!` beside t
 (`lower::exprs::lower_place_write`), and the transaction phase flattens a loop's body onto a spine
 of its own, as it flattens a `match` arm (`hoist_onto_spine`), so the read and the assignment are
 statements of that spine.
+
+### Entry reads in a loop [Planned]
+
+A loop that looks up entries of a cell it also writes (`match index[i]`, then `index[i]![c] := ()`
+or `index.remove(i)`) folds the cell as an accumulator: each iteration reads the map that the
+earlier iterations' writes produced. The cell keeps whole-cell validation and is delivered as a
+level, so the block costs work proportional to the cell per attempt
+(`pin_a_loop_that_reads_and_writes_entries_plans_no_entry_accesses`).
+
+The planned form keeps the cell as a projected root inside the loop:
+
+- **Edits.** Every assignment in the loop is an edit fed into the root's edit slot, as a loop that
+  only assigns entries is today. The loop carries no accumulator for the cell.
+- **Reads.** A lookup `index[𝑘]` at position `𝑝` reads the latest edit at `𝑘` that a position
+  before `𝑝`, or the spine before the loop, made, and otherwise the snapshot's binding at `𝑘`. That
+  is a keyed fold over the loop's edit history up to `𝑝`, whose cost is the number of iterations,
+  not the size of the cell.
+- **Observations.** Each position's lookup feeds `(𝑘, (𝑠, 𝑘) ▷ lookup?)` into an observation slot
+  of the loop's history, under the path of the statement it stands in, so the slot holds one
+  collection of taps per loop, a data-dependent set of keys. `EntryAccesses::from_value` decodes
+  it in position order, as `Change::from_edits` decodes a loop's edits. A lookup that an earlier
+  position's edit answers depends on no snapshot entry; observing it as well over-approximates.
+
+The soundness invariant is unchanged: every snapshot entry the decision depends on is observed, and
+every edit is blind. Two parts are missing: the operator that answers a lookup through the loop's
+earlier edits, and a fold that does not carry the cell as an accumulator when the loop reads it.
 
 ### How many commit stores a program has
 

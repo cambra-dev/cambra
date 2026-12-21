@@ -4496,19 +4496,10 @@ fn build_commit_store(
             .codomain()
             .expect("a transaction body yields a decision");
         let entries = decision.product_field(&ProjKey::Field(F_ENTRY_ACCESSES));
-        let reads =
-            entries.and_then(|(_, a)| a.product_field(&ProjKey::Field(crate::ccl::F_ENTRY_READS)));
-        let writes = decision.product_field(&ProjKey::Field(crate::ccl::F_WRITES));
+        // The writer lists each map whose snapshot its decision reads only by lookups
+        // (`WriterSite::point_reads`), projected roots among them.
         for (i, key) in w.read_keys.iter().enumerate() {
-            let label = key.field_key();
-            let field = ProjKey::Field(label.clone());
-            // Ordered edits bypass construction of a whole replacement. Their entry
-            // observations include a slot even when all the edits are blind writes.
-            let edits = matches!(
-                writes.and_then(|(_, w)| w.product_field(&field)),
-                Some((_, Type::Tuple(_)))
-            ) && reads.is_some_and(|(_, r)| r.product_field(&field).is_some());
-            if w.point_reads.contains(&label) || edits {
+            if w.point_reads.contains(&key.field_key()) {
                 driver.share_map(i);
             }
         }

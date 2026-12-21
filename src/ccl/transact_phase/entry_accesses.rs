@@ -1,19 +1,26 @@
 //! Entry regions for commit validation and updates of materialized maps.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::{
+    cell::RefCell,
+    collections::{BTreeSet, HashMap, HashSet},
+    rc::Rc,
+};
 
 use crate::ccl::{
-    BaseType, BinOpKind, Expr, Label, Name, ProjKey, RecordEntry, Type, TypedExprNode as Node,
+    BinOpKind, Expr, Label, Lit, Name, ProjKey, RecordEntry, Type, TypedExprNode as Node,
     capabilities::{Capability, CapabilitySet, Effect, Requirement},
-    ccl_utils::{free_names_in_value, unit_expr},
+    ccl_utils::{free_names_in_value, strip_refinements, unit_expr},
+    infer::solver::Closed,
     mut_elim::{binding, keeps, tvar},
     mut_read::selections::{Selected, Selecting, Selector, Step},
+    nominal::NominalDecl,
     place::{EvaluatedKey, Footprint, FootprintStep, Place, Projection},
     provenance::NodeId,
     ty::TypeKind,
 };
 
-fn map_key_type(ty: &Type) -> Option<BaseType> {
+/// The key type of a materialized map whose entries a writer can observe one at a time.
+fn map_key_type(ty: &Type) -> Option<Type> {
     let Some([witness]) = ty.sum() else {
         return None;
     };
@@ -23,11 +30,43 @@ fn map_key_type(ty: &Type) -> Option<BaseType> {
     let TypeKind::LosslessSubtypesOf(key) = witness.type_kind() else {
         return None;
     };
-    match key.peel_refinements() {
-        Type::Base(base @ (BaseType::Int | BaseType::String | BaseType::Bool)) => {
-            Some(base.clone())
+    let key = strip_refinements(&key);
+    is_entry_key(&key, &mut Vec::new()).then_some(key)
+}
+
+/// Whether `ty` is an admissible entry key: plain data, whose runtime value identifies a map
+/// entry by structural equality (`Value`'s `Eq` and `Hash`). It is a primitive, a tuple, a
+/// record or a variant of admissible keys, or a nominal type whose representation is one.
+/// A function, an abstract parameter or an unsolved type is not.
+///
+/// This is a property of runtime values, separate from the checked-lookup key rule
+/// (`__LookupKey`), which asks inference for an `Equatable` instance at the key type.
+///
+/// A nominal type met again inside its own representation answers `false`, which leaves the map
+/// to whole-map validation. Lowering refuses a recursive nominal type, and
+/// `NominalDecl::define_in` reads the body of each nominal type a constructor names, so no
+/// declaration reaches itself; the check keeps the walk finite without admitting a key on that
+/// assumption. `a_recursive_nominal_key_is_refused` pins the refusal.
+fn is_entry_key(ty: &Type, visiting: &mut Vec<Rc<NominalDecl>>) -> bool {
+    match ty.peel_refinements() {
+        Type::Base(_) => true,
+        Type::Tuple(items) => items.iter().all(|item| is_entry_key(item, visiting)),
+        Type::Record(fields) => fields
+            .iter()
+            .all(|(_, field)| is_entry_key(field, visiting)),
+        Type::Variant(arms, _) => arms.iter().all(|(_, arm)| is_entry_key(arm, visiting)),
+        Type::Nominal(decl, args) => {
+            if visiting.iter().any(|seen| Rc::ptr_eq(seen, decl)) {
+                return false;
+            }
+            visiting.push(Rc::clone(decl));
+            let representation = decl.representation(&mut Closed::default(), args);
+            let admissible = args.iter().all(|arg| is_entry_key(arg, visiting))
+                && is_entry_key(&representation, visiting);
+            visiting.pop();
+            admissible
         }
-        _ => None,
+        _ => false,
     }
 }
 
@@ -47,89 +86,215 @@ fn entries(
     query: &Capability,
 ) -> Option<BTreeSet<Option<EvaluatedKey>>> {
     set.items()
-        .filter(|item| item.may_include(&mut crate::ccl::infer::solver::Closed::default(), query))
+        .filter(|item| item.may_include(&mut Closed::default(), query))
         .map(|item| entry(region, item.footprint()?))
         .collect()
 }
 
-fn literal_entries(keys: &BTreeSet<Option<EvaluatedKey>>, base: &BaseType) -> Option<Vec<Expr>> {
+fn literal_entries(keys: &BTreeSet<Option<EvaluatedKey>>, key_ty: &Type) -> Option<Vec<Expr>> {
     keys.iter()
         .map(|key| match key {
-            Some(EvaluatedKey::Literal(lit)) if lit.base_type() == *base => {
-                Some(Expr::lit(lit.clone()).with_ty(Type::Base(base.clone())))
-            }
+            Some(EvaluatedKey::Literal(lit)) => literal_key(lit, key_ty),
             _ => None,
         })
         .collect()
 }
 
-fn scalar_key(ty: &Type, base: &BaseType) -> bool {
-    matches!(ty.peel_refinements(), Type::Base(ty) if ty == base)
+fn literal_key(lit: &Lit, key_ty: &Type) -> Option<Expr> {
+    (Type::Base(lit.base_type()) == *key_ty).then(|| Expr::lit(lit.clone()).with_ty(key_ty.clone()))
 }
 
-fn visit_all(term: &Expr, visit: &mut impl FnMut(&Expr)) {
+fn is_key(ty: &Type, key_ty: &Type) -> bool {
+    strip_refinements(ty) == *key_ty
+}
+
+pub(crate) fn visit_all(term: &Expr, visit: &mut impl FnMut(&Expr)) {
     stacker::maybe_grow(512 * 1024, 1024 * 1024, || {
         visit(term);
         term.walk_children(|child| visit_all(child, visit));
     });
 }
 
-// A decision field can keep a key alive. Restrict captures to uses demanded by
-// the original decision, including bindings read by its unconditional operands.
-fn visit_unconditional<'a>(
-    term: &'a Expr,
-    demanded: &mut HashSet<Name>,
-    visit: &mut impl FnMut(&'a Expr),
-) {
-    stacker::maybe_grow(512 * 1024, 1024 * 1024, || {
-        visit(term);
-        match &term.node {
-            Node::Var(name) => {
-                demanded.insert(name.clone());
+/// How evaluating a term evaluates its subterms. [`demanded`] and [`evaluated_occurrences`]
+/// both read it, so a name and an occurrence follow the same evaluation positions.
+enum Evaluates<'t> {
+    /// Each subterm, wherever the term is evaluated.
+    Always(Vec<&'t Expr>),
+    /// A `let`: its body wherever the term is evaluated, and its bound value where the body
+    /// demands the binder.
+    Let {
+        binder: &'t Name,
+        bound: &'t Expr,
+        body: &'t Expr,
+    },
+    /// A case: `first` (the scrutinee, or the first guard of a first-match case) wherever the
+    /// term is evaluated, and each arm on the paths that reach it. Where `total`, every path
+    /// evaluates exactly one arm: a `match`, or a first-match case whose last guard is `true`.
+    Case {
+        first: &'t Expr,
+        arms: Vec<&'t crate::ccl::Branch>,
+        total: bool,
+    },
+}
+
+/// The subterms evaluating `term` evaluates. A lambda evaluates none, and a short-circuit
+/// operator only its left operand. A node outside this list evaluates none, which
+/// under-approximates.
+fn evaluates(term: &Expr) -> Evaluates<'_> {
+    match &term.node {
+        Node::Let {
+            binding,
+            bound_expr,
+            body,
+        } => Evaluates::Let {
+            binder: &binding.name,
+            bound: bound_expr,
+            body,
+        },
+        Node::Case {
+            scrutinee,
+            branches,
+            ..
+        } => {
+            let first = match (scrutinee.as_deref(), branches.first()) {
+                (Some(scrutinee), _) => scrutinee,
+                (None, Some(first)) => &first.guard,
+                (None, None) => return Evaluates::Always(Vec::new()),
+            };
+            Evaluates::Case {
+                first,
+                arms: branches.iter().collect(),
+                total: scrutinee.is_some()
+                    || branches
+                        .last()
+                        .is_some_and(|last| matches!(last.guard.node, Node::Lit(Lit::Bool(true)))),
             }
-            Node::Let {
-                binding,
-                bound_expr,
+        }
+        Node::BinOp {
+            left,
+            op: BinOpKind::BoolLogic(_),
+            ..
+        } => Evaluates::Always(vec![left]),
+        Node::ExprStmt { .. }
+        | Node::Apply { .. }
+        | Node::Arguments(_)
+        | Node::Tuple(_)
+        | Node::Record(_)
+        | Node::List(_)
+        | Node::MutWrite { .. }
+        | Node::Feed { .. }
+        | Node::BinOp { .. }
+        | Node::UnaryOp { .. }
+        | Node::VariantCtor { .. }
+        | Node::NominalCtor { .. }
+        | Node::Cast { .. } => {
+            let mut children = Vec::new();
+            term.walk_children(|child| children.push(child));
+            Evaluates::Always(children)
+        }
+        _ => Evaluates::Always(Vec::new()),
+    }
+}
+
+/// The names `term` evaluates on every path through it, its own binders included. A decision
+/// field that reads one of them evaluates nothing the block does not, while a binding the block
+/// evaluates on some paths can be partial (`10 // d`) on the others.
+///
+/// A total case demands a name every arm demands, its guard included ([`Evaluates::Case`]).
+pub(crate) fn demanded(term: &Expr) -> HashSet<Name> {
+    stacker::maybe_grow(512 * 1024, 1024 * 1024, || {
+        if let Node::Var(name) = &term.node {
+            return HashSet::from([name.clone()]);
+        }
+        match evaluates(term) {
+            Evaluates::Always(children) => children.into_iter().flat_map(demanded).collect(),
+            Evaluates::Let {
+                binder,
+                bound,
                 body,
             } => {
-                visit_unconditional(body, demanded, visit);
-                if demanded.remove(&binding.name) {
-                    visit_unconditional(bound_expr, demanded, visit);
+                let mut names = demanded(body);
+                if names.contains(binder) {
+                    names.extend(demanded(bound));
                 }
+                names
             }
-            Node::Case {
-                scrutinee: Some(scrutinee),
-                ..
-            } => {
-                visit_unconditional(scrutinee, demanded, visit);
-            }
-            Node::Case { branches, .. } => {
-                if let Some(first) = branches.first() {
-                    visit_unconditional(&first.guard, demanded, visit);
+            Evaluates::Case { first, arms, total } => {
+                let mut names = demanded(first);
+                if total {
+                    let every = arms.into_iter().map(|arm| {
+                        let mut names = demanded(&arm.body);
+                        names.extend(demanded(&arm.guard));
+                        names
+                    });
+                    names.extend(every.reduce(|every, arm| &every & &arm).unwrap_or_default());
                 }
+                names
             }
-            Node::BinOp {
-                left,
-                op: BinOpKind::BoolLogic(_),
-                ..
-            } => {
-                visit_unconditional(left, demanded, visit);
-            }
-            Node::ExprStmt { .. }
-            | Node::Apply { .. }
-            | Node::Tuple(_)
-            | Node::Record(_)
-            | Node::MutWrite { .. }
-            | Node::Feed { .. }
-            | Node::BinOp { .. }
-            | Node::UnaryOp { .. }
-            | Node::VariantCtor { .. }
-            | Node::Cast { .. } => {
-                term.walk_children(|child| visit_unconditional(child, demanded, visit));
-            }
-            _ => {}
         }
-    });
+    })
+}
+
+/// The subterms of `term` among `wanted` that evaluating `term` evaluates on every path, by
+/// the positions [`demanded`] reads, each with whether its free names are all bound outside
+/// `term`.
+///
+/// An occurrence is one node, so it stands in one arm of a case. It is evaluated on every path
+/// only where that arm is the case's one arm and the case is total. A name, unlike an
+/// occurrence, can stand in every arm, which is where [`demanded`] takes more.
+pub(crate) fn evaluated_occurrences<'t>(
+    term: &'t Expr,
+    wanted: &impl Fn(NodeId) -> bool,
+) -> Vec<(&'t Expr, bool)> {
+    fn visit<'t>(
+        term: &'t Expr,
+        wanted: &impl Fn(NodeId) -> bool,
+        inner: &mut Vec<Name>,
+        out: &mut Vec<(&'t Expr, bool)>,
+    ) {
+        stacker::maybe_grow(512 * 1024, 1024 * 1024, || {
+            if wanted(term.node_id()) {
+                let closed = crate::ccl::ccl_utils::free_names(term)
+                    .iter()
+                    .all(|name| !inner.contains(name));
+                out.push((term, closed));
+            }
+            match evaluates(term) {
+                Evaluates::Always(children) => {
+                    for child in children {
+                        visit(child, wanted, inner, out);
+                    }
+                }
+                Evaluates::Let {
+                    binder,
+                    bound,
+                    body,
+                } => {
+                    inner.push(binder.clone());
+                    visit(body, wanted, inner, out);
+                    if demanded(body).contains(binder) {
+                        visit(bound, wanted, inner, out);
+                    }
+                    inner.pop();
+                }
+                Evaluates::Case { first, arms, total } => {
+                    visit(first, wanted, inner, out);
+                    if let ([arm], true) = (arms.as_slice(), total) {
+                        let bound = arm.pattern.as_ref().map(|p| p.binding.name.clone());
+                        inner.extend(bound.clone());
+                        visit(&arm.guard, wanted, inner, out);
+                        visit(&arm.body, wanted, inner, out);
+                        if bound.is_some() {
+                            inner.pop();
+                        }
+                    }
+                }
+            }
+        });
+    }
+    let mut out = Vec::new();
+    visit(term, wanted, &mut Vec::new(), &mut out);
+    out
 }
 
 /// One step of a selection from a root cell's read, a key with its occurrence, which decides
@@ -140,6 +305,7 @@ enum Part {
     Entry {
         key: Option<EvaluatedKey>,
         occurrence: NodeId,
+        ty: Type,
     },
 }
 
@@ -160,6 +326,7 @@ impl Selected for Selection {
             Step::Entry(key) | Step::Checked(key) => Part::Entry {
                 key: EvaluatedKey::of(key),
                 occurrence: key.node_id(),
+                ty: key.ty.clone(),
             },
         });
         self.in_option = matches!(step, Step::Checked(_));
@@ -273,13 +440,14 @@ impl Selections {
         walk.selections
     }
 
-    /// The regions of `root` the read at `mention` requires, keeping only the keys `available`
-    /// accepts at their occurrences.
+    /// The regions of `root` the read at `mention` requires, with the key `accept` gives each
+    /// entry step from its occurrence, its evaluated key, if any, and its type. A step `accept`
+    /// gives no key reads the whole map.
     fn regions_at(
         &self,
         mention: NodeId,
         root: &Name,
-        available: impl Fn(NodeId, &EvaluatedKey) -> bool,
+        accept: impl Fn(NodeId, Option<&EvaluatedKey>, &Type) -> Option<EvaluatedKey>,
     ) -> Vec<Footprint> {
         let paths = self.demanded.get(&mention).unwrap_or_else(|| {
             panic!("the read of `{root}` at {mention:?} is no mention the walk saw")
@@ -290,9 +458,11 @@ impl Selections {
             for part in path {
                 region.path.push(match part {
                     Part::Field(key) => FootprintStep::Field(key.clone()),
-                    Part::Entry { key, occurrence } => {
-                        FootprintStep::Index(key.clone().filter(|key| available(*occurrence, key)))
-                    }
+                    Part::Entry {
+                        key,
+                        occurrence,
+                        ty,
+                    } => FootprintStep::Index(accept(*occurrence, key.as_ref(), ty)),
                 });
             }
             if region.path.is_empty() {
@@ -310,43 +480,57 @@ impl Selections {
 struct Reads<'a> {
     block: &'a Expr,
     selections: Selections,
-    // Only surrounding and spine bindings can appear in a field of the decision.
-    unconditional: HashMap<NodeId, &'a Type>,
+    /// The names a key can read at any occurrence: those bound around the block, and spine
+    /// bindings of a variable or a literal. Evaluating one never fails.
+    total: BTreeSet<Name>,
+    /// The other spine bindings the decision may evaluate: those the block demands on every
+    /// path ([`demanded`]).
+    unconditional: HashSet<Name>,
+}
+
+/// The entries of one map a decision observes. A key in `at` is evaluated in the decision. A
+/// key occurrence in `fed` is observed where the block evaluates its lookup, under that
+/// lookup's path.
+struct PlannedReads {
+    at: Vec<Expr>,
+    fed: Vec<NodeId>,
 }
 
 impl<'a> Reads<'a> {
     fn new(block: &'a Expr, roots: &[Name]) -> Self {
         let selections = Selections::of(block, roots);
-        let mut available = free_names_in_value(block);
-        available.extend(block.chain_statements().into_iter().filter_map(|stmt| {
+        let mut total = free_names_in_value(block);
+        let mut kept = HashSet::new();
+        for stmt in block.chain_statements() {
             let Node::Let {
                 binding,
                 bound_expr,
                 ..
             } = &stmt.node
             else {
-                return None;
+                continue;
             };
-            ((binding.transparency == crate::ccl::BindingTransparency::Transparent
-                && keeps(bound_expr))
-                || matches!(bound_expr.node, Node::Var(_) | Node::Lit(_)))
-            .then(|| binding.name.clone())
-        }));
-        let mut unconditional = HashMap::new();
-        visit_unconditional(block, &mut HashSet::new(), &mut |term| {
-            if matches!(&term.node, Node::Var(name) if available.contains(name)) {
-                unconditional.insert(term.node_id(), &term.ty);
+            if matches!(bound_expr.node, Node::Var(_) | Node::Lit(_)) {
+                total.insert(binding.name.clone());
+            } else if binding.transparency == crate::ccl::BindingTransparency::Transparent
+                && keeps(bound_expr)
+            {
+                kept.insert(binding.name.clone());
             }
-        });
+        }
+        let demanded = demanded(block);
+        let unconditional = kept.intersection(&demanded).cloned().collect();
         Self {
             block,
             selections,
+            total,
             unconditional,
         }
     }
 
-    fn entries(&self, name: &Name, base: &BaseType, query: &Capability) -> Option<Vec<Expr>> {
+    fn entries(&self, name: &Name, key_ty: &Type, query: &Capability) -> Option<PlannedReads> {
         let mut keys = BTreeSet::new();
+        let values = RefCell::new(Vec::new());
         let own_root = Footprint::from(name.clone());
         let mut complete = true;
         visit_all(self.block, &mut |term| {
@@ -358,15 +542,25 @@ impl<'a> Reads<'a> {
                 complete = false;
                 return;
             }
-            let accesses = self
-                .selections
-                .regions_at(term.node_id(), name, |at, key| match key {
-                    EvaluatedKey::Literal(lit) => lit.base_type() == *base,
-                    EvaluatedKey::Value(_) => self
-                        .unconditional
-                        .get(&at)
-                        .is_some_and(|ty| scalar_key(ty, base)),
-                });
+            let accesses =
+                self.selections
+                    .regions_at(term.node_id(), name, |at, key, ty| match key {
+                        Some(EvaluatedKey::Literal(lit)) => {
+                            literal_key(lit, key_ty).map(|_| EvaluatedKey::Literal(lit.clone()))
+                        }
+                        // A key that is no name, such as a tuple built in place, is observed where
+                        // its lookup evaluates it. Its region names a fresh key no other step
+                        // shares.
+                        Some(EvaluatedKey::Value(_)) | None if is_key(ty, key_ty) => {
+                            let key = match key {
+                                Some(EvaluatedKey::Value(key)) => key.clone(),
+                                _ => Name::fresh("__entry_key"),
+                            };
+                            values.borrow_mut().push((at, key.clone()));
+                            Some(EvaluatedKey::Value(key))
+                        }
+                        _ => None,
+                    });
             // Inference recorded the same selections on the mention, with a key bound after it
             // as any key, so a read it recorded whole is whole here as well.
             assert!(
@@ -388,14 +582,29 @@ impl<'a> Reads<'a> {
         if !complete || keys.is_empty() {
             return None;
         }
-        Some(
-            keys.into_iter()
-                .map(|key| match key {
-                    EvaluatedKey::Literal(lit) => Expr::lit(lit).with_ty(Type::Base(base.clone())),
-                    EvaluatedKey::Value(name) => tvar(&name, Type::Base(base.clone())),
-                })
-                .collect(),
-        )
+        // A key the decision can evaluate is observed there once, whichever occurrences read
+        // it. Each other occurrence is observed where its lookup stands.
+        let values = values.into_inner();
+        let in_decision: HashSet<&Name> = values
+            .iter()
+            .filter(|(_, key)| self.total.contains(key) || self.unconditional.contains(key))
+            .map(|(_, key)| key)
+            .collect();
+        let at = keys
+            .iter()
+            .filter_map(|key| match key {
+                EvaluatedKey::Literal(lit) => literal_key(lit, key_ty),
+                EvaluatedKey::Value(name) => in_decision
+                    .contains(name)
+                    .then(|| tvar(name, key_ty.clone())),
+            })
+            .collect();
+        let fed = values
+            .iter()
+            .filter(|(_, key)| !in_decision.contains(key))
+            .map(|(at, _)| *at)
+            .collect();
+        Some(PlannedReads { at, fed })
     }
 }
 
@@ -440,7 +649,7 @@ impl Captures {
         &mut self,
         block: &mut Expr,
         name: &Name,
-        base: &BaseType,
+        key_ty: &Type,
         loop_edits: &HashSet<Name>,
     ) -> Option<Vec<Expr>> {
         fn visit(
@@ -472,7 +681,7 @@ impl Captures {
         spine_writes(block, &mut |id, place| {
             if place.binding() == Some(name)
                 && let Some(key) = entry_key(place)
-                && scalar_key(&key.ty, base)
+                && is_key(&key.ty, key_ty)
                 && (keeps(key) || matches!(key.node, Node::Lit(_) | Node::Var(_)))
             {
                 writes.remove(&id);
@@ -484,7 +693,7 @@ impl Captures {
         }
         let terms = captures
             .iter()
-            .map(|(_, name)| tvar(name, Type::Base(base.clone())))
+            .map(|(_, name)| tvar(name, key_ty.clone()))
             .collect();
         self.keys.extend(captures);
         Some(terms)
@@ -547,23 +756,137 @@ pub(super) fn point_reads(
         .collect()
 }
 
+/// Where a writer observes the entries of one map that the decision cannot evaluate: a slot
+/// the writer walk feeds an observation into where the block evaluates the key, under the path
+/// it is evaluated on (`crate::ccl::mut_elim::WriterWalk`).
+pub(crate) struct Observer {
+    pub(crate) slot: Name,
+    snapshot: Expr,
+    key_ty: Type,
+    answer: Type,
+}
+
+impl Observer {
+    /// `(key, (snapshot, key) ▷ lookup?)`: the entry's binding at the writer's snapshot.
+    ///
+    /// A planned key's type is the map's key type under refinements ([`is_key`]), which hold of
+    /// its value wherever the key stands. The observation types it by the key type alone, so the
+    /// observations of one map form a tuple of one row type outside the block.
+    pub(crate) fn observation(&self, key: Expr) -> Expr {
+        use crate::ccl::{Builtin, Duplicate};
+        assert!(
+            is_key(&key.ty, &self.key_ty),
+            "an observed key of type {} is no value of the map's key type {}",
+            key.ty,
+            self.key_ty
+        );
+        let key = if key.ty == self.key_ty {
+            key
+        } else {
+            key.with_ty(self.key_ty.clone())
+        };
+        let pair = tuple(vec![self.snapshot.duplicate(), key.duplicate()]);
+        let lookup = Expr::builtin(Builtin::LookupChecked)
+            .with_ty(Type::fun(pair.ty.clone(), self.answer.clone()));
+        let original = Expr::apply(pair, lookup).with_ty(self.answer.clone());
+        tuple(vec![key, original])
+    }
+}
+
+/// The entries of one map on one side of the plan: keys the decision evaluates, and a slot for
+/// the keys the walk feeds.
+struct Entries {
+    at: Vec<Expr>,
+    fed: Option<Rc<Observer>>,
+}
+
+struct MapEntries {
+    label: Label,
+    reads: Option<Entries>,
+    writes: Option<Entries>,
+}
+
+/// A writer's entry accesses: per map, the entries it reads and the candidate entries it
+/// writes. Each side lists keys the decision evaluates and a slot for keys observed where the
+/// block evaluates them. The slot is the general form: it carries any number of observations,
+/// each under its own path. The planner gives slots to reads only, since the guarded writes it
+/// cannot evaluate at the decision are edits of a projected root, which need no candidates.
+pub(crate) struct EntryPlan {
+    maps: Vec<MapEntries>,
+    /// The key occurrence of each lookup the walk observes where it stands, with the slot it
+    /// feeds.
+    pub(crate) lookups: HashMap<NodeId, Rc<Observer>>,
+}
+
+impl EntryPlan {
+    /// The slots the walk feeds.
+    pub(crate) fn slots(&self) -> HashSet<Name> {
+        self.lookups
+            .values()
+            .map(|observer| observer.slot.clone())
+            .collect()
+    }
+
+    /// The `entry_accesses` decision field, and the maps its read plan lists. `fed` holds each
+    /// slot's gated observations, and `missed` the slots of which the walk did not reach every
+    /// key. A side with a missed slot is dropped, which leaves a map without a read plan to
+    /// whole-key validation.
+    pub(crate) fn render(
+        self,
+        missed: &HashSet<Name>,
+        mut fed: HashMap<Name, Vec<Expr>>,
+        mut discharge: impl FnMut(Expr) -> Expr,
+    ) -> (Option<Expr>, HashSet<Label>) {
+        let mut side = |entries: Entries| -> Option<Expr> {
+            let mut terms: Vec<Expr> = entries.at.into_iter().map(&mut discharge).collect();
+            if let Some(observer) = entries.fed {
+                if missed.contains(&observer.slot) {
+                    return None;
+                }
+                terms.extend(fed.remove(&observer.slot).unwrap_or_default());
+            }
+            Some(tuple(terms))
+        };
+        let mut entry_reads = Vec::new();
+        let mut entry_writes = Vec::new();
+        for map in self.maps {
+            if let Some(term) = map.reads.and_then(&mut side) {
+                entry_reads.push((map.label.clone(), term));
+            }
+            if let Some(term) = map.writes.and_then(&mut side) {
+                entry_writes.push((map.label, term));
+            }
+        }
+        let observed = entry_reads.iter().map(|(label, _)| label.clone()).collect();
+        let mut fields = Vec::new();
+        if !entry_reads.is_empty() {
+            fields.push((crate::ccl::F_ENTRY_READS, record(entry_reads)));
+        }
+        if !entry_writes.is_empty() {
+            fields.push((crate::ccl::F_ENTRY_WRITES, record(entry_writes)));
+        }
+        ((!fields.is_empty()).then(|| record(fields)), observed)
+    }
+}
+
+/// Plan the entry accesses of a transaction block over the maps it reads (`reads`, the
+/// writer's snapshot slots) and writes. Reads and writes are planned independently: a read
+/// plan lists every entry the decision depends on, and a write plan every entry a whole
+/// replacement of the map may change. See `src/ccl/design/mutability.md`, "Map entry
+/// commits".
 pub(super) fn plan(
-    (option, param): (
-        &std::rc::Rc<crate::ccl::nominal::NominalDecl>,
-        &super::WriterParam,
-    ),
+    (option, param): (&Rc<NominalDecl>, &super::WriterParam),
     set: &CapabilitySet,
     additional: &CapabilitySet,
     block: &mut Expr,
     reads: &[Name],
     writes: &[Name],
     value_ty: impl Fn(&Name) -> Type,
-) -> Option<Expr> {
+) -> Option<EntryPlan> {
     if !closed(set) || !closed(additional) {
         return None;
     }
-    let observe = |name: &Name, keys: Vec<Expr>| {
-        use crate::ccl::{Builtin, Duplicate};
+    let observer = |name: &Name, key_ty: &Type| {
         let index = reads
             .iter()
             .position(|k| k == name)
@@ -574,75 +897,86 @@ pub(super) fn plan(
             .peel_refinements()
             .codomain()
             .expect("a planned map has a value type");
-        let answer = Type::option_of(option, value);
-        tuple(
-            keys.into_iter()
-                .map(|key| {
-                    let pair = tuple(vec![param.snapshot(index), key.duplicate()]);
-                    let lookup = Expr::builtin(Builtin::LookupChecked)
-                        .with_ty(Type::fun(pair.ty.clone(), answer.clone()));
-                    let original = Expr::apply(pair, lookup).with_ty(answer.clone());
-                    tuple(vec![key, original])
-                })
-                .collect(),
-        )
+        Observer {
+            slot: Name::fresh("__entry_observations"),
+            snapshot: param.snapshot(index),
+            key_ty: key_ty.clone(),
+            answer: Type::option_of(option, value),
+        }
     };
-    let mut entry_reads = Vec::new();
-    let mut entry_writes = Vec::new();
+    let observe = |observer: &Observer, keys: Vec<Expr>| Entries {
+        at: keys
+            .into_iter()
+            .map(|key| observer.observation(key))
+            .collect(),
+        fed: None,
+    };
+    let mut maps = Vec::new();
+    let mut plan_lookups = HashMap::new();
     let mut captures = Captures::default();
     let loop_edits = crate::ccl::mut_elim::loop_edit_roots(block);
     let mut read_candidates = Vec::new();
     for name in reads {
         let ty = value_ty(name);
-        let Some(base) = map_key_type(&ty) else {
+        let Some(key_ty) = map_key_type(&ty) else {
             continue;
         };
         let region = super::product_cells::footprint(name);
         let patches_map = writes.contains(name);
+        let mut map = MapEntries {
+            label: name.field_key(),
+            reads: None,
+            writes: None,
+        };
         if patches_map {
             let query = Capability::Causes(Effect::WriteCell(region.clone()));
-            let Some(keys) = entries(set, &region, &query).filter(|keys| !keys.is_empty()) else {
-                continue;
-            };
-            let Some(keys) = literal_entries(&keys, &base).or_else(|| {
-                if additional.may_include(&query) {
+            if let Some(keys) = entries(set, &region, &query).filter(|keys| !keys.is_empty()) {
+                map.writes = if let Some(keys) = literal_entries(&keys, &key_ty) {
+                    Some(observe(&observer(name, &key_ty), keys))
+                } else if additional.may_include(&query) {
                     None
                 } else {
-                    captures.writes(block, name, &base, &loop_edits)
-                }
-            }) else {
-                continue;
-            };
-            entry_writes.push((name.field_key(), observe(name, keys)));
+                    captures
+                        .writes(block, name, &key_ty, &loop_edits)
+                        .map(|keys| observe(&observer(name, &key_ty), keys))
+                };
+            }
         }
         let query = Capability::Requires(Requirement::read_cell_region(region.clone()));
         if let Some(keys) = entries(set, &region, &query)
             && (!keys.is_empty() || patches_map)
         {
-            if let Some(keys) = literal_entries(&keys, &base) {
-                entry_reads.push((name.field_key(), observe(name, keys)));
+            if let Some(keys) = literal_entries(&keys, &key_ty) {
+                map.reads = Some(observe(&observer(name, &key_ty), keys));
             } else if !additional.may_include(&query) {
-                read_candidates.push((name, base, query));
+                read_candidates.push((maps.len(), name, key_ty, query));
             }
         }
+        maps.push(map);
     }
     if !read_candidates.is_empty() {
         let analysis = Reads::new(block, reads);
-        for (name, base, query) in read_candidates {
-            if let Some(keys) = analysis.entries(name, &base, &query) {
-                entry_reads.push((name.field_key(), observe(name, keys)));
+        for (index, name, key_ty, query) in read_candidates {
+            let Some(planned) = analysis.entries(name, &key_ty, &query) else {
+                continue;
+            };
+            let mut entries = observe(&observer(name, &key_ty), planned.at);
+            if !planned.fed.is_empty() {
+                let slot = Rc::new(observer(name, &key_ty));
+                for at in planned.fed {
+                    plan_lookups.insert(at, Rc::clone(&slot));
+                }
+                entries.fed = Some(slot);
             }
+            maps[index].reads = Some(entries);
         }
     }
     captures.bind(block);
-    let mut fields = Vec::new();
-    if !entry_reads.is_empty() {
-        fields.push((crate::ccl::F_ENTRY_READS, record(entry_reads)));
-    }
-    if !entry_writes.is_empty() {
-        fields.push((crate::ccl::F_ENTRY_WRITES, record(entry_writes)));
-    }
-    (!fields.is_empty()).then(|| record(fields))
+    maps.retain(|map| map.reads.is_some() || map.writes.is_some());
+    (!maps.is_empty()).then_some(EntryPlan {
+        maps,
+        lookups: plan_lookups,
+    })
 }
 
 fn tuple(keys: Vec<Expr>) -> Expr {

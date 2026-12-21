@@ -1427,6 +1427,18 @@ The body reads the captured values. Each writer input identifies a fixed read fo
 The proposal carries replacements and edits in `writes`. When the writer has an entry read plan,
 `entry_accesses` records the value or absence of each entry read and each candidate of a fired
 write. A fired write can have no edits. An idle write carries no candidate and contributes no edits.
+An observation the block makes under a branch is a tap: the writer keeps it where it is
+`` `fired `` and skips it where it is `` `idle `` (`EntryAccesses::from_value`). See
+[mutability.md](../ccl/design/mutability.md#map-entry-commits), "Map entry commits".
+
+A writer input delivers a map as a shared root, rather than as a level of its bindings, when the
+decision reads the map's snapshot only by lookups. `WriterSite::point_reads` lists those maps, and
+the operator shares exactly them. A projected root is listed when its read plan lists every entry
+the decision observes, unless the block writes it whole or reads back one whose entries are
+collections. A root read back has its value built from the snapshot in the decision, and the edits
+apply to a shared level unless an entry is a collection. A root written whole has the whole value
+beside the built one, and a `Union` of a level with a value fails. A shared root costs one lookup
+per observed entry; a level costs work proportional to the map's size per attempt.
 
 At a decided position with no item, the drive completes every step and snapshot tick. The body
 passes that completion to the writer, which withholds any attempt still waiting for a decision.

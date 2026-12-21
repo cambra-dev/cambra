@@ -53,6 +53,7 @@ use crate::ccl::RecordEntry;
 use crate::ccl::feed_nest::FeedValue;
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::place::{Place, PlaceRoot, WriteKind};
+use crate::ccl::transact_phase::entry_accesses::{self, EntryPlan, Observer};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -2812,7 +2813,7 @@ fn fold_with_edit_slots(
     let mut kept = Vec::new();
     walk.walk(loop_body, &mut kept);
     // The opaque writer body: `λ __p → ⟨chain⟩ ending in the decision`.
-    let (body_lam, feeds) = walk.body(kept, param, None);
+    let (body_lam, feeds, _) = walk.body(kept, param, None);
 
     // The decision as the writer states it, over its parameter `__p`. The record is exactly
     // the one the walk built (its type propagates through the kept `let`s), so `hist_ty` and
@@ -3685,6 +3686,9 @@ pub(crate) struct WriterWalk<'a> {
     point_reads: Vec<Label>,
     /// A later statement also reads the value produced by these assignments.
     read_back: HashSet<Name>,
+    /// The projected roots the writer may deliver as a shared root: the block does not write
+    /// one whole, nor read back one whose entries are collections ([`Self::transaction`]).
+    shareable: HashSet<Name>,
     /// What each name the walk resolves holds where it stands.
     env: HashMap<Name, Expr>,
     /// The variables written on some paths that the block does not read, so no snapshot stands
@@ -3711,6 +3715,14 @@ pub(crate) struct WriterWalk<'a> {
     named_at: HashMap<Name, NodeId>,
     /// Each mutable variable's value type, which an inner loop's fold reads.
     declared: &'a Declared,
+    /// The entry observations the walk feeds where the block evaluates their keys, each by its
+    /// lookup's key occurrence (`transact_phase::entry_accesses::EntryPlan`).
+    entry_lookups: HashMap<NodeId, Rc<Observer>>,
+    /// The slots of the observations, which the decision carries in `entry_accesses` rather
+    /// than as taps.
+    entry_slots: HashSet<Name>,
+    /// The slots with a key the walk could not observe.
+    entry_missed: HashSet<Name>,
 }
 
 /// The variables a transaction's block writes only by projected assignments, which the
@@ -3721,7 +3733,10 @@ pub(crate) struct WriterWalk<'a> {
 /// position, in position order ([`fold_with_edit_slots`]). A variable a loop writes whole, or
 /// reads in a loop that writes it, is not a projected root. The loop folds it as an
 /// accumulator, and the decision writes its final value whole.
-fn projected_roots(block: &Expr) -> (HashSet<Name>, HashSet<Name>) {
+///
+/// The third set holds the variables the block writes whole, outside a loop or by a loop that
+/// reads them.
+fn projected_roots(block: &Expr) -> (HashSet<Name>, HashSet<Name>, HashSet<Name>) {
     fn visit(
         expr: &Expr,
         roots: &mut HashSet<Name>,
@@ -3755,7 +3770,7 @@ fn projected_roots(block: &Expr) -> (HashSet<Name>, HashSet<Name>) {
     visit(block, &mut roots, &mut looped, &mut whole);
     roots.retain(|r| !(looped.contains(r) && whole.contains(r)));
     looped.retain(|r| roots.contains(r));
-    (roots, looped)
+    (roots, looped, whole)
 }
 
 /// An inner loop's edits, a collection over the loop's positions, boxed to a sum where the
@@ -3819,7 +3834,7 @@ fn read_back(block: &Expr) -> HashSet<Name> {
 /// accumulator and the decision writes it whole. Entry-access planning reads this to leave a
 /// loop's entry assignments out of the observed entries (`transact_phase::entry_accesses`).
 pub(crate) fn loop_edit_roots(block: &Expr) -> HashSet<Name> {
-    let (_, looped) = projected_roots(block);
+    let (_, looped, _) = projected_roots(block);
     let back = read_back(block);
     looped.into_iter().filter(|r| !back.contains(r)).collect()
 }
@@ -3915,7 +3930,7 @@ impl<'a> WriterWalk<'a> {
         self.point_reads = point_reads;
         // A read after a write needs its applied value inside the block.
         // The proposal still carries only the assignments that fired.
-        let (roots, looped) = projected_roots(&block);
+        let (roots, looped, whole) = projected_roots(&block);
         self.read_back = read_back(&block);
         let loop_edits = loop_edit_roots(&block);
         for root in self
@@ -3927,8 +3942,29 @@ impl<'a> WriterWalk<'a> {
             .cloned()
             .collect::<Vec<_>>()
         {
-            // The executable edit packet determines sharing for projected writes.
-            self.point_reads.retain(|label| *label != root.field_key());
+            // A projected root read after its write has its value built from the snapshot in
+            // the decision. A shared root supplies the snapshot as a level, which the edits
+            // apply to unless an entry is a collection (`unwrap_or_on_an_entry_of_a_map_of_maps`).
+            // A root written whole has the whole value beside the built one, and a `Union` of a
+            // level with a value fails, so it is not shared.
+            let read_back = self.read_back.contains(&root);
+            if read_back || whole.contains(&root) {
+                self.point_reads.retain(|label| *label != root.field_key());
+            }
+            let collection_entries = self
+                .writes
+                .iter()
+                .find(|(name, _)| *name == root)
+                .is_some_and(|(_, declared)| {
+                    declared
+                        .read_value_type()
+                        .peel_refinements()
+                        .codomain()
+                        .is_some_and(|entry| entry.peel_refinements().codomain().is_some())
+                });
+            if !whole.contains(&root) && !(read_back && collection_entries) {
+                self.shareable.insert(root.clone());
+            }
             let ty = self.written_ty(&root);
             self.edit_slots.insert(root, (Name::fresh("__edit"), ty));
         }
@@ -3965,6 +4001,7 @@ impl<'a> WriterWalk<'a> {
             bind(index);
         }
         bind(&mut value);
+
         // Product selection accepts several spellings of a tuple position.
         // Canonicalize only on tuples. A record named "_00" keeps its label.
         let mut ty = self.written_ty(&name);
@@ -4007,6 +4044,7 @@ impl<'a> WriterWalk<'a> {
             edit_slots: HashMap::new(),
             point_reads: Vec::new(),
             read_back: HashSet::new(),
+            shareable: HashSet::new(),
             env,
             held_as_taps: HashSet::new(),
             written: Vec::new(),
@@ -4017,7 +4055,65 @@ impl<'a> WriterWalk<'a> {
             channels: HashSet::new(),
             named_at: HashMap::new(),
             declared,
+            entry_lookups: HashMap::new(),
+            entry_slots: HashSet::new(),
+            entry_missed: HashSet::new(),
         }
+    }
+
+    /// Feed the observations `plan` leaves to the walk.
+    pub(crate) fn observe_entries(&mut self, plan: &EntryPlan) {
+        self.entry_lookups = plan.lookups.clone();
+        self.entry_slots = plan.slots();
+    }
+
+    /// Feed the observation of each planned lookup that evaluating `term` evaluates, where the
+    /// walk stands ([`entry_accesses::evaluated_occurrences`]). The decision evaluates an
+    /// observation wherever the walk stands, so a lookup `term` evaluates on some paths only, or
+    /// one whose key reads a binding inside `term`, is not fed, and its slot misses it.
+    fn observe_lookups(&mut self, term: &Expr, site: StmtSite) {
+        if self.entry_lookups.is_empty() {
+            return;
+        }
+        let mut contains = false;
+        entry_accesses::visit_all(term, &mut |t| {
+            contains |= self.entry_lookups.contains_key(&t.node_id());
+        });
+        if !contains {
+            return;
+        }
+        let found: Vec<(NodeId, Option<Expr>)> =
+            entry_accesses::evaluated_occurrences(term, &|id| self.entry_lookups.contains_key(&id))
+                .into_iter()
+                .map(|(key, closed)| (key.node_id(), closed.then(|| key.duplicate())))
+                .collect();
+        for (id, key) in found {
+            let Some(observer) = self.entry_lookups.remove(&id) else {
+                continue;
+            };
+            match key {
+                Some(key) => {
+                    let key = Subst::discharge_env_in_place(key, &self.env, crate::ccl::Ids::Fresh);
+                    self.feed_observation(&observer, key, site);
+                }
+                None => {
+                    self.entry_missed.insert(observer.slot.clone());
+                }
+            }
+        }
+    }
+
+    /// Feed the observation of `key` into `observer`'s slot where the walk stands.
+    fn feed_observation(&mut self, observer: &Observer, key: Expr, site: StmtSite) {
+        let observation = observer.observation(key);
+        let row = observation.ty.clone();
+        self.feed(
+            observer.slot.clone(),
+            FeedValue::new(observation, row),
+            site,
+            0,
+            None,
+        );
     }
 
     /// Walk `block`, a chain of statements, keeping its bindings in `kept`.
@@ -4058,6 +4154,12 @@ impl<'a> WriterWalk<'a> {
                 bound_expr,
                 body,
             } => {
+                // The rest of the chain decides whether the block evaluates the binding.
+                if !self.entry_lookups.is_empty()
+                    && entry_accesses::demanded(&body).contains(&binding.name)
+                {
+                    self.observe_lookups(&bound_expr, StmtSite::new(stmt_id, stmt_id));
+                }
                 let bound = if is_writing_case(&bound_expr) {
                     self.walk_value_case(*bound_expr, kept)
                 } else {
@@ -4127,10 +4229,15 @@ impl<'a> WriterWalk<'a> {
                         branches,
                         ..
                     } => {
+                        // The first guard is evaluated wherever the statement is reached.
+                        if let Some(first) = branches.first() {
+                            self.observe_lookups(&first.guard, site);
+                        }
                         self.walk_case(branches, kept, None);
                         self.walk_chain(*body, kept)
                     }
                     TypedExprNode::MutWrite { place, value, kind } => {
+                        self.observe_lookups(&value, site);
                         let name = place.binding_name();
                         // A block's writes target the variables its caller recorded, the
                         // only ones its write set holds: a write to any other name would
@@ -4181,6 +4288,7 @@ impl<'a> WriterWalk<'a> {
                         row,
                         site: fed_at,
                     } => {
+                        self.observe_lookups(&value, site);
                         let value = FeedValue::new(*value, row).discharge_env(&self.env);
                         self.feed(name, value, site, 0, fed_at);
                         self.walk_chain(*body, kept)
@@ -4977,8 +5085,8 @@ impl<'a> WriterWalk<'a> {
         mut self,
         kept: Vec<Kept>,
         param: WriterParam,
-        entry_accesses: Option<Expr>,
-    ) -> (Expr, Vec<FeedSite>) {
+        entry_accesses: Option<EntryPlan>,
+    ) -> (Expr, Vec<FeedSite>, Vec<Label>) {
         // A row fed here is stored outside the writer, where no name the block reads is bound,
         // so its type holds of every value the block's names take: a refinement of the value
         // that reads a name does not.
@@ -4987,6 +5095,30 @@ impl<'a> WriterWalk<'a> {
                 f.value.row = without_value_refinements_reading_names(&f.value.row);
             }
         }
+        // Each entry observation leaves in its slot's tuple, gated by its own path.
+        let mut observations: HashMap<Name, Vec<Expr>> = HashMap::new();
+        if !self.entry_slots.is_empty() {
+            self.feeds.retain(|f| {
+                if !self.entry_slots.contains(&f.defer) {
+                    return true;
+                }
+                observations.entry(f.defer.clone()).or_default().push(
+                    crate::ccl::ccl_utils::tap_gated(
+                        f.fire.duplicate(),
+                        f.value.value.duplicate(),
+                        f.value.row.clone(),
+                    ),
+                );
+                false
+            });
+        }
+        // A key the walk did not reach has no observation, so its slot cannot stand for it.
+        let missed = self
+            .entry_lookups
+            .values()
+            .map(|observer| observer.slot.clone())
+            .chain(self.entry_missed.iter().cloned())
+            .collect::<HashSet<_>>();
         let paths = per_variable(self.written);
         let writes: Vec<(Label, Expr)> = self
             .writes
@@ -5059,8 +5191,21 @@ impl<'a> WriterWalk<'a> {
             .iter()
             .map(|f| (f.field.clone(), f.value.duplicate(), f.fire.duplicate()))
             .collect();
-        let entry_accesses = entry_accesses
-            .map(|term| Subst::discharge_env_in_place(term, &self.env, crate::ccl::Ids::Fresh));
+        let (entry_accesses, observed) = match entry_accesses {
+            Some(plan) => plan.render(&missed, observations, |term| {
+                Subst::discharge_env_in_place(term, &self.env, crate::ccl::Ids::Fresh)
+            }),
+            None => (None, HashSet::new()),
+        };
+        // A shareable projected root is shared where a read plan lists every entry the decision
+        // observes. The plan is what validates such a root.
+        let shared = self
+            .writes
+            .iter()
+            .map(|(root, _)| root)
+            .filter(|root| self.shareable.contains(*root) && observed.contains(&root.field_key()))
+            .map(Name::field_key)
+            .collect();
         let mut decision = crate::ccl::ccl_utils::writer_decision(writes, &taps, entry_accesses);
         for entry in kept.into_iter().rev() {
             decision = entry.wrap(decision);
@@ -5071,6 +5216,7 @@ impl<'a> WriterWalk<'a> {
         (
             Expr::lambda(param.name, Occurrence::mint(), param.ty, decision),
             self.feeds,
+            shared,
         )
     }
 }

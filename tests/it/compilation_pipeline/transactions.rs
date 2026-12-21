@@ -9640,6 +9640,32 @@ fn planned_entry_accesses(code: &str) -> Vec<Option<Type>> {
     plans
 }
 
+/// The observations of `map` on the `access` side of a plan: the number the decision evaluates
+/// and the number fed where the block evaluates their keys, each a `fired`/`idle` tap.
+fn planned_observations(plan: Option<&Type>, access: &str, map: &str) -> Option<(usize, usize)> {
+    let Type::Record(fields) = plan? else {
+        panic!("entry accesses form a record")
+    };
+    let (_, ty) = fields
+        .iter()
+        .find(|(label, _)| label.runtime_key() == access)?;
+    let Type::Record(maps) = ty else {
+        panic!("maps form a record")
+    };
+    let (_, ty) = maps.iter().find(|(label, _)| label.runtime_key() == map)?;
+    match ty {
+        Type::Base(BaseType::Unit) => Some((0, 0)),
+        Type::Tuple(keys) => {
+            let fed = keys
+                .iter()
+                .filter(|key| matches!(key, Type::Variant(..)))
+                .count();
+            Some((keys.len() - fed, fed))
+        }
+        _ => panic!("entry keys form a tuple"),
+    }
+}
+
 fn planned_map_entries(plan: Option<&Type>, access: &str, map: &str) -> Option<usize> {
     let Type::Record(fields) = plan? else {
         panic!("entry accesses form a record")
@@ -10010,8 +10036,19 @@ fn a_removal_through_an_entry_needs_its_presence_spelled() {
     );
 }
 
+/// A guarded write with a partial key is a blind edit of a projected root, so it needs no
+/// candidate, and the decision never evaluates its key. The map keeps an empty read plan.
+///
+/// The decision depends on no snapshot entry of `stock`. The guard `divisor > 0` reads only the
+/// loop's item. Each arm's key (`10 // divisor`, `1`) and value (`9`, `8`) read only the item
+/// and literals. Each write leaves the decision as an edit, an index and a replacement, fed
+/// under its arm's path, and the store applies the edit to the entry as it stands at the commit.
+/// No term of the decision reads `stock`, so a commit to any entry after the snapshot changes
+/// none of the decision's values: the decision computed at that commit's state is the same. The
+/// empty read plan therefore validates every dependency, and serial order decides which of two
+/// writes of one entry stands.
 #[test]
-fn a_guarded_entry_commit_can_keep_whole_map_validation() {
+fn a_guarded_entry_write_with_a_partial_key_plans_no_candidates() {
     let code = indoc! {r#"
         stock: Cell(Map(Int, Int)) := box(map([(0, 7)]))
         for divisor in [0, 2]:
@@ -10022,11 +10059,320 @@ fn a_guarded_entry_commit_can_keep_whole_map_validation() {
                     stock[1] := 8
         await_final(stock)
     "#};
-    assert_eq!(planned_entry_accesses(code), [None]);
+    let plans = planned_entry_accesses(code);
+    assert_eq!(plans.len(), 1);
+    assert_eq!(
+        planned_observations(plans[0].as_ref(), "reads", "stock"),
+        Some((0, 0))
+    );
+    assert_eq!(
+        planned_observations(plans[0].as_ref(), "writes", "stock"),
+        None
+    );
     assert_eq!(
         map_entries_int(&final_mut_var_value(code)),
         [(0, 7), (1, 8), (5, 9)]
     );
+}
+
+/// Each shape of block plans its entry reads wherever a keyed lookup stands: a key the decision
+/// can evaluate is observed there, and any other key where the block evaluates it, under that
+/// statement's path. A write on the statement spine plans its candidate, and a guarded write is a
+/// blind edit with none.
+#[rstest]
+#[case::write_under_if(
+    indoc! {r#"
+        old = or_zero(stock[k])
+        if k > 1:
+            stock[k] := k
+        total += k - old
+    "#},
+    Some((1, 0)),
+    None,
+    "[1: 10, 2: 2, 3: 3]",
+    -24
+)]
+#[case::write_under_if_else(
+    indoc! {r#"
+        old = or_zero(stock[k])
+        if k > 1:
+            stock[k] := k
+        else:
+            stock[k] := 0
+        total += k - old
+    "#},
+    Some((1, 0)),
+    None,
+    "[1: 0, 2: 2, 3: 3]",
+    -24
+)]
+#[case::read_under_if(
+    indoc! {r#"
+        if k > 1:
+            total += or_zero(stock[k])
+        stock[k] := k
+    "#},
+    Some((1, 0)),
+    Some((1, 0)),
+    "[1: 1, 2: 2, 3: 3]",
+    20
+)]
+#[case::write_in_match_arms(
+    indoc! {r#"
+        match stock[k]:
+            case Option::some(v):
+                stock[k] := v + k
+            case Option::none:
+                stock[k] := k
+        total += 1
+    "#},
+    Some((1, 0)),
+    None,
+    "[1: 11, 2: 22, 3: 3]",
+    3
+)]
+#[case::key_computed_in_a_branch(
+    indoc! {r#"
+        if k > 1:
+            j = k - 1
+            total += or_zero(stock[j])
+            stock[j] := 0
+    "#},
+    Some((0, 1)),
+    None,
+    "[1: 0, 2: 0]",
+    30
+)]
+#[case::key_read_from_an_entry(
+    indoc! {r#"
+        j = or_zero(stock[k])
+        if j > 15:
+            total += or_zero(stock[j // 10])
+    "#},
+    Some((1, 1)),
+    None,
+    "[1: 10, 2: 20]",
+    20
+)]
+// A name every arm of a total case evaluates is evaluated on every path, so the decision
+// evaluates its key once.
+#[case::key_named_in_every_arm(
+    indoc! {r#"
+        j = k * 2
+        if k > 1:
+            total += or_zero(stock[j])
+        else:
+            total += or_zero(stock[j]) + 1
+    "#},
+    Some((1, 0)),
+    None,
+    "[1: 10, 2: 20]",
+    21
+)]
+// A lookup is one occurrence in one arm, so each arm's lookup is observed where that arm
+// evaluates it.
+#[case::lookup_in_each_arm(
+    indoc! {r#"
+        if k > 1:
+            total += or_zero(stock[k - 1])
+        else:
+            total += or_zero(stock[k + 1])
+    "#},
+    Some((0, 2)),
+    None,
+    "[1: 10, 2: 20]",
+    50
+)]
+fn entry_accesses_are_planned_wherever_they_stand(
+    #[case] block: &str,
+    #[case] reads: Option<(usize, usize)>,
+    #[case] writes: Option<(usize, usize)>,
+    #[case] stock: &str,
+    #[case] total: i64,
+) {
+    let mut code = String::from(indoc! {r#"
+        def or_zero(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v): v
+                case Option::none: 0
+        stock: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20)]))
+        total: Cell(Int) := 0
+        for k in [1, 2, 3]:
+            with begin():
+    "#});
+    for line in block.lines() {
+        code.push_str("        ");
+        code.push_str(line);
+        code.push('\n');
+    }
+    let plans = planned_entry_accesses(&code);
+    assert_eq!(plans.len(), 1);
+    assert_eq!(
+        planned_observations(plans[0].as_ref(), "reads", "stock"),
+        reads
+    );
+    assert_eq!(
+        planned_observations(plans[0].as_ref(), "writes", "stock"),
+        writes
+    );
+    let entries = map_entries_int(&final_mut_var_value(&format!("{code}await_final(stock)\n")));
+    let rendered = format!(
+        "[{}]",
+        entries
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    assert_eq!(rendered, stock);
+    check_scalar(&format!("{code}await_final(total)\n"), Value::int(total));
+}
+
+/// A map keyed by a recursive nominal type is refused, so entry-access planning never meets a
+/// nominal type inside its own representation (`is_entry_key` answers `false` there).
+#[test]
+fn a_recursive_nominal_key_is_refused() {
+    let code = indoc! {r#"
+        type Path:
+            end
+            step(String, Path)
+        instance Equatable(Path, Path)
+        stock: Cell(Map(Path, Int)) := empty_map()
+        for k in [1, 2]:
+            with begin():
+                stock[Path::end] := k
+        sum(values(await_final(stock)))
+    "#};
+    let Err(errors) = cambra::ccl::context::compile_to(
+        &LoadedProgram::test(code),
+        cambra::ccl::context::Phase::Planning,
+    ) else {
+        panic!("a recursive nominal key compiles");
+    };
+    assert!(
+        format!("{errors:?}").contains("a recursive nominal type is not supported yet"),
+        "{errors:?}"
+    );
+}
+
+/// A key of a composite type is an entry key: a tuple or a record built in place, and a nominal
+/// type over one. Each is observed where its lookup evaluates it.
+#[rstest]
+#[case::tuple("Map({Int, String}, Int)", "(k, \"x\")", "", (0, 1))]
+#[case::record("Map({id: Int, tag: String}, Int)", "(id=k, tag=\"x\")", "", (0, 1))]
+#[case::nominal(
+    "Map(Sku, Int)",
+    "Sku::new(k)",
+    "type Sku = Int\ninstance Equatable(Sku, Sku)\n",
+    (1, 0)
+)]
+fn a_composite_entry_key_plans_entry_accesses(
+    #[case] map: &str,
+    #[case] key: &str,
+    #[case] decls: &str,
+    #[case] reads: (usize, usize),
+) {
+    let code = formatdoc! {r#"
+        {decls}def or_zero(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v): v
+                case Option::none: 0
+        stock: Cell({map}) := empty_map()
+        for k in [1, 2, 1]:
+            with begin():
+                stock[{key}] := or_zero(stock[{key}]) + 10
+        sum(values(await_final(stock)))
+    "#};
+    let plans = planned_entry_accesses(&code);
+    assert_eq!(plans.len(), 1);
+    assert_eq!(
+        planned_observations(plans[0].as_ref(), "reads", "stock"),
+        Some(reads)
+    );
+    assert_eq!(
+        planned_map_entries(plans[0].as_ref(), "writes", "stock"),
+        Some(1)
+    );
+    check_scalar(&code, Value::int(30));
+}
+
+/// Pins the whole-cell read plan of a block that writes through `m[k]!`. The checked read that
+/// lowering binds beside such a write (`lower_place_write`) types its result
+/// `{𝑉 | (snapshot, 𝑘) ▷ lookup? ▷ ctor_is(Option::some) and __elem ≡ …}`. That type names the
+/// snapshot outside a membership proposition, so the selection walk takes the snapshot whole
+/// (`Selecting::enter_selecting` in `src/ccl/mut_read/selections.rs`). Inference records the
+/// read whole and the decision validates the whole map. Selecting the entry at `𝑘` for a checked
+/// lookup held in a type would plan one observation, the `match`'s, for each case.
+#[rstest]
+#[case::bound_key("k")]
+#[case::computed_key("k + 1")]
+fn pin_a_write_through_an_entry_reads_the_whole_map(#[case] key: &str) {
+    let code = formatdoc! {r#"
+        orders: Cell(Map(Int, Set(Int))) := empty_map()
+        for e in [(1, 10), (2, 20), (1, 30)]:
+            k = e.0
+            with begin():
+                match orders[{key}]:
+                    case Option::some(s):
+                        orders[{key}]![e.1] := ()
+                    case Option::none:
+                        orders[{key}] := box(set([e.1 for u in [()]]))
+        sum([1 for s in values(await_final(orders)) for x in s])
+    "#};
+    let plans = planned_entry_accesses(&code);
+    assert_eq!(plans.len(), 1);
+    assert_eq!(
+        planned_observations(plans[0].as_ref(), "reads", "orders"),
+        None
+    );
+    check_scalar(&code, Value::int(3));
+}
+
+/// Two loops of transactions in a write skew through keys computed in branches. Each pair of
+/// entries `2𝑖` and `2𝑖 + 1` has one writer per loop, whose guard reads the other's entry and
+/// whose write is guarded. Serially exactly one of the two writes, so each pair sums to 1. The
+/// guard's lookup observes its entry where the branch evaluates it, and the guarded write is a
+/// blind edit with no candidate.
+/// The commit engine's `fed_entry_observations_validate_only_where_they_fired` pins the
+/// validation of such observations against a commit after the snapshot.
+#[test]
+fn entry_commits_refuse_write_skew_through_keys_computed_in_branches() {
+    let code = indoc! {r#"
+        def or_zero(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v): v
+                case Option::none: 0
+        stock: Cell(Map(Int, Int)) := empty_map()
+        for x in [1, 2, 3, 4, 5]:
+            with begin():
+                if x > 0:
+                    even = x * 2
+                    if or_zero(stock[even + 1]) == 0:
+                        stock[even] := 1
+        for y in [1, 2, 3, 4, 5]:
+            with begin():
+                if y > 0:
+                    odd = y * 2 + 1
+                    if or_zero(stock[odd - 1]) == 0:
+                        stock[odd] := 1
+        await_final(stock)
+    "#};
+    let plans = planned_entry_accesses(code);
+    assert_eq!(plans.len(), 2);
+    for plan in plans.iter().map(Option::as_ref) {
+        assert_eq!(planned_observations(plan, "reads", "stock"), Some((0, 1)));
+        assert_eq!(planned_observations(plan, "writes", "stock"), None);
+    }
+    let entries = map_entries_int(&final_mut_var_value(code));
+    for i in 1..=5 {
+        let at = |k: i64| entries.iter().find(|(e, _)| *e == k).map_or(0, |(_, v)| *v);
+        assert_eq!(
+            at(2 * i) + at(2 * i + 1),
+            1,
+            "exactly one write of the pair at {}: {entries:?}",
+            2 * i
+        );
+    }
 }
 
 #[test]
@@ -11438,6 +11784,32 @@ fn a_hand_maintained_inverted_index_with_removal_matches_the_one_computed_from_s
     );
 }
 
+/// PIN: a loop in a block that looks up entries of a cell it also writes (`match index[i]`, then a
+/// write through `index[i]!`) folds the cell as an accumulator, so the cell keeps whole-cell
+/// validation and has no entry plan. The per-entry design is
+/// `src/ccl/design/mutability.md`, "Entry reads in a loop [Planned]".
+#[test]
+fn pin_a_loop_that_reads_and_writes_entries_plans_no_entry_accesses() {
+    let code = indoc! {r#"
+        index: Cell(Map(String, Set(String))) := empty_map()
+        for cid in ["c1", "c2", "c1"]:
+            with begin():
+                for i in ["x", "y"]:
+                    match index[i]:
+                        case Option::some(s):
+                            index[i]![cid] := ()
+                        case Option::none:
+                            index[i] := box(set([cid for u in [()]]))
+        sum([1 for s in values(await_final(index)) for c in s])
+    "#};
+    // The writer and the loop's nested recurrence.
+    for plan in planned_entry_accesses(code) {
+        assert_eq!(planned_observations(plan.as_ref(), "reads", "index"), None);
+        assert_eq!(planned_observations(plan.as_ref(), "writes", "index"), None);
+    }
+    check_scalar(code, Value::int(4));
+}
+
 #[test]
 fn a_hand_maintained_carts_by_item_index_with_loops_matches_the_one_computed_from_scratch() {
     // A cart's lines are a list of its three slots (`-` for an empty one), and the block
@@ -11571,12 +11943,11 @@ fn pin_a_map_read_back_after_a_computed_collection_entry_write() {
     );
 }
 
-// PIN: a block that writes a whole collection-valued entry and then reads the map back. The read
-// applies the `insert` that holds the written collection as a function of the row, and the
-// runtime applies functions to scalars only.
+/// A block that writes a whole collection-valued entry and then reads the map back. The map
+/// keeps whole-map validation and is delivered as a level, not as a shared root
+/// (`src/ccl/design/mutability.md`, "Map entry commits").
 #[test]
-#[should_panic(expected = "FunctionDef::apply_tile is for a collection operand that is a level")]
-fn pin_a_map_read_back_after_a_collection_valued_entry_write() {
+fn a_map_read_back_after_a_collection_valued_entry_write() {
     check_scalar(
         indoc! {r#"
         index: Cell(Map(String, Map(String, Int))) := empty_map()
@@ -11723,4 +12094,110 @@ fn an_arm_that_does_nothing_is_pass() {
     "#},
         Value::int(4),
     );
+}
+
+/// A transaction that writes a map whole in one branch, and reads an entry by its checked lookup
+/// and then writes that entry in the other. The decision builds the map's value from the
+/// snapshot beside the whole value, so the snapshot is not delivered as a shared root.
+#[test]
+fn a_whole_write_beside_an_entry_lookup_and_write() {
+    let code = indoc! {r#"
+        stock: Cell(Map(String, Int)) := box(map([("btc", 2), ("eth", 1)]))
+        seen: Cell(Int) := 0
+        out = test_sink()
+
+        for r in [1, 2, 3]:
+            with begin():
+                if r == 2:
+                    stock := empty_map()
+                else:
+                    match stock["btc"]:
+                        case Option::some(q):
+                            seen := q
+                        case Option::none:
+                            seen := 0
+                    stock["btc"] := r * 100
+                out << seen
+    "#};
+    check_sink(code, "[2, 2, 0]");
+}
+
+/// A whole write of a map in one branch beside each kind of access in the other. A projected
+/// root written whole is not shared, and its read plan still lists the entries the other branch
+/// observes.
+#[rstest]
+#[case::lookup_and_write(indoc! {r#"
+    match stock["btc"]:
+        case Option::some(q):
+            seen := q
+        case Option::none:
+            seen := 0
+    stock["btc"] := r * 100
+"#}, 0, Some((1, 0)))]
+#[case::lookup_only(indoc! {r#"
+    match stock["btc"]:
+        case Option::some(q):
+            seen := q
+        case Option::none:
+            seen := 0
+"#}, 0, Some((1, 0)))]
+#[case::write_only(indoc! {r#"
+    stock["btc"] := r * 100
+"#}, 0, Some((0, 0)))]
+#[case::nothing(indoc! {r#"
+    seen := seen + 0
+"#}, 0, None)]
+#[case::remove(indoc! {r#"
+    stock.remove("btc")
+"#}, 0, Some((0, 0)))]
+#[case::lookup_and_remove(indoc! {r#"
+    match stock["btc"]:
+        case Option::some(q):
+            seen := q
+            stock.remove("btc")
+        case Option::none:
+            seen := 0
+"#}, 0, Some((1, 0)))]
+#[case::loop_edits(indoc! {r#"
+    for k in ["btc", "eth"]:
+        stock[k] := r
+"#}, 0, Some((0, 0)))]
+#[case::match_arms(indoc! {r#"
+    match stock["eth"]:
+        case Option::some(q):
+            stock["eth"] := q + 1
+        case Option::none:
+            stock := empty_map()
+    match stock["btc"]:
+        case Option::some(q):
+            seen := q
+        case Option::none:
+            seen := 0
+"#}, 0, Some((2, 0)))]
+fn a_whole_write_in_one_branch_beside_entry_accesses_in_the_other(
+    #[case] other: &str,
+    #[case] expected: i64,
+    #[case] reads: Option<(usize, usize)>,
+) {
+    let mut code = String::from(indoc! {r#"
+        stock: Cell(Map(String, Int)) := box(map([("btc", 2), ("eth", 1)]))
+        seen: Cell(Int) := 0
+        for r in [1, 2, 3]:
+            with begin():
+                if r == 2:
+                    stock := empty_map()
+                else:
+    "#});
+    for line in other.lines() {
+        code.push_str("                ");
+        code.push_str(line);
+        code.push('\n');
+    }
+    code.push_str("await_final(seen)\n");
+    let plans = planned_entry_accesses(&code);
+    assert_eq!(
+        planned_observations(plans[0].as_ref(), "reads", "stock"),
+        reads
+    );
+    check_scalar(&code, Value::int(expected));
 }
