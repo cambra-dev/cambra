@@ -44,7 +44,7 @@ use crate::{
 struct FanOutReentrancy {
     /// Port zero is the store clock. Appending a view preserves the indices of
     /// existing views across a handover, even when a slot disappears.
-    views: Vec<Arc<StoreView>>,
+    views: indexmap::IndexSet<Arc<StoreView>>,
     /// Cache of the most-recently-returned tile from the inner producer,
     /// used to serve re-entrant `FanOutProducer::get_impl` calls.
     ///
@@ -549,7 +549,10 @@ impl Cycle {
         shared.write().unwrap().reentrancy.as_mut().unwrap().history = history;
     }
 
-    pub(crate) fn views<R>(&self, read: impl FnOnce(&[Arc<StoreView>]) -> R) -> R {
+    pub(crate) fn views<R>(
+        &self,
+        read: impl FnOnce(&indexmap::IndexSet<Arc<StoreView>>) -> R,
+    ) -> R {
         let shared = self.shared.upgrade().expect(DEAD_RECURRENCE);
         let state = shared.read().unwrap_or_else(PoisonError::into_inner);
         read(
@@ -808,7 +811,7 @@ impl FanOut {
         Self::new_with_reentrancy(
             input,
             Some(FanOutReentrancy {
-                views: Vec::new(),
+                views: Default::default(),
                 cached_tile,
                 history: Weak::new(),
                 subscribing_inner: false,
@@ -1434,10 +1437,7 @@ impl TileOperator for FanOutSlot {
                     .as_mut()
                     .expect("only cyclic stores have views")
                     .views;
-                views.iter().position(|v| v == view).unwrap_or_else(|| {
-                    views.push(view.clone());
-                    views.len() - 1
-                }) + 1
+                views.insert_full(view.clone()).0 + 1
             });
             shared.slots.push(Subscription {
                 port,
