@@ -414,7 +414,11 @@ impl TileProducer for ScriptBreaker {
 }
 
 impl Breaker for ScriptBreaker {
-    fn consume_impl(&self, _: InputId, guard: TileGuard) {
+    fn finish(&self, _: InputId, pushes: &mut Pushes<'_>) {
+        self.push_output(pushes);
+    }
+
+    fn consume(&self, _: InputId, guard: TileGuard, _: &mut Pushes<'_>) {
         self.consumed
             .fetch_or(mask_of(&guard), std::sync::atomic::Ordering::Relaxed);
     }
@@ -438,11 +442,6 @@ impl BreakingProducer for ScriptBreaker {
             self.consumed.load(std::sync::atomic::Ordering::Relaxed),
             self.keep,
         ))
-    }
-
-    /// The workers push a pipeline's held keys at its finish, so the single-threaded run does too.
-    fn pushes_while_consuming(&self) -> bool {
-        false
     }
 }
 
@@ -1432,8 +1431,7 @@ fn concurrent_admission(seed: u64, threads: usize) {
     assert_eq!(consumed.load(SeqCst), u64::MAX);
 }
 
-/// A breaker of a source whose held keys are every key its pipeline's workers have consumed, so a
-/// push after one worker's consume pushes what every worker decided so far.
+/// The shared state records every key any worker has consumed.
 struct SharedHeld {
     base: ProducerBase,
     consumed: Arc<AtomicU64>,
@@ -1463,7 +1461,7 @@ impl TileProducer for SharedHeld {
 }
 
 impl Breaker for SharedHeld {
-    fn consume_impl(&self, _: InputId, guard: TileGuard) {
+    fn consume(&self, _: InputId, guard: TileGuard, _: &mut Pushes<'_>) {
         self.consumed.fetch_or(mask_of(&guard), SeqCst);
     }
 
@@ -1486,11 +1484,8 @@ impl BreakingProducer for SharedHeld {
     }
 }
 
-/// A source whose workers each push what the breaker holds after every consume, on several threads
-/// at once, and once more at its finish: each push names the held keys less what any push named
-/// before, which `Pushes::record` asserts in a debug build, and the reader consumes every key once.
-/// The reader parks nothing, so its queue would take a key pushed twice only once: the assertion
-/// in `record` is what catches two pushes of one key.
+/// Each worker derives its publication from the previous value returned by the atomic
+/// update. The reader sees every key once even if publications land in reverse order.
 #[test]
 fn pushes_of_one_pipeline_from_several_threads_push_each_key_once() {
     for iteration in 1..=60u64 {
@@ -1532,10 +1527,11 @@ fn pushed_from_several_threads(seed: u64, threads: usize) {
                 loop {
                     match dispatcher.claim(None) {
                         Next::Morsel(morsel) if morsel.pipeline == PipelineId(0) => {
-                            breaker.consume_impl(InputId::ONLY, morsel.guard.clone());
-                            jitter(&mut rng);
+                            let mask = mask_of(&morsel.guard);
+                            let before = breaker.consumed.fetch_or(mask, SeqCst);
                             let mut pushes = dispatcher.pushes(morsel.pipeline);
-                            pushes.push_final(&breaker);
+                            pushes.delta(0, &guard_of(mask & !before), false, cut);
+                            jitter(&mut rng);
                             dispatcher.land(pushes);
                             dispatcher.acknowledge(morsel);
                         }
@@ -1545,10 +1541,10 @@ fn pushed_from_several_threads(seed: u64, threads: usize) {
                             dispatcher.acknowledge(morsel);
                         }
                         Next::Finish { pipeline, .. } => {
-                            let mut pushes = dispatcher.pushes(pipeline);
+                            let pushes = dispatcher.pushes(pipeline);
                             if pipeline == PipelineId(0) {
                                 jitter(&mut rng);
-                                pushes.push_final(&breaker);
+                                assert_eq!(breaker.consumed.load(SeqCst), u64::MAX);
                             }
                             dispatcher.finish(pushes);
                         }

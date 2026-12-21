@@ -67,7 +67,7 @@ impl Morsel {
             self.pipeline.0,
             self.guard
         );
-        breaker.consume_for_dispatch(input, self.guard.clone(), pushes);
+        breaker.consume(input, self.guard.clone(), pushes);
         pushes.dispatcher.states[self.pipeline.0].retire_if_complete(breaker);
     }
 }
@@ -342,13 +342,13 @@ struct OutputProgress {
 
 #[derive(Default)]
 struct Publication {
-    announced: Option<TileGuard>,
+    terminal: bool,
     in_flight: usize,
 }
 
 impl Publication {
     fn drained(&self) -> bool {
-        self.in_flight == 0 && self.announced.as_ref().is_some_and(TileGuard::is_universal)
+        self.in_flight == 0 && self.terminal
     }
 }
 
@@ -1450,9 +1450,10 @@ impl Pushes<'_> {
         self.dispatcher.morsel_rows
     }
 
-    /// Reserves the newly completed region a projection can name. The publication lock
-    /// makes concurrent reservations disjoint. After reservation the dispatcher filters
-    /// released rows and delivers the remaining morsels in producer order.
+    /// Publishes newly completed output that a projection can name. A concurrent
+    /// breaker derives disjoint changes under its state lock and reserves each one
+    /// before releasing the lock. A notification can name released rows.
+    /// The subscription withholds their values when the reader pulls.
     ///
     /// # Panics
     ///
@@ -1468,24 +1469,64 @@ impl Pushes<'_> {
         let complete = breaker.complete();
         let spelled = spelled_part(&complete).unwrap_or_else(|| breaker.tiling().empty_guard());
         self.unspelled = Projection::of(&complete).is_err() && !complete.is_empty();
-        self.publish(
-            0,
-            &spelled,
-            Some(&breaker.obsolete_guard()),
-            |guard, rows| breaker.morsels(guard, rows),
-        );
+        self.publish(0, &spelled, |guard, rows| breaker.morsels(guard, rows));
     }
 
-    /// Publishes the part of a completed region that no worker has announced yet.
-    /// The region may include earlier announcements or just this worker's contribution.
+    /// A driver that has already published its last delta still checks the final projection.
+    pub(crate) fn check_final(&mut self, producer: &dyn BreakingProducer) {
+        if self.has_readers() && producer.base().downstream.is_some() {
+            let g = producer.complete();
+            self.unspelled = !g.is_empty() && Projection::of(&g).is_err();
+        }
+    }
+
+    /// Publishes an opening snapshot or a one-time result.
     pub fn publish(
         &mut self,
         port: usize,
-        offered: &TileGuard,
-        obsolete: Option<&TileGuard>,
+        region: &TileGuard,
         cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
     ) {
-        if offered.is_empty() || !self.has_readers() {
+        self.delta(port, region, region.is_universal(), cut);
+    }
+
+    /// The caller holds both statements at the transition that replaces one with the other.
+    pub(crate) fn change(
+        &mut self,
+        port: usize,
+        before: &TileGuard,
+        after: &TileGuard,
+        cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
+    ) {
+        self.delta(port, &guard_minus(after, before), after.is_universal(), cut);
+    }
+
+    /// A later statement can make a previously unprojectable field addressable.
+    pub(crate) fn changed_output<B: BreakingProducer + ?Sized>(
+        &mut self,
+        breaker: &B,
+        before: &TileGuard,
+        after: &TileGuard,
+    ) {
+        if !self.has_readers() || breaker.base().downstream.is_none() {
+            return;
+        }
+        let project =
+            |g: &TileGuard| spelled_part(g).unwrap_or_else(|| breaker.tiling().empty_guard());
+        self.unspelled = Projection::of(after).is_err() && !after.is_empty();
+        self.change(0, &project(before), &project(after), |new, rows| {
+            breaker.morsels(new, rows)
+        });
+    }
+
+    pub(crate) fn delta(
+        &mut self,
+        port: usize,
+        region: &TileGuard,
+        terminal: bool,
+        cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
+    ) {
+        if region.is_empty() || !self.has_readers() {
             return;
         }
         let output = self.dispatcher.infos[self.pipeline]
@@ -1495,43 +1536,24 @@ impl Pushes<'_> {
         let mut progress = self.dispatcher.states[self.pipeline].progress();
         let publication = &mut progress.ports[port];
         debug_assert!(
-            offered.check_from(&output.tiling),
+            region.check_from(&output.tiling),
             "completion uses its output's coordinates"
         );
-        let region = match &publication.announced {
-            Some(before) => guard_minus(offered, before),
-            None => offered.clone(),
-        };
-        if region.is_empty() {
+        if publication.terminal {
             return;
         }
         assert!(
             self.dispatcher.states[self.pipeline].phase.load() != Phase::Finished,
             "a completed output reserves no new region"
         );
-        publication.announced = Some(match &publication.announced {
-            Some(before) if !offered.is_universal() => before.union(&region),
-            _ => offered.clone(),
-        });
+        publication.terminal = terminal;
         publication.in_flight += 1;
         drop(progress);
-        // Release changes which morsels a reader needs. The reservation still
-        // covers the full region and can close a feed without delivering a row.
-        let region = match obsolete {
-            Some(obsolete) => {
-                crate::interpreter::tile_operators::for_delivery(region, obsolete, &output.tiling)
-            }
-            None => region,
-        };
-        let morsels = if region.is_empty() {
-            Vec::new()
-        } else {
-            cut(&region, self.dispatcher.morsel_rows)
-        };
+        let morsels = cut(region, self.dispatcher.morsel_rows);
         debug_assert!(
-            partition_gap(&region, &morsels).is_none(),
+            partition_gap(region, &morsels).is_none(),
             "the morsels of a pushed guard partition it: {}",
-            partition_gap(&region, &morsels).unwrap_or_default()
+            partition_gap(region, &morsels).unwrap_or_default()
         );
         self.pending.push(Push { port, morsels });
     }
@@ -1545,7 +1567,7 @@ impl Pushes<'_> {
             return;
         }
         let mut fresh = false;
-        self.publish(0, guard, None, |delta, rows| {
+        self.publish(0, guard, |delta, rows| {
             fresh = delta == guard;
             cut(delta, rows)
         });
@@ -1964,8 +1986,24 @@ pub fn run(dispatcher: &mut Dispatcher, breakers: &[BreakerHandle]) {
             "one breaker per pipeline"
         );
         dispatcher.plan_outputs(&mut handles(breakers));
+        // Like the compiled plan, a direct run replays existing completion before consumption.
+        for (i, breaker) in breakers.iter().enumerate() {
+            let mut pushes = dispatcher.pushes(PipelineId(i));
+            if pushes.has_readers() {
+                breaker.push_output(&mut pushes);
+                dispatcher.land(pushes);
+            }
+        }
         drive(dispatcher, &mut handles(breakers));
     });
+}
+
+/// Exercises the production consume path for a breaker with no downstream readers.
+#[cfg(test)]
+pub(crate) fn without_readers(consume: impl FnOnce(&mut Pushes<'_>)) {
+    let dispatcher = Dispatcher::new(vec![vec![]], usize::MAX);
+    let mut pushes = dispatcher.pushes(PipelineId(0));
+    consume(&mut pushes);
 }
 
 /// Execute a component operation as one dispatched unit command.
@@ -1982,7 +2020,7 @@ pub(crate) fn in_pipeline_for_test<R>(work: impl FnOnce() -> R) -> R {
         fn as_producer(&self) -> Option<&dyn BreakingProducer> {
             None
         }
-        fn consume_impl(&self, _: InputId, _: TileGuard) {
+        fn consume(&self, _: InputId, _: TileGuard, _: &mut Pushes<'_>) {
             *self.result.borrow_mut() = Some(self.work.borrow_mut().take().expect("one command")());
         }
         fn input_tiling(&self, _: InputId) -> Tiling {
@@ -2301,9 +2339,7 @@ mod tests {
             }],
         );
         let mut pushes = dispatcher.pushes(PipelineId(1));
-        pushes.publish(0, &indices_between(0, 0), None, |guard, _| {
-            vec![guard.clone()]
-        });
+        pushes.publish(0, &indices_between(0, 0), |guard, _| vec![guard.clone()]);
 
         dispatcher.finish(pushes);
         assert!(dispatcher.only_arrivals_remain(reader));

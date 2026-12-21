@@ -61,7 +61,7 @@ fn extract_final_keeps_the_highest_live_position() {
                 .as_breaking()
                 .expect("the reader's input is the extraction");
             let whole = extract.input_tiling(InputId::ONLY).universal_guard();
-            extract.consume_impl(InputId::ONLY, whole);
+            extract.consume_without_readers(InputId::ONLY, whole);
         });
     };
     consume_whole();
