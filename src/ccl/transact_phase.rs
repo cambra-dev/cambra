@@ -4397,19 +4397,11 @@ fn per_key_view(
     tap
 }
 
-/// A hoisted feed from inside a transaction: the target defer and the tap binding
-/// (``𝐼 ⤇ {`fired{𝑉} | `idle}``, its site's commit records keyed by item) whose per-commit
-/// values feed it.
-/// `recognize` maps a read of `tap` to the history record's tap field.
+/// A transaction feed reads the payload at each item where its tap fired.
 struct HoistedFeed {
     defer: Name,
     tap: Name,
-    /// The raw tap stream's type — `` Txn ⤇ {`fired{𝑉} | `idle} ``, as the decision
-    /// carries it.
     tap_ty: Type,
-    /// The fed value type `𝑉`, which the channel carries after `` `fired `` is
-    /// eliminated.
-    value_ty: Type,
     /// The site of the feed the tap carries ([`crate::ccl::site`]).
     fed_at: Option<Rc<crate::ccl::site::Site>>,
 }
@@ -4601,12 +4593,8 @@ fn plan_store(
             commit_lambda,
         ));
 
-        // One tap binding per feed inside a transaction:
-        // ``commits_j ≫ .decision ≫ .field``, keyed by the item the transaction ran for, as
-        // the commit records are. A reply rides its transaction's commit and answers the
-        // iteration that fed it, so a request's reply is keyed by the request. Recognition
-        // maps a read of the tap to the history record's `field` tap. Emitted in feed
-        // (source) order across sites.
+        // A reply keeps its request's item key. The history record lists taps in
+        // feed order across sites.
         let commits_ty = Type::data_fun(dom.clone(), rec_ty.clone());
         for f in feeds {
             let tap_name = Name::fresh(f.field.name());
@@ -4616,23 +4604,26 @@ fn plan_store(
             let tap_value_ty = crate::ccl::ccl_utils::tap_variant_ty(f.value.row.clone());
             let value = value.as_ref().filter(|v| v.defer == f.defer);
             let records = tvar(&commits[j], commits_ty.clone());
-            let tap_ty = Type::fun_like(&commits_ty, dom.clone(), tap_value_ty.clone());
+            let tap_ty = Type::fun_like(&commits_ty, dom.clone(), f.value.row.clone());
             let mut dec_proj = Expr::proj_field(F_DECISION);
             dec_proj.ty = Type::fun(rec_ty.clone(), decision_ty.clone());
-            // The decision carries the tap as `` {`fired{𝑉} | `idle} ``, and the
-            // binding is that stream verbatim — recognition reads the history
-            // record's tap field type off it, and the store holds what the
-            // decision put there. The `` `fired `` elimination happens at the feed
-            // hoist below, where the channel wants the fed value.
+            // Recognition consumes the projection with the tap definition. Both
+            // feedback and external readers see the payload at fired positions only.
             let mut field_proj = Expr::proj_field(f.field.clone());
             field_proj.ty = Type::fun(decision_ty.clone(), tap_value_ty.clone());
             let tap_expr = crate::ccl::ccl_utils::chain_typed(
-                vec![records, dec_proj, field_proj],
+                vec![
+                    records,
+                    dec_proj,
+                    field_proj,
+                    crate::ccl::ccl_utils::fired_project(f.value.row.clone()),
+                ],
                 tap_ty.clone(),
             );
             tap_bindings.push((binding(tap_name.clone(), tap_ty.clone()), tap_expr));
             if let Some(value) = value {
-                let (bound, read) = block_values(value, &tap_name, &tap_ty, &f.value.row);
+                let bound = binding(value.values.clone(), tap_ty.clone());
+                let read = tvar(&tap_name, tap_ty);
                 own_values.push((bound.name.clone(), read.clone_preserving_ids()));
                 values.push((bound, read));
                 continue;
@@ -4641,7 +4632,6 @@ fn plan_store(
                 defer: f.defer,
                 tap: tap_name,
                 tap_ty,
-                value_ty: f.value.row.clone(),
                 fed_at: f.fed_at,
             });
         }
@@ -4769,29 +4759,6 @@ fn plan_store(
     }
 }
 
-/// The binding of a block's values ([`BlockValue::values`]) to its value tap `tap`, keyed by
-/// item, whose fed type is `value_ty`: `tap ≫ variant_project(`fired)`. Every path of the block
-/// feeds the value, so the tap fires at every item that commits.
-fn block_values(
-    value: &BlockValue,
-    tap: &Name,
-    tap_ty: &Type,
-    value_ty: &Type,
-) -> (TypedBinding, Expr) {
-    let dom = tap_ty
-        .domain()
-        .expect("transact_phase: a tap is a collection");
-    let values_ty = Type::fun_like(tap_ty, dom, value_ty.clone());
-    let values = crate::ccl::ccl_utils::chain_typed(
-        vec![
-            tvar(tap, tap_ty.clone()),
-            crate::ccl::ccl_utils::fired_project(value_ty.clone()),
-        ],
-        values_ty.clone(),
-    );
-    (binding(value.values.clone(), values_ty), values)
-}
-
 /// One commit store, planned but not yet placed: the keys it holds, their history
 /// bindings, the letrec bindings that realize it, and the feeds inside its transactions to hoist
 /// over its body.
@@ -4869,30 +4836,14 @@ impl StorePlan {
     fn feed_views(&self) -> Vec<LoopFeed> {
         self.hoisted
             .iter()
-            .map(|f| {
-                // The channel carries the fed value at the positions the tap
-                // fired, so the hoist eliminates `` `fired `` off the raw tap.
-                let steps = vec![
+            .map(|f| LoopFeed {
+                defer: f.defer.clone(),
+                view: crate::ccl::feed_nest::FeedValue::new(
                     tvar(&f.tap, f.tap_ty.clone()),
-                    crate::ccl::ccl_utils::fired_project(f.value_ty.clone()),
-                ];
-                let row = crate::ccl::ccl_utils::chain_type_of(
-                    &mut Closed::default(),
-                    &steps,
-                    Type::fun_like(
-                        &f.tap_ty,
-                        f.tap_ty.domain().expect("a tap is a collection"),
-                        f.value_ty.clone(),
-                    ),
-                );
-                let view = Expr::compose(steps).with_ty(row.clone());
-                // One value per item: the tap is keyed by the item its transaction ran for.
-                LoopFeed {
-                    defer: f.defer.clone(),
-                    view: crate::ccl::feed_nest::FeedValue::new(view, row),
-                    levels: 1,
-                    site: f.fed_at.clone(),
-                }
+                    f.tap_ty.clone(),
+                ),
+                levels: 1,
+                site: f.fed_at.clone(),
             })
             .collect()
     }

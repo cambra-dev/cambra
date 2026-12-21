@@ -893,8 +893,6 @@ pub struct ReuseTally {
 
 /// One `Let` binding in scope during conversion.
 pub(crate) struct LetBinding {
-    /// A writer source names an earlier tap before its fired projection.
-    feedback_tap: bool,
     /// The fan-out every use of the binding branches off.
     pub(crate) fan: Arc<FanOut>,
     /// Whether the binding was compiled inside an iteration scope.
@@ -1287,7 +1285,6 @@ records one and the only site a `Transact` reaches"
             self.scopes.bind(
                 name.clone(),
                 LetBinding {
-                    feedback_tap: false,
                     fan,
                     kind,
                     depth,
@@ -1314,11 +1311,13 @@ records one and the only site a `Transact` reaches"
         // matches on is computed in one program even where the arms reading the variable do not
         // fuse with it.
         let fan = if kind == BindingKind::Free
-            && let TypedExprNode::Compose(steps) = &bound_expr.node
-            && let [read, project] = steps.as_slice()
-            && let Some(fan) = self.reply_payload(read, project)
+            && let Some((store, field)) = as_store_read(bound_expr, self)
+            && let Some(tap) = self
+                .lookup_store(&store)
+                .and_then(|store| store.keys.get(&field))
+                .and_then(|key| key.by_item.as_ref())
         {
-            fan.clone()
+            tap.readers.clone()
         } else {
             let bound_op = convert_as_chain(bound_expr, bound_input, self)?;
             Arc::new(FanOut::new(Arc::new(Memo::new(bound_op))))
@@ -1331,7 +1330,6 @@ records one and the only site a `Transact` reaches"
         self.scopes.bind(
             name.clone(),
             LetBinding {
-                feedback_tap: false,
                 fan,
                 kind,
                 depth,
@@ -1340,29 +1338,6 @@ records one and the only site a `Transact` reaches"
             },
         );
         Ok(())
-    }
-
-    /// The store strips the outer fired tag once. Only a projection directly on a
-    /// transaction tap has already run, even if the payload itself has a fired arm.
-    fn reply_payload(&self, read: &Expr, project: &Expr) -> Option<&Arc<FanOut>> {
-        if !matches!(&project.node, TypedExprNode::Builtin(Builtin::VariantProject(FieldKey::Name(tag))) if tag == crate::ccl::V_FIRED)
-        {
-            return None;
-        }
-        if let TypedExprNode::Var(name) = &read.node {
-            let binding = self.lookup(name)?;
-            return binding.feedback_tap.then_some(&binding.fan);
-        }
-        let (store, field) = as_store_read(read, self)?;
-        Some(
-            &self
-                .lookup_store(&store)?
-                .keys
-                .get(&field)?
-                .by_item
-                .as_ref()?
-                .readers,
-        )
     }
 
     /// What the previous version holds at the node `term` corresponds to, or
@@ -4465,7 +4440,6 @@ fn build_commit_store(
             let fan = Arc::new(tap.readers.published_by(&store_fan, true));
             scope.rebuilt.insert(fed.name.clone());
             let binding = LetBinding {
-                feedback_tap: true,
                 fan,
                 kind: BindingKind::Free,
                 depth: scope.iterations.len(),
@@ -6212,16 +6186,7 @@ fn convert_chain(
             continue;
         }
         result = Some(convert_impl(elem, result.take(), ctx)?);
-        // A reply already excludes idle items. The remaining chain still runs
-        // under the narrower domain of the projection.
-        let (last, after) = if let [project, tail @ ..] = after
-            && ctx.reply_payload(elem, project).is_some()
-        {
-            (project, tail)
-        } else {
-            (elem, after)
-        };
-        if crate::ccl::simplify::narrows_keys(last) {
+        if crate::ccl::simplify::narrows_keys(elem) {
             ctx.narrowed += 1;
             narrowed_here += 1;
         }

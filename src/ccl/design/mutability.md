@@ -3289,11 +3289,16 @@ the same way: `with begin(): resp << balance` is a transaction whose decision wr
 fires the tap. The tap may read an induction accumulator (`resp << cnt`), which composes with the
 commit-decision co-iteration above.
 
-A reply is keyed by the item its transaction ran for, the key the site's commit records carry:
-`plan_store` binds ``tap = commits_j ≫ .decision ≫ .field : 𝐼 ⤇
-{`fired{𝑉} | `idle}``, and `channelize` routes the fired values. A request's reply therefore answers
-that request, which is what an HTTP route's response sink dispatches on. The commit order decides
-what each transaction read, and the key says which iteration replied.
+A reply has the key of the item its transaction ran for. The writer's decision carries
+``{`fired{𝑉} | `idle}``. The tap binding selects the payload at the positions where it fired.
+
+```text
+tap = commits_j ≫ .decision ≫ .field ≫ variant_project(`fired) : 𝐼 ⤇ 𝑉
+```
+
+Recognition replaces this binding with a field of the transaction history. The store supplies
+the payload directly to every reader. Commit order determines what a transaction reads. The
+item key identifies the request that receives its reply.
 
 At runtime a proposal carries its source position and each fired tap value. The commit
 producer publishes these values at their source positions only after accepting the proposal.
@@ -3321,8 +3326,7 @@ its read set, which the commit engine validates like any other proposal.
 
 `plan_store` binds the feed's tap keyed by item, as every tap ([Replies ride their
 transaction](#replies-ride-their-transaction)), and does not hoist it into a channel. The block's
-values are `__values = tap ≫ variant_project(`fired) : 𝐼 ⤇
-𝑉`:
+values are the tap itself, `__values = tap : 𝐼 ⤇ 𝑉`.
 
 - **Outside a loop** the site runs over the singleton `[unit]`, as a standalone statement block
   does, and the continuation binds `x = sole(__values)`, the one value the site commits.
@@ -3430,7 +3434,7 @@ state](#a-condition-the-channels-type-cannot-state)).
 
 A block in another store reads the earlier block's `__values` from the store placed outside its
 own. A block in the same store reads them inside the store's `letrec`, where `plan_store` binds the
-earlier site's tap: the later site's source reads ``tap ≫ variant_project(`fired)``. Recognition
+earlier site's tap. The later site's source reads the payload directly. Recognition
 records the tap on the reading writer (`WriterSite::fed_back`), which binds its name in the
 writer's source. The feedback slot shares the tap's fan-out with external readers and identifies
 the enclosing store by ID. It reads no commit ticks. A writer reads only an earlier writer's tap: its
