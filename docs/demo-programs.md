@@ -58,6 +58,77 @@ Blocked entries can fail during parsing, lowering or a later stage. Use the prog
 its expected outcome and [Known issues](#known-issues-surfaced-by-these-programs) for the
 distinction from missing features. A source file is not necessarily a supported program.
 
+## Live materialized views
+
+Three services maintain a view of a map in the same transaction as each edit.
+Replace `{PORT}` with a free port. The CLI listens on all IPv4 interfaces, without
+authentication or TLS. Run these examples on an isolated machine or behind a firewall.
+Use public sample data only. Every subscriber to the dashboard sees the same updates.
+There is no replay. See
+[HTTP event streams](../src/interpreter/design-http-server.md#server-sent-events).
+
+```bash
+sed 's/{PORT}/8080/g' tests/programs/live_dashboard/program.cambra > /tmp/dashboard.cambra
+cargo run -- /tmp/dashboard.cambra
+```
+
+In another terminal run `curl -N http://127.0.0.1:8080/load`. Enter one form per line in the
+first terminal. Each line reports the input number, positive meter count and total watts.
+A new reading replaces the meter's old one. Nonpositive readings contribute nothing.
+
+```text
+meter=hall&watts=10
+meter=lab&watts=7
+meter=hall&watts=0
+meter=lab&op=remove
+```
+
+The dashboard reports `1 1 10`, `2 2 17`, `3 1 7`, then `4 0 0`. Enter EOF to stop it.
+Run either HTTP service on a free port in its place. Stop an HTTP service with Ctrl-C.
+Use a second terminal for requests. Forms use URL encoding. These small demos assume
+valid data. Missing text defaults to an empty string, and an invalid number defaults to zero.
+
+```bash
+sed 's/{PORT}/8080/g' tests/programs/shared_list/program.cambra > /tmp/list.cambra
+cargo run -- /tmp/list.cambra
+```
+
+A task has a stable ID. A positive rank queues it in a lane. The next task has least
+rank, then least ID. A nonpositive rank marks a task done and keeps its details available.
+Submitting an existing ID replaces its details, including its lane and last editor.
+
+```bash
+curl -d 'id=tea&lane=home&rank=2&by=ann' http://127.0.0.1:8080/edit
+curl -d 'id=milk&lane=home&rank=2&by=bo' http://127.0.0.1:8080/edit
+curl 'http://127.0.0.1:8080/next?lane=home'
+curl -d 'id=milk&lane=work&rank=1&by=ann' http://127.0.0.1:8080/edit
+curl 'http://127.0.0.1:8080/task?id=milk'
+curl -d 'id=milk&op=remove' http://127.0.0.1:8080/edit
+```
+
+The world keeps each player's current zone and power. Entering a new zone replaces the
+player's old position. A zone with no players answers `empty`, even if the last occupant
+contributed zero.
+
+```bash
+sed 's/{PORT}/8080/g' tests/programs/shared_world/program.cambra > /tmp/world.cambra
+cargo run -- /tmp/world.cambra
+```
+
+```bash
+curl -d 'player=fox&zone=lake&power=4' http://127.0.0.1:8080/move
+curl -d 'player=owl&zone=lake&power=3' http://127.0.0.1:8080/move
+curl 'http://127.0.0.1:8080/zone?name=lake'
+curl -d 'player=fox&zone=hill&power=4' http://127.0.0.1:8080/move
+curl 'http://127.0.0.1:8080/player?id=fox'
+curl -d 'player=owl&op=leave' http://127.0.0.1:8080/move
+```
+
+The live tests run the same programs in process to bind only loopback. They send one edit,
+wait for the response, and compare each observation with a fresh computation from the
+current rows, including both ends of a move. The dashboard test advances the input
+frontier one line at a time and reads each event without closing the source.
+
 ## Timing a compile
 
 [`tests/programs/compile_timing.rs`](../tests/programs/compile_timing.rs) provides three ignored
@@ -115,7 +186,7 @@ Registration makes its tests part of the library's test build, under `programs::
 `.cargo/config.toml` defines for `cargo test -p cambra --lib --test cli programs::`.
 
 [common/mod.rs](../tests/programs/common/mod.rs) provides `expect_stdout`,
-`expect_stdin_program`, `expect_compile_error` and `Server`. The correctness tests run the
+`expect_stdin_program`, `expect_compile_error` and `Server`. Most correctness tests run the
 executable entry point in subprocesses: finite programs compare complete stdout lines without
 assuming order; HTTP programs serve real requests; rejected programs assert CLI diagnostics.
 The reload demonstration posts the replacement to the control port.
@@ -154,6 +225,9 @@ plan and the full dependency map.
 
 | Program | Use case | Exercises | Status | Notes / Blocker |
 | --- | --- | --- | --- | --- |
+| [live_dashboard](../tests/programs/live_dashboard/) | Current meter load | Filtered sums, stdin and SSE | Working | Reads a new count and load before EOF. |
+| [shared_list](../tests/programs/shared_list/) | A shared task queue | Grouped minima and keyed reads | Working | Equal ranks break ties by task ID. |
+| [shared_world](../tests/programs/shared_world/) | Zone power | Grouped sums over player positions | Working | A move updates the old and new zones. |
 | [udf_closure](../tests/programs/udf_closure/) | Call a UDF that closes over an outer binding | `def`, call site, free variable | ✅ working | Prints `13`. One of the inspector's two full-wire fixture canaries (fixture `arithmetic`): `Lit` nodes carry `: Int` and `BinOp` nodes show operator dispatch. |
 | [list_min](../tests/programs/list_min/) | Write a list's elements | list literal, stdout | ✅ working | Prints 1, 2, 3 and 4, one per line. The inspector's list-literal full-wire canary. |
 | [list_comp](../tests/programs/list_comp/) | Map a list through a comprehension | list comprehension | ✅ working | Prints 2 and 3, one per line. The inspector fixture that carries the comprehension phase's nodes: the comprehension is the loop's source, so no monomorphization clone re-tags them. |

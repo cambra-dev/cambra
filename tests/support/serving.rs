@@ -5,7 +5,7 @@
 
 use std::sync::PoisonError;
 use std::{
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
     sync::mpsc,
     thread,
@@ -38,6 +38,86 @@ pub fn start_sink(source: &str) -> (GlobalContext, LiveProgram) {
 /// share one implementation — see [`reserve_test_port`] for why the naive
 /// "bind `:0` and close" allocator is not safe here.
 pub use cambra::interpreter::http_server::reserve_test_port;
+
+/// Wait for `port` to stop accepting connections.
+///
+/// Releasing a port is not synchronous with the reload that stopped serving it:
+/// dropping the last handle unblocks the dispatcher thread, and the socket closes
+/// when that thread notices. The contract is that the port *is* released, not that
+/// it is released before `reload` returns.
+pub(crate) fn assert_port_released(port: u16) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while TcpStream::connect(("127.0.0.1", port)).is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "port {port} is still accepting connections after its last route went",
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub fn http_socket(port: u16) -> TcpStream {
+    let timeout = Duration::from_secs(5);
+    let stream = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), timeout).unwrap();
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    stream.set_write_timeout(Some(timeout)).unwrap();
+    stream
+}
+
+/// Read a chunk before sending the next request. Reading through EOF instead
+/// would let a server buffering the entire response pass this test.
+pub struct EventStream(BufReader<TcpStream>);
+impl EventStream {
+    pub fn at(port: u16, path: &str) -> Self {
+        let mut socket = http_socket(port);
+        write!(
+            socket,
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\n\
+             Accept: text/event-stream\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut input = BufReader::new(socket);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert_ne!(input.read_line(&mut head).unwrap(), 0, "{head}");
+        }
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert!(
+            head.to_lowercase()
+                .contains("content-type: text/event-stream; charset=utf-8\r\n"),
+            "{head}"
+        );
+        assert!(!head.to_lowercase().contains("access-control-allow-origin:"));
+        assert!(
+            head.to_lowercase()
+                .contains("transfer-encoding: chunked\r\n")
+        );
+        assert!(!head.to_lowercase().contains("content-length:"));
+        Self(input)
+    }
+}
+
+impl Iterator for EventStream {
+    type Item = String;
+
+    fn next(&mut self) -> Option<String> {
+        loop {
+            let mut size = String::new();
+            self.0.read_line(&mut size).unwrap();
+            let n = usize::from_str_radix(size.trim(), 16).unwrap();
+            let mut bytes = vec![0; n + 2];
+            self.0.read_exact(&mut bytes).unwrap();
+            assert_eq!(&bytes[n..], b"\r\n");
+            if n == 0 {
+                return None;
+            }
+            let event = std::str::from_utf8(&bytes[..n]).unwrap();
+            if !event.starts_with(':') {
+                return Some(event.to_owned());
+            }
+        }
+    }
+}
 
 /// Send a raw HTTP/1.1 GET request and return the response body.  Uses a
 /// plain `TcpStream` so we don't need an HTTP-client crate as a dev

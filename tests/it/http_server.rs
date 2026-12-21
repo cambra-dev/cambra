@@ -1320,16 +1320,21 @@ fn a_top_level_helper_can_connect_a_route() {
 }
 
 mod http_events {
-    use crate::it::serving::{exchange, http_post, raw_http_response, reserve_test_port};
+    use crate::it::serving::{
+        EventStream, exchange, http_post, http_socket, raw_http_response, reserve_test_port,
+    };
     use cambra::ccl::context::{CompileResultExt, GlobalContext};
     use cambra::ccl::load::LoadedProgram;
     use cambra::live_program::{LiveProgram, MAIN_BRANCH};
     use indoc::formatdoc;
     use std::{
-        io::{BufRead, BufReader, Read, Write},
+        io::{Read, Write},
         net::TcpStream,
-        time::Duration,
     };
+
+    fn subscribe(port: u16) -> EventStream {
+        EventStream::at(port, "/%65vents?x=1")
+    }
 
     fn example(port: u16, events: u16) -> String {
         include_str!("../../stdlib/tests/events.cambra")
@@ -1344,69 +1349,12 @@ mod http_events {
         (ctx, live)
     }
 
-    fn socket(port: u16) -> TcpStream {
-        let timeout = Duration::from_secs(5);
-        let stream = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), timeout).unwrap();
-        stream.set_read_timeout(Some(timeout)).unwrap();
-        stream.set_write_timeout(Some(timeout)).unwrap();
-        stream
-    }
-
-    /// Read a chunk before sending the next request. Reading through EOF instead
-    /// would let a server buffering the entire response pass this test.
-    struct Stream(BufReader<TcpStream>);
-    impl Stream {
-        fn connect(port: u16) -> Self {
-            Self::at(port, "/%65vents?x=1")
-        }
-        fn at(port: u16, path: &str) -> Self {
-            let mut socket = socket(port);
-            write!(socket,"GET {path} HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
-            let mut input = BufReader::new(socket);
-            let mut head = String::new();
-            while !head.ends_with("\r\n\r\n") {
-                assert_ne!(input.read_line(&mut head).unwrap(), 0, "{head}");
-            }
-            assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
-            assert!(
-                head.to_lowercase()
-                    .contains("content-type: text/event-stream; charset=utf-8\r\n"),
-                "{head}"
-            );
-            assert!(!head.to_lowercase().contains("access-control-allow-origin:"));
-            assert!(
-                head.to_lowercase()
-                    .contains("transfer-encoding: chunked\r\n")
-            );
-            assert!(!head.to_lowercase().contains("content-length:"));
-            Self(input)
-        }
-
-        fn next(&mut self) -> Option<String> {
-            loop {
-                let mut size = String::new();
-                self.0.read_line(&mut size).unwrap();
-                let n = usize::from_str_radix(size.trim(), 16).unwrap();
-                let mut bytes = vec![0; n + 2];
-                self.0.read_exact(&mut bytes).unwrap();
-                assert_eq!(&bytes[n..], b"\r\n");
-                if n == 0 {
-                    return None;
-                }
-                let event = std::str::from_utf8(&bytes[..n]).unwrap();
-                if !event.starts_with(':') {
-                    return Some(event.to_owned());
-                }
-            }
-        }
-    }
-
     #[test]
     fn public_messages_reach_each_connected_client_once_and_are_never_replayed() {
         let port = reserve_test_port();
         let events = reserve_test_port();
         let (_ctx, mut live) = start(&example(port, events));
-        let mut a = Stream::connect(events);
+        let mut a = subscribe(events);
         let (mut a, first) = exchange(&mut live, move || {
             assert_eq!(
                 http_post(port, "/publish", " ü\r\nid: ignore\r\n\n雪\r"),
@@ -1419,7 +1367,7 @@ mod http_events {
             first.as_deref(),
             Some("data:  ü\ndata: id: ignore\ndata: \ndata: 雪\ndata: \n\n")
         );
-        let mut b = Stream::connect(events);
+        let mut b = subscribe(events);
         let mut b = exchange(&mut live, move || {
             assert_eq!(http_post(port, "/publish", ""), "published");
             assert_eq!(a.next().as_deref(), Some("data: \n\n"));
@@ -1448,12 +1396,12 @@ mod http_events {
             "GET /events HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048577\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
         );
         assert!(large.starts_with("HTTP/1.1 413"), "{large}");
-        let mut bad = socket(events);
+        let mut bad = http_socket(events);
         bad.write_all(b"GET /events HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nConnection: close\r\n\r\n\xff").unwrap();
         let mut response = String::new();
         bad.read_to_string(&mut response).unwrap();
         assert!(response.starts_with("HTTP/1.1 400"), "{response}");
-        let mut stream = Stream::connect(events);
+        let mut stream = subscribe(events);
         drop(live);
         drop(ctx);
         assert_eq!(stream.next(), None);
@@ -1481,7 +1429,7 @@ mod http_events {
         let mixed = example(port, events);
         live.reload(&mut ctx, MAIN_BRANCH, &LoadedProgram::test(&mixed))
             .unwrap();
-        let mut stream = Stream::connect(events);
+        let mut stream = subscribe(events);
         stream = exchange(&mut live, move || {
             assert_eq!(http_post(port, "/publish", "first"), "published");
             assert_eq!(stream.next().as_deref(), Some("data: first\n\n"));
@@ -1513,12 +1461,12 @@ mod http_events {
         let port = reserve_test_port();
         let events = reserve_test_port();
         let (_ctx, mut live) = start(&example(port, events));
-        let mut a = Stream::connect(events);
+        let mut a = subscribe(events);
         exchange(&mut live, move || {
             assert_eq!(http_post(port, "/publish", &"x".repeat(65537)), "published");
             assert_eq!(a.next(), None);
         });
-        let mut b = Stream::connect(events);
+        let mut b = subscribe(events);
         exchange(&mut live, move || {
             assert_eq!(http_post(port, "/publish", "ok"), "published");
             assert_eq!(b.next().as_deref(), Some("data: ok\n\n"));
@@ -1551,8 +1499,8 @@ mod http_events {
             for req in input::requests:"#},
         );
         let (mut ctx, mut live) = start(&two);
-        let mut a = Stream::connect(events);
-        let mut b = Stream::at(events, "/other");
+        let mut a = subscribe(events);
+        let mut b = EventStream::at(events, "/other");
         let (mut a, mut b) = exchange(&mut live, move || {
             assert_eq!(http_post(port, "/publish", "x"), "published");
             assert_eq!(a.next().as_deref(), Some("data: x\n\n"));
@@ -1595,7 +1543,7 @@ mod http_events {
             input::respond([http::ok_text("published") for req in input::requests])
         "#};
         let (_ctx, mut live) = start(&source);
-        let mut stream = Stream::connect(events);
+        let mut stream = subscribe(events);
         exchange(&mut live, move || {
             assert_eq!(http_post(port, "/publish", "a"), "published");
             assert_eq!(stream.next().as_deref(), Some("data: one\n\n"));

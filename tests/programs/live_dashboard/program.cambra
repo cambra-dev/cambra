@@ -1,0 +1,31 @@
+# One form per input line, for example meter=lab&watts=40 or meter=lab&op=remove.
+# Every connected client sees the same totals. Keep stdin open to keep serving.
+import std::http
+import std::http::events(port="{PORT}", path="/load") as dashboard
+import std::io::stdin
+import std::io::stdout
+import std::string
+
+meters: Cell(Map(String, Int)) := empty_map()
+
+@Materialize
+def demand() => {active: Int, watts: Int} requires Transaction:
+    positive = [w for w in values(meters) if w > 0]
+    (active=sum([1 for w in positive]), watts=sum(positive))
+
+step := 0
+for line in stdin::lines():
+    step += 1
+    meter = http::form_field(line, "meter").unwrap_or("")
+    watts = string::parse_int(http::form_field(line, "watts").unwrap_or("")).unwrap_or(0)
+    op = http::form_field(line, "op").unwrap_or("set")
+    with begin():
+        if op == "remove":
+            meters.remove(meter)
+        else:
+            meters[meter] := watts
+        row = demand()
+        counts = string::from_int(step) + " " + string::from_int(row.active)
+        text = counts + " " + string::from_int(row.watts)
+        dashboard::send(text)
+        stdout::writeln(text)

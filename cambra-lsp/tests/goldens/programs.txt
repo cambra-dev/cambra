@@ -268,6 +268,24 @@ symbols:
   module std::string 2:1-2:19 (name 2:8-2:19)
 folds:
   4-5
+== tests/programs/live_dashboard/program.cambra
+diagnostics:
+symbols:
+  module std::http 3:1-3:17 (name 3:8-3:17)
+  module dashboard 4:1-4:67 (name 4:58-4:67)
+  module std::io::stdin 5:1-5:22 (name 5:8-5:22)
+  module std::io::stdout 6:1-6:23 (name 6:8-6:23)
+  module std::string 7:1-7:19 (name 7:8-7:19)
+  variable meters 9:1-9:46 (name 9:1-9:7)
+  function demand 11:1-14:61 (name 12:5-12:11)
+  variable step 16:1-16:10 (name 16:1-16:5)
+folds:
+  1-2 comment
+  12-14
+  17-31
+  22-31
+  23-24
+  25-26
 == tests/programs/nonneg_inventory/program.cambra
 diagnostics:
   11:12-11:15 found 'identifier', expected binary operator, comparison operator, boolean operator, postfix operation, augmented-assignment operator, 'newline', 'if', '<<', '<:', '^=', '->', '=>', '|=>', '**', '=', '!', ',', ':', ':=', '::', or ';'
@@ -330,6 +348,55 @@ symbols:
   variable y 7:1-7:29 (name 7:1-7:2)
 folds:
   4-5
+== tests/programs/shared_list/program.cambra
+diagnostics:
+symbols:
+  module std::http 4:1-4:17 (name 4:8-4:17)
+  module std::string 5:1-5:19 (name 5:8-5:19)
+  module edits 7:1-7:74 (name 7:69-7:74)
+  module next_up 8:1-8:75 (name 8:68-8:75)
+  module detail 9:1-9:74 (name 9:68-9:74)
+  variable acks 10:1-10:27 (name 10:1-10:5)
+  variable heads 11:1-11:28 (name 11:1-11:6)
+  variable details 12:1-12:30 (name 12:1-12:8)
+  variable tasks 14:1-14:95 (name 14:1-14:6)
+  function first 16:1-19:83 (name 17:5-17:10)
+folds:
+  1-3 comment
+  17-19
+  21-33
+  28-33
+  29-30
+  31-32
+  35-39
+  37-39
+  41-45
+  43-45
+== tests/programs/shared_world/program.cambra
+diagnostics:
+symbols:
+  module std::http 3:1-3:17 (name 3:8-3:17)
+  module std::string 4:1-4:19 (name 4:8-4:19)
+  module moves 6:1-6:74 (name 6:69-6:74)
+  module zones 7:1-7:73 (name 7:68-7:73)
+  module players 8:1-8:77 (name 8:70-8:77)
+  variable acks 9:1-9:27 (name 9:1-9:5)
+  variable totals 10:1-10:29 (name 10:1-10:7)
+  variable positions 11:1-11:32 (name 11:1-11:10)
+  variable world 13:1-13:68 (name 13:1-13:6)
+  function power_by_zone 15:1-17:83 (name 16:5-16:18)
+folds:
+  1-2 comment
+  16-17
+  19-30
+  25-30
+  26-27
+  28-29
+  32-38
+  34-38
+  35-37
+  40-44
+  42-44
 == tests/programs/source_accumulator/program.cambra
 diagnostics:
 symbols:

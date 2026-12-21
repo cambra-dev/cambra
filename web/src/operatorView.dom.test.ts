@@ -134,6 +134,13 @@ function settled(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
+const mounted: OperatorView[] = [];
+
+afterEach(() => {
+  for (const view of mounted.splice(0)) view.dispose();
+  document.body.replaceChildren();
+});
+
 async function mountGraph(
   snap: Snapshot,
   paneId: string,
@@ -144,6 +151,7 @@ async function mountGraph(
   const store = new Store(snap);
   const pane = operatorPaneById(snap, paneId);
   const view = new OperatorView(body, store, pane, new RowLayout(), storage);
+  mounted.push(view);
   await view.draw();
   return { store, body, pane, view };
 }
@@ -406,8 +414,15 @@ describe("an operator's constants", () => {
     "%s: each takes a line in its reader, by role, in the reader's input order",
     async (_, snap) => {
       const { body, pane } = await mountGraph(snap, "post-conversion");
+      // Index the boxes once. A fresh selector per reader scans the whole drawing
+      // and leaves the DOM engine caching thousands of one-use selectors.
+      const boxes = new Map(
+        [...body.querySelectorAll<HTMLElement>(".graph-node[data-node-id]")].map(
+          (box) => [Number(box.dataset.nodeId), box] as const,
+        ),
+      );
       for (const reader of pane.nodes) {
-        const box = body.querySelector(`.graph-node[data-node-id="${reader.nodeId}"]`);
+        const box = boxes.get(reader.nodeId);
         if (!box) continue;
         const drawn = [...box.querySelectorAll<HTMLElement>(":scope > .graph-chip")].map((c) => [
           Number(c.dataset.nodeId),

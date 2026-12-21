@@ -80,7 +80,7 @@ fn compile_error_message(source: &str, needle: &str) -> String {
     msg
 }
 
-fn with_port(source: &str, port: u16) -> String {
+pub(super) fn with_port(source: &str, port: u16) -> String {
     source
         .replace("{PORT}", &port.to_string())
         .replace("port=\"8080\"", &format!("port=\"{port}\""))
