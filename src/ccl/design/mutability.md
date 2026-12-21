@@ -3461,9 +3461,13 @@ An inner loop's writer is the exception: it takes a copy of the bindings it read
 around it with the enclosing loop's own position (`v = t + j`), read in the inner loop, never
 completes when op-conversion lifts it through both iterations. Each lambda, aggregate and cast in
 the inner loop's history takes one `let` for each binding it reads as a value, and for each binding
-those read in turn, and its reads are renamed to the copies. A copy is bounded by the number of
-bindings, whatever the number of reads. Each copied `let` binds a fresh name, since two copies in
-sibling positions of one writer body reach the same scope, where two bindings of one name shadow.
+those read in turn, and its reads are renamed to the copies. A binding whose definition contains a
+recurrence stays at its enclosing position. A later writer reads its result there, just as it reads
+a history bound by a `letrec` there. In particular, when a branch merges the results of a loop,
+copying the merge into the next loop would give the earlier loop a second history. A copy is
+bounded by the number of bindings, whatever the number of reads. Each copied `let` binds a fresh
+name, since two copies in sibling positions of one writer body reach the same scope, where two
+bindings of one name shadow.
 
 The inner loop's history lambda (`λ __pos → let __prev = … ▷ get_prev_seq in …`) takes no copy.
 `sink_prefix` descends into it and gives copies to the lambdas, aggregates and casts beneath it, the

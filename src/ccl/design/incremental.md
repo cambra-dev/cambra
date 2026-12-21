@@ -1283,9 +1283,21 @@ over eight transactions for each of seeds 1 through 4. The maximum and the diffe
 ignored by default for their time and memory use.
 
 All four views follow their writes in the three-transaction test. In the differential test the
-maximum of `price_of` per `qty` group reaches execution, where the process can exceed
-16 GB while setting up notifications. The other three views are the filtered join summed per
-looked-up category, the sum of `qty` per looked-up category and the stored collection
+maximum of `price_of` per `qty` group has two conditional writes to `products`. Each write
+walks an index group before and after the write. The second write reads the first branch's
+result at the transaction's position. Copying that result's definition into the second
+write's loops would repeat the first write's histories, including the types that lambda
+elimination builds for them. The
+[writer placement rule](mutability.md#reading-a-cell-after-a-write-in-the-block)
+keeps those histories at their original positions
+(`each_conditional_loop_has_one_history` in `tests/it/compilation_pipeline/transactions.rs`).
+
+For seed 1 the four loops and the commit group give five `letrec` groups after transaction
+lowering. Lambda elimination produces about 75,000 term nodes. In a release run the process
+holds about 7.4 GiB at the end of planning and peaks at 9.5 GiB during execution.
+
+The other three views are the filtered join summed per looked-up category, the sum of `qty` per
+looked-up category and the stored collection
 `box([price_of(o.sku) for o in values(orders)])`. A skipped write can leave a branch with no
 row for the transaction. The [flat union](../../interpreter/design-operators.md#joining-branch-results)
 retains the branch's statements of absent keys so the loop can complete
@@ -1315,7 +1327,7 @@ A loop over the keys of a cell's entry inside a transaction plans
   refused (`a_refusal_names_the_subterm_and_its_read`, cases
   `groups_whose_members_look_up_a_written_cell`, `a_filtered_join_grouped_by_a_looked_up_field`,
   `groups_keyed_through_a_lookup` and `a_stored_collection_of_lookups`). With the gate lifted,
-  the grouped maximum can exceed 16 GB ([Re-entry](#re-entry)).
+  the grouped maximum still has a high compilation cost ([Re-entry](#re-entry)).
 - **Each write site holds its own copy of the maintenance.** A function that writes a cell cannot
   be bound inside a transaction (`pin_a_function_bound_in_a_transaction_writes_a_cell`).
 - **Entry validation covers only some hidden maps.** The group counts have plans, but the

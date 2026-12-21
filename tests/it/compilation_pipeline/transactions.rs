@@ -13187,3 +13187,153 @@ fn pin_the_keys_of_a_final_map_after_a_transaction() {
         "[1]",
     );
 }
+
+/// The outer comprehension pairs each key with a map built at that key. After inference the
+/// projection of the map and the pair disagree about the map's type.
+#[test]
+#[should_panic(
+    expected = "post-inference produced an invalid tree: [Type mismatch for projection `.1`"
+)]
+fn pin_a_map_of_maps_built_by_nested_comprehensions() {
+    let code = indoc! {r#"
+        idx: Cell(Map(Int, Map(Int, Int))) := box(map([(k, box(map([(k, k) for u in [()]]))) for k in [1, 2]]))
+        out = test_sink()
+        with begin():
+            out << idx
+    "#};
+    check_sink(code, "[[1: [1: 1], 2: [2: 2]]]");
+}
+
+/// A later loop reads the merge of earlier writes. The merge contains the earlier loop,
+/// which has one history however many later loops read the merge.
+#[test]
+fn each_conditional_loop_has_one_history() {
+    let code = indoc! {r#"
+        idx: Cell(Map(Int, Int)) := box(map([(1, 1)]))
+        products: Cell(Map(Int, Int)) := box(map([(1, 9)]))
+        prices: Cell(Map(Int, Int)) := empty_map()
+        out = test_sink()
+        for t in [1, 2, 3]:
+            with begin():
+                if t == 1:
+                    products[1] := t
+                    for r in keys(idx):
+                        prices[r] := products[r].unwrap_or(0)
+                if t == 2:
+                    products[1] := t
+                    for r in keys(idx):
+                        prices[r] := products[r].unwrap_or(0)
+                if t == 3:
+                    products[1] := t
+                    for r in keys(idx):
+                        prices[r] := products[r].unwrap_or(0)
+                out << prices
+    "#};
+    fn histories(e: &cambra::ccl::Expr) -> usize {
+        let mut count = usize::from(matches!(e.node, cambra::ccl::TypedExprNode::LetRec { .. }));
+        e.walk_children(|c| count += histories(c));
+        count
+    }
+    let mut ctx = GlobalContext::default();
+    ctx.register_test_sink("out");
+    let tree = ctx
+        .sources_and_sinks()
+        .compile_to(
+            &LoadedProgram::test(code),
+            cambra::ccl::context::Phase::Transact,
+        )
+        .unwrap();
+    // The commit group and the three inner loops.
+    assert_eq!(histories(&tree), 4);
+    check_sink(code, "[[1: 1], [1: 2], [1: 3]]");
+}
+
+/// The second loop reads the map built by the first at the same keys.
+#[test]
+#[should_panic(expected = "letrec recognition: snapshot slot is not")]
+fn pin_two_loops_in_one_arm_pass_a_map_from_one_to_the_other() {
+    let code = indoc! {r#"
+        idx: Cell(Map(Int, Int)) := box(map([(1, 1)]))
+        m: Cell(Map(Int, Int)) := empty_map()
+        v: Cell(Map(Int, Int)) := empty_map()
+        out = test_sink()
+        for t in [1, 2]:
+            with begin():
+                if t == 1:
+                    for r in keys(idx):
+                        m[r] := t
+                    for r in keys(idx):
+                        v[r] := m[r].unwrap_or(0)
+                out << v
+    "#};
+    check_sink(code, "[[1: 1], [1: 1]]");
+}
+
+/// Planning loses track of the first history when the second loop reads the edited map.
+#[test]
+#[should_panic(expected = "letrec recognition: unhandled history read")]
+fn pin_a_maximum_after_removing_and_reinserting_an_entry_in_two_loops() {
+    let code = indoc! {r#"
+        idx: Cell(Map(Int, Int)) := box(map([(1, 1)]))
+        products: Cell(Map(Int, Int)) := box(map([(1, 9)]))
+        members: Cell(Map(Int, Map(Int, Int))) := empty_map()
+        maxima: Cell(Map(Int, Int)) := empty_map()
+        with begin():
+            members[1] := box(map([(1, 9), (2, 5)]))
+        out = test_sink()
+        def maximum(g: Option(Map(Int, Int))) => Int:
+            match g:
+                case Option::some(m):
+                    max([p for p in values(m)])
+                case Option::none:
+                    0
+        for t in [1]:
+            with begin():
+                if t == 1:
+                    for r in keys(idx):
+                        match members[r]:
+                            case Option::some(m):
+                                members[r]!.remove(r)
+                            case Option::none:
+                                _ = ()
+                        maxima[r] := maximum(members[r])
+                    products[t] := 3
+                    for r in keys(idx):
+                        match members[r]:
+                            case Option::some(m):
+                                members[r]![r] := products[r].unwrap_or(0)
+                            case Option::none:
+                                _ = ()
+                        maxima[r] := maximum(members[r])
+                out << maxima
+    "#};
+    check_sink(code, "[[1: 5]]");
+}
+
+/// The inner loop updates the group at the enclosing position and reads its new maximum.
+/// Skipping the loop in the next transaction leaves that maximum in place.
+#[test]
+fn a_group_maximum_in_a_loop_at_the_outer_position() {
+    let code = indoc! {r#"
+        idx: Cell(Map(Int, Int)) := box(map([(1, 1)]))
+        m: Cell(Map(Int, Map(Int, Int))) := empty_map()
+        v: Cell(Map(Int, Int)) := empty_map()
+        out = test_sink()
+        for t in [1, 2]:
+            with begin():
+                if t == 1:
+                    for r in keys(idx):
+                        match m[t]:
+                            case Option::some(g):
+                                m[t]![r] := t
+                            case Option::none:
+                                m[t] := box(map([(r, t) for u in [()]]))
+                        match m[t]:
+                            case Option::some(g):
+                                v[t] := max([p for p in values(g)])
+                            case Option::none:
+                                _ = ()
+                out << v
+    "#};
+    check_sink(code, "[[1: 1], [1: 1]]");
+}

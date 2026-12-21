@@ -6253,6 +6253,12 @@ fn has_own_domain(e: &Expr) -> bool {
     )
 }
 
+/// A loop's history stays at its position, including when a branch returns it inside a
+/// larger definition. Copying that definition into the next writer repeats the entire loop.
+fn contains_recurrence(e: &Expr) -> bool {
+    matches!(e.node, TypedExprNode::LetRec { .. }) || e.any_child(contains_recurrence)
+}
+
 /// Bind, inside each [`has_own_domain`] node of an inner loop's history lambda in `e`, a copy of
 /// each transparent binding in `scope` the node reads ([`copy_bindings_into`]). `in_history` says
 /// whether `e` is inside one.
@@ -6296,6 +6302,10 @@ fn copy_into_inner_writers(e: &mut Expr, scope: &mut Vec<Kept>, in_history: bool
         && binding.transparency == BindingTransparency::Transparent
     {
         copy_into_inner_writers(bound_expr, scope, in_history);
+        if contains_recurrence(bound_expr) {
+            copy_into_inner_writers(body, scope, in_history);
+            return;
+        }
         // The scope holds the value for copying, and the `let` itself stays in the tree.
         scope.push(Kept::Let(
             None,
@@ -6667,6 +6677,69 @@ mod tests {
         assert_eq!(second.ty, row_above(&first.name));
         assert_eq!(crate::ccl::ccl_utils::count_free(&second.name, body), 2);
         assert!(!reads(&x, &pair) && !reads(&y, &pair));
+    }
+
+    /// A writer copies the value whose refinement reads the earlier history. The refinement
+    /// continues to name the enclosing binding, even when it is the only read of that binding.
+    #[test]
+    fn an_inner_writer_keeps_the_history_its_copied_type_reads_in_scope() {
+        let history = Name::fresh("history");
+        let x = Name::fresh("x");
+        let y = Name::fresh("y");
+        let int = Type::Base(BaseType::Int);
+        let row = row_above(&x);
+        let previous = Expr::letrec(
+            vec![(binding(history.clone(), int.clone()), typed_literal(1))],
+            tvar(&history, int.clone()),
+        )
+        .with_ty(int.clone());
+        let writer = Expr::lambda(
+            Name::fresh("position"),
+            Occurrence::mint(),
+            int.clone(),
+            Expr::binop(
+                tvar(&y, row.clone()),
+                crate::ccl::BinOpKind::Compare(crate::ccl::CompareKind::Greater),
+                typed_literal(0),
+            )
+            .with_ty(Type::Base(BaseType::Bool)),
+        );
+        let mut inner = Expr::let_in(
+            binding(x.clone(), int),
+            previous,
+            Expr::let_in(
+                binding(y.clone(), row.clone()),
+                typed_literal(2).with_ty(row.clone()),
+                writer,
+            ),
+        );
+        copy_into_inner_writers(&mut inner, &mut Vec::new(), true);
+        let inner = drop_unread_lets(inner);
+        let TypedExprNode::Let {
+            binding: outer,
+            body,
+            ..
+        } = &inner.node
+        else {
+            panic!("missing earlier history")
+        };
+        assert_eq!(outer.name, x);
+        let TypedExprNode::Lambda { body, .. } = &body.node else {
+            panic!("missing writer")
+        };
+        let TypedExprNode::Let {
+            binding: copy,
+            body,
+            ..
+        } = &body.node
+        else {
+            panic!("missing copy")
+        };
+        assert_ne!(copy.name, y);
+        assert_eq!(copy.ty, row);
+        assert!(reads(&copy.name, body));
+        assert!(reads(&x, body));
+        assert!(!reads(&y, body));
     }
 
     #[test]
