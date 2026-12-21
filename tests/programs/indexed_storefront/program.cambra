@@ -1,0 +1,58 @@
+# One form per line. Replace a customer, a product or an order line.
+# Each receipt shows the step and the top category total and distinct buyers for eu, then us.
+import std::http
+import std::io::stdin
+import std::io::stdout
+import std::string
+
+orders: Cell(Map(String, {customer: String, sku: String, qty: Int, active: Bool})) := empty_map()
+products: Cell(Map(String, {price: Int, category: String})) := empty_map()
+customers: Cell(Map(String, String)) := empty_map()
+
+def line(customer: String, sku: String, qty: Int) => {
+    region: String, category: String, customer: String, amount: Int
+} requires Transaction:
+    product = products[sku].unwrap_or((price=0, category=""))
+    (region=customers[customer].unwrap_or(""), category=product.category,
+     customer=customer, amount=qty * product.price)
+
+@Materialize
+def joined() => Map(String, {
+    region: String, category: String, customer: String, amount: Int
+}) requires Transaction:
+    box([
+        line(o.customer, o.sku, o.qty)
+        for o in values(orders) if o.active
+    ])
+
+def report(region: String) => String requires Transaction:
+    live = [o for o in values(joined()) if o.region == region]
+    sales = [sum([o.amount for o in g]) for g in groupby(live, \o -> o.category)]
+    buyers = sum([1 for c in set([o.customer for o in live])])
+    if buyers == 0:
+        "- -"
+    else:
+        string::from_int(max(sales)) + " " + string::from_int(buyers)
+
+def field(form: String, key: String) => String:
+    http::form_field(form, key).unwrap_or("")
+
+def number(form: String, key: String) => Int:
+    string::parse_int(field(form, key)).unwrap_or(0)
+
+step := 0
+for form in stdin::lines():
+    step += 1
+    kind = field(form, "kind")
+    id = field(form, "id")
+    with begin():
+        if kind == "customer":
+            customers[id] := field(form, "region")
+        if kind == "product":
+            products[id] := (price=number(form, "price"), category=field(form, "category"))
+        if kind == "order":
+            orders[id] := (
+                customer=field(form, "customer"), sku=field(form, "sku"),
+                qty=number(form, "qty"), active=field(form, "status") != "cancelled"
+            )
+        stdout::writeln(string::from_int(step) + " " + report("eu") + " " + report("us"))

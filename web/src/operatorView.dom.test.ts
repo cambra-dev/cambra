@@ -15,7 +15,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   GRAPH_KEY_OPEN_KEY,
@@ -146,14 +146,29 @@ async function mountGraph(
   paneId: string,
   storage: Pick<Storage, "getItem" | "setItem"> | null = null,
 ): Promise<{ store: Store; body: HTMLElement; pane: OperatorPane; view: OperatorView }> {
+  const drawing = await renderGraph(snap, paneId, storage);
+  mounted.push(drawing.view);
+  return drawing;
+}
+
+async function renderGraph(
+  snap: Snapshot,
+  paneId: string,
+  storage: Pick<Storage, "getItem" | "setItem"> | null,
+) {
   const body = document.createElement("div");
   document.body.appendChild(body);
   const store = new Store(snap);
   const pane = operatorPaneById(snap, paneId);
   const view = new OperatorView(body, store, pane, new RowLayout(), storage);
-  mounted.push(view);
-  await view.draw();
-  return { store, body, pane, view };
+  try {
+    await view.draw();
+    return { store, body, pane, view };
+  } catch (error) {
+    view.dispose();
+    body.remove();
+    throw error;
+  }
 }
 
 /**
@@ -312,11 +327,27 @@ describe("OperatorView", () => {
   });
 });
 
-describe("every gallery program", () => {
-  // The model's two guarantees, over every operator graph the gallery has
-  // rather than the one a test happened to pick.
-  it.each(withOperators)("%s: draws every id once and lays out no cycle", async (_, snap) => {
-    const { body, pane } = await mountGraph(snap, "post-conversion");
+// These five checks only read the finished drawing. Render once per program,
+// release its subscriptions immediately, and retain the DOM only for its suite.
+describe.each(withOperators)("every gallery program > %s", (_, snap) => {
+  const pane = operatorPaneById(snap, "post-conversion");
+  let body: HTMLElement;
+  const boxes = new Map<number, HTMLElement>();
+  beforeAll(async () => {
+    const drawing = await renderGraph(snap, pane.id, null);
+    body = drawing.body;
+    drawing.view.dispose();
+    body.remove();
+    for (const box of body.querySelectorAll<HTMLElement>(".graph-node[data-node-id]")) {
+      boxes.set(Number(box.dataset.nodeId), box);
+    }
+  });
+  afterAll(() => {
+    boxes.clear();
+    body?.replaceChildren();
+  });
+
+  it("draws every id once and lays out no cycle", () => {
     const drawn = idsOf(body, "[data-node-id]").sort((a, b) => a - b);
     expect(drawn).toEqual(pane.nodes.map((n) => n.nodeId).sort((a, b) => a - b));
 
@@ -337,15 +368,14 @@ describe("every gallery program", () => {
     expect(graph.nodes.every((n) => acyclic(n.id))).toBe(true);
   });
 
-  it.each(withOperators)(
-    "%s: draws each box's whole tiling, and the lines its height was sized for",
-    async (_, snap) => {
-      const { body, pane } = await mountGraph(snap, "post-conversion");
+  it(
+    "draws each box's whole tiling, and the lines its height was sized for",
+    () => {
       const byId = new Map(pane.nodes.map((n) => [n.nodeId, n]));
       // The header and padding are the same for every box, so what a box's
       // height holds beyond its lines is one number across the pane.
       const fixed = new Set<number>();
-      for (const box of body.querySelectorAll<HTMLElement>(".graph-node[data-node-id]")) {
+      for (const box of boxes.values()) {
         const node = byId.get(Number(box.dataset.nodeId))!;
         const tiling = [...box.querySelectorAll(":scope > .graph-line.node-type")];
         expect(tiling.map((l) => l.textContent).join("")).toBe(node.tiling ?? "");
@@ -356,6 +386,62 @@ describe("every gallery program", () => {
       expect(fixed.size).toBe(pane.nodes.length === 0 ? 0 : 1);
     },
   );
+
+  it(
+    "each constant takes a line in its reader, by role, in the reader's input order",
+    () => {
+      for (const reader of pane.nodes) {
+        const box = boxes.get(reader.nodeId);
+        if (!box) continue;
+        const drawn = [...box.querySelectorAll<HTMLElement>(":scope > .graph-chip")].map((c) => [
+          Number(c.dataset.nodeId),
+          c.querySelector(".graph-chip-role")?.textContent,
+        ]);
+        const chips = new Set(drawn.map(([id]) => id));
+        const expected = reader.inputs
+          .filter((e) => chips.has(e.subscribed))
+          .map((e) => [e.subscribed, `${roleLabel(e.role)}: `]);
+        expect(drawn).toEqual(expected);
+      }
+    },
+  );
+
+  const keyTexts = (body: HTMLElement): string[] =>
+    [...body.querySelectorAll(".graph-key-text")].map((t) => t.textContent ?? "");
+
+  // Each item against the drawing's own elements: an item for something the
+  // graph does not draw explains nothing, and a missing one leaves a mark
+  // unexplained.
+  it("keys exactly what the graph draws", () => {
+    const drawn = (selector: string) => body.querySelector(`.graph-canvas ${selector}`) !== null;
+    const keyed = keyTexts(body);
+    expect(keyed.includes("owned input")).toBe(drawn(".graph-edge-value:not(.graph-edge-back)"));
+    expect(keyed.includes("shared input")).toBe(drawn(".graph-edge-share:not(.graph-edge-back)"));
+    expect(keyed.includes("wired late, closing a cycle")).toBe(drawn(".graph-edge-back"));
+    expect(keyed.includes("FanOutSlot")).toBe(drawn(".graph-glyph"));
+    expect(keyed.includes("constant read at fn")).toBe(drawn(".graph-chip"));
+    expect(keyed.includes("input the edge fills")).toBe(drawn(".graph-role"));
+    expect(keyed).toContain("selected");
+    expect(keyed).toContain("reached by a pane link");
+    const families = (where: string) =>
+      new Set(
+        [...body.querySelectorAll<HTMLElement>(`${where} .graph-swatch`)].map(
+          (swatch) => swatch.dataset.family,
+        ),
+      );
+    const keyFamilies = families(".graph-key");
+    const drawnFamilies = families(".graph-canvas");
+    for (const [family] of FAMILIES) {
+      expect(keyFamilies.has(family)).toBe(drawnFamilies.has(family));
+    }
+  });
+
+  it("marks each box with its operator's family", () => {
+    for (const box of body.querySelectorAll<HTMLElement>(".graph-canvas .graph-node")) {
+      const label = box.querySelector(".node-label")!.textContent!;
+      expect(box.querySelector<HTMLElement>(".graph-swatch")?.dataset.family).toBe(familyOf(label));
+    }
+  });
 });
 
 describe("an operator's inputs", () => {
@@ -407,35 +493,6 @@ describe("an operator's inputs", () => {
     const expected = graph.edges.filter((e) => labelled.has(e.id)).map((e) => e.role).sort();
     expect(drawn).toEqual(expected);
   });
-});
-
-describe("an operator's constants", () => {
-  it.each(withOperators)(
-    "%s: each takes a line in its reader, by role, in the reader's input order",
-    async (_, snap) => {
-      const { body, pane } = await mountGraph(snap, "post-conversion");
-      // Index the boxes once. A fresh selector per reader scans the whole drawing
-      // and leaves the DOM engine caching thousands of one-use selectors.
-      const boxes = new Map(
-        [...body.querySelectorAll<HTMLElement>(".graph-node[data-node-id]")].map(
-          (box) => [Number(box.dataset.nodeId), box] as const,
-        ),
-      );
-      for (const reader of pane.nodes) {
-        const box = boxes.get(reader.nodeId);
-        if (!box) continue;
-        const drawn = [...box.querySelectorAll<HTMLElement>(":scope > .graph-chip")].map((c) => [
-          Number(c.dataset.nodeId),
-          c.querySelector(".graph-chip-role")?.textContent,
-        ]);
-        const chips = new Set(drawn.map(([id]) => id));
-        const expected = reader.inputs
-          .filter((e) => chips.has(e.subscribed))
-          .map((e) => [e.subscribed, `${roleLabel(e.role)}: `]);
-        expect(drawn).toEqual(expected);
-      }
-    },
-  );
 });
 
 describe("the copy text", () => {
@@ -624,39 +681,6 @@ describe("a back edge and a late one", () => {
 });
 
 describe("the graph's key", () => {
-
-  const keyTexts = (body: HTMLElement): string[] =>
-    [...body.querySelectorAll(".graph-key-text")].map((t) => t.textContent ?? "");
-
-  // Each item against the drawing's own elements: an item for something the
-  // graph does not draw explains nothing, and a missing one leaves a mark
-  // unexplained.
-  it.each(withOperators)("%s: keys exactly what the graph draws", async (_, snap) => {
-    const { body } = await mountGraph(snap, "post-conversion");
-    const drawn = (selector: string) => body.querySelector(`.graph-canvas ${selector}`) !== null;
-    const keyed = keyTexts(body);
-    expect(keyed.includes("owned input")).toBe(drawn(".graph-edge-value:not(.graph-edge-back)"));
-    expect(keyed.includes("shared input")).toBe(drawn(".graph-edge-share:not(.graph-edge-back)"));
-    expect(keyed.includes("wired late, closing a cycle")).toBe(drawn(".graph-edge-back"));
-    expect(keyed.includes("FanOutSlot")).toBe(drawn(".graph-glyph"));
-    expect(keyed.includes("constant read at fn")).toBe(drawn(".graph-chip"));
-    expect(keyed.includes("input the edge fills")).toBe(drawn(".graph-role"));
-    expect(keyed).toContain("selected");
-    expect(keyed).toContain("reached by a pane link");
-    for (const [family] of FAMILIES) {
-      const swatch = `.graph-swatch[data-family="${family}"]`;
-      expect(body.querySelector(`.graph-key ${swatch}`) !== null).toBe(drawn(swatch));
-    }
-  });
-
-  it.each(withOperators)("%s: marks each box with its operator's family", async (_, snap) => {
-    const { body } = await mountGraph(snap, "post-conversion");
-    for (const box of body.querySelectorAll<HTMLElement>(".graph-canvas .graph-node")) {
-      const label = box.querySelector(".node-label")!.textContent!;
-      expect(box.querySelector<HTMLElement>(".graph-swatch")?.dataset.family).toBe(familyOf(label));
-    }
-  });
-
   // The samples share the drawing's styling rules but not its class names, so
   // a query for the drawing's elements counts the drawing only.
   it("holds nothing a query for the drawing would find", async () => {

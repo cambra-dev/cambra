@@ -129,6 +129,32 @@ wait for the response, and compare each observation with a fresh computation fro
 current rows, including both ends of a move. The dashboard test advances the input
 frontier one line at a time and reads each event without closing the source.
 
+The [indexed storefront](../tests/programs/indexed_storefront/) reads one form per line from
+stdin. It keeps customers by ID, products by SKU and order lines by line ID. Its materialized view
+joins each live line to the current customer and product. Repricing a product or moving a customer
+therefore affects existing sales without sending those orders again. Send a replacement with
+the same line ID and `status=cancelled` to cancel it. Use distinct IDs for different lines of a
+multi-item order. The line records whether it is active when the edit arrives. A single product
+lookup supplies both the current category and the price used to compute revenue.
+
+Each receipt gives the input step, then the largest category total and the number of distinct
+active customers in Europe and the US, in that order. A region with no sales prints `- -`.
+A present category can have zero revenue. The report groups the current joined lines when read.
+
+```bash
+cargo run -- tests/programs/indexed_storefront/program.cambra <<'EDITS'
+kind=customer&id=ann&region=eu
+kind=product&id=book&category=books&price=5
+kind=order&id=first&customer=ann&sku=book&qty=2
+kind=product&id=book&category=books&price=3
+kind=customer&id=ann&region=us
+kind=order&id=first&customer=ann&sku=book&qty=2&status=cancelled
+EDITS
+```
+
+Step 3 reports `3 10 1 - -`. Step 4 reprices the same sale to 6. Step 5 moves it to the US,
+and step 6 removes the last customer and sale.
+
 ## Timing a compile
 
 [`tests/programs/compile_timing.rs`](../tests/programs/compile_timing.rs) provides three ignored
@@ -200,6 +226,9 @@ read a fresh `--dump-snapshot` payload of every gallery program, which `write_ga
 [tests/it/inspector_wire.rs](../tests/it/inspector_wire.rs) writes before they run. A frontend test
 names the program it reads, so renaming a program renames it in those tests too.
 
+For each gallery program with an operator graph, the layout tests place it once. They check
+edge endpoints, curves, input order, box sizes and labels on the same drawing.
+
 `every_gallery_program_produces_a_valid_payload` in the same file enumerates gallery sources and
 checks their snapshot structure, including failed compilations. Runtime results and rejections
 remain the program tests' responsibility.
@@ -225,6 +254,7 @@ plan and the full dependency map.
 
 | Program | Use case | Exercises | Status | Notes / Blocker |
 | --- | --- | --- | --- | --- |
+| [indexed_storefront](../tests/programs/indexed_storefront/) | Regional sales | Indexed joins, grouped revenue and distinct buyers | Working | Reprices existing orders and moves buyers between regions. |
 | [live_dashboard](../tests/programs/live_dashboard/) | Current meter load | Filtered sums, stdin and SSE | Working | Reads a new count and load before EOF. |
 | [shared_list](../tests/programs/shared_list/) | A shared task queue | Grouped minima and keyed reads | Working | Equal ranks break ties by task ID. |
 | [shared_world](../tests/programs/shared_world/) | Zone power | Grouped sums over player positions | Working | A move updates the old and new zones. |

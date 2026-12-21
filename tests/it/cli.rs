@@ -235,13 +235,23 @@ impl Drop for RunningProgram {
 
 /// Run a finite command line and capture both streams. Files let the child write without
 /// waiting for the parent to drain a pipe.
-pub(crate) fn run_output(mut command: Command, dir: ScratchDir, input: &str) -> Output {
+pub(crate) fn run_output(command: Command, dir: ScratchDir, input: &str) -> Output {
+    run_output_within(command, dir, input, Duration::from_secs(30))
+}
+
+/// The limit covers startup, compilation and all input through process exit.
+pub(crate) fn run_output_within(
+    mut command: Command,
+    dir: ScratchDir,
+    input: &str,
+    limit: Duration,
+) -> Output {
     command
         .stdin(File::open(dir.write("stdin", input)).expect("open stdin"))
         .stdout(dir.create("stdout"))
         .stderr(dir.create("stderr"));
     let mut program = RunningProgram::spawn(&mut command, dir);
-    let status = program.wait_for_exit(Duration::from_secs(30));
+    let status = program.wait_for_exit(limit);
     Output {
         status,
         stdout: fs::read(program.dir.path().join("stdout")).expect("read stdout"),
