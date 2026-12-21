@@ -93,7 +93,7 @@ impl TileOperator for ExtractFinal {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        let input = BreakerInput::new(consumer, self.source.tiling(), false);
+        let input = BreakerInput::new(consumer, self.source.shared_tiling(), false);
         // Only source notifications reach the consumer. The default is subscribed eagerly
         // but pulled only after a terminal source has no live positions.
         let source_producer = self.source.clone().subscribe(
@@ -106,13 +106,8 @@ impl TileOperator for ExtractFinal {
                 .subscribe(d.tiling().universal_guard(), Box::new(|| {}), cx)
         });
         share_breaker(ExtractFinalProducer::new(
-            ProducerBase::new(
-                ExtractFinalProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            )
-            .breaking(input.downstream, input.placement),
+            ProducerBase::new(ExtractFinalProducer::alloc_id(), self.as_ref(), cx)
+                .breaking(input.downstream, input.placement),
             source_producer,
             default_producer,
         ))

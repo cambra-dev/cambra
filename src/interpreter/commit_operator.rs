@@ -2812,7 +2812,7 @@ impl TileOperator for CommitOperator {
             })
             .collect::<Vec<_>>();
         let n = writer_producers.len();
-        let base = ProducerBase::new(CommitProducer::alloc_id(), self.tiling(), self.clone(), cx);
+        let base = ProducerBase::new(CommitProducer::alloc_id(), self.as_ref(), cx);
         // Seed and writer entries all land on this store.
         let base = match placements.first() {
             Some(placement) => base.breaking(consumer, placement.clone()),
@@ -3596,7 +3596,7 @@ impl TileOperator for InductionStore {
         // what a pipeline beneath pushes for the store's pipeline once a planner places it, and
         // stops every push before then.
         let (entry, placement) =
-            crate::interpreter::dispatcher::Entry::unplaced(body_op.tiling().clone());
+            crate::interpreter::dispatcher::Entry::unplaced(body_op.shared_tiling());
         let body_producer = body_op.clone().subscribe(
             body_op.tiling().universal_guard(),
             crate::interpreter::notifications::through_values(
@@ -3621,13 +3621,8 @@ impl TileOperator for InductionStore {
                 (key.clone(), seed)
             })
             .collect();
-        let mut base = ProducerBase::new(
-            InductionStoreProducer::alloc_id(),
-            self.tiling(),
-            self.clone(),
-            cx,
-        )
-        .breaking(consumer, placement);
+        let mut base = ProducerBase::new(InductionStoreProducer::alloc_id(), self.as_ref(), cx)
+            .breaking(consumer, placement);
         if let Some(position) = &self.resumed_after {
             base.inherit_release(domain_prefix_over(
                 vec![position.value().clone()],
@@ -4406,12 +4401,7 @@ impl TileOperator for StoreFinalRead {
                 .clone()
                 .subscribe(self.store_op.tiling().universal_guard(), forward, cx);
         Box::new(StoreFinalReadProducer {
-            base: ProducerBase::new(
-                StoreFinalReadProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            ),
+            base: ProducerBase::new(StoreFinalReadProducer::alloc_id(), self.as_ref(), cx),
             store_producer,
             key: self.key.clone(),
             value_extent: self.value_extent.clone(),
@@ -4832,12 +4822,7 @@ impl TileOperator for StoreDenseRead {
         let consumer = shared_consumer(consumer);
 
         let store_producer = subscribe_forwarding_keeping_keys(&self.store_op, &consumer, cx);
-        let mut base = ProducerBase::new(
-            StoreDenseReadProducer::alloc_id(),
-            self.tiling(),
-            self.clone(),
-            cx,
-        );
+        let mut base = ProducerBase::new(StoreDenseReadProducer::alloc_id(), self.as_ref(), cx);
         base.inherit_release(inherited_release(&*store_producer, self.tiling()));
         let timer = match &self.read {
             StoreRead::Edits(_, Some(timer)) => Some((consumer, timer.clone())),
@@ -5726,7 +5711,7 @@ fn subscribe_transaction_driver_inputs(
     let consumer = shared_consumer(consumer);
     let source_news = crate::interpreter::tile_operators::Arrivals::new();
     let (entry, placement) =
-        crate::interpreter::dispatcher::Entry::unplaced(source_op.tiling().clone());
+        crate::interpreter::dispatcher::Entry::unplaced(source_op.shared_tiling());
     let entry = crate::interpreter::notifications::through_values(item_level, Box::new(entry));
     let source_producer = source_op.clone().subscribe(
         source_op.tiling().universal_guard(),
@@ -5734,7 +5719,7 @@ fn subscribe_transaction_driver_inputs(
         cx,
     );
     let store_entry =
-        crate::interpreter::dispatcher::Entry::at(placement.clone(), source_op.tiling().clone());
+        crate::interpreter::dispatcher::Entry::at(placement.clone(), source_op.shared_tiling());
     let wake = crate::interpreter::widening(Box::new(store_entry));
     let store_producer = store_op
         .clone()
@@ -5944,7 +5929,7 @@ impl TileOperator for InductionDriver {
     ) -> Box<dyn TileProducer> {
         let source_news = crate::interpreter::tile_operators::Arrivals::new();
         let (entry, placement) =
-            crate::interpreter::dispatcher::Entry::unplaced(self.source_op.tiling().clone());
+            crate::interpreter::dispatcher::Entry::unplaced(self.source_op.shared_tiling());
         let source_producer = self.source_op.clone().subscribe(
             self.source_op.tiling().universal_guard(),
             source_news.consumer(Box::new(entry)),
@@ -5952,7 +5937,7 @@ impl TileOperator for InductionDriver {
         );
         let mut subscribe = |op: &std::sync::Arc<dyn TileOperator>| {
             let entry =
-                crate::interpreter::dispatcher::Entry::at(placement.clone(), op.tiling().clone());
+                crate::interpreter::dispatcher::Entry::at(placement.clone(), op.shared_tiling());
             op.clone()
                 .subscribe(op.tiling().universal_guard(), Box::new(entry), cx)
         };
@@ -5964,13 +5949,8 @@ impl TileOperator for InductionDriver {
         let seeds = self.seeds.iter().map(subscribe).collect();
         let rendered = self.tiling().empty_tile();
         crate::interpreter::tile_operators::share_breaker(InductionDriverProducer {
-            base: ProducerBase::new(
-                InductionDriverProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            )
-            .breaking(shared_consumer(consumer), placement),
+            base: ProducerBase::new(InductionDriverProducer::alloc_id(), self.as_ref(), cx)
+                .breaking(shared_consumer(consumer), placement),
             read_keys: self.read_keys.clone(),
             state: std::sync::Mutex::new(InductionDriverState {
                 store_producer,
@@ -6888,7 +6868,8 @@ pub(super) fn finished_items(statement: &Predicate) -> Predicate {
 
 impl TransactDriver {
     pub(crate) fn share_map(&mut self, i: usize) {
-        let Tiling::DataFunction { codomain, .. } = &mut self.base.tiling else {
+        let Tiling::DataFunction { codomain, .. } = std::sync::Arc::make_mut(&mut self.base.tiling)
+        else {
             unreachable!()
         };
         let Tiling::Record(fields) = codomain.as_mut() else {
@@ -6988,13 +6969,8 @@ impl TileOperator for TransactDriver {
         }
         crate::interpreter::tile_operators::share_breaker(TransactDriverProducer {
             ordered: self.ordered,
-            base: ProducerBase::new(
-                TransactDriverProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            )
-            .breaking(inputs.consumer, inputs.placement),
+            base: ProducerBase::new(TransactDriverProducer::alloc_id(), self.as_ref(), cx)
+                .breaking(inputs.consumer, inputs.placement),
             writer: self.writer,
             read_keys: self.read_keys.clone(),
             write_only: self.write_only.clone(),
@@ -7991,13 +7967,8 @@ impl TileOperator for TransactWriter {
                 .clone()
                 .subscribe(body_tiling.universal_guard(), Box::new(entry), cx);
         crate::interpreter::tile_operators::share_breaker(TransactWriterProducer {
-            base: ProducerBase::new(
-                TransactWriterProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            )
-            .breaking(consumer, body_entry),
+            base: ProducerBase::new(TransactWriterProducer::alloc_id(), self.as_ref(), cx)
+                .breaking(consumer, body_entry),
             write_keys: self.write_keys.clone(),
             tap_fields: self.tap_fields.clone(),
             item_positions: self.item_positions.clone(),

@@ -203,12 +203,7 @@ impl TileOperator for RecordWrap {
                 .clone()
                 .subscribe(self.input.tiling().universal_guard(), consumer, cx);
         forwarding_subscription(RecordWrapProducer {
-            base: ProducerBase::new(
-                RecordWrapProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            ),
+            base: ProducerBase::new(RecordWrapProducer::alloc_id(), self.as_ref(), cx),
             name: self.name.clone(),
             level: self.level,
             input,
@@ -320,7 +315,7 @@ impl TileOperator for Zip {
             })
             .collect();
         Box::new(ZipProducer {
-            base: ProducerBase::new(ZipProducer::alloc_id(), self.tiling(), self.clone(), cx),
+            base: ProducerBase::new(ZipProducer::alloc_id(), self.as_ref(), cx),
             names: self.names.clone(),
             level: self.level,
             state: Mutex::new(ZipState::new(self.inputs.len())),
@@ -1319,12 +1314,7 @@ impl TileOperator for MakeRecord {
     ) -> Box<dyn TileProducer> {
         let shared = shared_consumer(consumer);
         forwarding_subscription(MakeRecordProducer {
-            base: ProducerBase::new(
-                MakeRecordProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            ),
+            base: ProducerBase::new(MakeRecordProducer::alloc_id(), self.as_ref(), cx),
             names: self.names.clone(),
             // A region of an operand names that field of the record.
             inputs: self
@@ -1573,12 +1563,7 @@ impl TileOperator for SelectField {
                 .clone()
                 .subscribe(input_tiling.universal_guard(), consumer, cx);
         forwarding_subscription(SelectFieldProducer {
-            base: ProducerBase::new(
-                SelectFieldProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            ),
+            base: ProducerBase::new(SelectFieldProducer::alloc_id(), self.as_ref(), cx),
             input: input_producer,
             name: self.name.clone(),
         })

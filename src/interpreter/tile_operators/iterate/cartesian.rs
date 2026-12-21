@@ -39,12 +39,7 @@ pub(super) fn subscribe(
     let mut fields: Vec<_> = fields.iter().map(|(n, e)| (n.clone(), e.clone())).collect();
     fields.sort_by(|(a, _), (b, _)| a.cmp(b));
     IterateExtent::add_all_source_handles(&op.extent, cx);
-    let base = ProducerBase::new(
-        IterateExtentProducer::alloc_id(),
-        op.tiling(),
-        op.clone(),
-        cx,
-    );
+    let base = ProducerBase::new(IterateExtentProducer::alloc_id(), op.as_ref(), cx);
     let mut holds = Vec::new();
     for (side, (_, extent)) in fields.iter().enumerate() {
         let mut sources = Vec::new();

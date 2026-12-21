@@ -4120,7 +4120,7 @@ fn compile_version(
         let universal = op.tiling().universal_guard();
         if returns_value {
             let (entry, placement) =
-                crate::interpreter::dispatcher::Entry::unplaced(op.tiling().clone());
+                crate::interpreter::dispatcher::Entry::unplaced(op.shared_tiling());
             let producer =
                 op.clone()
                     .subscribe(universal, Box::new(entry), ctx.subscribe_context());

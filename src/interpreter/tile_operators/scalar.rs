@@ -109,13 +109,8 @@ impl TileOperator for Constant {
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
         Box::new(ConstantProducer {
-            base: ProducerBase::new(
-                ConstantProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            )
-            .leaf(crate::interpreter::notifications::shared_consumer(consumer)),
+            base: ProducerBase::new(ConstantProducer::alloc_id(), self.as_ref(), cx)
+                .leaf(crate::interpreter::notifications::shared_consumer(consumer)),
             operator: self.clone(),
         })
     }
@@ -325,12 +320,7 @@ impl TileOperator for VariantWrap {
             cx,
         );
         forwarding_subscription(VariantWrapProducer {
-            base: ProducerBase::new(
-                VariantWrapProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            ),
+            base: ProducerBase::new(VariantWrapProducer::alloc_id(), self.as_ref(), cx),
             level: self.level,
             input,
             tag: self.tag.clone(),
@@ -764,12 +754,7 @@ impl TileOperator for VariantProject {
             cx,
         );
         forwarding_subscription(VariantProjectProducer {
-            base: ProducerBase::new(
-                VariantProjectProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            ),
+            base: ProducerBase::new(VariantProjectProducer::alloc_id(), self.as_ref(), cx),
             input,
             tag: self.tag.clone(),
             payload_extent: self.payload_extent.clone(),
@@ -1120,12 +1105,7 @@ impl TileOperator for VariantIs {
             cx,
         );
         forwarding_subscription(VariantIsProducer {
-            base: ProducerBase::new(
-                VariantIsProducer::alloc_id(),
-                &self.base.tiling,
-                self.clone(),
-                cx,
-            ),
+            base: ProducerBase::new(VariantIsProducer::alloc_id(), self.as_ref(), cx),
             input,
             tag: self.tag.clone(),
         })

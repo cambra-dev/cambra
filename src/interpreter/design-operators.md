@@ -96,6 +96,17 @@ field is released whole.
 
 [`Tiling`](tiling/tiling_kind.rs) specifies the tiles a `TileOperator` produces.
 
+The operator owns its output shape. A producer it builds, the operator graph and an entry
+that queues this operator's output use the same immutable tiling. A forwarding reader of a
+pipeline breaker uses its producer's tiling. Thus a nested record of collections is stored
+once for the operator, even when several readers retain its description.
+
+An operator under construction can refine its shape before publication. An existing handle
+keeps the shape it was given. Rebuilding an operator on reload gives it a new shape allocation,
+even for an equal shape. Keeping an operator keeps its shape. Holding the shape keeps neither
+the operator nor any subscription alive. Each producer owns its release state and consumers
+as before. A restricted extent still refers to its own restriction.
+
 | Variant | Tile shape |
 | --- | --- |
 | `Scalar(Extent)` | A column of values, empty where no scalar has arrived. |

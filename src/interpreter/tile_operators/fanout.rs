@@ -1443,8 +1443,7 @@ impl TileOperator for FanOutSlot {
         // `FanOut::slot` mints a fresh slot per call.
         let mut base = ProducerBase::new(
             shared_rc.read().unwrap_or_else(PoisonError::into_inner).id,
-            self.tiling(),
-            self.clone(),
+            self.as_ref(),
             cx,
         );
         base.inherit_release(seed);
@@ -2012,9 +2011,9 @@ impl TileOperator for Memo {
     ) -> Box<dyn TileProducer> {
         let consumer = shared_consumer(consumer);
         let (entry, placement) =
-            crate::interpreter::dispatcher::Entry::unplaced(self.input.tiling().clone());
+            crate::interpreter::dispatcher::Entry::unplaced(self.input.shared_tiling());
         share_breaker(MemoProducer::new(
-            ProducerBase::new(MemoProducer::alloc_id(), self.tiling(), self.clone(), cx)
+            ProducerBase::new(MemoProducer::alloc_id(), self.as_ref(), cx)
                 .breaking(consumer.clone(), placement),
             self.input.clone().subscribe(
                 intent_guard,
@@ -5415,12 +5414,7 @@ mod cycle_tests {
             };
             let recurrence = recurrence.clone().subscribe(intent_guard, inside, cx);
             Box::new(StoreDoubleProducer {
-                base: ProducerBase::new(
-                    StoreDoubleProducer::alloc_id(),
-                    self.tiling(),
-                    self.clone(),
-                    cx,
-                ),
+                base: ProducerBase::new(StoreDoubleProducer::alloc_id(), self.as_ref(), cx),
                 wiring: self.wiring.clone(),
                 recurrence,
                 answer: self.answer.clone(),

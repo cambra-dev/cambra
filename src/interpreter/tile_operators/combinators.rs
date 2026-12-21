@@ -96,12 +96,7 @@ impl TileOperator for Converse {
             cx,
         );
         Box::new(ConverseProducer::new(
-            ProducerBase::new(
-                ConverseProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            ),
+            ProducerBase::new(ConverseProducer::alloc_id(), self.as_ref(), cx),
             input,
             self.level,
             self.tiling().values_at(self.level).empty_at_no_rows(),
@@ -616,12 +611,7 @@ impl TileOperator for MapDomain {
     ) -> Box<dyn TileProducer> {
         // Every level's keys stand.
         forwarding_subscription(MapDomainProducer {
-            base: ProducerBase::new(
-                MapDomainProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            ),
+            base: ProducerBase::new(MapDomainProducer::alloc_id(), self.as_ref(), cx),
             input: self
                 .input
                 .clone()
@@ -817,7 +807,7 @@ impl TileOperator for Uncurry {
             consumer,
         );
         forwarding_subscription(UncurryProducer {
-            base: ProducerBase::new(UncurryProducer::alloc_id(), self.tiling(), self.clone(), cx),
+            base: ProducerBase::new(UncurryProducer::alloc_id(), self.as_ref(), cx),
             input: self
                 .input
                 .clone()
@@ -1290,12 +1280,7 @@ impl TileOperator for Filter {
                     cx,
                 );
                 return forwarding_subscription(FilterProducer {
-                    base: ProducerBase::new(
-                        FilterProducer::alloc_id(),
-                        self.tiling(),
-                        self.clone(),
-                        cx,
-                    ),
+                    base: ProducerBase::new(FilterProducer::alloc_id(), self.as_ref(), cx),
                     input,
                     predicate: values.without_stream(),
                     level: self.level,
@@ -1316,7 +1301,7 @@ impl TileOperator for Filter {
         let input_producer = side(&self.input);
         let predicate_producer = side(predicate);
         forwarding_subscription(FilterProducer {
-            base: ProducerBase::new(FilterProducer::alloc_id(), self.tiling(), self.clone(), cx),
+            base: ProducerBase::new(FilterProducer::alloc_id(), self.as_ref(), cx),
             input: input_producer,
             predicate: FilterPredicate::Stream(predicate_producer),
             level: self.level,
@@ -1739,12 +1724,7 @@ impl TileOperator for Restrict {
             cx,
         );
         forwarding_subscription(RestrictProducer {
-            base: ProducerBase::new(
-                RestrictProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            ),
+            base: ProducerBase::new(RestrictProducer::alloc_id(), self.as_ref(), cx),
             predicate: predicate_producer,
         })
     }
@@ -2161,7 +2141,7 @@ impl TileOperator for Product {
             cx,
         );
         Box::new(ProductProducer {
-            base: ProducerBase::new(ProductProducer::alloc_id(), self.tiling(), self.clone(), cx),
+            base: ProducerBase::new(ProductProducer::alloc_id(), self.as_ref(), cx),
             // Both sides are pulled at the projection, aligned row for row.
             outer,
             inner,

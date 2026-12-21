@@ -1958,7 +1958,7 @@ pub(crate) struct Route {
 pub struct Entry {
     pipeline: Placement,
     inline: Option<Box<dyn Consumer>>,
-    input: Tiling,
+    input: Arc<Tiling>,
 }
 
 /// The pipeline an [`Entry`] queues for, which a planner sets once it has put the entry's breaker
@@ -1991,7 +1991,7 @@ impl Entry {
         placement.set(Some(pipeline));
         Entry {
             pipeline: placement,
-            input,
+            input: input.into(),
             inline: None,
         }
     }
@@ -2000,15 +2000,15 @@ impl Entry {
     /// the breaker keeps for a planner to set ([`ProducerBase::placement`]).
     ///
     /// [`ProducerBase::placement`]: crate::interpreter::tile_operators::ProducerBase
-    pub fn unplaced(input: Tiling) -> (Self, Placement) {
+    pub fn unplaced(input: impl Into<Arc<Tiling>>) -> (Self, Placement) {
         let placement = Placement::default();
         (Self::at(placement.clone(), input), placement)
     }
 
-    pub(crate) fn at(pipeline: Placement, input: Tiling) -> Self {
+    pub(crate) fn at(pipeline: Placement, input: impl Into<Arc<Tiling>>) -> Self {
         Self {
             pipeline,
-            input,
+            input: input.into(),
             inline: None,
         }
     }
