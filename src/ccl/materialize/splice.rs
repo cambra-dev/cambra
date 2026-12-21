@@ -59,6 +59,20 @@ pub(super) fn maintained_cells(expr: &Expr) -> HashMap<Name, Vec<Name>> {
         e.walk_children(|c| go(c, sources));
     }
     go(expr, &mut sources);
+    let edges = sources.clone();
+    for origins in sources.values_mut() {
+        let mut next = 0;
+        while next < origins.len() {
+            if let Some(inputs) = edges.get(&origins[next]) {
+                for input in inputs {
+                    if !origins.contains(input) {
+                        origins.push(input.clone());
+                    }
+                }
+            }
+            next += 1;
+        }
+    }
     sources
 }
 
@@ -276,6 +290,16 @@ impl Splicer {
         if !removes {
             let value = std::mem::replace(&mut **value, written_read);
             binders.push((written, value));
+        }
+        // An intermediate collection is a source for the next grouping. Its writes occur
+        // in the maintenance calls, and each reaches a later binding in the view.
+        for expanded in calls.iter_mut().chain(&mut after) {
+            if written_cells(expanded)
+                .iter()
+                .any(|n| self.maintained.contains(n))
+            {
+                *expanded = self.go(std::mem::take(expanded))?.0;
+            }
         }
         let write = write.absorbing_children_capabilities();
         let mut out = rest;

@@ -57,8 +57,9 @@ implemented, or syntax copied from a program that does not compile.
   computes. Count distinct values with `sum([1 for s in set([o.sku for o in values(c)])])`,
   also within a group. Sum matching pairs from two map cells with
   `sum([sum([o.qty * p.price for p in values(d) if p.cat == o.sku]) for o in values(c)])`.
-  Entry writes, removals and whole-cell writes maintain the view. A whole-cell maximum, a group
-  keyed by a lookup into another cell and a write to part of an entry are refused. For a root
+  A record or tuple may combine these results. Entry writes, removals and whole-cell writes
+  maintain the view. Groups may aggregate the results of other groups. A whole-cell maximum,
+  a group keyed by a lookup into another cell and a write to part of an entry are refused. For a root
   without parameters, `cambra check` checks the view definition
   ([8.11 Views](../../../docs/chl-spec.md#811-views)).
 - **`ref(x)` is a value that names the root cell `x`.** It can be stored, passed and compared.

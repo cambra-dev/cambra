@@ -9,6 +9,7 @@
 //! - **Changes** ([`derivative::Delta`]). How a value changes is fixed by its type: a collection
 //!   by an entry, an `Int` additively, and a collection whose values change inside by a change at
 //!   one position (`At`), as a group's aggregate does. An extreme keeps its members' changes.
+//!   A dependent generator extends an outer entry change over its inner positions.
 //!   An indexed lookup changes each position in a group. A missing rule yields a recompute
 //!   that names the node.
 //! - **The derivative** ([`derivative::Derive`]). One walk over the typed body computes a node's
@@ -18,7 +19,8 @@
 //!   the matching positions of an index for a lookup or equi-join.
 //! - **The selection and the hidden state** (`derive::Selection`). A part of the view's body
 //!   whose change under every write of its sources is additive, or, for the
-//!   view's body, an entry or a group's change, is kept in a hidden cell `𝑣'𝑖`, seeded with the
+//!   result or an intermediate collection, an entry or a group's change, is kept in a
+//!   hidden cell `𝑣'𝑖`, seeded with the
 //!   part over the sources' initial values. A group's presence reads a count per key, a second
 //!   hidden cell `𝑣'count` that holds the part with each group's aggregate counting members. A
 //!   `max` or `min` of groups reads each group's members, `𝑣'members`, and a lookup reads an

@@ -407,6 +407,13 @@ outer lambda's change at `𝑘` is `⟨𝑔(𝑜) ↦ 𝑔(𝑛)⟩`, whole inne
 entries at `(𝑘, 𝑗)` for `𝑗 ∈ dom 𝑔(𝑜) ∪ dom 𝑔(𝑛)`. The work is the size of the two inner
 collections, which is bounded by the size of the written value.
 
+A lookup in `𝑒` can use an index on the pairs. Factor the generator into a collection of
+`(𝑜, 𝑖𝑡)` at the original positions `(𝑘, 𝑗)`, followed by the map `(𝑜, 𝑖𝑡) ↦ 𝑒`. The first
+collection is independent of each cell the map looks up. When held in a map, it receives
+one edit per inner position for each side of the outer write. A change to a looked-up cell
+then reaches the second map through the ordinary index on these pairs. The inner source
+must be a collection in the outer value, so enumerating it reads no other cell.
+
 **Join.** `[𝑒 for 𝑎 in 𝐴 for 𝑏 in 𝐵 if 𝑎.𝑥 == 𝑏.𝑦]` is a data lambda over the product domain refined
 by `𝑎.𝑥 == 𝑏.𝑦`. The product is bilinear in `(𝐴, 𝐵)`. With `𝐵` fixed, a change to `𝐴` at `𝑖` reaches
 the positions `(𝑖, 𝑗)` with `𝐵(𝑗).𝑦 ∈ {𝑜.𝑥, 𝑛.𝑥}` by the fourth support row, through the index
@@ -535,6 +542,26 @@ row that needs one, and one count per image membership. Its size is at most line
 
 A view's root is a subterm like any other. A root that rule 2 covers is not stored, and a call of
 the view computes it from the hidden cells. `materialize::derive` calls this term the residual.
+
+A record or tuple with a closed result type has one residual per component. Each component is a
+root under the bindings it reads. For example, the residual of
+`let 𝑥 = 𝑠 in (𝑓(𝑥), 𝑔(𝑥))` pairs the residuals of `let 𝑥 = 𝑠 in 𝑓(𝑥)` and
+`let 𝑥 = 𝑠 in 𝑔(𝑥)`. Each stored collection keeps its own group state. The components share an
+index when the indexed source and key agree.
+
+A collection of groups read at a point by a second grouping requires its old entry under
+rule 3. For `let 𝑥 = 𝑔 in 𝑓(𝑥)`, keep `box(𝑔)` in a hidden map `ℎ` and derive `𝑓` over a read
+`𝑦 ^= ℎ` with `𝑥 = 𝑦 ▷ unbox`. The keys present in `𝑔` are exactly `σ₁(𝑦)`. This equality also
+transports a refinement of the keys, so the consumer's groups keep their own predicates.
+An entry write to `ℎ` invokes the consumer's maintenance, including the removal of the old
+entry before its replacement. Dependencies follow the order of the bindings. A read of the
+consumer depends on every source of `𝑔`.
+
+For a tuple of aggregates over the same group, the members form one collection of tuples.
+At position `𝑖` its value is `(𝑓₀(𝑖), …, 𝑓ₙ(𝑖))`, where `𝑓ⱼ` computes the input to aggregate
+`𝐴ⱼ`. Reading the group after an edit gives component `𝑗` by folding `𝐴ⱼ` over projection `.𝑗`.
+One entry change updates all components, and the cost of reading the result is proportional
+to the size of the touched group.
 
 ### Indexes
 
@@ -1205,10 +1232,14 @@ entry write, `derive` selects the parts kept in hidden cells and builds their ma
   is present where its group's count is positive. `Sole` keeps nothing, so a re-keying `Sole` is
   refused.
 - **State.** The selection keeps a part that changes additively and reads only source cells, and
-  keeps the view's body when it is a collection: a pointwise collection, or a collection of groups
-  whose aggregates are `Int`s or `unit`s (a set). Another collection-valued part is not kept,
-  because the residual's types name its positions, which a hidden cell's read does not have. The
-  state rule's attached state is emitted as views of the sources, built by the typed group-by
+  keeps a result collection at the root or in a record or tuple. The collection can hold
+  pointwise values, groups with scalar or tuple aggregates, or `unit`s (a set). A group read
+  by another group can also be kept. Its consumer reads the keys of that hidden map, including
+  in the types that name those keys. Each intermediate entry write maintains the next group.
+  A dependent generator keeps the two elements at each pair of positions. The outer entry
+  change enumerates the old and new inner collections, and the consumer reads element pairs
+  from the hidden map. The state rule's attached state is emitted as views of the sources,
+  built by the typed group-by
   constructor (`typed::groupby`), and the same walk derives and maintains them. A group's presence
   count is built as an index is: the group-by of the image the view's keys range over, by the
   image's value, each group summing `1` (`derivative::count_view`). A `Max` or `Min`'s members are
@@ -1265,7 +1296,8 @@ match I[s] {
 
 The same loop with the insertion phase follows the write. With several indexes, from lookups at
 several keys, the loop over each further group skips the positions that earlier groups hold. A
-part's family (the part, its group count and its members) is re-entered together. The loop is the
+part's family (the part, its group count and its members) is re-entered together. A count of
+distinct values shares the loop for each lookup its definition reads. The loop is the
 lowering's form, built by `typed::for_loop` and `typed::keys`.
 `a_reentered_write_sits_between_its_removal_and_insertion_loops` checks that the removal loop
 precedes the write and the insertion loop follows it.
@@ -1278,9 +1310,11 @@ which needs a loop over an index group. This maintenance is disabled because som
 require too much memory". Tests lift the gate with `lift_reentry_gate()`. The test
 `a_reentered_view_follows_its_writes` runs three views over three transactions.
 `a_reentered_maximum_follows_its_writes` runs the fourth.
-The differential test `reentered_harness` compares all four with their plain functions
-over eight transactions for each of seeds 1 through 4. The maximum and the differential test are
-ignored by default for their time and memory use.
+For each of seeds 1 through 4, `reentered_harness` checks the complete map after each of
+eight transactions. It compares the materialized view and the plain function separately with
+`reentered_answers`, which rebuilds the result from the orders and products after the writes.
+Odd seeds start with empty maps. Even seeds start with three orders and two products. The
+maximum and the differential test are ignored by default for their time and memory use.
 
 All four views follow their writes in the three-transaction test. In the differential test the
 maximum of `price_of` per `qty` group has two conditional writes to `products`. Each write
@@ -1304,8 +1338,8 @@ retains the branch's statements of absent keys so the loop can complete
 (`a_loop_reads_a_record_after_a_skipped_write_and_removal` in
 `tests/it/compilation_pipeline/transactions.rs`). With the gate lifted,
 a sum of lookups at two keys maintains a separate index for each key
-(`a_reentered_sum_follows_lookups_at_two_keys`). A filter looking a cell up at a constant key
-fails at run time (`pin_a_view_filtered_by_a_lookup_at_a_constant_key`).
+(`a_reentered_sum_follows_lookups_at_two_keys`). A lookup at a constant key indexes all positions
+under that key (`a_view_filtered_by_a_lookup_at_a_constant_key`).
 
 A loop over the keys of a cell's entry inside a transaction plans
 (`a_loop_in_a_block_over_the_members_of_a_cell`, in
@@ -1339,6 +1373,8 @@ Each pin is a test in `tests/it/compilation_pipeline/materialized_views.rs`.
 |---|---|---|
 | `pin_a_group_by_over_a_generator_through_a_cell_lookup_in_a_function` | lambda elimination | the plain function of the inverted index |
 | `pin_a_group_by_over_a_generator_through_a_cell_lookup_in_a_transaction` | planning | the inverted index, written in a transaction |
+| `pin_a_correlated_count_over_a_map_after_two_writes` | `MapDomain` | two inserts, then a correlated count over the map |
+| `pin_a_correlated_sum_over_a_map_argument_in_a_transaction` | `Product` | a correlated sum over a map parameter |
 | `pin_a_loop_index_retrieves_its_own_item` | inference | a list field read at its own key |
 | `pin_a_generator_over_a_boxed_maps_lookup_at_its_keys` | an inference panic | a generator over a boxed map's lookup at each of its keys |
 | `pin_a_guarded_generator_over_a_cell_before_a_dependent_generator` | an inference scope violation | the composite's `lines` |
@@ -1352,7 +1388,6 @@ Each pin is a test in `tests/it/compilation_pipeline/materialized_views.rs`.
 | `pin_a_filtered_outer_generator_with_an_inner_sum` | operator conversion | the domain of the inner map under a filter |
 | `pin_a_function_bound_in_a_transaction_writes_a_cell` | lowering | maintenance bound once per transaction |
 | `pin_a_grouped_view_read_with_a_default` | inference | feeding a grouped lookup through `unwrap_or` |
-| `pin_a_view_filtered_by_a_lookup_at_a_constant_key` | the run | a filter looking a cell up at a constant key, re-entered ([Re-entry](#re-entry)) |
 | `pin_a_cell_of_a_thousand_record_literals_compiles_quickly` | compile time, about 107 s | a cell initialised with 1,000 records |
 | `pin_a_map_literal_of_a_thousand_pairs_compiles_quickly` | compile time, about 23 s | a cell initialised with a map of 1,000 pairs |
 
@@ -1367,6 +1402,12 @@ own terms, and generalization shares a predicate across binders it never reads.
 source. On the full report the first grouping's keys depend on the row. Planning
 [applies the second grouping's filter to the pair](type-inference.md#lifting-a-filter-onto-the-pair)
 so each region sees its own category totals.
+
+With re-entry enabled in tests, `the_storefront_definition_derives` checks the annotated
+definition through inlining. `two_grouped_maps_in_one_result` checks both components of a
+record after each write. On the full ten writes, `the_materialized_storefront` exceeded
+28 GiB during lambda elimination in a run without debug assertions. That test and the
+eight-transaction `storefront_harness` are ignored by default.
 
 Lambda elimination turns a data lambda whose own parameter is refined by an enclosing lambda's
 parameter, and whose body does not read that parameter, into one `const` collection, and drops the
@@ -1436,8 +1477,11 @@ and transaction planning relative to the inlined transaction without maintenance
 The derivation runs after inference, on a typed tree:
 
 - **The view's term, once.** The first inlining keeps a materialized view's binding and leaves
-  its calls as calls. The view is derived once, and the second inlining inlines the residual at
-  each call site. A view no program calls is dropped by inference and has nothing to maintain.
+  its calls as calls. Inference can leave several bindings of one declaration, for instance
+  when a helper and its caller both read the view. A view takes no parameters or type arguments.
+  Its bindings share one derivation and read the same hidden cells. The second inlining inlines
+  the residual at each call site. A view no program calls is dropped by inference and has
+  nothing to maintain.
 - **Typed minting of maintenance terms.** Each phase boundary runs `typecheck`, which re-derives
   every node's type by inference's own rules and requires the recorded type to match.
   `src/ccl/typed.rs` holds constructors that take typed children and stamp the type the check
