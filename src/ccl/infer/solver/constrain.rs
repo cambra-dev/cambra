@@ -5417,15 +5417,22 @@ mod tests {
             assert!(links.upper().iter().any(points_to(excluded_proxy)));
         }
         // The raised type stands one level above the cutoff, so its copy stands at the target's
-        // level. The excluded type keeps its one level of depth below it.
-        let copy = freshen_above(
-            solver,
-            1,
-            &function,
-            FreshenLevel::At(0),
-            &mut FreshenCache::new(),
-        );
-        assert_eq!(type_level(solver, &copy), 1);
+        // level. The excluded type keeps its one level of depth below it, so its copy stands
+        // above the cutoff too. The exclusion holds that one copy, as every occurrence of the
+        // original does.
+        let fresh = &mut FreshenCache::new();
+        let copy = freshen_above(solver, 1, &function, FreshenLevel::At(1), fresh);
+        assert_eq!(type_level(solver, &copy), 2);
+        let excluded_copy = fresh
+            .copy_of(&excluded)
+            .expect("the excluded type stands above the cutoff");
+        let mut held = Vec::new();
+        copy.walk_held(&mut |h| {
+            if let Held::Infer(v) = h {
+                held.push(v.uid);
+            }
+        });
+        assert!(held.contains(&excluded_copy.uid));
         assert_eq!(type_level(solver, &function), 3);
         let mono = lower_levels(solver, &function, 0);
         assert_eq!(type_level(solver, &mono), 0);

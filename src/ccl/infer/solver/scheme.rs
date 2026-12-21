@@ -1043,30 +1043,6 @@ fn freshen_capability_set(
             e => e.map_types(&mut |ty| freshen_above(solver, lim, ty, target, cache)),
         })
         .collect();
-    copy.tops = set
-        .tops
-        .iter()
-        .map(|top| crate::ccl::capabilities::Every {
-            except: top
-                .except
-                .iter()
-                .map(|item| item.map_types(&mut |ty| freshen_above(solver, lim, ty, target, cache)))
-                .collect(),
-            ..top.clone()
-        })
-        .collect();
-    copy.params = set
-        .params
-        .iter()
-        .map(|param| crate::ccl::capabilities::ClauseParam {
-            except: param
-                .except
-                .iter()
-                .map(|item| item.map_types(&mut |ty| freshen_above(solver, lim, ty, target, cache)))
-                .collect(),
-            ..param.clone()
-        })
-        .collect();
     copy.vars = set
         .vars
         .values()
