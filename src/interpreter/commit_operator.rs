@@ -5611,35 +5611,20 @@ fn one_component(position: Position) -> Path {
     Path::from(vec![position.into_value()])
 }
 
-/// The driver keeps pending items and held paths across source reads. The
-/// induction driver removes an item when it emits the position. A release
-/// removes both the item and its path.
+/// Both drivers retain pending items across source reads. Induction removes
+/// an item when it emits the position. A transaction keeps it through retries
+/// until the store confirms the commit.
 #[derive(Default)]
 struct DecodedSource {
     /// The items the source delivers, in drive order ([`decode_source_paths`]).
     items: BTreeMap<Path, Tile>,
-    /// Every path of the positions level the source held, rows it marks deleted included.
+    /// Induction tracks held paths, including deleted rows, until release.
     held: BTreeSet<Path>,
     /// Whether the source said it will add nothing more.
     terminal: bool,
 }
 
 impl DecodedSource {
-    /// What `src` holds, with `levels_above` collection levels standing above its positions.
-    fn read(src: &Tile, levels_above: usize) -> Self {
-        Self {
-            items: decode_source_paths(src, levels_above + 1)
-                .into_iter()
-                .collect(),
-            held: src
-                .paths_at(CurryLevel::new(levels_above))
-                .into_iter()
-                .map(Path::from)
-                .collect(),
-            terminal: src.is_terminal(),
-        }
-    }
-
     /// Each delivery replaces the items it names. Positions waiting beyond a gap
     /// stay in the map until the driver emits them.
     fn read_new(
@@ -5667,11 +5652,6 @@ impl DecodedSource {
         let src = source.get(fresh.guard(source.tiling()));
         self.items
             .extend(decode_source_paths(&src, levels_above + 1));
-        self.held.extend(
-            src.paths_at(CurryLevel::new(levels_above))
-                .into_iter()
-                .map(Path::from),
-        );
         self.terminal |= src.is_terminal();
         Some(src)
     }
@@ -5989,6 +5969,11 @@ impl InductionDriverProducer {
             state.source_news.take(),
             state.source_complete.get(levels_above),
         ) {
+            state.source.held.extend(
+                src.paths_at(CurryLevel::new(levels_above))
+                    .into_iter()
+                    .map(Path::from),
+            );
             if levels_above == 0 {
                 let Tile::DataFunction { domain, .. } = &src else {
                     unreachable!("a drive's source is a collection")
@@ -6487,6 +6472,7 @@ impl TileOperator for TransactDriver {
                     .map_or(Predicate::False, for_items),
                 source_producer: inputs.source_producer,
                 source_news: inputs.source_news,
+                source_complete: Predicate::False,
                 source: DecodedSource::default(),
                 // A retry takes a fresh step at the same source position.
                 window: DriverWindow {
@@ -6533,9 +6519,11 @@ struct TransactionDriverState {
     rendered: Tile,
     store_producer: Box<dyn TileProducer>,
     source_producer: Box<dyn TileProducer>,
-    /// Whether a notification or consuming delivery requires decoding the source again.
+    /// Positions announced since the last source pull.
     source_news: crate::interpreter::tile_operators::Arrivals,
-    /// The source as of its last read, with a position a path of one component.
+    /// Decided positions include items still waiting for validation.
+    source_complete: Predicate,
+    /// Pending items stay available across source deliveries and retries.
     source: DecodedSource,
     /// Source positions known to have no future attempt, projected onto attempt keys.
     /// The store already decides committed items when it validates their proposals.
@@ -6589,67 +6577,50 @@ impl TransactDriverProducer {
 
 impl TransactDriverProducer {
     fn advance(&self, state: &mut TransactionDriverState) -> Tile {
-        // Read the source after a notification or consuming delivery. Between those arrivals
-        // and the drive's own releases its tile does not grow, so the last decode still answers.
-        // A release removes what the driver has finished with. The drive
-        // releases each finished item's exact key (`release_impl`), which is why
-        // an item is named by its domain position rather than by a column index. Without the
-        // cache each pull decodes and sorts every item not yet released.
-        // A source released whole is not pulled again: the release promised it nothing more.
-        if state.source_news.take() != Projection::Nothing
+        let news = state.source_news.take();
+        if news != Projection::Nothing
+            && !state.source.terminal
             && !state.source_producer.obsolete_guard().is_universal()
         {
-            let src = state
-                .source_producer
-                .get(state.source_producer.tiling().universal_guard());
-            state.source = DecodedSource::read(&src, 0);
-            // A level whose keys follow the level beneath is complete once that level is
-            // (`src/interpreter/design-operators.md`, "Keys that follow the level beneath").
-            let source_complete = match &src {
-                Tile::DataFunction { .. } => src.level_statement(),
-                _ => Predicate::False,
-            };
             let released = state.source_producer.obsolete_guard().whole_keys();
-            // A source may honour a release a pull late, so a read can still show what the
-            // drive has already released.
-            state
-                .source
-                .items
-                .retain(|path, _| !released.contains(&path[0]));
-            state
-                .source
-                .held
-                .retain(|path| !released.contains(&path[0]));
-            // Every decided position with no delivered item is finished without an attempt.
-            let pending = state
-                .source
-                .items
-                .keys()
-                .map(|path| Predicate::point(path[0].clone()))
-                .collect::<Predicate>();
-            // A terminal tile decides the entire key universe. Until this drive is exhausted,
-            // release only its held absent keys: releasing the complement of pending items would
-            // become universal on the last ack, before a pull observes exhaustion. Registration
-            // during reload distinguishes that early stop from a source released whole.
-            let complete = if state.source.terminal {
-                // Even positions outside the retained rows can no longer produce an attempt.
-                state.past = for_items(source_complete.minus(&pending));
-                state
-                    .source
-                    .held
-                    .iter()
-                    .map(|path| Predicate::point(path[0].clone()))
-                    .collect::<Predicate>()
-            } else {
-                source_complete
-            };
-            let gaps = complete.minus(&pending).minus(&released);
-            if !gaps.is_false() {
-                state
-                    .source_producer
-                    .release(TileGuard::Function(FunctionGuard::Domain(gaps)));
-                if !state.source.terminal {
-                    state.past = for_items(state.source_producer.obsolete_guard().whole_keys());
+            if state.source_complete.is_false() {
+                // A reloaded driver starts at the release of its previous subscription.
+                state.source_complete = released.clone();
+            }
+            if let Some(src) = state.source.read_new(
+                &*state.source_producer,
+                0,
+                news,
+                Some(&state.source_complete),
+            ) {
+                let statement = src.level_statement();
+                state.source_complete = state.source_complete.union(&statement);
+                let extent = state.source_producer.tiling().domain_extent();
+                state.source.terminal |= state.source_complete.covers_extent(extent.as_ref());
+                // Only this pull's statement can introduce gaps. An older item
+                // still awaiting validation can be absent from this pull.
+                let present = src
+                    .live_keys()
+                    .expect("a transaction source is a collection")
+                    .map(|(_, key)| Predicate::point(key))
+                    .collect::<Predicate>();
+                let gaps = statement.minus(&present);
+                let release = if state.source.terminal {
+                    // Reload distinguishes exhaustion from acknowledging the last
+                    // item. Only held deletions are released before exhaustion.
+                    state.past = for_items(released.union(&gaps));
+                    let Tile::DataFunction { domain, .. } = &src else {
+                        unreachable!()
+                    };
+                    Predicate::from_column_value(domain).minus(&present)
+                } else {
+                    gaps
+                };
+                if !release.is_false() {
+                    self.release_source_region(state, release);
+                    if !state.source.terminal {
+                        state.past = for_items(state.source_producer.obsolete_guard().whole_keys());
+                    }
                 }
             }
         }
@@ -6672,7 +6643,6 @@ impl TransactDriverProducer {
             if outcome.committed {
                 let path = one_component(item.clone());
                 state.source.items.remove(&path);
-                state.source.held.remove(&path);
                 self.release_source_region(state, Predicate::point(item.into_value()));
             } else {
                 debug_assert!(
@@ -6772,11 +6742,9 @@ impl TransactDriverProducer {
         // Exhaustion requires every source item to have committed and the source to have closed.
         // Acknowledging the last tagged item can itself make the release
         // universal. No further store or source notification need follow.
-        // The source is *complete* only when its tile is terminal. A batch source
-        // (a list) is terminal on the first pull; a live source (an HTTP request
-        // stream) never is, so a momentarily drained one must not read as done. A source
-        // released whole is complete for this drive as well: a drive that replaces one that
-        // finished starts at its release, promises to read nothing more, and pulls nothing.
+        // A terminal tile or accumulated statements covering the source extent
+        // close the source. An empty live batch alone leaves it open. A driver
+        // that inherits a whole release on reload has nothing left to read.
         let source_complete =
             state.source.terminal || state.source_producer.obsolete_guard().is_universal();
         let exhausted = source_complete && next_item.is_none() && state.pending_attempt.is_none();
@@ -11736,6 +11704,88 @@ mod tests {
         );
     }
 
+    #[rstest]
+    fn transaction_source_closure_keeps_an_earlier_item_waiting_for_its_seed(
+        #[values(false, true)] bounded: bool,
+    ) {
+        use crate::interpreter::tile_operators::test_helpers::{NotifyingOp, notify_input};
+        let tiling = store_tiling(&["pool"]);
+        let empty = CommitEngine::unopened();
+        let (store, _, seed, _) =
+            NotifyingOp::scripted(empty.render_full_store_tile(&tiling), tiling.clone());
+        let extent = if bounded {
+            Extent::uint_range(3)
+        } else {
+            Extent::UInt
+        };
+        let source_tiling = Tiling::data_function(extent.clone(), Tiling::cells(value_extent()));
+        let tile = Tile::data_function(
+            Tile::from_values(vec![extent.position(0), extent.position(2)], &extent),
+            Box::new(Tile::from_ints(vec![10, 30])),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let (source, news, _, reads) = NotifyingOp::scripted(tile, source_tiling);
+        let driver = Arc::new(TransactDriver::new(
+            Arc::new(store),
+            0,
+            Arc::new(source),
+            vec![acct("pool")],
+            &[],
+            vec![value_extent()],
+            value_extent(),
+            None,
+        ));
+        let mut reader = driver.clone().subscribe(
+            driver.tiling().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+        let first = Predicate::point(extent.position(0));
+        for _ in 0..2 {
+            notify_input(&news, &Projection::admitting(first.clone()));
+            assert!(advance_drive(&mut reader).is_empty());
+        }
+        let closing = if bounded {
+            Predicate::at_or_below(extent.position(2))
+        } else {
+            Predicate::True
+        };
+        notify_input(&news, &Projection::admitting(closing.clone()));
+        let pending = advance_drive(&mut reader);
+        let finished = finished_items(&pending.level_statement());
+        assert!(
+            !finished.contains(&extent.position(0)),
+            "the earlier item still needs an attempt"
+        );
+        assert!(
+            finished.contains(&extent.position(1)),
+            "the closing pull settles the gap"
+        );
+        assert!(
+            !finished.contains(&extent.position(2)),
+            "the later item still needs an attempt"
+        );
+        notify_input(&news, &Projection::Everything);
+        let repeated = advance_drive(&mut reader);
+        assert!(
+            finished_items(&repeated.level_statement()).contains(&extent.position(1)),
+            "a repeated notification preserves a finished gap"
+        );
+        *seed.write().unwrap() =
+            CommitEngine::new(balances(&[("pool", 100)])).render_full_store_tile(&tiling);
+        let attempt = advance_drive(&mut reader);
+        let (row, fields) = driver_row(
+            &attempt,
+            &attempt_key(0, &Position::new(extent.position(0)), &pos(0)),
+        );
+        assert_eq!(fields[&tuple_field(1)].index_at(row), Value::int(10));
+        let reads = reads.read().unwrap();
+        assert_eq!(reads.len(), 2, "repeat and seed wakes reuse decoded items");
+        assert_eq!(reads[0].whole_keys(), first);
+        assert_eq!(reads[1].whole_keys(), closing.minus(&first));
+    }
+
     #[test]
     fn a_pending_read_cannot_substitute_the_item_for_a_missing_seed() {
         use crate::interpreter::tile_operators::test_helpers::NotifyingOp;
@@ -12676,8 +12726,10 @@ mod tests {
         fn base_mut(&mut self) -> &mut ProducerBase {
             &mut self.base
         }
-        fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
-            honoring_release(&self.tile, &self.obsolete_guard())
+        fn get_impl(&self, guard: TileGuard) -> Tile {
+            let mut tile = honoring_release(&self.tile, &self.obsolete_guard());
+            tile.restrict_to(&guard.projection_for(self), self.tiling());
+            tile
         }
         fn release_impl(&self, _obsolete_guard: TileGuard) {}
     }
