@@ -3,7 +3,7 @@
 use smol_str::SmolStr;
 
 use crate::ccl::BaseType;
-use crate::interpreter::{ColumnValue, Extent, Tile, Tiling};
+use crate::interpreter::{ColumnValue, Extent, Tile, Tiling, Value};
 
 /// Types of aggregations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -279,6 +279,51 @@ impl AggregateKind {
         };
     }
 
+    /// Folds borrowed values from one complete collection into the group's accumulator.
+    pub(crate) fn accumulate_values<'a>(
+        &self,
+        accumulator: &mut Tile,
+        mut values: impl Iterator<Item = &'a Value>,
+        output: &Tiling,
+    ) {
+        match (self, &mut *accumulator) {
+            (Self::Sum, Tile::Scalar(ColumnValue::Ints(acc))) => {
+                return acc.sum_values_into(values.map(Value::as_int));
+            }
+            (Self::Drain, _) => return,
+            (Self::Min | Self::Max, Tile::Scalar(_)) => {
+                let extreme = values.reduce(|a, b| {
+                    let order = a
+                        .partial_cmp(b)
+                        .expect("an extreme compares values of one ordered type");
+                    if (order.is_lt() && *self == Self::Max)
+                        || (order.is_gt() && *self == Self::Min)
+                    {
+                        b
+                    } else {
+                        a
+                    }
+                });
+                if let Some(value) = extreme {
+                    let tile = Tile::from_values(vec![value.clone()], &output.extent());
+                    self.accumulate(accumulator, &tile, 0, 1);
+                }
+                return;
+            }
+            _ => {}
+        }
+        // Structured extremes use the column kernel's tuple and nominal ordering.
+        let extent = output.extent();
+        loop {
+            let batch: Vec<_> = values.by_ref().take(256).cloned().collect();
+            if batch.is_empty() {
+                break;
+            }
+            let n = batch.len();
+            self.accumulate(accumulator, &Tile::from_values(batch, &extent), 0, n);
+        }
+    }
+
     /// Whether `accumulator` holds no value yet, which is how an extreme with no identity
     /// stands before its first element. Interim, until `max` and `min` return `Option(T)`
     /// (`docs/chl-spec.md`, "7.1 Aggregates"). A partial fold's empty accumulator is a value,
@@ -347,6 +392,21 @@ mod tests {
 
     fn ints(values: &[i64]) -> Tile {
         Tile::Scalar(ColumnValue::ints(values.to_vec()))
+    }
+
+    #[test]
+    fn borrowed_integers_fold_into_an_existing_exact_sum() {
+        let big = Int::from(1_u64 << 63);
+        let values = [Value::Int(big.clone()), Value::Int(Int::small(7))];
+        let mut acc = ints(&[i64::MIN]);
+        let output = Tiling::Scalar(Extent::Base(BaseType::Int));
+        AggregateKind::Sum.accumulate_values(&mut acc, values.iter(), &output);
+        assert_eq!(acc, ints(&[7]));
+        AggregateKind::Sum.accumulate_values(&mut acc, values.iter(), &output);
+        assert_eq!(
+            acc,
+            Tile::Scalar(ColumnValue::from_int_values(vec![big + Int::small(14)]))
+        );
     }
 
     /// A sum leaving `i64` makes the accumulator an exact integer column, and further batches of

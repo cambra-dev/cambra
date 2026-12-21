@@ -46,6 +46,7 @@ impl MapResult {
         function: Arc<dyn TileOperator>,
         level: CurryLevel,
     ) -> Self {
+        let input = input.rows_at(level);
         let function_tiling = function.tiling();
         // Application consumes the function's outermost level and leaves whatever sits
         // under it, so a keyed collection `B ⤇ C ⤇ D` applied at a `B` yields the `C ⤇ D`
@@ -965,6 +966,7 @@ impl MapResultToConst {
         mode: MapResultToConstMode,
         level: CurryLevel,
     ) -> Self {
+        let input = input.rows_at(level);
         let values = input.tiling().values_at(level).clone();
         let constant_tiling = constant.tiling().clone();
         let result = match mode {

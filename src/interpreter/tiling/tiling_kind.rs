@@ -370,6 +370,29 @@ impl Tiling {
         }
     }
 
+    /// The shape of a value at a logical depth, including levels held inside a map cell.
+    /// Inspecting a cell's extent leaves the physical input untouched.
+    pub(crate) fn logical_values_at(&self, level: CurryLevel) -> std::borrow::Cow<'_, Self> {
+        use std::borrow::Cow;
+        match (level.index(), self) {
+            (0, _) => Cow::Borrowed(self),
+            (_, Self::DataFunction { codomain, .. }) => {
+                codomain.logical_values_at(level.in_codomain())
+            }
+            (_, Self::Scalar(Extent::Function { codomain, .. })) => {
+                let mut extent = codomain.as_ref();
+                for _ in 1..level.index() {
+                    let Extent::Function { codomain, .. } = extent else {
+                        panic!("no logical {level} in {self}");
+                    };
+                    extent = codomain;
+                }
+                Cow::Owned(Self::from_extent(extent))
+            }
+            _ => panic!("no logical {level} in {self}"),
+        }
+    }
+
     /// The tiling sitting under this chain, the static counterpart of
     /// [`Tile::deepest_values`], which carries the rule. A tiling that is not a collection
     /// is its own deepest values, a record included.

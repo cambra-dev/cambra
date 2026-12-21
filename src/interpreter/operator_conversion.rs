@@ -2256,7 +2256,6 @@ fn convert_lifted(
     input: Option<Arc<dyn TileOperator>>,
     ctx: &mut OpConversionContext,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
-    let input = input.map(|op| op.elements_at(ctx.level()));
     let level = CurryLevel::new(ctx.level().index() + 1);
     let enclosing = ctx.level.replace(level);
     let converted = convert_as_chain(expr, input, ctx);
@@ -3404,7 +3403,7 @@ fn convert_impl_inner(
                 }
                 // If we have reached here, we are composing with sum, not applying it, so we are doing a MapAggregate
                 b if let Some(kind) = b.as_aggregate() => Ok(Arc::new(MapExtractAggregate::new(
-                    Arc::new(MapAggregate::new(input, kind)),
+                    Arc::new(MapAggregate::new_at(input, kind, ctx.level())),
                     kind,
                 ))),
                 // Composed rather than applied would be a reduction per enclosing position, which
@@ -6193,10 +6192,11 @@ fn fusable_predicate(
 /// level is not a column, so a program has nothing to read in either ([`selects_a_tile`]).
 fn column_extent(input: &Tiling, ctx: &OpConversionContext) -> Option<Extent> {
     let level = ctx.level();
-    if matches!(input, Tiling::Record(_)) || input.values_at(level).holds_a_level() {
+    if matches!(input, Tiling::Record(_)) {
         return None;
     }
-    Some(value_extent_at(input, level))
+    let values = input.logical_values_at(level);
+    (!values.holds_a_level()).then(|| values.extent())
 }
 
 /// `MapResult(input, Constant(def))`: `def`, typed `domain ⇒ codomain`, applied to each value of
@@ -6493,7 +6493,7 @@ fn unaryop_output_extent(op: &UnaryOpKind) -> Extent {
 /// The extent of the values `tiling` holds at `level`: what an operation applied there
 /// takes.
 fn value_extent_at(tiling: &Tiling, level: CurryLevel) -> Extent {
-    tiling.values_at(level).extent()
+    tiling.logical_values_at(level).extent()
 }
 
 /// Extract the extent of a named record field.

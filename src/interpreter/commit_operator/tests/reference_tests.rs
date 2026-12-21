@@ -582,6 +582,7 @@ fn snapshot_comprehensions_observe_the_map_before_each_edit() {
         ("sum([v + k for v in m])", [0, 12, 38]),
         ("sum([v for v in m if v > 10])", [0, 0, 20]),
         ("sum([v * 2 for v in m])", [0, 20, 60]),
+        ("sum([7 for v in m])", [0, 7, 14]),
     ] {
         let mut store = DispatchedStore::new(&indoc::formatdoc! {"
             out = test_sink()
@@ -600,6 +601,39 @@ fn snapshot_comprehensions_observe_the_map_before_each_edit() {
             assert_eq!(
                 row.output,
                 int(expected[row.input.as_position() as usize]),
+                "{expression}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_lifted_read_keeps_the_outer_and_inner_map_levels_distinct() {
+    for (element, value, expression) in [
+        (
+            "Map(Int, Int)",
+            "box(map([(3, 10)]))",
+            "sum([sum(v) for v in m])",
+        ),
+        ("{x: Int, y: Int}", "(x=10, y=30)", "sum([v.x for v in m])"),
+    ] {
+        let mut store = DispatchedStore::new(&indoc::formatdoc! {"
+            out = test_sink()
+            m: Cell(Map(Int, {element})) := empty_map()
+            for k in [1, 2, 4]:
+                with begin():
+                    out << {expression}
+                    m[k] := {value}
+        "});
+        point_snapshot(&mut store);
+        let Value::Function(rows) = store.out.value().unwrap() else {
+            panic!("a nested fold returns one sum per input")
+        };
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            assert_eq!(
+                row.output,
+                int(10 * row.input.as_position() as i64),
                 "{expression}"
             );
         }

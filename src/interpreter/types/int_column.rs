@@ -239,6 +239,20 @@ impl IntColumn {
         }
     }
 
+    /// Adds borrowed integers without constructing a column for the input.
+    pub(crate) fn sum_values_into<'a>(&mut self, values: impl Iterator<Item = &'a Int>) {
+        let mut small = 0i128;
+        let mut total = self.view().get(0);
+        for n in values {
+            if let Some(i) = n.to_i64() {
+                small += i128::from(i);
+            } else {
+                total += n;
+            }
+        }
+        self.replace_single(total + Int::from(small));
+    }
+
     pub(crate) fn sum_range_into(&mut self, values: &Self, range: Range<usize>) {
         match &values.0 {
             Repr::Small(values) => {

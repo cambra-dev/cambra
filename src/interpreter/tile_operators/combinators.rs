@@ -43,7 +43,7 @@ impl Converse {
     /// an enclosing collection is this.
     pub fn new_at(input: Arc<dyn TileOperator>, level: CurryLevel) -> Self {
         let input = MaterializeValue::when_needed(
-            input.elements_at(level),
+            input.rows_at(CurryLevel::new(level.index() + 1)),
             CurryLevel::new(level.index() + 1),
         );
         let (domain, codomain) = input
@@ -584,6 +584,7 @@ impl MapDomain {
     /// [`MapDomain::new`] at `level`, leaving every level above it standing: each enclosing
     /// row's collection is re-viewed at its own keys.
     pub fn new_at(input: Arc<dyn TileOperator>, level: CurryLevel) -> Self {
+        let input = input.rows_at(level);
         let domain = input
             .tiling()
             .values_at(level)
@@ -794,6 +795,7 @@ impl Uncurry {
     /// under the outermost as a standing level — so which two levels pair is the caller's
     /// to say, not always the top two.
     pub fn new_at(input: Arc<dyn TileOperator>, level: CurryLevel) -> Self {
+        let input = input.rows_at(CurryLevel::new(level.index() + 2));
         // Flattening pairs a collection with the one inside it, so it takes exactly that:
         // a collection whose values are a collection. A deeper one flattens a level at a
         // time.
@@ -1243,6 +1245,7 @@ impl Filter {
         predicate: Arc<dyn TileOperator>,
         level: CurryLevel,
     ) -> Self {
+        let input = input.rows_at(CurryLevel::new(level.index() + 1));
         let tiling = input.tiling().clone();
         assert!(
             level.index() < tiling.levels(),
@@ -1995,6 +1998,8 @@ impl Product {
         inner: Arc<dyn TileOperator>,
         paired: CurryLevel,
     ) -> Self {
+        let outer = outer.rows_at(paired);
+        let inner = inner.rows_at(paired);
         let row_domain = Self::per_row_domain(&*inner, paired);
         Self::build(outer, inner, paired, row_domain, Paired::Key)
     }
@@ -2023,6 +2028,8 @@ impl Product {
         inner: Arc<dyn TileOperator>,
         paired: CurryLevel,
     ) -> Self {
+        let outer = outer.rows_at(paired);
+        let inner = inner.rows_at(paired);
         let row_domain = Self::per_row_domain(&*inner, paired);
         Self::build(outer, inner, paired, row_domain, Paired::Value)
     }

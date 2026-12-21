@@ -866,68 +866,16 @@ pub struct MapAggregate {
     base: OperatorBase,
 }
 
-impl CollectionRow<'_> {
-    fn fold_batches(
-        self,
-        kind: AggregateKind,
-        extent: impl FnOnce() -> Extent,
-        mut consume: impl FnMut(&Tile, usize, usize),
-    ) {
-        if let Self::Columnar {
-            values, entries, ..
-        } = self
-        {
-            return consume(values, entries.start, entries.end);
-        }
-        if let Self::Snapshot(root) = &self
-            && kind == AggregateKind::Sum
-        {
-            let mut small = 0i128;
-            let mut large = crate::int::Int::from(0);
-            for (_, v) in root.iter() {
-                let n = v.as_int();
-                if let Some(i) = n.to_i64() {
-                    small += i128::from(i);
-                } else {
-                    large += n;
-                }
-            }
-            let sum = crate::int::Int::from(small) + large;
-            let col = Tile::from_values(vec![Value::Int(sum)], &extent());
-            return consume(&col, 0, 1);
-        }
-        let extent = extent();
-        let mut batch = Vec::new();
-        let mut flush = |batch: &mut Vec<Value>| {
-            if !batch.is_empty() {
-                let n = batch.len();
-                let tile = Tile::from_values(std::mem::take(batch), &extent);
-                consume(&tile, 0, n);
-            }
-        };
-        match self {
-            Self::Columnar { .. } => unreachable!(),
-            Self::Snapshot(root) => {
-                for (_, v) in root.iter() {
-                    batch.push(v.clone());
-                    if batch.len() == 256 {
-                        flush(&mut batch)
-                    }
-                }
-                flush(&mut batch)
-            }
-            Self::Boxed(tile, row) => {
-                let Some(Value::Function(b)) = tile.value_at(row) else {
-                    panic!("a folded cell holds a collection")
-                };
-                batch.extend(b.into_iter().map(|e| e.output));
-                flush(&mut batch)
-            }
-        }
-    }
-}
-
 impl MapAggregate {
+    /// Each enclosing row supplies a group. The folded map itself can stay in a cell.
+    pub(crate) fn new_at(
+        input: Arc<dyn TileOperator>,
+        kind: AggregateKind,
+        level: CurryLevel,
+    ) -> Self {
+        Self::new(input.rows_at(level), kind)
+    }
+
     /// Create a new `MapAggregate` operator.
     ///
     /// `input` must have a `DataFunction` tiling whose codomain is a collection; `kind` must
@@ -1196,11 +1144,7 @@ impl MapAggregateState {
                     if matches!(folded, CollectionRef::Cells(..)) {
                         snapshots.push(Predicate::exactly(path));
                     }
-                    batch.fold_batches(
-                        *kind,
-                        || output_tiling.extent(),
-                        |values, start, end| acc.fold(*kind, values, start, end),
-                    );
+                    acc.fold(*kind, batch, &output_tiling);
                 }
             }
         }
@@ -5104,14 +5048,24 @@ impl GroupAccumulator {
         }
     }
 
-    /// Fold `values`' rows `start..end` into the accumulator.
-    fn fold(&mut self, kind: AggregateKind, values: &Tile, start: usize, end: usize) {
-        debug_assert!(
-            matches!(self, GroupAccumulator::Fold(_)),
-            "a group tracking its element takes it whole (`add_element`)"
-        );
-        if let GroupAccumulator::Fold(tile) = self {
-            kind.accumulate(tile, values, start, end);
+    /// Folds one enclosing row, keeping columnar runs intact and borrowing snapshot values.
+    fn fold(&mut self, kind: AggregateKind, row: CollectionRow<'_>, output: &Tiling) {
+        let Self::Fold(acc) = self else {
+            unreachable!("a group tracking its element takes it whole")
+        };
+        match row {
+            CollectionRow::Columnar {
+                values, entries, ..
+            } => kind.accumulate(acc, values, entries.start, entries.end),
+            CollectionRow::Snapshot(root) => {
+                kind.accumulate_values(acc, root.iter().map(|(_, v)| v), output)
+            }
+            CollectionRow::Boxed(tile, row) => {
+                let Some(Value::Function(entries)) = tile.value_at(row) else {
+                    panic!("a folded cell holds a collection")
+                };
+                kind.accumulate_values(acc, entries.iter().map(|e| &e.output), output);
+            }
         }
     }
 

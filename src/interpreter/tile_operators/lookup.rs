@@ -653,6 +653,7 @@ pub struct Lookup {
 impl Lookup {
     /// Read each row's key in its collection, for the `(key, collection)` rows at `level`.
     pub fn new_at(input: Arc<dyn TileOperator>, level: CurryLevel) -> Result<Self, String> {
+        let input = input.rows_at(level);
         let Tiling::Record(fields) = input.tiling().values_at(level) else {
             return Err(format!(
                 "`apply` reads a key in a collection, so its rows are `(key, collection)` \

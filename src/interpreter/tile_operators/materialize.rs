@@ -14,7 +14,13 @@ pub(crate) struct MaterializeValue {
 }
 
 impl dyn TileOperator {
-    pub(crate) fn elements_at(self: Arc<Self>, level: CurryLevel) -> Arc<dyn TileOperator> {
+    /// A consumer of rows at `level` needs physical keys for each enclosing collection.
+    pub(crate) fn rows_at(self: Arc<Self>, level: CurryLevel) -> Arc<dyn TileOperator> {
+        let depth = self.tiling().levels();
+        if depth >= level.index() {
+            return self;
+        }
+        let level = CurryLevel::new(depth);
         let input = self;
         let Tiling::Scalar(extent @ Extent::Function { .. }) = input.tiling().values_at(level)
         else {
