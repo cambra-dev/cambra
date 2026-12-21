@@ -5238,21 +5238,18 @@ impl Type {
     /// Whether this holds no inference variable and no type parameter: a type an instance head
     /// can be matched against.
     pub fn names_no_variable(&self) -> bool {
-        if matches!(
-            self,
-            Type::Infer(_)
-                | Type::Param(_)
-                | Type::FamilyApp(_)
-                | Type::BarrierHole(_)
-                | Type::Hole
-                | Type::SharedHole(_)
-                | Type::Undetermined(_)
-        ) {
-            return false;
-        }
-        let mut closed = true;
-        self.walk_children(|child| closed &= child.names_no_variable());
-        closed
+        !self.holds_type(&|ty| {
+            matches!(
+                ty,
+                Type::Infer(_)
+                    | Type::Param(_)
+                    | Type::FamilyApp(_)
+                    | Type::BarrierHole(_)
+                    | Type::Hole
+                    | Type::SharedHole(_)
+                    | Type::Undetermined(_)
+            )
+        })
     }
 
     /// Whether a [`Type::Nominal`] occurs anywhere in this type.

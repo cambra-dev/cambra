@@ -6004,12 +6004,7 @@ fn named_product(components: NamedComponents) -> Type {
 
 /// Whether `ty` holds a hole anywhere.
 fn holds_hole(ty: &Type) -> bool {
-    if matches!(ty, Type::Hole) {
-        return true;
-    }
-    let mut found = false;
-    ty.walk_children(|t| found |= holds_hole(t));
-    found
+    ty.holds_type(&|t| matches!(t, Type::Hole))
 }
 
 /// `body` lowered with each of `scope`'s binders in scope at its type, innermost last, and

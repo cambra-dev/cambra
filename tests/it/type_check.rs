@@ -6803,3 +6803,13 @@ fn lookup_absence_refuses_a_later_present_domain() {
         .is_empty()
     );
 }
+
+/// A type names no variable only where no node of its structure is one: a hole nested inside a
+/// tuple is found at any depth.
+#[rstest]
+#[case::a_closed_tuple(Type::Tuple(vec![int(), Type::Tuple(vec![int()])]), true)]
+#[case::a_hole_in_a_component(Type::Tuple(vec![int(), Type::Hole]), false)]
+#[case::a_hole_two_tuples_down(Type::Tuple(vec![int(), Type::Tuple(vec![Type::Hole])]), false)]
+fn names_no_variable_reaches_every_depth(#[case] ty: Type, #[case] expected: bool) {
+    assert_eq!(ty.names_no_variable(), expected, "{ty}");
+}
