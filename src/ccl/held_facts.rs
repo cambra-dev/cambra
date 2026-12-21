@@ -24,12 +24,14 @@ use crate::ccl::{Name, TypedExpr};
 /// One fact per held term and per question asked of it.
 struct Table<Q, V> {
     entries: HashMap<(*const TypedExpr, Q), (Weak<TypedExpr>, V)>,
+    sweep_at: usize,
 }
 
 impl<Q: std::hash::Hash + Eq, V: Clone> Table<Q, V> {
     fn new() -> Self {
         Table {
             entries: HashMap::new(),
+            sweep_at: 1,
         }
     }
 
@@ -48,6 +50,17 @@ impl<Q: std::hash::Hash + Eq, V: Clone> Table<Q, V> {
     }
 
     fn insert(&mut self, term: &Rc<TypedExpr>, question: Q, value: V) {
+        // A normal form can keep a whole typed tree alive after the last use of the
+        // term it answers for. Its address can be released with its fact: no live
+        // occurrence can ask again. Scan only after as many additions as survived
+        // the last sweep. A scan costs capacity, so shrink a sparsely occupied table.
+        if self.entries.len() >= self.sweep_at {
+            self.entries.retain(|_, (term, _)| term.strong_count() != 0);
+            self.sweep_at = (2 * self.entries.len()).max(1);
+            if self.entries.capacity() > 2 * self.sweep_at {
+                self.entries.shrink_to_fit();
+            }
+        }
         self.entries
             .insert((Rc::as_ptr(term), question), (Rc::downgrade(term), value));
     }
@@ -253,4 +266,67 @@ pub(crate) fn record_simplify_fixpoint(term: &Rc<TypedExpr>) {
             facts.simplify_fixpoints.insert(term, (), ());
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn term() -> Rc<TypedExpr> {
+        Rc::new(TypedExpr::lit(crate::ccl::Lit::Unit))
+    }
+
+    #[test]
+    fn the_sweep_interval_grows_with_the_live_terms() {
+        let mut table = Table::new();
+        let live: Vec<_> = (0..256).map(|_| term()).collect();
+        for (i, t) in live.iter().enumerate() {
+            table.insert(t, (), i);
+            assert_eq!(table.sweep_at, (i + 1).next_power_of_two());
+        }
+        for (i, t) in live.iter().enumerate() {
+            assert_eq!(table.get(t, ()), Some(i));
+        }
+    }
+
+    #[test]
+    fn short_lived_terms_do_not_retain_their_answers() {
+        let mut table = Table::new();
+        let live = term();
+        table.insert(&live, (), 0);
+        for i in 1..1024 {
+            table.insert(&term(), (), i);
+            assert_eq!(table.entries.len(), 2);
+        }
+        assert_eq!(table.get(&live, ()), Some(0));
+    }
+
+    #[test]
+    fn a_fact_can_keep_another_terms_fact_live() {
+        let mut table = Table::new();
+        let root = term();
+        let bottom = {
+            let middle = term();
+            let bottom = term();
+            table.insert(&root, (), Rc::clone(&middle));
+            table.insert(&middle, (), Rc::clone(&bottom));
+            Rc::downgrade(&bottom)
+        };
+        for _ in 0..32 {
+            table.insert(&term(), (), term());
+        }
+        let middle = table.get(&root, ()).unwrap();
+        assert!(Rc::ptr_eq(
+            &table.get(&middle, ()).unwrap(),
+            &bottom.upgrade().unwrap()
+        ));
+        drop(middle);
+        drop(root);
+        // The scan can visit the middle before the root, in which case the
+        // next scan sees that nothing holds the middle any longer.
+        for _ in 0..32 {
+            table.insert(&term(), (), term());
+        }
+        assert!(bottom.upgrade().is_none());
+    }
 }

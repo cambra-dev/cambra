@@ -1892,11 +1892,12 @@ it opens, or a binder at or past the depth it shifts from. Its outward reach dec
 opening is not recorded per target: the outcome is the same for every target. A closing changes the
 reads of the names it closes over, so whether it changes the term is recorded per closing.
 
-The tables live for one compile and are not evicted. An entry for a dropped term keeps the term's
-allocation but not its contents, and a normal form it records stays live. At the end of the compile
-of `a_group_by_over_a_group_by_in_a_transaction`, the tables hold about 85,000 entries, 18,000 of
-them for dropped terms, within a peak of 375 MB in a release build. Without the tables the same
-compile does not finish in 600 s.
+The tables live for one compile. A fact stays available as long as its term does. After
+the number of entries doubles, the table drops facts whose terms have no strong references
+left. This matters for normal forms, which can hold whole typed trees long after a check
+has finished with the predicates it opened. Dropping one normal form can release another
+term, whose fact goes on this sweep or a later one. A sparse table shrinks after a sweep
+so the cost of the next scan depends on the remaining entries.
 
 The content hash memoizes held terms the same way (`content_hash.rs`, `HeldTermMemo`). A held
 term's hash depends on the scope as well, so an entry records each scope query the hash made and
@@ -3400,7 +3401,10 @@ inside the closed structure that binds the same name, since that function binds 
 
 The checker types a predicate at the node whose type slot holds it (`check_slot_predicates`), so
 the predicate's free names resolve against the binders enclosing that node, and a refinement
-nested inside the predicate is typed under the predicate's own binders.
+nested inside the predicate is typed under the predicate's own binders. The checker visits
+each predicate allocation once. A weak reference reserves its address for the duration of
+the check, so an opened type and the scratch lambda used to check its predicate can both
+be dropped after the visit. A new predicate cannot inherit the old one's checked status.
 
 #### Display opens what it descended through
 

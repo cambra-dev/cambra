@@ -105,17 +105,10 @@ pub(super) struct CheckCtx {
     telescope: Telescope,
     /// The lexical binder types and facts available to refinement queries.
     proof_scope: BinderScope,
-    /// The refinement predicates already typed by [`check_slot_predicates`], by address. A
-    /// predicate shared across type slots is one term and is typed once.
-    checked_predicates: std::collections::HashSet<crate::ccl::ty::PredicateId>,
-    /// The opened copies [`check_slot_predicates`] walked, kept alive for the rest of the
-    /// check: `checked_predicates` keys by address, and a copy freed mid-walk lends its
-    /// address to a later predicate, which would then be skipped as already checked.
-    opened_types: Vec<Type>,
-    /// The scratch lambdas [`check_slot_predicates`] checked, kept alive for the rest of the
-    /// check for the reason `opened_types` is: renaming a predicate's element rebuilds the
-    /// nested predicates that read it, and `checked_predicates` holds their addresses.
-    scratch_lambdas: Vec<Expr>,
+    /// Each predicate is checked once per allocation. A weak reference reserves its
+    /// address until this check ends, even after an opened type or scratch lambda drops
+    /// its last copy. As in [`crate::ccl::held_facts`], a rewrite gets a new address.
+    checked_predicates: HashMap<crate::ccl::ty::PredicateId, std::rc::Weak<TypedExpr>>,
     /// The program's instances, which say what a nominal type's comparisons are.
     instances: Rc<InstanceTable>,
     /// The generalized parameters a chain left generic ([`Typing::open_generic`]), which a chain's
@@ -173,8 +166,6 @@ impl CheckCtx {
             telescope: Telescope::empty(),
             proof_scope: BinderScope::default(),
             checked_predicates: Default::default(),
-            opened_types: Vec::new(),
-            scratch_lambdas: Vec::new(),
             instances,
             opened_params: Vec::new(),
             mode,
@@ -1581,9 +1572,12 @@ fn check_slot_predicates(expr: &Expr, ctx: &mut CheckCtx) {
     fn in_type_go(ty: &Type, ctx: &mut CheckCtx) {
         if let Type::Refinement(base, refinements) = ty {
             for r in refinements {
-                if !ctx.checked_predicates.insert(Rc::as_ptr(&r.predicate)) {
+                let std::collections::hash_map::Entry::Vacant(entry) =
+                    ctx.checked_predicates.entry(r.predicate_id())
+                else {
                     continue;
-                }
+                };
+                entry.insert(Rc::downgrade(&r.predicate));
                 // **The scratch lambda never enters a tree, so it consumes no identity.**
                 // It exists only to give the predicate the binder it is open in — a bare
                 // predicate would report `__elem` unbound. Minting it would put a birth with
@@ -1620,22 +1614,16 @@ fn check_slot_predicates(expr: &Expr, ctx: &mut CheckCtx) {
                         crate::ccl::symbolic::symbolic_typed(&r.predicate)
                     );
                 }
-                ctx.scratch_lambdas.push(bound);
             }
         }
         // Under each binder the predicates read it by name, as a term does, and it is in
-        // scope for them as a term's binder is. An opened child is a copy, kept alive in
-        // `opened_types` for the rest of the check (see the field); a child visited as stored
-        // lives in the tree and needs no keeping.
+        // scope for them as a term's binder is.
         let mut children = Vec::new();
         crate::ccl::subst::walk_children_opened(ctx.solver(), ty, |binders, child| {
             children.push((binders.to_vec(), child));
         });
         for (binders, child) in children {
             in_type_under(&binders, &child, ctx);
-            if let std::borrow::Cow::Owned(child) = child {
-                ctx.opened_types.push(child);
-            }
         }
     }
     fn in_type_under(binders: &[(Name, Type)], ty: &Type, ctx: &mut CheckCtx) {
@@ -1943,6 +1931,42 @@ mod tests {
         )
         .with_ty(prim(BaseType::Bool));
         Type::refined_one(prim(BaseType::Int), Refinement::born(Rc::new(predicate)))
+    }
+
+    #[test]
+    fn checking_pins_the_address_without_keeping_the_predicate_alive() {
+        let slot = |predicate: Rc<Expr>| {
+            Expr::var("n").with_ty(Type::refined_one(
+                prim(BaseType::Int),
+                Refinement::born(predicate),
+            ))
+        };
+        let predicate = Rc::new(Expr::lit(Lit::Bool(true)).with_ty(prim(BaseType::Bool)));
+        let address = Rc::as_ptr(&predicate);
+        let first = slot(Rc::clone(&predicate));
+        let mut ctx = CheckCtx::new(
+            Solver::new(),
+            first.node_id(),
+            Rc::new(crate::ccl::lower::std_instances()),
+            CheckMode::Full,
+        );
+        check_slot_predicates(&first, &mut ctx);
+        check_slot_predicates(&slot(Rc::clone(&predicate)), &mut ctx);
+        assert!(ctx.errors.is_empty());
+        assert_eq!(ctx.checked_predicates.len(), 1);
+        assert_eq!(Rc::as_ptr(&predicate), address);
+        drop(first);
+        drop(predicate);
+        let held = &ctx.checked_predicates[&address];
+        assert_eq!(held.as_ptr(), address);
+        assert!(held.upgrade().is_none());
+
+        // An unrelated predicate allocated later must still have its bad literal checked.
+        let bad = Rc::new(Expr::lit(Lit::int(1)).with_ty(prim(BaseType::Bool)));
+        assert_ne!(Rc::as_ptr(&bad), address);
+        check_slot_predicates(&slot(bad), &mut ctx);
+        assert_eq!(ctx.checked_predicates.len(), 2);
+        assert!(!ctx.errors.is_empty());
     }
 
     /// `(a : Int) × {Int | __elem == a}`: component 1 reads component 0.
