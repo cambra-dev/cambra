@@ -21,8 +21,8 @@ A region crosses an operator through reads, notifications and releases.
 | Release (`TileProducer::release`) | the region read no more | yes |
 
 `Consumer::notify` marks cached reads dirty and forwards the region through the dispatcher routes.
-A breaker pushes each region of its output once (`Pushes::push_final`), so pushing `k` for a decided
-position at `(k, j)` would hand the reader the row `k` at its first position. A pull at a morsel's
+A breaker names the region it decided. Pushing `k` for a decided position at `(k, j)` would hand the
+reader the row `k` at its first position. A pull at a morsel's
 region answers that region and no more (`Tile::within`). The breaker releases its input at what the
 answer states, and in a debug build a finish checks that the release covers every morsel the
 pipeline acknowledged (`finish_with`).
@@ -89,13 +89,10 @@ released  = Codomain(Domain(Qualified { enclosing: k = 0, here: j ≤ 1 }))
 held − released = Or [ Domain(k = 1), Codomain(Domain(Qualified { enclosing: k = 0, here: j > 1 })) ]
 ```
 
-The arm `(0, j > 1)` is empty where row 0 has no position past 1, which the guard alone does not
-say. `TileGuard::closed_over`, which also closes a guard against a tagged union's tags, drops the
-arm where its level's extent is a finite range of positions none of which it names, so over rows
-of positions `0..2` the difference is `Domain(k = 1)`. Delivery keeps the suffix
-`(0, j > 1)` to signal the end of row 0 even when it carries no further value
-(`for_delivery`, `TileGuard::closed_keeping_row_ends`). Releasing the whole row removes that
-signal too.
+For positions `0..2`, the arm `(0, j > 1)` contains no value. `TileGuard::closed_over` drops that
+arm and leaves `Domain(k = 1)`. The suffix also states that row 0 has ended. For a key projection
+or a union of projections, `pushed_guard` in `dispatcher.rs` preserves this statement at the
+reader's entry with `TileGuard::closed_keeping_row_ends`.
 
 A release can also carry an arm of cells beneath keys. A selector releases every field but its own
 at every path (`guard_at_field`, `fan.rs`), and a `FanOut` releases the meet of its readers'
@@ -110,19 +107,15 @@ released  = Or [ Domain(k = 0), Codomain(Record { _0: ∅, _1: Domain(Qualified 
 held − released = Domain(k ≠ 0)
 ```
 
-Where both guards read as projections, an arm of cells beneath keys reads as part of the values at
-those keys (`Projection::Within`), and the difference is the projections' difference. That
-difference is spelled over the shape the two guards name (`tiling::skeleton`). `minus_disjoint_arms`
-takes the difference only where the release reads as no projection, and it panics where such an arm
-names part of what is left. The dispatcher reserves the part of completion that a projection spells
-(`spelled_part`). For a partial publication, `for_delivery` subtracts the released fields
-when the release has a projection. For a whole-key publication or a release without a projection,
-it removes only keys released whole (`keys_released_whole`). A push can name
-keys, and the fields of a record under rows where some fields are
-final and others still grow. `SelectField` restates
-every level above the record: a selector pulled at a path leaves the inner loop's drive holding the
-other fields' cells of the path released, the drive's push names the path, and the selector takes
-its field there.
+Where both guards read as projections, an arm of cells beneath keys selects part of the values at
+those keys (`Projection::Within`). The projections' difference uses the shape the two guards name
+(`tiling::skeleton`). If the release has no projection, `minus_disjoint_arms` panics where a
+remaining arm names part of what is left.
+
+`spelled_part` selects the completion a projection can name. A breaker projects both
+statements before taking their difference. A push can name whole keys or individual fields. A
+release can race either push. For example, a selector can release the other fields before a whole
+row arrives. The notification still names the row and the selector reads its own field there.
 
 A breaker's held region can also carry an arm of cells beneath rows still open. Taking keys of
 the outermost level out of it keeps the cells beneath every other key: each enclosing path the arm
@@ -141,11 +134,10 @@ Whether a release covers a guard needs no difference (`guard_covers`): with an a
 its keys released whole cover, so a key whose every cell is released one arm at a time counts as
 not covered, and a read of it answers nothing.
 
-A round pushes per position, so it needs the difference, where a push at a finish only names the
-breaker's whole held region.
-
-`Pushes::record` and the finish's release check (`finish_with`) compute their regions with
-`guard_minus`, `union` and `intersect` over `TileGuard`, so they take nested regions.
+At startup, `Deltas::push_final` publishes the part of the opening snapshot a projection can name.
+During execution, `Deltas::change` subtracts the previous guard from the new one. When only part of
+either guard has a projection, `Deltas::changed_output` projects both before taking the difference.
+A field that becomes addressable later therefore reaches the reader then.
 
 ## Operator rows
 

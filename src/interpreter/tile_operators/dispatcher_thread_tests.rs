@@ -371,7 +371,7 @@ fn finish_scripted(
         "pipeline {p} finishes after consuming every key queued for it"
     );
     let held = guard_of(kept(consumed, script.keep[p]));
-    let mut pushes = dispatcher.pushes(pipeline);
+    let mut pushes = dispatcher.deltas(pipeline);
     let mut pushed = Vec::new();
     pushes.push(&held, |guard, rows| {
         pushed = cut(guard, rows);
@@ -382,7 +382,7 @@ fn finish_scripted(
         observed.queued[reader].store(keys, SeqCst);
     }
     observed.finished[p].store(true, SeqCst);
-    dispatcher.finish(pushes);
+    dispatcher.finish(pipeline, pushes);
     Record::Finished {
         pipeline: p,
         held,
@@ -416,9 +416,20 @@ impl TileProducer for ScriptBreaker {
 }
 
 impl Breaker for ScriptBreaker {
-    fn consume_impl(&self, _: InputId, guard: TileGuard) {
+    fn finish(&self, _: InputId, pushes: &mut Deltas) {
+        self.push_output(pushes);
+    }
+
+    fn consume(
+        &self,
+        _: InputId,
+        guard: TileGuard,
+        layout: crate::interpreter::dispatcher::OutputLayout,
+    ) -> Deltas {
+        let deltas = layout.deltas();
         self.consumed
             .fetch_or(mask_of(&guard), std::sync::atomic::Ordering::Relaxed);
+        deltas
     }
 
     fn input_tiling(&self, _: InputId) -> Tiling {
@@ -440,11 +451,6 @@ impl BreakingProducer for ScriptBreaker {
             self.consumed.load(std::sync::atomic::Ordering::Relaxed),
             self.keep,
         ))
-    }
-
-    /// The workers push a pipeline's held keys at its finish, so the single-threaded run does too.
-    fn pushes_while_consuming(&self) -> bool {
-        false
     }
 }
 
@@ -794,9 +800,9 @@ fn one_pipeline_finished_on_two_threads_at_once_finishes_once() {
                     .map(|_| {
                         let (dispatcher, start) = (&dispatcher, &start);
                         scope.spawn(move || {
-                            let pushes = dispatcher.pushes(pipeline);
+                            let pushes = dispatcher.deltas(pipeline);
                             start.wait();
-                            dispatcher.finish(pushes);
+                            dispatcher.finish(pipeline, pushes);
                         })
                     })
                     .collect();
@@ -1187,7 +1193,7 @@ fn a_finish_is_handed_out_once() {
         panic!("the source finishes");
     };
     assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
-    dispatcher.finish(dispatcher.pushes(pipeline));
+    dispatcher.finish(pipeline, dispatcher.deltas(pipeline));
     assert!(matches!(dispatcher.try_claim(None), Next::Done));
 }
 
@@ -1279,11 +1285,11 @@ fn notified_while_claimed(seed: u64, threads: usize) {
                             log.lock()
                                 .expect("no worker panics")
                                 .push((pipeline.0, true));
-                            let mut pushes = dispatcher.pushes(pipeline);
+                            let mut pushes = dispatcher.deltas(pipeline);
                             if let (PipelineId(0), Some(region)) = (pipeline, &region) {
                                 pushes.push(region, cut);
                             }
-                            dispatcher.finish(pushes);
+                            dispatcher.finish(pipeline, pushes);
                         }
                         Next::Done => return,
                         Next::Failed => panic!("the run failed"),
@@ -1372,7 +1378,7 @@ fn notified_from_two(seed: u64, threads: usize) {
                         }
                         Next::Finish { pipeline, .. } => {
                             finishes.lock().expect("no worker panics").push(pipeline.0);
-                            dispatcher.finish(dispatcher.pushes(pipeline));
+                            dispatcher.finish(pipeline, dispatcher.deltas(pipeline));
                         }
                         Next::Done => return,
                         Next::Failed => panic!("the run failed"),
@@ -1421,7 +1427,7 @@ fn concurrent_admission(seed: u64, threads: usize) {
                             dispatcher.acknowledge(morsel);
                         }
                         Next::Finish { pipeline, .. } => {
-                            dispatcher.finish(dispatcher.pushes(pipeline))
+                            dispatcher.finish(pipeline, dispatcher.deltas(pipeline))
                         }
                         Next::Done => return,
                         Next::Failed => panic!("the run failed"),
@@ -1434,8 +1440,7 @@ fn concurrent_admission(seed: u64, threads: usize) {
     assert_eq!(consumed.load(SeqCst), u64::MAX);
 }
 
-/// A breaker of a source whose held keys are every key its pipeline's workers have consumed, so a
-/// push after one worker's consume pushes what every worker decided so far.
+/// The shared state records every key any worker has consumed.
 struct SharedHeld {
     base: ProducerBase,
     consumed: Arc<AtomicU64>,
@@ -1467,8 +1472,15 @@ impl TileProducer for SharedHeld {
 }
 
 impl Breaker for SharedHeld {
-    fn consume_impl(&self, _: InputId, guard: TileGuard) {
+    fn consume(
+        &self,
+        _: InputId,
+        guard: TileGuard,
+        layout: crate::interpreter::dispatcher::OutputLayout,
+    ) -> Deltas {
+        let deltas = layout.deltas();
         self.consumed.fetch_or(mask_of(&guard), SeqCst);
+        deltas
     }
 
     fn input_tiling(&self, _: InputId) -> Tiling {
@@ -1490,11 +1502,8 @@ impl BreakingProducer for SharedHeld {
     }
 }
 
-/// A source whose workers each push what the breaker holds after every consume, on several threads
-/// at once, and once more at its finish: each push names the held keys less what any push named
-/// before, which `Pushes::record` asserts in a debug build, and the reader consumes every key once.
-/// The reader parks nothing, so its queue would take a key pushed twice only once: the assertion
-/// in `record` is what catches two pushes of one key.
+/// Each worker derives its publication from the previous value returned by the atomic
+/// update. The reader sees every key once even if publications land in reverse order.
 #[test]
 fn pushes_of_one_pipeline_from_several_threads_push_each_key_once() {
     for iteration in 1..=60u64 {
@@ -1536,11 +1545,12 @@ fn pushed_from_several_threads(seed: u64, threads: usize) {
                 loop {
                     match dispatcher.claim(None) {
                         Next::Morsel(morsel) if morsel.pipeline == PipelineId(0) => {
-                            breaker.consume_impl(InputId::ONLY, morsel.guard.clone());
+                            let mask = mask_of(&morsel.guard);
+                            let before = breaker.consumed.fetch_or(mask, SeqCst);
+                            let mut pushes = dispatcher.deltas(morsel.pipeline);
+                            pushes.delta(0, &guard_of(mask & !before), false, cut);
                             jitter(&mut rng);
-                            let mut pushes = dispatcher.pushes(morsel.pipeline);
-                            pushes.push_final(&breaker);
-                            dispatcher.land(pushes);
+                            dispatcher.land(morsel.pipeline, pushes);
                             dispatcher.acknowledge(morsel);
                         }
                         Next::Morsel(morsel) => {
@@ -1549,12 +1559,12 @@ fn pushed_from_several_threads(seed: u64, threads: usize) {
                             dispatcher.acknowledge(morsel);
                         }
                         Next::Finish { pipeline, .. } => {
-                            let mut pushes = dispatcher.pushes(pipeline);
+                            let pushes = dispatcher.deltas(pipeline);
                             if pipeline == PipelineId(0) {
                                 jitter(&mut rng);
-                                pushes.push_final(&breaker);
+                                assert_eq!(breaker.consumed.load(SeqCst), u64::MAX);
                             }
-                            dispatcher.finish(pushes);
+                            dispatcher.finish(pipeline, pushes);
                         }
                         Next::Done => return,
                         Next::Failed => panic!("the run failed"),
@@ -1621,11 +1631,11 @@ fn read_from_two(seed: u64, threads: usize) {
                             log.lock()
                                 .expect("no worker panics")
                                 .push((pipeline.0, true, 0));
-                            let mut pushes = dispatcher.pushes(pipeline);
+                            let mut pushes = dispatcher.deltas(pipeline);
                             if let (true, Some(region)) = (pipeline.0 < 2, &region) {
                                 pushes.push(region, cut);
                             }
-                            dispatcher.finish(pushes);
+                            dispatcher.finish(pipeline, pushes);
                         }
                         Next::Done => return,
                         Next::Failed => panic!("the run failed"),
@@ -1708,15 +1718,15 @@ fn landed_while_claimed(seed: u64, threads: usize) {
                             let before = consumed[p].fetch_or(mask, SeqCst);
                             assert_eq!(before & mask, 0, "pipeline {p} consumes each key once");
                             if p == 0 {
-                                let mut pushes = dispatcher.pushes(morsel.pipeline);
+                                let mut pushes = dispatcher.deltas(morsel.pipeline);
                                 pushes.push(&morsel.guard, cut);
                                 log.lock().expect("no worker panics").push((true, mask));
-                                dispatcher.land(pushes);
+                                dispatcher.land(morsel.pipeline, pushes);
                             }
                             dispatcher.acknowledge(morsel);
                         }
                         Next::Finish { pipeline, .. } => {
-                            dispatcher.finish(dispatcher.pushes(pipeline))
+                            dispatcher.finish(pipeline, dispatcher.deltas(pipeline))
                         }
                         Next::Done => return,
                         Next::Failed => panic!("the run failed"),
@@ -1780,16 +1790,16 @@ fn stepped_in_rounds(seed: u64, threads: usize) {
                             jitter(&mut rng);
                             match morsel.pipeline.0 {
                                 0 => {
-                                    let mut pushes = dispatcher.pushes(morsel.pipeline);
+                                    let mut pushes = dispatcher.deltas(morsel.pipeline);
                                     pushes.push(&morsel.guard, cut);
-                                    dispatcher.land(pushes);
+                                    dispatcher.land(morsel.pipeline, pushes);
                                 }
                                 1 => {
                                     let before = bodied.fetch_or(mask, SeqCst);
                                     assert_eq!(before & mask, 0, "the body consumes {p} once");
-                                    let mut pushes = dispatcher.pushes(morsel.pipeline);
+                                    let mut pushes = dispatcher.deltas(morsel.pipeline);
                                     pushes.push(&morsel.guard, cut);
-                                    dispatcher.land(pushes);
+                                    dispatcher.land(morsel.pipeline, pushes);
                                 }
                                 _ => {
                                     assert_ne!(
@@ -1809,7 +1819,7 @@ fn stepped_in_rounds(seed: u64, threads: usize) {
                             dispatcher.acknowledge(morsel);
                         }
                         Next::Finish { pipeline, .. } => {
-                            dispatcher.finish(dispatcher.pushes(pipeline))
+                            dispatcher.finish(pipeline, dispatcher.deltas(pipeline))
                         }
                         Next::Done => return,
                         Next::Failed => panic!("the run failed"),
@@ -1885,16 +1895,16 @@ fn row_rounds(seed: u64, threads: usize) {
                                     dispatcher.admit(PipelineId(1), &guard);
                                 }
                                 1 => {
-                                    let mut pushes = dispatcher.pushes(morsel.pipeline);
+                                    let mut pushes = dispatcher.deltas(morsel.pipeline);
                                     pushes.push(&morsel.guard, cut);
-                                    dispatcher.land(pushes);
+                                    dispatcher.land(morsel.pipeline, pushes);
                                     dispatcher.acknowledge(morsel);
                                 }
                                 2 => {
                                     assert_eq!(consumed.fetch_or(mask, SeqCst) & mask, 0);
-                                    let mut pushes = dispatcher.pushes(morsel.pipeline);
+                                    let mut pushes = dispatcher.deltas(morsel.pipeline);
                                     pushes.push(&morsel.guard, cut);
-                                    dispatcher.land(pushes);
+                                    dispatcher.land(morsel.pipeline, pushes);
                                     dispatcher.acknowledge(morsel);
                                 }
                                 _ => {
@@ -1927,7 +1937,7 @@ fn row_rounds(seed: u64, threads: usize) {
                             if pipeline == PipelineId(0) {
                                 assert_eq!(completed.load(SeqCst), (1 << ROWS) - 1);
                             }
-                            dispatcher.finish(dispatcher.pushes(pipeline));
+                            dispatcher.finish(pipeline, dispatcher.deltas(pipeline));
                         }
                         Next::Done => return,
                         Next::Failed => panic!("the run failed"),

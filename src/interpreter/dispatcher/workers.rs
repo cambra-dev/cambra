@@ -224,7 +224,6 @@ impl WorkerPool {
             }
             WorkerPipeline::Breaker(target) => target,
         };
-        let mut pushes = dispatcher.pushes(pipeline);
         if dispatcher.infos[pipeline.0].concurrent {
             debug_assert!(
                 Projection::of(&morsel.guard).is_ok(),
@@ -233,8 +232,8 @@ impl WorkerPool {
                 morsel.guard
             );
         }
-        morsel.consume(&**target, InputId::ONLY, &mut pushes);
-        pushes.acknowledge(morsel);
+        let deltas = morsel.consume(&**target, InputId::ONLY, dispatcher);
+        dispatcher.deliver(morsel, deltas);
     }
 
     /// Finish `pipeline`, whose finish this worker claimed: release a parallel input whole, then
@@ -587,6 +586,7 @@ mod tests {
         let reader = PipelineId(1);
         let mut memo = None;
         let mut aggregate_sink = None;
+        let mut discarded_sink = None;
         let mut scalar = None;
         let dispatcher = Dispatcher::new(
             if !matches!(target, TestBreaker::Sink) {
@@ -609,7 +609,20 @@ mod tests {
                 producer
                     .base_mut()
                     .pushing_to(Arc::new(Entry::new(reader, tiling)));
-                let chain: BreakerHandle = Arc::new(producer);
+                let chain: BreakerHandle = if discard_output {
+                    let subscription = crate::interpreter::tile_operators::share_breaker(producer);
+                    let handle = crate::interpreter::tile_operators::test_helpers::first_breaker(
+                        &*subscription,
+                    )
+                    .unwrap();
+                    discarded_sink = Some(Arc::new(SinkConsumer::over(
+                        Arc::new(RwLock::new(Some(subscription))),
+                        Arc::new(Sink(delivered.clone())),
+                    )));
+                    handle
+                } else {
+                    Arc::new(producer)
+                };
                 memo = Some(chain.clone());
                 chain
             }
@@ -650,7 +663,11 @@ mod tests {
             }
         };
         let dispatcher = dispatcher.with_source(&*handle);
-        let workers = WorkerPool::new(2, vec![WorkerPipeline::Breaker(handle)]);
+        let mut pipelines = vec![WorkerPipeline::Breaker(handle)];
+        if let Some(sink) = &discarded_sink {
+            pipelines.push(WorkerPipeline::Breaker(sink.clone()));
+        }
+        let workers = WorkerPool::new(2, pipelines);
         let pipeline = PipelineId(0);
         for key in 0..2 {
             dispatcher.queue_for(pipeline, &claim(key));
@@ -714,7 +731,7 @@ mod tests {
             let sink = aggregate_sink.as_ref().unwrap();
             let morsel = dispatcher.claim_morsel(reader).expect("final group queued");
             assert_eq!(morsel.guard, claim(key));
-            in_a_run(|| sink.consume_impl(InputId::ONLY, morsel.guard.clone()));
+            in_a_run(|| sink.consume_without_readers(InputId::ONLY, morsel.guard.clone()));
             dispatcher.acknowledge(morsel);
             let tile = tiles.try_recv().expect("the sink received the group");
             let Tile::DataFunction {
@@ -758,9 +775,14 @@ mod tests {
             }
             let outstanding = dispatcher.outstanding(pipeline);
             let waiting = matches!(dispatcher.try_claim(None), Next::Wait(_));
-            if discard_output {
+            if let Some(sink) = &discarded_sink {
                 let memo = memo.as_ref().unwrap();
-                threads.spawn(|| memo.release(record_tiling.universal_guard().into()));
+                threads.spawn(|| {
+                    let slot = sink.producer_slot().read().unwrap();
+                    slot.as_ref()
+                        .unwrap()
+                        .release(record_tiling.universal_guard().into());
+                });
                 // The reader can abandon its subscription while the writer releases its
                 // input. Its release promise is recorded before physical reclamation waits.
                 let deadline = std::time::Instant::now() + timeout;
@@ -774,7 +796,32 @@ mod tests {
             assert_eq!(outstanding, 1);
             assert!(waiting, "finish still waits for the first morsel");
         });
-        if !discard_output && let Some(memo) = &memo {
+        if discard_output {
+            // A publication can race the reader's release. The reader can drain any late
+            // notifications without triggering another sink callback.
+            in_a_run(|| {
+                loop {
+                    match dispatcher.try_claim(None) {
+                        Next::Morsel(morsel) => {
+                            assert_eq!(morsel.pipeline, reader);
+                            workers.consume(&dispatcher, morsel, &mut |_, _| unreachable!());
+                        }
+                        Next::Finish { pipeline } => {
+                            workers.finish(&dispatcher, pipeline, &mut |_, _| unreachable!());
+                        }
+                        Next::Done => break,
+                        _ => panic!("a discarded output drains after both workers return"),
+                    }
+                }
+            });
+            assert_eq!(
+                tiles.try_iter().count(),
+                0,
+                "a released output delivers nothing"
+            );
+            return;
+        }
+        if let Some(memo) = &memo {
             read_key(memo, 0);
         }
         if aggregate_sink.is_some() {
@@ -943,12 +990,11 @@ mod tests {
         memo.base_mut()
             .pushing_to(Arc::new(Entry::new(sink, tiling.clone())));
         let d = Dispatcher::new(vec![vec![], vec![0]], 1).with_source(&memo);
-        let mut pushes = d.pushes(PipelineId(0));
-        in_a_run(|| {
+        let pushes = in_a_run(|| {
             memo.release(b.into());
-            memo.consume_for_dispatch(InputId::ONLY, a.clone(), &mut pushes);
+            memo.consume(InputId::ONLY, a.clone(), d.layout(PipelineId(0)))
         });
-        d.land(pushes);
+        d.land(PipelineId(0), pushes);
         let arrived = d.claim_morsel(sink).unwrap();
         assert_eq!(arrived.guard, a);
         d.acknowledge(arrived);
@@ -956,11 +1002,43 @@ mod tests {
     }
 
     #[test]
-    fn a_memo_skips_a_field_released_between_caching_and_publication() {
+    fn release_before_delivery_leaves_the_sibling_readable() {
         use super::*;
-        let (tiling, row, a, b) = sibling_fields();
         use crate::interpreter::tile_operators::{MemoProducer, test_helpers::ProjectionSpy};
-        let (spy, _, _) = ProjectionSpy::new(row, tiling.clone());
+        let (tiling, mut row, a, b) = sibling_fields();
+        let (spy, _, _) = ProjectionSpy::new(row.clone(), tiling.clone());
+        let mut memo = MemoProducer::over(Box::new(spy), &tiling);
+        let sink = PipelineId(1);
+        memo.base_mut()
+            .pushing_to(Arc::new(Entry::new(sink, tiling.clone())));
+        let d = Dispatcher::new(vec![vec![], vec![0]], 1).with_source(&memo);
+        d.admit(PipelineId(0), &a);
+        let held = d.claim_morsel(PipelineId(0)).unwrap();
+        let delayed = in_a_run(|| memo.consume(InputId::ONLY, a.clone(), d.layout(PipelineId(0))));
+        in_a_run(|| memo.release(a.clone().into()));
+        let next = in_a_run(|| memo.consume(InputId::ONLY, b.clone(), d.layout(PipelineId(0))));
+        d.land(PipelineId(0), next);
+        let sibling = d.claim_morsel(sink).unwrap();
+        assert_eq!(sibling.guard, b);
+        row.restrict_to(&Projection::of(&b).unwrap(), &tiling);
+        assert_eq!(in_a_run(|| memo.get(b)), row);
+        d.acknowledge(sibling);
+        d.deliver(held, delayed);
+        let late = d.claim_morsel(sink).unwrap();
+        assert_eq!(late.guard, a);
+        assert!(in_a_run(|| memo.get(a)).is_empty());
+        d.acknowledge(late);
+        assert!(d.claim_morsel(sink).is_none());
+    }
+
+    #[rstest_log::rstest]
+    fn a_memo_releases_one_field_between_caching_and_publication_and_keeps_its_sibling(
+        #[values(false, true)] already_started: bool,
+    ) {
+        use super::*;
+        let (tiling, mut row, a, b) = sibling_fields();
+        use crate::interpreter::tile_operators::{MemoProducer, test_helpers::ProjectionSpy};
+        let (spy, _, _) = ProjectionSpy::new(row.clone(), tiling.clone());
         let (entered, cached) = mpsc::channel();
         let (resume, released) = mpsc::channel();
         let input = PausedInput {
@@ -975,21 +1053,47 @@ mod tests {
         memo.base_mut()
             .pushing_to(Arc::new(Entry::new(sink, tiling.clone())));
         let d = Dispatcher::new(vec![vec![], vec![0]], 1).with_source(&memo);
+        if already_started {
+            let mut opening = d.deltas(PipelineId(0));
+            use crate::interpreter::tile_operators::test_helpers::indices_between;
+            opening.publish(0, &indices_between(6, 6), |g, _| vec![g.clone()]);
+            d.land(PipelineId(0), opening);
+            d.acknowledge(d.claim_morsel(sink).unwrap());
+        }
         thread::scope(|threads| {
             threads.spawn(|| {
-                let mut pushes = d.pushes(PipelineId(0));
-                in_a_run(|| memo.consume_for_dispatch(InputId::ONLY, a.clone(), &mut pushes));
-                d.land(pushes);
+                let pushes =
+                    in_a_run(|| memo.consume(InputId::ONLY, a.clone(), d.layout(PipelineId(0))));
+                d.land(PipelineId(0), pushes);
             });
             cached.recv_timeout(Duration::from_secs(5)).unwrap();
             in_a_run(|| memo.release(a.clone().into()));
             assert!(memo.obsolete_guard().intersect(&b).is_empty());
             resume.send(()).unwrap();
         });
-        assert!(
-            d.claim_morsel(sink).is_none(),
-            "a released field queues no work"
-        );
+        let late = d.claim_morsel(sink);
+        if let Some(stale) = late {
+            assert_eq!(stale.guard, a);
+            let answer = in_a_run(|| memo.get(stale.guard.clone()));
+            assert!(
+                answer.is_empty(),
+                "a late pull returns no released cells: {answer:?}"
+            );
+            d.acknowledge(stale);
+        }
+        let pushes = in_a_run(|| memo.consume(InputId::ONLY, b.clone(), d.layout(PipelineId(0))));
+        d.land(PipelineId(0), pushes);
+        let sibling = d
+            .claim_morsel(sink)
+            .expect("the live sibling reaches the reader");
+        assert_eq!(sibling.guard, b);
+        row.restrict_to(&Projection::of(&b).unwrap(), &tiling);
+        let actual = in_a_run(|| memo.get(sibling.guard.clone()));
+        assert_eq!(actual, row, "the reader receives exactly the sibling value");
+        in_a_run(|| memo.release(b.into()));
+        d.acknowledge(sibling);
+        assert!(d.claim_morsel(sink).is_none(), "no field arrives twice");
+        assert!(in_a_run(|| memo.get(tiling.universal_guard())).is_empty());
     }
 
     /// Both morsels read row 7. Pause A during its pull or during release after its merge. B must
@@ -1391,23 +1495,23 @@ mod tests {
         let b = claim().unwrap();
         assert_eq!((&a.guard, &b.guard), (&two, &four));
         assert!(claim().is_none());
-        queue.acknowledge(&b, || {}).unwrap();
+        queue.acknowledge(&b, |_| {}).unwrap();
         assert!(claim().is_none());
-        queue.acknowledge(&a, || {}).unwrap();
+        queue.acknowledge(&a, |_| {}).unwrap();
         let first_row = claim().unwrap();
         assert_eq!(first_row.guard, whole);
         assert!(claim().is_none(), "two whole-row reads must serialize");
-        queue.acknowledge(&first_row, || {}).unwrap();
+        queue.acknowledge(&first_row, |_| {}).unwrap();
         let second_row = claim().unwrap();
         assert_eq!(second_row.guard, whole);
         assert!(
             claim().is_none(),
             "a leaf also waits behind a whole-row read"
         );
-        queue.acknowledge(&second_row, || {}).unwrap();
+        queue.acknowledge(&second_row, |_| {}).unwrap();
         let leaf = claim().unwrap();
         assert_eq!(leaf.guard, two);
-        queue.acknowledge(&leaf, || {}).unwrap();
+        queue.acknowledge(&leaf, |_| {}).unwrap();
     }
 
     fn deliver_sibling_morsels(
@@ -1553,6 +1657,71 @@ mod tests {
     }
 
     #[test]
+    fn a_terminal_memo_delta_waits_for_the_delayed_prefix() {
+        use super::*;
+        use crate::interpreter::tile_operators::{
+            MemoProducer,
+            growing::{Input, growing_source, ints},
+            test_helpers::{indices_between, push_to},
+        };
+        let source = growing_source([0, 2, 4]);
+        let mut memo = MemoProducer::over(Box::new(Input::over(&source)), &ints());
+        push_to(&mut memo, &[1]);
+        let d = Dispatcher::new(vec![vec![], vec![0]], 32).with_source(&memo);
+        d.states[0]
+            .queue_state()
+            .progress
+            .plan_readers(0, &d.infos[0].outputs);
+        let reader = PipelineId(1);
+        let prefix = indices_between(0, 0).union(&indices_between(2, 2));
+        let all = ints().universal_guard();
+        d.admit(PipelineId(0), &prefix);
+        let held = d.claim_morsel(PipelineId(0)).unwrap();
+        let delayed = memo.consume(InputId::ONLY, held.guard.clone(), d.layout(PipelineId(0)));
+        source.write().unwrap().closed = true;
+        thread::scope(|threads| {
+            let (d, memo) = (&d, &memo);
+            for part in [
+                indices_between(1, 1),
+                indices_between(3, 3),
+                indices_between(4, 4),
+                guard_minus(&all, &indices_between(0, 4)),
+            ] {
+                d.admit(PipelineId(0), &part);
+                let claim = d
+                    .claim_morsel(PipelineId(0))
+                    .expect("the suffix is disjoint from the delayed prefix");
+                threads.spawn(move || {
+                    let pushes = memo.consume(InputId::ONLY, part, d.layout(PipelineId(0)));
+                    d.deliver(claim, pushes);
+                });
+            }
+        });
+        let mut seen = ints().empty_guard();
+        while let Some(m) = d.claim_morsel(reader) {
+            assert!(
+                seen.intersect(&m.guard).is_empty(),
+                "each suffix key lands once"
+            );
+            seen = seen.union(&m.guard);
+            d.acknowledge(m);
+        }
+        assert_eq!(seen, guard_minus(&all, &prefix));
+        assert!(
+            !d.states[1].queue.is_closed(),
+            "the prefix is still in flight"
+        );
+        d.deliver(held, delayed);
+        let m = d.claim_morsel(reader).unwrap();
+        assert_eq!(m.guard, prefix);
+        d.acknowledge(m);
+        assert!(
+            d.ready_to_finish(1),
+            "the last landing closes the memo feed"
+        );
+    }
+
+    #[test]
     fn flat_memo_publishes_partial_answers_and_later_absences_once() {
         use super::*;
         use crate::interpreter::tile_operators::{
@@ -1567,9 +1736,8 @@ mod tests {
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 2).with_source(&memo);
         let requested = indices_between(0, 5);
         let consume = |guard| {
-            let mut pushes = dispatcher.pushes(PipelineId(0));
-            memo.consume_for_dispatch(InputId::ONLY, guard, &mut pushes);
-            dispatcher.land(pushes);
+            let pushes = memo.consume(InputId::ONLY, guard, dispatcher.layout(PipelineId(0)));
+            dispatcher.land(PipelineId(0), pushes);
             let mut received = Vec::new();
             while let Next::Morsel(morsel) = dispatcher.try_claim(Some(PipelineId(1))) {
                 received.push(morsel.guard.clone());

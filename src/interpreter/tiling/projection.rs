@@ -238,7 +238,12 @@ impl Projection {
         }
         // Cells beneath keys, as a record whose collection field is complete through some rows:
         // the keys of the level above, each within the part of its values the cells name.
-        if level > 0 && matches!(node, TileGuard::Record(_) | TileGuard::Scalar(_)) {
+        if level > 0
+            && matches!(
+                node,
+                TileGuard::Record(_) | TileGuard::Union(_) | TileGuard::Scalar(_)
+            )
+        {
             return within_of_cells(node, CurryLevel::new(level - 1), |part| Self::of(part).ok())
                 .ok_or_else(|| format!("{guard:?} names cells this projection has no part for"));
         }

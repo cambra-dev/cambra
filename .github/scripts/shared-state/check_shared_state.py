@@ -116,10 +116,6 @@ EXPECTED_EXCEPTIONS = [
     # appends grow and claims and acknowledgements take from under the lock, on any thread. What
     # crosses it is guards naming regions of the pipeline's input, never a tile.
     ("src/interpreter/dispatcher.rs", "cell of `QueueState`"),
-    # The region a pipeline's breaker has pushed to its reader. A push of the breaker's final
-    # guard pushes what is not in it and grows it in one step, so two threads pushing for one
-    # pipeline push disjoint regions. What crosses it is a guard naming a region, never a tile.
-    ("src/interpreter/dispatcher.rs", "cell of `OutputProgress`"),
     # The lock a dispatcher's sleeping worker waits under; it guards no data.
     ("src/interpreter/dispatcher.rs", "cell of `()`"),
     # The consumers of a pairing operator share the regions each input has delivered

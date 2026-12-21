@@ -1016,7 +1016,7 @@ its input's keys so, since each stands beneath one value ([Converse](#converse))
 held keys form a prefix still take that path: a last key whose group holds nothing, an earlier key
 whose own group's statement calls every key complete, and a statement about the keys beneath an
 enclosing key the tile does not hold. The guard names all three exactly, the third by path. A memo
-answers every pull from its cache and reads its input only in `consume_impl` ([Memo](#memo)).
+answers every pull from its cache and reads its input only in `consume` ([Memo](#memo)).
 
 At a nested level, the statement supplies completed members and known absences. Held-key guard
 construction excludes members already covered by that row's statement before qualifying the
@@ -1194,7 +1194,7 @@ pulls.
 | `MapAggregate`, `MapExtractAggregate` | the input | keeps | The groups keep the input's outermost keys. |
 | Stores, recurrences and the commit operators (`commit_operator.rs`) | every input | widens | A recurrence re-keys its inputs by its own positions. |
 
-A `Memo` reads its input only in `consume_impl`, at the guard its pipeline consumes, and every
+A `Memo` reads its input only in `consume`, at the guard its pipeline consumes, and every
 pull answers from its cached tile. Its input's notifications reach its pipeline's entry, which
 queues the consume. Notifications perform no reads and no sink effects.
 
@@ -1207,59 +1207,60 @@ terminal output and signals completion after every pipeline finishes.
 
 ## Pipeline breakers
 
-A pipeline breaker is the end of a pipeline: it consumes the pipeline's morsels into state of
-its own. `Breaker` (`src/interpreter/tile_operators/mod.rs`) is what the dispatcher drives:
-`consume_impl`, `input_tiling`, `input_released`, `inputs`, `as_producer` and `finish`. A breaker
-consumes one input per pipeline it is the breaker of: `inputs` answers how many, one but for a
-transaction store, which consumes one per writer. `consume_impl`, `input_tiling` and
-`input_released` name the input (`InputId`). A breaker that other pipelines read is also a producer,
-which answers pulls from that state: `BreakingProducer`, a subtrait of `TileProducer` and `Breaker`,
-adds `complete`, `morsels`, `pushes_while_consuming` and `entry_placement`,
-the placement of the entry at an input, which a planner sets to that input's pipeline. Its
-`as_producer` answers itself, and the driver's push after each consume and `Breaker`'s default
-`finish` push through that producer. A sink's breaker is no producer, so its `as_producer` answers
-`None`: no pipeline reads it, and it holds, offers and pushes nothing.
+A pipeline ends at a breaker. The dispatcher calls `Breaker::consume` with an input, a morsel's
+guard and an `OutputLayout` that gives the number of ports and target morsel size. The breaker
+integrates the answer and returns the changes as `Deltas`. A transaction store has one input
+per writer.
+`InputId` identifies the input for `consume`, `input_tiling` and `input_released`.
+
+A breaker that serves readers implements `BreakingProducer`, which extends `TileProducer` and
+`Breaker`. Its `as_producer` returns the producer. A sink has no readers and returns `None`.
 
 A breaker represents its state as bytes for recovery. `Checkpointed::checkpoint` encodes the state
 and `Checkpointed::restore` installs it in the corresponding breaker of a fresh graph.
 
 | Call | What it does |
 |---|---|
-| `consume_impl(input, guard)` | Pulls the input `input` at `guard`, a guard of the tiling the input answers, merges the answer into the breaker's state, and releases the input at the guard the answer states once it has taken delivery of the answer. The caller handles no tile. |
+| `consume(input, guard, layout)` | Integrates one morsel and returns output changes. |
 | `as_producer()` | The breaker as a `BreakingProducer`, or `None` for a breaker that is no producer. |
-| `finish(input, pushes)` | Finishes once the pipeline has consumed every morsel and nothing more can be queued for it, the breaker's last call. The default pushes, through `as_producer`, what the breaker holds and no push named before, in morsels of its outermost keys, through its consumer to the pipelines that read it; a breaker that is no producer pushes nothing. An empty guard pushes nothing. It wakes no one. |
+| `finish(input, pushes)` | Closes the input and publishes any changes caused by closure. |
 | `morsels(guard, rows)` | Partitions a pushed guard, targeting `rows` held keys where the shape supports cutting. Other shapes remain whole. |
-| `pushes_while_consuming()` | Whether newly complete output may be published after each consume rather than waiting for the pipeline to finish. The default answers `true`. |
-| `get_impl(guard)` | A placed breaker answers from the state `consume_impl` built and pulls nothing. An inline breaker may read its input within the containing pipeline. A debug build's `get` wrapper panics on a pull that starts while a breaker answering from its state is the innermost pull in progress (`TileProducer::answers_from_state`). |
+| `get_impl(guard)` | Reads the breaker's state when placed and may pull its input when inline. |
 
-An operator that consumes its input into state of its own is a breaker. One that answers pulls from
-that state is a producer. A sink subscription implements `Breaker` directly. Its
-`SinkConsumer` delivers each named output to its sink. A finite `main` merges tiles into a
-single ordered answer. A live `main` sends tiles as they arrive and sends a final completion
-only when none of those deliveries was terminal. The planner assigns each breaker it drives a pipeline. Its reads
-answer held state, including an empty answer before its first consume. Operators kept inside
-another pipeline read their inputs within that pipeline's execution.
+In debug builds, `TileProducer::answers_from_state` guards against nested pulls. A pull that
+starts while a breaker answering from state is the innermost active pull panics.
 
-After a consume and at finish, the dispatcher reserves the part of the completion guard that
-earlier pushes have yet to name. A release removes rows from the state and preserves the
-statement of the tile. The dispatcher subtracts releases from the new region before delivery
-([Reading each row once](design-dispatcher.md#reading-each-row-once)). `guard_minus`
-(`tile_operators/mod.rs`) spells it for guards of a collection's outermost keys, of a scalar and of
-an aggregation, none of them qualified by an enclosing path, and for a record of such guards field
-by field. Two guards of a collection's keys at any levels differ as their projections do: a release
-up to the path `(𝑘, 𝑗)` leaves the paths past 𝑗 in row 𝑘. Even when 𝑗 is the last position,
-`for_delivery` preserves this suffix to signal the end of the row. A difference with no exact
-spelling panics.
+A breaker consumes input into its own state. The planner assigns each breaker it drives a pipeline.
+A breaker that produces output answers pulls from its state. Before its first consume it can answer
+with an empty tile. Operators inside the pipeline read their inputs during execution.
+
+A sink subscription implements `Breaker` directly. A finite `main` merges tiles into a single
+ordered answer. A live `main` sends tiles as they arrive and sends a final completion if no
+delivery was terminal.
+
+`SinkConsumer` subtracts released positions before pulling. A fully covered request causes
+no pull, callback or release. A newly decided gap advances the release and reaches the sink
+even without a value. If both the answer and its release are empty, only a terminal answer
+reaches the sink.
+
+The opening poll publishes the breaker's current completion. Each later transition publishes
+the region it decides. A breaker can report completion for keys whose values it has reclaimed.
+A reader can pull that region without receiving the values again
+([Reading each row once](design-dispatcher.md#reading-each-row-once)).
+
+A breaker that holds both completion statements can use `guard_minus` to compute their exact
+difference. If row 𝑘 was complete through position 𝑗, closing the row announces the suffix past 𝑗.
+The suffix states the row end even if 𝑗 was the last position.
 
 ### Memo
 
-A memo answers every pull from its cache. `consume_impl` reads its input at the morsel's guard,
+A memo answers every pull from its cache. `consume` reads its input at the morsel's guard,
 inserts each new keyed value once, and releases the region the answer states complete. An open
 parent can gain new children. Debug builds check that each completed key receives a payload only
 once, even across deliveries. A close can extend the completion statement without adding a value. A
-consume entirely within an already released region reads nothing. After releasing its input,
-each worker contributes the region it added to the cache. A peer can finish first, so either
-contribution may arrive first. There is no notification gate or deferred wakeup queue.
+consume entirely within an already released region reads nothing. A worker computes the
+change while holding the cache lock, drops the lock before cutting morsels and releases its input
+before returning from `consume`. A peer can finish first, so either contribution may arrive first.
 
 ### Aggregate
 
@@ -1328,9 +1329,9 @@ greatest key, where the values are a column of scalars; any other shape of value
 row. Merged rows are in arrival order, so the last row is not the final one and the key says which
 is. Keys of one collection are totally ordered, and a
 collection whose keys do not compare panics. The value is extracted once the source has been
-released whole. A source that held nothing falls back to the default, which `consume_impl` reads
-when the source drains and reads again at each later `consume_impl` until it has converged; until
-then nothing is held. The dispatcher issues no `consume_impl` after the finish, so `finish` panics
+released whole. A source that held nothing falls back to the default, which `consume` reads
+when the source drains and reads again at each later `consume` until it has converged; until
+then nothing is held. The dispatcher issues no `consume` after the finish, so `finish` panics
 when the output is unreleased and no value has been extracted rather than push nothing. A source
 declared total that held nothing panics. The value is final from then, and
 stays until the consumer releases the output, which is all or nothing.
@@ -1383,8 +1384,8 @@ The store publishes these prefixes and the enclosing rows the body has completed
 (`Tile::induction_completion`). On resume the store inherits the release through its predecessor's
 last position. A transaction store
 holds the commit ticks it has decided, through its watermark (`store_frontier`), and everything once
-it is terminal, and it pushes the ticks each consume decides (`pushes_while_consuming` answers
-`true`). Store publications reach each subscribed reader through its fan-out.
+it is terminal, and it pushes the ticks each consume decides.
+Store publications reach each subscribed reader through its fan-out.
 A transaction driver reads each cell at its snapshot with `store_value_at`. A reply tap publishes
 the transaction's reply at the original source position. An induction loop's `StoreDenseRead`
 answers every decided position its reader has not released. A flat store keeps the
@@ -2931,7 +2932,7 @@ the recurrence.
 ## Concurrent native consumption
 
 Memo caches, aggregate accumulators, and map-aggregate group state use canonical `RwLock`s.
-Their immutable `consume_impl` reads the existing input, integrates the received tile into
+Their immutable `consume` reads the existing input, integrates the received tile into
 shared state, drops its output lock, and releases consumed input through native `release(&self)`.
 Each claimant calls the shared breaker directly and lands its buffered publications before
 acknowledging the morsel.
