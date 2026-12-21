@@ -2583,6 +2583,11 @@ pub trait TileProducer: Send + Sync {
         SourceSubscription::ready(Arc::new(Whole))
     }
 
+    /// A producer with ordinary inputs may also be woken by a coordinator-polled source.
+    fn timer(&self) -> Option<(SharedConsumer, SourceSubscription)> {
+        None
+    }
+
     /// The canonical subscription this forwarding reader exposes to the execution plan.
     fn shared_breaker(&self) -> Option<&crate::interpreter::dispatcher::BreakerHandle> {
         None

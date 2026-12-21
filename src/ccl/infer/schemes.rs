@@ -524,6 +524,19 @@ impl OperatorSchemes {
             Builtin::GetPrevTxn => &self.get_prev_txn,
             Builtin::AwaitFinal => &self.await_final,
             Builtin::History => &self.history,
+            Builtin::EditHistory(_, option) => {
+                let clock = fresh_var(solver, BODY_LEVEL);
+                let key = fresh_var(solver, BODY_LEVEL);
+                let value = fresh_var(solver, BODY_LEVEL);
+                let map = Type::map_of(key.clone(), value.clone());
+                let input = Type::mutable(clock.clone(), map);
+                let edits = Type::map_of(key, Type::option_of(&option, value));
+                let row = Type::tuple(vec![clock.clone(), edits]);
+                return Some(Cow::Owned(PolyScheme::poly(
+                    SCHEME_LEVEL,
+                    Type::fun(input, Type::map_of(clock, row)),
+                )));
+            }
             _ => return None,
         };
         Some(Cow::Borrowed(stored))

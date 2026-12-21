@@ -5469,3 +5469,70 @@ fn realm_clock_retains_unread_history_on_reload() {
     );
     assert_eq!(fields["_1"], Value::int(1));
 }
+
+/// The history is still held when the target has only the seed. An unchanged producer can
+/// serve it after handover, but changing the source writer would throw that position away.
+#[test]
+fn a_deferred_deadline_keeps_the_pending_source_history_on_reload() {
+    use cambra::ccl::Type;
+    use cambra::interpreter::{BaseType, Extent, Predicate, TestDataSource};
+    let code = indoc! {"
+        import std::time
+        import std::txn
+        type Audit = {}
+        instance txn::Realm(Audit)
+        out = test_sink()
+        orders: Cell(Map(Int, Int)) := box(map([(1,4)]))
+        @Materialize(realm=Audit, delay=time::days(1))
+        def total() => Int requires Transaction:
+            sum(values(orders))
+        for x in source1():
+            with begin():
+                orders[1] := x
+        for x in source2():
+            with begin(Audit):
+                out << (total() + x,source_version(total))
+    "};
+    let mut ctx = GlobalContext::default();
+    let out = ctx.register_test_sink("out");
+    let input =
+        |name| TestDataSource::new(name, Type::Base(BaseType::Int), Extent::Base(BaseType::Int));
+    let writes = input("source1");
+    let requests = input("source2");
+    ctx.register_source(writes.clone());
+    ctx.register_source(requests.clone());
+    let mut live = LiveProgram::start_text(&mut ctx, code).unwrap();
+    {
+        let mut send = writes.write().unwrap_or_else(PoisonError::into_inner);
+        send.add_data(&[(Value::UInt(0), Value::int(9))]);
+        send.set_yield_predicate(Predicate::at_or_below(Value::UInt(0)));
+    }
+    run_to_idle(&mut live, 1);
+    live.reload_text(&mut ctx, MAIN_BRANCH, code)
+        .expect("the clock and its publication survive");
+    run_to_idle(&mut live, 1);
+    let changed = code.replace("orders[1] := x", "orders[1] := 2 * x");
+    let error = live
+        .reload_text(&mut ctx, MAIN_BRANCH, &changed)
+        .err()
+        .expect("the writer still has an undelivered change");
+    assert!(
+        format!("{error:?}").contains("unread cell history"),
+        "{error:?}"
+    );
+    {
+        let mut send = requests.write().unwrap_or_else(PoisonError::into_inner);
+        send.add_data(&[(Value::UInt(0), Value::int(0))]);
+        send.set_yield_predicate(Predicate::True);
+    }
+    run_to_idle(&mut live, 1);
+    let Value::Function(rows) = out.value().unwrap() else {
+        panic!("expected an answer")
+    };
+    assert_eq!(rows.len(), 1);
+    let Value::Record(answer) = &rows[0].output else {
+        panic!("expected one pair")
+    };
+    assert_eq!(answer["_0"], Value::int(4));
+    assert_eq!(answer["_1"], Value::UInt(0));
+}

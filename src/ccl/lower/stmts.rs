@@ -1004,9 +1004,27 @@ pub(super) fn lower_middle_stmt(
             }
             let mut_ty = Type::mutable(domain, value_ty);
             let occurrence = ctx.occurrence_at(target.span);
-            let decl = Expr::storage_decl(storage, name, occurrence, mut_ty, val, body)
+            let seed = (storage.is_cell() && ctx.deferred_seeds.remove(&name))
+                .then(|| deferred::seed(&name));
+            let mut initial = val;
+            let shared = seed.map(|n| {
+                let value = std::mem::replace(
+                    &mut initial,
+                    ctx.tag_machinery(Expr::var(n.clone()), stmt.span, "lower.seed"),
+                );
+                (n, value)
+            });
+            let decl = Expr::storage_decl(storage, name, occurrence, mut_ty, initial, body)
                 .declared_at(ctx.places.site(target.span));
-            Ok(ctx.tag_image(decl, stmt.span))
+            let decl = ctx.tag_image(decl, stmt.span);
+            Ok(match shared {
+                Some((n, value)) => ctx.tag_machinery(
+                    Expr::let_bind(n, Occurrence::mint(), value, decl),
+                    stmt.span,
+                    "lower.seed",
+                ),
+                None => decl,
+            })
         }
         // Desugar `x op= e` → `MutWrite(x, x op e)`. `+=` is a mutable write: the
         // check requires `x` to be a mutable variable (never a shadowing rebind of
@@ -1109,6 +1127,12 @@ pub(super) fn lower_middle_stmt(
             if let Some(materialize) = materialize {
                 crate::ccl::materialize::check_declaration(materialize, &stmt.node)?;
             }
+            let delayed = if let Some(m) = materialize.as_ref().filter(|m| !m.args.is_empty()) {
+                Some(deferred::Declaration::new(m, requires, ctx)?)
+            } else {
+                None
+            };
+            let requires = delayed.as_ref().map_or(requires.as_ref(), |d| &d.requires);
             let supplied = match builtin {
                 None => None,
                 Some(at) => Some(builtin_body(
@@ -1159,15 +1183,28 @@ pub(super) fn lower_middle_stmt(
                     func_expr.user_annotation.as_ref().or(annotation.as_ref()),
                 )?;
             }
+            let plan = delayed
+                .map(|d| d.plan(name, &mut func_expr, preceding, ctx))
+                .transpose()?;
+            let body = if let Some(plan) = &plan {
+                plan.maintain(body, ctx)
+            } else {
+                body
+            };
             let bound = bind_lowered_function(name, func_expr, annotation, body, stmt.span, ctx);
             if materialize.is_some() {
                 ctx.materialized_views
                     .push(crate::ccl::materialize::ViewDecl {
                         def: bound.node_id(),
+                        deferred: plan.is_some(),
                         name: name.node.clone(),
                     });
             }
-            Ok(bound)
+            Ok(if let Some(plan) = plan {
+                plan.declare(bound, ctx)
+            } else {
+                bound
+            })
         }
         // For a for-loop in the middle of a block, check whether it is a mutation
         // accumulation loop (lowered to `Loop`) or a side-effecting streaming
@@ -2230,7 +2267,7 @@ pub(super) fn mut_annotation_value(
 }
 
 /// Lower the content and commit domain of a cell declaration.
-fn cell_annotation_value(
+pub(super) fn cell_annotation_value(
     annotation: &Spanned<ChlExpr>,
     ctx: &mut LoweringContext,
 ) -> Option<Result<(Type, Type), LoweringError>> {
@@ -2287,6 +2324,13 @@ pub(super) fn refuse_nested_cells(stmts: &[Spanned<ChlStmt>]) -> Result<(), Lowe
 pub(super) fn pre_register_cell_decls(stmts: &[Spanned<ChlStmt>], ctx: &mut LoweringContext) {
     for stmt in stmts {
         match &stmt.node {
+            ChlStmt::FunctionDef {
+                name,
+                materialize: Some(m),
+                ..
+            } if !m.args.is_empty() => {
+                ctx.deferred_views.insert(name.node.clone());
+            }
             // A statement the parser could not read may have declared a root
             // cell among the names it binds.
             ChlStmt::Error {

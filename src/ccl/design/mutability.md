@@ -925,7 +925,7 @@ the splice will maintain.
 Each refusal names the construct, at its span, and says that materialization does not support it
 yet. Lowering refuses:
 
-- `@Materialize(realm=…, delay=…)`, a deferred view, and any other argument;
+- an argument other than `realm=` and `delay=`, and a deferred declaration without `delay=`;
 - a view with a parameter or a type parameter, without a result type, with a `causes` clause, or
   without `requires Transaction`; one that is not at a module's top level, or is an associated
   function;
@@ -1033,6 +1033,31 @@ The rules:
    A key leaves the materialized view only through an explicit cast to its base type, and a
    transaction in the source realm validates it with a guard. A deferred materialized view never
    discharges a deletion obligation.
+
+**[Interim]** — The compiler accepts one source map declared above the view, with no
+reference in its type. It checks that the source belongs to the declared transaction realm.
+After inlining, the definition may read only its mirror. A helper that captures another cell
+is refused. The target defaults to the default realm even for a named source realm. Sharing
+a realm is possible when the source and target remain in separate logical stores. The usual
+history cycle check refuses a writer whose own store supplies its input.
+
+The initializer is bound once. The source and its target mirror start from it, and a second
+target cell holds position zero in the source realm. A map's edit history projects the source
+store's existing changelog at each writing position. A row gives one optional value per
+changed key. Replacing a whole map visits all old and new entries. A change to some entries
+visits only those entries. An ordered loop applies the row to the mirror and
+writes the position in a single target transaction. The ordinary maintenance rule applies at
+each mirror write. A call of `source_version` reads the position cell at the same snapshot as
+the view. A write that aborts leaves no edits to install.
+
+A positive constant delay requests monotonic commit timestamps on the source log. Each
+timestamp retires with its commit. The history reader and its timer input both inspect the
+published tile. They cut its decided prefix just before the first pending write. A gap needs
+no timer. Even a closed source has a pending suffix until its last deadline passes. The
+dispatcher polls the timer at a drained boundary, as for a live input, and routes only the
+newly eligible region. No worker waits for a deadline. The history slot retains each row
+until the target transaction accepts it, so an unsafe reload that would discard an unread
+write encounters the ordinary history refusal.
 
 ## Deferred collections
 
@@ -3732,6 +3757,12 @@ element that the producer did not commit last. A consumer whose result depends o
 commit order reads that order from the element. The producer feeds a counter cell that each of its
 transactions increments and reads, and the consumer keeps the element of the highest count.
 [`history(𝑥)`](#history-and-await_final) carries commit order in its keys.
+
+A transaction loop over a history consumes its positions in commit order. Before attempting a
+position it must know that each smaller position has committed at the consumer or is absent
+from the source. The source states those gaps by its progress. A failed attempt retries the
+same position before the next one can start. A position ordered by `Txn(𝑅)` carries this
+obligation through a projection or a restriction of the history.
 
 ## Loop planning (`plan_loops`): letrec patterns → `Transact`
 

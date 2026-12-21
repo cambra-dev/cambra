@@ -3539,6 +3539,9 @@ impl Interp {
             }
             // `await_final` consumes its variable (`docs/chl-spec.md`, "8.6 `await_final`"): no
             // write may name it afterwards, so its current value is its final one.
+            Some(SurfaceBuiltin::SourceVersion) => err(
+                "the applied position of a deferred view requires a scheduled transaction history",
+            ),
             Some(SurfaceBuiltin::History) => {
                 let Some(place) = self.observed_cell(&args[0])? else {
                     return Ok(Value::Pending);

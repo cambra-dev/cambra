@@ -189,7 +189,7 @@
     },
     "builtin": {
       "name": "support.function.builtin.cambra",
-      "match": "\\b(?:sum|max|min|groupby|set|map|box|empty_map|await_final|history|begin|test_sink|summon|ref)\\b"
+      "match": "\\b(?:sum|max|min|groupby|set|map|box|empty_map|await_final|history|source_version|begin|test_sink|summon|ref)\\b"
     },
     "variant-tag": {
       "name": "variable.other.enummember.cambra",

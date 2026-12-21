@@ -2655,7 +2655,7 @@ fn check_modules(
         if let Some(top_level) = &checked.top_level
             && checked.errors.is_empty()
         {
-            let obstacle = obstacle(&check.statements, top_level, |node| {
+            let obstacle = obstacle(&tree, &check.statements, top_level, |node| {
                 blame.span(node, Some(&tree))
             });
             if contracts_of == Some(check.file) {
@@ -2914,6 +2914,7 @@ struct Obstacle {
 /// runs, or a capability its top level holds (`top_level`), at the span its node traces to
 /// (`span`). `None` when it is shareable.
 fn obstacle(
+    tree: &Expr,
     statements: &[crate::ccl::lower::modules::ModuleStatement],
     top_level: &[crate::ccl::capabilities::LocatedCapability],
     span: impl Fn(NodeId) -> Span,
@@ -2929,6 +2930,19 @@ fn obstacle(
         .iter()
         .find(|l| matches!(l.item, crate::ccl::capabilities::Capability::Requires(_)))
         .or_else(|| top_level.iter().next())?;
+    // A declaration can introduce several storage cells. Its site names the
+    // definition and source the author wrote, whichever cell was selected.
+    if let Some(root) = capability.item.footprint().and_then(|f| f.binding())
+        && let Some(binding) = tree.chain_binders().into_iter().find(|b| &b.name == root)
+        && let Some(site) = binding.site.as_ref()
+        && site.place.kind == crate::ccl::site::PlaceKind::View
+        && let Some(view) = site.place.bindings.last()
+    {
+        return Some(Obstacle {
+            phrase: format!("it maintains view `{view}` from `{}`", site.place.spelling),
+            site: span(capability.at.expect("a cell capability has a declaration")),
+        });
+    }
     let phrase = match &capability.item {
         crate::ccl::capabilities::Capability::Requires(r) => {
             format!("its top level requires `{r}`")

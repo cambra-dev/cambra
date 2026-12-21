@@ -4184,7 +4184,7 @@ fn box_over_source(view: &mut FeedValue, iter: &Expr) {
 /// walk order. A projected write to one also gives it a value inside the block. A write in
 /// one branch of a `Case` precedes the statements after the `Case` and none in another
 /// branch.
-fn read_back(block: &Expr) -> HashSet<Name> {
+pub(crate) fn read_back(block: &Expr) -> HashSet<Name> {
     fn visit(e: &Expr, written: &mut HashSet<Name>, roots: &mut HashSet<Name>) {
         if !written.is_empty() {
             evaluated_domains(e, |ty| {

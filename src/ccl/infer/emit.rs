@@ -1735,7 +1735,9 @@ pub(super) fn emit_apply<C: Typing>(
             && !matches!(
                 function.node,
                 TypedExprNode::Builtin(
-                    crate::ccl::Builtin::AwaitFinal | crate::ccl::Builtin::History
+                    crate::ccl::Builtin::AwaitFinal
+                        | crate::ccl::Builtin::History
+                        | crate::ccl::Builtin::EditHistory(..)
                 )
             );
         let raw_arg_ty = ctx.subexpr_reading(argument, reads)?;

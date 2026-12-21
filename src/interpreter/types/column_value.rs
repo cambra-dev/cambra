@@ -64,7 +64,7 @@ pub(crate) fn retain_vec<T>(v: &mut Vec<T>, mask: &[bool]) {
 pub(crate) enum StoreRow {
     Snapshot(crate::interpreter::commit_operator::map_pages::MapRoot),
     Map(crate::interpreter::commit_operator::map_pages::MapSeed),
-    Edit(super::Change),
+    Edit(super::Change, Option<std::time::Instant>),
     Writes(HashMap<Value, super::Change>),
 }
 impl StoreRow {
@@ -72,7 +72,7 @@ impl StoreRow {
         match self {
             Self::Map(map) => map.value(),
             Self::Snapshot(root) => root.value(),
-            Self::Edit(edit) => edit.sparse_value(),
+            Self::Edit(edit, _) => edit.sparse_value(),
             Self::Writes(writes) => Value::Function(
                 writes
                     .iter()

@@ -907,6 +907,119 @@ pub(super) fn point_reads(
         .collect()
 }
 
+/// A loop's position occurs once. If an iteration reads and writes a map only at
+/// that position, and no read follows a write in the block's syntax, each lookup
+/// sees the block's snapshot. Bind just the snapshot, leaving each lookup in its
+/// guard and its key in the loop for the usual observation rules. A loop over
+/// `keys(m)` returns its position as its value. Other loop values can repeat.
+///
+/// Require a single loop to enclose all the root's reads and writes. A nested
+/// loop can revisit an outer position and an earlier loop can have edited it.
+pub(super) fn snapshot_independent_entries(block: &mut Expr, writes: &[Name], points: &[Label]) {
+    fn eligible(block: &Expr, root: &Name) -> Option<Type> {
+        let mut readers = 0;
+        let mut writers = 0;
+        let mut history = None;
+        visit_all(block, &mut |term| match &term.node {
+            Node::Var(n) if n == root => {
+                readers += 1;
+                history = Some(term.ty.clone());
+            }
+            Node::MutWrite { place, .. } if place.binding() == Some(root) => writers += 1,
+            _ => {}
+        });
+        if readers == 0 || writers == 0 {
+            return None;
+        }
+        let mut at = block;
+        loop {
+            let expr = match &at.node {
+                Node::ExprStmt { expr, body } => {
+                    at = body;
+                    expr
+                }
+                Node::Let { body, .. } | Node::MutDecl { body, .. } => {
+                    at = body;
+                    continue;
+                }
+                _ => return None,
+            };
+            let Node::For {
+                position,
+                target,
+                iter,
+                body,
+            } = &expr.node
+            else {
+                continue;
+            };
+            let mut keys = HashSet::from([position.as_ref().clone()]);
+            if matches!(&iter.node, Node::Apply { function, .. } if matches!(function.node, Node::Builtin(crate::ccl::Builtin::MapDomain)))
+            {
+                keys.insert(target.name.clone());
+            }
+            let selections = Selections::of(body, std::slice::from_ref(root));
+            let mut seen = (0, 0);
+            let mut valid = true;
+            visit_all(body, &mut |part| match &part.node {
+                Node::For { .. } | Node::Lambda { .. } => valid = false,
+                Node::Let {
+                    binding,
+                    bound_expr,
+                    ..
+                } if matches!(&bound_expr.node, Node::Var(k) if keys.contains(k)) => {
+                    keys.insert(binding.name.clone());
+                }
+                Node::Var(n) if n == root => {
+                    seen.0 += 1;
+                    valid &= selections.demanded.get(&part.node_id()).is_some_and(|paths| {
+                        !paths.is_empty() && paths.iter().all(|path| matches!(path.first(),
+                            Some(Part::Entry { key: Some(EvaluatedKey::Value(k)), .. }) if keys.contains(k)))
+                    });
+                }
+                Node::MutWrite { place, .. } if place.binding() == Some(root) => {
+                    seen.1 += 1;
+                    valid &= matches!(place.path.as_slice(), [Projection::Index(key)] if matches!(&key.node, Node::Var(k) if keys.contains(k)));
+                }
+                _ => {}
+            });
+            if valid && seen == (readers, writers) {
+                return history;
+            }
+        }
+    }
+    fn replace(term: &mut Expr, root: &Name, alias: &Name) {
+        if matches!(&term.node, Node::Var(n) if n == root) {
+            *term = tvar(alias, term.ty.read_value_type().clone());
+        } else {
+            term.walk_children_mut(|child| replace(child, root, alias));
+        }
+    }
+    if points.is_empty() || writes.is_empty() {
+        return;
+    }
+    let back = crate::ccl::mut_elim::read_back(block);
+    for root in writes {
+        if !points.contains(&root.field_key()) || back.contains(root) {
+            continue;
+        }
+        let Some(history) = eligible(block, root) else {
+            continue;
+        };
+        let alias = Name::fresh("__snapshot");
+        replace(block, root, &alias);
+        let mut region = Footprint::from(root.clone());
+        region.path.push(FootprintStep::Index(None));
+        let mention = tvar(root, history).doing_of_its_own(
+            &crate::ccl::capabilities::Capabilities::known(CapabilitySet {
+                requires: [Requirement::read_cell_region(region)].into(),
+                ..Default::default()
+            }),
+        );
+        *block = crate::ccl::typed::opaque_let(&alias, mention, std::mem::take(block));
+    }
+}
+
 /// Where a writer observes the entries of one map that the decision cannot evaluate: a slot
 /// the writer walk feeds an observation into where the block evaluates the key, under the path
 /// it is evaluated on (`crate::ccl::mut_elim::WriterWalk`).

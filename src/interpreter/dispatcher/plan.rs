@@ -1148,6 +1148,9 @@ impl Planner {
             below.leaves.extend(under.leaves);
             below.unprobed.extend(under.unprobed);
         });
+        if let Some(timer) = producer.timer() {
+            below.leaves.push(timer);
+        }
         let leaf = (inputs == 0)
             .then(|| producer.base().downstream.clone())
             .flatten();

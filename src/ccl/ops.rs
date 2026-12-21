@@ -809,6 +809,13 @@ pub enum Builtin {
     History,
     /// A sparse read of one history binding or the component histories of a product.
     HistoryRead,
+    /// Position zero of a commit domain, before its first successful write.
+    TxnOrigin,
+    /// A map's coalesced changed entries at each commit with their source position.
+    /// The duration is the minimum age of a delivered commit, in nanoseconds.
+    EditHistory(u64, std::rc::Rc<crate::ccl::nominal::NominalDecl>),
+    /// The corresponding store projection after the transaction phase.
+    EditHistoryRead(u64),
 
     /// `ref(x)`: names a declared cell without reading its content. Inference types it from the
     /// cell's place and leaves [`Self::CellAddress`] in its place.
@@ -1149,7 +1156,10 @@ pub struct CellAddress {
 
 impl Builtin {
     pub(crate) fn takes_cell_name(&self) -> bool {
-        matches!(self, Self::AwaitFinal | Self::History | Self::CellRef(_))
+        matches!(
+            self,
+            Self::AwaitFinal | Self::History | Self::EditHistory(..) | Self::CellRef(_)
+        )
     }
 
     /// Stable, source-style display name for this built-in, used by
@@ -1193,6 +1203,9 @@ impl Builtin {
             Self::AwaitFinal => "await_final",
             Self::History => "history",
             Self::HistoryRead => "history_read",
+            Self::EditHistory(..) => "edit_history",
+            Self::EditHistoryRead(_) => "edit_history_read",
+            Self::TxnOrigin => "txn_origin",
             Self::CellRef(_) | Self::CellAddress(_) => "ref",
             Self::CellDeref(_) => "deref",
             Self::RefHistory(_) => "history",

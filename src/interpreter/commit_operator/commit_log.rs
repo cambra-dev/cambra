@@ -7,6 +7,9 @@ pub(super) struct CommitLog {
     pub(super) cells: HashMap<Value, CellHistory>,
     pub(super) floor: u64,
     first_tick: u64,
+    /// Only a delayed reader asks for these. Each stamp retires with the row it dates.
+    pub(super) date_commits: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    dates: VecDeque<(u64, std::time::Instant)>,
     pub(super) commits: VecDeque<Vec<(Value, Change)>>,
 }
 
@@ -63,6 +66,12 @@ impl CommitLog {
     pub(super) fn current(&self, key: &Value) -> Option<&MapRoot> {
         self.versions(key)?.current.as_ref()
     }
+    pub(super) fn committed_at(&self, tick: u64) -> Option<std::time::Instant> {
+        let first = self.dates.front()?.0;
+        self.dates
+            .get(tick.checked_sub(first)? as usize)
+            .map(|entry| entry.1)
+    }
     pub(super) fn append(
         &mut self,
         p: &Position,
@@ -104,6 +113,9 @@ impl CommitLog {
                     _ => unreachable!(),
                 }
             }
+        }
+        if self.date_commits.load(std::sync::atomic::Ordering::Relaxed) {
+            self.dates.push_back((t, std::time::Instant::now()));
         }
         self.commits.push_back(writes);
     }
@@ -219,6 +231,7 @@ impl CommitLog {
             cell.base = Some(t);
         }
         self.commits.clear();
+        self.dates.clear();
         self.first_tick = end
             .checked_add(1)
             .expect("the next tick fits the commit clock");
@@ -230,6 +243,9 @@ impl CommitLog {
                 .pop_front()
                 .expect("a release covers only committed ticks");
             let tick = self.first_tick;
+            if self.dates.front().is_some_and(|entry| entry.0 == tick) {
+                self.dates.pop_front();
+            }
             self.first_tick = tick
                 .checked_add(1)
                 .expect("the next tick fits the commit clock");

@@ -110,6 +110,7 @@ use smol_str::SmolStr;
 mod clauses;
 mod comprehension;
 pub(in crate::ccl) mod constants;
+mod deferred;
 mod exprs;
 mod functions;
 mod http;
@@ -595,6 +596,9 @@ pub struct LoweringContext {
 
     /// Root cell names before alpha-renaming. Nested bindings shadow these names.
     pub(super) root_cells: HashSet<String>,
+    /// A source's initializer is evaluated once, shared with its deferred mirrors.
+    deferred_seeds: HashSet<String>,
+    deferred_views: HashSet<SmolStr>,
     /// The names a statement the parser could not read binds ([`ChlStmt::Error`]), values and
     /// modules alike, whose declarations lowering cannot see: a check that asks what one was
     /// declared as fails as a [`LoweringError::ParseHole`] rather than refusing it.
@@ -2253,6 +2257,8 @@ fn lower_module(module: &ChlModule, ctx: &mut LoweringContext, lowered: Lowered)
     };
     let views = std::mem::take(&mut ctx.materialized_views);
     ctx.lowered_views.extend(views);
+    ctx.deferred_seeds.clear();
+    ctx.deferred_views.clear();
     if let Some(chain) = &mut value {
         errors.extend(ctx.uses_above_their_runs(chain));
         errors.extend(traits::private_names_in_public_traits(&module.body, ctx));

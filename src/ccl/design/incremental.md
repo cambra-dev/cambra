@@ -830,6 +830,34 @@ and its laws are what make batched maintenance agree with maintaining each trans
 The state rule and the cost judgement are unchanged. The work of a maintenance commit is bounded
 by the composed change, which is at most the sum of its parts.
 
+A batch may contain a single committed source transaction. A stream of such batches is
+keyed by commit position. A row gives the last edit of each changed key, including removals,
+for all the sources together. An aborted transaction contributes no row. A key absent from the
+row keeps its previous value. An edit that replaces a whole map is a replacement, so composition
+discards earlier edits of that map. Its edit row visits all old keys and all new keys,
+charging |old| + |new| only to that replacement. An overlapping key receives just its new
+value. For an entry commit, visit only the keys in the commit record. In either case the
+row is a map of optional values indexed by the affected keys, one binding per key.
+
+A loop over those positions can read the map it updates at the current position from
+the snapshot before the loop. This holds when every write to the map sets or removes
+that position, and all reads of the map in an iteration look up that position before
+any write to it. Earlier iterations cannot have touched it. The lookup stays under its
+original guard, and contributes exactly the entry it reads to validation. Iterating a
+collection's values instead gives no such guarantee unless each value is its position.
+
+In the target realm, keep a copy of each source at the installed position. Apply the row to the
+copies in a fixed source order in one transaction. The ordinary in-transaction rule maintains
+the view over those copies. The transaction advances the installed position together with its
+writes. By induction the copies and the view then describe the same committed prefix. At
+position zero the copies and the view hold their seeds. A retry sees the preceding prefix and
+applies the same row. A later row cannot commit before an earlier row has committed.
+
+The copies supply each old value by key. Taking the difference of successive whole maps would
+scan every source entry even for a one-key edit. Delivery can release a row after its target
+commit. The delay controls when the row becomes eligible. It does not order the source or
+supply a commit position.
+
 **Publishing the change as a feed.** The derivative's output at the view's root is the change of
 the view's value for the transaction. For a view `() ⇒ Map(𝐾, 𝑉)` it is an entry change, so a
 feed of `{key: 𝐾, old: Option(𝑉), new: Option(𝑉)}` receives one element per changed key per

@@ -965,6 +965,17 @@ impl FanOut {
             .map(|r| r.cached_tile.as_ref().clone())
     }
 
+    /// Observe an immutable publication at the coordinator's drained boundary. A clock
+    /// input needs no slot of its own and must not prolong a store's lifetime.
+    pub(crate) fn publication(&self) -> impl Fn() -> Option<Arc<Tile>> + Send + Sync + use<> {
+        let shared = Arc::downgrade(&self.shared);
+        move || {
+            let shared = shared.upgrade()?;
+            let state = shared.read().unwrap_or_else(PoisonError::into_inner);
+            Some(state.reentrancy.as_ref()?.cached_tile.clone())
+        }
+    }
+
     /// The id every slot's producer of this fan-out names.
     pub(crate) fn id(&self) -> usize {
         self.shared
