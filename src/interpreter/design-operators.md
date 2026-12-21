@@ -2622,12 +2622,14 @@ after it. An emitted row is otherwise a function of the store tile and the sourc
 (`decode_source_paths`), since an async source's domain arrives unordered and compacts as its
 consumed prefix is released.
 
-The driver reads the source when the source has notified since the last read, and answers every
-other pull from the last decode (`DecodedSource`: the undelivered items in drive order, and every
-path the source held, deleted rows included). A tile only grows between a source's notifications
-and the driver's own releases, so the last read still describes it. An emitted position leaves the
-decode, and a release forgets every path through it. A nested driver reads the enclosing
-parameter when it selects an inner position.
+The induction driver reads the positions a notification names, excluding positions the source
+has already settled. A change inside an item calls for the whole item. The driver keeps pending
+items in path order and remembers which paths the source held, including deleted rows
+(`DecodedSource`). If positions 0 and 2 arrive before 1, the driver can emit 0 and keep 2. Once
+the source settles 1, the driver can advance to 2 without reading it again.
+
+An emitted position leaves the pending items. A release forgets every path through that
+position. A nested driver reads the enclosing parameter when it selects an inner position.
 
 The driver releases the source prefix it has consumed: every position it has emitted, and every
 filtered row it has read past. A filtered row stays in the source tile, marked deleted, and no
