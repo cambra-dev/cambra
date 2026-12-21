@@ -17,10 +17,7 @@ pub(super) fn rewrite_pair(site: provenance::NodeId, strength: &mut Expr, map: &
         "planning.strength_rewrites.pushdown",
         provenance::Nature::Machinery,
     );
-    let rewritten = pair_collection_values(strength, map)
-        .or_else(|| factor(strength, map, Side::Inner))
-        .or_else(|| factor(strength, map, Side::Outer));
-    let Some((pushed, residual)) = rewritten else {
+    let Some((pushed, residual)) = factor(strength, map, &[Side::Inner, Side::Outer]) else {
         return false;
     };
     *strength = pushed;
@@ -341,9 +338,49 @@ impl<'a> Read<'a> {
     }
 }
 
+/// Where a prefix can be read and which key-preservation checks it needs.
+enum ReadMatcher<'a> {
+    Eager(Side),
+    WholeBodyLookup(&'a [Expr]),
+    SharedCollection(&'a Expr),
+}
+
+impl<'a> ReadMatcher<'a> {
+    fn side(&self) -> Side {
+        match self {
+            Self::Eager(side) => *side,
+            Self::WholeBodyLookup(_) | Self::SharedCollection(_) => Side::Inner,
+        }
+    }
+
+    fn split(&self, steps: &'a [Expr]) -> Option<(Read<'a>, &'a [Expr])> {
+        match self {
+            Self::Eager(side) => Read::split(*side, steps),
+            Self::WholeBodyLookup(root) if std::ptr::eq(steps, *root) => {
+                Some((Read::Projected(&steps[1..2]), &steps[2..]))
+            }
+            Self::WholeBodyLookup(_) => None,
+            Self::SharedCollection(collection) => {
+                let [key, lookup, tail @ ..] = steps else {
+                    return None;
+                };
+                if !Side::Inner.reads(key)
+                    || !matches!((&lookup.node, &collection.node),
+                        (Node::Var(read), Node::Var(name)) if read == name)
+                    || lookup.ty != collection.ty
+                {
+                    return None;
+                }
+                // Use the source binding as the common read for every matching arm.
+                Some((Read::Projected(std::slice::from_ref(collection)), tail))
+            }
+        }
+    }
+}
+
 /// Distinct one-sided chains used in eager arms of the body.
 struct Reads<'a> {
-    side: Side,
+    matcher: ReadMatcher<'a>,
     chains: Vec<(Read<'a>, Expr)>,
 }
 
@@ -351,11 +388,11 @@ impl<'a> Reads<'a> {
     fn collect(&mut self, body: &'a Expr) {
         match &body.node {
             Node::Compose(steps) => {
-                if let Some((read, _)) = Read::split(self.side, steps) {
+                if let Some((read, _)) = self.matcher.split(steps) {
                     if self.position(read).is_some() {
                         return;
                     }
-                    if let Some(moved) = read.moved(self.side) {
+                    if let Some(moved) = read.moved(self.matcher.side()) {
                         self.chains.push((read, moved));
                         return;
                     }
@@ -392,21 +429,8 @@ impl<'a> Reads<'a> {
     }
 }
 
-/// Pair a named collection's values when the mapped body only uses its inner key to look up that
-/// collection. Keeping the same collection preserves the keys the existing `map_domain` supplies.
-fn pair_collection_values(strength: &Expr, map: &Expr) -> Option<(Expr, Expr)> {
-    let Node::Apply { argument, function } = &strength.node else {
-        return None;
-    };
-    if !is_builtin(function, Builtin::StrengthOver) {
-        return None;
-    }
-    let operand = quantified_body(&function.ty).domain()?;
-    let StrengthOperands {
-        source,
-        source_ty,
-        part,
-    } = strength_operands(argument, &operand)?;
+/// Find a shared named collection whose key enumeration is the strength source.
+fn shared_key_collection(source: &Expr) -> Option<&Expr> {
     let Node::Apply {
         argument: keys,
         function,
@@ -424,54 +448,13 @@ fn pair_collection_values(strength: &Expr, map: &Expr) -> Option<(Expr, Expr)> {
     else {
         return None;
     };
-    let Node::Var(name) = &collection.node else {
-        return None;
-    };
     let key_ty = collection.ty.domain()?;
-    if !is_builtin(function, Builtin::MapDomain)
-        || !collection.ty.is_collection()
-        || !is_pure_non_dependent(&collection.ty)
-        || keys.ty != Type::data_fun(key_ty.clone(), key_ty)
-    {
-        return None;
-    }
-    let Node::Apply {
-        argument: body,
-        function,
-    } = &map.node
-    else {
-        return None;
-    };
-    if !is_builtin(function, Builtin::Map)
-        || is_dependent(quantified_body(&map.ty))
-        || crate::ccl::simplify::narrows_keys(body)
-    {
-        return None;
-    }
-
-    let value = collection.ty.codomain()?;
-    let body = residual(body, Side::Inner, &value, &|steps| {
-        let [key, lookup, tail @ ..] = steps else {
-            return None;
-        };
-        (Side::Inner.reads(key)
-            && matches!(&lookup.node, Node::Var(read) if read == name)
-            && lookup.ty == collection.ty)
-            .then_some((None, tail))
-    })?;
-    let values = compose(
-        [keys.as_ref().duplicate(), collection.as_ref().duplicate()],
-        collection.ty.clone(),
-    );
-    let source = apply_primitive(
-        values,
-        Builtin::Const,
-        yielding(&source.ty, collection.ty.clone())?,
-    );
-    let source_ty = source_type(source_ty, &value)?;
-    let part = part.map(|(part, ty)| (part.duplicate(), ty.clone()));
-    let (source, operand) = strength_argument(source, source_ty, part);
-    rebuild_pair(strength, map, source, operand, body, Side::Inner, &value)
+    (matches!(collection.node, Node::Var(_))
+        && is_builtin(function, Builtin::MapDomain)
+        && collection.ty.is_collection()
+        && is_pure_non_dependent(&collection.ty)
+        && keys.ty == Type::data_fun(key_ty.clone(), key_ty))
+    .then_some(collection)
 }
 
 type PairedRead<'a> = (Option<(usize, Type)>, &'a [Expr]);
@@ -557,19 +540,35 @@ fn source_type(ty: &Type, value: &Type) -> Option<Type> {
 
 /// Map the fold over the shared groups inside a constant source, or over the groups
 /// produced by each row for a per-row source.
-fn mapped_source(source: &Expr, step: &Expr, value: &Type) -> Option<Expr> {
+fn mapped_source(
+    source: &Expr,
+    step: &Expr,
+    value: &Type,
+    shared_collection: Option<&Type>,
+) -> Option<Expr> {
+    let constant = match &source.node {
+        Node::Apply { argument, function } if is_builtin(function, Builtin::Const) => {
+            Some(argument.as_ref())
+        }
+        _ => None,
+    };
     let src_ty = quantified_body(&source.ty);
-    if is_dependent(src_ty) {
-        return None;
-    }
     let collection = src_ty.codomain()?;
-    let mapped = yielding(&collection, value.clone())?;
+    let mapped = match shared_collection {
+        Some(ty) => {
+            constant?;
+            ty.clone()
+        }
+        None if !is_dependent(src_ty) => yielding(&collection, value.clone())?,
+        None => return None,
+    };
     let output = yielding(&source.ty, mapped.clone())?;
-    if let Node::Apply { argument, function } = &source.node
-        && is_builtin(function, Builtin::Const)
-    {
-        let ty = yielding(&argument.ty, value.clone())?;
-        let chain = compose([argument.as_ref().duplicate(), step.duplicate()], ty);
+    if let Some(argument) = constant {
+        let ty = match shared_collection {
+            Some(_) => mapped,
+            None => yielding(&argument.ty, value.clone())?,
+        };
+        let chain = compose([argument.duplicate(), step.duplicate()], ty);
         return Some(apply_primitive(chain, Builtin::Const, output));
     }
     let map = apply_primitive(
@@ -655,11 +654,11 @@ fn rebuild_pair(
 /// A lookup at the start of the entire mapped body gates each inner row, so moving it
 /// omits the same keys where entries are missing. Keep only unrefined primitive results:
 /// they carry neither partially delivered groups nor predicates across type frames.
-fn lookup_prefix<'a>(body: &'a Expr, source_ty: &Type) -> Option<(Read<'a>, &'a [Expr])> {
+fn lookup_prefix<'a>(body: &'a Expr, source_ty: &Type) -> Option<&'a [Expr]> {
     let Node::Compose(steps) = &body.node else {
         return None;
     };
-    let [inner, lookup, tail @ ..] = steps.as_slice() else {
+    let [inner, lookup, ..] = steps.as_slice() else {
         return None;
     };
     let collection = source_ty.codomain()?;
@@ -674,12 +673,12 @@ fn lookup_prefix<'a>(body: &'a Expr, source_ty: &Type) -> Option<(Read<'a>, &'a 
     {
         return None;
     }
-    Some((Read::Projected(&steps[1..2]), tail))
+    Some(steps)
 }
 
 /// Factor one side of the paired row at a time. An inner fold maps over the values of
 /// the collection source. An outer fold becomes the part strength pairs with those values.
-fn factor(strength: &Expr, map: &Expr, side: Side) -> Option<(Expr, Expr)> {
+fn factor(strength: &Expr, map: &Expr, sides: &[Side]) -> Option<(Expr, Expr)> {
     let Node::Apply {
         argument,
         function: builtin,
@@ -704,38 +703,64 @@ fn factor(strength: &Expr, map: &Expr, side: Side) -> Option<(Expr, Expr)> {
         return None;
     }
     let operand_ty = quantified_body(&builtin.ty).domain()?;
+    let operands = strength_operands(argument, &operand_ty)?;
+    let narrows_keys = crate::ccl::simplify::narrows_keys(body);
+    sides.iter().find_map(|&side| {
+        let eager = (!narrows_keys).then_some(ReadMatcher::Eager(side));
+        let matchers = match side {
+            Side::Outer => [None, eager],
+            Side::Inner => {
+                let shared = (!narrows_keys)
+                    .then(|| shared_key_collection(operands.source))
+                    .flatten()
+                    .map(ReadMatcher::SharedCollection);
+                let lookup = is_pure_non_dependent(&operands.source.ty)
+                    .then(|| lookup_prefix(body, operands.source_ty))
+                    .flatten()
+                    .map(ReadMatcher::WholeBodyLookup);
+                [shared, lookup.or(eager)]
+            }
+        };
+        matchers
+            .into_iter()
+            .flatten()
+            .find_map(|matcher| factor_reads(strength, map, body, &operands, matcher))
+    })
+}
+
+fn factor_reads<'a>(
+    strength: &Expr,
+    map: &Expr,
+    body: &'a Expr,
+    operands: &StrengthOperands<'a>,
+    matcher: ReadMatcher<'a>,
+) -> Option<(Expr, Expr)> {
     let StrengthOperands {
         source,
         source_ty,
         part,
-    } = strength_operands(argument, &operand_ty)?;
-    let lookup = if matches!(side, Side::Inner) && is_pure_non_dependent(&source.ty) {
-        lookup_prefix(body, source_ty)
-    } else {
-        None
+    } = *operands;
+    let side = matcher.side();
+    let shared_collection = match matcher {
+        ReadMatcher::SharedCollection(collection) => Some(&collection.ty),
+        _ => None,
     };
     let mut reads = Reads {
-        side,
+        matcher,
         chains: Vec::new(),
     };
-    if let Some((read, _)) = lookup {
-        reads.chains.push((read, read.moved(side)?));
-    } else {
-        if crate::ccl::simplify::narrows_keys(body) {
-            return None;
-        }
-        reads.collect(body);
-    }
+    reads.collect(body);
     let step = reads.morphism()?;
     let value = step.ty.codomain()?;
-    // The result crosses independently quantified nodes, so it cannot name a
-    // parameter or witness bound only at the original read.
-    if !free_params(&value).is_empty() || crate::ccl::ty::has_free_witness_ref(&value, &[]) {
+    // A computed result crosses independently quantified nodes. The same-binding
+    // case instead keeps the type of the collection already in scope at the source.
+    if shared_collection.is_none()
+        && (!free_params(&value).is_empty() || crate::ccl::ty::has_free_witness_ref(&value, &[]))
+    {
         return None;
     }
     let body = residual(body, side, &value, &|steps| {
-        // The lookup prefix covers the root Compose, which residual visits first.
-        let (read, tail) = lookup.or_else(|| Read::split(side, steps))?;
+        let (read, tail) = reads.matcher.split(steps)?;
         let position = reads.position(read)?;
         let projection = if reads.chains.len() == 1 {
             None
@@ -746,7 +771,7 @@ fn factor(strength: &Expr, map: &Expr, side: Side) -> Option<(Expr, Expr)> {
     })?;
     let (source, source_ty, part) = match side {
         Side::Inner => (
-            mapped_source(source, &step, &value)?,
+            mapped_source(source, &step, &value, shared_collection)?,
             source_type(source_ty, &value)?,
             part.map(|(p, ty)| (p.duplicate(), ty.clone())),
         ),
@@ -853,7 +878,7 @@ mod tests {
             let [strength, map] = steps.as_mut_slice() else {
                 unreachable!()
             };
-            let (outer_strength, outer_map) = factor(strength, map, Side::Outer).unwrap();
+            let (outer_strength, outer_map) = factor(strength, map, &[Side::Outer]).unwrap();
             let outer_first =
                 Expr::compose(vec![outer_strength, outer_map]).with_ty(term.ty.clone());
             assert_eq!(

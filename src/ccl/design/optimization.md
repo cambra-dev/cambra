@@ -875,9 +875,11 @@ its dependency on the writer. Independent folds may run in either order.
     ⟹  (𝐶 ≫ sum) ▷ const ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map
 ```
 
-The pushdown rule in `planning/strength_rewrites/pushdown.rs` reads the head of compositions
-and the arms of eager zips. Each read of a side must reach a scalar computation or a
-key-preserving aggregate. An aggregate prefix can include group-local maps and filters.
+The pushdown matcher in `planning/strength_rewrites/pushdown.rs` walks composition heads
+and eager zip arms. The rewrite replaces eligible prefixes with projections from the rebuilt
+pair. The lookup rules below determine where a collection read can move. For scalar and aggregate
+factoring, each read of the chosen side must reach a scalar computation or a key-preserving
+aggregate. An aggregate prefix can include group-local maps and filters.
 A scalar prefix can start with an eager zip when at least one arm projects the chosen
 side. Every arm starts with that projection or a literal constant. In `x + (y // 3)`,
 the zip that builds `(y, 3)` moves with the division. The addition still needs both sides.
