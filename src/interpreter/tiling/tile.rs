@@ -257,7 +257,7 @@ pub enum Tile {
         /// A write set spanning several keys lands at one position in each changelog.
         /// The key's value at a position is the fold over its changelog through that
         /// position.
-        state: Box<Tile>,
+        state: std::sync::Arc<Tile>,
         /// The base before the retained changes. The base fields form the codomain
         /// record over one row. It is the base of the step function, not a point of
         /// its domain: a changelog is keyed by the positions writes land at, and
@@ -295,7 +295,7 @@ pub enum Tile {
         /// positions at or below that row's watermark, and everything once the store is
         /// terminal. A row's positions restart, so a statement naming positions alone would
         /// say one row's watermark of every row.
-        decided: Box<Tile>,
+        decided: std::sync::Arc<Tile>,
         /// Each row's **frontier**: a collection over the store's rows whose run holds that
         /// row's watermark `w` — every position `≤ w` is decided — or nothing for a row
         /// decided through none. [`row_frontier`] reads one row's as `at_or_below(w)`.
@@ -1244,11 +1244,13 @@ impl Tile {
                         }
                     }
                 }
-                s_state.merge_part(*o_state, whole);
+                std::sync::Arc::make_mut(s_state)
+                    .merge_part(std::sync::Arc::unwrap_or_clone(o_state), whole);
                 // The domain grows forward with the changelogs, so it appends the same
                 // way they do: a store gains positions as keys of its own run, and the
                 // rows it gains are the enclosing level's, which is what `whole` says.
-                s_decided.merge_part(*o_decided, whole);
+                std::sync::Arc::make_mut(s_decided)
+                    .merge_part(std::sync::Arc::unwrap_or_clone(o_decided), whole);
                 // Each key has one value at a given base. A later snapshot can supply another key
                 // without changing the commit clock or any base already present.
                 if !whole {
@@ -1453,10 +1455,10 @@ impl Tile {
                 closures,
                 attempts,
             } => Tile::Store {
-                state: Box::new(state.select_rows(rows)),
+                state: std::sync::Arc::new(state.select_rows(rows)),
                 base: Box::new(base.select_rows(rows)),
                 base_tick: base_tick.clone(),
-                decided: Box::new(decided.select_rows(rows)),
+                decided: std::sync::Arc::new(decided.select_rows(rows)),
                 frontier: Box::new(frontier.select_rows(rows)),
                 closures: closures.select(rows),
                 attempts: if rows.is_empty() {
@@ -7966,7 +7968,7 @@ mod tests {
     #[should_panic(expected = "Invalid tile")]
     fn merge_rejects_a_repeated_commit_tick() {
         let store = || Tile::Store {
-            state: Box::new(Tile::record(HashMap::from([(
+            state: std::sync::Arc::new(Tile::record(HashMap::from([(
                 "acc".into(),
                 Tile::data_function(
                     Tile::Scalar(ColumnValue::UInts(vec![0])),
@@ -7980,7 +7982,9 @@ mod tests {
                 "acc".into(),
                 Tile::Scalar(ColumnValue::ints(vec![0])),
             )]))),
-            decided: Box::new(one_row_decided(Tile::Scalar(ColumnValue::UInts(vec![0])))),
+            decided: std::sync::Arc::new(one_row_decided(Tile::Scalar(ColumnValue::UInts(vec![
+                0,
+            ])))),
             frontier: Box::new(one_row_decided(Tile::Scalar(ColumnValue::UInts(vec![])))),
             closures: StoreClosures::uniform(false),
             attempts: Vec::new(),

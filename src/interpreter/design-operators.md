@@ -2119,14 +2119,10 @@ separately.
 The compiler checks that two commit positions compared for equality or order share a
 realm. The scalar comparison kernel compares their unsigned position columns.
 
-An entry transition history uses the same slot and progress as the committed edits of a
-map. The reader starts at the checkpoint, sharing its untouched pages. Applying the
-composed edit at a key yields the displaced binding. The reader compares it to the new
-binding at the same key. A replacement visits the keys of both maps. A batch with no
-unequal bindings is absent, although its position is decided. A released batch is omitted on
-subsequent pulls. Folding the retained prefix reconstructs the old bindings from the
-current checkpoint.
-An unrequested projection has no slot and creates no events.
+An entry transition history uses the same slot and progress rules as the committed edits
+of a map. It compares displaced and new bindings at each edited key. A batch with no
+unequal bindings is absent, although its position is decided. A released batch is omitted
+on subsequent pulls. An unrequested projection has no slot and creates no events.
 
 A history reader takes one store slot. It folds the cell's changes in ascending position
 order from the store's base. Each position that writes the cell contributes one value after
@@ -2160,6 +2156,24 @@ value. Removing a binding differs from replacing it with an empty collection.
 Replacements and edits use the key's existing changelog and commit positions. A snapshot folds
 the edits over the latest replacement or the base. The last edit of the requested entry and the
 last replacement of its map each invalidate a snapshot older than their commit tick.
+
+A reader of committed map edits or transitions selects the requested part of the eligible
+prefix, excluding exactly the positions it has released. Each interval takes two binary searches
+in the map's sorted tick column. Missing ticks, equal assignments and closed keys still contribute
+to progress. A delayed reader stops before the first pending write, including when a later
+position would otherwise be absent.
+
+The existing commit row carries the previous bindings of the edited keys while a map has such
+a reader. A replacement holds the previous paged root. The reader applies nested edits against
+those bindings and compares a replacement with its own predecessor. It never needs to replay a
+sibling's retained prefix. When the dispatcher plans the live slots it discards the images of
+maps without observers. For a newly observed map it reconstructs missing predecessors once
+from the retained base and writes. Prefix release drops images with their writes. Readers of
+the same map share them.
+
+A publication shares immutable changelog and decided columns across pulls. Rendering a new
+publication still costs the retained writes and decisions. Pulling selected map rows costs two
+searches per interval plus the selected edits, including both maps for a whole replacement.
 
 Each proposal carries its attempt’s write set in one `Value::Store`.
 A reader that requests an ordinary value expands only the requested row.

@@ -138,17 +138,17 @@ impl MapRoot {
     pub(super) fn apply(&mut self, change: &Change) {
         match change {
             Change::Replace(Value::Function(rows)) => *self = Self::from(rows.clone()),
-            Change::Entries(edits) => self.apply_entries(edits, |_, _, _| {}),
+            Change::Entries(edits) => self.apply_entries(edits, |_| {}),
             _ => unreachable!("a transaction map receives map changes"),
         }
     }
 
     /// A composed edit has one binding per touched key. Return the displaced value
     /// directly from the mutation, so publishing a transition needs no second root.
-    pub(super) fn apply_entries(
+    fn apply_entries(
         &mut self,
         edits: &indexmap::IndexMap<Value, Change>,
-        mut visit: impl FnMut(&Value, Option<&Value>, &Self),
+        mut visit: impl FnMut(Option<Value>),
     ) {
         for (key, change) in edits {
             let previous = match change {
@@ -162,7 +162,69 @@ impl MapRoot {
                     self.insert(key.clone(), next)
                 }
             };
-            visit(key, previous.as_ref(), self);
+            visit(previous);
+        }
+    }
+}
+
+/// Before a point write we need only the displaced bindings, in the order of the
+/// composed entry changes. A replacement can remove any key, so keep its prior root.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub(crate) enum Before {
+    Entries(Vec<Option<Value>>),
+    Whole(MapRoot),
+}
+
+impl Before {
+    pub(super) fn apply(root: &mut MapRoot, edit: &Change) -> Arc<Self> {
+        Arc::new(match edit {
+            Change::Entries(edits) => {
+                let mut old = Vec::with_capacity(edits.len());
+                root.apply_entries(edits, |prior| old.push(prior));
+                Self::Entries(old)
+            }
+            Change::Replace(Value::Function(rows)) => {
+                Self::Whole(std::mem::replace(root, MapRoot::from(rows.clone())))
+            }
+            _ => unreachable!("a map receives a replacement or entry edits"),
+        })
+    }
+
+    pub(super) fn visit(
+        &self,
+        edit: &Change,
+        mut visit: impl FnMut(&Value, Option<&Value>, Option<&Value>),
+    ) {
+        match (self, edit) {
+            (Self::Entries(previous), Change::Entries(edits)) => {
+                assert_eq!(previous.len(), edits.len());
+                for ((key, change), old) in edits.iter().zip(previous) {
+                    match change {
+                        Change::Remove => visit(key, old.as_ref(), None),
+                        Change::Replace(v) => visit(key, old.as_ref(), Some(v)),
+                        _ => {
+                            let new = change
+                                .clone()
+                                .apply(old.clone())
+                                .expect("a nested edit has a parent");
+                            visit(key, old.as_ref(), Some(&new));
+                        }
+                    }
+                }
+            }
+            (Self::Whole(before), Change::Replace(Value::Function(rows))) => {
+                let mut present = std::collections::HashSet::with_capacity(rows.len());
+                for row in rows {
+                    present.insert(&row.input);
+                    visit(&row.input, before.get(&row.input), Some(&row.output));
+                }
+                for (key, old) in before.iter() {
+                    if !present.contains(key) {
+                        visit(key, Some(old), None);
+                    }
+                }
+            }
+            _ => unreachable!("each image travels with the edit which produced it"),
         }
     }
 }
