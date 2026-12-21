@@ -440,6 +440,13 @@ impl LoadedProgram {
         self.modules[0].ast.as_ref()
     }
 
+    /// Construct compiler input that has no surface syntax, keeping the parsed
+    /// module's spans and dependency edges.
+    #[cfg(test)]
+    pub(crate) fn root_mut(&mut self) -> &mut Module {
+        self.modules[0].ast.as_mut().expect("a parsed test program")
+    }
+
     /// The tree of `file`, or `None` when the lexer rejected it.
     pub fn ast(&self, file: FileId) -> Option<&Module> {
         self.module(file).ast.as_ref()

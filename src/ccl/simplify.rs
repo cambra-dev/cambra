@@ -1195,6 +1195,9 @@ fn builtin_preserves_domain(builtin: &Builtin) -> bool {
         | Builtin::HistoryRead
         | Builtin::EditHistory(..)
         | Builtin::EditHistoryRead(_)
+        | Builtin::ViewChanges
+        | Builtin::MapTransitions
+        | Builtin::MapTransitionsRead
         | Builtin::TxnOrigin
         | Builtin::CellRef(_)
         | Builtin::CellAddress(_)

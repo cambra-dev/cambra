@@ -439,7 +439,43 @@ pub(crate) fn derive(
         bodies: &HashMap<Name, (NodeId, crate::ccl::capabilities::CapabilitySet)>,
         residuals: &HashMap<NodeId, Expr>,
         declared: &crate::ccl::transact_phase::entry_accesses::DeclaredReads,
-    ) -> bool {
+    ) -> Result<bool, super::Refusal> {
+        // Specializations share a result. Resolve a request through the residual's actual
+        // read, never by the spelling or declaration order of generated cells.
+        let id = e.node_id();
+        if let TypedExprNode::Apply { argument, function } = &mut e.node
+            && matches!(
+                function.node,
+                TypedExprNode::Builtin(crate::ccl::Builtin::ViewChanges)
+            )
+        {
+            let TypedExprNode::Var(name) = &argument.node else {
+                unreachable!("a change request names a declaration")
+            };
+            let (definition, _) = &bodies[name];
+            let result = &residuals[definition];
+            if let TypedExprNode::Let {
+                binding,
+                bound_expr,
+                body,
+            } = &result.node
+                && matches!(&body.node,TypedExprNode::Var(read) if *read==binding.name)
+                && let Some(cell) = cell_read(binding, bound_expr)
+            {
+                argument.node = TypedExprNode::Var(cell.clone());
+                argument.ty = bound_expr.ty.clone();
+                function.node = TypedExprNode::Builtin(crate::ccl::Builtin::MapTransitions);
+                function.ty = Type::fun(argument.ty.clone(), e.ty.clone());
+                return Ok(true);
+            }
+            return Err(super::Refusal {
+                definition: *definition,
+                error: Located::new(
+                    "a transition feed requires a stored map result".to_owned(),
+                    id,
+                ),
+            });
+        }
         let mut changed = false;
         if let TypedExprNode::Apply { function, .. } = &e.node
             && let TypedExprNode::Var(name) = &function.node
@@ -460,13 +496,19 @@ pub(crate) fn derive(
             ]);
             changed = true;
         }
-        e.walk_children_mut(|child| changed |= restate(child, bodies, residuals, declared));
+        let mut result = Ok(());
+        e.walk_children_mut(|child| {
+            if result.is_ok() {
+                result = restate(child, bodies, residuals, declared).map(|did| changed |= did);
+            }
+        });
+        result?;
         if changed {
             e.absorb_children_capabilities();
         }
-        changed
+        Ok(changed)
     }
-    restate(&mut expr, &bodies, &residuals, declared);
+    restate(&mut expr, &bodies, &residuals, declared)?;
     Ok(rebuild(expr, &mut insertions, &mut residuals))
 }
 
@@ -523,7 +565,7 @@ fn map_parts(history: &Type) -> Option<(Type, Type)> {
 }
 
 /// The key and value types `K` and `V` of `Map(K, V)`, when `V` does not depend on the key.
-fn map_value_parts(map: &Type) -> Option<(Type, Type)> {
+pub(crate) fn map_value_parts(map: &Type) -> Option<(Type, Type)> {
     let Type::Fun {
         fun_kind: FunKind::Data(Some(witnesses)),
         codomain,

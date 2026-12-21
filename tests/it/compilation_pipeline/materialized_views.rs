@@ -3787,3 +3787,299 @@ fn deferred_check_names_the_declared_view_and_source() {
         assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
     }
 }
+
+/// Supply a private view binding as the last loop's source. A surface form for this
+/// operation is undecided. The bindings, loops and sink go through the normal compiler.
+fn change_program(code: &str) -> LoadedProgram {
+    use cambra::chl_parser::ast::{Expr as Ast, Stmt};
+    let mut program = LoadedProgram::test(code);
+    let stmt = program.root_mut().body.last_mut().unwrap();
+    let Stmt::For { iter, .. } = &mut stmt.node else {
+        panic!("the final loop consumes the changes")
+    };
+    let Ast::Name(name) = &mut iter.node else {
+        panic!("the loop names a view")
+    };
+    *name = cambra::ccl::materialize::changes_name(name);
+    program
+}
+
+fn check_changes(code: &str, expected: &str) {
+    use crate::it::differential::{Compiled, run_loaded};
+    match run_loaded(&change_program(code)) {
+        Compiled::Value(v) => assert_eq!(v.to_string(), expected, "{code}"),
+        other => panic!("{other}\n{code}"),
+    }
+}
+
+#[test]
+fn change_feed_coalesces_writes_at_the_stored_result() {
+    check_changes(
+        indoc! {r#"
+        stock: Cell(Map(Int, Int)) := box(map([(1, 3)]))
+        out = test_sink()
+        @Materialize
+        def doubled() => Map(Int, Int) requires Transaction:
+            box([q * 2 for q in values(stock) if q > 1])
+        with begin():
+            stock[1] := 4
+            stock[1] := 6
+            stock[2] := 1
+            stock[3] := 2
+        for batch in doubled:
+            for change in batch:
+                out << change
+    "#},
+        "[(_0: 1, _1: 1): (key: 1, new: Option::some(12), old: Option::some(6)), (_0: 1, _1: 3): (key: 3, new: Option::some(4), old: Option::none(()))]",
+    );
+}
+
+#[test]
+fn change_feed_suppresses_empty_aborted_and_reversed_edits() {
+    check_changes(
+        indoc! {r#"
+        stock: Cell(Map(Int,Int)) := box(map([(1, 3)]))
+        out = test_sink()
+        @Materialize
+        def doubled() => Map(Int,Int) requires Transaction:
+            box([q * 2 for q in values(stock) if q > 1])
+        steps := 0
+        for step in [1,2,3,4,5]:
+            steps += 1
+            try:
+                with begin():
+                    if step == 1:
+                        stock[1] := 4
+                        stock[1] := 3
+                    if step == 2:
+                        stock[2] := 2
+                        stock.remove(2)
+                    if step == 3:
+                        stock[1] := 5
+                        raise 3
+                    if step == 4:
+                        stock[1] := 3
+                    if step == 5:
+                        stock[1] := 1
+            except Int:
+                pass
+        for batch in doubled:
+            for change in batch:
+                out << change
+    "#},
+        "[(_0: 5, _1: 1): (key: 1, new: Option::none(()), old: Option::some(6))]",
+    );
+}
+
+#[test]
+fn change_feed_replacing_with_an_empty_map_emits_all_removals() {
+    check_changes(
+        indoc! {r#"
+        stock: Cell(Map(Int,Int)) := box(map([(1, 1),(2, 2),(3, 3)]))
+        out = test_sink()
+        @Materialize
+        def doubled() => Map(Int,Int) requires Transaction:
+            box([q * 2 for q in values(stock)])
+        with begin():
+            stock := empty_map()
+        for batch in doubled:
+            for change in batch:
+                out << change
+    "#},
+        "[(_0: 1, _1: 1): (key: 1, new: Option::none(()), old: Option::some(2)), (_0: 1, _1: 2): (key: 2, new: Option::none(()), old: Option::some(4)), (_0: 1, _1: 3): (key: 3, new: Option::none(()), old: Option::some(6))]",
+    );
+}
+
+/// A nonempty literal replacement fails even without subscribing. The direct
+/// function computes 24, but lambda elimination loses the map's original domain
+/// in the materialized version.
+#[test]
+#[should_panic(
+    expected = "post-lambda-elim produced an invalid tree: [Type mismatch for collection domain"
+)]
+fn change_feed_pin_a_nonempty_replacement_before_subscribing() {
+    let code = indoc! {"
+        stock: Cell(Map(Int,Int)) := box(map([(1,1),(2,2),(3,3)]))
+        out = test_sink()
+        @Materialize
+        def doubled() => Map(Int,Int) requires Transaction:
+            box([q * 2 for q in values(stock)])
+        with begin():
+            stock := box(map([(2,4),(3,3),(4,5)]))
+            out << sum(values(doubled()))
+    "};
+    check_sink(&code.replace("@Materialize\n", ""), "[24]");
+    check_sink(code, "[24]");
+}
+
+/// One point at a time, apply only the observed transitions and compare with the
+/// original function run directly after the same edit. Neither stream is closed
+/// until every intermediate state has been checked.
+#[rstest]
+#[case::immediate("@Materialize", 2)]
+#[case::deferred("@Materialize(realm=Audit,delay=0)", 1)]
+fn change_feed_reconstructs_each_live_result(#[case] decorator: &str, #[case] first_tick: u64) {
+    use crate::it::hot_reload::run_to_idle;
+    use cambra::ccl::context::GlobalContext;
+    use cambra::ccl::{BaseType, FieldKey, Type, V_NONE, V_SOME};
+    use cambra::interpreter::{Extent, Predicate, TestDataSource, Value};
+    use cambra::live_program::{LiveProgram, MAIN_BRANCH};
+    let code = formatdoc! {"
+        import std::txn
+        type Audit = {{}}
+        instance txn::Realm(Audit)
+        stock: Cell(Map(Int,Int)) := empty_map()
+        out = test_sink()
+        {decorator}
+        def doubled() => Map(Int,Int) requires Transaction:
+            box([q * 2 for q in values(stock) if q > 1])
+        other: Cell(Int) := 0
+        for x in source2():
+            with begin():
+                other += x
+        for q in source1():
+            with begin():
+                stock[1] := q
+        for batch in doubled:
+            for change in batch:
+                out << change
+    "};
+    let plain = code
+        .split("for batch")
+        .next()
+        .unwrap()
+        .replace(decorator, "")
+        + "        out << doubled()\n";
+    let start = |loaded: &LoadedProgram| {
+        let mut ctx = GlobalContext::default();
+        let input = TestDataSource::new(
+            "source1",
+            Type::Base(BaseType::Int),
+            Extent::Base(BaseType::Int),
+        );
+        ctx.register_source(input.clone());
+        // Advance only the source realm before the first edit. The immediate
+        // observer sees tick 2, the deferred one sees its target's tick 1.
+        let other = TestDataSource::new(
+            "source2",
+            Type::Base(BaseType::Int),
+            Extent::Base(BaseType::Int),
+        );
+        ctx.register_source(other.clone());
+        let out = ctx.register_test_sink("out");
+        let mut live = LiveProgram::start(&mut ctx, loaded).unwrap();
+        {
+            let mut other = other.write().unwrap();
+            other.add_data(&[(Value::UInt(0), Value::int(1))]);
+            other.set_yield_predicate(Predicate::True);
+        }
+        run_to_idle(&mut live, 1);
+        (ctx, input, out, live)
+    };
+    let loaded = change_program(&code);
+    let (mut ctx, writes, out, mut live) = start(&loaded);
+    let (_plain_ctx, source, results, mut direct) = start(&LoadedProgram::test(&plain));
+    let option = |v: Option<Value>| Value::Union {
+        tag: FieldKey::Name(if v.is_some() { V_SOME } else { V_NONE }),
+        inner: Box::new(v.unwrap_or(Value::Unit)),
+    };
+    let mut previous = None;
+    let mut count = 0;
+    for (i, q) in [3, 5, 5, 1, 0, 9].into_iter().enumerate() {
+        for input in [&writes, &source] {
+            let mut input = input.write().unwrap();
+            input.add_data(&[(Value::UInt(i as u64), Value::int(q))]);
+            input.set_yield_predicate(Predicate::at_or_below(Value::UInt(i as u64)));
+        }
+        run_to_idle(&mut live, 1);
+        run_to_idle(&mut direct, 1);
+        let plain = results.written_so_far().unwrap();
+        let snapshot = &plain.as_function()[i].output;
+        let next = snapshot
+            .as_function()
+            .first()
+            .map(|entry| entry.output.clone());
+        let written = out.written_so_far().unwrap();
+        let changes = written.as_function();
+        if previous != next {
+            let change = &changes[count];
+            let Value::Record(pair) = &change.input else {
+                panic!("expected a pair of keys")
+            };
+            let Value::UInt(tick) = pair["_0"] else {
+                panic!("expected a commit position")
+            };
+            assert_eq!(tick, first_tick + i as u64);
+            assert_eq!(pair["_1"], Value::int(1));
+            let Value::Record(row) = &change.output else {
+                panic!("expected a transition record")
+            };
+            assert_eq!(row["key"], Value::int(1));
+            assert_eq!(row["old"], option(previous));
+            assert_eq!(row["new"], option(next.clone()));
+            previous = next;
+            count += 1;
+        }
+        assert_eq!(changes.len(), count);
+        if i == 1 {
+            live.reload(&mut ctx, MAIN_BRANCH, &loaded).unwrap();
+            run_to_idle(&mut live, 1);
+            assert_eq!(out.written_so_far().unwrap(), written);
+        }
+    }
+    writes.write().unwrap().set_yield_predicate(Predicate::True);
+    run_to_idle(&mut live, 1);
+    assert_eq!(out.value().unwrap().as_function().len(), 4);
+}
+
+#[test]
+fn change_feed_nested_loops_over_an_ordinary_map_history() {
+    check_sink(
+        indoc! {"
+        stock: Cell(Map(Int,Int)) := empty_map()
+        out = test_sink()
+        with begin():
+            stock[1] := 4
+        for batch in history(stock):
+            for change in batch:
+                out << change
+    "},
+        "[(_0: 1, _1: 1): 4]",
+    );
+}
+
+#[test]
+fn change_feed_no_subscriber_creates_no_observation() {
+    let code = indoc! {"
+        stock: Cell(Map(Int,Int)) := empty_map()
+        @Materialize
+        def doubled() => Map(Int,Int) requires Transaction:
+            box([q * 2 for q in values(stock)])
+        x = with begin():
+            stock[1] := 3
+            doubled()
+        x
+    "};
+    let program = LoadedProgram::test(code);
+    let rewritten = compile_to(&program, Phase::Transact).expect("compiled the unsubscribed map");
+    let text = symbolic(&rewritten);
+    assert!(!text.contains("map_transitions"), "{text}");
+    assert!(!text.contains("view_changes"), "{text}");
+}
+
+#[test]
+fn change_feed_an_unwritten_map_has_no_seed_batch() {
+    check_changes(
+        indoc! {"
+        stock: Cell(Map(Int,Int)) := box(map([(1,3)]))
+        out = test_sink()
+        @Materialize
+        def doubled() => Map(Int,Int) requires Transaction:
+            box([q * 2 for q in values(stock)])
+        for batch in doubled:
+            for change in batch:
+                out << change
+    "},
+        "[]",
+    );
+}

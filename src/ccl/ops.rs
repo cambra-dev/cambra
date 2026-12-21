@@ -816,6 +816,12 @@ pub enum Builtin {
     EditHistory(u64, std::rc::Rc<crate::ccl::nominal::NominalDecl>),
     /// The corresponding store projection after the transaction phase.
     EditHistoryRead(u64),
+    /// A request on a resolved map-valued declaration before derivation.
+    ViewChanges,
+    /// One batch of unequal old/new bindings for each commit that changed a map.
+    MapTransitions,
+    /// The corresponding read of the transaction store.
+    MapTransitionsRead,
 
     /// `ref(x)`: names a declared cell without reading its content. Inference types it from the
     /// cell's place and leaves [`Self::CellAddress`] in its place.
@@ -1156,9 +1162,14 @@ pub struct CellAddress {
 
 impl Builtin {
     pub(crate) fn takes_cell_name(&self) -> bool {
+        self.observes_cell() || matches!(self, Self::CellRef(_))
+    }
+
+    /// An observation consumes the place itself outside a transaction snapshot.
+    pub(crate) fn observes_cell(&self) -> bool {
         matches!(
             self,
-            Self::AwaitFinal | Self::History | Self::EditHistory(..) | Self::CellRef(_)
+            Self::AwaitFinal | Self::History | Self::EditHistory(..) | Self::MapTransitions
         )
     }
 
@@ -1205,6 +1216,9 @@ impl Builtin {
             Self::HistoryRead => "history_read",
             Self::EditHistory(..) => "edit_history",
             Self::EditHistoryRead(_) => "edit_history_read",
+            Self::ViewChanges => "view_changes",
+            Self::MapTransitions => "map_transitions",
+            Self::MapTransitionsRead => "map_transitions_read",
             Self::TxnOrigin => "txn_origin",
             Self::CellRef(_) | Self::CellAddress(_) => "ref",
             Self::CellDeref(_) => "deref",

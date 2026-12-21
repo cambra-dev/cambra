@@ -1732,14 +1732,7 @@ pub(super) fn emit_apply<C: Typing>(
         // A borrowed place passes as itself; `await_final` takes the variable whose final
         // value it awaits; every other argument is a value, which reads a place.
         let reads = !matches!(argument.node, TypedExprNode::Borrow(_))
-            && !matches!(
-                function.node,
-                TypedExprNode::Builtin(
-                    crate::ccl::Builtin::AwaitFinal
-                        | crate::ccl::Builtin::History
-                        | crate::ccl::Builtin::EditHistory(..)
-                )
-            );
+            && !matches!(&function.node, TypedExprNode::Builtin(b) if b.observes_cell());
         let raw_arg_ty = ctx.subexpr_reading(argument, reads)?;
         let arg_ty = if reads {
             ctx.read_value_type(&raw_arg_ty)

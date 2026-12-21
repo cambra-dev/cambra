@@ -38,9 +38,9 @@ use crate::{
         // (aliased `CommitWriter` to avoid clashing with the CCL `TransactWriter`
         // node field imported from `ccl` above).
         commit_operator::{
-            CommitOperator, InductionDriver, InductionStore, StoreDenseRead, StoreFinalRead,
-            TransactDriver, TransactWriter as CommitWriter, TransactionReplies, full_store_tiling,
-            nested_engines_tiling, store_frontier, store_value_now,
+            CommitOperator, InductionDriver, InductionStore, MapProjection, StoreDenseRead,
+            StoreFinalRead, TransactDriver, TransactWriter as CommitWriter, TransactionReplies,
+            full_store_tiling, nested_engines_tiling, store_frontier, store_value_now,
         },
         operator_graph::{record_kept_operators, record_sink},
         scalar_expr,
@@ -504,7 +504,11 @@ impl<'a> ClockPlan<'a> {
             TypedExprNode::Apply { argument, function }
                 if matches!(
                     as_builtin(function),
-                    Some(Builtin::HistoryRead | Builtin::EditHistoryRead(_))
+                    Some(
+                        Builtin::HistoryRead
+                            | Builtin::EditHistoryRead(_)
+                            | Builtin::MapTransitionsRead
+                    )
                 ) =>
             {
                 let component = match &argument.node {
@@ -2228,9 +2232,8 @@ the compilation declined outlives it here"
         self.extent_in(ty, DependentTuples::Refuse, Role::Key)
     }
 
-    /// [`Self::extent_of`] for zip fusion's prefix check, which compares the extent a fused
-    /// prefix yields against its last element's codomain, and so reads a bound wherever the
-    /// codomain holds a dependent tuple. A component that reads an earlier one does so in which
+    /// [`Self::extent_of`] for shape checks on a product or a fused zip prefix. These checks
+    /// read a bound wherever the type holds a dependent tuple. A component that reads an earlier one does so in which
     /// keys it holds, not in its bound: a projected witness's bound is its kind's (the
     /// `WitnessProjection` arm of [`Self::extent_in`]). So a dependent tuple is bounded as a
     /// tuple is, component by component.
@@ -3083,7 +3086,24 @@ fn convert_impl_inner(
                 && let Some(Builtin::EditHistoryRead(delay)) = as_builtin(function) =>
         {
             let row = expr.ty.codomain().expect("an edit history is a collection");
-            convert_cell_history(argument, Some((ctx.extent_of(&row)?, delay)), ctx)
+            convert_cell_history(
+                argument,
+                Some((ctx.extent_of(&row)?, MapProjection::Edits { delay })),
+                ctx,
+            )
+        }
+        TypedExprNode::Apply { argument, function }
+            if input.is_none() && as_builtin(function) == Some(Builtin::MapTransitionsRead) =>
+        {
+            let row = expr
+                .ty
+                .codomain()
+                .expect("a transition history is a collection");
+            convert_cell_history(
+                argument,
+                Some((ctx.extent_of(&row)?, MapProjection::Transitions)),
+                ctx,
+            )
         }
         TypedExprNode::Builtin(Builtin::TxnOrigin) => {
             expect_no_input(input, "txn_origin")?;
@@ -4165,7 +4185,9 @@ fn build_product(
     expr: &Expr,
     ctx: &mut OpConversionContext,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
-    let want = ctx.extent_of(&expr.ty)?;
+    // Only the shape is checked here. Components carry the concrete key set,
+    // including dependent domains whose fibres vary with the earlier keys.
+    let want = ctx.bound_of(&expr.ty)?;
     let product: Arc<dyn TileOperator> = if matches!(want, Extent::Record(_)) {
         Arc::new(MakeRecord::new_named(components))
     } else {
@@ -6365,7 +6387,7 @@ fn as_store_read(e: &Expr, ctx: &OpConversionContext) -> Option<(Name, Label)> {
 /// A cell history subscribes to the store once for all parts of the cell.
 fn convert_cell_history(
     argument: &Expr,
-    edit_extent: Option<(Extent, u64)>,
+    edit_extent: Option<(Extent, MapProjection)>,
     ctx: &OpConversionContext,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
     let bindings = match &argument.node {
@@ -6403,8 +6425,8 @@ fn convert_cell_history(
     } else {
         ctx.slot_read_by(&fan, argument)
     };
-    if let Some((extent, delay)) = edit_extent {
-        if delay > 0 {
+    if let Some((extent, projection)) = edit_extent {
+        if matches!(projection, MapProjection::Edits {delay} if delay > 0) {
             store
                 .date_commits
                 .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -6417,7 +6439,7 @@ fn convert_cell_history(
         return Ok(Arc::new(StoreDenseRead::edits(
             slot,
             key.runtime_key.clone(),
-            delay,
+            projection,
             fan.publication(),
             extent,
         )));

@@ -38,10 +38,14 @@ impl std::fmt::Display for Compiled {
 
 /// Compile and dispatch `source`, answering what sink `out` observed.
 pub fn run_compiled(source: &str) -> Compiled {
+    run_loaded(&cambra::ccl::load::LoadedProgram::test(source))
+}
+
+/// The same pipeline for an already constructed module tree.
+pub(crate) fn run_loaded(loaded: &cambra::ccl::load::LoadedProgram) -> Compiled {
     let mut ctx = GlobalContext::default();
     let sink = ctx.register_test_sink("out");
-    let loaded = cambra::ccl::load::LoadedProgram::test(source);
-    let mut program = match compile_program(&mut ctx, &loaded) {
+    let mut program = match compile_program(&mut ctx, loaded) {
         Ok(program) => program,
         Err(errors) => return Compiled::Rejected(format!("{errors:?}")),
     };

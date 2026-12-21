@@ -4562,12 +4562,50 @@ enum StoreRead {
     Induction { key: Value, carry_forward: bool },
     Committed(Vec<(Value, Option<SmolStr>)>),
     Edits(Value, Option<std::sync::Arc<deadlines::Deadlines>>),
+    Transitions(Value),
+}
+
+/// A delayed writer consumes the changes at every tick, including empty changes.
+/// A transition observer consumes only keys whose final binding changed.
+#[derive(Clone, Copy)]
+pub(crate) enum MapProjection {
+    Edits { delay: u64 },
+    Transitions,
+}
+
+fn apply_map_change(
+    map: &mut MapRoot,
+    change: &Change,
+    mut visit: impl FnMut(&Value, Option<&Value>, Option<&Value>),
+) {
+    match change {
+        Change::Entries(edits) => map.apply_entries(edits, |key, previous, updated| {
+            visit(key, previous, updated.get(key))
+        }),
+        Change::Replace(Value::Function(rows)) => {
+            let before = std::mem::replace(map, MapRoot::from(rows.clone()));
+            for row in rows {
+                visit(&row.input, before.get(&row.input), Some(&row.output));
+            }
+            for (key, old) in before.iter() {
+                if map.get(key).is_none() {
+                    visit(key, Some(old), None);
+                }
+            }
+        }
+        _ => unreachable!("a map receives a replacement or entry edits"),
+    }
 }
 
 /// Replay the changed entries on a private root sharing the checkpoint's pages. An entry
 /// commit visits only its own keys. A whole replacement charges both maps, recording a
 /// removal for each previous key absent from the new map.
-fn committed_edits(store: &Tile, key: &Value, positions: &[Position]) -> Vec<Option<Value>> {
+fn committed_edits(
+    store: &Tile,
+    key: &Value,
+    positions: &[Position],
+    transitions: bool,
+) -> Vec<Option<Value>> {
     use crate::ccl::{FieldKey, V_NONE, V_SOME};
     use crate::interpreter::FuncBinding;
     if positions.is_empty() {
@@ -4581,37 +4619,36 @@ fn committed_edits(store: &Tile, key: &Value, positions: &[Position]) -> Vec<Opt
         unreachable!("an edit history reads a map")
     };
     let mut map = seed.base.clone();
-    let entry = |k: &Value, v: Option<&Value>| FuncBinding {
-        input: k.clone(),
-        output: Value::Union {
-            tag: FieldKey::Name(if v.is_some() { V_SOME } else { V_NONE }),
-            inner: Box::new(v.cloned().unwrap_or(Value::Unit)),
-        },
+    let option = |v: Option<&Value>| Value::Union {
+        tag: FieldKey::Name(if v.is_some() { V_SOME } else { V_NONE }),
+        inner: Box::new(v.cloned().unwrap_or(Value::Unit)),
     };
     positions
         .iter()
         .enumerate()
         .map(|(i, pos)| {
-            let change = changelog_change(values, i);
-            let edits = match change.as_ref() {
-                Change::Entries(entries) => {
-                    map.apply(&change);
-                    entries.keys().map(|k| entry(k, map.get(k))).collect()
-                }
-                Change::Replace(Value::Function(rows)) => {
-                    let old = map.clone();
-                    map.apply(&change);
-                    rows.iter()
-                        .map(|row| entry(&row.input, Some(&row.output)))
-                        .chain(
-                            old.iter()
-                                .filter(|(k, _)| map.get(k).is_none())
-                                .map(|(k, _)| entry(k, None)),
-                        )
-                        .collect()
-                }
-                _ => unreachable!("a map receives a replacement or entry edits"),
-            };
+            let mut edits = Vec::new();
+            apply_map_change(&mut map, &changelog_change(values, i), |key, old, new| {
+                let output = if transitions {
+                    if old == new {
+                        return;
+                    }
+                    Value::Record(HashMap::from([
+                        ("key".into(), key.clone()),
+                        ("old".into(), option(old)),
+                        ("new".into(), option(new)),
+                    ]))
+                } else {
+                    option(new)
+                };
+                edits.push(FuncBinding {
+                    input: key.clone(),
+                    output,
+                });
+            });
+            if transitions {
+                return (!edits.is_empty()).then_some(Value::Function(edits));
+            }
             Some(Value::Record(HashMap::from([
                 (tuple_field(0), pos.value().clone()),
                 (tuple_field(1), Value::Function(edits)),
@@ -4623,7 +4660,8 @@ fn committed_edits(store: &Tile, key: &Value, positions: &[Position]) -> Vec<Opt
 impl StoreRead {
     fn fold(&self, store: &Tile, positions: &[Position]) -> Vec<Option<Value>> {
         match self {
-            Self::Edits(key, _) => committed_edits(store, key, positions),
+            Self::Edits(key, _) => committed_edits(store, key, positions, false),
+            Self::Transitions(key) => committed_edits(store, key, positions, true),
             Self::Induction { key, carry_forward } => {
                 fold_changelog_key_ascending(store, positions.iter().cloned(), key, *carry_forward)
             }
@@ -4715,10 +4753,13 @@ impl StoreDenseRead {
     pub(crate) fn edits(
         store_op: std::sync::Arc<dyn TileOperator>,
         key: Value,
-        delay: u64,
+        projection: MapProjection,
         publication: impl Fn() -> Option<std::sync::Arc<Tile>> + Send + Sync + 'static,
         value_extent: Extent,
     ) -> Self {
+        let MapProjection::Edits { delay } = projection else {
+            return Self::with_read(store_op, value_extent, StoreRead::Transitions(key));
+        };
         let timer = (delay > 0).then(|| {
             std::sync::Arc::new(deadlines::Deadlines {
                 age: std::time::Duration::from_nanos(delay),
@@ -5023,7 +5064,7 @@ impl TileProducer for StoreDenseReadProducer {
         // source by domain value through `zip_arms_at`.
         let sorted: Vec<Position> = match &self.read {
             StoreRead::Induction { .. } => store_decided_positions(decided, 0),
-            StoreRead::Edits(key, _) => changelog(&store, key)
+            StoreRead::Edits(key, _) | StoreRead::Transitions(key) => changelog(&store, key)
                 .map(|(ticks, _)| {
                     (0..ticks.len())
                         .map(|i| Position::new(ticks.index_at(i)))
@@ -5055,7 +5096,7 @@ impl TileProducer for StoreDenseReadProducer {
             (StoreRead::Committed(parts), Tile::Store { closures, .. })
                 if parts.iter().all(|(key, _)| closures.at(0).closed_keys.contains(key)))
             || matches!((&self.read, &store),
-                (StoreRead::Edits(key,_), Tile::Store {closures,..}) if closures.at(0).closed_keys.contains(key));
+                (StoreRead::Edits(key,_) | StoreRead::Transitions(key), Tile::Store {closures,..}) if closures.at(0).closed_keys.contains(key));
         let domain_predicate = if closed {
             Predicate::True
         } else {
@@ -9031,6 +9072,77 @@ mod tests {
                 ),
                 outcome,
             );
+        }
+    }
+
+    /// The second transition sees the replacement, and after releasing the first
+    /// commit it sees the same binding in the checkpoint. Key 3 never changes.
+    #[test]
+    fn map_transitions_compare_whole_replacements_against_the_released_prefix() {
+        use crate::ccl::{FieldKey, V_NONE, V_SOME};
+        use crate::interpreter::FuncBinding;
+        let key = acct("map");
+        let mut engine = CommitEngine::new(HashMap::from([(
+            key.clone(),
+            int_map(&[(1, 2), (2, 4), (3, 6)]),
+        )]));
+        let tiling = full_store_tiling(
+            commit_clock_domain(),
+            HashMap::from([(
+                "map".into(),
+                Tiling::Scalar(Extent::Function {
+                    domain: Box::new(Extent::Base(BaseType::Int)),
+                    codomain: Box::new(Extent::Base(BaseType::Int)),
+                }),
+            )]),
+        );
+        let replaced = int_map(&[(2, 8), (3, 6), (4, 10)]);
+        engine.write_at(&pos(1), [(key.clone(), Change::Replace(replaced.clone()))]);
+        engine.write_at(&pos(2), [(key.clone(), Change::Replace(replaced))]);
+        engine.write_at(
+            &pos(3),
+            [(key.clone(), Change::bindings(vec![(int(2), Some(int(12)))]))],
+        );
+        let option = |v: Option<i64>| Value::Union {
+            tag: FieldKey::Name(if v.is_some() { V_SOME } else { V_NONE }),
+            inner: Box::new(v.map_or(Value::Unit, int)),
+        };
+        let row = |k, old, new| FuncBinding {
+            input: int(k),
+            output: Value::Record(HashMap::from([
+                ("key".into(), int(k)),
+                ("old".into(), option(old)),
+                ("new".into(), option(new)),
+            ])),
+        };
+        let expected = [
+            Some(Value::Function(vec![
+                row(1, Some(2), None),
+                row(2, Some(4), Some(8)),
+                row(4, None, Some(10)),
+            ])),
+            None,
+            Some(Value::Function(vec![row(2, Some(8), Some(12))])),
+        ];
+        let read = StoreRead::Transitions(key);
+        for released in 0..=3 {
+            engine.gc_released_prefix(&pos(released));
+            let positions: Vec<_> = ((released + 1)..=3).map(pos).collect();
+            let tile = engine.render_full_store_tile(&tiling);
+            assert_eq!(read.fold(&tile, &positions), expected[released as usize..]);
+        }
+    }
+
+    #[test]
+    fn map_transitions_visit_only_the_composed_point_change() {
+        for n in [1, 1024, 65_536] {
+            let mut map: MapRoot = (0..n).map(|k| (int(k), int(k))).collect();
+            let change = Change::bindings(vec![(int(0), Some(int(7)))]);
+            let mut visited = Vec::new();
+            apply_map_change(&mut map, &change, |k, old, new| {
+                visited.push((k.clone(), old.cloned(), new.cloned()));
+            });
+            assert_eq!(visited, vec![(int(0), Some(int(0)), Some(int(7)))]);
         }
     }
 

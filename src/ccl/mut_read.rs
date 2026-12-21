@@ -375,7 +375,7 @@ fn lends_place(argument: &Expr) -> bool {
 /// Whether `e` is `x ▷ await_final` for a mutable variable `x` in `muts`.
 fn is_await_final_of_mut(e: &Expr, muts: &Muts) -> bool {
     matches!(&e.node, TypedExprNode::Apply { function, argument }
-        if matches!(function.node, TypedExprNode::Builtin(crate::ccl::Builtin::AwaitFinal | crate::ccl::Builtin::History | crate::ccl::Builtin::EditHistory(..)))
+        if matches!(&function.node, TypedExprNode::Builtin(b) if b.observes_cell())
             && is_mut_var(argument, muts))
 }
 
@@ -1162,6 +1162,63 @@ fn hidden(ty: &Type, out_of_scope: &dyn Fn(&Name) -> bool) -> Type {
         } else {
             ty.walk_children_mut(|child| bind_projections(child, outside, bound));
         }
+    }
+    // A varying fibre cannot escape as one fixed set of second coordinates. Hide
+    // the entire relation as a subset of its product bound. No new key is admitted:
+    // the boxed witness remains the original dependent domain.
+    fn product_bound(ty: &Type, outside: &dyn Fn(&Name) -> bool) -> Option<Type> {
+        match ty {
+            Type::WitnessProjection(p)
+                if crate::ccl::subst::type_free_vars(ty).iter().any(outside) =>
+            {
+                let crate::ccl::ty::TypeKind::LosslessSubtypesOf(base) = p.witness()?.type_kind()
+                else {
+                    return None;
+                };
+                Some(*base)
+            }
+            Type::DepTuple(parts) => {
+                let parts = parts
+                    .iter()
+                    .map(|(name, t)| Some((name.clone(), product_bound(t, outside)?)))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(Type::closed_dep_tuple(
+                    &mut crate::ccl::infer::solver::Closed::default(),
+                    parts,
+                    crate::ccl::Ids::Kept,
+                ))
+            }
+            Type::Tuple(parts) => Some(Type::tuple(
+                parts
+                    .iter()
+                    .map(|t| product_bound(t, outside))
+                    .collect::<Option<Vec<_>>>()?,
+            )),
+            _ => Some(ty.clone()),
+        }
+    }
+    if let Type::Fun {
+        fun_kind,
+        binder,
+        domain,
+        codomain,
+        ..
+    } = ty
+        && fun_kind.resolved().is_data()
+        && matches!(**domain, Type::DepTuple(_))
+        && crate::ccl::subst::type_free_vars(domain)
+            .iter()
+            .any(out_of_scope)
+        && let Some(base) = product_bound(domain, out_of_scope)
+        && !crate::ccl::subst::type_free_vars(&base)
+            .iter()
+            .any(out_of_scope)
+    {
+        return Type::sum_over(
+            crate::ccl::ty::TypeKind::LosslessSubtypesOf(Box::new(base)),
+            binder.clone(),
+            hidden(codomain, out_of_scope),
+        );
     }
     match ty {
         Type::Fun {

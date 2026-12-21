@@ -1183,6 +1183,21 @@ pub(super) fn lower_middle_stmt(
                     func_expr.user_annotation.as_ref().or(annotation.as_ref()),
                 )?;
             }
+            let body = if materialize.is_some() && ctx.requested_changes.remove(&name.node) {
+                bind_view_changes(
+                    name,
+                    &func_expr,
+                    func_expr
+                        .user_annotation
+                        .as_ref()
+                        .or(annotation.as_ref())
+                        .expect("a view has a transaction annotation"),
+                    body,
+                    ctx,
+                )?
+            } else {
+                body
+            };
             let plan = delayed
                 .map(|d| d.plan(name, &mut func_expr, preceding, ctx))
                 .transpose()?;
@@ -2318,6 +2333,71 @@ pub(super) fn refuse_nested_cells(stmts: &[Spanned<ChlStmt>]) -> Result<(), Lowe
         }
     }
     Ok(())
+}
+
+/// Bind the collection requested at this declaration. Its clock is the one
+/// a reader of the result enters, including for a deferred declaration.
+fn bind_view_changes(
+    name: &Spanned<SmolStr>,
+    function: &Expr,
+    annotation: &Type,
+    body: Expr,
+    ctx: &mut LoweringContext,
+) -> Result<Expr, LoweringError> {
+    const LABEL: &str = "lower.view_changes";
+    let Type::Fun { capabilities, .. } = annotation.peel_refinements() else {
+        unreachable!("a view is a function")
+    };
+    // The result annotation belongs to the lambda's output binder.
+    let TypedExprNode::Lambda { body: result, .. } = &function.node else {
+        unreachable!("a view is a definition")
+    };
+    let TypedExprNode::Let { binding, .. } = &result.node else {
+        unreachable!("a view declares its result type")
+    };
+    let codomain = binding
+        .annotation_ty()
+        .expect("a view has a result annotation");
+    let clock = capabilities
+        .stated_set()
+        .and_then(|set| {
+            set.requires
+                .iter()
+                .find_map(|r| r.transaction_realm().cloned())
+        })
+        .map(Type::txn)
+        .expect("a view requires a transaction");
+    let Some((key, value)) = crate::ccl::materialize::map_value_parts(codomain) else {
+        return Err(LoweringError::unsupported(
+            name.span,
+            format!(
+                "the materialized view `{}` must return a map to publish entry changes",
+                name.node
+            ),
+        ));
+    };
+    let option = Type::option_of(&nominal::std_option_decl(name.span, ctx)?, value);
+    let transition = Type::Record(vec![
+        (Label::new("key"), key.clone()),
+        (Label::new("old"), option.clone()),
+        (Label::new("new"), option),
+    ]);
+    let output = Type::map_of(clock, Type::map_of(key, transition));
+    let read = Expr::apply(
+        Expr::var(name.node.as_str()),
+        Expr::builtin(Builtin::ViewChanges).with_ty(Type::fun(
+            Type::fun_of_params(vec![], codomain.clone(), crate::ccl::FunKind::Compute)
+                .with_capabilities(capabilities.clone()),
+            output,
+        )),
+    );
+    let read = ctx.tag_machinery_tree(read, name.span, LABEL);
+    let binder = crate::ccl::materialize::changes_name(&name.node);
+    Ok(ctx.tag_machinery(
+        Expr::let_bind(Name::raw(binder), Occurrence::mint(), read, body),
+        name.span,
+        LABEL,
+    ))
 }
 
 /// Register cell names before lowering uses of their places.

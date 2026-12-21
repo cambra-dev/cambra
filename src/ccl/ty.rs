@@ -7509,6 +7509,9 @@ fn cmp_builtins(a: &crate::ccl::Builtin, b: &crate::ccl::Builtin) -> std::cmp::O
             B::TxnOrigin => 56,
             B::EditHistory(..) => 57,
             B::EditHistoryRead(_) => 58,
+            B::ViewChanges => 59,
+            B::MapTransitions => 60,
+            B::MapTransitionsRead => 61,
         }
     }
     match (a, b) {
