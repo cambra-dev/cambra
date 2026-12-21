@@ -60,9 +60,9 @@ spellings.
 
 ## Where the transformation runs
 
-The derivative is taken on the typed tree after inference, inlining and exception elimination,
-and before `transact_phase`. That is where `materialize::splice` runs. Three facts fix the
-position:
+The first inlining exposes the helpers a view calls. The derivation runs on that typed tree,
+before exception elimination. A second inlining replaces calls with the residual. The splice
+then places maintenance at write sites before `transact_phase`.
 
 - **The rules are type-directed.** The change structure of a value is chosen by its type
   ([Change structures](#change-structures)), so the transformation needs inferred types.
@@ -76,9 +76,9 @@ position:
 The derivative terms are minted after inference, as `transact_phase` mints `BeginTxn`, and carry
 their types. The post-phase check types them.
 
-**[Open]** `cambra check` stops after inference, and `cambra check` must accept and refuse what a
-run does. The cost judgement runs on the derivative, so `check` would have to run through the
-derivation, or the derivation would move before inference and lose its types.
+For a parameterless root with view declarations, `cambra check` runs the linked program through
+the derivation and its cost judgement. It stops before the splice checks individual writes
+(`cambra_check_refuses_the_view_a_run_refuses`).
 
 ## Change structures
 
@@ -484,6 +484,16 @@ and `Agg`. A change touches at most two groups, and each touched group's accumul
 `Sole` faults exactly where the from-scratch evaluation faults, which is when a group's bag reaches
 two elements ([Faults](#faults)).
 
+### Distinct counts
+
+The size of a set is the sum of `1` over its present keys. For an image value 𝑣 with multiplicity
+𝑚, an entry change contributes `[𝑚 + d𝑚 > 0] − [𝑚 > 0]` to that sum. The brackets denote indicators.
+A removal of one of two equal values contributes zero. Removing the last contributes −1.
+
+The same rule applies inside a group. The counted key is then the pair of group key and image
+value. The outer group's count determines whether the group exists. The inner count determines
+whether the value contributes to the group's sum. Both are [counts](#counts).
+
 ## State
 
 A derivative reads base values: `𝑎` in the `Apply` rule, `𝑏(𝑟)` at a support position, an
@@ -533,11 +543,24 @@ the `groupby` of `𝑐`'s positions by `𝑘` of each position's value, maintain
 derivative. It holds positions, not values: a position's value is read back through
 rule 2.
 
+An index over a source may include positions a filter excludes. Its key must be total on
+every source entry, including those positions. The proof replaces a read at the entry's own
+position with its value and checks the remaining key expression for faults. Without that proof
+the index cannot supply support. The same condition applies to a probe moved before a filter.
+
 An index costs one hidden cell and one entry per position of `𝑐`. A secondary index is the price
 of a join or a closure lookup on a non-key, and the cost judgement reports it
 ([Cost](#cost)). **[Open]** Whether the state rule adds an index on its own, or whether the program
 must declare it (`@Index`, [mutability.md, "Indexes"](mutability.md#indexes)), is a language
 decision.
+
+### Counts
+
+An image 𝑖 has one count per key 𝑣, `Σ_{𝑟 ∈ dom 𝑖} [𝑖(𝑟) = 𝑣]`. Grouping the image by value and
+summing `1` in each group defines the count as a view. A missing key has count zero. A change
+to the image moves a key into or out of the domain exactly when its count crosses zero.
+`Derive::moved` reads the count before the change and applies the signed contribution under the
+entry's guard. `Shared::count` shares the definition across uses of the same image.
 
 ### Cache-transfer style
 
@@ -1139,8 +1162,9 @@ entry write, `derive` selects the parts kept in hidden cells and builds their ma
 ### What carries over
 
 - **The splice.** Maintenance placed before each write of a source cell, after inlining and
-  before `transact_phase`, is the placement [Transactions](#transactions) requires. `Maintained`
-  stops inlining from moving a hidden-cell read past a maintained write.
+  before `transact_phase`, is the placement [Transactions](#transactions) requires.
+  `materialize::ViewInlining`, which the pipeline passes to the inlining after the derivation,
+  stops it from moving a hidden-cell read past a maintained write.
 - **The old value by a checked lookup.** The maintenance reads `(cell, key) ▷ lookup?` before the
   write, with a mention that reads that entry alone. That is the `𝑜` of the entry change.
 - **One-sided changes.** An entry write `⟨𝑜 ↦ 𝑛⟩` is maintained as `⟨𝑜 ↦ ⊥⟩ ; ⟨⊥ ↦ 𝑛⟩`, by
@@ -1167,6 +1191,12 @@ entry write, `derive` selects the parts kept in hidden cells and builds their ma
   position computes, takes the lookup row: its change is an `Each` over the positions of an index
   on that key. `Sum` consumes an `Each`. A part whose lookup row reaches another consumer is
   maintained by [re-entry](#re-entry).
+- **Equi-joins.** For a sum over two distinct map cells, `join_shape` exposes the two positions
+  and their predicate in a flattened product or nested sums. `Derive::joined` takes an equality
+  between a key of each position. Each side indexes its positions by that key. A removal subtracts
+  the sum over the other index's matching positions and an insertion adds it. The remaining
+  predicates guard each contribution. A second write sees the first write's index changes, which
+  supplies the cross term ([Several sources](#several-sources)).
 - **Aggregates.** `Sum` is additive. A `Sum` over a comprehension with two generators is derived as
   the sum of each outer position's sum, `Sum(𝑓 ▷ uncurry) = Sum(λ 𝑟 → Sum(𝑓(𝑟)))`, which holds
   because the fold is associative. `Max` and `Min` keep each group's members' values by position,
@@ -1197,9 +1227,8 @@ entry write, `derive` selects the parts kept in hidden cells and builds their ma
 - **Term size.** The maintenance is reduced before it is spliced (`materialize::tidy`): a test
   whose answer a guard around it decides, a match of a constructor, a match of a conditional of
   constructors, additions of `0`, `let`s that only rename, and empty statements. The splice reduces
-  each call's inlined body again, where the changes' bindings expose more of them. One write's
-  maintenance after inlining is 189 nodes for the per-group sum, 253 for the per-group minimum and
-  229 for the lookup sum (`a_single_write_inlines_within_a_node_budget`).
+  each call's inlined body again. `maintenance_budget` bounds the nodes of a maintained write
+  by a multiple of the inlined transaction's size without materialization.
 - **Cost.** `derivative::cost` folds over a part's change. A recompute costs `∞`; every other
   change is finite, and its `fan` factors are not reported (`derivative::Cost`).
   `derive::scans_in_change` refuses a part whose change evaluates an aggregate
@@ -1211,10 +1240,9 @@ entry write, `derive` selects the parts kept in hidden cells and builds their ma
   recompute's subterm and its read (`derivative::Reads`): every entry of a cell, or every position
   an index group holds. A subterm that is the body of a library function inlined at the call
   (`sum`, `max`, `box`) is named by the collection it takes (`derivative::anchor`).
-  `a_refusal_names_the_subterm_and_its_read` holds each refusal's text and span. `set(…)` is
-  refused as a recompute of its `Drain`. A set's count per element is the view's term with each
-  `Drain` replaced by a count, whose type differs from the set's, and the rewrite retypes only an
-  aggregate node.
+  `a_refusal_names_the_subterm_and_its_read` checks the text and span. A refusal lists which
+  bindings derive for the source write. If the blocking node has no spelling in the program,
+  the diagnostic points to the definition.
 
 ### Re-entry
 
@@ -1246,10 +1274,11 @@ Re-entry is refused outside tests: `derivative::reentry_allowed()` is false, and
 needs re-entry is refused at its lookups. For a lookup of `products` at keys computed from
 `orders` the refusal reads "computes a value that looks `products` up at keys the entries of
 `orders` compute, at every position an index on a lookup of `products` holds for the written key,
-which needs a loop over an index group that transaction planning does not compile yet". Tests lift
-the gate with `lift_reentry_gate()`. With the gate lifted, `a_reentered_view_follows_its_writes`
-runs three views over three transactions. `a_reentered_maximum_follows_its_writes` runs the
-fourth. The differential test `reentered_harness` compares all four with their plain functions
+which needs a loop over an index group. This maintenance is disabled because some transactions
+can stall". Tests lift the gate with `lift_reentry_gate()`. The test
+`a_reentered_view_follows_its_writes` runs three views over three transactions.
+`a_reentered_maximum_follows_its_writes` runs the fourth.
+The differential test `reentered_harness` compares all four with their plain functions
 over eight transactions for each of seeds 1 through 4. The maximum and the differential test are
 ignored by default for their time and memory use.
 
@@ -1260,10 +1289,10 @@ filtered join summed per looked-up category, the sum of `qty` per looked-up cate
 collection `box([price_of(o.sku) for o in values(orders)])`. For seeds 2 and 3 their runs end with
 no pipeline left that may finish
 (`pin_two_ifs_each_writing_a_record_cell_before_a_loop_that_looks_it_up` in
-`tests/it/compilation_pipeline/transactions.rs`). Two of the other refused views fail with the gate
-lifted: lookups at two keys declare one index cell twice
-(`pin_a_view_looking_up_two_keys_declares_one_index_twice`), and a filter looking a cell up at a
-constant key fails at run time (`pin_a_view_filtered_by_a_lookup_at_a_constant_key`).
+`tests/it/compilation_pipeline/transactions.rs`). With the gate lifted,
+a sum of lookups at two keys maintains a separate index for each key
+(`a_reentered_sum_follows_lookups_at_two_keys`). A filter looking a cell up at a constant key
+fails at run time (`pin_a_view_filtered_by_a_lookup_at_a_constant_key`).
 
 A loop over the keys of a cell's entry inside a transaction plans
 (`a_loop_in_a_block_over_the_members_of_a_cell`, in
@@ -1271,11 +1300,12 @@ A loop over the keys of a cell's entry inside a transaction plans
 
 ### Where it departs
 
-- **The equi-join row of [Support](#support) is not implemented.** A join over two cells is
-  refused: "computes a value that each changed position evaluates over all of `products`"
+- **A sum consumes the equi-join's matches.** A self-join changes both generators at once.
+  It has no one-sided support rule. A product without a separating equality requires a scan
   (`a_refusal_names_the_subterm_and_its_read`, case `a_join`).
-- **A comprehension over a set's keys is refused.** A distinct count reads the count of a part
-  that is not kept (`a_refusal_names_the_subterm_and_its_read`, case `a_distinct_count`).
+- **A distinct count inside a group requires an image defined across all groups.** A filter
+  whose types depend on the enclosing group prevents that definition
+  (`refuses`, case `distinct_count_of_a_filtered_group`).
 - **`Max` and `Min` over a whole cell are refused.** A removal of the extreme value reads the
   whole group, which is every entry of the cell
   (`a_refusal_names_the_subterm_and_its_read`, case `max_over_a_whole_cell`).
@@ -1287,9 +1317,9 @@ A loop over the keys of a cell's entry inside a transaction plans
   the differential harness stalls on some scripts ([Re-entry](#re-entry)).
 - **Each write site holds its own copy of the maintenance.** A function that writes a cell cannot
   be bound inside a transaction (`pin_a_function_bound_in_a_transaction_writes_a_cell`).
-- **A hidden map has no read plan by entry.** A maintenance transaction delivers each hidden map it
-  reads whole to the decision ([Operational cost](#operational-cost),
-  `pin_a_maintenance_transaction_reads_each_hidden_map_by_entry`).
+- **Entry validation covers only some hidden maps.** The group counts have plans, but the
+  grouped sum's result, the minimum's members and the lookup sum's index and its count lack them
+  ([Operational cost](#operational-cost)).
 
 ### Compiler defects in the way
 
@@ -1312,10 +1342,11 @@ Each pin is a test in `tests/it/compilation_pipeline/materialized_views.rs`.
 | `pin_a_def_summing_a_guarded_nested_comprehension_beside_another_def` | `post-lambda-elim` check | two such views in one program |
 | `pin_a_cell_initialised_with_a_group_by_over_a_map_literal` | `post-lambda-elim` check | a cell initialised with a group-by over a map literal |
 | `pin_a_join_over_a_cell_initialised_from_a_comprehension` | operator conversion | a lookup join whose looked-up cell is initialised from a comprehension |
-| `pin_a_join_written_by_separate_top_level_transactions` | `splice_stores` | a join whose two cells separate top-level transactions write |
+| `pin_a_comprehension_with_two_generators_and_an_equality_filter` | planning | an equi-join over a refined product domain |
+| `pin_a_filtered_outer_generator_with_an_inner_sum` | operator conversion | the domain of the inner map under a filter |
+| `pin_a_group_by_with_a_tuple_key_in_a_transaction` | planning | inversion of a tuple key |
 | `pin_a_function_bound_in_a_transaction_writes_a_cell` | lowering | maintenance bound once per transaction |
 | `pin_a_maintenance_transaction_reads_each_hidden_map_by_entry` | entry-access planning | a read plan by entry for each hidden map ([Operational cost](#operational-cost)) |
-| `pin_a_view_looking_up_two_keys_declares_one_index_twice` | inference, in a debug build | a sum of lookups at two keys, re-entered ([Re-entry](#re-entry)) |
 | `pin_a_view_filtered_by_a_lookup_at_a_constant_key` | the run | a filter looking a cell up at a constant key, re-entered ([Re-entry](#re-entry)) |
 | `pin_a_cell_of_a_thousand_record_literals_compiles_quickly` | compile time, about 107 s | a cell initialised with 1,000 records |
 | `pin_a_map_literal_of_a_thousand_pairs_compiles_quickly` | compile time, about 23 s | a cell initialised with a map of 1,000 pairs |
@@ -1342,31 +1373,47 @@ plain function is pinned, is compared with the value the script computes in Rust
 
 ### Operational cost
 
-A maintenance transaction costs time in the size of the hidden maps, not in the entries it
-touches. The decision's size is also run-time cost. The times below are for a release build, a
-source of 1,000 orders over 50 SKUs, and one order written per transaction from standard input
-(each line `key * 10⁹ + sku * 1000 + qty`). Each is the mean over 200 overwrites after 1,000
-inserts:
+The table gives baseline mean wall time per overwrite transaction in a release build with
+entry validation for the source map alone. The benchmarks run serially.
+A comprehension over two integer ranges seeds a map of orders
+with integer keys and 50 SKUs. The lookup sum multiplies each quantity by the price in a second
+map of five products, with a default price of zero. The other views sum quantities or take the
+least price among orders for each SKU.
 
-| View | Time per transaction | Nodes after the transaction phase, one write |
-|---|---|---|
-| Per-group sum over a filtered source | 31 ms | 1,094 |
-| Lookup sum (`price_of`) | 0.59 s | 1,015 |
-| Per-group minimum over a filtered source | 1.07 s | 1,709 |
+After one warm-up overwrite, the process reads a batch of lines from standard input, each
+encoding one overwrite. The last transaction signals completion on standard output. Removing
+`@Materialize` leaves the seed and batch unchanged. Only a subsequent transaction requests the
+result. The times therefore cover writes, including maintenance, and exclude the cost of
+recomputing the plain view on demand. At both sizes the final reads of the plain grouped
+views exceeded the 30 s read limit. All timed batches finished. The six maintained results
+and both plain lookup sums agreed with an independent calculation.
 
-`a_single_write_compiles_within_a_node_budget` holds the node counts. The transaction phase copies
-into each branch the bindings the branch reads, so a binding placed under its guard adds nodes:
-bound before every guard, the first and third measured 1,019 and 1,510. The narrower read
-footprint is kept at that cost. Entry-access planning gives no hidden map a read plan by entry.
-The maintenance reads each hidden map at one key, before it writes that map, except where a `Max`
-or `Min` reads its group's members back after writing one of them. Its writes are guarded entry
-writes, which commit per entry. A read by key with no entry plan delivers the whole map to the
-decision. `pin_a_maintenance_transaction_reads_each_hidden_map_by_entry` requires an entry read
-plan for each hidden map; the plan holds only the source cell.
+| View | Orders | Overwrites | Plain | Materialized |
+|---|---:|---:|---:|---:|
+| Sum per SKU | 1,000 | 100 | 3.82 ms | 23.82 ms |
+| Sum per SKU | 10,000 | 100 | 13.14 ms | 95.39 ms |
+| Lookup sum | 1,000 | 12 | 3.12 ms | 435.57 ms |
+| Lookup sum | 10,000 | 4 | 14.82 ms | 2278.35 ms |
+| Minimum per SKU | 1,000 | 12 | 3.99 ms | 906.95 ms |
+| Minimum per SKU | 10,000 | 4 | 13.80 ms | 8503.70 ms |
 
-At 10,000 orders a cell's initial value over a list of 10,000 integers stops compiling, with or
-without a view: normalizing a predicate exceeds its step bound (`NORMAL_FORM_STEPS` in
-`src/ccl/ccl_utils.rs`).
+The grouped sum and minimum each observe the group count at the removal and insertion keys.
+The minimum writes its result without reading the old result. Its entry plan therefore records
+zero observed keys for that map (`a_grouped_write_plans_its_hidden_entries`). It reads the
+group's members after the edit (`derive::read_back`). Those members, the grouped sum's result
+and both hidden maps of the lookup sum still lack entry validation
+(`pin_a_maintenance_transaction_reads_each_hidden_map_by_entry`). Delivery of a shared root for
+point reads and validation of individual keys require separate proofs.
+
+In a CPU sample during inserts with one write site and a minimum per SKU, 63% of main-thread
+samples were in `MemoProducer::consume_input`. Of all main-thread samples, 40% were in
+`Tile::append` calling `state_held_values_under`, including 23% in
+`Predicate::flatten_or`.
+This work recurs as the maps grow even with a single copy of the maintenance.
+
+The tests `a_single_write_inlines_within_a_node_budget` and
+`a_single_write_compiles_within_a_node_budget` bound the size of the transaction after inlining
+and transaction planning relative to the inlined transaction without maintenance.
 
 ### Moving the derivation after inference
 
@@ -1385,27 +1432,25 @@ The derivation runs after inference, on a typed tree:
 
 ## Open questions
 
-1. **Where the derivation runs, and `cambra check`.** The derivation needs inferred types, and
-   `check` stops after inference ([Where the transformation runs](#where-the-transformation-runs)).
-2. **Automatic state.** Whether the state rule may add secondary indexes and aggregate-pushdown
+1. **Automatic state.** Whether the state rule may add secondary indexes and aggregate-pushdown
    sums on its own, or each must be declared ([Indexes](#indexes)).
-3. **The fan-out policy.** Whether `fan(𝐼)` is accepted, reported, or refused
+2. **The fan-out policy.** Whether `fan(𝐼)` is accepted, reported, or refused
    ([Cost](#cost)).
-4. **Refinements that read cells in a view's result type.** Whether the checker assumes the state
+3. **Refinements that read cells in a view's result type.** Whether the checker assumes the state
    invariant ([Refinements and dependent types](#refinements-and-dependent-types)).
-5. **Faults in maintenance.** A write that makes the definition fault faults its own transaction's
+4. **Faults in maintenance.** A write that makes the definition fault faults its own transaction's
    maintenance. Whether that write should instead be refused before it commits.
-6. **Reads through references.** A view that reads a cell through a `Ref` (`CellDeref`) reads cells
+5. **Reads through references.** A view that reads a cell through a `Ref` (`CellDeref`) reads cells
    not known statically. A change to such a cell has no support row. One option treats the realm's
    cells as one collection keyed by address and the dereference as a lookup.
-7. **Positional changes to lists.** Removing a middle element of a `List` renumbers every later
+6. **Positional changes to lists.** Removing a middle element of a `List` renumbers every later
    position, so its change has the size of the suffix. Whether a list cell is maintained
    positionally or as a map from stable identities.
-8. **Loops in a view body.** A local `mut` accumulator in a view is a fold. A fold whose step is a
+7. **Loops in a view body.** A local `mut` accumulator in a view is a fold. A fold whose step is a
    monoid action is an aggregate; any other fold takes the fallback, which scans.
-9. **Commutative merges on hidden cells.** Whether increments to an aggregate's hidden cell merge
+8. **Commutative merges on hidden cells.** Whether increments to an aggregate's hidden cell merge
    at commit instead of conflicting ([Footprint and conflicts](#footprint-and-conflicts)).
-10. **Maintenance bound once per transaction.** Several writes of a source in one transaction
+9. **Maintenance bound once per transaction.** Several writes of a source in one transaction
     each carry their own copy of the maintenance. Lowering refuses a function declared inside a
     transaction (`pin_a_function_bound_in_a_transaction_writes_a_cell`), and that refusal stays.
     Whether the splice should bind the maintenance once some other way is open.

@@ -54,11 +54,12 @@ implemented, or syntax copied from a program that does not compile.
   groups, `box([sum([o.qty for o in g]) for g in groupby(values(c), \o -> o.sku)])`, aggregated
   with `sum`, `max` or `min`, or a set, `box(set([o.sku for o in values(c)]))`. An element that
   `sum` adds up may read another cell through a helper that matches on `d[k]` at one key it
-  computes. A count is `sum([1 for k in keys(c)])`. A write of an entry, `c[k] := v`, a removal,
-  `c.remove(k)`, or a write of the whole cell updates it, and a call `v()` costs no scan. Anything
-  else, such as `max` of a whole cell, a comprehension over a set's keys, a group-by keyed by
-  another cell, a map of elements read from another cell, or `c[k]!.f := v` on a source cell, is
-  refused with "materialization does not support it yet"
+  computes. Count distinct values with `sum([1 for s in set([o.sku for o in values(c)])])`,
+  also within a group. Sum matching pairs from two map cells with
+  `sum([sum([o.qty * p.price for p in values(d) if p.cat == o.sku]) for o in values(c)])`.
+  Entry writes, removals and whole-cell writes maintain the view. A whole-cell maximum, a group
+  keyed by a lookup into another cell and a write to part of an entry are refused. For a root
+  without parameters, `cambra check` checks the view definition
   ([8.11 Views](../../../docs/chl-spec.md#811-views)).
 - **`ref(x)` is a value that names the root cell `x`.** It can be stored, passed and compared.
   Inside a transaction in the cell's realm, `*r` is the whole cell `r` names and `r->field` is a

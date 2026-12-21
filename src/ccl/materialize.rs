@@ -8,16 +8,18 @@
 //!
 //! - **Changes** ([`derivative::Delta`]). How a value changes is fixed by its type: a collection
 //!   by an entry, an `Int` additively, and a collection whose values change inside by a change at
-//!   one position (`At`), as a group's aggregate does. A walk derives no other change, and a
-//!   node it has no rule for is a recompute that names the node.
+//!   one position (`At`), as a group's aggregate does. An extreme keeps its members' changes.
+//!   An indexed lookup changes each position in a group. A missing rule yields a recompute
+//!   that names the node.
 //! - **The derivative** ([`derivative::Derive`]). One walk over the typed body computes a node's
 //!   change from its children's. Builtins and aggregates take the rule of their class; a data
 //!   lambda takes the rule for positions, with the support of `src/ccl/design/incremental.md`,
-//!   "Support": its own position, or for a group the position its refinement equates with a key.
+//!   "Support". A write reaches its own position, the groups its old and new keys name, or
+//!   the matching positions of an index for a lookup or equi-join.
 //! - **The selection and the hidden state** (`derive::Selection`). A part of the view's body
-//!   that reads one cell and whose change under every write of it is additive, or, for the
+//!   whose change under every write of its sources is additive, or, for the
 //!   view's body, an entry or a group's change, is kept in a hidden cell `𝑣'𝑖`, seeded with the
-//!   part over the cell's initial value. A group's presence reads a count per key, a second
+//!   part over the sources' initial values. A group's presence reads a count per key, a second
 //!   hidden cell `𝑣'count` that holds the part with each group's aggregate counting members. A
 //!   `max` or `min` of groups reads each group's members, `𝑣'members`, and a lookup reads an
 //!   index of the looked-up positions, `𝑣'index`. Each of these is a view of the sources, a
@@ -33,16 +35,20 @@
 //!
 //! # Passes
 //!
-//! - The first inlining keeps each view's binding and its calls ([`is_kept`]).
-//! - [`derive()`] runs after it, on the typed program. It declares the hidden cells and, for each
-//!   source cell, binds `(put, whole, remove)` under [`Name::maintenance`](crate::ccl::Name),
-//!   built through `crate::ccl::typed`. A second inlining then inlines each view's residual.
+//! - The first inlining keeps each view's binding and its calls ([`Views::inlining`]).
+//! - [`derive()`] runs after it, on the typed program. It declares the hidden cells and, for
+//!   each source cell, binds `(put, whole, remove, put_after, remove_after, cell)` under
+//!   [`Name::maintenance`](crate::ccl::Name), built through `crate::ccl::typed`. `put`, `whole`
+//!   and `remove` run before an entry write, a whole write and a removal of `cell`; `put_after`
+//!   and `remove_after` run after an entry write and a removal. A second inlining then inlines
+//!   each view's residual.
 //! - [`splice()`] runs after that, when a write through a helper is a literal write of the cell.
 //!   It precedes each write of a source cell with the maintenance in scope and drops the bindings,
 //!   before `transact_phase` puts the writes in the transaction's commit.
 //!
-//! While inlining runs, [`Maintained`] records which cells each hidden cell is maintained from,
-//! so that inlining moves no read of a hidden cell across a write the splice will maintain.
+//! The second inlining reads which cells each hidden cell is maintained from
+//! ([`ViewInlining::after_derivation`]), so that it moves no read of a hidden cell across a write
+//! the splice will maintain.
 //!
 //! # Refusals
 //!
@@ -181,5 +187,46 @@ pub(crate) fn check_requires_transaction(
 
 #[cfg(test)]
 pub(crate) use derivative::lift_reentry_gate;
-pub(crate) use derive::{ViewBinder, Views, derive, is_kept};
-pub(crate) use splice::{Maintained, maintained_from, splice};
+pub(crate) use derive::{ViewBinder, Views, derive};
+pub(crate) use splice::splice;
+
+/// A view the derivation refuses: the refusal at the subterm it names, and the view's
+/// definition. The subterm can be a node of a library function's body inlined at the call,
+/// such as the parameter's read that the argument replaced; the refusal is then placed at the
+/// definition.
+pub(crate) struct Refusal {
+    pub(crate) error: crate::ccl::provenance::Located<String>,
+    pub(crate) definition: NodeId,
+}
+
+/// What inlining needs to know about a program's materialized views. The inlining before the
+/// derivation keeps each view's binding and its calls ([`Views::inlining`]). The inlining after
+/// it moves no read of a hidden cell past a write of a cell the hidden cell is maintained from
+/// ([`ViewInlining::after_derivation`]), because the splice puts the hidden cell's write there.
+#[derive(Default)]
+pub(crate) struct ViewInlining {
+    kept: std::collections::HashSet<crate::ccl::Name>,
+    maintained: std::collections::HashMap<crate::ccl::Name, Vec<crate::ccl::Name>>,
+}
+
+impl ViewInlining {
+    /// The inlining of `expr`, which the derivation has run on: its maintenance bindings name
+    /// each hidden cell's sources.
+    pub(crate) fn after_derivation(expr: &crate::ccl::Expr) -> Self {
+        ViewInlining {
+            kept: Default::default(),
+            maintained: splice::maintained_cells(expr),
+        }
+    }
+
+    /// Whether `name` binds a materialized view the derivation has not run on yet.
+    pub(crate) fn keeps(&self, name: &crate::ccl::Name) -> bool {
+        self.kept.contains(name)
+    }
+
+    /// The cells `hidden` is maintained from: a write of one is a write of `hidden` once the
+    /// splice has run.
+    pub(crate) fn maintained_from(&self, hidden: &crate::ccl::Name) -> &[crate::ccl::Name] {
+        self.maintained.get(hidden).map_or(&[], Vec::as_slice)
+    }
+}

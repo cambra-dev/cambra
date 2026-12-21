@@ -35,7 +35,7 @@ regardless of whether `x` denotes a scalar, function, or collection. The replace
 conditional. The pass skips the alias shortcut if its whole-body check finds a rebinding of `x`
 by a `Let`, lambda parameter, `LetRec` binder, or loop target. It also skips the alias shortcut if
 the body contains a mutable write to `x`. Where `x` is a materialized view's hidden cell, a write
-to a cell `x` is maintained from counts as a write to `x` (`materialize::maintained_from`), because
+to a cell `x` is maintained from counts as a write to `x` (`ViewInlining::maintained_from`), because
 the splice that runs after inlining makes it one. Substitution across such a write could turn a
 read of the value captured at `y`'s binding site into a read of the later value. These checks are
 conservative: a matching rebind or write can block alias removal even if no particular use would

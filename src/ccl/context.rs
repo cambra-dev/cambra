@@ -409,6 +409,8 @@ struct Blame<'a> {
     /// Where each run of the linked program is brought in, which an error in a
     /// run's copy is labelled at. `None` for a module's check.
     runs: Option<&'a RunSites>,
+    /// The files of the std root, whose nodes no program spells.
+    std_files: HashSet<FileId>,
 }
 
 impl<'a> Blame<'a> {
@@ -419,7 +421,17 @@ impl<'a> Blame<'a> {
             derived: SourceProjection::new(),
             program: Span::new(root, 0, sources.text(root).len()),
             runs: None,
+            std_files: sources
+                .files()
+                .filter(|file| crate::ccl::load::is_std_file(sources, *file))
+                .collect(),
         }
+    }
+
+    /// Whether `node` traces to a span of the program's own files rather than of std's.
+    fn spelled_by_program(&self, node: NodeId) -> bool {
+        self.traced(node, None)
+            .is_some_and(|span| !self.std_files.contains(&span.file))
     }
 
     /// This blame, labelling each error in a run's copy at the statements in
@@ -486,6 +498,7 @@ impl<'a> Blame<'a> {
             derived: SourceProjection::new(),
             program: self.program,
             runs: None,
+            std_files: self.std_files.clone(),
         }
     }
 
@@ -1091,7 +1104,13 @@ impl SourceSinkRegistry {
         let mut lowering = self.seed_lowering_context();
         lowering.bind_ports_only();
         let mut scratch = GlobalContext::scratch(lowering);
-        let compiled = run_frontend(&mut scratch, program, phase, &[], false);
+        let compiled = run_frontend(
+            &mut scratch,
+            program,
+            FrontendStop::Phase(phase),
+            &[],
+            false,
+        );
         // Taken from the scratch *registry*, because `run_frontend` has already
         // folded the pass's listeners into it. Taken whether or not the compile
         // succeeded, so a half-lowered pass leaves no listener owned by a context
@@ -2127,6 +2146,22 @@ fn can_infer_after_lowering(errors: &[CompileError], contained: bool) -> bool {
     contained
 }
 
+#[derive(Clone, Copy)]
+enum FrontendStop {
+    Phase(Phase),
+    /// A module check needs the cost judgement before the splice inspects write sites.
+    ViewDerivation,
+}
+
+impl FrontendStop {
+    fn phase(self) -> Phase {
+        match self {
+            Self::Phase(phase) => phase,
+            Self::ViewDerivation => Phase::Inline,
+        }
+    }
+}
+
 /// The compiler frontend: source in, a CCL tree at `stop`'s output out.
 ///
 /// Owns the phase sequence and its checks. [`compile_program`] runs through
@@ -2140,7 +2175,7 @@ fn can_infer_after_lowering(errors: &[CompileError], contained: bool) -> bool {
 fn run_frontend(
     ctx: &mut GlobalContext,
     program: &LoadedProgram,
-    stop: Phase,
+    stop: FrontendStop,
     capture: &[Phase],
     record: bool,
 ) -> Result<Frontend, Vec<CompileError>> {
@@ -2254,7 +2289,7 @@ fn run_frontend(
     debug!("Lowered (pre-channelize):\n{}", symbolic(&expr));
 
     let mut panes = BTreeMap::new();
-    if at_phase_output(Phase::Lower, &expr, stop, capture, &mut panes) {
+    if at_phase_output(Phase::Lower, &expr, stop.phase(), capture, &mut panes) {
         if !stood_in_for.is_empty() {
             return Err(stood_in_for);
         }
@@ -2283,7 +2318,7 @@ fn run_frontend(
         expr,
         checks,
         if lowering_failed {
-            stop.min(Phase::Infer)
+            FrontendStop::Phase(stop.phase().min(Phase::Infer))
         } else {
             stop
         },
@@ -3117,6 +3152,14 @@ pub fn check_program(
             .map(CompileError::Lower),
     );
     let checks = std::mem::take(&mut ctx.lowering_ctx().module_checks);
+    // A materialized view is derived on the linked program after inference, which a module's
+    // own check does not build. A root that declares a view and has no parameter is compiled as
+    // a run compiles it through view derivation, before write sites are spliced.
+    let views_to_derive = !ctx.lowering_ctx().lowered_views.is_empty()
+        && checks
+            .iter()
+            .find(|check| check.file == program.sources().root())
+            .is_some_and(|check| check.params.is_empty());
     // As in `run_frontend`: each module is checked past parse, load and lowering errors when
     // a placeholder stands for every lowering error; what the checks report is added to theirs.
     if !can_infer_after_lowering(&errors, contained) {
@@ -3174,7 +3217,21 @@ pub fn check_program(
         )
         .errors,
     );
-    let errors = merged_copies(errors);
+    let mut errors = merged_copies(errors);
+    // Recorded as a run's compile is, so a refusal at a node a library's copy holds traces to
+    // its span.
+    if errors.is_empty()
+        && views_to_derive
+        && let Err(refused) = run_frontend(
+            &mut GlobalContext::scratch(GlobalContext::for_sinks().lowering),
+            program,
+            FrontendStop::ViewDerivation,
+            &[],
+            true,
+        )
+    {
+        errors.extend(refused);
+    }
     let interface = interface.expect("a program that checks has its root's file checked");
     let cells = cells.unwrap_or_default();
     if errors.is_empty() {
@@ -3200,7 +3257,7 @@ fn run_passes(
     ctx: &mut GlobalContext,
     mut expr: Expr,
     checks: Vec<ModuleCheck>,
-    stop: Phase,
+    stop: FrontendStop,
     capture: &[Phase],
     record: bool,
     mut blame: Blame<'_>,
@@ -3210,6 +3267,8 @@ fn run_passes(
     // Phase recording for the rows the pane-pair folds read. One scope per
     // phase, opened and closed in place: a phase scope is per-thread and
     // non-reentrant, so the scopes are sequential, never nested.
+    let derive_only = matches!(stop, FrontendStop::ViewDerivation);
+    let stop = stop.phase();
     let capture_provenance = record && provenance_capture_enabled();
     // What the checks between phases read a nominal type's comparisons from.
     let instances = Rc::clone(&ctx.inference_ctx().instances);
@@ -3500,6 +3559,7 @@ fn run_passes(
     enum Refused {
         Internal(&'static str, String),
         Unsupported(Located<String>),
+        View(crate::ccl::materialize::Refusal),
     }
     let std_option = ctx.lowering.std_option.clone();
     expr = recorded(capture_provenance, Phase::Inline, || {
@@ -3507,16 +3567,17 @@ fn run_passes(
         // A materialized view's binding and calls stay until the derivation has run on its
         // term; the residual is then inlined at each call.
         let views = crate::ccl::materialize::Views::find(&expr, &view_binders);
-        let expr = {
-            let _kept = views.keep();
-            inline::inline_compute_lambdas(expr)
-        };
+        let expr = inline::inline_compute_lambdas(expr, &views.inlining());
         let expr = crate::ccl::materialize::derive(expr, &views, std_option.as_ref())
-            .map_err(Refused::Unsupported)?;
+            .map_err(Refused::View)?;
+        if derive_only {
+            return Ok(expr);
+        }
         let expr = if views.is_empty() {
             expr
         } else {
-            inline::inline_compute_lambdas(expr)
+            let after = crate::ccl::materialize::ViewInlining::after_derivation(&expr);
+            inline::inline_compute_lambdas(expr, &after)
         };
         let expr = crate::ccl::materialize::splice(expr).map_err(Refused::Unsupported)?;
         let expr = transact_phase::materialize_ref_accesses(expr).map_err(Refused::Unsupported)?;
@@ -3528,7 +3589,16 @@ fn run_passes(
     .map_err(|refused| match refused {
         Refused::Internal(stage, message) => vec![CompileError::Internal { stage, message }],
         Refused::Unsupported(at) => blame.unsupported(at, None),
+        Refused::View(mut refusal) => {
+            if !blame.spelled_by_program(refusal.error.node_id) {
+                refusal.error.node_id = refusal.definition;
+            }
+            blame.unsupported(refusal.error, None)
+        }
     })?;
+    if derive_only {
+        return Ok(expr);
+    }
     settle(
         &expr,
         "post-inline",
@@ -3834,7 +3904,7 @@ fn compile_to_in(
     phase: Phase,
 ) -> Result<Expr, Vec<CompileError>> {
     let mut ctx = GlobalContext::scratch(lowering);
-    Ok(run_frontend(&mut ctx, program, phase, &[], false)?.expr)
+    Ok(run_frontend(&mut ctx, program, FrontendStop::Phase(phase), &[], false)?.expr)
 }
 
 /// Compile `program` as a CHL program and return its operator graph
@@ -3918,7 +3988,13 @@ fn compile_version(
         lowering_projection,
         resolved_names,
         table_session,
-    } = run_frontend(ctx, program, Phase::Planning, &PANES, true)?;
+    } = run_frontend(
+        ctx,
+        program,
+        FrontendStop::Phase(Phase::Planning),
+        &PANES,
+        true,
+    )?;
     // A route the registry holds and this version did not bind is one the version
     // stopped serving. Retire it, or it keeps matching requests and buffering them
     // for a reader that no longer exists. A no-op for a first compilation, whose

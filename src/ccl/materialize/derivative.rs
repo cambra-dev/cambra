@@ -209,6 +209,19 @@ pub(super) struct Shared {
     pub indexes: RefCell<Vec<Index>>,
     /// For each source cell, the binder its indexes read it under.
     pub overs: RefCell<HashMap<Name, Name>>,
+    /// The counts of image values that image memberships registered.
+    pub counts: RefCell<Vec<Count>>,
+}
+
+/// The count of an image membership (`src/ccl/design/incremental.md`, "Counts"): for each value
+/// of an image, the number of positions it holds, the group completion of `Drain`. The count of
+/// an image inside a group is keyed by the group's key and the value together.
+pub(super) struct Count {
+    pub hidden: Name,
+    pub history: Type,
+    /// The count as a view of the sources: `groupby_values(𝑖, 𝑖(__elem), λ _ → 1, sum)` for the
+    /// image `𝑖`, under the `let`s it reads.
+    pub definition: Expr,
 }
 
 impl Shared {
@@ -250,6 +263,22 @@ impl Shared {
         let env = HashMap::from([(src.clone(), typed::var(&over, value_ty))]);
         let key = crate::ccl::subst::Subst::discharge_env_in_place(key, &env, Ids::Fresh);
         let key = through_casts(beta(key));
+        // The index includes positions a filter excludes. Only the read at the indexed
+        // position is known present, so check the key on that entry before moving it.
+        let entry_ty = self.histories[source]
+            .read_value_type()
+            .peel_refinements()
+            .codomain()?;
+        let entry = typed::var(&Name::fresh("__view_entry"), entry_ty);
+        let at = typed::var(&elem, position.ty.clone());
+        if !is_total(&beta(replace_position(
+            key.duplicate(),
+            &[(over.clone(), entry)],
+            &elem,
+            &at,
+        ))) {
+            return None;
+        }
         crate::ccl::ccl_utils::free_names_in_value(&key)
             .iter()
             .all(|n| *n == elem || *n == over || outside.contains(n))
@@ -277,13 +306,54 @@ impl Shared {
                 Type::map_of(position_ty.clone(), int),
             ),
         );
-        let hidden = Name::fresh(format!("{}'index", self.view));
+        // Named by the source, and numbered after the first of a source: the commit store keys
+        // a hidden cell by its name.
+        let of_source = indexes.iter().filter(|i| &i.source == source).count();
+        let hidden = Name::fresh(match of_source {
+            0 => format!("{}'index_{}", self.view, source.base()),
+            n => format!("{}'index_{}{n}", self.view, source.base()),
+        });
         indexes.push(Index {
             hidden: hidden.clone(),
             history: history.clone(),
             source: source.clone(),
             over: self.over(source),
             key: key.duplicate(),
+        });
+        (hidden, history)
+    }
+
+    /// The hidden cell and history type of the count `definition`, a map from the counted key
+    /// of type `key_ty` to `Int` maintained under writes of `cell`, registered on first use.
+    /// `build` makes the definition at the count's map type.
+    pub(super) fn count(
+        &self,
+        build: impl Fn(&Type) -> Expr,
+        key_ty: &Type,
+        cell: &Name,
+    ) -> (Name, Type) {
+        let int = Type::Base(crate::ccl::BaseType::Int);
+        // Two definitions compare with their types left out, so any map type serves.
+        let definition = build(&Type::map_of(key_ty.clone(), int.clone()));
+        let mut counts = self.counts.borrow_mut();
+        if let Some(c) = counts
+            .iter()
+            .find(|c| crate::ccl::ty::eq_term_modulo_ty_slots(&c.definition, &definition))
+        {
+            return (c.hidden.clone(), c.history.clone());
+        }
+        let Some((domain, _, _)) = self.histories[cell].history_parts() else {
+            unreachable!("a cell's binder is a history")
+        };
+        let history = Type::mutable(domain.clone(), Type::map_of(key_ty.clone(), int));
+        let hidden = Name::fresh(match counts.len() {
+            0 => format!("{}'distinct", self.view),
+            n => format!("{}'distinct{n}", self.view),
+        });
+        counts.push(Count {
+            hidden: hidden.clone(),
+            history: history.clone(),
+            definition: build(history.read_value_type()),
         });
         (hidden, history)
     }
@@ -361,7 +431,7 @@ pub(super) enum Reads {
     Every(Name),
     /// Every position an index on a lookup of the cell holds for the written key, each changed in
     /// turn: cost `fan` of the index, but the maintenance needs a loop over the index group,
-    /// which loop planning does not plan yet.
+    /// which requires re-entry ([`reentry_allowed`]).
     IndexGroup(Name),
 }
 
@@ -377,8 +447,8 @@ impl Recompute {
             ),
             Some(Reads::IndexGroup(cell)) => format!(
                 "computes {}, at every position an index on a lookup of `{}` holds for the written \
-                 key, which needs a loop over an index group that transaction planning does not \
-                 compile yet",
+                 key, which needs a loop over an index group. This maintenance is disabled because \
+                 some transactions can stall",
                 self.what,
                 cell.base()
             ),
@@ -723,27 +793,33 @@ pub(super) fn copy(e: &Expr) -> Expr {
 }
 
 /// The integer literal `e` is, if any.
-fn int_lit(e: &Expr) -> Option<i64> {
+fn int_lit(e: &Expr) -> Option<&crate::ccl::Lit> {
     match &e.node {
-        TypedExprNode::Lit(crate::ccl::Lit::Int(n)) => n.to_i64(),
+        TypedExprNode::Lit(lit @ crate::ccl::Lit::Int(_)) => Some(lit),
         _ => None,
     }
 }
 
-/// `left op right` on `Int`s, with literals folded and `0` dropped where it is an identity.
+/// Whether `e` is the integer literal `n`.
+fn is_int(e: &Expr, n: i64) -> bool {
+    matches!(int_lit(e), Some(crate::ccl::Lit::Int(m)) if m.to_i64() == Some(n))
+}
+
+/// `left op right` on `Int`s, with two literals folded by the constant folder, which computes
+/// on integers of any size (`crate::ccl::constant::fold_binop`), and `0` and `1` dropped where
+/// they are identities.
 pub(super) fn arith(left: Expr, op: ArithmeticKind, right: Expr) -> Expr {
-    match (op, int_lit(&left), int_lit(&right)) {
-        (ArithmeticKind::Add, Some(a), Some(b)) => typed::int(a + b),
-        (ArithmeticKind::Sub, Some(a), Some(b)) => typed::int(a - b),
-        (ArithmeticKind::Mul, Some(a), Some(b)) => typed::int(a * b),
-        (ArithmeticKind::Add | ArithmeticKind::Sub, _, Some(0)) => left,
-        (ArithmeticKind::Add, Some(0), _) => right,
-        (ArithmeticKind::Add, _, Some(b)) if b < 0 => {
-            typed::arithmetic(left, ArithmeticKind::Sub, typed::int(-b))
-        }
-        (ArithmeticKind::Mul, Some(0), _) | (ArithmeticKind::Mul, _, Some(0)) => typed::int(0),
-        (ArithmeticKind::Mul, Some(1), _) => right,
-        (ArithmeticKind::Mul, _, Some(1)) => left,
+    if let (Some(a), Some(b)) = (int_lit(&left), int_lit(&right))
+        && let Some(folded) = crate::ccl::constant::fold_binop(BinOpKind::Arithmetic(op), a, b)
+    {
+        return Expr::lit(folded).with_ty(Type::Base(crate::ccl::BaseType::Int));
+    }
+    match op {
+        ArithmeticKind::Add | ArithmeticKind::Sub if is_int(&right, 0) => left,
+        ArithmeticKind::Add if is_int(&left, 0) => right,
+        ArithmeticKind::Mul if is_int(&left, 0) || is_int(&right, 0) => typed::int(0),
+        ArithmeticKind::Mul if is_int(&left, 1) => right,
+        ArithmeticKind::Mul if is_int(&right, 1) => left,
         _ => typed::arithmetic(left, op, right),
     }
 }
@@ -764,6 +840,9 @@ fn is_total(e: &Expr) -> bool {
                 | ArithmeticKind::Sub
                 | ArithmeticKind::Mul
         ),
+        // A call is total where its function is: a total builtin, a projection, or a compute
+        // lambda whose body is (the body is a child, judged below). A collection read at a
+        // position faults outside its domain, and any other function is not known total.
         TypedExprNode::Apply { function, .. } => match &function.node {
             TypedExprNode::Builtin(b) => matches!(
                 b,
@@ -776,7 +855,9 @@ fn is_total(e: &Expr) -> bool {
                     | Builtin::Neg
                     | Builtin::NotFn
             ),
-            _ => true,
+            TypedExprNode::Proj(_) => true,
+            TypedExprNode::Lambda { .. } => !is_data(&function.ty),
+            _ => false,
         },
         // A builtin is a function value; its application is judged at the `Apply`.
         TypedExprNode::Builtin(_)
@@ -841,6 +922,10 @@ pub(super) struct Derive<'a> {
     /// the change at that position.
     assumed: Vec<Expr>,
     bindings: Bindings,
+    /// Each `let` the walk derived through, and whether its change is a recompute.
+    lets_derived: Vec<(Name, bool)>,
+    /// The positions of the groups the change derived lies in, innermost last.
+    enclosing: Vec<Name>,
 }
 
 impl<'a> Derive<'a> {
@@ -861,7 +946,14 @@ impl<'a> Derive<'a> {
             shared,
             assumed: Vec::new(),
             bindings: Bindings::default(),
+            lets_derived: Vec::new(),
+            enclosing: Vec::new(),
         }
+    }
+
+    /// Each `let` derived through so far, and whether its change is a recompute.
+    pub(super) fn lets_derived(&self) -> &[(Name, bool)] {
+        &self.lets_derived
     }
 
     /// The group count the parts derived next read.
@@ -981,6 +1073,8 @@ impl<'a> Derive<'a> {
             } => {
                 self.note_read(&binding.name, bound_expr);
                 let delta = self.bound(bound_expr);
+                self.lets_derived
+                    .push((binding.name.clone(), matches!(delta, Delta::Recompute(_))));
                 self.bindings.bind_named(binding, bound_expr);
                 let shadowed = self.env.insert(binding.name.clone(), delta);
                 let out = self.derive(body);
@@ -1033,6 +1127,11 @@ impl<'a> Derive<'a> {
             },
             TypedExprNode::Aggregate { input, kind } => {
                 let what = aggregate_name(*kind);
+                if *kind == AggregateKind::Sum
+                    && let Some(change) = self.joined(input)
+                {
+                    return change;
+                }
                 // The fold is associative, so a sum over a flattened nest of two generators is
                 // the sum of each outer position's sum: `Sum(𝑓 ▷ uncurry) = Sum(λ 𝑟 → Sum(𝑓(𝑟)))`.
                 // The rules for the outer collection then apply.
@@ -1211,6 +1310,20 @@ impl<'a> Derive<'a> {
             match self.env.get(&name) {
                 None | Some(Delta::Nil) => {}
                 Some(Delta::Entry(change)) => changed.push((name, change.duplicate())),
+                // The deepest refusal is the one that blocks: the collection read here.
+                Some(Delta::Recompute(r)) => return Delta::Recompute(r.clone()),
+                Some(Delta::At(_)) => {
+                    return self.recompute(
+                        at,
+                        &format!(
+                            "a comprehension over `{}`, whose entries change in place, which \
+                             reads each changed entry's old value, and no hidden cell keeps \
+                             `{}`",
+                            name.base(),
+                            name.base()
+                        ),
+                    );
+                }
                 Some(_) => return self.recompute(at, "a comprehension"),
             }
         }
@@ -1263,6 +1376,177 @@ impl<'a> Derive<'a> {
             old,
             new,
         }))
+    }
+
+    /// The equi-join row of `src/ccl/design/incremental.md`, "Support", for a sum over two
+    /// generators over the cells `𝐴` and `𝐵` whose filter holds `𝑒_𝐴(𝑎) == 𝑒_𝐵(𝑏)`:
+    /// `Sum(cast(𝑓 ▷ uncurry, {(𝑖, 𝑗) | 𝑝(𝑖, 𝑗)}))`. A write of an entry `𝑥` of `𝐴` adds
+    /// `Σ_{𝑟 ∈ 𝐼[𝐵, 𝑒_𝐵][𝑒_𝐴(𝑥)]} 𝑓(𝑥, 𝐵[𝑟])` over the positions of `𝐵` an index holds for the
+    /// key `𝑥` computes, where the rest of `𝑝` holds; a write of `𝐵` adds the symmetric sum over
+    /// an index of `𝐴`. Each side of the write is one such sum, and an entry write's removal and
+    /// insertion phases each have one side, so two writes in one transaction compose: the second
+    /// write's sum reads the first's entry. `None` where the input is not such a sum, or where the
+    /// write reaches it other than through one of its two cells.
+    fn joined(&mut self, input: &Expr) -> Option<Delta> {
+        let JoinShape {
+            i,
+            j,
+            body,
+            filter,
+            a,
+            b,
+            cell_a,
+            cell_b,
+        } = join_shape(input, &self.reads)?;
+        let (i, j) = (&i, &j);
+        let reads = |e: &Expr| crate::ccl::ccl_utils::free_names_in_value(e);
+        let changed = |this: &Self, n: &Name| {
+            n == this.cell || !matches!(this.env.get(n), None | Some(Delta::Nil))
+        };
+        // Only the two reads change, and a self-join, whose write reaches both, has no row.
+        let others_change = reads(&body)
+            .iter()
+            .chain(reads(&filter).iter())
+            .any(|n| *n != a && *n != b && changed(self, n));
+        if others_change || cell_a == cell_b {
+            return None;
+        }
+        let (written, other, cell_other) = match (&cell_a == self.cell, &cell_b == self.cell) {
+            (false, false) => return Some(Delta::Nil),
+            (true, false) => ((i, a), (j, b), cell_b),
+            (false, true) => ((j, b), (i, a), cell_a),
+            (true, true) => return None,
+        };
+        let change = self.written.duplicate();
+        // The conjunct equating a term of the written element with a term of the other.
+        let mut conjuncts = Vec::new();
+        split_conjuncts(filter, &mut conjuncts);
+        let mentions = |e: &Expr, n: &Name| crate::ccl::ccl_utils::free_names(e).contains(n);
+        let at = conjuncts.iter().position(|c| {
+            matches!(&c.node, TypedExprNode::BinOp {
+                left, op: BinOpKind::Compare(CompareKind::Equals | CompareKind::SameValue), right, ..
+            } if (mentions(left, &written.0.name) && !mentions(left, &other.0.name)
+                    && mentions(right, &other.0.name) && !mentions(right, &written.0.name))
+                || (mentions(right, &written.0.name) && !mentions(right, &other.0.name)
+                    && mentions(left, &other.0.name) && !mentions(left, &written.0.name)))
+        })?;
+        let equality = conjuncts.remove(at);
+        let TypedExprNode::BinOp { left, right, .. } = &equality.node else {
+            unreachable!("matched a comparison")
+        };
+        let (key_written, key_other) = if mentions(left, &written.0.name) {
+            (left.as_ref(), right.as_ref())
+        } else {
+            (right.as_ref(), left.as_ref())
+        };
+        let outside: HashSet<Name> = reads(input)
+            .into_iter()
+            .filter(|n| {
+                !self.bindings.binds(n) && !self.env.contains_key(n) && !self.reads.contains_key(n)
+            })
+            .collect();
+        // A probe runs before the remaining predicates, just as the reverse index does.
+        self.shared
+            .index_key(key_written, written.0, &written.1, self.cell, &outside)?;
+        let index_key =
+            self.shared
+                .index_key(key_other, other.0, &other.1, &cell_other, &outside)?;
+        let position_ty = self.shared.position_ty(&cell_other)?;
+        let other_history = self.shared.histories[&cell_other].clone();
+        let other_value_ty = other_history
+            .read_value_type()
+            .peel_refinements()
+            .codomain()?;
+        let (index, index_history) = self.shared.index(&cell_other, &index_key, &position_ty);
+        let Some(group_ty) = index_history
+            .read_value_type()
+            .peel_refinements()
+            .codomain()
+        else {
+            unreachable!("an index maps each key to a group")
+        };
+        let rest = conjuncts
+            .into_iter()
+            .reduce(and)
+            .unwrap_or_else(|| typed::bool(true));
+        // The sum over the other cell's matching positions for one side of the written entry.
+        let side_sum = |this: &mut Self, side: &Side| -> Option<Expr> {
+            let known = |g: &Expr| this.known(g);
+            let opt = side.option(&change.value_ty, &known, this.option);
+            let x = Name::fresh("__view_entry");
+            let xv = typed::var(&x, change.value_ty.clone());
+            let wkey = change.key.duplicate();
+            let at_x = |e: &Expr| {
+                this.at_position(
+                    &[(written.1.clone(), xv.duplicate())],
+                    &written.0.name,
+                    e,
+                    &wkey,
+                )
+                .ok()
+            };
+            let key = at_x(key_written)?;
+            let body_x = at_x(&body)?;
+            let rest_x = at_x(&rest)?;
+            let r = Name::fresh("__view_position");
+            let y = Name::fresh("__view_entry");
+            let yv = typed::var(&y, other_value_ty.clone());
+            let rv = typed::var(&r, position_ty.clone());
+            let at_y = |e: &Expr| {
+                this.at_position(&[(other.1.clone(), yv.duplicate())], &other.0.name, e, &rv)
+                    .ok()
+            };
+            let term = at_y(&body_x)?;
+            let holds = at_y(&rest_x)?;
+            let option = this.option;
+            let g = Name::fresh("__view_group");
+            let k = Name::fresh("__view_join_key");
+            let key_ty = key.ty.clone();
+            let sum = typed::aggregate_over(
+                AggregateKind::Sum,
+                typed::var(&g, group_ty.clone()),
+                |position| {
+                    typed::let_at(
+                        &r,
+                        position_ty.clone(),
+                        position,
+                        typed::match_option(
+                            typed::lookup_cell_entry(
+                                &Name::fresh("__view_source"),
+                                &cell_other,
+                                &other_history,
+                                rv.duplicate(),
+                                option,
+                            ),
+                            &y,
+                            typed::if_else(holds, term, typed::int(0)),
+                            typed::int(0),
+                            option,
+                        ),
+                    )
+                },
+            );
+            let group = typed::lookup_cell_entry(
+                &Name::fresh("__view_index"),
+                &index,
+                &index_history,
+                typed::var(&k, key_ty.clone()),
+                option,
+            );
+            let matched = typed::let_at(
+                &k,
+                key_ty,
+                key,
+                typed::match_option(group, &g, sum, typed::int(0), option),
+            );
+            Some(typed::match_option(opt, &x, matched, typed::int(0), option))
+        };
+        let (Some(new), Some(old)) = (side_sum(self, &change.new), side_sum(self, &change.old))
+        else {
+            return None;
+        };
+        let d = arith(new, ArithmeticKind::Sub, old);
+        Some(Delta::Add(self.bind_term(d)))
     }
 
     /// One side of a data lambda's change at the written position `key`: the body `𝑏` and the
@@ -1515,6 +1799,12 @@ impl<'a> Derive<'a> {
             .iter()
             .find_map(|(n, c)| group_key(&unsubstituted, n, &param.name).map(|k| (n, c, k)))
         else {
+            if let Some(predicate) = predicate
+                && let Some(image) = key_image(predicate)
+                && let Some(change) = self.moved(param, body, image, changed)
+            {
+                return change;
+            }
             // A group whose members look the written cell up changes at every member the index
             // of that lookup holds, so one write moves several members, possibly between
             // groups. The rules here follow one member's change.
@@ -1582,7 +1872,9 @@ impl<'a> Derive<'a> {
             return self.recompute(at, several);
         }
         self.assumed.push(guard.duplicate());
+        self.enclosing.push(position_name.clone());
         let inner = self.derive(&body);
+        self.enclosing.pop();
         let after = match (&inner, predicate) {
             (Delta::Recompute(_), _) => Ok(typed::bool(true)),
             (_, None) => Ok(typed::bool(true)),
@@ -1602,6 +1894,181 @@ impl<'a> Derive<'a> {
             inner,
             after,
         }))
+    }
+
+    /// The `Cast` rule for a domain refined by an image membership `__elem ▷ (𝑖 ▷
+    /// collection_contains)` whose body `𝑏` reads no changed collection: a comprehension over the
+    /// elements of a `set(…)`. The domain's moved positions are the image's values at the written
+    /// entry, and each is a member before the write where its count is positive and after it
+    /// where its count moved by the write's sign is (`src/ccl/design/incremental.md`, "Distinct
+    /// counts"). The change at the value `𝑣` is `⟨[before] 𝑏(𝑣) ↦ [after] 𝑏(𝑣)⟩`. An image inside
+    /// a group, refined by an equality with an enclosing group's position `𝑟`, is counted by
+    /// `(𝑟, 𝑣)`. `None` where the rule does not apply.
+    fn moved(
+        &mut self,
+        param: &TypedBinding,
+        body: &Expr,
+        image: &Expr,
+        changed: &[(Name, EntryChange)],
+    ) -> Option<Delta> {
+        // A body that reads the set's own entry, `unit`, and drops it reads nothing.
+        let body = &beta(copy(body));
+        let read = crate::ccl::ccl_utils::free_names_in_value(body);
+        if read.contains(self.cell) || changed.iter().any(|(n, _)| read.contains(n)) {
+            return None;
+        }
+        // The image as a data lambda over the positions of a collection, and its predicates.
+        let lambda = match &image.node {
+            TypedExprNode::Var(n) => self
+                .bindings
+                .lets
+                .iter()
+                .rev()
+                .find(|(b, _)| &b.name == n)
+                .map(|(_, bound)| bound.duplicate())?,
+            _ => image.duplicate(),
+        };
+        let (base, predicates) = match refined_domain(&lambda) {
+            Some((base, predicates)) => (
+                base.clone(),
+                predicates.into_iter().map(Expr::duplicate).collect(),
+            ),
+            None => match &lambda_of(&lambda).node {
+                TypedExprNode::Lambda { params, .. } if params.len() == 1 => {
+                    (params[0].ty.clone(), Vec::new())
+                }
+                _ => return None,
+            },
+        };
+        let TypedExprNode::Lambda {
+            params: image_params,
+            body: image_body,
+        } = &lambda_of(&lambda).node
+        else {
+            return None;
+        };
+        let [member] = image_params.as_slice() else {
+            return None;
+        };
+        // The equality with an enclosing group's position, if any.
+        let mut enclosing = None;
+        let mut kept = Vec::new();
+        for p in predicates {
+            let found = self
+                .enclosing
+                .iter()
+                .rev()
+                .find_map(|pos| equated_with(&p, pos).map(|k| (pos.clone(), k.duplicate())));
+            match found {
+                Some(found) if enclosing.is_none() => enclosing = Some(found),
+                _ => kept.push(p),
+            }
+        }
+        let Delta::Entry(change) = self.derive(image) else {
+            return None;
+        };
+        // One side of a phase's image change is present: its value and the guard it holds under.
+        let (sign, guard, value) = match (&change.old, &change.new) {
+            (Side::Present { guard, value }, Side::Absent) => (-1, copy(guard), copy(value)),
+            (Side::Absent, Side::Present { guard, value }) => (1, copy(guard), copy(value)),
+            (Side::Absent, Side::Absent) => return Some(Delta::Nil),
+            _ => return None,
+        };
+        // The counted key over a member `𝑗`: the image's value, paired with the enclosing key.
+        let elem = Name::elem();
+        let member_var = typed::var(&member.name, member.ty.clone());
+        let member_value = through_casts(beta((**image_body).duplicate()));
+        let (counted, position) = match &enclosing {
+            None => (member_value, value.duplicate()),
+            Some((pos, key)) => {
+                let env = HashMap::from([(elem.clone(), member_var.duplicate())]);
+                let key = crate::ccl::subst::Subst::discharge_env_in_place(
+                    through_casts(beta(key.duplicate())),
+                    &env,
+                    Ids::Fresh,
+                );
+                let pos_ty = key.ty.peel_refinements().clone();
+                (
+                    typed::tuple(vec![key, member_value]),
+                    typed::tuple(vec![typed::var(pos, pos_ty), value.duplicate()]),
+                )
+            }
+        };
+        if crate::ccl::ccl_utils::free_names_in_value(&counted)
+            .iter()
+            .any(|n| self.enclosing.contains(n))
+        {
+            return None;
+        }
+        let key_ty = counted.ty.peel_refinements().clone();
+        // A filter that reads the members through the group, whose type states the group, does
+        // not describe the members of the count of every group.
+        let enclosing_names: HashSet<Name> = enclosing.iter().map(|(p, _)| p.clone()).collect();
+        if kept.iter().any(|p| types_read(p, &enclosing_names)) {
+            return None;
+        }
+        let mut domain = base.peel_refinements().clone();
+        for p in &kept {
+            domain = crate::ccl::ccl_utils::refine_with_bare(domain, p);
+        }
+        let members_ty = Type::data_fun(domain.clone(), key_ty.clone());
+        let members = typed::data_lambda_of(
+            typed::binding(member.name.clone(), domain),
+            counted,
+            members_ty,
+        );
+        // A type that states the enclosing group no longer describes a member: the count holds
+        // every group. Its values read no group.
+        let closed = |ty: &Type| {
+            let mut definition = self.closed(count_definition(copy(&members), ty));
+            crate::ccl::subst::forget_reads_in_types(&mut definition, &enclosing_names);
+            definition
+        };
+        let any_map = Type::map_of(key_ty.clone(), Type::Base(crate::ccl::BaseType::Int));
+        if crate::ccl::ccl_utils::free_names_in_value(&closed(&any_map))
+            .iter()
+            .any(|n| self.enclosing.contains(n))
+        {
+            return None;
+        }
+        let (count, history) = self.shared.count(closed, &key_ty, self.cell);
+        let position = self.bindings.name(position);
+        let current = self.count_at(&count, &history, &position);
+        let moved = typed::if_else(guard, typed::int(sign), typed::int(0));
+        let next = self.bind_term(arith(current.duplicate(), ArithmeticKind::Add, moved));
+        let before = self.bind_term(typed::compare(current, CompareKind::Greater, typed::int(0)));
+        let after = self.bind_term(typed::compare(next, CompareKind::Greater, typed::int(0)));
+        let at_value = beta(crate::ccl::inline::substitute_argument(
+            copy(body),
+            param.duplicate(),
+            value.duplicate(),
+        ));
+        let at_value = self.bind_term(at_value);
+        Some(Delta::Entry(Box::new(EntryChange {
+            key: value,
+            value_ty: body.ty.peel_refinements().clone(),
+            old: Side::present(before, at_value.duplicate()),
+            new: Side::present(after, at_value),
+        })))
+    }
+
+    /// `e` under the `let`s of the view it reads, outermost first: a view of the sources that
+    /// names no binding of the derivative.
+    fn closed(&self, e: Expr) -> Expr {
+        let mut needed: HashSet<Name> = crate::ccl::ccl_utils::free_names(&e).into_iter().collect();
+        let mut kept = Vec::new();
+        for (binding, bound) in self.bindings.lets.iter().rev() {
+            if needed.contains(&binding.name) && !binding.name.base().starts_with("__view_d") {
+                needed.extend(crate::ccl::ccl_utils::free_names(bound));
+                kept.push((binding, bound));
+            }
+        }
+        let mut out = e;
+        for (binding, bound) in kept {
+            out = Expr::let_in(binding.duplicate(), bound.duplicate(), out)
+                .absorbing_children_capabilities();
+        }
+        copy(&out)
     }
 
     /// Whether `position` is in a domain refined by `predicate` after the write. The predicate is
@@ -1886,6 +2353,25 @@ pub(super) fn count_view(part: &Expr, ty: &Type) -> Option<Expr> {
             .absorbing_children_capabilities();
     }
     Some(copy(&out))
+}
+
+/// The count of each value of `members`, a collection of keys of type `key_ty`, as a map:
+/// `let 𝑖 = members in box(groupby_values(𝑖, 𝑖(__elem), λ _ → 1, sum))`. The image is bound by
+/// name, so its change at the written position is the group's member change.
+fn count_definition(members: Expr, ty: &Type) -> Expr {
+    let name = Name::fresh("__view_image");
+    let values = typed::var(&name, members.ty.clone());
+    let Some(positions) = members.ty.domain() else {
+        unreachable!("a collection has a domain")
+    };
+    let key = typed::apply(typed::var(&Name::elem(), positions), values.duplicate());
+    let groups = typed::groupby_values(
+        values,
+        &key,
+        |_| typed::int(1),
+        |group| typed::aggregate(AggregateKind::Sum, group),
+    );
+    typed::let_(&name, members, typed::boxed(groups, ty.clone()))
 }
 
 /// The image `𝑖` of a keys predicate `__elem ▷ (𝑖 ▷ collection_contains)`.
@@ -2499,11 +2985,7 @@ fn summed_levels(curried: &Expr) -> Option<Expr> {
             }
             let inner = typed::aggregate(AggregateKind::Sum, (**body).duplicate());
             let ty = Type::data_fun(params[0].ty.clone(), inner.ty.clone());
-            Some(
-                Expr::lambda_of(params.iter().map(TypedBinding::duplicate).collect(), inner)
-                    .with_ty(ty)
-                    .absorbing_children_capabilities(),
-            )
+            Some(typed::data_lambda_of(params[0].duplicate(), inner, ty))
         }
         TypedExprNode::Cast { value, target } => {
             let levels = summed_levels(value)?;
@@ -2519,6 +3001,247 @@ fn summed_levels(curried: &Expr) -> Option<Expr> {
             )
         }
         _ => None,
+    }
+}
+
+/// A sum over two generators over the reads `a` of `cell_a` and `b` of `cell_b`: the outer
+/// position `i`, the inner position `j`, the element `body` and the `filter`, each over `i` and
+/// `j`.
+struct JoinShape {
+    i: TypedBinding,
+    j: TypedBinding,
+    body: Expr,
+    filter: Expr,
+    a: Name,
+    b: Name,
+    cell_a: Name,
+    cell_b: Name,
+}
+
+/// The [`JoinShape`] of the input of a `Sum`, in either form lowering gives a sum over two
+/// generators: the flattened nest `cast(𝑓 ▷ uncurry, {(𝑖, 𝑗) | 𝑝(𝑖, 𝑗)})`, or a sum per outer
+/// element, `λ 𝑖 → Sum(cast(λ 𝑗 → 𝑓, {𝑗 | 𝑝(𝑖, 𝑗)}))`, whose domains may each be filtered.
+/// `reads` names the cell each read in scope reads; a read bound inside the outer element is
+/// found there.
+fn join_shape(input: &Expr, reads: &HashMap<Name, Name>) -> Option<JoinShape> {
+    let source_of = |param: &TypedBinding| match param.ty.peel_refinements() {
+        Type::WitnessProjection(w) if w.position == 0 => match &w.term.node {
+            TypedExprNode::Var(src) => Some(src.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let at = |predicate: &Expr, position: &TypedBinding| {
+        beta(crate::ccl::inline::substitute_argument(
+            copy(predicate),
+            typed::binding(Name::elem(), position.ty.clone()),
+            typed::var(&position.name, position.ty.clone()),
+        ))
+    };
+    let conjunction = |predicates: Vec<Expr>| {
+        predicates
+            .into_iter()
+            .reduce(and)
+            .unwrap_or_else(|| typed::bool(true))
+    };
+    let mut local = HashMap::new();
+    let (i, j, body, filter) = match &input.node {
+        TypedExprNode::Cast { value, .. }
+            if matches!(&value.node, TypedExprNode::Apply { function, .. }
+                if matches!(function.node, TypedExprNode::Builtin(Builtin::Uncurry(2)))) =>
+        {
+            let TypedExprNode::Apply { argument, .. } = &value.node else {
+                unreachable!("matched an application")
+            };
+            let (_, predicates) = refined_domain(input)?;
+            let [predicate] = predicates.as_slice() else {
+                return None;
+            };
+            let f = beta(copy(argument));
+            let p = beta(uncurried_body(predicate)?);
+            let (i, j, body) = two_levels(&f)?;
+            let (pi, pj, filter) = two_levels(&p)?;
+            let filter = crate::ccl::inline::substitute_argument(
+                crate::ccl::inline::substitute_argument(
+                    filter.duplicate(),
+                    pi.duplicate(),
+                    typed::var(&i.name, i.ty.clone()),
+                ),
+                pj.duplicate(),
+                typed::var(&j.name, j.ty.clone()),
+            );
+            (i.duplicate(), j.duplicate(), body.duplicate(), filter)
+        }
+        _ => {
+            let outer = beta(copy(lambda_of(input)));
+            let TypedExprNode::Lambda { params, body } = &outer.node else {
+                return None;
+            };
+            let [i] = params.as_slice() else {
+                return None;
+            };
+            let mut outer_filter: Vec<Expr> = refined_domain(input)
+                .map(|(_, ps)| ps.into_iter().map(|p| at(p, i)).collect())
+                .unwrap_or_default();
+            // The reads of cells the outer element binds, and the `let`s naming its value,
+            // which the element and the filter read in their place.
+            let mut inner = body.as_ref();
+            let mut values = Vec::new();
+            while let TypedExprNode::Let {
+                binding,
+                bound_expr,
+                body,
+            } = &inner.node
+            {
+                match &bound_expr.node {
+                    TypedExprNode::Var(cell) if bound_expr.ty.history_parts().is_some() => {
+                        local.insert(binding.name.clone(), cell.clone());
+                    }
+                    _ => values.push((binding, bound_expr)),
+                }
+                inner = body;
+            }
+            let TypedExprNode::Aggregate {
+                input: inner_input,
+                kind: AggregateKind::Sum,
+            } = &inner.node
+            else {
+                return None;
+            };
+            let TypedExprNode::Lambda { params, body } = &lambda_of(inner_input).node else {
+                return None;
+            };
+            let [j] = params.as_slice() else {
+                return None;
+            };
+            if let Some((_, ps)) = refined_domain(inner_input) {
+                outer_filter.extend(ps.into_iter().map(|p| at(p, j)));
+            }
+            let read_values = |mut term: Expr| {
+                for (binding, bound) in values.iter().rev() {
+                    term = crate::ccl::inline::substitute_argument(
+                        term,
+                        binding.duplicate(),
+                        copy(bound),
+                    );
+                }
+                term
+            };
+            (
+                i.duplicate(),
+                j.duplicate(),
+                read_values(beta(copy(body))),
+                beta(read_values(conjunction(outer_filter))),
+            )
+        }
+    };
+    let (a, b) = (source_of(&i)?, source_of(&j)?);
+    let cell = |n: &Name| reads.get(n).or_else(|| local.get(n)).cloned();
+    let (cell_a, cell_b) = (cell(&a)?, cell(&b)?);
+    Some(JoinShape {
+        i,
+        j,
+        body,
+        filter,
+        a,
+        b,
+        cell_a,
+        cell_b,
+    })
+}
+
+/// The pair predicate `𝑔` of a predicate `__elem ▷ (𝑔 ▷ uncurry)` over a nest's pairs.
+fn uncurried_body(predicate: &Expr) -> Option<Expr> {
+    let TypedExprNode::Apply { function, argument } = &predicate.node else {
+        return None;
+    };
+    if !matches!(&argument.node, TypedExprNode::Var(n) if n.is_elem()) {
+        return None;
+    }
+    let TypedExprNode::Apply {
+        function: uncurry,
+        argument: g,
+    } = &function.node
+    else {
+        return None;
+    };
+    matches!(uncurry.node, TypedExprNode::Builtin(Builtin::Uncurry(2))).then(|| copy(g))
+}
+
+/// The parameters and body of `λ 𝑖 → λ 𝑗 → body`, each lambda over one parameter.
+fn two_levels(e: &Expr) -> Option<(&TypedBinding, &TypedBinding, &Expr)> {
+    let TypedExprNode::Lambda { params, body } = &e.node else {
+        return None;
+    };
+    let [i] = params.as_slice() else {
+        return None;
+    };
+    let TypedExprNode::Lambda { params, body } = &body.node else {
+        return None;
+    };
+    let [j] = params.as_slice() else {
+        return None;
+    };
+    Some((i, j, body))
+}
+
+/// Whether a type in `e` reads one of `names`.
+fn types_read(e: &Expr, names: &HashSet<Name>) -> bool {
+    let mut found = false;
+    e.walk_type_slots(|ty| {
+        found = found
+            || crate::ccl::subst::type_free_vars(ty)
+                .iter()
+                .any(|n| names.contains(n))
+    });
+    found || e.any_child(|c| types_read(c, names))
+}
+
+/// The conjuncts of `p`, a tree of `and`s and of conditionals `{ 𝑐 → 𝑥; true → false }`, the
+/// form a filter conjoined with a domain's predicate takes. A `let` around a conjunction is
+/// substituted into it.
+fn split_conjuncts(p: Expr, out: &mut Vec<Expr>) {
+    let is_bool = |e: &Expr, b: bool| matches!(&e.node, TypedExprNode::Lit(crate::ccl::Lit::Bool(v)) if *v == b);
+    if let TypedExprNode::Case {
+        scrutinee: None,
+        branches,
+        ..
+    } = &p.node
+        && let [first, rest] = branches.as_slice()
+        && first.pattern.is_none()
+        && rest.pattern.is_none()
+        && is_bool(&rest.guard, true)
+        && is_bool(&rest.body, false)
+    {
+        split_conjuncts(first.guard.duplicate(), out);
+        split_conjuncts(first.body.duplicate(), out);
+        return;
+    }
+    if let TypedExprNode::Let {
+        binding,
+        bound_expr,
+        body,
+    } = p.node
+    {
+        let env = HashMap::from([(binding.name, *bound_expr)]);
+        let body = crate::ccl::subst::Subst::discharge_env_in_place(*body, &env, Ids::Fresh);
+        split_conjuncts(beta(body), out);
+        return;
+    }
+    match p.node {
+        TypedExprNode::BinOp {
+            left,
+            op:
+                BinOpKind::BoolLogic(
+                    crate::ccl::ops::LogicKind::And | crate::ccl::ops::LogicKind::AndRefined,
+                ),
+            right,
+            ..
+        } => {
+            split_conjuncts(*left, out);
+            split_conjuncts(*right, out);
+        }
+        node => out.push(Expr { node, ..p }),
     }
 }
 
@@ -2580,5 +3303,38 @@ pub(super) fn construct_name(node: &TypedExprNode) -> &'static str {
         TypedExprNode::Apply { .. } => "a call",
         TypedExprNode::Aggregate { .. } => "an aggregate",
         _ => "an expression",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rendered integer literal `e` is.
+    fn literal(e: &Expr) -> String {
+        match int_lit(e) {
+            Some(crate::ccl::Lit::Int(n)) => n.to_string(),
+            _ => panic!("expected an integer literal"),
+        }
+    }
+
+    /// Two literals fold to the exact `Int`, past `i64`'s range in either direction.
+    #[test]
+    fn literals_fold_past_i64() {
+        let max = || typed::int(i64::MAX);
+        let min = || typed::int(i64::MIN);
+        assert_eq!(
+            literal(&arith(max(), ArithmeticKind::Add, typed::int(1))),
+            "9223372036854775808"
+        );
+        assert_eq!(
+            literal(&arith(min(), ArithmeticKind::Sub, typed::int(1))),
+            "-9223372036854775809"
+        );
+        assert_eq!(
+            literal(&arith(max(), ArithmeticKind::Mul, typed::int(2))),
+            "18446744073709551614"
+        );
+        assert_eq!(literal(&arith(max(), ArithmeticKind::Sub, max())), "0");
     }
 }
