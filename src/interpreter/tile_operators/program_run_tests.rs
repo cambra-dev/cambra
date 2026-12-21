@@ -2635,33 +2635,34 @@ fn dispatched_live_observed_on(
     (written, planned)
 }
 
-/// A poll of a channel-fed source stops at its budget (`POLL_BUDGET`), so the run reaches a
-/// drained boundary, where a pause or a reload is serviced (`RunObserver::drained`), while the
-/// source still has a backlog: stdin holds three polls' worth of lines, and at the run's first
-/// boundary the other source's rows are out and stdin's backlog is still waiting. The channel is
-/// filled before the run, so the test pins the budget rather than a sender that refills the
-/// channel during a poll. The workers are `CAMBRA_LOCAL_DOP`'s.
-#[test]
-fn a_drained_boundary_comes_while_a_busy_source_still_has_a_backlog() {
-    use crate::interpreter::dispatcher::{RunObserver, Targets};
+/// A pause between the second read and its publication drains both batches.
+/// The next readiness hint leaves the third batch for the resumed graph.
+#[rstest::rstest]
+fn a_busy_source_pauses_between_batches_and_resumes_without_losing_rows(
+    #[values(1, 4, 8)] workers: usize,
+) {
+    use crate::interpreter::dispatcher::{Ended, RunObserver, Targets};
     use crate::interpreter::stdio::{StdinDataSource, StdinMessage};
     use crate::interpreter::stream_buffer::POLL_BUDGET;
-    /// Records the rows each sink holds at the first drained boundary.
-    struct FirstBoundary<'a> {
-        busy: &'a crate::interpreter::TestSink,
-        served: &'a crate::interpreter::TestSink,
-        rows: Option<(usize, usize)>,
-    }
-    impl RunObserver for FirstBoundary<'_> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    struct PauseAfterTwo(Arc<AtomicUsize>);
+    impl RunObserver for PauseAfterTwo {
+        fn configure_dispatcher(
+            &mut self,
+            dispatcher: &mut crate::interpreter::dispatcher::Dispatcher,
+        ) {
+            let count = self.0.clone();
+            dispatcher.ingress_probe = Some(Arc::new(move |d| {
+                if count.fetch_add(1, Ordering::SeqCst) == 1 {
+                    d.begin_drain();
+                }
+            }));
+        }
         fn drained(&mut self, _: bool) -> std::ops::ControlFlow<()> {
-            let rows = |sink: &crate::interpreter::TestSink| {
-                sink.written_so_far()
-                    .map(|value| single_value(&value).as_function().len())
-                    .unwrap_or(0)
-            };
-            self.rows
-                .get_or_insert_with(|| (rows(self.busy), rows(self.served)));
-            std::ops::ControlFlow::Continue(())
+            panic!("the busy source either pauses after its second read or finishes");
         }
     }
     let lines = 3 * POLL_BUDGET;
@@ -2675,9 +2676,9 @@ fn a_drained_boundary_comes_while_a_busy_source_still_has_a_backlog() {
         .send(StdinMessage::Eof)
         .expect("the source holds the receiver");
     let mut ctx = GlobalContext::default();
-    ctx.register_source(std::sync::Arc::new(std::sync::RwLock::new(
-        StdinDataSource::reading(receiver),
-    )));
+    ctx.register_source(Arc::new(std::sync::RwLock::new(StdinDataSource::reading(
+        receiver,
+    ))));
     let other = TestDataSource::new(
         "source1",
         crate::ccl::Type::Base(crate::interpreter::BaseType::Int),
@@ -2705,31 +2706,42 @@ fn a_drained_boundary_comes_while_a_busy_source_still_has_a_backlog() {
         .unwrap_or_else(|errors| panic!("{source} compiles: {errors:?}"));
     let mut targets = Targets::default();
     targets.add_sinks(&program);
-    let mut first = FirstBoundary {
-        busy: &busy,
-        served: &served,
-        rows: None,
-    };
-    targets
-        .run(usize::MAX, &mut first)
-        .unwrap_or_else(|refused| panic!("{refused}"));
-    let Some((busy_rows, served_rows)) = first.rows else {
-        panic!("the run reached no drained boundary")
-    };
+    let mut observer = PauseAfterTwo(Arc::new(AtomicUsize::new(0)));
+    assert!(matches!(
+        targets.run_with_workers(8, workers, &mut observer).unwrap(),
+        Ended::Paused
+    ));
     assert_eq!(
-        served_rows, 2,
-        "the other source's rows are out at the first boundary"
+        observer.0.load(Ordering::SeqCst),
+        2,
+        "draining admits no third batch"
     );
-    assert!(
-        busy_rows < lines,
-        "stdin's backlog is still waiting at the first boundary: {busy_rows} of {lines} rows out"
-    );
+    let check = |value: &Value, n| {
+        let value = single_value(value);
+        let collection = value.as_function();
+        assert_eq!(collection.len(), n);
+        let mut rows = collection
+            .iter()
+            .map(|b| (b.input.as_uint(), b.output.as_string().clone()))
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|r| r.0);
+        for (i, (key, line)) in rows.into_iter().enumerate() {
+            assert_eq!(key, i as u64);
+            assert_eq!(line.as_str(), i.to_string());
+        }
+    };
+    check(&busy.written_so_far().unwrap(), 2 * POLL_BUDGET);
     assert_eq!(
-        single_value(&busy.value().expect("stdin ends"))
+        single_value(&served.written_so_far().unwrap())
             .as_function()
             .len(),
-        lines
+        2
     );
+    assert!(matches!(
+        targets.run_with_workers(8, workers, &mut observer).unwrap(),
+        Ended::Done
+    ));
+    check(&busy.value().unwrap(), lines);
     drop(program);
 }
 
@@ -6516,4 +6528,90 @@ fn a_transaction_waits_for_each_whole_cell_it_touches(
         single_value(&commits.value().unwrap()),
         Value::int(expected)
     );
+}
+
+/// The first read waits before delivery. Only a second worker claiming the
+/// other physical source can let it continue.
+#[test]
+fn independent_sources_can_hold_claims_at_the_same_time() {
+    use crate::interpreter::dispatcher::{Dispatcher, Ended, RunObserver, Targets};
+    use std::sync::{Arc, Condvar, Mutex};
+    struct Overlap(Option<Box<dyn FnOnce()>>);
+    impl RunObserver for Overlap {
+        fn configure_dispatcher(&mut self, d: &mut Dispatcher) {
+            let pair = (Mutex::new(0), Condvar::new());
+            d.ingress_probe = Some(Arc::new(move |_| {
+                let mut n = pair.0.lock().unwrap();
+                *n += 1;
+                pair.1.notify_all();
+                let (n, _) = pair
+                    .1
+                    .wait_timeout_while(n, std::time::Duration::from_secs(5), |n| *n < 2)
+                    .unwrap();
+                assert_eq!(*n, 2, "both source claims start before either completes");
+            }));
+        }
+        fn drained(&mut self, _: bool) -> std::ops::ControlFlow<()> {
+            if let Some(send) = self.0.take() {
+                send();
+                return std::ops::ControlFlow::Continue(());
+            }
+            std::ops::ControlFlow::Break(())
+        }
+    }
+    let mut ctx = GlobalContext::default();
+    let mut feeds = vec![];
+    for name in ["source1", "source2"] {
+        let source = TestDataSource::new(
+            name,
+            crate::ccl::Type::Base(crate::interpreter::BaseType::Int),
+            crate::interpreter::Extent::Base(crate::interpreter::BaseType::Int),
+        );
+        ctx.register_source(source.clone());
+        feeds.push(source);
+    }
+    let left = ctx.register_test_sink("left");
+    let right = ctx.register_test_sink("right");
+    let source = indoc! {"
+        left = test_sink()
+        right = test_sink()
+        left << [x for x in source1()]
+        right << [x for x in source2()]
+    "};
+    let program =
+        compile_program(&mut ctx, &LoadedProgram::test(source)).unwrap_or_else(|e| panic!("{e:?}"));
+    let mut targets = Targets::default();
+    targets.add_sinks(&program);
+    let sending = feeds.clone();
+    let mut observer = Overlap(Some(Box::new(move || {
+        for handle in sending {
+            let mut feed = handle.write().unwrap();
+            feed.add_data(&[(Value::UInt(0), Value::int(42))]);
+            feed.set_yield_predicate(crate::interpreter::Predicate::at_or_below(Value::UInt(0)));
+        }
+    })));
+    assert!(matches!(
+        targets.run_with_workers(8, 2, &mut observer).unwrap(),
+        Ended::Paused
+    ));
+    for sink in [&left, &right] {
+        assert_eq!(
+            single_value(&sink.written_so_far().unwrap())
+                .as_function()
+                .len(),
+            1
+        );
+    }
+    for feed in feeds {
+        feed.write()
+            .unwrap()
+            .set_yield_predicate(crate::interpreter::Predicate::True);
+    }
+    assert!(matches!(
+        targets.run_with_workers(8, 2, &mut observer).unwrap(),
+        Ended::Done
+    ));
+    for sink in [left, right] {
+        assert_eq!(single_value(&sink.value().unwrap()).as_function().len(), 1);
+    }
 }

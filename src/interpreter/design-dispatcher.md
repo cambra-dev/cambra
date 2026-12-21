@@ -11,9 +11,10 @@ those pipelines share the breaker's output progress. A producer cuts its output 
 Each subscription restates the region in the reader's keys. The dispatcher identifies a queued
 `Morsel` by pipeline and index and records that region in its guard.
 
-A source pipeline receives morsels from the run's source driver. A dependent pipeline receives
-regions restated through its input chain. A pipeline can receive both kinds of work. Several readers
-of one producer require a fan-out so one reader's release cannot reclaim another reader's input.
+Each physical source has one serial pipeline per run. Its input is a scalar `Unit` morsel
+that signals readiness. Its output names the positions the source has decided. A reader can
+receive regions through both source subscriptions and upstream breakers. Readers sharing a
+producer use a fan-out so one reader's release cannot reclaim another reader's input.
 An induction driver reads its store through a feedback edge. Its first carry comes from its seed.
 
 The breaker consumes the region a morsel names and releases the input it has taken. A breaker
@@ -27,8 +28,8 @@ held-output publication pass.
 The morsel size controls cuts where a region has an enumerable ordered set of held keys or finite
 runs of source positions. Regions that cannot be cut this way remain whole. It is not a hard limit
 on all morsel sizes, bytes, or nested values. Cuts partition a region exactly; keys known absent
-remain covered, and keys released whole are excluded. A reader reached along several paths queues
-each region once, even when several inputs of a reader use the same source.
+remain covered, and keys released whole are excluded. A delivery combines overlapping regions
+that reach the same reader through several paths.
 
 An ordered pipeline consumes one morsel at a time in queue order. Each nonempty admission queues
 one producer morsel. An empty guard queues nothing. The opening poll queues its entire batch
@@ -82,8 +83,8 @@ a shared producer without the required fan-out, and a subscription whose arrival
 pipeline as supported regions. The store restrictions are specified in
 [A store as a breaker](design-operators.md#a-store-as-a-breaker).
 
-Once the planner has placed every entry, the coordinator polls the subscriptions before any
-worker can claim a morsel. Constants and static ranges announce `Projection::Everything` across
+After placement the planner delivers the opening snapshots before workers start.
+Constants and static ranges announce `Projection::Everything` across
 their morsels. Live ranges announce their current yield, including keys already decided
 before placement.
 A region states which keys are decided, including absent keys. An empty constant therefore
@@ -105,9 +106,15 @@ is supplied through another pipeline also waits for that pipeline to decide each
 Compound source regions are retained as regions; they are not converted into an invented ordering of
 rows.
 
-The run alternates source polling and consuming claimable work. Each publication can queue work for
-downstream pipelines, including a driver reading its store. An open live source permits an idle
-callback or pause once the run is quiescent. The run completes after every pipeline finishes.
+Stdin and HTTP senders signal readiness after enqueueing a message. The planner also signals
+each live source once after registration, covering messages queued while the source had no
+reader. At most one readiness morsel waits behind a claimed read. The queue lock orders the
+claim with later signals. A message sent during a read can therefore wake the next read.
+
+Any worker can claim the source. It reads up to `POLL_BUDGET` messages and drops the source
+lock before delivering the new region. A full batch signals readiness again, since several
+messages can share one signal. The inspector samples the source before delivery. A live run
+reports idle after all admitted work drains. The run completes after every pipeline finishes.
 
 A sink receives each consumed answer. Only a program a test compiles for its value has a main
 output (`src/ccl/design/ir.md`, "The program's outputs are a trailing `Record`"), and the binary
@@ -191,15 +198,11 @@ A `PipelineId` names a position in one plan, and every plan numbers its pipeline
 pipeline's queue, `pushed` region and completeness are discarded with the plan, including for a
 pipeline whose operators a reload keeps, and run cleanup clears the placements the plan set.
 
-Control waits for one pass. `drive` polls each live source once, then claims until a
-`Next::Wait` with no active worker. During a
-dispatched run the binary reads the control port only in its observer's `drained`
-(`Driver::drained` in `src/main.rs`). Everything the poll admitted, what it causes downstream, and
-every downstream decision it enables run before a control request is seen. `CAMBRA_MORSEL_ROWS`
-sets the target number of rows per morsel. A region that cannot be cut stays whole
-as one morsel ([The dispatcher](#the-dispatcher)). A pass has no morsel limit. HTTP and stdin each
-take at most `POLL_BUDGET` messages per poll. Further messages wait in their input channels.
-The budget bounds the work of polling each channel. Its backlog and retained state can still grow.
+The caller checks for control requests between claims and at idle. A request moves the run
+from `Running` to `Draining`. A source claim that observes `Running` can read and publish one
+batch. A claim that observes `Draining` leaves the messages in the channel for the next run.
+The workers drain downstream work from every admitted batch before the caller joins them and
+services the request. The source remains open across the pause.
 
 ### A run that unwinds
 
@@ -223,8 +226,9 @@ It asks `Source::morsels` to partition that difference. Before recording the ann
 the leaf checks that the pieces cover the difference exactly once.
 
 A subscription to a live range also carries a probe and the external handles the range reads.
-The planner traces the probe through the subscription. The coordinator polls each handle once
-per pass, even when several leaves share it.
+The planner traces the probe through the subscription. Each handle wakes its own pipeline.
+When two handles contribute to one extent, both claims update the same leaf under its lock.
+The last live leaf to finish closes the reader's arrivals after its deliveries land.
 
 `cut_runs` counts rows across ordered runs. A constant uses indices into its sorted, distinct
 keys. A range uses positions directly. Gaps and the tail after the last key travel with the cuts.
@@ -484,9 +488,9 @@ remaining morsel. The coordinator competes for each morsel alongside the other w
 External arrivals get no discount. A close, a failure, or the release of an overlap that can
 unblock multiple morsels wakes the pool.
 
-The coordinator sleeps on the same condition variable as the pool. A worker stays busy across
-consecutive claims. When the last background worker goes idle, it wakes all waiters so the
-coordinator can check for quiescence.
+The caller uses the pool's condition variable while workers have claims. A worker stays busy
+across consecutive claims. The last background worker to go idle wakes all waiters so the caller
+can check for quiescence.
 
 These guarantees concern scheduling. Which thread claims which morsel, and how a breaker shared by
 several threads is consumed and published, is under
@@ -547,11 +551,10 @@ It cuts the answer to the requested keys (`TileProducer::get`). A debug build ch
 concurrent morsel names a projection. A concurrent pipeline holds its next morsel back while
 its guard overlaps a morsel in flight.
 
-A serial pipeline has at most one morsel in flight. The coordinator and background workers
-claim from every pipeline through `WorkerPool::next`. A claimant skips a busy store and
-continues scanning. When background workers are running, the coordinator handles its claims
-through `WorkerPool::consume_on_coordinator` and `WorkerPool::finish`. It also polls live
-sources and calls the observer once a drain completes.
+A serial pipeline has at most one morsel in flight. All workers use `WorkerPool::work`,
+including the caller. A claimant skips a busy store and continues scanning. After consuming a
+serial morsel it starts its next scan at the following pipeline and wraps at the end. A source
+that queues its own next read therefore gives other pipelines a turn.
 
 ### A worker's claim
 
@@ -593,7 +596,7 @@ runs the finish.
 
 A worker holds its claim until publications land. The coordinator reports quiescence after
 an empty claim scan when the generation still matches and no worker has work in flight.
-A live run can poll again. A finite run finishes after its last pipeline finishes.
+A live source can signal readiness again. A finite run finishes after its last pipeline finishes.
 
 ### Lock order
 

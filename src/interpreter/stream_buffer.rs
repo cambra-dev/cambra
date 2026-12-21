@@ -586,3 +586,21 @@ mod tests {
         );
     }
 }
+
+/// The sender outlives the graph that reads the channel. A new run installs
+/// its own waker and takes an opening look at messages already waiting.
+#[derive(Clone, Default)]
+pub(super) struct Readiness(std::sync::Arc<std::sync::Mutex<Option<std::task::Waker>>>);
+
+impl Readiness {
+    pub(super) fn register(&self, waker: std::task::Waker) {
+        *self.0.lock().unwrap() = Some(waker);
+    }
+
+    pub(super) fn signal(&self) {
+        let waker = self.0.lock().unwrap().clone();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}

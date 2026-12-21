@@ -203,7 +203,7 @@ pub enum RouteMessage {
 }
 
 /// Channel sender for a single `(method, path)` route.
-type RouteSender = Sender<RouteMessage>;
+type RouteSender = (Sender<RouteMessage>, super::stream_buffer::Readiness);
 
 /// Routing table shared between the dispatcher thread and the [`SharedHttpServer`] handle.
 // shared-state-ok: the I/O boundary, not the operator graph — side effects live
@@ -295,7 +295,7 @@ impl SharedHttpServer {
                             .cloned();
 
                         match sender {
-                            Some(tx) => {
+                            Some((tx, ready)) => {
                                 let body = match request_body(&mut request) {
                                     Ok(body) => body,
                                     Err((status, message)) => {
@@ -330,6 +330,8 @@ impl SharedHttpServer {
                                     .is_err()
                                 {
                                     debug!("HTTP route {req_method} {req_url}: receiver dropped");
+                                } else {
+                                    ready.signal();
                                 }
                             }
                             None => respond_not_found(request),
@@ -364,6 +366,15 @@ impl SharedHttpServer {
     /// [`RouteMessage::Request`]. A route registered after the dispatcher failed receives that
     /// failure at once.
     pub fn register(&self, method: String, path: String) -> Receiver<RouteMessage> {
+        self.register_signalled(method, path, Default::default())
+    }
+
+    fn register_signalled(
+        &self,
+        method: String,
+        path: String,
+        ready: super::stream_buffer::Readiness,
+    ) -> Receiver<RouteMessage> {
         debug_assert_eq!(
             route_path(&path).as_deref(),
             Ok(path.as_str()),
@@ -383,7 +394,7 @@ impl SharedHttpServer {
             address.0,
             address.1,
         );
-        table.senders.insert(address, tx);
+        table.senders.insert(address, (tx, ready));
         rx
     }
 
@@ -441,6 +452,9 @@ impl UnopenedRoute {
 }
 
 impl DataSourceDomainExtentImpl for UnopenedRoute {
+    fn register_readiness(&mut self, _: std::task::Waker) {
+        unreachable!()
+    }
     fn get_id(&self) -> &str {
         &self.id
     }
@@ -520,8 +534,9 @@ impl Drop for SharedHttpServer {
 fn fail_routes(routes: &RouteMap, reason: &str) {
     let mut table = routes.lock().unwrap_or_else(PoisonError::into_inner);
     table.failure = Some(reason.to_string());
-    for tx in table.senders.values() {
+    for (tx, ready) in table.senders.values() {
         let _ = tx.send(RouteMessage::Failed(reason.to_string()));
+        ready.signal();
     }
 }
 
@@ -860,6 +875,7 @@ impl DataSink for HttpServerSharedState {
 /// The domain is `UInt` (request indices 0, 1, 2, …). Each output is a complete
 /// `(method, target, headers, body)` tuple.
 pub struct HttpServerDataSource {
+    ready: super::stream_buffer::Readiness,
     /// Shared buffer, indexing, and predicate bookkeeping.
     buf: UIntStreamBuffer<Value>,
 
@@ -883,12 +899,14 @@ impl HttpServerDataSource {
     /// Registers the route with the provided [`SharedHttpServer`] instead of
     /// spawning a new server.  `id` is the canonical source name (used by `get_id`).
     pub fn new(server: &SharedHttpServer, method: String, path: String, id: String) -> Self {
-        let receiver = server.register(method, path);
+        let ready = super::stream_buffer::Readiness::default();
+        let receiver = server.register_signalled(method, path, ready.clone());
         let shared = Arc::new(HttpServerSharedState::new());
 
         Self {
             buf: UIntStreamBuffer::new(),
             receiver: Mutex::new(receiver),
+            ready,
             shared,
             id,
         }
@@ -908,6 +926,9 @@ impl HttpServerDataSource {
 }
 
 impl DataSourceDomainExtentImpl for HttpServerDataSource {
+    fn register_readiness(&mut self, waker: std::task::Waker) {
+        self.ready.register(waker);
+    }
     fn get_id(&self) -> &str {
         &self.id
     }
@@ -936,7 +957,7 @@ impl DataSourceDomainExtentImpl for HttpServerDataSource {
     /// request reaches the route again, and the program has no way to go on serving it.
     fn check_for_new_data(&mut self) -> bool {
         let mut got_data = false;
-        for _ in 0..crate::interpreter::stream_buffer::POLL_BUDGET {
+        for i in 0..crate::interpreter::stream_buffer::POLL_BUDGET {
             match self
                 .receiver
                 .get_mut()
@@ -946,6 +967,9 @@ impl DataSourceDomainExtentImpl for HttpServerDataSource {
                 Ok(RouteMessage::Request(body, request)) => {
                     self.add(body, *request);
                     got_data = true;
+                    if i + 1 == crate::interpreter::stream_buffer::POLL_BUDGET {
+                        self.ready.signal();
+                    }
                 }
                 Ok(RouteMessage::Failed(reason)) => {
                     panic!("route `{}` receives no more requests: {reason}", self.id)
@@ -1268,6 +1292,7 @@ mod tests {
             let _ = sender.send(message);
         }
         HttpServerDataSource {
+            ready: Default::default(),
             buf: UIntStreamBuffer::new(),
             receiver: Mutex::new(receiver),
             shared: Arc::new(HttpServerSharedState::new()),

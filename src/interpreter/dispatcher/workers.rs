@@ -98,8 +98,14 @@ impl WorkerPool {
         // The coordinator claims as one of the run's workers (`WorkerPool::next`), so the run
         // starts one thread fewer than it has workers.
         for worker in 1..self.count {
-            match thread::Builder::new().spawn_scoped(scope, move || self.work(dispatcher, worker))
-            {
+            match thread::Builder::new().spawn_scoped(scope, move || {
+                self.work(dispatcher, worker, true, |event| {
+                    if let Some(generation) = event {
+                        dispatcher.wait(generation);
+                    }
+                    true
+                });
+            }) {
                 Ok(handle) => handles.push(handle),
                 Err(_) => break,
             }
@@ -138,7 +144,12 @@ impl WorkerPool {
         background: bool,
     ) -> (Next, (Option<ReservedStore<'a>>, Option<ActiveClaim<'a>>)) {
         let activity = || background.then(|| self.active_claim(dispatcher));
-        dispatcher.try_claim_with(preferred, &|p| {
+        // A serial consumer can refill its own queue. Give other pipelines a turn.
+        let (preferred, start) = match preferred {
+            Some(id) if !dispatcher.infos[id.0].concurrent => (None, id.0 + 1),
+            _ => (preferred, 0),
+        };
+        dispatcher.try_claim_with(preferred, start, &|p| {
             Some((self.reserve_store(p).ok()?, activity()))
         })
     }
@@ -152,16 +163,24 @@ impl WorkerPool {
     }
 
     /// One worker's claims: consume, publish and acknowledge each morsel of a pipeline.
-    fn work(&self, dispatcher: &Dispatcher, worker: usize) {
+    pub(super) fn work(
+        &self,
+        dispatcher: &Dispatcher,
+        worker: usize,
+        threaded: bool,
+        mut observe: impl FnMut(Option<Generation>) -> bool,
+    ) -> bool {
         #[cfg(not(test))]
-        let _ = worker;
+        let _ = threaded;
         in_a_run(|| {
             // A panic fails the run, so no claimant waits for what this worker held.
             let _worker = dispatcher.worker();
             let mut preferred = None;
             let mut previous = None;
             loop {
-                let (next, (mut reserved, activity)) = self.next(dispatcher, preferred, true);
+                observe(None);
+                let (next, (mut reserved, activity)) =
+                    self.next(dispatcher, preferred, worker != 0);
                 // Keep the worker busy across consecutive claims. Only an idle pool
                 // needs the coordinator to check quiescence again.
                 drop(previous);
@@ -176,17 +195,24 @@ impl WorkerPool {
                     Next::Morsel(morsel) => {
                         preferred = Some(morsel.pipeline);
                         #[cfg(test)]
-                        self.count_morsel_claim(dispatcher, &morsel, worker);
+                        if threaded {
+                            self.count_morsel_claim(dispatcher, &morsel, worker);
+                        }
                         self.consume(dispatcher, morsel, &mut reach_seed);
                     }
                     Next::Finish { pipeline } => {
                         self.finish(dispatcher, pipeline, &mut reach_seed);
                     }
-                    Next::Done | Next::Failed => break,
-                    Next::Wait(generation) => dispatcher.wait(generation),
+                    Next::Done => return true,
+                    Next::Failed => return false,
+                    Next::Wait(generation) => {
+                        if !observe(Some(generation)) {
+                            return false;
+                        }
+                    }
                 }
             }
-        });
+        })
     }
 
     pub(super) fn drained(
@@ -196,18 +222,6 @@ impl WorkerPool {
         threaded: bool,
     ) -> bool {
         (!threaded || !self.may_progress(dispatcher)) && !dispatcher.changed_since(generation)
-    }
-
-    /// [`consume`](Self::consume) on the coordinator, which claims as worker 0.
-    pub(super) fn consume_on_coordinator(
-        &self,
-        dispatcher: &Dispatcher,
-        morsel: Morsel,
-        reach: &mut Reach<'_>,
-    ) {
-        #[cfg(test)]
-        self.count_morsel_claim(dispatcher, &morsel, 0);
-        self.consume(dispatcher, morsel, reach);
     }
 
     /// Consume the morsel, publish any incremental output, then acknowledge the claim.
@@ -305,8 +319,8 @@ impl WorkerPool {
     }
 
     #[cfg(test)]
-    pub(super) fn report(&self, observer: &mut dyn RunObserver) {
-        for (id, stats) in self.stats.iter().enumerate() {
+    pub(super) fn report(&self, observer: &mut dyn RunObserver, n: usize) {
+        for (id, stats) in self.stats[..n].iter().enumerate() {
             observer.claims(
                 id,
                 stats.claims.load(Ordering::Relaxed),

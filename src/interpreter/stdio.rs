@@ -27,6 +27,7 @@ use crate::interpreter::{
 /// [`POLL_BUDGET`](crate::interpreter::stream_buffer::POLL_BUDGET) of the lines the thread has
 /// buffered, and leaves the rest to the next poll.
 pub struct StdinDataSource {
+    ready: super::stream_buffer::Readiness,
     /// Shared buffer, indexing, and predicate bookkeeping.
     buf: UIntStreamBuffer,
 
@@ -48,13 +49,18 @@ pub(crate) enum StdinMessage {
 ///
 /// A read error is sent rather than panicked on. A panic would end this thread alone, and the
 /// source would find the channel closed with neither an end of file nor an error to report.
-fn read_lines(mut reader: impl BufRead, sender: Sender<StdinMessage>) {
+fn read_lines(
+    mut reader: impl BufRead,
+    sender: Sender<StdinMessage>,
+    ready: super::stream_buffer::Readiness,
+) {
     let mut buf = String::new();
     loop {
         buf.clear();
         match reader.read_line(&mut buf) {
             Ok(0) => {
                 let _ = sender.send(StdinMessage::Eof);
+                ready.signal();
                 return;
             }
             Ok(_) => {
@@ -63,9 +69,11 @@ fn read_lines(mut reader: impl BufRead, sender: Sender<StdinMessage>) {
                     // The source was dropped, so nothing reads further lines.
                     return;
                 }
+                ready.signal();
             }
             Err(err) => {
                 let _ = sender.send(StdinMessage::Failed(err.to_string()));
+                ready.signal();
                 return;
             }
         }
@@ -80,6 +88,7 @@ impl StdinDataSource {
     pub(crate) fn reading(receiver: Receiver<StdinMessage>) -> Self {
         Self {
             buf: UIntStreamBuffer::new(),
+            ready: Default::default(),
             receiver: std::sync::Mutex::new(Some(receiver)),
         }
     }
@@ -87,6 +96,7 @@ impl StdinDataSource {
     pub fn new() -> Self {
         Self {
             buf: UIntStreamBuffer::new(),
+            ready: Default::default(),
             receiver: std::sync::Mutex::new(None),
         }
     }
@@ -98,9 +108,9 @@ impl StdinDataSource {
 }
 
 /// Start a thread reading stdin with [`read_lines`], and return the channel it sends on.
-fn spawn_reader() -> Receiver<StdinMessage> {
+fn spawn_reader(ready: super::stream_buffer::Readiness) -> Receiver<StdinMessage> {
     let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || read_lines(std::io::BufReader::new(std::io::stdin()), sender));
+    thread::spawn(move || read_lines(std::io::BufReader::new(std::io::stdin()), sender, ready));
     receiver
 }
 
@@ -111,6 +121,9 @@ impl Default for StdinDataSource {
 }
 
 impl DataSourceDomainExtentImpl for StdinDataSource {
+    fn register_readiness(&mut self, waker: std::task::Waker) {
+        self.ready.register(waker);
+    }
     fn get_id(&self) -> &str {
         Self::ID
     }
@@ -135,13 +148,16 @@ impl DataSourceDomainExtentImpl for StdinDataSource {
             .receiver
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
-            .get_or_insert_with(spawn_reader);
+            .get_or_insert_with(|| spawn_reader(self.ready.clone()));
         let mut got_data = false;
-        for _ in 0..crate::interpreter::stream_buffer::POLL_BUDGET {
+        for i in 0..crate::interpreter::stream_buffer::POLL_BUDGET {
             match receiver.try_recv() {
                 Ok(StdinMessage::Line(line)) => {
                     self.buf.push(line);
                     got_data = true;
+                    if i + 1 == crate::interpreter::stream_buffer::POLL_BUDGET {
+                        self.ready.signal();
+                    }
                 }
                 Ok(StdinMessage::Eof) => {
                     debug!("EOF reached on stdin");
@@ -493,7 +509,11 @@ mod tests {
     #[test]
     fn a_read_error_is_sent_and_ends_the_reader() {
         let (sender, receiver) = mpsc::channel();
-        read_lines(Cursor::new(b"ok\n\xff\nnever\n".to_vec()), sender);
+        read_lines(
+            Cursor::new(b"ok\n\xff\nnever\n".to_vec()),
+            sender,
+            Default::default(),
+        );
         let sent: Vec<StdinMessage> = receiver.iter().collect();
         assert!(
             matches!(
@@ -508,7 +528,7 @@ mod tests {
     #[test]
     fn the_reader_ends_with_the_end_of_file() {
         let (sender, receiver) = mpsc::channel();
-        read_lines(Cursor::new(b"a\n".to_vec()), sender);
+        read_lines(Cursor::new(b"a\n".to_vec()), sender, Default::default());
         let sent: Vec<StdinMessage> = receiver.iter().collect();
         assert!(
             matches!(sent.as_slice(), [StdinMessage::Line(line), StdinMessage::Eof] if line == "a"),

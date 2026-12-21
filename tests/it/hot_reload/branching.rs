@@ -126,10 +126,14 @@ fn log_of(live: &LiveProgram, name: &str) -> String {
 fn running_log_with_ab() -> (u16, GlobalContext, LiveProgram) {
     let port = reserve_test_port();
     let (ctx, mut live) = start_sink(&source("running-log", port));
-    let replies = exchange(&mut live, move || {
-        vec![http_post(port, "/set", "a"), http_post(port, "/set", "b")]
-    });
-    assert_eq!(replies, vec!["ok\n", "ok\n"]);
+    // The reply is outside the transaction. Drain each write to establish the
+    // initial log order that the branch assertions depend on.
+    for body in ["a", "b"] {
+        assert_eq!(
+            exchange(&mut live, move || http_post(port, "/set", body)),
+            "ok\n"
+        );
+    }
     (port, ctx, live)
 }
 
@@ -321,15 +325,17 @@ fn a_parents_reload_leaves_its_child_untouched() {
         "every operator the child holds is alive"
     );
 
-    let replies = exchange(&mut live, move || {
-        vec![
-            http_post(port, "/set", "d"),
-            http_get(port, "/get"),
-            http_get(port, "/get2"),
-        ]
+    // Either branch can reply to /set outside its transaction. The end of the exchange
+    // drains both writes before the next exchange reads the two independent logs.
+    assert_eq!(
+        exchange(&mut live, move || http_post(port, "/set", "d")),
+        "ok\n"
+    );
+    let (main, staging) = exchange(&mut live, move || {
+        (http_get(port, "/get"), http_get(port, "/get2"))
     });
-    assert_eq!(replies[1], "abc-d", "main folds `d` by its new rule");
-    assert_eq!(replies[2], "ab-c-d", "staging folds `d` by its own rule");
+    assert_eq!(main, "abc-d", "main folds `d` by its new rule");
+    assert_eq!(staging, "ab-c-d", "staging folds `d` by its own rule");
 }
 
 /// A child's reload diffs against its own version and keeps its own

@@ -23,6 +23,7 @@ pub struct TestDataSource {
     output_extent: Extent,
     yield_predicate: Predicate,
     has_data: bool,
+    ready: Option<std::task::Waker>,
     data: HashMap<Value, Value>,
     releases: ProducerReleases,
 }
@@ -39,6 +40,7 @@ impl TestDataSource {
                 output_extent,
                 yield_predicate: Predicate::False,
                 has_data: false,
+                ready: None,
                 data: HashMap::new(),
                 releases: ProducerReleases::default(),
             },
@@ -55,6 +57,9 @@ impl TestDataSource {
     pub fn set_yield_predicate(&mut self, predicate: Predicate) {
         if predicate != self.yield_predicate {
             self.has_data = true;
+            if let Some(waker) = &self.ready {
+                waker.wake_by_ref();
+            }
         }
         self.yield_predicate = predicate;
     }
@@ -65,6 +70,9 @@ impl TestDataSource {
         }
         // Mark that new data is available so check_for_new_data() returns true.
         self.has_data = true;
+        if let Some(waker) = &self.ready {
+            waker.wake_by_ref();
+        }
     }
 
     /// Returns a predicate corresponding to the data that has been entirely released from the source.
@@ -78,6 +86,9 @@ impl DataSourceDomainExtentImpl for TestDataSource {
         &self.name
     }
 
+    fn register_readiness(&mut self, waker: std::task::Waker) {
+        self.ready = Some(waker);
+    }
     fn check_for_new_data(&mut self) -> bool {
         let result = self.has_data;
         self.has_data = false;
