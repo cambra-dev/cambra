@@ -59,10 +59,7 @@ impl Zip {
     /// projections of one grouped row, say) look pairable all the way down, and two that
     /// differ there are the collection-valued component case.
     pub fn new_at(names: Vec<SmolStr>, ops: Vec<Arc<dyn TileOperator>>, level: CurryLevel) -> Self {
-        let ops: Vec<_> = ops
-            .into_iter()
-            .map(|op| op.values_at(level).into_inner())
-            .collect();
+        let ops: Vec<_> = ops.into_iter().map(|op| op.with_rows_at(level)).collect();
         assert!(!ops.is_empty(), "Zip requires at least one input");
         assert!(
             level != CurryLevel::OUTERMOST,

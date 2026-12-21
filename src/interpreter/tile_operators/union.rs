@@ -353,7 +353,7 @@ impl UnionOperator {
         let row = CurryLevel::new(level.index() + 1);
         let inputs: Vec<_> = inputs
             .into_iter()
-            .map(|op| op.collection_at(level).into_inner())
+            .map(|op| op.with_entries_at(level))
             .collect();
         let inputs = if inputs
             .iter()
@@ -366,7 +366,7 @@ impl UnionOperator {
             }) {
             inputs
                 .into_iter()
-                .map(|op| op.nested_collections_at(level).into_inner())
+                .map(|op| op.with_entries_at(row))
                 .collect()
         } else {
             inputs

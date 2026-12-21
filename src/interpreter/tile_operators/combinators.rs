@@ -43,7 +43,7 @@ impl Converse {
     /// an enclosing collection is this.
     pub fn new_at(input: Arc<dyn TileOperator>, level: CurryLevel) -> Self {
         let input = MaterializeValue::when_needed(
-            input.collection_at(level).into_inner(),
+            input.with_entries_at(level),
             CurryLevel::new(level.index() + 1),
         );
         let (domain, codomain) = input
@@ -1243,7 +1243,7 @@ impl Filter {
         predicate: Arc<dyn TileOperator>,
         level: CurryLevel,
     ) -> Self {
-        let input = input.collection_at(level).into_inner();
+        let input = input.with_entries_at(level);
         let tiling = input.tiling().clone();
         assert!(
             level.index() < tiling.levels(),
@@ -1282,7 +1282,7 @@ impl Filter {
         program: ScalarProgram,
         level: CurryLevel,
     ) -> Self {
-        let input = input.collection_at(level).into_inner();
+        let input = input.with_entries_at(level);
         let tiling = input.tiling().clone();
         assert!(
             level.index() < tiling.levels()

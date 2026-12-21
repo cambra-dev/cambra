@@ -35,29 +35,36 @@ impl OperatorInput {
 }
 
 impl dyn TileOperator {
-    /// Each enclosing row has a value, which can still be a snapshot.
+    /// The constructor inspects or replaces the value at this level.
     pub(super) fn values_at(self: Arc<Self>, level: CurryLevel) -> OperatorInput {
-        self.input_at(level, 0)
+        OperatorInput {
+            operator: self.with_rows_at(level),
+            level,
+        }
     }
 
-    /// The consumer needs the keys of the collection at this level.
-    pub(super) fn collection_at(self: Arc<Self>, level: CurryLevel) -> OperatorInput {
-        self.input_at(level, 1)
-    }
-
-    /// Flattening needs both sets of keys.
+    /// Flattening reads both sets of keys and replaces the outer collection.
     pub(super) fn nested_collections_at(self: Arc<Self>, level: CurryLevel) -> OperatorInput {
-        self.input_at(level, 2)
+        OperatorInput {
+            operator: self.with_depth(level.index() + 2),
+            level,
+        }
     }
 
-    fn input_at(self: Arc<Self>, level: CurryLevel, collections: usize) -> OperatorInput {
-        let required = level.index() + collections;
+    /// The operator reads one value per enclosing row. A map can stay in its cell.
+    pub(super) fn with_rows_at(self: Arc<Self>, level: CurryLevel) -> Arc<Self> {
+        self.with_depth(level.index())
+    }
+
+    /// The operator reads the keys of the collection at this level.
+    pub(super) fn with_entries_at(self: Arc<Self>, level: CurryLevel) -> Arc<Self> {
+        self.with_depth(level.index() + 1)
+    }
+
+    fn with_depth(self: Arc<Self>, required: usize) -> Arc<Self> {
         let depth = self.tiling().levels();
         if depth >= required {
-            return OperatorInput {
-                operator: self,
-                level,
-            };
+            return self;
         }
         let Tiling::Scalar(extent @ Extent::Function { .. }) = self.tiling().deepest_values()
         else {
@@ -72,12 +79,11 @@ impl dyn TileOperator {
             tiling.levels() >= required,
             "the opened map supplies all {required} collection levels the operator reads"
         );
-        let operator = Arc::new(MaterializeValue {
+        Arc::new(MaterializeValue {
             base: OperatorBase::new(tiling),
             input: self,
             level: at,
-        });
-        OperatorInput { operator, level }
+        })
     }
 }
 
@@ -269,10 +275,12 @@ mod tests {
         assert_eq!(whole.tiling(), &Tiling::cells(map.clone()));
         assert!(Arc::ptr_eq(&op, &whole.into_inner()));
 
-        let entries = op.clone().collection_at(level);
+        assert!(Arc::ptr_eq(&op, &op.clone().with_rows_at(level)));
+        let opened = op.clone().with_entries_at(level);
+        let entries = opened.clone().values_at(level);
         assert_eq!(entries.tiling(), &Tiling::from_extent(&map));
         assert_eq!(entries.with_values(Tiling::cells(map)), attempts);
-        let opened = entries.into_inner();
+        assert!(Arc::ptr_eq(&opened, &opened.clone().with_entries_at(level)));
         assert!(!Arc::ptr_eq(&op, &opened));
         let element = opened.clone().values_at(CurryLevel::new(2));
         assert_eq!(

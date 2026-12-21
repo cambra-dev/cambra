@@ -873,7 +873,7 @@ impl MapAggregate {
         kind: AggregateKind,
         level: CurryLevel,
     ) -> Self {
-        Self::new(input.values_at(level).into_inner(), kind)
+        Self::new(input.with_rows_at(level), kind)
     }
 
     /// Create a new `MapAggregate` operator.
