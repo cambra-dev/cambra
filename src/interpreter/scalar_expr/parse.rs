@@ -256,11 +256,28 @@ impl<'t> Parser<'t> {
     /// `op` applied to the pair `cur` holds, as a binary operation's point-free form takes its
     /// operands.
     fn pair_operation(&mut self, op: InterpreterBinOp, cur: &Val) -> Option<Val> {
-        let Val::Tuple(items) = cur else { return None };
-        let [a, b] = items.as_slice() else {
-            return None;
+        let (slot, extent) = match cur {
+            Val::Tuple(items) => {
+                let [a, b] = items.as_slice() else {
+                    return None;
+                };
+                self.operation(op, a, b)?
+            }
+            // Simplification removes an identity zip. A binary operation then
+            // reads the pair directly from the input column.
+            Val::Read(..) => {
+                let fields = Self::fields_of(cur)?;
+                if fields.len() != 2 {
+                    return None;
+                }
+                self.operation(
+                    op,
+                    fields.get(&tuple_field(0))?,
+                    fields.get(&tuple_field(1))?,
+                )?
+            }
+            _ => return None,
         };
-        let (slot, extent) = self.operation(op, a, b)?;
         Some(Val::Slot(slot, extent))
     }
 
