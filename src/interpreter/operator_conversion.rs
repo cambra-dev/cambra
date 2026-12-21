@@ -2257,6 +2257,15 @@ fn convert_lifted(
     ctx: &mut OpConversionContext,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
     let level = CurryLevel::new(ctx.level().index() + 1);
+    convert_chain_at(expr, input, level, ctx)
+}
+
+fn convert_chain_at(
+    expr: &Expr,
+    input: Option<Arc<dyn TileOperator>>,
+    level: CurryLevel,
+    ctx: &mut OpConversionContext,
+) -> Result<Arc<dyn TileOperator>, ConversionError> {
     let enclosing = ctx.level.replace(level);
     let converted = convert_as_chain(expr, input, ctx);
     ctx.level = enclosing;
@@ -4503,7 +4512,9 @@ fn build_commit_store(
             }
         }
         let outer = std::mem::replace(&mut ctx.in_attempts, true);
-        let body_op = convert_at(&w.body, Some(Arc::new(driver)), CurryLevel::new(1), ctx);
+        // An attempt can produce both the writes and the replies in one pointwise zip.
+        // A chain of one lets the scalar recognizer see that zip before its arms split.
+        let body_op = convert_chain_at(&w.body, Some(Arc::new(driver)), CurryLevel::new(1), ctx);
         ctx.in_attempts = outer;
         let body_op = body_op?;
         // A tap travels in the proposal. Once accepted the store owns its replies.
