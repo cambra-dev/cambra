@@ -3041,6 +3041,79 @@ fn the_materialized_storefront() {
     check_sink(&code, STOREFRONT_RESULT);
 }
 
+fn regrouping_sales(query: &str, expected: &str) {
+    let code = indoc! {r#"
+        import std::string
+        sales: Cell(Map(String, {region: String, category: String, amount: Int})) := empty_map()
+        out = test_sink()
+        def top() => Map(String, Int) requires Transaction:
+            lines = [(o.region, o.category, o.amount) for o in values(sales)]
+            rows = [(max([l.0 for l in g]), sum([l.2 for l in g])) for g in groupby(lines, \l -> (l.0, l.1))]
+            box([max([r.1 for r in g]) for g in groupby(rows, \r -> r.0)])
+        for id in ["p", "q"]:
+            with begin():
+                sales[id] := (region="eu", category="books", amount=5)
+                out << QUERY
+    "#};
+    check_sink(&code.replace("QUERY", query), expected);
+}
+
+// PIN: the sink's inferred type contains a transaction-local read.
+#[test]
+#[should_panic(expected = "Scope violation (compiler bug")]
+fn pin_regrouping_sales_in_a_stream_of_writes() {
+    regrouping_sales(r#"top()["eu"].unwrap_or(0)"#, "[5, 10]");
+}
+
+// PIN: with a string sink the same projection reaches planning, where
+// the new group domain reads the transaction pair out of scope.
+#[test]
+#[should_panic(expected = "reads a binder no term binder around it binds")]
+fn pin_regrouping_sales_with_a_string_sink() {
+    regrouping_sales(
+        r#"string::from_int(top()["eu"].unwrap_or(0))"#,
+        r#"["5", "10"]"#,
+    );
+}
+
+fn two_line_orders(query: &str, expected: &str) {
+    let code = indoc! {r#"
+        sales: Cell(Map(String, {region: String, category: String, amount: Int, category2: String, amount2: Int})) := empty_map()
+        out = test_sink()
+
+        @Materialize
+        def joined() => Map(String, {region: String, category: String, amount: Int, category2: String, amount2: Int}) requires Transaction:
+            box([o for o in values(sales) if o.amount > 0])
+
+        def report(region: String) => Int requires Transaction:
+            live = [o for o in values(joined()) if o.region == region]
+            items = [(o.category, o.amount) if i == 0 else (o.category2, o.amount2) for o in live for i in [0, 1] if i == 0 or o.category2 != ""]
+            totals = [sum([it.1 for it in g]) for g in groupby(items, \it -> it.0)]
+            n = sum([1 for o in live])
+            0 if n == 0 else max(totals)
+
+        for id in ["o", "p"]:
+            with begin():
+                sales[id] := (region="eu", category="books", amount=5, category2="toys", amount2=4)
+                out << QUERY
+    "#};
+    check_sink(&code.replace("QUERY", query), expected);
+}
+
+// PIN: lambda elimination loses the type of the region.
+#[test]
+#[should_panic(expected = "Type mismatch for type of __pair.0")]
+fn pin_two_line_orders_in_one_region() {
+    two_line_orders(r#"report("eu")"#, "[5, 10]");
+}
+
+// PIN: with both calls, the row lacks the product of order and line positions.
+#[test]
+#[should_panic(expected = "no collection in the enclosing row has domain")]
+fn pin_two_line_orders_in_two_regions() {
+    two_line_orders(r#"(report("eu"), report("us"))"#, "[(5, 0), (10, 0)]");
+}
+
 #[test]
 fn two_grouped_maps_in_one_result() {
     check_view(

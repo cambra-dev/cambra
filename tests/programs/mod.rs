@@ -37,6 +37,7 @@ mod hot_reload;
 mod http_accumulator;
 mod http_counter;
 mod http_greeter;
+mod indexed_storefront;
 mod inner_join;
 mod join_then_groupby;
 mod ledger_balance;

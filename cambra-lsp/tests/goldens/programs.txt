@@ -210,6 +210,43 @@ folds:
   22-23
   25-26
   28-29
+== tests/programs/indexed_storefront/program.cambra
+diagnostics:
+symbols:
+  module std::http 3:1-3:17 (name 3:8-3:17)
+  module std::io::stdin 4:1-4:22 (name 4:8-4:22)
+  module std::io::stdout 5:1-5:23 (name 5:8-5:23)
+  module std::string 6:1-6:19 (name 6:8-6:19)
+  variable orders 8:1-8:98 (name 8:1-8:7)
+  variable products 9:1-9:75 (name 9:1-9:9)
+  variable customers 10:1-10:52 (name 10:1-10:10)
+  function line 12:1-17:52 (name 12:5-12:9)
+  function joined 19:1-26:7 (name 20:5-20:11)
+  function report 28:1-35:70 (name 28:5-28:11)
+  function field 37:1-38:46 (name 37:5-37:10)
+  function number 40:1-41:53 (name 40:5-40:11)
+  variable step 43:1-43:10 (name 43:1-43:5)
+folds:
+  1-2 comment
+  12-13
+  14-17
+  16-17
+  20-21
+  20-22
+  22-26
+  23-25
+  23-26
+  28-35
+  32-33
+  34-35
+  37-38
+  40-41
+  44-58
+  48-58
+  49-50
+  51-52
+  53-57
+  54-56
 == tests/programs/inner_join/program.cambra
 diagnostics:
 symbols:

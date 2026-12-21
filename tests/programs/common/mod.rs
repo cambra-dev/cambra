@@ -27,6 +27,24 @@ pub fn expect_stdout_file(program_path: &Path, stdin_input: &str, expected: &[&s
     let mut command = cli::command();
     command.arg(program_path);
     let output = cli::run_output(command, ScratchDir::new(), stdin_input);
+    assert_output(program_path, output, expected);
+}
+
+/// A finite gallery run with a caller-supplied budget for the whole process.
+pub fn expect_stdin_program_within(
+    program_name: &str,
+    stdin_input: &str,
+    expected: &[&str],
+    limit: Duration,
+) {
+    let path = program_path(program_name);
+    let mut command = cli::command();
+    command.arg(&path);
+    let output = cli::run_output_within(command, ScratchDir::new(), stdin_input, limit);
+    assert_output(&path, output, expected);
+}
+
+fn assert_output(program_path: &Path, output: std::process::Output, expected: &[&str]) {
     let stdout = String::from_utf8(output.stdout).expect("stdout is UTF-8");
     let stderr = String::from_utf8_lossy(&output.stderr);
 
