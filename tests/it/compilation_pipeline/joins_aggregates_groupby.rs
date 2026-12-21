@@ -2247,6 +2247,96 @@ fn two_maps_over_the_same_cell_keep_their_own_keys(
     );
 }
 
+/// Each line carries its order's key and its position in that order's list. The last
+/// sum reads the filtered orders beside the grouped lines.
+#[test]
+fn group_lines_beside_the_filtered_orders_they_came_from() {
+    check_sink(
+        indoc! {r#"
+            orders: Cell(Map(Int, {items: List(Int), status: Int})) := empty_map()
+            out = test_sink()
+            def report() => Int requires Transaction:
+                live = [o for o in values(orders) if o.status > 0]
+                lines = [it for o in live for it in o.items]
+                rows = [sum(g) for g in groupby(lines, \l -> l)]
+                sum(rows) + sum([o.status for o in live])
+            with begin():
+                orders[1] := (items=box([2, 3]),status=1)
+                orders[2] := (items=box([2]),status=0)
+                out << report()
+        "#},
+        "[6]",
+    );
+}
+
+/// A tuple key reads both the order and its item. The cancelled order contributes
+/// neither a key nor a quantity.
+#[test]
+fn a_tuple_group_over_filtered_orders_and_items() {
+    check_sink(
+        indoc! {r#"
+            orders: Cell(Map(Int, {items: List(Int), status: Int})) := empty_map()
+            out = test_sink()
+            def report() => Int requires Transaction:
+                live = [o for o in values(orders) if o.status > 0]
+                lines = [(o.status, it) for o in live for it in o.items]
+                rows = [sum([l.1 for l in g]) for g in groupby(lines, \l -> (l.0, l.1))]
+                sum(rows) + sum([o.status for o in live])
+            with begin():
+                orders[1] := (items=box([2, 3]),status=1)
+                orders[2] := (items=box([2]),status=0)
+                out << report()
+        "#},
+        "[6]",
+    );
+}
+
+// PIN: grouping those totals a second time by the order's status exceeds the
+// memory budget. The larger of the two group sums is 3 and the status adds 1.
+#[ignore = "over 10 GiB in debug; see a_tuple_group_over_filtered_orders_and_items"]
+#[test]
+fn pin_a_second_group_over_filtered_orders_and_items() {
+    check_sink(
+        indoc! {r#"
+            orders: Cell(Map(Int, {items: List(Int), status: Int})) := empty_map()
+            out = test_sink()
+            def report() => Int requires Transaction:
+                live = [o for o in values(orders) if o.status > 0]
+                lines = [(o.status, it) for o in live for it in o.items]
+                rows = [(max([l.0 for l in g]), sum([l.1 for l in g])) for g in groupby(lines, \l -> (l.0, l.1))]
+                top = [max([r.1 for r in g]) for g in groupby(rows, \r -> r.0)]
+                sum(top) + sum([o.status for o in live])
+            with begin():
+                orders[1] := (items=box([2, 3]),status=1)
+                orders[2] := (items=box([2]),status=0)
+                out << report()
+        "#},
+        "[4]",
+    );
+}
+
+// PIN: the flattened collection is the only input to the grouping. Its domain still
+// reads the name of the earlier collection under the group membership.
+#[should_panic(expected = "reads a binder no term binder around it binds")]
+#[test]
+fn pin_group_lines_from_a_filtered_collection_of_orders() {
+    check_sink(
+        indoc! {r#"
+            orders: Cell(Map(Int, {items: List(Int), status: Int})) := empty_map()
+            out = test_sink()
+            def report() => Map(Int, Int) requires Transaction:
+                live = [o for o in values(orders) if o.status > 0]
+                lines = [it for o in live for it in o.items]
+                box([sum(g) for g in groupby(lines, \l -> l)])
+            with begin():
+                orders[1] := (items=box([2, 3]),status=1)
+                orders[2] := (items=box([2]),status=0)
+                out << report()
+        "#},
+        "[[2: 2, 3: 3]]",
+    );
+}
+
 /// A per-group count whose body does not read the row, `sum([1 for s in g])`. The body that reads
 /// the row is `a_binop_pairs_two_projections_at_the_grouped_row`.
 #[test]

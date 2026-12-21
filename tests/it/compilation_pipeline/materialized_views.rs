@@ -777,9 +777,7 @@ const FILTERED_GROUPS_SCRIPT: &str = indoc! {r#"
 "#};
 
 /// A group-by over a filtered source: the groups' domain is refined by the filter and by the
-/// key, and the key reads the filter's comprehension at the written position. The plain
-/// function answers wrongly (`pin_a_group_by_over_a_filtered_cell_sums_every_group_alike`), so
-/// the values are worked by hand.
+/// key, and the key reads the filter's comprehension at the written position.
 #[test]
 fn groups_of_a_filtered_source() {
     let code = formatdoc! {"
@@ -789,16 +787,12 @@ fn groups_of_a_filtered_source() {
             box([sum([o.qty for o in g]) for g in groupby([o for o in values(orders) if o.qty > 1], \\o -> o.sku)])
 
         {FILTERED_GROUPS_SCRIPT}"};
-    check_sink(&code, r#"[["p": 2, "q": 4], ["p": 2, "q": 7], ["q": 3]]"#);
+    check_view(&code, r#"[["p": 2, "q": 4], ["p": 2, "q": 7], ["q": 3]]"#);
 }
 
-// PIN: a group-by over a filtered comprehension of a cell, in a function read in a transaction,
-// sums every member of the filtered collection into each group: each group's domain carries
-// the filter and the key equality through `erase_refinements`, and a later phase drops the
-// key equality. The same term over a let-bound map answers correctly.
+/// The filter excludes the second order, and the key separates the two survivors.
 #[test]
-#[should_panic(expected = "assertion `left == right` failed")]
-fn pin_a_group_by_over_a_filtered_cell_sums_every_group_alike() {
+fn a_group_by_over_a_filtered_cell_separates_the_surviving_orders() {
     check_sink(
         indoc! {r#"
         xs: Cell(Map(String, {sku: String, qty: Int})) := box(map([("a", (sku="p", qty=2)), ("b", (sku="p", qty=1)), ("c", (sku="q", qty=4))]))
@@ -1400,14 +1394,14 @@ fn pin_a_filtered_outer_generator_with_an_inner_sum() {
 }
 
 /// The plain function of an equi-join written as one comprehension with two generators and an
-/// equality filter is not planned: in a transaction, planning refuses "a dependent tuple whose
-/// second component … is not a membership reading the first", and over two maps outside one, "a
-/// join whose arm's extent holds keys the arm does not". Written as a sum per order of a filtered sum over products,
-/// it compiles, and that form is the one `an_equi_join_follows_writes_of_either_cell`
+/// equality filter is not planned. In a transaction, no collection in the enclosing row
+/// supplies the product domain. Over two maps outside one the refusal is "a join whose
+/// arm's extent holds keys the arm does not". Written as a sum per order of a filtered
+/// sum over products, it compiles. This is the form `an_equi_join_follows_writes_of_either_cell`
 /// materializes. Materialized, the one-comprehension form derives, and its seed, the sum over
 /// the cells' initial values, reaches the second refusal.
 #[test]
-#[should_panic(expected = "is not a membership reading the first is not supported yet")]
+#[should_panic(expected = "is neither a projection nor a membership reading the row")]
 fn pin_a_comprehension_with_two_generators_and_an_equality_filter() {
     let code = indoc! {r#"
         orders: Cell(Map(Int, {sku: Int, qty: Int})) := empty_map()
@@ -1520,10 +1514,10 @@ const STOREFRONT: &str = indoc! {r#"
 /// The European toy sales total 6 + 8, above the 5 for books. The US sale is 15 for books.
 const STOREFRONT_RESULT: &str = r#"[(active: ["eu": 2, "us": 1], top: ["eu": 14, "us": 15])]"#;
 
-// PIN: planning cannot enumerate the dependent pair of an order key and the item index
-// within that order when the whole pair is a component of a larger dependent tuple.
+// PIN: the full report returns 15 for both regions. The European maximum is 14.
+// The two successive groupings alone are pinned in `joins_aggregates_groupby`.
 #[test]
-#[ignore = "over 60 s and 5 GB in debug; see a_group_by_in_a_transaction_uses_the_whole_key"]
+#[ignore = "over 60 s and 15 GiB; see a_tuple_group_over_filtered_orders_and_items"]
 fn pin_the_plain_storefront() {
     check_sink(STOREFRONT, STOREFRONT_RESULT);
 }
@@ -1561,10 +1555,10 @@ fn pin_a_group_by_over_a_generator_through_a_cell_lookup_in_a_function() {
 }
 
 // PIN: the group-by of `pin_a_group_by_over_a_generator_through_a_cell_lookup_in_a_function`
-// written in the transaction fails in planning: the generator's dependent tuple has a second
-// component that is not a membership reading the first.
+// written in the transaction fails in planning. The row carries the carts, but no
+// collection indexed by the dependent pair of a cart key and a line position.
 #[test]
-#[should_panic(expected = "is not a membership reading the first is not supported yet")]
+#[should_panic(expected = "is neither a projection nor a membership reading the row")]
 fn pin_a_group_by_over_a_generator_through_a_cell_lookup_in_a_transaction() {
     let code = formatdoc! {r#"
         {CART_LINES}
@@ -1745,9 +1739,7 @@ fn a_filtered_minimum_loses_its_cheapest_order() {
     );
 }
 
-/// A per-group minimum over a filtered source, through [`FILTERED_GROUPS_SCRIPT`]. The plain
-/// function answers wrongly (`pin_a_group_by_over_a_filtered_cell_sums_every_group_alike`), so
-/// the values are worked by hand.
+/// A per-group minimum over a filtered source, through [`FILTERED_GROUPS_SCRIPT`].
 #[test]
 #[ignore = "over 5 GB in debug; see a_filtered_minimum_loses_its_cheapest_order"]
 fn a_per_group_minimum_of_a_filtered_source() {
@@ -1758,7 +1750,7 @@ fn a_per_group_minimum_of_a_filtered_source() {
             box([min([o.price for o in g]) for g in groupby([o for o in values(orders) if o.qty > 1], \\o -> o.sku)])
 
         {FILTERED_GROUPS_SCRIPT}"};
-    check_sink(&code, r#"[["p": 5, "q": 2], ["p": 5, "q": 1], ["q": 1]]"#);
+    check_view(&code, r#"[["p": 5, "q": 2], ["p": 5, "q": 1], ["q": 1]]"#);
 }
 
 /// The maintained views of the acceptance list, each over `orders` and `products` (from
@@ -2195,9 +2187,8 @@ fn harness(#[case] ty: &str, #[case] definition: &str, #[values(1, 2, 3, 4)] see
     check_harness(ty, definition, seed);
 }
 
-/// A group-by over a filtered source, whose plain function answers wrongly
-/// (`pin_a_group_by_over_a_filtered_cell_sums_every_group_alike`), checked against the value the
-/// script computes: for each SKU of an order with `qty > 1`, the aggregate of those orders' `field`.
+/// The script supplies an independent answer for both the plain and the maintained
+/// group-by: for each SKU of an order with `qty > 1`, aggregate those orders' `field`.
 #[rstest]
 #[timeout(Duration::from_secs(240))]
 #[case::sum("sum", "qty")]
@@ -2233,7 +2224,7 @@ fn harness_groups_of_a_filtered_source(
             groups
         })
         .collect();
-    assert_eq!(fed(&code), render_maps(&expected), "program:\n{code}");
+    check_view(&code, &render_maps(&expected));
 }
 
 // ---------------------------------------------------------------------------

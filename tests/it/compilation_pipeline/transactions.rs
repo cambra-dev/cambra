@@ -12179,9 +12179,8 @@ fn lookups_keyed_by_the_inner_set_read_in_its_arm() {
     );
 }
 
-// PIN: an inner map rebuilt from its own entries in a `match` arm. Planning meets a dependent
-// tuple whose second component is the filtered inner map, which is not a membership reading the
-// first.
+// PIN: an inner map rebuilt from its own entries in a `match` arm. The row does not
+// carry a collection indexed by the union of the filtered positions and the new one.
 #[test]
 fn pin_an_inner_map_rebuilt_in_its_arm() {
     check_compile_error(
@@ -12196,7 +12195,7 @@ fn pin_an_inner_map_rebuilt_in_its_arm() {
                         idx["k"] := box(map([(x, x) for u in [()]]))
         sum([1 for m in values(await_final(idx)) for k in values(m)])
     "#},
-        "a dependent tuple whose second component",
+        "no collection in the enclosing row has domain",
     );
 }
 

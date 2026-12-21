@@ -333,22 +333,25 @@ pub(super) fn keys_family(
     if let Type::WitnessProjection(projection) = &component
         && ccl_utils::is_free(&x, &projection.term)
     {
-        return row_keys_family(&x, enclosing, &component, &projection.term, ctx);
+        let collection = unbox_row(&projection.term)?;
+        return row_keys_family(&x, enclosing, &component, collection, ctx);
     }
-    let image = component
-        .refinements()
-        .iter()
-        .find_map(|r| {
-            r.membership_collection()
-                .filter(|collection| ccl_utils::is_free(&x, collection))
-                .map(Duplicate::duplicate)
-        })
-        .ok_or_else(|| {
+    let Some(image) = component.refinements().iter().find_map(|r| {
+        r.membership_collection()
+            .filter(|collection| ccl_utils::is_free(&x, collection))
+            .map(Duplicate::duplicate)
+    }) else {
+        // A row can hold a collection keyed by the whole component. Its domain is stated
+        // at earlier fields of that row, so compare the projections opened at the same 𝑥.
+        let row = Expr::var(&x).with_ty(enclosing.clone());
+        let collection = carried_collection(&row, &component).ok_or_else(|| {
             format!(
-                "a dependent tuple whose second component {component} is not a membership \
-                 reading the first is not supported yet"
+                "no collection in the enclosing row has domain {component}, and that domain \
+                 is neither a projection nor a membership reading the row"
             )
         })?;
+        return row_keys_family(&x, enclosing, &component, collection, ctx);
+    };
     let keys = component.peel_refinements().clone();
     let indices = image
         .ty
@@ -425,37 +428,60 @@ pub(super) fn keys_family(
     )
 }
 
-/// [`keys_family`] for a component projected through the row: `𝑥 ↦ map_domain(unbox(𝑡(𝑥)))`.
+/// The collection in `row` with domain `keys`. A dependent product carries each later
+/// field at the earlier fields of the same row, which [`Expr::projection_of`] substitutes.
+fn carried_collection(row: &Expr, keys: &Type) -> Option<Expr> {
+    let part = |i| carried_collection(&Expr::projection_of(row, i), keys);
+    match row.ty.peel_refinements() {
+        Type::Fun {
+            fun_kind, domain, ..
+        } if fun_kind.resolved().is_data() && domain.as_ref() == keys => {
+            Some(row.clone_preserving_ids())
+        }
+        Type::Tuple(fields) => (0..fields.len()).find_map(part),
+        Type::DepTuple(fields) => (0..fields.len()).find_map(part),
+        Type::Record(fields) => fields.iter().find_map(|(label, ty)| {
+            let projection =
+                Expr::proj_field(label.clone()).with_ty(Type::fun(row.ty.clone(), ty.clone()));
+            let field = Expr::apply(row.clone_preserving_ids(), projection).with_ty(ty.clone());
+            carried_collection(&field, keys)
+        }),
+        _ => None,
+    }
+}
+
+/// The collection whose domain the projection through `row` names.
+fn unbox_row(row: &Rc<Expr>) -> Result<Expr, String> {
+    let _g = provenance::enter(
+        row.node_id(),
+        "planning.row_keys",
+        provenance::Nature::Machinery,
+    );
+    let stamp = crate::ccl::ty::unbox_type(&row.ty)
+        .ok_or_else(|| format!("a projected value has a sum type, got {}", row.ty))?;
+    let unboxed_ty = crate::ccl::ty::unboxed_type(&row.ty, row)
+        .ok_or_else(|| format!("a projected value has a sum type, got {}", row.ty))?;
+    let term = {
+        let _frame = provenance::copy_frame("planning.row_keys_term");
+        (**row).duplicate()
+    };
+    Ok(Expr::apply(term, Expr::builtin(Builtin::Unbox).with_ty(stamp)).with_ty(unboxed_ty))
+}
+
+/// [`keys_family`] for the collection the row carries: `𝑥 ↦ map_domain(𝑡(𝑥))`.
 fn row_keys_family(
     x: &Name,
     enclosing: &Type,
     component: &Type,
-    row: &Rc<Expr>,
+    collection: Expr,
     ctx: &mut PlanningCtx,
 ) -> Result<Expr, String> {
-    let (unboxed, unboxed_ty) = {
-        let _g = provenance::enter(
-            row.node_id(),
-            "planning.row_keys",
-            provenance::Nature::Machinery,
-        );
-        let stamp = crate::ccl::ty::unbox_type(&row.ty)
-            .ok_or_else(|| format!("a projected value has a sum type, got {}", row.ty))?;
-        let unboxed_ty = crate::ccl::ty::unboxed_type(&row.ty, row)
-            .ok_or_else(|| format!("a projected value has a sum type, got {}", row.ty))?;
-        let term = {
-            let _frame = provenance::copy_frame("planning.row_keys_term");
-            (**row).duplicate()
-        };
-        let unboxed = Expr::apply(term, Expr::builtin(Builtin::Unbox).with_ty(stamp))
-            .with_ty(unboxed_ty.clone());
-        (unboxed, unboxed_ty)
-    };
+    let collection_ty = collection.ty.clone();
     let per_row = predicates::eliminate_lifted(
-        Expr::lambda(x, Occurrence::mint(), enclosing.clone(), unboxed).with_ty(Type::pi(
+        Expr::lambda(x, Occurrence::mint(), enclosing.clone(), collection).with_ty(Type::pi(
             x.clone(),
             enclosing.clone(),
-            unboxed_ty.clone(),
+            collection_ty,
         )),
     )
     .map_err(|e| format!("eliminating a dependent tuple's row collection: {e:?}"))?;
@@ -493,7 +519,7 @@ fn row_keys_family(
     );
     let keys = yielded
         .domain()
-        .ok_or_else(|| format!("a row's unboxed collection is a function, got {yielded}"))?;
+        .ok_or_else(|| format!("a row's collection is a function, got {yielded}"))?;
     let map_domain = Expr::builtin(Builtin::MapDomain)
         .with_ty(Type::fun(yielded, Type::data_fun(keys.clone(), keys)));
     elements.push(map_domain);

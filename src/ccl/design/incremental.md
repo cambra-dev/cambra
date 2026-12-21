@@ -1340,11 +1340,10 @@ Each pin is a test in `tests/it/compilation_pipeline/materialized_views.rs`.
 | `pin_a_group_by_over_a_generator_through_a_cell_lookup_in_a_function` | lambda elimination | the plain function of the inverted index |
 | `pin_a_group_by_over_a_generator_through_a_cell_lookup_in_a_transaction` | planning | the inverted index, written in a transaction |
 | `pin_a_generator_over_a_boxed_maps_lookup_at_its_keys` | an inference panic | a generator over a boxed map's lookup at each of its keys |
-| `pin_the_plain_storefront` | planning | a dependent pair of order and item keys under a loop |
+| `pin_the_plain_storefront` | a wrong answer | both regions get the same maximum |
 | `pin_a_guarded_generator_over_a_cell_before_a_dependent_generator` | an inference scope violation | the composite's `lines` |
 | `pin_a_helper_summing_a_looked_up_records_list` | operator conversion | a helper summing a looked-up record's list |
-| `pin_a_group_by_over_a_filtered_cell_sums_every_group_alike` | a wrong answer | the plain function of a group-by over a filtered cell |
-| `pin_a_group_by_over_a_filtered_cell_fed_to_a_sink` | scoping | the same group-by fed to a sink in a transaction |
+| `pin_a_group_by_over_a_filtered_cell_fed_to_a_sink` | scoping | a group-by over a filtered cell fed to a sink in a transaction |
 | `pin_a_lookup_sum_after_a_whole_write_of_an_empty_map` | operator conversion | a whole write of a cell that a lookup's sum reads |
 | `pin_a_map_literal_summed_through_a_map_parameter` | `post-lambda-elim` check | a whole write of a cell with a map literal |
 | `pin_a_whole_write_from_another_cell_read_back` | `post-transact` check | a view read after a whole write of another cell's value |
@@ -1359,8 +1358,10 @@ Each pin is a test in `tests/it/compilation_pipeline/materialized_views.rs`.
 | `pin_a_map_literal_of_a_thousand_pairs_compiles_quickly` | compile time, about 23 s | a cell initialised with a map of 1,000 pairs |
 
 The two compile-time pins use release builds. They and the plain storefront are
-`#[ignore]`d. The storefront takes over 60 seconds and 5 GB in a test build before planning
-refuses the dependent pair.
+`#[ignore]`d. The storefront takes over 60 seconds and 15 GiB. Its two successive groupings
+alone take over 10 GiB in debug (`pin_a_second_group_over_filtered_orders_and_items` in
+`tests/it/compilation_pipeline/joins_aggregates_groupby.rs`). The first grouping runs
+in the ordinary suite, including a filter on the orders and a tuple key over their items.
 
 Lambda elimination turns a data lambda whose own parameter is refined by an enclosing lambda's
 parameter, and whose body does not read that parameter, into one `const` collection, and drops the
@@ -1375,9 +1376,8 @@ four seeded scripts of eight transactions, two over cells that start empty and t
 start with entries. The transactions run inside a `for` loop over the script. Each transaction
 writes an order, a product and an order, each slot an insert or overwrite, a removal of a present
 or absent key, or nothing, over small key ranges. After every transaction it compares the view
-with the plain function. A group-by over a filtered source, whose
-plain function is pinned, is compared with the value the script computes in Rust
-(`harness_groups_of_a_filtered_source`).
+with the plain function. For a group-by over a filtered source the harness compares both runs
+with the sums and minima the script computes in Rust (`harness_groups_of_a_filtered_source`).
 
 ### Operational cost
 
