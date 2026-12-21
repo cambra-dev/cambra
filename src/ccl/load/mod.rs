@@ -43,6 +43,10 @@ const STD_MODULES: &[(&str, &str)] = &[
         include_str!("../../../stdlib/src/std/io/stdout.cambra"),
     ),
     (
+        "std::http::events",
+        include_str!("../../../stdlib/src/std/http/events.cambra"),
+    ),
+    (
         "std::http::serve",
         include_str!("../../../stdlib/src/std/http/serve.cambra"),
     ),

@@ -68,7 +68,7 @@
 //! - [`comprehension`] — list-comprehension and generator-expression lowering.
 //! - [`sinks`] — recognizing a sink-declaring statement, and refusing one outside the
 //!   top-level block.
-//! - [`http`] — the `@Builtin` declarations of `std::http::serve`, and route registration.
+//! - [`http`] — HTTP `@Builtin` declarations and route registration.
 //! - [`nominal`] — lowering `type` declarations and binding their constructors.
 //! - [`modules`] — lowering a program of several modules, each lowered once and each
 //!   run of it created from that lowering.
@@ -102,7 +102,7 @@ use crate::{
     },
     interpreter::{
         DataSink,
-        http_server::{SharedHttpServer, UnopenedRoute, UnopenedRouteSink},
+        http_server::{EventServer, SharedHttpServer, UnopenedRoute, UnopenedRouteSink},
     },
 };
 use smol_str::SmolStr;
@@ -439,10 +439,26 @@ pub enum Endpoints {
     Inherited,
 }
 
+/// Each port is dedicated to one transport. Both support multiple paths.
+pub enum HttpListener {
+    Responses(SharedHttpServer),
+    Events(EventServer),
+}
+
+impl HttpListener {
+    pub(super) fn unregister(&self, method: &str, path: &str) {
+        match self {
+            Self::Responses(server) => server.unregister(method, path),
+            Self::Events(server) => server.unregister(path),
+        }
+    }
+}
+
 /// One HTTP route as lowering knows it: its reply sink and the address
 /// it serves.
 #[derive(Clone)]
 pub struct LoweredRoute {
+    kind: RouteKind,
     pub(super) sink: Arc<dyn DataSink>,
     pub(super) port: u16,
     pub(super) method: String,
@@ -540,14 +556,14 @@ pub struct LoweringContext {
     #[cfg(test)]
     pub(super) test_sinks: HashMap<String, Arc<crate::interpreter::TestSink>>,
 
-    /// One [`SharedHttpServer`] per TCP port, shared across all HTTP routes
+    /// One [`HttpListener`] per TCP port, shared across all HTTP routes
     /// that use the same port.  Created lazily on the first route on a port
-    /// and reused for all subsequent ones, so only a single `tiny_http::Server`
+    /// and reused for all subsequent ones, so only a single HTTP listener
     /// binds each port.
     ///
     /// `pub(super)` so the statement submodule's HTTP route wiring can create
     /// and reuse the per-port server.
-    pub(super) shared_servers: HashMap<u16, Arc<SharedHttpServer>>,
+    pub(super) shared_servers: HashMap<u16, Arc<HttpListener>>,
 
     /// Every HTTP route this context knows: those seeded from the
     /// registry and those this pass opened, by the route's source name.
@@ -870,8 +886,8 @@ pub(crate) enum ProgramOutput {
 /// module, or its shared import, registers it ([`LoweringContext::register_sinks`]).
 #[derive(Debug, Clone)]
 enum DeclaredSink {
-    /// `std::http::serve`'s `@Builtin` response Feed declared at `span`, its name written at
-    /// `name_span`: its route, and the binding its responses are read through.
+    /// An HTTP `@Builtin` Feed declared at `span`, with its name at `name_span`.
+    /// The binding carries responses or text events according to the route kind.
     Http {
         route: Box<HttpRoute>,
         responses: String,
@@ -1152,7 +1168,7 @@ impl LoweringContext {
     /// until the next pass replaced this context, which is a compilation later
     /// than the pass that stopped serving it. Lowering is finished by the time
     /// this is called, so nothing looks a port up afterwards.
-    pub fn take_servers(&mut self) -> impl Iterator<Item = (u16, Arc<SharedHttpServer>)> + use<> {
+    pub fn take_servers(&mut self) -> impl Iterator<Item = (u16, Arc<HttpListener>)> + use<> {
         std::mem::take(&mut self.shared_servers).into_iter()
     }
 
@@ -1176,7 +1192,7 @@ impl LoweringContext {
         sources: impl IntoIterator<Item = (String, crate::ccl::SourceDefinition)>,
         named_sources: impl IntoIterator<Item = String>,
         routes: impl IntoIterator<Item = (String, LoweredRoute)>,
-        servers: impl IntoIterator<Item = (u16, Arc<SharedHttpServer>)>,
+        servers: impl IntoIterator<Item = (u16, Arc<HttpListener>)>,
     ) {
         self.sources.extend(sources);
         self.named_sources.extend(named_sources);
@@ -1289,35 +1305,33 @@ impl LoweringContext {
             };
             match bound.and_then(|sink| self.register_sink_binding(key(name), sink, span)) {
                 Ok(()) => {
+                    let response_route = match sink {
+                        DeclaredSink::Http { route, .. } if route.kind == RouteKind::Responses => {
+                            Some(route)
+                        }
+                        _ => None,
+                    };
                     let output = SinkOutput {
-                        subject: match sink {
-                            DeclaredSink::Http { route, .. } => Some(format!(
+                        subject: response_route.map(|route| {
+                            format!(
                                 "the response collection for HTTP route `{}` (call `respond`)",
                                 route.describe()
-                            )),
-                            DeclaredSink::Stdout { .. } => None,
-                            #[cfg(test)]
-                            DeclaredSink::Test { .. } => None,
-                        },
-                        required: matches!(sink, DeclaredSink::Http { .. }),
+                            )
+                        }),
+                        required: response_route.is_some(),
                         key: key(name),
                         binding: binding.clone(),
                         label: owner.label(name),
                         name_span: sink.name_span(),
                     };
-                    match sink {
-                        DeclaredSink::Http { route, .. } => {
-                            self.sink_domains.insert(
-                                output.label.clone(),
-                                (
-                                    Type::DataSource(route.source_name().into()),
-                                    route.describe(),
-                                ),
-                            );
-                        }
-                        DeclaredSink::Stdout { .. } => {}
-                        #[cfg(test)]
-                        DeclaredSink::Test { .. } => {}
+                    if let Some(route) = response_route {
+                        self.sink_domains.insert(
+                            output.label.clone(),
+                            (
+                                Type::DataSource(route.source_name().into()),
+                                route.describe(),
+                            ),
+                        );
                     }
                     registered.push(output);
                 }
@@ -1705,8 +1719,8 @@ impl LoweringContext {
 /// ([`marked_nodes`]).
 pub(crate) const EXPRESSION_STATEMENT: RewriteLabel = "lower.expression_statement";
 
-/// The rewrite label of the `Defer` a sink binding lowers to: `out = test_sink()`, the response
-/// Feed `std::http::serve` declares, or standard output's Feed in `std::io::stdout`. A
+/// The rewrite label of the `Defer` a sink binding lowers to: `out = test_sink()`, an HTTP
+/// response or event Feed, or standard output's Feed in `std::io::stdout`. A
 /// contribution to the feed causes `AffectWorld` (`docs/chl-spec.md`, "Output outside the
 /// program"). Lowering registers the sink by name beside the tree, and every copy of the binding
 /// keeps its label, so inference finds each run's sinks by it ([`marked_nodes`]).

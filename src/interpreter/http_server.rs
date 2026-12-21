@@ -11,6 +11,9 @@
 //! body. The embedded run module constructs nominal Request values from these
 //! tuples. Each admitted request receives a monotonically increasing uint index.
 
+mod events;
+pub use events::EventServer;
+
 use std::{
     collections::HashMap,
     io::Read,
@@ -33,6 +36,9 @@ use crate::interpreter::{
     tiling::{Predicate, Tile},
     tuple_field,
 };
+
+// CHL serves all IPv4 interfaces. In-process tests bind only the loopback interface.
+pub(crate) const BIND_ADDRESS: &str = if cfg!(test) { "127.0.0.1" } else { "0.0.0.0" };
 
 // TODO: Make request limits configurable once the record API makes configuration ergonomic.
 const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
@@ -257,8 +263,8 @@ impl SharedHttpServer {
     /// returned immediately at construction rather than causing a silent hang
     /// after the program appears to start successfully.
     pub fn new(port: u16) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let server = Arc::new(Server::http(format!("0.0.0.0:{port}"))?);
-        debug!("HTTP server listening on 0.0.0.0:{port}");
+        let server = Arc::new(Server::http(format!("{BIND_ADDRESS}:{port}"))?);
+        debug!("HTTP server listening on {BIND_ADDRESS}:{port}");
 
         let routes: RouteMap = Arc::new(Mutex::new(RouteTable {
             senders: HashMap::new(),
@@ -613,9 +619,9 @@ pub fn reserve_test_port() -> u16 {
         if lock.try_lock().is_err() {
             continue;
         }
-        // Probe the same wildcard address `Server::http` will bind, so a
-        // listener on any interface — not just loopback — rules the port out.
-        if TcpListener::bind(("0.0.0.0", candidate)).is_err() {
+        // Probe exactly the address the in-process HTTP listeners bind. A wildcard
+        // listener and a loopback listener can hold the same port on macOS.
+        if TcpListener::bind((BIND_ADDRESS, candidate)).is_err() {
             continue;
         }
         RESERVED.lock().unwrap().push(lock);

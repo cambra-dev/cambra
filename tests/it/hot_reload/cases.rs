@@ -8,7 +8,7 @@ use rstest_log::rstest;
 
 use cambra::{
     ccl::context::{GlobalContext, Phase, ReuseTally},
-    interpreter::{TestSink, Value, operator_conversion::VarPath},
+    interpreter::{TestSink, Value, http_server::BIND_ADDRESS, operator_conversion::VarPath},
     live_program::{LiveProgram, MAIN_BRANCH, ReloadReport},
 };
 
@@ -2581,7 +2581,7 @@ fn a_reload_may_not_drop_state() {
 fn a_version_naming_an_unbindable_port_is_refused() {
     let port = reserve_test_port();
     let taken = reserve_test_port();
-    let held = std::net::TcpListener::bind(("0.0.0.0", taken)).expect("hold the port");
+    let held = std::net::TcpListener::bind((BIND_ADDRESS, taken)).expect("hold the port");
 
     let (mut ctx, mut live) = start_sink(&source("guestbook", port));
     assert_eq!(

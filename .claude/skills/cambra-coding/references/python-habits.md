@@ -90,8 +90,8 @@ rule.
 The builtin functions are `sum`, `max`, `min`, `groupby`, `set`, `map`, `box`, `empty_map`,
 `await_final`, `begin` and `summon`; any other name is unbound. `Option` and the
 operator traits, `Iterable` and `Indexable`, and `keys(c)` and `values(c)` come from `std` and
-need no import. `std::http::serve` is the one std module a program runs. `std::http` holds the
-request and response types and the helpers that build a response, such as `http::ok_text`,
+need no import. A program runs `std::http::serve` and imports `std::http::events`.
+`std::http` holds the types and helpers that build a response, such as `http::ok_text`,
 `std::string` the string functions, `std::encoding` the encodings, `std::hash` the hashes,
 `std::math` the integer functions, `std::time` the clock and durations, `std::random` random
 values, and `std::io` standard input and output

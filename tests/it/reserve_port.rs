@@ -9,7 +9,7 @@
 
 use std::{collections::HashSet, net::TcpListener, thread};
 
-use cambra::interpreter::http_server::reserve_test_port;
+use cambra::interpreter::http_server::{BIND_ADDRESS, reserve_test_port};
 
 /// The reservation must be exclusive *within* the process too: `cargo test` runs
 /// a binary's tests as threads, so two concurrent calls handed the same port
@@ -39,9 +39,10 @@ fn reserve_test_port_is_exclusive_across_threads() {
 
 /// A reserved port must still be bindable by the caller — the bind probe's
 /// listener has to be closed, not leaked into the static that holds the locks —
-/// and bindable on the same wildcard address `SharedHttpServer::new` uses.
+/// and bindable on the same address `SharedHttpServer::new` uses.
 #[test]
 fn reserved_port_is_bindable_by_the_caller() {
     let port = reserve_test_port();
-    TcpListener::bind(("0.0.0.0", port)).expect("reserved port must be bindable by its reserver");
+    TcpListener::bind((BIND_ADDRESS, port))
+        .expect("reserved port must be bindable by its reserver");
 }

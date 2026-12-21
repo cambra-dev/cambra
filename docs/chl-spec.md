@@ -5303,6 +5303,26 @@ across all runs in the program. A module can take an address from `const param` 
 and run `std::http::serve` with those arguments. The module declares its route with `@Builtin`
 declarations ([9.16 The std root](#916-the-std-root)), so no name is reserved in other modules.
 
+**[Interim] Server-sent events.** `import std::http::events(port="8080", path="/events") as live`
+opens a GET route under the same address and uniqueness rules. Event routes may
+share a port with other event routes. They require a separate port from ordinary HTTP
+routes. The listener supplies no cross-origin access headers. A browser page served from
+another port needs a same-origin proxy or an explicitly configured cross-origin gateway.
+Like ordinary routes, the listener binds all IPv4 interfaces. No authentication is provided.
+
+Both arguments are String constants. `live::send(text)` contributes one String to a private output
+Feed and causes `AffectWorld`. Every connected client of this route receives the same
+public messages. Each string is one UTF-8 message.
+CR, LF and CRLF line endings become LF in the message.
+Independent contributions have no specified order.
+
+The route broadcasts future contributions. It keeps no history and assigns no event IDs.
+A reconnect receives no replay. A client that falls behind the bounded output queue
+is disconnected. A message over 64 KiB of UTF-8 disconnects all current clients.
+An event route opens no request collection. A program needs an input
+that stays open to keep sending. Its HTTP response and message framing follow the
+[HTML event stream format](https://html.spec.whatwg.org/multipage/server-sent-events.html).
+
 Additional sources can be registered for tests and demos. The proposed `std::time` API adds a
 clock read ([7.5 Time [Decided]](#75-time-decided)).
 
@@ -7324,7 +7344,8 @@ makes a module shareable makes its runs imports ([9.18 Reloading a program of
 modules](#918-reloading-a-program-of-modules)). A run passed as an
 argument carries its state into the module it is passed to, which an import cannot share, so
 `run shop(counter=c)` with a run `c` is legal whatever `shop`'s top level does. The check is per
-module: a module that serves a route or holds a run's state is run, whatever else it exports.
+module. A module that opens a request source or holds a run's state is run, whatever else
+it exports. The event route only binds a sink, so its module is imported.
 
 - **A top level that opens a source or takes a reading requires `ObserveWorld`,** and one that feeds
   a sink causes `AffectWorld`. Its module is run. Binding a sink causes nothing.

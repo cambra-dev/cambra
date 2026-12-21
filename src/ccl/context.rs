@@ -48,7 +48,6 @@ use crate::{
     },
     interpreter::{
         DataSink, SourceRegistry, SubscribeContext,
-        http_server::SharedHttpServer,
         operator_conversion::{
             ConversionError, OpConversionContext, OperatorMap, convert_outputs_to_operators,
             convert_to_operators,
@@ -895,7 +894,7 @@ pub use crate::interpreter::operator_conversion::{ReuseTally, StateConflict, Unr
 /// needed to stop serving it.
 struct HttpRoute {
     route: LoweredRoute,
-    server: Arc<SharedHttpServer>,
+    server: Arc<crate::ccl::lower::HttpListener>,
 }
 
 /// The data sources and sinks a program holds open, and the HTTP listeners
@@ -921,7 +920,7 @@ pub struct SourceSinkRegistry {
     /// differently.
     http_routes: HashMap<String, HttpRoute>,
     /// One listener per bound TCP port.
-    shared_servers: HashMap<u16, Arc<SharedHttpServer>>,
+    shared_servers: HashMap<u16, Arc<crate::ccl::lower::HttpListener>>,
     /// Test sinks a test holds a handle on, by binding name.
     ///
     /// Registry state rather than per-pass state because a sink outlives a version, as a
@@ -1020,7 +1019,7 @@ impl SourceSinkRegistry {
     /// answering; once the last one goes there is nothing left to answer for and
     /// the address stops existing instead. Dropping the handle ends the
     /// dispatcher thread and closes the socket
-    /// ([`SharedHttpServer`](crate::interpreter::http_server::SharedHttpServer)),
+    /// ([`HttpListener`](crate::ccl::lower::HttpListener)),
     /// so a long-lived program that moves its endpoints between ports does not
     /// accumulate a listener per port it ever served.
     ///

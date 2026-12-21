@@ -628,6 +628,10 @@ its key type, request source and private response Feed with `@Builtin`, and the 
 each from the run's address. `respond` defines the complete response function once; no writable
 place is exported.
 
+**[Interim]** `import std::http::events(…) as live` binds a GET route on an event port.
+The module declares only a private output Feed. Its `live::send(text)` broadcasts the
+String to all connected clients of that path. It exports no request source.
+
 Address arguments are constants. Linking substitutes them in route source names, including
 source-domain types in exported aliases and annotations. Nested forwarding modules preserve
 this substitution. Checking a module uses unopened sources, while each concrete root run opens
