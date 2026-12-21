@@ -516,9 +516,9 @@ An output is an iteration site by the rule a product's components follow
 
 ### `Transact` — the domain-parameterized recurrence carrier
 
-`Transact { keys, writers, domain, parameter }` is the recurrence carrier for mutable accumulation
-loops and transactions. It denotes a record whose fields are key histories, each of type `𝐷 ⤇ 𝑉`
-over the shared sequencing domain 𝐷. A read of key `k` projects `__hist.k`. Each `TransactKey`
+`Transact { keys, writers, domain, parameter, fed_back }` is the recurrence carrier for mutable
+accumulation loops and transactions. It denotes a record whose fields are key histories, each of
+type `𝐷 ⤇ 𝑉` over the shared sequencing domain 𝐷. A read of key `k` projects `__hist.k`. Each `TransactKey`
 carries its initial value, the seed: what the key holds before the domain's first position. Each
 `WriterSite` carries an iteration source, a point-free decision body, and read and write key lists.
 Its decision is the record `{writes: {𝑘: …}, __to_<defer>*}`, each write and tap `` `fired(𝑣) `` or
@@ -531,6 +531,17 @@ can have multiple writers with separate read and write sets. Operator conversion
 position-driven induction store for a concrete iteration domain and the concurrent commit store for
 a commit domain `Type::Txn(R)`. The node carries the domain so conversion can choose the engine
 without reconstructing it from the writer expressions.
+
+`fed_back` lists the values the writers' sources compute from the store's own commits, in
+dependency order (`FedBack`, `src/ccl/expr.rs`). Planning builds it when a later block's request
+reads an earlier block's committed value in the same store
+([A block reading another block's value](mutability.md#a-block-reading-another-blocks-value)). An
+entry is a writer's tap (`FedValue::Tap`) or a binding computed from the entries before it
+(`FedValue::Let`). Operator conversion evaluates each entry once, inside the store's feedback
+cycle. A `Let` that the store's continuation also reads names a field `__fed𝑖`, and the store's
+record carries its value under that field. Symbolic rendering:
+`transact (k = init) fed (𝑡 = .__to_x; 𝑑 = 𝑒 as .__fed0) { … }`. An induction `Transact` and a
+nested one carry an empty `fed_back`.
 
 `parameter` is `None` for a top-level `Transact`, whose writers take the snapshot tuple alone. A
 **nested** `Transact`, an inner loop's, sets it to the `(enclosing, position)` pair `lambda_elim`

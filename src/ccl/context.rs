@@ -648,6 +648,12 @@ impl<'a> Blame<'a> {
         Located { error, node_id, .. }: Located<channelize::DeferError>,
         lowering: &LoweringContext,
     ) -> Vec<CompileError> {
+        if let channelize::DeferError::CycleThroughTwoRecurrences(_)
+        | channelize::DeferError::CycleThroughAnInductionLoop(_) = &error
+        {
+            let message = error.message(&lowering.deferred_subject(error.defer()));
+            return self.internal(Located::new(message, node_id), None);
+        }
         let declared = self.span(node_id, None);
         let span = if matches!(error, channelize::DeferError::NoFeedOrDefine(_)) {
             self.declaration_run(error.defer()).unwrap_or(declared)
@@ -2049,7 +2055,7 @@ fn invalid_tree(ir: &Expr, boundary: &str, errs: &impl std::fmt::Debug) -> ! {
     panic!("{boundary} produced an invalid tree: {errs:?}")
 }
 
-/// The transact phase's four rejections, run on the inlined, typed tree before
+/// The transact phase's three rejections, run on the inlined, typed tree before
 /// [`transact_phase::run`] strips the sites they inspect. Inference refuses a nested
 /// transaction, a commit reaching a `with begin():` body
 /// (`src/ccl/design/type-inference.md`, "Checks that read a body's capabilities").
@@ -2058,13 +2064,9 @@ fn invalid_tree(ir: &Expr, boundary: &str, errs: &impl std::fmt::Debug) -> ! {
 ///   inside a transaction that writes no transactional mutable variable gives that
 ///   transaction no atomicity.
 /// - `check_no_guarded_induction_write_in_txn` — a *guarded* induction write
-///   inside a committing transaction (`balance := …; if p: cnt += 1`) is not liftable
-///   and would be silently dropped from the decision record. A debug-only assert
-///   would miss it in release.
-/// - `check_no_induction_write_reading_past_a_write` — an induction write whose
-///   value reads a block binding made before a write the lift would cross. The
-///   lifted write carries that binding's definiens, so the read would land past
-///   the write and report the wrong value.
+///   inside a committing transaction (`balance := …; if p: cnt += 1`) stays in the
+///   block, and the decision record has no slot for it. The language accepts it, so
+///   it is refused as a compiler gap.
 /// - `check_await_final_linearity` — `await_final` consumes its mutable variable:
 ///   no mention may follow its await. A statement-order rule lowering cannot see,
 ///   since it builds its chain right-to-left, and a callee's mention only becomes
@@ -2076,9 +2078,8 @@ fn check_transact_rejections(
 ) -> Result<(), Vec<CompileError>> {
     let reject = |error: Located<String>| blame.unsupported(error, Some(expr));
     transact_phase::check_no_induction_only_transactions(expr, root_cells).map_err(reject)?;
-    transact_phase::check_no_guarded_induction_write_in_txn(expr, root_cells).map_err(reject)?;
-    transact_phase::check_no_induction_write_reading_past_a_write(expr, root_cells)
-        .map_err(reject)?;
+    transact_phase::check_no_guarded_induction_write_in_txn(expr, root_cells)
+        .map_err(|error| blame.internal(error, Some(expr)))?;
     transact_phase::check_await_final_linearity(expr).map_err(reject)
 }
 
@@ -3572,7 +3573,6 @@ fn run_passes(
     // statement that may raise sits under the arm where it did not, which
     // `check_no_guarded_induction_write_in_txn` would report as a branch the user wrote.
     transact_phase::refuse_uncompiled_aborting_blocks(&expr, &root_cells)
-        .and_then(|()| transact_phase::refuse_conditional_sites(&expr, &root_cells))
         .map_err(|e| blame.unsupported(e, Some(&expr)))?;
     // A transactional writer reaching a `with begin():` block via a function call
     // is a nested transaction — the callee's inlined `For` would otherwise be
@@ -3581,8 +3581,6 @@ fn run_passes(
     check_transact_rejections(&expr, &root_cells, &blame)?;
     transact_phase::refuse_unkeyed_sites(&expr, &root_cells)
         .map_err(|e| blame.internal(e, Some(&expr)))?;
-    transact_phase::refuse_valued_blocks_reading_their_loop(&expr, &root_cells)
-        .map_err(|e| blame.unsupported(e, Some(&expr)))?;
     mut_elim::check_iteration_channel_feeds(&expr)
         .map_err(|e| blame.unsupported(e, Some(&expr)))?;
 
@@ -3598,7 +3596,10 @@ fn run_passes(
         mut_elim::prepare_mutable_writes(&mut expr, &storage_keys);
         transact_phase::run(expr, &storage_keys)
     })
-    .map_err(|error| blame.unsupported(error, None))?;
+    .map_err(|refusal| match refusal {
+        transact_phase::Refusal::Unsupported(error) => blame.unsupported(error, None),
+        transact_phase::Refusal::Gap(error) => blame.internal(error, None),
+    })?;
     settle(
         &expr,
         "post-transact",
@@ -5069,6 +5070,7 @@ Error: lowering error
             writers: Vec::new(),
             domain,
             parameter: None,
+            fed_back: Vec::new(),
         });
         assert_eq!(
             enclosing(&txn, in_domain),
