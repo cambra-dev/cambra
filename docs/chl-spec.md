@@ -3028,6 +3028,41 @@ the variable. A `with begin():` block supplies the version to each call inside i
 that reads a mutable variable reads the variable where the type is written, as the function's body
 would.
 
+#### A value is checked as its expression
+
+A check against a refined type uses the expression being checked as well as its type. An
+expression's type can state less than the expression does: `x + 1` has type `Int`, and `v.a` has
+type `Int` where the record's type, not the field's, states `a > 0`. The check therefore also
+assumes that the value equals the expression. It applies where a value meets an annotation: a
+binding's, a function's output, or a parameter's at a call.
+
+A parameter with no annotation takes its refinement from the function's body, and a call's
+argument is checked against it by the argument's type alone. **[Planned]** — such an argument is
+checked as its expression, as an annotated parameter's is.
+
+```python
+Pos = {{a: Int, b: Int} where _.a > 0 and _.b > 0}
+
+def bump(v: Pos) => Pos:
+    (a=v.a, b=7)        # `v.a` is the field `Pos` states positive
+
+def low(v: Pos) => Pos:
+    (a=v.a - 1, b=7)    # error: `v.a - 1` is not proven positive
+```
+
+- **A field read** is that field of its record, so what the record's type states of the field
+  holds of it.
+- **A record or tuple built in place** has each component's expression.
+- **A block** is its last expression, each immutable binding ahead of it read as its definition.
+  A mutable variable is known by its type.
+- **An `if`/`else`** is each branch, under its condition, where it is the whole checked
+  expression or the last expression of a block. **[Planned]** — a conditional is read the same
+  way as a component of a record or tuple, an operand, a call's argument, and a branch of another
+  conditional or of a `match`. There it is known by its type.
+- **A call of a function** defined in the checked block is read through the function's body, as
+  any other binding of the block is. A call of a function defined outside the block is known by
+  the function's result type.
+
 ### 6.5 Variants
 
 This section is the **type** side; construction is §3.15 and `match` is §4.10.

@@ -674,7 +674,9 @@ fn emit_node_inner(
         // node's own type (see `stamp_fun_kind_from`). `bind_annotation` below still
         // reconciles the domain/codomain.
         stamp_fun_kind_from(ctx.solver(), &mut ty, &annotation);
-        ctx.bind_annotation(&ty, &annotation)?;
+        let read = as_term(ctx, expr, &ty, &annotation);
+        ctx.bind_annotation(&read, &annotation)
+            .map_err(|e| as_inferred(&read, &ty, e))?;
     }
 
     // Write the emitted type straight into the node. It carries shared
@@ -684,6 +686,92 @@ fn emit_node_inner(
     expr.ty = ty.clone();
 
     Ok(ty)
+}
+
+/// `ty`, the type of `term`, as a check of `term` against `demand` reads it: refined to equal
+/// `term` (`src/ccl/design/type-inference.md`, "A check reads a term as its value"). The
+/// predicate's nodes are machinery of `term`, since a variable may keep the type as a bound.
+///
+/// A check that fails at this type reports the type inference gave the expression
+/// ([`as_inferred`]).
+pub(super) fn as_term<C: Typing>(ctx: &mut C, term: &Expr, ty: &Type, demand: &Type) -> Type {
+    let _g = crate::ccl::provenance::enter(
+        term.node_id(),
+        "infer.equal_to_term",
+        crate::ccl::provenance::Nature::Machinery,
+    );
+    let mint = ctx.term_mint();
+    crate::ccl::infer::solver::smt::equal_to_term(ctx.solver(), term, ty, demand, mint)
+}
+
+/// `error`, from a check of an expression read as a term ([`as_term`]), naming the type inference
+/// gave the expression: the refinements `read` adds to `inferred` are taken off the type the
+/// error reports as found, wherever that type holds them. The error may name a component of the
+/// checked type, and its predicates are resolved for the message, so an added refinement is
+/// recognized by the node [`as_term`] minted at its root as well as by its term.
+fn as_inferred(read: &Type, inferred: &Type, mut error: LocatedInferError) -> LocatedInferError {
+    fn added(read: &Type, inferred: &Type, out: &mut Vec<Refinement>) {
+        out.extend(
+            read.refinements()
+                .iter()
+                .filter(|r| !inferred.refinements().contains(r))
+                .cloned(),
+        );
+        match (read.peel_refinements(), inferred.peel_refinements()) {
+            (Type::Record(read), Type::Record(inferred)) => {
+                for (label, read) in read {
+                    if let Some((_, inferred)) = inferred.iter().find(|(l, _)| l == label) {
+                        added(read, inferred, out);
+                    }
+                }
+            }
+            (Type::Tuple(read), Type::Tuple(inferred)) if read.len() == inferred.len() => {
+                for (read, inferred) in read.iter().zip(inferred) {
+                    added(read, inferred, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn without(found: &Type, added: &[Refinement]) -> Type {
+        // Every throwaway node has the placeholder id, so it identifies no predicate.
+        let same_root = |a: &Refinement, r: &Refinement| {
+            let id = a.predicate.node_id();
+            id != NodeId::PLACEHOLDER && id == r.predicate.node_id()
+        };
+        let is_added = |r: &Refinement| added.iter().any(|a| a == r || same_root(a, r));
+        let kept = found
+            .refinements()
+            .iter()
+            .filter(|r| !is_added(r))
+            .cloned()
+            .collect();
+        let base = match found.peel_refinements() {
+            Type::Record(fields) => Type::Record(
+                fields
+                    .iter()
+                    .map(|(label, field)| (label.clone(), without(field, added)))
+                    .collect(),
+            ),
+            Type::Tuple(parts) => Type::Tuple(parts.iter().map(|p| without(p, added)).collect()),
+            base => base.clone(),
+        };
+        Type::refined(base, kept)
+    }
+    let mut stated = Vec::new();
+    added(read, inferred, &mut stated);
+    if stated.is_empty() {
+        return error;
+    }
+    match &mut error.error {
+        InferError::AnnotationMismatch {
+            inferred: found, ..
+        }
+        | InferError::TypeMismatch { found, .. }
+        | InferError::NotProven { found, .. } => **found = without(found, &stated),
+        _ => {}
+    }
+    error
 }
 
 /// Stamp a concrete function **kind** from a *provenance-declaring* reference
@@ -1796,14 +1884,20 @@ pub(super) fn emit_apply<C: Typing>(
         }
         _ => argument,
     };
-    let applied = ctx.apply(
-        &fn_ty,
-        &arg_ty,
-        argument_term,
-        declared.as_ref(),
-        list,
-        &|| at.clone(),
-    );
+    let read = match fn_ty.peel_refinements() {
+        Type::Fun { domain, .. } => as_term(ctx, argument_term, &arg_ty, domain),
+        _ => arg_ty.clone(),
+    };
+    let applied = ctx
+        .apply(
+            &fn_ty,
+            &read,
+            argument_term,
+            declared.as_ref(),
+            list,
+            &|| at.clone(),
+        )
+        .map_err(|e| as_inferred(&read, &arg_ty, e));
     if applied.is_ok() && matches!(function.node, TypedExprNode::TraitFn { .. }) {
         ctx.bind_instance_function_called(function)?;
     }
@@ -3711,7 +3805,11 @@ fn emit_let_bound<C: Typing>(
                         }
                     }
                 }
-                _ => ctx.bind_annotation(&bound_ty, &declared),
+                _ => {
+                    let read = as_term(ctx, bound_expr, &bound_ty, &declared);
+                    ctx.bind_annotation(&read, &declared)
+                        .map_err(|e| as_inferred(&read, &bound_ty, e))
+                }
             };
             match bound {
                 Ok(ty) => ty,
@@ -6295,5 +6393,41 @@ mod review_tests {
             holds_empty_set(&argument.capabilities) && holds_empty_set(&argument.own_capabilities),
             "a mention no position reads holds the empty set"
         );
+    }
+
+    /// A check that only queries builds its predicates as throwaway nodes, and every throwaway
+    /// node has the placeholder id ([`Typing::term_mint`]). [`as_inferred`] takes the refinement
+    /// the reading added off the found type and keeps a refinement the found type holds besides,
+    /// though the roots of both have that id.
+    #[test]
+    fn as_inferred_keeps_a_throwaway_refinement_the_reading_did_not_add() {
+        let int = || Type::Base(BaseType::Int);
+        let elem = |op: CompareKind, n| {
+            Refinement::born(Rc::new(TypedExpr::throwaway(TypedExprNode::BinOp {
+                left: Box::new(TypedExpr::var(Name::elem())),
+                op: BinOpKind::Compare(op),
+                right: Box::new(TypedExpr::lit(Lit::int(n))),
+                obligation: CallObligation::default(),
+            })))
+        };
+        let (added, own) = (elem(CompareKind::Equals, 3), elem(CompareKind::Greater, 0));
+        assert_eq!(added.predicate.node_id(), NodeId::PLACEHOLDER);
+        assert_eq!(own.predicate.node_id(), NodeId::PLACEHOLDER);
+        let read = Type::refined_one(int(), added.clone());
+        let error = LocatedInferError::new(
+            InferError::TypeMismatch {
+                ctx: "this call".to_string(),
+                found: Box::new(Type::refined(
+                    int(),
+                    [own.clone(), added].into_iter().collect(),
+                )),
+                expected: None,
+            },
+            NodeId::PLACEHOLDER,
+        );
+        let InferError::TypeMismatch { found, .. } = as_inferred(&read, &int(), error).error else {
+            panic!("`as_inferred` keeps the error's kind");
+        };
+        assert_eq!(*found, Type::refined_one(int(), own));
     }
 }

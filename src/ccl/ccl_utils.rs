@@ -675,8 +675,23 @@ pub(crate) fn predicate_term(vars: &mut dyn Vars, term: &Expr) -> Expr {
 /// It mints no node identity, so an equality can run it. A reduction that shifts a term whose
 /// type slots hold a variable records the shifted variable's suspension in `vars`' run.
 pub(crate) fn normal_form_in(vars: &mut dyn Vars, term: &Expr) -> Expr {
-    let mut fuel = NORMAL_FORM_STEPS;
-    normalize(vars, term.clone_preserving_ids(), &mut fuel)
+    try_normal_form_in(vars, term).unwrap_or_else(|| {
+        panic!(
+            "normalizing a predicate took more than {NORMAL_FORM_STEPS} reduction steps: \
+             either a reduction rule loops or the predicate outgrew the bound"
+        )
+    })
+}
+
+/// [`normal_form_in`], or `None` where the reduction takes more than [`NORMAL_FORM_STEPS`] steps.
+/// For a reader of an expression of the program, whose size the program sets: a check that reads
+/// a term as its value reads nothing of an expression this large
+/// (`src/ccl/design/type-inference.md`, "A check reads a term as its value").
+pub(crate) fn try_normal_form_in(vars: &mut dyn Vars, term: &Expr) -> Option<Expr> {
+    // One step more than the bound, so `fuel` is zero only where the reduction exceeded it.
+    let mut fuel = NORMAL_FORM_STEPS + 1;
+    let normal = normalize(vars, term.clone_preserving_ids(), &mut fuel);
+    (fuel > 0).then_some(normal)
 }
 
 /// [`normal_form_in`] outside every typing run, with whether the result is the same in every run.
@@ -701,16 +716,17 @@ pub(crate) fn normal_form(term: &Expr) -> Expr {
 
 /// The reduction steps [`normal_form`] takes before it gives up. A typed predicate's reduction
 /// terminates, so running out means a reduction rule that loops or a predicate larger than any
-/// a program here builds.
+/// a program here builds. An expression of the program can be larger, and its reader takes
+/// [`try_normal_form_in`].
 const NORMAL_FORM_STEPS: usize = 100_000;
 
+/// `e` reduced while `fuel` lasts. At zero the reduction stops and `e` is returned as it stands,
+/// which is no normal form: the entry point reads the zero and answers for it.
 fn normalize(vars: &mut dyn Vars, mut e: Expr, fuel: &mut usize) -> Expr {
-    *fuel = fuel.checked_sub(1).unwrap_or_else(|| {
-        panic!(
-            "normalizing a predicate took more than {NORMAL_FORM_STEPS} reduction steps: \
-             either a reduction rule loops or the predicate outgrew the bound"
-        )
-    });
+    *fuel = fuel.saturating_sub(1);
+    if *fuel == 0 {
+        return e;
+    }
     // A realized conditional reads as the conditional it stages. Its gated legs are a change of
     // representation, not a respelling, so they are not read back.
     if let TypedExprNode::Realized { staged, .. } = &e.node {
@@ -722,6 +738,9 @@ fn normalize(vars: &mut dyn Vars, mut e: Expr, fuel: &mut usize) -> Expr {
 
 /// A node whose children are normal, reduced at its head.
 fn reduce_head(vars: &mut dyn Vars, e: Expr, fuel: &mut usize) -> Expr {
+    if *fuel == 0 {
+        return e;
+    }
     match &e.node {
         TypedExprNode::Let {
             binding,
@@ -4832,5 +4851,30 @@ mod tests {
             .with_ty(Type::refined_one(int(), Refinement::born(Rc::new(pred))));
         assert!(is_free(&Name::elem(), &g));
         assert!(free_names(&g).contains(&Name::elem()));
+    }
+
+    /// A chain of `let`s, each defined from the one before it, takes a number of reduction steps
+    /// quadratic in its length, since discharging a `let` reduces its body again.
+    /// [`try_normal_form_in`] answers the normal form of a short chain, and `None` for a chain
+    /// whose reduction outgrows [`NORMAL_FORM_STEPS`].
+    #[test]
+    fn a_reduction_past_the_step_bound_has_no_normal_form() {
+        let name = |i: usize| Name::from(format!("a{i}"));
+        let chain = |len: usize| {
+            (0..=len).rev().fold(Expr::var(name(len)), |body, i| {
+                let definition = match i.checked_sub(1) {
+                    None => Expr::lit(Lit::int(1)),
+                    Some(before) => Expr::binop(
+                        Expr::var(name(before)),
+                        BinOpKind::Arithmetic(crate::ccl::ArithmeticKind::Add),
+                        Expr::lit(Lit::int(1)),
+                    ),
+                };
+                Expr::let_bind(name(i), Occurrence::mint(), definition, body)
+            })
+        };
+        let vars = &mut Closed::default();
+        assert!(try_normal_form_in(vars, &chain(10)).is_some());
+        assert!(try_normal_form_in(vars, &chain(400)).is_none());
     }
 }

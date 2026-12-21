@@ -4483,6 +4483,10 @@ impl Typing for InferCtx {
         true
     }
 
+    fn term_mint(&self) -> crate::ccl::infer::solver::smt::Mint {
+        crate::ccl::infer::solver::smt::Mint::Recorded
+    }
+
     fn read_value_type(&self, ty: &Type) -> Type {
         if let Type::Infer(variable) = ty
             && let Some(value) = self.place_reads.get(&variable.uid)
