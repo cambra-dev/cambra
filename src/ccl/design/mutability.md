@@ -3786,6 +3786,16 @@ elimination returns the point-free body. Neither the body nor the source reads t
 oracle. A collection-valued key initial value is an unfed value component and receives an
 iteration marker.
 
+Decision planning substitutes a nondependent compute function at its only free read when
+the definition and the read are outside loops, its definition contains no final read and
+substitution cannot capture a name. The read count includes held terms in types. The
+planner visits children first and carries evidence of up to two free term reads per name.
+It removes a name where its binder scopes over that child, so a let definition can still
+read an outer binding of the same name. Two such reads suffice to keep a binding without
+searching its body again. Fewer trigger the ordinary count, since a type or a loop can
+supply another read. A substitution discards the evidence for the changed subtree before
+returning to its parent.
+
 Both recurrence kinds use the [`Transact`
 node](ir.md#transact--the-domain-parameterized-recurrence-carrier) `Transact { keys, writers,
 domain, parameter }`. For an inner induction loop, the enclosing parameter makes each component a
