@@ -887,9 +887,10 @@ presence of an enclosing key when the fold moves. Identical typed prefixes share
 
 A shared `𝐶 ▷ map_domain ▷ const` source pairs inner keys. If every inner-key read in the mapped
 body immediately looks up the same pure, non-dependent collection binding `𝐶` at the same type,
-pushdown pairs values directly with `𝐶 ▷ const`. The two sources have the same keys. The inner
-pushdown rule works on the values when the strength walk revisits the rebuilt pair. A raw key
-read or a lookup of a different collection rules out this key-to-value shortcut.
+pushdown pairs values from `(𝐶 ▷ map_domain ≫ 𝐶) ▷ const`. This evaluates the lookup
+on the shared source while keeping its keys. When the walk revisits the rebuilt pair, its
+inner side already holds values. A raw key read or a lookup of a different collection rules
+out moving these lookups together.
 
 Inner factoring can move a lookup at the start of the entire mapped body. It requires a pure,
 non-dependent source and lookup collection. When the body starts with `.1 ≫ 𝐿`, the type of the

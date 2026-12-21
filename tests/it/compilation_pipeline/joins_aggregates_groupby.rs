@@ -2516,7 +2516,7 @@ fn a_generator_over_a_dependent_collection_composes_with_it(
 )]
 #[case::inner(
     "[sum([(x // 2) + y for x in xs]) for y in ys]",
-    "(xs ≫ (id, 2 ▷ const) ▷ zip ≫ floor_div) ▷ const ▷ strength_over",
+    "(xs ▷ map_domain ≫ xs ≫ (id, 2 ▷ const) ▷ zip ≫ floor_div) ▷ const ▷ strength_over",
     "Function [ (): Function [ u0: 9, u1: 17 ] ]"
 )]
 fn one_sided_division_moves_before_strength(

@@ -459,8 +459,12 @@ fn pair_collection_values(strength: &Expr, map: &Expr) -> Option<(Expr, Expr)> {
             && lookup.ty == collection.ty)
             .then_some((None, tail))
     })?;
+    let values = compose(
+        [keys.as_ref().duplicate(), collection.as_ref().duplicate()],
+        collection.ty.clone(),
+    );
     let source = apply_primitive(
-        collection.as_ref().duplicate(),
+        values,
         Builtin::Const,
         yielding(&source.ty, collection.ty.clone())?,
     );
@@ -859,7 +863,7 @@ mod tests {
             assert!(rewrite_pair(id, strength, map));
             assert_eq!(
                 symbolic(&first_visit),
-                "xs ▷ const ▷ strength_over ≫ (.1 ≫ neg, (.0, 0 ▷ const) ▷ zip ≫ gt) ▷ zip ▷ map"
+                "(xs ▷ map_domain ≫ xs) ▷ const ▷ strength_over ≫ (.1 ≫ neg, (.0, 0 ▷ const) ▷ zip ≫ gt) ▷ zip ▷ map"
             );
             Some(outer_first)
         } else {
@@ -875,12 +879,12 @@ mod tests {
             crate::ccl::planning::std_checker().check(&term).unwrap();
             assert_eq!(
                 after,
-                "((xs ≫ neg) ▷ const, (id, 0 ▷ const) ▷ zip ≫ gt) ▷ strength_over ≫ (.1, .0) ▷ zip ▷ map"
+                "((xs ▷ map_domain ≫ xs ≫ neg) ▷ const, (id, 0 ▷ const) ▷ zip ≫ gt) ▷ strength_over ≫ (.1, .0) ▷ zip ▷ map"
             );
         } else if expected {
             assert_eq!(
                 after,
-                "(xs ≫ neg) ▷ const ▷ strength_over ≫ (.1, .1) ▷ zip ▷ map"
+                "(xs ▷ map_domain ≫ xs ≫ neg) ▷ const ▷ strength_over ≫ (.1, .1) ▷ zip ▷ map"
             );
         } else {
             assert_eq!(after, before);
@@ -915,7 +919,7 @@ mod tests {
 
         assert_eq!(
             symbolic(&term),
-            "(xs ≫ neg) ▷ const ▷ strength_over ≫ .1 ▷ map ≫ ys ▷ const ▷ strength_over ≫ .1 ▷ map"
+            "(xs ▷ map_domain ≫ xs ≫ neg) ▷ const ▷ strength_over ≫ .1 ▷ map ≫ (ys ▷ map_domain ≫ ys) ▷ const ▷ strength_over ≫ .1 ▷ map"
         );
         crate::ccl::planning::std_checker().check(&term).unwrap();
     }
@@ -966,16 +970,16 @@ mod tests {
         assert!(rewrite(&mut traced));
         assert_eq!(
             symbolic(&traced),
-            "xs ▷ const ▷ strength_over ≫ (.1 ≫ neg ≫ ys) ▷ map"
+            "(xs ▷ map_domain ≫ xs) ▷ const ▷ strength_over ≫ (.1 ≫ neg ≫ ys) ▷ map"
         );
         assert!(rewrite(&mut traced));
-        let factored = "(xs ≫ neg) ▷ const ▷ strength_over ≫ (.1 ≫ ys) ▷ map";
+        let factored = "(xs ▷ map_domain ≫ xs ≫ neg) ▷ const ▷ strength_over ≫ (.1 ≫ ys) ▷ map";
         assert_eq!(symbolic(&traced), factored);
         let before_lookup = traced.duplicate();
         assert!(rewrite(&mut traced));
         assert_eq!(
             symbolic(&traced),
-            "(xs ≫ neg ≫ ys) ▷ const ▷ strength_over ≫ .1 ▷ map"
+            "(xs ▷ map_domain ≫ xs ≫ neg ≫ ys) ▷ const ▷ strength_over ≫ .1 ▷ map"
         );
         assert!(!rewrite(&mut traced));
 
