@@ -535,9 +535,7 @@ fn conditional_entry_reads_and_replacements_keep_the_original_snapshot() {
 
 #[test]
 fn one_scalar_write_and_reply_share_a_single_map_over_the_attempt() {
-    use crate::interpreter::operator_graph::GraphNode;
-
-    let mut store = DispatchedStore::new(indoc::indoc! {"
+    let store = DispatchedStore::new(indoc::indoc! {"
         out = test_sink()
         pool: Cell(Int) := 10
         reply: Feed(_)
@@ -547,6 +545,29 @@ fn one_scalar_write_and_reply_share_a_single_map_over_the_attempt() {
                 reply << x
         out << await_final(pool) * 100 + sum(reply)
     "});
+    check_fused_writer(store, 1707);
+}
+
+#[test]
+fn two_scalar_writes_and_a_reply_share_a_single_map_over_the_attempt() {
+    let store = DispatchedStore::new(indoc::indoc! {"
+        out = test_sink()
+        pool: Cell(Int) := 10
+        private: Cell(Int) := 30
+        reply: Feed(_)
+        for x in [1, 2, 4]:
+            with begin():
+                pool := pool + x
+                private := private - x
+                reply << x
+        out << await_final(pool) * 10000 + await_final(private) * 100 + sum(reply)
+    "});
+    check_fused_writer(store, 172307);
+}
+
+fn check_fused_writer(mut store: DispatchedStore, expected: i64) {
+    use crate::interpreter::operator_graph::GraphNode;
+
     let nodes = store.program.operator_graph.nodes();
     let writer_input = nodes
         .iter()
@@ -575,7 +596,7 @@ fn one_scalar_write_and_reply_share_a_single_map_over_the_attempt() {
             GraphNode::Operator { id, kind: "MapResult", inputs, .. }
                 if *id == writer_input && inputs.iter().any(|edge| edge.subscribed == driver)
         )),
-        "one map computes both fields directly from the attempt"
+        "one map computes all fields directly from the attempt"
     );
 
     store.run();
@@ -583,5 +604,5 @@ fn one_scalar_write_and_reply_share_a_single_map_over_the_attempt() {
         panic!("the sink receives the final value and reply sum")
     };
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].output, int(1707));
+    assert_eq!(rows[0].output, int(expected));
 }

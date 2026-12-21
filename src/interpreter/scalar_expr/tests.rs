@@ -2145,3 +2145,35 @@ fn a_variant_test_of_an_absent_arm_is_false() {
         Tile::Scalar(ColumnValue::Bools(vec![false; n as usize]))
     );
 }
+
+#[test]
+fn projections_reuse_computed_tuple_and_record_fields() {
+    let square = Expr::compose(vec![
+        zip(vec![id(), id()]),
+        binop(BinOpKind::Arithmetic(ArithmeticKind::Mul)),
+    ]);
+    let chain = [
+        zip_record(vec![
+            ("other", constant(99)),
+            ("pair", zip(vec![constant(7), square])),
+        ]),
+        Expr::proj_field("pair"),
+        Expr::proj_index(1),
+        zip(vec![id(), constant(1)]),
+        binop(BinOpKind::Arithmetic(ArithmeticKind::Add)),
+    ];
+    let fused = fuse(&chain, &int()).expect("the computed fields are pointwise");
+    assert_eq!(fused.consumed, chain.len());
+    assert_eq!(count_products(&fused.program), 1);
+    assert!(
+        !fused
+            .program
+            .instrs
+            .iter()
+            .any(|op| matches!(op, Instr::Record(_)))
+    );
+    assert_eq!(
+        fused.program.eval(&Tile::from_ints(vec![2, 3])),
+        Tile::from_ints(vec![5, 10])
+    );
+}
