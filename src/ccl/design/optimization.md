@@ -502,6 +502,26 @@ the product from its distributed arms alone gives `(𝑌, 𝐾(𝑓(𝑥)))` und
 A later projection that reads the second component through the first needs the original
 dependence. A pair of collections computed from one cell and boxed together uses this rule.
 
+### A completed recursive definition can start the first simplification pass
+
+Lifting a recursive group through a lambda gives each definition an argument and applies
+each recursive read to that argument. The lifted definition supplies its type to its binder.
+Neither a sibling definition nor the group body needs the term behind that binder. After
+recording the type, elimination can finish the definition and run the first bottom-up
+simplification pass over it. A second group can then be lifted while the first holds the
+smaller result. The ordinary application rule still builds the product and `apply`.
+
+A term that will be copied or discharged into a type must wait until its last such use.
+In particular, a transparent let that closes over its definition needs that definition
+before simplification. A filter builds a predicate from its source and its guard. These
+uses keep the original order of elimination and simplification.
+
+All completed definitions share the first pass's predicate memo with the surrounding
+tree. Each keeps its change and iteration flags until the walk reaches its root. There
+the walk takes the flags without revisiting its children. Parent rules see exactly one
+pass over every child, including any iteration source. Subsequent passes visit the whole
+tree as usual. The same rule records each rewrite against the node it replaces.
+
 ### A held term is simplified until it is a fixed point, once
 
 `simplify` runs its rules to a fixed point, one pass over the whole tree at a time. A pass also

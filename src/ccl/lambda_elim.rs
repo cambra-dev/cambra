@@ -51,7 +51,7 @@ use crate::ccl::ccl_utils::{
     is_free_in_value, refine_with, strip_refinements, synthesize_arm_predicate, typed_compose,
 };
 use crate::ccl::provenance;
-use crate::ccl::simplify::simplify;
+use crate::ccl::simplify::FirstPass;
 use crate::ccl::ty::FunKind;
 use crate::ccl::{
     BaseType, BindingTransparency, Branch, Builtin, FieldKey, Lit, Name, Refinement, RefinementSet,
@@ -158,6 +158,7 @@ pub fn run(expr: Expr) -> Result<Expr, LambdaElimError> {
 
 fn run_memoized(mut expr: Expr) -> Result<Expr, LambdaElimError> {
     let mut ctx = ElimContext::new();
+    ctx.finish_definitions = true;
     compose_sum_generators(&mut expr);
     let point_free = elim_lambdas(&mut ctx, expr)?;
     // Per design §6.3, lambda elimination **does not descend into refinement
@@ -166,7 +167,7 @@ fn run_memoized(mut expr: Expr) -> Result<Expr, LambdaElimError> {
     // planning, which wraps each in `λ 𝑒 → …`, `𝑒` fresh, and runs the full lambda-elim
     // → simplify (→ planning) sub-pipeline when a refined type is iterated
     // (`planning::compile_refinement_predicates`).
-    let mut simplified = simplify(point_free);
+    let mut simplified = ctx.first.finish(point_free);
     refuse_escaped_pair_witness(&simplified)?;
     // Elimination and simplification rebuild node types from surrounding term
     // structure; restore each `Cast`'s canonical split (`target` = born
@@ -580,10 +581,12 @@ fn refuse_escaped_pair_witness(expr: &Expr) -> Result<(), LambdaElimError> {
 // Elimination context
 // ---------------------------------------------------------------------------
 
-/// Mutable state threaded through lambda elimination: the memo that lets a filter lifted
-/// onto a pair be rebuilt once per shared predicate. The nested-lambda rule's `__pair`
-/// binder needs no state, being minted from [`Name::pair`] with a fresh uid.
+/// State shared across the tree by abstraction and the first simplification pass.
 struct ElimContext {
+    first: FirstPass,
+    /// Whether a completed recursive definition moves straight to the term
+    /// tree, without a copy or a discharge into a type.
+    finish_definitions: bool,
     /// The rebuilds of filters lifted onto a pair, keyed by the pair's parameter and its
     /// bare product: one memo for the pass, so the occurrences of one filter that shared an
     /// `Rc` share its rebuild ([`crate::ccl::ccl_utils::PredMemo`]).
@@ -593,8 +596,19 @@ struct ElimContext {
 impl ElimContext {
     fn new() -> Self {
         Self {
+            first: FirstPass::default(),
+            finish_definitions: false,
             pair_lifts: crate::ccl::ccl_utils::PredMemo::new(),
         }
+    }
+
+    /// A definition a later rewrite still needs stays in its unsimplified form.
+    fn before_use<R>(&mut self, needed: bool, f: impl FnOnce(&mut Self) -> R) -> R {
+        let outer = self.finish_definitions;
+        self.finish_definitions &= !needed;
+        let result = f(self);
+        self.finish_definitions = outer;
+        result
     }
 
     /// A fresh `__pair` binder for the nested-lambda rule.
@@ -2423,7 +2437,11 @@ fn elim_lambda_impl(
                 occurrence: v_occurrence,
                 ..
             } = binding;
-            let new_def = elim_lambda_kinded(ctx, param, param_ty, *def, fun_kind.clone())?;
+            let closes = crate::ccl::ccl_utils::is_free_in_type(&v, &result_ty);
+            let reads_def = closes || crate::ccl::ccl_utils::is_free_in_type(&v, &let_body.ty);
+            let new_def = ctx.before_use(reads_def, |ctx| {
+                elim_lambda_kinded(ctx, param, param_ty, *def, fun_kind.clone())
+            })?;
             // In the let body, each free occurrence of v is replaced by x ▷ v
             // (i.e. the renamed function v applied to the current argument x).
             // Type `call_v` using the types already computed for `new_def` and
@@ -2455,7 +2473,7 @@ fn elim_lambda_impl(
             // `v ↦ new_def` would put an unapplied function where a value stood. The
             // eliminated body reads `v` at the position (`x ▷ v`), which the discharge
             // turns into `x ▷ new_def`.
-            let let_ty = if crate::ccl::ccl_utils::is_free_in_type(&v, &result_ty) {
+            let let_ty = if closes {
                 crate::ccl::subst::Subst::discharge(&v, new_def.clone_preserving_ids())
                     .apply_type(&new_body.ty)
             } else {
@@ -2527,21 +2545,14 @@ fn elim_lambda_impl(
                     (b.name.clone(), call)
                 })
                 .collect();
-            let defs = bindings
+            let new_bindings = bindings
                 .iter()
-                .map(|(_, def)| {
+                .map(|(b, def)| {
                     let mut def = def.clone_preserving_ids();
                     for (name, call) in &calls {
                         def = substitute(def, name, call);
                     }
-                    elim_lambda_kinded(ctx, param, param_ty, def, fun_kind.clone())
-                })
-                .collect::<Result<Vec<_>, LambdaElimError>>()?;
-
-            let new_bindings = bindings
-                .iter()
-                .zip(defs)
-                .map(|((b, _), def)| {
+                    let mut def = elim_lambda_kinded(ctx, param, param_ty, def, fun_kind.clone())?;
                     // The rebuilt group replaces the one it is built from, so each
                     // binder keeps its occurrence, as each definition keeps its ids.
                     let binding = crate::ccl::TypedBinding {
@@ -2553,9 +2564,17 @@ fn elim_lambda_impl(
                         transparency: b.transparency,
                         site: b.site.clone(),
                     };
-                    (binding, def)
+                    // The group binds the lifted type above. No sibling or body reads
+                    // the definition itself. Finish it before building the group body.
+                    // If a constant still contains a lambda or case, let the ordinary
+                    // outside-in traversal handle any refusal in its original order.
+                    if ctx.finish_definitions && !needs_abstraction(&def) {
+                        def = elim_lambdas(ctx, def)?;
+                        ctx.first.definition(&mut def);
+                    }
+                    Ok((binding, def))
                 })
-                .collect::<Vec<_>>();
+                .collect::<Result<Vec<_>, LambdaElimError>>()?;
 
             let mut new_body = *body;
             for (name, call) in &calls {
@@ -3055,13 +3074,36 @@ fn elim_lambda_impl(
 // Top-level traversal
 // ---------------------------------------------------------------------------
 
+/// A node whose remaining elimination can report a source error. The first
+/// simplification pass must wait for these nodes so refusals stay in source order.
+fn needs_abstraction(expr: &Expr) -> bool {
+    matches!(
+        expr.node,
+        TypedExprNode::Lambda { .. } | TypedExprNode::Case { .. }
+    ) || expr.any_child(needs_abstraction)
+}
+
 /// Traverse `expr` and eliminate all [`TypedExprNode::Lambda`] nodes, outside-in.
 ///
 /// Applies [`elim_lambda`] to each lambda encountered.  After elimination
 /// the result is recursed to handle any lambdas in sub-expressions.  Non-lambda
 /// nodes are recursed into to reach nested lambdas.
 fn elim_lambdas(ctx: &mut ElimContext, expr: Expr) -> Result<Expr, LambdaElimError> {
-    crate::util::ensure_sufficient_stack(|| elim_lambdas_impl(ctx, expr))
+    if ctx.first.contains(&expr) {
+        return Ok(expr);
+    }
+    // A value case can reuse a guard. A filtering chain quotes the source and
+    // the guard in a refinement. Both still need the unsimplified terms.
+    let quoted = match &expr.node {
+        TypedExprNode::Case { .. } => true,
+        TypedExprNode::Compose(terms) => terms
+            .last()
+            .is_some_and(|term| matches!(term.node, TypedExprNode::Lambda { .. })),
+        _ => false,
+    };
+    crate::util::ensure_sufficient_stack(|| {
+        ctx.before_use(quoted, |ctx| elim_lambdas_impl(ctx, expr))
+    })
 }
 
 fn elim_lambdas_impl(ctx: &mut ElimContext, expr: Expr) -> Result<Expr, LambdaElimError> {
@@ -3441,7 +3483,9 @@ fn elim_lambdas_impl(ctx: &mut ElimContext, expr: Expr) -> Result<Expr, LambdaEl
             bound_expr,
             body,
         } => {
-            let def = elim_lambdas(ctx, *bound_expr)?;
+            let reads_def = binding.transparency == BindingTransparency::Transparent
+                && crate::ccl::ccl_utils::is_free_in_type(&binding.name, &body.ty);
+            let def = ctx.before_use(reads_def, |ctx| elim_lambdas(ctx, *bound_expr))?;
             let new_body = elim_lambdas(ctx, *body)?;
             // An opaque binder holds no term in the node's type, so elimination
             // leaves that type alone: its binder is still spelled by name, as
@@ -3912,6 +3956,65 @@ mod tests {
             Expr::builtin(Builtin::Apply).with_ty(apply_ty),
         );
         assert_expr_eq(result, expected);
+    }
+
+    fn group_reading_its_argument() -> Expr {
+        let definition = |name: &str, f: &str| {
+            let mut binding = crate::ccl::TypedBinding::new_unannotated(name, Occurrence::mint());
+            binding.ty = int_ty();
+            let def = app(
+                var("x").with_ty(int_ty()),
+                var(f).with_ty(fun_ty(int_ty(), int_ty())),
+            )
+            .with_ty(int_ty());
+            (binding, def)
+        };
+        let group = Expr::letrec(
+            vec![definition("u", "f"), definition("v", "g")],
+            var("u").with_ty(int_ty()),
+        )
+        .with_ty(int_ty());
+        Expr::lambda("x", Occurrence::mint(), int_ty(), group)
+    }
+
+    /// Each definition of a group completes its own first pass. In particular
+    /// `⟨id, const(f)⟩ ≫ apply` takes one pass to reach `id ≫ f` and a second to
+    /// become `f`. The group itself is still being built between those passes.
+    #[test]
+    fn a_lifted_group_visits_each_definition_once_in_the_first_pass() {
+        let input = group_reading_its_argument();
+        let serial = elim_lambdas(&mut ElimContext::new(), input.duplicate()).unwrap();
+        let expected = crate::ccl::simplify::simplify(serial);
+        let mut ctx = ElimContext::new();
+        ctx.finish_definitions = true;
+        let lifted = elim_lambdas(&mut ctx, input).unwrap();
+        let TypedExprNode::LetRec { bindings, .. } = &lifted.node else {
+            panic!("a lifted group")
+        };
+        for ((binding, def), name) in bindings.iter().zip(["f", "g"]) {
+            assert!(ctx.first.contains(def));
+            assert_eq!(binding.ty, def.ty);
+            assert_eq!(def.ty, fun_ty(int_ty(), int_ty()));
+            assert_eq!(symbolic(def), symbolic(&compose(id(), var(name))));
+        }
+        assert_eq!(ctx.first.finish(lifted), expected);
+    }
+
+    #[test]
+    fn a_definition_needed_elsewhere_waits_until_after_its_use() {
+        let input = group_reading_its_argument();
+        let serial = elim_lambdas(&mut ElimContext::new(), input.duplicate()).unwrap();
+        let mut ctx = ElimContext::new();
+        ctx.finish_definitions = true;
+        let before = ctx
+            .before_use(true, |ctx| elim_lambdas(ctx, input))
+            .unwrap();
+        assert_eq!(before, serial);
+        assert!(ctx.finish_definitions);
+        assert_eq!(
+            ctx.first.finish(before),
+            crate::ccl::simplify::simplify(serial)
+        );
     }
 
     /// Tuple: λ x → (x, f)  ⟹  zip(id, const(f))  (pre-simplification)
