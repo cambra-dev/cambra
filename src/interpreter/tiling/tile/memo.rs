@@ -155,6 +155,38 @@ impl Tile {
 
         incoming.state_nested_memo_items();
         let arrived = incoming.to_guard();
+        // Whole keys in a flat collection add exactly the incoming coverage.
+        // Closing a finite domain can also decide positions outside the delivery.
+        if matches!(&arrived, TileGuard::Function(FunctionGuard::Domain(_)))
+            && let Tile::DataFunction {
+                domain, codomain, ..
+            } = &*self
+            && !codomain.holds_a_level()
+            && let Tile::DataFunction {
+                codomain: values, ..
+            } = &incoming
+            && !codomain.matches_keys_with(values)
+        {
+            let known = if domain.is_empty() {
+                self.to_guard()
+            } else {
+                self.memo_coverage_for(&arrived, tiling)
+            };
+            self.merge_stated_part(incoming);
+            let added = if let Some(closed) = position_closure(self, tiling) {
+                let Tile::DataFunction {
+                    domain_predicate, ..
+                } = self
+                else {
+                    unreachable!()
+                };
+                *domain_predicate = closed.clone();
+                TileGuard::Function(FunctionGuard::Domain(closed))
+            } else {
+                arrived
+            };
+            return guard_minus(&added, &known.union(released));
+        }
         let known = self.memo_coverage_for(&arrived, tiling).union(released);
         let nested = nested_answer(&incoming, &arrived, projection);
         let scope = incoming.memo_scope(&arrived);
@@ -1994,6 +2026,36 @@ mod tests {
                 &[2, 4, 1, 5, 2, 1, 5, 5],
                 &[72, 74, 71, 75, 92, 91, 95, 115],
             ),
+        );
+    }
+
+    #[test]
+    fn a_flat_record_delivery_excludes_held_and_released_keys() {
+        let ty = keyed(Tiling::Record([("x".into(), integer())].into()));
+        let mut cache = ty.empty_tile();
+        let point = |k| Predicate::point(Value::UInt(k));
+        let guard = |keys| TileGuard::Function(FunctionGuard::Domain(keys));
+        let record = |key, stated| {
+            Tile::data_function(
+                Tile::from_uints(vec![key]),
+                Box::new(Tile::record(
+                    [("x".into(), Tile::Scalar(ColumnValue::ints(vec![1])))].into(),
+                )),
+                stated,
+                BitSet::new(),
+            )
+        };
+        cache.append_unreleased(record(0, Predicate::False), &Projection::Everything, &ty);
+        let delta = cache.append(
+            record(2, point(0).union(&point(1))),
+            &Projection::Everything,
+            &ty,
+            &guard(point(1)),
+        );
+        assert_eq!(
+            delta,
+            guard(point(2)),
+            "only the newly delivered key advances completion"
         );
     }
 
