@@ -1,3 +1,4 @@
+use crate::interpreter::tiling::Entry as CollectionEntry;
 use std::borrow::Cow;
 
 use crate::interpreter::Tile;
@@ -243,7 +244,7 @@ fn none() -> Value {
 /// inherits completion from the rows above it. A boxed collection is complete on arrival.
 enum RowCollection<'a> {
     Tiled {
-        tile: &'a Tile,
+        collection: crate::interpreter::tiling::CollectionRef<'a>,
         per_row: bool,
         complete: Predicate,
     },
@@ -274,10 +275,11 @@ impl<'a> RowCollection<'a> {
                 cells: tile,
                 per_row: paired.is_some(),
             },
-            Tile::DataFunction { row_starts, .. } => {
+            Tile::DataFunction { .. } => {
+                let collection = tile.collection();
                 let mut complete = tile.level_statement();
                 let per_row = match paired {
-                    Some((rows, above)) if row_starts.len() == rows.len() => {
+                    Some((rows, above)) if collection.row_count() == rows.len() => {
                         complete = above.descend(1).union(&complete);
                         true
                     }
@@ -285,17 +287,17 @@ impl<'a> RowCollection<'a> {
                     // collection shared by every row, which only one run can be.
                     _ => {
                         assert!(
-                            row_starts.len() <= 1,
+                            collection.row_count() <= 1,
                             "lookup needs one run per row or one shared run, got {} runs for {} \
                              rows",
-                            row_starts.len(),
+                            collection.row_count(),
                             paired.map_or(0, |(rows, _)| rows.len())
                         );
                         false
                     }
                 };
                 Self::Tiled {
-                    tile,
+                    collection,
                     per_row,
                     complete,
                 }
@@ -308,47 +310,28 @@ impl<'a> RowCollection<'a> {
         match self {
             Self::Boxed { cells, per_row } => {
                 let index = if *per_row { row } else { 0 };
-                if let Some(crate::interpreter::types::StoreRow::Snapshot(map)) =
-                    cells.store_row(index)
-                {
-                    return map
-                        .get(&key)
-                        .cloned()
-                        .map_or(Answer::Absent, Answer::Stored);
-                }
-                match cells.value_at(index) {
-                    Some(Value::Function(bindings)) => bindings
-                        .into_iter()
-                        .find(|b| b.input == key)
-                        .map_or(Answer::Absent, |b| Answer::Stored(b.output)),
-                    Some(other) => panic!("checked lookup needs a collection, got {other:?}"),
-                    None => Answer::Pending,
+                match cells.collection().row(index).lookup(&key) {
+                    Some(CollectionEntry::Stored(v)) => Answer::Stored(v),
+                    Some(CollectionEntry::Pending) => Answer::Pending,
+                    None => Answer::Absent,
+                    _ => unreachable!(),
                 }
             }
             Self::Tiled {
-                tile,
+                collection,
                 per_row,
                 complete,
             } => {
-                let Tile::DataFunction {
-                    domain,
-                    codomain,
-                    row_starts,
-                    ..
-                } = tile
-                else {
-                    unreachable!()
-                };
                 let group = if *per_row { row } else { 0 };
-                let found = row_starts.get(group).and_then(|_| {
-                    let (start, end) = tile.row_run(group);
-                    (start..end).find(|&i| domain.index_at(i) == key)
-                });
+                let found = (group < collection.row_count())
+                    .then(|| collection.row(group).lookup(&key))
+                    .flatten();
+                let codomain = collection.columns();
                 let mut from = if *per_row { path.to_vec() } else { Vec::new() };
                 from.push(key);
                 let settled = complete.contains_path(&from);
                 match found {
-                    Some(entry)
+                    Some(CollectionEntry::Position(entry))
                         if entry < codomain.rows()
                             && (!layout.is_cell_layout()
                                 || codomain.has_materializable_row(entry)) =>
@@ -430,8 +413,8 @@ impl<'a> RowCollection<'a> {
 
         let payload = match self {
             _ if some_rows.is_empty() => layout.empty_at_no_rows(),
-            Self::Tiled { tile, .. } => {
-                let selected = tile.values_at(CurryLevel::new(1)).select_rows(&entries);
+            Self::Tiled { collection, .. } => {
+                let selected = collection.columns().select_rows(&entries);
                 let mut payload = column_value_to_tile(selected, layout);
                 payload.state_derived();
                 payload.map_level_predicates(&mut |depth, pred| {
@@ -688,6 +671,9 @@ impl Lookup {
         }
         let value = match fields.get(&tuple_field(1)) {
             Some(Tiling::DataFunction { codomain, .. }) => (**codomain).clone(),
+            Some(Tiling::Scalar(Extent::Function { codomain, .. })) => {
+                Tiling::from_extent(codomain)
+            }
             other => {
                 return Err(format!(
                     "`apply` compiles where its function is a collection, which field 1 tiles \
@@ -805,58 +791,98 @@ impl TileProducer for LookupProducer {
                 panic!("Lookup: rows carry a key at .0 and a collection at .1; got {fields:?}")
             };
             let keys = key_tile;
-            let Tile::DataFunction {
-                domain, codomain, ..
-            } = collection
-            else {
-                panic!("Lookup: each row's collection is a level beneath it; got {collection:?}")
-            };
-            assert_eq!(
-                collection.rows(),
-                keys.len(),
-                "Lookup: each row holds its own collection, one run of keys per row"
-            );
-            let found: Vec<Option<usize>> = (0..keys.len())
-                .map(|row| {
-                    let key = keys.index_at(row);
-                    let (from, to) = collection.row_run(row);
-                    (from..to).find(|&i| domain.index_at(i) == key)
-                })
-                .collect();
-            // A key its collection states complete settles its row.
-            let complete = rows_complete.union(&collection.level_statement());
-            let pending: Vec<bool> = paths
-                .iter()
-                .zip(&found)
-                .enumerate()
-                .map(|(row, (path, at))| {
-                    let mut key_path = path.clone();
-                    key_path.push(keys.index_at(row));
-                    at.is_none() && !complete.contains_path(&key_path)
-                })
-                .collect();
-            let reads: Vec<ValueRead> = paths
-                .iter()
-                .zip(&found)
-                .filter_map(|(path, at)| {
-                    let mut entry = path.clone();
-                    entry.push(domain.index_at((*at)?));
-                    Some(ValueRead {
-                        complete: complete.contains_path(&entry),
-                        rows: if rows_level.is_none() {
-                            Predicate::True
-                        } else {
-                            Predicate::exactly(path)
-                        },
-                        from: entry,
+            if matches!(collection, Tile::Scalar(_)) {
+                let view = collection.collection();
+                let mut vals = Vec::new();
+                let mut held = Vec::new();
+                let mut pending = Vec::new();
+                for i in 0..keys.len() {
+                    let result = view.row(i).lookup(&keys.index_at(i));
+                    pending.push(matches!(result, Some(CollectionEntry::Pending)));
+                    held.push(if let Some(CollectionEntry::Stored(v)) = result {
+                        let index = vals.len();
+                        vals.push(v);
+                        Some(index)
+                    } else {
+                        None
+                    });
+                }
+                let mut value =
+                    stored_value_tile(vals, &self.tiling().values_at(self.level).extent());
+                if rows_level.is_some() {
+                    value.qualify_under_rows(&std::cell::LazyCell::new(|| {
+                        Predicate::union_all(
+                            paths
+                                .iter()
+                                .zip(&held)
+                                .filter(|(_, slot)| slot.is_some())
+                                .map(|(p, _)| Predicate::exactly(p))
+                                .collect(),
+                        )
+                    }));
+                }
+                (held, pending, value)
+            } else {
+                let Tile::DataFunction {
+                    domain, codomain, ..
+                } = collection
+                else {
+                    panic!(
+                        "Lookup: each row's collection is a level beneath it; got {collection:?}"
+                    )
+                };
+                assert_eq!(
+                    collection.rows(),
+                    keys.len(),
+                    "Lookup: each row holds its own collection, one run of keys per row"
+                );
+                let found: Vec<Option<usize>> = (0..keys.len())
+                    .map(|row| {
+                        let key = keys.index_at(row);
+                        match collection.collection().row(row).lookup(&key) {
+                            Some(CollectionEntry::Position(i)) => Some(i),
+                            None => None,
+                            _ => unreachable!(),
+                        }
                     })
-                })
-                .collect();
-            let picked: Vec<usize> = found.iter().flatten().copied().collect();
-            let groups: Vec<_> = picked.into_iter().map(|row| vec![row]).collect();
-            let mut value = gather_applied(codomain, &groups);
-            value.map_level_predicates(&mut |depth, pred| moved_beneath_rows(pred, depth, &reads));
-            (found, pending, value)
+                    .collect();
+                // A key its collection states complete settles its row.
+                let complete = rows_complete.union(&collection.level_statement());
+                let pending: Vec<bool> = paths
+                    .iter()
+                    .zip(&found)
+                    .enumerate()
+                    .map(|(row, (path, at))| {
+                        let mut key_path = path.clone();
+                        key_path.push(keys.index_at(row));
+                        at.is_none() && !complete.contains_path(&key_path)
+                    })
+                    .collect();
+                let reads: Vec<ValueRead> = paths
+                    .iter()
+                    .zip(&found)
+                    .filter_map(|(path, at)| {
+                        let mut entry = path.clone();
+                        entry.push(domain.index_at((*at)?));
+                        Some(ValueRead {
+                            complete: complete.contains_path(&entry),
+                            rows: if rows_level.is_none() {
+                                Predicate::True
+                            } else {
+                                Predicate::exactly(path)
+                            },
+                            from: entry,
+                        })
+                    })
+                    .collect();
+                let picked: Vec<usize> = found.iter().flatten().copied().collect();
+                let groups: Vec<_> = picked.into_iter().map(|row| vec![row]).collect();
+                let mut value = gather_applied(codomain, &groups);
+                value.map_level_predicates(&mut |depth, pred| {
+                    moved_beneath_rows(pred, depth, &reads)
+                });
+                (found, pending, value)
+            }
         };
         let Some(rows_level) = rows_level else {
             return match found.first().copied().flatten() {
@@ -899,6 +925,15 @@ impl TileProducer for LookupProducer {
         let Tiling::Record(pair) = self.input.tiling().values_at(self.level) else {
             unreachable!("`Lookup::new_at` reads `(key, collection)` rows")
         };
+        if matches!(pair[&tuple_field(1)], Tiling::Scalar(_)) {
+            self.input
+                .release(crate::interpreter::tiling::through_shared_levels(
+                    obsolete_guard,
+                    level,
+                    self.input.tiling(),
+                ));
+            return;
+        }
         let key_kept = pair[&tuple_field(0)].empty_guard();
         let input_guard = crate::interpreter::tiling::through_standing_levels(
             obsolete_guard,

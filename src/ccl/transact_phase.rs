@@ -4114,12 +4114,6 @@ fn build_writer(
         .collect();
     let mut walk = WriterWalk::new(env, feed_counter, Some(&allowed_writes), writes, declared);
     let mut kept = Vec::new();
-    let point_reads = entry_accesses::point_reads(
-        &site.footprint.set(),
-        &site.additional_accesses.set(),
-        &site.read_keys,
-        value_ty,
-    );
     let entry_accesses = option.and_then(|option| {
         entry_accesses::plan(
             (option, &param),
@@ -4131,7 +4125,7 @@ fn build_writer(
             value_ty,
         )
     });
-    let point_reads = walk.transaction(site.block, &mut kept, point_reads);
+    walk.transaction(site.block, &mut kept);
     if let Some(value) = &site.value
         && let Some(tag) = &value.commits_on
     {
@@ -4145,7 +4139,6 @@ fn build_writer(
 
     (
         WriterSite {
-            point_reads,
             ordered: !site.enclosing_writes.is_empty(),
             read_keys: site.read_keys,
             write_keys: site.write_keys,
@@ -4502,7 +4495,6 @@ fn plan_store(
             provenance::Nature::Expansion,
         );
         let WriterSite {
-            point_reads,
             ordered,
             read_keys,
             write_keys,
@@ -4529,10 +4521,7 @@ fn plan_store(
         let begin = apply_ty(
             tvar(&r, dom.clone()),
             builtin_ty(
-                Builtin::BeginTxn {
-                    ordered,
-                    point_reads,
-                },
+                Builtin::BeginTxn { ordered },
                 Type::fun(dom.clone(), txn.clone()),
             ),
             txn.clone(),

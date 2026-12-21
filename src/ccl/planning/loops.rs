@@ -936,11 +936,7 @@ fn recover_writer(site_dom: &Type, def: Expr, group_bindings: &HashSet<Name>) ->
     else {
         panic!("letrec recognition: commit binding is not a `let __t = begin in …`");
     };
-    let TypedExprNode::Builtin(Builtin::BeginTxn {
-        ordered,
-        point_reads,
-    }) = bound_expr.node
-    else {
+    let TypedExprNode::Builtin(Builtin::BeginTxn { ordered }) = bound_expr.node else {
         panic!("letrec recognition: commit binding does not bind the begin oracle");
     };
     let TypedExprNode::Apply { argument, function } = body.node else {
@@ -987,7 +983,6 @@ fn recover_writer(site_dom: &Type, def: Expr, group_bindings: &HashSet<Name>) ->
         factor_txn_decision(decision, site_dom, &binding.name, group_bindings);
 
     WriterSite {
-        point_reads,
         ordered,
         read_keys,
         write_keys,
@@ -1593,7 +1588,6 @@ fn recognize_group(h: TypedBinding, def: Expr, letrec_body: Expr) -> Expr {
     let hist_ty = hist_record(hist_field_tys);
 
     let writer = WriterSite {
-        point_reads: vec![],
         ordered: true,
         read_keys: slot_accumulators
             .iter()

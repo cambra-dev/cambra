@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::interpreter::tiling::FollowEvidence;
+use crate::interpreter::tiling::{CollectionRef, CollectionRow, FollowEvidence};
 
 use super::*;
 use crate::interpreter::nest_levels;
@@ -163,9 +163,7 @@ impl AggregateProducer {
         let mut input = self.input.get(guard);
         let released = input.to_guard();
         input.compact();
-        let Tile::DataFunction { codomain, .. } = input else {
-            panic!("Aggregate expected a collection, got {input:?}");
-        };
+        let codomain = input.collection().columns();
         let mut shared = self
             .accumulator
             .write()
@@ -174,7 +172,7 @@ impl AggregateProducer {
             unreachable!()
         };
         self.kind
-            .accumulate(accumulator, &codomain, 0, codomain.rows());
+            .accumulate(accumulator, codomain, 0, codomain.rows());
         released
     }
 
@@ -868,6 +866,67 @@ pub struct MapAggregate {
     base: OperatorBase,
 }
 
+impl CollectionRow<'_> {
+    fn fold_batches(
+        self,
+        kind: AggregateKind,
+        extent: impl FnOnce() -> Extent,
+        mut consume: impl FnMut(&Tile, usize, usize),
+    ) {
+        if let Self::Columnar {
+            values, entries, ..
+        } = self
+        {
+            return consume(values, entries.start, entries.end);
+        }
+        if let Self::Snapshot(root) = &self
+            && kind == AggregateKind::Sum
+        {
+            let mut small = 0i128;
+            let mut large = crate::int::Int::from(0);
+            for (_, v) in root.iter() {
+                let n = v.as_int();
+                if let Some(i) = n.to_i64() {
+                    small += i128::from(i);
+                } else {
+                    large += n;
+                }
+            }
+            let sum = crate::int::Int::from(small) + large;
+            let col = Tile::from_values(vec![Value::Int(sum)], &extent());
+            return consume(&col, 0, 1);
+        }
+        let extent = extent();
+        let mut batch = Vec::new();
+        let mut flush = |batch: &mut Vec<Value>| {
+            if !batch.is_empty() {
+                let n = batch.len();
+                let tile = Tile::from_values(std::mem::take(batch), &extent);
+                consume(&tile, 0, n);
+            }
+        };
+        match self {
+            Self::Columnar { .. } => unreachable!(),
+            Self::Snapshot(root) => {
+                for (_, v) in root.iter() {
+                    batch.push(v.clone());
+                    if batch.len() == 256 {
+                        flush(&mut batch)
+                    }
+                }
+                flush(&mut batch)
+            }
+            Self::Boxed(tile, row) => {
+                let Some(Value::Function(b)) = tile.value_at(row) else {
+                    panic!("a folded cell holds a collection")
+                };
+                batch.extend(b.into_iter().map(|e| e.output));
+                flush(&mut batch)
+            }
+        }
+    }
+}
+
 impl MapAggregate {
     /// Create a new `MapAggregate` operator.
     ///
@@ -886,7 +945,10 @@ impl MapAggregate {
             )
         };
         assert!(
-            matches!(codomain.as_ref(), Tiling::DataFunction { .. }),
+            matches!(
+                codomain.as_ref(),
+                Tiling::DataFunction { .. } | Tiling::Scalar(Extent::Function { .. })
+            ),
             "MapAggregate folds a collection of collections, got {}",
             input.tiling()
         );
@@ -908,6 +970,15 @@ fn fold_innermost(tiling: &Tiling, kind: AggregateKind) -> Tiling {
         Tiling::DataFunction { .. } => Tiling::DataFunction {
             domain: domain.clone(),
             codomain: Box::new(fold_innermost(codomain, kind)),
+        },
+        Tiling::Scalar(Extent::Function {
+            codomain: values, ..
+        }) => Tiling::DataFunction {
+            domain: domain.clone(),
+            codomain: Box::new(Tiling::Aggregation {
+                kind,
+                accumulator: Box::new(kind.output_tiling(&Tiling::from_extent(values)).unwrap()),
+            }),
         },
         inner => {
             let accumulator = kind
@@ -1068,26 +1139,22 @@ impl MapAggregateState {
         }
         levels[0].predicate = domain_predicate;
         let parent_paths = input_tile.row_paths_at(depth);
-        let folded = input_tile.values_at(CurryLevel::new(depth));
-        let Tile::DataFunction {
-            codomain,
-            domain_predicate: elements,
-            ..
-        } = folded
-        else {
-            unreachable!("the loop breaks on a collection")
+        let folded = input_tile.values_at(CurryLevel::new(depth)).collection();
+        let elements = match &folded {
+            CollectionRef::Columnar { completion, .. } => (*completion).clone(),
+            CollectionRef::Cells(..) => Predicate::False,
         };
-        let elements = elements.clone();
         // Which groups are complete, over whole paths: those some level on the path calls
         // complete ([`Tile::completion_at`]). `Stated::settled` adds the held groups whose every
         // element the folded level calls complete.
-        let complete = input_tile.completion_at(CurryLevel::new(depth - 1));
-        let values = codomain.as_ref();
+        let mut complete = input_tile.completion_at(CurryLevel::new(depth - 1));
+        let mut snapshots = Vec::new();
         // A `Sole` group keeps its one element, and an accumulator states a collection it holds
         // over the paths within it, so the element's statements are restated within the
         // element's own path (`Predicate::within`).
-        let element_paths = (matches!(self.kind, AggregateKind::Sole) && values.holds_a_level())
-            .then(|| input_tile.paths_at(CurryLevel::new(depth)));
+        let element_paths = (matches!(self.kind, AggregateKind::Sole)
+            && matches!(&folded,CollectionRef::Columnar{values,..} if values.holds_a_level()))
+        .then(|| input_tile.paths_at(CurryLevel::new(depth)));
 
         // Fold each group into its row's accumulator. A group is a contiguous run of the
         // folded collection's values, so the fold stays vectorized.
@@ -1097,7 +1164,11 @@ impl MapAggregateState {
             if obsolete.covers_path(path) {
                 continue;
             }
-            let (start, end) = folded.row_run(row);
+            if row >= folded.row_count() {
+                continue;
+            }
+            let batch = folded.row(row);
+
             let acc = accumulators.entry(path.clone()).or_insert_with(|| {
                 GroupAccumulator::new(*kind, &output_tiling, element_paths.is_some())
             });
@@ -1105,6 +1176,14 @@ impl MapAggregateState {
                 // Each member of the group is an element of its own: the run can hold the held
                 // member's grown element beside another member's.
                 Some(paths) => {
+                    let CollectionRow::Columnar {
+                        values, entries, ..
+                    } = batch
+                    else {
+                        unreachable!()
+                    };
+                    let start = entries.start;
+                    let end = entries.end;
                     for (member, element_path) in paths.iter().enumerate().take(end).skip(start) {
                         let mut element = values.select_rows(&[member]);
                         element.map_level_predicates(&mut |level, stated| {
@@ -1113,10 +1192,22 @@ impl MapAggregateState {
                         acc.add_element(*kind, element, element_path);
                     }
                 }
-                None => acc.fold(*kind, values, start, end),
+                None => {
+                    if matches!(folded, CollectionRef::Cells(..)) {
+                        snapshots.push(Predicate::exactly(path));
+                    }
+                    batch.fold_batches(
+                        *kind,
+                        || output_tiling.extent(),
+                        |values, start, end| acc.fold(*kind, values, start, end),
+                    );
+                }
             }
         }
 
+        if !snapshots.is_empty() {
+            complete = complete.union(&Predicate::union_all(snapshots));
+        }
         Stated {
             levels,
             elements,

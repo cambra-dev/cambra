@@ -7481,16 +7481,7 @@ fn cmp_builtins(a: &crate::ccl::Builtin, b: &crate::ccl::Builtin) -> std::cmp::O
         }
     }
     match (a, b) {
-        (
-            B::BeginTxn {
-                ordered: x,
-                point_reads: a,
-            },
-            B::BeginTxn {
-                ordered: y,
-                point_reads: b,
-            },
-        ) => (x, a).cmp(&(y, b)),
+        (B::BeginTxn { ordered: x }, B::BeginTxn { ordered: y }) => x.cmp(y),
         (B::Uncurry(x), B::Uncurry(y)) => x.cmp(y),
         (B::BinOp(x), B::BinOp(y)) => x.cmp(y),
         (B::VariantProject(x), B::VariantProject(y))

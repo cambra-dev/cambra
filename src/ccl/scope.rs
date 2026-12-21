@@ -1550,7 +1550,6 @@ mod tests {
                 site: None,
             }],
             writers: vec![WriterSite {
-                point_reads: vec![],
                 ordered: false,
                 read_keys: vec![Name::raw("k")],
                 write_keys: vec![Name::raw("k")],

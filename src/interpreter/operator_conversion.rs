@@ -1,6 +1,6 @@
+use crate::ccl::Label;
 use crate::ccl::RecordEntry;
 use crate::ccl::infer::solver::Closed;
-use crate::ccl::{F_ENTRY_ACCESSES, Label};
 use crate::interpreter::commit_operator::StoreView;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
@@ -2256,6 +2256,7 @@ fn convert_lifted(
     input: Option<Arc<dyn TileOperator>>,
     ctx: &mut OpConversionContext,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
+    let input = input.map(|op| op.elements_at(ctx.level()));
     let level = CurryLevel::new(ctx.level().index() + 1);
     let enclosing = ctx.level.replace(level);
     let converted = convert_as_chain(expr, input, ctx);
@@ -4485,20 +4486,9 @@ fn build_commit_store(
             .ty
             .codomain()
             .expect("a transaction body yields a decision");
-        let entries = decision.product_field(&ProjKey::Field(F_ENTRY_ACCESSES));
-        let reads =
-            entries.and_then(|(_, a)| a.product_field(&ProjKey::Field(crate::ccl::F_ENTRY_READS)));
-        let writes = decision.product_field(&ProjKey::Field(crate::ccl::F_WRITES));
-        for (i, key) in w.read_keys.iter().enumerate() {
-            let label = key.field_key();
-            let field = ProjKey::Field(label.clone());
-            // Ordered edits bypass construction of a whole replacement. Their entry
-            // observations include a slot even when all the edits are blind writes.
-            let edits = matches!(
-                writes.and_then(|(_, w)| w.product_field(&field)),
-                Some((_, Type::Tuple(_)))
-            ) && reads.is_some_and(|(_, r)| r.product_field(&field).is_some());
-            if w.point_reads.contains(&label) || edits {
+        let entries = decision.product_field(&ProjKey::Field(crate::ccl::F_ENTRY_ACCESSES));
+        for (i, extent) in read_extents.iter().enumerate() {
+            if matches!(extent, Extent::Function { .. }) {
                 driver.share_map(i);
             }
         }

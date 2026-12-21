@@ -42,7 +42,10 @@ impl Converse {
     /// row's collection is inverted on its own. A group-by whose source varies per row of
     /// an enclosing collection is this.
     pub fn new_at(input: Arc<dyn TileOperator>, level: CurryLevel) -> Self {
-        let input = MaterializeValue::when_needed(input, CurryLevel::new(level.index() + 1));
+        let input = MaterializeValue::when_needed(
+            input.elements_at(level),
+            CurryLevel::new(level.index() + 1),
+        );
         let (domain, codomain) = input
             .tiling()
             .values_at(level)
@@ -581,13 +584,11 @@ impl MapDomain {
     /// [`MapDomain::new`] at `level`, leaving every level above it standing: each enclosing
     /// row's collection is re-viewed at its own keys.
     pub fn new_at(input: Arc<dyn TileOperator>, level: CurryLevel) -> Self {
-        let Tiling::DataFunction { domain, .. } = input.tiling().values_at(level) else {
-            panic!(
-                "MapDomain expected a function tiling at {level}, got {:?}",
-                input.tiling()
-            )
-        };
-        let domain = domain.clone();
+        let domain = input
+            .tiling()
+            .values_at(level)
+            .domain_extent()
+            .expect("MapDomain reads a collection");
         let tiling = with_values_at(
             input.tiling(),
             level,
@@ -622,10 +623,11 @@ impl TileOperator for MapDomain {
                 self.clone(),
                 cx,
             ),
-            input: self
-                .input
-                .clone()
-                .subscribe(self.tiling().universal_guard(), consumer, cx),
+            input: self.input.clone().subscribe(
+                self.input.tiling().universal_guard(),
+                consumer,
+                cx,
+            ),
             level: self.level,
         })
     }
@@ -651,17 +653,40 @@ impl TileProducer for MapDomainProducer {
         visit("input", &*self.input);
     }
 
-    /// It restates every level: the keys at and above the level it rewrites are its input's, and
-    /// its output holds no level beneath that one.
+    /// A stored map is one input cell. Its keys appear only in the output.
     fn restates(&self) -> Restates {
-        Restates::Every
+        if matches!(self.input.tiling().values_at(self.level), Tiling::Scalar(_)) {
+            Restates::Above(self.level)
+        } else {
+            Restates::Every
+        }
     }
 
-    /// Every level's keys stand, so the input is pulled at the projection.
     fn get_impl(&self, projection_guard: TileGuard) -> Tile {
         let projection = projection_guard.projection_for(self);
         if projection == Projection::Nothing {
             return self.tiling().empty_tile();
+        }
+        if let Tiling::Scalar(extent) = self.input.tiling().values_at(self.level) {
+            let pulled = if self.level == CurryLevel::OUTERMOST {
+                Projection::Everything
+            } else {
+                projection.rows().above(self.level)
+            };
+            let mut tile = self.input.get(pulled.guard(self.input.tiling()));
+            tile.compact();
+            let opened = tile
+                .values_at(self.level)
+                .collection_with_extent(Some(extent))
+                .keys()
+                .open_rows(
+                    self.tiling().values_at(self.level),
+                    &tile.row_paths_at(self.level.index()),
+                );
+            tile.replace_values_at(self.level, opened);
+            tile.remove_guarded(self.obsolete_guard());
+            tile.restrict_to(&projection, self.tiling());
+            return tile;
         }
         let mut tile = self.input.get(projection.guard(self.input.tiling()));
         // The keys stand, so only the values at the level are replaced, in place. They are no
@@ -680,7 +705,8 @@ impl TileProducer for MapDomainProducer {
     fn obsolete_guard(&self) -> TileGuard {
         crate::interpreter::tiling::through_shared_levels(
             self.input.obsolete_guard(),
-            self.level.index() + 1,
+            self.level.index()
+                + usize::from(self.input.tiling().values_at(self.level).is_data_function()),
             self.tiling(),
         )
     }
@@ -690,6 +716,15 @@ impl TileProducer for MapDomainProducer {
     }
 
     fn release_impl(&self, guard: TileGuard) {
+        if matches!(self.input.tiling().values_at(self.level), Tiling::Scalar(_)) {
+            self.input
+                .release(crate::interpreter::tiling::through_shared_levels(
+                    guard,
+                    self.level.index(),
+                    self.input.tiling(),
+                ));
+            return;
+        }
         release_key_positions(guard, self.tiling(), self.level.index() + 1, &*self.input);
     }
 }
@@ -1809,7 +1844,7 @@ impl TileProducer for RestrictProducer {
 /// far and left open, so a later tile adds to its group
 /// ([`Tile::append_open_level_beneath`]). The pairs state what the inner side states of the
 /// keys under each paired row.
-fn pair_one_level(outer: &Tile, inner: &Tile, second: Paired) -> Tile {
+fn pair_one_level(outer: &Tile, inner: &Tile, second: Paired, cells: Option<&Extent>) -> Tile {
     let (
         Tile::DataFunction {
             domain: outer_keys,
@@ -1828,31 +1863,22 @@ fn pair_one_level(outer: &Tile, inner: &Tile, second: Paired) -> Tile {
              got {outer:?} and {inner:?}"
         )
     };
-    let Tile::DataFunction {
-        domain: group_keys,
-        codomain: group_values,
-        ..
-    } = &**groups
-    else {
-        unreachable!(
-            "Product's constructor requires an inner side holding a collection per \
-             row; got {groups:?}"
-        )
-    };
     let mut row_of_inner: HashMap<Value, usize> = HashMap::with_capacity(inner_rows.len());
-    for i in 0..inner_rows.len() {
+    for i in 0..groups.rows() {
         row_of_inner.insert(inner_rows.index_at(i), i);
     }
     let paired: Vec<usize> = (0..outer_keys.len())
         .filter(|r| row_of_inner.contains_key(&outer_keys.index_at(*r)))
         .collect();
-    let runs: Vec<(usize, usize)> = paired
+    let indices = paired
         .iter()
-        .map(|r| {
-            let i = row_of_inner[&outer_keys.index_at(*r)];
-            groups.row_run(i)
-        })
-        .collect();
+        .map(|r| row_of_inner[&outer_keys.index_at(*r)]);
+    let view = groups.collection_with_extent(cells);
+    let selected = match second {
+        Paired::Key => view.keys(),
+        Paired::Value => view.entries(),
+    };
+    let (starts, keys, mut payload) = selected.gather(indices);
     let mut kept = vec![false; outer_keys.len()];
     for r in &paired {
         kept[*r] = true;
@@ -1883,37 +1909,32 @@ fn pair_one_level(outer: &Tile, inner: &Tile, second: Paired) -> Tile {
     if outer_values.holds_a_level() {
         rows = rows.intersect(&outer_complete);
     }
-    let stated = inner
-        .completion_at(CurryLevel::new(1))
-        .intersect(&Predicate::qualified(rows, Predicate::True));
-    let total: usize = runs.iter().map(|(a, b)| b - a).sum();
+    let stated = if cells.is_some() {
+        payload.qualify_under_rows(&std::cell::LazyCell::new(|| {
+            Predicate::qualified(rows.clone(), Predicate::True)
+        }));
+        Predicate::qualified(rows, Predicate::True)
+    } else {
+        inner
+            .completion_at(CurryLevel::new(1))
+            .intersect(&Predicate::qualified(rows, Predicate::True))
+    };
+    let total = keys.len();
     emitted.append_open_level_beneath(CurryLevel::OUTERMOST, stated, |codomain| {
-        let key_indices: Vec<usize> = runs.iter().flat_map(|(a, b)| *a..*b).collect();
-        let keys = group_keys.select_indices(key_indices.iter().copied(), total);
-        let second = match second {
-            Paired::Key => keys.clone(),
-            Paired::Value => group_values.select_rows(&key_indices),
-        };
-        let row_indices: Vec<usize> = runs
+        let row_indices: Vec<usize> = starts
             .iter()
             .enumerate()
-            .flat_map(|(r, (a, b))| repeat_n(r, b - a))
+            .flat_map(|(i, start)| repeat_n(i, starts.get(i + 1).copied().unwrap_or(total) - start))
             .collect();
         // Each outer row's value now stands beneath the inner keys paired with it, so
         // what it states of its own paths gains the inner key as a component.
         let mut outer_values = codomain.select_rows(&row_indices);
         outer_values
             .map_level_predicates(&mut |depth, pred| pred.with_level_inserted(depth + 1, 1));
-        let mut starts = Vec::with_capacity(runs.len());
-        let mut at = 0;
-        for (a, b) in &runs {
-            starts.push(at);
-            at += b - a;
-        }
         Tile::grouped(
             starts,
-            keys.clone(),
-            Box::new(Tile::tuple(vec![outer_values, second])),
+            keys,
+            Box::new(Tile::tuple(vec![outer_values, payload])),
             Predicate::False,
             BitSet::new(),
         )
@@ -1980,22 +2001,11 @@ impl Product {
 
     /// The domain of the collection a per-row inner side holds for each row, at `paired`.
     fn per_row_domain(inner: &dyn TileOperator, paired: CurryLevel) -> Extent {
-        assert!(
-            inner.tiling().levels() > paired.index(),
-            "Product's inner side holds one collection per row of the outer at {paired}, \
-             got {:?}",
-            inner.tiling()
-        );
-        let Tiling::DataFunction {
-            domain: row_domain, ..
-        } = inner.tiling().values_at(paired)
-        else {
-            panic!(
-                "Product reads each row's domain off a collection of collections, got {:?}",
-                inner.tiling()
-            )
-        };
-        row_domain.clone()
+        inner
+            .tiling()
+            .values_at(paired)
+            .domain_extent()
+            .expect("Product pairs one collection per row")
     }
 
     /// [`Self::per_row_at`], pairing every row of `outer` with the **values** of the
@@ -2032,12 +2042,11 @@ impl Product {
         let element = outer_tiling.values_at(paired).clone();
         let second_tiling = match second {
             Paired::Key => Tiling::cells(row_domain.clone()),
-            Paired::Value => {
-                let Tiling::DataFunction { codomain, .. } = inner.tiling().values_at(paired) else {
-                    unreachable!("a per-row inner side holds a collection per row")
-                };
-                (**codomain).clone()
-            }
+            Paired::Value => match inner.tiling().values_at(paired) {
+                Tiling::Scalar(Extent::Function { codomain, .. }) => Tiling::from_extent(codomain),
+                Tiling::DataFunction { codomain, .. } => (**codomain).clone(),
+                _ => unreachable!("a per-row inner side holds a collection per row"),
+            },
         };
         let pair = Tiling::tuple(&[element, second_tiling]);
         let tiling = level_beneath(outer_tiling, paired.index() - 1, row_domain, pair);
@@ -2204,6 +2213,14 @@ impl TileProducer for ProductProducer {
         let mut inner_parents = Vec::with_capacity(self.level.index());
         let outer_complete = outer_tile.completions_through(self.level, |p| outer_parents.push(p));
         let inner_complete = inner_tile.completions_through(self.level, |p| inner_parents.push(p));
+        let cells = match self
+            .inner
+            .tiling()
+            .values_at(CurryLevel::new(self.level.index() + 1))
+        {
+            Tiling::Scalar(extent) => Some(extent),
+            _ => None,
+        };
         let mut tile = if let Some(enclosing) = self.level.enclosing() {
             let outer_parent = &outer_parents[enclosing.index()];
             let inner_parent = &inner_parents[enclosing.index()];
@@ -2216,10 +2233,10 @@ impl TileProducer for ProductProducer {
                 };
                 let outer = outer_groups.group_under(row, path, outer_parent.contains_path(path));
                 let inner = inner_groups.group_under(at, path, inner_parent.contains_path(path));
-                pair_one_level(&outer, &inner, self.second)
+                pair_one_level(&outer, &inner, self.second, cells)
             })
         } else {
-            pair_one_level(&outer_tile, &inner_tile, self.second)
+            pair_one_level(&outer_tile, &inner_tile, self.second, cells)
         };
         // A standing row is complete only where both sides are complete.
         for (depth, (outer, inner)) in outer_parents.into_iter().zip(inner_parents).enumerate() {
@@ -2275,7 +2292,13 @@ impl TileProducer for ProductProducer {
 
                 let inner = crate::interpreter::tiling::through_shared_levels(
                     g,
-                    shared + 1,
+                    shared
+                        + usize::from(
+                            self.inner
+                                .tiling()
+                                .values_at(CurryLevel::new(shared))
+                                .is_data_function(),
+                        ),
                     self.inner.tiling(),
                 );
                 self.outer.release(outer);
@@ -6138,7 +6161,7 @@ mod product_projection_tests {
             Predicate::False,
             BitSet::new(),
         );
-        let paired = pair_one_level(&outer, &inner, Paired::Key);
+        let paired = pair_one_level(&outer, &inner, Paired::Key, None);
         let Tile::DataFunction {
             domain_predicate, ..
         } = paired.values_at(CurryLevel::new(1))
@@ -6197,7 +6220,7 @@ mod product_projection_tests {
             )
         };
         let pairs_stated = |outer: Tile| {
-            let paired = pair_one_level(&outer, &inner, Paired::Key);
+            let paired = pair_one_level(&outer, &inner, Paired::Key, None);
             let Tile::DataFunction {
                 domain_predicate, ..
             } = paired.values_at(CurryLevel::new(1))

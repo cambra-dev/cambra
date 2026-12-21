@@ -19,6 +19,115 @@ use crate::{
     },
 };
 
+use crate::interpreter::{commit_operator::map_pages::MapRoot, types::StoreRow};
+
+pub(crate) enum CollectionRef<'a> {
+    Columnar {
+        starts: &'a [RowIndex],
+        keys: &'a Tile,
+        values: &'a Tile,
+        completion: &'a Predicate,
+    },
+    Cells(&'a Tile, Option<&'a Extent>),
+}
+pub(crate) enum CollectionRow<'a> {
+    Columnar {
+        keys: &'a Tile,
+        values: &'a Tile,
+        entries: std::ops::Range<usize>,
+    },
+    Snapshot(&'a MapRoot),
+    Boxed(&'a Tile, usize),
+}
+pub(crate) enum Entry {
+    Position(usize),
+    Stored(Value),
+    Pending,
+}
+impl Tile {
+    pub(crate) fn collection(&self) -> CollectionRef<'_> {
+        self.collection_with_extent(None)
+    }
+
+    /// Opening a cell as columns requires the map extent even when every group is empty.
+    pub(crate) fn collection_with_extent<'a>(
+        &'a self,
+        extent: Option<&'a Extent>,
+    ) -> CollectionRef<'a> {
+        match self {
+            Self::DataFunction {
+                row_starts,
+                domain,
+                codomain,
+                domain_predicate,
+                ..
+            } => CollectionRef::Columnar {
+                starts: row_starts,
+                keys: domain,
+                values: codomain,
+                completion: domain_predicate,
+            },
+            Self::Scalar(_) => CollectionRef::Cells(self, extent),
+            _ => panic!("a collection view requires a collection level, got {self:?}"),
+        }
+    }
+}
+impl<'a> CollectionRef<'a> {
+    pub(crate) fn row_count(&self) -> usize {
+        match self {
+            Self::Columnar { starts, .. } => starts.len(),
+            Self::Cells(tile, _) => tile.rows(),
+        }
+    }
+    pub(crate) fn row(&self, row: usize) -> CollectionRow<'a> {
+        match self {
+            Self::Columnar {
+                starts,
+                keys,
+                values,
+                ..
+            } => {
+                let (start, end) = level_run(starts, row, keys.len());
+                CollectionRow::Columnar {
+                    keys,
+                    values,
+                    entries: start..end,
+                }
+            }
+            Self::Cells(tile, _) => match tile.store_row(row) {
+                Some(StoreRow::Snapshot(root)) => CollectionRow::Snapshot(root),
+                _ => CollectionRow::Boxed(tile, row),
+            },
+        }
+    }
+    pub(crate) fn columns(&self) -> &'a Tile {
+        let Self::Columnar { values, .. } = self else {
+            unreachable!("only a columnar entry has a physical offset")
+        };
+        values
+    }
+}
+impl CollectionRow<'_> {
+    pub(crate) fn lookup(self, key: &Value) -> Option<Entry> {
+        match self {
+            Self::Columnar {
+                keys, mut entries, ..
+            } => entries
+                .find(|&i| keys.index_at(i) == *key)
+                .map(Entry::Position),
+            Self::Snapshot(root) => root.get(key).cloned().map(Entry::Stored),
+            Self::Boxed(tile, row) => match tile.value_at(row) {
+                Some(Value::Function(b)) => b
+                    .into_iter()
+                    .find(|e| e.input == *key)
+                    .map(|e| Entry::Stored(e.output)),
+                None => Some(Entry::Pending),
+                _ => panic!("a boxed collection holds a function"),
+            },
+        }
+    }
+}
+
 /// One arm of a [`Tile::Union`]: the rows carrying its tag, ascending, and their payloads as
 /// one tile standing over those rows in that order.
 #[derive(Clone, Debug, PartialEq, Eq)]

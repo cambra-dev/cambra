@@ -79,7 +79,7 @@ impl MapRoot {
     pub(super) fn len(&self) -> usize {
         self.count
     }
-    pub(super) fn iter(&self) -> impl Iterator<Item = (&Value, &Value)> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&Value, &Value)> {
         self.branches
             .iter()
             .flat_map(|b| b.iter())

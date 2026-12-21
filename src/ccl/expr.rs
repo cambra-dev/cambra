@@ -1868,7 +1868,6 @@ impl Duplicate for TransactKey {
 impl Duplicate for WriterSite {
     fn copied(&self, ids: Ids) -> Self {
         WriterSite {
-            point_reads: self.point_reads.clone(),
             ordered: self.ordered,
             read_keys: self.read_keys.clone(),
             write_keys: self.write_keys.clone(),
@@ -3891,9 +3890,6 @@ pub struct TransactKey {
 /// private accumulator.
 #[derive(Debug, PartialEq)]
 pub struct WriterSite {
-    /// Maps the body reads exclusively through entry lookups. The keys of conditional
-    /// reads may be available only after the body enters the corresponding branch.
-    pub point_reads: Vec<Label>,
     /// An induction accumulator orders the transactions of its enclosing loop by position.
     pub ordered: bool,
     /// The writer's **read-set**: the mutable variable keys whose snapshot value the body

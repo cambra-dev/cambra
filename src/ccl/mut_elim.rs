@@ -3572,8 +3572,6 @@ pub(crate) struct WriterWalk<'a> {
     // Each projected root collects one gated edit per source write. These
     // branch-local values leave the writer in the decision, never as replies.
     edit_slots: HashMap<Name, Name>,
-    /// Point reads that still use only lookups after lowering the block.
-    point_reads: Vec<Label>,
     /// A later statement also reads the value produced by these assignments.
     read_back: HashSet<Name>,
     /// What each name the walk resolves holds where it stands.
@@ -3655,13 +3653,7 @@ fn edit_path(path: &[crate::ccl::place::Projection], value: Expr) -> Expr {
 }
 
 impl<'a> WriterWalk<'a> {
-    pub(crate) fn transaction(
-        &mut self,
-        block: Expr,
-        kept: &mut Vec<Kept>,
-        point_reads: Vec<Label>,
-    ) -> Vec<Label> {
-        self.point_reads = point_reads;
+    pub(crate) fn transaction(&mut self, block: Expr, kept: &mut Vec<Kept>) {
         // A read after a write needs its applied value inside the block.
         // The proposal still carries only the assignments that fired.
         let roots = projected_roots(&block);
@@ -3684,12 +3676,9 @@ impl<'a> WriterWalk<'a> {
             .filter(|name| roots.contains(*name))
             .cloned()
         {
-            // The executable edit packet determines sharing for projected writes.
-            self.point_reads.retain(|label| *label != root.field_key());
             self.edit_slots.insert(root, Name::fresh("__edit"));
         }
         self.walk(block, kept);
-        std::mem::take(&mut self.point_reads)
     }
 
     /// Binds the operands of one guarded edit without reading the whole root.
@@ -3760,7 +3749,6 @@ impl<'a> WriterWalk<'a> {
     ) -> Self {
         WriterWalk {
             edit_slots: HashMap::new(),
-            point_reads: Vec::new(),
             read_back: HashSet::new(),
             env,
             held_as_taps: HashSet::new(),
@@ -4295,15 +4283,6 @@ impl<'a> WriterWalk<'a> {
             .into_iter()
             .collect();
         changed.sort();
-        // An unwritten arm can pass the previous map into a join with a replacement.
-        // Both arms of that join must present a collection at the same level.
-        self.point_reads.retain(|label| {
-            !changed.iter().any(|name| {
-                name.field_key() == *label
-                    && before.contains_key(name)
-                    && arms.iter().any(|arm| arm.env.get(name) == before.get(name))
-            })
-        });
         let shared = arms.iter().any(|arm| {
             let mut leaving: Vec<&Expr> = changed
                 .iter()

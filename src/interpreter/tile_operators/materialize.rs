@@ -13,6 +13,22 @@ pub(crate) struct MaterializeValue {
     level: CurryLevel,
 }
 
+impl dyn TileOperator {
+    pub(crate) fn elements_at(self: Arc<Self>, level: CurryLevel) -> Arc<dyn TileOperator> {
+        let input = self;
+        let Tiling::Scalar(extent @ Extent::Function { .. }) = input.tiling().values_at(level)
+        else {
+            return input;
+        };
+        let tiling = with_values_at(input.tiling(), level, Tiling::from_extent(extent));
+        Arc::new(MaterializeValue {
+            base: OperatorBase::new(tiling),
+            input,
+            level,
+        })
+    }
+}
+
 impl MaterializeValue {
     pub(crate) fn when_needed(
         input: Arc<dyn TileOperator>,
@@ -107,7 +123,22 @@ impl TileProducer for MaterializeValueProducer {
         // A dropped row is stated complete or withheld, so a release of the answer reaches it
         // ([`compact_answer`]).
         compact_answer(&mut input, || self.input.withheld_guard());
-        let mut out = materialize_ready(input, self.level, self.tiling());
+        let mut out = if let Tiling::Scalar(extent @ Extent::Function { .. }) =
+            self.input.tiling().values_at(self.level)
+        {
+            let opened = input
+                .values_at(self.level)
+                .collection_with_extent(Some(extent))
+                .entries()
+                .open_rows(
+                    self.tiling().values_at(self.level),
+                    &input.row_paths_at(self.level.index()),
+                );
+            input.replace_values_at(self.level, opened);
+            input
+        } else {
+            materialize_ready(input, self.level, self.tiling())
+        };
         out.remove_guarded(self.obsolete_guard());
         out.restrict_to(&projection, self.tiling());
         out

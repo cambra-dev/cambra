@@ -505,3 +505,103 @@ fn conditional_entry_reads_and_replacements_keep_the_original_snapshot() {
         }
     }
 }
+
+#[test]
+fn aggregate_and_lookup_share_the_pre_write_snapshot() {
+    let mut store = DispatchedStore::new(indoc::indoc! {"
+        def or_zero(o: Option(Int)) => Int:
+            match o:
+                case Option::some(v): v
+                case Option::none: 0
+        out = test_sink()
+        m: Cell(Map(Int, Int)) := box(map([(1, 10), (3, 100)]))
+        for k in [1, 2, 1]:
+            with begin():
+                out << sum(m) + or_zero(m[k])
+                m[k] := 20
+    "});
+    point_snapshot(&mut store);
+    let Value::Function(rows) = store.out.value().unwrap() else {
+        panic!()
+    };
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        assert_eq!(
+            row.output,
+            int([120, 120, 160][row.input.as_position() as usize])
+        );
+    }
+}
+
+#[test]
+fn an_empty_snapshot_contributes_the_sum_identity() {
+    let mut store = DispatchedStore::new(indoc::indoc! {"
+        out = test_sink()
+        m: Cell(Map(Int, Int)) := empty_map()
+        for k in [1, 2]:
+            with begin():
+                out << sum(m)
+                m[k] := k
+    "});
+    point_snapshot(&mut store);
+    let Value::Function(rows) = store.out.value().unwrap() else {
+        panic!()
+    };
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row.output, int(row.input.as_position() as i64));
+    }
+}
+
+#[test]
+fn aggregate_snapshot_extremes_see_the_previous_edit() {
+    let mut store = DispatchedStore::new(indoc::indoc! {"
+        out = test_sink()
+        m: Cell(Map(Int, Int)) := box(map([(1, 10), (3, 100)]))
+        for k in [1, 3]:
+            with begin():
+                out << min(m) + max(m)
+                m[k] := 150
+    "});
+    point_snapshot(&mut store);
+    let Value::Function(rows) = store.out.value().unwrap() else {
+        panic!()
+    };
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(
+            row.output,
+            int([110, 250][row.input.as_position() as usize])
+        );
+    }
+}
+
+#[test]
+fn snapshot_comprehensions_observe_the_map_before_each_edit() {
+    for (expression, expected) in [
+        ("sum([v + k for v in m])", [0, 12, 38]),
+        ("sum([v for v in m if v > 10])", [0, 0, 20]),
+        ("sum([v * 2 for v in m])", [0, 20, 60]),
+    ] {
+        let mut store = DispatchedStore::new(&indoc::formatdoc! {"
+            out = test_sink()
+            m: Cell(Map(Int, Int)) := empty_map()
+            for k in [1, 2, 4]:
+                with begin():
+                    out << {expression}
+                    m[k] := k * 10
+        "});
+        point_snapshot(&mut store);
+        let Value::Function(rows) = store.out.value().unwrap() else {
+            panic!("a comprehension returns one sum per input")
+        };
+        assert_eq!(rows.len(), expected.len());
+        for row in rows {
+            assert_eq!(
+                row.output,
+                int(expected[row.input.as_position() as usize]),
+                "{expression}"
+            );
+        }
+    }
+}

@@ -17,6 +17,143 @@ use crate::interpreter::{
     ColumnValue, Extent, FuncBinding, UnionArm, Value, bindings_are_list, transform_hashmap_values,
 };
 
+use crate::interpreter::tiling::{CollectionRef, CollectionRow};
+
+pub(crate) struct SelectedRows<'a> {
+    view: CollectionRef<'a>,
+    payload: Payload,
+}
+
+enum Payload {
+    Key,
+    Value,
+}
+
+impl<'a> CollectionRef<'a> {
+    pub(crate) fn keys(self) -> SelectedRows<'a> {
+        SelectedRows {
+            view: self,
+            payload: Payload::Key,
+        }
+    }
+
+    pub(crate) fn entries(self) -> SelectedRows<'a> {
+        SelectedRows {
+            view: self,
+            payload: Payload::Value,
+        }
+    }
+}
+
+impl SelectedRows<'_> {
+    /// One group stands at every enclosing path. An absent cell leaves its group open.
+    /// A delivered map settles its whole group even when the map has no entries.
+    pub(crate) fn open_rows(&self, output: &Tiling, paths: &[Vec<Value>]) -> Tile {
+        if self.view.row_count() == 0 {
+            return output.empty_at_rows(paths.len());
+        }
+        assert_eq!(
+            self.view.row_count(),
+            paths.len(),
+            "an available collection column has one cell per enclosing path"
+        );
+        let (starts, keys, values) = self.gather(0..self.view.row_count());
+        let mut opened = Tile::grouped(
+            starts,
+            keys,
+            Box::new(values),
+            Predicate::True,
+            bit_set::BitSet::new(),
+        );
+        if !matches!(paths,[p] if p.is_empty()) {
+            opened.qualify_under_rows(&std::cell::LazyCell::new(|| {
+                Predicate::union_all(paths.iter().map(|p| Predicate::exactly(p)).collect())
+            }));
+        }
+        opened
+    }
+
+    /// Gathers groups in the requested order. A key projection leaves the values untouched.
+    pub(crate) fn gather(&self, rows: impl Iterator<Item = usize>) -> (Vec<usize>, Tile, Tile) {
+        let mut starts = Vec::new();
+        if let CollectionRef::Columnar {
+            keys,
+            values: column,
+            ..
+        } = &self.view
+        {
+            let mut indices = Vec::new();
+            for row in rows {
+                starts.push(indices.len());
+                let CollectionRow::Columnar { entries, .. } = self.view.row(row) else {
+                    unreachable!()
+                };
+                indices.extend(entries);
+            }
+            let keys = keys.select_indices(indices.iter().copied(), indices.len());
+            let payload = if matches!(self.payload, Payload::Value) {
+                column.select_rows(&indices)
+            } else {
+                keys.clone()
+            };
+            return (starts, keys, payload);
+        }
+        let CollectionRef::Cells(_, Some(Extent::Function { domain, codomain })) = &self.view
+        else {
+            unreachable!("a stored collection has a function extent")
+        };
+        let values = (matches!(self.payload, Payload::Value)).then_some(codomain.as_ref());
+        let mut keys = Vec::new();
+        let mut payload = Vec::new();
+        for row in rows {
+            starts.push(keys.len());
+            match self.view.row(row) {
+                CollectionRow::Snapshot(root) => {
+                    if values.is_some() {
+                        let mut entries: Vec<_> = root.iter().collect();
+                        entries.sort_unstable_by(|a, b| {
+                            a.0.partial_cmp(b.0).expect("a map's keys share one order")
+                        });
+                        for (k, v) in entries {
+                            keys.push(k.clone());
+                            payload.push(v.clone());
+                        }
+                    } else {
+                        let start = keys.len();
+                        keys.extend(root.iter().map(|(k, _)| k.clone()));
+                        keys[start..].sort_unstable_by(|a, b| {
+                            a.partial_cmp(b).expect("a map's keys share one order")
+                        });
+                    }
+                }
+                CollectionRow::Boxed(tile, i) => {
+                    let Value::Function(mut entries) = tile.index_at(i) else {
+                        panic!("a collection cell holds a map")
+                    };
+                    entries.sort_by(|a, b| {
+                        a.input
+                            .partial_cmp(&b.input)
+                            .expect("a map's keys share one order")
+                    });
+                    for e in entries {
+                        keys.push(e.input);
+                        if values.is_some() {
+                            payload.push(e.output);
+                        }
+                    }
+                }
+                CollectionRow::Columnar { .. } => unreachable!(),
+            }
+        }
+        let keys = Tile::from_values(keys, domain);
+        let column = match values {
+            Some(extent) => open_collections(&Tile::from_values(payload, extent), extent),
+            None => keys.clone(),
+        };
+        (starts, keys, column)
+    }
+}
+
 /// A column of values as the tile [`Tiling::from_extent`] gives `extent`: each map value
 /// opened into its row's group, at every depth, and a record holding one as a record of its
 /// fields' tiles (`src/interpreter/design-operators.md`, "A collection inside a value stays a
@@ -29,33 +166,15 @@ use crate::interpreter::{
 /// [`Tile::DataFunction`](crate::interpreter::Tile::DataFunction) states of its `keys`.
 pub(crate) fn open_collections(cells: &Tile, extent: &Extent) -> Tile {
     match extent {
-        Extent::Function { domain, codomain } => {
-            let mut starts = Vec::with_capacity(cells.len());
-            let mut keys: Vec<Value> = Vec::new();
-            let mut values: Vec<Value> = Vec::new();
-            for row in 0..cells.len() {
-                starts.push(keys.len());
-                let cell = cells.index_at(row);
-                let Value::Function(mut bindings) = cell else {
-                    panic!("a collection-valued cell holds a map, got {cell:?}")
-                };
-                bindings.sort_by(|a, b| {
-                    a.input
-                        .partial_cmp(&b.input)
-                        .expect("a collection's keys are one extent's values, so they compare")
-                });
-                for binding in bindings {
-                    keys.push(binding.input);
-                    values.push(binding.output);
-                }
-            }
+        Extent::Function { .. } => {
+            let (starts, keys, values) = cells
+                .collection_with_extent(Some(extent))
+                .entries()
+                .gather(0..cells.len());
             Tile::grouped(
                 starts,
-                Tile::from_values(keys, domain),
-                Box::new(open_collections(
-                    &Tile::from_values(values, codomain),
-                    codomain,
-                )),
+                keys,
+                Box::new(values),
                 // The row's whole map arrives at once, so nothing more is coming under these
                 // keys.
                 Predicate::True,
@@ -652,6 +771,25 @@ mod tests {
         Extent::Function {
             domain: Box::new(domain),
             codomain: Box::new(codomain),
+        }
+    }
+
+    #[test]
+    fn opening_a_missing_map_keeps_its_group_pending() {
+        let extent = function(Extent::Base(BaseType::Int), Extent::Base(BaseType::Int));
+        let paths = vec![vec![Value::int(7)]];
+        let output = Tiling::from_extent(&extent);
+        for (cells, expected) in [(vec![], false), (vec![map_value(vec![])], true)] {
+            let col = Tile::from_values(cells, &extent);
+            let view = || col.collection_with_extent(Some(&extent));
+            for selected in [view().keys(), view().entries()] {
+                let group = selected.open_rows(&output, &paths);
+                assert_eq!(group.row_run(0), (0, 0));
+                assert_eq!(
+                    group.level_statement().within(&paths[0], 0).is_true(),
+                    expected
+                );
+            }
         }
     }
 

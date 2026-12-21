@@ -350,6 +350,20 @@ impl UnionOperator {
         // Narrow before minting, so the identity an operator is born with carries
         // the tiling it keeps. Reaching into `base.tiling` afterwards would leave
         // the shape recorded at construction stale.
+        let row = CurryLevel::new(level.index() + 1);
+        let inputs = if inputs
+            .iter()
+            .any(|op| matches!(op.tiling().values_at(row), Tiling::DataFunction { .. }))
+            && inputs.iter().any(|op| {
+                matches!(
+                    op.tiling().values_at(row),
+                    Tiling::Scalar(Extent::Function { .. })
+                )
+            }) {
+            inputs.into_iter().map(|op| op.elements_at(row)).collect()
+        } else {
+            inputs
+        };
         let arms = Self::inner_tilings(&inputs, level);
         let merged = Self::flatten_domain(
             Self::coproduct_of(&arms, &positional(arms.len()), declared_codomain),
