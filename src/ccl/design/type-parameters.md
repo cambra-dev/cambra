@@ -585,6 +585,12 @@ two binders spelled alike is one part. A refinement reading the type's own binde
 of scope stays outside the parameter, around its occurrence. A binder spelled like a name the type
 also reads free is renamed apart first, so the two stay distinct.
 
+A term in a type slot is generalized in its own scope. A function binds its argument in the
+codomain. A dependent tuple binds each component in the later components, and a family binds
+its arguments in its body. A refinement binds its element in the predicate. Thus a binder
+in one arm of a product leaves a free read in the other arm free, even when the same name
+occurs in both. The memo for a shared term distinguishes those scopes.
+
 Matching and alignment walk the two types together through `pairing::paired_parts`, which states
 the positions two types share for every shape of type, a function's Σ candidates among them, and
 the binders each side puts around a position. A shape the walk does not pair is a leaf, a

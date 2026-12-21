@@ -485,6 +485,15 @@ beside the next level's key. Composed beneath the levels of an enclosing compreh
 operators act at the innermost of them, each row's nest on its own (`Uncurry::new_at`,
 `FlattenTupleDomain::new_at`).
 
+### Distribution preserves a dependent product
+
+The rewrite `𝑓 ≫ ⟨𝑔, 𝑕⟩ ⟹ ⟨𝑓 ≫ 𝑔, 𝑓 ≫ 𝑕⟩` types each arm by composition. The resulting
+product also keeps the type of the whole composition. For example, if `𝑓 : 𝑋 ⇒ 𝑌` and
+`𝑕 : (𝑦 : 𝑌) ⇒ 𝐾(𝑦)`, then `𝑓 ≫ ⟨id, 𝑕⟩` gives a pair `(𝑦 : 𝑌) × 𝐾(𝑦)`. Inferring
+the product from its distributed arms alone gives `(𝑌, 𝐾(𝑓(𝑥)))` under the input binder.
+A later projection that reads the second component through the first needs the original
+dependence. A pair of collections computed from one cell and boxed together uses this rule.
+
 ### A held term is simplified until it is a fixed point, once
 
 `simplify` runs its rules to a fixed point, one pass over the whole tree at a time. A pass also

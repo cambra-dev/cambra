@@ -765,6 +765,72 @@ fn type_binders(ty: &Type, out: &mut Vec<crate::ccl::Name>) {
     ty.walk_children(|c| type_binders(c, out));
 }
 
+/// Visit the terms a type holds under the binders that enclose each occurrence. A name
+/// bound in one component can be free in another, as when a distributed zip holds a
+/// dependent pair beside a morphism over the same input. The memo therefore sees the scope
+/// at the term, including the preceding components of a dependent tuple.
+fn walk_held(
+    ty: &mut Type,
+    scope: &mut Vec<crate::ccl::Name>,
+    memo: &crate::ccl::ccl_utils::PredMemo<Vec<crate::ccl::Name>>,
+    f: &mut impl FnMut(&mut crate::ccl::Expr, &mut Vec<crate::ccl::Name>) -> bool,
+) -> bool {
+    let mut changed = false;
+    let depth = scope.len();
+    match ty {
+        Type::Fun {
+            binder,
+            fun_kind,
+            domain,
+            codomain,
+            ..
+        } => {
+            for witness in fun_kind.witnesses_mut() {
+                for t in witness.types_mut() {
+                    changed |= walk_held(t, scope, memo, f);
+                }
+            }
+            changed |= walk_held(domain, scope, memo, f);
+            scope.extend(binder.names().cloned());
+            changed |= walk_held(codomain, scope, memo, f);
+        }
+        Type::DepTuple(components) => {
+            for (name, t) in components {
+                changed |= walk_held(t, scope, memo, f);
+                scope.extend(name.iter().cloned());
+            }
+        }
+        Type::Family { binders, body } => {
+            for (_, t) in binders.iter_mut() {
+                changed |= walk_held(t, scope, memo, f);
+            }
+            scope.extend(binders.iter().filter_map(|(name, _)| name.clone()));
+            changed |= walk_held(body, scope, memo, f);
+        }
+        Type::Refinement(base, refinements) => {
+            changed |= walk_held(base, scope, memo, f);
+            // Entering a refinement adds one element. The outer elements still in scope
+            // are now read one index higher, so the indices in scope extend by one.
+            let outer = scope
+                .iter()
+                .filter_map(crate::ccl::Name::elem_index)
+                .count();
+            scope.push(crate::ccl::Name::elem_at(outer as u32));
+            refinements.rewrite_each(|_, r| {
+                changed |= memo.rebuild(r, scope, |term| f(term, &mut scope.clone()));
+            });
+        }
+        _ => {
+            for held in ty.held_terms_mut() {
+                changed |= memo.rebuild(held, scope, |term| f(term, &mut scope.clone()));
+            }
+            ty.walk_children_mut(|t| changed |= walk_held(t, scope, memo, f));
+        }
+    }
+    scope.truncate(depth);
+    changed
+}
+
 #[allow(clippy::mutable_key_type)]
 fn walk(
     e: &mut crate::ccl::Expr,
@@ -776,10 +842,6 @@ fn walk(
     // The traversals below take closures, so a failure inside one is held here, the rest of the
     // traversal skipped, and returned after it.
     let mut failed = None;
-    // The terms a type slot holds hold types of their own, under the node's scope, the
-    // refinement's `__elem`, and the binders of the type around them. Every binder of the
-    // type is taken as in scope, which can leave a type ungeneralized but never generalizes
-    // one over a name the type binds.
     e.walk_type_slots_mut(|ty| {
         if failed.is_some()
             || !crate::ccl::subst::type_free_vars(ty)
@@ -788,19 +850,15 @@ fn walk(
         {
             return;
         }
-        let mut inner = scope.clone();
-        inner.push(crate::ccl::Name::elem());
-        type_binders(ty, &mut inner);
-        changed |=
-            crate::ccl::ccl_utils::walk_held_terms_mut(ty, memo, &inner, &mut |term, memo| {
-                if failed.is_some() {
-                    return false;
-                }
-                walk(term, &mut inner.clone(), cache, memo).unwrap_or_else(|u| {
-                    failed = Some(u);
-                    false
-                })
-            });
+        changed |= walk_held(ty, scope, memo, &mut |term, inner| {
+            if failed.is_some() {
+                return false;
+            }
+            walk(term, inner, cache, memo).unwrap_or_else(|u| {
+                failed = Some(u);
+                false
+            })
+        });
     });
     if let Some(u) = failed {
         return Err(u);
@@ -2223,6 +2281,36 @@ mod tests {
             refinements_in_scope(&part, &|n| *n == i, &|_| false),
             Type::refined_one(int, Refinement::born(Rc::new(below_four))),
         );
+    }
+
+    /// A function's domain and codomain can share a predicate, but only the latter
+    /// stands under its binder. The next component is outside it again.
+    #[test]
+    fn a_shared_predicate_is_visited_in_each_enclosing_scope() {
+        let k = Name::from("k");
+        let int = Type::Base(BaseType::Int);
+        let positive = Expr::binop(
+            Expr::var(Name::elem()).with_ty(int.clone()),
+            BinOpKind::Compare(CompareKind::Greater),
+            Expr::lit(Lit::int(0)).with_ty(int.clone()),
+        )
+        .with_ty(Type::Base(BaseType::Bool));
+        let refined = Type::refined_one(int, Refinement::born(Rc::new(positive)));
+        let f = Type::pi(k.clone(), refined.clone(), refined.clone());
+        let mut pair = Type::Tuple(vec![f, refined]);
+        let mut scopes = Vec::new();
+        let mut scope = Vec::new();
+        walk_held(
+            &mut pair,
+            &mut scope,
+            &crate::ccl::ccl_utils::PredMemo::new(),
+            &mut |_, inner| {
+                scopes.push(inner.clone());
+                false
+            },
+        );
+        assert!(scope.is_empty());
+        assert_eq!(scopes, [vec![Name::elem()], vec![k, Name::elem()]]);
     }
 
     /// One cache serves every node of the walk, and nodes sit under different binders: a type

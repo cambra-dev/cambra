@@ -116,22 +116,16 @@ fn a_residual_combines_sums_over_two_cells_and_another_view() {
                 restock(r.k, r.q)
                 out << summary()
     "#};
-    // The same program without `@Materialize` fails to compile
-    // (`pin_a_def_summing_a_guarded_nested_comprehension_beside_another_def`), so the values are
-    // checked against these, worked by hand.
-    check_sink(
+    check_view(
         code,
         "[(n: 1, r: 8, s: 5), (n: 2, r: 20, s: 12), (n: 2, r: 32, s: 18), \
          (n: 3, r: 32, s: 18)]",
     );
 }
 
-// PIN: a def that sums a guarded comprehension over a nested one and calls another def, read in
-// a transaction that writes both cells. Lambda elimination leaves a composition whose two sides
-// carry the domain `keys(…)` with different predicate occurrences.
+/// A guarded nested comprehension and a second function read the two writes together.
 #[test]
-#[should_panic(expected = "post-lambda-elim produced an invalid tree")]
-fn pin_a_def_summing_a_guarded_nested_comprehension_beside_another_def() {
+fn a_def_summing_a_guarded_nested_comprehension_beside_another_def() {
     check_sink(
         indoc! {r#"
         orders: Cell(Map(String, Int)) := empty_map()
@@ -1524,7 +1518,8 @@ const STOREFRONT: &str = indoc! {r#"
 /// The European toy sales total 6 + 8, above the 5 for books. The US sale is 15 for books.
 const STOREFRONT_RESULT: &str = r#"[(active: ["eu": 2, "us": 1], top: ["eu": 14, "us": 15])]"#;
 
-// PIN: three reads of `__pair` after lambda elimination lack a binder in the plain function.
+// PIN: planning cannot enumerate the dependent pair of an order key and the item index
+// within that order when the whole pair is a component of a larger dependent tuple.
 #[test]
 #[ignore = "over 60 s and 5 GB in debug; see a_group_by_in_a_transaction_uses_the_whole_key"]
 fn pin_the_plain_storefront() {
@@ -2352,20 +2347,9 @@ fn a_lookup_sum_written_by_separate_top_level_transactions() {
     assert!(fed == "[0]" || fed == "[10]", "{fed}");
 }
 
-// PIN: a group-by over the values of a boxed filtered comprehension of a cell, in a function read
-// in a transaction, fails the post-lambda-elim scope check: a curried morphism's type reads the
-// comprehension's `__anf` binder outside its `let`.
+/// Each group sees only the keys that survived the filter on the boxed source.
 #[test]
-// A debug build refuses at the scope check; a build without debug assertions fails later.
-#[cfg_attr(
-    debug_assertions,
-    should_panic(expected = "is read by a type that nothing around it binds")
-)]
-#[cfg_attr(
-    not(debug_assertions),
-    should_panic(expected = "post-lambda-elim produced an invalid tree")
-)]
-fn pin_a_group_by_over_a_boxed_filtered_cell() {
+fn a_group_by_over_a_boxed_filtered_cell() {
     check_sink(
         indoc! {r#"
             orders: Cell(Map(Int, {sku: Int, qty: Int})) := box(map([(1, (sku=1, qty=2)), (2, (sku=1, qty=1))]))

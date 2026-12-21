@@ -55,7 +55,7 @@ use crate::ccl::ccl_utils::{
     PredMemo, apply_primitive, count_free, is_builtin, walk_held_terms_mut,
 };
 use crate::ccl::infer::solver::Closed;
-use crate::ccl::lambda_elim::{id, strength_over, zip_of, zip_pair};
+use crate::ccl::lambda_elim::{id, strength_over, zip_at, zip_of, zip_pair};
 use crate::ccl::ty::FunKind;
 use crate::ccl::{Builtin, Expr, Name, ProjKey, Type, TypedExpr, TypedExprNode};
 
@@ -2015,25 +2015,32 @@ fn try_zip_distribute_compose(expr: &mut Expr) -> bool {
             as_zip_arms(left).is_some() && is_simplifying_zip(right)
         },
         |left, right, mint_kind| {
+            // The whole product has the chain's type. In particular, distributing through
+            // `⟨id, 𝑔⟩` keeps `(𝑦 : 𝑌) × 𝐾(𝑦)` at `⟨𝑓, 𝑓 ≫ 𝑔⟩`. Reconstructing the product
+            // from its arms gives `(𝑌, 𝐾(𝑓(𝑥)))` under the input binder instead, so the
+            // second component loses its dependence on the first.
             // Each distributed arm is the chain `left ≫ arm`, typed by the rule for chains
             // ([`crate::ccl::ccl_utils::chain_type`]) at the kind a minted morphism takes (see
             // `try_pairwise_in_compose`).
-            let arm_chain = |left: Expr, arm: Expr| {
-                let elts = vec![left, arm];
-                let ty = match (&elts[0].ty, &elts[1].ty) {
-                    (Type::Fun { .. }, Type::Fun { .. }) => {
-                        crate::ccl::ccl_utils::chain_type(&elts, mint_kind.clone())
-                    }
-                    _ => Type::Hole,
-                };
-                Expr::compose(elts).with_ty(ty)
+            let chain_type = |elts: &[Expr; 2]| match (&elts[0].ty, &elts[1].ty) {
+                (Type::Fun { .. }, Type::Fun { .. }) => {
+                    crate::ccl::ccl_utils::chain_type(elts, mint_kind.clone())
+                }
+                _ => Type::Hole,
             };
+            let pair = [left, right];
+            let whole = chain_type(&pair);
+            let [left, right] = pair;
             // Distribution places `left` on every leg of the zip.
             let arms = into_zip_arms(right)
                 .into_iter()
-                .map(|arm| arm_chain(left.duplicate(), arm))
+                .map(|arm| {
+                    let elts = [left.duplicate(), arm];
+                    let ty = chain_type(&elts);
+                    Expr::compose(Vec::from(elts)).with_ty(ty)
+                })
                 .collect();
-            vec![zip_of(arms, mint_kind)]
+            vec![zip_at(arms, whole)]
         },
     )
 }

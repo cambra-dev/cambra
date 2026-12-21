@@ -2211,6 +2211,42 @@ fn a_group_by_under_a_loop_with_a_varying_list_literal_key_gap() {
     );
 }
 
+/// Two collections kept beside their source, then boxed together. A grouped result is
+/// keyed by the value, and a pointwise result by the original key.
+#[rstest]
+#[case::grouped(
+    r#"[sum(g) for g in groupby(xs, \x -> x)]"#,
+    r#"[sum([1 for _ in g]) for g in groupby(xs, \x -> x)]"#,
+    "[(counts: [3: 2], totals: [3: 6])]"
+)]
+#[case::pointwise(
+    "[x for x in xs]",
+    "[1 for x in xs]",
+    "[(counts: [1: 1, 2: 1], totals: [1: 3, 2: 3])]"
+)]
+fn two_maps_over_the_same_cell_keep_their_own_keys(
+    #[case] totals: &str,
+    #[case] counts: &str,
+    #[case] expected: &str,
+) {
+    check_sink(
+        &formatdoc! {r#"
+            stock: Cell(Map(Int, Int)) := empty_map()
+            out = test_sink()
+            def report() => {{totals: Map(Int, Int), counts: Map(Int, Int)}} requires Transaction:
+                xs = values(stock)
+                totals = {totals}
+                counts = {counts}
+                (totals=box(totals), counts=box(counts))
+            with begin():
+                stock[1] := 3
+                stock[2] := 3
+                out << report()
+        "#},
+        expected,
+    );
+}
+
 /// A per-group count whose body does not read the row, `sum([1 for s in g])`. The body that reads
 /// the row is `a_binop_pairs_two_projections_at_the_grouped_row`.
 #[test]
