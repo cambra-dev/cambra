@@ -324,8 +324,11 @@ pub(crate) fn is_literal_binding(e: &TypedExpr) -> bool {
 /// refinement inference discharged with a binder's facts is decided there with the same facts.
 ///
 /// An opaque binder's type is kept past its scope: a type lifted past the binder keeps its name.
-/// A binder a walk does not track (a loop target, a pattern binder, a `letrec` group) contributes
-/// no assumption, which only weakens a query. A `match` arm's facts are tracked
+/// A walk enters a `let`'s binder, a lambda's parameters, a loop's target and a `match` arm's
+/// payload binder. Inlining asserts the proofs inference made
+/// (`inline::refinement_discharged_by`), so a binder inference proved with and the walk did not
+/// enter fails that assertion. A `letrec` group's binders are not entered and contribute no
+/// assumption. A `match` arm's facts are tracked
 /// ([`BinderScope::assuming`]).
 #[derive(Default)]
 pub struct BinderScope {
@@ -538,6 +541,19 @@ pub fn defined_as(solver: &mut Solver, ty: Type, definition: &TypedExpr) -> Type
         definition.clone_preserving_ids()
     } else {
         let normal = crate::ccl::ccl_utils::normal_form_in(solver, definition);
+        // A record or tuple built in place states each component, as a check of one reads it
+        // ([`equal_to_term`]). The binder is read at the product's own type where its type is
+        // a variable that product bounds.
+        if matches!(
+            normal.node,
+            TypedExprNode::Record(_) | TypedExprNode::Tuple(_)
+        ) {
+            let at = match ty.peel_refinements() {
+                Type::Record(_) | Type::Tuple(_) => &ty,
+                _ => &normal.ty,
+            };
+            return equal_to_term_under(solver, &normal, &ty, at, true, Mint::Throwaway);
+        }
         if !in_term_fragment(&normal) {
             return ty;
         }
@@ -801,26 +817,303 @@ fn reads_an_element(e: &TypedExpr) -> bool {
     })
 }
 
-/// Whether `e` addresses a value through a name: the name, read through zero or more fields,
-/// positions and constructor payloads. A fact or a derived refinement states something of such
-/// a term only, since only a path names a value a scope can read.
-pub(crate) fn is_path(e: &TypedExpr) -> bool {
-    Path::of(e).is_some()
+/// How a reading of a term mints the nodes it builds ([`equal_to_term`]'s predicates).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mint {
+    /// As nodes of the program, under the caller's provenance recording: for a type a typing run
+    /// keeps in a bound.
+    Recorded,
+    /// As throwaway nodes: for a type only a query reads.
+    Throwaway,
 }
 
 /// `__elem == term`: the refinement that strengthens a term's type to the term's own value.
 /// What a query reads of it is through `term`'s paths, so it links the query's subject to what
 /// the scope states of them.
-pub(crate) fn equal_to(term: &TypedExpr) -> Refinement {
-    let elem = TypedExpr::throwaway(TypedExprNode::Var(Name::elem())).with_ty(term.ty.clone());
-    let predicate = TypedExpr::throwaway(TypedExprNode::BinOp {
-        left: Box::new(elem),
-        op: BinOpKind::Compare(CompareKind::Equals),
-        right: Box::new(term.clone_preserving_ids()),
-        obligation: crate::ccl::expr::CallObligation::default(),
-    })
-    .with_ty(Type::Base(BaseType::Bool));
-    Refinement::born(std::rc::Rc::new(predicate))
+fn equal_to(term: &TypedExpr, mint: Mint) -> Refinement {
+    Refinement::born(std::rc::Rc::new(mint.equals_elem(term)))
+}
+
+impl Mint {
+    fn node(self, node: TypedExprNode) -> TypedExpr {
+        match self {
+            Mint::Recorded => TypedExpr::new(node),
+            Mint::Throwaway => TypedExpr::throwaway(node),
+        }
+    }
+
+    fn binop(self, left: TypedExpr, op: BinOpKind, right: TypedExpr) -> TypedExpr {
+        self.node(TypedExprNode::BinOp {
+            left: Box::new(left),
+            op,
+            right: Box::new(right),
+            obligation: crate::ccl::expr::CallObligation::default(),
+        })
+        .with_ty(Type::Base(BaseType::Bool))
+    }
+
+    /// `__elem == term`.
+    fn equals_elem(self, term: &TypedExpr) -> TypedExpr {
+        let elem = self
+            .node(TypedExprNode::Var(Name::elem()))
+            .with_ty(term.ty.clone());
+        let mut term = term.clone_preserving_ids();
+        if self == Mint::Recorded {
+            mint_built_nodes(&mut term);
+        }
+        self.binop(elem, BinOpKind::Compare(CompareKind::Equals), term)
+    }
+}
+
+/// Mint each node of `term` that a reduction built. A normal form builds its nodes as throwaways
+/// ([`TypedExpr::throwaway`]), which a type the program keeps must not hold: a copy of one has an
+/// identity no recording explains.
+fn mint_built_nodes(term: &mut TypedExpr) {
+    term.walk_children_mut(mint_built_nodes);
+    if let TypedExprNode::Record(entries) = &mut term.node {
+        for entry in entries {
+            if entry.label_occurrence.id() == crate::ccl::provenance::NodeId::PLACEHOLDER {
+                entry.label_occurrence = crate::ccl::Occurrence::mint();
+            }
+        }
+    }
+    if term.node_id() == crate::ccl::provenance::NodeId::PLACEHOLDER {
+        let built = std::mem::take(term);
+        *term = TypedExpr::new(built.node).with_ty(built.ty);
+    }
+}
+
+/// What a conditional with the guard-only `branches` states of its value: the disjunction over
+/// its branches of the branch's guard, the negation of each guard before it, and
+/// `__elem == body`, the first branch whose guard holds giving the value. `None` when a guard or
+/// a body is no term ([`type_may_state`]). A `match` over a nominal value states the same of its arms
+/// (`src/ccl/design/type-inference.md`, "Arm facts").
+fn conditional_refinement(
+    solver: &mut Solver,
+    branches: &[crate::ccl::Branch],
+    ty: &Type,
+    mint: Mint,
+) -> Option<Refinement> {
+    use crate::ccl::LogicKind;
+    let and = |l: TypedExpr, r: TypedExpr| mint.binop(l, BinOpKind::BoolLogic(LogicKind::And), r);
+    let mut earlier: Vec<&TypedExpr> = Vec::new();
+    let mut disjuncts = Vec::new();
+    for branch in branches {
+        if branch.pattern.is_some() || !type_may_state(&branch.guard) {
+            return None;
+        }
+        let normal;
+        let body = if type_may_state(&branch.body) {
+            &branch.body
+        } else {
+            normal = crate::ccl::ccl_utils::normal_form_in(solver, &branch.body);
+            &normal
+        };
+        if !type_may_state(body) {
+            return None;
+        }
+        let mut body = body.clone_preserving_ids();
+        body.ty = ty.peel_refinements().clone();
+        body.user_annotation = None;
+        let holds = earlier
+            .iter()
+            .fold(branch.guard.clone_preserving_ids(), |holds, guard| {
+                let not = mint
+                    .node(TypedExprNode::UnaryOp(
+                        UnaryOpKind::Not,
+                        Box::new((*guard).clone_preserving_ids()),
+                        crate::ccl::expr::CallObligation::default(),
+                    ))
+                    .with_ty(Type::Base(BaseType::Bool));
+                and(not, holds)
+            });
+        disjuncts.push(and(holds, mint.equals_elem(&body)));
+        earlier.push(&branch.guard);
+    }
+    let or = |l: TypedExpr, r: TypedExpr| mint.binop(l, BinOpKind::BoolLogic(LogicKind::Or), r);
+    disjuncts
+        .into_iter()
+        .reduce(or)
+        .map(|predicate| Refinement::born(std::rc::Rc::new(predicate)))
+}
+
+/// `ty`, the type of `term`, refined to equal `term` where `demand` holds a refinement, for
+/// checking `term` against `demand`: the check then reads `term`'s value as the term, and what
+/// the scope states of the paths it reads holds of it
+/// (`src/ccl/design/type-inference.md`, "A check reads a term as its value").
+///
+/// A record, a tuple or a call's argument list built in place is refined component by component,
+/// each by its own term, which the encoding assumes of a read of that component. A conditional
+/// is refined by what its branches state ([`conditional_refinement`]). Any other expression is
+/// read in its normal form ([`normal_form_in`]), as a scope reads a binder's definition
+/// ([`defined_as`]), so a block is its last expression with the bindings ahead of it discharged.
+/// `ty` is returned as it is for what [`type_may_state`] does not admit, for a type no query states
+/// anything of ([`has_subject`]), and at a position `demand` leaves to a variable, which would
+/// take the term as a bound.
+///
+/// [`normal_form_in`]: crate::ccl::ccl_utils::normal_form_in
+pub(crate) fn equal_to_term(
+    solver: &mut Solver,
+    term: &TypedExpr,
+    ty: &Type,
+    demand: &Type,
+    mint: Mint,
+) -> Type {
+    equal_to_term_under(solver, term, ty, demand, false, mint)
+}
+
+/// [`equal_to_term`] at a component of a product: `refined_above` says a product around it is
+/// refined, so a refinement reads this component.
+fn equal_to_term_under(
+    solver: &mut Solver,
+    term: &TypedExpr,
+    ty: &Type,
+    demand: &Type,
+    refined_above: bool,
+    mint: Mint,
+) -> Type {
+    if !refined_above && !holds_refinement(demand) {
+        return ty.clone();
+    }
+    let refined = refined_above || !demand.refinements().is_empty();
+    let normal;
+    let term = match &term.node {
+        TypedExprNode::Record(_) | TypedExprNode::Tuple(_) | TypedExprNode::Arguments(_) => term,
+        _ if type_may_state(term) => term,
+        _ => {
+            normal = crate::ccl::ccl_utils::normal_form_in(solver, term);
+            &normal
+        }
+    };
+    let term = read_through_literals(term);
+    let demand_base = demand.peel_refinements();
+    if matches!(
+        demand_base,
+        Type::Infer(_) | Type::Hole | Type::BoundedHole(_)
+    ) {
+        return ty.clone();
+    }
+    // A conditional is read as its branches.
+    if let TypedExprNode::Case {
+        scrutinee: None,
+        branches,
+        ..
+    } = &term.node
+    {
+        return match conditional_refinement(solver, branches, ty, mint) {
+            Some(stated) if has_subject(ty) => Type::refined_one(ty.clone(), stated),
+            _ => ty.clone(),
+        };
+    }
+    // A block's type is a variable its last expression's type bounds from below. A record or
+    // tuple it ends in is read at that expression's own type, which has the components.
+    let ty = match (
+        &term.node,
+        ty.peel_refinements(),
+        term.ty.peel_refinements(),
+    ) {
+        (
+            TypedExprNode::Record(_) | TypedExprNode::Tuple(_),
+            Type::Infer(_),
+            Type::Record(_) | Type::Tuple(_),
+        ) => &term.ty,
+        _ => ty,
+    };
+    let rewrap = |base: Type| Type::refined(base, ty.refinements().iter().cloned().collect());
+    match (&term.node, ty.peel_refinements(), demand_base) {
+        (TypedExprNode::Record(entries), Type::Record(fields), Type::Record(demanded)) => {
+            rewrap(Type::Record(
+                fields
+                    .iter()
+                    .map(|(label, field)| {
+                        let entry = entries.iter().find(|e| &e.label == label);
+                        let at = demanded.iter().find(|(l, _)| l == label);
+                        let field = match (entry, at) {
+                            (Some(entry), Some((_, at))) => {
+                                equal_to_term_under(solver, &entry.value, field, at, refined, mint)
+                            }
+                            _ => field.clone(),
+                        };
+                        (label.clone(), field)
+                    })
+                    .collect(),
+            ))
+        }
+        (TypedExprNode::Tuple(elems) | TypedExprNode::Arguments(elems), Type::Tuple(tys), _)
+            if let Some(demanded) = positions(demand_base)
+                && elems.len() == tys.len()
+                && tys.len() == demanded.len() =>
+        {
+            rewrap(Type::Tuple(
+                elems
+                    .iter()
+                    .zip(tys)
+                    .zip(demanded)
+                    .map(|((e, t), d)| equal_to_term_under(solver, e, t, d, refined, mint))
+                    .collect(),
+            ))
+        }
+        (
+            TypedExprNode::Record(_) | TypedExprNode::Tuple(_) | TypedExprNode::Arguments(_),
+            _,
+            _,
+        ) => ty.clone(),
+        _ if type_may_state(term) && has_subject(ty) => {
+            let mut term = term.clone_preserving_ids();
+            term.ty = ty.peel_refinements().clone();
+            term.user_annotation = None;
+            Type::refined_one(ty.clone(), equal_to(&term, mint))
+        }
+        _ => ty.clone(),
+    }
+}
+
+/// Whether `ty` holds a refinement at its top or at a component of the product it is.
+fn holds_refinement(ty: &Type) -> bool {
+    !ty.refinements().is_empty()
+        || match ty.peel_refinements() {
+            Type::Record(fields) => fields.iter().any(|(_, field)| holds_refinement(field)),
+            base => positions(base).is_some_and(|parts| parts.into_iter().any(holds_refinement)),
+        }
+}
+
+/// The types at the positions of a tuple type, or of the telescope a function of several
+/// parameters takes.
+fn positions(ty: &Type) -> Option<Vec<&Type>> {
+    match ty {
+        Type::Tuple(parts) => Some(parts.iter().collect()),
+        Type::DepTuple(parts) => Some(parts.iter().map(|(_, part)| part).collect()),
+        _ => None,
+    }
+}
+
+/// Whether a query can state something of a value of `ty`: its base has an SMT sort, or is one
+/// whose scalars a predicate reaches by projection ([`Encode::declare_subject`]). A variable is
+/// one: it resolves to such a base or takes the query as a guarded bound.
+fn has_subject(ty: &Type) -> bool {
+    matches!(
+        ty.peel_refinements(),
+        Type::Base(BaseType::Int | BaseType::UInt | BaseType::Bool | BaseType::String)
+            | Type::UIntRange(_)
+            | Type::Infer(_)
+            | Type::Record(_)
+            | Type::Tuple(_)
+            | Type::Nominal(..)
+            | Type::Variant(_, Openness::Closed)
+    )
+}
+
+/// `term` with each read of a component of a tuple or record literal replaced by that component's
+/// term, outermost first: `(a: 1, b: 2).a` is `1`. Inlining leaves such reads where a function
+/// read a field of its parameter.
+fn read_through_literals(term: &TypedExpr) -> &TypedExpr {
+    if let TypedExprNode::Apply { function, argument } = &term.node
+        && let TypedExprNode::Proj(key) = &function.node
+        && let Some(component) = literal_component(read_through_literals(argument), key)
+    {
+        return read_through_literals(component);
+    }
+    term
 }
 
 /// The type at `key` of a product, a nominal value or a closed variant, or `None` when `ty`
@@ -1990,6 +2283,9 @@ impl<'a> Encode<'a> {
             BinOpKind::Compare(CompareKind::NotEquals) => true,
             _ => return None,
         };
+        if let Some(equal) = self.literal_equality(solver, left, right) {
+            return Some(equal.map(|equal| if negated { self.ctx.not(equal) } else { equal }));
+        }
         let (l, r) = (self.path_of(left)?, self.path_of(right)?);
         let (l, r) = (self.reroot(l), self.reroot(r));
         let ty = self
@@ -2008,6 +2304,62 @@ impl<'a> Encode<'a> {
             self.paths_equal(solver, &l, &r, &ty)
                 .map(|equal| if negated { self.ctx.not(equal) } else { equal }),
         )
+    }
+
+    /// `𝑙 == 𝑟` where one side is a record or tuple built in place: the other side's read of each
+    /// component equals that component. Inlining writes such a literal where a predicate named a
+    /// parameter. `None` when neither side is one.
+    fn literal_equality(
+        &mut self,
+        solver: &mut Solver,
+        left: &TypedExpr,
+        right: &TypedExpr,
+    ) -> Option<Result<SExpr, String>> {
+        let is_literal =
+            |e: &TypedExpr| matches!(e.node, TypedExprNode::Record(_) | TypedExprNode::Tuple(_));
+        let (literal, other) = match (is_literal(left), is_literal(right)) {
+            (_, true) => (right, left),
+            (true, false) => (left, right),
+            (false, false) => return None,
+        };
+        let components: Vec<(ProjKey, &TypedExpr)> = match &literal.node {
+            TypedExprNode::Record(entries) => entries
+                .iter()
+                .map(|entry| (ProjKey::Field(entry.label.clone()), &entry.value))
+                .collect(),
+            TypedExprNode::Tuple(elems) => elems
+                .iter()
+                .enumerate()
+                .map(|(i, elem)| (ProjKey::Index(i), elem))
+                .collect(),
+            _ => unreachable!("matched a record or tuple above"),
+        };
+        let mut conjuncts = vec![self.ctx.true_()];
+        for (key, component) in components {
+            let read = match literal_component(other, &key) {
+                Some(read) => read.clone_preserving_ids(),
+                None => TypedExpr::throwaway(TypedExprNode::Apply {
+                    function: Box::new(
+                        TypedExpr::throwaway(TypedExprNode::Proj(key))
+                            .with_ty(Type::fun(other.ty.clone(), component.ty.clone())),
+                    ),
+                    argument: Box::new(other.clone_preserving_ids()),
+                })
+                .with_ty(component.ty.clone()),
+            };
+            let equal = TypedExpr::throwaway(TypedExprNode::BinOp {
+                left: Box::new(read),
+                op: BinOpKind::Compare(CompareKind::Equals),
+                right: Box::new(component.clone_preserving_ids()),
+                obligation: crate::ccl::expr::CallObligation::default(),
+            })
+            .with_ty(Type::Base(BaseType::Bool));
+            match self.expr(solver, &equal) {
+                Ok(equal) => conjuncts.push(equal),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        Some(Ok(self.ctx.and_many(conjuncts)))
     }
 
     /// That the values at the paths `l` and `r`, both of type `ty`, are equal: a product's
@@ -2885,8 +3237,11 @@ mod tests {
             let (y, z) = (Name::raw("y"), Name::raw("z"));
             scope.push(&y, variant(&["a"]));
             scope.push(&z, z_ty.clone());
-            let lhs = [equal_to(&TypedExpr::var(y).with_ty(variant(&["a"])))];
-            let rhs = [equal_to(&TypedExpr::var(z).with_ty(z_ty))];
+            let lhs = [equal_to(
+                &TypedExpr::var(y).with_ty(variant(&["a"])),
+                Mint::Throwaway,
+            )];
+            let rhs = [equal_to(&TypedExpr::var(z).with_ty(z_ty), Mint::Throwaway)];
             assert_eq!(
                 try_sub(solver, &variant(&["a"]), &lhs, &rhs, &scope).unwrap(),
                 entailed
