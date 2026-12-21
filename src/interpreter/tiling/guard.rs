@@ -525,15 +525,16 @@ pub(crate) fn through_standing_levels(
             keys => keys,
         }
     }
-    let restated = match TileGuard::flatten_or(vec![guard]) {
+    let restated = match guard.normalized() {
         g if g.is_empty() => return input.empty_guard(),
         g if g.is_universal() => return input.universal_guard(),
+        keys @ TileGuard::Function(FunctionGuard::Domain(_)) if levels > 0 => return keys,
         TileGuard::Or(arms) => TileGuard::flatten_or(
             arms.into_iter()
                 .map(|arm| walk(arm, 0, levels, beneath))
                 .collect(),
         ),
-        arm => TileGuard::flatten_or(vec![walk(arm, 0, levels, beneath)]),
+        arm => walk(arm, 0, levels, beneath).normalized(),
     };
     match restated {
         // The input's own empty guard, which for a collection is `Domain(False)`, however the
@@ -595,7 +596,7 @@ pub(crate) fn onto_record_field(
             other => other,
         }
     }
-    match walk(TileGuard::flatten_or(vec![guard]), 0, level, field, operand) {
+    match walk(guard.normalized(), 0, level, field, operand) {
         g if g.is_empty() => operand.empty_guard(),
         g => g,
     }
@@ -820,6 +821,15 @@ fn zip_arms(
 }
 
 impl TileGuard {
+    /// Normalize one guard. Only a disjunction or a codomain can distribute or lift.
+    pub(crate) fn normalized(self) -> Self {
+        match self {
+            Self::Or(arms) => Self::flatten_or(arms),
+            Self::Function(FunctionGuard::Codomain(_)) => Self::flatten_or(vec![self]),
+            other => other,
+        }
+    }
+
     /// Normalize a nonempty union: distribute codomain steps, lift whole regions, combine
     /// matching shapes and prune covered inner domains. Return one arm without an `Or` wrapper.
     /// Panics for no arms. See `src/interpreter/design-operators.md`, "Guard normalization".
@@ -930,7 +940,7 @@ impl TileGuard {
             // A merged arm can come to name everything beneath some keys, which is naming
             // the keys, so it goes through the canonical form.
             (TileGuard::Function(f1), TileGuard::Function(f2)) => match f1.union(f2) {
-                Some(merged) => TileGuard::flatten_or(vec![TileGuard::Function(merged)]),
+                Some(merged) => TileGuard::Function(merged).normalized(),
                 None => TileGuard::flatten_or(vec![self.clone(), other.clone()]),
             },
             // Field regions combine independently, unlike Predicate::Record's conjunction
@@ -991,19 +1001,22 @@ impl TileGuard {
     /// finite range of positions beneath the outermost collection
     /// ([`closed_over`](Self::closed_over)).
     fn closed_over_levels(self, tiling: &Tiling, keep_row_ends: bool) -> TileGuard {
-        let arms = match &self {
-            TileGuard::Or(arms) => arms.as_slice(),
-            single => std::slice::from_ref(single),
+        let keep = |arm: &TileGuard| !names_no_key_of_its_level(arm, tiling, 0, keep_row_ends);
+        let TileGuard::Or(mut arms) = self else {
+            return if keep(&self) {
+                self
+            } else {
+                tiling.empty_guard()
+            };
         };
-        let kept: Vec<TileGuard> = arms
-            .iter()
-            .filter(|arm| !names_no_key_of_its_level(arm, tiling, 0, keep_row_ends))
-            .cloned()
-            .collect();
-        match (kept.len() == arms.len(), kept.is_empty()) {
-            (true, _) => self,
-            (false, true) => tiling.empty_guard(),
-            (false, false) => TileGuard::flatten_or(kept),
+        let original = arms.len();
+        arms.retain(keep);
+        if arms.len() == original {
+            Self::Or(arms)
+        } else if arms.is_empty() {
+            tiling.empty_guard()
+        } else {
+            Self::flatten_or(arms)
         }
     }
 
@@ -1182,19 +1195,13 @@ impl TileGuard {
             // naming the positions of *one* of them qualifies its predicate by that row.
             // Checked against the store's own domain alone, such a predicate reads as
             // unqualified and is refused.
-            (TileGuard::Function(FunctionGuard::Domain(pred)), Tiling::Store { domain, .. }) => {
-                let mut levels = above.to_vec();
-                levels.push(domain);
-                pred.is_applicable_over(&levels)
-            }
-
-            // A collection supports a `Domain` guard naming its own keys and a `Codomain`
-            // guard naming what sits under them. The guard nests exactly as the tiling does,
-            // so stepping in is one recursion with nothing to translate.
             (
                 TileGuard::Function(FunctionGuard::Domain(pred)),
-                Tiling::DataFunction { domain, .. },
+                Tiling::Store { domain, .. } | Tiling::DataFunction { domain, .. },
             ) => {
+                if above.is_empty() {
+                    return pred.is_applicable_to(domain);
+                }
                 let mut levels = above.to_vec();
                 levels.push(domain);
                 pred.is_applicable_over(&levels)
@@ -2240,6 +2247,10 @@ mod tests {
         ];
         let mut lone = 0;
         for arm in arms {
+            assert_eq!(
+                arm.clone().normalized(),
+                TileGuard::flatten_or(vec![arm.clone()])
+            );
             let lifted: Vec<TileGuard> = chains(arm.clone()).into_iter().flat_map(lift).collect();
             if lifted.len() != 1 {
                 continue;

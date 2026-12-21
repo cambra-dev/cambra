@@ -2003,7 +2003,7 @@ pub(crate) fn accumulate_release<P: TileProducer + ?Sized>(producer: &P, guard: 
         "{guard:?} vs {:?}",
         producer.tiling()
     );
-    let guard = TileGuard::flatten_or(vec![guard]);
+    let guard = guard.normalized();
     let mut obsolete = producer
         .base()
         .release_record()
@@ -2028,9 +2028,19 @@ fn release_over_keys(p: &dyn TileProducer, guard: TileGuard, levels: usize) {
         "{guard:?} vs {:?}",
         p.tiling()
     );
-    let guard = TileGuard::flatten_or(vec![guard]);
-    if crate::interpreter::tiling::through_shared_levels(guard.clone(), levels, p.tiling()) == guard
-    {
+    let guard = guard.normalized();
+    // A domain above the computed value passes through unchanged, except that
+    // through_shared_levels spells empty and universal regions with bare predicates.
+    let forwarded = match &guard {
+        TileGuard::Function(FunctionGuard::Domain(keys)) if levels > 0 => {
+            matches!(keys, Predicate::True | Predicate::False) || keys.as_bool().is_none()
+        }
+        _ => {
+            crate::interpreter::tiling::through_shared_levels(guard.clone(), levels, p.tiling())
+                == guard
+        }
+    };
+    if forwarded {
         p.release_impl(guard);
     } else {
         accumulate_release(p, guard);
@@ -3905,6 +3915,37 @@ mod tests {
 
     fn int_tiling() -> Tiling {
         Tiling::cells(Extent::Base(BaseType::Int))
+    }
+
+    #[test]
+    fn only_unchanged_domain_guards_pass_through_without_a_release_record() {
+        use super::{FunctionGuard, Predicate, release_over_keys, test_helpers::ProjectionSpy};
+        use crate::interpreter::tiling::through_shared_levels;
+
+        let tiling = Tiling::data_function(
+            Extent::Record([("k".into(), Extent::UInt)].into()),
+            int_tiling(),
+        );
+        let record = |p| Predicate::record([("k".into(), p)].into());
+        for pred in [
+            Predicate::False,
+            Predicate::True,
+            record(Predicate::False),
+            record(Predicate::True),
+            record(Predicate::point(super::Value::UInt(5))),
+        ] {
+            let (spy, _, released) = ProjectionSpy::new(tiling.empty_tile(), tiling.clone());
+            let guard = TileGuard::Function(FunctionGuard::Domain(pred));
+            let input = through_shared_levels(guard.clone(), 1, &tiling);
+            release_over_keys(&spy, guard.clone(), 1);
+            assert_eq!(spy.base().local_release.get().is_some(), guard != input);
+            let expected = if guard.is_universal() {
+                tiling.universal_guard()
+            } else {
+                guard
+            };
+            assert_eq!(*released.read().unwrap(), [expected]);
+        }
     }
 
     /// An answer that drops a row it neither states complete nor withholds is refused, in every
