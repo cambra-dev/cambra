@@ -124,19 +124,51 @@ fn is_iteration(expr: &Expr) -> bool {
 /// every rule fires; afterwards the always-safe rules still absorb the `id` /
 /// nested-`Compose` leftovers from the hash-join rewrite's
 /// `replace_tuple_project_with_id`.)
-pub fn simplify(mut expr: Expr) -> Expr {
-    // One [`PredMemo`] per `simplify_once` tree-walk (fresh each iteration, since
-    // the previous iteration's rebuilds are this one's origins): every
-    // occurrence of a shared predicate `Rc` in the tree simplifies once and
-    // stays shared. A memo per node would re-share only within a node and split
-    // the sharing across the tree.
-    loop {
-        let memo = PredMemo::new();
-        if !simplify_once(&mut expr, &memo).0 {
-            break;
-        }
+pub fn simplify(expr: Expr) -> Expr {
+    FirstPass::default().finish(expr)
+}
+
+type Completed = std::collections::BTreeMap<crate::ccl::provenance::NodeId, (bool, bool)>;
+
+/// The first simplification walk can start on completed recursive definitions while
+/// elimination is still constructing the rest of the program. Each such subtree moves
+/// once, so its root uniquely identifies the two flags its parent needs.
+#[derive(Default)]
+pub(super) struct FirstPass {
+    memo: PredMemo,
+    completed: Completed,
+}
+
+impl FirstPass {
+    pub(super) fn definition(&mut self, def: &mut Expr) {
+        let flags = simplify_once(def, &self.memo, &mut self.completed);
+        let old = self.completed.insert(def.node_id(), flags);
+        assert!(old.is_none(), "a definition completes once");
     }
-    expr
+
+    pub(super) fn contains(&self, expr: &Expr) -> bool {
+        self.completed.contains_key(&expr.node_id())
+    }
+
+    pub(super) fn finish(mut self, mut expr: Expr) -> Expr {
+        // One [`PredMemo`] per `simplify_once` tree-walk (fresh each iteration, since
+        // the previous iteration's rebuilds are this one's origins): every
+        // occurrence of a shared predicate `Rc` in the tree simplifies once and
+        // stays shared. A memo per node would re-share only within a node and split
+        // the sharing across the tree.
+        loop {
+            let changed = simplify_once(&mut expr, &self.memo, &mut self.completed).0;
+            assert!(
+                self.completed.is_empty(),
+                "every completed definition has a parent"
+            );
+            if !changed {
+                break;
+            }
+            self.memo = PredMemo::new();
+        }
+        expr
+    }
 }
 
 /// One bottom-up simplification pass over the subtree at `expr`.
@@ -149,7 +181,12 @@ pub fn simplify(mut expr: Expr) -> Expr {
 ///   Passing it to [`apply_simplification_rules`] lets the discard-rule guard
 ///   read it in O(1) instead of re-scanning the whole subtree at every node —
 ///   the re-scan was O(n²) over the long compose chains planning emits.
-fn simplify_once(expr: &mut Expr, memo: &PredMemo) -> (bool, bool) {
+fn simplify_once(expr: &mut Expr, memo: &PredMemo, completed: &mut Completed) -> (bool, bool) {
+    if !completed.is_empty()
+        && let Some(flags) = completed.remove(&expr.node_id())
+    {
+        return flags;
+    }
     let mut changed = false;
     // A refinement's predicate is itself an immutable `Expr`; simplify *every*
     // predicate reachable from this node's type, rebuilding each as a fresh
@@ -177,7 +214,7 @@ fn simplify_once(expr: &mut Expr, memo: &PredMemo) -> (bool, bool) {
     let mut slot_changed = false;
     expr.walk_type_slots_mut(|ty| slot_changed |= simplify_held_terms(ty, memo));
     changed |= slot_changed;
-    let (children_changed, children_have_iteration) = recurse_simplify(expr, memo);
+    let (children_changed, children_have_iteration) = recurse_simplify(expr, memo, completed);
     changed |= children_changed;
     let contains_iteration = children_have_iteration || is_iteration(expr);
     changed |= apply_simplification_rules(expr, contains_iteration);
@@ -203,7 +240,9 @@ fn simplify_held_terms(ty: &mut Type, memo: &PredMemo) -> bool {
         // Reporting "unchanged" keeps the origin `Rc` in the slot, so a predicate simplify has
         // nothing to say about stays pointer-shared with every other occurrence, including
         // ones in nodes this walk never reaches.
-        let changed = memo.rebuild(held, &(), |pred| simplify_once(pred, memo).0);
+        let changed = memo.rebuild(held, &(), |pred| {
+            simplify_once(pred, memo, &mut Completed::new()).0
+        });
         if std::rc::Rc::ptr_eq(&before, held.held()) {
             crate::ccl::held_facts::record_simplify_fixpoint(&before);
         }
@@ -229,9 +268,9 @@ fn simplify_held_terms(ty: &mut Type, memo: &PredMemo) -> bool {
 /// Returns `(changed, contains_iteration)`: whether any child was modified,
 /// and whether any child's subtree contains an `iterate` source (OR-ed up so
 /// the parent need not re-scan its descendants).
-fn recurse_simplify(expr: &mut Expr, memo: &PredMemo) -> (bool, bool) {
+fn recurse_simplify(expr: &mut Expr, memo: &PredMemo, completed: &mut Completed) -> (bool, bool) {
     let (changed, has_iteration) = expr.fold_children_mut((false, false), |(c, it), e| {
-        let (child_changed, child_has_iteration) = simplify_once(e, memo);
+        let (child_changed, child_has_iteration) = simplify_once(e, memo, completed);
         (c | child_changed, it | child_has_iteration)
     });
     // NB: simplify is **type-preserving** — no rule changes what a node's type says — so a
@@ -3324,6 +3363,68 @@ mod tests {
         let expr = typed_compose(vec![aa.duplicate(), zip, apply, bb.duplicate()]);
         let expected = typed_compose(vec![aa, f, bb]);
         assert_eq!(simplify(expr), expected);
+    }
+
+    #[test]
+    fn a_completed_definition_reports_its_iteration_to_its_parent() {
+        let mut def = make_iterate(trivially_true_predicate(int_ty()));
+        let mut pass = FirstPass::default();
+        pass.definition(&mut def);
+        let term = typed_compose2(
+            def,
+            typed_const(Expr::lit(Lit::int(7)).with_ty(int_ty()), int_ty()),
+        );
+        let expected = term.duplicate();
+        assert_eq!(pass.finish(term), expected);
+    }
+
+    #[test]
+    fn a_definition_and_its_parent_share_the_rebuilt_predicate() {
+        use std::rc::Rc;
+        let int_fn = fun_ty(int_ty(), int_ty());
+        let chain = typed_compose2(id().with_ty(int_fn.clone()), var("f").with_ty(int_fn));
+        let predicate = Rc::new(
+            Expr::apply(Expr::var(Name::elem()).with_ty(int_ty()), chain).with_ty(int_ty()),
+        );
+        let ty = Type::refined_one(int_ty(), crate::ccl::Refinement::sharing(&predicate));
+        let mut def = var("x").with_ty(ty.clone());
+        let mut pass = FirstPass::default();
+        pass.definition(&mut def);
+        let parent = Expr::tuple(vec![def]).with_ty(Type::Tuple(vec![ty]));
+        let result = pass.finish(parent);
+        let TypedExprNode::Tuple(children) = &result.node else {
+            panic!("a tuple")
+        };
+        let Type::Tuple(types) = &result.ty else {
+            panic!("a tuple type")
+        };
+        let held = |ty: &Type| {
+            let Type::Refinement(_, refs) = ty else {
+                panic!("a refinement")
+            };
+            Rc::clone(&refs.sole().unwrap().predicate)
+        };
+        let rebuilt = held(&types[0]);
+        assert!(!Rc::ptr_eq(&predicate, &rebuilt));
+        assert!(Rc::ptr_eq(&rebuilt, &held(&children[0].ty)));
+    }
+
+    #[test]
+    fn finishing_a_definition_records_the_application_as_the_parent() {
+        use crate::ccl::provenance::{PhaseScope, TableSession};
+        let f = var("f").with_ty(fun_ty(int_ty(), int_ty()));
+        let mut def = apply_to(
+            id().with_ty(f.ty.clone()),
+            typed_const(f, int_ty()),
+            int_ty(),
+        );
+        let application = def.node_id();
+        let table = TableSession::install();
+        {
+            let _scope = PhaseScope::enter(crate::ccl::context::Phase::LambdaElim);
+            FirstPass::default().definition(&mut def);
+        }
+        assert_eq!(table.into_table().parents(def.node_id()), &[application]);
     }
 
     /// A held term a pass leaves as it is is recorded as a fixed point and keeps its allocation
