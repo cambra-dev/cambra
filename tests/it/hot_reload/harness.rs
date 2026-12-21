@@ -222,23 +222,6 @@ pub(crate) fn launch_with(program: &str, args: &[String]) -> Spawned {
     }
 }
 
-/// Wait for `port` to stop accepting connections.
-///
-/// Releasing a port is not synchronous with the reload that stopped serving it:
-/// dropping the last handle unblocks the dispatcher thread, and the socket closes
-/// when that thread notices. The contract is that the port *is* released, not that
-/// it is released before `reload` returns.
-pub(crate) fn assert_port_released(port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-        assert!(
-            Instant::now() < deadline,
-            "port {port} is still accepting connections after its last route went",
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-
 /// The programs the cases below drive, other than the two the gallery keeps as
 /// files.
 ///

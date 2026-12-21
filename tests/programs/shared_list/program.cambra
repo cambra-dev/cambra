@@ -1,0 +1,49 @@
+# POST /edit replaces a task by ID. Use op=remove to delete it.
+# GET /next?lane=home picks the lowest positive rank, breaking ties by task ID.
+# GET /task?id=tea shows even a completed task, including its last editor.
+import std::http
+import std::string
+
+run std::http::serve(port="{PORT}", method="POST", path="/edit") as edits
+run std::http::serve(port="{PORT}", method="GET", path="/next") as next_up
+run std::http::serve(port="{PORT}", method="GET", path="/task") as detail
+acks: Feed(http::Response)
+heads: Feed(http::Response)
+details: Feed(http::Response)
+
+tasks: Cell(Map(String, {id: String, lane: String, rank: Int, editor: String})) := empty_map()
+
+@Materialize
+def first() => Map(String, {Int, String}) requires Transaction:
+    active = [t for t in values(tasks) if t.rank > 0]
+    box([min([(t.rank, t.id) for t in g]) for g in groupby(active, \t -> t.lane)])
+
+for request in edits::requests:
+    form = request.body()
+    id = http::form_field(form, "id").unwrap_or("")
+    lane = http::form_field(form, "lane").unwrap_or("")
+    rank = string::parse_int(http::form_field(form, "rank").unwrap_or("")).unwrap_or(0)
+    editor = http::form_field(form, "by").unwrap_or("")
+    op = http::form_field(form, "op").unwrap_or("put")
+    with begin():
+        if op == "remove":
+            tasks.remove(id)
+        else:
+            tasks[id] := (id=id, lane=lane, rank=rank, editor=editor)
+        acks << http::ok_text("ok\n")
+
+for request in next_up::requests:
+    lane = http::query_param(request.target(), "lane").unwrap_or("")
+    with begin():
+        result = first()[lane].unwrap_or((0, "-"))
+        heads << http::ok_text(string::from_int(result.0) + " " + result.1 + "\n")
+
+for request in detail::requests:
+    id = http::query_param(request.target(), "id").unwrap_or("")
+    with begin():
+        t = tasks[id].unwrap_or((id=id, lane="-", rank=0, editor="-"))
+        details << http::ok_text(t.lane + " " + string::from_int(t.rank) + " " + t.editor + "\n")
+
+edits::respond(acks)
+next_up::respond(heads)
+detail::respond(details)

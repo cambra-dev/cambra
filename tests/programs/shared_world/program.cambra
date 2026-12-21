@@ -1,0 +1,48 @@
+# POST /move enters a zone or changes one player's current power. Use op=leave to exit.
+# GET /zone?name=lake sums the power present there. GET /player?id=fox looks up fox.
+import std::http
+import std::string
+
+run std::http::serve(port="{PORT}", method="POST", path="/move") as moves
+run std::http::serve(port="{PORT}", method="GET", path="/zone") as zones
+run std::http::serve(port="{PORT}", method="GET", path="/player") as players
+acks: Feed(http::Response)
+totals: Feed(http::Response)
+positions: Feed(http::Response)
+
+world: Cell(Map(String, {zone: String, power: Int})) := empty_map()
+
+@Materialize
+def power_by_zone() => Map(String, Int) requires Transaction:
+    box([sum([p.power for p in g]) for g in groupby(values(world), \p -> p.zone)])
+
+for request in moves::requests:
+    form = request.body()
+    player = http::form_field(form, "player").unwrap_or("")
+    zone = http::form_field(form, "zone").unwrap_or("")
+    power = string::parse_int(http::form_field(form, "power").unwrap_or("")).unwrap_or(0)
+    op = http::form_field(form, "op").unwrap_or("enter")
+    with begin():
+        if op == "leave":
+            world.remove(player)
+        else:
+            world[player] := (zone=zone, power=power)
+        acks << http::ok_text("ok\n")
+
+for request in zones::requests:
+    name = http::query_param(request.target(), "name").unwrap_or("")
+    with begin():
+        text = match power_by_zone()[name]:
+            case Option::some(power): string::from_int(power)
+            case Option::none: "empty"
+        totals << http::ok_text(text + "\n")
+
+for request in players::requests:
+    id = http::query_param(request.target(), "id").unwrap_or("")
+    with begin():
+        p = world[id].unwrap_or((zone="-", power=0))
+        positions << http::ok_text(p.zone + " " + string::from_int(p.power) + "\n")
+
+moves::respond(acks)
+zones::respond(totals)
+players::respond(positions)

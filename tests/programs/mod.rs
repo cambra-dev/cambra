@@ -2,13 +2,14 @@
 //!
 //! Each subdirectory is one demo program: a `program.cambra` source plus a
 //! `mod.rs` containing the program's `#[test]` function(s).  The tests run the
-//! executable entry point through the helpers in `common/`.
+//! executable entry point through the helpers in `common/`, or drive a live
+//! program in process for a loopback-only listener.
 //!
 //! To add a new program: create `tests/programs/<name>/` with a
 //! `program.cambra` and a `mod.rs`, then add a `mod <name>;` line below.
 //! Every `mod.rs`'s `#[test]` items are part of the library's test build, under
-//! `it::programs::`, and they spawn the `cambra` executable, which `cargo it programs::` builds
-//! (`.cargo/config.toml`).
+//! `it::programs::`. Use `cargo it programs::` to also build the executable they
+//! can run (`.cargo/config.toml`).
 //!
 //! `compile_timing.rs` is the gallery's ignored compile-time driver rather than
 //! a program: it discovers the `.cambra` files itself, so a new program needs
@@ -41,11 +42,14 @@ mod join_then_groupby;
 mod ledger_balance;
 mod list_comp;
 mod list_min;
+mod live_dashboard;
 mod nonneg_inventory;
 mod polymorphic;
 mod prefix_lines;
 mod reachability;
 mod refinement;
+mod shared_list;
+mod shared_world;
 mod skill_examples;
 mod skill_habits;
 mod source_accumulator;

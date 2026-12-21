@@ -14,8 +14,8 @@ use cambra::{
 
 use super::harness::*;
 use super::serving::{
-    drive_until, exchange, http_get, http_post, raw_http, raw_http_response, reserve_test_port,
-    start_sink,
+    assert_port_released, drive_until, exchange, http_get, http_post, raw_http, raw_http_response,
+    reserve_test_port, start_sink,
 };
 
 /// A loop the reload adds over a collection an existing loop folded reads that
