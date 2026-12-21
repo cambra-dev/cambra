@@ -261,6 +261,8 @@ all values beneath a key can be represented by that key's domain guard:
 original depth. Keyless leaves lift through their enclosing-row predicates. A record lifts
 only the rows covered in full by every field; its remaining field regions stay in a record arm.
 
+One arm left after lifting is returned as it is. Each pass below leaves one arm unchanged: it has
+no other arm to merge with, and `without_covered_arms` prunes a domain arm only by a shallower one.
 Normalization returns a universal arm if one is present. Otherwise it removes empty arms,
 retaining the first if every arm is empty. Arms with the same nesting and leaf shape combine
 through `union_in_place`; record fields combine independently. `without_covered_arms` then
@@ -1275,16 +1277,33 @@ accumulator and keeps what the answers state about completeness, united across c
 final per key once the input states it complete, at a level on its path or at the folded level
 under its key. An answer of a pull beneath the groups' keys states only the elements it reads, so
 the folded level's statements are united too, and a group is final once they cover every element
-under its key (`Stated::settled`). The input releases a complete group whole and an open one only
-beneath its key, so a group that arrives later in a region already consumed is still the input's to
-answer. Present enclosing keys whose children are empty are retained alongside the accumulators:
-no accumulator path names such a key, but a later fold still needs its empty group and completeness.
-Each worker takes a snapshot of all final groups and enclosing rows under the fold lock. It
-offers that snapshot after releasing its input. A later fold can publish both workers' results
-while the first worker still holds its input. An input that closes
-a group can publish its result even when it adds no element. The pipeline's finish covers the
-remaining output once the input closes. Releasing output drops the accumulators it covers and
-forwards the release to the input.
+under its key (`Stated::settled`).
+
+The folded level's united statement is held compacted (`Stated::compacted`). Every element of a
+complete group is stated complete by one arm qualified by the complete groups, and no arm qualified
+by groups names a complete group. A group is complete only where an answer states a path on it
+complete or the answers state every element under it complete. The descendants of a complete path
+are complete at every depth ([The completeness contract](#the-completeness-contract)), so the
+compacted statement names exactly the answers' statements united with every element of a complete
+group. The added arm settles no other group: a held group reads only the arms whose groups contain
+it, and `Predicate::rows_whole_beneath` adds an arm's keys only to groups that the arm's groups
+contain. Its size follows the open groups and the statement of the complete ones, so the work of a
+consume does not grow with the groups that earlier answers stated.
+
+A debug build also holds the statement uncompacted and checks every consume against it
+(`Stated::check_against`). The uncompacted statement, closed over the complete groups as a consume
+closes the compacted one, names the same complete groups, level statements, follow evidence, final
+region and elements.
+
+The input releases a complete group whole and an open one only beneath its key, so a group that
+arrives later in a region already consumed is still the input's to answer. Present enclosing keys
+whose children are empty are retained alongside the accumulators: no accumulator path names such a
+key, but a later fold still needs its empty group and completeness. Each worker takes a snapshot of
+all final groups and enclosing rows under the fold lock. It offers that snapshot after releasing its
+input. A later fold can publish both workers' results while the first worker still holds its input.
+An input that closes a group can publish its result even when it adds no element. The pipeline's
+finish covers the remaining output once the input closes. Releasing output drops the accumulators it
+covers and forwards the release to the input.
 
 ### Converse
 
