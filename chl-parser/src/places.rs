@@ -37,9 +37,10 @@ pub enum PlaceKind {
     /// An assignment of a mutable variable, `x := v`, or a declaration `@LoadFrom` seeds,
     /// spelled by the variable. The one that declares the variable names it.
     Assign,
-    /// A cell a materialized view keeps, one per sum of the view, spelled by the cell the sum
-    /// reads, inside the view's own binding. The compiler declares it; the source spells no
-    /// such place (`src/ccl/materialize.rs`).
+    /// A hidden cell a materialized view keeps: a kept part, a count, a group's members or an
+    /// index. It is spelled by the first cell the hidden cell's definition reads, inside the
+    /// view's own binding. The compiler declares it; the source spells no such place
+    /// (`src/ccl/materialize.rs`).
     View,
 }
 
@@ -73,7 +74,7 @@ impl fmt::Display for Place {
             PlaceKind::Builtin => write!(f, "@Builtin {}", self.spelling)?,
             PlaceKind::For => write!(f, "for {}", self.spelling)?,
             PlaceKind::Assign => write!(f, "{}:=", self.spelling)?,
-            PlaceKind::View => write!(f, "sum over {}", self.spelling)?,
+            PlaceKind::View => write!(f, "state over {}", self.spelling)?,
         }
         if self.index > 0 {
             write!(f, "#{}", self.index)?;

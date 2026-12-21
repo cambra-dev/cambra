@@ -830,9 +830,9 @@ with begin():
 ### Maintaining an in-transaction view
 
 **Implemented** for a view whose cells are `Map` cells and whose maintainable parts are sums of
-per-element pipelines, joins by a lookup into a sum, per-group sums, counts, maxima and minima, and
-a returned pointwise collection or set (`src/ccl/materialize.rs`; tests in
-`tests/it/compilation_pipeline/materialized_views.rs`). Other definitions are refused at compile
+per-element pipelines, lookup sums, sums over equi-joins, distinct counts, per-group sums, counts,
+maxima and minima, and a returned pointwise collection or set. The tests are in
+`tests/it/compilation_pipeline/materialized_views.rs`. Other definitions are refused at compile
 time ([Rejected views and writes](#rejected-views-and-writes)).
 
 Maintenance is a rewrite of CCL into CCL. After it the program holds only cells, reads and writes,
@@ -864,20 +864,25 @@ where it departs. A write `c[k] := v` is the entry change `⟨old ↦ v⟩` at `
 The selection walks the body from the top. A part that reads only cells, and whose derivative
 under an entry write and a whole write of each is maintainable, is kept in a hidden cell. Otherwise
 the selection descends into its children, and the part stays in the residual. A cell read that no
-kept part covers is refused, naming the outermost part whose derivative fell back.
+kept part covers is refused, naming the subterm that blocks
+derivation and the bindings that derive under that write.
 
 For `reserved = sum([o.qty for o in values(orders) if o.qty > 0])`, the sum is kept. Under the write
-`orders["a"] := 𝑤`, its additive change is a term that leaves with the replaced entry and one that
-arrives with `𝑤`, and the splice writes it as follows, once inlining has run
-(`the_rewritten_program`):
+`orders["a"] := (sku="a", qty=2, price=3)`, its additive change is a term that leaves with the
+replaced entry and one that arrives with the written value. The splice writes it as follows, once
+inlining has run. `the_rewritten_program` holds the term, with types; the listing drops them.
 
 ```
-let __view_key = "a" in let __view_written = w in
-let __view_old = (orders, __view_key) ▷ lookup? in
-match __view_old {
-  some(e) → { e.qty > 0 → reserved'0 := reserved'0 - e.qty; true → unit };
-  none(_) → unit };
-{ __view_written.qty > 0 → reserved'0 := reserved'0 + __view_written.qty; true → unit };
+let __view_key = "a" in let __view_written = (sku: "a", qty: 2, price: 3) in
+match (orders, __view_key) ▷ lookup? {
+  Option::some(__view_removed) →
+    let __view_d = __view_removed.qty > 0 in
+    let __view_d = 0 - ({ __view_d → __view_removed.qty; true → 0 }) in
+    reserved'0 := reserved'0 + __view_d; unit;
+  Option::none(__match_payload) → unit };
+let __view_d = __view_written.qty > 0 in
+let __view_d = { __view_d → __view_written.qty; true → 0 } in
+reserved'0 := reserved'0 + __view_d; unit;
 orders[__view_key] := __view_written
 ```
 
@@ -899,8 +904,8 @@ The rewrite has two passes.
   function applies the kept parts' changes under its write, then the changes of the indexes of the
   cell. A cell that an index or a group's members read has no whole-write function. Every term it
   emits is built through `src/ccl/typed.rs`, which stamps the types the phase checks derive. A
-  second inlining then inlines each view's residual at its call sites. `cambra check` stops after
-  inference, so it does not run the derivation.
+  second inlining then inlines each view's residual at its call sites. For a parameterless root
+  with views, `cambra check` stops after derivation and before the second inlining.
 - **`materialize::splice` runs after inlining** (`inline_compute_lambdas`) and before
   `transact_phase`. It precedes each write of a source cell with calls of the maintenance functions
   in scope, follows it with the calls that run after the write, and then drops their bindings. A
@@ -908,9 +913,11 @@ The rewrite has two passes.
   cell only once inlining has run. The maintenance writes then enter the transaction's commit and
   footprint like any write in the block.
 
-Inlining runs between the two. While it runs, a hidden cell counts as written wherever a cell it is
-maintained from is written (`inline::is_mut_written`, `materialize::maintained_from`). Alias
-inlining therefore moves no read of a view across a write the splice will maintain.
+Inlining runs between the two. The pipeline passes each inlining a `materialize::ViewInlining`. The
+first one's names the views' bindings, which it keeps. In the second, a hidden cell counts as
+written wherever a cell it is maintained from is written (`inline::is_mut_written`,
+`ViewInlining::maintained_from`). Alias inlining therefore moves no read of a view across a write
+the splice will maintain.
 
 #### Rejected views and writes
 
@@ -922,8 +929,7 @@ yet. Lowering refuses:
   without `requires Transaction`; one that is not at a module's top level, or is an associated
   function;
 - a read of a source cell that no kept part covers, naming the part whose derivative fell back:
-  a `max` or `min` of a whole cell, a comprehension over a `set(…)`'s keys, a comprehension with
-  several `for` clauses other than a sum over a generator and one over its element, a part whose
+  a `max` or `min` of a whole cell, a product of two cells without a key equality, a part whose
   change evaluates an aggregate over a whole cell at each write, a call such as `len(𝑐)`, or a
   collection the view returns other than a pointwise collection, a collection of groups whose
   aggregates are `Int`s, or a set;
@@ -4372,10 +4378,10 @@ marked where this document describes it, and the spec marks its rules **[Decided
 4. **Deferred materialized views**, maintained after commit from `history(𝑥)`
    ([Deferred materialized views](#deferred-materialized-views),
    [history and await_final](#history-and-await_final)).
-5. **Indexes, and in-transaction materialized views beyond sums**: removal, aggregates other than
-   `sum`, joins, and groupings ([In-transaction materialized
-   views](#in-transaction-materialized-views), [Rejected views and
-   writes](#rejected-views-and-writes)).
+5. **In-transaction materialized views outside the implemented fragment**: the views
+   [Where it departs](incremental.md#where-it-departs) lists, among them every view that needs
+   re-entry ([In-transaction materialized views](#in-transaction-materialized-views), [Rejected
+   views and writes](#rejected-views-and-writes)).
 6. **Validated keys**: version-indexed type declarations, the cast out of a transaction, and the
    obligations a write puts on dependent cells, module-local keys first ([Versions and
    version-indexed types](#versions-and-version-indexed-types), [Validated keys](#validated-keys),

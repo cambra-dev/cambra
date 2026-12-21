@@ -289,6 +289,16 @@ fn nominal_ctor(option: &Rc<NominalDecl>, ctor: &str, payload: Expr, ty: Type) -
     .absorbing_children_capabilities()
 }
 
+/// `λ 𝑥 → body` of the data function type `ty`. A collection is evaluated where it is built, so
+/// the lambda does of its own what its body does; a compute function's body is latent in its
+/// type instead.
+pub(crate) fn data_lambda_of(param: TypedBinding, body: Expr, ty: Type) -> Expr {
+    let own = body.capabilities.clone();
+    Expr::lambda_of(vec![param], body)
+        .with_ty(ty)
+        .with_own_capabilities(own)
+}
+
 /// `λ (𝑥₀, …, 𝑥ₙ) → body`, a compute function of its parameters' types.
 pub(crate) fn lambda(params: Vec<(Name, Type)>, body: Expr) -> Expr {
     let domain = match params.as_slice() {
@@ -416,9 +426,7 @@ pub(crate) fn data_lambda(collection: &Expr, body: impl FnOnce(Expr) -> Expr) ->
     let position = Name::fresh("__view_position");
     let body = body(var(&position, (**domain).clone()));
     let ty = Type::data_fun((**domain).clone(), body.ty.clone());
-    Expr::lambda_of(vec![binding(position, (**domain).clone())], body)
-        .with_ty(ty)
-        .absorbing_children_capabilities()
+    data_lambda_of(binding(position, (**domain).clone()), body, ty)
 }
 
 /// `𝑚 ▷ unbox ▷ map_domain`: the keys of the map `m`, a variable, as the collection that maps each
@@ -700,18 +708,18 @@ pub(crate) fn groupby_values(
     // by the group key, and whose body does not read the key, into one collection for every key
     // (`const`), which drops the refinement: every group would hold every position
     // (`the_members_of_a_seeded_group_hold_their_own_positions` in `tests/it`).
-    let whole = Expr::lambda_of(vec![binding(member, positions.clone())], value)
-        .with_ty(Type::data_fun(positions, value_ty.clone()))
-        .absorbing_children_capabilities();
+    let whole = data_lambda_of(
+        binding(member, positions.clone()),
+        value,
+        Type::data_fun(positions, value_ty.clone()),
+    );
     let group_ty = Type::data_fun(members, value_ty);
     let group = Expr::cast(whole, group_ty.clone())
         .with_ty(group_ty)
         .absorbing_children_capabilities();
     let group = collapse(group);
     let ty = Type::data_fun(keys.clone(), group.ty.clone());
-    Expr::lambda_of(vec![binding(group_key, keys)], group)
-        .with_ty(ty)
-        .absorbing_children_capabilities()
+    data_lambda_of(binding(group_key, keys), group, ty)
 }
 
 /// `term` with each read of `__elem` replaced by `position`.

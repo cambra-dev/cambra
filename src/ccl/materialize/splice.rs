@@ -32,66 +32,34 @@ struct Parts<'e> {
     cell: Name,
 }
 
-thread_local! {
-    /// While inlining runs, each hidden cell and the cells it is maintained from
-    /// ([`Maintained`]).
-    static MAINTAINED: std::cell::RefCell<HashMap<Name, Vec<Name>>> = Default::default();
-}
-
-/// The cells `hidden` is maintained from, while [`Maintained`] is entered: a write of one is a
-/// write of `hidden` once the splice has run, so inlining moves no read of `hidden` past it.
-pub(crate) fn maintained_from(hidden: &Name) -> Vec<Name> {
-    MAINTAINED.with(|m| m.borrow().get(hidden).cloned().unwrap_or_default())
-}
-
-/// The hidden cells of a program and the cells each is maintained from, recorded for the
-/// inlining that runs before the splice and cleared when dropped.
-pub(crate) struct Maintained(());
-
-impl Maintained {
-    pub(crate) fn enter(expr: &Expr) -> Self {
-        let cells: HashSet<Name> = if holds_maintenance(expr) {
-            crate::ccl::place::root_cells(expr).into_keys().collect()
-        } else {
-            HashSet::new()
-        };
-        let splicer = Splicer {
-            cells,
-            maintained: BTreeSet::new(),
-            active: Vec::new(),
-            in_function: 0,
-        };
-        let mut sources: HashMap<Name, Vec<Name>> = HashMap::new();
-        fn go(e: &Expr, sources: &mut HashMap<Name, Vec<Name>>) {
-            if let TypedExprNode::Let {
-                binding,
-                bound_expr,
-                ..
-            } = &e.node
-                && binding.name.is_maintenance()
+/// Each hidden cell of `expr` and the cells it is maintained from, read from the maintenance
+/// bindings the derivation left: a write of one of those cells is a write of the hidden cell
+/// once the splice has run.
+pub(super) fn maintained_cells(expr: &Expr) -> HashMap<Name, Vec<Name>> {
+    let mut sources: HashMap<Name, Vec<Name>> = HashMap::new();
+    if !holds_maintenance(expr) {
+        return sources;
+    }
+    fn go(e: &Expr, sources: &mut HashMap<Name, Vec<Name>>) {
+        if let TypedExprNode::Let {
+            binding,
+            bound_expr,
+            ..
+        } = &e.node
+            && binding.name.is_maintenance()
+        {
+            let parts = parts(bound_expr);
+            for hidden in [parts.put, parts.put_after]
+                .into_iter()
+                .flat_map(written_cells)
             {
-                let parts = parts(bound_expr);
-                for hidden in [parts.put, parts.put_after]
-                    .into_iter()
-                    .flat_map(written_cells)
-                {
-                    sources.entry(hidden).or_default().push(parts.cell.clone());
-                }
+                sources.entry(hidden).or_default().push(parts.cell.clone());
             }
-            e.walk_children(|c| go(c, sources));
         }
-        if !splicer.cells.is_empty() {
-            go(expr, &mut sources);
-        }
-        MAINTAINED.with(|m| *m.borrow_mut() = sources);
-        Maintained(())
+        e.walk_children(|c| go(c, sources));
     }
-}
-
-impl Drop for Maintained {
-    fn drop(&mut self) {
-        MAINTAINED.with(|m| m.borrow_mut().clear());
-    }
+    go(expr, &mut sources);
+    sources
 }
 
 /// Precede each write of a cell a materialized view reads with the view's maintenance, and drop
@@ -100,9 +68,7 @@ pub(crate) fn splice(expr: Expr) -> Result<Expr, Located<String>> {
     if !holds_maintenance(&expr) {
         return Ok(expr);
     }
-    let cells: HashSet<Name> = crate::ccl::place::root_cells(&expr).into_keys().collect();
     let mut splicer = Splicer {
-        cells,
         maintained: BTreeSet::new(),
         active: Vec::new(),
         in_function: 0,
@@ -119,8 +85,6 @@ fn holds_maintenance(e: &Expr) -> bool {
 }
 
 struct Splicer {
-    /// Every cell of the program.
-    cells: HashSet<Name>,
     /// Every cell some view maintains.
     maintained: BTreeSet<Name>,
     /// The maintenance in scope, innermost last.

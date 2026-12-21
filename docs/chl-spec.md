@@ -6862,8 +6862,13 @@ whose maintenance the system cannot make incremental is an error.
     whose groups aggregate with `sum`, `max` or `min`. The source of a group-by may be filtered.
   - A map of a comprehension's elements over one cell, as the view's whole value:
     `box([o.qty * 2 for o in values(c) if o.qty > 1])`.
-  - A set of a comprehension's elements, `box(set([o.sku for o in values(c)]))`. A comprehension
-    over a set's keys, such as a distinct count, is refused.
+  - A set of a comprehension's elements, `box(set([o.sku for o in values(c)]))`.
+  - A distinct count, `sum([1 for s in set([o.sku for o in values(c)])])`, also within each
+    group. A value contributes once while at least one entry supplies it.
+  - A sum over pairs from two different map cells whose keys compare equal, such as
+    `sum([sum([o.qty * p.price for p in values(d) if p.cat == o.sku]) for o in values(c)])`.
+    A change to either cell updates the sum. A write that changes a key moves the entry between
+    groups of matches.
 
   Elements and guards read the element and values bound outside the view. They may also read
   another `Map` cell `d` by a helper that matches on `d[k]`, at one key `k` that the element
@@ -6872,7 +6877,9 @@ whose maintenance the system cannot make incremental is an error.
   evaluates an aggregate over a whole cell at each write, such as
   `sum([o.qty * sum([r for r in values(rates)]) for o in values(orders)])`, is refused. The rest of
   the definition may combine the parts, local values and calls of other materialized views. Any
-  other definition is refused with "materialization does not support it yet", at the construct.
+  other definition is refused. For a root without parameters, `cambra check` also checks that
+  the view derives. A refusal identifies the blocking expression and reports which local
+  bindings derive for the write.
 - **A write of a whole entry, `c[k] := v`, a removal, `c.remove(k)`, or a write of the whole cell,
   `c := m`, is maintained**, in a `with begin():` block, under `if` and `match`, and through a
   function the write is inlined from.

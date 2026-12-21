@@ -109,12 +109,17 @@ use std::collections::{HashMap, HashSet};
 ///
 /// Literal product projections fold here when the product holds a function or a feed's read
 /// ([`fold_product_projection`]); `crate::ccl::simplify` folds ordinary data tuples.
-pub fn inline_compute_lambdas(expr: Expr) -> Expr {
-    let _maintained = crate::ccl::materialize::Maintained::enter(&expr);
-    let mut expr = inline_impl(expr, &mut BinderScope::default());
+///
+/// `views` says which bindings stay for the materialized-view derivation and which hidden cells
+/// the splice after inlining writes ([`crate::ccl::materialize::ViewInlining`]).
+pub(crate) fn inline_compute_lambdas(
+    expr: Expr,
+    views: &crate::ccl::materialize::ViewInlining,
+) -> Expr {
+    let mut expr = inline_impl(expr, &mut BinderScope::default(), views);
     reduce_parameter_list_calls_in_types(&mut expr, &PredMemo::new());
     let expr = crate::ccl::observe_world::eliminate(expr);
-    inline_list_element_reads(expr, &PredMemo::new()).0
+    inline_list_element_reads(expr, &PredMemo::new(), views).0
 }
 
 /// Beta-reduce each call of a lambda of a parameter list in the predicates `expr`'s types
@@ -551,8 +556,9 @@ fn is_let_bound(name: &Name, expr: &Expr) -> bool {
 ///
 /// A materialized view's hidden cell is written wherever a cell it is maintained from is: the
 /// splice after inlining puts those writes there ([`crate::ccl::materialize::splice`]).
-fn is_mut_written(name: &Name, expr: &Expr) -> bool {
-    crate::ccl::materialize::maintained_from(name)
+fn is_mut_written(name: &Name, expr: &Expr, views: &crate::ccl::materialize::ViewInlining) -> bool {
+    views
+        .maintained_from(name)
         .iter()
         .any(|source| is_written_itself(source, expr))
         || is_written_itself(name, expr)
@@ -606,10 +612,14 @@ fn writes_a_variable_bound_outside(definiens: &Expr) -> bool {
 /// moved expression reads, where the alias rewrite asks it about the one name it
 /// renames. Conservative in the same way: a write anywhere in `body` blocks the
 /// move, even where every element position precedes it.
-fn reads_a_variable_written_in(definiens: &Expr, body: &Expr) -> bool {
+fn reads_a_variable_written_in(
+    definiens: &Expr,
+    body: &Expr,
+    views: &crate::ccl::materialize::ViewInlining,
+) -> bool {
     free_names_in_value(definiens)
         .iter()
-        .any(|name| is_mut_written(name, body))
+        .any(|name| is_mut_written(name, body, views))
         || {
             use crate::ccl::capabilities::{Capability, Effect};
             let body = body.capabilities.set();
@@ -627,7 +637,11 @@ fn reads_a_variable_written_in(definiens: &Expr, body: &Expr) -> bool {
 /// followed by a read of what `take` writes would read the value from before the call. A top
 /// or a clause variable of either's clauses may name any variable. Conservative as
 /// [`reads_a_variable_written_in`] is: a read anywhere in `body` blocks the move.
-fn writes_what_the_body_touches(definiens: &Expr, body: &Expr) -> bool {
+fn writes_what_the_body_touches(
+    definiens: &Expr,
+    body: &Expr,
+    views: &crate::ccl::materialize::ViewInlining,
+) -> bool {
     use crate::ccl::capabilities::{Capability, Effect, Family};
     let writes = definiens.capabilities.set();
     let written: Vec<&crate::ccl::place::Footprint> = writes
@@ -648,9 +662,10 @@ fn writes_what_the_body_touches(definiens: &Expr, body: &Expr) -> bool {
         return false;
     }
     // A materialized view's hidden cell is written wherever a cell it is maintained from is,
-    // once the splice has run (`materialize::maintained_from`).
+    // once the splice has run (`ViewInlining::maintained_from`).
     let writes_source_of = |x: &Name| {
-        crate::ccl::materialize::maintained_from(x)
+        views
+            .maintained_from(x)
             .iter()
             .any(|source| written.iter().any(|w| w.binding() == Some(source)))
     };
@@ -707,13 +722,17 @@ fn does_something(e: &Expr) -> bool {
 /// This runs as a second walk rather than an arm of [`inline_impl`] for that
 /// reason — the predicate copy needs the whole rewrite, not a substitution of one
 /// name.
-fn inline_list_element_reads(mut expr: Expr, memo: &PredMemo) -> (Expr, bool) {
+fn inline_list_element_reads(
+    mut expr: Expr,
+    memo: &PredMemo,
+    views: &crate::ccl::materialize::ViewInlining,
+) -> (Expr, bool) {
     let mut moved = false;
 
     expr.walk_type_slots_mut(|ty| {
         walk_held_terms_mut(ty, memo, &(), &mut |pred, memo| {
             let old = std::mem::replace(pred, Expr::lit(Lit::Unit));
-            let (rewritten, pred_moved) = inline_list_element_reads(old, memo);
+            let (rewritten, pred_moved) = inline_list_element_reads(old, memo, views);
             *pred = rewritten;
             moved |= pred_moved;
             // An unchanged predicate is reported as such, so it keeps its origin
@@ -724,7 +743,7 @@ fn inline_list_element_reads(mut expr: Expr, memo: &PredMemo) -> (Expr, bool) {
     });
 
     expr.map_children(|child| {
-        let (child, child_moved) = inline_list_element_reads(child, memo);
+        let (child, child_moved) = inline_list_element_reads(child, memo, views);
         moved |= child_moved;
         child
     });
@@ -768,7 +787,7 @@ fn inline_list_element_reads(mut expr: Expr, memo: &PredMemo) -> (Expr, bool) {
             || spelled_in_a_type(&body, &binding.name));
 
     let (body, here) = if spelled
-        || reads_a_variable_written_in(&bound_expr, &body)
+        || reads_a_variable_written_in(&bound_expr, &body, views)
         || does_something(&bound_expr)
     {
         (*body, false)
@@ -785,13 +804,19 @@ fn inline_list_element_reads(mut expr: Expr, memo: &PredMemo) -> (Expr, bool) {
         // A type's copy of a list follows a list that moves, and with none to move the types
         // stay as they are ([`move_into_list_elements`]).
         let types = a_list_element_reads(&binding.name, &body);
-        let definiens = flatten_anf_bindings(bound_expr.as_ref().clone_preserving_ids());
+        let definiens = flatten_anf_bindings(bound_expr.as_ref().clone_preserving_ids(), views);
         let mut body = *body;
         if types && !crate::ccl::infer::solver::smt::type_may_state(&definiens) {
             crate::ccl::subst::forget_in_types(&mut body, &HashSet::from([binding.name.clone()]));
         }
-        let (mut body, here) =
-            move_into_list_elements(body, &binding.name, &bound_expr, &PredMemo::new(), types);
+        let (mut body, here) = move_into_list_elements(
+            body,
+            &binding.name,
+            &bound_expr,
+            &PredMemo::new(),
+            types,
+            views,
+        );
         if here {
             discharge_in_types(&mut body, &binding.name, &definiens);
         }
@@ -891,6 +916,7 @@ fn move_into_list_elements(
     definiens: &Expr,
     memo: &PredMemo,
     types: bool,
+    views: &crate::ccl::materialize::ViewInlining,
 ) -> (Expr, bool) {
     let mut moved = false;
     if let TypedExprNode::List(elts) = &mut body.node {
@@ -898,11 +924,12 @@ fn move_into_list_elements(
             if matches!(&elt.node, TypedExprNode::Var(read) if read == name) {
                 *elt = flatten_anf_bindings(
                     definiens.copied_at(elt.node_id(), crate::ccl::Ids::Fresh),
+                    views,
                 );
                 moved = true;
             } else if is_free(name, elt) {
                 let read = std::mem::replace(elt, Expr::lit(Lit::Unit));
-                *elt = flatten_anf_bindings(substitute(read, name, definiens));
+                *elt = flatten_anf_bindings(substitute(read, name, definiens), views);
                 moved = true;
             }
         }
@@ -918,7 +945,7 @@ fn move_into_list_elements(
                 }
                 let old = std::mem::replace(pred, Expr::lit(Lit::Unit));
                 let (rewritten, pred_moved) =
-                    move_into_list_elements(old, name, definiens, memo, true);
+                    move_into_list_elements(old, name, definiens, memo, true, views);
                 *pred = rewritten;
                 moved |= pred_moved;
                 pred_moved
@@ -926,7 +953,8 @@ fn move_into_list_elements(
         });
     }
     body.map_children(|child| {
-        let (child, child_moved) = move_into_list_elements(child, name, definiens, memo, types);
+        let (child, child_moved) =
+            move_into_list_elements(child, name, definiens, memo, types, views);
         moved |= child_moved;
         child
     });
@@ -975,8 +1003,8 @@ fn a_list_element_reads(name: &Name, e: &Expr) -> bool {
 ///
 /// An element that is a computation rather than a constant is left standing as
 /// the computation it is, which is what op-conversion reports.
-fn flatten_anf_bindings(mut elt: Expr) -> Expr {
-    elt.map_children(flatten_anf_bindings);
+fn flatten_anf_bindings(mut elt: Expr, views: &crate::ccl::materialize::ViewInlining) -> Expr {
+    elt.map_children(|c| flatten_anf_bindings(c, views));
     let TypedExprNode::Let {
         binding,
         bound_expr,
@@ -987,7 +1015,7 @@ fn flatten_anf_bindings(mut elt: Expr) -> Expr {
     };
     if !binding.name.is_anf_temp()
         || count_free(&binding.name, body) != 1
-        || reads_a_variable_written_in(bound_expr, body)
+        || reads_a_variable_written_in(bound_expr, body, views)
         || writes_a_variable_bound_outside(bound_expr)
     {
         return elt;
@@ -1088,8 +1116,12 @@ fn anf_chain_builds_a_product(e: &Expr) -> bool {
 /// routes them through the defer-aware [`crate::ccl::subst::Subst`] engine,
 /// which renames a fed-to place when a defer-mediating UDF is inlined. The
 /// defer-returning lift itself lives in `channelize::lift_defer`.
-fn inline_impl(expr: Expr, scope: &mut BinderScope) -> Expr {
-    crate::util::ensure_sufficient_stack(|| inline_node(expr, scope))
+fn inline_impl(
+    expr: Expr,
+    scope: &mut BinderScope,
+    views: &crate::ccl::materialize::ViewInlining,
+) -> Expr {
+    crate::util::ensure_sufficient_stack(|| inline_node(expr, scope, views))
 }
 
 fn inline_children(
@@ -1110,7 +1142,11 @@ fn inline_children(
     }
 }
 
-fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
+fn inline_node(
+    expr: Expr,
+    scope: &mut BinderScope,
+    views: &crate::ccl::materialize::ViewInlining,
+) -> Expr {
     // Carry `node_id` through every rebuild: reconstructing a node with
     // inlined children is a Preserve (the same node, same identity), so the
     // input id must flow onto the rebuilt `Expr` rather than being re-minted.
@@ -1132,7 +1168,7 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
             branches,
             refuted,
         } => {
-            let scrutinee = scrutinee.map(|s| Box::new(inline_impl(*s, scope)));
+            let scrutinee = scrutinee.map(|s| Box::new(inline_impl(*s, scope, views)));
             let facts = match scrutinee.as_deref() {
                 Some(s) => {
                     crate::ccl::nominal::typed_case_facts(&mut Closed::default(), s, &branches)
@@ -1146,10 +1182,10 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                 .zip(facts)
                 .map(|(b, facts)| {
                     scope.assuming(facts, |scope| {
-                        let guard = inline_impl(b.guard, scope);
+                        let guard = inline_impl(b.guard, scope, views);
                         let body = scope
                             .assuming(guard_facts(&mut Closed::default(), &guard), |scope| {
-                                inline_impl(b.body, scope)
+                                inline_impl(b.body, scope, views)
                             });
                         crate::ccl::Branch {
                             pattern: b.pattern,
@@ -1174,10 +1210,12 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                 && binding.ty.is_place()
             {
                 let body = substitute_one(*body, binding, *bound_expr, scope);
-                return inline_impl(body, scope);
+                return inline_impl(body, scope, views);
             }
-            let bound_expr = inline_impl(*bound_expr, scope);
-            let body = scope.under_let(&binding, &bound_expr, |scope| inline_impl(*body, scope));
+            let bound_expr = inline_impl(*bound_expr, scope, views);
+            let body = scope.under_let(&binding, &bound_expr, |scope| {
+                inline_impl(*body, scope, views)
+            });
 
             // A cell's maintenance stays bound, unused, for the splice that follows inlining
             // ([`crate::ccl::materialize::splice`]) to copy to each write of the cell.
@@ -1251,13 +1289,13 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                         provenance::enter(node_id, "inline.split", provenance::Nature::Machinery);
                     split_product_let(&binding, bound_expr, body)
                 };
-                return inline_impl(split, scope);
+                return inline_impl(split, scope, views);
             }
 
             if !binder_spelled_in_a_type
                 && let TypedExprNode::Var(repl_name) = &bound_expr.node
                 && !is_let_bound(repl_name, &body)
-                && !is_mut_written(repl_name, &body)
+                && !is_mut_written(repl_name, &body, views)
             {
                 // Alias collapse: the `Let` and its `Var` bound-expr die, the
                 // body is promoted. Nothing is minted, so the recording exists
@@ -1269,6 +1307,7 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                     return inline_impl(
                         substitute_function(body, &binding.name, &bound_expr),
                         scope,
+                        views,
                     );
                 }
                 if binding.ty == bound_expr.ty {
@@ -1278,9 +1317,9 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                     let mut body = body;
                     crate::ccl::subst::Subst::rename(binding.name, repl_name.clone())
                         .rewrite_expr(&mut body);
-                    return inline_impl(body, scope);
+                    return inline_impl(body, scope, views);
                 }
-                return inline_impl(substitute(body, &binding.name, &bound_expr), scope);
+                return inline_impl(substitute(body, &binding.name, &bound_expr), scope, views);
             }
 
             // **An A-normalization temp naming a closed atom** is an alias as well. The pass
@@ -1295,7 +1334,7 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                 )
             {
                 let _g = provenance::enter(node_id, "inline.alias", provenance::Nature::Machinery);
-                return inline_impl(substitute(body, &binding.name, &bound_expr), scope);
+                return inline_impl(substitute(body, &binding.name, &bound_expr), scope, views);
             }
 
             // **An A-normalization temp read once.** The temp exists to give
@@ -1316,8 +1355,8 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
             if !binder_spelled_in_a_type
                 && binding.name.is_anf_temp()
                 && count_free(&binding.name, &body) == 1
-                && !reads_a_variable_written_in(&bound_expr, &body)
-                && !writes_what_the_body_touches(&bound_expr, &body)
+                && !reads_a_variable_written_in(&bound_expr, &body, views)
+                && !writes_what_the_body_touches(&bound_expr, &body, views)
                 && !writes_a_variable_bound_outside(&bound_expr)
                 && !stands_in_a_value_former(&binding.name, &body)
                 && !may_raise(&bound_expr)
@@ -1336,7 +1375,7 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                 // inside a refinement predicate, an `Rc` no term walk rebuilds.
                 // Leave the binding standing.
                 return match unplaced {
-                    None => inline_impl(body, scope),
+                    None => inline_impl(body, scope, views),
                     Some(bound_expr) => Expr {
                         node_id,
                         site,
@@ -1379,8 +1418,8 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
             if !binder_spelled_in_a_type
                 && binding.name.is_anf_temp()
                 && anf_chain_builds_a_product(&bound_expr)
-                && !reads_a_variable_written_in(&bound_expr, &body)
-                && !writes_what_the_body_touches(&bound_expr, &body)
+                && !reads_a_variable_written_in(&bound_expr, &body, views)
+                && !writes_what_the_body_touches(&bound_expr, &body, views)
                 && !writes_a_variable_bound_outside(&bound_expr)
                 && !may_raise(&bound_expr)
                 && !effect_past_a_raise(&bound_expr, &body)
@@ -1390,13 +1429,13 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                 // Flattened first: the chain's own bindings would otherwise ride
                 // the substitution and land between the projection and the
                 // former again, one level in.
-                let former = flatten_anf_bindings(bound_expr);
-                return inline_impl(substitute(body, &binding.name, &former), scope);
+                let former = flatten_anf_bindings(bound_expr, views);
+                return inline_impl(substitute(body, &binding.name, &former), scope, views);
             }
 
             if !binder_spelled_in_a_type
                 && should_inline(&bound_expr.ty)
-                && !crate::ccl::materialize::is_kept(&binding.name)
+                && !views.keeps(&binding.name)
             {
                 // Substitute the bound Lambda at every free occurrence of the
                 // binding name in the body, beta-reducing at each call site.
@@ -1424,7 +1463,7 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                     // `Rc` to a different result.
                     &PredMemo::new(),
                 );
-                return inline_impl(reduced, scope);
+                return inline_impl(reduced, scope, views);
             }
 
             TypedExprNode::Let {
@@ -1444,12 +1483,12 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
         TypedExprNode::Compose(terms) => TypedExprNode::Compose(
             terms
                 .into_iter()
-                .map(|term| inline_impl(term, scope))
+                .map(|term| inline_impl(term, scope, views))
                 .collect(),
         ),
 
         TypedExprNode::Lambda { params, body } => {
-            let body = scope.under_params(&params, |scope| inline_impl(*body, scope));
+            let body = scope.under_params(&params, |scope| inline_impl(*body, scope, views));
             TypedExprNode::Lambda {
                 params,
                 body: Box::new(body),
@@ -1474,13 +1513,13 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                 capabilities,
                 own_capabilities,
             };
-            inline_children(&mut expr, scope, inline_impl);
+            inline_children(&mut expr, scope, |c, scope| inline_impl(c, scope, views));
             let expr = expr.absorbing_children_capabilities();
             // A lambda of a parameter list called where it stands is a compiler instance's
             // function (`InstanceBody::build`); it is reduced at its call as a `def` is, since
             // past inlining a lambda binds one parameter.
             if (calls_a_projection && calls_a_lambda(&expr)) || calls_a_parameter_list(&expr) {
-                return inline_impl(beta_reduce_folded_call(expr, scope), scope);
+                return inline_impl(beta_reduce_folded_call(expr, scope), scope, views);
             }
             return fold_product_projection(expr);
         }
@@ -2525,7 +2564,7 @@ mod tests {
     #[test]
     fn scalar_let_unchanged() {
         let expr = scalar_let();
-        let result = inline_compute_lambdas(expr.duplicate());
+        let result = inline_compute_lambdas(expr.duplicate(), &Default::default());
         assert_eq!(result, expr);
     }
 
@@ -2540,7 +2579,7 @@ mod tests {
         let id_expr = TypedExpr::var("id").with_ty(fun_ty.clone());
         let body = TypedExpr::var("f").with_ty(fun_ty.clone());
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), id_expr.duplicate(), body);
-        let result = inline_compute_lambdas(expr);
+        let result = inline_compute_lambdas(expr, &Default::default());
         // Alias `f → id` is substituted; result is just `id`.
         assert_eq!(result, id_expr);
     }
@@ -2555,7 +2594,7 @@ mod tests {
         let curry_expr = TypedExpr::var("curry_add").with_ty(curried_ty.clone());
         let body = TypedExpr::var("f").with_ty(curried_ty.clone());
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), curry_expr.duplicate(), body);
-        let result = inline_compute_lambdas(expr);
+        let result = inline_compute_lambdas(expr, &Default::default());
         assert_eq!(result, curry_expr);
     }
 
@@ -2573,7 +2612,7 @@ mod tests {
         .with_ty(int.clone());
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), id_expr.duplicate(), apply);
 
-        let result = inline_compute_lambdas(expr);
+        let result = inline_compute_lambdas(expr, &Default::default());
 
         // The Let wrapper should be gone; Var(f) replaced by id_expr.
         // Note: id_expr is Var("id"), not a Lambda, so Apply(Lit(3), id_expr)
@@ -2608,7 +2647,7 @@ mod tests {
             .with_ty(Type::Tuple(vec![int.clone(), int.clone()]));
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), id_expr.duplicate(), body);
 
-        let result = inline_compute_lambdas(expr);
+        let result = inline_compute_lambdas(expr, &Default::default());
 
         let expected_call3 = TypedExpr::new(TypedExprNode::Apply {
             argument: Box::new(TypedExpr::lit(Lit::int(3)).with_ty(int.clone())),
@@ -2654,7 +2693,10 @@ mod tests {
         let body = TypedExpr::tuple(vec![call(computed.duplicate()), call(read("a"))])
             .with_ty(Type::Tuple(vec![int.clone(), int.clone()]));
 
-        let result = inline_compute_lambdas(TypedExpr::let_bind("f", Occurrence::mint(), f, body));
+        let result = inline_compute_lambdas(
+            TypedExpr::let_bind("f", Occurrence::mint(), f, body),
+            &Default::default(),
+        );
 
         let TypedExprNode::Tuple(calls) = &result.node else {
             panic!("expected the tuple of the two calls, got {result:?}");
@@ -2696,7 +2738,7 @@ mod tests {
         let body = TypedExpr::lit(Lit::int(42)).with_ty(int.clone());
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), id_expr, body);
 
-        let result = inline_compute_lambdas(expr);
+        let result = inline_compute_lambdas(expr, &Default::default());
         let expected = TypedExpr::lit(Lit::int(42)).with_ty(int);
         assert_eq!(result, expected);
     }
@@ -2724,7 +2766,7 @@ mod tests {
         let inner_let = TypedExpr::let_bind("g", Occurrence::mint(), id_g.duplicate(), outer_apply);
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), id_f.duplicate(), inner_let);
 
-        let result = inline_compute_lambdas(expr);
+        let result = inline_compute_lambdas(expr, &Default::default());
 
         // Both f and g should be substituted with id.
         let expected_inner = TypedExpr::new(TypedExprNode::Apply {
@@ -2953,7 +2995,7 @@ mod tests {
             .with_ty(list.clone());
         let expr = TypedExpr::let_bind("rep", Occurrence::mint(), outer, call);
 
-        let result = inline_compute_lambdas(expr);
+        let result = inline_compute_lambdas(expr, &Default::default());
 
         let expected =
             TypedExpr::lambda("__iter_record", Occurrence::mint(), range, arg).with_ty(list);
@@ -2988,7 +3030,7 @@ mod tests {
             TypedExpr::apply(arg.duplicate(), TypedExpr::var("id").with_ty(udf_ty)).with_ty(int);
         let expr = TypedExpr::let_bind("id", Occurrence::mint(), lambda, call);
 
-        assert_eq!(inline_compute_lambdas(expr), arg);
+        assert_eq!(inline_compute_lambdas(expr, &Default::default()), arg);
     }
 
     /// Reading through the place does not weaken the guard: a mutable variable whose *value*
@@ -3017,7 +3059,10 @@ mod tests {
         )
         .with_ty(int);
 
-        let _ = inline_compute_lambdas(TypedExpr::let_bind("id", Occurrence::mint(), lambda, call));
+        let _ = inline_compute_lambdas(
+            TypedExpr::let_bind("id", Occurrence::mint(), lambda, call),
+            &Default::default(),
+        );
     }
 
     /// The complement: a parameter refinement the argument does *not* carry is a
@@ -3047,7 +3092,7 @@ mod tests {
         let call = TypedExpr::apply(arg, TypedExpr::var("f").with_ty(udf_ty)).with_ty(int.clone());
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), lambda, call);
 
-        let _ = inline_compute_lambdas(expr);
+        let _ = inline_compute_lambdas(expr, &Default::default());
     }
 
     // inline_compute_lambdas — end-to-end pass behaviour
@@ -3061,7 +3106,7 @@ mod tests {
         let ident = TypedExpr::var("id").with_ty(fn_ty(int.clone(), int.clone()));
         let body = TypedExpr::var("f").with_ty(fn_ty(int.clone(), int.clone()));
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), ident.duplicate(), body);
-        let result = inline_compute_lambdas(expr);
+        let result = inline_compute_lambdas(expr, &Default::default());
         assert_eq!(result, ident);
     }
 
@@ -3075,7 +3120,7 @@ mod tests {
         let ident = TypedExpr::var("g").with_ty(curried.clone());
         let body = TypedExpr::var("f").with_ty(curried);
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), ident.duplicate(), body);
-        let result = inline_compute_lambdas(expr);
+        let result = inline_compute_lambdas(expr, &Default::default());
         assert_eq!(result, ident);
     }
 
@@ -3131,7 +3176,7 @@ mod tests {
         .with_ty(list.clone());
         let expr = TypedExpr::let_bind("doubles", Occurrence::mint(), outer_lambda, call);
 
-        let result = inline_compute_lambdas(expr);
+        let result = inline_compute_lambdas(expr, &Default::default());
 
         // Expected: the top-level node is the inner Lambda (no more Let, no
         // more outer `λ xs`), with `xs` substituted by the concrete list.
@@ -3224,7 +3269,7 @@ mod tests {
             .with_ty(list.clone());
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), outer_lambda, call);
 
-        let result = inline_compute_lambdas(expr);
+        let result = inline_compute_lambdas(expr, &Default::default());
 
         // Expected: outer Let / outer `λ __arg_pair` are gone; a projection of
         // `__arg_pair` reads the tuple literal's component, so the list literal now
@@ -3269,7 +3314,7 @@ mod tests {
         .with_ty(int.clone());
         let expr = TypedExpr::let_bind("f", Occurrence::mint(), lambda, call);
 
-        let result = inline_compute_lambdas(expr);
+        let result = inline_compute_lambdas(expr, &Default::default());
         let expected = TypedExpr::lit(Lit::int(42)).with_ty(int);
         assert_eq!(result, expected);
     }
@@ -3333,7 +3378,7 @@ mod tests {
         .with_ty(int.clone());
 
         let expr = TypedExpr::let_bind("add", Occurrence::mint(), lambda, call);
-        let result = inline_compute_lambdas(expr);
+        let result = inline_compute_lambdas(expr, &Default::default());
 
         // Expected: 1 + 2 — a projection of the tuple the parameter takes reads its
         // component.
@@ -3394,8 +3439,10 @@ mod tests {
         })
         .with_ty(int.clone());
 
-        let result =
-            inline_compute_lambdas(TypedExpr::let_bind("add", Occurrence::mint(), lambda, call));
+        let result = inline_compute_lambdas(
+            TypedExpr::let_bind("add", Occurrence::mint(), lambda, call),
+            &Default::default(),
+        );
 
         let TypedExprNode::Let {
             binding: floated,

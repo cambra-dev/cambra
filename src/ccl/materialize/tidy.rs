@@ -34,12 +34,16 @@ const COPIED_ARM_NODES: usize = 12;
 
 /// `e` with the rules of the module applied bottom-up.
 pub(super) fn tidy(e: Expr) -> Expr {
-    go(e, &mut HashMap::new())
+    go(e, &mut Scope::default())
 }
 
-thread_local! {
-    /// The guards that hold where the walk stands: those of the conditional arms around it.
-    static FACTS: std::cell::RefCell<Vec<Expr>> = const { std::cell::RefCell::new(Vec::new()) };
+/// What holds where the walk stands.
+#[derive(Default)]
+struct Scope {
+    /// Each `let` binder in scope whose definiens is a path, mapped to that path, resolved.
+    aliases: HashMap<Name, Expr>,
+    /// The guards of the conditional arms around the walk's position.
+    facts: Vec<Expr>,
 }
 
 fn reads_a_cell(e: &Expr) -> bool {
@@ -47,17 +51,16 @@ fn reads_a_cell(e: &Expr) -> bool {
         || e.any_child(reads_a_cell)
 }
 
-/// Whether `guard` is a guard of an arm around the walk's position.
-fn known(guard: &Expr) -> bool {
-    FACTS.with(|f| {
-        f.borrow()
+impl Scope {
+    /// Whether `guard` is a guard of an arm around the walk's position.
+    fn known(&self, guard: &Expr) -> bool {
+        self.facts
             .iter()
             .any(|g| crate::ccl::ty::eq_term_modulo_ty_slots(g, guard))
-    })
+    }
 }
 
-/// `aliases` maps each `let` binder in scope whose definiens is a path to that path, resolved.
-fn go(e: Expr, aliases: &mut HashMap<Name, Expr>) -> Expr {
+fn go(e: Expr, scope: &mut Scope) -> Expr {
     if let TypedExprNode::Let { binding, .. } = &e.node {
         let name = binding.name.clone();
         let mut e = e;
@@ -67,16 +70,16 @@ fn go(e: Expr, aliases: &mut HashMap<Name, Expr>) -> Expr {
         else {
             unreachable!("matched a `let`")
         };
-        take(bound_expr, |b| go(b, aliases));
-        let alias = path(bound_expr).then(|| resolve(bound_expr, aliases));
+        take(bound_expr, |b| go(b, scope));
+        let alias = path(bound_expr).then(|| resolve(bound_expr, &scope.aliases));
         let shadowed = match alias {
-            Some(a) => aliases.insert(name.clone(), a),
-            None => aliases.remove(&name),
+            Some(a) => scope.aliases.insert(name.clone(), a),
+            None => scope.aliases.remove(&name),
         };
-        take(body, |b| go(b, aliases));
+        take(body, |b| go(b, scope));
         match shadowed {
-            Some(a) => aliases.insert(name.clone(), a),
-            None => aliases.remove(&name),
+            Some(a) => scope.aliases.insert(name.clone(), a),
+            None => scope.aliases.remove(&name),
         };
         return dead_or_trivial_let(e.absorbing_children_capabilities(), &name);
     }
@@ -90,8 +93,8 @@ fn go(e: Expr, aliases: &mut HashMap<Name, Expr>) -> Expr {
         // An arm's body runs where its guard holds.
         for b in branches.iter_mut() {
             let guard = std::mem::replace(&mut b.guard, Expr::lit(Lit::Unit));
-            let guard = go(guard, aliases);
-            let guard = if known(&guard) {
+            let guard = go(guard, scope);
+            let guard = if scope.known(&guard) {
                 crate::ccl::typed::bool(true)
             } else {
                 guard
@@ -100,17 +103,17 @@ fn go(e: Expr, aliases: &mut HashMap<Name, Expr>) -> Expr {
             // A guard that reads a cell may not hold after a write in the arm.
             let fact = !reads_a_cell(&guard);
             if fact {
-                FACTS.with(|f| f.borrow_mut().push(guard.duplicate()));
+                scope.facts.push(guard.duplicate());
             }
-            b.body = go(body, aliases);
+            b.body = go(body, scope);
             if fact {
-                FACTS.with(|f| f.borrow_mut().pop());
+                scope.facts.pop();
             }
             b.guard = guard;
         }
-        return rewrite(e.absorbing_children_capabilities(), aliases);
+        return rewrite(e.absorbing_children_capabilities(), scope);
     }
-    e.map_children(|c| go(c, aliases));
+    e.map_children(|c| go(c, scope));
     // `(); 𝑡` is `𝑡`.
     if let TypedExprNode::ExprStmt { expr, .. } = &e.node
         && matches!(expr.node, TypedExprNode::Lit(Lit::Unit))
@@ -137,7 +140,7 @@ fn go(e: Expr, aliases: &mut HashMap<Name, Expr>) -> Expr {
         else {
             unreachable!("matched a let")
         };
-        let rest = go(crate::ccl::typed::then(*inner, *body), aliases);
+        let rest = go(crate::ccl::typed::then(*inner, *body), scope);
         return Expr::let_in(binding, *bound_expr, rest).absorbing_children_capabilities();
     }
     // `(𝑠; ()); 𝑡` is `𝑠; 𝑡`: a statement's value is discarded.
@@ -151,9 +154,9 @@ fn go(e: Expr, aliases: &mut HashMap<Name, Expr>) -> Expr {
         let TypedExprNode::ExprStmt { expr: first, .. } = expr.node else {
             unreachable!("matched a statement")
         };
-        return go(crate::ccl::typed::then(*first, *body), aliases);
+        return go(crate::ccl::typed::then(*first, *body), scope);
     }
-    rewrite(e.absorbing_children_capabilities(), aliases)
+    rewrite(e.absorbing_children_capabilities(), scope)
 }
 
 fn take(slot: &mut Box<Expr>, f: impl FnOnce(Expr) -> Expr) {
@@ -189,13 +192,13 @@ fn dead_or_trivial_let(e: Expr, name: &Name) -> Expr {
 }
 
 /// One rule at the root of `e`, whose children are already reduced.
-fn rewrite(e: Expr, aliases: &mut HashMap<Name, Expr>) -> Expr {
+fn rewrite(e: Expr, scope: &mut Scope) -> Expr {
     match &e.node {
         TypedExprNode::Case {
             scrutinee: Some(s), ..
         } => match &s.node {
-            TypedExprNode::Let { .. } => float_scrutinee_let(e, aliases),
-            TypedExprNode::NominalCtor { .. } => known_constructor(e, aliases),
+            TypedExprNode::Let { .. } => float_scrutinee_let(e, scope),
+            TypedExprNode::NominalCtor { .. } => known_constructor(e, scope),
             TypedExprNode::Case {
                 scrutinee: None,
                 branches,
@@ -211,7 +214,7 @@ fn rewrite(e: Expr, aliases: &mut HashMap<Name, Expr>) -> Expr {
                 )
             }) && outer_arms_small(&e) =>
             {
-                case_of_case(e, aliases)
+                case_of_case(e, scope)
             }
             _ => e,
         },
@@ -226,8 +229,8 @@ fn rewrite(e: Expr, aliases: &mut HashMap<Name, Expr>) -> Expr {
         } if path(left)
             && path(right)
             && crate::ccl::ty::eq_term_modulo_ty_slots(
-                &resolve(left, aliases),
-                &resolve(right, aliases),
+                &resolve(left, &scope.aliases),
+                &resolve(right, &scope.aliases),
             ) =>
         {
             crate::ccl::typed::bool(true)
@@ -305,7 +308,7 @@ fn resolve(e: &Expr, aliases: &HashMap<Name, Expr>) -> Expr {
 }
 
 /// `match (let 𝑥 = 𝑏 in 𝑠) {…}` as `let 𝑥 = 𝑏 in match 𝑠 {…}`.
-fn float_scrutinee_let(e: Expr, aliases: &mut HashMap<Name, Expr>) -> Expr {
+fn float_scrutinee_let(e: Expr, scope: &mut Scope) -> Expr {
     let ty = e.ty.clone();
     let TypedExprNode::Case {
         scrutinee: Some(s),
@@ -331,15 +334,15 @@ fn float_scrutinee_let(e: Expr, aliases: &mut HashMap<Name, Expr>) -> Expr {
     .with_ty(ty.clone())
     .absorbing_children_capabilities();
     let name = binding.name.clone();
-    let alias = path(&bound_expr).then(|| resolve(&bound_expr, aliases));
+    let alias = path(&bound_expr).then(|| resolve(&bound_expr, &scope.aliases));
     let shadowed = match alias {
-        Some(a) => aliases.insert(name.clone(), a),
-        None => aliases.remove(&name),
+        Some(a) => scope.aliases.insert(name.clone(), a),
+        None => scope.aliases.remove(&name),
     };
-    let inner = rewrite(inner, aliases);
+    let inner = rewrite(inner, scope);
     match shadowed {
-        Some(a) => aliases.insert(name, a),
-        None => aliases.remove(&name),
+        Some(a) => scope.aliases.insert(name, a),
+        None => scope.aliases.remove(&name),
     };
     Expr::new(TypedExprNode::Let {
         binding,
@@ -351,7 +354,7 @@ fn float_scrutinee_let(e: Expr, aliases: &mut HashMap<Name, Expr>) -> Expr {
 }
 
 /// The arm of `e`, a match, that its constructor scrutinee selects.
-fn known_constructor(e: Expr, aliases: &mut HashMap<Name, Expr>) -> Expr {
+fn known_constructor(e: Expr, scope: &mut Scope) -> Expr {
     let TypedExprNode::Case {
         scrutinee: Some(s),
         branches,
@@ -382,16 +385,16 @@ fn known_constructor(e: Expr, aliases: &mut HashMap<Name, Expr>) -> Expr {
     if !crate::ccl::ccl_utils::free_names(&body).contains(&name) {
         return body;
     }
-    let alias = path(&payload).then(|| resolve(&payload, aliases));
+    let alias = path(&payload).then(|| resolve(&payload, &scope.aliases));
     let shadowed = match alias {
-        Some(a) => aliases.insert(name.clone(), a),
-        None => aliases.remove(&name),
+        Some(a) => scope.aliases.insert(name.clone(), a),
+        None => scope.aliases.remove(&name),
     };
     // The arm's body was reduced before the binder was known as an alias.
-    let body = go(body, aliases);
+    let body = go(body, scope);
     match shadowed {
-        Some(a) => aliases.insert(name, a),
-        None => aliases.remove(&name),
+        Some(a) => scope.aliases.insert(name, a),
+        None => scope.aliases.remove(&name),
     };
     Expr::new(TypedExprNode::Let {
         binding: pattern.binding,
@@ -441,7 +444,7 @@ fn nodes(e: &Expr) -> usize {
 }
 
 /// `match { 𝑐ᵢ → 𝑜ᵢ } {…}` as `{ 𝑐ᵢ → match 𝑜ᵢ {…} }`, each copy of the outer arms freshened.
-fn case_of_case(e: Expr, aliases: &mut HashMap<Name, Expr>) -> Expr {
+fn case_of_case(e: Expr, scope: &mut Scope) -> Expr {
     let ty = e.ty.clone();
     let TypedExprNode::Case {
         scrutinee: Some(s),
@@ -472,7 +475,7 @@ fn case_of_case(e: Expr, aliases: &mut HashMap<Name, Expr>) -> Expr {
             Branch {
                 pattern: None,
                 guard: b.guard,
-                body: rewrite(matched, aliases),
+                body: rewrite(matched, scope),
             }
         })
         .collect();

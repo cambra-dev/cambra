@@ -26,18 +26,6 @@ use crate::chl_parser::places::{Place, PlaceKind};
 /// The label the nodes the derivation mints are recorded under.
 const LABEL: &str = "materialize.derive";
 
-thread_local! {
-    /// While the first inlining runs, the binders of the materialized views, which it keeps.
-    static KEPT: RefCell<HashSet<Name>> = Default::default();
-}
-
-/// Whether `name` binds a materialized view the derivation has not run on yet: inlining keeps
-/// its binding and its calls (`src/ccl/design/incremental.md`, "Moving the derivation after
-/// inference").
-pub(crate) fn is_kept(name: &Name) -> bool {
-    KEPT.with(|k| k.borrow().contains(name))
-}
-
 /// A view's binder, resolved before inference from the `let` lowering recorded.
 #[derive(Clone)]
 pub(crate) struct ViewBinder {
@@ -78,15 +66,6 @@ pub(crate) struct Views {
     found: Vec<(Name, ViewDecl)>,
 }
 
-/// While held, inlining keeps the views' bindings.
-pub(crate) struct Kept(());
-
-impl Drop for Kept {
-    fn drop(&mut self) {
-        KEPT.with(|k| k.borrow_mut().clear());
-    }
-}
-
 impl Views {
     /// The `let` of each view a program calls: its own binder, or the binder of its
     /// specialization.
@@ -117,9 +96,14 @@ impl Views {
         self.found.is_empty()
     }
 
-    pub(crate) fn keep(&self) -> Kept {
-        KEPT.with(|k| *k.borrow_mut() = self.found.iter().map(|(n, _)| n.clone()).collect());
-        Kept(())
+    /// What the inlining before the derivation needs: it keeps each view's binding and its
+    /// calls, since the derivation runs on the view's term (`src/ccl/design/incremental.md`,
+    /// "Moving the derivation after inference").
+    pub(crate) fn inlining(&self) -> super::ViewInlining {
+        super::ViewInlining {
+            kept: self.found.iter().map(|(n, _)| n.clone()).collect(),
+            maintained: HashMap::new(),
+        }
     }
 }
 
@@ -183,7 +167,7 @@ pub(crate) fn derive(
     expr: Expr,
     views: &Views,
     option: Option<&Rc<NominalDecl>>,
-) -> Result<Expr, Located<String>> {
+) -> Result<Expr, super::Refusal> {
     if views.is_empty() {
         return Ok(expr);
     }
@@ -237,6 +221,7 @@ pub(crate) fn derive(
                 .collect(),
             indexes: Default::default(),
             overs: Default::default(),
+            counts: Default::default(),
         };
         let mut selection = Selection {
             shared: &shared,
@@ -248,20 +233,26 @@ pub(crate) fn derive(
             stored: Vec::new(),
             scope: Vec::new(),
             params: Vec::new(),
+            parts: RefCell::default(),
             root: body.node_id(),
+            body,
         };
         let mut residual = (**body).duplicate();
         selection.root = residual.node_id();
-        selection.select(&mut residual, None)?;
+        let refusal = |error| super::Refusal {
+            error,
+            definition: view.def,
+        };
+        selection.select(&mut residual, None).map_err(refusal)?;
         let mut stored = selection.stored;
         if stored.is_empty() {
-            return Err(Located::new(
+            return Err(refusal(Located::new(
                 format!(
                     "the materialized view `{}` reads no cell, so there is nothing to maintain",
                     view.name
                 ),
                 chain[at].node_id(),
-            ));
+            )));
         }
         // Each index, and the count of its keys, is a view of the cell whose positions it holds.
         for index in shared.indexes.borrow().iter() {
@@ -283,7 +274,7 @@ pub(crate) fn derive(
             };
             let int = Type::Base(crate::ccl::BaseType::Int);
             let count = (
-                Name::fresh(format!("{}'index_count", view.name)),
+                Name::fresh(format!("{}_count", index.hidden.base())),
                 Type::mutable(domain.clone(), Type::map_of(key_ty, int)),
             );
             let Some(group_ty) = index
@@ -320,6 +311,26 @@ pub(crate) fn derive(
                 hidden: count.0.clone(),
                 history: count.1.clone(),
                 count: Some(count),
+                is_count: true,
+                members: None,
+                reentries: Vec::new(),
+            });
+        }
+        // Each count of an image membership is a view of the cells its definition reads.
+        for count in shared.counts.borrow().iter() {
+            let mut read: Vec<Name> = crate::ccl::ccl_utils::free_names(&count.definition)
+                .into_iter()
+                .filter(|n| cells.contains_key(n))
+                .collect();
+            read.sort();
+            read.dedup();
+            stored.push(Stored {
+                expr: count.definition.duplicate(),
+                scope: Vec::new(),
+                cells: read,
+                hidden: count.hidden.clone(),
+                history: count.history.clone(),
+                count: Some((count.hidden.clone(), count.history.clone())),
                 is_count: true,
                 members: None,
                 reentries: Vec::new(),
@@ -464,10 +475,15 @@ struct Selection<'a> {
     /// The parameters of the lambdas around the node selected: a part that reads one is not
     /// a value of the sources alone.
     params: Vec<Name>,
+    /// Each `let` of the view's body a derivative went through, and whether its change was a
+    /// recompute under some write: a refusal names the bindings that derive.
+    parts: RefCell<Vec<(Name, Name, bool)>>,
     /// The view's body, which alone may be kept as a collection: the residual's types name a
     /// collection's positions, which a hidden cell's read does not have
     /// (`src/ccl/design/incremental.md`, "The state rule", rule 2).
     root: NodeId,
+    /// The view's body as written, whose own bindings a refusal names.
+    body: &'a Expr,
 }
 
 impl Selection<'_> {
@@ -478,6 +494,41 @@ impl Selection<'_> {
                 self.view.name
             ),
             at,
+        )
+    }
+
+    /// The bindings of the view's body that derive under a write of `cell` and those that do
+    /// not, as a refusal states them: only the body's own bindings, which the program names.
+    fn derived_parts(&self, cell: &Name) -> String {
+        let parts = self.parts.borrow();
+        let spine = spine_bindings(self.body);
+        let named = |refused: bool| -> Vec<String> {
+            spine
+                .iter()
+                .filter(|n| {
+                    parts
+                        .iter()
+                        .any(|(c, p, r)| c == cell && p == *n && *r == refused)
+                })
+                .map(|n| format!("`{}`", n.base()))
+                .collect()
+        };
+        let (derive, not) = (named(false), named(true));
+        if derive.is_empty() && not.is_empty() {
+            return String::new();
+        }
+        let list = |names: &[String]| match names {
+            [] => "none".to_owned(),
+            [one] => one.clone(),
+            [init @ .., last] => format!("{} and {last}", init.join(", ")),
+        };
+        format!(
+            "; under a write of `{}`, of the view's bindings {} derive{} and {} {}",
+            cell.base(),
+            list(&derive),
+            if derive.len() == 1 { "s" } else { "" },
+            list(&not),
+            if not.len() == 1 { "does not" } else { "do not" },
         )
     }
 
@@ -570,7 +621,7 @@ impl Selection<'_> {
                     old,
                     new,
                 };
-                let (change, phase_used, scanned) = delta(
+                let (change, phase_used, scanned, lets) = delta(
                     e,
                     &self.scope,
                     cell,
@@ -581,6 +632,13 @@ impl Selection<'_> {
                 );
                 scan = scan.or(scanned);
                 used |= phase_used;
+                let mut parts = self.parts.borrow_mut();
+                for (name, refused) in lets {
+                    match parts.iter_mut().find(|(c, n, _)| c == cell && *n == name) {
+                        Some((_, _, r)) => *r |= refused,
+                        None => parts.push((cell.clone(), name, refused)),
+                    }
+                }
                 changes.push(change);
             }
             // A change judged finite may still evaluate an aggregate over a whole cell at each
@@ -893,7 +951,15 @@ impl Selection<'_> {
         };
         if let Some(cell) = whole_read {
             return Err(match &outer {
-                Some(r) => self.refuse(r.at, &r.message()),
+                Some(r) => {
+                    let parts = match &r.reads {
+                        Some(Reads::Every(cell) | Reads::IndexGroup(cell)) => {
+                            self.derived_parts(cell)
+                        }
+                        None => String::new(),
+                    };
+                    self.refuse(r.at, &format!("{}{parts}", r.message()))
+                }
                 None => self.refuse(
                     e.node_id(),
                     &format!("reads the cell `{}` whole", cell.base()),
@@ -941,6 +1007,29 @@ impl Selection<'_> {
         *e = std::mem::take(e).absorbing_children_capabilities();
         Ok(())
     }
+}
+
+/// The names the view's statements bind, in order: the `let`s reached from `body` through `let`s
+/// alone, leaving out the names the compiler mints. A `let` inside a comprehension or an inlined
+/// helper's body is not a statement of the view.
+fn spine_bindings(body: &Expr) -> Vec<Name> {
+    fn go(e: &Expr, out: &mut Vec<Name>) {
+        if let TypedExprNode::Let {
+            binding,
+            bound_expr,
+            body,
+        } = &e.node
+        {
+            go(bound_expr, out);
+            if !binding.name.base().starts_with("__") {
+                out.push(binding.name.clone());
+            }
+            go(body, out);
+        }
+    }
+    let mut out = Vec::new();
+    go(body, &mut out);
+    out
 }
 
 /// A cell whose every entry a term of `change`, or a `let` the derivative `bound`, reads, with
@@ -1060,7 +1149,7 @@ fn delta(
     option: &Rc<NominalDecl>,
     count: Option<(Name, Type)>,
     shared: &Shared,
-) -> (Delta, bool, Option<Name>) {
+) -> (Delta, bool, Option<Name>, Vec<(Name, bool)>) {
     let mut derive = Derive::new(cell, written, option, shared);
     derive.set_count(count);
     for (binding, bound) in scope {
@@ -1068,7 +1157,12 @@ fn delta(
     }
     let change = derive.derive(e);
     let scanned = scans_in_change(&change, derive.bound_lets(), scope);
-    (change, derive.count_used(), scanned)
+    (
+        change,
+        derive.count_used(),
+        scanned,
+        derive.lets_derived().to_vec(),
+    )
 }
 
 /// `body` under the `let`s of `scope` it reads, outermost first, with each read of a cell `𝑐`,
