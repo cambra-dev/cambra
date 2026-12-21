@@ -6497,9 +6497,10 @@ target, including commits before the reference was chosen. A loop that reads eit
 the cell allocated. A deferred collection has no `history`: its contributions have no order.
 
 **Current limits.** The compiler checks later uses after an await against every root the
-reference can select. The histories a program reads in one realm, including possible
-targets of a reference, must share a transaction store. A transaction that mentions two cells
-puts them in the same store. Positions compare for equality and order within one realm.
+reference can select. Histories in one realm share its commit order, including those
+of cells that no transaction mentions together. Commits of unrelated transactions may
+appear in either order. A transaction using an earlier result follows the commit that
+produced that result. Positions compare for equality and order within one realm.
 A position cannot be compared with an integer or a position of another realm. A function
 that reads a parameter's history needs the realm at that point. Write the parameter's
 `Ref` type when inference cannot determine it.

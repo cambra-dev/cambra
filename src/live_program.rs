@@ -924,7 +924,7 @@ impl LiveProgram {
         // What the new version can take over is read off its planned tree,
         // before anything is built from it, so a version that would lose a value
         // or change its type is refused while every branch is whole.
-        let conflicts = ctx.state_conflicts(predecessor, &planned);
+        let conflicts = ctx.state_conflicts(predecessor, previous_ast, &planned);
         if !conflicts.is_empty() {
             ctx.sources_and_sinks_mut().release_unrouted_ports();
             return Err(state_refusal(&conflicts));

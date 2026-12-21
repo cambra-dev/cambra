@@ -5334,3 +5334,138 @@ fn a_view_added_or_changed_over_held_state_is_refused(#[case] v1: String, #[case
         "the refusal names the view and the cell, got {rendered}",
     );
 }
+
+/// A successful swap preserves both the state and the last accepted position.
+/// The second writer finishes before the first batch, and the source stays open across the swap.
+#[rstest::rstest]
+#[case::direct("", 1)]
+#[case::coordinated("other: Cell(Int) := 0\nwith begin():\n    other += 1\n", 2)]
+fn realm_clock_a_resumed_history_continues_after_the_last_commit(
+    #[case] other: &str,
+    #[case] first: u64,
+) {
+    use cambra::ccl::Type;
+    use cambra::interpreter::{BaseType, Extent, Predicate, TestDataSource};
+    let text = format!(
+        "{other}{}",
+        indoc! {"
+        out = test_sink()
+        a: Cell(Int) := 10
+        for x in source1():
+            with begin():
+                a += x
+        for v in history(a):
+            out << v
+    "}
+    );
+    let mut ctx = GlobalContext::default();
+    let out = ctx.register_test_sink("out");
+    let src = TestDataSource::new(
+        "source1",
+        Type::Base(BaseType::Int),
+        Extent::Base(BaseType::Int),
+    );
+    ctx.register_source(src.clone());
+    let mut live = LiveProgram::start_text(&mut ctx, &text).unwrap();
+    run_to_idle(&mut live, 1);
+    let deliver = |i: u64| {
+        let mut input = src.write().unwrap_or_else(PoisonError::into_inner);
+        input.add_data(&[(Value::UInt(i), Value::int(2))]);
+        input.set_yield_predicate(Predicate::at_or_below(Value::UInt(i)));
+    };
+    let seen = || {
+        let Value::Function(entries) = out.written_so_far().unwrap() else {
+            panic!("keyed deliveries")
+        };
+        entries
+            .into_iter()
+            .map(|entry| (entry.input, entry.output))
+            .collect::<Vec<_>>()
+    };
+    deliver(0);
+    run_to_idle(&mut live, 1);
+    assert_eq!(seen(), [(Value::UInt(first), Value::int(12))]);
+    live.reload_text(&mut ctx, MAIN_BRANCH, &text.replace("a += x", "a += 2 * x"))
+        .unwrap();
+    run_to_idle(&mut live, 1);
+    assert_eq!(seen(), [(Value::UInt(first), Value::int(12))]);
+    deliver(1);
+    run_to_idle(&mut live, 1);
+    assert_eq!(
+        seen(),
+        [
+            (Value::UInt(first), Value::int(12)),
+            (Value::UInt(first + 1), Value::int(16))
+        ]
+    );
+}
+
+/// A whole collection sent as one value still needs its first write after the first
+/// input batch. A kept clock keeps serving it. An unsafe edit must leave it intact.
+#[test]
+fn realm_clock_retains_unread_history_on_reload() {
+    use cambra::ccl::Type;
+    use cambra::interpreter::{BaseType, Extent, Predicate, TestDataSource};
+    let code = indoc! {"
+        out = test_sink()
+        a: Cell(Int) := 10
+        b: Cell(Int) := 0
+        with begin():
+            b += 1
+        for x in source1():
+            with begin():
+                a += x
+        out << (history(a), await_final(b))
+    "};
+    let mut ctx = GlobalContext::default();
+    let out = ctx.register_test_sink("out");
+    let src = TestDataSource::new(
+        "source1",
+        Type::Base(BaseType::Int),
+        Extent::Base(BaseType::Int),
+    );
+    ctx.register_source(src.clone());
+    let mut live = LiveProgram::start_text(&mut ctx, code).unwrap();
+    run_to_idle(&mut live, 1);
+    let deliver = |at: u64, complete: Predicate| {
+        let mut input = src.write().unwrap_or_else(PoisonError::into_inner);
+        input.add_data(&[(Value::UInt(at), Value::int(2))]);
+        input.set_yield_predicate(complete);
+    };
+    deliver(0, Predicate::at_or_below(Value::UInt(0)));
+    run_to_idle(&mut live, 1);
+    live.reload_text(&mut ctx, MAIN_BRANCH, code)
+        .expect("an unchanged clock can be kept");
+    run_to_idle(&mut live, 1);
+    let err = live
+        .reload_text(&mut ctx, MAIN_BRANCH, &code.replace("a += x", "a += 2 * x"))
+        .err()
+        .expect("the first write is still held");
+    assert!(
+        format!("{err:?}").contains("unread cell history"),
+        "{err:?}"
+    );
+    deliver(1, Predicate::True);
+    run_to_idle(&mut live, 1);
+    let Value::Function(entries) = out.value().unwrap() else {
+        panic!("one tuple")
+    };
+    assert_eq!(entries.len(), 1);
+    let Value::Record(fields) = &entries[0].output else {
+        panic!("a tuple")
+    };
+    let Value::Function(history) = &fields["_0"] else {
+        panic!("a history")
+    };
+    assert_eq!(
+        history
+            .iter()
+            .map(|row| (row.input.clone(), row.output.clone()))
+            .collect::<Vec<_>>(),
+        [
+            (Value::UInt(2), Value::int(12)),
+            (Value::UInt(3), Value::int(14))
+        ]
+    );
+    assert_eq!(fields["_1"], Value::int(1));
+}

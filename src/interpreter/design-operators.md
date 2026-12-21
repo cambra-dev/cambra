@@ -1989,8 +1989,21 @@ primitive reads the exact argument and checks or clamps it against the bounds of
 The commit operator backs a
 [`Transact`](../ccl/design/ir.md#transact--the-domain-parameterized-recurrence-carrier) store whose
 domain is a realm's commit domain, `Type::Txn(R)`. Each store's writers propose transactions against
-its keys. The operator validates proposals and serializes commits on the store's own monotonic
+its keys. The operator validates proposals and serializes commits on a monotonic
 `UInt` clock. Op-conversion's `build_commit_store` assembles the engine and its tile adapters.
+
+When a realm exposes commit positions, its logical stores share the commit operator.
+Each writer keeps its read and write sets. A proposal conflicts only with changes to the
+keys or entries it read. A successful decision takes one tick before any reply is published.
+A failed validation takes none. The same prefix therefore settles gaps on every open
+history. A cell closes when every writer of that cell has finished, even while other
+writers can take further ticks.
+
+An input can read an earlier output of the same clock. It sees a published snapshot
+through the fan's recurrence slot. A seed can arrive after other groups have committed.
+Only writers needing that seed wait for it. The store installs the seed once and that
+installation occupies no commit position. The clock never waits for all writers to
+advance in step.
 
 - **`CommitEngine`** serializes transactions. It stores one changelog per key.
   `attempt_static(keys, effect, entries)` checks the writer's static keys and any observed map

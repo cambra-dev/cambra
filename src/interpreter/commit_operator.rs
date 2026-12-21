@@ -588,12 +588,16 @@ impl CommitEngine {
     /// it is decided from the start, so a writer reads the seed at a snapshot of `0`
     /// and the first commit allocates tick `1`.
     pub fn new(init: HashMap<Value, Value>) -> Self {
+        Self::resumed(init, 0)
+    }
+
+    fn resumed(init: HashMap<Value, Value>, previous: u64) -> Self {
         Self {
             base: init
                 .into_iter()
                 .map(|(k, v)| (k, CellValue::transaction(v)))
                 .collect(),
-            history: History::Transaction(Box::new(CommitLog::new())),
+            history: History::Transaction(Box::new(CommitLog::new(previous))),
         }
     }
 
@@ -1544,6 +1548,20 @@ fn decision_position(step: Option<u64>) -> u64 {
 }
 
 impl StoreOutput {
+    /// A late reader of a cell needs its earlier writes until it has released them.
+    /// An unrelated write, or a decision that wrote nothing, cannot strand that reader.
+    pub(crate) fn holds_history(&self, tile: &Tile, release: &TileGuard) -> bool {
+        let Self::History(keys) = self else {
+            return false;
+        };
+        let released = release.whole_keys();
+        keys.iter().any(|key| {
+            changelog(tile, key).is_some_and(|(ticks, _)| {
+                (0..ticks.len()).any(|i| !released.contains(&ticks.index_at(i)))
+            })
+        })
+    }
+
     pub(crate) fn tiling(&self, clock: &Tiling) -> Tiling {
         match self {
             Self::Final(_) => seed_input_tiling(),
@@ -2545,7 +2563,7 @@ pub fn proposal_stream_tiling(
 }
 
 /// The keys of one declared cell, each with its initializer or its subscription.
-type CellSeed<T> = Vec<(Value, T)>;
+pub(super) type CellSeed<T> = Vec<(Value, T)>;
 
 /// A commit operator over a multi-key store `Position ⇀ (Key ⇀ Value)`,
 /// fed by `n_writers` concurrent writers.
@@ -2559,6 +2577,8 @@ type CellSeed<T> = Vec<(Value, T)>;
 /// proposals; a stale proposal consumes no tick and is retried against the current snapshot.
 /// Reads return the published snapshot without advancing a writer.
 pub struct CommitOperator {
+    /// The accepted frontier of the store that handed its values to this one.
+    previous: u64,
     /// Per writer in the same slot order the driver uses to capture its snapshot.
     writer_reads: Vec<Vec<Value>>,
     taps: Vec<std::sync::Arc<TransactionReplies>>,
@@ -2569,7 +2589,7 @@ pub struct CommitOperator {
     seed: HashMap<Value, Value>,
     /// Each variable's tick-zero value is an ordinary dataflow input. A literal
     /// is constant. A computed initializer supplies its key once the value settles.
-    seed_ops: Vec<CellSeed<std::sync::Arc<dyn TileOperator>>>,
+    seed_ops: Vec<CellSeed<CycleSlot<dyn TileOperator>>>,
     base: OperatorBase,
     writer_inputs: Vec<CycleSlot<dyn TileOperator>>,
     /// Per writer, the keys it may write — its **static** footprint, so a
@@ -2583,6 +2603,11 @@ pub struct CommitOperator {
 
 /// Graph edges for a store's per-key tick-0 operators, keyed by the store key.
 impl CommitOperator {
+    pub(crate) fn resume_after(mut self, previous: u64) -> Self {
+        self.previous = previous;
+        self
+    }
+
     pub(crate) fn with_taps(
         mut self,
         taps: Vec<std::sync::Arc<TransactionReplies>>,
@@ -2632,6 +2657,29 @@ impl CommitOperator {
         writer_reads: Vec<Vec<Value>>,
         writer_write_keys: Vec<Vec<Value>>,
     ) -> Self {
+        let seeds = seed_ops
+            .into_iter()
+            .map(|cell| {
+                cell.into_iter()
+                    .map(|(key, op)| {
+                        let slot = CycleSlot::new();
+                        slot.setter()(op);
+                        (key, slot)
+                    })
+                    .collect()
+            })
+            .collect();
+        Self::with_seed_slots(seeds, values, writer_reads, writer_write_keys)
+    }
+
+    /// A seed can itself read an earlier transaction's final value. As with the writers,
+    /// finish wiring those inputs once the operator that publishes the value exists.
+    pub(crate) fn with_seed_slots(
+        seed_ops: Vec<CellSeed<CycleSlot<dyn TileOperator>>>,
+        values: HashMap<SmolStr, Tiling>,
+        writer_reads: Vec<Vec<Value>>,
+        writer_write_keys: Vec<Vec<Value>>,
+    ) -> Self {
         assert_eq!(
             writer_reads.len(),
             writer_write_keys.len(),
@@ -2639,6 +2687,7 @@ impl CommitOperator {
         );
         let output_tiling = full_store_tiling(commit_clock_domain(), values);
         Self {
+            previous: 0,
             seed: HashMap::new(),
             seed_ops,
             base: OperatorBase::new(output_tiling),
@@ -2674,7 +2723,7 @@ impl TileOperator for CommitOperator {
 
     fn visit_inputs(&self, visit: &mut dyn FnMut(InputEdgeSpec<'_>)) {
         for (key, op) in self.seed_ops.iter().flatten() {
-            visit(value_keyed(key.to_string(), &**op));
+            op.peek(&mut |seed| visit(value_keyed(key.to_string(), seed)));
         }
         // A writer arrives through its slot after this store was built, which is
         // what makes its edge the deferred one and the cycle cuttable there.
@@ -2718,7 +2767,10 @@ impl TileOperator for CommitOperator {
             .map(|cell| {
                 cell.iter()
                     .map(|(key, op)| {
-                        let (seed, placement) = subscribe_seed(op, cx);
+                        let (seed, placement) = subscribe_seed(
+                            &op.get().expect("a store seed is wired before subscription"),
+                            cx,
+                        );
                         seed_placements.push(placement);
                         (key.clone(), seed)
                     })
@@ -2775,8 +2827,9 @@ impl TileOperator for CommitOperator {
                 consumed: vec![0; n],
                 writer_terminal: vec![false; n],
                 attempts: vec![None; n],
-                engine: std::sync::Arc::new(std::sync::RwLock::new(CommitEngine::new(
+                engine: std::sync::Arc::new(std::sync::RwLock::new(CommitEngine::resumed(
                     self.seed.clone(),
+                    self.previous,
                 ))),
                 seed_producers,
                 breaker: BreakerState::default(),

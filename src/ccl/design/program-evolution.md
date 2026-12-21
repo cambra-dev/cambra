@@ -495,6 +495,19 @@ may be there, so a replacement is offered that row
 Nothing establishes a frontier across the graph. Each rebuilt operator resumes wherever its own
 input still has work, and two of them can resume at unrelated positions in unrelated inputs.
 
+A commit position belongs to the output of a transaction store. It is independent of
+the positions on any writer's input. A rebuilt store starts its commit log after the
+accepted frontier that its predecessor published alongside the carried cell values.
+After the handover its first accepted decision has the next position. Neither carrying
+a value nor restoring the frontier creates a write or a history entry. The input release
+still decides which source items to attempt. A kept store keeps its log.
+
+[Interim] A clock can be kept when all its logical stores and their input bindings
+correspond. Reload cannot yet transfer individual readers' outstanding history entries
+to a rebuilt clock. If a live history slot has not released an actual write on its keys
+and the clock must be replaced, the reload is refused before teardown. A gap, a final
+value reader or a reader that has consumed the write does not prevent replacement.
+
 Two things a subscription cannot supply are computed and handed to the operator being built:
 
 - **The value each mutable variable was holding.** No input holds it, because a store's value at

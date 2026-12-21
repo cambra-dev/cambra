@@ -1192,9 +1192,13 @@ A root cell of realm `𝑅` has history
 write this cell. Different cells can have different subsets of the same clock. The seed has
 no commit position. A cell with no writer has an empty history.
 
-**Current limits.** Independent stores have independent clocks. A program that observes
-histories from two such stores in one realm is refused until those clocks share positions.
-The check includes every possible target of a reference. An await consumes each possible
+All histories of one realm use the same order. A transaction that writes several
+cells contributes the same position to each one. Two different transactions occupy
+different positions even if they have no cells in common. A read, a denial or an abort
+can settle a gap in every history. An unsuccessful validation is an attempt, so it takes
+no position. Advancing a prefix never waits for a writer whose input is still open.
+
+**Current limits.** An await consumes each possible
 target for the later-use check. At runtime only the selected cell determines completion.
 The clock `Txn(𝑅)` is a closed type. If a parameter's realm is still unknown at a call
 to `history`, declare its `Ref` type on the parameter.
