@@ -1,0 +1,2370 @@
+//! Materialized views (`@Materialize`, `docs/chl-spec.md`, "8.11 Views"): a view's value is
+//! kept in hidden cells that every write of a cell it reads maintains in the writing
+//! transaction (`src/ccl/design/mutability.md`, "Maintaining an in-transaction view").
+//!
+//! Each program feeds `out` the view's value after the writes of every transaction. The
+//! differential cases run the program twice, once with the view materialized and once with the
+//! `@Materialize` line removed, so the view is the plain function the definition states, and
+//! check that both feed the same values, which are also the values computed by hand.
+
+use std::time::Duration;
+
+use cambra::ccl::context::{Phase, compile_to};
+use cambra::ccl::load::LoadedProgram;
+use cambra::ccl::symbolic::symbolic;
+use indoc::{formatdoc, indoc};
+use rstest_log::rstest;
+
+use super::helpers::*;
+use super::transactions::{planned_entry_accesses, planned_map_entries, planned_observations};
+
+/// `code` feeds `out` the values `expected`, materialized and recomputed alike.
+fn check_view(code: &str, expected: &str) {
+    assert!(code.contains("@Materialize\n"), "a view program");
+    check_sink(code, expected);
+    check_sink(&code.replace("@Materialize\n", ""), expected);
+}
+
+/// The `reserved` workload: the units ordered, over a map of orders. Each transaction inserts or
+/// overwrites one order, as a literal entry write or through a helper that borrows the map, and
+/// the third replaces the first order.
+#[rstest]
+#[timeout(Duration::from_secs(60))]
+#[case::comprehension("sum([o.qty for o in values(orders)])")]
+#[case::nested("sum([q for q in [o.qty for o in values(orders)]])")]
+fn reserved_follows_inserts_and_overwrites(#[case] definition: &str) {
+    let code = indoc! {r#"
+        orders: Cell(Map(String, {sku: String, qty: Int, price: Int})) := empty_map()
+        out = test_sink()
+
+        @Materialize
+        def reserved() => Int requires Transaction:
+            DEFINITION
+
+        def place(m: Mut(Map(String, {sku: String, qty: Int, price: Int})), k: String, q: Int):
+            m[k] := (sku=k, qty=q, price=2)
+            ()
+
+        steps := 0
+        for r in [(k="a", q=2), (k="b", q=3), (k="a", q=5), (k="c", q=1)]:
+            steps += 1
+            with begin():
+                if r.q > 2:
+                    place(&orders, r.k, r.q)
+                else:
+                    orders[r.k] := (sku=r.k, qty=r.q, price=1)
+                out << reserved()
+    "#}
+    .replace("DEFINITION", definition);
+    check_view(&code, "[2, 5, 8, 9]");
+}
+
+/// `revenue` sums a product over the orders a guard keeps, and an order that falls out of the
+/// guard when overwritten takes its old contribution away.
+#[test]
+fn revenue_follows_a_guard() {
+    let code = indoc! {r#"
+        orders: Cell(Map(String, {sku: String, qty: Int, price: Int})) := empty_map()
+        out = test_sink()
+
+        @Materialize
+        def revenue() => Int requires Transaction:
+            sum([o.qty * o.price for o in values(orders) if o.qty > 0])
+
+        steps := 0
+        for r in [(k="a", q=2, p=3), (k="b", q=4, p=5), (k="a", q=0, p=7), (k="a", q=1, p=7)]:
+            steps += 1
+            with begin():
+                orders[r.k] := (sku=r.k, qty=r.q, price=r.p)
+                out << revenue()
+    "#};
+    check_view(code, "[6, 26, 20, 27]");
+}
+
+/// A view whose residual combines several sums: a local comprehension summed, a count of keys,
+/// a nested comprehension over a second cell, a constant, and another materialized view.
+#[test]
+fn a_residual_combines_sums_over_two_cells_and_another_view() {
+    let code = indoc! {r#"
+        orders: Cell(Map(String, {sku: String, qty: Int, price: Int})) := empty_map()
+        stock: Cell(Map(String, Int)) := empty_map()
+        out = test_sink()
+        limit = 0
+
+        @Materialize
+        def reserved() => Int requires Transaction:
+            sum([o.qty for o in values(orders)])
+
+        @Materialize
+        def summary() => {r: Int, n: Int, s: Int} requires Transaction:
+            xs = [o.qty * o.price for o in values(orders) if o.qty > limit]
+            (
+                r=sum(xs) * 2,
+                n=sum([1 for k in keys(orders)]),
+                s=sum([q + 1 for q in [s for s in values(stock)] if q > 1]) + reserved(),
+            )
+
+        def restock(k: String, n: Int):
+            stock[k] := n
+            ()
+
+        steps := 0
+        for r in [(k="a", q=2), (k="b", q=3), (k="a", q=5), (k="c", q=0)]:
+            steps += 1
+            with begin():
+                orders[r.k] := (sku=r.k, qty=r.q, price=2)
+                restock(r.k, r.q)
+                out << summary()
+    "#};
+    // The same program without `@Materialize` fails to compile
+    // (`pin_a_def_summing_a_guarded_nested_comprehension_beside_another_def`), so the values are
+    // checked against these, worked by hand.
+    check_sink(
+        code,
+        "[(n: 1, r: 8, s: 5), (n: 2, r: 20, s: 12), (n: 2, r: 32, s: 18), \
+         (n: 3, r: 32, s: 18)]",
+    );
+}
+
+// PIN: a def that sums a guarded comprehension over a nested one and calls another def, read in
+// a transaction that writes both cells. Lambda elimination leaves a composition whose two sides
+// carry the domain `keys(…)` with different predicate occurrences.
+#[test]
+#[should_panic(expected = "post-lambda-elim produced an invalid tree")]
+fn pin_a_def_summing_a_guarded_nested_comprehension_beside_another_def() {
+    check_sink(
+        indoc! {r#"
+        orders: Cell(Map(String, Int)) := empty_map()
+        stock: Cell(Map(String, Int)) := empty_map()
+        out = test_sink()
+        def reserved() => Int requires Transaction:
+            sum([o for o in values(orders)])
+        def summary() => Int requires Transaction:
+            sum([q for q in [s for s in values(stock)] if q > 1]) + reserved()
+        for r in [(k="a", q=2)]:
+            with begin():
+                orders[r.k] := r.q
+                stock[r.k] := r.q
+                out << summary()
+    "#},
+        "[4]",
+    );
+}
+
+// PIN: a transaction that writes a map cell as a whole from another cell's value and then reads
+// it. The read after the write keeps the written value's `Mut` type where the call expects the
+// value.
+#[test]
+#[should_panic(expected = "post-transact produced an invalid tree")]
+fn pin_a_whole_write_from_another_cell_read_back() {
+    check_sink(
+        indoc! {r#"
+        stock: Cell(Map(String, Int)) := empty_map()
+        backup: Cell(Map(String, Int)) := box(map([("x", 30)]))
+        out = test_sink()
+        with begin():
+            stock := backup
+            out << sum([q for q in values(stock)])
+    "#},
+        "[30]",
+    );
+}
+
+/// A view chaining many operators: local bindings, filters, maps to records, a projection, a
+/// local function applied per element, and sums combined with other sums. Each operator's rule
+/// composes with the next by the derivative's recursion; no rule names the chain.
+#[test]
+fn a_long_chain_of_operators() {
+    let code = indoc! {r#"
+        orders: Cell(Map(String, {sku: String, qty: Int, price: Int})) := empty_map()
+        out = test_sink()
+        cap = 100
+
+        @Materialize
+        def score() => Int requires Transaction:
+            live = [o for o in values(orders) if o.qty > 0]
+            priced = [(q=o.qty, p=o.price) for o in live]
+            weighted = [x.q * x.p for x in priced if x.p < cap]
+            bump = \w -> w + 1
+            kept = [bump(w) for w in weighted if w > 2]
+            sum(kept) * 2 + sum([1 for k in keys(orders)]) - sum([o.qty for o in live])
+
+        steps := 0
+        for r in [(k="a", q=2, p=3), (k="b", q=1, p=2), (k="a", q=0, p=3), (k="c", q=4, p=500), (k="b", q=5, p=2)]:
+            steps += 1
+            with begin():
+                orders[r.k] := (sku=r.k, qty=r.q, price=r.p)
+                out << score()
+    "#};
+    // Without `@Materialize`, planning refuses the program: it cannot materialize the filter
+    // `w > 2` over the inner collection. The values are worked by hand.
+    check_sink(code, "[13, 13, 1, -2, 16]");
+}
+
+/// Two views over one cell are each maintained by every write of it.
+#[test]
+fn two_views_over_one_cell() {
+    let code = indoc! {r#"
+        stock: Cell(Map(String, Int)) := empty_map()
+        out = test_sink()
+
+        @Materialize
+        def units() => Int requires Transaction:
+            sum(values(stock))
+
+        @Materialize
+        def large() => Int requires Transaction:
+            sum([1 for q in values(stock) if q >= 10])
+
+        steps := 0
+        for r in [(k="a", q=10), (k="b", q=3), (k="a", q=4)]:
+            steps += 1
+            with begin():
+                stock[r.k] := r.q
+                out << (units(), large())
+    "#};
+    check_view(code, "[(_0: 10, _1: 1), (_0: 13, _1: 1), (_0: 7, _1: 0)]");
+}
+
+/// A transaction that writes a cell several times maintains the view at each write, and reads
+/// it after them.
+#[test]
+fn several_writes_in_one_transaction() {
+    let code = indoc! {r#"
+        stock: Cell(Map(String, Int)) := box(map([("a", 1)]))
+        out = test_sink()
+
+        @Materialize
+        def units() => Int requires Transaction:
+            sum([q for q in values(stock)])
+
+        steps := 0
+        for r in [1, 2]:
+            steps += 1
+            with begin():
+                before = units()
+                stock["a"] := r * 10
+                stock["b"] := r
+                stock["a"] := r * 100
+                out << (before, units())
+    "#};
+    check_view(code, "[(_0: 1, _1: 101), (_0: 101, _1: 202)]");
+}
+
+/// A removal `c.remove(k)` is the entry change `⟨old ↦ ⊥⟩`: the removed entry's element leaves
+/// each view, and a removal of an absent key changes nothing.
+#[test]
+fn removals_leave_the_view() {
+    let code = indoc! {r#"
+        orders: Cell(Map(String, {sku: String, qty: Int})) := empty_map()
+        out = test_sink()
+
+        @Materialize
+        def reserved() => Int requires Transaction:
+            sum([o.qty for o in values(orders) if o.qty > 1])
+
+        @Materialize
+        def count() => Int requires Transaction:
+            sum([1 for k in keys(orders)])
+
+        steps := 0
+        for step in [0, 1]:
+            steps += 1
+            with begin():
+                if step == 0:
+                    orders["a"] := (sku="x", qty=2)
+                    orders["b"] := (sku="x", qty=3)
+                    orders["c"] := (sku="y", qty=1)
+                if step == 1:
+                    orders.remove("a")
+                    orders.remove("zz")
+                    out << (reserved(), count())
+                    orders.remove("c")
+                    orders["a"] := (sku="y", qty=7)
+                out << (reserved(), count())
+    "#};
+    check_view(
+        code,
+        "[`out<<(1): (_0: 3, _1: 2), `out<<#1(0): (_0: 5, _1: 3), `out<<#1(1): (_0: 10, _1: 2)]",
+    );
+}
+
+/// A binding whose definition writes a source cell through a helper stays ahead of a later read
+/// of the view: inlining does not move the write to the binding's use.
+#[test]
+fn a_write_bound_to_a_name_precedes_a_later_read() {
+    let code = indoc! {r#"
+        stock: Cell(Map(String, Int)) := empty_map()
+        out = test_sink()
+
+        @Materialize
+        def units() => Int requires Transaction:
+            sum([q for q in values(stock)])
+
+        def put(m: Mut(Map(String, Int)), k: String, q: Int) => Int:
+            m[k] := q
+            q
+
+        steps := 0
+        for r in [(k="a", q=2), (k="b", q=3)]:
+            steps += 1
+            with begin():
+                written = put(&stock, r.k, r.q)
+                after = units()
+                out << (after, written)
+    "#};
+    check_view(code, "[(_0: 2, _1: 2), (_0: 5, _1: 3)]");
+}
+
+/// A view starts from its definition over the cell's initial value, and a write of the whole
+/// cell computes it again from the map written.
+#[test]
+fn a_whole_write_recomputes_the_view() {
+    let code = indoc! {r#"
+        stock: Cell(Map(String, Int)) := box(map([("btc", 2), ("eth", 1)]))
+        out = test_sink()
+
+        @Materialize
+        def total() => Int requires Transaction:
+            sum([q for q in values(stock)])
+
+        steps := 0
+        for r in [1, 2, 3]:
+            steps += 1
+            with begin():
+                if r == 2:
+                    stock := empty_map()
+                else:
+                    stock["btc"] := r * 100
+                out << total()
+    "#};
+    check_view(code, "[101, 0, 300]");
+}
+
+/// A whole write of another cell's value recomputes the view from that value. Without
+/// `@Materialize` the program fails to compile (`pin_a_whole_write_from_another_cell_read_back`),
+/// so the values are checked against these alone.
+#[test]
+fn a_whole_write_from_another_cell() {
+    let code = indoc! {r#"
+        stock: Cell(Map(String, Int)) := box(map([("btc", 1)]))
+        backup: Cell(Map(String, Int)) := box(map([("x", 30)]))
+        out = test_sink()
+
+        @Materialize
+        def total() => Int requires Transaction:
+            sum([q for q in values(stock)])
+
+        steps := 0
+        for r in [1, 2, 3]:
+            steps += 1
+            with begin():
+                if r == 2:
+                    stock := backup
+                else:
+                    stock["btc"] := r * 100
+                out << total()
+    "#};
+    check_sink(code, "[100, 30, 330]");
+}
+
+/// The materialized view and the maintenance a programmer writes by hand feed the same values.
+#[test]
+fn equals_hand_written_maintenance() {
+    let view = indoc! {r#"
+        stock: Cell(Map(String, Int)) := empty_map()
+        out = test_sink()
+
+        @Materialize
+        def total() => Int requires Transaction:
+            sum([q for q in values(stock) if q > 1])
+
+        steps := 0
+        for r in [(k="a", q=5), (k="b", q=1), (k="a", q=2)]:
+            steps += 1
+            with begin():
+                stock[r.k] := r.q
+                out << total()
+    "#};
+    let by_hand = indoc! {r#"
+        stock: Cell(Map(String, Int)) := empty_map()
+        total: Cell(Int) := 0
+        out = test_sink()
+
+        def contribution(q: Int) => Int:
+            q if q > 1 else 0
+
+        def old(o: Option(Int)) => Int:
+            match o:
+                case Option::some(q): contribution(q)
+                case Option::none: 0
+
+        steps := 0
+        for r in [(k="a", q=5), (k="b", q=1), (k="a", q=2)]:
+            steps += 1
+            with begin():
+                total := total + contribution(r.q) - old(stock[r.k])
+                stock[r.k] := r.q
+                out << total
+    "#};
+    check_view(view, "[5, 5, 2]");
+    check_sink(by_hand, "[5, 5, 2]");
+}
+
+/// What the rewrite makes of `reserved` once inlining has run: the hidden cell starts from the
+/// definition over the initial value, the entry write is preceded by the maintenance, which
+/// reads the replaced entry by its key, and the view's call reads the hidden cell. The seed's
+/// guard `o.qty > 0` rides the domain type of `__iter_record`, which the rendering leaves out.
+#[test]
+fn the_rewritten_program() {
+    let code = indoc! {r#"
+        orders: Cell(Map(String, {sku: String, qty: Int, price: Int})) := empty_map()
+
+        @Materialize
+        def reserved() => Int requires Transaction:
+            sum([o.qty for o in values(orders) if o.qty > 0])
+
+        x = with begin():
+            orders["a"] := (sku="a", qty=2, price=3)
+            reserved()
+        x
+    "#};
+    let inlined = compile_to(&LoadedProgram::test(code), Phase::Inline).expect("compiles");
+    assert_eq!(
+        symbolic(&inlined),
+        indoc! {r#"
+        orders : Cell(Σ (σ : LosslessSubtypesOf(String)). (σ ⤇ {price: Int, qty: Int, sku: String})) := empty_map
+        in reserved'0 : Cell(Int) := let __anf : Σ (σ : LosslessSubtypesOf(String)). (σ ⤇ {price: Int, qty: Int, sku: String}) = empty_map
+        in let __output : Int = Sum(cast(λ __iter_record : σ₁(__anf) → __iter_record ▷ (__anf ▷ unbox) ▷ (λ o : {price: Int, qty: Int, sku: String} → o.qty)))
+        in __output
+        in let x : Int = begin { let __view_key : String@"a" = "a"
+        in let __view_written : {price: Int@3, qty: Int@2, sku: String@"a"} = (sku: "a", qty: 2, price: 3)
+        in match (orders, __view_key) ▷ lookup? { Option::some(__view_removed) → let __view_d : Bool = __view_removed.qty > 0
+        in let __view_d : Int = 0 - ({ __view_d → __view_removed.qty; true → 0 })
+        in reserved'0 := reserved'0 + __view_d; unit; Option::none(__match_payload) → unit }; let __view_d : Bool = __view_written.qty > 0
+        in let __view_d : Int = { __view_d → __view_written.qty; true → 0 }
+        in reserved'0 := reserved'0 + __view_d; unit; orders[__view_key] := __view_written; reserved'0 }
+        in x"#}
+    );
+}
+
+/// A transaction that writes an entry of the source map reads and writes that entry alone: the
+/// maintenance looks the replaced entry up by its key rather than reading the map.
+#[test]
+fn a_maintaining_transaction_accesses_one_entry() {
+    let code = indoc! {r#"
+        stock: Cell(Map(Int, Int)) := box(map([(0, 10)]))
+
+        @Materialize
+        def units() => Int requires Transaction:
+            sum([q for q in values(stock)])
+
+        with begin():
+            stock[1] := 11
+            _ = units()
+        await_final(stock)
+    "#};
+    let plans = planned_entry_accesses(code);
+    assert_eq!(plans.len(), 1);
+    assert_eq!(
+        planned_map_entries(plans[0].as_ref(), "reads", "stock"),
+        Some(1)
+    );
+    assert_eq!(
+        planned_map_entries(plans[0].as_ref(), "writes", "stock"),
+        Some(1)
+    );
+}
+
+/// What `@Materialize` refuses: a declaration that is not a view, a deferred view, and a
+/// definition outside the supported subset. Each message names the construct.
+#[rstest]
+#[case::parameter(
+    indoc! {"
+        def v(k: String) => Int requires Transaction:
+            sum(values(stock))
+    "},
+    "takes a parameter"
+)]
+#[case::no_result_type(
+    indoc! {"
+        def v() requires Transaction:
+            sum(values(stock))
+    "},
+    "writes no result type"
+)]
+#[case::no_transaction(indoc! {"
+        def v() => Int:
+            sum(values(stock))
+    "}, "does not require `Transaction`")]
+#[case::max(
+    indoc! {"
+        def v() => Int requires Transaction:
+            max([q for q in values(stock)])
+    "},
+    "computes `max` over one group, which a removal of the extreme value reads whole, again from \
+     every entry of `stock` at each write"
+)]
+#[case::join(
+    indoc! {"
+        def v() => Int requires Transaction:
+            sum([p * q for p in values(stock) for q in values(stock)])
+    "},
+    "whose element or guard reads `stock`"
+)]
+#[case::cell_in_element(
+    indoc! {"
+        def v() => Int requires Transaction:
+            sum([q + sum(values(stock)) for q in values(stock)])
+    "},
+    "whose element or guard reads `stock`"
+)]
+#[case::no_sum(indoc! {"
+        def v() => Int requires Transaction:
+            3
+    "}, "reads no cell, so there is nothing to maintain")]
+fn refuses(#[case] def: &str, #[case] message: &str) {
+    let code = formatdoc! {r#"
+        stock: Cell(Map(String, Int)) := empty_map()
+
+        @Materialize
+        {def}
+        with begin():
+            stock["a"] := 1
+            _ = v()
+    "#};
+    check_compile_error(&code, message);
+}
+
+#[rstest]
+#[case::realm(
+    "@Materialize(realm=R)",
+    "declares a deferred view, which is not supported yet"
+)]
+#[case::delay(
+    "@Materialize(delay=5)",
+    "declares a deferred view, which is not supported yet"
+)]
+#[case::unknown("@Materialize(every=5)", "takes `realm=` and `delay=`, not `every=`")]
+fn refuses_arguments(#[case] decorator: &str, #[case] message: &str) {
+    let code = formatdoc! {r#"
+        stock: Cell(Map(String, Int)) := empty_map()
+
+        {decorator}
+        def v() => Int requires Transaction:
+            sum(values(stock))
+        await_final(stock)
+    "#};
+    check_compile_error(&code, message);
+}
+
+/// A view is declared at a module's top level.
+#[test]
+fn refuses_a_view_in_a_block() {
+    let code = indoc! {r#"
+        stock: Cell(Map(String, Int)) := empty_map()
+        def f() => Int:
+            @Materialize
+            def v() => Int requires Transaction:
+                sum(values(stock))
+            1
+        f()
+    "#};
+    check_compile_error(code, "declared at a module's top level");
+}
+
+/// The writes a view's maintenance cannot precede yet: a write of part of an entry, and a write
+/// above the name the view's sums read last, where the hidden cells are not yet declared.
+#[rstest]
+#[case::part_of_an_entry(
+    indoc! {r#"
+        orders: Cell(Map(String, {qty: Int})) := box(map([("a", (qty=1))]))
+        limit = 0
+        @Materialize
+        def v() => Int requires Transaction:
+            sum([o.qty for o in values(orders) if o.qty > limit])
+        with begin():
+            match orders["a"]:
+                case Option::some(o):
+                    orders["a"]!.qty := 3
+                case Option::none:
+                    orders["a"] := (qty=3)
+            _ = v()
+        await_final(orders)
+    "#},
+    "replaces part of an entry"
+)]
+#[case::above_the_view(
+    indoc! {r#"
+        stock: Cell(Map(String, Int)) := empty_map()
+        with begin():
+            stock["a"] := 1
+        limit = 0
+        @Materialize
+        def v() => Int requires Transaction:
+            sum([q for q in values(stock) if q > limit])
+        with begin():
+            stock["b"] := v()
+    "#},
+    "comes before the view's cells are declared"
+)]
+fn refuses_a_write(#[case] code: &str, #[case] message: &str) {
+    check_compile_error(code, message);
+}
+
+// ---------------------------------------------------------------------------
+// Acceptance programs of `src/ccl/design/incremental.md`
+// ---------------------------------------------------------------------------
+//
+// Each program defines a view as a plain function and feeds `out` its value after every
+// transaction. The values pin what materializing it must reproduce, and each view is a
+// differential case (`acceptance_views_are_maintained`).
+
+/// The sources and helpers of the acceptance programs: orders of SKUs, products with prices, and
+/// carts of item lines. A missing product prices at 0.
+const ACCEPTANCE_SOURCES: &str = indoc! {r#"
+    orders: Cell(Map(String, {sku: String, qty: Int, price: Int})) := empty_map()
+    products: Cell(Map(String, {price: Int})) := empty_map()
+    out = test_sink()
+
+    def price_of(sku: String) => Int requires Transaction:
+        match products[sku]:
+            case Option::some(p):
+                p.price
+            case Option::none:
+                0
+"#};
+
+/// Inserts, an update that moves an order to another SKU and lowers its price, removals of a
+/// present and an absent key, several writes in one transaction, and writes to both sources.
+const ACCEPTANCE_SCRIPT: &str = indoc! {r#"
+    steps := 0
+    for step in [0, 1, 2]:
+        steps += 1
+        with begin():
+            if step == 0:
+                products["p"] := (price=3)
+                orders["o1"] := (sku="p", qty=2, price=5)
+                orders["o2"] := (sku="p", qty=1, price=7)
+                orders["o3"] := (sku="q", qty=4, price=2)
+            if step == 1:
+                products["p"] := (price=4)
+                orders["o2"] := (sku="q", qty=1, price=1)
+            if step == 2:
+                orders.remove("o3")
+                orders.remove("absent")
+                products["q"] := (price=10)
+            out << view()
+"#};
+
+/// The plain value of each acceptance view after every transaction of [`ACCEPTANCE_SCRIPT`].
+#[rstest]
+#[case::filtered_sum(
+    "sum([o.qty for o in values(orders) if o.qty > 1])",
+    "Int",
+    "[6, 6, 2]"
+)]
+#[case::per_key_sum(
+    "box([sum([o.qty for o in g]) for g in groupby(values(orders), \\o -> o.sku)])",
+    "Map(String, Int)",
+    "[[\"p\": 3, \"q\": 4], [\"p\": 2, \"q\": 5], [\"p\": 2, \"q\": 1]]"
+)]
+#[case::join_with_a_lookup(
+    "sum([o.qty * price_of(o.sku) for o in values(orders)])",
+    "Int",
+    "[9, 8, 18]"
+)]
+#[case::per_group_max(
+    "box([max([o.price for o in g]) for g in groupby(values(orders), \\o -> o.sku)])",
+    "Map(String, Int)",
+    "[[\"p\": 7, \"q\": 2], [\"p\": 5, \"q\": 2], [\"p\": 5, \"q\": 1]]"
+)]
+fn acceptance_views_as_plain_functions(
+    #[case] definition: &str,
+    #[case] ty: &str,
+    #[case] expected: &str,
+) {
+    let code = formatdoc! {"
+        {ACCEPTANCE_SOURCES}
+        def view() => {ty} requires Transaction:
+            {definition}
+
+        {ACCEPTANCE_SCRIPT}"};
+    check_sink(&code, expected);
+}
+
+/// Each acceptance view under `@Materialize` answers as the plain function does.
+#[rstest]
+#[case::filtered_sum(
+    "sum([o.qty for o in values(orders) if o.qty > 1])",
+    "Int",
+    "[6, 6, 2]"
+)]
+#[case::per_key_sum(
+    "box([sum([o.qty for o in g]) for g in groupby(values(orders), \\o -> o.sku)])",
+    "Map(String, Int)",
+    "[[\"p\": 3, \"q\": 4], [\"p\": 2, \"q\": 5], [\"p\": 2, \"q\": 1]]"
+)]
+#[case::join_with_a_lookup(
+    "sum([o.qty * price_of(o.sku) for o in values(orders)])",
+    "Int",
+    "[9, 8, 18]"
+)]
+#[case::per_group_max(
+    "box([max([o.price for o in g]) for g in groupby(values(orders), \\o -> o.sku)])",
+    "Map(String, Int)",
+    "[[\"p\": 7, \"q\": 2], [\"p\": 5, \"q\": 2], [\"p\": 5, \"q\": 1]]"
+)]
+fn acceptance_views_are_maintained(
+    #[case] definition: &str,
+    #[case] ty: &str,
+    #[case] expected: &str,
+) {
+    let code = formatdoc! {"
+        {ACCEPTANCE_SOURCES}
+        @Materialize
+        def view() => {ty} requires Transaction:
+            {definition}
+
+        {ACCEPTANCE_SCRIPT}"};
+    check_view(&code, expected);
+}
+
+/// Views no rule was written for, which combine the group, filter and aggregate rules
+/// differently from the acceptance views.
+#[rstest]
+#[case::per_key_count(
+    "box([sum([1 for o in g]) for g in groupby(values(orders), \\o -> o.sku)])",
+    "[[\"p\": 2, \"q\": 1], [\"p\": 1, \"q\": 2], [\"p\": 1, \"q\": 1]]"
+)]
+#[case::per_key_filtered_sum(
+    "box([sum([o.qty * o.price for o in g if o.price > 2]) for g in groupby(values(orders), \\o -> o.sku)])",
+    "[[\"p\": 17, \"q\": 0], [\"p\": 10, \"q\": 0], [\"p\": 10, \"q\": 0]]"
+)]
+fn combinations_without_their_own_rule(#[case] definition: &str, #[case] expected: &str) {
+    let code = formatdoc! {"
+        {ACCEPTANCE_SOURCES}
+        @Materialize
+        def view() => Map(String, Int) requires Transaction:
+            {definition}
+
+        {ACCEPTANCE_SCRIPT}"};
+    check_view(&code, expected);
+}
+
+/// The script of [`groups_of_a_filtered_source`]: an order filtered out, one moved to another
+/// group, a removal that empties a group, and an overwrite that filters an order out.
+const FILTERED_GROUPS_SCRIPT: &str = indoc! {r#"
+    steps := 0
+    for step in [0, 1, 2]:
+        steps += 1
+        with begin():
+            if step == 0:
+                orders["o1"] := (sku="p", qty=2, price=5)
+                orders["o2"] := (sku="p", qty=1, price=7)
+                orders["o3"] := (sku="q", qty=4, price=2)
+            if step == 1:
+                orders["o2"] := (sku="q", qty=3, price=1)
+            if step == 2:
+                orders.remove("o3")
+                orders.remove("absent")
+                orders["o1"] := (sku="p", qty=1, price=5)
+            out << view()
+"#};
+
+/// A group-by over a filtered source: the groups' domain is refined by the filter and by the
+/// key, and the key reads the filter's comprehension at the written position. The plain
+/// function answers wrongly (`pin_a_group_by_over_a_filtered_cell_sums_every_group_alike`), so
+/// the values are worked by hand.
+#[test]
+fn groups_of_a_filtered_source() {
+    let code = formatdoc! {"
+        {ACCEPTANCE_SOURCES}
+        @Materialize
+        def view() => Map(String, Int) requires Transaction:
+            box([sum([o.qty for o in g]) for g in groupby([o for o in values(orders) if o.qty > 1], \\o -> o.sku)])
+
+        {FILTERED_GROUPS_SCRIPT}"};
+    check_sink(&code, r#"[["p": 2, "q": 4], ["p": 2, "q": 7], ["q": 3]]"#);
+}
+
+// PIN: a group-by over a filtered comprehension of a cell, in a function read in a transaction,
+// sums every member of the filtered collection into each group: each group's domain carries
+// the filter and the key equality through `erase_refinements`, and a later phase drops the
+// key equality. The same term over a let-bound map answers correctly.
+#[test]
+#[should_panic(expected = "assertion `left == right` failed")]
+fn pin_a_group_by_over_a_filtered_cell_sums_every_group_alike() {
+    check_sink(
+        indoc! {r#"
+        xs: Cell(Map(String, {sku: String, qty: Int})) := box(map([("a", (sku="p", qty=2)), ("b", (sku="p", qty=1)), ("c", (sku="q", qty=4))]))
+        out = test_sink()
+        def view() => Map(String, Int) requires Transaction:
+            box([sum([o.qty for o in g]) for g in groupby([o for o in values(xs) if o.qty > 1], \o -> o.sku)])
+        with begin():
+            out << view()
+    "#},
+        r#"[["p": 2, "q": 4]]"#,
+    );
+}
+
+// PIN: the same group-by written in the transaction rather than in a function fails scoping:
+// the sink's element type reads the comprehension's `__anf` binder outside its `let`.
+#[test]
+// A debug build refuses at the scope check; a build without debug assertions fails later.
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "is read by a type that nothing around it binds")
+)]
+#[cfg_attr(
+    not(debug_assertions),
+    should_panic(expected = "post-transact produced an invalid tree")
+)]
+fn pin_a_group_by_over_a_filtered_cell_fed_to_a_sink() {
+    check_sink(
+        indoc! {r#"
+        xs: Cell(Map(String, {sku: String, qty: Int})) := box(map([("a", (sku="p", qty=2)), ("b", (sku="p", qty=1)), ("c", (sku="q", qty=4))]))
+        out = test_sink()
+        with begin():
+            out << box([sum([o.qty for o in g]) for g in groupby([o for o in values(xs) if o.qty > 1], \o -> o.sku)])
+    "#},
+        r#"[["p": 2, "q": 4]]"#,
+    );
+}
+
+/// The join keeps an index of `orders` by the SKU each order looks up, so a write of a product
+/// reaches the orders that read it. The script removes a product that orders read and writes it
+/// again in one transaction, and inserts and moves orders onto it between the two writes.
+#[test]
+fn a_join_with_a_lookup_follows_writes_of_both_cells() {
+    let code = formatdoc! {r#"
+        {ACCEPTANCE_SOURCES}
+        @Materialize
+        def view() => Int requires Transaction:
+            sum([o.qty * price_of(o.sku) for o in values(orders)])
+
+        steps := 0
+        for step in [0, 1, 2, 3]:
+            steps += 1
+            with begin():
+                if step == 0:
+                    products["p"] := (price=3)
+                    orders["o1"] := (sku="p", qty=2, price=5)
+                    orders["o2"] := (sku="p", qty=1, price=7)
+                    orders["o3"] := (sku="q", qty=4, price=2)
+                if step == 1:
+                    products["p"] := (price=4)
+                    orders["o2"] := (sku="q", qty=1, price=1)
+                if step == 2:
+                    orders.remove("o3")
+                    orders.remove("absent")
+                    products["q"] := (price=10)
+                if step == 3:
+                    products.remove("p")
+                    orders["o4"] := (sku="p", qty=5, price=1)
+                    products["p"] := (price=2)
+                    orders["o2"] := (sku="p", qty=3, price=1)
+                out << view()
+    "#};
+    check_view(&code, "[9, 8, 18, 20]");
+}
+
+/// The state a view keeps beside its value, a group's members or an index, is a view of the
+/// sources too: it starts from its definition over cells that start with entries, and follows a
+/// write of the whole cell or a removal. The join's whole write is pinned
+/// (`pin_a_lookup_sum_after_a_whole_write_of_an_empty_map`).
+#[rstest]
+#[case::members(
+    "Map(String, Int)",
+    "box([min([o.price for o in g]) for g in groupby(values(orders), \\o -> o.sku)])",
+    "orders := empty_map()",
+    r#"[["p": 4], [], ["q": 1]]"#
+)]
+#[case::index(
+    "Int",
+    "sum([o.qty * price_of(o.sku) for o in values(orders)])",
+    "orders.remove(\"o0\")",
+    "[30, 20, 22]"
+)]
+fn attached_state_starts_from_entries(
+    #[case] ty: &str,
+    #[case] definition: &str,
+    #[case] write: &str,
+    #[case] expected: &str,
+) {
+    let code = formatdoc! {r#"
+        orders: Cell(Map(String, {{sku: String, qty: Int, price: Int}})) := box(map([("o0", (sku="p", qty=1, price=4))]))
+        products: Cell(Map(String, {{price: Int}})) := box(map([("p", (price=10))]))
+        out = test_sink()
+
+        def price_of(sku: String) => Int requires Transaction:
+            match products[sku]:
+                case Option::some(p):
+                    p.price
+                case Option::none:
+                    0
+
+        @Materialize
+        def view() => {ty} requires Transaction:
+            {definition}
+
+        steps := 0
+        for step in [0, 1, 2]:
+            steps += 1
+            with begin():
+                if step == 0:
+                    orders["o1"] := (sku="p", qty=2, price=5)
+                if step == 1:
+                    {write}
+                if step == 2:
+                    products["q"] := (price=2)
+                    orders["o3"] := (sku="q", qty=1, price=1)
+                out << view()
+    "#};
+    check_view(&code, expected);
+}
+
+// PIN: a sum that looks another cell up, over a cell written whole with `empty_map()` earlier in
+// the same transaction, fails operator conversion with a `compose` left after lambda
+// elimination.
+#[test]
+#[should_panic(expected = "unsupported Builtin(compose)")]
+fn pin_a_lookup_sum_after_a_whole_write_of_an_empty_map() {
+    check_sink(
+        indoc! {r#"
+            orders: Cell(Map(String, {sku: String, qty: Int})) := box(map([("o0", (sku="p", qty=1))]))
+            products: Cell(Map(String, {price: Int})) := box(map([("p", (price=10))]))
+            out = test_sink()
+
+            def price_of(sku: String) => Int requires Transaction:
+                match products[sku]:
+                    case Option::some(p):
+                        p.price
+                    case Option::none:
+                        0
+
+            with begin():
+                orders := empty_map()
+                out << sum([o.qty * price_of(o.sku) for o in values(orders)])
+        "#},
+        "[0]",
+    );
+}
+
+// PIN: a map literal passed to a function whose parameter is a `Map` and summed there fails the
+// post-lambda-elim check: the sum's domain is the parameter's keys where the literal's keys are
+// expected. A whole write of a cell with a map literal, which the cell's maintenance sums, fails
+// the same way.
+#[test]
+#[should_panic(expected = "post-lambda-elim produced an invalid tree")]
+fn pin_a_map_literal_summed_through_a_map_parameter() {
+    check_sink(
+        indoc! {r#"
+            orders: Cell(Map(String, Int)) := empty_map()
+            out = test_sink()
+
+            def total(m: Map(String, Int)) => Int:
+                sum([o for o in values(m)])
+
+            with begin():
+                m = box(map([("o2", 3)]))
+                t = total(m)
+                orders := m
+                out << t
+        "#},
+        "[3]",
+    );
+}
+
+/// A per-group maximum and minimum keep each group's members, so a decrease of the maximum, its
+/// removal, a move to another group, and an insertion removed in the same transaction each read
+/// the group's remaining members.
+#[rstest]
+#[case::max(
+    "max",
+    r#"[["p": 7, "q": 2], ["p": 5, "q": 2], ["p": 1, "q": 5], ["p": 1]]"#
+)]
+#[case::min(
+    "min",
+    r#"[["p": 5, "q": 2], ["p": 1, "q": 2], ["p": 1, "q": 5], ["p": 1]]"#
+)]
+fn a_per_group_extreme_follows_decreases_and_removals(
+    #[case] aggregate: &str,
+    #[case] expected: &str,
+) {
+    let code = indoc! {r#"
+        orders: Cell(Map(String, {sku: String, qty: Int, price: Int})) := empty_map()
+        out = test_sink()
+
+        @Materialize
+        def view() => Map(String, Int) requires Transaction:
+            box([AGG([o.price for o in g]) for g in groupby(values(orders), \o -> o.sku)])
+
+        steps := 0
+        for step in [0, 1, 2, 3]:
+            steps += 1
+            with begin():
+                if step == 0:
+                    orders["o1"] := (sku="p", qty=2, price=5)
+                    orders["o2"] := (sku="p", qty=1, price=7)
+                    orders["o3"] := (sku="q", qty=4, price=2)
+                if step == 1:
+                    orders["o2"] := (sku="p", qty=1, price=1)
+                if step == 2:
+                    orders.remove("o3")
+                    orders.remove("absent")
+                    orders["o1"] := (sku="q", qty=1, price=5)
+                if step == 3:
+                    orders.remove("o1")
+                    orders["o4"] := (sku="p", qty=1, price=9)
+                    orders.remove("o4")
+                out << view()
+    "#}
+    .replace("AGG", aggregate);
+    check_view(&code, expected);
+}
+
+/// A view kept as a map follows entry writes and removals: the per-SKU sum of `orders`, where a
+/// removal empties one group.
+#[test]
+fn a_group_map_follows_writes_and_removals() {
+    let code = indoc! {r#"
+        orders: Cell(Map(String, {sku: String, qty: Int})) := empty_map()
+        out = test_sink()
+
+        @Materialize
+        def per_sku() => Map(String, Int) requires Transaction:
+            box([sum([o.qty for o in g]) for g in groupby(values(orders), \o -> o.sku)])
+
+        steps := 0
+        for step in [0, 1]:
+            steps += 1
+            with begin():
+                if step == 0:
+                    orders["a"] := (sku="x", qty=2)
+                    orders["b"] := (sku="x", qty=3)
+                    orders["c"] := (sku="y", qty=5)
+                if step == 1:
+                    orders.remove("c")
+                out << per_sku()
+    "#};
+    check_view(code, r#"[["x": 5, "y": 5], ["x": 5]]"#);
+}
+
+/// A view whose result is a pointwise collection over one cell is kept whole, and an entry
+/// write moves the one entry it changes.
+#[test]
+fn a_collection_result_follows_entry_writes() {
+    let code = indoc! {r#"
+        stock: Cell(Map(String, Int)) := box(map([("a", 1)]))
+        out = test_sink()
+
+        @Materialize
+        def doubled() => Map(String, Int) requires Transaction:
+            box([q * 2 for q in values(stock) if q > 1])
+
+        steps := 0
+        for step in [0, 1]:
+            steps += 1
+            with begin():
+                if step == 0:
+                    stock["b"] := 4
+                if step == 1:
+                    stock["a"] := 5
+                    stock.remove("b")
+                out << doubled()
+    "#};
+    check_view(code, r#"[["b": 8], ["a": 10]]"#);
+}
+
+/// The carts of the inverted-index pins: each cart's lines, read through a helper's lookup.
+const CART_LINES: &str = indoc! {r#"
+    carts: Cell(Map(String, List(String))) := box(map([("c1", box(["x", "y"])), ("c2", box(["y"]))]))
+    out = test_sink()
+
+    def lines_of(c: String) => List(String) requires Transaction:
+        match carts[c]:
+            case Option::some(cart):
+                cart
+            case Option::none:
+                box([])
+"#};
+
+// PIN: a group-by over a generator whose inner source is a helper's lookup of a cell, the
+// inverted index of `src/ccl/design/incremental.md`, fails in lambda elimination in a function:
+// the group-by's curried morphism has a type that reads the generator's collection `__anf`
+// in a domain its input does not determine. The materialized inverted index needs this plain
+// function first.
+#[test]
+#[should_panic(expected = "reads a binder no term binder around it binds")]
+fn pin_a_group_by_over_a_generator_through_a_cell_lookup_in_a_function() {
+    let code = formatdoc! {r#"
+        {CART_LINES}
+        def view() => Map(String, Int) requires Transaction:
+            box([sum([1 for p in g]) for g in groupby([(i, c) for c in keys(carts) for i in lines_of(c)], \p -> p.0)])
+
+        with begin():
+            out << view()
+    "#};
+    check_sink(&code, r#"[["x": 1, "y": 2]]"#);
+}
+
+// PIN: the group-by of `pin_a_group_by_over_a_generator_through_a_cell_lookup_in_a_function`
+// written in the transaction fails in planning: the generator's dependent tuple has a second
+// component that is not a membership reading the first.
+#[test]
+#[should_panic(expected = "is not a membership reading the first is not supported yet")]
+fn pin_a_group_by_over_a_generator_through_a_cell_lookup_in_a_transaction() {
+    let code = formatdoc! {r#"
+        {CART_LINES}
+        with begin():
+            out << sum([sum([1 for p in g]) for g in groupby([i for c in keys(carts) for i in lines_of(c)], \p -> p)])
+    "#};
+    check_sink(&code, "[3]");
+}
+
+// PIN: a generator over a boxed map's checked lookup at each of its keys panics in inference:
+// a variable resolves to the domain of an `__anf` binder outside the telescope it is solved in.
+#[test]
+// A debug build refuses at the scope check; a build without debug assertions fails later.
+#[cfg_attr(debug_assertions, should_panic(expected = "outside its telescope"))]
+#[cfg_attr(
+    not(debug_assertions),
+    should_panic(expected = "pinning an unreachable payload variable cannot fail")
+)]
+fn pin_a_generator_over_a_boxed_maps_lookup_at_its_keys() {
+    check_sink(
+        indoc! {r#"
+            out = test_sink()
+            xss = box(map([("c1", box(["x", "y"])), ("c2", box(["y"]))]))
+            out << sum([1 for c in keys(xss) for i in xss[c]!])
+        "#},
+        "[(): 3]",
+    );
+}
+
+// PIN: a guard on a generator over a cell's values, followed by a generator over a field of its
+// element, fails inference in a function with a scope violation. The storefront's `lines`
+// filters the orders this way. Without the guard the same comprehension compiles.
+#[test]
+#[should_panic(expected = "Scope violation (compiler bug")]
+fn pin_a_guarded_generator_over_a_cell_before_a_dependent_generator() {
+    check_sink(
+        indoc! {r#"
+            orders: Cell(Map(String, {items: List(Int), status: String})) := empty_map()
+            out = test_sink()
+
+            def view() => Int requires Transaction:
+                sum([it for o in values(orders) if o.status != "cancelled" for it in o.items])
+
+            with begin():
+                orders["o1"] := (items=box([2, 3]), status="paid")
+                out << view()
+        "#},
+        "[5]",
+    );
+}
+
+// PIN: a comprehension over the lists in an empty map panics in operator conversion: the empty
+// map's values are tiled as scalars, and `uncurry` needs two collection levels. The seed of a
+// materialized sum over each order's items is this term over the cell's `empty_map()`.
+#[test]
+#[should_panic(expected = "Uncurry flattens two collections")]
+fn pin_a_generator_over_the_lists_of_an_empty_map() {
+    check_sink(
+        indoc! {r#"
+            def flat(m: Map(String, List(Int))) => Int:
+                sum([it for o in values(m) for it in o])
+            out = test_sink()
+            out << flat(empty_map())
+        "#},
+        "[(): 0]",
+    );
+}
+
+// PIN: a helper that sums the list field of a record it looks up in a map cell panics in
+// operator conversion when a transaction calls it. Summing a looked-up list, or matching the
+// lookup in the transaction itself, compiles.
+#[test]
+#[should_panic(expected = "FunctionDef::apply_tile is for a collection operand that is a level")]
+fn pin_a_helper_summing_a_looked_up_records_list() {
+    check_sink(
+        indoc! {r#"
+            orders: Cell(Map(String, {items: List(Int)})) := empty_map()
+            out = test_sink()
+            def total(k: String) => Int requires Transaction:
+                match orders[k]:
+                    case Option::some(o):
+                        sum(o.items)
+                    case Option::none:
+                        0
+            with begin():
+                orders["o1"] := (items=box([2, 3]))
+                out << total("o1")
+        "#},
+        "[5]",
+    );
+}
+
+/// A sum over a comprehension with two generators, the second over a list in the first's
+/// element, is the sum of each outer entry's sum, so a write moves it by the written entry's
+/// sums. The writes share one transaction, which fixes their order: root transactions are
+/// ordered only by commit order (`docs/chl-spec.md`, "8.5 Ordering and concurrency"). The cell
+/// starts with an entry, since a seed over `empty_map()` hits
+/// `pin_a_generator_over_the_lists_of_an_empty_map`.
+#[rstest]
+#[case::lists(
+    "List(Int)",
+    "sum([it for o in values(orders) for it in o])",
+    r#"box(map([("o0", box([7])), ("o1", box([2, 3]))]))"#,
+    indoc! {r#"
+        orders["o1"] := box([1])
+        out << view()
+        orders["o2"] := box([4])
+        orders.remove("o0")
+        orders.remove("absent")
+        out << view()
+        orders["o3"] := box([])
+        orders["o2"] := box([5, 6])
+        out << view()
+    "#},
+    "[`out<<(0): 12, `out<<#1(0): 8, `out<<#2(0): 5, `out<<#3(0): 12]"
+)]
+#[case::a_field_of_records(
+    "{items: List({sku: String, qty: Int})}",
+    "sum([it.qty for o in values(orders) for it in o.items])",
+    r#"box(map([("o0", (items=box([(sku="p", qty=7)])))]))"#,
+    indoc! {r#"
+        orders["o1"] := (items=box([(sku="p", qty=2), (sku="q", qty=3)]))
+        out << view()
+        orders.remove("o0")
+        orders["o1"] := (items=box([(sku="q", qty=1)]))
+        out << view()
+    "#},
+    "[`out<<(0): 7, `out<<#1(0): 12, `out<<#2(0): 1]"
+)]
+fn a_sum_over_two_generators_follows_entry_writes(
+    #[case] value: &str,
+    #[case] definition: &str,
+    #[case] init: &str,
+    #[case] writes: &str,
+    #[case] expected: &str,
+) {
+    let writes = writes.replace('\n', "\n    ");
+    let code = formatdoc! {"
+        orders: Cell(Map(String, {value})) := {init}
+        out = test_sink()
+
+        @Materialize
+        def view() => Int requires Transaction:
+            {definition}
+
+        with begin():
+            out << view()
+            {writes}
+    "};
+    check_view(&code, expected);
+}
+
+/// A per-group minimum over a filtered source, through [`FILTERED_GROUPS_SCRIPT`]. The plain
+/// function answers wrongly (`pin_a_group_by_over_a_filtered_cell_sums_every_group_alike`), so
+/// the values are worked by hand.
+#[test]
+fn a_per_group_minimum_of_a_filtered_source() {
+    let code = formatdoc! {"
+        {ACCEPTANCE_SOURCES}
+        @Materialize
+        def view() => Map(String, Int) requires Transaction:
+            box([min([o.price for o in g]) for g in groupby([o for o in values(orders) if o.qty > 1], \\o -> o.sku)])
+
+        {FILTERED_GROUPS_SCRIPT}"};
+    check_sink(&code, r#"[["p": 5, "q": 2], ["p": 5, "q": 1], ["q": 1]]"#);
+}
+
+/// The maintained views of the acceptance list, each over `orders` and `products` (from
+/// [`ACCEPTANCE_SOURCES`]), with the hidden map cells its maintenance writes.
+const MAINTAINED_VIEWS: [(&str, &str, &[&str]); 3] = [
+    (
+        "Map(String, Int)",
+        "box([sum([o.qty for o in g]) for g in groupby([o for o in values(orders) if o.qty > 1], \\o -> o.sku)])",
+        &["view'0", "view'count"],
+    ),
+    (
+        "Map(String, Int)",
+        "box([min([o.price for o in g]) for g in groupby([o for o in values(orders) if o.qty > 1], \\o -> o.sku)])",
+        &["view'0", "view'count", "view'members"],
+    ),
+    (
+        "Int",
+        "sum([o.qty * price_of(o.sku) for o in values(orders)])",
+        &["view'index", "view'index_count"],
+    ),
+];
+
+/// `MAINTAINED_VIEWS[view]` read in a transaction that writes one entry of `orders`, with no
+/// sink, so that it compiles outside a test context.
+fn a_single_write_of(view: usize) -> String {
+    let (ty, definition, _) = MAINTAINED_VIEWS[view];
+    let sources = ACCEPTANCE_SOURCES.replace("out = test_sink()\n", "");
+    formatdoc! {r#"
+        {sources}
+        @Materialize
+        def view() => {ty} requires Transaction:
+            {definition}
+
+        with begin():
+            orders["o1"] := (sku="p", qty=2, price=5)
+            _ = view()
+        await_final(orders)
+    "#}
+}
+
+/// The nodes of the transaction phase's output for `code`.
+fn nodes_after_transact(code: &str) -> usize {
+    fn count(e: &cambra::ccl::Expr) -> usize {
+        let mut n = 1;
+        e.walk_children(|c| n += count(c));
+        n
+    }
+    count(&compile_to(&LoadedProgram::test(code), Phase::Transact).expect("the program compiles"))
+}
+
+/// A maintenance transaction that writes one entry of the source compiles to a decision of
+/// bounded size. Each budget is the size measured after the transaction phase, 1,094, 1,709 and
+/// 1,015 nodes, with a tenth added. The maintenance reads a hidden entry only under the guard of
+/// the writes that read it, and the transaction phase gives each branch its own copy of the
+/// bindings it reads: bound before every guard, the first two measured 1,019 and 1,510. With each
+/// part of a view derived on its own the three measured 1,611, 2,514 and 1,079.
+#[rstest]
+#[case::group_sum(0, 1_200)]
+#[case::group_min(1, 1_880)]
+#[case::lookup_join(2, 1_120)]
+fn a_single_write_compiles_within_a_node_budget(#[case] view: usize, #[case] budget: usize) {
+    let nodes = nodes_after_transact(&a_single_write_of(view));
+    assert!(
+        nodes <= budget,
+        "a single maintained write compiles to {nodes} nodes after the transaction phase, over \
+         its budget of {budget}"
+    );
+}
+
+// PIN: a maintenance transaction should read each hidden map by entry: the decision validates
+// the entries it observed rather than the whole map, and delivers no hidden map whole. Its
+// guarded writes are blind entry edits, which commit per entry and need no write plan. Every read
+// of a hidden map is a keyed lookup, and each phase binds its reads before its writes, but the
+// plan entry-access planning (`transact_phase::entry_accesses`) makes holds only the source
+// cell, for the insertion phase's lookups as for the removal phase's, which stand in the arm of
+// the `match` on the replaced entry.
+#[rstest]
+#[case::group_sum(0)]
+#[case::group_min(1)]
+#[case::lookup_join(2)]
+#[should_panic(expected = "has no entry plan for its reads")]
+fn pin_a_maintenance_transaction_reads_each_hidden_map_by_entry(#[case] view: usize) {
+    let plans = planned_entry_accesses(&a_single_write_of(view));
+    let plan = plans
+        .iter()
+        .find_map(|plan| plan.as_ref())
+        .expect("the maintaining transaction has an entry plan");
+    for cell in MAINTAINED_VIEWS[view].2 {
+        assert!(
+            planned_observations(Some(plan), "reads", cell).is_some(),
+            "`{cell}` has no entry plan for its reads"
+        );
+    }
+}
+
+/// The members of each group, seeded from a cell that starts with entries, hold the group's own
+/// positions: after a write into group 1, its minimum is read back from members that do not hold
+/// the entry of group 2. Each group of an attached state is a cast of the source's positions
+/// onto the group, as lowering builds a group (`crate::ccl::typed::groupby`).
+#[test]
+fn the_members_of_a_seeded_group_hold_their_own_positions() {
+    check_view(
+        indoc! {r#"
+            orders: Cell(Map(Int, {sku: Int, price: Int})) := box(map([(1, (sku=1, price=5)), (2, (sku=2, price=1))]))
+            out = test_sink()
+
+            @Materialize
+            def view() => Map(Int, Int) requires Transaction:
+                box([min([o.price for o in g]) for g in groupby(values(orders), \o -> o.sku)])
+
+            with begin():
+                orders[3] := (sku=1, price=7)
+            with begin():
+                out << view()
+            out
+        "#},
+        r#"[[1: 5, 2: 1]]"#,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The differential harness
+// ---------------------------------------------------------------------------
+//
+// Each maintained view runs a deterministic pseudo-random script of transactions over `orders`
+// and `products`, and feeds `out` its value after every transaction. The materialized view must
+// feed what the plain function feeds (`src/ccl/design/incremental.md`, "Obligations for a
+// primitive": a whole view is tested against recomputation after every write of random
+// transactions). Each transaction has three write slots, an order, a product and an order, in
+// that order; a slot inserts or overwrites an entry, removes one (present or absent), or does
+// nothing. Keys, SKUs and products range over small sets, so writes collide, move orders between
+// groups, empty groups and remove what other entries look up.
+
+/// A deterministic generator: SplitMix64.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// A value in `lo..=hi`.
+    fn range(&mut self, lo: i64, hi: i64) -> i64 {
+        lo + (self.next() % (hi - lo + 1) as u64) as i64
+    }
+}
+
+/// An order `(sku, qty, price)`.
+type Order = (i64, i64, i64);
+/// A product `(price, category)`.
+type Product = (i64, i64);
+
+/// One write slot: an entry write of `value` at `key`, its removal, or nothing.
+#[derive(Clone, Copy)]
+enum Slot<V> {
+    Nothing,
+    Put(i64, V),
+    Remove(i64),
+}
+
+/// One transaction: an order slot, a product slot and an order slot, in that order.
+struct Txn {
+    o1: Slot<Order>,
+    p: Slot<Product>,
+    o2: Slot<Order>,
+}
+
+/// A script: the cells' initial entries and the transactions.
+struct Script {
+    orders: Vec<(i64, Order)>,
+    products: Vec<(i64, Product)>,
+    txns: Vec<Txn>,
+}
+
+impl Script {
+    /// The script of `seed`: `txns` transactions, over cells that start with a few entries where
+    /// `with_entries`. A fifth of slots do nothing and a fifth remove an entry.
+    fn new(seed: u64, with_entries: bool, txns: usize) -> Script {
+        let mut rng = Rng(seed);
+        let order = |rng: &mut Rng| (rng.range(1, 3), rng.range(0, 4), rng.range(1, 9));
+        let product = |rng: &mut Rng| (rng.range(1, 9), rng.range(1, 2));
+        fn slot<V>(rng: &mut Rng, keys: i64, value: impl Fn(&mut Rng) -> V) -> Slot<V> {
+            let (op, k) = (rng.range(0, 9), rng.range(1, keys));
+            let v = value(rng);
+            match op {
+                0 | 1 => Slot::Nothing,
+                2 | 3 => Slot::Remove(k),
+                _ => Slot::Put(k, v),
+            }
+        }
+        let (orders, products) = if with_entries {
+            (
+                (1..=3).map(|k| (k, order(&mut rng))).collect(),
+                (1..=2).map(|k| (k, product(&mut rng))).collect(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let txns = (0..txns)
+            .map(|_| Txn {
+                o1: slot(&mut rng, 5, order),
+                p: slot(&mut rng, 3, product),
+                o2: slot(&mut rng, 5, order),
+            })
+            .collect();
+        Script {
+            orders,
+            products,
+            txns,
+        }
+    }
+
+    /// The transactions as a CHL list of records, each slot `(op, k, v)` with `op` `0` for
+    /// nothing, `1` for a write and `2` for a removal.
+    fn transactions(&self) -> String {
+        fn slot<V: Copy>(s: &Slot<V>, zero: V, render: impl Fn(V) -> String) -> String {
+            let (op, k, v) = match *s {
+                Slot::Nothing => (0, 1, zero),
+                Slot::Put(k, v) => (1, k, v),
+                Slot::Remove(k) => (2, k, zero),
+            };
+            format!("(op={op}, k={k}, v={})", render(v))
+        }
+        let rows: Vec<String> = self
+            .txns
+            .iter()
+            .map(|t| {
+                format!(
+                    "(o1={}, p={}, o2={})",
+                    slot(&t.o1, (1, 0, 1), render_order),
+                    slot(&t.p, (1, 1), render_product),
+                    slot(&t.o2, (1, 0, 1), render_order)
+                )
+            })
+            .collect();
+        format!("[{}]", rows.join(", "))
+    }
+
+    /// A cell's initial value of `entries`.
+    fn initial<V: Copy>(entries: &[(i64, V)], render: impl Fn(V) -> String) -> String {
+        if entries.is_empty() {
+            return "empty_map()".into();
+        }
+        let entries: Vec<String> = entries
+            .iter()
+            .map(|(k, v)| format!("({k}, {})", render(*v)))
+            .collect();
+        format!("box(map([{}]))", entries.join(", "))
+    }
+
+    /// `orders` after each transaction.
+    fn orders_after_each(&self) -> Vec<std::collections::BTreeMap<i64, Order>> {
+        let mut orders: std::collections::BTreeMap<i64, Order> =
+            self.orders.iter().copied().collect();
+        let mut out = Vec::new();
+        for t in &self.txns {
+            for s in [&t.o1, &t.o2] {
+                match *s {
+                    Slot::Nothing => {}
+                    Slot::Put(k, v) => {
+                        orders.insert(k, v);
+                    }
+                    Slot::Remove(k) => {
+                        orders.remove(&k);
+                    }
+                }
+            }
+            out.push(orders.clone());
+        }
+        out
+    }
+}
+
+fn render_order((sku, qty, price): Order) -> String {
+    format!("(sku={sku}, qty={qty}, price={price})")
+}
+
+fn render_product((price, category): Product) -> String {
+    format!("(price={price}, category={category})")
+}
+
+/// A list of maps from `Int` to `Int` as a sink renders it.
+fn render_maps(maps: &[std::collections::BTreeMap<i64, i64>]) -> String {
+    let maps: Vec<String> = maps
+        .iter()
+        .map(|m| {
+            let entries: Vec<String> = m.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+            format!("[{}]", entries.join(", "))
+        })
+        .collect();
+    format!("[{}]", maps.join(", "))
+}
+
+/// The harness program for the view `definition` of type `ty`, with the script of `seed`.
+fn harness_program(ty: &str, definition: &str, script: &Script) -> String {
+    let orders = Script::initial(&script.orders, render_order);
+    let products = Script::initial(&script.products, render_product);
+    let transactions = script.transactions();
+    let definition = definition.replace('\n', "\n    ");
+    formatdoc! {r#"
+        orders: Cell(Map(Int, {{sku: Int, qty: Int, price: Int}})) := {orders}
+        products: Cell(Map(Int, {{price: Int, category: Int}})) := {products}
+        out = test_sink()
+
+        def price_of(sku: Int) => Int requires Transaction:
+            match products[sku]:
+                case Option::some(p):
+                    p.price
+                case Option::none:
+                    0
+
+        def category_of(sku: Int) => Int requires Transaction:
+            match products[sku]:
+                case Option::some(p):
+                    p.category
+                case Option::none:
+                    0
+
+        @Materialize
+        def view() => {ty} requires Transaction:
+            {definition}
+
+        steps := 0
+        for t in {transactions}:
+            steps += 1
+            with begin():
+                if t.o1.op == 1:
+                    orders[t.o1.k] := t.o1.v
+                if t.o1.op == 2:
+                    orders.remove(t.o1.k)
+                if t.p.op == 1:
+                    products[t.p.k] := t.p.v
+                if t.p.op == 2:
+                    products.remove(t.p.k)
+                if t.o2.op == 1:
+                    orders[t.o2.k] := t.o2.v
+                if t.o2.op == 2:
+                    orders.remove(t.o2.k)
+                out << view()
+    "#}
+}
+
+/// What `code` feeds `out`, rendered.
+fn fed(code: &str) -> String {
+    match crate::it::differential::run_compiled(code) {
+        crate::it::differential::Compiled::Value(v) => v.to_string(),
+        other => panic!("the program produced no value: {other}\n  program:\n{code}"),
+    }
+}
+
+/// The script of the harness's `seed`: eight transactions, over cells that start empty for an
+/// odd seed and with entries for an even one.
+fn harness_script(seed: u64) -> Script {
+    Script::new(seed, seed.is_multiple_of(2), 8)
+}
+
+/// The view `definition` materialized feeds what the plain function feeds, over the script of
+/// `seed`.
+fn check_harness(ty: &str, definition: &str, seed: u64) {
+    let script = harness_script(seed);
+    let code = harness_program(ty, definition, &script);
+    let plain = fed(&code.replace("@Materialize\n", ""));
+    let materialized = fed(&code);
+    assert_eq!(materialized, plain, "program:\n{code}");
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(600))]
+#[case::filtered_sum("Int", "sum([o.qty for o in values(orders) if o.qty > 1])")]
+#[case::per_key_sum(
+    "Map(Int, Int)",
+    "box([sum([o.qty for o in g]) for g in groupby(values(orders), \\o -> o.sku)])"
+)]
+#[case::per_key_count(
+    "Map(Int, Int)",
+    "box([sum([1 for o in g]) for g in groupby(values(orders), \\o -> o.sku)])"
+)]
+#[case::per_key_filtered_sum(
+    "Map(Int, Int)",
+    "box([sum([o.qty * o.price for o in g if o.price > 2]) for g in groupby(values(orders), \\o -> o.sku)])"
+)]
+#[case::lookup_join("Int", "sum([o.qty * price_of(o.sku) for o in values(orders)])")]
+#[case::per_group_max(
+    "Map(Int, Int)",
+    "box([max([o.price for o in g]) for g in groupby(values(orders), \\o -> o.sku)])"
+)]
+#[case::per_group_min(
+    "Map(Int, Int)",
+    "box([min([o.price for o in g]) for g in groupby(values(orders), \\o -> o.sku)])"
+)]
+#[case::pointwise_collection(
+    "Map(Int, Int)",
+    "box([o.qty * 2 for o in values(orders) if o.qty > 1])"
+)]
+#[case::set_of_skus("Set(Int)", "box(set([o.sku for o in values(orders)]))")]
+#[case::set_of_filtered_skus("Set(Int)", "box(set([o.sku for o in values(orders) if o.qty > 1]))")]
+fn harness(#[case] ty: &str, #[case] definition: &str, #[values(1, 2, 3, 4)] seed: u64) {
+    check_harness(ty, definition, seed);
+}
+
+/// A group-by over a filtered source, whose plain function answers wrongly
+/// (`pin_a_group_by_over_a_filtered_cell_sums_every_group_alike`), checked against the value the
+/// script computes: for each SKU of an order with `qty > 1`, the aggregate of those orders' `field`.
+#[rstest]
+#[timeout(Duration::from_secs(600))]
+#[case::sum("sum", "qty")]
+#[case::min("min", "price")]
+#[case::max("max", "price")]
+fn harness_groups_of_a_filtered_source(
+    #[case] aggregate: &str,
+    #[case] field: &str,
+    #[values(1, 2, 3, 4)] seed: u64,
+) {
+    let script = harness_script(seed);
+    let definition = format!(
+        "box([{aggregate}([o.{field} for o in g]) for g in groupby([o for o in values(orders) if o.qty > 1], \\o -> o.sku)])"
+    );
+    let code = harness_program("Map(Int, Int)", &definition, &script);
+    let expected: Vec<_> = script
+        .orders_after_each()
+        .iter()
+        .map(|orders| {
+            let mut groups = std::collections::BTreeMap::<i64, i64>::new();
+            for &(sku, qty, price) in orders.values().filter(|o| o.1 > 1) {
+                let v = if field == "qty" { qty } else { price };
+                groups
+                    .entry(sku)
+                    .and_modify(|g| {
+                        *g = match aggregate {
+                            "sum" => *g + v,
+                            "min" => (*g).min(v),
+                            _ => (*g).max(v),
+                        }
+                    })
+                    .or_insert(v);
+            }
+            groups
+        })
+        .collect();
+    assert_eq!(fed(&code), render_maps(&expected), "program:\n{code}");
+}
+
+// ---------------------------------------------------------------------------
+// Compiler defects met by views, pinned on the smallest program that shows each
+// ---------------------------------------------------------------------------
+
+/// `n` order records as a CHL list literal.
+fn order_records(n: usize) -> String {
+    let records: Vec<String> = (0..n)
+        .map(|i| format!("(sku={}, qty={}, price={})", i % 50, i % 7, i % 11))
+        .collect();
+    format!("[{}]", records.join(", "))
+}
+
+// PIN: a cell initialised with a list of 1,000 record literals takes about 107 s to compile in a
+// release build, with or without a view.
+#[test]
+#[ignore = "compiles for about 107 s in a release build: a list literal of 1,000 records"]
+fn pin_a_cell_of_a_thousand_record_literals_compiles_quickly() {
+    let code = formatdoc! {"
+        orders: Cell(List({{sku: Int, qty: Int, price: Int}})) := box({records})
+        out = test_sink()
+        with begin():
+            out << sum([o.qty for o in values(orders)])
+    ", records = order_records(1_000)};
+    let start = std::time::Instant::now();
+    fed(&code);
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "compiled in {:?}",
+        start.elapsed()
+    );
+}
+
+// PIN: a `map([...])` literal of 1,000 pairs takes about 23 s to compile in a release build.
+#[test]
+#[ignore = "compiles for about 23 s in a release build, 76 s in a test build: a map literal of 1,000 pairs"]
+fn pin_a_map_literal_of_a_thousand_pairs_compiles_quickly() {
+    let pairs: Vec<String> = (0..1_000).map(|i| format!("({i}, {})", i % 7)).collect();
+    let code = formatdoc! {"
+        orders: Cell(Map(Int, Int)) := box(map([{pairs}]))
+        out = test_sink()
+        with begin():
+            out << sum([q for q in values(orders)])
+    ", pairs = pairs.join(", ")};
+    let start = std::time::Instant::now();
+    fed(&code);
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "compiled in {:?}",
+        start.elapsed()
+    );
+}
+
+// PIN: a materialized lookup join whose looked-up cell is initialised from a comprehension fails
+// operator conversion: the seed of the index is a list literal reaching op-conversion with no
+// input.
+#[test]
+#[should_panic(expected = "list literal reached op-conversion without an input")]
+fn pin_a_join_over_a_cell_initialised_from_a_comprehension() {
+    check_view(
+        indoc! {r#"
+            orders: Cell(Map(Int, {sku: Int, qty: Int})) := box(map([(1, (sku=1, qty=2))]))
+            products: Cell(Map(Int, {price: Int})) := box(map([(s, (price=s * 2)) for s in [1, 2]]))
+            out = test_sink()
+
+            def price_of(sku: Int) => Int requires Transaction:
+                match products[sku]:
+                    case Option::some(p):
+                        p.price
+                    case Option::none:
+                        0
+
+            @Materialize
+            def view() => Int requires Transaction:
+                sum([o.qty * price_of(o.sku) for o in values(orders)])
+
+            with begin():
+                products[1] := (price=5)
+                out << view()
+        "#},
+        "[10]",
+    );
+}
+
+// PIN: a materialized join over two cells, written by separate top-level transactions, panics in
+// the transaction phase's `splice_stores`: a cell escapes its binder.
+#[test]
+#[should_panic(expected = "escaped its binder")]
+fn pin_a_join_written_by_separate_top_level_transactions() {
+    check_view(
+        indoc! {r#"
+            orders: Cell(Map(Int, {sku: Int, qty: Int})) := empty_map()
+            products: Cell(Map(Int, {price: Int})) := empty_map()
+            out = test_sink()
+
+            def price_of(sku: Int) => Int requires Transaction:
+                match products[sku]:
+                    case Option::some(p):
+                        p.price
+                    case Option::none:
+                        0
+
+            @Materialize
+            def view() => Int requires Transaction:
+                sum([o.qty * price_of(o.sku) for o in values(orders)])
+
+            with begin():
+                products[1] := (price=5)
+            with begin():
+                orders[1] := (sku=1, qty=2)
+            with begin():
+                out << view()
+        "#},
+        "[10]",
+    );
+}
+
+// PIN: a group-by over the values of a boxed filtered comprehension of a cell, in a function read
+// in a transaction, fails the post-lambda-elim scope check: a curried morphism's type reads the
+// comprehension's `__anf` binder outside its `let`.
+#[test]
+// A debug build refuses at the scope check; a build without debug assertions fails later.
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "is read by a type that nothing around it binds")
+)]
+#[cfg_attr(
+    not(debug_assertions),
+    should_panic(expected = "post-lambda-elim produced an invalid tree")
+)]
+fn pin_a_group_by_over_a_boxed_filtered_cell() {
+    check_sink(
+        indoc! {r#"
+            orders: Cell(Map(Int, {sku: Int, qty: Int})) := box(map([(1, (sku=1, qty=2)), (2, (sku=1, qty=1))]))
+            out = test_sink()
+            def view() => Map(Int, Int) requires Transaction:
+                kept = box([o for o in values(orders) if o.qty > 1])
+                box([sum([o.qty for o in g]) for g in groupby(values(kept), \o -> o.sku)])
+            with begin():
+                out << view()
+        "#},
+        "[[1: 2]]",
+    );
+}
+
+// PIN: a cell initialised with a group-by over a map literal fails the post-lambda-elim check: the
+// literal's copies in the group-by's types disagree. Over a `let`-bound literal it compiles.
+#[test]
+#[should_panic(expected = "post-lambda-elim produced an invalid tree")]
+fn pin_a_cell_initialised_with_a_group_by_over_a_map_literal() {
+    check_sink(
+        indoc! {r#"
+            m: Cell(Map(Int, Int)) := box([sum([o.price for o in g]) for g in groupby(values(box(map([(1, (sku=1, price=5)), (2, (sku=2, price=1))]))), \o -> o.sku)])
+            out = test_sink()
+            with begin():
+                out << sum([g for g in values(m)])
+        "#},
+        "[6]",
+    );
+}
+
+/// The nodes inside the transactions of `code` after inlining, where the splice has placed each
+/// write's maintenance.
+fn nodes_in_transactions_after_inline(code: &str) -> usize {
+    fn count(e: &cambra::ccl::Expr) -> usize {
+        let mut n = 1;
+        e.walk_children(|c| n += count(c));
+        n
+    }
+    fn go(e: &cambra::ccl::Expr) -> usize {
+        if let cambra::ccl::TypedExprNode::Begin { body, .. } = &e.node {
+            return count(body);
+        }
+        let mut n = 0;
+        e.walk_children(|c| n += go(c));
+        n
+    }
+    go(&compile_to(&LoadedProgram::test(code), Phase::Inline).expect("the program compiles"))
+}
+
+/// One write's maintenance, spliced before the write, is bounded after inlining. Each budget is
+/// the size measured, 189, 253 and 229 nodes, with a tenth added. Every part of a view is derived
+/// in one walk over one set of bindings, so the written entry's position, the count read there
+/// and the filter's test are computed once per phase; with each part derived on its own the three
+/// measured 287, 443 and 269.
+#[rstest]
+#[case::group_sum(0, 208)]
+#[case::group_min(1, 278)]
+#[case::lookup_join(2, 252)]
+fn a_single_write_inlines_within_a_node_budget(#[case] view: usize, #[case] budget: usize) {
+    let nodes = nodes_in_transactions_after_inline(&a_single_write_of(view));
+    assert!(
+        nodes <= budget,
+        "a single maintained write inlines to {nodes} nodes, over its budget of {budget}"
+    );
+}
+
+// PIN: a function that writes a cell cannot be bound inside a transaction, so the maintenance of
+// several writes of one source in a transaction is copied at each write rather than bound once
+// in the transaction and called. Lowering refuses the declaration in the block; a top-level
+// function that writes is inlined at each call before the splice runs.
+#[test]
+#[should_panic(expected = "A declaration goes above the block")]
+fn pin_a_function_bound_in_a_transaction_writes_a_cell() {
+    check_sink(
+        indoc! {r#"
+            total: Cell(Int) := 0
+            out = test_sink()
+            with begin():
+                def bump(n: Int):
+                    total := total + n
+                bump(1)
+                bump(2)
+                out << total
+        "#},
+        "[3]",
+    );
+}
+
+/// A program over `orders` and `products` that declares `definition` as a view of type `ty` and
+/// reads it in a transaction that writes both cells.
+fn view_program(ty: &str, definition: &str) -> String {
+    formatdoc! {r#"
+        orders: Cell(Map(Int, {{sku: Int, qty: Int}})) := empty_map()
+        products: Cell(Map(Int, {{price: Int, category: Int}})) := empty_map()
+
+        def price_of(sku: Int) => Int requires Transaction:
+            match products[sku]:
+                case Option::some(p):
+                    p.price
+                case Option::none:
+                    0
+
+        def category_of(sku: Int) => Int requires Transaction:
+            match products[sku]:
+                case Option::some(p):
+                    p.category
+                case Option::none:
+                    0
+
+        @Materialize
+        def view() => {ty} requires Transaction:
+            {definition}
+
+        with begin():
+            orders[1] := (sku=1, qty=2)
+            products[1] := (price=3, category=4)
+            _ = view()
+    "#}
+}
+
+/// The refusal of `definition` as a view of type `ty` over `orders` and `products`: its message
+/// and the source text its span covers.
+fn view_refusal(ty: &str, definition: &str) -> (String, String) {
+    program_refusal(&view_program(ty, definition))
+}
+
+/// The one refusal of `code`: its message and the source text its span covers.
+fn program_refusal(code: &str) -> (String, String) {
+    use cambra::ccl::context::{CompileError, GlobalContext, compile_program};
+    let mut ctx = GlobalContext::default();
+    let program = LoadedProgram::test(code);
+    let Err(errs) = compile_program(&mut ctx, &program) else {
+        panic!("expected the view to be refused, but the program compiled");
+    };
+    let [CompileError::Unsupported { message, span, .. }] = errs.as_slice() else {
+        panic!("expected one unsupported-program error, got {errs:?}");
+    };
+    assert_eq!(
+        span.file,
+        program.sources().root(),
+        "{message}: the span is outside the program"
+    );
+    (message.clone(), code[span.start..span.end].to_string())
+}
+
+/// A view whose derivative costs `∞`, or needs a loop over an index group, is refused at the
+/// program's subterm that reads, and the refusal names the read.
+#[rstest]
+#[case::groups_whose_members_look_up_a_written_cell(
+    "Map(Int, Int)",
+    "box([max([price_of(o.sku) for o in g]) for g in groupby(values(orders), \\o -> o.qty)])",
+    "computes a value that looks `products` up at keys the entries of `orders` compute, at every \
+     position an index on a lookup of `products` holds for the written key",
+    "[max([price_of(o.sku) for o in g]) for g in groupby(values(orders), \\o -> o.qty)]"
+)]
+#[case::a_filtered_join_grouped_by_a_looked_up_field(
+    "Map(Int, Int)",
+    "box([sum([o.qty * price_of(o.sku) for o in g]) for g in groupby([o for o in values(orders) if o.qty > 1], \\o -> category_of(o.sku))])",
+    "computes a value that looks `products` up at keys the entries of `orders` compute, at every \
+     position an index on a lookup of `products` holds for the written key",
+    "[sum([o.qty * price_of(o.sku) for o in g]) for g in groupby([o for o in values(orders) if o.qty > 1], \\o -> category_of(o.sku))]"
+)]
+#[case::groups_keyed_through_a_lookup(
+    "Map(Int, Int)",
+    "box([sum([o.qty for o in g]) for g in groupby(values(orders), \\o -> category_of(o.sku))])",
+    "computes a value that looks `products` up at keys the entries of `orders` compute, at every \
+     position an index on a lookup of `products` holds for the written key",
+    "[sum([o.qty for o in g]) for g in groupby(values(orders), \\o -> category_of(o.sku))]"
+)]
+#[case::max_over_a_whole_cell(
+    "Int",
+    "max([o.qty for o in values(orders)])",
+    "computes `max` over one group, which a removal of the extreme value reads whole, again from \
+     every entry of `orders` at each write",
+    "[o.qty for o in values(orders)]"
+)]
+#[case::a_join(
+    "Int",
+    "sum([o.qty * p.price for o in values(orders) for p in values(products)])",
+    "computes a value that each changed position evaluates over all of `products`, again from \
+     every entry of `products` at each write",
+    "[o.qty * p.price for o in values(orders) for p in values(products)]"
+)]
+#[case::lookups_at_two_keys_reentered(
+    "Int",
+    "sum([price_of(o.sku) + price_of(o.qty) for o in values(orders)])",
+    "computes a value that looks `products` up at keys the entries of `orders` compute, at every \
+     position an index on a lookup of `products` holds for the written key",
+    "[price_of(o.sku) + price_of(o.qty) for o in values(orders)]"
+)]
+#[case::a_stored_collection_of_lookups(
+    "Map(Int, Int)",
+    "box([price_of(o.sku) for o in values(orders)])",
+    "computes a value that looks `products` up at keys the entries of `orders` compute, at every \
+     position an index on a lookup of `products` holds for the written key",
+    "[price_of(o.sku) for o in values(orders)]"
+)]
+#[case::a_guard_looking_up_a_constant_key(
+    "Int",
+    "sum([o.qty for o in values(orders) if o.qty > price_of(1)])",
+    "computes a value that looks `products` up at keys the entries of `orders` compute, at every \
+     position an index on a lookup of `products` holds for the written key",
+    "[o.qty for o in values(orders) if o.qty > price_of(1)]"
+)]
+#[case::a_distinct_count(
+    "Int",
+    "sum([1 for s in set([o.sku for o in values(orders)])])",
+    "computes a comprehension over keys that reads `orders` other than in the groups of its own \
+     entries, again from every entry of `orders` at each write",
+    "[1 for s in set([o.sku for o in values(orders)])]"
+)]
+fn a_refusal_names_the_subterm_and_its_read(
+    #[case] ty: &str,
+    #[case] definition: &str,
+    #[case] message: &str,
+    #[case] subterm: &str,
+) {
+    let (refusal, span) = view_refusal(ty, definition);
+    assert!(refusal.contains(message), "{refusal}");
+    assert_eq!(span, subterm);
+}
+
+/// A write of `orders` changes the view by `qty` times a sum over `rates`, which no write
+/// changes. The maintenance evaluates that sum at each write, over every entry of `rates`, so the
+/// view is refused although the change itself is additive.
+#[test]
+fn a_change_that_evaluates_an_aggregate_over_an_unwritten_cell_is_refused() {
+    let code = indoc! {r#"
+        orders: Cell(Map(Int, {sku: Int, qty: Int})) := empty_map()
+        rates: Cell(Map(Int, Int)) := empty_map()
+
+        @Materialize
+        def view() => Int requires Transaction:
+            sum([o.qty * sum([r for r in values(rates)]) for o in values(orders)])
+
+        with begin():
+            orders[1] := (sku=1, qty=2)
+            rates[1] := 2
+            _ = view()
+    "#};
+    let (refusal, span) = program_refusal(code);
+    assert!(
+        refusal.contains(
+            "computes a value that each changed position evaluates over all of `rates`, again \
+             from every entry of `rates` at each write"
+        ),
+        "{refusal}"
+    );
+    assert_eq!(
+        span,
+        "[o.qty * sum([r for r in values(rates)]) for o in values(orders)]"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Re-entry: maintenance through a loop over an index group
+// ---------------------------------------------------------------------------
+
+/// The views a write of `products` reaches through lookups whose consumer is not linear: their
+/// maintenance re-enters the removal and the insertion of each order an index holds for the
+/// written product (`src/ccl/design/incremental.md`, "Re-entry").
+const REENTERED_VIEWS: [(&str, &str); 4] = [
+    (
+        "Map(Int, Int)",
+        "box([max([price_of(o.sku) for o in g]) for g in groupby(values(orders), \\o -> o.qty)])",
+    ),
+    (
+        "Map(Int, Int)",
+        "box([sum([o.qty * price_of(o.sku) for o in g]) for g in groupby([o for o in values(orders) if o.qty > 1], \\o -> category_of(o.sku))])",
+    ),
+    (
+        "Map(Int, Int)",
+        "box([sum([o.qty for o in g]) for g in groupby(values(orders), \\o -> category_of(o.sku))])",
+    ),
+    (
+        "Map(Int, Int)",
+        "box([price_of(o.sku) for o in values(orders)])",
+    ),
+];
+
+/// The phases a compilation of `code` completes, in order, and how the next one fails.
+fn phases_reached(code: &str) -> (Vec<Phase>, String) {
+    let phases = [
+        Phase::Infer,
+        Phase::Inline,
+        Phase::Transact,
+        Phase::Letrec,
+        Phase::EraseRefinements,
+        Phase::Channelize,
+        Phase::LambdaElim,
+        Phase::Planning,
+        Phase::Convert,
+    ];
+    let mut reached = Vec::new();
+    for phase in phases {
+        let compiled = std::panic::catch_unwind(|| compile_to(&LoadedProgram::test(code), phase));
+        match compiled {
+            Ok(Ok(_)) => reached.push(phase),
+            Ok(Err(errors)) => return (reached, format!("{errors:?}")),
+            Err(panic) => {
+                let message = panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_default();
+                return (reached, message);
+            }
+        }
+    }
+    (reached, String::new())
+}
+
+/// With the gate lifted, each composed view's maintenance passes inference and the type checks
+/// after inlining. The view whose maintenance writes a group's members inside the loop fails
+/// mutability elimination; the other three compile through op-conversion.
+#[test]
+fn reentered_views_compile_as_far_as_planning_goes() {
+    use Phase::*;
+    const ALL: [Phase; 9] = [
+        Infer,
+        Inline,
+        Transact,
+        Letrec,
+        EraseRefinements,
+        Channelize,
+        LambdaElim,
+        Planning,
+        Convert,
+    ];
+    let _gate = cambra::ccl::materialize::lift_reentry_gate();
+    let expected: [(usize, &str); 4] = [
+        (
+            2,
+            "freshening a copied term requires one binding site for each name",
+        ),
+        (ALL.len(), ""),
+        (ALL.len(), ""),
+        (ALL.len(), ""),
+    ];
+    for ((ty, definition), (phases, failure)) in REENTERED_VIEWS.into_iter().zip(expected) {
+        let (reached, message) = phases_reached(&view_program(ty, definition));
+        assert_eq!(reached, ALL[..phases], "view {definition}: {message}");
+        assert!(message.contains(failure), "view {definition}: {message}");
+    }
+}
+
+/// Pins the harness program of a view grouped by a looked-up field, with the gate lifted: its
+/// compilation passes 19 GB of memory within 40 s, copying and checking terms. Each transaction
+/// of the harness writes `orders` twice and `products` once under `if`s, and each `products`
+/// write re-enters the group's count, members and sum in two loops.
+#[test]
+#[ignore = "compiles past 19 GB of memory: the harness program of a view grouped by a looked-up field"]
+fn pin_a_view_grouped_by_a_looked_up_field_compiles_in_the_harness() {
+    let _gate = cambra::ccl::materialize::lift_reentry_gate();
+    let (ty, definition) = REENTERED_VIEWS[2];
+    check_harness(ty, definition, 1);
+}
+
+/// A write of `products` inside the transaction is preceded by the loop that removes the orders
+/// the index holds for the written key and followed by the loop that inserts them again.
+#[test]
+fn a_reentered_write_sits_between_its_removal_and_insertion_loops() {
+    use cambra::ccl::TypedExprNode;
+    use cambra::ccl::place::PlaceRoot;
+    let _gate = cambra::ccl::materialize::lift_reentry_gate();
+    let (ty, definition) = REENTERED_VIEWS[3];
+    let expr = compile_to(
+        &LoadedProgram::test(view_program(ty, definition)),
+        Phase::Inline,
+    )
+    .expect("the view's maintenance passes inference");
+    #[derive(Debug, PartialEq)]
+    enum Event {
+        Loop(Vec<Event>),
+        Write(String),
+    }
+    fn events(e: &cambra::ccl::Expr, out: &mut Vec<Event>) {
+        match &e.node {
+            TypedExprNode::For { .. } => {
+                let mut inner = Vec::new();
+                e.walk_children(|c| events(c, &mut inner));
+                out.push(Event::Loop(inner));
+                return;
+            }
+            TypedExprNode::MutWrite { place, .. } => {
+                if let PlaceRoot::Binding(name) = &place.root {
+                    out.push(Event::Write(name.base().to_string()));
+                }
+            }
+            _ => {}
+        }
+        e.walk_children(|c| events(c, out));
+    }
+    let mut seen = Vec::new();
+    events(&expr, &mut seen);
+    let at = seen
+        .iter()
+        .position(|e| *e == Event::Write("products".into()))
+        .expect("the transaction writes products");
+    let writes_view = |e: &Event| matches!(e, Event::Loop(inner) if inner.contains(&Event::Write("view'0".into())));
+    assert!(at > 0 && writes_view(&seen[at - 1]), "events: {seen:?}");
+    assert!(
+        seen.get(at + 1).is_some_and(writes_view),
+        "events: {seen:?}"
+    );
+}
+
+/// Pins the mutability-elimination failure on a re-entry loop inside a transaction that runs
+/// once per position of an outer loop: freshening a copied term finds two binding sites of one
+/// name (`__hist`) in it.
+#[test]
+#[should_panic(expected = "freshening a copied term requires one binding site for each name")]
+fn pin_a_reentered_view_in_a_looped_transaction() {
+    let _gate = cambra::ccl::materialize::lift_reentry_gate();
+    let (ty, definition) = REENTERED_VIEWS[3];
+    check_harness(ty, definition, 1);
+}
+
+/// A view read at a key inside a function that a transaction calls answers the entry after the
+/// transaction's write.
+#[test]
+fn a_view_read_at_a_key_in_a_function() {
+    check_sink(
+        indoc! {r#"
+            orders: Cell(Map(Int, {sku: Int, qty: Int})) := empty_map()
+            out = test_sink()
+
+            @Materialize
+            def view() => Map(Int, Int) requires Transaction:
+                box([sum([o.qty for o in g]) for g in groupby(values(orders), \o -> o.sku)])
+
+            def qty_of(sku: Int) => Int requires Transaction:
+                match view()[sku]:
+                    case Option::some(n):
+                        n
+                    case Option::none:
+                        0
+
+            for t in [(k=1, sku=1), (k=2, sku=1)]:
+                with begin():
+                    orders[t.k] := (sku=t.sku, qty=2)
+                    out << qty_of(t.sku)
+        "#},
+        "[2, 4]",
+    );
+}
+
+/// The storefront rollup of `the_storefront_as_a_plain_function` as a materialized view. It
+/// stops at the active-customer count, which reads `customers` by lookups at keys the orders
+/// compute: the gated re-entry refuses it, and with the gate lifted the distinct count over each
+/// region's customers is refused, a comprehension over a set's keys.
+#[test]
+fn the_storefront_as_a_materialized_view_is_refused_at_its_distinct_count() {
+    let code = indoc! {r#"
+        orders: Cell(Map(String, {customer: String, items: List({sku: String, qty: Int}), status: String})) := empty_map()
+        products: Cell(Map(String, {price: Int, category: String})) := empty_map()
+        customers: Cell(Map(String, {region: String, tier: String})) := empty_map()
+
+        def price_of(sku: String) => Int requires Transaction:
+            match products[sku]:
+                case Option::some(p):
+                    p.price
+                case Option::none:
+                    0
+
+        def category_of(sku: String) => String requires Transaction:
+            match products[sku]:
+                case Option::some(p):
+                    p.category
+                case Option::none:
+                    ""
+
+        def region_of(customer: String) => String requires Transaction:
+            match customers[customer]:
+                case Option::some(c):
+                    c.region
+                case Option::none:
+                    ""
+
+        @Materialize
+        def storefront() => Map(String, {top: Int, active: Int}) requires Transaction:
+            live = [o for o in values(orders) if o.status != "cancelled"]
+            lines = [(region_of(o.customer), category_of(it.sku), it.qty * price_of(it.sku)) for o in live for it in o.items]
+            rev = [sum([l.2 for l in g]) for g in groupby(lines, \l -> (l.0, l.1))]
+            top = [max([t for t in g]) for g in groupby(rev, \t -> 0)]
+            pairs = [(region_of(o.customer), o.customer) for o in live]
+            active = [sum([1 for c in set([p.1 for p in g])]) for g in groupby(pairs, \p -> p.0)]
+            box([(top=0, active=n) for n in active])
+
+        with begin():
+            customers["u1"] := (region="eu", tier="a")
+            products["p"] := (price=3, category="toys")
+            orders["o1"] := (customer="u1", items=box([(sku="p", qty=2)]), status="paid")
+            _ = storefront()
+    "#};
+    let subterm = "[(top=0, active=n) for n in active]";
+    let (refusal, span) = program_refusal(code);
+    assert!(
+        refusal.contains(
+            "computes a value that looks `customers` up at keys the entries of `orders` compute"
+        ),
+        "{refusal}"
+    );
+    assert_eq!(span, subterm);
+    let _gate = cambra::ccl::materialize::lift_reentry_gate();
+    let (refusal, span) = program_refusal(code);
+    assert!(
+        refusal
+            .contains("computes a comprehension, again from every entry of `orders` at each write"),
+        "{refusal}"
+    );
+    assert_eq!(span, subterm);
+}

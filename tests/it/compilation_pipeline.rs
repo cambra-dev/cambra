@@ -32,6 +32,7 @@ mod generators_udf_poly;
 mod joins_aggregates_groupby;
 mod key_collections;
 mod lookups;
+mod materialized_views;
 mod misc;
 mod module_checks;
 mod module_nominal_types;

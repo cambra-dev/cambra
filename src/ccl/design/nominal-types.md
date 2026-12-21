@@ -611,7 +611,7 @@ order"). A value carries the order of the definition it was built under. A compi
 such as `Option`, which the runtime builds values of too, keeps plain tags.
 The reload guard compares extents, which leave out the type's name and its declaration's
 refinements, so it refuses every variable whose type mentions a nominal type
-([program-evolution.md, "Six refusals"](program-evolution.md#six-refusals)).
+([program-evolution.md, "Seven refusals"](program-evolution.md#seven-refusals)).
 
 ---
 

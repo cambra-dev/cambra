@@ -5258,3 +5258,79 @@ fn a_reload_waits_for_a_whole_transaction_cell_before_resuming_its_writer() {
         "the edited writer processes the waiting item once"
     );
 }
+
+/// A program keeping the materialized view `total` over `qty`, which one transaction writes and
+/// reads: a view nothing calls is dropped.
+const VIEW_OVER_QTY: &str = indoc! {r#"
+    qty: Cell(Map(String, Int)) := box(map([("btc", 2)]))
+    @Materialize
+    def total() => Int requires Transaction:
+        sum([q for q in values(qty)])
+    for c in [1]:
+        with begin():
+            qty["sol"] := 3
+            _ = total()
+    await_final(qty)
+"#};
+
+/// The value the running program holds for the variable whose path renders `path`.
+fn held_at(live: &LiveProgram, path: &str) -> Option<Value> {
+    live.held_state(MAIN_BRANCH)
+        .expect("the main branch")
+        .into_iter()
+        .find(|(p, _)| p.to_string() == path)
+        .map(|(_, v)| v)
+}
+
+/// A view's cell carries across a reload that leaves the view's definition unchanged, and a
+/// version that drops the view drops its cell without refusing: the cell holds only what its
+/// source determines.
+#[test]
+fn a_view_carries_unchanged_and_may_be_dropped() {
+    let mut ctx = GlobalContext::default();
+    let mut live = LiveProgram::start_text(&mut ctx, VIEW_OVER_QTY).expect("v1 compiles");
+    let _ = drive_main_map(&mut ctx, &mut live);
+    assert_eq!(held_at(&live, "`total`.`total'0`"), Some(Value::int(5)));
+
+    live.reload_text(&mut ctx, MAIN_BRANCH, VIEW_OVER_QTY)
+        .expect("an unchanged view carries");
+    let _ = drive_main_map(&mut ctx, &mut live);
+    assert_eq!(held_at(&live, "`total`.`total'0`"), Some(Value::int(5)));
+
+    let dropped = VIEW_OVER_QTY.replace("@Materialize\n", "");
+    live.reload_text(&mut ctx, MAIN_BRANCH, &dropped)
+        .expect("a version may drop a view");
+    let _ = drive_main_map(&mut ctx, &mut live);
+    assert_eq!(held_at(&live, "`total`.`total'0`"), None);
+}
+
+/// A view a version adds, or whose definition it changes, over a cell holding state would
+/// start from the definition over the cell's initial value, so the reload is refused. The
+/// hidden cell's seed holds the source's initial value, so changing that value changes the
+/// view's cells too.
+#[rstest]
+#[case::added(VIEW_OVER_QTY.replace("@Materialize\n", ""), VIEW_OVER_QTY.to_string())]
+#[case::changed(
+    VIEW_OVER_QTY.to_string(),
+    VIEW_OVER_QTY.replace("sum([q for q in", "sum([q * 10 for q in")
+)]
+#[case::source_initial_value(
+    VIEW_OVER_QTY.to_string(),
+    VIEW_OVER_QTY.replace(r#"("btc", 2)"#, r#"("btc", 4)"#)
+)]
+fn a_view_added_or_changed_over_held_state_is_refused(#[case] v1: String, #[case] v2: String) {
+    let mut ctx = GlobalContext::default();
+    let mut live = LiveProgram::start_text(&mut ctx, &v1).expect("v1 compiles");
+    let _ = drive_main_map(&mut ctx, &mut live);
+    let rendered = match live.reload_text(&mut ctx, MAIN_BRANCH, &v2) {
+        Ok(_) => panic!("`qty` holds state the view's cells would not start from"),
+        Err(errors) => format!("{errors:?}"),
+    };
+    assert!(
+        rendered.contains(
+            "this version adds the materialized view `total`, or changes its definition, over \
+             `qty`, which holds state"
+        ),
+        "the refusal names the view and the cell, got {rendered}",
+    );
+}

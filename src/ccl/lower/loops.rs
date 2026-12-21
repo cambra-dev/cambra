@@ -644,6 +644,12 @@ fn lower_for_body_stmts_scoped(
                 return Err(builtin_misplaced(*builtin));
             }
             ChlStmt::FunctionDef {
+                materialize: Some(materialize),
+                ..
+            } => {
+                return Err(crate::ccl::materialize::not_at_top_level(materialize.span));
+            }
+            ChlStmt::FunctionDef {
                 owner: None,
                 name,
                 type_params,
@@ -653,6 +659,7 @@ fn lower_for_body_stmts_scoped(
                 causes,
                 body: fn_body,
                 builtin: None,
+                materialize: None,
             } => {
                 let name_str = name.node.as_str().to_string();
                 if mutation_scope.contains(&name_str) {

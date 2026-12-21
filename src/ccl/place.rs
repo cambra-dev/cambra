@@ -1402,24 +1402,12 @@ pub(crate) fn select_entry(
         return Expr::apply(key, container).with_ty(entry);
     }
     let option = option.expect("a tree that indexes a partial collection links `std`'s `Option`");
-    let answer = Type::option_of(option, entry.clone());
-    let pair = Expr::tuple(vec![container, key]);
-    let pair_ty = Type::tuple(pair_types(&pair));
-    let pair = pair.with_ty(pair_ty.clone());
-    let lookup = Expr::builtin(crate::ccl::Builtin::LookupChecked)
-        .with_ty(Type::fun(pair_ty, answer.clone()));
-    let looked_up = Expr::apply(pair, lookup).with_ty(answer.clone());
+    let looked_up = crate::ccl::typed::lookup_checked(container, key, option);
+    let answer = looked_up.ty.clone();
     let some = crate::ccl::FieldKey::Name(option.tag(crate::ccl::V_SOME.name()));
     let payload = Expr::builtin(crate::ccl::Builtin::VariantProject(some))
         .with_ty(Type::fun(answer, entry.clone()));
     Expr::apply(looked_up, payload).with_ty(entry)
-}
-
-fn pair_types(pair: &Expr) -> Vec<Type> {
-    let TypedExprNode::Tuple(elts) = &pair.node else {
-        unreachable!("built a tuple")
-    };
-    elts.iter().map(|e| e.ty.clone()).collect()
 }
 
 /// Visit every place type in `ty`, with whether it stands where a place may: the whole type of a

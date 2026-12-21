@@ -287,7 +287,8 @@ why the refinement separator moved off `|`.
 one ([Reloading a nominal type](#reloading-a-nominal-type)). Its argument there is a path:
 `@RenamedFrom(Price)`, `@RenamedFrom(old_mod::Price)`, `@RenamedFrom(circ)`.
 
-**[Decided]** — `@Materialize` decorates a view `def` ([8.11 Views](#811-views)). **[Open]** — a
+`@Materialize` decorates a view `def` at a module's top level ([8.11 Views](#811-views)).
+**[Planned]** — `@Materialize(realm=R, delay=t)` parses, and lowering refuses it. **[Open]** — a
 decorator that declares an index by its source cell and field, and the declaration it decorates.
 
 ### 1.10 Semicolons
@@ -6811,8 +6812,8 @@ with begin():
 
 ### 8.11 Views
 
-**[Decided]** ([mutability.md, "Views"](../src/ccl/design/mutability.md#views)) — the rules of this
-section.
+The design is [mutability.md, "Views"](../src/ccl/design/mutability.md#views). The rules marked
+below are not implemented.
 
 A **view** is a function `() => V requires Transaction` whose definition reads cells:
 
@@ -6830,10 +6831,11 @@ for req in reqs:
 - **A call evaluates the definition at the calling transaction's read version and position.** The
   call above reads `orders` as the transaction holds it, after the transaction's own writes before
   the call.
-- **A view reads the cells and views of one realm.**
-- **A view admits no writes.**
-- **The refinement checker reads a view's definition.** A fact read from a view entails a fact about
-  the cells it reads, as the index below shows.
+- **[Decided]** — **A view reads the cells and views of one realm.**
+- **[Decided]** — **A view admits no writes.** A materialized view's definition holding a write is
+  refused today.
+- **[Decided]** — **The refinement checker reads a view's definition.** A fact read from a view
+  entails a fact about the cells it reads, as the index below shows.
 
 `@Materialize` makes the system maintain a view's value as the cells it reads change. A definition
 whose maintenance the system cannot make incremental is an error.
@@ -6848,8 +6850,39 @@ whose maintenance the system cannot make incremental is an error.
       sum([o.qty for o in values(orders)])
   ```
 
-- **An index is an in-transaction materialized view keyed by the values of a field.** A key absent
-  from an index discharges a deletion obligation
+- **A materialized view is declared at a module's top level, takes no parameters, writes its result
+  type, and requires `Transaction`.** Lowering refuses any other declaration.
+- **Its value is an expression over sums, a map of groups, a map of a comprehension's elements, or
+  a set.** The materialized parts are:
+  - A sum over a comprehension with one `for` clause, whose source is `values(c)` or `keys(c)` of
+    a `Map` cell `c`, or another such comprehension. A count is `sum([1 for k in keys(c)])`.
+  - A sum over a comprehension with a second `for` clause over a list in the first's element,
+    `sum([it.qty for o in values(c) for it in o.items])`.
+  - A map of groups, `box([sum([o.qty for o in g]) for g in groupby(values(c), \o -> o.sku)])`,
+    whose groups aggregate with `sum`, `max` or `min`. The source of a group-by may be filtered.
+  - A map of a comprehension's elements over one cell, as the view's whole value:
+    `box([o.qty * 2 for o in values(c) if o.qty > 1])`.
+  - A set of a comprehension's elements, `box(set([o.sku for o in values(c)]))`. A comprehension
+    over a set's keys, such as a distinct count, is refused.
+
+  Elements and guards read the element and values bound outside the view. They may also read
+  another `Map` cell `d` by a helper that matches on `d[k]`, at one key `k` that the element
+  computes, as `price_of(o.sku)`, where a sum consumes the element. A group-by whose key or
+  members read another cell this way is refused, and so is a map of such elements. A part that
+  evaluates an aggregate over a whole cell at each write, such as
+  `sum([o.qty * sum([r for r in values(rates)]) for o in values(orders)])`, is refused. The rest of
+  the definition may combine the parts, local values and calls of other materialized views. Any
+  other definition is refused with "materialization does not support it yet", at the construct.
+- **A write of a whole entry, `c[k] := v`, a removal, `c.remove(k)`, or a write of the whole cell,
+  `c := m`, is maintained**, in a `with begin():` block, under `if` and `match`, and through a
+  function the write is inlined from.
+  A write of part of an entry, `c[k]!.f := v`, is refused.
+- **A reload carries a materialized view whose definition it leaves unchanged, and may drop one.** A
+  reload that adds a materialized view, or changes its definition or a source's initial value, over
+  a cell holding state is refused.
+
+- **[Decided]** — **An index is an in-transaction materialized view keyed by the values of a
+  field.** A key absent from an index discharges a deletion obligation
   ([Invariants over cell contents](#invariants-over-cell-contents)). The checker reads the index's
   definition, so `k` absent from it entails that no cart's `lines` holds `k`:
 
@@ -6869,9 +6902,9 @@ whose maintenance the system cannot make incremental is an error.
   such an index by the rule "a key absent from the index occurs in no source entry's field" rather
   than by its definition.
 
-A **deferred materialized view**, `@Materialize(realm=R, delay=t)`, is maintained after its sources
-commit, by commits in realm `R`. Without `realm=`, `R` is the default realm. Its `requires` clause
-names its sources' realm:
+**[Planned]** — A **deferred materialized view**, `@Materialize(realm=R, delay=t)`, is maintained
+after its sources commit, by commits in realm `R`. Without `realm=`, `R` is the default realm. Its
+`requires` clause names its sources' realm:
 
 ```python
 type Analytics = {}

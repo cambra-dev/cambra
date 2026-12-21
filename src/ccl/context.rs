@@ -3351,6 +3351,10 @@ fn run_passes(
         }
         None => HashSet::new(),
     };
+    // A view's binder, while its `let` still has the node lowering recorded: monomorphization
+    // binds a specialization of it under `Name::mono` of this name.
+    let view_binders =
+        crate::ccl::materialize::ViewBinder::resolve(&expr, &ctx.lowering_ctx().lowered_views);
     let infer_outcome = recorded(capture_provenance, Phase::Infer, || {
         let out = infer(&mut expr, ctx.inference_ctx());
         if out.is_ok() {
@@ -3497,9 +3501,24 @@ fn run_passes(
         Internal(&'static str, String),
         Unsupported(Located<String>),
     }
+    let std_option = ctx.lowering.std_option.clone();
     expr = recorded(capture_provenance, Phase::Inline, || {
         let expr = transact_phase::materialize_root_refs(expr);
-        let expr = inline::inline_compute_lambdas(expr);
+        // A materialized view's binding and calls stay until the derivation has run on its
+        // term; the residual is then inlined at each call.
+        let views = crate::ccl::materialize::Views::find(&expr, &view_binders);
+        let expr = {
+            let _kept = views.keep();
+            inline::inline_compute_lambdas(expr)
+        };
+        let expr = crate::ccl::materialize::derive(expr, &views, std_option.as_ref())
+            .map_err(Refused::Unsupported)?;
+        let expr = if views.is_empty() {
+            expr
+        } else {
+            inline::inline_compute_lambdas(expr)
+        };
+        let expr = crate::ccl::materialize::splice(expr).map_err(Refused::Unsupported)?;
         let expr = transact_phase::materialize_ref_accesses(expr).map_err(Refused::Unsupported)?;
         inline::check_parameter_lists_eliminated(&expr).map_err(Refused::Unsupported)?;
         crate::ccl::observe_world::check_filters(&expr)

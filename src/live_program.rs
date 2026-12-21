@@ -450,8 +450,13 @@ fn state_refusal(conflicts: &[StateConflict]) -> ReloadError {
     // version asks for that no running program holds. They read as
     // separate paragraphs because the remedy for one says nothing about
     // the other.
+    // A third, with its own remedy: a view this version adds or changes over a cell that holds
+    // state.
+    let (views, conflicts): (Vec<&StateConflict>, Vec<&StateConflict>) = conflicts
+        .iter()
+        .partition(|c| matches!(c, StateConflict::ViewOverHeldState { .. }));
     let (absent, unseatable): (Vec<&StateConflict>, Vec<&StateConflict>) =
-        conflicts.iter().partition(|c| {
+        conflicts.into_iter().partition(|c| {
             matches!(
                 c,
                 StateConflict::NoPredecessor { .. } | StateConflict::Undecided { .. }
@@ -536,6 +541,15 @@ may move between loops.{remedy}",
         paragraphs.push(format!(
             "this version reads state the running program does not hold: {}.{remedy}",
             render(&absent),
+        ));
+    }
+    if !views.is_empty() {
+        paragraphs.push(format!(
+            "{}. The view's cells would start from the view over the cell's initial value rather \
+             than over the value it holds; materialization does not support it yet. A view \
+             carries across a reload that leaves its definition unchanged, and a version may \
+             drop a view.",
+            render(&views),
         ));
     }
     ReloadError::Refused(paragraphs.join("\n\n"))

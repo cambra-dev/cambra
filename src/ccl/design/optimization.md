@@ -1,10 +1,12 @@
 # Optimization & compilation passes
 
 After inference, the compiler rewrites typed CCL into an operator graph. `context.rs` runs
-`inline`, transaction rewriting, `mut_elim`, refinement erasure, `channelize`, `lambda_elim`,
-`planning::plan_loops`, and `planning::run`, in that order. Lambda
-elimination runs `simplify` internally; planning also runs it before and after iteration-site
-marking.
+`inline`, the materialized-view splice (`materialize::splice`), transaction rewriting, `mut_elim`,
+refinement erasure, `channelize`, `lambda_elim`, `planning::plan_loops`, and `planning::run`, in
+that order. The splice precedes each write of a materialized view's source cell with the view's
+maintenance writes ([mutability.md](mutability.md#where-the-rewrite-runs);
+[incremental.md](incremental.md#transactions) states why the placement is correct). Lambda
+elimination runs `simplify` internally; planning also runs it before and after iteration-site marking.
 `interpreter/operator_conversion.rs` then converts the planned CCL to `TileOperator`s. The
 transaction and mutation phases are described in [mutability.md](mutability.md); the AST is
 described in [ir.md](ir.md).
@@ -32,8 +34,10 @@ For `let y = x in body`, the pass can replace free uses of `y` with `x` and remo
 regardless of whether `x` denotes a scalar, function, or collection. The replacement is
 conditional. The pass skips the alias shortcut if its whole-body check finds a rebinding of `x`
 by a `Let`, lambda parameter, `LetRec` binder, or loop target. It also skips the alias shortcut if
-the body contains a mutable write to `x`. Substitution across such a write could turn a read of
-the value captured at `y`'s binding site into a read of the later value. These checks are
+the body contains a mutable write to `x`. Where `x` is a materialized view's hidden cell, a write
+to a cell `x` is maintained from counts as a write to `x` (`materialize::maintained_from`), because
+the splice that runs after inlining makes it one. Substitution across such a write could turn a
+read of the value captured at `y`'s binding site into a read of the later value. These checks are
 conservative: a matching rebind or write can block alias removal even if no particular use would
 be affected. The binding remains eligible for the function-inlining check that follows. Removing
 an alias here also keeps lambda elimination from lifting that alias into a `const(x)` wrapper.

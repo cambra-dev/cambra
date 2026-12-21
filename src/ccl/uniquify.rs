@@ -780,7 +780,7 @@ fn assert_all_binders_minted(expr: &Expr) {
         // free — it cannot fall through a wildcard arm.
         e.walk_bound_names(|name| {
             assert!(
-                matches!(name, Name::Unique { .. }) || name.is_anf_temp(),
+                matches!(name, Name::Unique { .. }) || name.is_anf_temp() || name.is_maintenance(),
                 "uniquify must mint every binding site to a Unique name; `{name:?}` is not",
             );
         });

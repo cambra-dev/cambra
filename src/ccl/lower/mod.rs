@@ -814,6 +814,12 @@ pub struct LoweringContext {
     /// inference rather than a module check, so they are kept here for the rule that decides
     /// whether a module is imported or run (`docs/chl-spec.md`, "Shareable modules").
     pub(crate) root_statements: Vec<modules::ModuleStatement>,
+    /// The materialized views the module being lowered declares, in source order, which
+    /// [`crate::ccl::materialize::derive`] rewrites once the module's chain is lowered.
+    pub(crate) materialized_views: Vec<crate::ccl::materialize::ViewDecl>,
+    /// The views of every module lowered so far, which the derivation rewrites after the first
+    /// inlining ([`crate::ccl::materialize::derive`]).
+    pub(crate) lowered_views: Vec<crate::ccl::materialize::ViewDecl>,
     /// What the root declares, which tells the linked program's inference the root's public
     /// members, as a module check is told its module's.
     pub(crate) root_interface: Option<Rc<modules::Interface>>,
@@ -2211,6 +2217,7 @@ fn lower_module(module: &ChlModule, ctx: &mut LoweringContext, lowered: Lowered)
         ctx,
     ));
     ctx.run_use_reads.clear();
+    ctx.materialized_views.clear();
     let mut value = if errors.is_empty() {
         // `pub` decides what an importer reaches, which the interface records,
         // and an `import` binds a name lowering resolves through the module's
@@ -2244,6 +2251,8 @@ fn lower_module(module: &ChlModule, ctx: &mut LoweringContext, lowered: Lowered)
     } else {
         None
     };
+    let views = std::mem::take(&mut ctx.materialized_views);
+    ctx.lowered_views.extend(views);
     if let Some(chain) = &mut value {
         errors.extend(ctx.uses_above_their_runs(chain));
         errors.extend(traits::private_names_in_public_traits(&module.body, ctx));

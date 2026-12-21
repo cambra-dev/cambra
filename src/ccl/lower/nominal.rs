@@ -99,6 +99,7 @@ pub(super) fn associated_defs<'a>(
             causes,
             body,
             builtin: _,
+            materialize: _,
         } = &def.node
         else {
             unreachable!("the parser builds an `impl` block of `def`s")
@@ -1858,7 +1859,10 @@ pub(super) fn unwrap_option(
 
 /// `std`'s `Option`: the declaration in `std`, and elsewhere the one reached through the first
 /// qualifier that reaches it, as a method call reaches a foreign candidate ([`foreign_methods`]).
-fn std_option_decl(span: Span, ctx: &LoweringContext) -> Result<Rc<NominalDecl>, LoweringError> {
+pub(super) fn std_option_decl(
+    span: Span,
+    ctx: &LoweringContext,
+) -> Result<Rc<NominalDecl>, LoweringError> {
     if let Some(decl) = ctx.nominal_types.iter().find(|d| d.is_option()) {
         return Ok(Rc::clone(decl));
     }

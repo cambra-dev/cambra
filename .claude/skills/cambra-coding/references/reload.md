@@ -40,10 +40,14 @@ second version running beside the first
 
 ## What is refused
 
-[Six refusals](../../../../src/ccl/design/program-evolution.md#six-refusals) lists them all. The
+[Seven refusals](../../../../src/ccl/design/program-evolution.md#seven-refusals) lists them all. The
 ones an author meets:
 
 - A version that drops a variable holding state: ``` `x` is no longer declared```. `@Discard` is
   `[Decided]` and unimplemented, so retire a variable by loading it into a name nothing reads.
 - A variable kept at a type its value does not fit.
 - Any state whose type mentions a nominal type (`type Bill = …`), an unchanged declaration included.
+- A version that adds a `@Materialize` view, or changes its definition or a source cell's initial
+  value, over a cell holding state: `` this version adds the materialized view `v`, or changes its
+  definition, over `c`, which holds state ``. A view left unchanged carries across a reload, and a
+  version may drop one.

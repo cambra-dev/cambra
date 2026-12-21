@@ -1038,6 +1038,18 @@ pub(super) fn lower_middle_stmt(
             stmt.span,
             "an instance is declared at a module's top level",
         )),
+        ChlStmt::FunctionDef {
+            owner: Some(_),
+            materialize: Some(materialize),
+            ..
+        } => Err(LoweringError::unsupported(
+            materialize.span,
+            "`@Materialize` decorates a module function: an associated function is not a view",
+        )),
+        ChlStmt::FunctionDef {
+            materialize: Some(materialize),
+            ..
+        } if !is_top_level => Err(crate::ccl::materialize::not_at_top_level(materialize.span)),
         ChlStmt::FunctionDef { owner: Some(_), .. } | ChlStmt::Impl(_) if !is_top_level => {
             Err(LoweringError::unsupported(
                 stmt.span,
@@ -1092,7 +1104,11 @@ pub(super) fn lower_middle_stmt(
             causes,
             body: fn_body,
             builtin,
+            materialize,
         } => {
+            if let Some(materialize) = materialize {
+                crate::ccl::materialize::check_declaration(materialize, &stmt.node)?;
+            }
             let supplied = match builtin {
                 None => None,
                 Some(at) => Some(builtin_body(
@@ -1135,9 +1151,23 @@ pub(super) fn lower_middle_stmt(
                     ctx,
                 )?;
             }
-            Ok(bind_lowered_function(
-                name, func_expr, annotation, body, stmt.span, ctx,
-            ))
+            if materialize.is_some() {
+                // A `def`'s clauses are stamped on its lambda's annotation.
+                crate::ccl::materialize::check_requires_transaction(
+                    name,
+                    requires,
+                    func_expr.user_annotation.as_ref().or(annotation.as_ref()),
+                )?;
+            }
+            let bound = bind_lowered_function(name, func_expr, annotation, body, stmt.span, ctx);
+            if materialize.is_some() {
+                ctx.materialized_views
+                    .push(crate::ccl::materialize::ViewDecl {
+                        def: bound.node_id(),
+                        name: name.node.clone(),
+                    });
+            }
+            Ok(bound)
         }
         // For a for-loop in the middle of a block, check whether it is a mutation
         // accumulation loop (lowered to `Loop`) or a side-effecting streaming
