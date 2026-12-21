@@ -1247,8 +1247,105 @@ fn reduce_application(
                 .map(|entry| entry.value.clone_preserving_ids()),
             _ => None,
         },
+        // A copy of a record reads as the record it makes. Coalescing replaces the call with
+        // that record, so a term read before it and one read after it have one normal form.
+        TypedExprNode::TraitFn { trait_, .. } => {
+            let copy = trait_.reads_records()?;
+            // A term a type quotes holds an argument list as the tuple of its arguments
+            // (`Expr::erase_argument_lists`).
+            let (TypedExprNode::Arguments(operands) | TypedExprNode::Tuple(operands)) =
+                &argument.node
+            else {
+                return None;
+            };
+            let [receiver, copying] = operands.as_slice() else {
+                return None;
+            };
+            let record = copy_as_record(
+                copy,
+                (receiver, &receiver.ty),
+                (copying, &copying.ty),
+                crate::ccl::infer::solver::smt::Mint::Throwaway,
+                &Expr::clone_preserving_ids,
+            )?;
+            Some(normalize(vars, record, fuel))
+        }
         _ => None,
     }
+}
+
+/// The record `𝑟.replacing(𝑠)` or `𝑟.appending(𝑠)` makes (`docs/chl-spec.md`, "Replacing and
+/// appending fields"), as the term `(𝑙: 𝑠.𝑙, …, 𝑚: 𝑟.𝑚, …)`: each field read from `argument`
+/// where the argument's type names its label, and from `receiver` otherwise. Each operand comes
+/// with the record type it is read at, and `operand` makes the copy of an operand's term that one
+/// read holds. `None` when either type is no record type, which leaves the labels unstated.
+///
+/// The record has the fields the types name, so a field a value holds beyond its type is not
+/// copied. A read of an operand built in place is the component it builds.
+pub(crate) fn copy_as_record(
+    copy: crate::ccl::infer::solver::traits::RecordCopy,
+    receiver: (&Expr, &Type),
+    argument: (&Expr, &Type),
+    mint: crate::ccl::infer::solver::smt::Mint,
+    operand: &dyn Fn(&Expr) -> Expr,
+) -> Option<Expr> {
+    use crate::ccl::infer::solver::smt::Mint;
+    use crate::ccl::infer::solver::traits::RecordCopy;
+    let (Type::Record(kept), Type::Record(copied)) =
+        (receiver.1.peel_refinements(), argument.1.peel_refinements())
+    else {
+        return None;
+    };
+    let node = |node: TypedExprNode| match mint {
+        Mint::Recorded => Expr::new(node),
+        Mint::Throwaway => Expr::throwaway(node),
+    };
+    let read = |(term, record): (&Expr, &Type), label: &Label, field: &Type| {
+        if let TypedExprNode::Record(entries) = &term.node
+            && let Some(entry) = entries.iter().find(|entry| entry.label == *label)
+        {
+            return operand(&entry.value);
+        }
+        let proj = node(TypedExprNode::Proj(ProjKey::Field(label.clone())))
+            .with_ty(Type::fun(record.clone(), field.clone()));
+        node(TypedExprNode::Apply {
+            argument: Box::new(operand(term)),
+            function: Box::new(proj),
+        })
+        .with_ty(field.clone())
+    };
+    let from_argument = |label: &Label| copied.iter().find(|(l, _)| l == label);
+    let mut entries: Vec<(Label, Expr)> = kept
+        .iter()
+        .map(|(label, field)| match from_argument(label) {
+            Some((_, replaced)) => (label.clone(), read(argument, label, replaced)),
+            None => (label.clone(), read(receiver, label, field)),
+        })
+        .collect();
+    if copy == RecordCopy::Appending {
+        let added = copied
+            .iter()
+            .filter(|(label, _)| kept.iter().all(|(l, _)| l != label));
+        entries.extend(added.map(|(label, field)| (label.clone(), read(argument, label, field))));
+    }
+    let ty = Type::record(
+        entries
+            .iter()
+            .map(|(label, value)| (label.clone(), value.ty.clone()))
+            .collect(),
+    )
+    .canonical();
+    let entries = entries
+        .into_iter()
+        .map(|(label, value)| {
+            let occurrence = match mint {
+                Mint::Recorded => Occurrence::mint(),
+                Mint::Throwaway => Occurrence::PLACEHOLDER,
+            };
+            RecordEntry::new(label, occurrence, value)
+        })
+        .collect();
+    Some(node(TypedExprNode::Record(entries)).with_ty(ty))
 }
 
 /// A function-valued application read as a lambda. A collection's filtered domain is data,

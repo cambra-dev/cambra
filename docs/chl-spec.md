@@ -1553,6 +1553,70 @@ Whether a future empty constructor can cover all collection kinds remains open; 
 is the current keyed constructor, not a general empty-collection term. The values `Set::empty`
 and `Map::empty` replace it ([3.8 Function calls](#38-function-calls)).
 
+#### Replacing and appending fields
+
+`r.replacing(s)` copies the record `r` with the fields of the record `s` in place of `r`'s fields
+of the same labels. `r.appending(s)` copies `r` with the fields of `s` added. Like an operator, each
+calls the function of a `std` trait ([Trait requirements](#trait-requirements)): `r.replacing(s)`
+is `summon(Replaces(_, _))::replacing(r, s)`, and `r.appending(s)` is
+`summon(Appends(_, _))::appending(r, s)`.
+
+```python
+@Builtin
+pub trait Replaces(A, B):
+    def replacing(a: A, b: B) => A
+
+@Builtin
+pub trait Appends(A, B):
+    Output
+    def appending(a: A, b: B) => Output
+```
+
+The argument is one record. `name=value` arguments build it, as in any call
+([3.8 Function calls](#38-function-calls)), so `r.replacing(port=443)` passes `(port=443)`.
+
+```python
+Config = {port: Int, host: String, tls: Bool}
+defaults: Config = (port=80, host="localhost", tls=False)
+
+secure = defaults.replacing(port=443, tls=True)   # a Config: (port=443, host="localhost", tls=True)
+tagged = defaults.appending(region="eu")          # {host: String, port: Int, region: String@"eu", tls: Bool}
+```
+
+- **`replacing` keeps the receiver's type.** `Replaces(𝐴, 𝐵)` holds when every label of 𝐵 is a
+  label of 𝐴 and each field type of 𝐵 is below 𝐴's, refinements aside. `r.replacing(s)` has
+  type 𝐴 exactly, so the copy is checked against every refinement of 𝐴, a field's and the whole
+  record's. `defaults.replacing(port="443")` and `defaults.replacing(user="u")` are errors.
+- **A literal's singleton is part of the receiver's type.** An unannotated binding keeps each
+  literal field's singleton ([3.1 Literals](#31-literals)), so after `cfg = (port=80)`,
+  `cfg.replacing(port=8080)` is an error. Annotate to widen: `cfg: {port: Int} = (port=80)`. A
+  variant field likewise takes only the tags its type lists, so a field inferred as `` {`draft} ``
+  does not take `` `sent ``.
+- **`appending` adds fields the receiver lacks.** `Appends(𝐴, 𝐵)` holds when 𝐴 and 𝐵 share no
+  label, so `defaults.appending(port=80)` is an error even though the fields agree. `Output` has
+  the fields of both, each at its own type.
+- **A field is replaced whole.** Labels are compared one level deep: after
+  `r: {a: {x: Int, y: Int}} = …`, `r.replacing(a=(x=3))` is an error, since `{x: Int@3}` lacks `y`.
+- **A copy keeps whole-record refinements.** For `replacing`, 𝐴's whole-record refinements are
+  checked on the result. For `appending`, `Output` has the whole-record refinements of both 𝐴 and
+  𝐵: each reads only its own record's fields, which the copy holds unchanged.
+- **A copy is checked as the record it makes.** Each field `s` gives is the expression written
+  for it, and every other field is `r`'s
+  ([A value is checked as its expression](#a-value-is-checked-as-its-expression)). With
+  `Item = {{price: Int, cost: Int} where _.price >= _.cost}` and `i: Item`,
+  `i.replacing(cost=i.cost - 1)` is an `Item`, and `i.replacing(cost=i.cost + 1)` is an error.
+- **A copy holds only the fields its type names.** A field that `r` or `s` holds beyond its type is
+  not copied.
+- **Unit and tuples are not records.** `()` is a value of the base type `{}`
+  ([6.6 The empty product is unit](#66-the-empty-product-is-unit)), so `r.replacing(())`,
+  `().appending(s)` and `(1, 2).replacing(…)` are errors.
+- **Generic code states the requirement.** In
+  `def with_port(C, cfg: C) => C requires Replaces(C, {port: Int})`, `cfg.replacing(port=443)` is a
+  `C`. An unannotated definition's type carries the requirement, as it carries an operator's.
+- **`replacing` and `appending` are not methods.** An `impl` method of either name is an error. A
+  nominal type satisfies either trait through an instance its module declares
+  ([Declaring an instance](#declaring-an-instance)).
+
 ### 3.12 Comprehensions
 
 ```python
@@ -3020,6 +3084,11 @@ subject. A refinement inside a `type` declaration names only `_` and constants
 they live ([Nominal type identity](#nominal-type-identity)). **[Planned]** — it may also call a
 function that may be called in a constant.
 
+A field's refinement reads that field and the names in scope where the record type is written,
+never a sibling field. A predicate over several fields refines the whole record:
+`{{lo: Int, hi: Int} where _.lo <= _.hi}`. In `{lo: Int, hi: {Int where _ >= lo}}`, `lo` is a
+binding in scope, and unbound if there is none.
+
 A predicate is part of its type, so it causes nothing, and what it requires is required wherever
 the type is written ([6.9 Capabilities](#69-capabilities)). A predicate that reads a root
 cell makes its type one per version of the variable's content: a function whose parameter,
@@ -3054,6 +3123,8 @@ def low(v: Pos) => Pos:
 - **A record or tuple built in place** has each component's expression.
 - **A block** is its last expression, each binding ahead of it read as its definition.
 - **An `if`/`else`** is each branch, under its condition.
+- **`r.replacing(s)` and `r.appending(s)`** are the records they make
+  ([Replacing and appending fields](#replacing-and-appending-fields)).
 - **A call of a function** is known by the function's result type.
 
 ### 6.5 Variants
@@ -3816,7 +3887,9 @@ impl Option(T):
 `r.f(args)` is a method call, and `r.f` is a field and never a method. A nominal value has no
 fields, and a structural record has no methods, so `r.f(args)` on a record whose field `f` holds a
 function is an error. Calling the function a field holds is written `(r.f)(args)`
-([3.9 Subscript and attribute access](#39-subscript-and-attribute-access)).
+([3.9 Subscript and attribute access](#39-subscript-and-attribute-access)). `r.replacing(s)` and
+`r.appending(s)` are trait calls
+([Replacing and appending fields](#replacing-and-appending-fields)).
 
 **A type in scope brings its methods into scope.** `x.m()` resolves `m` among the methods
 of nominal types in scope unqualified. A type in scope only qualified, `mod::Price` through
@@ -3851,6 +3924,9 @@ is a trait's function, read from an instance, `summon(Area(_))::area(s)`
 - **A trait's functions are not methods.** `x.m()` names only a method of `x`'s type, so a type's
   method and a trait's function may share a name, and two traits may declare functions of one
   name: `c.area()`, `summon(Area(_))::area(c)` and `summon(Surface(_))::area(c)` are three calls.
+  The exceptions are `x.replacing(y)` and `x.appending(y)`, which call `std` trait functions, so no
+  type declares a method of either name
+  ([Replacing and appending fields](#replacing-and-appending-fields)).
 
 ### 6.9 Capabilities
 
@@ -4572,6 +4648,8 @@ trait requirement names one as it names these, which `std` declares and the prel
 | `Orderable` | `<`, `<=`, `>`, `>=`, `max`, `min` | 2 | none | none | `Int`, `String`, `Bool`, and a tuple whose components are `Orderable` |
 | `Iterable` | `for`-in, a comprehension's `for` clause | 1 | `Elements` | `elements` | every collection, as its own `Elements` |
 | `Indexable` | `c[k]`, `c[k]!` | 1 | `Values` | `values` | every collection, as its own `Values` |
+| `Replaces` | `r.replacing(s)` | 2 | none | `replacing` | two records, each field of the second below the first's field of its label |
+| `Appends` | `r.appending(s)` | 2 | `Output` | `appending` | two records with no label in common; `Output` has both's fields and both's whole-record refinements |
 
 `max` and `min` place `Orderable(T, T)` on their element type `T`. A binary trait is satisfied by
 two operands of one listed type. A tuple or record satisfies `Equatable` only against the same
@@ -7584,7 +7662,7 @@ modules are CHL source the compiler embeds (`stdlib/src/`). A diagnostic in one 
 
 | Module | Holds |
 | -- | -- |
-| `std` | `Option`, its methods `is_none`, `value` and `unwrap_or`, and the traits operators, loops and aggregates require ([Trait requirements](#trait-requirements)), with their instances for base types and `Ref` |
+| `std` | `Option`, its methods `is_none`, `value` and `unwrap_or`, and the traits operators, loops, aggregates, `replacing` and `appending` require ([Trait requirements](#trait-requirements)), with their instances for base types and `Ref` |
 | `std::io::stdin` | `StdinPositions` and `lines()`, the process's standard input ([7.3 Sources](#73-sources)) |
 | `std::io::stdout` | `write(text)` and `writeln(line)` write to standard output ([10. Sinks](#10-sinks)) |
 | `std::random` | `next()`, a random `Int` read once per position and call path ([Inputs from outside the program](#inputs-from-outside-the-program)) |
@@ -7610,7 +7688,9 @@ and values that the compiler supplies by path. Only `std` declares builtin trait
 - **A `@Builtin` trait** holds of types beyond its instances: `Equatable` of a product whose
   components are `Equatable` and of a collection whose position and value types are
   `Equatable`, `Orderable` of a tuple whose components are `Orderable`, `Iterable` of every
-  structural collection as its own `Elements`, and `Indexable` as its own `Values`.
+  structural collection as its own `Elements`, `Indexable` as its own `Values`, and `Replaces`
+  and `Appends` of records ([Replacing and appending fields](#replacing-and-appending-fields)),
+  whose functions the compiler supplies.
 - **A `@Builtin` instance** is for base types, and runs a primitive for each function its trait
   declares: `@Builtin instance Addable(String, String)` concatenates. Its block defines the
   trait's associated types and no function. An instance of a trait that declares no function

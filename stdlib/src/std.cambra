@@ -211,3 +211,27 @@ pub def values(c):
 # not name, so the declaration writes no result type.
 @Builtin
 pub def keys(c)
+
+# --- Copying records ----------------------------------------------------------------------------
+
+# Records whose fields `b`'s replace: `r.replacing(s)` is `replacing(r, s)`, a copy of `r` with the
+# fields of `s` in place of its own, at `r`'s type (docs/chl-spec.md, "Replacing and appending
+# fields").
+#
+# Two records satisfy it when each label of `B` is a label of `A` and each field of `B` is below
+# `A`'s field of that label, which no instance states: the compiler answers it, and supplies
+# `replacing`. A nominal type satisfies it through the instance its module declares.
+@Builtin
+pub trait Replaces(A, B):
+    def replacing(a: A, b: B) => A
+
+# Records `b`'s fields extend: `r.appending(s)` is `appending(r, s)`, a copy of `r` with the fields
+# of `s` added, of type `Output`.
+#
+# Two records with no label in common satisfy it, with the record of the fields of both as
+# `Output`, which no instance states: the compiler answers it, and supplies `appending`. A nominal
+# type satisfies it through the instance its module declares.
+@Builtin
+pub trait Appends(A, B):
+    Output
+    def appending(a: A, b: B) => Output

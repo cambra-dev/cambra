@@ -46,6 +46,7 @@ mod ordered_loops;
 mod probes;
 mod public_mutables;
 mod readings;
+mod record_copies;
 mod records;
 mod runs;
 mod scalars_collections;
