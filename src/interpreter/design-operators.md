@@ -2622,12 +2622,14 @@ after it. An emitted row is otherwise a function of the store tile and the sourc
 (`decode_source_paths`), since an async source's domain arrives unordered and compacts as its
 consumed prefix is released.
 
-The driver reads the source when the source has notified since the last read, and answers every
-other pull from the last decode (`DecodedSource`: the undelivered items in drive order, and every
-path the source held, deleted rows included). A tile only grows between a source's notifications
-and the driver's own releases, so the last read still describes it. An emitted position leaves the
-decode, and a release forgets every path through it. A nested driver reads the enclosing
-parameter when it selects an inner position.
+The induction driver reads the positions a notification names, excluding positions the source
+has already settled. A change inside an item calls for the whole item. The driver keeps pending
+items in path order and remembers which paths the source held, including deleted rows
+(`DecodedSource`). If positions 0 and 2 arrive before 1, the driver can emit 0 and keep 2. Once
+the source settles 1, the driver can advance to 2 without reading it again.
+
+An emitted position leaves the pending items. A release forgets every path through that
+position. A nested driver reads the enclosing parameter when it selects an inner position.
 
 The driver releases the source prefix it has consumed: every position it has emitted, and every
 filtered row it has read past. A filtered row stays in the source tile, marked deleted, and no
@@ -2636,10 +2638,11 @@ with every path before it. Releasing a prefix the source has not called
 complete would name a position still to arrive, and a drive placed across a reload resumes past
 whatever its predecessor released. A transaction driver releases exact decided-absent regions without requiring a prefix.
 
-A flat induction driver also releases keys the source proves absent beyond its consumed prefix.
-It records that absence independently of the next item to execute. Such keys require no decision
-and do not permit a delivered item to run out of order. Completion of a whole child domain closes
-its enclosing row, including when the source states completion only at the child level.
+A flat induction driver releases newly proven gaps beyond its consumed prefix when it reads
+them. The next output tile carries forward the previous tile’s completion statement, so a gap
+stays complete after the source reclaims it. A gap requires no decision and never lets a later
+item pass a pending one. Completion of a whole child domain closes its enclosing row, including
+when the source states completion only at the child level.
 
 A **nested drive** reads each row's accumulator from that row's store. Its first position
 takes the seed. The body takes `((ᴘ, Pos), slots)`, where `ᴘ` is the enclosing parameter and
