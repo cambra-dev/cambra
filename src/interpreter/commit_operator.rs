@@ -3829,7 +3829,9 @@ impl InductionStoreProducer {
         if let Some(decided) = self.decided_path(state)
             && Some(&decided) != started_at.as_ref()
         {
-            state.body_producer.release(self.consumed_guard(&decided));
+            if by_rows || waiting_for_seed || body_tile.is_terminal() {
+                state.body_producer.release(self.consumed_guard(&decided));
+            }
             self.release_seeds_through(state, &decided);
         }
         if waiting_for_seed {
@@ -3966,10 +3968,15 @@ impl InductionStoreProducer {
                         other => unreachable!("a path's projection names its keys: {other:?}"),
                     },
                 );
-            if !empty.is_false() {
-                state.body_producer.release(
+            if !empty.is_false() && !state.body_producer.obsolete_guard().is_universal() {
+                let prefix = through
+                    .as_ref()
+                    .filter(|p| Some(*p) != started_at.as_ref())
+                    .map(|p| self.consumed_guard(p));
+                state.body_producer.release_cumulative(
                     CurryLevel::new(level)
                         .wrap_guard(TileGuard::Function(FunctionGuard::Domain(empty))),
+                    prefix,
                 );
             }
         }
@@ -5808,11 +5815,28 @@ impl InductionDriverProducer {
                 .is_some_and(|r| *r >= through)
         {
             let levels = path_levels(state.source_producer.tiling());
-            state
-                .source_producer
-                .release(domain_prefix_over(through.to_vec(), &levels));
+            if state.nested.is_some() || state.source_absent.is_false() {
+                state
+                    .source_producer
+                    .release(domain_prefix_over(through.to_vec(), &levels));
+            }
             state.source.forget_through(&through);
             state.source_released_through = Some(through);
+        }
+        if !state.source_absent.is_false() {
+            // The source can state only the keys inside its extent. A release
+            // prefix also covers the keys before the start of that extent.
+            let prefix = state.source_released_through.as_ref().map(|p| {
+                domain_prefix_over(p.to_vec(), &path_levels(state.source_producer.tiling()))
+            });
+            let all = match &prefix {
+                Some(TileGuard::Function(FunctionGuard::Domain(keys))) => {
+                    TileGuard::Function(FunctionGuard::Domain(keys.union(&state.source_absent)))
+                }
+                Some(_) => unreachable!("a flat source releases a domain prefix"),
+                None => TileGuard::Function(FunctionGuard::Domain(state.source_absent.clone())),
+            };
+            state.source_producer.release_cumulative(all, prefix);
         }
         if done && !state.source_fully_released {
             state
@@ -6272,13 +6296,6 @@ impl InductionDriverProducer {
             if !guard_minus(&rows, &state.source_producer.obsolete_guard()).is_empty() {
                 state.source_producer.release(rows);
             }
-        }
-        if !state.source_absent.is_false() {
-            state
-                .source_producer
-                .release(TileGuard::Function(FunctionGuard::Domain(
-                    state.source_absent.clone(),
-                )));
         }
         self.render(state, done, &complete_rows, &read_past)
     }

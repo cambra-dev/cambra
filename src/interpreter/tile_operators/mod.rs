@@ -2555,6 +2555,16 @@ pub trait TileProducer: Send + Sync {
         }
     }
 
+    /// One serial reader supplies its entire release, including any gaps ahead
+    /// of the consumed prefix. The prefix also identifies the reader's reload
+    /// position when the whole release is fragmented.
+    fn release_cumulative(&self, guard: TileGuard, prefix: Option<TileGuard>) {
+        if let Some(prefix) = prefix {
+            self.release(prefix);
+        }
+        self.release(guard);
+    }
+
     /// Deliver an authorized release in this subscription's coordinates.
     fn forward_release(&self, guard: TileGuard) {
         accumulate_release(self, guard);

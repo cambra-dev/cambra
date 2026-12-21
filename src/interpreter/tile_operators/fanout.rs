@@ -1465,6 +1465,7 @@ impl TileOperator for FanOutSlot {
             self.clone(),
             cx,
         );
+        let starts_empty = seed.is_empty();
         base.inherit_release(seed);
         Box::new(FanOutProducer {
             publisher: self.publisher.clone(),
@@ -1474,6 +1475,7 @@ impl TileOperator for FanOutSlot {
             // either.
             hold: self.hold.clone(),
             named: self.reader.is_some(),
+            starts_empty,
             slot,
             inherited,
         })
@@ -1491,6 +1493,8 @@ struct FanOutProducer {
     hold: FanHold,
     /// Anonymous producers can release without locking the slots again to record reload history.
     named: bool,
+    /// A slot joining an existing stream can inherit an independent release.
+    starts_empty: bool,
     /// Index rewritten at compaction. Its strong token keeps the subscription live.
     // shared-state-ok: which slot this subscription owns — bookkeeping between a
     // producer and the fan-out it subscribed to, not a back channel for data. No
@@ -1878,13 +1882,62 @@ impl TileProducer for FanOutProducer {
     }
 
     fn release_impl(&self, obsolete_guard: TileGuard) {
+        self.release_slot(obsolete_guard, SlotUpdate::Increment);
+    }
+
+    fn release_cumulative(&self, guard: TileGuard, prefix: Option<TileGuard>) {
+        if !self.starts_empty {
+            if let Some(prefix) = prefix {
+                self.release(prefix);
+            }
+            self.release(guard);
+            return;
+        }
+        assert!(
+            guard.check_from(self.tiling()),
+            "a cumulative release matches the slot tiling"
+        );
+        #[cfg(debug_assertions)]
+        self.base.authorize_release(&guard);
+        let guard = guard.closed_over(self.tiling());
+        {
+            let mut record = self
+                .base
+                .release_record()
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            debug_assert!(
+                guard.subsumes(&record),
+                "a serial reader retains every earlier release"
+            );
+            *record = guard.clone();
+        }
+        self.release_slot(guard, SlotUpdate::Cumulative { prefix });
+    }
+}
+
+enum SlotUpdate {
+    Increment,
+    Cumulative { prefix: Option<TileGuard> },
+}
+
+impl FanOutProducer {
+    fn release_slot(&self, obsolete_guard: TileGuard, update: SlotUpdate) {
         let shared_rc = self.shared();
         let mut shared = shared_rc.write().unwrap_or_else(PoisonError::into_inner);
         let index = self.index();
         // A cumulative statement can replace the slot, but independent
         // increments must preserve every region the slot has released.
         let slot = &mut shared.slots[index];
-        let accumulated = advancing_release(&slot.release, &obsolete_guard);
+        let accumulated = if matches!(update, SlotUpdate::Cumulative { .. }) {
+            debug_assert!(
+                obsolete_guard.subsumes(&slot.release),
+                "a cumulative slot release preserves all released keys"
+            );
+            obsolete_guard.clone()
+        } else {
+            advancing_release(&slot.release, &obsolete_guard)
+        };
         trace!(
             "{} slot {index} accumulate {:?} + {obsolete_guard:?} = {accumulated:?}",
             self.name(),
@@ -1899,6 +1952,9 @@ impl TileProducer for FanOutProducer {
             let domain = self.tiling().domain_extent();
             let through = |guard: &TileGuard| match guard {
                 TileGuard::Function(FunctionGuard::Domain(pred)) => {
+                    if matches!(pred, Predicate::Intervals(runs) if runs.intervals().len() > 1) {
+                        return None;
+                    }
                     match pred.as_prefix_in(domain.as_ref()) {
                         Some(Prefix::Through(position)) => Some(position),
                         _ => None,
@@ -1914,9 +1970,13 @@ impl TileProducer for FanOutProducer {
                 .is_universal()
                 .then(|| domain.as_ref().and_then(last_position_of_range))
                 .flatten();
-            let position = through(&accumulated)
-                .max(through(&obsolete_guard))
-                .max(finished);
+            let position = if let SlotUpdate::Cumulative { prefix } = update {
+                history.acknowledged = accumulated.clone();
+                prefix.as_ref().and_then(through).max(through(&accumulated))
+            } else {
+                through(&accumulated).max(through(&obsolete_guard))
+            }
+            .max(finished);
             history.position = history.position.clone().max(position);
         }
         slot.release = accumulated;
@@ -1977,7 +2037,22 @@ fn release_shared(shared_rc: &Arc<RwLock<FanOutShared>>) {
     match input {
         Some(Inner::Owned(producer)) => {
             let producer = producer.write().unwrap_or_else(PoisonError::into_inner);
-            producer.release(release.unwrap_or_else(|| producer.tiling().empty_guard()));
+            // Workers can reach this lock in a different order than they updated
+            // the slots. Sample the latest intersection while owning the input.
+            if matches!(release, Some(TileGuard::Function(FunctionGuard::Domain(_)))) {
+                let latest = shared_rc
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .released
+                    .clone();
+                if matches!(latest, TileGuard::Function(FunctionGuard::Domain(_))) {
+                    producer.release_cumulative(latest, None);
+                } else {
+                    producer.release(latest);
+                }
+            } else {
+                producer.release(release.unwrap_or_else(|| producer.tiling().empty_guard()));
+            }
         }
         Some(Inner::Store(cell)) => {
             cell.release(release.expect("an unchanged cyclic release stops at the store"))
@@ -2923,6 +2998,41 @@ mod tests {
             Box::new(|| {}),
             cx,
         )
+    }
+
+    #[test]
+    fn a_cumulative_reader_keeps_the_prefix_beside_gaps_across_reload() {
+        let fan = keyed_fan();
+        let mut cx = SubscribeContext::new();
+        let (fast, slow) = (a_reader(), a_reader());
+        let reader = read_by(&fan, fast, None, &mut cx);
+        let lagging = read_by(&fan, slow, None, &mut cx);
+        for at in [2, 4] {
+            let prefix = released_through(at);
+            let all = prefix.union(&released_points(&[7, 10]));
+            reader.release_cumulative(all.clone(), Some(prefix));
+            assert_eq!(fan.released_by(fast), Some(all.clone()));
+            assert_eq!(reader.obsolete_guard(), all);
+            assert_eq!(
+                fan.released_position_of(fast),
+                Some(Position::new(Value::UInt(at)))
+            );
+        }
+        lagging.release(released_through(1));
+        assert_eq!(fan.shared.read().unwrap().released, released_through(1));
+        drop(reader);
+        fan.reopen();
+        let next = a_reader();
+        let rebuilt = read_by(&fan, next, Some(fast), &mut cx);
+        rebuilt.release_cumulative(released_through(6), None);
+        assert_eq!(
+            fan.released_by(next),
+            Some(released_through(6).union(&released_points(&[7, 10])))
+        );
+        assert_eq!(
+            fan.released_position_of(next),
+            Some(Position::new(Value::UInt(6)))
+        );
     }
 
     /// A reader a reload rebuilds starts at the release of the reader it replaces, read off
