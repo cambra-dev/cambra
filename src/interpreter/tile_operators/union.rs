@@ -596,7 +596,7 @@ impl TileOperator for UnionOperator {
             })
             .collect();
         forwarding_subscription(UnionProducer {
-            base: ProducerBase::new(UnionProducer::alloc_id(), self.tiling(), self.clone(), cx),
+            base: ProducerBase::new(UnionProducer::alloc_id(), self.as_ref(), cx),
             inputs: input_producers,
             tags: self.tags.clone(),
             flat: self.flat,

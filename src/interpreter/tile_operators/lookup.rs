@@ -199,12 +199,7 @@ impl TileOperator for CheckedLookup {
             },
         };
         forwarding_subscription(CheckedLookupProducer {
-            base: ProducerBase::new(
-                CheckedLookupProducer::alloc_id(),
-                &self.base.tiling,
-                self.clone(),
-                cx,
-            ),
+            base: ProducerBase::new(CheckedLookupProducer::alloc_id(), self.as_ref(), cx),
             source,
         })
     }
@@ -733,7 +728,7 @@ impl TileOperator for Lookup {
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
         forwarding_subscription(LookupProducer {
-            base: ProducerBase::new(LookupProducer::alloc_id(), self.tiling(), self.clone(), cx),
+            base: ProducerBase::new(LookupProducer::alloc_id(), self.as_ref(), cx),
             input: self.input.clone().subscribe(
                 self.input.tiling().universal_guard(),
                 consumer,

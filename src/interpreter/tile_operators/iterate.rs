@@ -70,13 +70,8 @@ impl TileOperator for IterateExtent {
         }
         let leaf = shared_consumer(consumer);
         let mut producer = Box::new(IterateExtentProducer {
-            base: ProducerBase::new(
-                IterateExtentProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            )
-            .leaf(leaf.clone()),
+            base: ProducerBase::new(IterateExtentProducer::alloc_id(), self.as_ref(), cx)
+                .leaf(leaf.clone()),
             _retirements: Vec::new(),
             iteration: Iteration::Direct(RwLock::new(self.extent.clone())),
         });

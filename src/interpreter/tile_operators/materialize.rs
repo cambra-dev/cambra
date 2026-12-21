@@ -63,12 +63,7 @@ impl TileOperator for MaterializeValue {
             cx,
         );
         Box::new(MaterializeValueProducer {
-            base: ProducerBase::new(
-                MaterializeValueProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            ),
+            base: ProducerBase::new(MaterializeValueProducer::alloc_id(), self.as_ref(), cx),
             input,
             level,
         })

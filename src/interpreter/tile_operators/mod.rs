@@ -113,6 +113,13 @@ pub trait TileOperator: Send + Sync {
     /// from inputs to the output.
     fn tiling(&self) -> &Tiling;
 
+    /// Retain the operator's output shape without retaining the operator. Operators
+    /// with an `OperatorBase` share its allocation. A test double can supply only
+    /// the borrowed shape.
+    fn shared_tiling(&self) -> Arc<Tiling> {
+        Arc::new(self.tiling().clone())
+    }
+
     /// This operator's identity, or `None` for a type that carries no
     /// `OperatorBase`.
     ///
@@ -270,9 +277,9 @@ pub(crate) struct BreakerInput {
 impl BreakerInput {
     /// The input consumer of a breaker subscribed with `consumer`, whose input answers `input`,
     /// and which keeps its input's keys where `keeps_keys`.
-    pub(crate) fn new(consumer: Box<dyn Consumer>, input: &Tiling, keeps_keys: bool) -> Self {
+    pub(crate) fn new(consumer: Box<dyn Consumer>, input: Arc<Tiling>, keeps_keys: bool) -> Self {
         let shared = crate::interpreter::shared_consumer(consumer);
-        let (entry, placement) = crate::interpreter::dispatcher::Entry::unplaced(input.clone());
+        let (entry, placement) = crate::interpreter::dispatcher::Entry::unplaced(input);
         BreakerInput {
             consumer: Box::new(entry.inline_through(if keeps_keys {
                 forwarding_consumer_keeping_keys(&shared)
@@ -326,7 +333,7 @@ pub(crate) struct OperatorBase {
     /// Identity, minted at construction. See the type's own docs for why here.
     pub(crate) id: NodeId,
     /// Output tiling for this operator.
-    pub(crate) tiling: Tiling,
+    pub(crate) tiling: Arc<Tiling>,
 }
 
 impl OperatorBase {
@@ -342,11 +349,14 @@ impl OperatorBase {
     pub(crate) fn new(tiling: Tiling) -> Self {
         let id = NodeId::fresh();
         crate::ccl::provenance::on_mint(id);
-        Self { id, tiling }
+        Self {
+            id,
+            tiling: Arc::new(tiling),
+        }
     }
 }
 
-/// Implement [`TileOperator::tiling`] and [`TileOperator::operator_id`] for a
+/// Implement [`TileOperator::tiling`], [`TileOperator::shared_tiling`] and [`TileOperator::operator_id`] for a
 /// concrete operator that stores its shared state in a field named `base`.
 ///
 /// Usage: place `impl_operator_base!();` inside the `impl TileOperator for Foo`
@@ -355,6 +365,9 @@ macro_rules! impl_operator_base {
     () => {
         fn tiling(&self) -> &Tiling {
             &self.base.tiling
+        }
+        fn shared_tiling(&self) -> std::sync::Arc<Tiling> {
+            self.base.tiling.clone()
         }
         fn operator_id(&self) -> Option<$crate::ccl::provenance::NodeId> {
             Some(self.base.id)
@@ -1039,7 +1052,7 @@ pub struct ProducerBase {
     /// written on every [`TileProducer::get`] while it holds a table.
     pub(crate) probes: ProbeSlot,
     /// Output tiling for this producer.
-    pub tiling: Tiling,
+    pub tiling: Arc<Tiling>,
     /// Obsolete region of the tiling
     // shared-state-ok: this producer's own release state, which `release` changes through `&self`
     // on any worker thread; no other operator holds it.
@@ -1115,20 +1128,15 @@ impl ProducerBase {
     }
 
     /// Initialize a producer for `owner`'s operator.
-    pub(crate) fn new(
-        id: usize,
-        tiling: &Tiling,
-        owner: Arc<dyn TileOperator>,
-        cx: &SubscribeContext,
-    ) -> Self {
+    pub(crate) fn new(id: usize, owner: &dyn TileOperator, cx: &SubscribeContext) -> Self {
         Self {
             id,
             node_id: owner.operator_id(),
             probes: cx.probes().clone(),
-            tiling: tiling.clone(),
+            tiling: owner.shared_tiling(),
             local_release: OnceLock::new(),
             #[cfg(debug_assertions)]
-            authorized_release: RwLock::new(tiling.empty_guard()),
+            authorized_release: RwLock::new(owner.tiling().empty_guard()),
 
             #[cfg(test)]
             reads: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1163,17 +1171,22 @@ impl ProducerBase {
         self.downstream = Some(consumer);
     }
 
-    /// A producer with no operator or probe of its own: a protocol test double or a
-    /// forwarding reader whose underlying breaker owns the probe.
+    /// A protocol test double with no operator or probe of its own.
+    #[cfg(test)]
     pub(crate) fn unowned(id: usize, tiling: &Tiling) -> Self {
+        Self::forwarding(id, Arc::new(tiling.clone()))
+    }
+
+    /// A reader of an existing breaker's output needs no probe of its own.
+    fn forwarding(id: usize, tiling: Arc<Tiling>) -> Self {
         Self {
             id,
             node_id: None,
             probes: ProbeSlot::default(),
-            tiling: tiling.clone(),
             local_release: OnceLock::new(),
             #[cfg(debug_assertions)]
             authorized_release: RwLock::new(tiling.empty_guard()),
+            tiling,
 
             #[cfg(test)]
             reads: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -4592,7 +4605,7 @@ mod tests {
             cx: &mut SubscribeContext,
         ) -> Box<dyn TileProducer> {
             Box::new(OneRow {
-                base: ProducerBase::new(OneRow::alloc_id(), &self.base.tiling, self.clone(), cx),
+                base: ProducerBase::new(OneRow::alloc_id(), self.as_ref(), cx),
             })
         }
     }

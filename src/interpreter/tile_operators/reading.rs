@@ -459,12 +459,7 @@ impl TileOperator for Readings {
                 false => source.join(),
             }
         };
-        let mut base = ProducerBase::new(
-            ReadingsProducer::alloc_id(),
-            self.tiling(),
-            self.clone(),
-            cx,
-        );
+        let mut base = ProducerBase::new(ReadingsProducer::alloc_id(), self.as_ref(), cx);
         let input = match &self.input {
             Some(input) => Some(input.clone().subscribe(
                 input.tiling().universal_guard(),

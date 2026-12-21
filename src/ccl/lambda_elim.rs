@@ -4000,21 +4000,127 @@ mod tests {
         assert_eq!(ctx.first.finish(lifted), expected);
     }
 
-    #[test]
-    fn a_definition_needed_elsewhere_waits_until_after_its_use() {
-        let input = group_reading_its_argument();
+    /// A caller still needs the unsimplified term. Removing its guard would
+    /// turn `⟨id, const(f)⟩ ≫ apply` into `id ≫ f` before the comparison.
+    fn check_delayed_group(input: Expr) -> Expr {
         let serial = elim_lambdas(&mut ElimContext::new(), input.duplicate()).unwrap();
         let mut ctx = ElimContext::new();
         ctx.finish_definitions = true;
-        let before = ctx
-            .before_use(true, |ctx| elim_lambdas(ctx, input))
-            .unwrap();
+        let before = elim_lambdas(&mut ctx, input).unwrap();
         assert_eq!(before, serial);
         assert!(ctx.finish_definitions);
-        assert_eq!(
-            ctx.first.finish(before),
-            crate::ccl::simplify::simplify(serial)
+        let result = ctx.first.finish(before);
+        assert_eq!(result, crate::ccl::simplify::simplify(serial));
+        result
+    }
+
+    #[test]
+    fn a_let_discharges_a_group_into_a_family_argument_before_simplifying() {
+        use crate::ccl::{FamilyApp, TypeParam};
+        let def = group_reading_its_argument();
+        let argument = Rc::new(var("h").with_ty(def.ty.clone()));
+        let family = TypeParam::declared_family("Result", 1);
+        let body_ty = Type::FamilyApp(FamilyApp::new(Rc::clone(&family), vec![argument]));
+        let result_ty = Type::FamilyApp(FamilyApp::new(family, vec![Rc::new(def.duplicate())]));
+        let input = Expr::let_bind("h", Occurrence::mint(), def, var("answer").with_ty(body_ty))
+            .with_ty(result_ty);
+        let output = check_delayed_group(input);
+        let TypedExprNode::Let { bound_expr, .. } = &output.node else {
+            panic!("a let")
+        };
+        let Type::FamilyApp(app) = &output.ty else {
+            panic!("a type family")
+        };
+        // Discharge freshens the group's binders. Both copies have the same
+        // definitions, and each read must resolve to its own first binding.
+        let quoted = &app.args[0].term;
+        assert_eq!(quoted.ty, bound_expr.ty);
+        for group in [quoted.as_ref(), bound_expr.as_ref()] {
+            let TypedExprNode::LetRec { bindings, body } = &group.node else {
+                panic!("a group")
+            };
+            assert_eq!(bindings.len(), 2);
+            assert_eq!(bindings[0].1, var("f").with_ty(group.ty.clone()));
+            assert_eq!(bindings[1].1, var("g").with_ty(group.ty.clone()));
+            assert_eq!(
+                **body,
+                Expr::var(&bindings[0].0.name).with_ty(group.ty.clone())
+            );
+        }
+    }
+
+    fn guarded(guard: Expr, action: Expr, fallback: Expr) -> Expr {
+        let ty = action.ty.clone();
+        Expr::new(TypedExprNode::Case {
+            scrutinee: None,
+            branches: vec![
+                Branch {
+                    pattern: None,
+                    guard,
+                    body: action,
+                },
+                Branch {
+                    pattern: None,
+                    guard: Expr::lit(Lit::Bool(true)).with_ty(bool_ty()),
+                    body: fallback,
+                },
+            ],
+            refuted: Default::default(),
+        })
+        .with_ty(ty)
+    }
+
+    #[test]
+    fn a_filtered_action_keeps_its_group_until_the_source_is_refined() {
+        let TypedExprNode::Lambda { body, .. } = group_reading_its_argument().node else {
+            unreachable!()
+        };
+        let filter = Expr::lambda(
+            "x",
+            Occurrence::mint(),
+            int_ty(),
+            guarded(
+                var("keep").with_ty(bool_ty()),
+                *body,
+                Expr::lit(Lit::Unit).with_ty(unit_ty()),
+            ),
         );
+        let source = var("xs").with_ty(Type::data_fun(int_ty(), int_ty()));
+        let output = check_delayed_group(typed_compose(vec![source, filter]));
+        assert_eq!(output.ty.domain().unwrap().refinements().len(), 1);
+    }
+
+    #[test]
+    fn a_scalar_case_copies_the_unsimplified_group_into_its_default() {
+        let fallback =
+            app(lit(0).with_ty(int_ty()), group_reading_its_argument()).with_ty(int_ty());
+        let output = check_delayed_group(guarded(
+            var("ok").with_ty(bool_ty()),
+            lit(1).with_ty(int_ty()),
+            fallback,
+        ));
+        let mut groups = 0;
+        fn count(e: &Expr, groups: &mut usize) {
+            if matches!(e.node, TypedExprNode::LetRec { .. }) {
+                *groups += 1;
+            }
+            e.walk_children(|child| count(child, groups));
+        }
+        count(&output, &mut groups);
+        assert_eq!(groups, 2);
+    }
+
+    #[test]
+    fn a_deep_definition_can_be_checked_for_remaining_abstractions() {
+        let mut body = group_reading_its_argument();
+        for _ in 0..20_000 {
+            body = Expr::expr_stmt(lit(1), body);
+        }
+        assert!(needs_abstraction(&body));
+        // Peel the spine iteratively, keeping this a test of the walk rather than drop.
+        while let TypedExprNode::ExprStmt { body: child, .. } = body.node {
+            body = *child;
+        }
     }
 
     /// Tuple: λ x → (x, f)  ⟹  zip(id, const(f))  (pre-simplification)

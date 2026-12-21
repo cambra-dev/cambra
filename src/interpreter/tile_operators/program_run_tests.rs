@@ -6414,3 +6414,43 @@ fn a_transaction_waits_for_each_whole_cell_it_touches(
         Value::int(expected)
     );
 }
+
+/// A graph snapshot can outlive the subscription it describes. Replacing a
+/// literal with another literal of the same shape builds a different operator.
+#[test]
+fn a_shape_belongs_to_its_operator_across_a_reload() {
+    use crate::interpreter::operator_graph::GraphNode;
+    use crate::live_program::{LiveProgram, MAIN_BRANCH};
+    use std::sync::Arc;
+
+    fn shape(live: &mut LiveProgram) -> Arc<super::Tiling> {
+        let (_, program) = live.program(MAIN_BRANCH).unwrap();
+        let op = &program.main().unwrap().op;
+        let shape = op.shared_tiling();
+        assert!(std::ptr::eq(op.tiling(), shape.as_ref()));
+        let id = op.operator_id().unwrap();
+        assert!(program.operator_graph.nodes().iter().any(|node| {
+            matches!(node, GraphNode::Operator { id: other, tiling, .. }
+                if id == *other && Arc::ptr_eq(&shape, tiling))
+        }));
+        let producer = live.main_producer_mut(MAIN_BRANCH).unwrap();
+        assert!(std::ptr::eq(producer.tiling(), shape.as_ref()));
+        shape
+    }
+
+    let mut ctx = GlobalContext::default();
+    let mut live = LiveProgram::start(&mut ctx, &LoadedProgram::test("[1, 2]")).unwrap();
+    let old = shape(&mut live);
+    let (_, program) = live.program(MAIN_BRANCH).unwrap();
+    let retired = Arc::downgrade(&program.main().unwrap().op);
+    let snapshot = program.operator_graph.clone();
+    live.reload(&mut ctx, MAIN_BRANCH, &LoadedProgram::test("[3, 4]"))
+        .unwrap();
+    let new = shape(&mut live);
+    assert_eq!(old, new);
+    assert!(!Arc::ptr_eq(&old, &new));
+    assert!(retired.upgrade().is_none());
+    assert!(snapshot.nodes().iter().any(|node| {
+        matches!(node, GraphNode::Operator { tiling, .. } if Arc::ptr_eq(&old, tiling))
+    }));
+}

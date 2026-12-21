@@ -1994,7 +1994,7 @@ mod tests {
             },
         ));
         let sum = Arc::new(MapResult::new_at(fan.slot(), add, CurryLevel::new(1)));
-        let (entry, placement) = Entry::unplaced(sum.tiling().clone());
+        let (entry, placement) = Entry::unplaced(sum.shared_tiling());
         let guard = sum.tiling().universal_guard();
         let producer = sum.subscribe(guard, Box::new(entry), &mut cx);
         fan.settle_handover();

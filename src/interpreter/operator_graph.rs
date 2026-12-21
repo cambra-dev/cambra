@@ -131,7 +131,7 @@ pub enum GraphNode {
     Operator {
         id: NodeId,
         kind: &'static str,
-        tiling: Tiling,
+        tiling: std::sync::Arc<Tiling>,
         inputs: Vec<InputEdge>,
     },
     /// A compiled output field. Out-degree 0, and a start of every walk.
@@ -396,7 +396,7 @@ fn walk_operator(
     nodes.push(GraphNode::Operator {
         id,
         kind: op.kind(),
-        tiling: op.tiling().clone(),
+        tiling: op.shared_tiling(),
         inputs,
     });
 }
@@ -463,7 +463,7 @@ pub fn source_nodes(graph: &OperatorGraph) -> std::collections::HashMap<String, 
         if *kind != short_type_name::<IterateExtent>() {
             continue;
         }
-        let Tiling::DataFunction { domain, .. } = tiling else {
+        let Tiling::DataFunction { domain, .. } = tiling.as_ref() else {
             debug_assert!(
                 false,
                 "operator graph: IterateExtent {id:?} has tiling {tiling}, but an iteration's \

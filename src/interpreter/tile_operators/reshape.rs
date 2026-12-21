@@ -73,12 +73,7 @@ impl TileOperator for PermuteRecordDomain {
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
         forwarding_subscription(PermuteRecordDomainProducer {
-            base: ProducerBase::new(
-                PermuteRecordDomainProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            ),
+            base: ProducerBase::new(PermuteRecordDomainProducer::alloc_id(), self.as_ref(), cx),
             input: self.input.clone().subscribe(
                 intent_guard,
                 {
@@ -571,12 +566,7 @@ impl TileOperator for FlattenTupleDomain {
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
         forwarding_subscription(FlattenTupleDomainProducer {
-            base: ProducerBase::new(
-                FlattenTupleDomainProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            ),
+            base: ProducerBase::new(FlattenTupleDomainProducer::alloc_id(), self.as_ref(), cx),
             input: self.input.clone().subscribe(
                 self.tiling().universal_guard(),
                 {

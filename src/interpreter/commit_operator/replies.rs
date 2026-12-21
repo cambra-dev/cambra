@@ -158,7 +158,7 @@ impl TileOperator for ReplyRead {
         *self.tap.buffer.lock().unwrap() = Arc::downgrade(&buffer);
         Box::new(ReplyReader {
             buffer,
-            base: ProducerBase::new(ReplyReader::alloc_id(), self.tiling(), self.clone(), cx),
+            base: ProducerBase::new(ReplyReader::alloc_id(), self.as_ref(), cx),
             tap: self.tap.clone(),
         })
     }

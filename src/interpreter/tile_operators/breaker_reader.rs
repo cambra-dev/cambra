@@ -3,10 +3,10 @@ use crate::interpreter::dispatcher::BreakerHandle;
 
 /// Share one subscription between its downstream reader and the execution plan.
 pub(crate) fn share_breaker(producer: impl BreakingProducer + 'static) -> Box<dyn TileProducer> {
-    let tiling = producer.tiling().clone();
+    let tiling = producer.base().tiling.clone();
     let handle: BreakerHandle = Arc::new(producer);
     forwarding_subscription(BreakerReader {
-        base: ProducerBase::unowned(BreakerReader::alloc_id(), &tiling),
+        base: ProducerBase::forwarding(BreakerReader::alloc_id(), tiling),
         handle,
     })
 }

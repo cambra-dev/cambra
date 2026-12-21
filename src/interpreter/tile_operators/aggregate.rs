@@ -61,19 +61,14 @@ impl TileOperator for Aggregate {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        let input = BreakerInput::new(consumer, self.input.tiling(), false);
+        let input = BreakerInput::new(consumer, self.input.shared_tiling(), false);
         let input_producer =
             self.input
                 .clone()
                 .subscribe(self.input.tiling().universal_guard(), input.consumer, cx);
         share_breaker(AggregateProducer::new(
-            ProducerBase::new(
-                AggregateProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            )
-            .breaking(input.downstream, input.placement),
+            ProducerBase::new(AggregateProducer::alloc_id(), self.as_ref(), cx)
+                .breaking(input.downstream, input.placement),
             input_producer,
         ))
     }
@@ -134,7 +129,7 @@ impl AggregateProducer {
     /// Initialize through [`AggregateKind::initial_accumulator`]. An extremum without an identity
     /// starts without a value and waits for its first element.
     fn new(base: ProducerBase, input: Box<dyn TileProducer>) -> Self {
-        let (kind, accumulator) = match &base.tiling {
+        let (kind, accumulator) = match base.tiling.as_ref() {
             Tiling::Aggregation {
                 kind,
                 accumulator: acc_tiling,
@@ -394,15 +389,10 @@ impl TileOperator for ExtractAggregate {
         consumer: Box<dyn Consumer>,
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
-        let input = BreakerInput::new(consumer, self.input.tiling(), false);
+        let input = BreakerInput::new(consumer, self.input.shared_tiling(), false);
         let producer = ExtractAggregateProducer::new(
-            ProducerBase::new(
-                ExtractAggregateProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            )
-            .breaking(input.downstream, input.placement),
+            ProducerBase::new(ExtractAggregateProducer::alloc_id(), self.as_ref(), cx)
+                .breaking(input.downstream, input.placement),
             self.input
                 .clone()
                 .subscribe(self.input.tiling().universal_guard(), input.consumer, cx),
@@ -620,12 +610,7 @@ impl TileOperator for MapExtractAggregate {
                 .clone()
                 .subscribe(self.input.tiling().universal_guard(), consumer, cx);
         forwarding_subscription(MapExtractAggregateProducer {
-            base: ProducerBase::new(
-                MapExtractAggregateProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            ),
+            base: ProducerBase::new(MapExtractAggregateProducer::alloc_id(), self.as_ref(), cx),
             input: input_producer,
             kind: self.kind,
         })
@@ -952,19 +937,14 @@ impl TileOperator for MapAggregate {
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
         // The groups keep the input's outermost keys.
-        let input = BreakerInput::new(consumer, self.input.tiling(), true);
+        let input = BreakerInput::new(consumer, self.input.shared_tiling(), true);
         let input_producer =
             self.input
                 .clone()
                 .subscribe(self.input.tiling().universal_guard(), input.consumer, cx);
         share_breaker(MapAggregateProducer::new(
-            ProducerBase::new(
-                MapAggregateProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            )
-            .breaking(input.downstream, input.placement),
+            ProducerBase::new(MapAggregateProducer::alloc_id(), self.as_ref(), cx)
+                .breaking(input.downstream, input.placement),
             input_producer,
             self.kind,
         ))

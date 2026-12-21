@@ -312,12 +312,7 @@ impl TileOperator for MapResult {
                 .clone()
                 .subscribe(self.input.tiling().universal_guard(), input_consumer, cx);
         forwarding_subscription(MapResultProducer::new(
-            ProducerBase::new(
-                MapResultProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            ),
+            ProducerBase::new(MapResultProducer::alloc_id(), self.as_ref(), cx),
             input_producer,
             function_producer,
             values_are_keys,
@@ -1100,12 +1095,7 @@ impl TileOperator for MapResultToConst {
                 .clone()
                 .subscribe(self.input.tiling().universal_guard(), input_consumer, cx);
         Box::new(MapResultToConstProducer {
-            base: ProducerBase::new(
-                MapResultToConstProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            ),
+            base: ProducerBase::new(MapResultToConstProducer::alloc_id(), self.as_ref(), cx),
             input: input_producer,
             constant: constant_producer,
             mode: self.mode,
@@ -1421,12 +1411,7 @@ impl TileOperator for MapResultWithSource {
                 .clone()
                 .subscribe(self.input.tiling().universal_guard(), consumer, cx);
         Box::new(MapResultWithSourceProducer::new(
-            ProducerBase::new(
-                MapResultWithSourceProducer::alloc_id(),
-                self.tiling(),
-                self.clone(),
-                cx,
-            ),
+            ProducerBase::new(MapResultWithSourceProducer::alloc_id(), self.as_ref(), cx),
             input,
             self.source.clone(),
             self.fields.clone(),

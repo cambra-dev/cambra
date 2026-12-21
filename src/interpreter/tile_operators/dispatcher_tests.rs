@@ -1512,7 +1512,7 @@ fn a_push_naming_every_tag_whole_lands_universal() {
     let every_tag = under_tags(vec![(0, Predicate::True), (1, Predicate::True)]);
     assert!(!every_tag.is_universal(), "{every_tag:?}");
     let mut scripted = Scripted::holding(every_tag);
-    scripted.base_mut().tiling = input.clone();
+    scripted.base_mut().tiling = Arc::new(input.clone());
     let shared = gated_entry(&input);
     let path = forwarding_consumer_keeping_keys(&shared);
     scripted.base_mut().pushing_to(Arc::new(Boxed(path)));

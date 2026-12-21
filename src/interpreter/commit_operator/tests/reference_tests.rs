@@ -367,13 +367,20 @@ fn an_entry_reader_carries_the_published_root_in_its_attempt() {
         value_extent(),
         None,
     );
+    // A handle taken before the driver refines its entry still describes
+    // the original cell. Subscribers see the completed shape instead.
+    let original = driver.tiling().clone();
+    let prior = driver.shared_tiling();
     driver.share_map(0);
+    assert_eq!(prior.as_ref(), &original);
+    assert_ne!(driver.tiling(), &original);
     let driver = Arc::new(driver);
     let mut reader = driver.clone().subscribe(
         driver.tiling().universal_guard(),
         Box::new(|| {}),
         &mut SubscribeContext::new(),
     );
+    assert!(std::ptr::eq(reader.tiling(), driver.tiling()));
     let attempt = advance_drive(&mut reader);
     let (row, fields) = driver_row(&attempt, &attempt_key(0, &pos(0), &pos(1)));
     let Some(c) = fields[&tuple_field(0)].store_row(row) else {
