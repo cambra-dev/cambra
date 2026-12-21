@@ -666,6 +666,21 @@ generalized definition while retaining a captured outer channel. See
 [`Mut` as a type](mutability.md#mut-is-a-ccl-type) and
 [`Feed` as a type](mutability.md#feed-is-a-ccl-type).
 
+### Entry transitions
+
+A committed map's entry transitions form
+`Map(Txn(𝑅), Map(𝐾, {key: 𝐾, old: Option(𝑉), new: Option(𝑉)}))`.
+The input to `map_transitions` is a map cell. Transaction lowering replaces it by
+`map_transitions_read` on the cell's history binding. Before derivation a request on
+a materialized declaration names its function. Derivation resolves the function to
+the cell holding its result, so the runtime projection applies to an ordinary map.
+
+When nested loops consume such a collection, the inner key set depends on the
+outer key. At the exit from a scope binding the history, hide the entire dependent
+domain as a subset of the product of its bounds. The witness is the original set
+of pairs. Binding two independent subsets would lose which keys belong to each
+batch. This applies equally to a loop over a map-valued cell history.
+
 ---
 
 ## Aggregation

@@ -14751,3 +14751,34 @@ fn pin_a_feed_from_a_later_declared_store_as_an_entry_source() {
         Value::int(9),
     );
 }
+
+/// The product check now accepts the bound, and the release build prints 4.
+/// The debug scope check still finds a reference to the inner batch after letrec.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "post-letrec: `batch` is read by a type")
+)]
+fn pin_cell_history_an_effect_inside_a_loop_over_a_map_snapshot() {
+    let dir = crate::it::cli::ScratchDir::new();
+    let path = dir.write(
+        "snapshot.cambra",
+        indoc! {"
+        import std::io::stdout
+        import std::string
+        stock: Cell(Map(Int, Int)) := empty_map()
+        with begin():
+            stock[1] := 4
+        for batch in history(stock):
+            for change in batch:
+                stdout::writeln(string::from_int(change))
+    "},
+    );
+    let output = crate::it::cli::command().arg(path).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"4\n");
+}

@@ -864,6 +864,27 @@ feed of `{key: 𝐾, old: Option(𝑉), new: Option(𝑉)}` receives one element
 committing transaction. A consumer reconstructs the view by applying them in commit order. A
 deferred view publishes its composed change per maintenance commit.
 
+Write 𝑅 for the realm of the installed map, 𝑚⁻ and 𝑚⁺ for its contents immediately
+before and after an accepted decision at 𝑡, and 𝐸 for the keys of the decision's
+composed entry change. Its batch is
+
+```text
+𝑡 ↦ { 𝑘 ↦ {key = 𝑘, old = 𝑚⁻[𝑘], new = 𝑚⁺[𝑘]} | 𝑘 ∈ 𝐸, 𝑚⁻[𝑘] ≠ 𝑚⁺[𝑘] }
+```
+
+Both lookups are checked. At a replacement, 𝐸 is the union of the two maps' domains.
+Every key outside 𝐸 is unchanged, so two point reads per member suffice in the entry
+case. Repeated edits to one key compare the original binding with its final binding.
+Empty batches contribute no element. Neither a seed, an aborted block, a failed
+validation nor a change undone in the same commit contributes an element.
+
+The outer collection uses `Txn(𝑅)` positions. A loop over batches followed by a loop
+over their entries addresses an element by (𝑡, 𝑘). Keys in one batch are simultaneous.
+On a deferred view 𝑡 belongs to the target realm. The cursor read by `source_version`
+belongs to the source realm and can differ even when both clocks use the same realm.
+A subscription selects the hidden cell holding the result of the resolved declaration.
+This is a compiler operation. The surface syntax for consuming it remains open.
+
 **Recursion.** A view defined by a fixpoint, such as reachability, has a derivative that is itself
 a fixpoint over changes. DBSP's nested streams compute it: an inner time dimension iterates the
 recursion, and the derivative is taken along both dimensions (Budiu et al., the section on recursive

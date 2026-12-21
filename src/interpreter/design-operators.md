@@ -588,6 +588,11 @@ rows, and the body forwards that release to its driver slot.
 A record extent produces `MakeRecord` and `Tiling::Record`. Each field retains the tiling of
 its compiled term, including any collection levels. `SelectField` projects one of those tiles.
 
+The extent used to check this shape is a bound. A dependent collection inside a
+field has the component bounds of its keys, just as in zip fusion. Only the
+operand supplies the actual pairs. No operator here iterates their Cartesian
+product or infers the presence of a pair from either component alone.
+
 A function extent `𝐷 ⤇ {…}` instead describes a collection of records. Its components are
 paired at the level determined by the function type through `zip_arms_named_at`. For example,
 the pair `(acc, i)` used by a pointwise binary operation is assembled beneath the levels over
@@ -2102,6 +2107,15 @@ separately.
 
 The compiler checks that two commit positions compared for equality or order share a
 realm. The scalar comparison kernel compares their unsigned position columns.
+
+An entry transition history uses the same slot and progress as the committed edits of a
+map. The reader starts at the checkpoint, sharing its untouched pages. Applying the
+composed edit at a key yields the displaced binding. The reader compares it to the new
+binding at the same key. A replacement visits the keys of both maps. A batch with no
+unequal bindings is absent, although its position is decided. A released batch is omitted on
+subsequent pulls. Folding the retained prefix reconstructs the old bindings from the
+current checkpoint.
+An unrequested projection has no slot and creates no events.
 
 A history reader takes one store slot. It folds the cell's changes in ascending position
 order from the store's base. Each position that writes the cell contributes one value after

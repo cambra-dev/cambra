@@ -135,6 +135,8 @@
 
 mod branching;
 mod cases;
+
+pub(crate) use cases::run_to_idle;
 mod fanout_lag;
 mod harness;
 mod inspector;

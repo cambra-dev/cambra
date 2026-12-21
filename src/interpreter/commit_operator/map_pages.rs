@@ -138,26 +138,31 @@ impl MapRoot {
     pub(super) fn apply(&mut self, change: &Change) {
         match change {
             Change::Replace(Value::Function(rows)) => *self = Self::from(rows.clone()),
-            Change::Entries(edits) => {
-                for (k, v) in edits {
-                    match v {
-                        Change::Remove => {
-                            self.remove(k);
-                        }
-                        Change::Replace(next) => {
-                            self.insert(k.clone(), next.clone());
-                        }
-                        _ => {
-                            let next = v
-                                .clone()
-                                .apply(self.get(k).cloned())
-                                .expect("a nested map edit has a parent");
-                            self.insert(k.clone(), next);
-                        }
-                    }
-                }
-            }
+            Change::Entries(edits) => self.apply_entries(edits, |_, _, _| {}),
             _ => unreachable!("a transaction map receives map changes"),
+        }
+    }
+
+    /// A composed edit has one binding per touched key. Return the displaced value
+    /// directly from the mutation, so publishing a transition needs no second root.
+    pub(super) fn apply_entries(
+        &mut self,
+        edits: &indexmap::IndexMap<Value, Change>,
+        mut visit: impl FnMut(&Value, Option<&Value>, &Self),
+    ) {
+        for (key, change) in edits {
+            let previous = match change {
+                Change::Remove => self.remove(key),
+                Change::Replace(value) => self.insert(key.clone(), value.clone()),
+                _ => {
+                    let next = change
+                        .clone()
+                        .apply(self.get(key).cloned())
+                        .expect("a nested map edit has a parent");
+                    self.insert(key.clone(), next)
+                }
+            };
+            visit(key, previous.as_ref(), self);
         }
     }
 }

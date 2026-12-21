@@ -3843,7 +3843,9 @@ fn observed_keys(e: &Expr) -> Option<Vec<&Name>> {
     };
     if !matches!(
         function.node,
-        TypedExprNode::Builtin(Builtin::History | Builtin::EditHistory(..))
+        TypedExprNode::Builtin(
+            Builtin::History | Builtin::MapTransitions | Builtin::EditHistory(..)
+        )
     ) {
         return None;
     }
@@ -3925,7 +3927,7 @@ fn resolve_writer_free_awaits(e: &mut Expr, written_keys: &[Name]) {
 /// Whether a history or terminal read is awaiting resolution.
 fn contains_cell_observation(e: &Expr) -> bool {
     (matches!(&e.node, TypedExprNode::Apply { function, .. }
-        if matches!(&function.node, TypedExprNode::Builtin(Builtin::AwaitFinal | Builtin::History | Builtin::EditHistory(..)))))
+        if matches!(&function.node, TypedExprNode::Builtin(b) if b.observes_cell())))
         || e.any_child(contains_cell_observation)
 }
 
@@ -5350,6 +5352,7 @@ fn resolve_await_finals(
         };
         let operation = match &e.node {
             TypedExprNode::Apply { function, .. } => match function.node {
+                TypedExprNode::Builtin(Builtin::MapTransitions) => Builtin::MapTransitionsRead,
                 TypedExprNode::Builtin(Builtin::EditHistory(delay, _)) => {
                     Builtin::EditHistoryRead(delay)
                 }

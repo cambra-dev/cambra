@@ -821,6 +821,8 @@ pub struct LoweringContext {
     /// The materialized views the module being lowered declares, in source order, which
     /// [`crate::ccl::materialize::derive`] rewrites once the module's chain is lowered.
     pub(crate) materialized_views: Vec<crate::ccl::materialize::ViewDecl>,
+    /// Private transition bindings read by the continuation being lowered.
+    requested_changes: HashSet<SmolStr>,
     /// The views of every module lowered so far, which the derivation rewrites after the first
     /// inlining ([`crate::ccl::materialize::derive`]).
     pub(crate) lowered_views: Vec<crate::ccl::materialize::ViewDecl>,
@@ -1841,6 +1843,9 @@ fn lower_expr_inner(
         ChlExpr::Lit(lit) => lower_constant(lit),
         ChlExpr::Name(id) => {
             let name = id.as_str();
+            if let Some(view) = name.strip_prefix(crate::ccl::materialize::CHANGES_PREFIX) {
+                ctx.requested_changes.insert(view.into());
+            }
             // Inside a refinement predicate (`{T where p}`), `_` is the anonymous
             // subject — the value being refined — which is the reserved binder
             // `__elem` (`docs/chl-spec.md`, "6.4 Refinement syntax").
@@ -2222,6 +2227,7 @@ fn lower_module(module: &ChlModule, ctx: &mut LoweringContext, lowered: Lowered)
     ));
     ctx.run_use_reads.clear();
     ctx.materialized_views.clear();
+    ctx.requested_changes.clear();
     let mut value = if errors.is_empty() {
         // `pub` decides what an importer reaches, which the interface records,
         // and an `import` binds a name lowering resolves through the module's

@@ -3325,7 +3325,7 @@ fn transactions_across_reloads(
 
 /// Run `main`, a program of sinks alone, to its next drained boundary, `morsel_rows` rows to a
 /// morsel.
-fn run_to_idle(live: &mut LiveProgram, morsel_rows: usize) {
+pub(crate) fn run_to_idle(live: &mut LiveProgram, morsel_rows: usize) {
     struct Pause;
     impl cambra::interpreter::dispatcher::RunObserver for Pause {
         fn drained(&mut self, _: bool) -> std::ops::ControlFlow<()> {

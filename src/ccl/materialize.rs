@@ -77,6 +77,14 @@ use crate::ccl::provenance::NodeId;
 use crate::chl_parser::ast::{self, Span};
 use smol_str::SmolStr;
 
+pub(crate) const CHANGES_PREFIX: &str = "$changes:";
+
+/// The private binding of a declaration's transition batches. A frontend can
+/// select it as an ordinary variable. No surface identifier contains `$`.
+pub(crate) fn changes_name(view: &str) -> SmolStr {
+    format!("{CHANGES_PREFIX}{view}").into()
+}
+
 /// A `def` that `@Materialize` decorates, as lowering found it.
 #[derive(Debug, Clone)]
 pub(crate) struct ViewDecl {
@@ -183,7 +191,7 @@ pub(crate) fn check_requires_transaction(
     ))
 }
 
-pub(crate) use derive::{ViewBinder, Views, derive};
+pub(crate) use derive::{ViewBinder, Views, derive, map_value_parts};
 pub(crate) use splice::splice;
 
 /// A view the derivation refuses: the refusal at the subterm it names, and the view's

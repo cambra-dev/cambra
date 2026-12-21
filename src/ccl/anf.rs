@@ -1082,14 +1082,7 @@ fn name_reads(e: &mut Expr, muts: &Muts, reads: &mut Vec<(Name, Name)>) {
 /// no read may replace, and its value is an ordinary value.
 fn name_awaits(e: &mut Expr, muts: &Muts, awaits: &mut Vec<(TypedBinding, Expr)>) {
     if let TypedExprNode::Apply { argument, function } = &e.node
-        && matches!(
-            function.node,
-            TypedExprNode::Builtin(
-                crate::ccl::Builtin::AwaitFinal
-                    | crate::ccl::Builtin::History
-                    | crate::ccl::Builtin::EditHistory(..)
-            )
-        )
+        && matches!(&function.node, TypedExprNode::Builtin(b) if b.observes_cell())
         && is_mut_var(argument, muts)
     {
         let temp = Name::anf_temp();
