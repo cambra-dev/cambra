@@ -889,12 +889,14 @@ A shared `𝐶 ▷ map_domain ▷ const` source pairs inner keys. If every inner
 body immediately looks up the same pure, non-dependent collection binding `𝐶` at the same type,
 pushdown pairs values directly with `𝐶 ▷ const`. The two sources have the same keys. The inner
 pushdown rule works on the values when the strength walk revisits the rebuilt pair. A raw key
-read or a lookup of a different collection keeps the key-based source.
+read or a lookup of a different collection rules out this key-to-value shortcut.
 
-A shared source of computed inner values can also absorb a lookup at the start of the entire
-mapped body. When that body starts with `.1 ≫ 𝐿` for a pure, non-dependent collection binding
-`𝐿` returning an unrefined primitive, strength pairs the results of the lookup. A missing
-entry omits the same inner key for every outer row. On the rebuilt strength after scalar factoring,
+Inner factoring can move a lookup at the start of the entire mapped body. It requires a pure,
+non-dependent source and lookup collection. When the body starts with `.1 ≫ 𝐿`, the type of the
+inner value must equal the lookup's key type and `𝐿` must return an unrefined primitive.
+The lookup can then run on the inner values before pairing. A missing entry omits the same
+inner key in either position. A shared source composes with the lookup inside `const` and a
+per-row source maps the lookup over each row's collection. After scalar factoring,
 `(𝐶 ≫ 𝑓) ▷ const ▷ strength_over ≫ (.1 ≫ 𝐿) ▷ map` becomes
 `(𝐶 ≫ 𝑓 ≫ 𝐿) ▷ const ▷ strength_over ≫ .1 ▷ map`.
 
