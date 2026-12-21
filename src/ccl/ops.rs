@@ -445,19 +445,12 @@ impl UnaryOpKind {
     }
 }
 
-/// Built-in primitive functions used by the lowered point-free CCL.
+/// Built-in primitive functions of CCL.
 ///
-/// These are the named combinators that earlier passes used to refer to via
-/// [`TypedExprNode::Var`](crate::ccl::TypedExprNode::Var) with hard-coded magic
-/// strings.  Representing them as a dedicated enum makes it cheap and type-safe
-/// for downstream passes (simplify, planning, operator_conversion, …) to
-/// recognise primitives without string matching.
-///
-/// Built-in nodes are produced by [`crate::ccl::lambda_elim`] and
-/// [`crate::ccl::planning`]; they never appear in source-lowered CCL prior
-/// to lambda elimination, so type inference does not need to reason about
-/// them — types are stamped onto the surrounding
-/// [`TypedExpr`](crate::ccl::TypedExpr) at the point each built-in is emitted.
+/// A pass recognises a built-in by its variant, not by a name. Lowering emits
+/// built-ins before type inference, and later passes emit more after it. The
+/// `# Typing` section below says which built-ins inference types and how the
+/// rest are typed.
 ///
 /// # Typing
 ///
