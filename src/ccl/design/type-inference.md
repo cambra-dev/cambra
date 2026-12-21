@@ -1796,8 +1796,11 @@ as before. A copy that keeps ids, or a discharge of a place (`Borrow`), is place
 projected sum keeps the sum's type: where the placed term's type is not a sum and the slot's is,
 the slot is rebuilt so that the projection keeps its range.
 
-Copies placed inside other held terms are not shared. Each is a placement inside a larger term
-that is itself copied and freshened, and two of them in one term would bind one name twice.
+The sharing reaches a slot inside a held term that the application rewrites, since the rewrite of
+that term's types takes the same path. Such a slot holds the same allocation as the top-level
+slots. That is one binding site still: a copy of a term shares the terms its types hold by `Rc`
+(`Duplicate`), and a freshening keeps a held allocation that reads no renamed binder
+(`scope::freshen_bound_names`).
 
 #### A composed payload is shared when the later substitution does not act on it
 

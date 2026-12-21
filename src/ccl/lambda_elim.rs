@@ -1466,7 +1466,19 @@ fn elim_lambda_kinded(
     body: Expr,
     fun_kind: FunKind,
 ) -> Result<Expr, LambdaElimError> {
-    crate::util::ensure_sufficient_stack(|| elim_lambda_impl(ctx, param, param_ty, body, fun_kind))
+    let result = crate::util::ensure_sufficient_stack(|| {
+        elim_lambda_impl(ctx, param, param_ty, body, fun_kind)
+    });
+    #[cfg(debug_assertions)]
+    if let Ok(out) = &result {
+        assert!(
+            !crate::ccl::subst::type_free_vars(&out.ty).contains(param),
+            "eliminating `λ {param}` returns a morphism whose type reads `{param}` outside the Pi \
+             that binds it: the term binder is gone, so the read has nothing to bind it: {}",
+            out.ty
+        );
+    }
+    result
 }
 
 /// Whether a value of type `ty` holds a collection whose domain reads `param`. A refinement
@@ -3007,14 +3019,12 @@ fn elim_lambda_impl(
         // and there is no scalar collapse in the fan-out shape to hang one on. The
         // scalar C-form has that collapse and so supports the default arm there.
         //
-        // Unreachable from source today: nothing puts a `match` inside a lambda that
-        // survives to here — a UDF body is inlined at its call sites, a comprehension
-        // element cannot hold a statement, and a for-loop body's `match` is a
-        // statement-position tag-`Case` that
+        // A helper whose `match` has a default arm reaches here when it is inlined into a
+        // generator's element function, so the `match` sits in the comprehension's lambda
+        // (`pin_a_generator_over_a_helper_matching_with_a_default_arm`). A for-loop body's
+        // `match` does not: it is a statement-position tag-`Case` that
         // [`tag_case_to_guard_case`](crate::ccl::ccl_utils::tag_case_to_guard_case)
-        // has already turned into guards. Named rather than left to the catch-all
-        // below, so that whichever of those opens up first reports this instead of a
-        // debug dump.
+        // has already turned into guards.
         TypedExprNode::Case {
             scrutinee: Some(_),
             branches,

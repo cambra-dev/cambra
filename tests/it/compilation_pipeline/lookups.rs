@@ -1522,8 +1522,10 @@ fn pin_a_generator_over_a_helper_matching_with_a_default_arm() {
     );
 }
 
-// A key of a boxed map passed to a `String` parameter: inference reads the key's type as a
-// member of `keys(m)` and refuses it where a `String` is expected.
+// A key of a boxed map passed to a `String` parameter. The key's type is the projection
+// `σ₁(m ▷ Indexable::values)`, and the edge to `String` is compared while the trait call's result
+// is still an unsolved variable, so the projection has no range (`witness_range`) and the edge
+// fails. A plain map's key is a `String`.
 #[test]
 #[should_panic(expected = "expected String, found {_ where _ in keys(m)}")]
 fn pin_a_boxed_maps_key_passed_to_a_string_parameter() {

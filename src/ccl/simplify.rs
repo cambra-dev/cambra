@@ -171,22 +171,57 @@ fn simplify_once(expr: &mut Expr, memo: &PredMemo) -> (bool, bool) {
     // occurrence keeps its origin `Rc` while a visited sibling moves to the
     // rebuild — a split, in the pass whose output the post-pass `typecheck`
     // compares by structural refinement equality.
+    //
+    // A held term a pass left as it was is a fixed point of the rules, and no pass visits it
+    // again ([`simplify_held_terms`]).
     let mut slot_changed = false;
-    expr.walk_type_slots_mut(|ty| {
-        slot_changed |= walk_held_terms_mut(ty, memo, &(), &mut |pred, memo| {
-            // Reporting "unchanged" keeps the origin `Rc` in the slot, so a
-            // predicate simplify has nothing to say about stays pointer-shared with
-            // every other occurrence — including ones in nodes this walk never
-            // reaches.
-            simplify_once(pred, memo).0
-        });
-    });
+    expr.walk_type_slots_mut(|ty| slot_changed |= simplify_held_terms(ty, memo));
     changed |= slot_changed;
     let (children_changed, children_have_iteration) = recurse_simplify(expr, memo);
     changed |= children_changed;
     let contains_iteration = children_have_iteration || is_iteration(expr);
     changed |= apply_simplification_rules(expr, contains_iteration);
     (changed, contains_iteration)
+}
+
+/// [`simplify_once`] over each term `ty` holds, at any depth, except the terms a pass already
+/// left as they were. Whether any changed.
+///
+/// What a pass does to a held term depends on the term alone: the rules read only the subtree
+/// they rewrite and its types, and the iteration bit is the subtree's own. A held term is not
+/// mutated while it is shared ([`crate::ccl::held_facts`]), so a term one pass left unchanged is
+/// left unchanged by every later pass, and skipping it gives the tree the same pass would. The
+/// fact is recorded for an allocation the pass kept, and a term a pass rebuilt is a new
+/// allocation, which the next pass visits (`src/ccl/design/optimization.md`, "A held term is
+/// simplified until it is a fixed point, once").
+fn simplify_held_terms(ty: &mut Type, memo: &PredMemo) -> bool {
+    fn one(held: &mut (impl crate::ccl::ty::HeldTerm + ?Sized), memo: &PredMemo) -> bool {
+        if crate::ccl::held_facts::is_simplify_fixpoint(held.held()) {
+            return false;
+        }
+        let before = std::rc::Rc::clone(held.held());
+        // Reporting "unchanged" keeps the origin `Rc` in the slot, so a predicate simplify has
+        // nothing to say about stays pointer-shared with every other occurrence, including
+        // ones in nodes this walk never reaches.
+        let changed = memo.rebuild(held, &(), |pred| simplify_once(pred, memo).0);
+        if std::rc::Rc::ptr_eq(&before, held.held()) {
+            crate::ccl::held_facts::record_simplify_fixpoint(&before);
+        }
+        changed
+    }
+    let mut changed = false;
+    match ty {
+        Type::Refinement(_, refinements) => {
+            refinements.rewrite_each(|_, refinement| changed |= one(refinement, memo))
+        }
+        _ => {
+            for held in ty.held_terms_mut() {
+                changed |= one(held, memo);
+            }
+        }
+    }
+    ty.walk_children_mut(|child| changed |= simplify_held_terms(child, memo));
+    changed
 }
 
 /// Recursively apply [`simplify_once`] to all child expressions (bottom-up).
@@ -3271,6 +3306,69 @@ mod tests {
         let expr = typed_compose(vec![aa.duplicate(), zip, apply, bb.duplicate()]);
         let expected = typed_compose(vec![aa, f, bb]);
         assert_eq!(simplify(expr), expected);
+    }
+
+    /// A held term a pass leaves as it is is recorded as a fixed point and keeps its allocation
+    /// through every later run; one a pass rewrites is recorded once the next pass meets its
+    /// rewrite unchanged (`src/ccl/design/optimization.md`, "A held term is simplified until it
+    /// is a fixed point, once").
+    #[test]
+    fn a_held_term_is_simplified_until_it_is_a_fixed_point_once() {
+        let _facts = crate::ccl::held_facts::Scope::enter();
+        let int_fn = || fun_ty(int_ty(), int_ty());
+        let g = var("g").with_ty(int_fn());
+        // `__elem ▷ (id ≫ g)`, which `id ≫ g ⟹ g` rewrites, and `__elem ▷ g`, which no rule
+        // does.
+        let read = |f: Expr| {
+            std::rc::Rc::new(
+                Expr::apply(Expr::var(Name::elem()).with_ty(int_ty()), f).with_ty(int_ty()),
+            )
+        };
+        let rewritten = read(typed_compose(vec![id().with_ty(int_fn()), g.duplicate()]));
+        let kept = read(g.duplicate());
+        let refined = |p: &std::rc::Rc<Expr>| {
+            Type::refined(
+                int_ty(),
+                crate::ccl::RefinementSet::one(crate::ccl::Refinement::sharing(p)),
+            )
+        };
+        let x = var("x").with_ty(Type::Tuple(vec![refined(&rewritten), refined(&kept)]));
+        let held = |e: &Expr| -> Vec<std::rc::Rc<Expr>> {
+            let Type::Tuple(ts) = &e.ty else {
+                panic!("a tuple type");
+            };
+            ts.iter()
+                .map(|t| {
+                    let Type::Refinement(_, rs) = t else {
+                        panic!("a refinement");
+                    };
+                    std::rc::Rc::clone(&rs.sole().expect("one refinement").predicate)
+                })
+                .collect()
+        };
+        let once = simplify(x);
+        let after = held(&once);
+        assert!(
+            !std::rc::Rc::ptr_eq(&after[0], &rewritten),
+            "the rewritable term was rewritten"
+        );
+        assert!(
+            std::rc::Rc::ptr_eq(&after[1], &kept),
+            "the fixed point kept its allocation"
+        );
+        for p in &after {
+            assert!(
+                crate::ccl::held_facts::is_simplify_fixpoint(p),
+                "{p:?} is recorded"
+            );
+        }
+        let twice = simplify(once);
+        for (a, b) in held(&twice).iter().zip(&after) {
+            assert!(
+                std::rc::Rc::ptr_eq(a, b),
+                "a recorded fixed point is not revisited"
+            );
+        }
     }
 
     /// `(k: Int) ⇒ {Int | k}`: a morphism whose codomain reads its own binder.

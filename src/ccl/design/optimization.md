@@ -269,6 +269,9 @@ The pass represents composition with `TypedExprNode::Compose`, and projections w
 
 The eliminated function retains its inferred `FunKind`. If its result type refers to the
 eliminated parameter, the point-free function type retains the binder as a dependent function.
+The returned morphism's own type reads the parameter only under that binder, which debug builds
+assert (`elim_lambda_kinded`). A node inside the morphism can still read it in its type, and
+`generalize::generalize_out_of_scope` abstracts that read after elimination.
 `Builtin::Zip` pairs point-free functions: `⟨f, g⟩` is
 `Apply(Tuple([f, g]), Builtin(Zip))`. Records of functions use the corresponding record-shaped
 `Zip` application. There is no separate `Zip` AST node. `Builtin::Compose` is a first-class
@@ -473,6 +476,19 @@ first followed by `FlattenTupleDomain` at position 0, which splices the tuple al
 beside the next level's key. Composed beneath the levels of an enclosing comprehension, the same
 operators act at the innermost of them, each row's nest on its own (`Uncurry::new_at`,
 `FlattenTupleDomain::new_at`).
+
+### A held term is simplified until it is a fixed point, once
+
+`simplify` runs its rules to a fixed point, one pass over the whole tree at a time. A pass also
+simplifies every term the tree's types hold, and a held term the pass leaves as it was is recorded
+as a fixed point of the rules for its allocation (`held_facts::record_simplify_fixpoint`). No later
+pass visits a recorded term.
+
+Skipping is sound because a pass's effect on a held term is a function of the term: the rules read
+only the subtree they rewrite and its types, and the iteration bit a rule consults is computed from
+that subtree. A held term is not mutated while it is shared (`src/ccl/held_facts.rs`), so a later
+pass would leave a recorded term as it is. A term a pass rewrites is a new allocation. The next pass
+visits it, and records it once that pass leaves it as it is.
 
 ---
 
