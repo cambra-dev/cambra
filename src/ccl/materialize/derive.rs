@@ -247,7 +247,6 @@ pub(crate) fn derive(
             view,
             view_node: chain[at].node_id(),
             stored: Vec::new(),
-            inputs: HashMap::new(),
             scope: Vec::new(),
             params: Vec::new(),
             parts: RefCell::default(),
@@ -538,8 +537,6 @@ struct Selection<'a> {
     view: &'a ViewDecl,
     view_node: NodeId,
     stored: Vec<Stored>,
-    /// The source-level bindings that give intermediate cells their diagnostic names.
-    inputs: HashMap<Name, Name>,
     scope: Vec<(TypedBinding, Expr)>,
     /// The parameters of the lambdas around the node selected: a part that reads one is not
     /// a value of the sources alone.
@@ -793,7 +790,6 @@ impl Selection<'_> {
                     .expect("the intermediate is a stored result");
                 let hidden = held.hidden.clone();
                 let history = held.history.clone();
-                self.inputs.insert(hidden.clone(), binding.name.clone());
                 let (mut seeds, _) = seeds(std::slice::from_ref(held), self.cells, &[]);
                 let init = seeds.pop().expect("one intermediate seed");
                 let site = self.cells[&cells[0]].site.clone();
@@ -962,32 +958,7 @@ impl Selection<'_> {
                 // A part that reads the cell only by lookups at keys other cells' positions
                 // compute is maintained under its writes by re-entry.
                 Err(refused) => match self.reentry(e, cell, cells) {
-                    Some(sites) if derivative::reentry_allowed() => {
-                        reentries.push((cell.clone(), sites));
-                    }
-                    Some(sites) => {
-                        let mut sources: Vec<&str> = Vec::new();
-                        for site in &sites {
-                            let source = self.inputs.get(&site.source).unwrap_or(&site.source);
-                            if !sources.contains(&source.base()) {
-                                sources.push(source.base());
-                            }
-                        }
-                        let sources = sources
-                            .iter()
-                            .map(|s| format!("`{s}`"))
-                            .collect::<Vec<_>>()
-                            .join(" and ");
-                        return Err(Recompute {
-                            what: format!(
-                                "a value that looks `{}` up at keys the entries of {sources} \
-                                 compute",
-                                cell.base()
-                            ),
-                            reads: Some(Reads::IndexGroup(cell.clone())),
-                            ..refused
-                        });
-                    }
+                    Some(sites) => reentries.push((cell.clone(), sites)),
                     None => return Err(refused),
                 },
             }

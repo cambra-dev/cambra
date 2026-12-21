@@ -1302,12 +1302,11 @@ lowering's form, built by `typed::for_loop` and `typed::keys`.
 `a_reentered_write_sits_between_its_removal_and_insertion_loops` checks that the removal loop
 precedes the write and the insertion loop follows it.
 
-Re-entry is refused outside tests: `derivative::reentry_allowed()` is false, and a part that
-needs re-entry is refused at its lookups. For a lookup of `products` at keys computed from
-`orders` the refusal reads "computes a value that looks `products` up at keys the entries of
-`orders` compute, at every position an index on a lookup of `products` holds for the written key,
-which needs a loop over an index group. This maintenance is disabled because some views
-require too much memory". Tests lift the gate with `lift_reentry_gate()`. The test
+Selection accepts re-entry only when every read of the written cell is a lookup with a
+total index key over another source's positions. An unaccounted read leaves the original
+refusal in force. For example, a scan of prices to compute an order's charge still reads
+the whole cell at every write.
+
 `a_reentered_view_follows_its_writes` runs three views over three transactions.
 `a_reentered_maximum_follows_its_writes` runs the fourth.
 For each of seeds 1 through 4, `reentered_harness` checks the complete map after each of
@@ -1336,8 +1335,8 @@ looked-up category and the stored collection
 row for the transaction. The [flat union](../../interpreter/design-operators.md#joining-branch-results)
 retains the branch's statements of absent keys so the loop can complete
 (`a_loop_reads_a_record_after_a_skipped_write_and_removal` in
-`tests/it/compilation_pipeline/transactions.rs`). With the gate lifted,
-a sum of lookups at two keys maintains a separate index for each key
+`tests/it/compilation_pipeline/transactions.rs`). A sum of lookups at two keys maintains
+a separate index for each key
 (`a_reentered_sum_follows_lookups_at_two_keys`). A lookup at a constant key indexes all positions
 under that key (`a_view_filtered_by_a_lookup_at_a_constant_key`).
 
@@ -1356,12 +1355,9 @@ A loop over the keys of a cell's entry inside a transaction plans
 - **`Max` and `Min` over a whole cell are refused.** A removal of the extreme value reads the
   whole group, which is every entry of the cell
   (`a_refusal_names_the_subterm_and_its_read`, case `max_over_a_whole_cell`).
-- **Re-entry is refused outside tests** ([Re-entry](#re-entry)). The groups whose members look up
-  the written cell, the groups keyed through a lookup, and a stored collection of lookups are
-  refused (`a_refusal_names_the_subterm_and_its_read`, cases
-  `groups_whose_members_look_up_a_written_cell`, `a_filtered_join_grouped_by_a_looked_up_field`,
-  `groups_keyed_through_a_lookup` and `a_stored_collection_of_lookups`). With the gate lifted,
-  the grouped maximum still has a high compilation cost ([Re-entry](#re-entry)).
+- **An index group can contain every source position.** A constant key indexes them all
+  together. A write at that key visits them all, even when the result is a single sum
+  ([Re-entry](#re-entry)).
 - **Each write site holds its own copy of the maintenance.** A function that writes a cell cannot
   be bound inside a transaction (`pin_a_function_bound_in_a_transaction_writes_a_cell`).
 
@@ -1403,7 +1399,7 @@ source. On the full report the first grouping's keys depend on the row. Planning
 [applies the second grouping's filter to the pair](type-inference.md#lifting-a-filter-onto-the-pair)
 so each region sees its own category totals.
 
-With re-entry enabled in tests, `the_storefront_definition_derives` checks the annotated
+`the_storefront_definition_derives` checks the annotated
 definition through inlining. `two_grouped_maps_in_one_result` checks both components of a
 record after each write. On the full ten writes, `the_materialized_storefront` exceeded
 28 GiB during lambda elimination in a run without debug assertions. That test and the

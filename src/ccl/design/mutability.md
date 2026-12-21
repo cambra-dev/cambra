@@ -902,8 +902,9 @@ The rewrite has two passes.
   and a removal. `put_after` and `remove_after` run after an entry write and a removal, and are
   `unit` unless a part is maintained by re-entry ([Re-entry](incremental.md#re-entry)). Each
   function applies the kept parts' changes under its write, then the changes of the indexes of the
-  cell. A cell that an index or a group's members read has no whole-write function. Every term it
-  emits is built through `src/ccl/typed.rs`, which stamps the types the phase checks derive. A
+  cell. A whole write recomputes each stored part from the written map and the current
+  values of the other sources. Every term is built through `src/ccl/typed.rs`, which stamps
+  the types the phase checks derive. A
   second inlining then inlines each view's residual at its call sites. For a parameterless root
   with views, `cambra check` stops after derivation and before the second inlining.
 - **`materialize::splice` runs after inlining** (`inline_compute_lambdas`) and before
@@ -933,10 +934,8 @@ yet. Lowering refuses:
   change evaluates an aggregate over a whole cell at each write, a call such as `len(𝑐)`, or a
   collection the view returns other than a pointwise collection, a collection of groups whose
   aggregates are `Int`s, or a set;
-- a part that reads a cell only by lookups at keys that another cell's entries compute, where a
-  sum of lookups at one key does not cover it: groups whose members look up the cell, groups keyed
-  by a lookup, a stored collection of lookups, or lookups at two keys. Its maintenance needs
-  [re-entry](incremental.md#re-entry), which is refused outside tests;
+- a part whose change needs [re-entry](incremental.md#re-entry) where an index cannot
+  account for every position that reads the written cell;
 - a source that is not a `Map` cell.
 
 The splice refuses a write of part of an entry, `𝑐[𝑘]!.𝑓 := 𝑤`, a write inside a function the
@@ -4425,9 +4424,8 @@ marked where this document describes it, and the spec marks its rules **[Decided
    ([Deferred materialized views](#deferred-materialized-views),
    [history and await_final](#history-and-await_final)).
 5. **In-transaction materialized views outside the implemented fragment**: the views
-   [Where it departs](incremental.md#where-it-departs) lists, among them every view that needs
-   re-entry ([In-transaction materialized views](#in-transaction-materialized-views), [Rejected
-   views and writes](#rejected-views-and-writes)).
+   [Where it departs](incremental.md#where-it-departs) lists, including a maximum over a whole
+   cell and an unkeyed product ([Rejected views and writes](#rejected-views-and-writes)).
 6. **Validated keys**: version-indexed type declarations, the cast out of a transaction, and the
    obligations a write puts on dependent cells, module-local keys first ([Versions and
    version-indexed types](#versions-and-version-indexed-types), [Validated keys](#validated-keys),

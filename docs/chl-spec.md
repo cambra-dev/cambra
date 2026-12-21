@@ -6876,11 +6876,17 @@ whose maintenance the system cannot make incremental is an error.
     A change to either cell updates the sum. A write that changes a key moves the entry between
     groups of matches.
 
-  Elements and guards read the element and values bound outside the view. They may also read
-  another `Map` cell `d` by a helper that matches on `d[k]`, at one key `k` that the element
-  computes, as `price_of(o.sku)`, where a sum consumes the element. A group-by whose key or
-  members read another cell this way is refused, and so is a map of such elements. A part that
-  evaluates an aggregate over a whole cell at each write, such as
+  A group key, an aggregate's input, a guard or a map element may read another map cell
+  through a helper that matches on `d[k]`, including the missing case. For example,
+  `box([price_of(o.sku) for o in values(orders)])` maintains the price of each order.
+  Each lookup key must be total and indexable by the source position. A price change updates
+  all orders that use that price. Lookups at two keys can reach the same order, which changes
+  once. A constant key can make one write visit every order.
+
+  Compiling and running a grouped maximum with two conditional product writes has taken
+  over 9 GiB in an eight-transaction test.
+
+  A part that evaluates an aggregate over a whole cell at each write, such as
   `sum([o.qty * sum([r for r in values(rates)]) for o in values(orders)])`, is refused. The rest of
   the definition may combine the parts, local values and calls of other materialized views. Any
   other definition is refused. For a root without parameters, `cambra check` also checks that
