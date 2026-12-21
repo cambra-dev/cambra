@@ -309,10 +309,10 @@ thread_local! {
 }
 
 /// Whether a part that a write reaches through lookups is maintained by re-entry: a loop in the
-/// writing transaction over the positions an index group holds. Mutability elimination does not
-/// yet compile every such loop (`reentered_views_compile_as_far_as_planning_goes`,
-/// `pin_a_reentered_view_in_a_looped_transaction`), so the selection refuses the part at its
-/// lookups, except in a test that lifts the refusal (`lift_reentry_gate`).
+/// writing transaction over the positions an index group holds.
+/// Some scripts in `reentered_harness` stall after all live pipelines close
+/// (`pin_two_ifs_each_writing_a_record_cell_before_a_loop_that_looks_it_up`). Selection refuses
+/// the part at its lookups except in tests that lift the refusal (`lift_reentry_gate`).
 pub(crate) fn reentry_allowed() -> bool {
     #[cfg(test)]
     {

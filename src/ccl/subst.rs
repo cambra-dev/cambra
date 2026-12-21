@@ -5718,6 +5718,45 @@ fn capability_marks(
     bits
 }
 
+/// A rewrite can place a subterm under more or fewer function types. Name each reference
+/// to a binder outside the term for the rewrite, then restore its index at its new depth.
+pub(crate) fn rewrite_open_term(term: &mut TypedExpr, rewrite: impl FnOnce(&mut TypedExpr)) {
+    let mut reach = BTreeSet::new();
+    pi_reach_of_expr(term, 0, &mut reach, &mut HashMap::new());
+    if reach.is_empty() {
+        return rewrite(term);
+    }
+    let names = std::cell::RefCell::new(HashMap::new());
+    let open = |name: &Name, depth: u32| {
+        let Name::PiBound(r) = name else { return None };
+        let mut key = r.clone();
+        key.index = key.index.checked_sub(depth)?;
+        Some(
+            names
+                .borrow_mut()
+                .entry(Name::PiBound(key))
+                .or_insert_with(|| Name::fresh("__outer"))
+                .clone(),
+        )
+    };
+    let mut vars = Closed::default();
+    PiWalk::new(PiMode::Restate(&open), Ids::Fresh).expr(&mut vars, term, 0);
+    rewrite(term);
+    let indices: HashMap<_, _> = names
+        .into_inner()
+        .into_iter()
+        .map(|(k, v)| (v, k))
+        .collect();
+    let close = |name: &Name, depth: u32| {
+        let Name::PiBound(mut r) = indices.get(name)?.clone() else {
+            unreachable!()
+        };
+        r.index += depth;
+        Some(Name::PiBound(r))
+    };
+    PiWalk::new(PiMode::Restate(&close), Ids::Fresh).expr(&mut vars, term, 0);
+}
+
 /// Which conversion a [`PiWalk`] performs.
 enum PiMode<'a> {
     /// `Var(n)` where `n` names an enclosing function becomes `Var(PiBound(k))`,
@@ -5738,6 +5777,7 @@ enum PiMode<'a> {
     /// Shift references to enclosing binders by this many crossings. A negative shift
     /// removes binders that no reference reaches. Interior binders keep their distances.
     Shift(i32),
+    Restate(&'a dyn Fn(&Name, u32) -> Option<Name>),
 }
 
 /// Whether a type slot of `e` or of a node below it holds an inference variable, a held
@@ -5820,6 +5860,11 @@ impl<'a> PiWalk<'a> {
     fn key(&self, name: &Name, depth: u32) -> Option<crate::ccl::place::FootprintKey> {
         use crate::ccl::place::FootprintKey;
         match &self.mode {
+            PiMode::Restate(f) => {
+                if let Some(n) = f(name, depth) {
+                    return Some(FootprintKey::value(n));
+                }
+            }
             PiMode::Close(enclosing) if !self.shadowed.contains(name) => {
                 if let Some(reference) = enclosing
                     .iter()
@@ -5993,7 +6038,9 @@ impl<'a> PiWalk<'a> {
     /// the enclosing functions being closed.
     fn shadow_key(&self) -> Vec<Name> {
         match &self.mode {
-            PiMode::Open(_) | PiMode::OpenComponents(_) | PiMode::Shift(_) => Vec::new(),
+            PiMode::Open(_) | PiMode::OpenComponents(_) | PiMode::Shift(_) | PiMode::Restate(_) => {
+                Vec::new()
+            }
             PiMode::Close(enclosing) => self
                 .shadowed
                 .iter()
@@ -6009,7 +6056,7 @@ impl<'a> PiWalk<'a> {
             PiMode::Close(enclosing) => Some(ConversionKey::Close(enclosing.to_vec())),
             PiMode::OpenComponents(names) => Some(ConversionKey::Components(names.to_vec())),
             PiMode::Open(Mapping::Rename(n)) => Some(ConversionKey::Rename(n.clone())),
-            PiMode::Open(_) | PiMode::Shift(_) => None,
+            PiMode::Open(_) | PiMode::Shift(_) | PiMode::Restate(_) => None,
         }
     }
 
@@ -6032,6 +6079,7 @@ impl<'a> PiWalk<'a> {
             PiMode::Open(_) | PiMode::OpenComponents(_) => {
                 !outward_pi_reach(term, &mut HashMap::new()).contains(&depth)
             }
+            PiMode::Restate(_) => false,
             PiMode::Shift(_) => outward_pi_reach(term, &mut HashMap::new())
                 .range(depth..)
                 .next()
@@ -6065,7 +6113,9 @@ impl<'a> PiWalk<'a> {
                 depth,
                 shadow: shadow.clone(),
             }),
-            PiMode::Open(_) | PiMode::OpenComponents(_) | PiMode::Shift(_) => None,
+            PiMode::Open(_) | PiMode::OpenComponents(_) | PiMode::Shift(_) | PiMode::Restate(_) => {
+                None
+            }
         };
         let key = (Rc::as_ptr(r.held()), depth, self.elems, shadow);
         let from_pass = pass_key.as_ref().and_then(|k| {
@@ -6166,6 +6216,14 @@ impl<'a> PiWalk<'a> {
 
     fn expr_inner(&mut self, vars: &mut dyn Vars, e: &mut TypedExpr, depth: u32) {
         match &self.mode {
+            PiMode::Restate(f) => {
+                if let TypedExprNode::Var(n) = &mut e.node
+                    && let Some(new) = f(n, depth)
+                {
+                    *n = new;
+                    self.changed += 1;
+                }
+            }
             PiMode::Close(enclosing) => {
                 // A projection of the whole input and a component parameter denote the
                 // same input position. Store both as a component reference.
@@ -8323,6 +8381,28 @@ mod locally_nameless_tests {
     }
     fn is_pi_bound(e: &TypedExpr, k: u32) -> bool {
         matches!(&e.node, TypedExprNode::Var(n) if n.pi_bound_index() == Some(k))
+    }
+
+    #[test]
+    fn a_rewrite_preserves_an_outer_component_across_a_new_codomain() {
+        let x = Name::fresh("x");
+        let component = Name::pi_component(0, 1, &x);
+        let mut term = TypedExpr::var(&x).with_ty(refined(TypedExpr::var(component)));
+        rewrite_open_term(&mut term, |e| {
+            e.ty = Type::fun(e.ty.clone(), e.ty.clone());
+        });
+        let Type::Fun {
+            domain, codomain, ..
+        } = term.ty
+        else {
+            unreachable!()
+        };
+        for (depth, ty) in [(0, domain), (1, codomain)] {
+            let TypedExprNode::Var(n) = &predicate_of(&ty).node else {
+                unreachable!()
+            };
+            assert_eq!(*n, Name::pi_component(depth, 1, &x));
+        }
     }
 
     /// Uncurrying `(x : Int) ⇒ ((i : Int) ⇒ {Int | x})` copies the closed chain's

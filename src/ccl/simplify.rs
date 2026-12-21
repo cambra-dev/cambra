@@ -647,6 +647,11 @@ fn try_pairwise_in_compose(
     let Some(i) = elts.windows(2).position(|w| detect(&w[0], &w[1])) else {
         return false;
     };
+    crate::ccl::subst::rewrite_open_term(expr, |expr| replace_pair(expr, i, apply));
+    true
+}
+
+fn replace_pair(expr: &mut Expr, i: usize, apply: impl FnOnce(Expr, Expr, &FunKind) -> Vec<Expr>) {
     let TypedExpr {
         node: TypedExprNode::Compose(mut elts),
         ty,
@@ -730,7 +735,6 @@ fn try_pairwise_in_compose(
         );
     }
     expr.user_annotation = user_annotation;
-    true
 }
 
 // ---------------------------------------------------------------------------

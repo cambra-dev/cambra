@@ -2911,9 +2911,12 @@ Validation and delivery are separate. A read plan validates a map by its observe
 else the block does to it. The writer delivers the snapshot of a projected root as a shared root
 unless the block writes the root whole, or reads it back and its entries are collections. The block
 reads a root back where a read follows a write on some path through the block
-(`mut_elim::read_back`). A write in one branch of a `Case` precedes the statements after the `Case`,
-and no statement in another branch. A root written whole has its whole value inside the decision
-beside the value built from the snapshot, which a shared root cannot meet
+(`mut_elim::read_back`). A lambda's parameter domain and a cast's target evaluate their
+predicates. A group key in such a predicate sees the writes that precede the grouping. The same
+predicate in a result type records the result's domain and adds no read. A write in one branch
+of a `Case` precedes the statements after the `Case`, and no statement in another branch. A root
+written whole has its whole value inside the decision beside the value built from the snapshot,
+which a shared root cannot meet
 ([design-operators.md](../../interpreter/design-operators.md#ready-transaction-decisions)).
 `a_whole_write_in_one_branch_beside_entry_accesses_in_the_other` and
 `unwrap_or_on_an_entry_of_a_map_of_maps` check the two cases. A root with collection entries that
@@ -3015,6 +3018,15 @@ recurrence is seeded with each accumulator's value at the loop: the snapshot wit
 earlier writes applied. Iterations run in the source's key order, each reading the previous
 iteration's value through `get_prev_seq`. The statements after the loop read its `final_read`. A
 loop inside that loop folds the same way, one level further in.
+
+The seed of each accumulator is a binding of the block's writer (`WriterWalk::bind_inner_seeds`).
+Letrec recognition restates a nested `Transact`'s seed onto the enclosing position only where it is
+a projection of the writer's parameter, a filter, a zip or a constant (`onto_enclosing` in
+`planning/loops.rs`). An unbound seed stands under the inner writer's parameter, and `lambda_elim`
+makes it a morphism of that parameter. A merge after a `match` that writes the map in both arms is
+such a seed (`a_loop_after_a_match_writing_its_map_in_both_arms`), and so is an earlier loop's
+`final_read` under an `if` (`two_loops_under_ifs_edit_one_map`), both in
+`tests/it/compilation_pipeline/transactions.rs`.
 
 An entry assignment in the loop to a cell with entry commits is not an accumulator write. It is an
 edit, as on the block's spine ([Map entry commits](#map-entry-commits)): the loop's history holds
@@ -3294,7 +3306,17 @@ branch changed into `Case[𝑔ᵢ → 𝑣ᵢ; …; true → 𝑣]` over the bra
 before the `if`. A branch's own bindings stay apart from the block's, because binding them around
 the decision would evaluate them on rows that never take the branch. Each value leaving the branch
 takes the ones it reads with it (`close_over`): a written value the merge reads, a feed, and a
-commit path. A binding the value reads once is substituted for the read.
+commit path. A binding the value reads once is substituted for the read, unless the read is in a
+binding of an inner loop's history, such as the loop's seed (`read_by_a_recurrence`).
+
+The environment holds one term for each variable. A merge or a write's root places a copy of that
+term in the tree, and each copy renames the names the term binds (`placed_copy`), since every binder
+is bound in one place
+([Every binder is bound in one place](type-inference.md#every-binder-is-bound-in-one-place)). An
+entry write in one arm of a `match` binds `__place`, and the merge after the `match` and a later
+write each place a copy of it
+(`a_written_entry_merged_after_a_match_is_read_by_a_later_write` in
+`tests/it/compilation_pipeline/transactions.rs`).
 
 A `match` arm binds its payload once at the head of the arm,
 ``let 𝑥 = scrut ▷ variant_project(`𝑡)``, and the walk keeps that binding as it keeps any other of
@@ -3428,12 +3450,13 @@ them paired with the keys beneath each of the binding's rows
 So a `Case` arm, a lambda, an aggregate and a cast all read the shared producer, and `sink_prefix`
 leaves the binding in place for them. A binding no read is left of is dropped.
 
-An inner loop's writer is the exception: it takes a copy of the bindings it reads (`close_over`),
-because a binding of the enclosing writer that combines one of the writer around it with the
-enclosing loop's own position (`v = t + j`), read in the inner loop, never completes when
-op-conversion lifts it through both iterations. A copy
-holds each binding once, as a `let` inside the writer where the binding is read more than once, so
-it is bounded by the number of bindings. The `let`s of a copy are α-renamed, since two copies in
+An inner loop's writer is the exception: it takes a copy of the bindings it reads
+(`copy_bindings_into`), because a binding of the enclosing writer that combines one of the writer
+around it with the enclosing loop's own position (`v = t + j`), read in the inner loop, never
+completes when op-conversion lifts it through both iterations. Each lambda, aggregate and cast in
+the inner loop's history takes one `let` for each binding it reads as a value, and for each binding
+those read in turn, and its reads are renamed to the copies. A copy is bounded by the number of
+bindings, whatever the number of reads. Each copied `let` binds a fresh name, since two copies in
 sibling positions of one writer body reach the same scope, where two bindings of one name shadow.
 
 The inner loop's history lambda (`λ __pos → let __prev = … ▷ get_prev_seq in …`) takes no copy.
