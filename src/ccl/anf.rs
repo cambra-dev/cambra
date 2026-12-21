@@ -1084,7 +1084,11 @@ fn name_awaits(e: &mut Expr, muts: &Muts, awaits: &mut Vec<(TypedBinding, Expr)>
     if let TypedExprNode::Apply { argument, function } = &e.node
         && matches!(
             function.node,
-            TypedExprNode::Builtin(crate::ccl::Builtin::AwaitFinal | crate::ccl::Builtin::History)
+            TypedExprNode::Builtin(
+                crate::ccl::Builtin::AwaitFinal
+                    | crate::ccl::Builtin::History
+                    | crate::ccl::Builtin::EditHistory(..)
+            )
         )
         && is_mut_var(argument, muts)
     {

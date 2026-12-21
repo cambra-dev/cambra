@@ -3841,7 +3841,10 @@ fn observed_keys(e: &Expr) -> Option<Vec<&Name>> {
     let TypedExprNode::Apply { argument, function } = &e.node else {
         return None;
     };
-    if !matches!(function.node, TypedExprNode::Builtin(Builtin::History)) {
+    if !matches!(
+        function.node,
+        TypedExprNode::Builtin(Builtin::History | Builtin::EditHistory(..))
+    ) {
         return None;
     }
     match &argument.node {
@@ -3922,7 +3925,7 @@ fn resolve_writer_free_awaits(e: &mut Expr, written_keys: &[Name]) {
 /// Whether a history or terminal read is awaiting resolution.
 fn contains_cell_observation(e: &Expr) -> bool {
     (matches!(&e.node, TypedExprNode::Apply { function, .. }
-        if matches!(&function.node, TypedExprNode::Builtin(Builtin::AwaitFinal | Builtin::History))))
+        if matches!(&function.node, TypedExprNode::Builtin(Builtin::AwaitFinal | Builtin::History | Builtin::EditHistory(..)))))
         || e.any_child(contains_cell_observation)
 }
 
@@ -4244,6 +4247,7 @@ fn build_writer(
         &site.read_keys,
         value_ty,
     );
+    entry_accesses::snapshot_independent_entries(&mut site.block, &site.write_keys, &point_reads);
     let entry_accesses = option.and_then(|option| {
         entry_accesses::plan(
             (option, &param),
@@ -4278,7 +4282,10 @@ fn build_writer(
     (
         WriterSite {
             point_reads,
-            ordered: !site.enclosing_writes.is_empty(),
+            // A history's positions are commits. Wait for earlier rows and confirmed gaps
+            // even if this loop has no induction accumulator of its own.
+            ordered: !site.enclosing_writes.is_empty()
+                || site.source.ty.domain().is_some_and(|d| d.is_txn()),
             read_keys: site.read_keys,
             write_keys: site.write_keys,
             source,
@@ -5341,8 +5348,16 @@ fn resolve_await_finals(
             let ty = Type::tuple(bindings.iter().map(|b| b.ty.clone()).collect());
             Expr::tuple(bindings).with_ty(ty)
         };
-        let reader =
-            Expr::builtin(Builtin::HistoryRead).with_ty(Type::fun(arg.ty.clone(), e.ty.clone()));
+        let operation = match &e.node {
+            TypedExprNode::Apply { function, .. } => match function.node {
+                TypedExprNode::Builtin(Builtin::EditHistory(delay, _)) => {
+                    Builtin::EditHistoryRead(delay)
+                }
+                _ => Builtin::HistoryRead,
+            },
+            _ => unreachable!("observed keys have a history read"),
+        };
+        let reader = Expr::builtin(operation).with_ty(Type::fun(arg.ty.clone(), e.ty.clone()));
         e.node = TypedExprNode::Apply {
             argument: Box::new(arg),
             function: Box::new(reader),

@@ -14590,3 +14590,164 @@ fn realm_clock_a_writer_can_consume_earlier_positions_in_order() {
         Value::int(123),
     );
 }
+
+/// A sparse history carries one row for each successful writing commit. The digits in
+/// each row are the two source values after that commit. The target must append the rows
+/// in commit order even when the same history has gaps.
+#[test]
+fn a_transaction_loop_installs_committed_rows_in_position_order() {
+    check_scalar(
+        indoc! {r#"
+        import std::txn
+        type Audit = {}
+        instance txn::Realm(Audit)
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
+        rows: Cell({a: Int, b: Int}) := (a=0, b=0)
+        installed: Cell(Int, Audit) := 0
+        for step in [1, 1, 1, 1]:
+            with begin():
+                a += step
+                if a != 2:
+                    b += step
+                    rows := (a=a, b=b)
+        for row in history(rows):
+            with begin(Audit):
+                installed := installed * 100 + 10 * row.a + row.b
+        await_final(installed)
+    "#},
+        Value::int(113243),
+    );
+}
+
+#[test]
+#[should_panic(expected = "proving lookup membership")]
+fn pin_a_history_looked_up_at_its_own_positions() {
+    check_scalar(
+        indoc! {r#"
+        a: Cell(Int) := 0
+        b: Cell(Int) := 0
+        with begin():
+            a += 1
+        h = history(a)
+        for p in keys(h):
+            x = h[p]!
+            with begin():
+                b += x
+        await_final(b)
+    "#},
+        Value::int(1),
+    );
+}
+
+#[test]
+fn a_loop_over_distinct_positions_reads_just_the_entries_it_writes() {
+    let code = indoc! {"
+        stock: Cell(Map(Int,Int)) := box(map([(1,2)]))
+        changes: Map(Int, Int) = box(map([(1,7),(2,8)]))
+        with begin():
+            for k in keys(changes):
+                stock[k] := stock[k].unwrap_or(0) + 1
+        sum(values(await_final(stock)))
+    "};
+    let plans = planned_entry_accesses(code);
+    assert_eq!(
+        planned_observations(plans[0].as_ref(), "reads", "stock"),
+        Some((0, 1))
+    );
+    assert_eq!(
+        planned_observations(plans[0].as_ref(), "writes", "stock"),
+        Some((0, 0))
+    );
+    assert_eq!(planned_point_reads(code)[0], ["stock"]);
+    check_scalar(code, Value::int(4));
+}
+
+/// An inferred key type loses its upper bound where an annotation on the map works.
+#[test]
+#[should_panic(expected = "Type mismatch for keyed write key")]
+fn pin_inferred_keys_in_a_loop_over_distinct_positions() {
+    check_scalar(
+        indoc! {"
+        stock: Cell(Map(Int,Int)) := empty_map()
+        changes = box(map([(1,7),(2,8)]))
+        with begin():
+            for k in keys(changes):
+                stock[k] := 1
+        sum(values(await_final(stock)))
+    "},
+        Value::int(2),
+    );
+}
+
+#[rstest]
+#[case::repeated_values("[1,1]", "stock[k] := stock[k].unwrap_or(0) + 1", 4)]
+#[case::other_position("keys(changes)", "stock[k] := stock[1].unwrap_or(0) + 1", 7)]
+#[case::after_write(
+    "keys(changes)",
+    "stock[k] := 4
+        stock[k] := stock[k].unwrap_or(0) + 1",
+    10
+)]
+fn a_loop_over_distinct_positions_requires_independent_reads(
+    #[case] source: &str,
+    #[case] write: &str,
+    #[case] expected: i64,
+) {
+    let code = indoc! {"
+        stock: Cell(Map(Int,Int)) := box(map([(1,2)]))
+        changes: Map(Int, Int) = box(map([(1,7),(2,8)]))
+        with begin():
+            for k in SOURCE:
+                WRITE
+        sum(values(await_final(stock)))
+    "}
+    .replace("SOURCE", source)
+    .replace("WRITE", write);
+    let plans = planned_entry_accesses(&code);
+    assert_ne!(
+        planned_observations(plans[0].as_ref(), "writes", "stock"),
+        Some((0, 0))
+    );
+    check_scalar(&code, Value::int(expected));
+}
+
+/// A binding read as a projected write's key must precede the consuming store.
+#[test]
+#[should_panic(expected = "splice_stores: key escaped its binder")]
+fn pin_a_final_value_as_a_later_stores_entry_key() {
+    check_scalar(
+        indoc! {"
+        orders: Cell(Map(Int,Int)) := box(map([(1,4)]))
+        other: Cell(Int) := 0
+        with begin():
+            other += 1
+        key = await_final(other)
+        with begin():
+            orders[key] := 9
+        sum(values(await_final(orders)))
+    "},
+        Value::int(9),
+    );
+}
+
+/// The channel a later writer loops over must stay in scope of its contributor.
+#[test]
+#[should_panic(expected = "channelize: __to_keys_in_0 escaped its binder")]
+fn pin_a_feed_from_a_later_declared_store_as_an_entry_source() {
+    check_scalar(
+        indoc! {"
+        orders: Cell(Map(Int,Int)) := box(map([(1,4)]))
+        other: Cell(Int) := 0
+        keys_in: Feed(_)
+        with begin():
+            other += 1
+            keys_in << other
+        for key in keys_in:
+            with begin():
+                orders[key] := 9
+        sum(values(await_final(orders)))
+    "},
+        Value::int(9),
+    );
+}

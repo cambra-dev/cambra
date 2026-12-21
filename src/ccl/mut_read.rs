@@ -375,7 +375,7 @@ fn lends_place(argument: &Expr) -> bool {
 /// Whether `e` is `x ▷ await_final` for a mutable variable `x` in `muts`.
 fn is_await_final_of_mut(e: &Expr, muts: &Muts) -> bool {
     matches!(&e.node, TypedExprNode::Apply { function, argument }
-        if matches!(function.node, TypedExprNode::Builtin(crate::ccl::Builtin::AwaitFinal | crate::ccl::Builtin::History))
+        if matches!(function.node, TypedExprNode::Builtin(crate::ccl::Builtin::AwaitFinal | crate::ccl::Builtin::History | crate::ccl::Builtin::EditHistory(..)))
             && is_mut_var(argument, muts))
 }
 

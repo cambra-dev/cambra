@@ -218,6 +218,24 @@ pub(super) fn lower_call(
             let input = lower_expr(&args[0], ctx)?;
             Ok(Expr::aggregate(input, kind))
         }
+        Some(SurfaceBuiltin::SourceVersion) => {
+            let [arg] = args else {
+                return Err(LoweringError::unsupported(
+                    func.span,
+                    "`source_version` takes one deferred view",
+                ));
+            };
+            if let ChlExpr::Name(view) = &arg.node
+                && ctx.deferred_views.contains(view)
+                && !ctx.is_shadowed(view)
+            {
+                return Ok(Expr::var(deferred::cursor(view)));
+            }
+            Err(LoweringError::unsupported(
+                arg.span,
+                "`source_version` names a deferred view",
+            ))
+        }
         // A root names its place without reading the current snapshot. A reference
         // is an ordinary value. Once inlined, its address selects a direct read.
         Some(b @ (SurfaceBuiltin::History | SurfaceBuiltin::AwaitFinal)) => {

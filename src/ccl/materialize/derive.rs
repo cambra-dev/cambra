@@ -221,6 +221,29 @@ pub(crate) fn derive(
         let TypedExprNode::Lambda { body, .. } = &bound_expr.node else {
             unreachable!("a `def` binds a lambda")
         };
+        // A helper may capture another cell, or another view, without that dependency
+        // being visible in the declaration. A single-source replay has no snapshot of it.
+        if view.deferred {
+            let free = crate::ccl::ccl_utils::free_names(body);
+            if free.iter().any(|n| {
+                view_names.contains(n)
+                    || cells.get(n).is_some_and(|cell| {
+                        !cell.site.as_ref().is_some_and(|site| {
+                            site.place.kind == PlaceKind::View
+                                && site.place.bindings.last() == Some(&view.name)
+                                && site.place.index == 0
+                        })
+                    })
+            }) {
+                return Err(super::Refusal {
+                    error: Located::new(
+                        "a deferred view may read only its declared source, including inside helpers".to_owned(),
+                        body.node_id(),
+                    ),
+                    definition: view.def,
+                });
+            }
+        }
         bodies.insert(name.clone(), (chain[at].node_id(), body.capabilities.set()));
         // A view takes no parameters or type arguments. Inference can specialize it
         // at several calls, but each binding reads the same maintained value.

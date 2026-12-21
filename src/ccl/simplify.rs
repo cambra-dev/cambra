@@ -1193,6 +1193,9 @@ fn builtin_preserves_domain(builtin: &Builtin) -> bool {
         | Builtin::AwaitFinal
         | Builtin::History
         | Builtin::HistoryRead
+        | Builtin::EditHistory(..)
+        | Builtin::EditHistoryRead(_)
+        | Builtin::TxnOrigin
         | Builtin::CellRef(_)
         | Builtin::CellAddress(_)
         | Builtin::CellDeref(_)

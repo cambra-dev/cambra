@@ -7506,6 +7506,9 @@ fn cmp_builtins(a: &crate::ccl::Builtin, b: &crate::ccl::Builtin) -> std::cmp::O
             B::HistoryRead => 53,
             B::RefHistory(_) => 54,
             B::RefFinal(_) => 55,
+            B::TxnOrigin => 56,
+            B::EditHistory(..) => 57,
+            B::EditHistoryRead(_) => 58,
         }
     }
     match (a, b) {
@@ -7519,6 +7522,8 @@ fn cmp_builtins(a: &crate::ccl::Builtin, b: &crate::ccl::Builtin) -> std::cmp::O
                 point_reads: b,
             },
         ) => (x, a).cmp(&(y, b)),
+        (B::EditHistory(x, a), B::EditHistory(y, b)) => x.cmp(y).then_with(|| a.term_order(b)),
+        (B::EditHistoryRead(x), B::EditHistoryRead(y)) => x.cmp(y),
         (B::Uncurry(x), B::Uncurry(y)) => x.cmp(y),
         (B::BinOp(x), B::BinOp(y)) => x.cmp(y),
         (B::VariantProject(x), B::VariantProject(y))

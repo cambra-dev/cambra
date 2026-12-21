@@ -458,6 +458,7 @@ impl StoreReadInfo {
 /// The store and reply outputs registered under a `__hist` binder.
 #[derive(Clone)]
 struct StoreReadInfo {
+    date_commits: Arc<std::sync::atomic::AtomicBool>,
     /// The [`content_hash`] of the `Transact` node this store was built from, in
     /// the version that built it. Compared against the next version's sites to
     /// tell an edited site from one whose state has moved — see [`site_moved`].
@@ -501,7 +502,10 @@ impl<'a> ClockPlan<'a> {
                 }
             }
             TypedExprNode::Apply { argument, function }
-                if as_builtin(function) == Some(Builtin::HistoryRead) =>
+                if matches!(
+                    as_builtin(function),
+                    Some(Builtin::HistoryRead | Builtin::EditHistoryRead(_))
+                ) =>
             {
                 let component = match &argument.node {
                     TypedExprNode::Tuple(parts) => &parts[0],
@@ -3071,7 +3075,19 @@ fn convert_impl_inner(
         TypedExprNode::Apply { argument, function }
             if input.is_none() && as_builtin(function) == Some(Builtin::HistoryRead) =>
         {
-            convert_cell_history(argument, ctx)
+            convert_cell_history(argument, None, ctx)
+        }
+
+        TypedExprNode::Apply { argument, function }
+            if input.is_none()
+                && let Some(Builtin::EditHistoryRead(delay)) = as_builtin(function) =>
+        {
+            let row = expr.ty.codomain().expect("an edit history is a collection");
+            convert_cell_history(argument, Some((ctx.extent_of(&row)?, delay)), ctx)
+        }
+        TypedExprNode::Builtin(Builtin::TxnOrigin) => {
+            expect_no_input(input, "txn_origin")?;
+            Ok(Arc::new(Constant::new(Value::UInt(0), Extent::UInt)))
         }
 
         // `final_read` is the terminal read of a store key: a sample of the key's carried
@@ -4745,6 +4761,7 @@ fn wire_store(
     let setters: Vec<_> = (0..writers.len())
         .map(|k| clock.commit.writer_input_setter(offset + k))
         .collect();
+    let date_commits = clock.commit.date_commits.clone();
     for (writer, ((set_writer, w), taps)) in setters
         .into_iter()
         .zip(writers.iter())
@@ -4913,6 +4930,7 @@ fn wire_store(
         fan: store_fan,
         keys: keys_map,
         kind: StoreReadKind::Commit,
+        date_commits,
         // Set by `bind_store`, which is what knows the store's identity.
         site: ContentHash(0),
     })
@@ -6148,6 +6166,7 @@ fn build_nested_induction_store(
         fan,
         keys: keys_map,
         kind: StoreReadKind::NestedInductionChangelog,
+        date_commits: Default::default(),
         // Set by `bind_nested_store`, as `bind_store` sets a top-level store's.
         site: ContentHash(0),
     })
@@ -6321,6 +6340,7 @@ resolves to the other's value",
         fan,
         keys: keys_map,
         kind: StoreReadKind::InductionChangelog,
+        date_commits: Default::default(),
         // Set by `bind_store`, which is what knows the store's identity.
         site: ContentHash(0),
     })
@@ -6345,6 +6365,7 @@ fn as_store_read(e: &Expr, ctx: &OpConversionContext) -> Option<(Name, Label)> {
 /// A cell history subscribes to the store once for all parts of the cell.
 fn convert_cell_history(
     argument: &Expr,
+    edit_extent: Option<(Extent, u64)>,
     ctx: &OpConversionContext,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
     let bindings = match &argument.node {
@@ -6375,6 +6396,32 @@ fn convert_cell_history(
     let fan = store.fan.view(StoreOutput::History(
         keys.iter().map(|k| k.runtime_key.clone()).collect(),
     ));
+    // A projection of the edits has the same owner and feedback lifetime as
+    // a projection of the resulting values. Never retain our own clock.
+    let slot = if ctx.feedback.contains(&(fan.id(), argument.node_id())) {
+        fan.recurrence_slot()
+    } else {
+        ctx.slot_read_by(&fan, argument)
+    };
+    if let Some((extent, delay)) = edit_extent {
+        if delay > 0 {
+            store
+                .date_commits
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let [key] = keys.as_slice() else {
+            return Err(ConversionError::Unsupported(
+                "an edit history needs a single map".into(),
+            ));
+        };
+        return Ok(Arc::new(StoreDenseRead::edits(
+            slot,
+            key.runtime_key.clone(),
+            delay,
+            fan.publication(),
+            extent,
+        )));
+    }
     let parts = keys
         .iter()
         .map(|k| {
@@ -6385,11 +6432,7 @@ fn convert_cell_history(
         })
         .collect();
     Ok(Arc::new(StoreDenseRead::committed(
-        if ctx.feedback.contains(&(fan.id(), argument.node_id())) {
-            fan.recurrence_slot()
-        } else {
-            ctx.slot_read_by(&fan, argument)
-        },
+        slot,
         parts,
         carried_extent(&keys),
     )))

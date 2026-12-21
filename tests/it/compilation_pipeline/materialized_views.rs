@@ -541,13 +541,18 @@ fn refuses(#[case] def: &str, #[case] message: &str) {
 }
 
 #[rstest]
-#[case::realm(
-    "@Materialize(realm=R)",
-    "declares a deferred view, which is not supported yet"
-)]
+#[case::realm("@Materialize(realm=R)", "a deferred view requires `delay=`")]
 #[case::delay(
-    "@Materialize(delay=5)",
-    "declares a deferred view, which is not supported yet"
+    "@Materialize(delay=-5)",
+    "a deferred delay must be a known nonnegative duration"
+)]
+#[case::dynamic_delay(
+    "@Materialize(delay=stock[1]!)",
+    "a deferred delay must be a known nonnegative duration"
+)]
+#[case::overflow(
+    "@Materialize(delay=18446744073709551616)",
+    "a deferred delay must be a known nonnegative duration"
 )]
 #[case::unknown("@Materialize(every=5)", "takes `realm=` and `delay=`, not `every=`")]
 fn refuses_arguments(#[case] decorator: &str, #[case] message: &str) {
@@ -3379,5 +3384,406 @@ fn a_helper_selects_one_entry_of_the_residual(#[case] clause: &str, #[case] sour
         let got = planned_observations(plans[0].as_ref(), "reads", root);
         assert_eq!(got, expected);
         assert_eq!(points[0].iter().any(|n| n == root), expected.is_some());
+    }
+}
+
+/// Request a reading only after the writer and the ordered history loop have drained. A
+/// concurrent request could observe any prefix, including the seed.
+#[rstest]
+#[case::named_source("default", "0", "with begin(Audit):\n    orders[1] := 5", 5, 1)]
+#[case::same_realm("", "0", "with begin():\n    orders[1] := 12", 12, 1)]
+#[case::zero_duration(
+    "Audit",
+    "time::minutes(1-1)",
+    "with begin():\n    orders[1] := 3",
+    3,
+    1
+)]
+#[case::aborted(
+    "Audit",
+    "0",
+    "for x in [1,2,3]:\n    try:\n        with begin():\n            orders[x] := x\n            if x == 2:\n                raise x\n    except Int:\n        pass",
+    4,
+    3
+)]
+#[case::empty("Audit", "0", "", 4, 0)]
+#[case::committed(
+    "Audit",
+    "0",
+    "for x in [1,2,3]:\n    with begin():\n        orders[x] := x",
+    6,
+    3
+)]
+#[case::coalesced(
+    "Audit",
+    "0",
+    "with begin():\n    orders[1] := 3\n    orders[1] := 8\n    orders[2] := 5",
+    13,
+    1
+)]
+#[case::dynamic(
+    "Audit",
+    "0",
+    "with begin():
+    for n in [1,2,3,1]:
+        orders[n] := n",
+    6,
+    1
+)]
+#[case::empty_replacement(
+    "Audit",
+    "0",
+    "with begin():
+    orders := empty_map()",
+    0,
+    1
+)]
+#[case::overlap(
+    "Audit",
+    "0",
+    "with begin():
+    orders := box(map([(1,9),(3,4)]))",
+    13,
+    1
+)]
+#[case::remove_reinsert(
+    "Audit",
+    "0",
+    "with begin():
+    orders.remove(1)
+    orders[1] := 17",
+    17,
+    1
+)]
+#[case::two_writers(
+    "Audit",
+    "0",
+    "with begin():
+    orders[1] := 7
+with begin():
+    orders[2] := 12",
+    19,
+    2
+)]
+#[case::removed("Audit", "0", "with begin():\n    orders.remove(1)", 0, 1)]
+#[case::replaced("Audit", "0", "with begin():\n    orders := box(map([(9,5)]))", 5, 1)]
+#[case::elapsed(
+    "Audit",
+    "time::milliseconds(1)",
+    "with begin():\n    orders[1] := 10",
+    10,
+    1
+)]
+fn deferred_read_reports_one_applied_position(
+    #[case] realm: &str,
+    #[case] delay: &str,
+    #[case] writes: &str,
+    #[case] total: i64,
+    #[case] version: u64,
+) {
+    use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
+    use cambra::ccl::{BaseType, Type};
+    use cambra::interpreter::{Extent, Predicate, TestDataSource, Tile, Value};
+    let mut code = indoc! {"
+        import std::txn
+        type Audit = {}
+        instance txn::Realm(Audit)
+        orders: Cell(Map(Int,Int)) := box(map([(1,4)]))
+        @Materialize(realm=Audit,delay=0)
+        def total() => Int requires Transaction:
+            sum(values(orders))
+        WRITES
+        replies: Feed(_)
+        for req in source1():
+            with begin(Audit):
+                replies << (total() + req, source_version(total))
+        replies
+    "}
+    .replace("WRITES", writes);
+    if realm == "default" {
+        code = code
+            .replace("Cell(Map(Int,Int))", "Cell(Map(Int,Int), Audit)")
+            .replace("requires Transaction:", "requires Transaction(Audit):")
+            .replace("realm=Audit,", "")
+            .replace(
+                "with begin(Audit):\n        replies",
+                "with begin():\n        replies",
+            );
+    } else if realm.is_empty() {
+        code = code
+            .replace("realm=Audit,", "")
+            .replace("begin(Audit)", "begin()");
+    }
+    if delay != "0" {
+        code = format!(
+            "import std::time\n{}",
+            code.replace("delay=0", &format!("delay={delay}"))
+        );
+    }
+    let mut ctx = GlobalContext::default();
+    let requests = TestDataSource::new(
+        "source1",
+        Type::Base(BaseType::Int),
+        Extent::Base(BaseType::Int),
+    );
+    ctx.register_source(requests.clone());
+    let loaded = LoadedProgram::test(&code);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
+    let mut run = crate::it::serving::ProgramRunner::new(compiled);
+    run.run();
+    if delay == "time::milliseconds(1)" {
+        std::thread::sleep(Duration::from_millis(5));
+        run.run();
+    }
+    {
+        let mut send = requests.write().unwrap();
+        send.add_data(&[(Value::UInt(0), Value::int(0))]);
+        send.set_yield_predicate(Predicate::True);
+    }
+    let mut result = run.run();
+    result.compact();
+    let Tile::DataFunction { codomain, .. } = &result else {
+        panic!("missing reply {result:?}")
+    };
+    assert_eq!(codomain.len(), 1);
+    let Value::Record(row) = codomain.index_at(0) else {
+        panic!("expected one (total,version) pair")
+    };
+    assert_eq!(row["_0"], Value::int(total));
+    assert_eq!(row["_1"], Value::UInt(version));
+}
+
+#[rstest]
+#[case::two_sources(
+    "sum(values(orders)) + sum(values(other))",
+    "one directly read map cell"
+)]
+#[case::no_source("1", "one directly read map cell")]
+#[case::helper("sum(values(orders)) + subtotals()", "including inside helpers")]
+fn deferred_sources_share_a_prefix_or_are_refused(#[case] body: &str, #[case] expected: &str) {
+    let code = indoc! {"
+        orders: Cell(Map(Int,Int)) := empty_map()
+        other: Cell(Map(Int,Int)) := empty_map()
+        def subtotals() => Int requires Transaction:
+            sum(values(other))
+        @Materialize(delay=0)
+        def total() => Int requires Transaction:
+            BODY
+        result: Cell(Int) := 0
+        with begin():
+            result := total()
+        await_final(result)
+    "}
+    .replace("BODY", body);
+    check_compile_error(&code, expected);
+}
+
+#[test]
+fn deferred_refuses_feedback_to_the_source_store() {
+    let code = indoc! {"
+        orders: Cell(Map(Int,Int)) := empty_map()
+        @Materialize(delay=0)
+        def total() => Int requires Transaction:
+            sum(values(orders))
+        with begin():
+            orders[0] := total()
+        await_final(orders)
+    "};
+    check_compile_error(code, "own store");
+}
+
+/// The first commit in the source realm touches only a disjoint logical store, so
+/// the first installed position is 2. Every subsequent writer increments the same
+/// value. Its value at each source position is independent
+/// of the order the source chose. One fresh reading races one fresh update on each poll.
+#[test]
+fn deferred_read_while_consuming_is_atomic_and_monotone() {
+    use cambra::ccl::context::{CompileResultExt, GlobalContext, compile_program};
+    use cambra::ccl::{BaseType, Type};
+    use cambra::interpreter::{Extent, Predicate, TestDataSource, Tile, Value};
+    let code = indoc! {"
+        import std::txn
+        type Audit = {}
+        instance txn::Realm(Audit)
+        orders: Cell(Map(Int,Int)) := box(map([(1,4)]))
+        @Materialize(realm=Audit,delay=0)
+        def total() => Int requires Transaction:
+            sum(values(orders))
+        other: Cell(Int) := 0
+        for x in source3():
+            with begin():
+                other += x
+        for x in source1():
+            with begin():
+                orders[1] := orders[1].unwrap_or(0) + x
+        replies: Feed(_)
+        for req in source2():
+            with begin(Audit):
+                replies << (total() + req,source_version(total))
+        replies
+    "};
+    let mut ctx = GlobalContext::default();
+    let input =
+        |name| TestDataSource::new(name, Type::Base(BaseType::Int), Extent::Base(BaseType::Int));
+    let writes = input("source1");
+    let requests = input("source2");
+    let independent = input("source3");
+    ctx.register_source(independent.clone());
+    ctx.register_source(writes.clone());
+    ctx.register_source(requests.clone());
+    let loaded = LoadedProgram::test(code);
+    let compiled = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
+    let mut run = crate::it::serving::ProgramRunner::new(compiled);
+    {
+        let mut first = independent.write().unwrap();
+        first.add_data(&[(Value::UInt(0), Value::int(1))]);
+        first.set_yield_predicate(Predicate::True);
+    }
+    run.run();
+    let mut previous = 0;
+    for i in 0..=8 {
+        for (input, value) in [(&writes, 1), (&requests, 0)] {
+            let mut input = input.write().unwrap();
+            if i < 8 || value == 0 {
+                input.add_data(&[(Value::UInt(i), Value::int(value))]);
+            }
+            input.set_yield_predicate(if i < 8 {
+                Predicate::at_or_below(Value::UInt(i))
+            } else {
+                Predicate::True
+            });
+        }
+        let mut result = run.run();
+        result.compact();
+        let Tile::DataFunction { codomain, .. } = &result else {
+            panic!("missing reply {result:?}")
+        };
+        assert_eq!(codomain.len(), i as usize + 1);
+        let Value::Record(row) = codomain.index_at(i as usize) else {
+            panic!("expected one answer")
+        };
+        let Value::UInt(tick) = row["_1"] else {
+            panic!("expected a source position")
+        };
+        assert_ne!(tick, 1);
+        assert!((previous..=9.min(i + 2)).contains(&tick));
+        assert_eq!(row["_0"], Value::int(4 + tick.saturating_sub(1) as i64));
+        previous = tick;
+    }
+    assert_eq!(previous, 9);
+}
+
+#[test]
+fn deferred_maintenance_preserves_blind_source_edits() {
+    let code = indoc! {"
+        import std::txn
+        type Audit = {}
+        instance txn::Realm(Audit)
+        orders: Cell(Map(Int,Int)) := empty_map()
+        @Materialize(realm=Audit,delay=0)
+        def total() => Int requires Transaction:
+            sum(values(orders))
+        with begin():
+            orders[1] := 8
+        result: Cell(Int,Audit) := 0
+        with begin(Audit):
+            result := total()
+        await_final(result)
+    "};
+    let plans = planned_entry_accesses(code);
+    let points = planned_point_reads(code);
+    assert_eq!(
+        planned_observations(plans[0].as_ref(), "reads", "orders"),
+        Some((0, 0))
+    );
+    assert_eq!(
+        planned_observations(plans[1].as_ref(), "reads", "$mirror:total"),
+        Some((0, 2))
+    );
+    assert_eq!(
+        planned_observations(plans[1].as_ref(), "writes", "$mirror:total"),
+        Some((0, 0))
+    );
+    assert_eq!(points[1], ["$mirror:total"]);
+    assert_eq!(
+        planned_map_entries(plans[0].as_ref(), "writes", "orders"),
+        Some(1)
+    );
+}
+
+#[rstest]
+#[case::reader("Transaction", "begin()", "total()", "requires `Transaction(Audit)`")]
+#[case::source(
+    "Transaction(Audit)",
+    "begin(Audit)",
+    "total()",
+    "must name its source realm"
+)]
+#[case::ordinary_cell(
+    "Transaction",
+    "begin(Audit)",
+    "source_version(orders)",
+    "names a deferred view"
+)]
+fn deferred_checks_the_source_and_target_realms(
+    #[case] requires: &str,
+    #[case] begin: &str,
+    #[case] read: &str,
+    #[case] reason: &str,
+) {
+    let code = formatdoc! {"
+        import std::txn
+        type Audit = {{}}
+        instance txn::Realm(Audit)
+        orders: Cell(Map(Int,Int)) := empty_map()
+        @Materialize(realm=Audit,delay=0)
+        def total() => Int requires {requires}:
+            sum(values(orders))
+        with {begin}:
+            _ = {read}
+        await_final(orders)
+    "};
+    check_compile_error(&code, reason);
+}
+
+#[test]
+fn deferred_check_names_the_declared_view_and_source() {
+    let dir = crate::it::cli::ScratchDir::new();
+    let path = dir.write(
+        "evidence.cambra",
+        indoc! {"
+        import std::io::stdout
+        import std::string
+        import std::time
+        import std::txn
+        type Audit = {}
+        instance txn::Realm(Audit)
+        orders: Cell(Map(Int, Int)) := box(map([(1, 4), (2, 7)]))
+        @Materialize(realm=Audit, delay=time::milliseconds(1))
+        def total() => Int requires Transaction:
+            sum(values(orders))
+        amount = with begin(Audit):
+            total()
+        stdout::writeln(string::from_int(amount))
+    "},
+    );
+    for (mode, expected) in [
+        (
+            Some("check"),
+            "module evidence\nrun, since it maintains view `total` from `orders`\n",
+        ),
+        (None, "11\n"),
+    ] {
+        let output = crate::it::cli::command()
+            .args(mode)
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
     }
 }

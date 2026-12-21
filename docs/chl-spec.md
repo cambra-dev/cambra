@@ -288,7 +288,7 @@ one ([Reloading a nominal type](#reloading-a-nominal-type)). Its argument there 
 `@RenamedFrom(Price)`, `@RenamedFrom(old_mod::Price)`, `@RenamedFrom(circ)`.
 
 `@Materialize` decorates a view `def` at a module's top level ([8.11 Views](#811-views)).
-**[Planned]** — `@Materialize(realm=R, delay=t)` parses, and lowering refuses it. **[Open]** — a
+**[Interim]** — `@Materialize(realm=R, delay=t)` declares a deferred view. **[Open]** — a
 decorator that declares an index by its source cell and field, and the declaration it decorates.
 
 ### 1.10 Semicolons
@@ -6926,23 +6926,35 @@ whose maintenance the system cannot make incremental is an error.
   such an index by the rule "a key absent from the index occurs in no source entry's field" rather
   than by its definition.
 
-**[Planned]** — A **deferred materialized view**, `@Materialize(realm=R, delay=t)`, is maintained
+**[Interim]** — A **deferred materialized view**, `@Materialize(realm=R, delay=t)`, is maintained
 after its sources commit, by commits in realm `R`. Without `realm=`, `R` is the default realm. Its
-`requires` clause names its sources' realm:
+`requires` clause names its sources' realm. A caller reads the view and its applied position in
+a transaction of `R`. For example, `orders` is a map cell in the default realm:
 
 ```python
+import std::time
+import std::txn
 type Analytics = {}
-instance std::txn::Realm(Analytics)
+instance txn::Realm(Analytics)
 
 @Materialize(realm=Analytics, delay=time::minutes(5))
-def revenue_by_sku() => Map(Sku, Int) requires Transaction:
-    [sku: sum([o.qty * o.price for o in values(orders) if o.sku == sku]) for sku in skus]
+def revenue() => Int requires Transaction:
+    sum([o.qty * o.price for o in values(orders)])
 
 for req in dashboard_reqs:
     report = with begin(Analytics):
-        (revenue_by_sku(), source_version(revenue_by_sku))
+        (revenue(), source_version(revenue))
     dashboard_resps << render(report)
 ```
+
+The current implementation accepts one directly read `Map` cell with data keys declared
+above the view. A commit of entry edits replays just the changed keys. A commit replacing
+the entire map visits both the old and new maps to account for removals and additions.
+It accepts a nonnegative constant count of nanoseconds, or a `std::time` duration constructor
+such as `time::minutes(5)` applied to a constant count. A zero delay still schedules a separate
+commit. The initial view holds the definition at the source seed, at position zero. Each
+subsequent maintenance commit installs all edits of one source transaction. A transaction
+that aborts or leaves the source untouched contributes no maintenance commit.
 
 - **At each version `τ` of `R`, the view holds its definition applied to the sources at one
   committed source version, `src(τ)`.** `src` is monotone: a later version of `R` never holds an
@@ -6953,14 +6965,19 @@ for req in dashboard_reqs:
 - **`source_version(v)` returns `src(τ)` at the reading transaction's read version.** It is a
   position in the source realm's commit order. The block above returns it beside the revenue it
   describes.
-- **A key read from a deferred materialized view is valid at `src(τ)`.** It leaves the view only
-  through a cast to its base type, and the view discharges no deletion obligation.
+- **[Planned] A key read from a deferred materialized view is valid at `src(τ)`.** It leaves the
+  view only through a cast to its base type, and the view discharges no deletion obligation.
 - **A value crosses between realms as plain data or through a deferred materialized view.** No view
   reads two realms.
-- **A transaction that reads a deferred materialized view and its sources sees them at different
-  versions.** When the view is in its sources' realm, a transaction there reads the sources at its
+- **[Planned] A transaction that reads a deferred materialized view and its sources sees them at
+  different versions.** When the view is in its sources' realm, it reads the sources at its
   read version `τ` and the view at `src(τ)`. A view in a separate realm, such as `Analytics`, keeps
   the two apart, because no transaction reads both.
+
+**[Interim]** — The source and target can share a realm when their stores are independent.
+A transaction that joins the two stores creates a cycle and is refused. The implementation
+also refuses a source holding references, additional sources and an unresolved or negative
+delay. A deferred view cannot prove that a source key can safely be deleted.
 
 ---
 

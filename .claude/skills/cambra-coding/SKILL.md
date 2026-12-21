@@ -69,6 +69,13 @@ implemented, or syntax copied from a program that does not compile.
   to part of an entry are refused. For a root without parameters, `cambra check` checks the
   view definition
   ([8.11 Views](../../../docs/chl-spec.md#811-views)).
+- **`@Materialize(delay=0)` installs changes in separate transactions.** Use one directly
+  read `Map` cell and a constant nonnegative delay in nanoseconds or `time::minutes(5)`.
+  Write `realm=Analytics` to choose a target other than the default realm. The definition
+  requires a transaction in the source realm. Read `(v(), source_version(v))` together
+  inside `with begin(Analytics):` in the target. Position zero means the source seed.
+  A delay is a scheduling target. Do not read the source and its deferred view in the
+  same transaction, which would create a history cycle.
 - **`ref(x)` is a value that names the root cell `x`.** It can be stored, passed and compared.
   Inside a transaction in the cell's realm, `*r` is the whole cell `r` names and `r->field` is a
   field: each is read, written (`*r := v`, `r->field += n`) or borrowed (`&*r`) like a variable.

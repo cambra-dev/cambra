@@ -84,6 +84,8 @@ pub(crate) struct ViewDecl {
     pub def: NodeId,
     /// The view's name as written.
     pub name: SmolStr,
+    /// A deferred definition reads only the source mirror at its own installation site.
+    pub deferred: bool,
 }
 
 pub(crate) fn not_at_top_level(span: Span) -> LoweringError {
@@ -93,8 +95,7 @@ pub(crate) fn not_at_top_level(span: Span) -> LoweringError {
     )
 }
 
-/// Refuse a `@Materialize` declaration this slice does not compile: one with arguments (a
-/// deferred view), parameters, type parameters, no written result type, or a `causes` clause.
+/// Refuse a `@Materialize` declaration this slice does not compile: one with parameters, type parameters, no written result type, or a `causes` clause.
 /// [`check_requires_transaction`] checks the `requires` clause once it is lowered.
 pub(crate) fn check_declaration(
     materialize: &ast::Materialize,
@@ -112,21 +113,16 @@ pub(crate) fn check_declaration(
     else {
         unreachable!("`@Materialize` decorates a `def`")
     };
-    if let Some(arg) = materialize.args.first() {
-        return Err(match arg.name.node.as_str() {
-            "realm" | "delay" => LoweringError::unsupported(
-                materialize.span,
+    for arg in &materialize.args {
+        if !matches!(arg.name.node.as_str(), "realm" | "delay") {
+            return Err(LoweringError::unsupported(
+                arg.name.span,
                 format!(
-                    "`@Materialize({}=…)` declares a deferred view, which is not supported yet: \
-                     only `@Materialize` without arguments, an in-transaction view, is",
+                    "`@Materialize` takes `realm=` and `delay=`, not `{}=`",
                     arg.name.node
                 ),
-            ),
-            other => LoweringError::unsupported(
-                arg.name.span,
-                format!("`@Materialize` takes `realm=` and `delay=`, not `{other}=`"),
-            ),
-        });
+            ));
+        }
     }
     let refuse = |span: Span, why: &str| {
         Err(LoweringError::unsupported(
