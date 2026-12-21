@@ -6,38 +6,17 @@
 //! serializes them onto one commit-time clock, validating read sets
 //! and emitting the store with a watermark.
 //!
-//! # Structure
+//! Each writer reads one published snapshot through the cyclic fan-out. The snapshot
+//! fixes the tick, cell values, writer outcomes and cell closures together. A rejection
+//! changes a writer's outcome without advancing the tick.
 //!
-//! The design splits into two layers:
-//! - [`CommitEngine`] — the pure serialization logic (allocate a tick, validate,
-//!   commit-or-abort, advance the watermark), with no tiles; directly testable.
-//! - [`CommitOperator`] / `CommitProducer` — the tile adapter: it subscribes to a *writer input* (a
-//!   stream of proposals), which the dispatcher queues as morsels. Each morsel it consumes
-//!   steps the engine (`consume`), and `get` answers the published store tile without
-//!   advancing a writer. The writer input is wired through a `writer_input_setter` so that, in a
-//!   cyclic graph, the driver can sample the store through its cyclic fan-out.
-//!   The writer reports the timestamp the driver observed as its proposal's snapshot.
+//! Writers propose changes concurrently. [`CommitEngine`] validates each proposal in
+//! commit order against the versions of the cells or map entries it read. A successful
+//! proposal advances the clock once and applies its edits to the current values.
 //!
-//! Both the **engine** and the **operator** are multi-key. The store is
-//! `Position ⇀ {key: value}`, held in commit order for transactions. The in-engine
-//! read is `read_as_of(t, key)` (the key's latest change at or below `t`), and the
-//! whole-store render is
-//! [`CommitEngine::render_full_store_tile`]. Disjoint write sets never conflict;
-//! decided-absence is where a tick that wrote other keys is absent for this key,
-//! though decided — its value holding from the latest earlier change.
-//!
-//! The operator's output is the full store as a [`Tile::Store`]: one **changelog per
-//! key**, holding the ticks that wrote it against the values written. The writers *fold*
-//! a changelog ([`store_current`] / [`store_value_at`]) when they read the store back
-//! through the cycle — the step function, never mistaken for a directly-indexed
-//! `DataFunction`. A tick's write set spanning several keys is one tick in each of their
-//! changelogs, so heterogeneity across ticks needs no encoding of its own.
-//!
-//! Each writer has a fixed read footprint. Its proposal carries the snapshot tick,
-//! a single map of changes and the source position. Entry plans add observed bindings.
-//! The store validates each whole key by tick and each selected entry by value.
-//!
-//! Writers compute proposals concurrently. A store validates them serially against its clock.
+//! A final read returns the published cell once all its writers have finished.
+//! Reply streams publish independently. Historical reads in tests fold the retained
+//! changes over the reclaimed base through the published tick.
 
 use crate::interpreter::dispatcher::Deltas;
 #[cfg(test)]
@@ -336,6 +315,7 @@ pub enum CommitOutcome {
 
 /// A transaction map owns one binding per input. The ordered vector exists only
 /// when a reader asks for a complete value. Induction keeps its original seed.
+#[derive(Clone)]
 enum CellValue {
     Whole(Value),
     Map(MapRoot),
@@ -541,6 +521,10 @@ impl CommitEngine {
     fn install_seed(&mut self, key: Value, value: Value) {
         let cell = CellValue::transaction(value);
 
+        let History::Transaction(log) = &mut self.history else {
+            unreachable!("only a transaction installs a late seed")
+        };
+        log.seed(key.clone(), cell.clone());
         let prior = self.base.insert(key, cell);
         assert!(
             prior.is_none(),
@@ -554,13 +538,14 @@ impl CommitEngine {
     /// it is decided from the start, so a writer reads the seed at a snapshot of `0`
     /// and the first commit allocates tick `1`.
     pub fn new(init: HashMap<Value, Value>) -> Self {
-        Self {
-            base: init
-                .into_iter()
-                .map(|(k, v)| (k, CellValue::transaction(v)))
-                .collect(),
+        let mut engine = Self {
+            base: HashMap::with_capacity(init.len()),
             history: History::Transaction(Box::new(CommitLog::new())),
+        };
+        for (key, value) in init {
+            engine.install_seed(key, value);
         }
+        engine
     }
 
     /// Create an **induction** engine holding `init` before any position, decided
@@ -669,7 +654,7 @@ impl CommitEngine {
                     row.push(first);
                     row.extend(it);
                 }
-                log.append(position, row, &self.base);
+                log.append(position, row);
             }
         }
     }
@@ -922,13 +907,14 @@ impl CommitEngine {
             .collect()
     }
 
-    /// Render one changelog per key and the engine's frontier as a [`Tile::Store`].
+    /// Renders the retained changelogs and frontier for historical assertions.
     /// Consumers recover a value at a tick by folding the changelog through that tick.
     /// See [`store_value_at`] and [`store_snapshot_at`].
     ///
     /// The key space comes from `tiling` rather than from the commits, so a key the
     /// engine has never written is present with an empty changelog. That is what a fold
     /// needs to distinguish "written nothing yet" from "not a key of this store".
+    #[cfg(test)]
     pub fn render_full_store_tile(&self, tiling: &Tiling) -> Tile {
         store_tile(&[(Vec::new(), self)], tiling, false)
     }
@@ -942,6 +928,98 @@ impl CommitEngine {
             Some(w) => Predicate::at_or_below_in(w.value().clone(), domain),
             None => Predicate::False,
         }
+    }
+
+    fn snapshot(
+        &self,
+        attempts: std::sync::Arc<Vec<Option<crate::interpreter::StoreAttempt>>>,
+        end: crate::interpreter::StoreClosure,
+    ) -> PublishedStore {
+        PublishedStore {
+            tick: self.watermark(),
+            values: self.transactions().values.clone(),
+            attempts,
+            end,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn published_history(&self, tiling: &Tiling, published: &PublishedStore) -> Tile {
+        render_store(&[(Vec::new(), self)], tiling, false, Some(published))
+    }
+}
+
+pub(crate) struct PublishedStore {
+    pub(crate) tick: Position,
+    values: std::sync::Arc<HashMap<Value, std::sync::Arc<CellValue>>>,
+    attempts: std::sync::Arc<Vec<Option<crate::interpreter::StoreAttempt>>>,
+    end: crate::interpreter::StoreClosure,
+}
+
+impl PublishedStore {
+    pub(crate) fn settled(&self, key: &Value) -> Option<Value> {
+        if self.end.terminal || self.end.closed_keys.contains(key) {
+            self.value(key, false)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn held_values(&self) -> usize {
+        self.values.len() + 1
+    }
+    pub(crate) fn release(&self, tiling: &Tiling) -> TileGuard {
+        domain_prefix_over(vec![self.tick.value().clone()], &path_levels(tiling))
+    }
+    pub(crate) fn value(&self, key: &Value, shared: bool) -> Option<Value> {
+        let cell = self.values.get(key)?.as_ref();
+        if shared {
+            let CellValue::Map(root) = cell else {
+                unreachable!("a shared transaction map has a published root")
+            };
+            Some(Value::Store(Box::new(StoreRow::Snapshot(root.clone()))))
+        } else {
+            Some(cell.materialize())
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn point_map(&self, key: &Value) -> Option<(u64, MapReference)> {
+        let CellValue::Map(root) = self.values.get(key)?.as_ref() else {
+            return None;
+        };
+        Some((
+            self.tick.value().as_uint(),
+            MapReference::Published(root.clone()),
+        ))
+    }
+}
+
+#[derive(Default)]
+struct TransactionPublication {
+    cycle: Option<Cycle>,
+    snapshot: Option<std::sync::Arc<PublishedStore>>,
+}
+
+impl TransactionPublication {
+    fn enter_cycle(&mut self, cycle: Cycle) {
+        assert!(
+            self.cycle.is_none(),
+            "a transaction store has one publication cycle"
+        );
+        if let Some(snapshot) = &self.snapshot {
+            cycle.publish_transaction(snapshot.clone());
+        }
+        self.cycle = Some(cycle);
+    }
+    fn publish(&mut self, snapshot: PublishedStore) {
+        let snapshot = std::sync::Arc::new(snapshot);
+        if let Some(cycle) = &self.cycle {
+            cycle.publish_transaction(snapshot.clone());
+        }
+        self.snapshot = Some(snapshot);
+    }
+    fn terminal(&self) -> bool {
+        self.snapshot.as_ref().is_some_and(|s| s.end.terminal)
     }
 }
 
@@ -1105,6 +1183,16 @@ fn render_engines_level(
 /// written is present with an empty changelog. That is what a fold needs to distinguish
 /// "written nothing yet" from "not a key of this store".
 fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal: bool) -> Tile {
+    render_store(engines, tiling, terminal, None)
+}
+
+fn render_store(
+    engines: &[(Vec<Value>, &CommitEngine)],
+    tiling: &Tiling,
+    terminal: bool,
+    published: Option<&PublishedStore>,
+) -> Tile {
+    let limit = published.map_or(u64::MAX, |p| p.tick.value().as_uint());
     let Tiling::Store { codomain, .. } = tiling else {
         unreachable!("a store renders to its store tiling");
     };
@@ -1132,6 +1220,7 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
     // of every row, including one whose positions are still to be decided. A terminal store
     // decides nothing more anywhere.
     let decided_through = match terminal {
+        false if published.is_some() => Predicate::at_or_below_in(Value::UInt(limit), &domain),
         true => Predicate::True,
         false => engines
             .iter()
@@ -1155,7 +1244,7 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
             for (_, engine) in engines {
                 starts.push(positions.len());
                 if let History::Transaction(log) = &engine.history {
-                    for (t, v) in log.iter(&runtime) {
+                    for (t, v) in log.through(&runtime, limit) {
                         positions.push(Value::UInt(t));
                         written.push(v);
                     }
@@ -1177,16 +1266,26 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
             // log starts empty) is spelled. Anything between attributes every base past
             // the gap to the wrong row, which is a wrong answer rather than a crash: the
             // column carries no keys of its own to disagree with.
-            if let [(_, engine)] = engines
+            if published.is_some_and(|p| !p.values.contains_key(&runtime)) {
+                // A seed can arrive without advancing the commit clock.
+                base_fields.insert(key.clone(), Tile::from_values(Vec::new(), &value_extent));
+            } else if let [(_, engine)] = engines
                 && let History::Transaction(log) = &engine.history
                 && let Some(CellValue::Map(base)) = engine.base.get(&runtime)
             {
-                let current = log.current(&runtime).unwrap_or(base);
-                let published = MapSeed {
+                let current = if let Some(snapshot) = published {
+                    let CellValue::Map(root) = snapshot.values[&runtime].as_ref() else {
+                        unreachable!("a published map has a root")
+                    };
+                    root
+                } else {
+                    log.current(&runtime).unwrap_or(base)
+                };
+                let roots = MapSeed {
                     base: base.clone(),
                     current: current.clone(),
                 };
-                base_fields.insert(key.clone(), StoreRow::tile(vec![StoreRow::Map(published)]));
+                base_fields.insert(key.clone(), StoreRow::tile(vec![StoreRow::Map(roots)]));
             } else {
                 let bases: Vec<Value> = engines
                     .iter()
@@ -1227,7 +1326,12 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
         .collect();
     let decided: Vec<Vec<Position>> = engines
         .iter()
-        .map(|(_, engine)| engine.positions().collect())
+        .map(|(_, engine)| {
+            engine
+                .positions()
+                .take_while(|t| published.is_none() || t.value().as_uint() <= limit)
+                .collect()
+        })
         .collect();
     Tile::Store {
         state: Box::new(Tile::record(state)),
@@ -1245,17 +1349,24 @@ fn store_tile(engines: &[(Vec<Value>, &CommitEngine)], tiling: &Tiling, terminal
         }),
         decided: Box::new(decided_positions_tile(&decided, &domain, decided_through)),
         frontier: Box::new(store_frontier_rows(
-            engines
-                .iter()
-                .map(|(_, engine)| engine.decided_watermark().map(|w| w.value().clone())),
+            engines.iter().map(|(_, engine)| {
+                published
+                    .map(|p| p.tick.clone())
+                    .or_else(|| engine.decided_watermark())
+                    .map(|w| w.into_value())
+            }),
             &domain,
-            match terminal {
-                true => Predicate::True,
-                false => Predicate::False,
+            if terminal {
+                Predicate::True
+            } else {
+                Predicate::False
             },
         )),
-        closures: crate::interpreter::StoreClosures::uniform(terminal),
-        attempts: Vec::new(),
+        closures: published.map_or_else(
+            || crate::interpreter::StoreClosures::uniform(terminal),
+            |p| crate::interpreter::StoreClosures::Uniform(p.end.clone()),
+        ),
+        attempts: published.map_or_else(Vec::new, |p| p.attempts.as_ref().clone()),
     }
 }
 
@@ -1571,7 +1682,7 @@ impl Breaker for CommitProducer {
     }
 }
 
-/// Selects which changes wake a reader. All views read the same store tile.
+/// Each view selects the changes that wake its reader. The views share one publication.
 #[derive(PartialEq, Eq, Hash)]
 pub enum StoreView {
     /// Position zero announces the initial snapshot. Each transaction attempt
@@ -1596,11 +1707,11 @@ impl StoreView {
 
     fn complete(&self, store: &CommitProducer, state: &CommitState) -> TileGuard {
         let tiling = self.tiling();
-        let snapshot = state.breaker.snapshot.as_ref();
-        let Some(Tile::Store { closures, .. }) = snapshot else {
+        let snapshot = state.breaker.snapshot.as_deref();
+        let Some(snapshot_ref) = snapshot else {
             return tiling.empty_guard();
         };
-        let end = closures.at(0);
+        let end = &snapshot_ref.end;
         match self {
             Self::Decisions(writer) if !end.terminal && !state.writer_terminal[*writer] => {
                 TileGuard::Function(FunctionGuard::Domain(
@@ -1777,7 +1888,7 @@ impl CommitProducer {
             } else {
                 continue;
             };
-            let old = self.decision_prefix(state.breaker.snapshot.as_ref(), writer);
+            let old = self.decision_prefix(state.breaker.snapshot.as_deref(), writer);
             pushes.delta(
                 port,
                 &TileGuard::Function(FunctionGuard::Domain(next.minus(&old))),
@@ -1805,16 +1916,12 @@ impl CommitProducer {
     }
 
     /// Position zero exists only once this writer has all its seeds.
-    fn decision_prefix(&self, snapshot: Option<&Tile>, writer: usize) -> Predicate {
-        let Some(tile @ Tile::Store { attempts, .. }) = snapshot else {
+    fn decision_prefix(&self, snapshot: Option<&PublishedStore>, writer: usize) -> Predicate {
+        let Some(tile) = snapshot else {
             return Predicate::False;
         };
-        let step = attempts[writer].as_ref().map(|a| a.step);
-        if step.is_none()
-            && !self.ready(writer, |key| {
-                store_key_name(key).is_some_and(|name| tile.store_base(&name).is_some())
-            })
-        {
+        let step = tile.attempts[writer].as_ref().map(|a| a.step);
+        if step.is_none() && !self.ready(writer, |key| tile.values.contains_key(key)) {
             return Predicate::False;
         }
         Predicate::at_or_below(Value::UInt(decision_position(step)))
@@ -1825,14 +1932,14 @@ impl CommitProducer {
     }
 
     fn complete_in_state(&self, state: &CommitState) -> TileGuard {
-        self.clock(state.breaker.snapshot.as_ref())
+        self.clock(state.breaker.snapshot.as_deref())
     }
 
-    fn clock(&self, snapshot: Option<&Tile>) -> TileGuard {
-        if snapshot.is_some_and(Tile::is_terminal) {
+    fn clock(&self, snapshot: Option<&PublishedStore>) -> TileGuard {
+        if snapshot.is_some_and(|s| s.end.terminal) {
             return self.tiling().universal_guard();
         }
-        match snapshot.and_then(store_frontier) {
+        match snapshot.map(|s| s.tick.clone()) {
             Some(watermark) => TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(
                 watermark.into_value(),
             ))),
@@ -2941,12 +3048,12 @@ impl TileOperator for CommitOperator {
                 consumed: vec![0; n],
                 writer_terminal: vec![false; n],
                 remaining,
-                attempts: vec![None; n],
+                attempts: std::sync::Arc::new(vec![None; n]),
                 engine: std::sync::Arc::new(std::sync::RwLock::new(CommitEngine::new(
                     self.seed.clone(),
                 ))),
                 seed_producers,
-                breaker: BreakerState::default(),
+                breaker: TransactionPublication::default(),
                 #[cfg(debug_assertions)]
                 reported_closed: std::collections::HashSet::new(),
             }),
@@ -3013,14 +3120,14 @@ struct CommitState {
     writer_terminal: Vec<bool>,
     /// Writers still able to change each cell, including all projections of a split cell.
     remaining: HashMap<Value, usize>,
-    attempts: Vec<Option<crate::interpreter::StoreAttempt>>,
+    attempts: std::sync::Arc<Vec<Option<crate::interpreter::StoreAttempt>>>,
     /// The projections of each cell stay subscribed until all of them have a value.
     seed_producers: Vec<CellSeed<Box<dyn TileProducer>>>,
     // shared-state-ok: the store commits writes. The fan-out retires validation ticks
     // under the engine lock once its readers have reported their pending attempts.
     engine: std::sync::Arc<std::sync::RwLock<CommitEngine>>,
     /// What the store keeps to run as a pipeline breaker.
-    breaker: BreakerState,
+    breaker: TransactionPublication,
     /// Every key a render has reported in `closed_keys`, for the check that no commit
     /// writes one afterwards.
     #[cfg(debug_assertions)]
@@ -3110,16 +3217,23 @@ impl TileProducer for CommitProducer {
     }
 
     fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
-        let mut state_guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
-
-        if state.breaker.snapshot.is_none() {
-            return CommitEngine::unopened().render_full_store_tile(self.tiling());
+        #[cfg(test)]
+        {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(snapshot) = state.breaker.snapshot.as_deref() else {
+                return CommitEngine::unopened().render_full_store_tile(self.tiling());
+            };
+            state
+                .engine
+                .read()
+                .unwrap()
+                .published_history(self.tiling(), snapshot)
         }
-        state.breaker.offer()
+        #[cfg(not(test))]
+        unreachable!("transaction readers use the published snapshot or their reply port")
     }
 
     fn as_breaking(&self) -> Option<&dyn BreakingProducer> {
@@ -3305,66 +3419,50 @@ impl CommitProducer {
         opening: bool,
         newly_closed: Vec<Value>,
     ) {
-        let mut tile = state
-            .engine
-            .read()
-            .unwrap()
-            .render_full_store_tile(self.tiling());
-        if let Tile::Store {
-            closures, attempts, ..
-        } = &mut tile
-        {
-            attempts.clone_from(&state.attempts);
-            let terminal = state.writer_terminal.iter().all(|&t| t) && state.seeded();
-            let previous = match state.breaker.snapshot.as_ref() {
-                Some(Tile::Store { closures, .. }) => closures.at(0).closed_keys.as_slice(),
-                _ => &[],
-            };
-            let mut closed = previous.to_vec();
-            closed.extend(newly_closed);
-            if opening {
-                // A late seed can close a cell whose last writer has already finished.
-                for key in state.engine.read().unwrap().base.keys() {
-                    if state.remaining.get(key).copied().unwrap_or(0) == 0 && !closed.contains(key)
-                    {
-                        closed.push(key.clone());
-                    }
+        let terminal = state.writer_terminal.iter().all(|&t| t) && state.seeded();
+        let previous = state
+            .breaker
+            .snapshot
+            .as_ref()
+            .map_or(&[][..], |s| s.end.closed_keys.as_slice());
+        let mut closed = previous.to_vec();
+        closed.extend(newly_closed);
+        if opening {
+            // A late seed can close a cell whose last writer has already finished.
+            for key in state.engine.read().unwrap().base.keys() {
+                if state.remaining.get(key).copied().unwrap_or(0) == 0 && !closed.contains(key) {
+                    closed.push(key.clone());
                 }
             }
-            #[cfg(debug_assertions)]
-            state.reported_closed.extend(closed.iter().cloned());
-            if let Some(cycle) = &state.breaker.cycle
-                && (terminal || closed.len() != previous.len())
-            {
-                cycle.views(|views| {
-                    for (port, view) in views.iter().enumerate() {
-                        if let StoreView::Final(key) = &**view
-                            && (terminal || closed.contains(key))
-                            && !previous.contains(key)
-                        {
-                            pushes.publish(
-                                self.first_view() + port,
-                                &view.tiling().universal_guard(),
-                            );
-                        }
+        }
+        #[cfg(debug_assertions)]
+        state.reported_closed.extend(closed.iter().cloned());
+        if let Some(cycle) = &state.breaker.cycle
+            && (terminal || closed.len() != previous.len())
+        {
+            cycle.views(|views| {
+                for (port, view) in views.iter().enumerate() {
+                    if let StoreView::Final(key) = &**view
+                        && (terminal || closed.contains(key))
+                        && !previous.contains(key)
+                    {
+                        pushes.publish(self.first_view() + port, &view.tiling().universal_guard());
                     }
-                });
-            }
-            *closures =
-                crate::interpreter::StoreClosures::Uniform(crate::interpreter::StoreClosure {
-                    terminal,
-                    closed_keys: closed,
-                });
+                }
+            });
         }
-        debug_assert!(
-            tile.check_from(self.tiling()),
-            "rendered store tile does not match the full-store tiling"
+        let snapshot = state.engine.read().unwrap().snapshot(
+            state.attempts.clone(),
+            crate::interpreter::StoreClosure {
+                terminal,
+                closed_keys: closed,
+            },
         );
-        let old = state.breaker.snapshot.as_ref();
+        let old = state.breaker.snapshot.as_deref();
         if self.base().downstream.is_some() {
-            pushes.change(0, &self.clock(old), &self.clock(Some(&tile)));
+            pushes.change(0, &self.clock(old), &self.clock(Some(&snapshot)));
         }
-        state.breaker.publish(tile);
+        state.breaker.publish(snapshot);
     }
 
     /// Pull writer `k` and answer each decision it brings that the store has not attempted, with
@@ -3452,12 +3550,13 @@ impl CommitProducer {
                 }
             }
             stale = !committed;
-            state.attempts[k] = Some(crate::interpreter::StoreAttempt {
-                step,
-                item,
-                snapshot,
-                committed,
-            });
+            std::sync::Arc::make_mut(&mut state.attempts)[k] =
+                Some(crate::interpreter::StoreAttempt {
+                    step,
+                    item,
+                    snapshot,
+                    committed,
+                });
             self.release_steps(state, k, step);
         }
     }
@@ -4299,7 +4398,7 @@ pub struct StoreFinalRead {
     /// terminal read is one value per row, not a stream, and a collection-valued key's value
     /// is handed out as a level, the way every other store read hands it out ([`read_tiling`]).
     base: OperatorBase,
-    /// The commit store (a [`Tile::Store`] fan slot).
+    /// The store slot that announces closure of the requested key.
     store_op: std::sync::Arc<dyn TileOperator>,
     /// The key whose settled value this reads.
     key: Value,
@@ -4434,25 +4533,32 @@ impl TileProducer for StoreFinalReadProducer {
             tile.restrict_to(&projection_guard.projection_for(self), self.tiling());
             return tile;
         }
-        let sg = self.store_producer.tiling().universal_guard();
-        let store = self.store_producer.get(sg);
-        let settled = match &store {
-            Tile::Store { closures, .. } => {
-                closures.at(0).terminal || closures.at(0).closed_keys.contains(&self.key)
+        let value = if let Some(result) = self.store_producer.transaction_final(&self.key) {
+            let std::task::Poll::Ready(value) = result else {
+                return self.tiling().empty_tile();
+            };
+            Some(value)
+        } else {
+            let sg = self.store_producer.tiling().universal_guard();
+            let store = self.store_producer.get(sg);
+            let settled = match &store {
+                Tile::Store { closures, .. } => {
+                    closures.at(0).terminal || closures.at(0).closed_keys.contains(&self.key)
+                }
+                _ => false,
+            };
+            if !settled {
+                // A writer that can write `key` may still commit, so there is no settled
+                // value to report. An empty scalar is non-terminal, so the consumer pulls
+                // again. The per-key disjunct is what lets this read settle while a
+                // store-mate's writer is still committing.
+                return self.tiling().empty_tile();
             }
-            _ => false,
+            // The key's value as the store stands: its latest change at or below the
+            // decided frontier, or the seed where nothing wrote it — and, for an induction
+            // store that ran no position at all, where nothing is decided either.
+            store_value_now(&store, &self.key)
         };
-        if !settled {
-            // A writer that can write `key` may still commit, so there is no settled
-            // value to report. An empty scalar is non-terminal, so the consumer pulls
-            // again. The per-key disjunct is what lets this read settle while a
-            // store-mate's writer is still committing.
-            return self.tiling().empty_tile();
-        }
-        // The key's value as the store stands: its latest change at or below the
-        // decided frontier, or the seed where nothing wrote it — and, for an induction
-        // store that ran no position at all, where nothing is decided either.
-        let value = store_value_now(&store, &self.key);
         let mut tile = stored_value_tile(value.into_iter().collect(), &self.value_extent);
         tile.remove_guarded(self.obsolete_guard().clone());
         tile.restrict_to(&projection_guard.projection_for(self), self.tiling());
@@ -6383,7 +6489,7 @@ impl InductionDriverProducer {
 pub struct TransactDriver {
     pub(crate) ordered: bool,
     /// These cells gate the first attempt but supply no snapshot slot.
-    write_only: Vec<SmolStr>,
+    write_only: Vec<Value>,
     base: OperatorBase,
     writer: usize,
     /// The source positions the retired drive this one replaces had released, exactly, or
@@ -6574,7 +6680,7 @@ impl TransactDriver {
             write_only: write_keys
                 .iter()
                 .filter(|key| !read_keys.contains(key))
-                .map(|key| store_key_name(key).expect("a cell write names a store key"))
+                .cloned()
                 .collect(),
             source_op,
             read_keys,
@@ -6675,7 +6781,7 @@ struct TransactDriverProducer {
     ordered: bool,
     writer: usize,
     base: ProducerBase,
-    write_only: Vec<SmolStr>,
+    write_only: Vec<Value>,
     /// Keys captured in each attempt row, in body parameter order.
     read_keys: Vec<Value>,
     state: std::sync::Mutex<TransactionDriverState>,
@@ -6790,13 +6896,24 @@ impl TransactDriverProducer {
             }
         }
         let read = state.store_producer.snapshot_read();
-        let store = state
-            .store_producer
-            .get(state.store_producer.tiling().universal_guard());
-        let frontier = store_frontier(&store);
+        let published = read.as_ref().and_then(|r| r.published.as_deref());
+        let fallback = read.is_none().then(|| {
+            state
+                .store_producer
+                .get(state.store_producer.tiling().universal_guard())
+        });
+        let frontier = published
+            .map(|s| s.tick.clone())
+            .or_else(|| fallback.as_ref().and_then(store_frontier));
+        let outcomes = published
+            .map(|s| s.attempts.as_ref())
+            .or_else(|| match fallback.as_ref() {
+                Some(Tile::Store { attempts, .. }) => Some(attempts),
+                _ => None,
+            });
         let mut rejected = None;
         if let Some((item, snapshot)) = &state.pending_attempt
-            && let Tile::Store { attempts, .. } = &store
+            && let Some(attempts) = outcomes
             && let Some(Some(outcome)) = attempts.get(self.writer)
             && &outcome.item == item
             && &outcome.snapshot == snapshot
@@ -6849,20 +6966,26 @@ impl TransactDriverProducer {
         };
 
         // A source can wake the driver before decision zero, so it checks the same cells as
-        // CommitProducer::ready on the published tile. Snapshot reads cover the read set, even
+        // CommitProducer::ready on the published snapshot. Snapshot reads cover the read set, even
         // a map with a missing entry. Write-only seeds stay present after the first attempt.
         if let Some(path) = &next_item
             && let Some(frontier) = frontier
             && (state.window.attempts > 0
-                || self
-                    .write_only
-                    .iter()
-                    .all(|name| store.store_base(name).is_some()))
+                || self.write_only.iter().all(|name| {
+                    published.is_some_and(|p| p.values.contains_key(name))
+                        || fallback.as_ref().is_some_and(|store| {
+                            store_key_name(name).is_some_and(|key| store.store_base(&key).is_some())
+                        })
+                }))
             && let Some(snap_in) = self
                 .read_keys
                 .iter()
                 .enumerate()
                 .map(|(i, key)| {
+                    if let Some(p) = published {
+                        return p.value(key, state.window.shared_maps.contains(i));
+                    }
+                    let store = fallback.as_ref()?;
                     if state.window.shared_maps.contains(i) {
                         let base = store.store_base(&store_key_name(key)?)?;
                         let Some(c) = base.store_row(0) else {
@@ -6875,7 +6998,7 @@ impl TransactDriverProducer {
                             map.current.clone(),
                         ))))
                     } else {
-                        store_value_at(&store, &frontier, key)
+                        store_value_at(store, &frontier, key)
                     }
                 })
                 .collect::<Option<Vec<_>>>()
@@ -11165,6 +11288,90 @@ mod tests {
         (store, producer, whole)
     }
 
+    #[test]
+    fn published_values_survive_validation_and_full_release() {
+        let n = acct("n");
+        let other = acct("other");
+        let mut engine = CommitEngine::new(balances(&[("n", 10), ("other", 30)]));
+        let take = |e: &CommitEngine, closed_keys| {
+            e.snapshot(
+                Arc::default(),
+                crate::interpreter::StoreClosure {
+                    terminal: false,
+                    closed_keys,
+                },
+            )
+        };
+        let before = take(&engine, vec![]);
+        let effect = Effect::replacements(engine.watermark(), balances(&[("n", 11)]));
+        assert!(matches!(
+            engine.attempt_static(&[], effect, None),
+            CommitOutcome::Committed { .. }
+        ));
+        let next = take(&engine, vec![]);
+        let closed = take(&engine, vec![n.clone()]);
+        engine.gc_released_prefix(&pos(1));
+        assert_eq!(before.value(&n, false), Some(int(10)));
+        assert_eq!(next.value(&n, false), Some(int(11)));
+        assert!(
+            Arc::ptr_eq(&before.values[&other], &next.values[&other]),
+            "an unchanged cell stays shared across publications"
+        );
+        assert!(
+            Arc::ptr_eq(&next.values, &closed.values),
+            "closing a key does not copy the cell index"
+        );
+        assert_eq!(next.tick, closed.tick);
+        assert_eq!(next.settled(&n), None);
+        assert_eq!(closed.settled(&n), Some(int(11)));
+        assert_eq!(closed.settled(&other), None);
+    }
+
+    #[test]
+    fn history_reads_follow_the_published_tick_and_seed_set() {
+        let tiling = store_tiling(&["n", "late"]);
+        let mut engine = CommitEngine::new(balances(&[("n", 10)]));
+        let commit = |e: &mut CommitEngine, value| {
+            let effect = Effect::replacements(e.watermark(), balances(&[("n", value)]));
+            assert!(matches!(
+                e.attempt_static(&[], effect, None),
+                CommitOutcome::Committed { .. }
+            ));
+        };
+        commit(&mut engine, 11);
+        let snapshot = |e: &CommitEngine| {
+            e.snapshot(
+                Arc::default(),
+                crate::interpreter::StoreClosure {
+                    terminal: false,
+                    closed_keys: vec![],
+                },
+            )
+        };
+        let published = snapshot(&engine);
+        assert_eq!(published.value(&acct("n"), false), Some(int(11)));
+        let expected = engine.render_full_store_tile(&tiling);
+        engine.install_seed(acct("late"), int(99));
+        assert_eq!(
+            engine.published_history(&tiling, &published),
+            expected,
+            "the clock alone cannot authorize an unpublished seed"
+        );
+        commit(&mut engine, 12);
+        assert_eq!(
+            engine.published_history(&tiling, &published),
+            expected,
+            "a historical read stops at the published tick"
+        );
+        engine.gc_released_prefix(&pos(1));
+        let next = snapshot(&engine);
+        assert_eq!(
+            engine.published_history(&tiling, &next),
+            engine.render_full_store_tile(&tiling),
+            "a new publication reconstructs from the advanced base"
+        );
+    }
+
     /// An attempt whose only change to the store is a reclaim does not progress. The release
     /// reclaims a commit tick between the attempt's begin and its completion, and the attempt
     /// commits nothing, finds nothing stale and moves no release.
@@ -11173,8 +11380,7 @@ mod tests {
         let (store, producer, whole) = finished_counter();
         let cell = store.fan.store().expect("the store is subscribed");
         let ticks = |tile: &Tile| changelog_of(tile, "n");
-        let begun = store.fan.cached_tile().expect("a cyclic fan-out");
-        producer.get(whole);
+        let begun = producer.get(whole.clone());
         producer.release(TileGuard::Function(FunctionGuard::Domain(
             Predicate::at_or_below(Value::UInt(2)),
         )));
@@ -11182,7 +11388,7 @@ mod tests {
             .as_transaction_store()
             .unwrap()
             .consume_without_readers(InputId::ONLY, proposal_input_tiling(1).universal_guard());
-        let completed = store.fan.cached_tile().expect("a cyclic fan-out");
+        let completed = producer.get(whole);
         assert_ne!(
             ticks(&completed),
             ticks(&begun),
@@ -11246,7 +11452,7 @@ mod tests {
         state.writer_terminal[0] = false;
         state.remaining.insert(acct("n"), 1);
         state.breaker.snapshot = None;
-        state.attempts[0] = None;
+        Arc::make_mut(&mut state.attempts)[0] = None;
         state.consumed[0] = 0;
         producer.publish_store(&mut state, &mut Deltas::default(), true, Vec::new());
         drop(state);
@@ -11300,27 +11506,21 @@ mod tests {
         let producer = cell.write();
         let producer = producer.as_transaction_store().unwrap();
         let mut state = producer.state.lock().unwrap();
-        let mut tile = state.breaker.offer();
-        let before = store_frontier(&tile);
+        let before = state.breaker.snapshot.as_ref().unwrap().tick.clone();
         let key = acct("n");
         let scalar = StoreView::Final(key.clone());
-        let Tile::Store { closures, .. } = &mut tile else {
-            panic!("a store tile")
+        let update = |s: &mut CommitState, closed_keys| {
+            s.breaker.snapshot = Some(Arc::new(s.engine.read().unwrap().snapshot(
+                s.attempts.clone(),
+                crate::interpreter::StoreClosure {
+                    terminal: false,
+                    closed_keys,
+                },
+            )))
         };
-        *closures = crate::interpreter::StoreClosures::Uniform(crate::interpreter::StoreClosure {
-            terminal: false,
-            closed_keys: vec![],
-        });
-        state.breaker.snapshot = Some(tile.clone());
+        update(&mut state, vec![]);
         assert!(scalar.complete(producer, &state).is_empty());
-        let Tile::Store { closures, .. } = &mut tile else {
-            unreachable!()
-        };
-        *closures = crate::interpreter::StoreClosures::Uniform(crate::interpreter::StoreClosure {
-            terminal: false,
-            closed_keys: vec![key],
-        });
-        state.breaker.snapshot = Some(tile);
+        update(&mut state, vec![key]);
         assert!(scalar.complete(producer, &state).is_universal());
         assert!(
             StoreView::Final(acct("other"))
@@ -11329,7 +11529,7 @@ mod tests {
         );
         assert!(!producer.complete_in_state(&state).is_universal());
         assert_eq!(
-            store_frontier(&state.breaker.offer()),
+            state.breaker.snapshot.as_ref().unwrap().tick,
             before,
             "key closure consumes no tick"
         );
@@ -11483,11 +11683,16 @@ mod tests {
         let proposals = proposal_input_tiling(1).universal_guard();
         producer.consume_without_readers(InputId::ONLY, proposals.clone());
         producer.consume_without_readers(InputId::ONLY, proposals.clone());
-        let tile = producer.state.lock().unwrap().breaker.offer();
-        assert_eq!(store_frontier(&tile), Some(before));
-        let Tile::Store { attempts, .. } = tile else {
-            panic!("a transaction store publishes attempt outcomes");
-        };
+        let snapshot = producer
+            .state
+            .lock()
+            .unwrap()
+            .breaker
+            .snapshot
+            .clone()
+            .unwrap();
+        assert_eq!(snapshot.tick, before);
+        let attempts = snapshot.attempts.as_ref().clone();
         assert_eq!(
             attempts,
             vec![Some(crate::interpreter::StoreAttempt {
@@ -11850,7 +12055,7 @@ mod tests {
             );
             dispatcher.land(PipelineId(1), delta);
             let state = producer.state.lock().unwrap();
-            assert_eq!(store_frontier(&state.breaker.offer()), Some(pos(0)));
+            assert_eq!(state.breaker.snapshot.as_ref().unwrap().tick, pos(0));
             StoreView::Decisions(0).complete(producer, &state)
         };
         assert!(

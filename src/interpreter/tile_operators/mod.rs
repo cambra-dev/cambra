@@ -2587,6 +2587,12 @@ pub trait TileProducer: Send + Sync {
         None
     }
 
+    /// A final reader observes the last publication without pinning validation evidence.
+    /// Other stores use their ordinary tile read. A pending transaction cell has no final value yet.
+    fn transaction_final(&self, _key: &Value) -> Option<std::task::Poll<Value>> {
+        None
+    }
+
     /// A transaction driver pauses automatic history release before reading its store.
     fn snapshot_read(&self) -> Option<SnapshotRead> {
         None

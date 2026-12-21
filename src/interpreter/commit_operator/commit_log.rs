@@ -1,9 +1,12 @@
 //! One dense transaction queue owns all variable edits. Validation outlives the released edits.
 use super::*;
 use std::collections::VecDeque;
+use std::sync::Arc;
+type Values = HashMap<Value, Arc<CellValue>>;
 
 #[derive(Default)]
 pub(super) struct CommitLog {
+    pub(super) values: Arc<Values>,
     pub(super) cells: HashMap<Value, CellHistory>,
     pub(super) floor: u64,
     first_tick: u64,
@@ -21,7 +24,6 @@ pub(super) struct CellHistory {
 
 #[derive(Default)]
 pub(super) struct Versions {
-    current: Option<MapRoot>,
     pub(super) last: HashMap<Value, u64>,
     replacement: u64,
 }
@@ -50,14 +52,16 @@ impl CommitLog {
         (0..self.commits.len()).map(|i| Position::new(Value::UInt(self.first_tick + i as u64)))
     }
     pub(super) fn current(&self, key: &Value) -> Option<&MapRoot> {
-        self.versions(key)?.current.as_ref()
+        match self.values.get(key)?.as_ref() {
+            CellValue::Map(map) => Some(map),
+            CellValue::Whole(_) => None,
+        }
     }
-    pub(super) fn append(
-        &mut self,
-        p: &Position,
-        writes: Vec<(Value, Change)>,
-        base: &HashMap<Value, CellValue>,
-    ) {
+    pub(super) fn seed(&mut self, key: Value, cell: CellValue) {
+        let prior = Arc::make_mut(&mut self.values).insert(key, Arc::new(cell));
+        assert!(prior.is_none(), "each cell installs its initial value once");
+    }
+    pub(super) fn append(&mut self, p: &Position, writes: Vec<(Value, Change)>) {
         let t = p.value().as_uint();
         assert_eq!(
             t,
@@ -65,6 +69,29 @@ impl CommitLog {
             "every successful transaction advances the dense clock once"
         );
         for (key, change) in &writes {
+            let values = Arc::make_mut(&mut self.values);
+            match change {
+                Change::Replace(value) => {
+                    values.insert(key.clone(), Arc::new(CellValue::transaction(value.clone())));
+                }
+                Change::Entries(_) => {
+                    let entry = values
+                        .entry(key.clone())
+                        .or_insert_with(|| Arc::new(CellValue::Map(MapRoot::from(Vec::new()))));
+                    let CellValue::Map(map) = Arc::make_mut(entry) else {
+                        unreachable!("entry edits require a map cell")
+                    };
+                    map.apply(change);
+                }
+                _ => {
+                    let old = values.get(key).map(|v| v.value());
+                    let value = change
+                        .clone()
+                        .apply(old)
+                        .expect("a nested edit has a parent");
+                    values.insert(key.clone(), Arc::new(CellValue::Whole(value)));
+                }
+            }
             let cell = self.cells.entry(key.clone()).or_default();
             cell.retained = Some(p.clone());
             if matches!(
@@ -72,11 +99,6 @@ impl CommitLog {
                 Change::Entries(_) | Change::Replace(Value::Function(_))
             ) {
                 let versions = cell.map.get_or_insert_default();
-                let root = versions.current.get_or_insert_with(|| match base.get(key) {
-                    Some(CellValue::Map(base)) => base.clone(),
-                    _ => MapRoot::from(Vec::new()),
-                });
-                root.apply(change);
                 if t <= self.floor {
                     continue;
                 }
@@ -108,6 +130,7 @@ impl CommitLog {
     fn versions(&self, key: &Value) -> Option<&Versions> {
         self.cells.get(key)?.map.as_deref()
     }
+    #[cfg(test)]
     pub(super) fn iter<'a>(
         &'a self,
         key: &'a Value,
@@ -184,12 +207,7 @@ impl CommitLog {
             n <= self.commits.len(),
             "a released prefix consists of committed ticks"
         );
-        if n != self.commits.len()
-            || self
-                .cells
-                .values()
-                .any(|c| c.retained.is_some() && c.map.is_none())
-        {
+        if n != self.commits.len() {
             self.release(through, base);
             return;
         }
@@ -197,14 +215,7 @@ impl CommitLog {
             let Some(t) = cell.retained.take() else {
                 continue;
             };
-            let root = cell
-                .map
-                .as_ref()
-                .expect("full release shares only map roots")
-                .current
-                .as_ref()
-                .expect("each written map has a current root");
-            base.insert(key.clone(), CellValue::Map(root.clone()));
+            base.insert(key.clone(), self.values[key].as_ref().clone());
             cell.base = Some(t);
         }
         self.commits.clear();

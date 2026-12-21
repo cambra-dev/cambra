@@ -414,9 +414,9 @@ fn carried_extent(keys: &[&KeyReadInfo]) -> Extent {
     }
 }
 
-fn carried_value(tile: &Tile, keys: &[&KeyReadInfo]) -> Option<Value> {
+fn carried_value(keys: &[&KeyReadInfo], read: impl Fn(&Value) -> Option<Value>) -> Option<Value> {
     match keys {
-        [key] if key.cell_part.is_none() => store_value_now(tile, &key.runtime_key),
+        [key] if key.cell_part.is_none() => read(&key.runtime_key),
         parts => parts
             .iter()
             .map(|key| {
@@ -424,10 +424,7 @@ fn carried_value(tile: &Tile, keys: &[&KeyReadInfo]) -> Option<Value> {
                     .cell_part
                     .as_ref()
                     .expect("a split cell has component keys");
-                Some((
-                    component.runtime_key(),
-                    store_value_now(tile, &key.runtime_key)?,
-                ))
+                Some((component.runtime_key(), read(&key.runtime_key)?))
             })
             .collect::<Option<_>>()
             .map(Value::Record),
@@ -703,34 +700,30 @@ impl OperatorMap {
     /// carried under. Readable while the graph runs, so a replacement can be
     /// checked against what it would inherit.
     ///
-    /// A store [`state_conflicts`](OpConversionContext::state_conflicts) treated
-    /// as carryable is skipped here only when it holds nothing, because a store
-    /// with a value that this drops is the one outcome the guard exists to
-    /// prevent: the replacement reseeds from the init, the program carries on
-    /// answering, and only the history is gone. So the absent cached tile is an
-    /// assertion — a store's fan is always cyclic ([`FanOut::new_cyclic`]) and a
-    /// cyclic fan always has one — while the two ways of holding nothing are
-    /// ordinary cases: a store that has decided no position has no frontier, and
-    /// a variable no position has written has no value at the frontier. Either
-    /// way its replacement reads its init, which is what it would have read
-    /// anyway.
+    /// All components of a split variable come from the same publication.
+    /// A transaction supplies its published values, and an induction store supplies
+    /// its last tile. An unseeded variable takes its initial value on reload.
     pub fn live_state(&self) -> HashMap<VarPath, Value> {
         let mut out: HashMap<VarPath, Value> = HashMap::new();
         for info in self.stores() {
-            let Some(tile) = info.fan.cached_tile() else {
-                debug_assert!(
-                    false,
-                    "a store's fan is cyclic, so it has a cached tile: {:?}",
-                    info.keys.keys().collect::<Vec<_>>()
-                );
-                continue;
+            let snapshot = info.fan.transaction_snapshot();
+            let induction = match info.kind {
+                StoreReadKind::Commit => None,
+                _ => Some(
+                    info.fan
+                        .cached_tile()
+                        .expect("an induction store has a cyclic fan"),
+                ),
             };
             // What each variable *is*, which is its value at the decided frontier or
             // its seed where the store has decided nothing. A store that has run no
             // position still holds a value to hand on: its own init, or — for one
             // this version already resumed — the value the version before it left.
             for (path, keys) in info.carried_variables() {
-                if let Some(value) = carried_value(&tile, &keys) {
+                if let Some(value) = carried_value(&keys, |key| match &induction {
+                    Some(tile) => store_value_now(tile, key),
+                    None => snapshot.as_ref()?.value(key, false),
+                }) {
                     let prior = out.insert(path.clone(), value);
                     debug_assert!(
                         prior.is_none(),

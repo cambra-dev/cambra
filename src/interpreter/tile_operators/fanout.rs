@@ -16,10 +16,10 @@ use std::sync::{Arc, Weak};
 use super::*;
 use crate::ccl::provenance::NodeId;
 use crate::interpreter::Prefix;
-use crate::interpreter::commit_operator::{CommitEngine, StoreView, store_frontier};
-use crate::interpreter::operator_graph::{share, value};
 #[cfg(test)]
-use crate::interpreter::{commit_operator::MapReference, operator_conversion::store_key_name};
+use crate::interpreter::commit_operator::MapReference;
+use crate::interpreter::commit_operator::{CommitEngine, PublishedStore, StoreView};
+use crate::interpreter::operator_graph::{share, value};
 use crate::{
     interpreter::{
         Consumer, Position, Projection, SubscribeContext, notifications::shared_consumer,
@@ -52,6 +52,7 @@ struct FanOutReentrancy {
     /// particular) already return cumulative tiles, so each non-reentrant
     /// pull supplants the previous cache rather than appending to it.
     cached_tile: Arc<Tile>,
+    published: Option<Arc<PublishedStore>>,
     history: Weak<RwLock<CommitEngine>>,
     /// Re-entrancy guard for the inner subscribe path.  `FanOutSlot::subscribe`
     /// of one slot can transitively trigger `subscribe` on a sibling
@@ -179,6 +180,7 @@ struct SnapshotState {
 
 /// A pull hands its pending tick back under the same lock that ends the read.
 pub struct SnapshotRead {
+    pub(crate) published: Option<Arc<PublishedStore>>,
     pending: std::cell::Cell<Option<u64>>,
     shared: Arc<RwLock<FanOutShared>>,
     slot: Arc<std::sync::atomic::AtomicUsize>,
@@ -189,15 +191,7 @@ impl SnapshotRead {
     /// be ahead of this frontier while waiting for the durable commit.
     #[cfg(test)]
     pub(crate) fn point_map(&self, key: &Value) -> Option<(u64, MapReference)> {
-        let state = self.shared.read().unwrap();
-        let cycle = state.reentrancy.as_ref()?;
-        let tile = &cycle.cached_tile;
-        let tick = store_frontier(tile)?.value().as_uint();
-        let base = tile.store_base(&store_key_name(key)?)?;
-        if let Some(crate::interpreter::types::StoreRow::Map(map)) = base.store_row(0) {
-            return Some((tick, MapReference::Published(map.current.clone())));
-        }
-        None
+        self.published.as_ref()?.point_map(key)
     }
     #[cfg(test)]
     pub(crate) fn retain(&self, tick: u64) {
@@ -228,7 +222,7 @@ impl FanOutShared {
         let Some(engine) = cycle.history.upgrade() else {
             return;
         };
-        let Some(frontier) = store_frontier(&cycle.cached_tile) else {
+        let Some(frontier) = cycle.published.as_ref().map(|p| &p.tick) else {
             return;
         };
         let mut floor = frontier.value().as_uint();
@@ -289,9 +283,11 @@ struct RetiredSlot {
 
 impl FanOutShared {
     fn cached_values(&self) -> usize {
-        self.reentrancy
-            .as_ref()
-            .map_or(0, |re| re.cached_tile.cell_count())
+        self.reentrancy.as_ref().map_or(0, |re| {
+            re.published
+                .as_ref()
+                .map_or_else(|| re.cached_tile.cell_count(), |p| p.held_values())
+        })
     }
 
     /// The effective release and reader history a replacement inherits.
@@ -596,20 +592,34 @@ impl Cycle {
     /// completed pull of the store does, and widen the release of every current-value slot by the
     /// history its reader no longer needs (`commit_operator::current_values_release`).
     pub(crate) fn publish(&self, tile: &Tile) {
+        self.install(
+            |c| c.cached_tile = Arc::new(tile.clone()),
+            || crate::interpreter::commit_operator::current_values_release(tile, &self.tiling),
+        )
+    }
+    pub(crate) fn publish_transaction(&self, published: Arc<PublishedStore>) {
+        self.install(
+            |c| c.published = Some(published.clone()),
+            || Some(published.release(&self.tiling)),
+        )
+    }
+    fn install(
+        &self,
+        set: impl FnOnce(&mut FanOutReentrancy),
+        prefix: impl FnOnce() -> Option<TileGuard>,
+    ) {
         let shared = self.shared.upgrade().expect(DEAD_RECURRENCE);
         {
             let mut state = shared.write().unwrap_or_else(PoisonError::into_inner);
-            state
+            set(state
                 .reentrancy
                 .as_mut()
-                .expect("a store's fan-out is cyclic")
-                .cached_tile = Arc::new(tile.clone());
+                .expect("a store's fan-out is cyclic"));
             if state
                 .slots
                 .iter()
                 .any(|slot| slot.live() && slot.current_values)
-                && let Some(prefix) =
-                    crate::interpreter::commit_operator::current_values_release(tile, &self.tiling)
+                && let Some(prefix) = prefix()
             {
                 for slot in state
                     .slots
@@ -813,6 +823,7 @@ impl FanOut {
             Some(FanOutReentrancy {
                 views: Default::default(),
                 cached_tile,
+                published: None,
                 history: Weak::new(),
                 subscribing_inner: false,
             }),
@@ -1002,6 +1013,11 @@ impl FanOut {
     /// is how a version replacing this program reads what its variables hold
     /// without a second channel out of the operator.
     pub fn cached_tile(&self) -> Option<Tile> {
+        #[cfg(test)]
+        if let Some(tile) = transaction_history(&self.shared, &self.tiling) {
+            return Some(tile);
+        }
+
         self.shared
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1010,6 +1026,15 @@ impl FanOut {
             .map(|r| r.cached_tile.as_ref().clone())
     }
 
+    pub(crate) fn transaction_snapshot(&self) -> Option<Arc<PublishedStore>> {
+        self.shared
+            .read()
+            .unwrap()
+            .reentrancy
+            .as_ref()?
+            .published
+            .clone()
+    }
     /// The id every slot's producer of this fan-out names.
     pub(crate) fn id(&self) -> usize {
         self.shared
@@ -1589,9 +1614,25 @@ impl TileProducer for FanOutProducer {
             .closed_over(tiling);
     }
 
+    fn transaction_final(&self, key: &Value) -> Option<std::task::Poll<Value>> {
+        let snapshot = {
+            let shared = self.shared();
+            let state = shared.read().unwrap();
+            let cycle = state.reentrancy.as_ref()?;
+            if cycle.history.strong_count() == 0 {
+                return None;
+            }
+            cycle.published.clone()
+        };
+        Some(
+            snapshot
+                .and_then(|s| s.settled(key))
+                .map_or(std::task::Poll::Pending, std::task::Poll::Ready),
+        )
+    }
     fn snapshot_read(&self) -> Option<SnapshotRead> {
         let shared = self.shared();
-        let pending = {
+        let (pending, published) = {
             let mut state = shared.write().unwrap_or_else(PoisonError::into_inner);
             let slot = &mut state.slots[self.index()];
             if !slot.current_values || self.named {
@@ -1602,9 +1643,18 @@ impl TileProducer for FanOutProducer {
                 "one driver reads a transaction slot at a time"
             );
             slot.snapshot.reading = true;
-            std::cell::Cell::new(slot.snapshot.pending)
+            (
+                std::cell::Cell::new(slot.snapshot.pending),
+                state
+                    .reentrancy
+                    .as_ref()
+                    .expect("a transaction driver reads a cyclic store")
+                    .published
+                    .clone(),
+            )
         };
         Some(SnapshotRead {
+            published,
             pending,
             shared,
             slot: self.slot.clone(),
@@ -1849,6 +1899,24 @@ impl TileProducer for FanOutProducer {
                 return answer;
             }
         };
+        #[cfg(not(test))]
+        if let Some(cycle) = shared_rc.read().unwrap().reentrancy.as_ref()
+            && cycle.history.strong_count() > 0
+        {
+            assert!(
+                cycle.published.is_none(),
+                "published transactions are read through a snapshot or reply port"
+            );
+            return self.tiling().empty_tile();
+        }
+        #[cfg(test)]
+        if let Some(history) = transaction_history(&shared_rc, self.tiling()) {
+            return history.restricted_after_release(
+                &projection,
+                self.tiling(),
+                self.withheld_guard(),
+            );
+        }
         let snapshot = match cell.try_write() {
             Ok(producer) => {
                 let snapshot = Arc::new(producer.get(self.tiling().universal_guard()));
@@ -5757,4 +5825,26 @@ mod cycle_tests {
         reached.sort_by_key(|id| id.0);
         assert_eq!(reached, [PipelineId(1), PipelineId(2)]);
     }
+}
+
+// Pin the log before choosing the publication. Reclamation cannot advance
+// the base past this snapshot while a historical reader builds its columns.
+#[cfg(test)]
+fn transaction_history(shared: &RwLock<FanOutShared>, tiling: &Tiling) -> Option<Tile> {
+    let history = shared
+        .read()
+        .unwrap()
+        .reentrancy
+        .as_ref()?
+        .history
+        .upgrade()?;
+    let log = history.read().unwrap();
+    let published = shared
+        .read()
+        .unwrap()
+        .reentrancy
+        .as_ref()?
+        .published
+        .clone()?;
+    Some(log.published_history(tiling, &published))
 }

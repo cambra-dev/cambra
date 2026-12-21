@@ -122,6 +122,34 @@ impl AttemptMap {
 }
 
 #[test]
+fn a_busy_store_serves_the_published_map_and_retained_history_together() {
+    let f = Fixture::new(8);
+    let slot = f._fan.slot();
+    let reader = slot.clone().subscribe(
+        slot.tiling().universal_guard(),
+        Box::new(|| {}),
+        &mut SubscribeContext::new(),
+    );
+    f.put(1);
+    f.publish();
+    let expected = reader.get(slot.tiling().universal_guard());
+    assert_eq!(expected.store_change_positions().len(), 1);
+    f.put(2);
+    {
+        let _busy = f.cell.write();
+        let prior = reader.get(slot.tiling().universal_guard());
+        assert_eq!(
+            prior, expected,
+            "a reentrant pull cannot see a later map root or write"
+        );
+    }
+    f.publish();
+    let next = reader.get(slot.tiling().universal_guard());
+    assert_eq!(next.store_change_positions().len(), 2);
+    assert_eq!(store_frontier(&next), Some(pos(2)));
+}
+
+#[test]
 fn old_reads_follow_the_published_tick_and_survive_replacement() {
     let f = Fixture::new(64);
     let (_, old) = f.capture(true);
