@@ -2854,9 +2854,11 @@ the path of the statement it stands in, and the decision collects a slot's feeds
 than as replies. An edit slot's taps form the root's `PlaceWrites` packet; an observation slot's
 taps form the map's tuple in `entry_accesses`. A loop in the block feeds an edit slot one
 collection-valued tap, its history's edits over the loop's positions
-([A loop in a transaction](#a-loop-in-a-transaction)). An observation slot holds one tap per
-lookup the walk reaches; a lookup inside a loop is not reached
-([Entry reads in a loop](#entry-reads-in-a-loop-planned)).
+([A loop in a transaction](#a-loop-in-a-transaction)). An observation slot carries a lookup in a
+loop in the same way. Each position contributes the observation where the lookup runs.
+A nested loop contributes a collection per outer position. The store decodes the positions
+in order at each level. A projected key from another map is a valid observation key when
+the witness kind states a lossless inclusion into the observed map's key type.
 
 The walk feeds a lookup's observation only where the block evaluates the lookup on every path
 through the statement it stands in: a `let` whose rest demands its binder, a write's or a feed's
@@ -2963,7 +2965,7 @@ lookup stands.
 A root with scalar entries keeps the path above it. Its shared root takes the edits as a level and
 answers a lookup at a point, so resolving the lookup would only add a `Case` per edit to the
 decision. A lookup after a loop's edits is not resolved this way
-([Entry reads in a loop](#entry-reads-in-a-loop-planned)).
+([Reading a loop's own edits](#reading-a-loops-own-edits-planned)).
 `a_keyed_lookup_after_an_edit_resolves_through_the_edit` checks the results and the plans.
 
 For a write such as `m[i].count := n`, the transaction walk keeps the typed place
@@ -3055,10 +3057,10 @@ at the key type in the edit (`WriterWalk::feed_edit`).
 **Footprint and commit.** The slot of a cell a loop assigns holds the spine's edits and each loop's
 edit collection in source order. `Change::from_edits` decodes a collection in position order, a
 nested loop's collection beneath its position, and `Change::from_write` composes the edits into one
-per-entry `Change` at the commit tick. A key written twice keeps the later edit. Where the loop's
-source is a sum the writer computes, such as `carts[c].unwrap_or(box([]))`, the collection is boxed
-to a sum of the edits' own type (`box_over_source`), since its positions are a witness of the
-source, which the decision does not hold.
+per-entry `Change` at the commit tick. A key written twice keeps the later edit.
+When the loop iterates a sum or a domain projected from one, each edit or observation collection
+binds its own witness of the same kind (`box_over_source`). The decision can then state its type
+outside the scope of the loop source.
 
 A loop's assignment that replaces or removes one entry reads nothing of the map, so validation does
 not observe its key. Its edit applies to the entry as it stands at the commit, and two blocks whose
@@ -3085,7 +3087,15 @@ commit by the first rule above. Lowering binds the checked read `m[k]!` beside t
 of its own, as it flattens a `match` arm (`hoist_onto_spine`), so the read and the assignment are
 statements of that spine.
 
-### Entry reads in a loop [Planned]
+### Entry reads in a loop
+
+An inner writer takes the enclosing writer's pending lookup occurrences. Its history carries
+a tap for each lookup the walk reaches. Projecting the fired positions gives a collection of
+observations, which the enclosing writer feeds into the same slot. Only the transaction writer
+collects the observations in `entry_accesses`. A missed occurrence at any depth leaves its
+map under whole-map validation. An empty loop contributes no observations.
+
+### Reading a loop's own edits [Planned]
 
 A loop that looks up entries of a cell it also writes (`match index[i]`, then `index[i]![c] := ()`
 or `index.remove(i)`) folds the cell as an accumulator: each iteration reads the map that the
@@ -3269,12 +3279,30 @@ body's length. The same holds for a write's value, which the next write may read
 merges for a variable, which the next `if` reads in each of its arms: the walk binds each to a
 fresh binder and the environment holds a read of it.
 
+The walk keeps a transparent binding when every name its type reads after refinement erasure
+is bound by a binding the walk keeps in scope (`keeps_under`). A value leaving the scope takes
+those bindings with it. A refinement of the value may read the writer's snapshot because
+erasure drops it before lambda elimination. A collection domain and its witness candidates
+retain their dependencies. Both `n = string::parse_int(line).unwrap_or(0)` and
+`n = m[k].unwrap_or(0)` on a cell are evaluated once.
+`a_binding_refined_by_an_earlier_binding_is_evaluated_once` and
+`a_binding_refined_by_a_snapshot_is_evaluated_once` in
+`tests/it/compilation_pipeline/transactions.rs` check the two cases.
+
 A statement-`if` walks each branch from the environment it meets, then merges every variable a
 branch changed into `Case[𝑔ᵢ → 𝑣ᵢ; …; true → 𝑣]` over the branch guards, where `𝑣` is the value
 before the `if`. A branch's own bindings stay apart from the block's, because binding them around
 the decision would evaluate them on rows that never take the branch. Each value leaving the branch
 takes the ones it reads with it (`close_over`): a written value the merge reads, a feed, and a
 commit path. A binding the value reads once is substituted for the read.
+
+A `match` arm binds its payload once at the head of the arm,
+``let 𝑥 = scrut ▷ variant_project(`𝑡)``, and the walk keeps that binding as it keeps any other of
+the arm (`ccl_utils::tag_case_to_guard_case`). The values leaving the arm take it
+with them, so the projection is evaluated once per arm rather than once per read of `𝑥`. A tag
+test guard stays in place and reads the scrutinee itself, for the reason given below.
+`a_match_arm_binds_its_payload_once` in `tests/it/compilation_pipeline/transactions.rs` checks that
+the decision projects the payload in one place.
 
 Every merge of an `if` reads its guards: each variable's `Case`, each commit path and each slot of
 `__merge` holds them, and an `if` inside a branch holds the outer branch's arm predicate in each of
@@ -3301,10 +3329,28 @@ variable holding, and `𝑟ᵢ` is the path within the branch on which it commit
 feed's tap: `` `fired(𝑤) `` in the branch that makes the feed, gated by the feed's own condition
 within the branch, and `` `idle `` in the others, which hold no value of the fed type. Each arm's
 tuple takes the branch's bindings once, and each variable, the commit gate and the bound value read
-their slot. A feed reads its value off its tap through ``variant_project(`fired)``, and a feed under
-a condition of its own reads that condition from one more slot, `false` in the other arms. A feed
-into a feed the block declares stays in that feed's binding, and a feed whose tap type names a
-binding of the branch cannot be stated outside it, so both take their own copies.
+their slot. A feed into a feed the block declares stays in that feed's binding, and a feed whose
+tap type names a binding of the branch cannot be stated outside it, so both take their own copies.
+
+The slot is the feed's tap from then on (`FeedSite::tap`). The tap is `` `fired `` exactly where
+the feed fires, so the levels above carry the slot as it stands, and an enclosing arm's predicate
+gates it as ``Case[π̂ → 𝑡; true → `idle]`` where the enclosing `if` merges one variable at a time.
+The feed's value and path are reads of the slot, ``variant_project(`fired)`` and
+``variant_is(`fired)``, for the rules that read them: a lookup resolved through an edit
+(`overlay_lookup`) and a block that commits only on a tag (`commit_only_on`). The decision never
+rebuilds a tap from its value and path, so no `Bool` beside a tap repeats its tag, and the decision
+constructs each tap once, where its feed is fed. A variable held as its tap (`held_as_taps`) is
+`` `fired `` exactly on the paths that write it, and the decision writes the tap as it stands.
+Each merge checks the tag against the writes of each branch in debug builds. A branch that
+inherits a tap passes it through unchanged. When the transaction commits only on a tag,
+`commit_only_on` gates the held taps as well as the other writes' paths.
+
+A merge carries a commit path only for a variable whose commit it can change. A projected root's
+writes are its edits, each with its own tap, so the walk records no path for one. A variable
+already written on every path the `if` is reached on commits there whatever a branch does, and its
+branches' paths are dropped. `a_feed_under_nested_ifs_leaves_each_level_as_its_tap` in
+`tests/it/compilation_pipeline/transactions.rs` checks that a merge holds no `Bool` and that the
+decision constructs one `` `fired `` per feed and write at any depth.
 
 A variable's merged value, in a `Case` or in a slot of `__merge`, is typed at the variable's value
 type, the `𝑉` of its `Mut(𝑉, 𝐷)` binder, refinements included. The write set and the snapshot slots

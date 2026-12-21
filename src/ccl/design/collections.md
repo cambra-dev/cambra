@@ -822,9 +822,9 @@ conditional's type keeps its binder.
 A `match` in value position whose arms are collections is a conditional collection. Lambda
 elimination rewrites it to a guard `Case` and leaves it standing, as it leaves an `if` whose arms
 are collections (`value_tag_case_to_guard_case`). Arm `𝑐ᵢ(𝑤ᵢ) → 𝑒ᵢ` becomes the guard
-``𝑠 ▷ variant_is(`𝑐ᵢ)`` with body ``𝑒ᵢ[𝑤ᵢ ↦ 𝑠 ▷ variant_project(`𝑐ᵢ)]``. The tags are exhaustive,
-so the last arm's guard is `true`. Planning realizes the result as it realizes any conditional
-collection.
+``𝑠 ▷ variant_is(`𝑐ᵢ)`` with body ``let 𝑤ᵢ = 𝑠 ▷ variant_project(`𝑐ᵢ) in 𝑒ᵢ``.
+An arm that never reads `𝑤ᵢ` omits the binding. The tags are exhaustive, so the last guard is
+`true`. Planning realizes the result as it realizes any conditional collection.
 
 A `match` with one arm selects nothing, and lambda elimination binds its payload instead:
 `match 𝑠 { 𝑐(𝑤) → 𝑒 }` is ``let 𝑤 = 𝑠 ▷ variant_project(`𝑐) in 𝑒``.

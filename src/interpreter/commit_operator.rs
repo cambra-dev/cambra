@@ -140,6 +140,23 @@ struct EntryAccesses {
     writes: HashMap<Value, Vec<Value>>,
 }
 
+/// Visit a slot's values in loop order, including nested loops. Each collection contains
+/// just the positions where the slot fired.
+fn visit_slot<E>(value: Value, visit: &mut impl FnMut(Value) -> Result<(), E>) -> Result<(), E> {
+    let Value::Function(mut positions) = value else {
+        return visit(value);
+    };
+    positions.sort_by(|a, b| {
+        a.input
+            .partial_cmp(&b.input)
+            .expect("a loop's positions are ordered")
+    });
+    for position in positions {
+        visit_slot(position.output, visit)?;
+    }
+    Ok(())
+}
+
 impl EntryAccesses {
     /// The body pairs each possible key with its binding at the original tick.
     /// A missing binding is an observation too. The same key can occur on both paths.
@@ -181,33 +198,37 @@ impl EntryAccesses {
                             Some(observation) => observation,
                             None => unreachable!("planned entries form a tuple"),
                         };
-                        let Value::Record(mut pair) = observation else {
-                            unreachable!("each planned key carries a checked lookup")
-                        };
-                        let input = pair
-                            .remove(&tuple_field(0))
-                            .expect("an observation includes its key");
-                        let Some(Value::Union {
-                            tag: FieldKey::Name(tag),
-                            inner,
-                        }) = pair.remove(&tuple_field(1))
-                        else {
-                            unreachable!("a checked lookup reports presence or absence")
-                        };
-                        let observed = match tag {
-                            t if t == V_SOME => Some(*inner),
-                            t if t == V_NONE => None,
-                            _ => unreachable!("a checked lookup reports presence or absence"),
-                        };
-                        if let Some((_, prior)) = bindings.iter().find(|(k, _)| k == &input) {
-                            debug_assert_eq!(
-                                prior, &observed,
-                                "a snapshot has one binding per map key"
-                            );
-                        } else {
-                            bindings.push((input.clone(), observed));
-                        }
-                        keys.push(input);
+                        visit_slot(observation, &mut |observation| {
+                            let Value::Record(mut pair) = observation else {
+                                unreachable!("each planned key carries a checked lookup")
+                            };
+                            let input = pair
+                                .remove(&tuple_field(0))
+                                .expect("an observation includes its key");
+                            let Some(Value::Union {
+                                tag: FieldKey::Name(tag),
+                                inner,
+                            }) = pair.remove(&tuple_field(1))
+                            else {
+                                unreachable!("a checked lookup reports presence or absence")
+                            };
+                            let observed = match tag {
+                                t if t == V_SOME => Some(*inner),
+                                t if t == V_NONE => None,
+                                _ => unreachable!("a checked lookup reports presence or absence"),
+                            };
+                            if let Some((_, prior)) = bindings.iter().find(|(k, _)| k == &input) {
+                                debug_assert_eq!(
+                                    prior, &observed,
+                                    "a snapshot has one binding per map key"
+                                );
+                            } else {
+                                bindings.push((input.clone(), observed));
+                            }
+                            keys.push(input);
+                            Ok::<_, std::convert::Infallible>(())
+                        })
+                        .unwrap();
                     }
                     (key, keys)
                 })
@@ -8727,7 +8748,20 @@ mod tests {
                 )])),
             )]))
         };
+        let positions = Value::Function(vec![
+            crate::interpreter::FuncBinding {
+                input: int(8),
+                output: observation(2, 20),
+            },
+            crate::interpreter::FuncBinding {
+                input: int(3),
+                output: observation(1, 10),
+            },
+        ]);
+        let (ordered, _) = EntryAccesses::from_value(decision(vec![tap(Some(positions.clone()))]));
+        assert_eq!(ordered.reads[&key], [int(1), int(2)]);
         for (observations, outcome) in [
+            (vec![tap(Some(positions))], CommitOutcome::Stale),
             (
                 vec![tap(Some(observation(2, 20))), observation(1, 10)],
                 CommitOutcome::Stale,

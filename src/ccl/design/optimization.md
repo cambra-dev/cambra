@@ -312,8 +312,12 @@ does not match this filter rule and takes the general lambda-elimination path.
 ### A parameter only the type reads: the Pi-constant form
 
 A lambda eliminates to the Pi-constant form `const(body) : (𝑥: 𝐷) ⇒ body.ty` when its parameter
-occurs in `body.ty` and not in the body's value (`is_free_in_value`), and `body.ty` is not a data
-function whose domain reads the parameter. A refinement on a collection's domain is a filter, which
+occurs in `body.ty` and not in the body's value (`is_free_in_value`), and no collection domain in
+the result reads it. A sum's witness candidates count as domains. In
+`Σ (σ : [𝐷(𝑥)]). σ ⤇ 𝑉`, the domain is written as `σ`, but its candidate still reads `𝑥`.
+Even an unselected variant arm can carry such a sum. Elimination then descends into the
+constructors so the parameter binds the dependent part of the type.
+A refinement on a collection's domain is a filter, which
 determines which entries exist ([A refinement on a collection's domain is
 data](type-inference.md#a-refinement-on-a-collections-domain-is-data)), so a parameter there varies
 the body as one free in the value does. Neither shape that carries such a filter takes the

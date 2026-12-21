@@ -41,7 +41,7 @@ fn erase_refinements(expr: &mut Expr) {
 /// comprehension's domain is a product whose component carries the inner comprehension's
 /// guard, and join planning reads that component's refinement. A Σ's witness kinds stay as they
 /// stand, since each candidate is a data function's domain.
-fn erase_in_type(ty: &mut Type) {
+pub(super) fn erase_in_type(ty: &mut Type) {
     match ty {
         Type::Refinement(base, _) => {
             *ty = std::mem::replace(base.as_mut(), Type::Hole);

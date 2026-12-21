@@ -3795,7 +3795,7 @@ fn extract_for_defer_impl(
                             // Two traversals decide which arms are this defer's. The
                             // fan-out decided on the guard form
                             // `tag_case_to_guard_case` produces, where a pattern
-                            // payload is already substituted; the residual decides on
+                            // payload is bound at the head of its arm; the residual decides on
                             // the original, by matching a `Feed`'s name. An arm counted
                             // by one and not the other is either left standing with its
                             // value already taken into the channel, or erased with its

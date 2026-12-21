@@ -2128,10 +2128,7 @@ fn strip_node(
                 provenance::Nature::Expansion,
             );
             g.blame(&[begin_id]);
-            Box::new(crate::ccl::ccl_utils::statement_tag_cases_to_guards(
-                &mut Closed::default(),
-                *block,
-            ))
+            Box::new(crate::ccl::ccl_utils::statement_tag_cases_to_guards(*block))
         };
         let reachable = out.domains.reachable_from(&domain);
         if is_site(&footprint, &block, &reachable) {
@@ -2949,7 +2946,7 @@ fn strip_valued_block(
     let defer = Name::fresh("__block_value");
     let values = Name::fresh("__values");
     let block = feed_block_value(*block, &defer, &value_ty);
-    let block = crate::ccl::ccl_utils::statement_tag_cases_to_guards(&mut Closed::default(), block);
+    let block = crate::ccl::ccl_utils::statement_tag_cases_to_guards(block);
     let (txn_block, lifted) = partition_txn_by_domain(block, root_cells);
     // In a branch the site runs where the branch's condition holds, and the path lends the block
     // the bindings it reads and the values of earlier blocks ([`restrict_to_path`]).
