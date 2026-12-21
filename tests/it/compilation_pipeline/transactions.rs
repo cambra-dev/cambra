@@ -10429,35 +10429,40 @@ fn a_write_through_an_entry_plans_its_entry(#[case] key: &str) {
 /// blind edit with no candidate.
 /// The commit engine's `fed_entry_observations_validate_only_where_they_fired` pins the
 /// validation of such observations against a commit after the snapshot.
-#[test]
-fn entry_commits_refuse_write_skew_through_keys_computed_in_branches() {
+#[rstest]
+#[case::direct("stock")]
+#[case::helper("read()")]
+fn entry_commits_refuse_write_skew_through_keys_computed_in_branches(#[case] map: &str) {
     let code = indoc! {r#"
         def or_zero(o: Option(Int)) => Int:
             match o:
                 case Option::some(v): v
                 case Option::none: 0
         stock: Cell(Map(Int, Int)) := empty_map()
+        def read() => Map(Int, Int) requires Transaction:
+            stock
         for x in [1, 2, 3, 4, 5]:
             with begin():
                 if x > 0:
                     even = x * 2
-                    if or_zero(stock[even + 1]) == 0:
+                    if or_zero(MAP[even + 1]) == 0:
                         stock[even] := 1
         for y in [1, 2, 3, 4, 5]:
             with begin():
                 if y > 0:
                     odd = y * 2 + 1
-                    if or_zero(stock[odd - 1]) == 0:
+                    if or_zero(MAP[odd - 1]) == 0:
                         stock[odd] := 1
         await_final(stock)
-    "#};
-    let plans = planned_entry_accesses(code);
+    "#}
+    .replace("MAP", map);
+    let plans = planned_entry_accesses(&code);
     assert_eq!(plans.len(), 2);
     for plan in plans.iter().map(Option::as_ref) {
         assert_eq!(planned_observations(plan, "reads", "stock"), Some((0, 1)));
         assert_eq!(planned_observations(plan, "writes", "stock"), None);
     }
-    let entries = map_entries_int(&final_mut_var_value(code));
+    let entries = map_entries_int(&final_mut_var_value(&code));
     for i in 1..=5 {
         let at = |k: i64| entries.iter().find(|(e, _)| *e == k).map_or(0, |(_, v)| *v);
         assert_eq!(
@@ -13873,4 +13878,151 @@ fn a_transaction_writer_iterates_over_a_boxed_map() {
     "#},
         Value::int(7),
     );
+}
+
+/// An inlined read of the map can supply the caller's lookup. A clause reading
+/// the whole map has an independent obligation even if the body reads it too.
+#[rstest]
+#[case::point("", "", true)]
+#[case::inner(", ReadCell(stock)", "", false)]
+#[case::wildcard(", ReadCell(*)", "", false)]
+#[case::outer("", ", ReadCell(stock)", false)]
+fn a_returned_map_supplies_the_callers_lookup(
+    #[case] inner: &str,
+    #[case] outer: &str,
+    #[case] point: bool,
+) {
+    let code = formatdoc! {r#"
+        stock: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20)]))
+        total: Cell(Int) := 0
+        def read() => Map(Int, Int) requires Transaction{inner}:
+            stock
+        def qty(k: Int) => Int requires Transaction{outer}:
+            m = read()
+            match m[k]:
+                case Option::some(n): n
+                case Option::none: 0
+        for q in [1, 2]:
+            with begin():
+                total += qty(q)
+        await_final(total)
+    "#};
+    let points = planned_point_reads(&code);
+    let plans = planned_entry_accesses(&code);
+    let reads = planned_observations(plans[0].as_ref(), "reads", "stock");
+    assert_eq!(points[0].iter().any(|n| n == "stock"), point);
+    assert_eq!(reads, point.then_some((1, 0)));
+    check_scalar(&code, Value::int(30));
+}
+
+/// The same value is both indexed and traversed. Its root must still be validated whole.
+#[test]
+fn a_returned_map_used_whole_through_an_alias() {
+    let code = indoc! {r#"
+        stock: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20)]))
+        total: Cell(Int) := 0
+        def read() => Map(Int, Int) requires Transaction:
+            stock
+        for q in [1, 2]:
+            with begin():
+                m = read()
+                n = m
+                total += m[q].unwrap_or(0) + sum(values(n))
+        await_final(total)
+    "#};
+    let plans = planned_entry_accesses(code);
+    assert_eq!(
+        planned_observations(plans[0].as_ref(), "reads", "stock"),
+        None
+    );
+    assert!(planned_point_reads(code)[0].is_empty());
+    check_scalar(code, Value::int(90));
+}
+
+#[test]
+fn a_returned_map_keeps_a_partial_key_under_its_guard() {
+    let code = indoc! {r#"
+        stock: Cell(Map(Int, Int)) := box(map([(5, 9)]))
+        total: Cell(Int) := 0
+        def read() => Map(Int, Int) requires Transaction:
+            stock
+        for d in [0, 2]:
+            with begin():
+                total += (read()[10 // d].unwrap_or(0) if d > 0 else 1)
+        await_final(total)
+    "#};
+    let plans = planned_entry_accesses(code);
+    assert_eq!(
+        planned_observations(plans[0].as_ref(), "reads", "stock"),
+        None
+    );
+    check_scalar(code, Value::int(10));
+}
+
+#[rstest]
+#[case::one("read()[next_key(&calls)]")]
+#[case::several("stock[step(1, &calls)]")]
+fn a_returned_map_evaluates_an_effectful_key_once(#[case] lookup: &str) {
+    let code = formatdoc! {r#"
+        stock: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20)]))
+        calls: Cell(Int) := 0
+        total: Cell(Int) := 0
+        def read() => Map(Int, Int) requires Transaction:
+            stock
+        def next_key(c: Mut(Int)) => Int:
+            c += 1
+            c
+        def step(n: Int, c: Mut(Int)) => Int:
+            c += n
+            c
+        for q in [1, 2]:
+            with begin():
+                total += {lookup}.unwrap_or(0)
+        await_final(total) + await_final(calls)
+    "#};
+    check_scalar(&code, Value::int(32));
+}
+
+/// A helper reading the current map sees the edit inside the transaction.
+/// Only the first and last edit and their replies survive.
+#[test]
+fn a_returned_map_observes_the_edit_and_respects_abort() {
+    let code = indoc! {r#"
+        stock: Cell(Map(Int, Int)) := empty_map()
+        total: Cell(Int) := 0
+        def read() => Map(Int, Int) requires Transaction:
+            stock
+        for q in [1, 2, 3]:
+            try:
+                with begin():
+                    stock[q] := q
+                    total += read()[q].unwrap_or(0)
+                    if q == 2:
+                        raise q
+            except Int:
+                pass
+        await_final(total) * 10 + sum(await_final(stock))
+    "#};
+    check_scalar(code, Value::int(44));
+}
+
+#[test]
+fn a_returned_map_keeps_a_declared_reference_read() {
+    let code = indoc! {r#"
+        stock: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20)]))
+        total: Cell(Int) := 0
+        def read(r: Ref(Map(Int, Int))) => Map(Int, Int) requires Transaction, ReadCell(*r):
+            stock
+        for k in [1, 2]:
+            with begin():
+                total += read(ref(stock))[k].unwrap_or(0)
+        await_final(total)
+    "#};
+    let plans = planned_entry_accesses(code);
+    assert_eq!(
+        planned_observations(plans[0].as_ref(), "reads", "stock"),
+        None
+    );
+    assert!(planned_point_reads(code)[0].is_empty());
+    check_scalar(code, Value::int(30));
 }

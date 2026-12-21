@@ -1916,6 +1916,12 @@ variable, which is [what no type may do](#a-mutable-variable-read-is-an-explicit
 which nothing binds where the type travels. Read through a binder, the same operand types as
 `{Int | __elem == __read + 1}`.
 
+A call that borrows a place can both read and write it. A binding of its result is opaque for
+the same reason as a binding of a read. For example, the membership predicate of
+`m[next_key(&calls)]` names the returned key. Discharging the call into that predicate would
+state a second access to the place and, on substituting the function, put its writes in a type.
+Each call keeps its own result. It opens no read segment.
+
 #### Where a segment continues
 
 A segment ends at a write or an explicit borrow of its variable, and at a call that may write it.
@@ -2895,9 +2901,23 @@ Two kinds of lookup need no slot of their own (`WriterWalk::drop_lookups_in`,
   later guards read the binding the first guard's observation records.
 
 The block's selections ([A read requires the parts its uses
-select](#a-read-requires-the-parts-its-uses-select)) name each lookup's key. Inference recorded the
-same selections on the read's mention, and planning refuses to name an entry where inference
-recorded the whole value.
+select](#a-read-requires-the-parts-its-uses-select)) name each lookup's key. A function
+returning a map uses its result whole when checked alone. Inlining can expose an entry
+selection by the caller. At a direct map mention inside a transaction, the inlined program
+can replace a whole read by a read at an unspecified key if every use selects an entry.
+An alias used whole, a copy named in a type outside a membership test, or a discarded copy
+still reads the whole map. The decision finds the actual keys at the selecting lookups.
+
+The selection changes no term, key evaluation or effect. A conditional lookup stays under its
+guard, and a transaction that aborts publishes neither its effects nor its observations. A
+point delivery shares the immutable root. Entry validation still requires a separate proof
+that every observed key reaches the decision on exactly the paths that need it.
+
+A written read is independent of the body, even where both read the same map. Inference
+unions them, losing this distinction. Before inference the compiler records the cells a
+written clause can read. A read of such a cell retains its original region across inlining
+and body replacement. An unresolved reference or unrestricted read protects all possible
+targets. This conservative rule can retain whole reads at unrelated calls on the same cell.
 
 Moving a binding onto the statement spine can give it a fresh name. To find accesses that
 flattening dropped, the transaction phase compares the original capabilities with the flattened

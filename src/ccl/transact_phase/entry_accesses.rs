@@ -19,6 +19,113 @@ use crate::ccl::{
     ty::TypeKind,
 };
 
+/// A written read remains a requirement even when the body reads the same map.
+/// After inference a single item can stand for both, so keep the written roots
+/// before inference clears the annotations.
+#[derive(Default)]
+pub(crate) struct DeclaredReads {
+    roots: HashSet<Name>,
+    unknown: bool,
+}
+
+impl DeclaredReads {
+    pub(crate) fn of(expr: &Expr) -> Self {
+        fn collect(ty: &Type, out: &mut DeclaredReads) {
+            if let Type::Fun { capabilities, .. } = ty
+                && let crate::ccl::capabilities::Repr::Written(written) = capabilities.repr()
+            {
+                for read in &written.set.requires {
+                    if let Some(region) = read.footprint() {
+                        if let Some(root) = region.binding() {
+                            out.roots.insert(root.clone());
+                        } else {
+                            out.unknown = true;
+                        }
+                    }
+                }
+                out.unknown |= written.set.tops.iter().any(|top| {
+                    !top.of_causes
+                        && matches!(
+                            top.family,
+                            None | Some(crate::ccl::capabilities::Family::ReadCell)
+                        )
+                });
+            }
+            ty.walk_children(|part| collect(part, out));
+        }
+        let mut out = Self::default();
+        visit_all(expr, &mut |term| {
+            term.walk_type_slots(|ty| collect(ty, &mut out))
+        });
+        out
+    }
+
+    pub(crate) fn protects(&self, name: &Name) -> bool {
+        self.unknown || self.roots.contains(name)
+    }
+}
+
+/// A direct map read can acquire a selection after its function is inlined.
+/// Change only that mention, and only when every use of the read selects an
+/// entry. Its key need not be in scope here. Planning will follow the same
+/// selections to observe the key at the lookup.
+pub(crate) fn select_inlined_reads(expr: &mut Expr, declared: &DeclaredReads) {
+    fn visit(
+        expr: &mut Expr,
+        roots: &[Name],
+        declared: &DeclaredReads,
+        selections: Option<&Selections>,
+    ) -> bool {
+        let block = match &expr.node {
+            Node::Begin { body, .. } => Some(Selections::of(body, roots)),
+            _ => None,
+        };
+        let selections = block.as_ref().or(selections);
+        let mut changed = false;
+        if let Some(selections) = selections
+            && let Node::Var(name) = &expr.node
+            && roots.contains(name)
+            && !declared.protects(name)
+            && map_key_type(expr.ty.read_value_type()).is_some()
+            && let Some(paths) = selections.demanded.get(&expr.node_id())
+            && !paths.is_empty()
+            && paths
+                .iter()
+                .all(|path| matches!(path.first(), Some(Part::Entry { .. })))
+        {
+            let mut own = expr.own_capabilities.set();
+            let mut narrowed = Vec::new();
+            own.requires.retain(|r| {
+                if r.reads_cell()
+                    && let Some(region) = r.footprint()
+                    && region.binding() == Some(name)
+                    && region.path.is_empty()
+                {
+                    let mut entry = region.clone();
+                    entry.path.push(FootprintStep::Index(None));
+                    narrowed.push(Requirement::read_cell_region(entry));
+                    return false;
+                }
+                true
+            });
+            if !narrowed.is_empty() {
+                own.requires.extend(narrowed);
+                expr.own_capabilities = crate::ccl::capabilities::Capabilities::known(own);
+                changed = true;
+            }
+        }
+        expr.walk_children_mut(|child| changed |= visit(child, roots, declared, selections));
+        if changed {
+            expr.absorb_children_capabilities();
+        }
+        changed
+    }
+    let roots: Vec<_> = crate::ccl::place::root_cells(expr).into_keys().collect();
+    if !roots.is_empty() {
+        visit(expr, &roots, declared, None);
+    }
+}
+
 /// The key type of a materialized map whose entries a writer can observe one at a time.
 pub(crate) fn map_key_type(ty: &Type) -> Option<Type> {
     let Some([witness]) = ty.sum() else {
