@@ -2036,9 +2036,7 @@ fn advancing_release(old: &TileGuard, new: &TileGuard) -> TileGuard {
     old.union(new)
 }
 
-/// [`TileProducer::release`]'s body: check `guard`'s shape, normalize it, accumulate it
-/// in the producer's obsolete guard, and call [`TileProducer::release_impl`], with the universal
-/// guard where accumulation makes the stored guard universal.
+/// Records a region and delivers the cumulative release after dropping the record lock.
 pub(crate) fn accumulate_release<P: TileProducer + ?Sized>(producer: &P, guard: TileGuard) {
     assert!(
         guard.check_from(producer.tiling()),
@@ -2056,11 +2054,7 @@ pub(crate) fn accumulate_release<P: TileProducer + ?Sized>(producer: &P, guard: 
         .unwrap_or_else(PoisonError::into_inner);
     let accumulated = advancing_release(&obsolete, &guard);
     *obsolete = accumulated.closed_over(producer.tiling());
-    let released = if obsolete.is_universal() {
-        producer.tiling().universal_guard()
-    } else {
-        guard
-    };
+    let released = obsolete.clone();
     drop(obsolete);
     producer.release_impl(released);
 }
@@ -2522,16 +2516,11 @@ pub trait TileProducer: Send + Sync {
         false
     }
 
-    /// Permanently release a region after checking its shape and normalizing it.
-    /// Accumulate the region in [`obsolete_guard`](Self::obsolete_guard), closed over the tiling
-    /// ([`TileGuard::closed_over`]), and deliver every release to [`release_impl`](Self::release_impl), including repeated or empty
-    /// releases, so retained input rows discovered by later reads can be reclaimed. Pass the
-    /// universal guard once the stored guard is universal, and the normalized argument
-    /// otherwise. Native release callbacks must be idempotent. See
-    /// `src/interpreter/design-operators.md`, "The release contract".
-    ///
-    /// A producer with its own release record uses [`accumulate_release`]. Forwarding producers
-    /// can instead report the release of their input in output coordinates.
+    /// Relinquishes a region permanently. A subscription with its own record
+    /// delivers the cumulative guard on every call, including an empty one.
+    /// A later pull can discover more rows in an already released group.
+    /// Forwarding producers may instead report their input's release in output
+    /// coordinates. See “The release contract” in `design-operators.md`.
     fn release(&self, guard: TileGuard) {
         #[cfg(debug_assertions)]
         if !self.answers_from_state() {
@@ -2555,23 +2544,12 @@ pub trait TileProducer: Send + Sync {
         }
     }
 
-    /// One serial reader supplies its entire release, including any gaps ahead
-    /// of the consumed prefix. The prefix also identifies the reader's reload
-    /// position when the whole release is fragmented.
-    fn release_cumulative(&self, guard: TileGuard, prefix: Option<TileGuard>) {
-        if let Some(prefix) = prefix {
-            self.release(prefix);
-        }
-        self.release(guard);
-    }
-
     /// Deliver an authorized release in this subscription's coordinates.
     fn forward_release(&self, guard: TileGuard) {
         accumulate_release(self, guard);
     }
 
-    /// Honor or reject the normalized release argument, already included in the obsolete guard.
-    /// Reclaim local state and forward releases according to this operator's input usage.
+    /// Reclaims local state and forwards releases according to input usage.
     /// Ignoring an unsupported guard does not cancel the wrapper's accumulated promise.
     fn release_impl(&self, obsolete_guard: TileGuard);
 

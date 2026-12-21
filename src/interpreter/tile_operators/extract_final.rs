@@ -1037,12 +1037,10 @@ mod tests {
         assert_eq!(cv.as_single(), Some(union_value("neg", Value::int(7))));
     }
 
-    /// On a consume of a non-terminal source, `ExtractFinal` needs only the highest-domain value,
-    /// so it releases everything below it — `[0, max)`. Over a source with domain
-    /// `[0, 1, 2]`, it forwards a release `≤ 1`, freeing the prefix that a
-    /// never-terminating scalar-final loop would otherwise pin.
+    /// The extractor caches the greatest row locally. The source can release
+    /// that row and the prefix below it while the input is still open.
     #[test]
-    fn extract_final_releases_below_the_running_max() {
+    fn extract_final_releases_through_the_cached_running_max() {
         let value_tiling = Tiling::cells(Extent::Base(BaseType::Int));
         let releases = Arc::new(RwLock::new(Vec::<u64>::new()));
         let source = PartialSource {
@@ -1054,7 +1052,7 @@ mod tests {
             std::sync::Arc::new(source),
             std::sync::Arc::new(default),
         ));
-        // Non-terminal source → ExtractFinal's consume releases `[0, max)` and it emits empty.
+        // The extractor still needs the end of the stream to emit a value.
         let mut producer = op.consumed_whole();
         let tile = producer.read_in_pipeline(producer.tiling().universal_guard());
         assert!(
@@ -1067,8 +1065,8 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .last()
                 .copied(),
-            Some(1),
-            "ExtractFinal must release below the running max (positions 0, 1), keeping position 2"
+            Some(2),
+            "the cumulative source release includes the cached maximum"
         );
     }
 }
@@ -1292,7 +1290,7 @@ mod consuming_tests {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .released,
-            vec![indices_between(2, 5), indices_between(0, 4)]
+            vec![indices_between(2, 5), indices_between(0, 5)]
         );
         assert_eq!(offer(&mut extract), None);
         extract.consume_in_pipeline(InputId::ONLY, indices_between(7, 9));
@@ -1304,11 +1302,11 @@ mod consuming_tests {
                 .released,
             vec![
                 indices_between(2, 5),
-                indices_between(0, 4),
-                indices_between(7, 9),
-                indices_between(0, 8),
-                indices_between(4, 8),
-                indices_between(0, 8),
+                indices_between(0, 5),
+                indices_between(0, 5).union(&indices_between(7, 9)),
+                indices_between(0, 9),
+                indices_between(0, 9),
+                indices_between(0, 9),
             ]
         );
     }

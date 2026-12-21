@@ -1790,12 +1790,6 @@ impl TileProducer for RestrictProducer {
         )
     }
 
-    fn release_cumulative(&self, guard: TileGuard, prefix: Option<TileGuard>) {
-        #[cfg(debug_assertions)]
-        self.base.authorize_release(&guard);
-        self.predicate.release_cumulative(guard, prefix);
-    }
-
     fn forward_release(&self, guard: TileGuard) {
         self.release_impl(guard);
     }

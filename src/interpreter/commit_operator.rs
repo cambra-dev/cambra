@@ -3829,9 +3829,7 @@ impl InductionStoreProducer {
         if let Some(decided) = self.decided_path(state)
             && Some(&decided) != started_at.as_ref()
         {
-            if by_rows || waiting_for_seed || body_tile.is_terminal() {
-                state.body_producer.release(self.consumed_guard(&decided));
-            }
+            state.body_producer.release(self.consumed_guard(&decided));
             self.release_seeds_through(state, &decided);
         }
         if waiting_for_seed {
@@ -3969,14 +3967,9 @@ impl InductionStoreProducer {
                     },
                 );
             if !empty.is_false() && !state.body_producer.obsolete_guard().is_universal() {
-                let prefix = through
-                    .as_ref()
-                    .filter(|p| Some(*p) != started_at.as_ref())
-                    .map(|p| self.consumed_guard(p));
-                state.body_producer.release_cumulative(
+                state.body_producer.release(
                     CurryLevel::new(level)
                         .wrap_guard(TileGuard::Function(FunctionGuard::Domain(empty))),
-                    prefix,
                 );
             }
         }
@@ -5815,28 +5808,11 @@ impl InductionDriverProducer {
                 .is_some_and(|r| *r >= through)
         {
             let levels = path_levels(state.source_producer.tiling());
-            if state.nested.is_some() || state.source_absent.is_false() {
-                state
-                    .source_producer
-                    .release(domain_prefix_over(through.to_vec(), &levels));
-            }
+            state
+                .source_producer
+                .release(domain_prefix_over(through.to_vec(), &levels));
             state.source.forget_through(&through);
             state.source_released_through = Some(through);
-        }
-        if !state.source_absent.is_false() {
-            // The source can state only the keys inside its extent. A release
-            // prefix also covers the keys before the start of that extent.
-            let prefix = state.source_released_through.as_ref().map(|p| {
-                domain_prefix_over(p.to_vec(), &path_levels(state.source_producer.tiling()))
-            });
-            let all = match &prefix {
-                Some(TileGuard::Function(FunctionGuard::Domain(keys))) => {
-                    TileGuard::Function(FunctionGuard::Domain(keys.union(&state.source_absent)))
-                }
-                Some(_) => unreachable!("a flat source releases a domain prefix"),
-                None => TileGuard::Function(FunctionGuard::Domain(state.source_absent.clone())),
-            };
-            state.source_producer.release_cumulative(all, prefix);
         }
         if done && !state.source_fully_released {
             state
@@ -6078,10 +6054,17 @@ impl InductionDriverProducer {
                 let Tile::DataFunction { domain, .. } = &src else {
                     unreachable!("a drive's source is a collection")
                 };
-                state.source_absent = state.source_absent.union(
-                    &src.level_statement()
-                        .minus(&Predicate::from_column_value(domain)),
-                );
+                // Only a new source statement can add absent positions. The
+                // subscription retains their release across later body wakes.
+                let gaps = src
+                    .level_statement()
+                    .minus(&Predicate::from_column_value(domain));
+                if !gaps.is_false() {
+                    state.source_absent = state.source_absent.union(&gaps);
+                    state
+                        .source_producer
+                        .release(TileGuard::Function(FunctionGuard::Domain(gaps)));
+                }
             }
             // The rows of one level the source will gain no more items beneath — one of the
             // two halves of a row being answerable as a whole, `rows_without_pending_positions` below being

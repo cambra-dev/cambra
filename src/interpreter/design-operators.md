@@ -723,12 +723,18 @@ has matched; both override `get` and still read through `checked_get`. `BreakerR
 | Tile structure passes `validate_tile` | Debug assertions |
 | Previously complete paths obey the completeness contract | Debug assertions |
 
-The `release` wrapper checks that the guard matches the tiling in every build, normalizes it,
-unions it into `obsolete_guard`, and closes the result over the tiling (`TileGuard::closed_over`).
-If the accumulated representation changes, it calls `release_impl` with the normalized argument,
-not with the entire accumulated guard. When the closure makes the accumulated guard universal, it
-calls `release_impl` with the universal guard instead, which overlaps the pieces released before
-it: a `release_impl` reclaims everything only on a universal guard.
+A consumer calls `release` with the region it has finished reading. The region may overlap an
+earlier release or name a separate piece. A subscription that owns a release record checks the
+guard against its tiling, adds it to the record and closes the result over the tiling. The
+reclamation callback receives the cumulative guard, even when the call adds no keys. Forwarding
+operators can instead translate the region and leave accumulation to their input.
+
+Workers can leave the record lock in one order and deliver callbacks in another. Each callback
+describes the release at the time the subscription recorded it. A reader that needs the latest
+guard reads `obsolete_guard`. A fan-out updates the reader record and slot together. An ordered
+prefix advances the reload cursor even when the release also covers isolated gaps beyond it.
+A store may reclaim an old snapshot independently of its current-value reader. Only the reader's
+own release counts toward its acknowledgement.
 
 The dispatcher polls physical sources and announces newly decided regions through the subscribed
 consumer graph. `SourceRegistry` retains source handles for inspection and route retirement.
@@ -2896,9 +2902,10 @@ operators. A producer that compacts the rows its input answered deleted keeps no
 ([The release contract](#the-release-contract)). Reads record newly discovered rows without
 releasing inputs. Consumption and native release callbacks reclaim retained state. Repeated and
 empty release deliveries also run native reclamation, because a later read can discover additional
-rows belonging to a region already released. An ordinary fan-out forwards one empty callback after a
-new input pull if the shared release stays unchanged. A cyclic fan-out stops an unchanged release at
-the recurrence.
+rows belonging to a region already released. After a new input pull an ordinary fan-out
+repeats the shared guard even if it stays unchanged. It reads the latest intersection while it
+owns the input so a late worker cannot take back a newer release. A cyclic fan-out stops an
+unchanged release at the recurrence.
 
 ## Concurrent native consumption
 
