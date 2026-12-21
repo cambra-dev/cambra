@@ -284,13 +284,8 @@ impl AggregateProducer {
 }
 
 impl Breaker for AggregateProducer {
-    fn consume(
-        &self,
-        _: InputId,
-        guard: TileGuard,
-        layout: crate::interpreter::dispatcher::OutputLayout,
-    ) -> Deltas {
-        let mut deltas = layout.deltas();
+    fn consume(&self, _: InputId, guard: TileGuard) -> Deltas {
+        let mut deltas = Deltas::default();
         if self.consume_input(guard) {
             deltas.push_final(self);
         }
@@ -506,15 +501,10 @@ impl TileProducer for ExtractAggregateProducer {
 }
 
 impl Breaker for ExtractAggregateProducer {
-    fn consume(
-        &self,
-        _: InputId,
-        guard: TileGuard,
-        layout: crate::interpreter::dispatcher::OutputLayout,
-    ) -> Deltas {
-        let mut deltas = layout.deltas();
+    fn consume(&self, _: InputId, guard: TileGuard) -> Deltas {
+        let mut deltas = Deltas::default();
         if self.try_extract(guard) {
-            deltas.publish(0, &self.tiling().universal_guard(), |g, _| vec![g.clone()]);
+            deltas.publish(0, &self.tiling().universal_guard());
         }
         deltas
     }
@@ -1462,30 +1452,21 @@ impl MapAggregateProducer {
         };
         let complete = after.final_region(self.tiling());
         state.stated = Some(after);
-        if pushes.has_readers() {
+        if self.base().downstream.is_some() {
             let delta = match before {
                 Some(old) => guard_minus(&complete, &old.final_region(self.tiling())),
                 None => complete.clone(),
             };
-            pushes.delta(0, &delta, complete.is_universal(), |new, rows| {
-                drop(state);
-                self.morsels(new, rows)
-            });
-        } else {
-            drop(state);
+            pushes.delta(0, &delta, complete.is_universal());
         }
+        drop(state);
         self.input.release(released);
     }
 }
 
 impl Breaker for MapAggregateProducer {
-    fn consume(
-        &self,
-        _: InputId,
-        guard: TileGuard,
-        layout: crate::interpreter::dispatcher::OutputLayout,
-    ) -> Deltas {
-        let mut deltas = layout.deltas();
+    fn consume(&self, _: InputId, guard: TileGuard) -> Deltas {
+        let mut deltas = Deltas::default();
         self.consume_input(guard, &mut deltas);
         deltas
     }
@@ -1707,11 +1688,7 @@ mod tests {
         sums.base_mut()
             .pushing_to(Arc::new(Entry::new(reader, output.clone())));
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 32).with_source(&sums);
-        let pushes = sums.consume(
-            InputId::ONLY,
-            input_tiling.universal_guard(),
-            dispatcher.layout(source),
-        );
+        let pushes = sums.consume(InputId::ONLY, input_tiling.universal_guard());
         dispatcher.land(source, pushes);
         let morsel = dispatcher
             .claim_morsel(reader)

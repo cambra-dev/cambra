@@ -2092,13 +2092,6 @@ impl MemoProducer {
     }
 }
 
-/// Where to cut a published memo delta into morsels.
-enum MemoCut {
-    Single,
-    InputKeys(Tile),
-    Positions,
-}
-
 impl MemoProducer {
     /// Append the input answer and release it before the dispatcher can land this claim's pushes.
     fn consume_input(&self, guard: TileGuard, pushes: &mut Deltas) {
@@ -2141,15 +2134,6 @@ impl MemoProducer {
             input.restrict_to(&keys, self.input.tiling());
             released = whole;
         }
-        let cut = if pushes.has_readers() && !partial {
-            match flat_answer_keys(&input, &guard, &released) {
-                Some(keys) if keys.len() > pushes.morsel_rows() => MemoCut::InputKeys(keys.clone()),
-                Some(_) => MemoCut::Single,
-                None => MemoCut::Positions,
-            }
-        } else {
-            MemoCut::Single
-        };
         input.compact();
         #[cfg(debug_assertions)]
         if !partial {
@@ -2196,7 +2180,7 @@ impl MemoProducer {
             released =
                 released.union(&Projection::keys_at(*level, complete).guard(self.input.tiling()));
         }
-        if pushes.has_readers() {
+        if self.base().downstream.is_some() {
             pushes.delta(
                 0,
                 &delta,
@@ -2204,62 +2188,11 @@ impl MemoProducer {
                     Tile::DataFunction { .. } => cache.level_statement().is_true(),
                     _ => cache.to_guard().is_universal(),
                 },
-                |new, rows| {
-                    drop(cache);
-                    match cut {
-                        MemoCut::InputKeys(keys) => cut_at_keys(
-                            new,
-                            (0..keys.len()).map(|i| keys.index_at(i)),
-                            rows,
-                            self.tiling(),
-                        ),
-                        // The interval width may far exceed the live row count. Bound speculative cuts
-                        // without reacquiring the cache to enumerate keys another worker may be appending.
-                        MemoCut::Positions => morsels::cut_positions(
-                            new,
-                            self.tiling().domain_extent().as_ref(),
-                            rows,
-                            64,
-                        ),
-                        MemoCut::Single => vec![new.clone()],
-                    }
-                },
             );
-        } else {
-            drop(cache);
         }
+        drop(cache);
         self.input.release(released);
     }
-}
-
-/// Only a flat answer contributes whole keys directly. Deleted rows may release input
-/// without adding output, and a widened answer may include a peer's in-flight region.
-fn flat_answer_keys<'a>(
-    input: &'a Tile,
-    requested: &TileGuard,
-    completed: &TileGuard,
-) -> Option<&'a Tile> {
-    let Tile::DataFunction {
-        domain,
-        codomain,
-        deleted,
-        ..
-    } = input
-    else {
-        return None;
-    };
-    let TileGuard::Function(FunctionGuard::Domain(keys)) = requested else {
-        return None;
-    };
-    let TileGuard::Function(FunctionGuard::Domain(done)) = completed else {
-        return None;
-    };
-    (!codomain.holds_a_level()
-        && deleted.is_empty()
-        && !keys.qualifies()
-        && !done.qualifies()
-        && guard_covers(requested, completed))
-    .then_some(domain)
 }
 
 impl Breaker for MemoProducer {
@@ -2270,13 +2203,8 @@ impl Breaker for MemoProducer {
     /// complete. It wakes no consumer: a consuming memo's only reader is the pipeline the
     /// dispatcher pushes to, and what the consume merged reaches it through the morsels pushed
     /// after the consume.
-    fn consume(
-        &self,
-        _: InputId,
-        guard: TileGuard,
-        layout: crate::interpreter::dispatcher::OutputLayout,
-    ) -> Deltas {
-        let mut deltas = layout.deltas();
+    fn consume(&self, _: InputId, guard: TileGuard) -> Deltas {
+        let mut deltas = Deltas::default();
         self.consume_input(guard, &mut deltas);
         deltas
     }
@@ -2318,6 +2246,24 @@ impl Breaker for MemoProducer {
 }
 
 impl BreakingProducer for MemoProducer {
+    /// Counts positions across the finite runs of a change, skipping gaps between runs.
+    /// A completed run can contain few values. The cap bounds work even for a long empty run.
+    fn change_morsels(&self, _port: usize, guard: &TileGuard, rows: usize) -> Vec<TileGuard> {
+        const MAX_PIECES: usize = 4;
+        if let TileGuard::Function(FunctionGuard::Domain(region)) = guard
+            && let Some(bounds) = region.as_uint_range()
+            && bounds.end() - bounds.start() < rows as u64
+        {
+            return vec![guard.clone()];
+        }
+        morsels::cut_positions(
+            guard,
+            self.tiling().domain_extent().as_ref(),
+            rows,
+            MAX_PIECES,
+        )
+    }
+
     /// The region the cached tile states, and what its readers released whole, which they release
     /// only once it is decided. A release of a collection's rows leaves its statement as it was,
     /// but a release of a scalar empties it, so the cache alone no longer states it. A release of
@@ -2346,7 +2292,7 @@ impl BreakingProducer for MemoProducer {
 }
 
 impl TileProducer for MemoProducer {
-    /// Cut at the cached keys.
+    /// Opening a reader distributes the retained keys, including sparse collections.
     fn morsels(&self, guard: &TileGuard, rows: usize) -> Vec<TileGuard> {
         let cache = self
             .cached_tile
@@ -2520,11 +2466,7 @@ mod nested_projection_tests {
         push_to(&mut memo, &[1]);
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1).with_source(&memo);
         let consume = |claim: Projection, expected: Projection| {
-            let pushes = memo.consume(
-                InputId::ONLY,
-                claim.guard(&tiling),
-                dispatcher.layout(PipelineId(0)),
-            );
+            let pushes = memo.consume(InputId::ONLY, claim.guard(&tiling));
             dispatcher.land(PipelineId(0), pushes);
             let mut emitted = Projection::Nothing;
             while let Next::Morsel(morsel) = dispatcher.try_claim(Some(PipelineId(1))) {
@@ -2570,11 +2512,7 @@ mod nested_projection_tests {
         );
         push_to(&mut memo, &[1]);
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 4).with_source(&memo);
-        let pushes = memo.consume(
-            InputId::ONLY,
-            tiling.universal_guard(),
-            dispatcher.layout(PipelineId(0)),
-        );
+        let pushes = memo.consume(InputId::ONLY, tiling.universal_guard());
         dispatcher.land(PipelineId(0), pushes);
         assert!(guard_covers(
             &memo.input.obsolete_guard(),

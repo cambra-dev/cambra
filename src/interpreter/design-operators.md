@@ -1197,10 +1197,10 @@ terminal output and signals completion after every pipeline finishes.
 
 ## Pipeline breakers
 
-A pipeline ends at a breaker. The dispatcher calls `Breaker::consume` with an input, a morsel's
-guard and an `OutputLayout` that gives the number of ports and target morsel size. The breaker
-integrates the answer and returns the changes as `Deltas`. A transaction store has one input
-per writer.
+A pipeline ends at a breaker. The dispatcher calls `Breaker::consume` with an input and the
+morsel's guard. The breaker integrates the answer and returns the completed regions as `Deltas`.
+The dispatcher then asks the producer to partition each region at the target morsel size.
+A transaction store has one input per writer.
 `InputId` identifies the input for `consume`, `input_tiling` and `input_released`.
 
 A breaker that serves readers implements `BreakingProducer`, which extends `TileProducer` and
@@ -1211,10 +1211,11 @@ and `Checkpointed::restore` installs it in the corresponding breaker of a fresh 
 
 | Call | What it does |
 |---|---|
-| `consume(input, guard, layout)` | Integrates one morsel and returns output changes. |
+| `consume(input, guard)` | Integrates one morsel and returns output changes. |
 | `as_producer()` | The breaker as a `BreakingProducer`, or `None` for a breaker that is no producer. |
 | `finish(input, pushes)` | Closes the input and publishes any changes caused by closure. |
-| `morsels(guard, rows)` | Partitions a pushed guard, targeting `rows` held keys where the shape supports cutting. Other shapes remain whole. |
+| `output_morsels(port, guard, rows)` | Partitions an opening snapshot at retained keys. |
+| `change_morsels(port, guard, rows)` | Partitions a completed change for delivery. |
 | `get_impl(guard)` | Reads the breaker's state when placed and may pull its input when inline. |
 
 In debug builds, `TileProducer::answers_from_state` guards against nested pulls. A pull that
@@ -1249,8 +1250,8 @@ inserts each new keyed value once, and releases the region the answer states com
 parent can gain new children. Debug builds check that each completed key receives a payload only
 once, even across deliveries. A close can extend the completion statement without adding a value. A
 consume entirely within an already released region reads nothing. A worker computes the
-change while holding the cache lock, drops the lock before cutting morsels and releases its input
-before returning from `consume`. A peer can finish first, so either contribution may arrive first.
+change while holding the cache lock and releases its input before returning from `consume`.
+The dispatcher then cuts the change. A peer can finish first, so either contribution may arrive first.
 
 ### Aggregate
 
