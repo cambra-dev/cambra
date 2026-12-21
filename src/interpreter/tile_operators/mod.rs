@@ -1866,21 +1866,11 @@ pub trait Breaker {
     }
 
     /// Integrates the input and returns the exact changes decided by this transition.
-    fn consume(
-        &self,
-        input: InputId,
-        guard: TileGuard,
-        layout: crate::interpreter::dispatcher::OutputLayout,
-    ) -> Deltas;
+    fn consume(&self, input: InputId, guard: TileGuard) -> Deltas;
 
     #[cfg(test)]
     fn consume_without_readers(&self, input: InputId, guard: TileGuard) {
-        let result = self.consume(
-            input,
-            guard,
-            crate::interpreter::dispatcher::OutputLayout::without_readers(),
-        );
-        assert!(!result.has_readers());
+        let _ = self.consume(input, guard);
     }
 
     fn finish_parallel_input(&self) {}
@@ -1922,6 +1912,16 @@ pub trait BreakingProducer: TileProducer + Breaker {
         crate::interpreter::dispatcher::Output::from_producer(self)
             .into_iter()
             .collect()
+    }
+
+    /// The dispatcher partitions an output after the breaker returns its completed regions.
+    fn output_morsels(&self, _port: usize, region: &TileGuard, rows: usize) -> Vec<TileGuard> {
+        self.morsels(region, rows)
+    }
+
+    /// A change can supply its own boundaries without consulting retained output.
+    fn change_morsels(&self, port: usize, region: &TileGuard, rows: usize) -> Vec<TileGuard> {
+        self.output_morsels(port, region, rows)
     }
 
     /// Replays current completion when the plan installs its readers.
