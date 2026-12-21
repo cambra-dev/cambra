@@ -3897,7 +3897,8 @@ pub fn check_places(expr: &Expr, checked_alone: &[Expr]) -> Result<(), Vec<Locat
         debug_assert_no_mut_var_let(tree);
         let mut found = Vec::new();
         check_places_go(tree, false, &mut found);
-        let mut scope = crate::ccl::infer::solver::smt::BinderScope::default();
+        let mut scope =
+            crate::ccl::infer::solver::smt::BinderScope::new("the borrow and ordering checks");
         exclusive_borrows(
             tree,
             &places,
@@ -4198,7 +4199,6 @@ fn exclusive_borrows(
         argument: &'a Expr,
         scope: &mut crate::ccl::infer::solver::smt::BinderScope,
         indexed: bool,
-        pushed: &mut usize,
     ) -> Vec<&'a Expr> {
         match &argument.node {
             TypedExprNode::Arguments(components) | TypedExprNode::Tuple(components) => {
@@ -4210,17 +4210,17 @@ fn exclusive_borrows(
                 body,
             } => {
                 if indexed {
-                    scope.push_let(binding, Some(bound_expr));
-                    *pushed += 1;
+                    scope.enter(crate::ccl::scope::Binders::Let(binding, bound_expr));
                 }
-                parts(body, scope, indexed, pushed)
+                parts(body, scope, indexed)
             }
             _ => vec![argument],
         }
     }
     if let TypedExprNode::Apply { function, argument } = &expr.node {
-        let mut pushed = 0;
-        let parts = parts(argument, scope, indexed, &mut pushed);
+        // The `let`s an argument is written under stay in scope for the checks of its parts.
+        let depth = scope.depth();
+        let parts = parts(argument, scope, indexed);
         let mut borrowed: Vec<(&crate::ccl::place::Place, crate::ccl::place::Footprint)> =
             Vec::new();
         let mut report = |place: &crate::ccl::place::Place, defect| {
@@ -4284,17 +4284,16 @@ fn exclusive_borrows(
                 report(place, PlaceDefect::BorrowedTwice);
             }
         }
-        for _ in 0..pushed {
-            scope.pop();
-        }
+        scope.leave(depth);
     }
     walk_children_scoped(expr, scope, indexed, &mut |child, scope| {
         exclusive_borrows(child, places, errors, scope, indexed, storage);
     });
 }
 
-/// Visit each child of `expr` with `scope` holding the binders `expr` brings into scope for it,
-/// and a branch's guard as a fact. Without indexed places no check consults the scope, so the
+/// Visit each child of `expr` with `scope` holding the binders `expr` brings into scope for it
+/// (`src/ccl/design/type-inference.md`, "A walk enters binders through one function"), and a
+/// branch's guard as a fact. Without indexed places no check consults the scope, so the
 /// children are visited under it unchanged.
 fn walk_children_scoped(
     expr: &Expr,
@@ -4315,30 +4314,6 @@ fn walk_children_scoped(
         else {
             return;
         };
-        if let TypedExprNode::Let {
-            binding,
-            bound_expr,
-            ..
-        } = &expr.node
-            && binders.shadows(&binding.name)
-        {
-            scope.under_let(binding, bound_expr, |scope| visit(child, scope));
-            return;
-        }
-        let mut pushed = 0;
-        if let TypedExprNode::For { position, iter, .. } = &expr.node
-            && binders.shadows(position)
-            && let Some(ty) = iter.ty.domain()
-        {
-            scope.push(position, ty);
-            pushed += 1;
-        }
-        expr.walk_binders(|binding| {
-            if binders.shadows(&binding.name) {
-                scope.push(&binding.name, binding.ty.clone());
-                pushed += 1;
-            }
-        });
         let mut facts = Vec::new();
         // A `Case` takes the first branch whose guard holds, so a branch also assumes the
         // negation of every guard before it.
@@ -4357,10 +4332,9 @@ fn walk_children_scoped(
                 );
             }
         }
-        scope.assuming(facts, |scope| visit(child, scope));
-        for _ in 0..pushed {
-            scope.pop();
-        }
+        scope.under(binders, |scope| {
+            scope.assuming(facts, |scope| visit(child, scope))
+        });
     });
 }
 
@@ -4460,14 +4434,14 @@ fn visit_statements(
     if !chained && is_part(expr) {
         let (parts, statement) = statement_parts(expr);
         // The parts' regions name earlier parts' values, all bound at the statement.
-        let pushed = if indexed { parts.len() } else { 0 };
-        for (binding, part) in parts.iter().take(pushed) {
-            scope.push_let(binding, Some(part));
+        let depth = scope.depth();
+        if indexed {
+            for (binding, part) in &parts {
+                scope.enter(crate::ccl::scope::Binders::Let(binding, part));
+            }
         }
         check_statement(&parts, statement, reads, errors, scope, storage);
-        for _ in 0..pushed {
-            scope.pop();
-        }
+        scope.leave(depth);
     }
     let continues = is_part(expr);
     walk_children_scoped(expr, scope, indexed, &mut |child, scope| {
@@ -4855,7 +4829,7 @@ mod tests {
             find_latent_capability(&ty, &|c| c.accesses(
                 &region(0),
                 false,
-                &Default::default(),
+                &crate::ccl::infer::solver::smt::BinderScope::new("a test"),
                 &Default::default()
             ))
             .is_some()
@@ -4864,7 +4838,7 @@ mod tests {
             find_latent_capability(&ty, &|c| c.accesses(
                 &region(1),
                 false,
-                &Default::default(),
+                &crate::ccl::infer::solver::smt::BinderScope::new("a test"),
                 &Default::default()
             ))
             .is_none()
@@ -4895,7 +4869,7 @@ mod tests {
                 &call,
                 &places,
                 &mut errors,
-                &mut Default::default(),
+                &mut crate::ccl::infer::solver::smt::BinderScope::new("a test"),
                 false,
                 &Default::default(),
             );

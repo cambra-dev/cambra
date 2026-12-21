@@ -171,7 +171,7 @@ impl CheckCtx {
             witness_ctx: Default::default(),
             current_node: root,
             telescope: Telescope::empty(),
-            proof_scope: BinderScope::default(),
+            proof_scope: BinderScope::new("the post-inference check"),
             checked_predicates: Default::default(),
             opened_types: Vec::new(),
             scratch_lambdas: Vec::new(),
@@ -675,9 +675,9 @@ impl Typing for CheckCtx {
         // Check trusts each `Var`/binder node's recorded `Type` rather than resolving
         // names, so the scope entry is not here to answer a use — it is the assumption
         // a query under this binder runs with ([`CheckCtx::proof_scope`]).
-        self.proof_scope.push(name, ty.clone());
+        let depth = self.proof_scope.enter_built(name, ty.clone());
         let r = self.under_binder(name, f);
-        self.proof_scope.pop();
+        self.proof_scope.leave(depth);
         r
     }
 
@@ -769,9 +769,9 @@ impl Typing for CheckCtx {
         _scheme: LetScheme,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        self.proof_scope.push_let(binding, definition);
+        let depth = self.proof_scope.enter_let(binding, definition);
         let r = self.under_binder(&binding.name, f);
-        self.proof_scope.pop();
+        self.proof_scope.leave(depth);
         r
     }
 
