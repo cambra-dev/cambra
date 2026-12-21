@@ -34,7 +34,6 @@ use crate::util::ScopeStack;
 use super::emit::emit_node;
 use super::schemes::OperatorSchemes;
 use super::solve::value_type;
-use super::solver::scheme::DefinitionScope;
 use super::typing::{LetScheme, MethodCallsEnd, Typing};
 use super::{coalesce_for_error, map_constrain_err};
 use crate::ccl::Duplicate;
@@ -344,7 +343,7 @@ pub(super) struct InferCtx {
     pub(super) bound_at_annotation: HashSet<Name>,
     /// The scope each generalized binding's definition stands in, which the coalesce walk's
     /// specializations of it stand in too ([`FreshenCache::param_telescope`](super::solver::scheme::FreshenCache::param_telescope)).
-    pub(super) definition_scopes: HashMap<Name, DefinitionScope>,
+    pub(super) definition_scopes: HashMap<Name, Telescope>,
     /// The errors emission recovered from ([`Typing::recover`]), in the order it
     /// raised them, which is source order.
     pub(super) errors: Vec<LocatedInferError>,
@@ -2871,8 +2870,9 @@ impl InferCtx {
             let scheme = PolyScheme::poly(self.level, bound_ty.clone())
                 .with_requires(requires)
                 .defined_in(&self.telescope);
+            scheme.mark_generalized(&mut self.solver);
             self.definition_scopes
-                .insert(name.clone(), scheme.definition_scope());
+                .insert(name.clone(), scheme.definition_scope().clone());
             scheme
         } else {
             // Monomorphic: one type, shared by every use, so `instantiate` freshens

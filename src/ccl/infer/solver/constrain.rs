@@ -4473,6 +4473,9 @@ pub fn extrude(
                 stands_for: (),
                 // `inherit_witness_placement`.
                 witness_scopes: (),
+                // None: a definition's traversal reaches the proxy through its link to the
+                // original, where the proxy stands above the cutoff.
+                generalized_above: (),
                 // None: a barrier variable extrudes in its own arm, above.
                 barrier: (),
             } = tv.fields(solver);
@@ -5025,6 +5028,9 @@ fn extrude_invariant(
                 stands_for: (),
                 // `inherit_witness_placement`.
                 witness_scopes: (),
+                // None: a definition's traversal reaches the proxy through its link to the
+                // original, where the proxy stands above the cutoff.
+                generalized_above: (),
                 // None: a barrier variable extrudes in its own arm, above.
                 barrier: (),
             } = tv.fields(solver);
@@ -5393,11 +5399,13 @@ mod tests {
             assert!(links.lower().iter().any(points_to(excluded_proxy)));
             assert!(links.upper().iter().any(points_to(excluded_proxy)));
         }
+        // The raised type stands one level above the cutoff, so its copy stands at the target's
+        // level. The excluded type keeps its one level of depth below it.
         let copy = freshen_above(
             solver,
-            0,
+            1,
             &function,
-            FreshenLevel::At(1),
+            FreshenLevel::At(0),
             &mut FreshenCache::new(),
         );
         assert_eq!(type_level(solver, &copy), 1);

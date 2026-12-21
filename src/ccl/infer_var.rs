@@ -1025,6 +1025,11 @@ pub(crate) struct InferState {
     witness_scopes: Vec<WitnessScope>,
     /// What a barrier variable's checks read and record ([`InferVar::opaque`]).
     barrier: BarrierRecord,
+    /// The cutoff of each generalized definition whose type names this variable above that
+    /// cutoff. A use of the definition decides the variable, and every variable above the cutoff
+    /// that it reaches (`src/ccl/design/type-inference.md`, "An operand nothing reaches is
+    /// judged by its resolution").
+    generalized_above: Vec<Level>,
 }
 
 /// What [`solver::barrier::solve_barrier_vars`](crate::ccl::infer::solver::barrier::solve_barrier_vars)
@@ -1335,6 +1340,7 @@ pub(crate) struct InferVarFields {
     pub(crate) stands_for: (),
     pub(crate) witness_scopes: (),
     pub(crate) barrier: (),
+    pub(crate) generalized_above: (),
 }
 
 impl InferVar {
@@ -1364,6 +1370,7 @@ impl InferVar {
             stands_for: _,
             witness_scopes: _,
             barrier: _,
+            generalized_above: _,
         } = solver.infer_state(self);
         InferVarFields {
             uid: (),
@@ -1379,6 +1386,22 @@ impl InferVar {
             stands_for: (),
             witness_scopes: (),
             barrier: (),
+            generalized_above: (),
+        }
+    }
+
+    /// The cutoff of each generalized definition a use of which decides this variable
+    /// ([`InferState::generalized_above`]).
+    pub(crate) fn generalized_above<'s>(&self, solver: &'s Solver) -> &'s [Level] {
+        &solver.infer_state(self).generalized_above
+    }
+
+    /// Record that a use of a definition generalized at `cutoff` decides this variable
+    /// ([`InferState::generalized_above`]).
+    pub(crate) fn mark_generalized_above(&self, solver: &mut Solver, cutoff: Level) {
+        let marks = &mut solver.infer_state_mut(self).generalized_above;
+        if !marks.contains(&cutoff) {
+            marks.push(cutoff);
         }
     }
     /// The lower and upper bounds recorded on this variable.

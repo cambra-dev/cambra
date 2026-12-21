@@ -58,24 +58,6 @@ pub struct PolyScheme {
     definition_scope: Telescope,
 }
 
-/// The definition's lexical scope and the variables from which a use can determine types.
-pub(in crate::ccl::infer) struct DefinitionScope {
-    pub(in crate::ccl::infer) telescope: Telescope,
-    pub(super) level: Level,
-    pub(super) roots: Vec<Rc<InferVar>>,
-}
-
-impl DefinitionScope {
-    pub(in crate::ccl::infer) fn copied(&self, fresh: &mut FreshenCache, raise: Level) -> Self {
-        Self {
-            telescope: fresh.copied_telescope(&self.telescope),
-            level: self.level + raise,
-            // Variables shared with the enclosing scope stay below the cutoff.
-            roots: self.roots.iter().filter_map(|v| fresh.copy_of(v)).collect(),
-        }
-    }
-}
-
 /// One use's copy of a [`PolyScheme`] ([`PolyScheme::instantiate_with_params`]).
 pub struct Instance {
     /// The body, freshened.
@@ -98,13 +80,23 @@ pub struct Instance {
 }
 
 impl PolyScheme {
-    pub(in crate::ccl::infer) fn definition_scope(&self) -> DefinitionScope {
-        let mut roots = Vec::new();
-        self.body.walk_infer_vars(&mut |v| roots.push(Rc::clone(v)));
-        DefinitionScope {
-            telescope: self.definition_scope.clone(),
-            level: self.level,
-            roots,
+    /// The lexical binders the definition captures.
+    pub(in crate::ccl::infer) fn definition_scope(&self) -> &Telescope {
+        &self.definition_scope
+    }
+
+    /// Record on each quantified variable the body names that a use of the definition decides
+    /// it ([`InferVar::generalized_above`]). A copy of the variable made for an enclosing
+    /// definition carries the record, so the copy of this definition there is still generic
+    /// ([`Copied::copy_recorded`]).
+    pub(in crate::ccl::infer) fn mark_generalized(&self, solver: &mut Solver) {
+        let mut quantified = Vec::new();
+        self.body
+            .walk_infer_vars(&mut |v| quantified.push(Rc::clone(v)));
+        for v in quantified {
+            if v.level(solver) > self.level {
+                v.mark_generalized_above(solver, self.level);
+            }
         }
     }
 
@@ -869,9 +861,11 @@ fn is_definition_binder(site: &Telescope, n: &crate::ccl::Name) -> bool {
 /// The level [`freshen_above`] assigns to each fresh variable it mints.
 #[derive(Clone, Copy)]
 pub enum FreshenLevel {
-    /// Mint every fresh variable at this one level. Use-site instantiation
-    /// wants the copy to live at the *use's* level so it integrates with that
-    /// site's constraints.
+    /// Mint the scheme's own variables, which stand one level above the cutoff, at this
+    /// level. Use-site instantiation wants the copy to live at the *use's* level so it
+    /// integrates with that site's constraints. A deeper variable keeps its depth below them:
+    /// it belongs to a generalized definition nested in the scheme's, which the copy still
+    /// quantifies ([`InferVar::generalized_above`]).
     At(Level),
     /// Mint each fresh variable at its *original* variable's level, preserving
     /// the relative level structure. Per-type specialization
@@ -887,10 +881,10 @@ pub enum FreshenLevel {
 }
 
 impl FreshenLevel {
-    /// The level a fresh copy of something at `original` is minted at.
-    pub fn level_of(self, original: Level) -> Level {
+    /// The level a fresh copy of something at `original`, above the cutoff `lim`, is minted at.
+    pub fn level_of(self, lim: Level, original: Level) -> Level {
         match self {
-            FreshenLevel::At(level) => level,
+            FreshenLevel::At(level) => level + original.saturating_sub(lim + 1),
             FreshenLevel::Preserve => original,
             FreshenLevel::Raise(by) => original + by,
         }
@@ -1543,7 +1537,7 @@ where
         cache.copies.insert(key, CopyEntry::Minting).is_none(),
         "a fixed-field dependency cannot cycle before registration"
     );
-    let level = target.level_of(original.level(solver));
+    let level = target.level_of(lim, original.level(solver));
     let telescope = cache.copied_telescope(&original.telescope);
     let fixed = V::copy_fixed(solver, lim, original, level, &telescope, target, cache);
     let copy = SolverVar::mint(solver, level, telescope, fixed, V::State::default());
@@ -1840,7 +1834,7 @@ fn freshen_family_app(
                 });
                 let p = crate::ccl::ty::TypeParam::opened_family(
                     param.spelling.clone(),
-                    target.level_of(param.level()),
+                    target.level_of(lim, param.level()),
                     bound,
                     param.bound_at,
                     param.arity,
@@ -1867,7 +1861,7 @@ fn freshen_family_app(
         );
         let level = match target {
             FreshenLevel::At(at) => at,
-            _ => target.level_of(param.level()),
+            _ => target.level_of(lim, param.level()),
         };
         let var = Type::Infer(InferVar::fresh_in(solver, level, &telescope));
         cache
@@ -1982,7 +1976,7 @@ pub fn freshen_above(
                 .entry(name.clone())
                 .or_insert_with(|| crate::ccl::Name::fresh_like(name))
                 .clone();
-            Type::ChanDom(fresh, crate::ccl::ChanLevel(target.level_of(lvl.0)))
+            Type::ChanDom(fresh, crate::ccl::ChanLevel(target.level_of(lim, lvl.0)))
         }
         Type::Fun {
             binder,
@@ -2144,7 +2138,7 @@ pub fn freshen_above(
             };
             let out = match target {
                 FreshenLevel::At(at) => for_param(at),
-                _ if param.level() == lim + 1 => for_param(target.level_of(param.level())),
+                _ if param.level() == lim + 1 => for_param(target.level_of(lim, param.level())),
                 _ => {
                     let bound = param
                         .bound
@@ -2156,7 +2150,7 @@ pub fn freshen_above(
                     Type::Param(
                         crate::ccl::ty::TypeParam::opened(
                             param.spelling.clone(),
-                            target.level_of(param.level()),
+                            target.level_of(lim, param.level()),
                             bound,
                             param.bound_at,
                         )
@@ -2453,6 +2447,8 @@ impl Copied for Type {
             // A barrier variable's checks: each upper bound's report comes across with it, in
             // `copy_recorded`, and the copy is checked afresh.
             barrier: (),
+            // Each cutoff above this freshening's, at the copy's levels, in `copy_recorded`.
+            generalized_above: (),
         } = original.fields(solver);
         // **The copy stands over a copy of the original's kind**, registered in the same cache
         // as the bounds. A variable's kind carries the edges to the kinds of the function types
@@ -2501,6 +2497,14 @@ impl Copied for Type {
             copy.mark_named_domain(solver);
         }
         copy.inherit_stands_for(solver, original);
+        // A definition nested in the one this freshening copies is still generic in the copy.
+        // The freshened definition's own cutoff is `lim`: this copy is one use's, which decides
+        // it.
+        for cutoff in original.generalized_above(solver).to_vec() {
+            if cutoff > lim {
+                copy.mark_generalized_above(solver, target.level_of(lim, cutoff));
+            }
+        }
 
         // Snapshot bounds before recursing — the recursion may touch
         // other variables but must not see partially-mutated state.

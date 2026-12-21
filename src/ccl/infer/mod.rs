@@ -1887,7 +1887,6 @@ fn attempt_run(
         if let Err((error, node)) = solver::traits::deliver_resolutions(
             &mut sub_ctx.solver,
             &vars,
-            sub_ctx.definition_scopes.values(),
             &mut cache,
             |solver, ty| resolve_var_type(solver, ty).ok(),
         ) {

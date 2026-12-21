@@ -108,7 +108,7 @@ pub(super) struct CoalesceCtx {
     /// specializations [`specialize_use`] pins one way.
     bound_at_annotation: std::collections::HashSet<Name>,
     /// The scope each generalized binding's definition stands in, as emission recorded it.
-    definition_scopes: HashMap<Name, super::solver::scheme::DefinitionScope>,
+    definition_scopes: HashMap<Name, crate::ccl::infer_var::Telescope>,
     /// Errors raised by the walk, each paired with the node whose rule raised it.
     /// Coalesce accumulates — it visits every node and collects what it finds —
     /// so the blame is per error, stamped at the raise site from
@@ -1599,7 +1599,7 @@ pub(super) fn coalesce_pass(
     solver: &mut Solver,
     expr: &mut Expr,
     bound_at_annotation: std::collections::HashSet<Name>,
-    definition_scopes: HashMap<Name, super::solver::scheme::DefinitionScope>,
+    definition_scopes: HashMap<Name, crate::ccl::infer_var::Telescope>,
     instances: Rc<InstanceTable>,
 ) -> (Vec<LocatedInferError>, Vec<Expr>) {
     let mut ctx = CoalesceCtx {
@@ -4586,7 +4586,6 @@ pub(super) fn specialize_use(
     let before = crate::ccl::infer::solver::scheme::Minted::now();
     fresh.name_definition_binders(crate::ccl::scope::bound_names(&clone));
     freshen_expr_type_slots(solver, &mut clone, cutoff, target, &mut fresh);
-    let mut nested = Vec::new();
     if !fresh.binders.is_empty() {
         crate::ccl::infer::solver::scheme::rename_instance_binders(solver, &fresh);
         let renames: crate::ccl::scope::Renames = fresh
@@ -4609,9 +4608,8 @@ pub(super) fn specialize_use(
         // whether it is an instance's function.
         for (from, to) in &renames {
             if let Some(scope) = ctx.definition_scopes.get(from) {
-                let copied = scope.copied(&mut fresh, raise);
+                let copied = fresh.copied_telescope(scope);
                 ctx.definition_scopes.insert(to.clone(), copied);
-                nested.push(to.clone());
             }
             if ctx.bound_at_annotation.contains(from) {
                 ctx.bound_at_annotation.insert(to.clone());
@@ -4834,7 +4832,6 @@ pub(super) fn specialize_use(
         crate::ccl::infer::solver::traits::deliver_resolutions(
             solver,
             &vars,
-            nested.iter().map(|name| &ctx.definition_scopes[name]),
             &mut cache,
             |solver, ty| resolve_var_type(solver, ty).ok(),
         )
@@ -5501,7 +5498,6 @@ pub(super) fn coalesce_generalized_let(
                 binding.name
             )
         })
-        .telescope
         .clone();
     ctx.scope
         .push(ScopeEntry::Generalized(Box::new(SpecializeFrame {

@@ -4996,20 +4996,27 @@ fn group_operand_failures(
         .collect()
 }
 
-/// A use can determine any variable connected to the scheme body above its cutoff.
-/// Visit outer scopes first. A smaller cutoff allows every path a larger cutoff allows,
+/// A use can determine any variable of `vars` connected, above a generalized definition's
+/// cutoff, to a variable its type names ([`InferVar::generalized_above`]).
+/// Visit smaller cutoffs first. A smaller cutoff allows every path a larger cutoff allows,
 /// so each variable and each obligation needs only one visit.
-fn use_dependent_vars<'a>(
+fn use_dependent_vars(
     solver: &Solver,
     vars: &[Rc<InferVar>],
-    scopes: impl IntoIterator<Item = &'a super::scheme::DefinitionScope>,
 ) -> std::collections::HashSet<InferVarId> {
-    let mut scopes: Vec<_> = scopes.into_iter().filter(|s| !s.roots.is_empty()).collect();
+    let mut roots: Vec<(crate::ccl::Level, &Rc<InferVar>)> = vars
+        .iter()
+        .flat_map(|v| {
+            v.generalized_above(solver)
+                .iter()
+                .map(move |cutoff| (*cutoff, v))
+        })
+        .collect();
     let mut seen = std::collections::HashSet::new();
-    if scopes.is_empty() {
+    if roots.is_empty() {
         return seen;
     }
-    scopes.sort_unstable_by_key(|s| s.level);
+    roots.sort_by_key(|(cutoff, _)| *cutoff);
     // An obligation can watch more variables than its recorded operands name.
     let mut watchers = HashMap::new();
     for v in vars {
@@ -5021,10 +5028,10 @@ fn use_dependent_vars<'a>(
         }
     }
     let mut pending = Vec::new();
-    for scope in scopes {
-        pending.extend(scope.roots.iter().cloned());
+    for (cutoff, root) in roots {
+        pending.push(Rc::clone(root));
         while let Some(v) = pending.pop() {
-            if v.level(solver) <= scope.level || !seen.insert(v.uid) {
+            if v.level(solver) <= cutoff || !seen.insert(v.uid) {
                 continue;
             }
             let bounds = v.bounds(solver);
@@ -5051,16 +5058,15 @@ fn use_dependent_vars<'a>(
 }
 
 /// Offer a watched variable its resolution only if no lower bound reaches it and no
-/// use can determine it. A specialization still contains generic nested definitions
+/// use can determine it. A copy of a definition still contains generic nested definitions
 /// (`src/ccl/design/type-inference.md`, "An operand nothing reaches is judged by its resolution").
-pub(in crate::ccl::infer) fn deliver_resolutions<'a>(
+pub(in crate::ccl::infer) fn deliver_resolutions(
     solver: &mut Solver,
     vars: &[Rc<InferVar>],
-    scopes: impl IntoIterator<Item = &'a super::scheme::DefinitionScope>,
     cache: &mut ConstrainCache,
     resolve: impl Fn(&mut Solver, &Type) -> Option<Type>,
 ) -> Result<(), (ConstrainError, provenance::NodeId)> {
-    let deferred = use_dependent_vars(solver, vars, scopes);
+    let deferred = use_dependent_vars(solver, vars);
     let mut repeated = BTreeMap::new();
     for var in vars {
         if deferred.contains(&var.uid) {
