@@ -212,10 +212,10 @@ its dependencies. Once the decision is available, the writer publishes a proposa
 ## Morsels from producers
 
 The producer chooses cuts in its own keys before a notification passes through the subscription.
-After `consume` returns, the dispatcher calls `BreakingProducer::output_morsels` for each changed
+After `consume` returns, the dispatcher calls `BreakingProducer::change_morsels` for each changed
 region. Each cut covers part of that region, including any gaps and released keys. Only the last
-piece can mark its port terminal. The default uses `TileProducer::morsels`. Transaction stores
-choose the reply buffer by port.
+piece can mark its port terminal. By default, changes use the same cuts as the opening snapshot
+(`BreakingProducer::output_morsels`). Transaction stores choose the reply buffer by port.
 
 For each leaf the planner keeps the source returned by `TileProducer::source` and its consumer.
 On every poll,
@@ -553,9 +553,10 @@ A worker consumes, publishes and acknowledges its own claim, in that order:
    consume newly completes.
    - `Tile::append` returns that region while the worker holds the cache lock. It excludes the
      paths the cache already stated complete, so two workers never push one path twice.
-   - The dispatcher cuts a short run of positions directly, up to 64 morsels. For wider
-     regions the memo supplies cuts at keys still in its cache. A concurrent release can
-     move a cut without changing which positions the pieces cover together.
+   - An opening snapshot uses the keys still held in the cache. An incremental change counts
+     positions across its finite runs, including decided absences and skipping holes between
+     runs. The stride grows to limit a change to four morsels. The cut reads no cached keys.
+     Unbounded regions and keys without a supported position order pass through whole.
    - A morsel naming one field of some rows passes through uncut.
    - A nested memo pushes the inner keys it completed, with their enclosing paths. A merge that
      completes a row pushes the row's end, and a closure-only delivery can complete several

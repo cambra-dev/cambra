@@ -1214,7 +1214,8 @@ and `Checkpointed::restore` installs it in the corresponding breaker of a fresh 
 | `consume(input, guard)` | Integrates one morsel and returns output changes. |
 | `as_producer()` | The breaker as a `BreakingProducer`, or `None` for a breaker that is no producer. |
 | `finish(input, pushes)` | Closes the input and publishes any changes caused by closure. |
-| `output_morsels(port, guard, rows)` | Cuts a changed region at ordered keys or positions. |
+| `output_morsels(port, guard, rows)` | Partitions an opening snapshot at retained keys. |
+| `change_morsels(port, guard, rows)` | Partitions a completed change for delivery. |
 | `get_impl(guard)` | Reads the breaker's state when placed and may pull its input when inline. |
 
 In debug builds, `TileProducer::answers_from_state` guards against nested pulls. A pull that

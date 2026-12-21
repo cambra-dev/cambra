@@ -1752,11 +1752,50 @@ mod tests {
         );
         assert!(consume(requested.clone()).is_empty());
         source.write().unwrap().closed = true;
-        let absent = point(1).union(&point(3)).union(&point(5));
-        assert_eq!(consume(requested.clone()), vec![absent]);
+        assert_eq!(
+            consume(requested.clone()),
+            vec![point(1).union(&point(3)), point(5)],
+            "the same position target partitions absent keys exactly once"
+        );
+        assert!(consume(requested.clone()).is_empty());
         // Completing the remaining positions closes the whole finite collection.
         let rest = guard_minus(&ints().universal_guard(), &requested);
         assert_eq!(consume(indices_between(6, 11)), vec![rest]);
+    }
+
+    #[test]
+    fn incremental_memo_cuts_count_positions_across_runs_without_held_keys() {
+        use super::*;
+        use crate::interpreter::tile_operators::{
+            MemoProducer,
+            growing::{Input, growing_source, ints},
+            test_helpers::indices_between,
+        };
+        let source = growing_source([]);
+        let memo = MemoProducer::over(Box::new(Input::over(&source)), &ints());
+        let points = indices_between(0, 0).union(&indices_between(10, 10));
+        assert_eq!(
+            memo.change_morsels(0, &points, 2),
+            vec![points.clone()],
+            "holes between disjoint runs do not consume the target"
+        );
+        assert_eq!(
+            memo.change_morsels(0, &points, 1),
+            vec![indices_between(0, 0), indices_between(10, 10)],
+            "a cut counts completed positions even without cached rows"
+        );
+        let run = indices_between(0, 11);
+        let pieces = memo.change_morsels(0, &run, 1);
+        assert_eq!(
+            pieces.len(),
+            4,
+            "a long change respects the publication cap"
+        );
+        assert_eq!(
+            partition_gap(&run, &pieces),
+            None,
+            "all positions are covered exactly once"
+        );
     }
 
     #[test]
@@ -1781,7 +1820,26 @@ mod tests {
         );
         assert!(change.pending[0].terminal, "the input is closed");
         in_a_run(|| memo.release(indices_between(0, 1)));
+        let mut opening = Deltas::default();
+        memo.push_output(&mut opening);
+        d.partition_snapshot(PipelineId(0), &memo, &mut opening);
+        assert_eq!(
+            opening.pending.len(),
+            3,
+            "an opening distributes the three retained keys"
+        );
         d.partition(PipelineId(0), &memo, &mut change);
+        assert_eq!(
+            change.pending.len(),
+            1,
+            "a universal change stays whole after release"
+        );
+        assert!(change.pending[0].terminal, "the change closes the output");
+        assert_eq!(
+            change.pending[0].guard, all,
+            "a change covers gaps and released positions"
+        );
+        let change = opening;
         assert_eq!(
             change.pending.len(),
             3,

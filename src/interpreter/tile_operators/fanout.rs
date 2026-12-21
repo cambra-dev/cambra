@@ -2246,6 +2246,24 @@ impl Breaker for MemoProducer {
 }
 
 impl BreakingProducer for MemoProducer {
+    /// Counts positions across the finite runs of a change, skipping gaps between runs.
+    /// A completed run can contain few values. The cap bounds work even for a long empty run.
+    fn change_morsels(&self, _port: usize, guard: &TileGuard, rows: usize) -> Vec<TileGuard> {
+        const MAX_PIECES: usize = 4;
+        if let TileGuard::Function(FunctionGuard::Domain(region)) = guard
+            && let Some(bounds) = region.as_uint_range()
+            && bounds.end() - bounds.start() < rows as u64
+        {
+            return vec![guard.clone()];
+        }
+        morsels::cut_positions(
+            guard,
+            self.tiling().domain_extent().as_ref(),
+            rows,
+            MAX_PIECES,
+        )
+    }
+
     /// The region the cached tile states, and what its readers released whole, which they release
     /// only once it is decided. A release of a collection's rows leaves its statement as it was,
     /// but a release of a scalar empties it, so the cache alone no longer states it. A release of
@@ -2274,18 +2292,8 @@ impl BreakingProducer for MemoProducer {
 }
 
 impl TileProducer for MemoProducer {
-    /// Short runs of positions need no cache scan. Wider regions use retained keys so a sparse
-    /// answer does not create one morsel for every gap.
+    /// Opening a reader distributes the retained keys, including sparse collections.
     fn morsels(&self, guard: &TileGuard, rows: usize) -> Vec<TileGuard> {
-        if let TileGuard::Function(FunctionGuard::Domain(region)) = guard
-            && let Some(bounds) = region.as_uint_range()
-            && bounds.end() - bounds.start() < (rows as u64).saturating_mul(64)
-        {
-            if bounds.end() - bounds.start() < rows as u64 {
-                return vec![guard.clone()];
-            }
-            return morsels::cut_positions(guard, self.tiling().domain_extent().as_ref(), rows, 64);
-        }
         let cache = self
             .cached_tile
             .read()

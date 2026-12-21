@@ -1418,7 +1418,7 @@ fn poll_sources(
             reach(pipeline, &mut |breaker, _| {
                 if let Some(producer) = breaker.as_producer() {
                     producer.push_output(&mut pushes);
-                    dispatcher.partition(pipeline, producer, &mut pushes);
+                    dispatcher.partition_snapshot(pipeline, producer, &mut pushes);
                     dispatcher.states[id].retire_if_complete(breaker);
                 }
             });

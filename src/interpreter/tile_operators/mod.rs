@@ -1919,6 +1919,11 @@ pub trait BreakingProducer: TileProducer + Breaker {
         self.morsels(region, rows)
     }
 
+    /// A change can supply its own boundaries without consulting retained output.
+    fn change_morsels(&self, port: usize, region: &TileGuard, rows: usize) -> Vec<TileGuard> {
+        self.output_morsels(port, region, rows)
+    }
+
     /// Replays current completion when the plan installs its readers.
     fn push_output(&self, pushes: &mut Deltas) {
         pushes.push_final(self);

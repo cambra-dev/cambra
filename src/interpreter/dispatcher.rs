@@ -805,12 +805,35 @@ impl Dispatcher {
         Deltas::default()
     }
 
-    /// The producer chooses boundaries from its retained keys after consumption releases its locks.
+    /// The breaker has returned its change and released its state lock.
     pub(crate) fn partition(
         &self,
         pipeline: PipelineId,
         producer: &dyn BreakingProducer,
         deltas: &mut Deltas,
+    ) {
+        self.partition_with(pipeline, deltas, |port, guard| {
+            producer.change_morsels(port, guard, self.morsel_rows)
+        });
+    }
+
+    /// A new reader starts with the producer's retained output.
+    pub(crate) fn partition_snapshot(
+        &self,
+        pipeline: PipelineId,
+        producer: &dyn BreakingProducer,
+        deltas: &mut Deltas,
+    ) {
+        self.partition_with(pipeline, deltas, |port, guard| {
+            producer.output_morsels(port, guard, self.morsel_rows)
+        });
+    }
+
+    fn partition_with(
+        &self,
+        pipeline: PipelineId,
+        deltas: &mut Deltas,
+        cut: impl Fn(usize, &TileGuard) -> Vec<TileGuard>,
     ) {
         let outputs = &self.infos[pipeline.0].outputs;
         // A live edit can append views after the running plan selected its ports.
@@ -822,7 +845,7 @@ impl Dispatcher {
                 guard,
                 terminal,
             } = &deltas.pending[i];
-            let pieces = producer.output_morsels(*port, guard, self.morsel_rows);
+            let pieces = cut(*port, guard);
             debug_assert!(
                 partition_gap(guard, &pieces).is_none(),
                 "output morsels partition the completed region: {}",
@@ -1982,7 +2005,7 @@ pub fn run(dispatcher: &mut Dispatcher, breakers: &[BreakerHandle]) {
             let mut pushes = Deltas::default();
             if !dispatcher.infos[i].outputs.is_empty() {
                 breaker.push_output(&mut pushes);
-                dispatcher.partition(PipelineId(i), &**breaker, &mut pushes);
+                dispatcher.partition_snapshot(PipelineId(i), &**breaker, &mut pushes);
                 dispatcher.land(PipelineId(i), pushes);
             }
         }
