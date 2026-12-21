@@ -101,13 +101,13 @@ pub(crate) fn open_collections(cells: &Tile, extent: &Extent) -> Tile {
     }
 }
 
-/// One stored value per position, opened by [`open_collections`] into the shape
+/// One stored or constant value per position, opened by [`open_collections`] into the shape
 /// [`Tiling::from_extent`] declares.
 pub(crate) fn stored_value_tile(values: Vec<Value>, value_extent: &Extent) -> Tile {
     let tile = open_collections(&Tile::from_values(values, value_extent), value_extent);
     debug_assert!(
         tile.check_from(&Tiling::from_extent(value_extent)),
-        "a store read's values take the tiling of their extent: {tile:?} vs {value_extent}"
+        "opened values take the tiling of their extent: {tile:?} vs {value_extent}"
     );
     tile
 }

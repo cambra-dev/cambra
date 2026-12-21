@@ -1433,8 +1433,7 @@ fn pin_a_comprehension_with_two_generators_and_an_equality_filter() {
 }
 
 #[test]
-#[should_panic(expected = "does not invert a record tile")]
-fn pin_a_group_by_with_a_tuple_key_in_a_transaction() {
+fn a_group_by_with_a_tuple_key_in_a_transaction() {
     check_sink(
         indoc! {r#"
             orders: Cell(Map(Int, Int)) := empty_map()
@@ -1446,6 +1445,90 @@ fn pin_a_group_by_with_a_tuple_key_in_a_transaction() {
         "#},
         "[2]",
     );
+}
+
+/// Equal pairs share a group. Sharing only one field leaves two groups, so the squared
+/// totals distinguish all three groups from a single sum and from four singletons.
+#[rstest]
+#[case::tuple("(l.0, l.1)")]
+#[case::record("(region=l.0, category=l.1)")]
+fn a_group_by_in_a_transaction_uses_the_whole_key(#[case] key: &str) {
+    check_sink(
+        &formatdoc! {r#"
+            lines: Cell(Map(Int, {{String, String, Int}})) := empty_map()
+            out = test_sink()
+            with begin():
+                lines[0] := ("eu", "toys", 3)
+                lines[1] := ("eu", "books", 5)
+                lines[2] := ("eu", "toys", 7)
+                lines[3] := ("us", "toys", 2)
+                rows = [(max([l.0 for l in g]), sum([l.2 for l in g])) for g in groupby(values(lines), \l -> {key})]
+                out << sum([r.1 * r.1 for r in rows])
+        "#},
+        "[129]",
+    );
+}
+
+/// Orders in the same region contribute to the same category across customers. The
+/// cancelled order contributes neither its sale nor its customer.
+const STOREFRONT: &str = indoc! {r#"
+    orders: Cell(Map(String, {customer: String, items: List({sku: String, qty: Int}), status: String})) := empty_map()
+    products: Cell(Map(String, {price: Int, category: String})) := empty_map()
+    customers: Cell(Map(String, {region: String, tier: String})) := empty_map()
+    out = test_sink()
+
+    def price_of(sku: String) => Int requires Transaction:
+        match products[sku]:
+            case Option::some(p):
+                p.price
+            case Option::none:
+                0
+
+    def category_of(sku: String) => String requires Transaction:
+        match products[sku]:
+            case Option::some(p):
+                p.category
+            case Option::none:
+                ""
+
+    def region_of(customer: String) => String requires Transaction:
+        match customers[customer]:
+            case Option::some(c):
+                c.region
+            case Option::none:
+                ""
+
+    def storefront() => {top: Map(String, Int), active: Map(String, Int)} requires Transaction:
+        live = [o for o in values(orders) if o.status != "cancelled"]
+        lines = [(region_of(o.customer), category_of(it.sku), it.qty * price_of(it.sku)) for o in live for it in o.items]
+        rows = [(max([l.0 for l in g]), sum([l.2 for l in g])) for g in groupby(lines, \l -> (l.0, l.1))]
+        top = [max([r.1 for r in g]) for g in groupby(rows, \r -> r.0)]
+        pairs = [(region_of(o.customer), o.customer) for o in live]
+        active = [sum([1 for c in set([p.1 for p in g])]) for g in groupby(pairs, \p -> p.0)]
+        (top=box(top), active=box(active))
+
+    with begin():
+        customers["u1"] := (region="eu", tier="a")
+        customers["u2"] := (region="eu", tier="b")
+        customers["u3"] := (region="us", tier="a")
+        products["p1"] := (price=3, category="toys")
+        products["p2"] := (price=5, category="books")
+        products["p3"] := (price=2, category="toys")
+        orders["o1"] := (customer="u1", items=box([(sku="p1", qty=2), (sku="p2", qty=1)]), status="paid")
+        orders["o2"] := (customer="u2", items=box([(sku="p3", qty=4)]), status="paid")
+        orders["o3"] := (customer="u3", items=box([(sku="p2", qty=3)]), status="paid")
+        orders["o4"] := (customer="u3", items=box([(sku="p1", qty=10)]), status="cancelled")
+        out << storefront()
+"#};
+
+/// The European toy sales total 6 + 8, above the 5 for books. The US sale is 15 for books.
+const STOREFRONT_RESULT: &str = r#"[(active: ["eu": 2, "us": 1], top: ["eu": 14, "us": 15])]"#;
+
+// PIN: three reads of `__pair` after lambda elimination lack a binder in the plain function.
+#[test]
+#[ignore = "over 60 s and 5 GB in debug; see a_group_by_in_a_transaction_uses_the_whole_key"]
+fn pin_the_plain_storefront() {
+    check_sink(STOREFRONT, STOREFRONT_RESULT);
 }
 
 /// The carts of the inverted-index pins: each cart's lines, read through a helper's lookup.
@@ -1536,12 +1619,9 @@ fn pin_a_guarded_generator_over_a_cell_before_a_dependent_generator() {
     );
 }
 
-// PIN: a comprehension over the lists in an empty map panics in operator conversion: the empty
-// map's values are tiled as scalars, and `uncurry` needs two collection levels. The seed of a
-// materialized sum over each order's items is this term over the cell's `empty_map()`.
+/// With no outer rows there are no inner groups, but both levels still have a domain.
 #[test]
-#[should_panic(expected = "Uncurry flattens two collections")]
-fn pin_a_generator_over_the_lists_of_an_empty_map() {
+fn a_generator_over_the_lists_of_an_empty_map() {
     check_sink(
         indoc! {r#"
             def flat(m: Map(String, List(Int))) => Int:
@@ -1581,9 +1661,20 @@ fn pin_a_helper_summing_a_looked_up_records_list() {
 /// element, is the sum of each outer entry's sum, so a write moves it by the written entry's
 /// sums. The writes share one transaction, which fixes their order: root transactions are
 /// ordered only by commit order (`docs/chl-spec.md`, "8.5 Ordering and concurrency"). The cell
-/// starts with an entry, since a seed over `empty_map()` hits
-/// `pin_a_generator_over_the_lists_of_an_empty_map`.
+/// may start empty even when its values hold lists of records.
 #[rstest]
+#[case::empty_orders(
+    "{customer: String, items: List({sku: String, qty: Int}), status: String}",
+    "sum([it.qty for o in values(orders) for it in o.items])",
+    "empty_map()",
+    indoc! {r#"
+        orders["o1"] := (customer="u1", items=box([(sku="p", qty=2), (sku="q", qty=3)]), status="paid")
+        out << view()
+        orders.remove("o1")
+        out << view()
+    "#},
+    "[`out<<(0): 0, `out<<#1(0): 5, `out<<#2(0): 0]"
+)]
 #[case::lists(
     "List(Int)",
     "sum([it for o in values(orders) for it in o])",

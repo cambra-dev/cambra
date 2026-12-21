@@ -2174,20 +2174,41 @@ fn a_group_by_under_a_nest_whose_key_reads_both_loops() {
     );
 }
 
-/// A group-by under a loop whose key reads the loop's binder, in shapes the compiler does not
-/// compile yet. Each is refused as a compiler gap rather than reaching a later pass.
+/// The second component distinguishes every element, even when the first agrees.
 #[rstest]
-#[case::whose_key_is_a_tuple(
-    indoc! {r#"
-        out: Feed(_)
-        for i in [1, 2]:
-            out << sum([1 for g in groupby([1, 2, 3], \e -> (e // i, e))])
-        sum([v for v in out])
-    "#},
-    "and is a tuple or record is not supported yet"
-)]
-fn a_group_by_under_a_loop_not_compiled_yet(#[case] code: &str, #[case] gap: &str) {
-    check_compile_error(code, gap);
+#[case::tuple(indoc! {r#"
+    out: Feed(_)
+    for i in [1, 2]:
+        out << sum([1 for g in groupby([1, 2, 3], \e -> (e // i, e))])
+    sum([v for v in out])
+"#})]
+#[case::nominal(indoc! {r#"
+    type P:
+        new(first: Int, second: Int)
+    instance Equatable(P, P)
+    instance Orderable(P, P)
+    out: Feed(_)
+    for i in [1, 2]:
+        out << sum([1 for g in groupby([1, 2, 3], \e -> P::new(e // i, e))])
+    sum([v for v in out])
+"#})]
+fn a_group_by_under_a_loop_uses_the_whole_key(#[case] code: &str) {
+    check_scalar(code, Value::int(6));
+}
+
+// PIN: elimination of the key family cannot yet lift a list literal varying with the row.
+#[test]
+#[should_panic(expected = "VaryingListElement")]
+fn a_group_by_under_a_loop_with_a_varying_list_literal_key_gap() {
+    check_scalar(
+        indoc! {r#"
+            out: Feed(_)
+            for i in [1, 2]:
+                out << sum([1 for g in groupby([1, 2, 3], \e -> box([e // i, e]))])
+            sum([v for v in out])
+        "#},
+        Value::int(6),
+    );
 }
 
 /// A per-group count whose body does not read the row, `sum([1 for s in g])`. The body that reads
