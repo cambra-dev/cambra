@@ -95,37 +95,57 @@ impl TransactionReplies {
             state.complete.clone()
         };
     }
-    pub(super) fn push(
+    pub(super) fn pending(&self, closed: bool) -> Predicate {
+        if closed {
+            Predicate::True
+        } else {
+            self.progress.state.lock().unwrap().complete.clone()
+        }
+    }
+
+    pub(super) fn push_change(
         &self,
         port: usize,
-        pushes: &mut crate::interpreter::dispatcher::Pushes<'_>,
+        pushes: &mut Deltas,
         tiling: &Tiling,
+        after: Predicate,
     ) {
-        let complete = TileGuard::Function(FunctionGuard::Domain(self.progress.visible()));
-        pushes.publish(port, &complete, None, |region, rows| {
-            let requested = region.touched_keys();
-            if requested
-                .as_uint_range()
-                .is_some_and(|r| r.end() - r.start() < uint_of_row(rows))
-            {
-                return vec![region.clone()];
-            }
-            let Some(buffer) = self.buffer() else {
-                return vec![region.clone()];
-            };
-            let state = buffer.lock().unwrap();
-            if state.rows.len() <= rows {
-                return vec![region.clone()];
-            }
-            let keys = state
-                .rows
-                .keys()
-                .filter(|k| requested.contains(k))
-                .cloned()
-                .collect::<Vec<_>>();
-            drop(state);
-            crate::interpreter::tile_operators::cut_at_keys(region, keys, rows, tiling)
+        let delta =
+            TileGuard::Function(FunctionGuard::Domain(after.minus(&self.progress.visible())));
+        pushes.delta(port, &delta, after.is_true(), |region, rows| {
+            self.cut(region, rows, tiling)
         });
+    }
+
+    pub(super) fn push(&self, port: usize, pushes: &mut Deltas, tiling: &Tiling) {
+        let complete = TileGuard::Function(FunctionGuard::Domain(self.progress.visible()));
+        pushes.publish(port, &complete, |region, rows| {
+            self.cut(region, rows, tiling)
+        });
+    }
+    fn cut(&self, region: &TileGuard, rows: usize, tiling: &Tiling) -> Vec<TileGuard> {
+        let requested = region.touched_keys();
+        if requested
+            .as_uint_range()
+            .is_some_and(|r| r.end() - r.start() < uint_of_row(rows))
+        {
+            return vec![region.clone()];
+        }
+        let Some(buffer) = self.buffer() else {
+            return vec![region.clone()];
+        };
+        let state = buffer.lock().unwrap();
+        if state.rows.len() <= rows {
+            return vec![region.clone()];
+        }
+        let keys = state
+            .rows
+            .keys()
+            .filter(|k| requested.contains(k))
+            .cloned()
+            .collect::<Vec<_>>();
+        drop(state);
+        crate::interpreter::tile_operators::cut_at_keys(region, keys, rows, tiling)
     }
     pub(crate) fn fan(self: &Arc<Self>) -> Arc<FanOut> {
         Arc::new(FanOut::new(Arc::new(ReplyRead {

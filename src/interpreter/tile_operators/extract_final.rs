@@ -123,7 +123,7 @@ struct ExtractFinalProducer {
     base: ProducerBase,
     source: Box<dyn TileProducer>,
     default: Option<Box<dyn TileProducer>>,
-    // shared-state-ok: this producer's own state, which `get`, `consume_impl` and `release` change
+    // shared-state-ok: this producer's own state, which `get`, `consume` and `release` change
     // through `&self` on any worker thread; no other operator holds it.
     state: Mutex<FinalValueState>,
 }
@@ -133,7 +133,7 @@ struct FinalValueState {
     final_tile: Option<Tile>,
     /// Completion survives reclamation of the extracted value.
     complete: bool,
-    /// The compacted source rows [`Breaker::consume_impl`] merged, kept to the row at the
+    /// The compacted source rows [`Breaker::consume`] merged, kept to the row at the
     /// greatest key where the values are a column, and empty before the first consume.
     merged: Tile,
 }
@@ -353,9 +353,9 @@ impl Breaker for ExtractFinalProducer {
     ///
     /// When the output is unreleased and no value has been extracted: the source has not been
     /// released whole, or the default it fell back to has not converged. A dispatcher issues no
-    /// `consume_impl` after the finish, so nothing would read that default again, and pushing
+    /// `consume` after the finish, so nothing would read that default again, and pushing
     /// nothing would leave the reader with no value.
-    fn finish(&self, _input: InputId, pushes: &mut Pushes<'_>) {
+    fn finish(&self, _input: InputId, pushes: &mut Deltas) {
         let mut state_guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = &mut *state_guard;
 
@@ -373,14 +373,17 @@ impl Breaker for ExtractFinalProducer {
         Some(self)
     }
 
-    fn consume_impl(&self, _: InputId, guard: TileGuard) {
-        self.consume_input(guard);
-    }
-
-    fn consume_for_dispatch(&self, _: InputId, guard: TileGuard, pushes: &mut Pushes<'_>) {
+    fn consume(
+        &self,
+        _: InputId,
+        guard: TileGuard,
+        layout: crate::interpreter::dispatcher::OutputLayout,
+    ) -> Deltas {
+        let mut deltas = layout.deltas();
         if self.consume_input(guard) {
-            pushes.push_final(self);
+            deltas.push_final(self);
         }
+        deltas
     }
 
     fn finish_parallel_input(&self) {
@@ -478,7 +481,7 @@ impl ExtractFinalProducer {
 
 impl BreakingProducer for ExtractFinalProducer {
     /// The extracted value, once there is one: none while the source has not drained, or while a
-    /// default it fell back to has not converged. The next `consume_impl` reads the default again.
+    /// default it fell back to has not converged. The next `consume` reads the default again.
     fn complete(&self) -> TileGuard {
         let mut state_guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = &mut *state_guard;
@@ -734,8 +737,8 @@ mod tests {
         let whole = extraction.input_tiling(InputId::ONLY).universal_guard();
         let consume = || {
             crate::interpreter::dispatcher::in_pipeline_for_test(|| {
-                extraction.consume_impl(InputId::ONLY, whole.clone());
-                memo.consume_impl(InputId::ONLY, guard.clone());
+                extraction.consume_without_readers(InputId::ONLY, whole.clone());
+                memo.consume_without_readers(InputId::ONLY, guard.clone());
             })
         };
         consume();
@@ -913,11 +916,12 @@ mod tests {
         // while the worker with the only live row at key 0 can still finish.
         let empty = indices_between(1, 2);
         let remaining = guard_minus(&input.universal_guard(), &empty);
-        extract.consume_impl(InputId::ONLY, empty);
+        extract.consume_without_readers(InputId::ONLY, empty);
         std::thread::scope(|threads| {
-            let late = threads.spawn(|| extract.consume_impl(InputId::ONLY, indices_between(1, 1)));
+            let late = threads
+                .spawn(|| extract.consume_without_readers(InputId::ONLY, indices_between(1, 1)));
             reading.recv_timeout(Duration::from_secs(5)).unwrap();
-            extract.consume_impl(InputId::ONLY, remaining);
+            extract.consume_without_readers(InputId::ONLY, remaining);
             let whole = output.universal_guard();
             assert_eq!(
                 extract.get(whole.clone()),
@@ -1360,7 +1364,7 @@ mod consuming_tests {
     }
 
     /// A default that has not converged by the `finish` is never read again: the dispatcher
-    /// issues no later `consume_impl`.
+    /// issues no later `consume`.
     #[test]
     #[should_panic(expected = "finishes after it extracted its value")]
     fn finish_with_an_unconverged_default_panics() {
@@ -1370,7 +1374,7 @@ mod consuming_tests {
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         extract.finish(
             InputId::ONLY,
-            &mut Dispatcher::new(vec![vec![]], usize::MAX).pushes(PipelineId(0)),
+            &mut Dispatcher::new(vec![vec![]], usize::MAX).deltas(PipelineId(0)),
         );
     }
 
