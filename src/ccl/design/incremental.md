@@ -1357,10 +1357,12 @@ Each pin is a test in `tests/it/compilation_pipeline/materialized_views.rs`.
 | `pin_a_map_literal_of_a_thousand_pairs_compiles_quickly` | compile time, about 23 s | a cell initialised with a map of 1,000 pairs |
 
 The two compile-time pins use release builds. They and `the_plain_storefront` are
-`#[ignore]`d. The storefront takes over 60 seconds and 15 GiB. Its two successive groupings
-alone take over 10 GiB in debug (`pin_a_second_group_over_filtered_orders_and_items` in
-`tests/it/compilation_pipeline/joins_aggregates_groupby.rs`). The first grouping runs
+`#[ignore]`d. The full storefront exceeds the ordinary suite's budget.
+`a_second_group_over_filtered_orders_and_items` in
+`tests/it/compilation_pipeline/joins_aggregates_groupby.rs` checks both successive groupings
 in the ordinary suite, including a filter on the orders and a tuple key over their items.
+[Instantiation](type-parameters.md#generalized-types) preserves the types of the argument's
+own terms, and generalization shares a predicate across binders it never reads.
 `each_region_takes_the_maximum_of_its_own_category_totals` checks both groupings on a flat
 source. On the full report the first grouping's keys depend on the row. Planning
 [applies the second grouping's filter to the pair](type-inference.md#lifting-a-filter-onto-the-pair)

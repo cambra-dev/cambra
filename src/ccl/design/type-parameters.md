@@ -589,7 +589,16 @@ A term in a type slot is generalized in its own scope. A function binds its argu
 codomain. A dependent tuple binds each component in the later components, and a family binds
 its arguments in its body. A refinement binds its element in the predicate. Thus a binder
 in one arm of a product leaves a free read in the other arm free, even when the same name
-occurs in both. The memo for a shared term distinguishes those scopes.
+occurs in both. For each shared term the memo distinguishes scopes by which of the term's free
+names are out of scope, including names read only in its type slots. Binders it never reads
+leave the result unchanged. Thus the same membership predicate reached through several
+different products is generalized once when all its reads have the same scope.
+
+Instantiation substitutes simultaneously. It replaces parameters in the generic type and in
+the type slots of the terms that type holds. Each replacement comes from the argument, in the
+argument's own scope. If 𝐴 receives a type whose predicate reads 𝐵, replacing 𝐵 elsewhere in the
+generic type leaves that predicate's 𝐵 alone. A family application first receives the instances
+in its arguments, then discharges the family's binders to them.
 
 Matching and alignment walk the two types together through `pairing::paired_parts`, which states
 the positions two types share for every shape of type, a function's Σ candidates among them, and

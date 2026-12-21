@@ -657,16 +657,13 @@ fn substitute_sharing(
         .values()
         .any(|i| matches!(i, Instance::Type { binders, .. } if !binders.is_empty()));
     let mut out = if families {
-        closed_deep(
-            &substitute_go(&opened_deep(ty, crate::ccl::Ids::Fresh), bound),
-            crate::ccl::Ids::Fresh,
-        )
+        opened_deep(ty, crate::ccl::Ids::Fresh)
     } else {
-        substitute_go(ty, bound)
+        ty.clone()
     };
-    // The terms a type holds carry type slots of their own, written over the same
-    // parameters. The instance lives on beside the type it instantiates, so the rewrite
-    // duplicates the terms it copies, each recorded as a copy of its origin.
+    // Substitute in the original slots before inserting any instance. A term inside an
+    // instance reads the parameters of the argument. Applying this substitution to it
+    // again can insert that same instance into one of its own slots.
     crate::ccl::ccl_utils::walk_held_terms_mut(&mut out, memo, &(), &mut |term, memo| {
         fn in_term(
             e: &mut crate::ccl::Expr,
@@ -679,7 +676,12 @@ fn substitute_sharing(
         in_term(term, bound, memo);
         true
     });
-    out
+    let out = substitute_go(&out, bound);
+    if families {
+        closed_deep(&out, crate::ccl::Ids::Fresh)
+    } else {
+        out
+    }
 }
 
 fn substitute_go(ty: &Type, bound: &HashMap<TypeParamId, Instance>) -> Type {
@@ -690,8 +692,8 @@ fn substitute_go(ty: &Type, bound: &HashMap<TypeParamId, Instance>) -> Type {
             None => ty.clone(),
         },
         Type::FamilyApp(app) => match bound.get(&app.param.id) {
-            // The arguments are the application's own terms, moved into the instance, so
-            // they keep their identities.
+            // The instance stays in the argument. Discharging a binder can rebuild one
+            // of its terms, so a copy gets its own identity.
             Some(Instance::Type { binders, ty: at }) => {
                 let is_itself = |b: &crate::ccl::Name, a: &crate::ccl::ty::FamilyArg| matches!(&a.term.node, crate::ccl::TypedExprNode::Var(n) if n == b);
                 let env: HashMap<crate::ccl::Name, crate::ccl::Expr> = binders
@@ -703,7 +705,8 @@ fn substitute_go(ty: &Type, bound: &HashMap<TypeParamId, Instance>) -> Type {
                 if env.is_empty() {
                     at.clone()
                 } else {
-                    crate::ccl::subst::Subst::discharging(&env, crate::ccl::Ids::Kept)
+                    let _copy = crate::ccl::provenance::copy_frame("generalize.substitute_go");
+                    crate::ccl::subst::Subst::discharging(&env, crate::ccl::Ids::Fresh)
                         .apply_type(at)
                 }
             }
@@ -765,6 +768,22 @@ fn type_binders(ty: &Type, out: &mut Vec<crate::ccl::Name>) {
     ty.walk_children(|c| type_binders(c, out));
 }
 
+/// Two occurrences of one term generalize alike where the same reads escape. An
+/// unrelated binder in a product or a surrounding refinement cannot change the result.
+fn escaping_reads(
+    term: &Rc<crate::ccl::Expr>,
+    scope: &[crate::ccl::Name],
+) -> Vec<crate::ccl::Name> {
+    let reads = crate::ccl::free_names::EVERY_READ;
+    crate::ccl::held_facts::free_names(term, (reads.types, reads.writes), || {
+        Rc::new(crate::ccl::ccl_utils::free_names(term))
+    })
+    .iter()
+    .filter(|name| !scope.contains(name))
+    .cloned()
+    .collect()
+}
+
 /// Visit the terms a type holds under the binders that enclose each occurrence. A name
 /// bound in one component can be free in another, as when a distributed zip holds a
 /// dependent pair beside a morphism over the same input. The memo therefore sees the scope
@@ -817,12 +836,14 @@ fn walk_held(
                 .count();
             scope.push(crate::ccl::Name::elem_at(outer as u32));
             refinements.rewrite_each(|_, r| {
-                changed |= memo.rebuild(r, scope, |term| f(term, &mut scope.clone()));
+                let escapes = escaping_reads(&r.predicate, scope);
+                changed |= memo.rebuild(r, &escapes, |term| f(term, &mut scope.clone()));
             });
         }
         _ => {
             for held in ty.held_terms_mut() {
-                changed |= memo.rebuild(held, scope, |term| f(term, &mut scope.clone()));
+                let escapes = escaping_reads(held.held(), scope);
+                changed |= memo.rebuild(held, &escapes, |term| f(term, &mut scope.clone()));
             }
             ty.walk_children_mut(|t| changed |= walk_held(t, scope, memo, f));
         }
@@ -2109,6 +2130,33 @@ mod tests {
     };
 
     #[test]
+    fn simultaneous_substitution_rewrites_only_the_original_held_slots() {
+        use crate::ccl::TypeParam;
+        let bool_ty = Type::Base(BaseType::Bool);
+        let a = TypeParam::generalized("A", Some(bool_ty.clone()));
+        let b = TypeParam::generalized("B", Some(bool_ty.clone()));
+        let param = Type::Param(Rc::clone(&b));
+        let elem = Expr::var(Name::elem()).with_ty(param.clone());
+        let refined = Type::refined_one(param.clone(), Refinement::born(Rc::new(elem)));
+        let instance = |ty| Instance::Type {
+            binders: Vec::new(),
+            ty,
+        };
+        let bound = HashMap::from([
+            (a.id, instance(refined.clone())),
+            (b.id, instance(bool_ty.clone())),
+        ]);
+        let pair = Type::Tuple(vec![Type::Param(a), refined]);
+        let Type::Tuple(parts) = substitute(&pair, &bound) else {
+            unreachable!()
+        };
+        for (part, expected) in parts.iter().zip([param, bool_ty]) {
+            assert_eq!(part.peel_refinements(), &expected);
+            assert_eq!(part.refinements()[0].predicate.ty, expected);
+        }
+    }
+
+    #[test]
     fn generalization_retains_and_instantiates_classifier_dependencies() {
         use crate::ccl::{PolyParam, TypeKind, TypeParam};
         let a = TypeParam::generalized("A", None);
@@ -2283,20 +2331,30 @@ mod tests {
         );
     }
 
-    /// A function's domain and codomain can share a predicate, but only the latter
-    /// stands under its binder. The next component is outside it again.
-    #[test]
-    fn a_shared_predicate_is_visited_in_each_enclosing_scope() {
-        let k = Name::from("k");
+    /// A shared predicate's free read of `k` changes scope in the codomain alone.
+    /// The same walk shares the result across an unrelated binder.
+    #[rstest::rstest]
+    #[case("k", true)]
+    #[case("other", false)]
+    fn a_shared_predicate_is_visited_in_each_relevant_scope(
+        #[case] binder: &str,
+        #[case] reads_binder: bool,
+    ) {
+        let k = Name::from(binder);
         let int = Type::Base(BaseType::Int);
-        let positive = Expr::binop(
+        let above_k = Expr::binop(
             Expr::var(Name::elem()).with_ty(int.clone()),
             BinOpKind::Compare(CompareKind::Greater),
-            Expr::lit(Lit::int(0)).with_ty(int.clone()),
+            Expr::var("k").with_ty(int.clone()),
         )
         .with_ty(Type::Base(BaseType::Bool));
-        let refined = Type::refined_one(int, Refinement::born(Rc::new(positive)));
-        let f = Type::pi(k.clone(), refined.clone(), refined.clone());
+        let refined = Type::refined_one(int, Refinement::born(Rc::new(above_k)));
+        // Keep the binder open and the predicate shared across all three slots.
+        let mut f = Type::pi(k.clone(), refined.clone(), refined.clone());
+        let Type::Fun { codomain, .. } = &mut f else {
+            unreachable!()
+        };
+        **codomain = refined.clone();
         let mut pair = Type::Tuple(vec![f, refined]);
         let mut scopes = Vec::new();
         let mut scope = Vec::new();
@@ -2310,7 +2368,11 @@ mod tests {
             },
         );
         assert!(scope.is_empty());
-        assert_eq!(scopes, [vec![Name::elem()], vec![k, Name::elem()]]);
+        if reads_binder {
+            assert_eq!(scopes, [vec![Name::elem()], vec![k, Name::elem()]]);
+        } else {
+            assert_eq!(scopes, [vec![Name::elem()]]);
+        }
     }
 
     /// One cache serves every node of the walk, and nodes sit under different binders: a type
