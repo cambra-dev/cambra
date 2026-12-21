@@ -894,6 +894,13 @@ on the shared source while keeping its keys. When the walk revisits the rebuilt 
 inner side already holds values. A raw key read or a lookup of a different collection rules
 out moving these lookups together.
 
+The outer side can carry a lookup when strength immediately follows `𝐶 ▷ map_domain` and
+still pairs the original row. Every outer-key read must look up that same typed binding.
+The binding must deliver a primitive cell with each key, as a direct source read or a literal
+list does. Other producers can expose a key while its scalar is pending. Strength still feeds
+the original key to the inner source. A sparse lookup into a different binding stays in the
+mapped body, since a miss there can leave an empty collection under an existing outer key.
+
 Inner factoring can move a lookup at the start of the entire mapped body. It requires a pure,
 non-dependent source and lookup collection. When the body starts with `.1 ≫ 𝐿`, the type of the
 inner value must equal the lookup's key type and `𝐿` must return an unrefined primitive.

@@ -6,18 +6,31 @@ use crate::ccl::lambda_elim::typed_tuple;
 use crate::ccl::provenance;
 use crate::ccl::subst::is_dependent;
 use crate::ccl::{
-    BinOpKind, Builtin, Duplicate, Expr, ProjKey, RecordEntry, Type, TypedExprNode as Node,
+    BinOpKind, Builtin, Duplicate, Expr, Name, ProjKey, RecordEntry, Type, TypedExprNode as Node,
 };
 use itertools::Either;
+use std::collections::HashMap;
 
 /// Apply one rewrite. The strength walk inspects the rebuilt pair before trying the next rule.
-pub(super) fn rewrite_pair(site: provenance::NodeId, strength: &mut Expr, map: &mut Expr) -> bool {
+pub(super) fn rewrite_pair(
+    site: provenance::NodeId,
+    preceding: Option<&Expr>,
+    complete_bindings: &HashMap<Name, bool>,
+    strength: &mut Expr,
+    map: &mut Expr,
+) -> bool {
     let _recording = provenance::enter(
         site,
         "planning.strength_rewrites.pushdown",
         provenance::Nature::Machinery,
     );
-    let Some((pushed, residual)) = factor(strength, map, &[Side::Inner, Side::Outer]) else {
+    let Some((pushed, residual)) = factor(
+        preceding,
+        complete_bindings,
+        strength,
+        map,
+        &[Side::Inner, Side::Outer],
+    ) else {
         return false;
     };
     *strength = pushed;
@@ -342,14 +355,14 @@ impl<'a> Read<'a> {
 enum ReadMatcher<'a> {
     Eager(Side),
     WholeBodyLookup(&'a [Expr]),
-    SharedCollection(&'a Expr),
+    SharedCollection(Side, &'a Expr),
 }
 
 impl<'a> ReadMatcher<'a> {
     fn side(&self) -> Side {
         match self {
-            Self::Eager(side) => *side,
-            Self::WholeBodyLookup(_) | Self::SharedCollection(_) => Side::Inner,
+            Self::Eager(side) | Self::SharedCollection(side, _) => *side,
+            Self::WholeBodyLookup(_) => Side::Inner,
         }
     }
 
@@ -360,11 +373,11 @@ impl<'a> ReadMatcher<'a> {
                 Some((Read::Projected(&steps[1..2]), &steps[2..]))
             }
             Self::WholeBodyLookup(_) => None,
-            Self::SharedCollection(collection) => {
+            Self::SharedCollection(side, collection) => {
                 let [key, lookup, tail @ ..] = steps else {
                     return None;
                 };
-                if !Side::Inner.reads(key)
+                if !side.reads(key)
                     || !matches!((&lookup.node, &collection.node),
                         (Node::Var(read), Node::Var(name)) if read == name)
                     || lookup.ty != collection.ty
@@ -441,6 +454,11 @@ fn shared_key_collection(source: &Expr) -> Option<&Expr> {
     if !is_builtin(function, Builtin::Const) {
         return None;
     }
+    key_collection(keys)
+}
+
+/// The complete key enumeration of a pure, named collection.
+fn key_collection(keys: &Expr) -> Option<&Expr> {
     let Node::Apply {
         argument: collection,
         function,
@@ -678,7 +696,13 @@ fn lookup_prefix<'a>(body: &'a Expr, source_ty: &Type) -> Option<&'a [Expr]> {
 
 /// Factor one side of the paired row at a time. An inner fold maps over the values of
 /// the collection source. An outer fold becomes the part strength pairs with those values.
-fn factor(strength: &Expr, map: &Expr, sides: &[Side]) -> Option<(Expr, Expr)> {
+fn factor(
+    preceding: Option<&Expr>,
+    complete_bindings: &HashMap<Name, bool>,
+    strength: &Expr,
+    map: &Expr,
+    sides: &[Side],
+) -> Option<(Expr, Expr)> {
     let Node::Apply {
         argument,
         function: builtin,
@@ -708,12 +732,25 @@ fn factor(strength: &Expr, map: &Expr, sides: &[Side]) -> Option<(Expr, Expr)> {
     sides.iter().find_map(|&side| {
         let eager = (!narrows_keys).then_some(ReadMatcher::Eager(side));
         let matchers = match side {
-            Side::Outer => [None, eager],
+            Side::Outer => {
+                let shared = (!narrows_keys && operands.part.is_none())
+                    .then(|| preceding.and_then(key_collection))
+                    .flatten()
+                    .filter(|collection| {
+                        // The key enumeration can see a held key before its value
+                        // arrives. Require the producer to deliver both together.
+                        matches!(&collection.node, Node::Var(name) if complete_bindings.get(name) == Some(&true))
+                            && matches!(collection.ty.codomain(), Some(Type::Base(_)))
+                            && collection.ty.domain() == operands.source_ty.domain()
+                    })
+                    .map(|collection| ReadMatcher::SharedCollection(side, collection));
+                [shared, eager]
+            }
             Side::Inner => {
                 let shared = (!narrows_keys)
                     .then(|| shared_key_collection(operands.source))
                     .flatten()
-                    .map(ReadMatcher::SharedCollection);
+                    .map(|collection| ReadMatcher::SharedCollection(side, collection));
                 let lookup = is_pure_non_dependent(&operands.source.ty)
                     .then(|| lookup_prefix(body, operands.source_ty))
                     .flatten()
@@ -742,7 +779,7 @@ fn factor_reads<'a>(
     } = *operands;
     let side = matcher.side();
     let shared_collection = match matcher {
-        ReadMatcher::SharedCollection(collection) => Some(&collection.ty),
+        ReadMatcher::SharedCollection(Side::Inner, collection) => Some(&collection.ty),
         _ => None,
     };
     let mut reads = Reads {
@@ -878,14 +915,15 @@ mod tests {
             let [strength, map] = steps.as_mut_slice() else {
                 unreachable!()
             };
-            let (outer_strength, outer_map) = factor(strength, map, &[Side::Outer]).unwrap();
+            let (outer_strength, outer_map) =
+                factor(None, &HashMap::new(), strength, map, &[Side::Outer]).unwrap();
             let outer_first =
                 Expr::compose(vec![outer_strength, outer_map]).with_ty(term.ty.clone());
             assert_eq!(
                 symbolic(&outer_first),
                 "(xs ▷ map_domain ▷ const, (id, 0 ▷ const) ▷ zip ≫ gt) ▷ strength_over ≫ (.1 ≫ xs ≫ neg, .0) ▷ zip ▷ map"
             );
-            assert!(rewrite_pair(id, strength, map));
+            assert!(rewrite_pair(id, None, &HashMap::new(), strength, map));
             assert_eq!(
                 symbolic(&first_visit),
                 "(xs ▷ map_domain ≫ xs) ▷ const ▷ strength_over ≫ (.1 ≫ neg, (.0, 0 ▷ const) ▷ zip ≫ gt) ▷ zip ▷ map"
@@ -921,7 +959,7 @@ mod tests {
         let keys = Type::UIntRange(3);
         let collection = data_fun_ty(keys.clone(), int_ty());
         let stage = |name, input: Type, scalar: Option<Expr>| {
-            let lookup = Expr::var(crate::ccl::Name::from(name)).with_ty(collection.clone());
+            let lookup = Expr::var(Name::from(name)).with_ty(collection.clone());
             let key_set = data_fun_ty(keys.clone(), keys.clone());
             let domain = apply_primitive(lookup.duplicate(), Builtin::MapDomain, key_set.clone());
             let source = apply_primitive(domain, Builtin::Const, fun_ty(input.clone(), key_set));
@@ -986,7 +1024,7 @@ mod tests {
             let [strength, map] = steps.as_mut_slice() else {
                 unreachable!()
             };
-            rewrite_pair(site, strength, map)
+            rewrite_pair(site, None, &HashMap::new(), strength, map)
         };
         assert_eq!(
             symbolic(&traced),
@@ -1119,6 +1157,159 @@ mod tests {
                 vec![Value::index(0), Value::index(0)],
                 vec![Value::index(0), Value::index(2)],
             ]
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::same_binding("xs", "[100, 200]", true, &[100, 100, 200, 200])]
+    #[case::sparse_lookup("ys", "[100, 200]", false, &[300, 300])]
+    #[case::unproven_producer("xs", "[x + 1 for x in [100, 200]]", false, &[101, 101, 201, 201])]
+    #[case::open_source("xs", "source1()", true, &[100, 100])]
+    fn outer_lookup_requires_complete_values_from_the_same_key_collection(
+        #[case] lookup: &str,
+        #[case] binding: &str,
+        #[case] moves: bool,
+        #[case] expected: &[i64],
+    ) {
+        use crate::ccl::context::{GlobalContext, Phase};
+        use crate::ccl::lambda_elim::{id, zip_pair};
+        use crate::ccl::load::LoadedProgram;
+        use crate::ccl::{Lit, Occurrence};
+        use crate::interpreter::operator_conversion::{OpConversionContext, convert_to_operators};
+        use crate::interpreter::tile_operators::test_helpers::{ReadInPipeline, consume_breakers};
+        use crate::interpreter::{
+            CurryLevel, Extent, Predicate, SubscribeContext, TestDataSource, Value,
+        };
+
+        let open_source = binding == "source1()";
+        let sparse = lookup == "ys";
+        let test_source = || TestDataSource::new("source1", int_ty(), Extent::Base(BaseType::Int));
+        let mut compiler = GlobalContext::default();
+        compiler.register_source(test_source());
+        let plan = |program| {
+            compiler
+                .sources_and_sinks()
+                .compile_to(&LoadedProgram::test(program), Phase::Planning)
+                .unwrap()
+        };
+        let xs = plan(binding);
+        let key = xs.ty.domain().unwrap();
+        let keys = apply_primitive(
+            Expr::var("xs").with_ty(xs.ty.clone()),
+            Builtin::MapDomain,
+            data_fun_ty(key.clone(), key.clone()),
+        );
+        let inner = plan("[1, 2]");
+        let source = apply_primitive(
+            inner.duplicate(),
+            Builtin::Const,
+            fun_ty(key.clone(), inner.ty.clone()),
+        );
+        let strength = strength_over(source, &FunKind::Compute);
+        let paired = strength.ty.codomain().unwrap();
+        let row = paired.codomain().unwrap();
+        let read = Expr::var(lookup).with_ty(xs.ty.clone());
+        let outer = Expr::proj_index(0).with_ty(fun_ty(row.clone(), key.clone()));
+        let body = compose([outer, read], fun_ty(row, int_ty()));
+        let map = apply_primitive(body, Builtin::Map, fun_ty(paired, inner.ty.clone()));
+        let output = data_fun_ty(key, inner.ty.clone());
+        let term = compose([keys, strength, map], output.clone());
+
+        let root = |term| {
+            let body = if sparse {
+                let bool_ty = Type::Base(BaseType::Bool);
+                let zero = apply_primitive(
+                    Expr::lit(Lit::int(0)).with_ty(int_ty()),
+                    Builtin::Const,
+                    fun_ty(int_ty(), int_ty()),
+                );
+                let args = zip_pair(
+                    id().with_ty(fun_ty(int_ty(), int_ty())),
+                    zero,
+                    &FunKind::Compute,
+                );
+                let gt = Expr::builtin(Builtin::BinOp(BinOpKind::Compare(CompareKind::Greater)))
+                    .with_ty(fun_ty(pair_ty(), bool_ty.clone()));
+                let predicate = compose([args, gt], fun_ty(int_ty(), bool_ty));
+                let filter =
+                    apply_primitive(predicate, Builtin::FilterValues, fun_ty(int_ty(), int_ty()));
+                // FilterValues can omit a position without changing the map's static type.
+                let ys = compose([plan("[0, 300]"), filter], xs.ty.clone());
+                Expr::let_bind("ys", Occurrence::mint(), ys, term).with_ty(output.clone())
+            } else {
+                term
+            };
+            Expr::let_bind("xs", Occurrence::mint(), xs.duplicate(), body).with_ty(output.clone())
+        };
+        let original = root(term.duplicate());
+        let mut rewritten = root(term);
+        run(&mut rewritten);
+        if moves {
+            let plan = symbolic(&rewritten);
+            assert!(plan.contains("in xs ▷ map_domain ≫ ("), "{plan}");
+            assert!(plan.ends_with(", xs) ▷ strength_over ≫ .0 ▷ map"), "{plan}");
+        } else {
+            assert_eq!(rewritten, original);
+        }
+        let evaluate = |root: &Expr| {
+            crate::ccl::planning::std_checker().check(root).unwrap();
+            let mut context = OpConversionContext::new();
+            if open_source {
+                let feed = test_source();
+                {
+                    let mut feed = feed.write().unwrap();
+                    feed.add_data(&[(Value::UInt(0), Value::int(100))]);
+                    feed.set_yield_predicate(Predicate::at_or_below(Value::UInt(0)));
+                }
+                context.register_source("source1", feed.runtime());
+            }
+            let op = convert_to_operators(root, &mut context).unwrap();
+            let guard = op.tiling().universal_guard();
+            let mut producer =
+                op.subscribe(guard.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+            consume_breakers(&*producer);
+            let mut tile = producer.read_in_pipeline(guard);
+            tile.compact();
+            tile
+        };
+        let before = evaluate(&original);
+        let after = evaluate(&rewritten);
+        assert_eq!(before.is_terminal(), !open_source);
+        assert_eq!(after.is_terminal(), !open_source);
+        for level in [CurryLevel::OUTERMOST, CurryLevel::new(1)] {
+            assert_eq!(before.completion_at(level), after.completion_at(level));
+        }
+        for depth in [1, 2] {
+            assert_eq!(before.row_paths_at(depth), after.row_paths_at(depth));
+        }
+        let outer_rows = if open_source { 1 } else { 2 };
+        let outer_key = |key| {
+            if open_source {
+                Value::UInt(key)
+            } else {
+                Value::index(key)
+            }
+        };
+        assert_eq!(
+            after.row_paths_at(1),
+            (0..outer_rows)
+                .map(|key| vec![outer_key(key)])
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            after.row_paths_at(2),
+            (u64::from(sparse)..outer_rows)
+                .flat_map(|key| (0..2).map(move |i| vec![outer_key(key), Value::index(i)]))
+                .collect::<Vec<_>>()
+        );
+        let leaf = CurryLevel::new(2);
+        assert_eq!(before.values_at(leaf), after.values_at(leaf));
+        let values = after.values_at(leaf);
+        assert_eq!(
+            (0..values.len())
+                .map(|i| values.index_at(i))
+                .collect::<Vec<_>>(),
+            expected.iter().copied().map(Value::int).collect::<Vec<_>>()
         );
     }
 
