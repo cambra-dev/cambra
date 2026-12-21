@@ -251,6 +251,13 @@ fn spine(expr: Expr, muts: &Muts, open: &mut Open) -> Expr {
                     } else {
                         operand(*bound_expr, muts, open, &mut minted)
                     };
+                // A result obtained through a loan denotes the value this call returned.
+                // Keep that name in a lifted type. The call still closes the segments it writes.
+                if let TypedExprNode::Apply { argument, .. } = &bound_expr.node
+                    && lends_place(argument)
+                {
+                    binding.transparency = BindingTransparency::Opaque;
+                }
                 close_written(&bound_expr, muts, open);
                 let inner = if binding.parameter_mode == crate::ccl::place::ParameterMode::Borrow {
                     under_params(muts, std::slice::from_ref(&binding))
@@ -343,6 +350,18 @@ fn spine(expr: Expr, muts: &Muts, open: &mut Open) -> Expr {
             }
         }
     })
+}
+
+/// A loan in a call's argument, including a parameter list.
+fn lends_place(argument: &Expr) -> bool {
+    match &argument.node {
+        TypedExprNode::Borrow(_) => true,
+        TypedExprNode::Arguments(items) | TypedExprNode::Tuple(items) => {
+            items.iter().any(lends_place)
+        }
+        TypedExprNode::Let { body, .. } => lends_place(body),
+        _ => false,
+    }
 }
 
 /// Whether `e` is `x ▷ await_final` for a mutable variable `x` in `muts`.

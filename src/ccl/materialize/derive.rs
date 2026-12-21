@@ -172,6 +172,7 @@ pub(crate) fn derive(
     expr: Expr,
     views: &Views,
     option: Option<&Rc<NominalDecl>>,
+    declared: &crate::ccl::transact_phase::entry_accesses::DeclaredReads,
 ) -> Result<Expr, super::Refusal> {
     if views.is_empty() {
         return Ok(expr);
@@ -211,6 +212,7 @@ pub(crate) fn derive(
     let mut insertions: Vec<(NodeId, Vec<Insertion>)> = Vec::new();
     let mut residuals: HashMap<NodeId, Expr> = HashMap::new();
     let mut declarations = HashMap::<NodeId, NodeId>::new();
+    let mut bodies = HashMap::new();
     for (name, view) in &views.found {
         let at = position(name).expect("a view is bound on the root chain");
         let TypedExprNode::Let { bound_expr, .. } = &chain[at].node else {
@@ -219,6 +221,7 @@ pub(crate) fn derive(
         let TypedExprNode::Lambda { body, .. } = &bound_expr.node else {
             unreachable!("a `def` binds a lambda")
         };
+        bodies.insert(name.clone(), (chain[at].node_id(), body.capabilities.set()));
         // A view takes no parameters or type arguments. Inference can specialize it
         // at several calls, but each binding reads the same maintained value.
         if let Some(first) = declarations.get(&view.def) {
@@ -406,6 +409,42 @@ pub(crate) fn derive(
         }
         residuals.insert(chain[at].node_id(), drop_unread_cells(residual));
     }
+    // Calls still state the original body's reads. Restate the reads that body
+    // accounted for before inlining the replacement, preserving extra clauses.
+    let mut expr = expr;
+    fn restate(
+        e: &mut Expr,
+        bodies: &HashMap<Name, (NodeId, crate::ccl::capabilities::CapabilitySet)>,
+        residuals: &HashMap<NodeId, Expr>,
+        declared: &crate::ccl::transact_phase::entry_accesses::DeclaredReads,
+    ) -> bool {
+        let mut changed = false;
+        if let TypedExprNode::Apply { function, .. } = &e.node
+            && let TypedExprNode::Var(name) = &function.node
+            && let Some((id, original)) = bodies.get(name)
+        {
+            let mut own = e.own_capabilities.set();
+            own.requires.retain(|r| {
+                !(r.reads_cell()
+                    && r.footprint().is_some_and(|region| {
+                        region.path.is_empty()
+                            && region.binding().is_some_and(|n| !declared.protects(n))
+                    })
+                    && original.requires.contains(r))
+            });
+            e.own_capabilities = crate::ccl::capabilities::of_parts(&[
+                &crate::ccl::capabilities::Capabilities::known(own),
+                &residuals[id].capabilities,
+            ]);
+            changed = true;
+        }
+        e.walk_children_mut(|child| changed |= restate(child, bodies, residuals, declared));
+        if changed {
+            e.absorb_children_capabilities();
+        }
+        changed
+    }
+    restate(&mut expr, &bodies, &residuals, declared);
     Ok(rebuild(expr, &mut insertions, &mut residuals))
 }
 

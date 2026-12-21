@@ -3384,3 +3384,42 @@ fn storefront_script_typechecks(#[values(1, 2, 3, 4)] seed: u64) {
         .replace("out << storefront()", "_ = storefront()");
     compile_to(&LoadedProgram::test(input), Phase::Infer).expect("the updates typecheck");
 }
+
+/// The original body explains its source read. An explicit source read
+/// stays an obligation when the residual reads only the result map.
+#[rstest]
+#[case::inferred("", true)]
+#[case::written(", ReadCell(orders)", false)]
+fn a_helper_selects_one_entry_of_the_residual(#[case] clause: &str, #[case] source_point: bool) {
+    let code = indoc! {r#"
+        orders: Cell(Map(Int, {sku: Int, qty: Int})) := empty_map()
+        total: Cell(Int) := 0
+        @Materialize
+        def sums() => Map(Int, Int) requires TransactionCLAUSE:
+            box([sum([o.qty for o in g]) for g in groupby([o for o in values(orders) if o.qty > 1], \o -> o.sku)])
+        def qty_of(k: Int) => Int requires Transaction:
+            match sums()[k]:
+                case Option::some(n): n
+                case Option::none: 0
+        for q in [2, 4, 1, 3]:
+            with begin():
+                orders[1] := (sku=1, qty=q)
+                total += qty_of(1)
+    "#}.replace("CLAUSE",clause);
+    check_view(
+        &format!("{code}out = test_sink()\nout << history(total)\n"),
+        "[(): [1: 2, 2: 6, 3: 6, 4: 9]]",
+    );
+    let code = format!("{code}history(total)\n");
+    let points = planned_point_reads(&code);
+    let plans = planned_entry_accesses(&code);
+    for (root, expected) in [
+        ("orders", source_point.then_some((1, 0))),
+        ("sums'count", Some((0, 2))),
+        ("sums'0", Some((1, 2))),
+    ] {
+        let got = planned_observations(plans[0].as_ref(), "reads", root);
+        assert_eq!(got, expected);
+        assert_eq!(points[0].iter().any(|n| n == root), expected.is_some());
+    }
+}

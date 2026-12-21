@@ -1474,6 +1474,12 @@ and transaction planning relative to the inlined transaction without maintenance
 
 ### Moving the derivation after inference
 
+A direct call of a function whose body is replaced receives the residual's reads. A whole
+cell read explained by the original body leaves the call only if no written clause can
+require it. All extra requirements and effects stay. The residual is then inlined like
+any other function. A caller selecting an entry of its returned map can narrow that read
+under the [entry validation rules](mutability.md#validation-is-sound-when-every-dependency-is-observed).
+
 The derivation runs after inference, on a typed tree:
 
 - **The view's term, once.** The first inlining keeps a materialized view's binding and leaves

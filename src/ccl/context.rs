@@ -3410,6 +3410,7 @@ fn run_passes(
         }
         None => HashSet::new(),
     };
+    let declared_reads = transact_phase::entry_accesses::DeclaredReads::of(&expr);
     // A view's binder, while its `let` still has the node lowering recorded: monomorphization
     // binds a specialization of it under `Name::mono` of this name.
     let view_binders =
@@ -3568,8 +3569,9 @@ fn run_passes(
         // term; the residual is then inlined at each call.
         let views = crate::ccl::materialize::Views::find(&expr, &view_binders);
         let expr = inline::inline_compute_lambdas(expr, &views.inlining());
-        let expr = crate::ccl::materialize::derive(expr, &views, std_option.as_ref())
-            .map_err(Refused::View)?;
+        let expr =
+            crate::ccl::materialize::derive(expr, &views, std_option.as_ref(), &declared_reads)
+                .map_err(Refused::View)?;
         if derive_only {
             return Ok(expr);
         }
@@ -3579,7 +3581,8 @@ fn run_passes(
             let after = crate::ccl::materialize::ViewInlining::after_derivation(&expr);
             inline::inline_compute_lambdas(expr, &after)
         };
-        let expr = crate::ccl::materialize::splice(expr).map_err(Refused::Unsupported)?;
+        let mut expr = crate::ccl::materialize::splice(expr).map_err(Refused::Unsupported)?;
+        transact_phase::entry_accesses::select_inlined_reads(&mut expr, &declared_reads);
         let expr = transact_phase::materialize_ref_accesses(expr).map_err(Refused::Unsupported)?;
         inline::check_parameter_lists_eliminated(&expr).map_err(Refused::Unsupported)?;
         crate::ccl::observe_world::check_filters(&expr)
