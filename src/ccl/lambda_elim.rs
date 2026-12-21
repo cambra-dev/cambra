@@ -1512,7 +1512,16 @@ fn reads_in_collection_domain(param: &Name, ty: &Type) -> bool {
                 FunKind::Compute => false,
                 FunKind::Var(v) => v.resolved().is_data(),
             };
+            // A sum's candidates are the domains its collection may have, so a candidate
+            // reading `param` is a domain reading it.
+            let candidate_reads = || {
+                fun_kind.witnesses().iter().any(|w| {
+                    w.types()
+                        .any(|c| crate::ccl::subst::type_free_vars(c).contains(param))
+                })
+            };
             data && (crate::ccl::subst::type_free_vars(domain).contains(param)
+                || candidate_reads()
                 || (!binder.binds(param) && reads_in_collection_domain(param, codomain)))
         }
         Type::Tuple(ts) | Type::OpenTuple(ts) => {

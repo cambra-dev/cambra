@@ -2181,11 +2181,62 @@ pub(crate) struct FeedSite {
     /// emits the reply only there; its path also joins the commit gate so the
     /// firing position appends a change carrying the tap.
     fire: Expr,
+    /// The feed's tap itself, where a merged tuple's slot already holds it
+    /// ([`WriterWalk::merge_as_tuple`]): `` `fired `` of the value exactly where `fire` holds,
+    /// and `` `idle `` elsewhere. `value` and `fire` are then reads of it, and the decision
+    /// carries the tap as it stands rather than gating its value by `fire` once more, which
+    /// would rebuild the same tap. `None` while the feed is a value and a path.
+    tap: Option<Expr>,
     /// How many loop levels `value` already holds, curried outermost first: 0 for a
     /// value fed here, one per loop for an inner loop's whole tap collection.
     pub(crate) levels: usize,
     /// The site of the feed the values came from ([`crate::ccl::site`]).
     pub(crate) fed_at: Option<Rc<crate::ccl::site::Site>>,
+}
+
+impl FeedSite {
+    /// The feed's tap: `` `fired `` of its value where it fires and `` `idle `` elsewhere.
+    fn tap(&self) -> Expr {
+        match &self.tap {
+            Some(tap) => tap.duplicate(),
+            None => crate::ccl::ccl_utils::tap_gated(
+                self.fire.duplicate(),
+                self.value.value.duplicate(),
+                self.value.row.clone(),
+            ),
+        }
+    }
+
+    /// The terms leaving a branch with the feed: its tap where it holds one, else its value
+    /// and path.
+    fn leaving(&self) -> Vec<&Expr> {
+        match &self.tap {
+            Some(tap) => vec![tap],
+            None => vec![&self.value.value, &self.fire],
+        }
+    }
+
+    /// Close the feed over `kept`, the bindings of the scope it leaves.
+    fn close(&mut self, kept: &[Kept]) {
+        close_in_place(&mut self.value, kept);
+        self.fire = close_over(std::mem::take(&mut self.fire), kept);
+        if let Some(tap) = &mut self.tap {
+            *tap = close_over(std::mem::take(tap), kept);
+        }
+    }
+
+    /// Put the feed under `condition`: it fires where it did and `condition` holds.
+    fn gate(&mut self, condition: &Expr) {
+        if is_true_lit(condition) {
+            return;
+        }
+        if let Some(tap) = &mut self.tap {
+            let ty = tap.ty.clone();
+            let idle = crate::ccl::ccl_utils::tap_idle(self.value.row.clone());
+            *tap = guard_case(condition.duplicate(), std::mem::take(tap), idle, ty);
+        }
+        self.fire = conjoin_path(condition, &self.fire);
+    }
 }
 
 /// A writer body's parameter `p`: the snapshot of each variable the writer reads, one slot
@@ -2690,6 +2741,7 @@ pub(crate) fn fold_induction_loop(
         loop_body,
         declared,
         &EditSlots::new(),
+        &mut Observations::default(),
     )
 }
 
@@ -2708,6 +2760,7 @@ fn fold_with_edit_slots(
     loop_body: Expr,
     declared: &Declared,
     edits: &EditSlots,
+    observations: &mut Observations,
 ) -> InductionFold {
     let carried;
     let (target, iter, loop_body) = if reads_position(position, &loop_body, &fun_parts(&iter.ty).1)
@@ -2810,8 +2863,20 @@ fn fold_with_edit_slots(
         .collect();
     let mut walk = WriterWalk::new(env, &mut feed_counter, None, writes, declared);
     walk.edit_slots = edits.clone();
+    walk.observations = std::mem::take(observations);
+    // A loop accumulator reads earlier positions. Its lookup is not a snapshot read.
+    if !accs.is_empty() && !walk.observations.lookups.is_empty() {
+        entry_accesses::visit_all(&loop_body, &mut |term| {
+            if let Some(observer) = walk.observations.lookups.get(&term.node_id())
+                && accs.iter().any(|acc| acc.name == observer.root)
+            {
+                walk.observations.missed.insert(observer.slot.clone());
+            }
+        });
+    }
     let mut kept = Vec::new();
     walk.walk(loop_body, &mut kept);
+    *observations = std::mem::take(&mut walk.observations);
     // The opaque writer body: `λ __p → ⟨chain⟩ ending in the decision`.
     let (body_lam, feeds, _) = walk.body(kept, param, None);
 
@@ -3606,17 +3671,36 @@ fn assert_statement_end(end: &Expr) {
 /// a write under an `if` read by the commit arm, pairs with the reader's input in a `zip`
 /// (`operator_conversion`'s `Var` arm), and that zip never completes on a boxed binding.
 pub(crate) fn keeps(value: &Expr) -> bool {
+    keeps_shape(value) && crate::ccl::subst::type_free_vars(&value.ty).is_empty()
+}
+
+/// Whether `value` is of a shape [`keeps`] keeps, whatever its type names: not a lambda, a cast,
+/// a literal or a sum.
+fn keeps_shape(value: &Expr) -> bool {
     !matches!(
         value.node,
         TypedExprNode::Lambda { .. }
             | TypedExprNode::Cast { .. }
             | TypedExprNode::Lit(_)
             | TypedExprNode::List(_)
-    ) && crate::ccl::subst::type_free_vars(&value.ty).is_empty()
-        && !matches!(
-            value.ty.peel_refinements(),
-            Type::Fun { fun_kind, .. } if !fun_kind.witnesses().is_empty()
-        )
+    ) && !matches!(
+        value.ty.peel_refinements(),
+        Type::Fun { fun_kind, .. } if !fun_kind.witnesses().is_empty()
+    )
+}
+
+/// A transparent binding stays in the writer if every name its type still reads at lambda
+/// elimination leaves the scope with it. A value refinement may read the snapshot directly.
+/// A data domain or a witness projection keeps its dependencies through erasure.
+fn keeps_under(value: &Expr, kept: &[Kept]) -> bool {
+    if !keeps_shape(value) {
+        return false;
+    }
+    let mut ty = value.ty.clone();
+    crate::ccl::erase_refinements::erase_in_type(&mut ty);
+    crate::ccl::subst::type_free_vars(&ty)
+        .iter()
+        .all(|n| kept.iter().any(|k| k.binders().contains(&n)))
 }
 
 /// `guard`, a branch guard of a writing `Case` the walk merges, bound once in `kept` where it
@@ -3683,6 +3767,24 @@ fn bind_value(kept: &mut Vec<Kept>, name: &Name, occurrence: Occurrence, value: 
     read
 }
 
+/// Check each arm at the merge that introduces its tap. A nested merge has already checked
+/// its own branches. The enclosing arm must pass that tap through unchanged.
+#[cfg(any(debug_assertions, test))]
+fn check_write_tap(tap: &Expr, written: bool, inherited: Option<&Expr>) {
+    use crate::ccl::{FieldKey, V_FIRED, V_IDLE};
+    let valid = match inherited {
+        Some(previous) => tap == previous,
+        None => matches!(&tap.node, TypedExprNode::Apply { function, .. }
+            if matches!(&function.node, TypedExprNode::Builtin(Builtin::VariantWrap(FieldKey::Name(tag)))
+                if *tag == if written { V_FIRED } else { V_IDLE })),
+    };
+    assert!(
+        valid,
+        "a held tap fires exactly on the paths that write the variable: {}",
+        symbolic(tap)
+    );
+}
+
 /// One branch of a `Case` the writer walk has walked, before its values are closed over
 /// its bindings ([`WriterWalk::walk_case`]).
 struct Arm {
@@ -3704,6 +3806,20 @@ struct Arm {
     /// The feeds the branch makes, in the walk's `feeds`, each with its value and fire path
     /// relative to the branch.
     feeds: std::ops::Range<usize>,
+}
+
+/// The transaction and its nested writers discharge one set of pending lookups. Only
+/// the transaction collects their taps. A nested writer leaves them in its history.
+#[derive(Default)]
+struct Observations {
+    /// The entry observations the walk feeds where the block evaluates their keys, each by its
+    /// lookup's key occurrence (`transact_phase::entry_accesses::EntryPlan`).
+    lookups: HashMap<NodeId, Rc<Observer>>,
+    /// The slots of the observations, which the decision carries in `entry_accesses` rather
+    /// than as taps.
+    slots: HashSet<Name>,
+    /// The slots with a key the walk could not observe.
+    missed: HashSet<Name>,
 }
 
 /// The walk that builds a writer body from its block of statements: a mutation loop's body
@@ -3744,8 +3860,8 @@ pub(crate) struct WriterWalk<'a> {
     /// The variables written on some paths that the block does not read, so no snapshot stands
     /// in for them on the others (`transact_phase::txn_keys`). Each holds its tap in `env`,
     /// `` `fired(𝑣) `` where a path wrote `𝑣` and `` `idle `` elsewhere, until a write on the
-    /// spine gives it a value on every path. The decision reads the written value off the tap
-    /// where the write fires ([`body`](Self::body)).
+    /// spine gives it a value on every path. The tap is `` `fired `` exactly on the paths that
+    /// write the variable, so the decision writes the tap as it stands ([`body`](Self::body)).
     held_as_taps: HashSet<Name>,
     /// Each write, in walk order: the variable written and the path it is written on,
     /// relative to the branch the walk is in.
@@ -3765,14 +3881,7 @@ pub(crate) struct WriterWalk<'a> {
     named_at: HashMap<Name, NodeId>,
     /// Each mutable variable's value type, which an inner loop's fold reads.
     declared: &'a Declared,
-    /// The entry observations the walk feeds where the block evaluates their keys, each by its
-    /// lookup's key occurrence (`transact_phase::entry_accesses::EntryPlan`).
-    entry_lookups: HashMap<NodeId, Rc<Observer>>,
-    /// The slots of the observations, which the decision carries in `entry_accesses` rather
-    /// than as taps.
-    entry_slots: HashSet<Name>,
-    /// The slots with a key the walk could not observe.
-    entry_missed: HashSet<Name>,
+    observations: Observations,
     /// The projected roots the block reads back only by keyed lookups ([`keyed_read_back`]).
     /// Each such lookup resolves through the edits that precede it ([`Self::resolve_keyed`]),
     /// so the root holds no whole value inside the block.
@@ -3937,37 +4046,44 @@ fn projected_roots(block: &Expr) -> (HashSet<Name>, HashSet<Name>, HashSet<Name>
     (roots, looped, whole)
 }
 
-/// An inner loop's edits, a collection over the loop's positions, boxed to a sum where the
-/// loop's source is one: `𝑒 ▷ box : Σ (σ : 𝐾). σ ⤇ 𝐸` for a source `Σ (σ : 𝐾). σ ⤇ 𝑉`. The
-/// positions are then a witness of the edits' own type rather than of the source, which the
-/// writer computes and the decision leaves.
+/// Close a loop slot over its positions before it leaves the writer. Both a boxed source
+/// and a domain projected from a box state the kind of the slot's witness.
 fn box_over_source(view: &mut FeedValue, iter: &Expr) {
     let source = source_fun(&iter.ty);
     let source = source.peel_refinements();
-    if source.sum().is_none() {
+    let Some(domain) = source.domain() else {
         return;
-    }
-    let Type::Fun {
-        binder,
-        fun_kind,
-        domain,
-        capabilities,
-        ..
-    } = source.clone()
-    else {
-        unreachable!("a sum is a data function")
     };
-    let edit = view
+    let row = view
         .row
         .read_view()
         .codomain()
-        .expect("a loop's edits form a collection");
-    let target = Type::Fun {
-        binder,
-        fun_kind,
-        domain,
-        codomain: Box::new(without_value_refinements_reading_names(&edit)),
-        capabilities,
+        .expect("a loop slot is a collection");
+    let row = without_value_refinements_reading_names(&row);
+    let target = if let Type::WitnessProjection(p) = domain.peel_refinements()
+        && let Some(witness) = p.witness()
+    {
+        Type::sum_over(witness.type_kind(), crate::ccl::FunBinder::None, row)
+    } else if source.sum().is_some() {
+        let Type::Fun {
+            binder,
+            fun_kind,
+            domain,
+            capabilities,
+            ..
+        } = source.clone()
+        else {
+            unreachable!("a sum is a data function")
+        };
+        Type::Fun {
+            binder,
+            fun_kind,
+            domain,
+            codomain: Box::new(row),
+            capabilities,
+        }
+    } else {
+        return;
     };
     view_at(&mut view.value, target.clone());
     view.row = target;
@@ -4342,9 +4458,7 @@ impl<'a> WriterWalk<'a> {
             channels: HashSet::new(),
             named_at: HashMap::new(),
             declared,
-            entry_lookups: HashMap::new(),
-            entry_slots: HashSet::new(),
-            entry_missed: HashSet::new(),
+            observations: Observations::default(),
             keyed: HashSet::new(),
             overlay: HashMap::new(),
             copies: HashMap::new(),
@@ -4594,8 +4708,8 @@ impl<'a> WriterWalk<'a> {
 
     /// Feed the observations `plan` leaves to the walk.
     pub(crate) fn observe_entries(&mut self, plan: &EntryPlan) {
-        self.entry_lookups = plan.lookups.clone();
-        self.entry_slots = plan.slots();
+        self.observations.lookups = plan.lookups.clone();
+        self.observations.slots = plan.slots();
     }
 
     /// Feed the observation of each planned lookup that evaluating `term` evaluates, where the
@@ -4606,23 +4720,25 @@ impl<'a> WriterWalk<'a> {
     /// Returns the slot and the key term of each observation it fed.
     fn observe_lookups(&mut self, term: &Expr, site: StmtSite) -> Vec<(Name, Expr)> {
         let mut observed = Vec::new();
-        if self.entry_lookups.is_empty() {
+        if self.observations.lookups.is_empty() {
             return observed;
         }
         let mut contains = false;
         entry_accesses::visit_all(term, &mut |t| {
-            contains |= self.entry_lookups.contains_key(&t.node_id());
+            contains |= self.observations.lookups.contains_key(&t.node_id());
         });
         if !contains {
             return observed;
         }
         let found: Vec<(NodeId, Option<Expr>)> =
-            entry_accesses::evaluated_occurrences(term, &|id| self.entry_lookups.contains_key(&id))
-                .into_iter()
-                .map(|(key, closed)| (key.node_id(), closed.then(|| key.duplicate())))
-                .collect();
+            entry_accesses::evaluated_occurrences(term, &|id| {
+                self.observations.lookups.contains_key(&id)
+            })
+            .into_iter()
+            .map(|(key, closed)| (key.node_id(), closed.then(|| key.duplicate())))
+            .collect();
         for (id, key) in found {
-            let Some(observer) = self.entry_lookups.remove(&id) else {
+            let Some(observer) = self.observations.lookups.remove(&id) else {
                 continue;
             };
             match key {
@@ -4632,7 +4748,7 @@ impl<'a> WriterWalk<'a> {
                     self.feed_observation(&observer, key, site);
                 }
                 None => {
-                    self.entry_missed.insert(observer.slot.clone());
+                    self.observations.missed.insert(observer.slot.clone());
                 }
             }
         }
@@ -4647,7 +4763,8 @@ impl<'a> WriterWalk<'a> {
     fn drop_lookups_observed(&mut self, later: &Expr, first: &[(Name, Expr)]) {
         entry_accesses::visit_all(later, &mut |t| {
             let covered = self
-                .entry_lookups
+                .observations
+                .lookups
                 .get(&t.node_id())
                 .is_some_and(|observer| {
                     first
@@ -4655,7 +4772,7 @@ impl<'a> WriterWalk<'a> {
                         .any(|(slot, key)| *slot == observer.slot && key == t)
                 });
             if covered {
-                self.entry_lookups.remove(&t.node_id());
+                self.observations.lookups.remove(&t.node_id());
             }
         });
     }
@@ -4664,7 +4781,7 @@ impl<'a> WriterWalk<'a> {
     /// those the walk must reach.
     fn drop_lookups_in(&mut self, dead: &Expr) {
         entry_accesses::visit_all(dead, &mut |t| {
-            self.entry_lookups.remove(&t.node_id());
+            self.observations.lookups.remove(&t.node_id());
         });
     }
 
@@ -4723,7 +4840,7 @@ impl<'a> WriterWalk<'a> {
                 // binding no term of the rest reads contributes nothing to the decision, so its
                 // lookups need no observation: the checked read lowering binds beside a write
                 // through an entry is read by the write's types alone.
-                if !self.entry_lookups.is_empty() {
+                if !self.observations.lookups.is_empty() {
                     if crate::ccl::ccl_utils::count_free_in_value(&binding.name, &body) == 0 {
                         self.drop_lookups_in(&bound_expr);
                     } else if entry_accesses::demanded(&body).contains(&binding.name) {
@@ -4752,7 +4869,9 @@ impl<'a> WriterWalk<'a> {
                         crate::ccl::subst::forget_reads_in_binder(&mut binding, &overlaid);
                     }
                 }
-                if binding.transparency == BindingTransparency::Transparent && keeps(&bound) {
+                if binding.transparency == BindingTransparency::Transparent
+                    && keeps_under(&bound, kept)
+                {
                     // The binder's type too: a filter reading a snapshot puts the
                     // snapshot's binder in the type of the collection it filters.
                     Subst::discharge_env_in_binder(&mut binding, &self.env);
@@ -4781,9 +4900,10 @@ impl<'a> WriterWalk<'a> {
                 self.walk_chain(*body, kept)
             }
             // A statement-position tag-`Case` (``match m: case `t(w): acc += e``),
-            // rewritten into the guard-`Case` the arm below walks. The payload is
-            // substituted into the arm rather than bound, so it carries no binder into
-            // a value leaving the arm
+            // rewritten into the guard-`Case` the arm below walks. Each arm binds its payload
+            // once, and a value leaving the arm takes the binding with it as it takes any
+            // other binding of the arm ([`close_over`]), so the payload's projection is
+            // evaluated once per arm rather than once per read
             // ([`tag_case_to_guard_case`](crate::ccl::ccl_utils::tag_case_to_guard_case)).
             TypedExprNode::ExprStmt { expr: effect, body }
                 if matches!(
@@ -4887,7 +5007,12 @@ impl<'a> WriterWalk<'a> {
                         let value = bind_value(kept, &name, name_occurrence, value);
                         self.env.insert(name.clone(), value);
                         self.held_as_taps.remove(&name);
-                        self.written.push((name, bool_lit(true)));
+                        // A projected root's writes are its edits, each with its own tap, and
+                        // the decision writes it from them alone ([`Self::body`]): a path for
+                        // it would be a flag no term reads.
+                        if !self.edit_slots.contains_key(&name) {
+                            self.written.push((name, bool_lit(true)));
+                        }
                         self.walk_chain(*body, kept)
                     }
                     TypedExprNode::Feed {
@@ -4986,6 +5111,7 @@ impl<'a> WriterWalk<'a> {
                             *inner_body,
                             self.declared,
                             &self.edit_slots,
+                            &mut self.observations,
                         );
                         // Both halves of a binding: a binder's declared type is written in
                         // the enclosing scope, so an inner loop correlated with this one's
@@ -5037,11 +5163,13 @@ impl<'a> WriterWalk<'a> {
                             // The view reads the inner history, whose binding the environment
                             // was discharged into above, and its type can read this level's
                             // binders as well, a fed row filtered by this loop's variable say.
-                            let view = view.discharge_env(&self.env);
-                            let mut view = self.bind_feed_view(view, kept);
-                            if self.edit_slots.values().any(|(slot, _)| *slot == defer) {
+                            let mut view = view.discharge_env(&self.env);
+                            if self.observations.slots.contains(&defer)
+                                || self.edit_slots.values().any(|(slot, _)| *slot == defer)
+                            {
                                 box_over_source(&mut view, &iter);
                             }
+                            let view = self.bind_feed_view(view, kept);
                             self.feed(defer, view, site, levels, fed_at);
                         }
                         self.walk_chain(*body, kept)
@@ -5182,6 +5310,7 @@ impl<'a> WriterWalk<'a> {
             field,
             value,
             fire: bool_lit(true),
+            tap: None,
             site,
             levels,
             fed_at,
@@ -5220,8 +5349,7 @@ impl<'a> WriterWalk<'a> {
         let own = own
             .into_iter()
             .map(|mut f| {
-                close_in_place(&mut f.value, rest);
-                f.fire = close_over(std::mem::take(&mut f.fire), rest);
+                f.close(rest);
                 f
             })
             .collect();
@@ -5264,6 +5392,15 @@ impl<'a> WriterWalk<'a> {
         );
         let before = self.env.duplicate();
         let taps_before = self.held_as_taps.clone();
+        // A variable already written on every path the `Case` is reached on commits there
+        // whatever a branch does, so a branch's path for it adds nothing to the disjunction the
+        // decision commits it on ([`Self::body`]), and the merge carries none.
+        let written_everywhere: HashSet<Name> = self
+            .written
+            .iter()
+            .filter(|(_, path)| is_true_lit(path))
+            .map(|(name, _)| name.clone())
+            .collect();
         let mut arms: Vec<Arm> = Vec::with_capacity(branches.len());
         let mut priors: Vec<Expr> = Vec::new();
         // Each branch's edits precede the statements after the `Case` and none in another
@@ -5289,7 +5426,11 @@ impl<'a> WriterWalk<'a> {
             if value_ty.is_none() {
                 assert_statement_end(&end);
             }
-            let written = per_variable(self.written.drain(writes_before..));
+            let written = per_variable(
+                self.written
+                    .drain(writes_before..)
+                    .filter(|(name, _)| !written_everywhere.contains(name)),
+            );
             arms.push(Arm {
                 guard,
                 pi,
@@ -5356,7 +5497,7 @@ impl<'a> WriterWalk<'a> {
                 if self.leaves_in_a_slot(f, arm) {
                     // The row names no binding of this arm (leaves_in_a_slot), so only
                     // the fed value and fire path add captured bindings here.
-                    leaving.extend([&f.value.value, &f.fire]);
+                    leaving.extend(f.leaving());
                 }
             }
             share_a_binding(&leaving, &arm.kept)
@@ -5370,6 +5511,8 @@ impl<'a> WriterWalk<'a> {
         let mut values: Vec<Expr> = Vec::new();
         let mut merged_arms: Vec<(Expr, HashMap<Name, Expr>, HashSet<Name>)> =
             Vec::with_capacity(arms.len());
+        #[cfg(debug_assertions)]
+        let mut arm_writes = Vec::new();
         for arm in arms {
             let Arm {
                 guard,
@@ -5384,6 +5527,8 @@ impl<'a> WriterWalk<'a> {
             if let Some(end) = end {
                 values.push(close_over(end, &arm_kept));
             }
+            #[cfg(debug_assertions)]
+            let branch_writes: HashSet<_> = written.iter().map(|(name, _)| name.clone()).collect();
             for (name, path) in written {
                 let path = close_over(path, &arm_kept);
                 self.written.push((name, conjoin_path(&pi, &path)));
@@ -5394,6 +5539,8 @@ impl<'a> WriterWalk<'a> {
                 }
             }
             merged_arms.push((guard, env, held_as_taps));
+            #[cfg(debug_assertions)]
+            arm_writes.push(branch_writes);
         }
         for name in &changed {
             let as_tap = self.merges_as_tap(name, &before);
@@ -5410,6 +5557,18 @@ impl<'a> WriterWalk<'a> {
                 branches,
                 refuted: Default::default(),
             });
+            #[cfg(debug_assertions)]
+            if as_tap && let TypedExprNode::Case { branches, .. } = &merged.node {
+                for ((branch, (_, env, taps)), writes) in
+                    branches.iter().zip(&merged_arms).zip(&arm_writes)
+                {
+                    check_write_tap(
+                        &branch.body,
+                        writes.contains(name),
+                        taps.contains(name).then(|| &env[name]),
+                    );
+                }
+            }
             // The variable's value type, as the write set states it: a refinement every value
             // of the variable carries holds of the merge, where the join of the arms' own
             // types would drop it. A merge held as a tap carries it under `` `fired ``.
@@ -5529,9 +5688,8 @@ impl<'a> WriterWalk<'a> {
             .map(|name| self.merges_as_tap(name, before))
             .collect();
         let mut slots = changed.len() + written.len() + usize::from(value_ty.is_some());
-        // Each feed leaving in a slot: its arm, its index in `feeds`, its tap's slot, and the
-        // slot of its fire path within the arm, where that is not `true`.
-        let mut feed_slots: Vec<(usize, usize, usize, Option<usize>)> = Vec::new();
+        // Each feed leaving in a slot: its arm, its index in `feeds`, and its tap's slot.
+        let mut feed_slots: Vec<(usize, usize, usize)> = Vec::new();
         for (a, arm) in arms.iter().enumerate() {
             self.close_feeds(arm, true);
             for i in arm.feeds.clone() {
@@ -5539,15 +5697,17 @@ impl<'a> WriterWalk<'a> {
                 if !self.leaves_in_a_slot(f, arm) {
                     continue;
                 }
-                let tap = slots;
+                feed_slots.push((a, i, slots));
                 slots += 1;
-                let fire = (!is_true_lit(&f.fire)).then(|| {
-                    slots += 1;
-                    tap + 1
-                });
-                feed_slots.push((a, i, tap, fire));
             }
         }
+        // A feed's slot holds its tap at the type the decision gives it ([`Self::body`]): the
+        // slot is the tap every level above reads, so a refinement of the row that reads a name
+        // of the writer would otherwise reach the decision's type.
+        let feed_slot_tys: HashMap<usize, Type> = feed_slots
+            .iter()
+            .map(|&(_, i, slot)| (slot, decision_tap_ty(&self.feeds[i])))
+            .collect();
         let pis: Vec<Expr> = arms.iter().map(|arm| arm.pi.duplicate()).collect();
         let branches: Vec<Branch> = arms
             .into_iter()
@@ -5567,19 +5727,13 @@ impl<'a> WriterWalk<'a> {
                         .map_or_else(|| bool_lit(false), |(_, path)| path.duplicate())
                 }));
                 slots.extend(arm.end);
-                for &(owner, i, _, fire) in &feed_slots {
+                for &(owner, i, _) in &feed_slots {
                     let f = &self.feeds[i];
-                    if owner == a {
-                        slots.push(crate::ccl::ccl_utils::tap_gated(
-                            f.fire.duplicate(),
-                            f.value.value.duplicate(),
-                            f.value.row.clone(),
-                        ));
-                        slots.extend(fire.map(|_| f.fire.duplicate()));
+                    slots.push(if owner == a {
+                        f.tap()
                     } else {
-                        slots.push(crate::ccl::ccl_utils::tap_idle(f.value.row.clone()));
-                        slots.extend(fire.map(|_| bool_lit(false)));
-                    }
+                        crate::ccl::ccl_utils::tap_idle(f.value.row.clone())
+                    });
                 }
                 // A variable's slot holds it at its value type, as the write set does: a
                 // refinement every value of the variable carries holds of the merge, where the
@@ -5594,10 +5748,23 @@ impl<'a> WriterWalk<'a> {
                                 crate::ccl::ccl_utils::tap_variant_ty(self.written_ty(name))
                             }
                             Some(name) => self.declared.value_ty(name).clone(),
-                            None => s.ty.clone(),
+                            None => feed_slot_tys
+                                .get(&j)
+                                .cloned()
+                                .unwrap_or_else(|| s.ty.clone()),
                         })
                         .collect(),
                 );
+                #[cfg(debug_assertions)]
+                for ((name, is_tap), slot) in changed.iter().zip(&as_tap).zip(&slots) {
+                    if *is_tap {
+                        check_write_tap(
+                            slot,
+                            arm.written.iter().any(|(w, _)| w == name),
+                            arm.held_as_taps.contains(name).then(|| &arm.env[name]),
+                        );
+                    }
+                }
                 Branch {
                     pattern: None,
                     guard: arm.guard,
@@ -5632,20 +5799,24 @@ impl<'a> WriterWalk<'a> {
             let path = proj_of(&name, &tuple_ty, slot, &slot_tys[slot]);
             self.written.push((var.clone(), path));
         }
-        for (owner, i, tap, fire) in feed_slots {
+        // The slot is the feed's tap: `` `fired `` exactly where the feed fires, in its own arm,
+        // and `` `idle `` in the others. The feed's value and path are reads of the slot, and
+        // the tap is the slot itself, so no level above gates it again.
+        for (owner, i, tap) in feed_slots {
             let f = &mut self.feeds[i];
             let value_ty = f.value.row.clone();
+            let slot = proj_of(&name, &tuple_ty, tap, &slot_tys[tap]);
             f.value.value = Expr::apply(
-                proj_of(&name, &tuple_ty, tap, &slot_tys[tap]),
+                slot.duplicate(),
                 crate::ccl::ccl_utils::fired_project(value_ty.clone()),
             )
             .with_ty(value_ty);
-            // The fire slot is the feed's own condition in its arm and `false` in the others,
-            // so read off the first-match merge it already holds the arm's predicate.
-            f.fire = match fire {
-                Some(slot) => proj_of(&name, &tuple_ty, slot, &slot_tys[slot]),
-                None => conjoin_path(&pis[owner], &bool_lit(true)),
+            f.fire = if is_true_lit(&f.fire) {
+                conjoin_path(&pis[owner], &bool_lit(true))
+            } else {
+                crate::ccl::ccl_utils::tag_test(&slot, crate::ccl::V_FIRED.clone())
             };
+            f.tap = Some(slot);
         }
         value_ty.map(|_| {
             let slot = changed.len() + written.len();
@@ -5676,9 +5847,8 @@ impl<'a> WriterWalk<'a> {
                 continue;
             }
             let f = &mut self.feeds[i];
-            close_in_place(&mut f.value, &arm.kept);
-            let fire = close_over(std::mem::take(&mut f.fire), &arm.kept);
-            f.fire = conjoin_path(&arm.pi, &fire);
+            f.close(&arm.kept);
+            f.gate(&arm.pi);
         }
     }
 
@@ -5700,12 +5870,19 @@ impl<'a> WriterWalk<'a> {
             Occurrence::mint(),
             committed,
         );
+        // A held tap bypasses the path in the decision. An abort must mask the tap itself.
+        for name in &self.held_as_taps {
+            let idle = crate::ccl::ccl_utils::tap_idle(self.written_ty(name));
+            let tap = self.env.get_mut(name).expect("a held tap has a value");
+            let ty = tap.ty.clone();
+            *tap = guard_case(committed.duplicate(), std::mem::take(tap), idle, ty);
+        }
         for (_, path) in &mut self.written {
             *path = conjoin_path(&committed, path);
         }
         for f in &mut self.feeds {
             if f.defer != *defer {
-                f.fire = conjoin_path(&committed, &f.fire);
+                f.gate(&committed);
             }
         }
     }
@@ -5732,27 +5909,25 @@ impl<'a> WriterWalk<'a> {
         }
         // Each entry observation leaves in its slot's tuple, gated by its own path.
         let mut observations: HashMap<Name, Vec<Expr>> = HashMap::new();
-        if !self.entry_slots.is_empty() {
+        if !self.observations.slots.is_empty() {
             self.feeds.retain(|f| {
-                if !self.entry_slots.contains(&f.defer) {
+                if !self.observations.slots.contains(&f.defer) {
                     return true;
                 }
-                observations.entry(f.defer.clone()).or_default().push(
-                    crate::ccl::ccl_utils::tap_gated(
-                        f.fire.duplicate(),
-                        f.value.value.duplicate(),
-                        f.value.row.clone(),
-                    ),
-                );
+                observations
+                    .entry(f.defer.clone())
+                    .or_default()
+                    .push(f.tap());
                 false
             });
         }
         // A key the walk did not reach has no observation, so its slot cannot stand for it.
         let missed = self
-            .entry_lookups
+            .observations
+            .lookups
             .values()
             .map(|observer| observer.slot.clone())
-            .chain(self.entry_missed.iter().cloned())
+            .chain(self.observations.missed.iter().cloned())
             .collect::<HashSet<_>>();
         let paths = per_variable(self.written);
         let writes: Vec<(Label, Expr)> = self
@@ -5765,11 +5940,7 @@ impl<'a> WriterWalk<'a> {
                         if f.defer != *slot {
                             return true;
                         }
-                        edits.push(crate::ccl::ccl_utils::tap_gated(
-                            f.fire.duplicate(),
-                            f.value.value.duplicate(),
-                            f.value.row.clone(),
-                        ));
+                        edits.push(f.tap());
                         false
                     });
                     assert!(
@@ -5804,27 +5975,21 @@ impl<'a> WriterWalk<'a> {
                     .unwrap_or_else(|| {
                         panic!("writer walk: `{name}`, which the writer writes, holds no value")
                     });
-                // A tap holds the written value where the write fires, which is where its
-                // projection is read.
-                let value = if self.held_as_taps.contains(name) {
-                    Expr::apply(
-                        value,
-                        crate::ccl::ccl_utils::fired_project(declared.clone()),
-                    )
-                    .with_ty(declared.clone())
-                } else {
-                    value
-                };
+                // A variable held as its tap is `` `fired `` exactly on the paths that write it
+                // ([`Self::held_as_taps`]), so the tap is the write as it stands.
+                if self.held_as_taps.contains(name) {
+                    return (name.field_key(), value);
+                }
                 (
                     name.field_key(),
                     crate::ccl::ccl_utils::tap_gated(fire.duplicate(), value, declared.clone()),
                 )
             })
             .collect();
-        let taps: Vec<(Label, FeedValue, Expr)> = self
+        let taps: Vec<(Label, Expr)> = self
             .feeds
             .iter()
-            .map(|f| (f.field.clone(), f.value.duplicate(), f.fire.duplicate()))
+            .map(|f| (f.field.clone(), f.tap()))
             .collect();
         let (entry_accesses, observed) = match entry_accesses {
             Some(plan) => plan.render(&missed, observations, |term| {
@@ -5854,6 +6019,17 @@ impl<'a> WriterWalk<'a> {
             shared,
         )
     }
+}
+
+/// The type of `f`'s tap in the decision: `` {`fired{𝑉} | `idle} `` at its row `𝑉`, without the
+/// row's refinements that read a name where the feed is fed here ([`WriterWalk::body`]).
+fn decision_tap_ty(f: &FeedSite) -> Type {
+    let row = if f.levels == 0 {
+        without_value_refinements_reading_names(&f.value.row)
+    } else {
+        f.value.row.clone()
+    };
+    crate::ccl::ccl_utils::tap_variant_ty(row)
 }
 
 /// `ty` without each refinement of a value that reads a name other than the value's own: the
@@ -6791,6 +6967,16 @@ mod tests {
 
     /// A literal-`true` side of `pi ∧ path` collapses to the other side, and two guards
     /// conjoin as a `Case` that reads the second only where the first holds.
+    #[test]
+    #[should_panic(expected = "a held tap fires exactly on the paths that write the variable")]
+    fn an_idle_tap_on_a_writing_path_is_invalid() {
+        check_write_tap(
+            &crate::ccl::ccl_utils::tap_idle(Type::Base(BaseType::Int)),
+            true,
+            None,
+        );
+    }
+
     #[test]
     fn conjoin_path_collapses_true_side() {
         let bool_ty = Type::Base(BaseType::Bool);

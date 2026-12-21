@@ -9,7 +9,6 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::ccl::feed_nest::FeedValue;
 use crate::ccl::subst::Subst;
 use crate::ccl::{
     BaseType, BinOpKind, BindingTransparency, Branch, Builtin, Expr, F_ENTRY_ACCESSES, F_WRITES,
@@ -63,33 +62,11 @@ pub(crate) fn unit_expr() -> Expr {
     u
 }
 
-/// Rewrite a tag-dispatching `Case` into the boolean-guard `Case` its two
-/// consumers are built from ([`Builtin::VariantIs`](crate::ccl::Builtin::VariantIs)
-/// for why the guard is a total test rather than a projection).
-///
-/// Each arm's `Pattern` becomes a `variant_is(tag)` guard over the scrutinee, and
-/// the arm's `variant_project(tag)` is substituted for its payload binder, so the
-/// arm reads as `if` does. A `match` without a `case _:` arm gains the trailing
-/// `true → unit` carry every lowered guard-`Case` ends in — the position where
-/// the accumulators keep their previous value. The arms partition the tags, so
-/// the decision commits at every position where a guard-`Case` leaves the
-/// changelog sparse.
-///
-/// Both consumers dispatch on a guard and neither reads a `Pattern`: the
-/// induction writer merges the arms into one decision ([`crate::ccl::mut_elim`]'s
-/// `WriterWalk`), and the feed fan-out refines the loop source once per
-/// feeding arm ([`crate::ccl::channelize`]'s `try_extract_fanout_feed`). The
-/// rewrite runs in a phase rather than at lowering because both builtins are
-/// minted after inference.
-///
-/// The scrutinee is substituted too, not bound. Each consumer lifts a
-/// sub-expression out of the arm — the fan-out composes the arm's feed value onto
-/// a refined source, the writer hoists it into a `__to_<feed>` decision field — so a
-/// `let` inside the arm strands its binder there, and a `let` around the `Case`
-/// puts its name in the write set, where it escapes the writer lambda. A loop's
-/// `match` scrutinee is the iteration variable or a projection of it, so the
-/// copies are reads.
-pub(crate) fn tag_case_to_guard_case_in(vars: &mut dyn Vars, case: Expr) -> Expr {
+/// Each pattern becomes a tag test and a binding at the head of its arm,
+/// ``let 𝑥 = 𝑠 ▷ variant_project(`𝑡) in 𝑒``. The binding keeps the pattern's occurrence.
+/// The writer and channel fan-out close each value leaving the arm over its bindings.
+/// A statement without a default arm falls through to `unit`.
+pub(crate) fn tag_case_to_guard_case(case: Expr) -> Expr {
     let case_ty = case.ty.clone();
     let TypedExprNode::Case {
         scrutinee,
@@ -116,16 +93,15 @@ pub(crate) fn tag_case_to_guard_case_in(vars: &mut dyn Vars, case: Expr) -> Expr
             continue;
         };
         let guard = tag_test(&scrut, pat.tag());
-        let payload_ty = pat.binding.ty.clone();
-        let mut payload = Expr::apply(
-            scrut.duplicate(),
-            Expr::builtin(Builtin::VariantProject(FieldKey::Name(pat.tag())))
-                .with_ty(Type::fun(scrut.ty.clone(), payload_ty.clone())),
-        );
-        payload.ty = payload_ty;
-        // In place: the arm is the same arm, so its nodes keep their ids.
-        let mut body = br.body;
-        Subst::discharge_in_place_in(vars, &mut body, &pat.binding.name, &payload);
+        let body = if is_free(&pat.binding.name, &br.body) {
+            let payload_ty = pat.binding.ty.clone();
+            let projection = Expr::builtin(Builtin::VariantProject(FieldKey::Name(pat.tag())))
+                .with_ty(Type::fun(scrut.ty.clone(), payload_ty.clone()));
+            let payload = Expr::apply(scrut.duplicate(), projection).with_ty(payload_ty);
+            Expr::let_in(pat.binding, payload, br.body)
+        } else {
+            br.body
+        };
         out.push(Branch {
             pattern: None,
             guard,
@@ -148,12 +124,6 @@ pub(crate) fn tag_case_to_guard_case_in(vars: &mut dyn Vars, case: Expr) -> Expr
     });
     rebuilt.ty = case_ty;
     rebuilt
-}
-
-/// [`tag_case_to_guard_case_in`] outside every typing run, through
-/// [`Closed`](crate::ccl::infer::solver::Closed).
-pub(crate) fn tag_case_to_guard_case(case: Expr) -> Expr {
-    tag_case_to_guard_case_in(&mut Closed::default(), case)
 }
 
 /// [`tag_case_to_guard_case`] for a `match` that selects a value. Its tags are exhaustive, so
@@ -193,9 +163,9 @@ pub(crate) fn tag_test(scrut: &Expr, tag: Label) -> Expr {
 /// with a tuple of individually guarded assignments.
 ///
 /// `writes` carry one guarded expression per root, each written at its variable's
-/// declared type. `feeds` are `(field, value, fire)` in tap order, each fed at its
-/// [`FeedValue`]'s row type `𝑉`. Each entry holds `` {`fired{𝑉} | `idle} ``
-/// ([`V_FIRED`](crate::ccl::V_FIRED)): the value at the positions its `fire` path admits, and
+/// declared type. `feeds` are `(field, tap)` in tap order, each tap at its feed's row type `𝑉`
+/// ([`tap_gated`]). Each entry holds `` {`fired{𝑉} | `idle} ``
+/// ([`V_FIRED`](crate::ccl::V_FIRED)): the value at the positions its feed fires on, and
 /// `` `idle `` elsewhere, so a write holds a value only where the decision writes it and a reply
 /// only where it is sent. A decision that fires
 /// nothing writes nothing: a transaction that denies, or an induction position that carries
@@ -207,17 +177,12 @@ pub(crate) fn tag_test(scrut: &Expr, tag: Label) -> Expr {
 /// non-firing positions are `` `idle `` and the value is asked for nowhere else.
 pub(crate) fn writer_decision(
     writes: Vec<(Label, Expr)>,
-    feeds: &[(Label, FeedValue, Expr)],
+    feeds: &[(Label, Expr)],
     entry_accesses: Option<Expr>,
 ) -> Expr {
     let fed: Vec<(Label, Expr)> = feeds
         .iter()
-        .map(|(field, value, fire)| {
-            (
-                field.clone(),
-                tap_gated(fire.duplicate(), value.value.duplicate(), value.row.clone()),
-            )
-        })
+        .map(|(field, tap)| (field.clone(), tap.duplicate()))
         .collect();
     let record = |fields: Vec<(Label, Expr)>| {
         if fields.is_empty() {
@@ -447,9 +412,8 @@ pub fn history_ty(domain_ty: &Type, value_ty: &Type) -> Type {
 /// without a `case _:` gains a `true → unit` arm in the rewrite, which types only
 /// against arms that are themselves `unit`. A value-position `match` keeps the
 /// projection fan-out `lambda_elim` compiles it to.
-pub(crate) fn statement_tag_cases_to_guards(vars: &mut dyn Vars, expr: Expr) -> Expr {
-    let mut expr = expr;
-    expr.map_children(|x| statement_tag_cases_to_guards(vars, x));
+pub(crate) fn statement_tag_cases_to_guards(mut expr: Expr) -> Expr {
+    expr.map_children(statement_tag_cases_to_guards);
     if matches!(
         &expr.node,
         TypedExprNode::Case {
@@ -458,7 +422,7 @@ pub(crate) fn statement_tag_cases_to_guards(vars: &mut dyn Vars, expr: Expr) -> 
         }
     ) && matches!(expr.ty, Type::Base(BaseType::Unit))
     {
-        return tag_case_to_guard_case_in(vars, expr);
+        return tag_case_to_guard_case(expr);
     }
     expr
 }

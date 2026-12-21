@@ -51,24 +51,15 @@ impl Change {
     /// per position the loop assigned at, in position order. A loop nested in a loop holds a
     /// collection per outer position. `None` for a loop that assigned nowhere.
     fn from_edits(value: Value) -> Result<Option<Self>, &'static str> {
-        let Value::Function(mut positions) = value else {
-            return Self::from_path(value).map(Some);
-        };
-        positions.sort_by(|a, b| {
-            a.input
-                .partial_cmp(&b.input)
-                .expect("a loop's positions are ordered")
-        });
         let mut result: Option<Self> = None;
-        for position in positions {
-            let Some(edit) = Self::from_edits(position.output)? else {
-                continue;
-            };
-            result = Some(match result {
+        super::visit_slot(value, &mut |path| {
+            let edit = Self::from_path(path)?;
+            result = Some(match result.take() {
                 None => edit,
                 Some(prefix) => prefix.compose(edit)?,
             });
-        }
+            Ok::<_, &'static str>(())
+        })?;
         Ok(result)
     }
 

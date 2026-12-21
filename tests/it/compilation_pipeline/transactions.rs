@@ -11815,7 +11815,7 @@ fn a_hand_maintained_inverted_index_with_removal_matches_the_one_computed_from_s
 /// PIN: a loop in a block that looks up entries of a cell it also writes (`match index[i]`, then a
 /// write through `index[i]!`) folds the cell as an accumulator, so the cell keeps whole-cell
 /// validation and has no entry plan. The per-entry design is
-/// `src/ccl/design/mutability.md`, "Entry reads in a loop [Planned]".
+/// `src/ccl/design/mutability.md`, "Reading a loop's own edits [Planned]".
 #[test]
 fn pin_a_loop_that_reads_and_writes_entries_plans_no_entry_accesses() {
     let code = indoc! {r#"
@@ -12639,6 +12639,12 @@ fn a_loop_in_a_block_over_the_members_of_a_cell(
         code.push('\n');
     }
     code.push_str("sum(values(await_final(lines)))\n");
+    assert!(
+        planned_entry_accesses(&code).iter().any(|plan| {
+            matches!(planned_observations(plan.as_ref(), "reads", "prices"), Some((0, n)) if n > 0)
+        }),
+        "{code}"
+    );
     // The loop's lookups read `prices` at points, and an iterated entry is read at its key.
     let point_reads = planned_point_reads(&code);
     let in_loop = point_reads
@@ -12723,4 +12729,298 @@ fn pin_a_write_through_an_entry_under_an_if_in_the_proving_arm_is_refused() {
         sum([v for m in values(await_final(stock)) for v in values(m)])
     "#};
     check_scalar(code, Value::int(19));
+}
+
+/// The writer decision the transaction phase builds for `code`'s transactions, rendered: the
+/// definition of each `__commits` binding.
+fn commit_decisions(code: &str) -> String {
+    use cambra::ccl::context::{Phase, compile_to};
+    fn collect(e: &cambra::ccl::Expr, out: &mut String) {
+        if let cambra::ccl::TypedExprNode::LetRec { bindings, .. } = &e.node {
+            for (b, def) in bindings {
+                if b.name.base() == "__commits" {
+                    out.push_str(&cambra::ccl::symbolic::symbolic(def));
+                    out.push('\n');
+                }
+            }
+        }
+        e.walk_children(|c| collect(c, out));
+    }
+    let tree =
+        compile_to(&LoadedProgram::test(code), Phase::Transact).expect("the program compiles");
+    let mut out = String::new();
+    collect(&tree, &mut out);
+    assert!(!out.is_empty(), "the program has a transaction:\n{code}");
+    out
+}
+
+/// A `match` arm binds its payload once, however many of the arm's writes, feeds and guards
+/// read it: the decision projects the payload out of the scrutinee in one place
+/// (`ccl_utils::tag_case_to_guard_case_binding_payloads`).
+#[test]
+fn a_match_arm_binds_its_payload_once() {
+    let code = indoc! {r#"
+        m: Cell(Map(Int, Int)) := box(map([(1, 5), (2, 1)]))
+        t: Cell(Int) := 0
+        u: Cell(Int) := 0
+        out = test_sink()
+        for k in [1, 2, 3]:
+            with begin():
+                match m[k]:
+                    case Option::some(p):
+                        if p > 1:
+                            t := t + p
+                            u := u + p * 2
+                            out << p
+                        else:
+                            t := t - p
+                    case Option::none:
+                        out << 0
+                out << t
+    "#};
+    let decision = commit_decisions(&with_feed_sink(code));
+    assert_eq!(
+        decision.matches("variant_project(`some)").count(),
+        1,
+        "the payload is projected once:\n{decision}"
+    );
+    check_sink(
+        code,
+        "[`out<<(0): 5, `out<<#1(2): 0, `out<<#2(0): 5, `out<<#2(1): 4, `out<<#2(2): 4]",
+    );
+}
+
+/// A binding whose type names another binding of the writer, the `match` that `unwrap_or` inlines
+/// to, refined by facts about the value it matches, stays a binding and is evaluated once
+/// however many reads it has (`keeps_under` in `src/ccl/mut_elim.rs`).
+#[test]
+fn a_binding_refined_by_an_earlier_binding_is_evaluated_once() {
+    let code = indoc! {r#"
+        import std::string
+        t: Cell(Int) := 0
+        for line in ["5", "x"]:
+            n = string::parse_int(line).unwrap_or(0)
+            with begin():
+                t := t + n * 2 + n * 3 + n
+        await_final(t)
+    "#};
+    let decision = commit_decisions(code);
+    assert_eq!(
+        decision.matches("Option::none(").count(),
+        1,
+        "the `match` is evaluated once:\n{decision}"
+    );
+    check_scalar(code, Value::int(30));
+}
+
+/// A feed under nested `if`s leaves each level as its tap, and no level gates it again: each
+/// merged tuple's slot is the tap itself, with no `Bool` beside it, and the decision builds each
+/// tap once, where the feed is fed. The decision holds one `` `fired `` construction per feed
+/// and write whatever the depth, and no ``variant_project(`fired)`` (`WriterWalk::merge_as_tuple`
+/// in `src/ccl/mut_elim.rs`).
+#[test]
+fn a_feed_under_nested_ifs_leaves_each_level_as_its_tap() {
+    fn nested(depth: usize) -> String {
+        let mut body = String::new();
+        for d in 0..depth {
+            let indent = "    ".repeat(d + 2);
+            body.push_str(&format!(
+                "{indent}v{d} = i * {f}\n{indent}x := x + v{d}\n{indent}out << v{d}\n\
+                 {indent}if i > {d}:\n",
+                f = d + 2
+            ));
+        }
+        let indent = "    ".repeat(depth + 2);
+        body.push_str(&format!("{indent}out << i\n"));
+        formatdoc! {r#"
+            x: Cell(Int) := 0
+            out: Feed(Int)
+            for i in [0, 1, 2, 3, 4]:
+                with begin():
+            {body}
+            sum(out)
+        "#}
+    }
+    for depth in [2, 4] {
+        let decision = commit_decisions(&nested(depth));
+        assert_eq!(
+            decision.matches("variant_project(`fired)").count(),
+            0,
+            "no tap is gated again at depth {depth}:\n{decision}"
+        );
+        assert!(
+            decision
+                .lines()
+                .filter(|l| l.contains("let __merge :"))
+                .all(|l| !l.contains("Bool")),
+            "a merged tuple holds no fired flag at depth {depth}:\n{decision}"
+        );
+        // Each level feeds `out` once and writes `x` once, and the innermost feeds `i`.
+        assert!(
+            decision.matches("variant_wrap(`fired)").count() <= 2 * depth + 2,
+            "each feed and write builds its tap once at depth {depth}:\n{decision}"
+        );
+    }
+    // `2𝑖` for every `𝑖`, `3𝑖` where `𝑖 > 0`, and `𝑖` where `𝑖 > 1`.
+    check_scalar(&nested(2), Value::int(20 + 30 + 9));
+}
+
+/// Pins a compile panic: a cell initialized from a literal map of boxed maps of different sizes,
+/// one entry of which a transaction replaces with a boxed comprehension and reads back through a
+/// function, panics in instantiation (`generalize::match_direct`), because the read's sum keeps
+/// two of the three candidates the generic sum states.
+#[test]
+#[should_panic(expected = "a sum over 2 candidates instantiates a generic sum over 3")]
+fn pin_a_cell_of_boxed_maps_of_different_sizes_read_after_a_write() {
+    let code = indoc! {r#"
+        def size_of(s: Option(Map(Int, Int))) => Int:
+            match s:
+                case Option::some(m):
+                    sum([1 for x in values(m)])
+                case Option::none:
+                    0
+        members: Cell(Map(Int, Map(Int, Int))) := box(map([(1, box(map([(1, 1), (2, 2)]))), (2, box(map([(1, 1), (2, 2), (3, 3)])))]))
+        i: Cell(Int) := 0
+        out: Feed(Int)
+        for e in [1, 2]:
+            with begin():
+                members[0] := box(map([(e, e) for u in [()]]))
+                a = size_of(members[i])
+                b = size_of(members[i])
+                out << a * 10 + b
+        sum(out)
+    "#};
+    check_scalar(code, Value::int(22));
+}
+
+#[test]
+fn an_idle_arm_keeps_the_boxed_maps_candidate_in_scope() {
+    let code = indoc! {r#"
+        orders: Cell(Map(String, String)) := empty_map()
+        index: Cell(Map(String, Map(String, Int))) := empty_map()
+        for e in ["a", "b", "a"]:
+            with begin():
+                match orders[e]:
+                    case Option::some(prev):
+                        if prev == "a":
+                            index[prev] := box(map([(e, 1) for u in [()]]))
+                    case Option::none:
+                        _ = ()
+                orders[e] := e
+        sum([b for s in values(await_final(index)) for b in values(s)])
+    "#};
+    check_scalar(code, Value::int(1));
+}
+
+#[test]
+#[ignore = "planning cannot generalize the boxed map domain under curry_over"]
+fn a_conditional_boxed_map_in_a_comprehension() {
+    let code = indoc! {r#"
+        def f(e: String) => Option(Map(String, Int)):
+            Option::some(box(map([(e, 1) for u in [()]]))) if e == "a" else Option::none
+        xs = [f(e) for e in ["a", "b"]]
+        sum([1 for o in xs])
+    "#};
+    check_scalar(code, Value::int(2));
+}
+
+#[test]
+fn an_abort_discards_a_variable_held_as_a_tap() {
+    check_scalar(
+        indoc! {r#"
+        x: Cell(Int) := 0
+        for i in [1, 2]:
+            try:
+                with begin():
+                    if i > 0:
+                        x := i
+                    if i == 2:
+                        raise i
+            except Int:
+                pass
+        await_final(x)
+    "#},
+        Value::int(1),
+    );
+}
+
+#[test]
+fn a_binding_refined_by_a_snapshot_is_evaluated_once() {
+    let code = indoc! {r#"
+        m: Cell(Map(Int, Int)) := box(map([(1, 5)]))
+        t: Cell(Int) := 0
+        for k in [1, 2]:
+            with begin():
+                n = m[k].unwrap_or(0)
+                t := t + n * 2 + n * 3 + n
+        await_final(t)
+    "#};
+    let decision = commit_decisions(code);
+    assert_eq!(decision.matches("Option::none(").count(), 1, "{decision}");
+    check_scalar(code, Value::int(30));
+}
+
+/// Two writers each claim a key only if the other map has no claim. A serial execution
+/// leaves exactly one claim per key, including when both attempts read absence.
+#[test]
+fn entry_commits_refuse_write_skew_through_a_loop_lookup() {
+    let code = indoc! {r#"
+        left: Cell(Map(Int, Int)) := empty_map()
+        right: Cell(Map(Int, Int)) := empty_map()
+        for i in [1, 2, 3]:
+            with begin():
+                for k in [0, 1]:
+                    if right[i * 2 + k].unwrap_or(0) == 0:
+                        left[i * 2 + k] := 1
+        for j in [1, 2, 3]:
+            with begin():
+                for k in [0, 1]:
+                    if left[j * 2 + k].unwrap_or(0) == 0:
+                        right[j * 2 + k] := 1
+        sum(values(await_final(left))) + sum(values(await_final(right)))
+    "#};
+    let plans = planned_entry_accesses(code);
+    for cell in ["left", "right"] {
+        assert!(
+            plans
+                .iter()
+                .any(|plan| { planned_observations(plan.as_ref(), "reads", cell) == Some((0, 1)) }),
+            "{plans:?}"
+        );
+    }
+    check_scalar(code, Value::int(6));
+}
+
+#[test]
+fn a_loop_over_an_index_observes_quantities_at_points() {
+    let code = indoc! {r#"
+        index: Cell(Map(Int, Set(Int))) := empty_map()
+        qty: Cell(Map(Int, Int)) := empty_map()
+        lines: Cell(Map(Int, Int)) := empty_map()
+        with begin():
+            qty[1] := 4
+            index[7] := box(set([1, 2]))
+        for s in [7, 8]:
+            with begin():
+                match index[s]:
+                    case Option::some(g):
+                        for m in keys(g):
+                            lines[m] := qty[m].unwrap_or(0) * 3
+                    case Option::none:
+                        pass
+        sum(values(await_final(lines)))
+    "#};
+    assert!(
+        planned_point_reads(code)
+            .iter()
+            .any(|reads| reads.iter().any(|r| r == "qty"))
+    );
+    let plans = planned_entry_accesses(code);
+    assert!(
+        plans
+            .iter()
+            .any(|plan| { planned_observations(plan.as_ref(), "reads", "qty") == Some((0, 1)) }),
+        "{plans:?}"
+    );
+    check_scalar(code, Value::int(12));
 }

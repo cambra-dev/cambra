@@ -105,6 +105,14 @@ fn literal_key(lit: &Lit, key_ty: &Type) -> Option<Expr> {
 }
 
 fn is_key(ty: &Type, key_ty: &Type) -> bool {
+    // A key from another map retains the witness of that map's domain. Its kind
+    // certifies the lossless inclusion into the observed key type.
+    if let Type::WitnessProjection(p) = ty.peel_refinements()
+        && let Some(witness) = p.witness()
+        && let TypeKind::LosslessSubtypesOf(bound) = witness.type_kind()
+    {
+        return strip_refinements(&bound) == *key_ty;
+    }
     strip_refinements(ty) == *key_ty
 }
 
@@ -760,6 +768,7 @@ pub(super) fn point_reads(
 /// the writer walk feeds an observation into where the block evaluates the key, under the path
 /// it is evaluated on (`crate::ccl::mut_elim::WriterWalk`).
 pub(crate) struct Observer {
+    pub(crate) root: Name,
     pub(crate) slot: Name,
     snapshot: Expr,
     key_ty: Type,
@@ -898,6 +907,7 @@ pub(super) fn plan(
             .codomain()
             .expect("a planned map has a value type");
         Observer {
+            root: name.clone(),
             slot: Name::fresh("__entry_observations"),
             snapshot: param.snapshot(index),
             key_ty: key_ty.clone(),

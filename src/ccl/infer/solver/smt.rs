@@ -866,7 +866,7 @@ fn conjuncts(e: TypedExpr, out: &mut Vec<TypedExpr>) {
 /// `e` with each tag test `𝑥 ▷ variant_is(𝑡)` of a nominal `𝑥` restated as the constructor
 /// test `𝑥 ▷ ctor_is(𝐷::𝑐)` of the constructor `𝑐` whose tag is `𝑡`, and each payload projection
 /// `𝑥 ▷ variant_project(𝑡)` as the payload read `𝑥 ▷ ctor_payload(𝐷::𝑐)`. A `match` over a nominal
-/// value becomes a guard over its tag after inference (`ccl_utils::tag_case_to_guard_case_in`),
+/// value becomes a guard over its tag after inference (`ccl_utils::tag_case_to_guard_case`),
 /// and the arm's fact is the same test.
 ///
 /// Likewise each one-arm `match 𝑥 { 𝑡(𝑝) → 𝑝 }` of a nominal `𝑥`, which is how
