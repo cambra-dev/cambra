@@ -2002,6 +2002,40 @@ pub trait BreakingProducer: TileProducer + Breaker {
     }
 }
 
+/// A cumulative interval release can replace the previous statement when it
+/// covers every old key. Independent increments still need their exact union.
+fn advancing_release(old: &TileGuard, new: &TileGuard) -> TileGuard {
+    if let (
+        TileGuard::Function(FunctionGuard::Domain(a)),
+        TileGuard::Function(FunctionGuard::Domain(b)),
+    ) = (old, new)
+        && matches!(
+            a,
+            Predicate::Intervals(_) | Predicate::False | Predicate::True
+        )
+        && matches!(
+            b,
+            Predicate::Intervals(_) | Predicate::False | Predicate::True
+        )
+    {
+        // A containment check searches the other set once per interval.
+        // For fragmented guards one merge is cheaper than proving containment.
+        if matches!(a,Predicate::Intervals(runs) if runs.intervals().len()>1)
+            || matches!(b,Predicate::Intervals(runs) if runs.intervals().len()>1)
+        {
+            return TileGuard::Function(FunctionGuard::Domain(a.union(b)));
+        }
+        if b.subsumes(a) {
+            return new.clone();
+        }
+        if a.subsumes(b) {
+            return old.clone();
+        }
+        return TileGuard::Function(FunctionGuard::Domain(a.union(b)));
+    }
+    old.union(new)
+}
+
 /// [`TileProducer::release`]'s body: check `guard`'s shape, normalize it, accumulate it
 /// in the producer's obsolete guard, and call [`TileProducer::release_impl`], with the universal
 /// guard where accumulation makes the stored guard universal.
@@ -2011,13 +2045,16 @@ pub(crate) fn accumulate_release<P: TileProducer + ?Sized>(producer: &P, guard: 
         "{guard:?} vs {:?}",
         producer.tiling()
     );
-    let guard = TileGuard::flatten_or(vec![guard]);
+    let guard = match guard {
+        TileGuard::Function(FunctionGuard::Domain(_)) => guard,
+        _ => TileGuard::flatten_or(vec![guard]),
+    };
     let mut obsolete = producer
         .base()
         .release_record()
         .write()
         .unwrap_or_else(PoisonError::into_inner);
-    let accumulated = obsolete.union(&guard);
+    let accumulated = advancing_release(&obsolete, &guard);
     *obsolete = accumulated.closed_over(producer.tiling());
     let released = if obsolete.is_universal() {
         producer.tiling().universal_guard()

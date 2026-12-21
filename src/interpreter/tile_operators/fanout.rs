@@ -1583,10 +1583,8 @@ impl TileProducer for FanOutProducer {
             .history
             .as_mut()
             .expect("a named subscription has reader history");
-        history.acknowledged = history
-            .acknowledged
-            .union(&obsolete_guard)
-            .closed_over(tiling);
+        history.acknowledged =
+            advancing_release(&history.acknowledged, &obsolete_guard).closed_over(tiling);
     }
 
     fn snapshot_read(&self) -> Option<SnapshotRead> {
@@ -1883,12 +1881,10 @@ impl TileProducer for FanOutProducer {
         let shared_rc = self.shared();
         let mut shared = shared_rc.write().unwrap_or_else(PoisonError::into_inner);
         let index = self.index();
-        // Union with the existing stored guard so that the accumulated set of
-        // delivered data grows monotonically.  Replacing (instead of union-ing)
-        // would forget previously-released ranges, causing FanOutSlot to
-        // re-deliver data that a consumer has already released.
+        // A cumulative statement can replace the slot, but independent
+        // increments must preserve every region the slot has released.
         let slot = &mut shared.slots[index];
-        let accumulated = slot.release.union(&obsolete_guard);
+        let accumulated = advancing_release(&slot.release, &obsolete_guard);
         trace!(
             "{} slot {index} accumulate {:?} + {obsolete_guard:?} = {accumulated:?}",
             self.name(),
@@ -2863,6 +2859,29 @@ mod tests {
         TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::UInt(
             last,
         ))))
+    }
+
+    #[test]
+    fn advancing_releases_preserve_holes_and_reordered_increments() {
+        let releases = [
+            released_through(2),
+            released_points(&[7, 10]),
+            released_through(5),
+            released_through(3),
+            released_points(&[6, 9]),
+            released_through(10),
+            positions().universal_guard(),
+        ];
+        let mut actual = positions().empty_guard();
+        let mut expected = actual.clone();
+        for next in releases {
+            expected = expected.union(&next);
+            actual = advancing_release(&actual, &next);
+            assert_eq!(
+                actual, expected,
+                "each release covers exactly the union of all increments"
+            );
+        }
     }
 
     /// A fan-out over a stream of positions, whose slots a test keys by reader.

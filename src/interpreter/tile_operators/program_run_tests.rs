@@ -1706,6 +1706,20 @@ fn two_ready_writers_over_sources_of_different_lengths(#[values(1, 2, usize::MAX
             total += x * y
     out << total
 "}, [225, 3025, 225])]
+#[case::filtered_gaps_before_between_and_after_emitted_rows(indoc! {"
+    out = test_sink()
+    total := 0
+    for x in [v for v in source1() if v != 1 and v != 3 and v != 5]:
+        total += x
+    out << total
+"}, [6, 46, 6])]
+#[case::every_position_filtered_out(indoc! {"
+    out = test_sink()
+    total := 0
+    for x in [v for v in source1() if v < 0]:
+        total += x
+    out << total
+"}, [0, 0, 0])]
 #[case::a_filtered_inner_source(indoc! {"
     out = test_sink()
     ys = [v for v in source1() if v > 2]

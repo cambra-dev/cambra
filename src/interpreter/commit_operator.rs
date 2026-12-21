@@ -5952,11 +5952,16 @@ impl Breaker for InductionDriverProducer {
     }
 
     fn consume_impl(&self, _: InputId, _: TileGuard) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.rendered = self.step(&mut state);
+        self.advance(None);
+    }
+
+    fn consume_for_dispatch(
+        &self,
+        _: InputId,
+        _: TileGuard,
+        pushes: &mut crate::interpreter::dispatcher::Pushes<'_>,
+    ) {
+        self.advance(Some(pushes));
     }
 }
 
@@ -5978,6 +5983,56 @@ impl BreakingProducer for InductionDriverProducer {
 }
 
 impl InductionDriverProducer {
+    fn advance(&self, pushes: Option<&mut crate::interpreter::dispatcher::Pushes<'_>>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rendered = self.step(&mut state);
+        let previous = std::mem::replace(&mut state.rendered, rendered);
+        let Some(pushes) = pushes else { return };
+        // A filtered source can decide many isolated gaps ahead of the cursor.
+        // On a body wake the only new completion is often the emitted position.
+        // Check the whole statement so a new gap or row end always travels too.
+        let delta = if state.nested.is_none() && !state.source_absent.is_false() {
+            let before = previous.level_statement();
+            let after = state.rendered.level_statement();
+            if before == after {
+                Some(Predicate::False)
+            } else if let Some(position) = &state.emitted_through {
+                let key = Predicate::point(position[0].clone());
+                (before.union(&key) == after).then_some(key)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(debug_assertions)]
+        if let Some(keys) = &delta {
+            let offered = TileGuard::Function(FunctionGuard::Domain(keys.clone()));
+            let expected = previous.to_guard().union(&offered);
+            let complete = state.rendered.to_guard();
+            debug_assert!(
+                expected.subsumes(&complete) && complete.subsumes(&expected),
+                "the previous completion and the emitted key cover exactly the new driver output"
+            );
+        }
+        drop(state);
+        if let Some(keys) = delta {
+            if !keys.is_false() {
+                pushes.publish(
+                    0,
+                    &TileGuard::Function(FunctionGuard::Domain(keys)),
+                    Some(&self.obsolete_guard()),
+                    |g, n| self.morsels(g, n),
+                );
+            }
+        } else {
+            self.push_output(pushes);
+        }
+    }
+
     /// Emit the next safe position when the store has decided its predecessor, then
     /// release the consumed inputs and render the body's input.
     fn step(&self, state: &mut InductionDriverState) -> Tile {
