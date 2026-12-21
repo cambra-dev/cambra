@@ -103,27 +103,17 @@ impl TransactionReplies {
         }
     }
 
-    pub(super) fn push_change(
-        &self,
-        port: usize,
-        pushes: &mut Deltas,
-        tiling: &Tiling,
-        after: Predicate,
-    ) {
+    pub(super) fn push_change(&self, port: usize, pushes: &mut Deltas, after: Predicate) {
         let delta =
             TileGuard::Function(FunctionGuard::Domain(after.minus(&self.progress.visible())));
-        pushes.delta(port, &delta, after.is_true(), |region, rows| {
-            self.cut(region, rows, tiling)
-        });
+        pushes.delta(port, &delta, after.is_true());
     }
 
-    pub(super) fn push(&self, port: usize, pushes: &mut Deltas, tiling: &Tiling) {
+    pub(super) fn push(&self, port: usize, pushes: &mut Deltas) {
         let complete = TileGuard::Function(FunctionGuard::Domain(self.progress.visible()));
-        pushes.publish(port, &complete, |region, rows| {
-            self.cut(region, rows, tiling)
-        });
+        pushes.publish(port, &complete);
     }
-    fn cut(&self, region: &TileGuard, rows: usize, tiling: &Tiling) -> Vec<TileGuard> {
+    pub(super) fn cut(&self, region: &TileGuard, rows: usize, tiling: &Tiling) -> Vec<TileGuard> {
         let requested = region.touched_keys();
         if requested
             .as_uint_range()
