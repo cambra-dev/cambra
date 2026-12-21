@@ -2424,7 +2424,8 @@ fn program_refusal(code: &str) -> (String, String) {
     "box([max([price_of(o.sku) for o in g]) for g in groupby(values(orders), \\o -> o.qty)])",
     "computes a value that looks `products` up at keys the entries of `orders` compute, at every \
      position an index on a lookup of `products` holds for the written key, which needs a loop \
-     over an index group. This maintenance is disabled because some transactions can stall",
+     over an index group. This maintenance is disabled because some views require too much \
+     memory",
     "[max([price_of(o.sku) for o in g]) for g in groupby(values(orders), \\o -> o.qty)]"
 )]
 #[case::a_filtered_join_grouped_by_a_looked_up_field(
@@ -2662,14 +2663,13 @@ fn pin_a_view_filtered_by_a_lookup_at_a_constant_key() {
 }
 
 /// Each script compares all eight transactions with a fresh evaluation of the view.
-/// Seeds 2 and 3 exercise the stalled transaction in
-/// `pin_two_ifs_each_writing_a_record_cell_before_a_loop_that_looks_it_up`.
+/// Seeds 2 and 3 include a skipped write before a loop reads the same cell.
 #[rstest]
 #[case::groups_whose_members_look_up_a_written_cell(0)]
 #[case::a_filtered_join_grouped_by_a_looked_up_field(1)]
 #[case::groups_keyed_through_a_lookup(2)]
 #[case::a_stored_collection_of_lookups(3)]
-#[ignore = "debug runs exceed 60 s and 4 GB, and seeds 2 and 3 can stall in the dispatcher"]
+#[ignore = "debug runs can exceed 60 s and 4 GB"]
 fn reentered_harness(#[case] view: usize, #[values(1, 2, 3, 4)] seed: u64) {
     let _gate = cambra::ccl::materialize::lift_reentry_gate();
     let (ty, definition) = REENTERED_VIEWS[view];

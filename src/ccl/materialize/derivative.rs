@@ -380,9 +380,8 @@ thread_local! {
 
 /// Whether a part that a write reaches through lookups is maintained by re-entry: a loop in the
 /// writing transaction over the positions an index group holds.
-/// Some scripts in `reentered_harness` stall after all live pipelines close
-/// (`pin_two_ifs_each_writing_a_record_cell_before_a_loop_that_looks_it_up`). Selection refuses
-/// the part at its lookups except in tests that lift the refusal (`lift_reentry_gate`).
+/// The grouped maximum in `reentered_harness` can exceed 16 GB. Selection refuses the part
+/// at its lookups except in tests that lift the refusal (`lift_reentry_gate`).
 pub(crate) fn reentry_allowed() -> bool {
     #[cfg(test)]
     {
@@ -448,7 +447,7 @@ impl Recompute {
             Some(Reads::IndexGroup(cell)) => format!(
                 "computes {}, at every position an index on a lookup of `{}` holds for the written \
                  key, which needs a loop over an index group. This maintenance is disabled because \
-                 some transactions can stall",
+                 some views require too much memory",
                 self.what,
                 cell.base()
             ),

@@ -641,6 +641,12 @@ shapes at operator conversion (`ccl_utils::disjoint_join_gap`). Simplification k
 that narrows its keys, by `filter_values` or `variant_project`, although the arm reads nothing of
 it (`simplify::is_product_beta_window`).
 
+A flat union knows a key is absent once every arm excludes it. The union intersects the arms’
+completion statements over full paths, including paths beneath rows that no arm holds. For
+example, two arms can exclude key `3` under row `0` while both still await key `4` there. The
+statement for `3` holds even if neither arm has delivered row `0`. Only the arm that holds a
+key can add to its value, so that arm alone can complete the key.
+
 ### A variant's payload stays a tile
 
 A variant whose payload holds a collection is a `Tile::Union`, the sum counterpart of a record of

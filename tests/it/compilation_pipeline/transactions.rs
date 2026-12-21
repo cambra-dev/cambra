@@ -13142,15 +13142,8 @@ fn pin_a_comprehension_filter_calling_a_reading_function_in_a_transaction() {
     check_sink(code, "[[5: 1], [5: 2]]");
 }
 
-/// Pins a transaction with two `if`s, each of which writes a record-valued cell and then loops
-/// over the keys of another cell, writing a lookup of the first cell at each key. The first `if`'s
-/// guard is false. The run ends with no pipeline left that may finish. With `Int` values in
-/// `products`, or without the first `if`'s write, the program feeds the expected map.
 #[test]
-#[should_panic(
-    expected = "a run whose live pipelines have all closed has a pipeline that may finish"
-)]
-fn pin_two_ifs_each_writing_a_record_cell_before_a_loop_that_looks_it_up() {
+fn a_loop_reads_a_record_after_a_skipped_write_and_removal() {
     let code = indoc! {r#"
         orders: Cell(Map(Int, Int)) := box(map([(2, 2), (4, 2)]))
         products: Cell(Map(Int, {price: Int, category: Int})) := box(map([(2, (price=6, category=1))]))

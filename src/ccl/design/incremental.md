@@ -1274,8 +1274,8 @@ Re-entry is refused outside tests: `derivative::reentry_allowed()` is false, and
 needs re-entry is refused at its lookups. For a lookup of `products` at keys computed from
 `orders` the refusal reads "computes a value that looks `products` up at keys the entries of
 `orders` compute, at every position an index on a lookup of `products` holds for the written key,
-which needs a loop over an index group. This maintenance is disabled because some transactions
-can stall". Tests lift the gate with `lift_reentry_gate()`. The test
+which needs a loop over an index group. This maintenance is disabled because some views
+require too much memory". Tests lift the gate with `lift_reentry_gate()`. The test
 `a_reentered_view_follows_its_writes` runs three views over three transactions.
 `a_reentered_maximum_follows_its_writes` runs the fourth.
 The differential test `reentered_harness` compares all four with their plain functions
@@ -1284,11 +1284,12 @@ ignored by default for their time and memory use.
 
 All four views follow their writes in the three-transaction test. In the differential test the
 maximum of `price_of` per `qty` group reaches execution, where the process can exceed
-16 GB while setting up notifications. The other three views pass for seeds 1 and 4. They are the
-filtered join summed per looked-up category, the sum of `qty` per looked-up category and the stored
-collection `box([price_of(o.sku) for o in values(orders)])`. For seeds 2 and 3 their runs end with
-no pipeline left that may finish
-(`pin_two_ifs_each_writing_a_record_cell_before_a_loop_that_looks_it_up` in
+16 GB while setting up notifications. The other three views are the filtered join summed per
+looked-up category, the sum of `qty` per looked-up category and the stored collection
+`box([price_of(o.sku) for o in values(orders)])`. A skipped write can leave a branch with no
+row for the transaction. The [flat union](../../interpreter/design-operators.md#joining-branch-results)
+retains the branch's statements of absent keys so the loop can complete
+(`a_loop_reads_a_record_after_a_skipped_write_and_removal` in
 `tests/it/compilation_pipeline/transactions.rs`). With the gate lifted,
 a sum of lookups at two keys maintains a separate index for each key
 (`a_reentered_sum_follows_lookups_at_two_keys`). A filter looking a cell up at a constant key
@@ -1314,7 +1315,7 @@ A loop over the keys of a cell's entry inside a transaction plans
   refused (`a_refusal_names_the_subterm_and_its_read`, cases
   `groups_whose_members_look_up_a_written_cell`, `a_filtered_join_grouped_by_a_looked_up_field`,
   `groups_keyed_through_a_lookup` and `a_stored_collection_of_lookups`). With the gate lifted,
-  the differential harness stalls on some scripts ([Re-entry](#re-entry)).
+  the grouped maximum can exceed 16 GB ([Re-entry](#re-entry)).
 - **Each write site holds its own copy of the maintenance.** A function that writes a cell cannot
   be bound inside a transaction (`pin_a_function_bound_in_a_transaction_writes_a_cell`).
 - **Entry validation covers only some hidden maps.** The group counts have plans, but the
