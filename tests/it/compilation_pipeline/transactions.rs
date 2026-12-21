@@ -12756,7 +12756,7 @@ fn commit_decisions(code: &str) -> String {
 
 /// A `match` arm binds its payload once, however many of the arm's writes, feeds and guards
 /// read it: the decision projects the payload out of the scrutinee in one place
-/// (`ccl_utils::tag_case_to_guard_case_binding_payloads`).
+/// (`ccl_utils::tag_case_to_guard_case`).
 #[test]
 fn a_match_arm_binds_its_payload_once() {
     let code = indoc! {r#"
@@ -13023,4 +13023,174 @@ fn a_loop_over_an_index_observes_quantities_at_points() {
         "{plans:?}"
     );
     check_scalar(code, Value::int(12));
+}
+
+/// A map built by a write through `m[1]!` in one arm of a `match` is placed twice: once in the
+/// merge after the `match`, and once in the root of the write under the `if` after it. Each copy
+/// of the write's `let __place` binds its own name (`placed_copy` in `src/ccl/mut_elim.rs`).
+#[test]
+fn a_written_entry_merged_after_a_match_is_read_by_a_later_write() {
+    let code = indoc! {r#"
+        m: Cell(Map(Int, Map(Int, Int))) := empty_map()
+        out = test_sink()
+        for t in [0, 1, 2]:
+            with begin():
+                match m[1]:
+                    case Option::some(g):
+                        m[1]!.remove(2)
+                    case Option::none:
+                        m[1] := empty_map()
+                if t == 1:
+                    m.remove(1)
+                out << m
+    "#};
+    check_sink(code, "[[1: []], [], [1: []]]");
+}
+
+/// A loop in a transaction that edits a map a `match` before it wrote in both arms. The value
+/// entering the loop is the merge of the arms, which the writer binds before the loop
+/// (`bind_inner_seeds` in `src/ccl/mut_elim.rs`). Left in the loop's seed, it stands under the
+/// loop's position, and letrec recognition refuses the seed.
+#[test]
+fn a_loop_after_a_match_writing_its_map_in_both_arms() {
+    let code = indoc! {r#"
+        src: Cell(Map(Int, Int)) := box(map([(1, 1)]))
+        m: Cell(Map(Int, Map(Int, Int))) := empty_map()
+        out = test_sink()
+        for t in [1, 2]:
+            with begin():
+                match m[t]:
+                    case Option::some(s):
+                        m[t]![0] := 0
+                    case Option::none:
+                        m[t] := empty_map()
+                for p in keys(src):
+                    m.remove(p)
+                out << m
+    "#};
+    check_sink(code, "[[], [2: []]]");
+}
+
+/// Two loops, each under its own `if`, edit one map in a transaction. The second loop's seed is
+/// the first loop's final read, which the first `if` merges. Bound in the second `if`'s branch,
+/// the seed stays bound when the branch's values are closed over its bindings
+/// (`read_by_a_recurrence` in `src/ccl/mut_elim.rs`).
+#[test]
+fn two_loops_under_ifs_edit_one_map() {
+    let code = indoc! {r#"
+        src: Cell(Map(Int, Int)) := box(map([(1, 1), (2, 1)]))
+        k: Cell(Int) := 1
+        v: Cell(Map(Int, Int)) := empty_map()
+        out = test_sink()
+        with begin():
+            if k > 0:
+                for p in keys(src):
+                    v.remove(p)
+            if k > 0:
+                for p in keys(src):
+                    v[p] := 1
+            out << v
+    "#};
+    check_sink(code, "[[1: 1, 2: 1]]");
+}
+
+/// A group key reads the product category the transaction has just written.
+#[test]
+fn a_group_by_key_reads_a_cell_written_in_the_transaction() {
+    let code = indoc! {r#"
+        orders: Cell(Map(Int, {sku: Int, qty: Int})) := empty_map()
+        products: Cell(Map(Int, {price: Int, category: Int})) := empty_map()
+        out = test_sink()
+        def category_of(sku: Int) => Int requires Transaction:
+            match products[sku]:
+                case Option::some(p):
+                    p.category
+                case Option::none:
+                    0
+        for t in [1, 2]:
+            with begin():
+                orders[5] := (sku=1, qty=t)
+                products[1] := (price=4, category=t)
+                out << box([sum([o.qty for o in g]) for g in groupby(values(orders), \o -> category_of(o.sku))])
+    "#};
+    check_sink(code, "[[1: 1], [2: 2]]");
+}
+
+/// Pins a comprehension filter that calls a function reading a cell, inside a transaction:
+/// inference resolves the comprehension's type to a sum over an A-normal-form temporary bound
+/// outside the type's scope.
+#[test]
+#[cfg_attr(debug_assertions, should_panic(expected = "outside its telescope"))]
+#[cfg_attr(not(debug_assertions), should_panic(expected = "Scope violation"))]
+fn pin_a_comprehension_filter_calling_a_reading_function_in_a_transaction() {
+    let code = indoc! {r#"
+        orders: Cell(Map(Int, {sku: Int, qty: Int})) := empty_map()
+        products: Cell(Map(Int, {price: Int, category: Int})) := empty_map()
+        out = test_sink()
+        def category_of(sku: Int) => Int requires Transaction:
+            match products[sku]:
+                case Option::some(p):
+                    p.category
+                case Option::none:
+                    0
+        for t in [1, 2]:
+            with begin():
+                orders[5] := (sku=1, qty=t)
+                products[1] := (price=4, category=t)
+                out << box([o.qty for o in values(orders) if category_of(o.sku) == t])
+    "#};
+    check_sink(code, "[[5: 1], [5: 2]]");
+}
+
+/// Pins a transaction with two `if`s, each of which writes a record-valued cell and then loops
+/// over the keys of another cell, writing a lookup of the first cell at each key. The first `if`'s
+/// guard is false. The run ends with no pipeline left that may finish. With `Int` values in
+/// `products`, or without the first `if`'s write, the program feeds the expected map.
+#[test]
+#[should_panic(
+    expected = "a run whose live pipelines have all closed has a pipeline that may finish"
+)]
+fn pin_two_ifs_each_writing_a_record_cell_before_a_loop_that_looks_it_up() {
+    let code = indoc! {r#"
+        orders: Cell(Map(Int, Int)) := box(map([(2, 2), (4, 2)]))
+        products: Cell(Map(Int, {price: Int, category: Int})) := box(map([(2, (price=6, category=1))]))
+        v: Cell(Map(Int, Int)) := box(map([(2, 6), (4, 6)]))
+        out = test_sink()
+        def price_of(sku: Int) => Int requires Transaction:
+            match products[sku]:
+                case Option::some(p):
+                    p.price
+                case Option::none:
+                    0
+        for t in [2]:
+            with begin():
+                if t == 1:
+                    products[2] := (price=1, category=1)
+                    for r in keys(orders):
+                        v[r] := price_of(2)
+                if t == 2:
+                    products.remove(2)
+                    for r in keys(orders):
+                        v[r] := price_of(2)
+                out << v
+    "#};
+    check_sink(code, "[[2: 0, 4: 0]]");
+}
+
+/// The sink's domain still names the local binding of the final map after letrec recognition.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "is read by a type that nothing around it binds")]
+fn pin_the_keys_of_a_final_map_after_a_transaction() {
+    check_sink(
+        indoc! {r#"
+        m: Cell(Map(Int, Int)) := empty_map()
+        out = test_sink()
+        with begin():
+            m[1] := 2
+        for k in keys(await_final(m)):
+            out << k
+    "#},
+        "[1]",
+    );
 }

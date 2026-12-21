@@ -2135,82 +2135,143 @@ const REENTERED_VIEWS: [(&str, &str); 4] = [
     ),
 ];
 
-/// The phases a compilation of `code` completes, in order, and how the next one fails.
-fn phases_reached(code: &str) -> (Vec<Phase>, String) {
-    let phases = [
-        Phase::Infer,
-        Phase::Inline,
-        Phase::Transact,
-        Phase::Letrec,
-        Phase::EraseRefinements,
-        Phase::Channelize,
-        Phase::LambdaElim,
-        Phase::Planning,
-        Phase::Convert,
-    ];
-    let mut reached = Vec::new();
-    for phase in phases {
-        let compiled = std::panic::catch_unwind(|| compile_to(&LoadedProgram::test(code), phase));
-        match compiled {
-            Ok(Ok(_)) => reached.push(phase),
-            Ok(Err(errors)) => return (reached, format!("{errors:?}")),
-            Err(panic) => {
-                let message = panic
-                    .downcast_ref::<String>()
-                    .cloned()
-                    .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
-                    .unwrap_or_default();
-                return (reached, message);
-            }
-        }
-    }
-    (reached, String::new())
+/// A program that reads the view `definition` of type `ty` after each of three transactions. Each
+/// transaction writes one order and the product the order names. The third writes the first
+/// transaction's product again, which re-enters the orders an index holds for that product.
+fn reentry_program(ty: &str, definition: &str) -> String {
+    formatdoc! {r#"
+        orders: Cell(Map(Int, {{sku: Int, qty: Int}})) := empty_map()
+        products: Cell(Map(Int, {{price: Int, category: Int}})) := empty_map()
+        out = test_sink()
+
+        def price_of(sku: Int) => Int requires Transaction:
+            match products[sku]:
+                case Option::some(p):
+                    p.price
+                case Option::none:
+                    0
+
+        def category_of(sku: Int) => Int requires Transaction:
+            match products[sku]:
+                case Option::some(p):
+                    p.category
+                case Option::none:
+                    0
+
+        @Materialize
+        def view() => {ty} requires Transaction:
+            {definition}
+
+        for t in [(k=1, sku=1), (k=2, sku=0), (k=3, sku=1)]:
+            with begin():
+                orders[t.k] := (sku=t.sku, qty=t.k)
+                products[t.sku] := (price=t.k, category=t.k)
+                out << view()
+    "#}
 }
 
-/// With the gate lifted, each composed view's maintenance passes inference and the type checks
-/// after inlining. The view whose maintenance writes a group's members inside the loop fails
-/// mutability elimination; the other three compile through op-conversion.
-#[test]
-fn reentered_views_compile_as_far_as_planning_goes() {
-    use Phase::*;
-    const ALL: [Phase; 9] = [
-        Infer,
-        Inline,
-        Transact,
-        Letrec,
-        EraseRefinements,
-        Channelize,
-        LambdaElim,
-        Planning,
-        Convert,
-    ];
+/// With the gate lifted, a view whose maintenance re-enters the orders of a written product
+/// follows each transaction. The expected values are computed by hand.
+#[rstest]
+#[case::a_filtered_join_grouped_by_a_looked_up_field(1, "[[], [2: 4], [2: 4, 3: 9]]")]
+#[case::groups_keyed_through_a_lookup(2, "[[1: 1], [1: 1, 2: 2], [2: 2, 3: 4]]")]
+#[case::a_stored_collection_of_lookups(3, "[[1: 1], [1: 1, 2: 2], [1: 3, 2: 2, 3: 3]]")]
+fn a_reentered_view_follows_its_writes(#[case] view: usize, #[case] expected: &str) {
     let _gate = cambra::ccl::materialize::lift_reentry_gate();
-    let expected: [(usize, &str); 4] = [
-        (
-            2,
-            "freshening a copied term requires one binding site for each name",
+    let (ty, definition) = REENTERED_VIEWS[view];
+    check_sink(&reentry_program(ty, definition), expected);
+}
+
+/// Lowering the price of the more expensive product leaves the other order's price as the
+/// maximum. Only the product changes, so the write reaches the order through the index.
+#[test]
+fn a_reentered_maximum_falls_to_the_next_price() {
+    let _gate = cambra::ccl::materialize::lift_reentry_gate();
+    let code = indoc! {r#"
+        orders: Cell(Map(Int, {sku: Int, qty: Int})) := box(map([(1, (sku=1, qty=2)), (2, (sku=2, qty=2))]))
+        products: Cell(Map(Int, Int)) := box(map([(1, 9), (2, 5)]))
+        out = test_sink()
+
+        def price_of(sku: Int) => Int requires Transaction:
+            match products[sku]:
+                case Option::some(p):
+                    p
+                case Option::none:
+                    0
+
+        @Materialize
+        def view() => Map(Int, Int) requires Transaction:
+            box([max([price_of(o.sku) for o in g]) for g in groupby(values(orders), \o -> o.qty)])
+
+        with begin():
+            products[1] := 3
+            out << view()
+    "#};
+    check_sink(code, "[[2: 5]]");
+}
+
+/// The maximum follows the price of an earlier order when the third write changes its product.
+#[test]
+#[ignore = "the grouped maximum takes over 60 s in a debug build"]
+fn a_reentered_maximum_follows_its_writes() {
+    let _gate = cambra::ccl::materialize::lift_reentry_gate();
+    let (ty, definition) = REENTERED_VIEWS[0];
+    check_sink(
+        &reentry_program(ty, definition),
+        "[[1: 1], [1: 1, 2: 2], [1: 3, 2: 2, 3: 3]]",
+    );
+}
+
+/// Pins a view that looks one cell up at two keys of each entry, with the gate lifted: the
+/// maintenance declares one index cell twice, `view'index`.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "duplicate record key \"view'index\"")
+)]
+#[cfg_attr(
+    not(debug_assertions),
+    should_panic(expected = "TagMap: duplicate tag in arm set")
+)]
+fn pin_a_view_looking_up_two_keys_declares_one_index_twice() {
+    let _gate = cambra::ccl::materialize::lift_reentry_gate();
+    check_sink(
+        &reentry_program(
+            "Int",
+            "sum([price_of(o.sku) + price_of(o.qty) for o in values(orders)])",
         ),
-        (ALL.len(), ""),
-        (ALL.len(), ""),
-        (ALL.len(), ""),
-    ];
-    for ((ty, definition), (phases, failure)) in REENTERED_VIEWS.into_iter().zip(expected) {
-        let (reached, message) = phases_reached(&view_program(ty, definition));
-        assert_eq!(reached, ALL[..phases], "view {definition}: {message}");
-        assert!(message.contains(failure), "view {definition}: {message}");
-    }
+        "[2, 4, 11]",
+    );
 }
 
-/// Pins the harness program of a view grouped by a looked-up field, with the gate lifted: its
-/// compilation passes 19 GB of memory within 40 s, copying and checking terms. Each transaction
-/// of the harness writes `orders` twice and `products` once under `if`s, and each `products`
-/// write re-enters the group's count, members and sum in two loops.
+/// Pins a view whose filter looks a cell up at a constant key, with the gate lifted: the compiled
+/// program fails at run time on an iteration over an `Int` extent.
 #[test]
-#[ignore = "compiles past 19 GB of memory: the harness program of a view grouped by a looked-up field"]
-fn pin_a_view_grouped_by_a_looked_up_field_compiles_in_the_harness() {
+#[should_panic(expected = "Unexpected extent: Int")]
+fn pin_a_view_filtered_by_a_lookup_at_a_constant_key() {
     let _gate = cambra::ccl::materialize::lift_reentry_gate();
-    let (ty, definition) = REENTERED_VIEWS[2];
-    check_harness(ty, definition, 1);
+    check_sink(
+        &reentry_program(
+            "Int",
+            "sum([o.qty for o in values(orders) if o.qty > price_of(1)])",
+        ),
+        "[0, 2, 0]",
+    );
+}
+
+/// Each script compares all eight transactions with a fresh evaluation of the view.
+/// Seeds 2 and 3 exercise the stalled transaction in
+/// `pin_two_ifs_each_writing_a_record_cell_before_a_loop_that_looks_it_up`.
+#[rstest]
+#[case::groups_whose_members_look_up_a_written_cell(0)]
+#[case::a_filtered_join_grouped_by_a_looked_up_field(1)]
+#[case::groups_keyed_through_a_lookup(2)]
+#[case::a_stored_collection_of_lookups(3)]
+#[ignore = "debug runs exceed 60 s and 4 GB, and seeds 2 and 3 can stall in the dispatcher"]
+fn reentered_harness(#[case] view: usize, #[values(1, 2, 3, 4)] seed: u64) {
+    let _gate = cambra::ccl::materialize::lift_reentry_gate();
+    let (ty, definition) = REENTERED_VIEWS[view];
+    check_harness(ty, definition, seed);
 }
 
 /// A write of `products` inside the transaction is preceded by the loop that removes the orders
@@ -2260,17 +2321,6 @@ fn a_reentered_write_sits_between_its_removal_and_insertion_loops() {
         seen.get(at + 1).is_some_and(writes_view),
         "events: {seen:?}"
     );
-}
-
-/// Pins the mutability-elimination failure on a re-entry loop inside a transaction that runs
-/// once per position of an outer loop: freshening a copied term finds two binding sites of one
-/// name (`__hist`) in it.
-#[test]
-#[should_panic(expected = "freshening a copied term requires one binding site for each name")]
-fn pin_a_reentered_view_in_a_looped_transaction() {
-    let _gate = cambra::ccl::materialize::lift_reentry_gate();
-    let (ty, definition) = REENTERED_VIEWS[3];
-    check_harness(ty, definition, 1);
 }
 
 /// A view read at a key inside a function that a transaction calls answers the entry after the

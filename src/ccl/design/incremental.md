@@ -1247,15 +1247,23 @@ needs re-entry is refused at its lookups. For a lookup of `products` at keys com
 `orders` the refusal reads "computes a value that looks `products` up at keys the entries of
 `orders` compute, at every position an index on a lookup of `products` holds for the written key,
 which needs a loop over an index group that transaction planning does not compile yet". Tests lift
-the gate with `lift_reentry_gate()`. With the gate lifted,
-`reentered_views_compile_as_far_as_planning_goes` compiles the four views of `REENTERED_VIEWS`:
+the gate with `lift_reentry_gate()`. With the gate lifted, `a_reentered_view_follows_its_writes`
+runs three views over three transactions. `a_reentered_maximum_follows_its_writes` runs the
+fourth. The differential test `reentered_harness` compares all four with their plain functions
+over eight transactions for each of seeds 1 through 4. The maximum and the differential test are
+ignored by default for their time and memory use.
 
-| View | Result |
-|---|---|
-| The maximum of `price_of` per `qty` group | passes inlining, then fails in the transaction phase with "freshening a copied term requires one binding site for each name" |
-| The filtered join summed per looked-up category | compiles through op-conversion |
-| The sum of `qty` per looked-up category | compiles through op-conversion |
-| The stored collection of lookups, `box([price_of(o.sku) for o in values(orders)])` | compiles through op-conversion |
+All four views follow their writes in the three-transaction test. In the differential test the
+maximum of `price_of` per `qty` group reaches execution, where the process can exceed
+16 GB while setting up notifications. The other three views pass for seeds 1 and 4. They are the
+filtered join summed per looked-up category, the sum of `qty` per looked-up category and the stored
+collection `box([price_of(o.sku) for o in values(orders)])`. For seeds 2 and 3 their runs end with
+no pipeline left that may finish
+(`pin_two_ifs_each_writing_a_record_cell_before_a_loop_that_looks_it_up` in
+`tests/it/compilation_pipeline/transactions.rs`). Two of the other refused views fail with the gate
+lifted: lookups at two keys declare one index cell twice
+(`pin_a_view_looking_up_two_keys_declares_one_index_twice`), and a filter looking a cell up at a
+constant key fails at run time (`pin_a_view_filtered_by_a_lookup_at_a_constant_key`).
 
 A loop over the keys of a cell's entry inside a transaction plans
 (`a_loop_in_a_block_over_the_members_of_a_cell`, in
@@ -1276,12 +1284,7 @@ A loop over the keys of a cell's entry inside a transaction plans
   refused (`a_refusal_names_the_subterm_and_its_read`, cases
   `groups_whose_members_look_up_a_written_cell`, `a_filtered_join_grouped_by_a_looked_up_field`,
   `groups_keyed_through_a_lookup` and `a_stored_collection_of_lookups`). With the gate lifted,
-  the per-`qty`-group maximum fails to compile (`reentered_views_compile_as_far_as_planning_goes`).
-  In the differential harness, whose transaction runs inside a `for` loop, the stored collection of
-  lookups fails with "freshening a copied term requires one binding site for each name"
-  (`pin_a_reentered_view_in_a_looped_transaction`). The sum per looked-up category compiles past
-  19 GB of memory there (`pin_a_view_grouped_by_a_looked_up_field_compiles_in_the_harness`,
-  ignored).
+  the differential harness stalls on some scripts ([Re-entry](#re-entry)).
 - **Each write site holds its own copy of the maintenance.** A function that writes a cell cannot
   be bound inside a transaction (`pin_a_function_bound_in_a_transaction_writes_a_cell`).
 - **A hidden map has no read plan by entry.** A maintenance transaction delivers each hidden map it
@@ -1312,12 +1315,12 @@ Each pin is a test in `tests/it/compilation_pipeline/materialized_views.rs`.
 | `pin_a_join_written_by_separate_top_level_transactions` | `splice_stores` | a join whose two cells separate top-level transactions write |
 | `pin_a_function_bound_in_a_transaction_writes_a_cell` | lowering | maintenance bound once per transaction |
 | `pin_a_maintenance_transaction_reads_each_hidden_map_by_entry` | entry-access planning | a read plan by entry for each hidden map ([Operational cost](#operational-cost)) |
-| `pin_a_reentered_view_in_a_looped_transaction` | freshening a copied term | a re-entered view in a transaction inside a `for` loop ([Re-entry](#re-entry)) |
-| `pin_a_view_grouped_by_a_looked_up_field_compiles_in_the_harness` | compile memory, past 19 GB | the harness program of the sum per looked-up category ([Re-entry](#re-entry)) |
+| `pin_a_view_looking_up_two_keys_declares_one_index_twice` | inference, in a debug build | a sum of lookups at two keys, re-entered ([Re-entry](#re-entry)) |
+| `pin_a_view_filtered_by_a_lookup_at_a_constant_key` | the run | a filter looking a cell up at a constant key, re-entered ([Re-entry](#re-entry)) |
 | `pin_a_cell_of_a_thousand_record_literals_compiles_quickly` | compile time, about 107 s | a cell initialised with 1,000 records |
 | `pin_a_map_literal_of_a_thousand_pairs_compiles_quickly` | compile time, about 23 s | a cell initialised with a map of 1,000 pairs |
 
-The two compile-time pins and the memory pin are `#[ignore]`d. The compile times are release
+The two compile-time pins are `#[ignore]`d. The compile times are release
 builds.
 
 Lambda elimination turns a data lambda whose own parameter is refined by an enclosing lambda's

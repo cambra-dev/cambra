@@ -492,6 +492,11 @@ simplifies every term the tree's types hold, and a held term the pass leaves as 
 as a fixed point of the rules for its allocation (`held_facts::record_simplify_fixpoint`). No later
 pass visits a recorded term.
 
+A rule can move part of a held term under a new function type. During the rewrite, each reference
+to an enclosing binder or one of its components has a fresh name. The rewrite restores each index
+at its new depth. For example, the type of a zip appears both on the result and in the codomain of
+the zip primitive. A reference out of the result crosses one more binder in the primitive.
+
 Skipping is sound because a pass's effect on a held term is a function of the term: the rules read
 only the subtree they rewrite and its types, and the iteration bit a rule consults is computed from
 that subtree. A held term is not mutated while it is shared (`src/ccl/held_facts.rs`), so a later

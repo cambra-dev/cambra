@@ -3524,6 +3524,19 @@ fn read_by_a_guard_before_the_last(name: &Name, e: &Expr) -> bool {
     e.any_child(|child| read_by_a_guard_before_the_last(name, child))
 }
 
+/// Whether a binding of a recurrence group in `e`, an inner loop's history, reads `name`: the
+/// seed of a loop that [`WriterWalk::bind_inner_seeds`] bound. Substituted there, the definition
+/// stands under the history's parameter, which letrec recognition does not restate onto the
+/// enclosing position (`planning::loops`, `onto_enclosing`).
+fn read_by_a_recurrence(name: &Name, e: &Expr) -> bool {
+    if let TypedExprNode::LetRec { bindings, .. } = &e.node
+        && bindings.iter().any(|(_, def)| reads(name, def))
+    {
+        return true;
+    }
+    e.any_child(|child| read_by_a_recurrence(name, child))
+}
+
 /// [`close_in_place`] for a term.
 fn close_over(mut e: Expr, kept: &[Kept]) -> Expr {
     close_in_place(&mut e, kept);
@@ -3554,6 +3567,7 @@ impl Closable for Expr {
         in_term <= 1
             && count(name, self, EVERY_READ) == in_term
             && !read_by_a_guard_before_the_last(name, self)
+            && !read_by_a_recurrence(name, self)
     }
 
     fn discharge(&mut self, name: &Name, definition: &Expr) {
@@ -3749,6 +3763,16 @@ fn is_projection_path(value: &Expr) -> bool {
     }
 }
 
+/// A copy of `value`, a variable's value in the walk's environment, placed in the tree. The
+/// environment holds one term for each variable, and each placement of it is a second binding of
+/// every name it binds, so the copy renames them (`src/ccl/design/type-inference.md`, "Every
+/// binder is bound in one place").
+fn placed_copy(value: &Expr) -> Expr {
+    let mut copy = value.duplicate();
+    crate::ccl::scope::freshen_bound_names(&mut copy, crate::ccl::Ids::Fresh);
+    copy
+}
+
 /// Bind `value`, what the mutable variable `name` holds after its declaration, a write or a
 /// merge, to a fresh binder in `kept`, and return the read of it the environment holds:
 /// inlined, each value that reads `name` twice doubles what follows it. A value [`keeps`]
@@ -3909,13 +3933,36 @@ type ResolvedLookups = (
     Vec<(Name, Vec<Label>)>,
 );
 
+/// A lambda or cast evaluates the predicates of its domain. Result types can carry copies
+/// of those predicates without evaluating them again.
+fn evaluated_domains(e: &Expr, mut visit: impl FnMut(&Type)) {
+    match &e.node {
+        TypedExprNode::Lambda { params, .. } => {
+            for param in params {
+                visit(&param.ty);
+            }
+        }
+        TypedExprNode::Cast { target, .. } => visit(target),
+        _ => {}
+    }
+}
+
+fn reads_value_of(name: &Name, e: &Expr) -> bool {
+    let mut found = matches!(&e.node, TypedExprNode::Var(n) if n == name);
+    evaluated_domains(e, |ty| {
+        found |= crate::ccl::subst::type_free_vars(ty).contains(name)
+    });
+    found || e.any_child(|c| reads_value_of(name, c))
+}
+
 /// The projected roots in `candidates` whose every read in `block` is a keyed lookup
 /// `(𝑟, 𝑘) ▷ lookup?` of the root or of a copy of it (`let 𝑐 = 𝑟`), outside any loop and any
 /// lambda, aggregate or cast in the block. A read in a loop is discharged by the loop's fold, which
 /// does not resolve lookups through the block's edits. A binding read under a lambda, an aggregate
 /// or a cast is copied into its terms and not its types where the decision is assembled
 /// (`copy_into_inner_writers`), so a resolved lookup bound there leaves the types stating a
-/// binding the terms no longer read. A read in a type is not a read: a type is not evaluated.
+/// binding the terms no longer read. A predicate in an evaluated domain needs the root's
+/// value too ([`evaluated_domains`]).
 fn keyed_read_back(block: &Expr, candidates: &HashSet<Name>) -> HashSet<Name> {
     fn visit(
         e: &Expr,
@@ -3923,6 +3970,15 @@ fn keyed_read_back(block: &Expr, candidates: &HashSet<Name>) -> HashSet<Name> {
         refused: &mut HashSet<Name>,
         nested: bool,
     ) {
+        if !tracked.is_empty() {
+            evaluated_domains(e, |ty| {
+                for name in crate::ccl::subst::type_free_vars(ty) {
+                    if let Some(root) = tracked.get(&name) {
+                        refused.insert(root.clone());
+                    }
+                }
+            });
+        }
         match &e.node {
             TypedExprNode::Apply { argument, function }
                 if matches!(
@@ -4095,6 +4151,15 @@ fn box_over_source(view: &mut FeedValue, iter: &Expr) {
 /// branch.
 fn read_back(block: &Expr) -> HashSet<Name> {
     fn visit(e: &Expr, written: &mut HashSet<Name>, roots: &mut HashSet<Name>) {
+        if !written.is_empty() {
+            evaluated_domains(e, |ty| {
+                roots.extend(
+                    crate::ccl::subst::type_free_vars(ty)
+                        .into_iter()
+                        .filter(|n| written.contains(n)),
+                );
+            });
+        }
         if let TypedExprNode::Var(name) = &e.node
             && written.contains(name)
         {
@@ -4161,13 +4226,6 @@ pub(crate) fn entry_assigned_roots(block: &Expr) -> HashSet<Name> {
         .into_iter()
         .filter(|root| !reads_value_of(root, block) && whole_entry_writes(block, root))
         .collect()
-}
-
-/// Whether a term in `expr` reads `name`'s value: a `Var` naming it. A write's target is not
-/// a read. A shadowing binder is not followed, so the answer is conservative.
-fn reads_value_of(name: &Name, expr: &Expr) -> bool {
-    matches!(&expr.node, TypedExprNode::Var(n) if n == name)
-        || expr.any_child(|c| reads_value_of(name, c))
 }
 
 /// Every variable a `MutWrite` in `expr` names.
@@ -4994,7 +5052,7 @@ impl<'a> WriterWalk<'a> {
                             value,
                             self.declared.option(),
                             kind,
-                            |name| self.env[name].duplicate(),
+                            |name| placed_copy(&self.env[name]),
                             |expr| {
                                 Subst::discharge_env_in_place(
                                     expr,
@@ -5103,6 +5161,7 @@ impl<'a> WriterWalk<'a> {
                         if inner_accs.is_empty() && !feeds(&inner_body) {
                             return self.walk_chain(*body, kept);
                         }
+                        self.bind_inner_seeds(&inner_accs, kept);
                         let iter = self.bind_sum_source(*iter, kept);
                         let fold = fold_with_edit_slots(
                             &position,
@@ -5203,6 +5262,33 @@ impl<'a> WriterWalk<'a> {
                     Subst::discharge_env_in_place(end, &self.env, crate::ccl::Ids::Fresh)
                 }
             }
+        }
+    }
+
+    /// Bind the value each of `accs`, the variables an inner loop writes, holds where the loop
+    /// starts, so the loop's seed reads a binding of this writer.
+    ///
+    /// The seed is the value entering the inner loop at this writer's position. Folded into the
+    /// inner history, an unbound value stands under the inner writer's parameter, and
+    /// `lambda_elim` makes it a morphism of the pair of this position and the inner one, which
+    /// letrec recognition restates onto this position only for a projection of the pair, a
+    /// filter, a zip or a `const` (`planning::loops`, `onto_enclosing`). A value a write or a
+    /// merge leaves unbound ([`keeps`]), such as a map built by `insert` under a `let`, or the
+    /// final read of an earlier inner loop closed over that loop's history, is none of those.
+    /// Bound here, the seed is a read of this writer's binding.
+    fn bind_inner_seeds(&mut self, accs: &[AccumulatorVariable], kept: &mut Vec<Kept>) {
+        for acc in accs {
+            let Some(value) = self.env.get_mut(&acc.name) else {
+                continue;
+            };
+            if is_projection_path(value) {
+                continue;
+            }
+            let ty = value.ty.clone();
+            let seed = std::mem::take(value);
+            let name = Name::fresh_like(&acc.name);
+            kept.push(Kept::Let(None, binding(name.clone(), ty.clone()), seed));
+            *value = tvar(&name, ty);
         }
     }
 
@@ -5626,9 +5712,9 @@ impl<'a> WriterWalk<'a> {
         as_tap: bool,
     ) -> Expr {
         match env.get(name) {
-            Some(value) if !as_tap || taps.contains(name) => value.duplicate(),
+            Some(value) if !as_tap || taps.contains(name) => placed_copy(value),
             Some(value) => {
-                crate::ccl::ccl_utils::tap_fired(value.duplicate(), self.written_ty(name))
+                crate::ccl::ccl_utils::tap_fired(placed_copy(value), self.written_ty(name))
             }
             None => {
                 debug_assert!(
@@ -6142,8 +6228,8 @@ fn gated_feed(fire: Expr, feed: Expr) -> Expr {
 }
 
 /// Place a writer decision's bindings: each stays a binding, read where it stands, except
-/// that an inner loop's writer takes a copy of what it reads ([`close_over`]). A binding no
-/// read is left of is dropped.
+/// that an inner loop's writer takes a copy of what it reads ([`copy_bindings_into`]). A
+/// binding no read is left of is dropped.
 ///
 /// Op-conversion compiles a `let`'s bound expression at the domain of the `let` and
 /// shares that one producer with every read (`operator_conversion`'s `Let` arm). A read
@@ -6167,10 +6253,9 @@ fn has_own_domain(e: &Expr) -> bool {
     )
 }
 
-/// Replace each read, inside a [`has_own_domain`] node of an inner loop's history lambda in
-/// `e`, of a transparent binding in `scope` with a copy of the bindings that read reaches
-/// ([`close_over`]). `in_history` says whether `e` is inside one. A copy holds each binding
-/// once, so it is linear in the length of `scope`.
+/// Bind, inside each [`has_own_domain`] node of an inner loop's history lambda in `e`, a copy of
+/// each transparent binding in `scope` the node reads ([`copy_bindings_into`]). `in_history` says
+/// whether `e` is inside one.
 ///
 /// The writer lambda of the history (`λ __pos → let __prev = … ▷ get_prev_seq in (…) ▷ (λ __p
 /// → …)`) takes the copy rather than reading the binding where it stands: a binding of the
@@ -6194,29 +6279,13 @@ fn copy_into_inner_writers(e: &mut Expr, scope: &mut Vec<Kept>, in_history: bool
         return;
     }
     if in_history && has_own_domain(e) {
-        // Only a read of the value is evaluated where op-conversion lifts it. A binding read
-        // only in a type stays in scope where the `let` stands, and substituting into the
-        // type would change it under the nodes above, which recorded it. A feed's or a
-        // write's target is a place, not a read of a value.
-        const TERM_READS: crate::ccl::free_names::Reads = crate::ccl::free_names::Reads {
-            types: false,
-            writes: false,
+        let inner = match &mut e.node {
+            TypedExprNode::Lambda { body, .. } => body,
+            TypedExprNode::Aggregate { input, .. } => input,
+            TypedExprNode::Cast { value, .. } => value,
+            _ => unreachable!("has_own_domain matched a lambda, an aggregate or a cast"),
         };
-        let copies: HashMap<Name, Expr> = scope
-            .iter()
-            .filter_map(|entry| match entry {
-                Kept::Let(_, b, _) if crate::ccl::free_names::count(&b.name, e, TERM_READS) > 0 => {
-                    Some((
-                        b.name.clone(),
-                        close_over(tvar(&b.name, b.ty.clone()), scope),
-                    ))
-                }
-                _ => None,
-            })
-            .collect();
-        if !copies.is_empty() {
-            *e = Subst::discharge_env_in_place(std::mem::take(e), &copies, crate::ccl::Ids::Fresh);
-        }
+        copy_bindings_into(inner, scope);
         return;
     }
     if let TypedExprNode::Let {
@@ -6238,6 +6307,58 @@ fn copy_into_inner_writers(e: &mut Expr, scope: &mut Vec<Kept>, in_history: bool
         return;
     }
     e.walk_children_mut(|c| copy_into_inner_writers(c, scope, in_history));
+}
+
+/// Bind, around `body`, a copy of each binding in `scope` that `body` reads as a value, and of
+/// each binding those copies read in turn, and rename `body`'s reads of each binding to its copy
+/// ([`copy_into_inner_writers`]). Each binding is copied once for all of `body`'s reads of it, so
+/// the copies grow with the bindings `body` reaches rather than with its reads of them.
+///
+/// Only a read of the value is evaluated where op-conversion lifts it, so only such a read
+/// selects a binding to copy. A binding read only in a type, or only as a feed's or a write's
+/// target, is not copied, and `body` keeps reading it where the `let` stands. A type in `body` that
+/// reads a copied binding names the copy, as the term beneath it does.
+fn copy_bindings_into(body: &mut Expr, scope: &[Kept]) {
+    const TERM_READS: crate::ccl::free_names::Reads = crate::ccl::free_names::Reads {
+        types: false,
+        writes: false,
+    };
+    let needed = needed_by_reads(scope, |name| {
+        crate::ccl::free_names::count(name, body, TERM_READS) > 0
+    });
+    if !needed.contains(&true) {
+        return;
+    }
+    let mut copies = crate::ccl::scope::Renames::new();
+    let mut lets: Vec<Kept> = Vec::new();
+    for (entry, _) in scope.iter().zip(&needed).filter(|(_, n)| **n) {
+        match entry {
+            Kept::Let(_, b, value) => {
+                let mut value = placed_copy(value);
+                crate::ccl::scope::rename_names_in_term(
+                    &mut value,
+                    &copies,
+                    crate::ccl::Ids::Fresh,
+                );
+                let mut copy = b.duplicate();
+                crate::ccl::scope::rename_names_in_type(
+                    &mut copy.ty,
+                    &copies,
+                    crate::ccl::Ids::Fresh,
+                );
+                copy.name = Name::fresh_like(&b.name);
+                copies.insert(b.name.clone(), copy.name.clone());
+                lets.push(Kept::Let(None, copy, value));
+            }
+            Kept::Group(_) => unreachable!("only transparent lets enter the copy scope"),
+        }
+    }
+    crate::ccl::scope::rename_names_in_term(body, &copies, crate::ccl::Ids::Fresh);
+    let mut out = std::mem::take(body);
+    for entry in lets.into_iter().rev() {
+        out = entry.wrap(out);
+    }
+    *body = out;
 }
 
 /// The store applies projected changes to its committed base. Only the guarded
@@ -6507,6 +6628,45 @@ mod tests {
         )
         .with_ty(Type::Base(BaseType::Bool));
         Type::refined_one(int, crate::ccl::Refinement::born(Rc::new(predicate)))
+    }
+
+    #[test]
+    fn an_inner_writer_copies_a_binding_once_for_all_reads_and_renames_its_type() {
+        let x = Name::fresh("x");
+        let y = Name::fresh("y");
+        let int = Type::Base(BaseType::Int);
+        let row = row_above(&x);
+        let scope = [
+            Kept::Let(None, binding(x.clone(), int), typed_literal(1)),
+            Kept::Let(
+                None,
+                binding(y.clone(), row.clone()),
+                typed_literal(2).with_ty(row.clone()),
+            ),
+        ];
+        let mut pair = Expr::tuple(vec![tvar(&y, row.clone()), tvar(&y, row)]);
+        copy_bindings_into(&mut pair, &scope);
+        let TypedExprNode::Let {
+            binding: first,
+            body,
+            ..
+        } = &pair.node
+        else {
+            panic!("missing x")
+        };
+        let TypedExprNode::Let {
+            binding: second,
+            body,
+            ..
+        } = &body.node
+        else {
+            panic!("missing y")
+        };
+        assert_ne!(first.name, x);
+        assert_ne!(second.name, y);
+        assert_eq!(second.ty, row_above(&first.name));
+        assert_eq!(crate::ccl::ccl_utils::count_free(&second.name, body), 2);
+        assert!(!reads(&x, &pair) && !reads(&y, &pair));
     }
 
     #[test]
