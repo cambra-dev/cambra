@@ -373,13 +373,8 @@ impl Breaker for ExtractFinalProducer {
         Some(self)
     }
 
-    fn consume(
-        &self,
-        _: InputId,
-        guard: TileGuard,
-        layout: crate::interpreter::dispatcher::OutputLayout,
-    ) -> Deltas {
-        let mut deltas = layout.deltas();
+    fn consume(&self, _: InputId, guard: TileGuard) -> Deltas {
+        let mut deltas = Deltas::default();
         if self.consume_input(guard) {
             deltas.push_final(self);
         }

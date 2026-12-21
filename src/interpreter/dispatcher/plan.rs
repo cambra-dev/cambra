@@ -1414,10 +1414,11 @@ fn poll_sources(
         arrivals.push(Deliveries::default());
         let pipeline = PipelineId(id);
         if opening.is_some() && !info.outputs.is_empty() {
-            let mut pushes = dispatcher.deltas(pipeline);
+            let mut pushes = Deltas::default();
             reach(pipeline, &mut |breaker, _| {
                 if let Some(producer) = breaker.as_producer() {
                     producer.push_output(&mut pushes);
+                    dispatcher.partition_snapshot(pipeline, producer, &mut pushes);
                     dispatcher.states[id].retire_if_complete(breaker);
                 }
             });
@@ -1628,9 +1629,9 @@ mod tests {
             rows.empty_guard()
         };
         let mut delayed = d.deltas(source);
-        delayed.publish(0, &prefix, |g, _| vec![g.clone()]);
+        delayed.publish(0, &prefix);
         let mut result = d.deltas(source);
-        result.change(0, &prefix, &rows.universal_guard(), |g, _| vec![g.clone()]);
+        result.change(0, &prefix, &rows.universal_guard());
         d.deliver(late, result);
         d.admit(source, &keys_between(11, 12));
         assert!(
@@ -1677,19 +1678,18 @@ mod tests {
             .claim_morsel(PipelineId(0))
             .expect("the producer claim remains outstanding");
         let mut late = d.deltas(source);
-        late.publish(0, &keys_between(2, 5), |g, _| vec![g.clone()]);
+        late.publish(0, &keys_between(2, 5));
         let mut early = d.deltas(source);
-        early.change(0, &keys_between(2, 5), &keys_between(0, 3), |g, _| {
-            assert_eq!(g, &keys_between(0, 1));
-            vec![g.clone()]
-        });
+        early.change(0, &keys_between(2, 5), &keys_between(0, 3));
+        assert_eq!(&early.pending[0].guard, &keys_between(0, 1));
         d.land(source, early);
         let mut last = d.deltas(source);
         let all = rows.universal_guard();
-        last.change(0, &keys_between(0, 5), &all, |g, _| {
-            assert_eq!(g, &guard_minus(&all, &keys_between(0, 5)));
-            vec![g.clone()]
-        });
+        last.change(0, &keys_between(0, 5), &all);
+        assert_eq!(
+            &last.pending[0].guard,
+            &guard_minus(&all, &keys_between(0, 5))
+        );
         d.land(source, last);
         assert!(
             !d.states[1].queue.is_closed(),
@@ -1716,15 +1716,12 @@ mod tests {
             .claim_morsel(PipelineId(0))
             .expect("the producer claim remains outstanding");
         let mut first = d.deltas(source);
-        first.publish(0, &keys_between(0, 9), |g, _| vec![g.clone()]);
-        stale.change(0, &keys_between(0, 9), &older, |_, _| {
-            panic!("a stale snapshot has no fresh keys")
-        });
+        first.publish(0, &keys_between(0, 9));
+        stale.change(0, &keys_between(0, 9), &older);
+        assert!(stale.pending.is_empty());
         d.land(source, stale);
         let mut next = d.deltas(source);
-        next.change(0, &keys_between(0, 9), &keys_between(0, 11), |g, _| {
-            vec![g.clone()]
-        });
+        next.change(0, &keys_between(0, 9), &keys_between(0, 11));
         d.land(source, next);
         let suffix = d.claim_morsel(PipelineId(1)).unwrap();
         assert_eq!(suffix.guard, keys_between(10, 11));
@@ -1750,14 +1747,14 @@ mod tests {
             .claim_morsel(PipelineId(0))
             .expect("the producer claim remains outstanding");
         let mut delayed = d.deltas(source);
-        delayed.publish(0, &lower, |g, _| vec![g.clone()]);
+        delayed.publish(0, &lower);
         let start = std::sync::Barrier::new(4);
         thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| {
                     let mut pushes = d.deltas(source);
                     start.wait();
-                    pushes.change(0, &lower, &all, |g, _| vec![g.clone()]);
+                    pushes.change(0, &lower, &all);
                     d.land(source, pushes);
                 });
             }
@@ -1796,9 +1793,9 @@ mod tests {
             .claim_morsel(PipelineId(0))
             .expect("the producer claim remains outstanding");
         let mut first = d.deltas(source);
-        first.publish(0, &sparse, |g, _| vec![g.clone()]);
+        first.publish(0, &sparse);
         let mut last = d.deltas(source);
-        last.change(0, &sparse, &rows.universal_guard(), |g, _| vec![g.clone()]);
+        last.change(0, &sparse, &rows.universal_guard());
         d.land(source, last);
         assert!(
             !d.states[1].queue.is_closed(),
@@ -1830,16 +1827,16 @@ mod tests {
         d.begin_finish(row_reader);
         d.finish(row_reader, d.deltas(row_reader));
         let mut repeated = d.deltas(source);
-        repeated.publish(0, &sparse, |g, _| vec![g.clone()]);
-        repeated.publish(1, &scalar.universal_guard(), |g, _| vec![g.clone()]);
+        repeated.publish(0, &sparse);
+        repeated.publish(1, &scalar.universal_guard());
         d.land(source, repeated);
         assert!(d.states[0].queue_state().progress.readers.is_empty());
         assert!(
-            d.deltas(source).has_readers(),
+            !d.infos[source.0].outputs.is_empty(),
             "closing feeds preserves the wiring"
         );
         assert!(
-            !d.deltas(scalar_reader).has_readers(),
+            d.infos[scalar_reader.0].outputs.is_empty(),
             "a sink has no output ports"
         );
         assert!(d.claim_morsel(row_reader).is_none());
@@ -1867,11 +1864,11 @@ mod tests {
             .claim_morsel(PipelineId(0))
             .expect("the producer claim remains outstanding");
         let mut first = d.deltas(PipelineId(0));
-        first.publish(0, &rows.empty_guard(), |_, _| unreachable!());
+        first.publish(0, &rows.empty_guard());
         let part = keys_between(2, 4);
-        first.publish(0, &part, |g, _| vec![g.clone()]);
+        first.publish(0, &part);
         let mut last = d.deltas(PipelineId(0));
-        last.change(0, &part, &rows.universal_guard(), |g, _| vec![g.clone()]);
+        last.change(0, &part, &rows.universal_guard());
         d.land(PipelineId(0), last);
         let m = d.claim_morsel(PipelineId(1)).unwrap();
         assert_eq!(m.guard, guard_minus(&rows.universal_guard(), &part));
@@ -1897,7 +1894,7 @@ mod tests {
         );
         let mut p = d.deltas(PipelineId(0));
         let all = rows.universal_guard();
-        p.publish(0, &all, |g, _| vec![g.clone()]);
+        p.publish(0, &all);
         assert!(
             !d.states[1].queue.is_closed(),
             "completed keys remain in flight"
@@ -1905,7 +1902,7 @@ mod tests {
         d.land(PipelineId(0), p);
         assert!(d.states[1].queue.is_closed());
         let mut stale = d.deltas(PipelineId(0));
-        stale.publish(0, &rows.universal_guard(), |g, _| vec![g.clone()]);
+        stale.publish(0, &rows.universal_guard());
         d.land(PipelineId(0), stale);
         let m = d.claim_morsel(PipelineId(1)).unwrap();
         assert_eq!(m.guard, all);
@@ -1914,7 +1911,7 @@ mod tests {
         assert!(!d.ready_to_finish(2));
         let all = Tiling::cells(Extent::Base(BaseType::Int)).universal_guard();
         let mut last = d.deltas(PipelineId(0));
-        last.publish(1, &all, |g, _| vec![g.clone()]);
+        last.publish(1, &all);
         assert!(!d.ready_to_finish(2), "a port waits for its own delivery");
         d.land(PipelineId(0), last);
         let m = d.claim_morsel(PipelineId(2)).unwrap();
@@ -1935,7 +1932,7 @@ mod tests {
         assert!(!d.only_arrivals_remain(reader));
         assert!(!d.ready_to_finish(1));
         let mut pushes = d.deltas(PipelineId(0));
-        pushes.publish(0, &scalar.universal_guard(), |g, _| vec![g.clone()]);
+        pushes.publish(0, &scalar.universal_guard());
         d.land(PipelineId(0), pushes);
         let m = d
             .claim_morsel(reader)
@@ -1951,7 +1948,7 @@ mod tests {
         let reader = PipelineId(1);
         d.take_arrivals(reader);
         let mut opening = d.deltas(PipelineId(0));
-        opening.publish(0, &scalar.universal_guard(), |g, _| vec![g.clone()]);
+        opening.publish(0, &scalar.universal_guard());
         d.land(PipelineId(0), opening);
         assert!(d.only_arrivals_remain(reader));
         let inherited: SharedConsumer = Arc::new(Entry::new(reader, scalar));
@@ -1976,7 +1973,7 @@ mod tests {
         let rows = Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
         let d = with_outputs(vec![vec![], vec![0]], &[output(1, rows.clone())]);
         let mut pushes = d.deltas(PipelineId(0));
-        pushes.publish(0, &rows.universal_guard(), |g, n| {
+        pushes.push(&rows.universal_guard(), d.morsel_rows, |g, n| {
             crate::interpreter::tile_operators::cut_at_keys(
                 g,
                 [Value::UInt(0), Value::UInt(3), Value::UInt(7)],
@@ -2013,7 +2010,7 @@ mod tests {
         );
         let source = PipelineId(0);
         let mut opening = d.deltas(source);
-        opening.publish(0, &scalar.universal_guard(), |g, _| vec![g.clone()]);
+        opening.publish(0, &scalar.universal_guard());
         d.land(source, opening);
         assert!(
             d.states[1].queue.is_closed(),
@@ -2038,7 +2035,7 @@ mod tests {
         );
         for port in 0..2 {
             let mut pushes = d.deltas(PipelineId(0));
-            pushes.publish(port, &scalar.universal_guard(), |g, _| vec![g.clone()]);
+            pushes.publish(port, &scalar.universal_guard());
             d.land(PipelineId(0), pushes);
             let m = d
                 .claim_morsel(PipelineId(1))
