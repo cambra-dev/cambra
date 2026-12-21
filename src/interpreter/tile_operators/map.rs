@@ -46,7 +46,7 @@ impl MapResult {
         function: Arc<dyn TileOperator>,
         level: CurryLevel,
     ) -> Self {
-        let input = input.rows_at(level);
+        let input = input.values_at(level);
         let function_tiling = function.tiling();
         // Application consumes the function's outermost level and leaves whatever sits
         // under it, so a keyed collection `B ⤇ C ⤇ D` applied at a `B` yields the `C ⤇ D`
@@ -64,8 +64,7 @@ impl MapResult {
             ),
         };
 
-        let input_tiling = input.tiling();
-        let arguments = input_tiling.values_at(level);
+        let arguments = input.tiling();
         // A function applied to an argument holding a collection as a tile yields its
         // codomain's collections as tiles too ([`Tiling::from_extent`]): the argument could
         // not have been boxed into a column, and neither can the result. A function's type
@@ -91,15 +90,15 @@ impl MapResult {
             fn_domain_extent
                 .as_values()
                 .includes(&arguments.extent().as_values()),
-            "Cannot apply {function_tiling} to the values of {input_tiling} at {level}"
+            "Cannot apply {function_tiling} to {arguments} at {level}"
         );
         // The result takes the place of the argument it was applied to, which is where the
         // program applies it: a collection-valued argument is itself one, so its own levels
         // are not the iteration.
-        let tiling = with_values_at(input_tiling, level, fn_result);
+        let tiling = input.with_values(fn_result);
         Self {
             base: OperatorBase::new(tiling),
-            input,
+            input: input.into_inner(),
             function,
             level,
         }
@@ -966,18 +965,18 @@ impl MapResultToConst {
         mode: MapResultToConstMode,
         level: CurryLevel,
     ) -> Self {
-        let input = input.rows_at(level);
-        let values = input.tiling().values_at(level).clone();
+        let input = input.values_at(level);
+        let values = input.tiling().clone();
         let constant_tiling = constant.tiling().clone();
         let result = match mode {
             MapResultToConstMode::Replace => constant_tiling,
             MapResultToConstMode::ZipLeft => Tiling::tuple(&[constant_tiling, values]),
             MapResultToConstMode::ZipRight => Tiling::tuple(&[values, constant_tiling]),
         };
-        let tiling = with_values_at(input.tiling(), level, result);
+        let tiling = input.with_values(result);
         Self {
             base: OperatorBase::new(tiling),
-            input,
+            input: input.into_inner(),
             constant,
             mode,
             level,

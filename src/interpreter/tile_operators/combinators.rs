@@ -43,7 +43,7 @@ impl Converse {
     /// an enclosing collection is this.
     pub fn new_at(input: Arc<dyn TileOperator>, level: CurryLevel) -> Self {
         let input = MaterializeValue::when_needed(
-            input.rows_at(CurryLevel::new(level.index() + 1)),
+            input.collection_at(level).into_inner(),
             CurryLevel::new(level.index() + 1),
         );
         let (domain, codomain) = input
@@ -584,20 +584,18 @@ impl MapDomain {
     /// [`MapDomain::new`] at `level`, leaving every level above it standing: each enclosing
     /// row's collection is re-viewed at its own keys.
     pub fn new_at(input: Arc<dyn TileOperator>, level: CurryLevel) -> Self {
-        let input = input.rows_at(level);
+        let input = input.values_at(level);
         let domain = input
             .tiling()
-            .values_at(level)
             .domain_extent()
             .expect("MapDomain reads a collection");
-        let tiling = with_values_at(
-            input.tiling(),
-            level,
-            Tiling::data_function(domain.clone(), Tiling::cells(domain.as_values())),
-        );
+        let tiling = input.with_values(Tiling::data_function(
+            domain.clone(),
+            Tiling::cells(domain.as_values()),
+        ));
         Self {
             base: OperatorBase::new(tiling),
-            input,
+            input: input.into_inner(),
             level,
         }
     }
@@ -795,14 +793,14 @@ impl Uncurry {
     /// under the outermost as a standing level — so which two levels pair is the caller's
     /// to say, not always the top two.
     pub fn new_at(input: Arc<dyn TileOperator>, level: CurryLevel) -> Self {
-        let input = input.rows_at(CurryLevel::new(level.index() + 2));
+        let input = input.nested_collections_at(level);
         // Flattening pairs a collection with the one inside it, so it takes exactly that:
         // a collection whose values are a collection. A deeper one flattens a level at a
         // time.
         let Tiling::DataFunction {
             domain: outer,
             codomain: inner,
-        } = input.tiling().values_at(level)
+        } = input.tiling()
         else {
             panic!(
                 "Uncurry expected a collection at {level}, got {:?}",
@@ -825,8 +823,8 @@ impl Uncurry {
             codomain: codomain.clone(),
         };
         Self {
-            base: OperatorBase::new(with_values_at(input.tiling(), level, paired)),
-            input,
+            base: OperatorBase::new(input.with_values(paired)),
+            input: input.into_inner(),
             level,
         }
     }
@@ -1245,7 +1243,7 @@ impl Filter {
         predicate: Arc<dyn TileOperator>,
         level: CurryLevel,
     ) -> Self {
-        let input = input.rows_at(CurryLevel::new(level.index() + 1));
+        let input = input.collection_at(level).into_inner();
         let tiling = input.tiling().clone();
         assert!(
             level.index() < tiling.levels(),
@@ -1284,6 +1282,7 @@ impl Filter {
         program: ScalarProgram,
         level: CurryLevel,
     ) -> Self {
+        let input = input.collection_at(level).into_inner();
         let tiling = input.tiling().clone();
         assert!(
             level.index() < tiling.levels()
@@ -1998,19 +1997,7 @@ impl Product {
         inner: Arc<dyn TileOperator>,
         paired: CurryLevel,
     ) -> Self {
-        let outer = outer.rows_at(paired);
-        let inner = inner.rows_at(paired);
-        let row_domain = Self::per_row_domain(&*inner, paired);
-        Self::build(outer, inner, paired, row_domain, Paired::Key)
-    }
-
-    /// The domain of the collection a per-row inner side holds for each row, at `paired`.
-    fn per_row_domain(inner: &dyn TileOperator, paired: CurryLevel) -> Extent {
-        inner
-            .tiling()
-            .values_at(paired)
-            .domain_extent()
-            .expect("Product pairs one collection per row")
+        Self::build(outer, inner, paired, Paired::Key)
     }
 
     /// [`Self::per_row_at`], pairing every row of `outer` with the **values** of the
@@ -2028,65 +2015,43 @@ impl Product {
         inner: Arc<dyn TileOperator>,
         paired: CurryLevel,
     ) -> Self {
-        let outer = outer.rows_at(paired);
-        let inner = inner.rows_at(paired);
-        let row_domain = Self::per_row_domain(&*inner, paired);
-        Self::build(outer, inner, paired, row_domain, Paired::Value)
+        Self::build(outer, inner, paired, Paired::Value)
     }
 
     fn build(
         outer: Arc<dyn TileOperator>,
         inner: Arc<dyn TileOperator>,
         paired: CurryLevel,
-        row_domain: Extent,
         second: Paired,
     ) -> Self {
-        let outer_tiling = outer.tiling();
         assert!(
-            outer_tiling.is_data_function() && paired.index() >= 1,
-            "Product pairs the rows of a collection, got {outer_tiling:?} at {paired}"
+            paired.index() >= 1,
+            "Product pairs beneath an enclosing collection"
         );
-        let element = outer_tiling.values_at(paired).clone();
+        let outer = outer.values_at(paired);
+        let inner = inner.values_at(paired);
+        let row_domain = inner
+            .tiling()
+            .domain_extent()
+            .expect("Product pairs one collection per row");
+        let element = outer.tiling().clone();
         let second_tiling = match second {
             Paired::Key => Tiling::cells(row_domain.clone()),
-            Paired::Value => match inner.tiling().values_at(paired) {
+            Paired::Value => match inner.tiling() {
                 Tiling::Scalar(Extent::Function { codomain, .. }) => Tiling::from_extent(codomain),
                 Tiling::DataFunction { codomain, .. } => (**codomain).clone(),
                 _ => unreachable!("a per-row inner side holds a collection per row"),
             },
         };
         let pair = Tiling::tuple(&[element, second_tiling]);
-        let tiling = level_beneath(outer_tiling, paired.index() - 1, row_domain, pair);
+        let tiling = outer.with_values(Tiling::data_function(row_domain, pair));
         Self {
             base: OperatorBase::new(tiling),
-            outer,
-            inner,
+            outer: outer.into_inner(),
+            inner: inner.into_inner(),
             paired,
             second,
         }
-    }
-}
-
-/// `tiling` with a level over `domain` put beneath level `at`, holding `codomain` in place of
-/// the values `at` held.
-fn level_beneath(tiling: &Tiling, at: usize, domain: Extent, codomain: Tiling) -> Tiling {
-    let Tiling::DataFunction {
-        domain: outer,
-        codomain: inner,
-    } = tiling
-    else {
-        panic!("level_beneath reaches a collection's level {at}, got {tiling}")
-    };
-    let codomain = match at {
-        0 => Tiling::DataFunction {
-            domain,
-            codomain: Box::new(codomain),
-        },
-        _ => level_beneath(inner, at - 1, domain, codomain),
-    };
-    Tiling::DataFunction {
-        domain: outer.clone(),
-        codomain: Box::new(codomain),
     }
 }
 
@@ -4360,12 +4325,10 @@ mod tests {
         let value = collection(Tiling::cells(uint.clone()));
         let input_tiling = collection(collection(value.clone()));
         let level = CurryLevel::new(1);
-        let output = level_beneath(
-            &input_tiling,
-            level.index(),
-            uint.clone(),
-            Tiling::tuple(&[value, Tiling::cells(uint.clone())]),
-        );
+        let output = collection(collection(collection(Tiling::tuple(&[
+            value,
+            Tiling::cells(uint.clone()),
+        ]))));
 
         // Each parent has row 7. Its collection contains an item whose key is the parent.
         let input = |parents: &[u64], complete| {

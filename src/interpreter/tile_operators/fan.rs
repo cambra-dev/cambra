@@ -59,7 +59,10 @@ impl Zip {
     /// projections of one grouped row, say) look pairable all the way down, and two that
     /// differ there are the collection-valued component case.
     pub fn new_at(names: Vec<SmolStr>, ops: Vec<Arc<dyn TileOperator>>, level: CurryLevel) -> Self {
-        let ops: Vec<_> = ops.into_iter().map(|op| op.rows_at(level)).collect();
+        let ops: Vec<_> = ops
+            .into_iter()
+            .map(|op| op.values_at(level).into_inner())
+            .collect();
         assert!(!ops.is_empty(), "Zip requires at least one input");
         assert!(
             level != CurryLevel::OUTERMOST,
@@ -166,17 +169,17 @@ impl RecordWrap {
             level != CurryLevel::OUTERMOST,
             "RecordWrap wraps the values of a collection, beneath at least one standing level"
         );
-        let input = input.rows_at(level);
+        let input = input.values_at(level);
         let record = Tiling::Record(
-            [(name.clone(), input.tiling().values_at(level).clone())]
+            [(name.clone(), input.tiling().clone())]
                 .into_iter()
                 .collect(),
         );
-        let tiling = with_values_at(input.tiling(), level, record);
+        let tiling = input.with_values(record);
         Self {
             base: OperatorBase::new(tiling),
             name,
-            input,
+            input: input.into_inner(),
             level,
         }
     }

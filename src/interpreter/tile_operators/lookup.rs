@@ -653,12 +653,12 @@ pub struct Lookup {
 impl Lookup {
     /// Read each row's key in its collection, for the `(key, collection)` rows at `level`.
     pub fn new_at(input: Arc<dyn TileOperator>, level: CurryLevel) -> Result<Self, String> {
-        let input = input.rows_at(level);
-        let Tiling::Record(fields) = input.tiling().values_at(level) else {
+        let input = input.values_at(level);
+        let Tiling::Record(fields) = input.tiling() else {
             return Err(format!(
                 "`apply` reads a key in a collection, so its rows are `(key, collection)` \
                  pairs; got {}",
-                input.tiling().values_at(level)
+                input.tiling()
             ));
         };
         match fields.get(&tuple_field(0)) {
@@ -683,10 +683,10 @@ impl Lookup {
                 ));
             }
         };
-        let tiling = with_values_at(input.tiling(), level, value);
+        let tiling = input.with_values(value);
         Ok(Self {
             base: OperatorBase::new(tiling),
-            input,
+            input: input.into_inner(),
             level,
         })
     }

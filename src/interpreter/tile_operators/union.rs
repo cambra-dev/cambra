@@ -351,7 +351,10 @@ impl UnionOperator {
         // the tiling it keeps. Reaching into `base.tiling` afterwards would leave
         // the shape recorded at construction stale.
         let row = CurryLevel::new(level.index() + 1);
-        let inputs: Vec<_> = inputs.into_iter().map(|op| op.rows_at(row)).collect();
+        let inputs: Vec<_> = inputs
+            .into_iter()
+            .map(|op| op.collection_at(level).into_inner())
+            .collect();
         let inputs = if inputs
             .iter()
             .any(|op| matches!(op.tiling().values_at(row), Tiling::DataFunction { .. }))
@@ -363,7 +366,7 @@ impl UnionOperator {
             }) {
             inputs
                 .into_iter()
-                .map(|op| op.rows_at(CurryLevel::new(row.index() + 1)))
+                .map(|op| op.nested_collections_at(level).into_inner())
                 .collect()
         } else {
             inputs

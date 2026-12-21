@@ -13,25 +13,71 @@ pub(crate) struct MaterializeValue {
     level: CurryLevel,
 }
 
+/// A constructor reads and replaces values at the same physical level.
+/// Only the adapted operator survives construction.
+pub(super) struct OperatorInput {
+    operator: Arc<dyn TileOperator>,
+    level: CurryLevel,
+}
+
+impl OperatorInput {
+    pub(super) fn tiling(&self) -> &Tiling {
+        self.operator.tiling().values_at(self.level)
+    }
+
+    pub(super) fn with_values(&self, values: Tiling) -> Tiling {
+        with_values_at(self.operator.tiling(), self.level, values)
+    }
+
+    pub(super) fn into_inner(self) -> Arc<dyn TileOperator> {
+        self.operator
+    }
+}
+
 impl dyn TileOperator {
-    /// A consumer of rows at `level` needs physical keys for each enclosing collection.
-    pub(crate) fn rows_at(self: Arc<Self>, level: CurryLevel) -> Arc<dyn TileOperator> {
+    /// Each enclosing row has a value, which can still be a snapshot.
+    pub(super) fn values_at(self: Arc<Self>, level: CurryLevel) -> OperatorInput {
+        self.input_at(level, 0)
+    }
+
+    /// The consumer needs the keys of the collection at this level.
+    pub(super) fn collection_at(self: Arc<Self>, level: CurryLevel) -> OperatorInput {
+        self.input_at(level, 1)
+    }
+
+    /// Flattening needs both sets of keys.
+    pub(super) fn nested_collections_at(self: Arc<Self>, level: CurryLevel) -> OperatorInput {
+        self.input_at(level, 2)
+    }
+
+    fn input_at(self: Arc<Self>, level: CurryLevel, collections: usize) -> OperatorInput {
+        let required = level.index() + collections;
         let depth = self.tiling().levels();
-        if depth >= level.index() {
-            return self;
+        if depth >= required {
+            return OperatorInput {
+                operator: self,
+                level,
+            };
         }
-        let level = CurryLevel::new(depth);
-        let input = self;
-        let Tiling::Scalar(extent @ Extent::Function { .. }) = input.tiling().values_at(level)
+        let Tiling::Scalar(extent @ Extent::Function { .. }) = self.tiling().deepest_values()
         else {
-            return input;
+            panic!(
+                "an operator reading {required} collection levels requires a map beneath level {depth}, got {}",
+                self.tiling()
+            );
         };
-        let tiling = with_values_at(input.tiling(), level, Tiling::from_extent(extent));
-        Arc::new(MaterializeValue {
+        let at = CurryLevel::new(depth);
+        let tiling = with_values_at(self.tiling(), at, Tiling::from_extent(extent));
+        assert!(
+            tiling.levels() >= required,
+            "the opened map supplies all {required} collection levels the operator reads"
+        );
+        let operator = Arc::new(MaterializeValue {
             base: OperatorBase::new(tiling),
-            input,
-            level,
-        })
+            input: self,
+            level: at,
+        });
+        OperatorInput { operator, level }
     }
 }
 
@@ -205,6 +251,36 @@ mod tests {
     use super::*;
     use crate::interpreter::{BaseType, Extent, FuncBinding, Predicate};
     use bit_set::BitSet;
+
+    #[test]
+    fn only_a_reader_of_the_cells_entries_opens_the_map() {
+        let map = Extent::Function {
+            domain: Box::new(Extent::UInt),
+            codomain: Box::new(Extent::Base(BaseType::Int)),
+        };
+        let attempts = Tiling::data_function(Extent::UInt, Tiling::cells(map.clone()));
+        let op: Arc<dyn TileOperator> = Arc::new(Constant::collection(
+            attempts.empty_tile(),
+            attempts.clone(),
+        ));
+        let level = CurryLevel::new(1);
+
+        let whole = op.clone().values_at(level);
+        assert_eq!(whole.tiling(), &Tiling::cells(map.clone()));
+        assert!(Arc::ptr_eq(&op, &whole.into_inner()));
+
+        let entries = op.clone().collection_at(level);
+        assert_eq!(entries.tiling(), &Tiling::from_extent(&map));
+        assert_eq!(entries.with_values(Tiling::cells(map)), attempts);
+        let opened = entries.into_inner();
+        assert!(!Arc::ptr_eq(&op, &opened));
+        let element = opened.clone().values_at(CurryLevel::new(2));
+        assert_eq!(
+            element.tiling(),
+            &Tiling::Scalar(Extent::Base(BaseType::Int))
+        );
+        assert!(Arc::ptr_eq(&opened, &element.into_inner()));
+    }
 
     #[test]
     fn materialization_waits_for_the_whole_key_value() {
