@@ -2938,6 +2938,37 @@ fn a_transaction_over_a_source_yielding_out_of_order(#[values(1, usize::MAX)] ro
     assert_eq!(value, Value::int(85));
 }
 
+/// Both replies of one writer see the same newly decided items, including gaps.
+#[test]
+fn shared_writer_progress_reaches_both_reply_ports() {
+    let source = indoc! {"
+        out = test_sink()
+        other = test_sink()
+        pool: Cell(Int) := 100
+        for x in [1, 2, 3]:
+            with begin():
+                pool := pool - x
+                out << pool
+                if x > 1:
+                    other << pool + 1
+    "};
+    for rows in [1, 64] {
+        for workers in [1, 4] {
+            let mut ctx = GlobalContext::default();
+            let out = ctx.register_test_sink("out");
+            let other = ctx.register_test_sink("other");
+            let mut program = compile_program(&mut ctx, &LoadedProgram::test(source)).unwrap();
+            let _operators = ctx.take_operator_map();
+            observe(&mut program, rows, workers, &mut || {}).unwrap();
+            assert_eq!(
+                keyed_ints(&out.value().unwrap()),
+                [(0, 99), (1, 97), (2, 94)]
+            );
+            assert_eq!(keyed_ints(&other.value().unwrap()), [(1, 98), (2, 95)]);
+        }
+    }
+}
+
 /// A live source can deliver items in either order. The tap states only the keys it has decided.
 #[rstest_log::rstest]
 fn a_transaction_with_replies_over_a_source_yielding_out_of_order(
@@ -4884,7 +4915,7 @@ fn published_attempts(
 
 /// A writer's attempt that waits for its input keeps the snapshot it read while another writer
 /// commits past it. The waiting writer's store-slot release stops below that snapshot
-/// (`TransactWriterProducer::consume_impl`), so its proposal still reads the store there, which a
+/// (`TransactWriterProducer::consume`), so its proposal still reads the store there, which a
 /// debug build checks (`CommitEngine::attempt`). The driver retries the item at the newer frontier, whether
 /// its old proposal reached the store or its body was still waiting: 100 less the sum for each item of the first writer, and less each item of the second.
 #[rstest_log::rstest]

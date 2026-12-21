@@ -2864,7 +2864,7 @@ mod variant_projection_tests {
                 .claim_morsel(reader)
                 .expect("a claim for a disjoint key");
             in_pipeline_for_test(|| {
-                sink.consume_impl(InputId::ONLY, morsel.guard.clone());
+                sink.consume_without_readers(InputId::ONLY, morsel.guard.clone());
             });
             dispatcher.acknowledge(morsel);
         };
