@@ -297,10 +297,6 @@ fn compile_blocks(expr: Expr, root_cells: &HashSet<Name>) -> Result<Expr, Locate
     // normalization moves the write onto the spine.
     let expr = flatten_begin_bodies(expr);
     let expr = crate::ccl::mut_elim::put_writes_on_spines(expr);
-    // A statement whose effect is a `Let` hides that binding from the rest of
-    // the spine, which is where this phase places the stores' `Transact`s that
-    // read it. Lift it onto the spine first.
-    let expr = crate::ccl::mut_elim::lift_bindings_out_of_effect_position(expr);
     // A function ending in a write leaves it bound to its output binder where it is inlined.
     let expr = crate::ccl::mut_elim::sequence_bound_writes(expr);
     if let Some((write, statement)) = write_off_a_spine(&expr) {
@@ -1615,7 +1611,7 @@ fn contains_begin_in(branches: &[crate::ccl::Branch]) -> bool {
 }
 
 /// [`flatten_block`] applied to the body of every `with begin():` block in `expr`.
-fn flatten_begin_bodies(mut expr: Expr) -> Expr {
+pub(crate) fn flatten_begin_bodies(mut expr: Expr) -> Expr {
     expr.map_children(flatten_begin_bodies);
     let begin_id = expr.node_id();
     let mut dropped = None;
@@ -3163,7 +3159,11 @@ fn strip_node(
         else {
             unreachable!("guarded above")
         };
+        // A binding's value is not the spine: the bindings in it, an inlined call's, are out of
+        // scope where the stores are placed, the top level's included.
+        let local = std::mem::replace(&mut path.local, true);
         let bound_expr = strip(*bound_expr, root_cells, enclosing, path, out);
+        path.local = local;
         let depth = path.lets.len();
         if path.local {
             // The path holds the binding, the node's own copied.
@@ -3735,7 +3735,10 @@ fn refuse_uncompiled_aborting_blocks_in(
 /// - in a loop under a branch whose condition reads the value of a site outside the loop, a
 ///   value over the singleton that a source over the loop's positions cannot carry;
 /// - reading, or under a condition reading, a binding in a loop's body or a branch whose value
-///   writes, feeds, declares a channel or holds a loop or a block, which a copy would repeat.
+///   writes, feeds, declares a channel or holds a loop or a block, which a copy would repeat, or
+///   a variable declared there, which has no copy. Mutability elimination leaves such a variable
+///   only where a loop writes it, or a branch that does not merge in place
+///   ([`crate::ccl::mut_elim::eliminate_sequential_variables`]).
 ///
 /// A loop under a branch runs at all of its positions or at none, so a block in it is under the
 /// branch's condition too.
@@ -3861,7 +3864,9 @@ pub fn refuse_conditional_sites(
                 return Err(Located::new(
                     "a `with begin():` block that reads or writes a root cell, \
                      reading or under a condition reading a binding in its loop or branch whose \
-                     value writes, feeds or holds a loop or a block, is not compiled yet"
+                     value writes, feeds or holds a loop or a block, or a variable declared there \
+                     and written in a loop, or in a branch that also outputs, loops, runs a block \
+                     or writes part of a variable, is not compiled yet"
                         .to_string(),
                     begin,
                 ));
@@ -3887,12 +3892,19 @@ pub fn refuse_conditional_sites(
                         outside,
                     );
                 }
-                TypedExprNode::MutDecl { binding, .. }
+                TypedExprNode::MutDecl { binding, init, .. }
                     if !self.root_cells.contains(&binding.name) =>
                 {
                     self.opaque.insert(binding.name.clone());
                     if binding.name.is_exception_loop() {
                         self.escaping.insert(binding.name.clone());
+                    }
+                    // Mutability elimination leaves a variable after inlining only where a loop
+                    // or a branch that does not merge in place writes it, so its value has no
+                    // copy (`crate::ccl::mut_elim::eliminate_sequential_variables`).
+                    if local {
+                        let reads = free_names_in_value(init).into_iter().collect();
+                        self.local.insert(binding.name.clone(), (reads, true));
                     }
                 }
                 TypedExprNode::Let {

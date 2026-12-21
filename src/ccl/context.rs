@@ -3520,7 +3520,17 @@ fn run_passes(
         crate::ccl::observe_world::check_filters(&expr)
             .map_err(|m| Refused::Internal("observeWorld", m))?;
         discard_statement_values(&mut expr);
-        crate::ccl::exceptions::eliminate(expr).map_err(Refused::Unsupported)
+        let expr = crate::ccl::exceptions::eliminate(expr).map_err(Refused::Unsupported)?;
+        // A variable that no loop carries, an inlined function's own among them, is a chain of
+        // bindings from here on, which the transaction phase copies into a block's site as it
+        // copies any binding ahead of the block. The elimination reads writes off statement
+        // spines, and a block's spine holds the calls it makes once its body is flattened.
+        let expr = transact_phase::flatten_begin_bodies(expr);
+        // A call that is a statement is now its function's body in the statement's effect slot.
+        // The bindings and declarations heading the body scope over the statements after it, as
+        // the phases after this one read a spine.
+        let expr = mut_elim::lift_bindings_out_of_effect_position(expr);
+        Ok(mut_elim::eliminate_sequential_variables(expr))
     })
     .map_err(|refused| match refused {
         Refused::Internal(stage, message) => vec![CompileError::Internal { stage, message }],
@@ -4144,8 +4154,15 @@ fn discard_statement_values(expr: &mut Expr) {
 
 /// Discard the value of `e`, an expression whose value nothing reads: a chain ends in `unit`, and
 /// an `if`, `match`, `try` or `with begin():` block ends each of its blocks in `unit`
-/// ([`discard_chain_value`]), and is `unit` itself. Whether anything changed.
+/// ([`discard_chain_value`]), and is `unit` itself. A call's output binding is replaced by the
+/// body it binds ([`opaque_output::output_body`]): the binding keeps the opaque bindings of the
+/// body out of the value's type, and nothing reads the value. Whether anything changed.
 fn discard_value(e: &mut Expr) -> bool {
+    if opaque_output::output_body(e).is_some() {
+        *e = opaque_output::peel(std::mem::take(e));
+        discard_value(e);
+        return true;
+    }
     let changed = match &mut e.node {
         TypedExprNode::Case { branches, .. } => {
             branches.iter_mut().fold(false, |changed, branch| {

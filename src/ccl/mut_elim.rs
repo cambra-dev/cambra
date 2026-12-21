@@ -953,31 +953,35 @@ pub(crate) fn keyed_by_loops(
     }
 }
 
-/// Lift a statement's leading bindings out of **effect** position:
-/// `ExprStmt(Let(𝑥, 𝑒, rest), 𝑐)` becomes `Let(𝑥, 𝑒, ExprStmt(rest, 𝑐))`,
-/// everywhere in `expr`.
+/// Lift a statement's leading bindings and declarations out of **effect** position:
+/// `ExprStmt(Let(𝑥, 𝑒, rest), 𝑐)` becomes `Let(𝑥, 𝑒, ExprStmt(rest, 𝑐))`, and a
+/// `MutDecl` the same way, everywhere in `expr`.
 ///
 /// Inlining a multi-statement function body at a bare call statement
-/// (`transfer(a, b, 30)`) splices the whole body into the effect slot, and
-/// A-normalization makes that body start with a binding whenever any operand
-/// is compound (`let __anf = [unit] in for … do …`). The binding's scope then
-/// ends at the statement, so anything later in the spine that reads it — a
+/// (`transfer(a, b, 30)`) splices the whole body into the effect slot
+/// (`crate::ccl::context`'s `discard_value`). The body starts with a binding
+/// where A-normalization binds a compound operand (`let __anf = [unit] in for … do …`),
+/// and with a declaration where the function declares a variable first. The binding's
+/// scope then ends at the statement, so anything later in the spine that reads it — a
 /// store's `Transact`, which `transact_phase` places at the tail, a write the letrec phase
-/// moves — names a binder it sits outside of.
+/// moves — names a binder it sits outside of, and a loop's writer walk meets a declaration
+/// as a statement. The inlining phase lifts them once, right after it splices the bodies.
 ///
 /// [`flatten_spine`] performs the same reassociation gated on the statement
 /// performing a mutable write, which is the letrec phase's own need. This is
-/// the ungated form, for a caller that walks the spine for something other
-/// than writes.
+/// the ungated form.
 pub(crate) fn lift_bindings_out_of_effect_position(mut expr: Expr) -> Expr {
     expr.map_children(lift_bindings_out_of_effect_position);
     let TypedExprNode::ExprStmt { expr: effect, .. } = &expr.node else {
         return expr;
     };
-    if !matches!(effect.node, TypedExprNode::Let { .. }) {
+    if !matches!(
+        effect.node,
+        TypedExprNode::Let { .. } | TypedExprNode::MutDecl { .. }
+    ) {
         return expr;
     }
-    // A 1:1 reparent, as in `flatten_spine`: the `Let` and the `ExprStmt` both
+    // A 1:1 reparent, as in `flatten_spine`: the binding and the `ExprStmt` both
     // survive at new spine positions, so both carry their ids.
     let stmt_id = expr.node_id();
     let TypedExprNode::ExprStmt {
@@ -988,21 +992,40 @@ pub(crate) fn lift_bindings_out_of_effect_position(mut expr: Expr) -> Expr {
         unreachable!("guarded above")
     };
     let let_id = effect.node_id();
-    let TypedExprNode::Let {
-        binding,
-        bound_expr,
-        body: rest,
-    } = effect.node
-    else {
-        unreachable!("guarded above")
+    let lifted = match effect.node {
+        TypedExprNode::Let {
+            binding,
+            bound_expr,
+            body: rest,
+        } => {
+            let inner = Expr::expr_stmt_preserving(stmt_id, *rest, *cont);
+            Expr::let_in_preserving(let_id, binding, *bound_expr, inner)
+        }
+        // A declaration's variable is unique, so the statements after it do not name it, and
+        // its type is theirs.
+        TypedExprNode::MutDecl {
+            storage,
+            binding,
+            init,
+            body: rest,
+        } => {
+            let inner = Expr::expr_stmt_preserving(stmt_id, *rest, *cont);
+            let ty = inner.ty.clone();
+            Expr {
+                node: TypedExprNode::MutDecl {
+                    storage,
+                    binding,
+                    init,
+                    body: Box::new(inner),
+                },
+                ty,
+                ..*effect
+            }
+            .absorbing_children_capabilities()
+        }
+        _ => unreachable!("guarded above"),
     };
-    let inner = Expr::expr_stmt_preserving(stmt_id, *rest, *cont);
-    lift_bindings_out_of_effect_position(Expr::let_in_preserving(
-        let_id,
-        binding,
-        *bound_expr,
-        inner,
-    ))
+    lift_bindings_out_of_effect_position(lifted)
 }
 
 /// Turn each `let x = write in body` whose `x` `body` does not read into the statement
@@ -1450,6 +1473,7 @@ fn rewrite(mut expr: Expr, declared: &mut Declared) -> Expr {
     if let TypedExprNode::Let { bound_expr, .. } = &expr.node
         && is_writing_case(bound_expr)
         && merges_in_place(bound_expr)
+        && declared.eliminates_writes_of(bound_expr)
     {
         let TypedExprNode::Let {
             binding,
@@ -1469,6 +1493,7 @@ fn rewrite(mut expr: Expr, declared: &mut Declared) -> Expr {
     if let TypedExprNode::ExprStmt { expr: effect, .. } = &expr.node
         && is_writing_case(effect)
         && merges_in_place(effect)
+        && declared.eliminates_writes_of(effect)
     {
         let TypedExprNode::ExprStmt { expr: effect, body } = expr.node else {
             unreachable!("matched as an `ExprStmt`")
@@ -1482,12 +1507,13 @@ fn rewrite(mut expr: Expr, declared: &mut Declared) -> Expr {
     }
     if let TypedExprNode::ExprStmt { expr: effect, body } = expr.node {
         let site = StmtSite::new(stmt_id, effect.node_id());
-        if let TypedExprNode::For {
-            position,
-            target,
-            iter,
-            body: loop_body,
-        } = effect.node
+        if declared.loops
+            && let TypedExprNode::For {
+                position,
+                target,
+                iter,
+                body: loop_body,
+            } = effect.node
         {
             // The recording names the statement: the causal `LetRec` replaces it.
             // `blame` names the `For` so the products resolve to the loop
@@ -1512,7 +1538,8 @@ fn rewrite(mut expr: Expr, declared: &mut Declared) -> Expr {
         // top-level `cnt += 1`, or an inlined borrowing writer
         // (`bump(&cnt)`) spliced between statements. There is no recurrence to
         // build; normalize it to a shadowing `let` (see `normalize_bare_write`).
-        if matches!(&effect.node, TypedExprNode::MutWrite { place, .. } if place.is_whole())
+        if matches!(&effect.node, TypedExprNode::MutWrite { place, .. }
+                if place.is_whole() && place.binding().is_some_and(|n| declared.declares(n)))
             && let TypedExprNode::MutWrite { place, value } = effect.node
         {
             let Place {
@@ -1547,13 +1574,20 @@ fn rewrite(mut expr: Expr, declared: &mut Declared) -> Expr {
     // This is where the surface marker dies, and it is the whole reason the
     // introduction is a node: recognizing it used to mean asking whether a `Let`
     // carried a `Mut` annotation.
-    if let TypedExprNode::MutDecl {
-        binding,
-        init,
-        body,
-        ..
-    } = expr.node
+    if let TypedExprNode::MutDecl { binding, .. } = &expr.node
+        && declared.declares(&binding.name)
+        && let TypedExprNode::MutDecl {
+            mut binding,
+            init,
+            body,
+            ..
+        } = expr.node
     {
+        // Ahead of the letrec phase the binder sheds its history here, since `erase_mut` runs
+        // only at that phase's end.
+        if !declared.loops {
+            binding.ty = declared.value_ty(&binding.name).clone();
+        }
         expr.node = TypedExprNode::Let {
             binding,
             bound_expr: Box::new(rewrite(*init, declared)),
@@ -1567,7 +1601,8 @@ fn rewrite(mut expr: Expr, declared: &mut Declared) -> Expr {
     // `ExprStmt(MutWrite, unit)`. Meeting one now means the flat-spine
     // invariant was violated upstream.
     debug_assert!(
-        !matches!(expr.node, TypedExprNode::MutWrite { .. }),
+        !matches!(&expr.node, TypedExprNode::MutWrite { place, .. }
+            if place.binding().is_none_or(|n| declared.declares(n))),
         "letrec phase: bare MutWrite in value position — flat-spine invariant violated"
     );
     // A binding's value is rewritten before its body, so a loop in the body knows which names
@@ -1761,6 +1796,236 @@ fn normalize_bare_write(
     Expr::let_in(shadow, value, cont)
 }
 
+/// Eliminate each mutable variable that no loop carries, as the letrec phase eliminates every
+/// variable ([`run`]). The declaration binds the seed. A write binds the value it writes under a
+/// fresh binder that the code after it reads ([`normalize_bare_write`]). A `Case` whose branches
+/// write merges into one value where it stands ([`merge_writing_case`]). Every loop stays, and so
+/// does every variable a loop writes ([`sequential_variables`]).
+///
+/// Runs after inlining, ahead of the transaction phase. That phase copies the bindings ahead of a
+/// `with begin():` block in a loop's body into the block's site, and it has no copy for a
+/// declaration (`crate::ccl::transact_phase`). Only an inlined call declares a variable in a
+/// loop's body: lowering refuses a declaration the program writes there.
+pub(crate) fn eliminate_sequential_variables(expr: Expr) -> Expr {
+    let mut expr = put_writes_on_spines(expr);
+    let names = sequential_variables(&expr);
+    if names.is_empty() {
+        return expr;
+    }
+    let mut value_tys = HashMap::new();
+    collect_mut_value_types(&expr, &mut value_tys);
+    value_tys.retain(|name, _| names.contains(name));
+    let histories = histories_of(&expr, &names);
+    // The rewrite reads whole writes at the variable's type, as the letrec phase does after the
+    // transaction phase prepares every other variable ([`prepare_mutable_writes`]).
+    view_values_at(&mut expr, &value_tys);
+    rewrite_projected_writes(&mut expr, &|name| value_tys.get(name).cloned());
+    let mut declared = Declared::sequential(value_tys);
+    let mut out = rewrite(expr, &mut declared);
+    // Nothing reads or writes an eliminated variable now, under any of its names, and no type
+    // states it: inference settles the tree again after inlining, and an eliminated variable's
+    // domain has nothing left to determine it.
+    crate::ccl::capabilities::discharge(&mut out, &|c| {
+        c.variable().is_some_and(|n| declared.declares(n))
+    });
+    erase_histories(&mut out, &histories);
+    out
+}
+
+/// The types of the variables `names` declared in `expr`: each a history ([`Type::History`]).
+fn histories_of(expr: &Expr, names: &HashSet<Name>) -> Vec<Type> {
+    fn walk(e: &Expr, names: &HashSet<Name>, out: &mut Vec<Type>) {
+        e.walk_binders(|binding| {
+            if names.contains(&binding.name) && !out.contains(&binding.ty) {
+                out.push(binding.ty.clone());
+            }
+        });
+        e.walk_children(|c| walk(c, names, out));
+    }
+    let mut out = Vec::new();
+    walk(expr, names, &mut out);
+    out
+}
+
+/// Replace each of `histories` by its value type, in every type slot of `expr`.
+fn erase_histories(expr: &mut Expr, histories: &[Type]) {
+    fn in_type(ty: &mut Type, histories: &[Type]) {
+        if histories.contains(ty) {
+            erase_mut_in_type(ty);
+            return;
+        }
+        ty.walk_children_mut(|c| in_type(c, histories));
+    }
+    expr.walk_type_slots_mut(|ty| in_type(ty, histories));
+    expr.walk_binders_mut(|binding| in_type(&mut binding.ty, histories));
+    expr.walk_children_mut(&mut |c| erase_histories(c, histories));
+}
+
+/// The variables that [`rewrite`] eliminates without compiling a loop. Such a variable is not a
+/// cell, and each of its writes stands on its declaration's statement spine, or in a `Case` there
+/// that merges in place and writes only such variables ([`sequential_writes_of`]).
+/// `await_final` reads none of them: a variable's final value is not its value at the read.
+fn sequential_variables(expr: &Expr) -> HashSet<Name> {
+    fn declarations<'e>(e: &'e Expr, out: &mut Vec<(&'e Name, &'e Expr)>) {
+        if let TypedExprNode::MutDecl {
+            storage,
+            binding,
+            body,
+            ..
+        } = &e.node
+            && !storage.is_cell()
+            && binding.ty.mut_value_type().is_some()
+            && !reads_final_value(&binding.name, body)
+        {
+            out.push((&binding.name, body));
+        }
+        e.walk_children(|c| declarations(c, out));
+    }
+    let mut decls = Vec::new();
+    declarations(expr, &mut decls);
+    let mut names: HashSet<Name> = decls.iter().map(|(n, _)| (*n).clone()).collect();
+    // A variable leaves the set when a `Case` that writes it also writes one outside the set,
+    // which can make another variable that `Case` writes leave in turn.
+    loop {
+        let leaving: Vec<Name> = decls
+            .iter()
+            .filter(|(n, body)| {
+                names.contains(*n) && writes_of(n, body) != sequential_writes_of(n, body, &names)
+            })
+            .map(|(n, _)| (*n).clone())
+            .collect();
+        if leaving.is_empty() {
+            return names;
+        }
+        for n in &leaving {
+            names.remove(n);
+        }
+    }
+}
+
+/// How many writes of `name` the sequential arms of [`rewrite`] reach on the statement spine `e`
+/// starts: writes standing as statements of their own, a projected one included once it is
+/// rewritten whole ([`rewrite_projected_writes`]), and the writes in the branches of a `Case`
+/// there that [`merges_among`] `names`.
+fn sequential_writes_of(name: &Name, e: &Expr, names: &HashSet<Name>) -> usize {
+    match &e.node {
+        TypedExprNode::ExprStmt { expr: effect, body } => {
+            let own = if writes_of_at(effect, name) {
+                1
+            } else {
+                merged_writes_of(name, effect, names)
+            };
+            own + sequential_writes_of(name, body, names)
+        }
+        TypedExprNode::Let {
+            bound_expr, body, ..
+        } => merged_writes_of(name, bound_expr, names) + sequential_writes_of(name, body, names),
+        TypedExprNode::MutDecl { body, .. } => sequential_writes_of(name, body, names),
+        _ => 0,
+    }
+}
+
+/// How many writes of `name` [`merge_writing_case`] reaches in `case` when it [`merges_among`]
+/// `names`: those on each branch's spine, and those of the `Case` a branch ends in, an `elif`
+/// ([`end_with`]).
+fn merged_writes_of(name: &Name, case: &Expr, names: &HashSet<Name>) -> usize {
+    fn in_branch(name: &Name, e: &Expr, names: &HashSet<Name>) -> usize {
+        let mut end = e;
+        while let TypedExprNode::ExprStmt { body, .. }
+        | TypedExprNode::Let { body, .. }
+        | TypedExprNode::MutDecl { body, .. } = &end.node
+        {
+            end = body;
+        }
+        let elif = match &end.node {
+            TypedExprNode::Case { branches, .. } => branches
+                .iter()
+                .map(|b| in_branch(name, &b.body, names))
+                .sum(),
+            _ => 0,
+        };
+        sequential_writes_of(name, e, names) + elif
+    }
+    if !merges_among(case, names) {
+        return 0;
+    }
+    let TypedExprNode::Case { branches, .. } = &case.node else {
+        unreachable!("a merging `Case`")
+    };
+    branches
+        .iter()
+        .map(|b| in_branch(name, &b.body, names))
+        .sum()
+}
+
+/// Whether `case` is a writing `Case` that [`rewrite`] merges where it stands when it
+/// eliminates `names`: one that [`merges_in_place`], every variable of which it writes is in
+/// `names`.
+fn merges_among(case: &Expr, names: &HashSet<Name>) -> bool {
+    is_writing_case(case)
+        && merges_in_place(case)
+        && written_past(case).is_some_and(|written| written.iter().all(|n| names.contains(n)))
+}
+
+/// The variables `e` writes that it does not declare, or `None` where `e` writes through a
+/// reference, which names no variable.
+fn written_past(e: &Expr) -> Option<HashSet<Name>> {
+    fn walk(e: &Expr, introduced: &mut Vec<Name>, out: &mut Option<HashSet<Name>>) {
+        match &e.node {
+            TypedExprNode::MutDecl {
+                binding,
+                init,
+                body,
+                ..
+            } => {
+                walk(init, introduced, out);
+                introduced.push(binding.name.clone());
+                walk(body, introduced, out);
+                introduced.pop();
+                return;
+            }
+            TypedExprNode::MutWrite { place, .. } => match place.binding() {
+                Some(name) if introduced.contains(name) => {}
+                Some(name) => {
+                    if let Some(written) = out {
+                        written.insert(name.clone());
+                    }
+                }
+                None => *out = None,
+            },
+            _ => {}
+        }
+        e.walk_children(|c| walk(c, introduced, out));
+    }
+    let mut out = Some(HashSet::new());
+    walk(e, &mut Vec::new(), &mut out);
+    out
+}
+
+/// Whether `e` is a write of the variable `name`.
+fn writes_of_at(e: &Expr, name: &Name) -> bool {
+    matches!(&e.node, TypedExprNode::MutWrite { place, .. } if place.binding() == Some(name))
+}
+
+/// How many writes of `name` `e` holds, anywhere.
+fn writes_of(name: &Name, e: &Expr) -> usize {
+    let own = usize::from(writes_of_at(e, name));
+    let mut n = own;
+    e.walk_children(|c| n += writes_of(name, c));
+    n
+}
+
+/// Whether `e` reads the final value of `name` through `await_final`.
+fn reads_final_value(name: &Name, e: &Expr) -> bool {
+    if let TypedExprNode::Apply { function, argument } = &e.node
+        && matches!(&function.node, TypedExprNode::Builtin(Builtin::AwaitFinal))
+        && matches!(&argument.node, TypedExprNode::Var(n) if n == name)
+    {
+        return true;
+    }
+    e.any_child(|c| reads_final_value(name, c))
+}
+
 /// View each value a mutable variable takes — its seed and every whole-variable write — at
 /// the value type its binder declares, and rebuild induction writes as whole-value writes.
 /// Cell paths remain until transaction planning captures their evaluated entries.
@@ -1799,11 +2064,10 @@ pub fn prepare_mutable_writes(expr: &mut Expr, cells: &HashSet<Name>) {
 
 fn view_values_at(expr: &mut Expr, value_tys: &HashMap<Name, Type>) {
     let (value, value_ty) = match &mut expr.node {
+        // A declaration `value_tys` leaves out is one the caller does not prepare
+        // ([`eliminate_sequential_variables`]).
         TypedExprNode::MutDecl { binding, init, .. } => {
-            let value_ty = value_tys
-                .get(&binding.name)
-                .expect("a mutable declaration has a value type");
-            (Some(&mut **init), Some(value_ty.clone()))
+            (Some(&mut **init), value_tys.get(&binding.name).cloned())
         }
         TypedExprNode::MutWrite {
             place:
@@ -3393,10 +3657,14 @@ fn replace_slot_reads(e: &mut Expr, p: &Name, slot: usize, item: &Expr) {
 ///
 /// It also holds the names the rewrite has passed that are bound to a value a recursive group
 /// computes ([`Declared::bind`]), which no channel's type states.
+///
+/// [`rewrite`] eliminates the variables it holds. Ahead of the transaction phase it holds only
+/// those that no loop carries, and the rewrite leaves every loop ([`Declared::sequential`]).
 #[derive(Clone)]
 pub(crate) struct Declared {
     tys: HashMap<Name, Type>,
     recursive: HashSet<Name>,
+    loops: bool,
 }
 
 impl Declared {
@@ -3406,7 +3674,24 @@ impl Declared {
         Declared {
             tys,
             recursive: HashSet::new(),
+            loops: true,
         }
+    }
+
+    /// The variables `tys` names, at their value types, for a rewrite that compiles no loop
+    /// ([`eliminate_sequential_variables`]).
+    fn sequential(tys: HashMap<Name, Type>) -> Self {
+        Declared {
+            tys,
+            recursive: HashSet::new(),
+            loops: false,
+        }
+    }
+
+    /// Whether the rewrite eliminates every variable `case` writes, which it merges where it
+    /// stands ([`merge_writing_case`]).
+    fn eliminates_writes_of(&self, case: &Expr) -> bool {
+        written_past(case).is_some_and(|written| written.iter().all(|n| self.declares(n)))
     }
 
     /// Record `to` as the variable `from` advanced to, which later writes name.
@@ -3924,6 +4209,7 @@ pub(crate) fn step_feeds(step: Expr, defer: &Name) -> StepFeeds {
     let declared = Declared {
         tys: HashMap::new(),
         recursive: HashSet::new(),
+        loops: true,
     };
     let mut feed_counter = 0;
     let mut walk = WriterWalk::new(
