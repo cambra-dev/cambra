@@ -3543,7 +3543,11 @@ impl CommitProducer {
             }
             if committed {
                 for (tap, value) in replies {
-                    tap.stage(&item, value);
+                    let Value::Union { tag, inner } = value else {
+                        unreachable!("a transaction reply carries a tagged decision")
+                    };
+                    debug_assert!(is_fired_tag(&tag), "only fired replies enter the buffer");
+                    tap.stage(&item, *inner);
                 }
                 if let Some(tap) = self.taps[self.reply_ports[k].clone()].first() {
                     tap.progress.decide(&item);

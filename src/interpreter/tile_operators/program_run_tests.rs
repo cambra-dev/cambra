@@ -6585,22 +6585,52 @@ fn readers_project_the_same_reply_buffer_without_a_second_cache() {
         let replies = inputs_of("ReplyRead");
         assert_eq!(replies.len(), 1, "all readers share the store reply buffer");
         let slots = inputs_of("FanOutSlot");
-        let projections = inputs_of("VariantProject");
-        assert_eq!(projections.len(), count, "each reader has a projection");
-        for (project, inputs) in projections {
-            assert!(
-                slots
-                    .iter()
-                    .any(|(slot, edges)| *slot == inputs[0].subscribed
-                        && edges.iter().any(|edge| edge.subscribed == replies[0].0)),
-                "each projection reads a slot of the same reply fan-out"
-            );
+        assert!(
+            inputs_of("VariantProject").is_empty(),
+            "the buffer contains the fired payload"
+        );
+        let readers = slots
+            .iter()
+            .filter(|(_, edges)| edges.iter().any(|edge| edge.subscribed == replies[0].0))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            readers.len(),
+            count,
+            "each reader has a slot on the same reply fan-out"
+        );
+        for (slot, _) in readers {
             assert!(
                 inputs_of("Memo")
                     .iter()
-                    .all(|(_, edges)| edges[0].subscribed != project),
-                "the projected reply has no second cache"
+                    .all(|(_, edges)| edges[0].subscribed != *slot),
+                "the reply has no second cache"
             );
         }
     }
+}
+
+#[rstest_log::rstest]
+fn a_conditional_reply_keeps_the_payload_variant(#[values(1, 64)] rows: usize) {
+    let source = indoc! {"
+        out = test_sink()
+        replies: Feed(_)
+        pool: Cell(Int) := 0
+        for x in [1,2,3]:
+            with begin():
+                pool += x
+                if x > 1:
+                    replies << `fired(x)
+        out << [v for v in replies]
+    "};
+    let (answer, _) = dispatched(source, rows);
+    let Value::Function(values) = answer else {
+        panic!("replies form a collection")
+    };
+    assert_eq!(
+        values
+            .iter()
+            .map(|row| row.output.to_string())
+            .collect::<Vec<_>>(),
+        ["`fired(2)", "`fired(3)"]
+    );
 }
