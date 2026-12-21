@@ -2196,23 +2196,39 @@ impl MemoProducer {
             released =
                 released.union(&Projection::keys_at(*level, complete).guard(self.input.tiling()));
         }
-        drop(cache);
+        if let Some(pushes) = pushes {
+            pushes.delta(
+                0,
+                &delta,
+                match &*cache {
+                    Tile::DataFunction { .. } => cache.level_statement().is_true(),
+                    _ => cache.to_guard().is_universal(),
+                },
+                |new, rows| {
+                    drop(cache);
+                    match cut {
+                        MemoCut::InputKeys(keys) => cut_at_keys(
+                            new,
+                            (0..keys.len()).map(|i| keys.index_at(i)),
+                            rows,
+                            self.tiling(),
+                        ),
+                        // The interval width may far exceed the live row count. Bound speculative cuts
+                        // without reacquiring the cache to enumerate keys another worker may be appending.
+                        MemoCut::Positions => morsels::cut_positions(
+                            new,
+                            self.tiling().domain_extent().as_ref(),
+                            rows,
+                            64,
+                        ),
+                        MemoCut::Single => vec![new.clone()],
+                    }
+                },
+            );
+        } else {
+            drop(cache);
+        }
         self.input.release(released);
-        let Some(pushes) = pushes else { return };
-        pushes.publish(0, &delta, |new, rows| match cut {
-            MemoCut::InputKeys(keys) => cut_at_keys(
-                new,
-                (0..keys.len()).map(|i| keys.index_at(i)),
-                rows,
-                self.tiling(),
-            ),
-            // The interval width may far exceed the live row count. Bound speculative cuts
-            // without reacquiring the cache to enumerate keys another worker may be appending.
-            MemoCut::Positions => {
-                morsels::cut_positions(new, self.tiling().domain_extent().as_ref(), rows, 64)
-            }
-            MemoCut::Single => vec![new.clone()],
-        });
     }
 }
 

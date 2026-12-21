@@ -1442,11 +1442,19 @@ impl MapAggregateProducer {
         };
         let complete = after.final_region(self.tiling());
         state.stated = Some(after);
-        drop(state);
-        self.input.release(released);
         if let Some(pushes) = pushes {
-            pushes.publish(0, &complete, |new, rows| self.morsels(new, rows));
+            let delta = match before {
+                Some(old) => guard_minus(&complete, &old.final_region(self.tiling())),
+                None => complete.clone(),
+            };
+            pushes.delta(0, &delta, complete.is_universal(), |new, rows| {
+                drop(state);
+                self.morsels(new, rows)
+            });
+        } else {
+            drop(state);
         }
+        self.input.release(released);
     }
 }
 

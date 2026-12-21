@@ -1657,6 +1657,64 @@ mod tests {
     }
 
     #[test]
+    fn a_terminal_memo_delta_waits_for_the_delayed_prefix() {
+        use super::*;
+        use crate::interpreter::tile_operators::{
+            MemoProducer,
+            growing::{Input, growing_source, ints},
+            test_helpers::{indices_between, push_to},
+        };
+        let source = growing_source([0, 2, 4]);
+        let mut memo = MemoProducer::over(Box::new(Input::over(&source)), &ints());
+        push_to(&mut memo, &[1]);
+        let d = Dispatcher::new(vec![vec![], vec![0]], 32).with_source(&memo);
+        d.states[0].progress().plan_readers(0, &d.infos[0].outputs);
+        let reader = PipelineId(1);
+        let prefix = indices_between(0, 0).union(&indices_between(2, 2));
+        let all = ints().universal_guard();
+        let mut delayed = d.pushes(PipelineId(0));
+        memo.consume_for_dispatch(InputId::ONLY, indices_between(0, 3), &mut delayed);
+        source.write().unwrap().closed = true;
+        thread::scope(|threads| {
+            let (d, memo) = (&d, &memo);
+            for part in [
+                indices_between(1, 1),
+                indices_between(3, 3),
+                indices_between(4, 4),
+                guard_minus(&all, &indices_between(0, 4)),
+            ] {
+                threads.spawn(move || {
+                    let mut pushes = d.pushes(PipelineId(0));
+                    memo.consume_for_dispatch(InputId::ONLY, part, &mut pushes);
+                    d.land(pushes);
+                });
+            }
+        });
+        let mut seen = ints().empty_guard();
+        while let Some(m) = d.claim_morsel(reader) {
+            assert!(
+                seen.intersect(&m.guard).is_empty(),
+                "each suffix key lands once"
+            );
+            seen = seen.union(&m.guard);
+            d.acknowledge(m);
+        }
+        assert_eq!(seen, guard_minus(&all, &prefix));
+        assert!(
+            !d.states[1].queue.is_closed(),
+            "the prefix is still in flight"
+        );
+        d.land(delayed);
+        let m = d.claim_morsel(reader).unwrap();
+        assert_eq!(m.guard, prefix);
+        d.acknowledge(m);
+        assert!(
+            d.ready_to_finish(1),
+            "the last landing closes the memo feed"
+        );
+    }
+
+    #[test]
     fn flat_memo_publishes_partial_answers_and_later_absences_once() {
         use super::*;
         use crate::interpreter::tile_operators::{

@@ -11013,6 +11013,10 @@ mod tests {
         let decisions = StoreView::Decisions(0);
         drop(state);
         for position in 0..=2 {
+            let mut pushes = dispatcher.pushes(PipelineId(0));
+            if position > 0 {
+                pushes.begin(producer);
+            }
             let mut state = producer.state.lock().unwrap();
             if position > 0 {
                 set_test_outcome(&mut tile, position - 1, 0, false);
@@ -11026,7 +11030,6 @@ mod tests {
                 "each rejected attempt advances the decision prefix once"
             );
             drop(state);
-            let mut pushes = dispatcher.pushes(PipelineId(0));
             producer.push_output(&mut pushes);
             dispatcher.land(pushes);
             assert_eq!(

@@ -1872,8 +1872,12 @@ pub trait Breaker {
     /// Consume one morsel and buffer its incremental publications before acknowledgement.
     /// A breaker with concurrent, incremental output records completion in its native state.
     fn consume_for_dispatch(&self, input: InputId, guard: TileGuard, pushes: &mut Pushes<'_>) {
+        let producer = self.as_producer().filter(|p| p.pushes_while_consuming());
+        if let Some(producer) = producer {
+            pushes.begin(producer);
+        }
         self.consume_impl(input, guard);
-        if let Some(producer) = self.as_producer().filter(|p| p.pushes_while_consuming()) {
+        if let Some(producer) = producer {
             producer.push_output(pushes);
         }
     }

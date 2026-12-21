@@ -342,13 +342,13 @@ struct OutputProgress {
 
 #[derive(Default)]
 struct Publication {
-    announced: Option<TileGuard>,
+    terminal: bool,
     in_flight: usize,
 }
 
 impl Publication {
     fn drained(&self) -> bool {
-        self.in_flight == 0 && self.announced.as_ref().is_some_and(TileGuard::is_universal)
+        self.in_flight == 0 && self.terminal
     }
 }
 
@@ -792,6 +792,8 @@ impl Dispatcher {
             dispatcher: self,
             pipeline: pipeline.0,
             pending: Vec::new(),
+            before: Vec::new(),
+            capturing: false,
             unspelled: false,
         }
     }
@@ -1411,6 +1413,8 @@ pub struct Pushes<'d> {
     dispatcher: &'d Dispatcher,
     pipeline: usize,
     pending: Vec<Push>,
+    before: Vec<Option<TileGuard>>,
+    capturing: bool,
     /// Whether the breaker completed a region no projection spells, which no push names yet
     /// ([`push_final`](Self::push_final)). A finish leaves none.
     unspelled: bool,
@@ -1450,8 +1454,9 @@ impl Pushes<'_> {
         self.dispatcher.morsel_rows
     }
 
-    /// Reserves the newly completed region a projection can name. The publication lock
-    /// makes concurrent reservations disjoint. A notification can name released rows.
+    /// Publishes newly completed output that a projection can name. A concurrent
+    /// breaker derives disjoint changes under its state lock and reserves each one
+    /// before releasing the lock. A notification can name released rows.
     /// The subscription withholds their values when the reader pulls.
     ///
     /// # Panics
@@ -1471,8 +1476,14 @@ impl Pushes<'_> {
         self.publish(0, &spelled, |guard, rows| breaker.morsels(guard, rows));
     }
 
-    /// Publishes the part of a completed region that no worker has announced yet.
-    /// The region may include earlier announcements or just this worker's contribution.
+    /// Captures the output of a serial breaker for the duration of one state transition.
+    pub(crate) fn begin(&mut self, producer: &dyn BreakingProducer) {
+        self.capturing = true;
+        producer.push_output(self);
+        self.capturing = false;
+        self.unspelled = false;
+    }
+
     pub fn publish(
         &mut self,
         port: usize,
@@ -1482,6 +1493,29 @@ impl Pushes<'_> {
         if offered.is_empty() || !self.has_readers() {
             return;
         }
+        if self.capturing {
+            self.before.resize_with(self.output_count(), || None);
+            // Terminal outputs already have a single transition bit on their port.
+            self.before[port] = (!offered.is_universal()).then(|| offered.clone());
+            return;
+        }
+        let delta = match self.before.get(port).and_then(Option::as_ref) {
+            Some(before) => guard_minus(offered, before),
+            None => offered.clone(),
+        };
+        self.delta(port, &delta, offered.is_universal(), cut);
+    }
+
+    pub(crate) fn delta(
+        &mut self,
+        port: usize,
+        region: &TileGuard,
+        terminal: bool,
+        cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
+    ) {
+        if region.is_empty() || !self.has_readers() {
+            return;
+        }
         let output = self.dispatcher.infos[self.pipeline]
             .outputs
             .get(port)
@@ -1489,31 +1523,24 @@ impl Pushes<'_> {
         let mut progress = self.dispatcher.states[self.pipeline].progress();
         let publication = &mut progress.ports[port];
         debug_assert!(
-            offered.check_from(&output.tiling),
+            region.check_from(&output.tiling),
             "completion uses its output's coordinates"
         );
-        let region = match &publication.announced {
-            Some(before) => guard_minus(offered, before),
-            None => offered.clone(),
-        };
-        if region.is_empty() {
+        if publication.terminal {
             return;
         }
         assert!(
             self.dispatcher.states[self.pipeline].phase.load() != Phase::Finished,
             "a completed output reserves no new region"
         );
-        publication.announced = Some(match &publication.announced {
-            Some(before) if !offered.is_universal() => before.union(&region),
-            _ => offered.clone(),
-        });
+        publication.terminal = terminal;
         publication.in_flight += 1;
         drop(progress);
-        let morsels = cut(&region, self.dispatcher.morsel_rows);
+        let morsels = cut(region, self.dispatcher.morsel_rows);
         debug_assert!(
-            partition_gap(&region, &morsels).is_none(),
+            partition_gap(region, &morsels).is_none(),
             "the morsels of a pushed guard partition it: {}",
-            partition_gap(&region, &morsels).unwrap_or_default()
+            partition_gap(region, &morsels).unwrap_or_default()
         );
         self.pending.push(Push { port, morsels });
     }
@@ -1946,6 +1973,14 @@ pub fn run(dispatcher: &mut Dispatcher, breakers: &[BreakerHandle]) {
             "one breaker per pipeline"
         );
         dispatcher.plan_outputs(&mut handles(breakers));
+        // Like the compiled plan, a direct run replays existing completion before consumption.
+        for (i, breaker) in breakers.iter().enumerate() {
+            let mut pushes = dispatcher.pushes(PipelineId(i));
+            if pushes.has_readers() {
+                breaker.push_output(&mut pushes);
+                dispatcher.land(pushes);
+            }
+        }
         drive(dispatcher, &mut handles(breakers));
     });
 }
@@ -2143,6 +2178,9 @@ fn finish_with(dispatcher: &Dispatcher, reach: &mut Reach<'_>, pipeline: Pipelin
             });
         }
         let mut pushes = dispatcher.pushes(pipeline);
+        if let Some(producer) = breaker.as_producer().filter(|p| p.pushes_while_consuming()) {
+            pushes.begin(producer);
+        }
         breaker.finish(input, &mut pushes);
         dispatcher.ensure(!pushes.unspelled, || {
             format!(
