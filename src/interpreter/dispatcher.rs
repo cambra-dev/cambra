@@ -233,9 +233,6 @@ impl Queue {
             })
         };
         if state.ready.is_empty()
-            // Drain the claims that can still deliver a prefix. Later arrivals stay queued
-            // so that a busy sibling output cannot postpone closure indefinitely.
-            || state.progress.ports.contains(&Publication::Terminal)
             || (!concurrent && !state.in_flight.is_empty())
             || overlaps(&state)
         {
@@ -258,11 +255,7 @@ impl Queue {
     /// otherwise whether the morsel at the head of the queue met the removed one, which
     /// [`claim_morsel`](Self::claim_morsel) holds back while they overlap. Monotonic indices distinguish
     /// repeated reads of the same guard.
-    fn acknowledge(
-        &self,
-        morsel: &Morsel,
-        on_ack: impl FnOnce(Option<&mut OutputProgress>),
-    ) -> Option<bool> {
+    fn acknowledge(&self, morsel: &Morsel, on_ack: impl FnOnce(&mut QueueState)) -> Option<bool> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.in_flight.get(&morsel.index) != Some(&morsel.guard) {
             return None;
@@ -275,8 +268,7 @@ impl Queue {
             });
         }
         state.in_flight.remove(&morsel.index);
-        let last = state.in_flight.is_empty();
-        on_ack(last.then_some(&mut state.progress));
+        on_ack(&mut state);
         let freed_head = state
             .ready
             .front()
@@ -358,16 +350,24 @@ struct OutputProgress {
 enum Publication {
     #[default]
     Open,
-    Terminal,
+    /// Only claims below this index can still owe a delivery on this port.
+    Terminal {
+        before: usize,
+    },
     Closed,
 }
 
 impl OutputProgress {
-    /// The last claim has delivered its changes. No earlier contribution can still arrive.
-    fn close_terminal(&mut self, dispatcher: &Dispatcher) -> bool {
+    fn close_terminal(
+        &mut self,
+        dispatcher: &Dispatcher,
+        in_flight: &HashMap<usize, TileGuard>,
+    ) -> bool {
         let mut closed = false;
         for port in &mut self.ports {
-            if *port == Publication::Terminal {
+            if let Publication::Terminal { before } = *port
+                && !in_flight.keys().any(|&index| index < before)
+            {
                 *port = Publication::Closed;
                 closed = true;
             }
@@ -1175,10 +1175,8 @@ impl Dispatcher {
         let state = self.state(morsel.pipeline);
         let mut acknowledged = 0;
         let mut closed = false;
-        let freed_head = state.queue.acknowledge(&morsel, |last| {
-            if let Some(progress) = last {
-                closed = progress.close_terminal(self);
-            }
+        let freed_head = state.queue.acknowledge(&morsel, |queue| {
+            closed = queue.progress.close_terminal(self, &queue.in_flight);
             // Record consumption before unlocking the next ordered claim or publishing finish.
             #[cfg(test)]
             self.record(Event::Consume {
@@ -1241,12 +1239,17 @@ impl Dispatcher {
     ///
     /// When the pipeline has finished.
     pub fn land(&self, pipeline: PipelineId, pushes: Deltas) {
-        if let Some(morsels) = self.land_morsels(pipeline, pushes) {
+        if let Some(morsels) = self.land_morsels(pipeline, None, pushes) {
             self.signal.advance(morsels);
         }
     }
 
-    fn land_morsels(&self, pipeline: PipelineId, pushes: Deltas) -> Option<usize> {
+    fn land_morsels(
+        &self,
+        pipeline: PipelineId,
+        claim: Option<usize>,
+        pushes: Deltas,
+    ) -> Option<usize> {
         let _publisher = self.publisher();
         let p = pipeline.0;
         let pending = pushes.pending;
@@ -1263,10 +1266,10 @@ impl Dispatcher {
             ),
             || format!("pipeline {p} lands its pushes before it finishes"),
         );
-        Some(self.land_in(p, &pending))
+        Some(self.land_in(p, claim, &pending))
     }
 
-    fn land_in(&self, pipeline: usize, pending: &[Delta]) -> usize {
+    fn land_in(&self, pipeline: usize, claim: Option<usize>, pending: &[Delta]) -> usize {
         let mut landing = Landing::push(self, PipelineId(pipeline));
         let state = &self.states[pipeline];
         for Delta {
@@ -1277,13 +1280,25 @@ impl Dispatcher {
         {
             {
                 let mut queue = state.queue_state();
-                let output = &mut queue.progress.ports[*port];
-                if *output == Publication::Closed || (*terminal && *output == Publication::Terminal)
-                {
-                    continue;
-                }
-                if *terminal {
-                    *output = Publication::Terminal;
+                match queue.progress.ports[*port] {
+                    Publication::Closed => continue,
+                    Publication::Terminal { before } => {
+                        // Later claims can still publish to siblings. They cannot start
+                        // another delivery on this port while its last peer closes it.
+                        if *terminal || claim.is_none_or(|index| index >= before) {
+                            continue;
+                        }
+                    }
+                    Publication::Open if *terminal => {
+                        // Claims take the queue head in order. Even queued work that
+                        // arrived before this delivery is outside the claimed prefix.
+                        let before = queue
+                            .ready
+                            .front()
+                            .map_or_else(|| state.queue.reserved(), |&(index, _)| index);
+                        queue.progress.ports[*port] = Publication::Terminal { before };
+                    }
+                    Publication::Open => {}
                 }
             }
             let target = &self.infos[pipeline].outputs[*port].downstream;
@@ -1301,9 +1316,16 @@ impl Dispatcher {
             }
         }
         // Opening snapshots run before claims begin. A consume closes in acknowledge.
-        let mut queue = state.queue_state();
-        if queue.in_flight.is_empty() && queue.progress.close_terminal(self) {
-            landing.morsels = usize::MAX;
+        if claim.is_none() {
+            let mut queue = state.queue_state();
+            let QueueState {
+                progress,
+                in_flight,
+                ..
+            } = &mut *queue;
+            if progress.close_terminal(self, in_flight) {
+                landing.morsels = usize::MAX;
+            }
         }
         landing.morsels
     }
@@ -1330,7 +1352,7 @@ impl Dispatcher {
         // Recorded before the reader's queue is closed, which lets the reader finish.
         #[cfg(test)]
         self.record(Event::Finish(PipelineId(p)));
-        self.land_in(p, &pending);
+        self.land_in(p, None, &pending);
         phase.0.store(Phase::Finished as u8, Ordering::Release);
         self.states[p].queue_state().progress.finish(self);
         self.unfinished.fetch_sub(1, Ordering::AcqRel);
@@ -1515,7 +1537,8 @@ impl Dispatcher {
         let count = if deltas.pending.is_empty() {
             0
         } else {
-            self.land_morsels(morsel.pipeline, deltas).unwrap_or(0)
+            self.land_morsels(morsel.pipeline, Some(morsel.index), deltas)
+                .unwrap_or(0)
         };
         self.acknowledge_with(morsel, Some(count));
     }

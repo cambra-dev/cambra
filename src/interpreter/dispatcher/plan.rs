@@ -1632,12 +1632,11 @@ mod tests {
         delayed.publish(0, &prefix);
         let mut result = d.deltas(source);
         result.change(0, &prefix, &rows.universal_guard());
-        d.deliver(late, result);
         d.admit(source, &keys_between(11, 12));
-        assert!(
-            d.claim_morsel(source).is_none(),
-            "later work cannot postpone feed closure"
-        );
+        d.deliver(late, result);
+        let next = d
+            .claim_morsel(source)
+            .expect("a queued disjoint morsel can run while a prefix is outstanding");
         let suffix = d.claim_morsel(reader).unwrap();
         assert_eq!(suffix.guard, guard_minus(&rows.universal_guard(), &prefix));
         d.acknowledge(suffix);
@@ -1655,16 +1654,73 @@ mod tests {
         }
         assert!(
             d.ready_to_finish(1),
-            "the last acknowledgement closes a terminal output"
+            "an unacknowledged later claim cannot postpone feed closure"
         );
-        let next = d
-            .claim_morsel(source)
-            .expect("a closed output lets sibling work resume");
         d.deliver(next, d.deltas(source));
         assert!(
             d.ready_to_finish(1),
             "an empty last result still closes the feed"
         );
+    }
+
+    #[test]
+    fn each_terminal_port_waits_only_for_claims_already_running() {
+        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        let rows = Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
+        let mut d = with_outputs(
+            vec![vec![], vec![0], vec![0]],
+            &[output(1, rows.clone()), output(2, rows.clone())],
+        );
+        d.infos[0].concurrent = true;
+        let source = PipelineId(0);
+        let claim = |i| {
+            d.admit(source, &keys_between(i, i));
+            d.claim_morsel(source)
+                .expect("a sibling can keep consuming disjoint input")
+        };
+        let end = claim(0);
+        let delayed = claim(1);
+        let mut first = d.deltas(source);
+        first.publish(0, &rows.universal_guard());
+        d.deliver(end, first);
+        assert!(
+            !d.states[1].queue.is_closed(),
+            "a higher index was already running at publication"
+        );
+
+        let middle = claim(2);
+        let mut second = d.deltas(source);
+        second.publish(0, &keys_between(3, 3));
+        second.publish(1, &rows.universal_guard());
+        let sibling = claim(3);
+        d.deliver(middle, second);
+        let later = claim(4);
+        d.acknowledge(delayed);
+        assert!(
+            d.states[1].queue.is_closed(),
+            "the first port ignores later claims"
+        );
+        assert!(
+            !d.states[2].queue.is_closed(),
+            "the second port still waits for the sibling claim"
+        );
+        d.acknowledge(sibling);
+        assert!(
+            d.states[2].queue.is_closed(),
+            "the second port ignores the newest claim"
+        );
+        for reader in [PipelineId(1), PipelineId(2)] {
+            let m = d
+                .claim_morsel(reader)
+                .expect("each port delivers its terminal region");
+            assert_eq!(m.guard, rows.universal_guard());
+            d.acknowledge(m);
+            assert!(
+                d.ready_to_finish(reader.0),
+                "later claims cannot deliver again to a terminal port"
+            );
+        }
+        d.acknowledge(later);
     }
 
     #[test]

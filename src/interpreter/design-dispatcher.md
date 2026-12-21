@@ -312,9 +312,10 @@ wake a reader for a collection it has already released. The pull withholds the r
 
 A worker holds its claim until it delivers every delta the breaker returns. Concurrent workers
 can deliver disjoint contributions in either order. If a terminal delta arrives first, a peer
-can still owe a prefix. The queue accepts new arrivals but pauses claims while the current
-workers deliver. The last acknowledgement closes terminal outputs and lets claims resume.
-It does so even if that worker returns no changes.
+can still owe a prefix. The output records the first unclaimed morsel index. Claims below
+that index can still deliver to the output. The last of them to acknowledge closes it, even
+if that worker returns no changes. Later claims can run and publish to other outputs without
+delaying closure.
 
 Each producer contributes one feed to each reader. The planner records which outputs reach that
 reader. The feed closes when all those outputs close. Pipeline finish settles any remaining
