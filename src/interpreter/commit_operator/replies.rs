@@ -104,27 +104,23 @@ impl FanOutPort {
             );
         }
     }
-    pub(super) fn publish(&self, closed: bool) {
-        let mut state = self.reply().progress.state.lock().unwrap();
-        state.visible = if closed {
-            Predicate::True
-        } else {
-            state.complete.clone()
-        };
-    }
-    pub(super) fn pending(&self, closed: bool) -> Predicate {
-        if closed {
-            Predicate::True
-        } else {
-            self.reply().progress.state.lock().unwrap().complete.clone()
-        }
+    pub(super) fn publish(&self, closed: bool) -> (TileGuard, bool) {
+        self.expose(closed.then_some(Predicate::True))
     }
 
-    pub(super) fn push_change(&self, port: usize, pushes: &mut Deltas, after: Predicate) {
-        let delta = TileGuard::Function(FunctionGuard::Domain(
-            after.minus(&self.reply().progress.visible()),
-        ));
-        pushes.delta(port, &delta, after.is_true());
+    pub(super) fn expose(&self, covered: Option<Predicate>) -> (TileGuard, bool) {
+        let mut state = self.reply().progress.state.lock().unwrap();
+        let next = covered.unwrap_or_else(|| state.complete.clone());
+        debug_assert!(
+            state.visible.minus(&next).is_false(),
+            "published reply completeness never retreats"
+        );
+        let delta = next.minus(&state.visible);
+        state.visible = next;
+        (
+            TileGuard::Function(FunctionGuard::Domain(delta)),
+            state.visible.is_true(),
+        )
     }
 
     pub(super) fn push(&self, port: usize, pushes: &mut Deltas) {
@@ -515,7 +511,16 @@ mod tests {
                 }
             });
         });
-        tap.publish(false);
+        let (delta, closed) = tap.publish(false);
+        assert_eq!(
+            delta, query,
+            "an absent reply advances the same guard as a fired reply"
+        );
+        assert!(!closed);
+        assert!(
+            tap.publish(false).0.is_empty(),
+            "a second publication has no new positions"
+        );
         let answer = reader.get_impl(query.clone());
         assert!(answer.to_guard().subsumes(&query));
         let Tile::DataFunction {

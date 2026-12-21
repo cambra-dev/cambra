@@ -1587,40 +1587,17 @@ impl PortData {
     }
 
     fn complete(&self, store: &CommitProducer, state: &CommitState) -> TileGuard {
-        self.region(store, state.breaker.snapshot.as_ref(), |i| {
-            state.writer_terminal[i]
-        })
-    }
-
-    fn region(
-        &self,
-        store: &CommitProducer,
-        snapshot: Option<&Tile>,
-        terminal: impl Fn(usize) -> bool,
-    ) -> TileGuard {
         let tiling = self.notification_tiling();
-        let Some(
-            snapshot @ Tile::Store {
-                closures, attempts, ..
-            },
-        ) = snapshot
-        else {
+        let snapshot = state.breaker.snapshot.as_ref();
+        let Some(Tile::Store { closures, .. }) = snapshot else {
             return tiling.empty_guard();
         };
         let end = closures.at(0);
         match self {
-            Self::Decisions(writer) if !end.terminal && !terminal(*writer) => {
-                if !store.ready(*writer, |key| {
-                    store_key_name(key).is_some_and(|name| snapshot.store_base(&name).is_some())
-                }) {
-                    return tiling.empty_guard();
-                }
-                // Zero makes the initial snapshot available. Each proposal step
-                // advances this prefix once, including retries with no commit tick.
-                let last = decision_position(attempts[*writer].as_ref().map(|a| a.step));
-                TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::UInt(
-                    last,
-                ))))
+            Self::Decisions(writer) if !end.terminal && !state.writer_terminal[*writer] => {
+                TileGuard::Function(FunctionGuard::Domain(
+                    store.decision_prefix(snapshot, *writer),
+                ))
             }
             Self::Final(key) if !end.terminal && !end.closed_keys.contains(key) => {
                 tiling.empty_guard()
@@ -1663,7 +1640,7 @@ impl BreakingProducer for CommitProducer {
         }
         pushes.push_final(self);
 
-        let first = self.taps.len() + usize::from(self.base().downstream.is_some());
+        let first = self.first_snapshot_port();
         let state = self
             .state
             .lock()
@@ -1714,65 +1691,82 @@ impl CommitProducer {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.install_seeds();
+        let installed = state.install_seeds();
         let TileGuard::Function(FunctionGuard::Domain(keys)) = guard else {
             unreachable!("the store's input guard names writer indices")
         };
+        // One seed can start several writers, including writers outside this delivery.
+        let opening = installed || state.breaker.snapshot.is_none();
         let n = uint_of_row(state.writer_producers.len());
-        let bounds = keys.as_uint_range();
+        let bounds = if opening { None } else { keys.as_uint_range() };
         let first = bounds.as_ref().map_or(0, |r| *r.start());
         let end = bounds
             .as_ref()
             .map_or(n, |r| r.end().saturating_add(1).min(n));
-        for writer in (first..end).filter(|k| keys.contains(&Value::index(*k))) {
-            let writer = usize::try_from(writer).expect("a writer index fits usize");
-            let decisions = self.take(&mut state, writer);
-            if !decisions.is_empty() {
-                self.commit_ready(&mut state, writer, decisions);
+        for index in first..end {
+            let writer = usize::try_from(index).expect("a writer index fits usize");
+            let closed = state.writer_terminal[writer];
+            let before = state.consumed[writer];
+            if keys.contains(&Value::index(index)) {
+                let decisions = self.take(&mut state, writer);
+                if !decisions.is_empty() {
+                    self.commit_ready(&mut state, writer, decisions);
+                }
             }
+            let terminal = state.writer_terminal[writer];
+            let advanced = state.consumed[writer] != before || terminal != closed;
+            if closed || !(opening || advanced) {
+                continue;
+            }
+            let Some(port) = self.decision_port(&state, writer) else {
+                continue;
+            };
+            // Only a seed delivery can open position zero. A rejection advances
+            // the same cursor as a commit, even if the clock stands still.
+            let next = if terminal {
+                Predicate::True
+            } else if advanced
+                || self.ready(writer, |key| {
+                    state.engine.read().unwrap().base.contains_key(key)
+                })
+            {
+                Predicate::at_or_below(Value::UInt(state.consumed[writer]))
+            } else {
+                continue;
+            };
+            let old = self.decision_prefix(state.breaker.snapshot.as_ref(), writer);
+            pushes.delta(
+                port,
+                &TileGuard::Function(FunctionGuard::Domain(next.minus(&old))),
+                terminal,
+            );
         }
-        let tile = self.render_store(&mut state);
-        {
-            self.buffer_changes(&state, &tile, &state.writer_terminal, pushes);
-        }
-        state.breaker.publish(tile);
-        self.publish_replies(&state);
+        self.publish_store(&mut state, pushes);
     }
 
-    /// Buffers all ports before any tap changes its writer's shared visibility.
-    /// The caller installs the snapshot before the buffered notifications can land.
-    fn buffer_changes(
-        &self,
-        state: &CommitState,
-        next: &Tile,
-        terminal: &[bool],
-        pushes: &mut Deltas,
-    ) {
-        let old = state.breaker.snapshot.as_ref();
-        let base = usize::from(self.base().downstream.is_some());
-        if base != 0 {
-            pushes.change(0, &self.clock(old), &self.clock(Some(next)));
-        }
-        let Tile::Store { closures, .. } = next else {
-            unreachable!()
+    fn decision_port(&self, state: &CommitState, writer: usize) -> Option<usize> {
+        let port = state.breaker.cycle.as_ref()?.decision_index(writer)?;
+        Some(self.first_snapshot_port() + port)
+    }
+
+    /// Position zero exists only once this writer has all its seeds.
+    fn decision_prefix(&self, snapshot: Option<&Tile>, writer: usize) -> Predicate {
+        let Some(tile @ Tile::Store { attempts, .. }) = snapshot else {
+            return Predicate::False;
         };
-        let end = closures.at(0);
-        for (port, tap) in self.taps.iter().enumerate() {
-            let after = tap.pending(end.terminal || end.closed_keys.contains(&tap.reply().key));
-            tap.push_change(base + port, pushes, after);
+        let step = attempts[writer].as_ref().map(|a| a.step);
+        if step.is_none()
+            && !self.ready(writer, |key| {
+                store_key_name(key).is_some_and(|name| tile.store_base(&name).is_some())
+            })
+        {
+            return Predicate::False;
         }
-        let first = base + self.taps.len();
-        if let Some(cycle) = &state.breaker.cycle {
-            cycle.ports(|views| {
-                for (port, view) in views.iter().enumerate() {
-                    // A previously closed view has already sealed its port. An open
-                    // view's prior position follows from the previous snapshot.
-                    let before = view.data.region(self, old, |_| false);
-                    let after = view.data.region(self, Some(next), |i| terminal[i]);
-                    pushes.change(first + port, &before, &after);
-                }
-            });
-        }
+        Predicate::at_or_below(Value::UInt(decision_position(step)))
+    }
+
+    fn first_snapshot_port(&self) -> usize {
+        usize::from(self.base().downstream.is_some()) + self.taps.len()
     }
 
     fn complete_in_state(&self, state: &CommitState) -> TileGuard {
@@ -2853,9 +2847,7 @@ impl TileOperator for CommitOperator {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-            let tile = producer.render_store(&mut state);
-            state.breaker.publish(tile);
-            producer.publish_replies(&state);
+            producer.publish_store(&mut state, &mut Deltas::default());
         }
         Box::new(producer)
     }
@@ -2928,7 +2920,8 @@ fn record_field<'a>(fields: &'a HashMap<SmolStr, Tile>, name: &str) -> &'a Tile 
 }
 
 impl CommitState {
-    fn install_seeds(&mut self) {
+    fn install_seeds(&mut self) -> bool {
+        let mut installed = false;
         for cell in &mut self.seed_producers {
             if cell
                 .iter()
@@ -2942,6 +2935,7 @@ impl CommitState {
                 .map(|(_, producer)| seed_value(&producer.get(producer.tiling().universal_guard())))
                 .collect::<Option<Vec<_>>>();
             if let Some(values) = values {
+                installed = true;
                 for ((key, producer), value) in cell.iter_mut().zip(values) {
                     self.engine
                         .write()
@@ -2951,6 +2945,7 @@ impl CommitState {
                 }
             }
         }
+        installed
     }
 
     fn seeded(&self) -> bool {
@@ -3189,31 +3184,43 @@ impl CommitProducer {
         );
     }
 
-    /// Expose staged item rows only after the corresponding store snapshot.
-    fn publish_replies(&self, state: &CommitState) {
-        if let Some(Tile::Store { closures, .. }) = &state.breaker.snapshot {
-            let end = closures.at(0);
-            for tap in &self.taps {
-                tap.publish(end.terminal || end.closed_keys.contains(&tap.reply().key));
+    /// The compiler puts one writer's reply ports together. All see the same
+    /// newly visible positions, including filtered items with no proposal.
+    fn publish_replies(&self, state: &CommitState, pushes: &mut Deltas) {
+        let Some(Tile::Store { closures, .. }) = &state.breaker.snapshot else {
+            return;
+        };
+        let end = closures.at(0);
+        let mut port = usize::from(self.base().downstream.is_some());
+        for taps in self
+            .taps
+            .chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.reply().progress, &b.reply().progress))
+        {
+            let tap = &taps[0];
+            let closed = end.terminal || end.closed_keys.contains(&tap.reply().key);
+            let (delta, terminal) = tap.publish(closed);
+            for _ in taps {
+                pushes.delta(port, &delta, terminal);
+                port += 1;
             }
         }
     }
 
     /// A final value needs a current value and the end of every writer of the cell.
     /// The store also waits for seeds needed to reconstruct earlier ticks.
-    fn render_store(&self, state: &mut CommitState) -> Tile {
-        let mut store = state
+    fn publish_store(&self, state: &mut CommitState, pushes: &mut Deltas) {
+        let mut tile = state
             .engine
             .read()
             .unwrap()
             .render_full_store_tile(self.tiling());
-        let keys = store
+        let keys = tile
             .store_keys()
             .map(|name| store_key(&Label::from_runtime_key(name)))
             .collect::<Vec<_>>();
         if let Tile::Store {
             closures, attempts, ..
-        } = &mut store
+        } = &mut tile
         {
             attempts.clone_from(&state.attempts);
             let terminal = state.seeded() && state.writer_terminal.iter().all(|&t| t);
@@ -3240,6 +3247,27 @@ impl CommitProducer {
             #[cfg(debug_assertions)]
             state.reported_closed.extend(closed.iter().cloned());
 
+            let previous = match state.breaker.snapshot.as_ref() {
+                Some(Tile::Store { closures, .. }) => closures.at(0).closed_keys.as_slice(),
+                _ => &[],
+            };
+            if let Some(cycle) = &state.breaker.cycle
+                && (terminal || closed.len() != previous.len())
+            {
+                cycle.ports(|views| {
+                    for (port, view) in views.iter().enumerate() {
+                        if let PortData::Final(key) = &view.data
+                            && (terminal || closed.contains(key))
+                            && !previous.contains(key)
+                        {
+                            pushes.publish(
+                                self.first_snapshot_port() + port,
+                                &view.data.notification_tiling().universal_guard(),
+                            );
+                        }
+                    }
+                });
+            }
             *closures =
                 crate::interpreter::StoreClosures::Uniform(crate::interpreter::StoreClosure {
                     terminal,
@@ -3247,10 +3275,15 @@ impl CommitProducer {
                 });
         }
         debug_assert!(
-            store.check_from(self.tiling()),
+            tile.check_from(self.tiling()),
             "rendered store tile does not match the full-store tiling"
         );
-        store
+        let old = state.breaker.snapshot.as_ref();
+        if self.base().downstream.is_some() {
+            pushes.change(0, &self.clock(old), &self.clock(Some(&tile)));
+        }
+        state.breaker.publish(tile);
+        self.publish_replies(state, pushes);
     }
 
     /// Pull writer `k` and answer each decision it brings that the store has not attempted, with
@@ -8889,8 +8922,7 @@ mod tests {
                 state.engine.write().unwrap().attempt_static(&[], p, None),
                 CommitOutcome::Committed { .. }
             ));
-            let tile = producer.render_store(&mut state);
-            state.breaker.publish(tile);
+            producer.publish_store(&mut state, &mut Deltas::default());
         };
         let retained = || {
             let borrow = cell.read();
@@ -11122,6 +11154,36 @@ mod tests {
         assert_eq!(store_frontier(&completed), store_frontier(&begun));
     }
 
+    fn stale_proposal(step: u64, item: &Position, complete: Predicate) -> (Tile, Tiling) {
+        let uint = Extent::UInt;
+        let keys = Extent::Union(TagMap::from_arms(vec![(
+            FieldKey::Name(Label::new("n")),
+            Extent::Base(BaseType::Unit),
+        )]));
+        let tiling = proposal_stream_tiling(&keys, &value_extent(), &uint);
+        let proposal = Tile::data_function(
+            AttemptKey::columns(
+                [&AttemptKey {
+                    step,
+                    item: item.clone(),
+                    tick: 0,
+                }]
+                .into_iter(),
+                &uint,
+            ),
+            Box::new(Tile::record(HashMap::from([(
+                F_WRITES.runtime_key(),
+                StoreRow::tile(vec![StoreRow::Writes(HashMap::from([(
+                    acct("n"),
+                    Change::Replace(int(1)),
+                )]))]),
+            )]))),
+            complete,
+            BitSet::new(),
+        );
+        (proposal, tiling)
+    }
+
     #[test]
     fn decision_positions_start_with_the_snapshot_and_include_rejections() {
         let (store, _reader, _) = finished_counter();
@@ -11145,28 +11207,27 @@ mod tests {
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX).with_source(producer);
         let mut state = producer.state.lock().unwrap();
         state.writer_terminal[0] = false;
-        let mut tile = state.breaker.offer();
-        let Tile::Store {
-            closures, attempts, ..
-        } = &mut tile
-        else {
-            panic!("a transaction store reports proposal outcomes")
-        };
-        *closures = crate::interpreter::StoreClosures::Uniform(crate::interpreter::StoreClosure {
-            terminal: false,
-            closed_keys: vec![],
-        });
-        *attempts = vec![None];
-        let decisions = PortData::Decisions(0);
+        state.attempts[0] = None;
+        state.consumed[0] = 0;
+        producer.publish_store(&mut state, &mut Deltas::default());
         drop(state);
+        let decisions = PortData::Decisions(0);
         for position in 0..=2 {
             let mut pushes = dispatcher.deltas(PipelineId(0));
-            let mut state = producer.state.lock().unwrap();
-            if position > 0 {
-                set_test_outcome(&mut tile, position - 1, 0, false);
-                producer.buffer_changes(&state, &tile, &state.writer_terminal, &mut pushes);
+            if position == 0 {
+                producer.push_output(&mut pushes);
+            } else {
+                let step = position - 1;
+                let (proposal, tiling) = stale_proposal(step, &pos(4), attempt_prefix(step));
+                let (writer, _, _) =
+                    crate::interpreter::tile_operators::test_helpers::ProjectionSpy::new(
+                        proposal, tiling,
+                    );
+                producer.state.lock().unwrap().writer_producers[0] = Box::new(writer);
+                pushes =
+                    producer.consume(InputId::ONLY, proposal_input_tiling(1).universal_guard());
             }
-            state.breaker.snapshot = Some(tile.clone());
+            let state = producer.state.lock().unwrap();
             assert_eq!(
                 decisions.complete(producer, &state),
                 TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::UInt(
@@ -11175,9 +11236,6 @@ mod tests {
                 "each rejected attempt advances the decision prefix once"
             );
             drop(state);
-            if position == 0 {
-                producer.push_output(&mut pushes);
-            }
             dispatcher.land(PipelineId(0), pushes);
             assert_eq!(
                 wakes.read().unwrap().len(),
@@ -11477,34 +11535,9 @@ mod tests {
         let cell = store.fan.store().unwrap();
         let producer = cell.write();
         let producer = producer.as_transaction_store().unwrap();
-        let uint = Extent::UInt;
-        let keys = Extent::Union(TagMap::from_arms(vec![(
-            FieldKey::Name(Label::new("n")),
-            Extent::Base(BaseType::Unit),
-        )]));
-        let tiling = proposal_stream_tiling(&keys, &value_extent(), &uint);
         let step = 3;
         let item = pos(4);
-        let proposal = Tile::data_function(
-            AttemptKey::columns(
-                [&AttemptKey {
-                    step,
-                    item: item.clone(),
-                    tick: 0,
-                }]
-                .into_iter(),
-                &uint,
-            ),
-            Box::new(Tile::record(HashMap::from([(
-                F_WRITES.runtime_key(),
-                StoreRow::tile(vec![StoreRow::Writes(HashMap::from([(
-                    acct("n"),
-                    Change::Replace(int(1)),
-                )]))]),
-            )]))),
-            Predicate::True,
-            BitSet::new(),
-        );
+        let (proposal, tiling) = stale_proposal(step, &item, Predicate::True);
         let (writer, _, released) = ProjectionSpy::new(proposal, tiling);
         let before = {
             let mut state = producer.state.lock().unwrap();
@@ -11870,27 +11903,22 @@ mod tests {
             PipelineId(1),
             fan.store().unwrap().write().as_transaction_store().unwrap(),
         );
-        let publish = || {
+        // A seed delivery names no writer. Only the returned delta can wake the driver.
+        let seed_delivery = || {
             let cell = fan.store().unwrap();
             let producer = cell.write();
             let producer = producer.as_transaction_store().unwrap();
-            let mut pushes = dispatcher.deltas(PipelineId(1));
-            producer.push_output(&mut pushes);
-            dispatcher.land(PipelineId(1), pushes);
+            let delta = producer.consume(
+                InputId::ONLY,
+                TileGuard::Function(FunctionGuard::Domain(Predicate::False)),
+            );
+            dispatcher.land(PipelineId(1), delta);
             let state = producer.state.lock().unwrap();
             assert_eq!(store_frontier(&state.breaker.offer()), Some(pos(0)));
             PortData::Decisions(0).complete(producer, &state)
         };
-        let seed_delivery = || {
-            consume_input(
-                &fan,
-                0,
-                TileGuard::Function(FunctionGuard::Domain(Predicate::False)),
-            )
-        };
-        seed_delivery();
         assert!(
-            publish().is_empty(),
+            seed_delivery().is_empty(),
             "the driver waits for the missing target"
         );
         assert!(matches!(dispatcher.try_claim(None), Next::Wait(_)));
@@ -11899,10 +11927,9 @@ mod tests {
             "a source wake cannot bypass the target seed"
         );
         *seed.write().unwrap() = Tile::single(int(20));
-        seed_delivery();
         let zero = Predicate::at_or_below(Value::UInt(0));
         assert_eq!(
-            publish().whole_keys(),
+            seed_delivery().whole_keys(),
             zero,
             "the driver gains position zero"
         );
@@ -11911,6 +11938,11 @@ mod tests {
         };
         assert_eq!(wake.pipeline, PipelineId(0));
         dispatcher.acknowledge(wake);
+        seed_delivery();
+        assert!(
+            matches!(dispatcher.try_claim(None), Next::Wait(_)),
+            "rechecking the same seed does not announce position zero twice"
+        );
         assert!(
             !advance_drive(&mut reader).is_empty(),
             "the buffered item can start"

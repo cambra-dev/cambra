@@ -74,8 +74,7 @@ impl Fixture {
         let borrow = self.cell.write();
         let p = borrow.as_transaction_store().unwrap();
         let mut state = p.state.lock().unwrap();
-        let tile = p.render_store(&mut state);
-        state.breaker.publish(tile);
+        p.publish_store(&mut state, &mut Deltas::default());
     }
     fn edit(&self, change: Change) {
         let borrow = self.cell.write();

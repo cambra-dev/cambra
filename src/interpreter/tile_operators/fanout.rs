@@ -551,7 +551,21 @@ impl Cycle {
         let PortData::Store(ports) = &shared.data else {
             unreachable!("a store owns its ports")
         };
-        read(&ports.read().unwrap_or_else(PoisonError::into_inner))
+        read(&ports.read().unwrap_or_else(PoisonError::into_inner).ordered)
+    }
+
+    pub(crate) fn decision_index(&self, writer: usize) -> Option<usize> {
+        let shared = self.shared.upgrade().expect(DEAD_RECURRENCE);
+        let PortData::Store(ports) = &shared.data else {
+            unreachable!("a store owns its ports")
+        };
+        ports
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .decisions
+            .get(writer)
+            .copied()
+            .flatten()
     }
 
     /// Make `tile` the snapshot a re-entrant pull of the fan-out is answered from, as a
@@ -723,10 +737,18 @@ struct PortReaders {
     readers: RwLock<FanOutShared>,
 }
 
+/// Snapshot ports keep their indices across reloads. A validation looks up
+/// only the decision port of the writer that advanced.
+#[derive(Default)]
+pub(crate) struct SnapshotPorts {
+    ordered: Vec<Arc<FanOutPort>>,
+    decisions: Vec<Option<usize>>,
+}
+
 pub(crate) enum PortData {
     Primary,
     // shared-state-ok: appending a port preserves the prefix held by a running plan.
-    Store(RwLock<Vec<Arc<FanOutPort>>>),
+    Store(RwLock<SnapshotPorts>),
     Reply(Box<ReplyData>),
     Decisions(usize),
     Final(Value),
@@ -875,7 +897,7 @@ impl FanOut {
     ) -> Self {
         let tiling = input.tiling().clone();
         let data = if reentrancy.is_some() {
-            PortData::Store(RwLock::new(Vec::new()))
+            PortData::Store(RwLock::default())
         } else {
             PortData::Primary
         };
@@ -903,19 +925,34 @@ impl FanOut {
             unreachable!("only stores publish snapshots")
         };
         let mut ports = ports.write().unwrap_or_else(PoisonError::into_inner);
-        if let Some(port) = ports.iter().find(|port| match (&port.data, &data) {
-            (PortData::Decisions(a), PortData::Decisions(b)) => a == b,
-            (PortData::Final(a), PortData::Final(b)) => a == b,
-            _ => false,
-        }) {
-            return self.port(port);
+        let next = ports.ordered.len();
+        match &data {
+            PortData::Decisions(writer) => {
+                if ports.decisions.len() <= *writer {
+                    ports.decisions.resize(*writer + 1, None);
+                }
+                if let Some(index) = ports.decisions[*writer] {
+                    return self.port(&ports.ordered[index]);
+                }
+                ports.decisions[*writer] = Some(next);
+            }
+            PortData::Final(key) => {
+                if let Some(port) = ports
+                    .ordered
+                    .iter()
+                    .find(|port| matches!(&port.data, PortData::Final(k) if k == key))
+                {
+                    return self.port(port);
+                }
+            }
+            _ => unreachable!("only decisions and final values publish snapshot notifications"),
         }
         let port = Arc::new(FanOutPort {
             state: self.shared.state.clone(),
             data,
-            index: ports.len() + 1,
+            index: next + 1,
         });
-        ports.push(port.clone());
+        ports.ordered.push(port.clone());
         self.port(&port)
     }
 
