@@ -1445,9 +1445,7 @@ impl MapAggregateProducer {
         drop(state);
         self.input.release(released);
         if let Some(pushes) = pushes {
-            pushes.publish(0, &complete, Some(&self.obsolete_guard()), |new, rows| {
-                self.morsels(new, rows)
-            });
+            pushes.publish(0, &complete, |new, rows| self.morsels(new, rows));
         }
     }
 }
@@ -3792,10 +3790,9 @@ mod aggregate_consuming_tests {
         );
     }
 
-    /// An aggregate whose output was released needs no value, so its finish over a partial input
-    /// neither panics nor pushes.
+    /// A late pull after release observes no accumulator, even when finish announces completion.
     #[test]
-    fn finish_after_the_output_was_released_pushes_nothing() {
+    fn finishing_a_released_aggregate_returns_no_value() {
         let source = source(0..10);
         let mut aggregate = sum_over(&source);
         aggregate.consume_in_pipeline(InputId::ONLY, indices_between(0, 4));
@@ -3805,10 +3802,11 @@ mod aggregate_consuming_tests {
         dispatcher.finish_by_hand(PipelineId(0), |pushes| {
             aggregate.finish(InputId::ONLY, pushes)
         });
-        assert!(
-            dispatcher.claim_any_morsel().is_none(),
-            "a released output pushes nothing"
-        );
+        while let Some(m) = dispatcher.claim_any_morsel() {
+            assert!(aggregate.get(m.guard.clone()).is_empty());
+            dispatcher.acknowledge(m);
+        }
+        assert!(aggregate.get(sum_tiling().universal_guard()).is_empty());
     }
 
     /// A consuming aggregate answers from its accumulator and pulls nothing.

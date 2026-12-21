@@ -1451,8 +1451,8 @@ impl Pushes<'_> {
     }
 
     /// Reserves the newly completed region a projection can name. The publication lock
-    /// makes concurrent reservations disjoint. After reservation the dispatcher filters
-    /// released rows and delivers the remaining morsels in producer order.
+    /// makes concurrent reservations disjoint. A notification can name released rows.
+    /// The subscription withholds their values when the reader pulls.
     ///
     /// # Panics
     ///
@@ -1468,12 +1468,7 @@ impl Pushes<'_> {
         let complete = breaker.complete();
         let spelled = spelled_part(&complete).unwrap_or_else(|| breaker.tiling().empty_guard());
         self.unspelled = Projection::of(&complete).is_err() && !complete.is_empty();
-        self.publish(
-            0,
-            &spelled,
-            Some(&breaker.obsolete_guard()),
-            |guard, rows| breaker.morsels(guard, rows),
-        );
+        self.publish(0, &spelled, |guard, rows| breaker.morsels(guard, rows));
     }
 
     /// Publishes the part of a completed region that no worker has announced yet.
@@ -1482,7 +1477,6 @@ impl Pushes<'_> {
         &mut self,
         port: usize,
         offered: &TileGuard,
-        obsolete: Option<&TileGuard>,
         cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
     ) {
         if offered.is_empty() || !self.has_readers() {
@@ -1515,19 +1509,7 @@ impl Pushes<'_> {
         });
         publication.in_flight += 1;
         drop(progress);
-        // Release changes which morsels a reader needs. The reservation still
-        // covers the full region and can close a feed without delivering a row.
-        let region = match obsolete {
-            Some(obsolete) => {
-                crate::interpreter::tile_operators::for_delivery(region, obsolete, &output.tiling)
-            }
-            None => region,
-        };
-        let morsels = if region.is_empty() {
-            Vec::new()
-        } else {
-            cut(&region, self.dispatcher.morsel_rows)
-        };
+        let morsels = cut(&region, self.dispatcher.morsel_rows);
         debug_assert!(
             partition_gap(&region, &morsels).is_none(),
             "the morsels of a pushed guard partition it: {}",
@@ -1545,7 +1527,7 @@ impl Pushes<'_> {
             return;
         }
         let mut fresh = false;
-        self.publish(0, guard, None, |delta, rows| {
+        self.publish(0, guard, |delta, rows| {
             fresh = delta == guard;
             cut(delta, rows)
         });
@@ -2301,9 +2283,7 @@ mod tests {
             }],
         );
         let mut pushes = dispatcher.pushes(PipelineId(1));
-        pushes.publish(0, &indices_between(0, 0), None, |guard, _| {
-            vec![guard.clone()]
-        });
+        pushes.publish(0, &indices_between(0, 0), |guard, _| vec![guard.clone()]);
 
         dispatcher.finish(pushes);
         assert!(dispatcher.only_arrivals_remain(reader));

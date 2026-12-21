@@ -1386,7 +1386,7 @@ mod pull_levels {
 /// difference, and so has a record of such guards, field by field, and a variant of them, arm by
 /// arm. Two guards of a collection's keys at any levels ([`Projection::of`]) differ as their
 /// projections do: a release up to the path `(𝑘, 𝑗)` leaves of the held row `𝑘` its paths past
-/// `𝑗`. [`for_delivery`] preserves this suffix as the row end even if the row has no more
+/// `𝑗`. Delivery preserves this suffix as the row end even if the row has no more
 /// positions. A release with an arm of cells
 /// beneath keys, rather than of keys, is taken out of held keys by [`minus_disjoint_arms`], which
 /// panics where the difference leaves cells beneath a held key: that difference is a record guard,
@@ -1665,26 +1665,6 @@ fn names_whole_keys(guard: &TileGuard) -> bool {
     Projection::of(guard).is_ok_and(|projection| !projection.names_part_of_values())
 }
 
-/// Keeps the still-held output of either a whole snapshot or one consume's contribution.
-pub(crate) fn for_delivery(held: TileGuard, obsolete: &TileGuard, tiling: &Tiling) -> TileGuard {
-    // A partial publication can lose its own field while its siblings remain live.
-    // Whole-key notifications still carry the row for every remaining field.
-    let left = match names_collection_keys(obsolete) {
-        true if !obsolete.is_empty()
-            && Projection::of(&held).is_ok_and(|part| part.names_part_of_values())
-            && Projection::of(obsolete).is_ok() =>
-        {
-            guard_minus(&held, obsolete)
-        }
-        true => match keys_released_whole(obsolete) {
-            Some(released) if !held.is_empty() => guard_minus(&held, &released),
-            _ => held,
-        },
-        false => guard_minus(&held, obsolete),
-    };
-    left.closed_keeping_row_ends(tiling)
-}
-
 /// Whether `guard` is spelled of a collection's keys: a domain or a codomain guard, or an `Or` of
 /// them. [`Projection::of`] reads any universal or empty guard as everything or nothing, whatever
 /// it is spelled of, and a difference of a collection's keys with a scalar's is a bug.
@@ -1922,7 +1902,7 @@ pub trait Breaker {
 
     /// The pipeline finishes once it has consumed every morsel and can receive no more.
     /// The default calls [`BreakingProducer::push_output`] to reserve any remaining completion.
-    /// Readers receive only the morsels they still hold.
+    /// A final notification can name a released region. The pull withholds its values.
     ///
     /// # Panics
     ///
@@ -1965,7 +1945,23 @@ pub trait BreakingProducer: TileProducer + Breaker {
 
     #[cfg(test)]
     fn final_guard(&self) -> TileGuard {
-        for_delivery(self.complete(), &self.obsolete_guard(), self.tiling())
+        let held = self.complete();
+        let obsolete = &self.obsolete_guard();
+        let tiling = self.tiling();
+        let left = match names_collection_keys(obsolete) {
+            true if !obsolete.is_empty()
+                && Projection::of(&held).is_ok_and(|part| part.names_part_of_values())
+                && Projection::of(obsolete).is_ok() =>
+            {
+                guard_minus(&held, obsolete)
+            }
+            true => match keys_released_whole(obsolete) {
+                Some(released) if !held.is_empty() => guard_minus(&held, &released),
+                _ => held,
+            },
+            false => guard_minus(&held, obsolete),
+        };
+        left.closed_keeping_row_ends(tiling)
     }
 
     /// Whether a driver publishes this producer's output after each consume. The default

@@ -13,7 +13,7 @@ use super::extract_final::extract_final_of;
 use super::fanout::MemoProducer;
 use super::growing::{
     Input, KEYS, NestedInput, ReadsBreaker, Rng, Shared, entries, ints, keys_predicate,
-    nested_tiling, predicate, rows_of, same_region, source, value,
+    nested_tiling, predicate, rows_of, source, value,
 };
 use super::test_helpers::{breaker_with_readers, indices_between, keys_between, push_to};
 use super::*;
@@ -177,7 +177,6 @@ impl BreakingProducer for Scripted {
             pushes.publish(
                 port + usize::from(self.base().downstream.is_some()),
                 &output.tiling.universal_guard(),
-                None,
                 |g, _| vec![g.clone()],
             );
         }
@@ -285,9 +284,9 @@ fn an_aggregate_folds_what_the_memo_below_it_pushed() {
     assert_eq!(*accumulator, Tile::Scalar(ColumnValue::ints(vec![total])));
 }
 
-/// A breaker whose consumer released part of its state pushes only what is left.
+/// An opening pull returns only the rows that the reader still holds.
 #[test]
-fn a_partly_released_breaker_pushes_only_what_is_left() {
+fn a_partly_released_breaker_returns_only_what_is_left() {
     let memo = memo_over_rows(0..6, &[1]);
     memo.consume_impl(InputId::ONLY, ints().universal_guard());
     memo.release(indices_between(2, 3));
@@ -297,10 +296,7 @@ fn a_partly_released_breaker_pushes_only_what_is_left() {
         .claim_any_morsel()
         .expect("one morsel for the reader");
     assert_eq!(morsel.pipeline, PipelineId(1));
-    assert!(same_region(
-        &predicate(&morsel.guard),
-        &Predicate::True.minus(&keys_predicate(2, 3))
-    ));
+    assert_eq!(entries(&memo.get(morsel.guard)), rows_of([0, 1, 4, 5]));
     assert_eq!(dispatcher.claim_any_morsel(), None, "one morsel");
 }
 
@@ -847,9 +843,9 @@ fn a_memos_morsels_partition_its_final_guard_and_leave_out_released_keys() {
     }
 }
 
-/// A source whose reader released part of it pushes morsels over its unreleased keys only.
+/// A reader receives each live value once even if the opening morsels name released keys.
 #[test]
-fn a_partly_released_source_pushes_morsels_over_what_is_left() {
+fn a_partly_released_source_returns_what_is_left_across_morsels() {
     let memo = memo_over_rows(0..6, &[1]);
     memo.consume_impl(InputId::ONLY, ints().universal_guard());
     memo.release(indices_between(2, 3));
@@ -859,7 +855,15 @@ fn a_partly_released_source_pushes_morsels_over_what_is_left() {
     while let Some(morsel) = dispatcher.claim_any_morsel() {
         morsels.push(morsel.guard);
     }
-    let rows: Vec<_> = morsels.iter().map(|m| named(m, 0..6)).collect();
+    let rows: Vec<BTreeSet<_>> = morsels
+        .into_iter()
+        .map(|m| {
+            entries(&memo.get(m))
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect()
+        })
+        .collect();
     assert_eq!(rows, vec![BTreeSet::from([0, 1]), BTreeSet::from([4, 5])]);
 }
 
@@ -1616,4 +1620,58 @@ fn planning_rejects_a_consumer_that_hides_a_notification_route() {
             Arc::new(Scripted::holding(ints().universal_guard())),
         ],
     );
+}
+
+#[test]
+fn nested_sums_after_an_inner_release_match_a_single_pull() {
+    use super::test_helpers::ConsumeInPipeline;
+    for count in [1, 2, 3] {
+        for size in [1, 3, UNBOUNDED] {
+            let outcome = |mode: usize| {
+                let base = breaker_with_readers(
+                    MemoProducer::over(
+                        Box::new(NestedInput::over(&source(SPARSE))),
+                        &nested_tiling(),
+                    ),
+                    &[1],
+                );
+                let sums = map_aggregate_over(
+                    Box::new(ReadsBreaker::of(&base)),
+                    &sums_tiling(),
+                    AggregateKind::Sum,
+                    &[],
+                );
+                let sum = test_helpers::first_breaker(&*sums).unwrap();
+                base.consume_in_pipeline(InputId::ONLY, nested_tiling().universal_guard());
+                if mode != 0 {
+                    let prefix = TileGuard::Function(FunctionGuard::Codomain(Box::new(
+                        keys_between(0, count - 1),
+                    )));
+                    sum.consume_in_pipeline(InputId::ONLY, prefix);
+                }
+                let rest = if mode == 1 {
+                    base.final_guard()
+                } else {
+                    base.complete()
+                };
+                for part in base.morsels(&rest, size) {
+                    sum.consume_in_pipeline(InputId::ONLY, part);
+                }
+                let answer = sum.get(sums_tiling().universal_guard());
+                (sum.complete(), answer.to_guard(), rows_only(answer))
+            };
+            let reference = outcome(0);
+            assert!(reference.0.is_universal());
+            assert_eq!(
+                outcome(1),
+                reference,
+                "exact suffix after {count} at size {size}"
+            );
+            assert_eq!(
+                outcome(2),
+                reference,
+                "wide wake after {count} at size {size}"
+            );
+        }
+    }
 }

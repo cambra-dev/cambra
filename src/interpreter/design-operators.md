@@ -1217,29 +1217,34 @@ and `Checkpointed::restore` installs it in the corresponding breaker of a fresh 
 |---|---|
 | `consume_impl(input, guard)` | Pulls the input `input` at `guard`, a guard of the tiling the input answers, merges the answer into the breaker's state, and releases the input at the guard the answer states once it has taken delivery of the answer. The caller handles no tile. |
 | `as_producer()` | The breaker as a `BreakingProducer`, or `None` for a breaker that is no producer. |
-| `finish(input, pushes)` | Finishes once the pipeline has consumed every morsel and nothing more can be queued for it, the breaker's last call. The default pushes, through `as_producer`, what the breaker holds and no push named before, in morsels of its outermost keys, through its consumer to the pipelines that read it; a breaker that is no producer pushes nothing. An empty guard pushes nothing. It wakes no one. |
+| `finish(input, pushes)` | Finishes after the closed queue drains. For a producer, the default publishes any completion the current plan has yet to announce. A sink has no output. |
 | `morsels(guard, rows)` | Partitions a pushed guard, targeting `rows` held keys where the shape supports cutting. Other shapes remain whole. |
 | `pushes_while_consuming()` | Whether newly complete output may be published after each consume rather than waiting for the pipeline to finish. The default answers `true`. |
 | `get_impl(guard)` | A placed breaker answers from the state `consume_impl` built and pulls nothing. An inline breaker may read its input within the containing pipeline. A debug build's `get` wrapper panics on a pull that starts while a breaker answering from its state is the innermost pull in progress (`TileProducer::answers_from_state`). |
 
-An operator that consumes its input into state of its own is a breaker. One that answers pulls from
-that state is a producer. A sink subscription implements `Breaker` directly. Its
-`SinkConsumer` delivers each named output to its sink. A finite `main` merges tiles into a
-single ordered answer. A live `main` sends tiles as they arrive and sends a final completion
-only when none of those deliveries was terminal. The planner assigns each breaker it drives a pipeline. Its reads
-answer held state, including an empty answer before its first consume. Operators kept inside
-another pipeline read their inputs within that pipeline's execution.
+A breaker consumes input into its own state. The planner assigns each breaker it drives a pipeline.
+A breaker that produces output answers pulls from its state. Before its first consume it can answer
+with an empty tile. Operators inside the pipeline read their inputs during execution.
 
-After a consume and at finish, the dispatcher reserves the part of the completion guard that
-earlier pushes have yet to name. A release removes rows from the state and preserves the
-statement of the tile. The dispatcher subtracts releases from the new region before delivery
-([Reading each row once](design-dispatcher.md#reading-each-row-once)). `guard_minus`
-(`tile_operators/mod.rs`) spells it for guards of a collection's outermost keys, of a scalar and of
-an aggregation, none of them qualified by an enclosing path, and for a record of such guards field
-by field. Two guards of a collection's keys at any levels differ as their projections do: a release
-up to the path `(𝑘, 𝑗)` leaves the paths past 𝑗 in row 𝑘. Even when 𝑗 is the last position,
-`for_delivery` preserves this suffix to signal the end of the row. A difference with no exact
-spelling panics.
+A sink subscription implements `Breaker` directly. A finite `main` merges tiles into a single
+ordered answer. A live `main` sends tiles as they arrive and sends a final completion if no
+delivery was terminal.
+
+`SinkConsumer` skips the callback for an empty answer whose nonempty release the subscription
+already covers. A newly decided gap advances the release and reaches the sink even without a value.
+If both the answer and its release are empty, only a terminal answer reaches the sink. The
+subscription forwards the release in all three cases.
+
+A breaker can report completion for keys whose values it has reclaimed. The dispatcher reserves the
+part of the offer that this plan has yet to announce ([Reading each row
+once](design-dispatcher.md#reading-each-row-once)). The reader can pull an already released region
+without receiving its values again.
+
+`guard_minus` in `tile_operators/mod.rs` computes the exact difference. It handles unqualified
+outer keys, scalars and aggregations directly and records field by field. For collection keys at
+different levels it takes the difference of the projections. If a worker has announced row 𝑘
+through position 𝑗, completing the row announces the suffix past 𝑗. The suffix states the row end
+even if 𝑗 was the last position. A difference with no exact spelling panics.
 
 ### Memo
 
