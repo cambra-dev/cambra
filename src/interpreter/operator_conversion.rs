@@ -2166,7 +2166,17 @@ the compilation declined outlives it here"
                 if let Some(witnesses) = p.term.ty.peel_refinements().sum()
                     && let Some(witness) = witnesses.get(p.position)
                 {
-                    self.witness_domain_extent(&witness.type_kind(), &witnesses[..p.position], ty)
+                    // A projected list index is an integer when a generator hands it to
+                    // its body, just as a statically known range's index is.
+                    let keys = self.witness_domain_extent(
+                        &witness.type_kind(),
+                        &witnesses[..p.position],
+                        ty,
+                    )?;
+                    Ok(match role {
+                        Role::Key => keys,
+                        Role::Value => keys.as_values(),
+                    })
                 } else {
                     Err(ConversionError::TypeError(format!(
                         "a witness projection through a term binding no witness at its position: \

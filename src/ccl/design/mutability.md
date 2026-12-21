@@ -3475,7 +3475,10 @@ An inner loop's writer is the exception: it takes a copy of the bindings it read
 around it with the enclosing loop's own position (`v = t + j`), read in the inner loop, never
 completes when op-conversion lifts it through both iterations. Each lambda, aggregate and cast in
 the inner loop's history takes one `let` for each binding it reads as a value, and for each binding
-those read in turn, and its reads are renamed to the copies. A binding whose definition contains a
+those read in turn, and its reads are renamed to the copies. A binding that the writer's type
+reads stays in place. For example, the domain of a loop over `keys(o.items)` refers to `o`
+outside the writer. The type of an index inside the writer must name that same `o`. A binding
+whose definition contains a
 recurrence stays at its enclosing position. A later writer reads its result there, just as it reads
 a history bound by a `letrec` there. In particular, when a branch merges the results of a loop,
 copying the merge into the next loop would give the earlier loop a second history. A copy is

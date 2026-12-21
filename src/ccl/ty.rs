@@ -7700,6 +7700,32 @@ fn cmp_term_modulo_ty_slots_go(
             pairs.truncate(base);
             order
         }),
+        // A witness can name a transaction's result. A loop in one of its
+        // branches binds the whole history group over every definition and the body.
+        (
+            N::LetRec {
+                bindings: a,
+                body: x,
+            },
+            N::LetRec {
+                bindings: b,
+                body: y,
+            },
+        ) => a.len().cmp(&b.len()).then_with(|| {
+            let base = pairs.len();
+            pairs.extend(
+                a.iter()
+                    .zip(b)
+                    .map(|((l, _), (r, _))| (l.name.clone(), r.name.clone())),
+            );
+            let order =
+                first_unequal(a.iter().zip(b).map(|((_, left), (_, right))| {
+                    cmp_term_modulo_ty_slots_go(left, right, pairs)
+                }))
+                .then_with(|| cmp_term_modulo_ty_slots_go(x, y, pairs));
+            pairs.truncate(base);
+            order
+        }),
         (
             N::Aggregate {
                 input: i1,
@@ -7959,7 +7985,7 @@ fn cmp_term_modulo_ty_slots_go(
         _ => {
             // Two nodes of one shape that reach here are a shape with no arm, which has no
             // order, and answering one would make a term compare unequal to a structural
-            // copy of itself. `LetRec`, `Transact`, `LetType`, `Run`, `Comprehension` and
+            // copy of itself. `Transact`, `LetType`, `Run`, `Comprehension` and
             // `DefGroup` are the shapes left out. A predicate never acquires one: the phases
             // that mint them do not rewrite inside a predicate
             // (`debug_assert_predicate_shape`). Neither does a discharge's captured argument,
@@ -8056,6 +8082,16 @@ fn hash_term_modulo_ty_slots<H: std::hash::Hasher>(
         } => {
             hash_term_modulo_ty_slots(bound_expr, state, scope);
             hash_under_binder(state, scope, &binding.name, &[body]);
+        }
+        TypedExprNode::LetRec { bindings, body } => {
+            bindings.len().hash(state);
+            let base = scope.len();
+            scope.extend(bindings.iter().map(|(binding, _)| binding.name.clone()));
+            for (_, definition) in bindings {
+                hash_term_modulo_ty_slots(definition, state, scope);
+            }
+            hash_term_modulo_ty_slots(body, state, scope);
+            scope.truncate(base);
         }
         // A mutable variable introduction and a loop bind over their bodies, and `eq`
         // pairs those binders. Without the same scoping here a reference under one

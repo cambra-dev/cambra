@@ -738,8 +738,10 @@ key types differ. A consumer that needs the extent of a projection of one refuse
 ### A projection at runtime
 
 A projection has no runtime representation of its own. A sum's value is a `Tile::DataFunction`
-holding its keys in its domain column, and the extent of `σᵢ(𝑐)` is the `i`th witness's key bound
-(`OpConversionContext::witness_domain_extent`). `unbox(𝑐)` is `𝑐`'s value tiled at that bound: a
+holding its keys in its domain column. As a key, `σᵢ(𝑐)` has the `i`th witness's key bound
+(`OpConversionContext::witness_domain_extent`). As a value, each range in that bound is an `Int`.
+For example, a loop over `keys(xs)` delivers an integer to its body for each list position.
+`unbox(𝑐)` is `𝑐`'s value tiled at that bound: a
 one-leg flat merge where the value stands at its own domain, as a `[1, 2]` bound as a `List(Int)`
 stands at `0..2`, and `𝑐`'s operator where it already stands at the bound or is a collection
 materialized into a value, which carries its keys. A witness over the universe, such as a

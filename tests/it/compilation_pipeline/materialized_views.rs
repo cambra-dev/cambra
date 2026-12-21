@@ -1624,12 +1624,41 @@ fn a_generator_over_the_lists_of_an_empty_map() {
     );
 }
 
-// PIN: a helper that sums the list field of a record it looks up in a map cell panics in
-// operator conversion when a transaction calls it. Summing a looked-up list, or matching the
-// lookup in the transaction itself, compiles.
+const ORDER_POSITIONS: &str = indoc! {r#"
+    orders: Cell(Map(Int, {customer: Int, items: List({sku: Int, qty: Int}), status: Int})) := empty_map()
+    lines: Cell(Map({Int, Int}, Int)) := empty_map()
+    out = test_sink()
+    with begin():
+        orders[1] := (customer=7, items=box([(sku=2, qty=1), (sku=3, qty=4)]), status=1)
+        match orders[1]:
+            case Option::some(o):
+                for j in keys(o.items):
+                    lines[(1, j)] := o.customer + j
+            case Option::none:
+                _ = ()
+        out << lines
+"#};
+
+/// The list and the loop body read one order. The index supplied by the
+/// loop belongs to that order's list even after the writer has been lifted.
 #[test]
-#[should_panic(expected = "FunctionDef::apply_tile is for a collection operand that is a level")]
-fn pin_a_helper_summing_a_looked_up_records_list() {
+fn a_plain_dependent_generator_updates_a_pair_key() {
+    check_sink(ORDER_POSITIONS, "[[(_0: 1, _1: 0): 7, (_0: 1, _1: 1): 8]]");
+}
+
+#[test]
+#[should_panic(expected = "found {_ where _ in keys(o.items)}")]
+fn pin_a_loop_index_retrieves_its_own_item() {
+    check_sink(
+        &ORDER_POSITIONS.replace("+ j", "+ o.items[j]!.qty"),
+        "[[(_0: 1, _1: 0): 8, (_0: 1, _1: 1): 11]]",
+    );
+}
+
+/// An entry write can supply an open list inside a record even when the map it updates
+/// is still a column. A subsequent read of that record sees the written list.
+#[test]
+fn a_helper_sums_a_looked_up_records_list() {
     check_sink(
         indoc! {r#"
             orders: Cell(Map(String, {items: List(Int)})) := empty_map()
