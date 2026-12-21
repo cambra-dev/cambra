@@ -59,9 +59,8 @@ fn intersect_runs(a: &[(u128, u128)], b: &[(u128, u128)]) -> Vec<(u128, u128)> {
     both
 }
 
-/// Split finite outer intervals of `UInt`s or of list indices by position. A publisher that
-/// cannot estimate how many positions hold data can bound the number of morsels created for a
-/// sparse region.
+/// Counts positions across finite runs of unsigned keys or list indices. Gaps between
+/// runs do not count toward the morsel size.
 ///
 /// `domain` is the domain of the guard's keys. A region of `Int`s is cut by position only where
 /// the domain is a range (`Extent::UIntRange`), whose keys are dense.
@@ -69,7 +68,6 @@ pub(super) fn cut_positions(
     guard: &TileGuard,
     domain: Option<&Extent>,
     rows: usize,
-    max_pieces: usize,
 ) -> Vec<TileGuard> {
     let TileGuard::Function(FunctionGuard::Domain(region @ Predicate::Intervals(held))) = guard
     else {
@@ -83,12 +81,7 @@ pub(super) fn cut_positions(
     let Some(runs) = closed_runs(held, position, None) else {
         return vec![guard.clone()];
     };
-    let positions: u128 = runs
-        .iter()
-        .map(|&(first, last)| (last + 1).saturating_sub(first))
-        .sum();
-    let stride = (rows as u128).max(positions.div_ceil(max_pieces as u128));
-    cut_runs(region, &domain, runs, stride, key)
+    cut_runs(region, &domain, runs, rows as u128, key)
         .into_iter()
         .map(|keys| TileGuard::Function(FunctionGuard::Domain(keys)))
         .collect()
@@ -184,17 +177,18 @@ mod tests {
     }
 
     #[test]
-    fn bounded_cuts_preserve_gaps_and_limit_morsels_across_the_full_uint_range() {
+    fn position_cuts_preserve_gaps_and_reach_the_last_unsigned_key() {
         use crate::interpreter::tile_operators::test_helpers::keys_between;
         let region = keys_between(2, 4).union(&keys_between(100, 103));
-        let pieces = cut_positions(&region, Some(&Extent::UInt), 4, 64);
+        let pieces = cut_positions(&region, Some(&Extent::UInt), 4);
         assert_eq!(pieces.len(), 2);
         assert_eq!(partition_gap(&region, &pieces), None);
         assert_eq!(pieces[1], keys_between(101, 103));
 
-        let region = keys_between(0, u64::MAX);
-        let pieces = cut_positions(&region, Some(&Extent::UInt), 1, 64);
-        assert_eq!(pieces.len(), 64);
+        let region = keys_between(u64::MAX - 64, u64::MAX);
+        let pieces = cut_positions(&region, Some(&Extent::UInt), 1);
+        assert_eq!(pieces.len(), 65);
+        assert_eq!(pieces[64], keys_between(u64::MAX, u64::MAX));
         assert_eq!(partition_gap(&region, &pieces), None);
     }
 

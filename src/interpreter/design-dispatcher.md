@@ -7,7 +7,7 @@ in [CCL Operator Specifications](design-operators.md#the-producer-protocol).
 ## The dispatcher
 
 A pipeline consumes one input of a breaker. A breaker with several inputs has several pipelines;
-those pipelines share the breaker's output progress. A producer cuts its output into morsels.
+those pipelines share the breaker's output progress. The dispatcher cuts each output into morsels.
 Each subscription restates the region in the reader's keys. The dispatcher identifies a queued
 `Morsel` by pipeline and index and records that region in its guard.
 
@@ -212,8 +212,13 @@ its dependencies. Once the decision is available, the writer publishes a proposa
 ## Morsels from producers
 
 The producer chooses cuts in its own keys before a notification passes through the subscription.
-A breaker cuts its newly published output with `TileProducer::morsels`. For each leaf the
-planner keeps the source returned by `TileProducer::source` and its consumer. On every poll,
+After `consume` returns, the dispatcher calls `BreakingProducer::change_morsels` for each changed
+region. Each cut covers part of that region, including any gaps and released keys. Only the last
+piece can mark its port terminal. By default, changes use the same cuts as the opening snapshot
+(`BreakingProducer::output_morsels`). Transaction stores choose the reply buffer by port.
+
+For each leaf the planner keeps the source returned by `TileProducer::source` and its consumer.
+On every poll,
 `Leaf::poll` takes the difference between `Source::available` and the previous announcement.
 It asks `Source::morsels` to partition that difference. Before recording the announcement,
 the leaf checks that the pieces cover the difference exactly once.
@@ -549,10 +554,10 @@ A worker consumes, publishes and acknowledges its own claim, in that order:
    consume newly completes.
    - `Tile::append` returns that region while the worker holds the cache lock. It excludes the
      paths the cache already stated complete, so two workers never push one path twice.
-   - A flat keyed memo cuts its delta at the input keys when the answer exceeds the target row
-     count. A smaller keyed answer stays whole. Without a list of input keys, a delta naming
-     finite runs of outermost unsigned positions splits into at most 64 morsels. Other deltas
-     stay whole.
+   - An opening snapshot uses the keys still held in the cache. An incremental change splits
+     at the configured morsel size across finite runs of positions. Decided absences count toward
+     that size. Gaps between runs do not. The cut reads no cached keys.
+     Unbounded regions and keys without a supported position order pass through whole.
    - A morsel naming one field of some rows passes through uncut.
    - A nested memo pushes the inner keys it completed, with their enclosing paths. A merge that
      completes a row pushes the row's end, and a closure-only delivery can complete several

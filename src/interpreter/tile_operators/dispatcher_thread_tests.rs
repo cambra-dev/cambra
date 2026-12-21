@@ -372,13 +372,16 @@ fn finish_scripted(
     );
     let held = guard_of(kept(consumed, script.keep[p]));
     let mut pushes = dispatcher.deltas(pipeline);
+    let readers = script.readers(p);
     let mut pushed = Vec::new();
-    pushes.push(&held, |guard, rows| {
-        pushed = cut(guard, rows);
-        pushed.clone()
-    });
+    if !readers.is_empty() {
+        pushes.push(&held, dispatcher.target_rows(), |guard, rows| {
+            pushed = cut(guard, rows);
+            pushed.clone()
+        });
+    }
     let keys = pushed.iter().fold(0, |keys, morsel| keys | mask_of(morsel));
-    for reader in script.readers(p) {
+    for reader in readers {
         observed.queued[reader].store(keys, SeqCst);
     }
     observed.finished[p].store(true, SeqCst);
@@ -420,13 +423,8 @@ impl Breaker for ScriptBreaker {
         self.push_output(pushes);
     }
 
-    fn consume(
-        &self,
-        _: InputId,
-        guard: TileGuard,
-        layout: crate::interpreter::dispatcher::OutputLayout,
-    ) -> Deltas {
-        let deltas = layout.deltas();
+    fn consume(&self, _: InputId, guard: TileGuard) -> Deltas {
+        let deltas = Deltas::default();
         self.consumed
             .fetch_or(mask_of(&guard), std::sync::atomic::Ordering::Relaxed);
         deltas
@@ -1287,7 +1285,7 @@ fn notified_while_claimed(seed: u64, threads: usize) {
                                 .push((pipeline.0, true));
                             let mut pushes = dispatcher.deltas(pipeline);
                             if let (PipelineId(0), Some(region)) = (pipeline, &region) {
-                                pushes.push(region, cut);
+                                pushes.push(region, dispatcher.target_rows(), cut);
                             }
                             dispatcher.finish(pipeline, pushes);
                         }
@@ -1472,13 +1470,8 @@ impl TileProducer for SharedHeld {
 }
 
 impl Breaker for SharedHeld {
-    fn consume(
-        &self,
-        _: InputId,
-        guard: TileGuard,
-        layout: crate::interpreter::dispatcher::OutputLayout,
-    ) -> Deltas {
-        let deltas = layout.deltas();
+    fn consume(&self, _: InputId, guard: TileGuard) -> Deltas {
+        let deltas = Deltas::default();
         self.consumed.fetch_or(mask_of(&guard), SeqCst);
         deltas
     }
@@ -1548,7 +1541,9 @@ fn pushed_from_several_threads(seed: u64, threads: usize) {
                             let mask = mask_of(&morsel.guard);
                             let before = breaker.consumed.fetch_or(mask, SeqCst);
                             let mut pushes = dispatcher.deltas(morsel.pipeline);
-                            pushes.delta(0, &guard_of(mask & !before), false, cut);
+                            for piece in cut(&guard_of(mask & !before), dispatcher.target_rows()) {
+                                pushes.delta(0, &piece, false);
+                            }
                             jitter(&mut rng);
                             dispatcher.land(morsel.pipeline, pushes);
                             dispatcher.acknowledge(morsel);
@@ -1633,7 +1628,7 @@ fn read_from_two(seed: u64, threads: usize) {
                                 .push((pipeline.0, true, 0));
                             let mut pushes = dispatcher.deltas(pipeline);
                             if let (true, Some(region)) = (pipeline.0 < 2, &region) {
-                                pushes.push(region, cut);
+                                pushes.push(region, dispatcher.target_rows(), cut);
                             }
                             dispatcher.finish(pipeline, pushes);
                         }
@@ -1719,7 +1714,7 @@ fn landed_while_claimed(seed: u64, threads: usize) {
                             assert_eq!(before & mask, 0, "pipeline {p} consumes each key once");
                             if p == 0 {
                                 let mut pushes = dispatcher.deltas(morsel.pipeline);
-                                pushes.push(&morsel.guard, cut);
+                                pushes.push(&morsel.guard, dispatcher.target_rows(), cut);
                                 log.lock().expect("no worker panics").push((true, mask));
                                 dispatcher.land(morsel.pipeline, pushes);
                             }
@@ -1791,14 +1786,14 @@ fn stepped_in_rounds(seed: u64, threads: usize) {
                             match morsel.pipeline.0 {
                                 0 => {
                                     let mut pushes = dispatcher.deltas(morsel.pipeline);
-                                    pushes.push(&morsel.guard, cut);
+                                    pushes.push(&morsel.guard, dispatcher.target_rows(), cut);
                                     dispatcher.land(morsel.pipeline, pushes);
                                 }
                                 1 => {
                                     let before = bodied.fetch_or(mask, SeqCst);
                                     assert_eq!(before & mask, 0, "the body consumes {p} once");
                                     let mut pushes = dispatcher.deltas(morsel.pipeline);
-                                    pushes.push(&morsel.guard, cut);
+                                    pushes.push(&morsel.guard, dispatcher.target_rows(), cut);
                                     dispatcher.land(morsel.pipeline, pushes);
                                 }
                                 _ => {
@@ -1896,14 +1891,14 @@ fn row_rounds(seed: u64, threads: usize) {
                                 }
                                 1 => {
                                     let mut pushes = dispatcher.deltas(morsel.pipeline);
-                                    pushes.push(&morsel.guard, cut);
+                                    pushes.push(&morsel.guard, dispatcher.target_rows(), cut);
                                     dispatcher.land(morsel.pipeline, pushes);
                                     dispatcher.acknowledge(morsel);
                                 }
                                 2 => {
                                     assert_eq!(consumed.fetch_or(mask, SeqCst) & mask, 0);
                                     let mut pushes = dispatcher.deltas(morsel.pipeline);
-                                    pushes.push(&morsel.guard, cut);
+                                    pushes.push(&morsel.guard, dispatcher.target_rows(), cut);
                                     dispatcher.land(morsel.pipeline, pushes);
                                     dispatcher.acknowledge(morsel);
                                 }
