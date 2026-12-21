@@ -2346,7 +2346,7 @@ this prevents an unrelated contradictory binder from proving an otherwise unsupp
 | --- | --- |
 | Emission through `constrain_subtype_in` | `InferCtx` supplies lexical and recorded opaque binder types. `value_type` resolves their positive contributions with opposite-side compaction disabled, so a use's demand cannot prove itself. |
 | Post-inference checks | `CheckCtx` supplies lexical and opaque binder types from the tree through `constrain_subtype_in` and `constrain_subtype_under_in`. Recorded `Var` types are trusted; a missing scope entry contributes no assumption rather than a name-resolution error. |
-| Inlining's discharge check | `BinderScope` supplies the `let` and lambda binders, the loop targets and the `match` payload binders enclosing the call, the opaque binders met so far, and the facts of the `match` arms enclosing the call ([Arm facts](#arm-facts)). The argument is read as its term ([A check reads a term as its value](#a-check-reads-a-term-as-its-value)), which links the arm facts about the paths it reads to the query. |
+| Inlining's discharge check | `BinderScope` supplies the `let` and lambda binders, the loop targets, the `match` payload binders and the `except` clause binders enclosing the call, the opaque binders met so far, and the facts of the `match` arms enclosing the call ([Arm facts](#arm-facts)). The argument is read as its term ([A check reads a term as its value](#a-check-reads-a-term-as-its-value)), which links the arm facts about the paths it reads to the query. |
 | Coalescing | `ResolvingScope` supplies the binders the walk has entered, resolved, a loop's target and a `match` arm's payload binder included, and the facts of the `match` arms enclosing the position. A specialization decides both of its pin edges under it. |
 | `NoScope` | Supplies no binder types. Used by probes without a program scope. The query can prove less than one with lexical assumptions. |
 | `SkipSmtScope` | Suppresses the query. `constrain_subtype` uses this structural-only policy. |
@@ -2482,14 +2482,29 @@ The first three are the shared rules, so a check after inference derives what in
 - **A conditional.** A guard-only `Case` is refined by the disjunction over its branches of the
   branch's guard, the negation of each guard before it, and `__elem == body`
   (`smt::conditional_refinement`). A `match` over a nominal value states the same of its arms
-  ([Arm facts](#arm-facts)).
+  ([Arm facts](#arm-facts)). The `Case` is read where it is the checked expression or what a
+  block's normal form leaves. Each branch body is a term, and a term holds no `Case`, so a
+  conditional that is a branch of another conditional or an operand is not read.
+  `a_conditional_inside_the_checked_expression_is_not_read` pins the positions where a valid
+  program is refused.
 - **Any other expression** is read in its predicate normal form
   ([Predicates are compared by normal form](#predicates-are-compared-by-normal-form)) and then by
-  the form that has. A block is its last expression with its transparent bindings discharged.
+  the form that has. A block is its last expression with its transparent bindings discharged. A
+  function the block defines is one of those bindings, so a call of it reduces to the function's
+  body at the argument. A call of a function defined outside the checked expression stays a
+  call.
 
-The reading adds nothing where the demand holds no refinement, where the expression has none of
-these forms (a call of a function is no term), and where the demand leaves the position to an
-inference variable, which would take the term as a bound.
+The reading adds nothing in four cases:
+
+- The demand holds no refinement.
+- The expression has none of these forms. A call of a function defined outside the checked
+  expression is no term.
+- The expression's reduction takes more steps than the normal form's bound
+  (`ccl_utils::try_normal_form_in`). Discharging a `let` reduces its body again, so the step
+  count is quadratic in the length of a chain of bindings, and a block of 600 chained bindings
+  exceeds the bound (`a_block_whose_reduction_outgrows_the_step_bound_is_not_read`).
+- The demand leaves the position to an inference variable, which would take the term as a
+  bound.
 
 A transparent `let` binder defined as a record or tuple is looked up at its type with each
 component refined the same way (`smt::defined_as`), so `c = (cost: n)` states `c.cost == n`

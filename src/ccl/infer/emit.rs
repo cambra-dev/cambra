@@ -734,11 +734,12 @@ fn as_inferred(read: &Type, inferred: &Type, mut error: LocatedInferError) -> Lo
         }
     }
     fn without(found: &Type, added: &[Refinement]) -> Type {
-        let is_added = |r: &Refinement| {
-            added
-                .iter()
-                .any(|a| a == r || a.predicate.node_id() == r.predicate.node_id())
+        // Every throwaway node has the placeholder id, so it identifies no predicate.
+        let same_root = |a: &Refinement, r: &Refinement| {
+            let id = a.predicate.node_id();
+            id != NodeId::PLACEHOLDER && id == r.predicate.node_id()
         };
+        let is_added = |r: &Refinement| added.iter().any(|a| a == r || same_root(a, r));
         let kept = found
             .refinements()
             .iter()
@@ -6392,5 +6393,41 @@ mod review_tests {
             holds_empty_set(&argument.capabilities) && holds_empty_set(&argument.own_capabilities),
             "a mention no position reads holds the empty set"
         );
+    }
+
+    /// A check that only queries builds its predicates as throwaway nodes, and every throwaway
+    /// node has the placeholder id ([`Typing::term_mint`]). [`as_inferred`] takes the refinement
+    /// the reading added off the found type and keeps a refinement the found type holds besides,
+    /// though the roots of both have that id.
+    #[test]
+    fn as_inferred_keeps_a_throwaway_refinement_the_reading_did_not_add() {
+        let int = || Type::Base(BaseType::Int);
+        let elem = |op: CompareKind, n| {
+            Refinement::born(Rc::new(TypedExpr::throwaway(TypedExprNode::BinOp {
+                left: Box::new(TypedExpr::var(Name::elem())),
+                op: BinOpKind::Compare(op),
+                right: Box::new(TypedExpr::lit(Lit::int(n))),
+                obligation: CallObligation::default(),
+            })))
+        };
+        let (added, own) = (elem(CompareKind::Equals, 3), elem(CompareKind::Greater, 0));
+        assert_eq!(added.predicate.node_id(), NodeId::PLACEHOLDER);
+        assert_eq!(own.predicate.node_id(), NodeId::PLACEHOLDER);
+        let read = Type::refined_one(int(), added.clone());
+        let error = LocatedInferError::new(
+            InferError::TypeMismatch {
+                ctx: "this call".to_string(),
+                found: Box::new(Type::refined(
+                    int(),
+                    [own.clone(), added].into_iter().collect(),
+                )),
+                expected: None,
+            },
+            NodeId::PLACEHOLDER,
+        );
+        let InferError::TypeMismatch { found, .. } = as_inferred(&read, &int(), error).error else {
+            panic!("`as_inferred` keeps the error's kind");
+        };
+        assert_eq!(*found, Type::refined_one(int(), own));
     }
 }

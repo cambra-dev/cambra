@@ -325,7 +325,8 @@ pub(crate) fn is_literal_binding(e: &TypedExpr) -> bool {
 ///
 /// An opaque binder's type is kept past its scope: a type lifted past the binder keeps its name.
 /// A walk enters a `let`'s binder, a lambda's parameters, a loop's target and a `match` arm's
-/// payload binder. Inlining asserts the proofs inference made
+/// payload binder. Inlining's walk also enters an `except` clause's binder
+/// (`inline::under_handler`). Inlining asserts the proofs inference made
 /// (`inline::refinement_discharged_by`), so a binder inference proved with and the walk did not
 /// enter fails that assertion. A `letrec` group's binders are not entered and contribute no
 /// assumption. A `match` arm's facts are tracked
@@ -540,7 +541,10 @@ pub fn defined_as(solver: &mut Solver, ty: Type, definition: &TypedExpr) -> Type
     let definition = if in_term_fragment(definition) {
         definition.clone_preserving_ids()
     } else {
-        let normal = crate::ccl::ccl_utils::normal_form_in(solver, definition);
+        // A definition whose reduction outgrows the step bound states nothing.
+        let Some(normal) = crate::ccl::ccl_utils::try_normal_form_in(solver, definition) else {
+            return ty;
+        };
         // A record or tuple built in place states each component, as a check of one reads it
         // ([`equal_to_term`]). The binder is read at the product's own type where its type is
         // a variable that product bounds.
@@ -886,8 +890,11 @@ fn mint_built_nodes(term: &mut TypedExpr) {
 /// What a conditional with the guard-only `branches` states of its value: the disjunction over
 /// its branches of the branch's guard, the negation of each guard before it, and
 /// `__elem == body`, the first branch whose guard holds giving the value. `None` when a guard or
-/// a body is no term ([`type_may_state`]). A `match` over a nominal value states the same of its arms
+/// a body is no term ([`type_may_state`]), or a body's reduction outgrows the step bound
+/// ([`try_normal_form_in`]). A `match` over a nominal value states the same of its arms
 /// (`src/ccl/design/type-inference.md`, "Arm facts").
+///
+/// [`try_normal_form_in`]: crate::ccl::ccl_utils::try_normal_form_in
 fn conditional_refinement(
     solver: &mut Solver,
     branches: &[crate::ccl::Branch],
@@ -906,7 +913,7 @@ fn conditional_refinement(
         let body = if type_may_state(&branch.body) {
             &branch.body
         } else {
-            normal = crate::ccl::ccl_utils::normal_form_in(solver, &branch.body);
+            normal = crate::ccl::ccl_utils::try_normal_form_in(solver, &branch.body)?;
             &normal
         };
         if !type_may_state(body) {
@@ -945,13 +952,13 @@ fn conditional_refinement(
 /// A record, a tuple or a call's argument list built in place is refined component by component,
 /// each by its own term, which the encoding assumes of a read of that component. A conditional
 /// is refined by what its branches state ([`conditional_refinement`]). Any other expression is
-/// read in its normal form ([`normal_form_in`]), as a scope reads a binder's definition
+/// read in its normal form ([`try_normal_form_in`]), as a scope reads a binder's definition
 /// ([`defined_as`]), so a block is its last expression with the bindings ahead of it discharged.
-/// `ty` is returned as it is for what [`type_may_state`] does not admit, for a type no query states
-/// anything of ([`has_subject`]), and at a position `demand` leaves to a variable, which would
-/// take the term as a bound.
+/// `ty` is returned as it is for what [`type_may_state`] does not admit, for an expression whose
+/// reduction outgrows the step bound, for a type no query states anything of ([`has_subject`]),
+/// and at a position `demand` leaves to a variable, which would take the term as a bound.
 ///
-/// [`normal_form_in`]: crate::ccl::ccl_utils::normal_form_in
+/// [`try_normal_form_in`]: crate::ccl::ccl_utils::try_normal_form_in
 pub(crate) fn equal_to_term(
     solver: &mut Solver,
     term: &TypedExpr,
@@ -980,10 +987,14 @@ fn equal_to_term_under(
     let term = match &term.node {
         TypedExprNode::Record(_) | TypedExprNode::Tuple(_) | TypedExprNode::Arguments(_) => term,
         _ if type_may_state(term) => term,
-        _ => {
-            normal = crate::ccl::ccl_utils::normal_form_in(solver, term);
-            &normal
-        }
+        _ => match crate::ccl::ccl_utils::try_normal_form_in(solver, term) {
+            Some(reduced) => {
+                normal = reduced;
+                &normal
+            }
+            // The reduction outgrew its step bound: the check reads the type alone.
+            None => return ty.clone(),
+        },
     };
     let term = read_through_literals(term);
     let demand_base = demand.peel_refinements();
@@ -1093,7 +1104,7 @@ fn positions(ty: &Type) -> Option<Vec<&Type>> {
 fn has_subject(ty: &Type) -> bool {
     matches!(
         ty.peel_refinements(),
-        Type::Base(BaseType::Int | BaseType::UInt | BaseType::Bool | BaseType::String)
+        Type::Base(BaseType::Int | BaseType::Bool | BaseType::String)
             | Type::UIntRange(_)
             | Type::Infer(_)
             | Type::Record(_)

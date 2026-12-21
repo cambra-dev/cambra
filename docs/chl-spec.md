@@ -3036,8 +3036,9 @@ type `Int` where the record's type, not the field's, states `a > 0`. The check t
 assumes that the value equals the expression. It applies where a value meets an annotation: a
 binding's, a function's output, or a parameter's at a call.
 
-**[Planned]** — a parameter with no annotation takes its refinement from the function's body, and
-a call's argument is checked against it by the argument's type alone.
+A parameter with no annotation takes its refinement from the function's body, and a call's
+argument is checked against it by the argument's type alone. **[Planned]** — such an argument is
+checked as its expression, as an annotated parameter's is.
 
 ```python
 Pos = {{a: Int, b: Int} where _.a > 0 and _.b > 0}
@@ -3052,9 +3053,15 @@ def low(v: Pos) => Pos:
 - **A field read** is that field of its record, so what the record's type states of the field
   holds of it.
 - **A record or tuple built in place** has each component's expression.
-- **A block** is its last expression, each binding ahead of it read as its definition.
-- **An `if`/`else`** is each branch, under its condition.
-- **A call of a function** is known by the function's result type.
+- **A block** is its last expression, each immutable binding ahead of it read as its definition.
+  A mutable variable is known by its type.
+- **An `if`/`else`** is each branch, under its condition, where it is the whole checked
+  expression or the last expression of a block. **[Planned]** — a conditional is read the same
+  way as a component of a record or tuple, an operand, a call's argument, and a branch of another
+  conditional or of a `match`. There it is known by its type.
+- **A call of a function** defined in the checked block is read through the function's body, as
+  any other binding of the block is. A call of a function defined outside the block is known by
+  the function's result type.
 
 ### 6.5 Variants
 

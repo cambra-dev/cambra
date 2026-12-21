@@ -1,5 +1,6 @@
 use cambra::ccl::Occurrence;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::rc::Rc;
 
 use bit_set::BitSet;
@@ -3670,6 +3671,42 @@ const REFINED_RECORDS: &str = indoc! {r#"
     "},
     Value::int(1),
 )]
+#[case::a_conditional_bound_ahead_of_a_record(
+    indoc! {"
+        def f(x: Int) => Pos:
+            c = x if x > 0 else 1
+            (a=c, b=7)
+        f(-3).a
+    "},
+    Value::int(1),
+)]
+#[case::a_tuple_built_in_place(
+    indoc! {"
+        def f(t: {{Int, Int} where _.0 < _.1}) => {{Int, Int} where _.0 < _.1}:
+            (t.0 - 1, t.1)
+        f((1, 2)).0
+    "},
+    Value::int(0),
+)]
+#[case::a_block_binding_a_tuple(
+    indoc! {"
+        def f(x: Int) => {Int where _ > x}:
+            p = (x + 1, x)
+            p.0
+        f(1)
+    "},
+    Value::int(2),
+)]
+#[case::a_call_of_a_function_the_block_defines(
+    indoc! {"
+        def twice(x: Int) => {Int where _ > x}:
+            def inc(y: Int) => Int:
+                y + 1
+            inc(x)
+        twice(1)
+    "},
+    Value::int(2),
+)]
 fn a_check_reads_a_term_as_its_value(#[case] body: &str, #[case] expected: Value) {
     check_scalar(&format!("{}\n{body}", REFINED_RECORDS.trim_end()), expected);
 }
@@ -3802,6 +3839,109 @@ fn a_term_read_through_a_loop_or_pattern_binder(#[case] body: &str, #[case] expe
     "},
     "Annotation mismatch: annotated as {Int where _ > 0}, but inferred as Int"
 )]
+#[case::a_tuple_component_computed_past_the_refinement(
+    indoc! {"
+        def f(t: {{Int, Int} where _.0 < _.1}) => {{Int, Int} where _.0 < _.1}:
+            (t.0 + 1, t.1)
+        f((1, 2)).0
+    "},
+    "Annotation mismatch: annotated as {{Int, Int} where _.0 < _.1}"
+)]
+#[case::a_call_of_a_function_defined_outside_the_block(
+    indoc! {"
+        def inc(y: Int) => Int:
+            y + 1
+        def twice(x: Int) => {Int where _ > x}:
+            inc(x)
+        twice(1)
+    "},
+    "Annotation mismatch: annotated as {Int where _ > x}, but inferred as Int"
+)]
 fn a_term_that_does_not_prove_the_demand_is_refused(#[case] body: &str, #[case] message: &str) {
     check_compile_error(&format!("{}\n{body}", REFINED_RECORDS.trim_end()), message);
+}
+
+/// A conditional is read where it is the whole checked expression or the last expression of a
+/// block (`docs/chl-spec.md`, "A value is checked as its expression"). Each of these programs is
+/// valid, with its conditional at another position, and is refused. A case returns its value
+/// once a conditional is read at that position.
+#[rstest]
+#[case::a_record_component(
+    indoc! {"
+        def f(x: Int) => Pos:
+            (a=x if x > 0 else 1, b=7)
+        f(-3).a
+    "},
+    Value::int(1),
+)]
+#[case::an_operand(
+    indoc! {"
+        def f(x: Int) => {Int where _ > 1}:
+            (x if x > 0 else 1) + 1
+        f(-3)
+    "},
+    Value::int(2),
+)]
+#[case::a_branch_of_another_conditional(
+    indoc! {"
+        def f(x: Int, k: Bool) => {Int where _ > 0}:
+            if k:
+                x if x > 0 else 1
+            else:
+                2
+        f(-3, True)
+    "},
+    Value::int(1),
+)]
+#[case::a_calls_argument(
+    indoc! {"
+        def g(n: {Int where _ > 0}) => Int:
+            n
+        def f(x: Int) => Int:
+            g(x if x > 0 else 1)
+        f(-3)
+    "},
+    Value::int(1),
+)]
+#[case::an_arm_of_a_match(
+    indoc! {"
+        def h(o: Option(Int)) => {Int where _ >= 0}:
+            match o:
+                case Option::some(v): v if v >= 0 else 0
+                case Option::none: 0
+        h(Option::some(-3))
+    "},
+    Value::int(0),
+)]
+// Pinned on the failure rather than ignored, so a case reports once its conditional is read.
+#[should_panic(expected = "mismatch")]
+fn a_conditional_inside_the_checked_expression_is_not_read(
+    #[case] body: &str,
+    #[case] expected: Value,
+) {
+    check_scalar(&format!("{}\n{body}", REFINED_RECORDS.trim_end()), expected);
+}
+
+/// A block of 600 chained bindings takes more reduction steps than the normal form's bound
+/// allows (`ccl_utils::try_normal_form_in`), so the check of its value reads the type alone.
+/// The program is valid and returns `602` once the block is read.
+/// `a_reduction_past_the_step_bound_has_no_normal_form` pins the bound on every run.
+#[test]
+#[ignore = "takes about 30 s"]
+#[should_panic(
+    expected = "Annotation mismatch: annotated as {Int where _ > x}, but inferred as Int"
+)]
+fn a_block_whose_reduction_outgrows_the_step_bound_is_not_read() {
+    let mut code = String::from(indoc! {"
+        def f(x: {Int where _ > 0}) => {Int where _ > x}:
+            a0 = x + 1
+    "});
+    for i in 1..=600 {
+        writeln!(code, "    a{i} = a{} + 1", i - 1).expect("a `String` takes every write");
+    }
+    code.push_str(indoc! {"
+            a600
+        f(1)
+    "});
+    check_scalar(&code, Value::int(602));
 }
