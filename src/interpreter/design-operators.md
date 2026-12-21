@@ -261,6 +261,16 @@ all values beneath a key can be represented by that key's domain guard:
 original depth. Keyless leaves lift through their enclosing-row predicates. A record lifts
 only the rows covered in full by every field; its remaining field regions stay in a record arm.
 
+A single guard with neither an outer `Or` nor an outer `Codomain` already has this form
+(`TileGuard::normalized`). A domain above the computed value passes unchanged through shared
+levels, with empty and universal regions restated as the input's empty and universal guards.
+
+An indexed record guard with one key has one path through its interval index. After aligning
+the field dictionaries, two paths with one interval per field are disjoint if any pair of
+intervals is disjoint. One contains the other if it contains it in every field. The same tests
+apply to prefixes above identical suffixes. In these cases a meet, join or difference whose
+result is empty or an operand can return it directly. Other pairs use the interval sweep.
+
 One arm left after lifting is returned as it is. Each pass below leaves one arm unchanged: it has
 no other arm to merge with, and `without_covered_arms` prunes a domain arm only by a shallower one.
 Normalization returns a universal arm if one is present. Otherwise it removes empty arms,

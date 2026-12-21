@@ -239,7 +239,37 @@ impl Op {
             (None, r) => r.filter(|_| matches!(self, Self::Join)).cloned(),
             (l, None) => l.filter(|_| !matches!(self, Self::Meet)).cloned(),
             (Some(l), Some(r)) if l == r => (!matches!(self, Self::Minus)).then(|| l.clone()),
-            (Some(l), Some(r)) => self.sweep(l, r, &mut HashMap::new(), &mut Suffixes::default()),
+            (Some(l), Some(r)) => {
+                // A pair of boxes needs no interval sweep when the result is already
+                // one operand or empty. Compare cuts only after aligning dictionaries.
+                let (mut a, mut b) = (l, r);
+                let (mut left_in_right, mut right_in_left) = (true, true);
+                while let (Node::Branch(x), Node::Branch(y)) = (a, b) {
+                    let ([x], [y]) = (&x[..], &y[..]) else { break };
+                    if x.end <= y.lo || y.end <= x.lo {
+                        match self {
+                            Self::Meet => return None,
+                            Self::Minus => return Some(l.clone()),
+                            Self::Join => break,
+                        }
+                    }
+                    left_in_right &= y.lo <= x.lo && x.end <= y.end;
+                    right_in_left &= x.lo <= y.lo && y.end <= x.end;
+                    a = &x.child;
+                    b = &y.child;
+                }
+                if a == b {
+                    match self {
+                        Self::Meet if left_in_right => return Some(l.clone()),
+                        Self::Meet if right_in_left => return Some(r.clone()),
+                        Self::Join if left_in_right => return Some(r.clone()),
+                        Self::Join if right_in_left => return Some(l.clone()),
+                        Self::Minus if left_in_right => return None,
+                        _ => {}
+                    }
+                }
+                self.sweep(l, r, &mut HashMap::new(), &mut Suffixes::default())
+            }
         }
     }
 
@@ -701,6 +731,28 @@ impl RecordTrie {
             });
             encoded.push(column);
         }
+        // A single key has one path, so there are no sibling suffixes to share.
+        if n == 1 {
+            let mut root = Node::Accept;
+            for (field, column) in schema.iter().zip(&encoded).rev() {
+                let key = column.index_at(0);
+                root = Node::Branch(
+                    vec![Edge {
+                        lo: field.kind.cut(&key, false)?,
+                        end: field.kind.cut(&key, true)?,
+                        child: root,
+                    }]
+                    .into(),
+                );
+            }
+            return Some(
+                Self {
+                    fields: schema.into(),
+                    root,
+                }
+                .finish(),
+            );
+        }
         let columns: Vec<_> = encoded.iter().map(|column| column.as_ref()).collect();
         fn compare(col: &Tile, a: usize, b: usize) -> Ordering {
             match col {
@@ -1041,6 +1093,84 @@ mod tests {
             ("x".into(), span(lo, hi)),
             ("y".into(), span(a, b)),
         ]))
+    }
+
+    #[test]
+    fn indexed_boxes_agree_with_the_interval_sweep() {
+        let boxes = [
+            rect(1, 5, 2, 6),
+            rect(2, 4, 3, 4),
+            rect(1, 4, 5, 7),
+            rect(1, 5, 7, 8),
+            rect(6, 6, 2, 6),
+        ];
+        let fields = RecordTrie::schema(&boxes).unwrap();
+        for x in &boxes {
+            for y in &boxes {
+                let a = RecordTrie::encode(&fields, x, false).unwrap().unwrap();
+                let b = RecordTrie::encode(&fields, y, false).unwrap().unwrap();
+                for op in [Op::Meet, Op::Join, Op::Minus] {
+                    assert_eq!(
+                        op.apply(Some(&a), Some(&b)),
+                        op.sweep(&a, &b, &mut HashMap::new(), &mut Suffixes::default())
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aligned_dictionary_prefixes_keep_branching_suffixes() {
+        let batch = |ids: &[u64], ys: &[u64]| {
+            let ids = Tile::record(HashMap::from([(
+                "id".into(),
+                Tile::from_uints(ids.to_vec()),
+            )]));
+            Predicate::from_column_value(&Tile::record(HashMap::from([
+                ("x".into(), ids),
+                ("y".into(), Tile::from_uints(ys.to_vec())),
+            ])))
+        };
+        let batches = [
+            batch(&[2, 2], &[3, 7]),
+            batch(&[1, 1, 2, 2], &[3, 7, 3, 7]),
+            batch(&[3, 3], &[3, 7]),
+            batch(&[2, 2], &[3, 9]),
+        ];
+        let fields = RecordTrie::schema(&batches).unwrap();
+        for x in &batches {
+            for y in &batches {
+                let a = RecordTrie::encode(&fields, x, false).unwrap().unwrap();
+                let b = RecordTrie::encode(&fields, y, false).unwrap().unwrap();
+                for (op, actual) in [
+                    (Op::Meet, x.intersect(y)),
+                    (Op::Join, x.union(y)),
+                    (Op::Minus, x.minus(y)),
+                ] {
+                    let swept = op.sweep(&a, &b, &mut HashMap::new(), &mut Suffixes::default());
+                    assert_eq!(op.apply(Some(&a), Some(&b)), swept);
+                    let expected = swept.map_or(Predicate::False, |root| {
+                        RecordTrie {
+                            fields: fields.clone(),
+                            root,
+                        }
+                        .finish()
+                    });
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_record_key_has_the_same_index_as_repeated_copies() {
+        let index = |n| {
+            Predicate::from_column_value(&Tile::record(HashMap::from([
+                ("x".into(), Tile::from_uints(vec![u64::MAX; n])),
+                ("y".into(), Tile::from_uints(vec![2; n])),
+            ])))
+        };
+        assert_eq!(index(1), index(3));
     }
 
     #[test]
