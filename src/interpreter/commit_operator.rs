@@ -1534,6 +1534,8 @@ pub enum StoreOutput {
     Decisions(usize),
     /// The final value of one key when it closes.
     Final(Value),
+    /// The decided prefix of a cell and the closure of all its storage keys.
+    History(Vec<Value>),
 }
 
 /// The decision position for the initial snapshot (`None`) or a proposal step.
@@ -1545,7 +1547,7 @@ impl StoreOutput {
     pub(crate) fn tiling(&self, clock: &Tiling) -> Tiling {
         match self {
             Self::Final(_) => seed_input_tiling(),
-            Self::Decisions(_) => clock.clone(),
+            Self::Decisions(_) | Self::History(_) => clock.clone(),
         }
     }
 
@@ -1569,6 +1571,11 @@ impl StoreOutput {
                 TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::UInt(
                     last,
                 ))))
+            }
+            Self::History(keys)
+                if !end.terminal && !keys.iter().all(|k| end.closed_keys.contains(k)) =>
+            {
+                store.complete_in_state(state)
             }
             Self::Final(key) if !end.terminal && !end.closed_keys.contains(key) => {
                 tiling.empty_guard()
@@ -4487,8 +4494,53 @@ impl StoreFinalReadProducer {
     }
 }
 
-/// A **dense** induction-store read: `key`'s value at every position the store decided,
-/// folded from its [`Tile::Store`] changelog into `Fun(D, V)`.
+/// An induction accumulator carries through every position. A tap and a cell
+/// history emit only writes. A product cell carries each part through writes of
+/// the other parts at the same position.
+#[derive(Clone)]
+enum StoreRead {
+    Induction { key: Value, carry_forward: bool },
+    Committed(Vec<(Value, Option<SmolStr>)>),
+}
+
+impl StoreRead {
+    fn fold(&self, store: &Tile, positions: &[Position]) -> Vec<Option<Value>> {
+        match self {
+            Self::Induction { key, carry_forward } => {
+                fold_changelog_key_ascending(store, positions.iter().cloned(), key, *carry_forward)
+            }
+            Self::Committed(parts) => {
+                if let [(key, None)] = parts.as_slice() {
+                    return fold_changelog_key_ascending(
+                        store,
+                        positions.iter().cloned(),
+                        key,
+                        false,
+                    );
+                }
+                let mut rows = vec![HashMap::new(); positions.len()];
+                for (key, field) in parts {
+                    let field = field.as_ref().expect("each product component has a label");
+                    let values =
+                        fold_changelog_key_ascending(store, positions.iter().cloned(), key, true);
+                    for (row, value) in rows.iter_mut().zip(values) {
+                        row.insert(
+                            field.clone(),
+                            value.expect("a cell's components are seeded together"),
+                        );
+                    }
+                }
+                rows.into_iter()
+                    .map(|fields| Some(Value::Record(fields)))
+                    .collect()
+            }
+        }
+    }
+}
+
+/// Fold a [`Tile::Store`] changelog into a collection of post-write values.
+/// An induction reads at every position the store decided. A transaction history
+/// reads at the union of the positions that wrote any component of the cell.
 ///
 /// The positions are the store's own domain rather than an enumeration of the loop extent,
 /// so a restricted source's read spans exactly the positions the recurrence ran at, in
@@ -4506,16 +4558,8 @@ pub struct StoreDenseRead {
     base: OperatorBase,
     /// The induction store (a [`Tile::Store`] fan slot).
     store_op: std::sync::Arc<dyn TileOperator>,
-    /// The key to project.
-    key: Value,
+    read: StoreRead,
     value_extent: Extent,
-    /// Whether the key carries its value forward across positions that do not
-    /// write it. An **accumulator** (`true`) folds the latest write ≤ each
-    /// position (`store_value_at`), so every decided position has a value. A
-    /// **reply tap** (`false`) is a per-position event: it appears only at the
-    /// position whose changelog delta actually wrote it (`store_delta_at`), so the
-    /// dense read emits the fired subset of positions.
-    carry_forward: bool,
     /// The loop extent, for the position column the read emits.
     domain: Extent,
     /// The collection levels standing above the store, outermost first — empty for a
@@ -4534,6 +4578,26 @@ impl StoreDenseRead {
         key: Value,
         value_extent: Extent,
         carry_forward: bool,
+    ) -> Self {
+        Self::with_read(
+            store_op,
+            value_extent,
+            StoreRead::Induction { key, carry_forward },
+        )
+    }
+
+    pub(crate) fn committed(
+        store_op: std::sync::Arc<dyn TileOperator>,
+        parts: Vec<(Value, Option<SmolStr>)>,
+        value_extent: Extent,
+    ) -> Self {
+        Self::with_read(store_op, value_extent, StoreRead::Committed(parts))
+    }
+
+    fn with_read(
+        store_op: std::sync::Arc<dyn TileOperator>,
+        value_extent: Extent,
+        read: StoreRead,
     ) -> Self {
         // A nested store is a store per enclosing position, so its read is one history per
         // row — the shape the enclosing body consumes it at, produced here rather than
@@ -4566,9 +4630,8 @@ impl StoreDenseRead {
         Self {
             base: OperatorBase::new(tiling),
             store_op,
-            key,
+            read,
             value_extent,
-            carry_forward,
             domain,
             enclosing,
             level,
@@ -4603,9 +4666,8 @@ impl TileOperator for StoreDenseRead {
         Box::new(StoreDenseReadProducer {
             base,
             store_producer,
-            key: self.key.clone(),
+            read: self.read.clone(),
             value_extent: self.value_extent.clone(),
-            carry_forward: self.carry_forward,
             domain: self.domain.clone(),
             enclosing: self.enclosing.clone(),
             level: self.level,
@@ -4616,8 +4678,7 @@ impl TileOperator for StoreDenseRead {
 struct StoreDenseReadProducer {
     base: ProducerBase,
     store_producer: Box<dyn TileProducer>,
-    carry_forward: bool,
-    key: Value,
+    read: StoreRead,
     value_extent: Extent,
     /// The loop extent, for the position column this read emits.
     domain: Extent,
@@ -4711,12 +4772,7 @@ impl StoreDenseReadProducer {
                 unreachable!("store_row answers with a store")
             };
             let decided = store_decided_positions(decided, 0);
-            let folded = fold_changelog_key_ascending(
-                &row_store,
-                decided.iter().cloned(),
-                &self.key,
-                self.carry_forward,
-            );
+            let folded = self.read.fold(&row_store, &decided);
             for (p, v) in decided.iter().zip(folded) {
                 if let Some(v) = v {
                     positions.push(p.value().clone());
@@ -4810,7 +4866,18 @@ impl TileProducer for StoreDenseReadProducer {
         // therefore a no-op here and is asserted rather than performed — the output
         // domain must be position-ordered, because a co-iterated read aligns with its
         // source by domain value through `zip_arms_at`.
-        let sorted: Vec<Position> = store_decided_positions(decided, 0);
+        let sorted: Vec<Position> = match &self.read {
+            StoreRead::Induction { .. } => store_decided_positions(decided, 0),
+            StoreRead::Committed(parts) => {
+                let mut written = BTreeSet::new();
+                for (key, _) in parts {
+                    if let Some((ticks, _)) = changelog(&store, key) {
+                        written.extend((0..ticks.len()).map(|i| Position::new(ticks.index_at(i))));
+                    }
+                }
+                written.into_iter().collect()
+            }
+        };
         debug_assert!(
             sorted.windows(2).all(|w| w[0] < w[1]),
             "a store records its decided positions in the order it ran them: {sorted:?}"
@@ -4822,14 +4889,15 @@ impl TileProducer for StoreDenseReadProducer {
         // it, so a non-firing position is omitted (the feed's per-position stream
         // over exactly the fired positions). One O(changes + positions) pass, not an
         // O(changes)-per-position re-scan.
-        let folded = fold_changelog_key_ascending(
-            &store,
-            sorted.iter().cloned(),
-            &self.key,
-            self.carry_forward,
-        );
+        let folded = self.read.fold(&store, &sorted);
         debug_assert!(
-            !self.carry_forward || folded.iter().all(Option::is_some),
+            !matches!(
+                self.read,
+                StoreRead::Induction {
+                    carry_forward: true,
+                    ..
+                }
+            ) || folded.iter().all(Option::is_some),
             "the store's seed gives every accumulator a value, so the carry fold always resolves"
         );
         // The released positions are folded, so a carry is built across them, and dropped
@@ -4868,9 +4936,16 @@ impl TileProducer for StoreDenseReadProducer {
         // (`Tile::to_guard`), and everywhere once it is terminal. A consumer may take that prefix,
         // and a `Memo` may cache it, without waiting for the loop to end, and it releases what the
         // store pushed of it.
-        let domain_predicate = match store.to_guard() {
-            TileGuard::Function(FunctionGuard::Domain(decided)) => decided,
-            other => unreachable!("a flat store's guard names its positions: {other:?}"),
+        let closed = matches!((&self.read, &store),
+            (StoreRead::Committed(parts), Tile::Store { closures, .. })
+                if parts.iter().all(|(key, _)| closures.at(0).closed_keys.contains(key)));
+        let domain_predicate = if closed {
+            Predicate::True
+        } else {
+            match store.to_guard() {
+                TileGuard::Function(FunctionGuard::Domain(decided)) => decided,
+                other => unreachable!("a flat store's guard names its positions: {other:?}"),
+            }
         };
         // A pull at a region states completeness there alone: a position outside it is not read.
         let domain_predicate = match &pulled {
@@ -12987,6 +13062,55 @@ mod tests {
     }
 
     // --- Engine render → step-function fold ---------------------------------
+
+    /// A stale attempt contributes no write and consumes no position. Retrying it
+    /// appends one new value. Releasing the first write leaves the retry and the gap.
+    #[test]
+    fn cell_history_keeps_only_committed_versions() {
+        let mut engine = CommitEngine::new(balances(&[("a", 1), ("b", 2)]));
+        for (key, snapshot, old, new) in [
+            ("a", 0, 1, 3),
+            ("a", 0, 1, 9),
+            ("b", 1, 2, 4),
+            ("a", 2, 3, 5),
+        ] {
+            engine.attempt(Proposal {
+                snapshot: pos(snapshot),
+                reads: balances(&[(key, old)]),
+                writes: balances(&[(key, new)]),
+            });
+        }
+        let tiling = store_tiling(&["a", "b"]);
+        let tile = engine.render_full_store_tile(&tiling);
+        let op = Arc::new(StoreDenseRead::committed(
+            Arc::new(FixedSource { tiling, tile }),
+            vec![(acct("a"), None)],
+            value_extent(),
+        ));
+        let guard = op.tiling().universal_guard();
+        let mut reader = op.subscribe(guard.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+        for expected in [vec![(1, 3), (3, 5)], vec![(3, 5)]] {
+            let Tile::DataFunction {
+                domain,
+                codomain,
+                domain_predicate,
+                ..
+            } = reader.read_in_pipeline(guard.clone())
+            else {
+                panic!("expected history")
+            };
+            assert_eq!(domain.len(), expected.len());
+            for (i, (tick, value)) in expected.into_iter().enumerate() {
+                assert_eq!(domain.index_at(i), Value::UInt(tick));
+                assert_eq!(codomain.index_at(i), int(value));
+            }
+            assert!(domain_predicate.contains(&Value::UInt(2)));
+            assert!(!domain_predicate.contains(&Value::UInt(4)));
+            reader.release(TileGuard::Function(FunctionGuard::Domain(
+                Predicate::point(Value::UInt(1)),
+            )));
+        }
+    }
 
     /// A rendered [`Tile::Store`] folds consistently whether live or terminal.
     /// Terminality is a *separate* flag from the watermark: the numeric `frontier`

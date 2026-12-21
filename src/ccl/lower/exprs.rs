@@ -218,6 +218,38 @@ pub(super) fn lower_call(
             let input = lower_expr(&args[0], ctx)?;
             Ok(Expr::aggregate(input, kind))
         }
+        Some(SurfaceBuiltin::History) => {
+            let [arg] = args else {
+                return Err(LoweringError::unsupported(
+                    func.span,
+                    "history takes one root cell",
+                ));
+            };
+            if ctx.in_tx_body {
+                return Err(LoweringError::unsupported(
+                    func.span,
+                    "history is read outside a transaction",
+                ));
+            }
+            let name = match &arg.node {
+                ChlExpr::Name(id) if ctx.is_root_cell(id.as_str()) => Name::raw(id.as_str()),
+                ChlExpr::Qualified(q) => {
+                    let Some(member) = ctx.member(q, arg.span)? else {
+                        return Ok(Expr::error());
+                    };
+                    member.name.raw()
+                }
+                _ => {
+                    return Err(LoweringError::unsupported(
+                        arg.span,
+                        "history takes a root cell by name",
+                    ));
+                }
+            };
+            let cell = ctx.tag_image(Expr::var(name), arg.span);
+            let history = ctx.tag_image(Expr::builtin(Builtin::History), func.span);
+            Ok(Expr::apply(cell, history))
+        }
         // `await_final(x)` — the terminal read of a root cell: `x`'s
         // final committed value once its whole commit history completes (CHL spec,
         // "`await_final`"). Lowers to `x ▷ await_final` — the place applied to the

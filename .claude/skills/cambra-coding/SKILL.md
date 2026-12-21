@@ -46,6 +46,8 @@ implemented, or syntax copied from a program that does not compile.
 - **State shared between loops is `x: Cell(V) := init`.** It is read and written only inside
   `with begin():`, or in a function such a block calls. The transactions of a loop commit in an
   order the runtime picks, and each transaction reads one snapshot plus its own writes.
+  Outside a transaction, `history(x)` gives a map of commit positions to the values held after
+  each commit that writes `x`. The seed contributes no entry. Both reads take a root cell by name.
   `await_final(x)` is the only read of a final value ([8. Mutability, transactions, and
   feeds](../../../docs/chl-spec.md#8-mutability-transactions-and-feeds)).
 - **`@Materialize` keeps a view's value up to date in each transaction that writes its cells.** A

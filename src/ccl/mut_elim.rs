@@ -1988,7 +1988,7 @@ fn source_fun(ty: &Type) -> Type {
 /// `iter` as the collection a loop reads its items from: a sum unboxed, so its domain names the
 /// witness through the source exactly as the loop's positions do ([`loop_domain`]). A plain
 /// collection is itself.
-fn unboxed_source(iter: &Expr) -> Expr {
+pub(crate) fn unboxed_source(iter: &Expr) -> Expr {
     let value_ty = source_fun(&iter.ty);
     // Every node this builds, the stamp's binder reference included, is a mint the loop's
     // source owes: recorded against it, so a later rewrite naming one has its history.

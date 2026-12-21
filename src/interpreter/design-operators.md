@@ -2085,6 +2085,23 @@ needs them. A replacement covers absent entries too.
 Induction positions can have gaps. Each induction row records its positions and frontier
 separately.
 
+### Committed cell histories
+
+The compiler checks that two commit positions compared for equality or order share a
+realm. The scalar comparison kernel compares their unsigned position columns.
+
+A history reader takes one store slot. It folds the cell's changes in ascending position
+order from the store's base. Each position that writes the cell contributes one value after
+all its edits. For a product cell the positions are the union of the fields' writes. Each
+field contributes its latest value through that position. A rejected attempt has no
+position, and a position that writes another cell alone has no entry in this history.
+
+The reader reports the decided prefix through the store frontier, including gaps, and the
+whole domain once the cell closes. The store wakes the reader on either advance. A pull
+intersects that prefix with the requested region. A release of complete positions reaches
+the store slot. The reader retains partial releases within a value and subtracts them on
+each pull. A history with no reader takes no slot.
+
 ### One changelog per key
 
 A `Tile::Store` holds a record with one field per store key — a mutable variable or a reply tap —

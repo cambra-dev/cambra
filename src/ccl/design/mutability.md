@@ -1188,8 +1188,14 @@ it orders its elements by the commits of its own loop.
 
 ### history and await_final
 
-**Not implemented:** `history(𝑥)`, and `await_final` through a `Ref`. `await_final` on a root cell
-named directly is implemented ([`await_final`](#await_final)).
+A directly named root cell of realm `𝑅` has history
+`Σ (σ : LosslessSubtypesOf(Txn(𝑅))). σ ⤇ 𝑉`. The witness gives the subset of positions that
+write this cell. Different cells can have different subsets of the same clock. The seed has
+no commit position. A cell with no writer has an empty history.
+
+**Current limits.** Both reads require a directly named cell. Independent stores have
+independent clocks. A program that observes histories from two such stores in one realm
+is refused until those clocks share positions.
 
 `history(𝑥)` on a cell `𝑥: Cell(𝑉, 𝑅)`, named directly or through a `Ref`, is a collection keyed by
 commit position, with one element per commit that writes `𝑥`. The element at a commit's position in
@@ -3697,8 +3703,7 @@ of one feeding site before the next site's, and each site's elements in its loop
 element that the producer did not commit last. A consumer whose result depends on the producer's
 commit order reads that order from the element. The producer feeds a counter cell that each of its
 transactions increments and reads, and the consumer keeps the element of the highest count.
-`history(𝑥)` ([history and await_final](#history-and-await_final)) carries commit order in its
-keys, and it is not implemented.
+[`history(𝑥)`](#history-and-await_final) carries commit order in its keys.
 
 ## Loop planning (`plan_loops`): letrec patterns → `Transact`
 

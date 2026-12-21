@@ -389,6 +389,10 @@ collection whose domain its scope narrows (below), followed by any `map`s a filt
 leaves and any `map_domain`, which `keys(𝑐)` is. A history over a projected domain has the type an
 unboxed source has, so the source is recognized by its last morphism.
 
+As a source, `map_domain` turns each key into the value at that key. In function position
+the same collection is read at the supplied positions by the usual collection lookup rule.
+A product of two generators over `keys` can put each source in both positions.
+
 A generator over a group composes with the group the same way. Its key ranges over the group's
 own domain, `{𝑖 | 𝑆[𝑖] ▷ 𝑘 == 𝑔}`, whose refinement reads the group's key `𝑔`. Composing a
 generator with its source needs only that the key ranges over the source's own domain.
@@ -1008,3 +1012,20 @@ A bound morphism must have the upstream input it requires. A bound `.0`, or a ch
 fails conversion when that input is absent; the binding can also hide a chain head from planning's
 iteration-site recognizers. `simplify::try_let_morphism_inline` substitutes a function-typed
 A-normalization binding used once into that use, exposing the chain to both passes.
+
+### Committed cell histories
+
+`𝑥 ▷ history` becomes a read of the cell's history binding in the transaction recurrence.
+A split product supplies its component bindings together. A cell with no writer yields the
+empty map. The [history reader](../../interpreter/design-operators.md#committed-cell-histories)
+opens the committed changes at their own positions.
+
+A loop that consumes a history can produce a collection whose domain projects the
+history's witness. Where that domain leaves the recurrence, each projection that would
+escape its scope is bound by a sum over its original kind. A product of domains binds
+each distinct projection once. Assembling a channel can expose such a dependency, so
+the same rule applies once its nominal domain has been replaced.
+
+A writer that iterates over a sum opens it just as an induction loop does. Its commit
+records are keyed by the witness projected from the source. The witness bound inside
+the source type has no meaning outside that type.

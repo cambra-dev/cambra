@@ -2643,17 +2643,11 @@ fn convert_impl_inner(
             )
         }
 
-        // map_domain transforms the codomain of its argument to a copy of the domain.
-        //
-        // Chain-head only. Every emitter puts `map_domain` in a source position — join
-        // planning's flattened and permuted domains, and the named inner source of a
-        // correlated comprehension — and `is_iteration_bearing` keeps an `iterate` off the
-        // front of it for that reason. Accepting an input here would give the same term a
-        // second reading that nothing writes.
+        // A product of key generators can use each domain both as a source and as
+        // a collection read at the product's keys (the general application arm below).
         TypedExprNode::Apply { argument, function }
-            if as_builtin(function) == Some(Builtin::MapDomain) =>
+            if input.is_none() && as_builtin(function) == Some(Builtin::MapDomain) =>
         {
-            expect_no_input(input, "map_domain")?;
             Ok(Arc::new(MapDomain::new(convert_impl(argument, None, ctx)?)))
         }
 
@@ -2874,6 +2868,13 @@ fn convert_impl_inner(
                  src/ccl/design/mutability.md) must consume it before this pass"
                     .into(),
             ))
+        }
+
+        // In function position a history is read at the supplied keys, as for any map.
+        TypedExprNode::Apply { argument, function }
+            if input.is_none() && as_builtin(function) == Some(Builtin::HistoryRead) =>
+        {
+            convert_cell_history(argument, ctx)
         }
 
         // `final_read` is the terminal read of a store key: a sample of the key's carried
@@ -6019,6 +6020,55 @@ fn as_store_read(e: &Expr, ctx: &OpConversionContext) -> Option<(Name, Label)> {
     };
     ctx.lookup_store(name)?;
     Some((name.clone(), field.clone()))
+}
+
+/// A cell history subscribes to the store once for all parts of the cell.
+fn convert_cell_history(
+    argument: &Expr,
+    ctx: &OpConversionContext,
+) -> Result<Arc<dyn TileOperator>, ConversionError> {
+    let bindings = match &argument.node {
+        TypedExprNode::Tuple(bindings) => bindings.as_slice(),
+        _ => std::slice::from_ref(argument),
+    };
+    let mut keys = Vec::new();
+    let mut source = None;
+    for binding in bindings {
+        let (name, field) = as_store_read(binding, ctx).ok_or_else(|| {
+            ConversionError::Unsupported("history requires a commit store binding".into())
+        })?;
+        let store = ctx.lookup_store(&name).expect("a store read has a store");
+        if store.kind != StoreReadKind::Commit
+            || source
+                .replace(name.clone())
+                .is_some_and(|previous| previous != name)
+        {
+            return Err(ConversionError::Unsupported(
+                "a cell history requires one commit store".into(),
+            ));
+        }
+        keys.push(&store.keys[&field]);
+    }
+    let store = ctx
+        .lookup_store(&source.expect("a cell has storage"))
+        .unwrap();
+    let fan = store.fan.view(StoreOutput::History(
+        keys.iter().map(|k| k.runtime_key.clone()).collect(),
+    ));
+    let parts = keys
+        .iter()
+        .map(|k| {
+            (
+                k.runtime_key.clone(),
+                k.cell_part.as_ref().map(|p| p.runtime_key()),
+            )
+        })
+        .collect();
+    Ok(Arc::new(StoreDenseRead::committed(
+        ctx.slot_read_by(&fan, argument),
+        parts,
+        carried_extent(&keys),
+    )))
 }
 
 /// A key's value once its store has settled — [`StoreFinalRead`] over the store fan.

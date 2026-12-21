@@ -95,6 +95,12 @@ pub fn apply_binop_views(op: BinOpKind, left: &ColumnView, right: &ColumnView, o
         ) => zip_compare(op, l, r, o),
         (
             BinOpKind::Compare(op),
+            ColumnView::UInts(l),
+            ColumnView::UInts(r),
+            Tile::Scalar(ColumnValue::Bools(o)),
+        ) => zip_compare(op, l, r, o),
+        (
+            BinOpKind::Compare(op),
             ColumnView::Ints(l),
             ColumnView::Ints(r),
             Tile::Scalar(ColumnValue::Bools(o)),

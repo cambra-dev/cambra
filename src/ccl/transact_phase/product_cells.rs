@@ -179,6 +179,26 @@ fn rewrite(
                         return expr;
                     }
                 }
+                Node::Builtin(Builtin::History) if let Some(product) = products.get(name) => {
+                    let _g = provenance::enter(id, "transact.product_history", Nature::Expansion);
+                    // A write to any component is a write of the product. The history
+                    // reads the components together over the union of their write positions.
+                    let parts: Vec<_> = product
+                        .parts
+                        .iter()
+                        .map(|part| {
+                            tvar(
+                                &part.key,
+                                Type::mutable(product.domain.clone(), part.ty.clone()),
+                            )
+                        })
+                        .collect();
+                    let ty = Type::tuple(parts.iter().map(|part| part.ty.clone()).collect());
+                    let history = Expr::builtin(Builtin::History)
+                        .with_ty(Type::fun(ty.clone(), expr.ty.clone()));
+                    expr.node = Expr::apply(Expr::tuple(parts).with_ty(ty), history).node;
+                    return expr;
+                }
                 Node::Builtin(Builtin::AwaitFinal) if let Some(product) = products.get(name) => {
                     let _g =
                         provenance::enter(id, "transact.product_cell_await", Nature::Expansion);

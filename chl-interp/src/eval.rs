@@ -192,6 +192,43 @@ impl Channel {
     }
 }
 
+/// A position has a unique reference answer for one transaction and for a
+/// single site repeated with identical inputs. Distinct sites and different
+/// loop inputs can interleave, so their position keys are not judgeable.
+#[derive(Default)]
+struct Histories {
+    requested: BTreeMap<String, Vec<(Value, Value)>>,
+    discovered: bool,
+    read: bool,
+    site: Option<usize>,
+    position: u64,
+    ambiguous: bool,
+}
+
+impl Histories {
+    fn advance(&mut self, frame: &TxnFrame, committed: bool) {
+        if self.requested.is_empty() {
+            return;
+        }
+        self.ambiguous |= self
+            .site
+            .replace(frame.site)
+            .is_some_and(|s| s != frame.site);
+        self.position += 1;
+        if !committed {
+            return;
+        }
+        for (cell, _) in &frame.before {
+            let cell = cell.borrow();
+            if cell.txn
+                && let Some(entries) = self.requested.get_mut(&cell.address())
+            {
+                entries.push((Value::Int(self.position.into()), cell.value.clone()));
+            }
+        }
+    }
+}
+
 pub(crate) struct Interp {
     /// Lexical scopes, innermost last.
     scopes: Vec<Scope>,
@@ -222,6 +259,7 @@ pub(crate) struct Interp {
     lost: Option<Error>,
     /// The block in progress, while one is.
     txn: Option<TxnFrame>,
+    histories: Histories,
     /// The keys of the loops enclosing the current statement, outermost first.
     loop_keys: Vec<Value>,
     /// The calls and comprehension elements running, outermost first, each by its source
@@ -749,6 +787,7 @@ impl Interp {
             speculating_at_call: 0,
             lost: None,
             txn: None,
+            histories: Histories::default(),
             loop_keys: Vec::new(),
             calls: Vec::new(),
             types: Rc::default(),
@@ -896,16 +935,22 @@ pub fn run(source: &str) -> Result<Observations, Error> {
     let types = Rc::new(collect_types(&module.body));
     let traits = Rc::new(collect_traits(&module.body));
 
-    // Each pass completes at least one channel or ends the run, so there is at most one pass per
-    // channel, plus the last.
+    // Each pass discovers another requested history, completes a channel or ends the run.
+    // Replaying after discovery retains versions only for cells whose history is read.
+    let mut histories = BTreeSet::<String>::new();
     let mut finals: BTreeMap<String, Value> = BTreeMap::new();
     loop {
         let mut interp = Interp::new(feed_sites.clone(), Rc::clone(&places), finals.clone());
+        interp.histories.requested = histories.iter().map(|k| (k.clone(), Vec::new())).collect();
         interp.types = Rc::clone(&types);
         interp.traits = Rc::clone(&traits);
         // A failure outside speculation is on the path the program takes, whatever a later
         // pass would read, so it is the program's.
         interp.exec_block(&module.body)?;
+        if interp.histories.discovered {
+            histories.extend(interp.histories.requested.into_keys());
+            continue;
+        }
         if interp.waited_on.is_empty() {
             debug_assert!(
                 finals.iter().all(|(n, v)| interp.channels[n]
@@ -1816,6 +1861,9 @@ impl Interp {
                     });
                 }
                 let several = entries.len() > 1;
+                let distinct = !self.histories.requested.is_empty()
+                    && entries.windows(2).any(|w| w[0].1 != w[1].1);
+                let before = self.histories.position;
                 let mut ran = Ok(None);
                 for (key, elem) in entries {
                     // The loop's key extends the feed site's key: a contribution from inside
@@ -1830,6 +1878,7 @@ impl Interp {
                         break;
                     }
                 }
+                self.histories.ambiguous |= distinct && self.histories.position > before + 1;
                 if !positional {
                     let watch = self.order_watches.pop().expect("pushed above");
                     let returned_early = several && matches!(ran, Ok(Some(_)));
@@ -1901,6 +1950,9 @@ impl Interp {
         if self.txn.is_some() {
             return err("nested `with begin():` transactions are not supported");
         }
+        if self.histories.read {
+            return err("a transaction after a history read is not judgeable");
+        }
         let mut written = BTreeSet::new();
         let has_explicit_writes = written_names(body, &mut written);
         let writes = written
@@ -1944,6 +1996,7 @@ impl Interp {
                 cell.borrow_mut().value = value.clone();
             }
             if !frame.uncertain && has_explicit_writes {
+                self.histories.advance(&frame, false);
                 for watch in &mut self.order_watches {
                     watch.moved = true;
                 }
@@ -1962,9 +2015,13 @@ impl Interp {
             return Ok(if valued { Value::Pending } else { value });
         }
         if !frame.wrote && frame.replies.is_empty() && !valued_commit {
-            // Denied: no write, no reply.
+            // Denied: no write, no reply. The position is still decided.
+            if has_explicit_writes {
+                self.histories.advance(&frame, false);
+            }
             return Ok(value);
         }
+        self.histories.advance(&frame, true);
         // A commit takes the next place in the commit order, so a loop around it takes its
         // commits in iteration order.
         for watch in &mut self.order_watches {
@@ -3469,6 +3526,30 @@ impl Interp {
             }
             // `await_final` consumes its variable (`docs/chl-spec.md`, "8.6 `await_final`"): no
             // write may name it afterwards, so its current value is its final one.
+            Some(SurfaceBuiltin::History) => {
+                let Expr::Name(n) = &args[0].node else {
+                    return err("history takes a root cell by name");
+                };
+                let Some(place) = self.mut_place(n) else {
+                    return err("history takes a root cell by name");
+                };
+                if self.txn.is_some() || !place.cell.borrow().txn {
+                    return err("history reads a root cell outside a transaction");
+                }
+                if self.histories.ambiguous {
+                    return err(
+                        "the order of commits from different sites or iterations is not judgeable",
+                    );
+                }
+                self.histories.read = true;
+                let key = place.cell.borrow().address();
+                let Some(entries) = self.histories.requested.get(&key) else {
+                    self.histories.discovered = true;
+                    self.histories.requested.insert(key, Vec::new());
+                    return Ok(Value::Pending);
+                };
+                Ok(Value::Collection(collection(entries.clone())?))
+            }
             Some(SurfaceBuiltin::AwaitFinal) => {
                 let Expr::Name(n) = &args[0].node else {
                     return err("`await_final` takes a mutable variable");

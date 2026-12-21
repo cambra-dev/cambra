@@ -6487,14 +6487,18 @@ or every transaction its writers run denies, the await is `x`'s initializer.
 > wrongly-refused program takes a dependency that comes back into a related
 > variable, and the refusal is a compile error, never a wrong answer.
 
-**[Decided]** ([mutability.md, "history and
-await_final"](../src/ccl/design/mutability.md#history-and-await_final)) — `history(x)` on a cell
+**[Cell history](../src/ccl/design/mutability.md#history-and-await_final).** `history(x)` on a cell
 `x: Cell(V, R)` is a collection keyed by commit position, with one element per commit that writes
 `x`. The element at a commit's position in `R`'s commit order is the content `x` holds after that
 commit. Its elements are delivered as the commits happen, and it is complete once no transaction can
 write `x` again. `await_final(x)` is its
 last element. Both take a root cell named directly or a `Ref`, and a loop that reads either keeps
 the cell allocated. A deferred collection has no `history`: its contributions have no order.
+
+**Current limits.** Both operations require a directly named root cell. The histories a program
+reads in one realm must share a transaction store. A transaction that mentions two cells
+puts them in the same store. Positions compare for equality and order within one realm.
+A position cannot be compared with an integer or a position of another realm.
 
 ### 8.7 Transactions as contextual parameters
 

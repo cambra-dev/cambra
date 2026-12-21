@@ -392,7 +392,7 @@ fn compile_blocks(
 
     if sites.is_empty() {
         assert!(
-            !contains_await_final(&stripped),
+            !contains_cell_observation(&stripped),
             "transact_phase: an `await_final` marker survived a writer-free program — every \
              mutable variable in it is writer-free, so every marker resolves to a seed"
         );
@@ -417,6 +417,7 @@ fn compile_blocks(
     // A store's own bindings may not depend on the completion of that same store.
     // Checked here rather than before the phase because the rule is per store, and the
     // partition is what says which awaits a given writer or seed is forbidden.
+    check_history_clocks(&stripped, &groups, &key_init)?;
     check_store_acyclicity(&stripped, &sites, &key_init, &groups)?;
 
     // Fold induction loops whose accumulator a commit decision reads out of the
@@ -453,7 +454,10 @@ fn compile_blocks(
     // *names* a history binding, so [`StorePlan::is_read_by`] puts the statement inside
     // the right store with no await-specific logic.
     for _ in 0..=key_names.len() {
-        if !key_init.values().any(|d| contains_await_final(&d.init)) {
+        if !key_init
+            .values()
+            .any(|d| contains_cell_observation(&d.init))
+        {
             break;
         }
         for k in key_names.clone() {
@@ -467,7 +471,9 @@ fn compile_blocks(
         }
     }
     assert!(
-        !key_init.values().any(|d| contains_await_final(&d.init)),
+        !key_init
+            .values()
+            .any(|d| contains_cell_observation(&d.init)),
         "transact_phase: a mutable variable seed still awaits after one resolution round per key — \
          the await relation on seeds must be acyclic"
     );
@@ -533,7 +539,7 @@ fn compile_blocks(
     // into a key — it has no history to complete — and would reach op-conversion's
     // deliberate-error arm as an opaque builtin instead of being diagnosed here.
     assert!(
-        !contains_await_final(&out),
+        !contains_cell_observation(&out),
         "transact_phase: an `await_final` marker survived — it names a mutable variable with no \
          commit history in any store"
     );
@@ -2276,7 +2282,10 @@ fn strip_node(
                 "transact.loop_source",
                 provenance::Nature::Expansion,
             );
-            let (source, carried) = under_path_lets(path, source.duplicate());
+            // The writer reads the same position domain as the loop. A sum's
+            // witness belongs to its type, so the writer reads its projection.
+            let (source, carried) =
+                under_path_lets(path, crate::ccl::mut_elim::unboxed_source(&source));
             assert!(
                 carried.is_empty(),
                 "a loop's source is evaluated outside every loop, where no block's value is \
@@ -3574,7 +3583,14 @@ pub fn check_await_final_linearity(expr: &Expr) -> Result<(), Located<String>> {
             at.node_id(),
         )
     }
-    fn go(e: &Expr, awaited: &mut HashSet<Name>) -> Result<(), Located<String>> {
+    fn go(e: &Expr, awaited: &mut HashSet<Name>, in_block: bool) -> Result<(), Located<String>> {
+        if in_block && observed_keys(e).is_some() {
+            return Err(Located::new(
+                "history is read outside a transaction".into(),
+                e.node_id(),
+            ));
+        }
+        let in_block = in_block || matches!(e.node, TypedExprNode::Begin { .. });
         match &e.node {
             TypedExprNode::Var(var) if awaited.contains(var) => return Err(used_up(var, e)),
             TypedExprNode::Borrow(Place {
@@ -3613,12 +3629,12 @@ pub fn check_await_final_linearity(expr: &Expr) -> Result<(), Located<String>> {
         let mut result = Ok(());
         e.walk_children(|c| {
             if result.is_ok() {
-                result = go(c, awaited);
+                result = go(c, awaited, in_block);
             }
         });
         result
     }
-    go(expr, &mut HashSet::new())
+    go(expr, &mut HashSet::new(), false)
 }
 
 /// Reject an `await_final` a commit store's **own** bindings depend on — a cycle.
@@ -3670,7 +3686,12 @@ fn check_store_acyclicity(
     key_init: &HashMap<Name, MutVarDecl>,
     groups: &[Vec<Name>],
 ) -> Result<(), Located<String>> {
-    /// Every awaited key `e` depends on, directly or through a marked binder.
+    #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+    struct Observation {
+        key: Name,
+        operation: &'static str,
+    }
+    /// Every observed key `e` depends on, directly or through a marked binder.
     ///
     /// The marked names are found by looking up `e`'s free names, not by testing each
     /// marked name against `e`: both are one walk of `e`, but the lookup direction keeps
@@ -3678,13 +3699,22 @@ fn check_store_acyclicity(
     /// per binding *value* — the spine continues through the body — so the whole check
     /// stays linear in the tree. The result is sorted, so the `HashSet` iteration order
     /// does not reach the caller's error message.
-    fn awaited_in(e: &Expr, marked: &HashMap<Name, Vec<Name>>) -> Vec<Name> {
-        fn direct(e: &Expr, out: &mut Vec<Name>) {
+    fn awaited_in(e: &Expr, marked: &HashMap<Name, Vec<Observation>>) -> Vec<Observation> {
+        fn direct(e: &Expr, out: &mut Vec<Observation>) {
+            if let Some(parts) = observed_keys(e) {
+                out.extend(parts.into_iter().map(|k| Observation {
+                    key: k.clone(),
+                    operation: "history",
+                }));
+            }
             if let TypedExprNode::Apply { argument, function } = &e.node
                 && matches!(&function.node, TypedExprNode::Builtin(Builtin::AwaitFinal))
                 && let TypedExprNode::Var(var) = &argument.node
             {
-                out.push(var.clone());
+                out.push(Observation {
+                    key: var.clone(),
+                    operation: "await_final",
+                });
             }
             e.walk_children(|c| direct(c, out));
         }
@@ -3699,7 +3729,7 @@ fn check_store_acyclicity(
         out.dedup();
         out
     }
-    fn mark(e: &Expr, marked: &mut HashMap<Name, Vec<Name>>) {
+    fn mark(e: &Expr, marked: &mut HashMap<Name, Vec<Observation>>) {
         // Every way a name acquires a value, not just the ones that introduce it: an
         // induction accumulator written in a loop (`acc := acc + f`) carries the taint of
         // whatever that write reads, so a store dependency laundered through the loop is
@@ -3735,7 +3765,7 @@ fn check_store_acyclicity(
         }
         e.walk_children(|c| mark(c, marked));
     }
-    let mut marked: HashMap<Name, Vec<Name>> = HashMap::new();
+    let mut marked: HashMap<Name, Vec<Observation>> = HashMap::new();
     mark(stripped, &mut marked);
     if marked.is_empty() {
         return Ok(());
@@ -3743,9 +3773,12 @@ fn check_store_acyclicity(
 
     let store_of = |k: &Name| groups.iter().position(|g| g.contains(k));
     // An await of `awaited` is a cycle for a binding of the store `store` belongs to.
-    let clash = |awaited: &[Name], store: Option<usize>| -> Option<Name> {
+    let clash = |awaited: &[Observation], store: Option<usize>| -> Option<Observation> {
         let store = store?;
-        awaited.iter().find(|k| store_of(k) == Some(store)).cloned()
+        awaited
+            .iter()
+            .find(|k| store_of(&k.key) == Some(store))
+            .cloned()
     };
 
     // Seeds before sites: a site reading a mutable variable whose *seed* awaits is
@@ -3757,13 +3790,14 @@ fn check_store_acyclicity(
         if let Some(j) = clash(&awaited_in(&key_init[k].init, &marked), store_of(k)) {
             return Err(Located::new(
                 format!(
-                    "the seed of root cell `{}` depends on `await_final({})`, and the \
-                 two share a commit store — `{}`'s value at commit tick 0 would await that \
-                 store's own completion. (An induction accumulator may be seeded from an await: \
+                    "the seed of root cell `{}` depends on `{}({})`, and the \
+                 two share a commit store — `{}`'s value at commit tick 0 would depend on that \
+                 store's own commits. (An induction accumulator may be seeded from an await: \
                  it is a different recurrence. Two root cells land in one store \
                  only when some transaction mentions them together.)",
                     storage_root(k).base(),
-                    storage_root(&j).base(),
+                    j.operation,
+                    storage_root(&j.key).base(),
                     storage_root(k).base()
                 ),
                 key_init[k].decl,
@@ -3780,12 +3814,13 @@ fn check_store_acyclicity(
             if let Some(k) = clash(&awaited_in(e, &marked), store) {
                 return Err(Located::new(
                     format!(
-                        "a `with begin():` block's {what} depends on `await_final({0})`, and the \
+                        "a `with begin():` block's {what} depends on `{1}({0})`, and the \
                      block's transactions commit into `{0}`'s own store — one store is one \
                      recurrence, so a value read out of it cannot feed a writer back into it. \
                      (Two root cells land in one store only when some transaction mentions them \
                      together, reads included.)",
-                        storage_root(&k).base()
+                        storage_root(&k.key).base(),
+                        k.operation
                     ),
                     s.parent,
                 ));
@@ -3793,6 +3828,72 @@ fn check_store_acyclicity(
         }
     }
     Ok(())
+}
+
+/// A history names a cell's storage keys in declaration order. Splitting a product
+/// replaces the root by a tuple of its keys.
+fn observed_keys(e: &Expr) -> Option<Vec<&Name>> {
+    let TypedExprNode::Apply { argument, function } = &e.node else {
+        return None;
+    };
+    if !matches!(function.node, TypedExprNode::Builtin(Builtin::History)) {
+        return None;
+    }
+    match &argument.node {
+        TypedExprNode::Var(key) => Some(vec![key]),
+        TypedExprNode::Tuple(parts) => Some(
+            parts
+                .iter()
+                .map(|p| {
+                    let TypedExprNode::Var(key) = &p.node else {
+                        unreachable!("a product history names its keys")
+                    };
+                    key
+                })
+                .collect(),
+        ),
+        _ => unreachable!("a history names a cell"),
+    }
+}
+
+/// The clocks of independent stores in one realm can both allocate position one.
+/// Until the realm orders these commits, a program cannot observe both clocks.
+fn check_history_clocks(
+    e: &Expr,
+    groups: &[Vec<Name>],
+    keys: &HashMap<Name, MutVarDecl>,
+) -> Result<(), Located<String>> {
+    fn visit(
+        e: &Expr,
+        groups: &[Vec<Name>],
+        keys: &HashMap<Name, MutVarDecl>,
+        observed: &mut Vec<usize>,
+    ) -> Result<(), Located<String>> {
+        if let Some(parts) = observed_keys(e) {
+            let key = parts[0];
+            let index = groups
+                .iter()
+                .position(|g| g.contains(key))
+                .expect("a written cell has a store");
+            if observed
+                .iter()
+                .any(|&j| j != index && keys[&groups[j][0]].domain == keys[key].domain)
+            {
+                return Err(Located::new("histories from independent transaction stores in one realm do not yet share a commit clock".into(), e.node_id()));
+            }
+            if !observed.contains(&index) {
+                observed.push(index);
+            }
+        }
+        let mut result = Ok(());
+        e.walk_children(|child| {
+            if result.is_ok() {
+                result = visit(child, groups, keys, observed);
+            }
+        });
+        result
+    }
+    visit(e, groups, keys, &mut Vec::new())
 }
 
 /// Resolve `await_final(x)` for a mutable variable **no writer site writes**: replace it
@@ -3807,7 +3908,13 @@ fn check_store_acyclicity(
 /// turns it into an ordinary `let` as it does any other.
 fn resolve_writer_free_awaits(e: &mut Expr, written_keys: &[Name]) {
     let mut awaited: Vec<Name> = Vec::new();
-    fn collect(e: &Expr, written_keys: &[Name], out: &mut Vec<Name>) {
+    fn collect(e: &mut Expr, written_keys: &[Name], out: &mut Vec<Name>) {
+        if let Some(parts) = observed_keys(e)
+            && !written_keys.contains(parts[0])
+        {
+            e.node = TypedExprNode::Builtin(Builtin::EmptyMap);
+            return;
+        }
         if let TypedExprNode::Apply { argument, function } = &e.node
             && matches!(&function.node, TypedExprNode::Builtin(Builtin::AwaitFinal))
             && let TypedExprNode::Var(var) = &argument.node
@@ -3816,7 +3923,7 @@ fn resolve_writer_free_awaits(e: &mut Expr, written_keys: &[Name]) {
         {
             out.push(var.clone());
         }
-        e.walk_children(|c| collect(c, written_keys, out));
+        e.walk_children_mut(|c| collect(c, written_keys, out));
     }
     collect(e, written_keys, &mut awaited);
     if awaited.is_empty() {
@@ -3847,11 +3954,11 @@ fn resolve_writer_free_awaits(e: &mut Expr, written_keys: &[Name]) {
     rewrite(e, &seeds);
 }
 
-/// Whether `e` contains an [`Builtin::AwaitFinal`] application anywhere.
-fn contains_await_final(e: &Expr) -> bool {
+/// Whether a history or terminal read is awaiting resolution.
+fn contains_cell_observation(e: &Expr) -> bool {
     (matches!(&e.node, TypedExprNode::Apply { function, .. }
-        if matches!(&function.node, TypedExprNode::Builtin(Builtin::AwaitFinal))))
-        || e.any_child(contains_await_final)
+        if matches!(&function.node, TypedExprNode::Builtin(Builtin::AwaitFinal | Builtin::History))))
+        || e.any_child(contains_cell_observation)
 }
 
 /// The first non-txn `MutWrite` target that appears **inside a statement-`Case`**
@@ -5250,6 +5357,33 @@ fn resolve_await_finals(
     hist: &HashMap<Name, Name>,
     key_init: &HashMap<Name, MutVarDecl>,
 ) {
+    if let Some(keys) = observed_keys(e) {
+        let _g = provenance::enter(
+            e.node_id(),
+            "transact.history",
+            provenance::Nature::Expansion,
+        );
+        let mut bindings: Vec<_> = keys
+            .into_iter()
+            .map(|k| {
+                let decl = &key_init[k];
+                tvar(&hist[k], history_ty(&decl.domain, &decl.value_ty))
+            })
+            .collect();
+        let arg = if bindings.len() == 1 {
+            bindings.pop().unwrap()
+        } else {
+            let ty = Type::tuple(bindings.iter().map(|b| b.ty.clone()).collect());
+            Expr::tuple(bindings).with_ty(ty)
+        };
+        let reader =
+            Expr::builtin(Builtin::HistoryRead).with_ty(Type::fun(arg.ty.clone(), e.ty.clone()));
+        e.node = TypedExprNode::Apply {
+            argument: Box::new(arg),
+            function: Box::new(reader),
+        };
+        return;
+    }
     if let TypedExprNode::Apply { argument, function } = &e.node
         && matches!(&function.node, TypedExprNode::Builtin(Builtin::AwaitFinal))
         && let TypedExprNode::Var(var) = &argument.node

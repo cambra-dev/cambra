@@ -2703,6 +2703,18 @@ fn coalesce_node(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: &mut C
     ctx.current_node = prev;
 }
 
+/// Once all positions have a witness, comparisons and checked lookups must
+/// stay within one realm, even where the key set of each operand differs.
+fn check_positions(solver: &mut Solver, left: &Type, right: &Type, ctx: &mut CoalesceCtx) {
+    if let Some((a, b)) = super::solver::traits::incompatible_positions(solver, left, right) {
+        ctx.push_error(InferError::TypeMismatch {
+            expected: Some(Box::new(a)),
+            found: Box::new(b),
+            ctx: "commit positions must belong to the same realm".to_string(),
+        });
+    }
+}
+
 /// The body of [`coalesce_node`]; see the wrapper for the per-error blame
 /// bookkeeping it is wrapped in.
 fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: &mut CoalesceCtx) {
@@ -2815,6 +2827,18 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
             // "Closing the single-sided blind spots (no separate pass)".
             if ctx.pass == Pass::Stamp {
                 specialize_projection_domain(function, &argument.ty);
+                if matches!(
+                    function.node,
+                    TypedExprNode::Builtin(crate::ccl::Builtin::LookupChecked)
+                ) && let Type::Tuple(pair) = &argument.ty
+                    && let [collection, key] = pair.as_slice()
+                    && let Some(mut positions) =
+                        super::solver::traits::lookup_comparison_types(solver, collection)
+                {
+                    while let Some(position) = positions.next(solver) {
+                        check_positions(solver, &position, key, ctx);
+                    }
+                }
             }
         }
         // **A cast's predicates are read once, below, after its two slots converge.** The
@@ -2871,9 +2895,14 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
                 },
             );
         }
-        TypedExprNode::BinOp { left, right, .. } => {
+        TypedExprNode::BinOp {
+            left, right, op, ..
+        } => {
             coalesce_node(solver, left, level, ctx);
             coalesce_node(solver, right, level, ctx);
+            if ctx.pass == Pass::Stamp && matches!(op, crate::ccl::BinOpKind::Compare(_)) {
+                check_positions(solver, &left.ty, &right.ty, ctx);
+            }
         }
         TypedExprNode::UnaryOp(_, inner, _) => coalesce_node(solver, inner, level, ctx),
         TypedExprNode::Borrow(place) => {

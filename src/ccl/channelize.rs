@@ -1221,6 +1221,7 @@ fn run_memoized(expr: Expr, required: &HashSet<Name>) -> Result<Expr, Located<De
     // term still share one afterwards ([`PredMemo`], "One memo per pass").
     let predicates: PredMemo<()> = PredMemo::default();
     erase_chan_domains(&mut rewritten, &mut map, &kinds, &predicates);
+    crate::ccl::mut_read::close_resolved_domains(&mut rewritten, &map);
     #[cfg(debug_assertions)]
     assert_no_type_residue(&rewritten);
     // Every feed is a channel's union now, so nothing appends to one, and this is the last
