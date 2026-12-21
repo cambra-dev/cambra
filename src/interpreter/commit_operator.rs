@@ -3780,13 +3780,13 @@ impl InductionStoreProducer {
             && body_tile.is_terminal()
             && !state.body_producer.obsolete_guard().is_universal()
         {
-            let undecided = unstepped.first();
+            let next_unstepped = unstepped.first();
             debug_assert!(
-                undecided.is_none(),
+                next_unstepped.is_none(),
                 "induction store: the body's decision stream is terminal but still decides \
-                 {undecided:?}, past the watermark {through:?}"
+                 {next_unstepped:?}, past the watermark {through:?}"
             );
-            if undecided.is_none() {
+            if next_unstepped.is_none() {
                 state
                     .body_producer
                     .release(state.body_producer.tiling().universal_guard());
