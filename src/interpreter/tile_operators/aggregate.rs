@@ -982,6 +982,7 @@ struct MapAggregateProducer {
 
 /// Group accumulators and completeness protected by the map aggregate's state lock.
 pub(crate) struct MapAggregateState {
+    ranks: Option<compaction::RowRanks>,
     kind: AggregateKind,
     accumulators: HashMap<Vec<Value>, GroupAccumulator>,
     keys_with_nothing_beneath: HashSet<Vec<Value>>,
@@ -1020,6 +1021,7 @@ impl MapAggregateState {
     pub(crate) fn new(kind: AggregateKind) -> Self {
         Self {
             kind,
+            ranks: None,
             accumulators: HashMap::new(),
             keys_with_nothing_beneath: HashSet::new(),
             stated: None,
@@ -1099,6 +1101,12 @@ impl MapAggregateState {
             }
             let (start, end) = folded.row_run(row);
             let acc = accumulators.entry(path.clone()).or_insert_with(|| {
+                if let Some(ranks) = &mut self.ranks
+                    && ranks.insert(&path[0]).is_none()
+                {
+                    // A key outside the numeric index makes the next release rebuild it.
+                    *ranks = Default::default();
+                }
                 GroupAccumulator::new(*kind, &output_tiling, element_paths.is_some())
             });
             match &element_paths {
@@ -1122,10 +1130,35 @@ impl MapAggregateState {
             elements,
             complete,
         }
-        .settled(self.accumulators.keys())
+        .settled(
+            self.accumulators
+                .keys()
+                .filter(|path| self.ranks.is_none() || !obsolete.covers_path(path)),
+        )
     }
 
     pub(crate) fn release(&mut self, obsolete: &TileGuard) {
+        if self.keys_with_nothing_beneath.is_empty()
+            && self
+                .accumulators
+                .keys()
+                .next()
+                .is_some_and(|path| path.len() == 1)
+            && self.ranks.get_or_insert_default().defer(
+                self.accumulators.len(),
+                obsolete,
+                |ranks, _| {
+                    *ranks = Default::default();
+                    for path in self.accumulators.keys() {
+                        ranks.insert(&path[0])?;
+                    }
+                    Some(())
+                },
+            )
+        {
+            return;
+        }
+        self.ranks = None;
         let removed: Vec<_> = self
             .accumulators
             .keys()
@@ -1147,7 +1180,13 @@ impl MapAggregateState {
 }
 
 impl MapAggregateState {
-    fn build(&self, stated: &Stated, projection: &Projection, tiling: &Tiling) -> Tile {
+    fn build(
+        &self,
+        stated: &Stated,
+        projection: &Projection,
+        tiling: &Tiling,
+        hidden: Option<&TileGuard>,
+    ) -> Tile {
         let Stated {
             levels, complete, ..
         } = stated;
@@ -1158,6 +1197,7 @@ impl MapAggregateState {
         let mut entries: Vec<(&[Value], &Tile)> = self
             .accumulators
             .iter()
+            .filter(|(path, _)| hidden.is_none_or(|g| !g.covers_path(path)))
             .map(|(path, acc)| (path.as_slice(), acc.tile()))
             .collect();
         // Sorted so the outermost column stays ordered and a parent's children sit
@@ -1348,10 +1388,14 @@ impl TileProducer for MapAggregateProducer {
             return vec![guard.clone()];
         }
         // Only outer keys determine the cuts. Several nested groups can share one outer key.
+        let hidden = state.ranks.as_ref().map(|_| self.obsolete_guard());
         let outer: HashSet<&Value> = state
             .accumulators
             .iter()
-            .filter(|(_, acc)| !state.kind.awaits_first_element(acc.tile()))
+            .filter(|(path, acc)| {
+                hidden.as_ref().is_none_or(|g| !g.covers_path(path))
+                    && !state.kind.awaits_first_element(acc.tile())
+            })
             .map(|(path, _)| path)
             .chain(&state.keys_with_nothing_beneath)
             .map(|path| &path[0])
@@ -1397,7 +1441,12 @@ impl TileProducer for MapAggregateProducer {
         let projection = guard.projection_for(self);
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
         match &state.stated {
-            Some(stated) => state.build(stated, &projection, self.tiling()),
+            Some(stated) => state.build(
+                stated,
+                &projection,
+                self.tiling(),
+                state.ranks.as_ref().map(|_| self.obsolete_guard()).as_ref(),
+            ),
             None => self.tiling().empty_tile(),
         }
     }
@@ -1434,10 +1483,16 @@ impl MapAggregateProducer {
         let released = tile.to_guard();
         tile.compact();
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let stated = state.fold(&tile, self.tiling(), &self.obsolete_guard());
+        let obsolete = self.obsolete_guard();
+        let stated = state.fold(&tile, self.tiling(), &obsolete);
         let before = state.stated.take();
         let after = match &before {
-            Some(before) => before.union(&stated).settled(state.accumulators.keys()),
+            Some(before) => before.union(&stated).settled(
+                state
+                    .accumulators
+                    .keys()
+                    .filter(|p| state.ranks.is_none() || !obsolete.covers_path(p)),
+            ),
             None => stated,
         };
         let complete = after.final_region(self.tiling());
@@ -1513,13 +1568,22 @@ impl BreakingProducer for MapAggregateProducer {
         let Some(stated) = &state.stated else {
             return self.tiling().empty_guard();
         };
+        let hidden = state.ranks.as_ref().map(|_| self.obsolete_guard());
         let built = state
-            .build(stated, &Projection::Everything, self.tiling())
+            .build(
+                stated,
+                &Projection::Everything,
+                self.tiling(),
+                hidden.as_ref(),
+            )
             .to_guard();
         let folding: Vec<Predicate> = state
             .accumulators
             .keys()
-            .filter(|path| !stated.complete.contains_path(path))
+            .filter(|path| {
+                hidden.as_ref().is_none_or(|g| !g.covers_path(path))
+                    && !stated.complete.contains_path(path)
+            })
             .map(|path| Predicate::exactly(path))
             .collect();
         let Some(depth) = state.accumulators.keys().next().map(Vec::len) else {
@@ -1849,6 +1913,57 @@ mod tests {
             released.read().unwrap_or_else(PoisonError::into_inner)
         );
         let _ = in_tiling;
+    }
+
+    #[test]
+    fn deferred_group_releases_hide_rows_and_count_an_overlap_once() {
+        use crate::interpreter::tile_operators::test_helpers::{ScriptedProducer, indices_between};
+        let int = Tiling::cells(Extent::Base(BaseType::Int));
+        let keyed = |t| Tiling::data_function(Extent::uint_range(512), t);
+        let inp = keyed(keyed(int.clone()));
+        let kind = AggregateKind::Sum;
+        let out = keyed(Tiling::Aggregation {
+            kind,
+            accumulator: Box::new(int),
+        });
+        let tile = Tile::data_function(
+            Tile::from_indices(0..512),
+            Box::new(Tile::grouped(
+                (0..512).collect(),
+                Tile::from_indices(vec![0; 512]),
+                Box::new(Tile::from_ints(vec![1; 512])),
+                Predicate::True,
+                Default::default(),
+            )),
+            Predicate::True,
+            Default::default(),
+        );
+        let (src, _) = ScriptedProducer::new(tile, inp.clone());
+        let agg = MapAggregateProducer::new(
+            ProducerBase::unowned(MapAggregateProducer::alloc_id(), &out),
+            Box::new(src),
+            kind,
+        );
+        agg.consume_in_pipeline(InputId::ONLY, indices_between(0, 383));
+        agg.release(indices_between(0, 63));
+        assert_eq!(agg.state.read().unwrap().accumulators.len(), 384);
+        assert_eq!(
+            agg.get(out.universal_guard()).live_keys().unwrap().count(),
+            320
+        );
+        agg.consume_in_pipeline(InputId::ONLY, indices_between(384, 511));
+        agg.release(indices_between(32, 126));
+        assert_eq!(agg.state.read().unwrap().accumulators.len(), 512);
+        assert_eq!(
+            agg.get(out.universal_guard()).live_keys().unwrap().count(),
+            385
+        );
+        agg.release(indices_between(127, 127));
+        assert_eq!(agg.state.read().unwrap().accumulators.len(), 384);
+        assert_eq!(
+            agg.get(out.universal_guard()).live_keys().unwrap().count(),
+            384
+        );
     }
 
     /// A per-key release drops exactly those accumulators. `get_impl` builds its output from
@@ -2924,7 +3039,7 @@ mod map_aggregate_projection_tests {
             &output,
             &release,
         );
-        let answer = state.build(&stated, &Projection::Everything, &output);
+        let answer = state.build(&stated, &Projection::Everything, &output, None);
         assert!(answer.check_from(&output));
         assert!(validate_tile(&answer));
         let Tile::Aggregation { accumulator, .. } = answer.deepest_values() else {
@@ -3053,7 +3168,7 @@ mod map_aggregate_projection_tests {
         );
         let mut state = MapAggregateState::new(AggregateKind::Sole);
         let stated = state.fold(&groups, &output, &output.empty_guard());
-        let answer = state.build(&stated, &Projection::Everything, &output);
+        let answer = state.build(&stated, &Projection::Everything, &output, None);
         assert_eq!(
             answer.paths_at(CurryLevel::OUTERMOST),
             vec![vec![Value::index(1)]]

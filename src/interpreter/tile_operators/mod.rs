@@ -49,6 +49,7 @@ use crate::{
 
 mod aggregate;
 mod breaker_reader;
+mod compaction;
 pub(crate) use breaker_reader::share_breaker;
 mod combinators;
 #[cfg(test)]

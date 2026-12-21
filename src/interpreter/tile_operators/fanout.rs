@@ -2050,9 +2050,7 @@ impl TileOperator for Memo {
 #[derive(Debug)]
 struct MemoCache {
     tile: Tile,
-    /// Whole-key releases since the last compaction. The producer's release
-    /// record says exactly which rows to omit from answers.
-    pending: usize,
+    ranks: Option<compaction::RowRanks>,
 }
 
 pub(crate) struct MemoProducer {
@@ -2076,7 +2074,7 @@ impl MemoProducer {
             input,
             cached_tile: RwLock::new(MemoCache {
                 tile: cached_tile,
-                pending: 0,
+                ranks: None,
             }),
             reading_input: RwLock::new(()),
         }
@@ -2098,7 +2096,7 @@ impl MemoProducer {
                 .unwrap_or_else(PoisonError::into_inner);
             let mut answer =
                 projection.gather(std::borrow::Cow::Borrowed(&cache.tile), self.tiling());
-            if cache.pending != 0 {
+            if cache.ranks.is_some() {
                 answer.remove_guarded_stated(self.obsolete_guard());
                 answer.compact();
             }
@@ -2358,7 +2356,7 @@ impl TileProducer for MemoProducer {
             .cached_tile
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        let withheld = (cache.pending != 0).then(|| self.obsolete_guard().touched_keys());
+        let withheld = (cache.ranks.is_some()).then(|| self.obsolete_guard().touched_keys());
         let keys = cache
             .tile
             .live_keys()
@@ -2415,25 +2413,29 @@ impl TileProducer for MemoProducer {
             .unwrap_or_else(PoisonError::into_inner);
         // A release still reaches the input immediately. For large flat
         // collections, batch the scans that physically remove the released rows.
-        let defer = matches!(&guard, TileGuard::Function(FunctionGuard::Domain(_)))
-            && matches!(&cache.tile, Tile::DataFunction {domain, codomain, ..}
-                if domain.len() >= 256 && matches!(codomain.as_ref(), Tile::Scalar(_))
-                && cache.pending + 1 < (domain.len() / 4).min(256))
-            && !self.obsolete_guard().is_universal();
-        if defer {
-            cache.pending += 1;
+        let MemoCache { tile, ranks } = &mut *cache;
+        let release = self.obsolete_guard();
+        let defer = if let Tile::DataFunction {
+            domain, codomain, ..
+        } = tile
+            && matches!(codomain.as_ref(), Tile::Scalar(_))
+            && matches!(guard, TileGuard::Function(FunctionGuard::Domain(_)))
+        {
+            ranks
+                .get_or_insert_default()
+                .defer(domain.len(), &release, |index, old| {
+                    for i in old..domain.len() {
+                        index.insert(&domain.index_at(i))?;
+                    }
+                    Some(())
+                })
         } else {
-            // Include earlier deferred releases and complementary field releases.
-            let release = if cache.pending == 0
-                && matches!(guard, TileGuard::Function(FunctionGuard::Domain(_)))
-            {
-                guard.clone()
-            } else {
-                self.obsolete_guard()
-            };
-            cache.tile.remove_guarded_stated(release);
-            cache.tile.compact();
-            cache.pending = 0;
+            false
+        };
+        if !defer {
+            *ranks = None;
+            tile.remove_guarded_stated(release);
+            tile.compact();
         }
         drop(cache);
         self.input.release(guard);
@@ -4703,6 +4705,9 @@ mod consuming_tests {
         let memo = MemoProducer::over(Box::new(input), &ty);
         memo.consume_in_pipeline(InputId::ONLY, indices_between(0, 383));
         memo.release(indices_between(1, 1));
+        for _ in 0..300 {
+            memo.release(indices_between(1, 1));
+        }
         assert_eq!(entries(&memo.cached_tile.read().unwrap().tile).len(), 384);
         assert!(entries(&memo.get(indices_between(1, 1))).is_empty());
         assert_eq!(entries(&memo.get(indices_between(0, 2))), rows_of([0, 2]));
@@ -4716,6 +4721,11 @@ mod consuming_tests {
         assert_eq!(
             entries(&memo.cached_tile.read().unwrap().tile),
             rows_of(std::iter::once(0).chain(129..512))
+        );
+        memo.release(indices_between(129, 448));
+        assert_eq!(
+            entries(&memo.cached_tile.read().unwrap().tile),
+            rows_of(std::iter::once(0).chain(449..512))
         );
         memo.release(indices_between(130, 130));
         memo.release(ty.universal_guard());
