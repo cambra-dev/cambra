@@ -875,13 +875,43 @@ its dependency on the writer. Independent folds may run in either order.
     ⟹  (𝐶 ≫ sum) ▷ const ▷ strength_over ≫ ((.1, .0) ▷ zip ≫ add) ▷ map
 ```
 
-The pushdown rule in `planning/strength_rewrites/pushdown.rs` reads the head of compositions
-and the arms of eager zips. Each read of a side must reach a scalar computation or a
-key-preserving aggregate. An aggregate prefix can include group-local maps and filters.
+The pushdown matcher in `planning/strength_rewrites/pushdown.rs` walks composition heads
+and eager zip arms. The rewrite replaces eligible prefixes with projections from the rebuilt
+pair. The lookup rules below determine where a collection read can move. For scalar and aggregate
+factoring, each read of the chosen side must reach a scalar computation or a key-preserving
+aggregate. An aggregate prefix can include group-local maps and filters.
+A scalar prefix can start with an eager zip when at least one arm projects the chosen
+side. Every arm starts with that projection or a literal constant. In `x + (y // 3)`,
+the zip that builds `(y, 3)` moves with the division. The addition still needs both sides.
+The chosen component's type must carry no free type parameters or witnesses into the new scope.
 `Sole` stays after strength because an empty accumulator emits no row, which can change the
 presence of an enclosing key when the fold moves. Identical typed prefixes share a result.
-Operations after the chosen prefix stay in the mapped body. A plain field read, a conditional
-read, or a narrowing in the body keeps the original plan.
+
+A shared `𝐶 ▷ map_domain ▷ const` source pairs inner keys. If every inner-key read in the mapped
+body immediately looks up the same pure, non-dependent collection binding `𝐶` at the same type,
+pushdown pairs values from `(𝐶 ▷ map_domain ≫ 𝐶) ▷ const`. This evaluates the lookup
+on the shared source while keeping its keys. When the walk revisits the rebuilt pair, its
+inner side already holds values. A raw key read or a lookup of a different collection rules
+out moving these lookups together.
+
+The outer side can carry a lookup when strength immediately follows `𝐶 ▷ map_domain` and
+still pairs the original row. Every outer-key read must look up that same typed binding.
+The binding must deliver a primitive cell with each key, as a direct source read or a literal
+list does. Other producers can expose a key while its scalar is pending. Strength still feeds
+the original key to the inner source. A sparse lookup into a different binding stays in the
+mapped body, since a miss there can leave an empty collection under an existing outer key.
+
+Inner factoring can move a lookup at the start of the entire mapped body. It requires a pure,
+non-dependent source and lookup collection. When the body starts with `.1 ≫ 𝐿`, the type of the
+inner value must equal the lookup's key type and `𝐿` must return an unrefined primitive.
+The lookup can then run on the inner values before pairing. A missing entry omits the same
+inner key in either position. A shared source composes with the lookup inside `const` and a
+per-row source maps the lookup over each row's collection. After scalar factoring,
+`(𝐶 ≫ 𝑓) ▷ const ▷ strength_over ≫ (.1 ≫ 𝐿) ▷ map` becomes
+`(𝐶 ≫ 𝑓 ≫ 𝐿) ▷ const ▷ strength_over ≫ .1 ▷ map`.
+
+Operations after the chosen prefix stay in the mapped body. Scalar and aggregate factoring
+leave plain field reads, conditional reads, and bodies that narrow keys in place.
 Each collection keeps its key binder and function kind. The strength builtin's input and
 result share its quantifier, and each retargeted body node keeps its own. An inner source whose result
 type depends on the enclosing row keeps its original collection type.

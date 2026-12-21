@@ -21,9 +21,9 @@
 //! [`TypedExprNode::Compose`] and fire on the first matching pair.
 //!
 //! The **Iteration-guarded?** column flags whether a rule is gated on
-//! [`is_iteration`].  A rule is *unguarded* (✓ — always safe) iff it
-//! preserves every sub-expression of the input (and therefore every
-//! `iterate` inside any of them).  A *guarded* rule (✗) drops or relocates a
+//! [`is_iteration`]. An unguarded rule (✓) preserves every `iterate` source.
+//! A rule can discard a sub-expression after establishing it contains no source.
+//! A guarded rule (✗) drops or relocates a
 //! sub-expression whose purity it cannot verify; it must not fire on a
 //! sub-tree containing an `iterate`, because an `Apply(_, Iterate)` at a
 //! chain head *is* the iteration source for everything downstream — dropping
@@ -45,6 +45,7 @@
 //! | Apply-zip | `⟨x, ⟨F, G⟩ ≫ zip⟩ ≫ apply` | `⟨⟨x, F⟩ ≫ apply, ⟨x, G⟩ ≫ apply⟩` | ✗ (duplicates `x`) |
 //! | Apply-constant-valued | `⟨x, h ≫ const⟩ ≫ apply` | `h` | ✗ (drops `x`) |
 //! | Product eta | `⟨f ≫ .0, f ≫ .1⟩` | `f` | ✗ (collapses) |
+//! | Map-domain lookup | `(xs ▷ map_domain) ≫ xs ▷ map` | `xs` | ✓ |
 //! | Flatten compose | `Compose([…, Compose([…]), …])` | `Compose([…flat…])` | ✓ |
 //! | Zip distribute | `⟨f0, f1⟩ ≫ ⟨g, h⟩` (if g,h will simplify), zips of any arity | `⟨⟨f0, f1⟩ ≫ g, ⟨f0, f1⟩ ≫ h⟩` | ✗ (restructures) |
 //! | Uncurry of a nest | `(s ≫ curry(g)) ▷ uncurry(n)` and the forms in [`try_uncurry_curried`] | `⟨⟨.0 ≫ s, .1⟩, .2, …⟩ ≫ (g ▷ uncurry(n − 1))` | ✗ (drops structure) |

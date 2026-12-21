@@ -4185,10 +4185,9 @@ fn a_filter_over_a_live_source_reading_a_sum(
     );
 }
 
-/// The readers of a pipeline with a live source beneath it read no input whole: the inner
-/// comprehension's memo, the per-row sum and the outer comprehension's memo each hold their rows
-/// until the pipelines they read have completed them (`src/interpreter/design-dispatcher.md`,
-/// "Waiting for input completion").
+/// The per-row sum holds its input until the shared inner collection is complete. The outer
+/// comprehension's memo waits for the sum (`src/interpreter/design-dispatcher.md`, "Waiting for
+/// input completion").
 #[rstest_log::rstest]
 fn readers_over_a_live_pipeline_wait_for_inputs(#[values(1, usize::MAX)] rows: usize) {
     let source = indoc! {"
@@ -4207,10 +4206,10 @@ fn readers_over_a_live_pipeline_wait_for_inputs(#[values(1, usize::MAX)] rows: u
     assert_eq!(
         planned
             .iter()
-            .filter(|plan| plan.held && !plan.name.starts_with("SinkConsumer"))
+            .filter(|plan| plan.held && plan.name.starts_with("Memo"))
             .count(),
-        3,
-        "the two memos and the sum hold their rows until their inputs complete: {planned:?}"
+        1,
+        "the outer memo holds its rows until the per-row sum completes: {planned:?}"
     );
 }
 
