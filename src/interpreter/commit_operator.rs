@@ -5984,6 +5984,7 @@ impl InductionDriverProducer {
         if state.source_fully_released {
             return self.render(state, true, &[], &Predicate::False);
         }
+        let mut gaps = Predicate::False;
         let levels_above = state.window.levels_above();
         if let Some(src) = state.source.read_new(
             &*state.source_producer,
@@ -5995,10 +5996,10 @@ impl InductionDriverProducer {
                 let Tile::DataFunction { domain, .. } = &src else {
                     unreachable!("a drive's source is a collection")
                 };
-                state.source_absent = state.source_absent.union(
-                    &src.level_statement()
-                        .minus(&Predicate::from_column_value(domain)),
-                );
+                gaps = src
+                    .level_statement()
+                    .minus(&Predicate::from_column_value(domain));
+                state.source_absent = state.source_absent.union(&gaps);
             }
             // The rows of one level the source will gain no more items beneath — one of the
             // two halves of a row being answerable as a whole, `rows_without_pending_positions` below being
@@ -6214,12 +6215,10 @@ impl InductionDriverProducer {
                 state.source_producer.release(rows);
             }
         }
-        if !state.source_absent.is_false() {
+        if !gaps.is_false() {
             state
                 .source_producer
-                .release(TileGuard::Function(FunctionGuard::Domain(
-                    state.source_absent.clone(),
-                )));
+                .release(TileGuard::Function(FunctionGuard::Domain(gaps)));
         }
         self.render(state, done, &complete_rows, &read_past)
     }
@@ -9386,9 +9385,8 @@ mod tests {
         }
     }
 
-    /// A live loop source whose rows a filter has removed: every row of `items` is marked
-    /// deleted, the source calls them complete, and the tile is not terminal. It records
-    /// every release it receives.
+    /// A filtered live source records every release it receives. The default
+    /// fixture marks every row deleted and complete while the source stays open.
     struct FilteredLiveSource {
         tiling: Tiling,
         tile: Tile,
@@ -9462,11 +9460,7 @@ mod tests {
         }
     }
 
-    /// The induction driver releases the rows a filter removed once it reads past them, as
-    /// the transaction driver does: no decision is emitted for one, so no store release ever
-    /// reaches it. Over a live source filtered to nothing, it releases both rows.
-    #[test]
-    fn induction_driver_releases_filtered_rows_it_reads_past() {
+    fn filtered_induction(source: FilteredLiveSource) -> (Arc<FanOut>, Box<dyn TileProducer>) {
         let acc = acct("acc");
         let store = InductionStore::new(
             vec![(acc.clone(), Arc::new(Constant::new(int(0), value_extent())))],
@@ -9477,8 +9471,6 @@ mod tests {
         );
         let set_body = store.body_input_setter();
         let fan = Arc::new(FanOut::new_cyclic(Arc::new(store)));
-        let source = FilteredLiveSource::new(&[10, 20]);
-        let released = source.released.clone();
         let driver = InductionDriver::new(
             fan.slot(),
             Arc::new(source),
@@ -9493,7 +9485,60 @@ mod tests {
         let op = fan.slot();
         let guard = op.tiling().universal_guard();
         let mut cx = SubscribeContext::new();
-        let _producer = op.clone().subscribe(guard, Box::new(|| {}), &mut cx);
+        (fan, op.subscribe(guard, Box::new(|| {}), &mut cx))
+    }
+
+    #[test]
+    fn induction_states_a_gap_beyond_a_pending_item_without_releasing_it_again() {
+        let source = FilteredLiveSource {
+            tiling: Tiling::data_function(Extent::UInt, Tiling::cells(value_extent())),
+            tile: Tile::data_function(
+                Tile::from_uints(vec![0, 2]),
+                Box::new(Tile::from_ints(vec![10, 20])),
+                Predicate::at_or_below(Value::UInt(2)).union(&Predicate::point(Value::UInt(4))),
+                BitSet::new(),
+            ),
+            released: Arc::default(),
+        };
+        let released = source.released.clone();
+        let (fan, _reader) = filtered_induction(source);
+        step_induction(&fan, &Extent::UInt, 0..0);
+        let drive = drive_of(&fan);
+        for _ in 0..2 {
+            drive.consume_in_pipeline(
+                InputId::ONLY,
+                drive.input_tiling(InputId::ONLY).universal_guard(),
+            );
+            let complete = drive
+                .get_impl(drive.tiling().universal_guard())
+                .level_statement();
+            for key in 0..=4 {
+                assert_eq!(
+                    complete.contains(&Value::UInt(key)),
+                    matches!(key, 0 | 1 | 4),
+                    "the emitted position and proven gaps stay complete at {key}"
+                );
+            }
+        }
+        let releases = released.read().unwrap();
+        assert_eq!(
+            releases
+                .iter()
+                .filter(|guard| guard.covers_path(&[Value::UInt(4)]))
+                .count(),
+            1,
+            "a wake without source news does not release the scattered gap again"
+        );
+    }
+
+    /// The induction driver releases the rows a filter removed once it reads past them, as
+    /// the transaction driver does: no decision is emitted for one, so no store release ever
+    /// reaches it. Over a live source filtered to nothing, it releases both rows.
+    #[test]
+    fn induction_driver_releases_filtered_rows_it_reads_past() {
+        let source = FilteredLiveSource::new(&[10, 20]);
+        let released = source.released.clone();
+        let (fan, _reader) = filtered_induction(source);
         step_induction(&fan, &Extent::UInt, 0..2);
         let both = |g: &TileGuard| (0..2).all(|p| g.covers_path(&[Value::UInt(p)]));
         assert!(

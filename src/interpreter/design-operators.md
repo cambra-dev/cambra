@@ -2638,7 +2638,8 @@ with every path before it. Releasing a prefix the source has not called
 complete would name a position still to arrive, and a drive placed across a reload resumes past
 whatever its predecessor released. A transaction driver releases exact decided-absent regions without requiring a prefix.
 
-A flat induction driver also releases keys the source proves absent beyond its consumed prefix.
+A flat induction driver releases newly proven gaps beyond its consumed prefix when it reads
+them. A store notification alone does not repeat the release.
 It records that absence independently of the next item to execute. Such keys require no decision
 and do not permit a delivered item to run out of order. Completion of a whole child domain closes
 its enclosing row, including when the source states completion only at the child level.
