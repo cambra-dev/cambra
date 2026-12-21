@@ -672,12 +672,49 @@ fn classify_txn_binding(def: &Expr) -> TxnBinding {
 /// It runs on a decision as it is recognized, and again on an induction writer's
 /// once `plan_loops` has planned the loops inside it: planning an inner loop can leave a binding
 /// the first pass had to keep.
-fn inline_decision_lets(mut decision: Expr) -> Expr {
+fn inline_decision_lets(decision: Expr) -> Expr {
+    inline_with_reads(decision).0
+}
+
+/// A lower bound on free term occurrences in the returned subtree. Two reads
+/// already rule out inlining. A missing read proves nothing: loops, places and
+/// held terms in types are left to the exact count.
+type DecisionReads = HashMap<Name, u8>;
+
+fn inline_with_reads(mut decision: Expr) -> (Expr, DecisionReads) {
+    use crate::ccl::scope::{ScopedItemMut, for_each_scoped_item_mut};
+    let mut reads = DecisionReads::new();
     if is_a_loop(&decision) {
-        return decision;
+        return (decision, reads);
     }
-    decision.walk_children_mut(|child| {
-        *child = inline_decision_lets(std::mem::replace(child, Expr::lit(crate::ccl::Lit::Unit)));
+    let mut scope = Vec::new();
+    let mut repeated = false;
+    for_each_scoped_item_mut(&mut decision, &mut |item| match item {
+        ScopedItemMut::Scope(names) => {
+            scope.clear();
+            scope.extend_from_slice(names);
+        }
+        ScopedItemMut::VarRef(name) => {
+            reads.insert(name.clone(), 1);
+        }
+        ScopedItemMut::PlaceRef(_) | ScopedItemMut::KeyRef(_) => {}
+        ScopedItemMut::Child(child) => {
+            let input = std::mem::replace(child, Expr::lit(crate::ccl::Lit::Unit));
+            let (output, mut inside) = inline_with_reads(input);
+            *child = output;
+            // A let opens exactly one scope, for its body only.
+            for name in &scope {
+                repeated |= inside.remove(name) == Some(2);
+            }
+            // Move the smaller map into the larger one, so a chain of lets
+            // never copies the whole body's table at each step.
+            if reads.len() < inside.len() {
+                std::mem::swap(&mut reads, &mut inside);
+            }
+            for (name, count) in inside {
+                reads.entry(name).and_modify(|n| *n = 2).or_insert(count);
+            }
+        }
     });
     match decision.node {
         TypedExprNode::Let {
@@ -691,7 +728,8 @@ fn inline_decision_lets(mut decision: Expr) -> Expr {
                 binder: crate::ccl::ty::FunBinder::None,
                 ..
             }
-        ) && count_free(&binding.name, &body) == 1
+        ) && !repeated
+            && count_free(&binding.name, &body) == 1
             && !holds(&bound_expr, &|e| {
                 is_a_loop(e) || matches!(e.node, TypedExprNode::Builtin(Builtin::FinalRead))
             })
@@ -699,9 +737,11 @@ fn inline_decision_lets(mut decision: Expr) -> Expr {
             && !rebinds_any(&body, &free_names(&bound_expr)) =>
         {
             Subst::discharge_in_place(&mut body, &binding.name, &bound_expr);
-            *body
+            // A read may have been in a type alone. No pre-substitution
+            // occurrence is evidence about the new body.
+            (*body, DecisionReads::new())
         }
-        node => Expr { node, ..decision },
+        node => (Expr { node, ..decision }, reads),
     }
 }
 
@@ -2070,6 +2110,95 @@ fn hist_ty_field(hist_ty: &Type, field: &Label) -> Type {
 mod tests {
     use super::*;
     use crate::ccl::{FieldKey, V_FIRED, V_IDLE};
+
+    fn decision_id() -> Expr {
+        let int = Type::Base(crate::ccl::BaseType::Int);
+        Expr::builtin(Builtin::Id).with_ty(Type::fun(int.clone(), int))
+    }
+
+    #[test]
+    fn decision_reads_saturate_and_an_unused_binding_is_not_a_single_read() {
+        let f = Name::fresh("f");
+        let ty = decision_id().ty;
+        let many = Expr::tuple((0..300).map(|_| tvar(&f, ty.clone())).collect())
+            .with_ty(Type::Tuple(vec![ty.clone(); 300]));
+        let (body, counts) = inline_with_reads(many);
+        assert_eq!(counts[&f], 2);
+        let unused = Name::fresh("unused");
+        let inner = Expr::let_in(binding(unused, ty.clone()), decision_id(), body);
+        let input = Expr::let_in(binding(f, ty), decision_id(), inner);
+        assert_eq!(inline_decision_lets(input.clone_preserving_ids()), input);
+    }
+
+    #[test]
+    fn a_decision_let_shadows_its_body_but_not_its_definition() {
+        let f = Name::fresh("f");
+        let ty = decision_id().ty;
+        let body = Expr::tuple(vec![tvar(&f, ty.clone()), tvar(&f, ty.clone())])
+            .with_ty(Type::Tuple(vec![ty.clone(), ty.clone()]));
+        let read = tvar(&f, ty.clone());
+        let occurrence = read.node_id();
+        let nested = Expr::let_in(binding(f.clone(), ty.clone()), read, body);
+        let nested_id = nested.node_id();
+        let input = Expr::let_in(binding(f, ty), decision_id(), nested);
+        let (result, counts) = inline_with_reads(input);
+        assert_eq!(result.node_id(), nested_id);
+        assert!(counts.is_empty());
+        let TypedExprNode::Let {
+            binding,
+            bound_expr,
+            body,
+        } = result.node
+        else {
+            panic!("the inner decision keeps its two reads")
+        };
+        assert_eq!(bound_expr.node_id(), occurrence);
+        assert_eq!(*bound_expr, decision_id());
+        assert_eq!(count_free(&binding.name, &body), 2);
+    }
+
+    #[test]
+    fn an_inlined_decision_leaves_the_enclosing_count_to_the_rewritten_body() {
+        let outer = Name::fresh("outer");
+        let inner = Name::fresh("inner");
+        let ty = decision_id().ty;
+        let use_inner = tvar(&inner, ty.clone());
+        let occurrence = use_inner.node_id();
+        let nested = Expr::let_in(
+            binding(inner, ty.clone()),
+            tvar(&outer, ty.clone()),
+            use_inner,
+        );
+        let (rewritten, counts) = inline_with_reads(nested.clone_preserving_ids());
+        assert!(counts.is_empty());
+        assert_eq!(count_free(&outer, &rewritten), 1);
+        let input = Expr::let_in(binding(outer, ty), decision_id(), nested);
+        let result = inline_decision_lets(input);
+        assert_eq!(result, decision_id());
+        assert_eq!(result.node_id(), occurrence);
+    }
+
+    #[test]
+    fn a_decision_let_has_a_second_read_in_a_family_argument() {
+        use crate::ccl::{FamilyApp, TypeParam};
+        use std::rc::Rc;
+
+        let f = Name::fresh("f");
+        let ty = decision_id().ty;
+        let arg = Rc::new(tvar(&f, ty.clone()));
+        let family = TypeParam::declared_family("Result", 1);
+        let applied = Type::FamilyApp(FamilyApp::new(family, vec![arg]));
+        let body = Expr::tuple(vec![
+            tvar(&f, ty.clone()),
+            tvar(&Name::fresh("answer"), applied.clone()),
+        ])
+        .with_ty(Type::Tuple(vec![ty.clone(), applied]));
+        let (body, counts) = inline_with_reads(body);
+        assert_eq!(counts[&f], 1);
+        assert_eq!(count_free(&f, &body), 2);
+        let input = Expr::let_in(binding(f, ty), decision_id(), body);
+        assert_eq!(inline_decision_lets(input.clone_preserving_ids()), input);
+    }
 
     #[test]
     fn a_transaction_decision_factors_all_source_arms_and_deduplicates_snapshots() {
