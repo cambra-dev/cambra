@@ -40,18 +40,18 @@ use crate::{
         commit_operator::{
             CommitOperator, InductionDriver, InductionStore, StoreDenseRead, StoreFinalRead,
             TransactDriver, TransactWriter as CommitWriter, TransactionReplies, full_store_tiling,
-            nested_engines_tiling, store_value_now,
+            nested_engines_tiling, store_frontier, store_value_now,
         },
         operator_graph::{record_kept_operators, record_sink},
         scalar_expr,
         tile_operators::{
-            Aggregate, CheckedLookup, Constant, Converse, ExtractAggregate, ExtractFinal, FanOut,
-            Filter, FlattenTupleDomain, IterateExtent, Lookup, MakeRecord, MapAggregate, MapDomain,
-            MapExtractAggregate, MapResult, MapResultToConst, MapResultToConstMode,
-            MapResultWithSource, MaterializeValue, Memo, PermuteRecordDomain, Product,
-            ReadingSource, Readings, Restrict, SelectField, SlotReader, TileOperator, Tiling,
-            Uncurry, UnionOperator, VariantIs, VariantProject, VariantWrap, Version, zip_arms_at,
-            zip_arms_named_at,
+            Aggregate, CheckedLookup, Constant, Converse, CycleSlot, ExtractAggregate,
+            ExtractFinal, FanOut, Filter, FlattenTupleDomain, IterateExtent, Lookup, MakeRecord,
+            MapAggregate, MapDomain, MapExtractAggregate, MapResult, MapResultToConst,
+            MapResultToConstMode, MapResultWithSource, MaterializeValue, Memo, PermuteRecordDomain,
+            Product, ReadingSource, Readings, Restrict, SelectField, SlotReader, TileOperator,
+            Tiling, Uncurry, UnionOperator, VariantIs, VariantProject, VariantWrap, Version,
+            zip_arms_at, zip_arms_named_at,
         },
         tuple_field,
         uint_of_row,
@@ -118,6 +118,7 @@ pub fn convert_to_operators(
     ctx: &mut OpConversionContext,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
     [ctx.reading_a_source] = nodes_reaching(expr, [reads_a_source]);
+    ctx.prepare_clocks(expr)?;
     let op = convert_root(expr, ctx)?;
     // A pure program has one synthetic output, so its sink belongs to the
     // expression that produced it — the program root.
@@ -235,6 +236,7 @@ pub fn convert_outputs_to_operators(
     ctx: &mut OpConversionContext,
 ) -> Result<OutputOperators, ConversionError> {
     [ctx.reading_a_source] = nodes_reaching(expr, [reads_a_source]);
+    ctx.prepare_clocks(expr)?;
     convert_outputs(expr, ctx)
 }
 
@@ -469,6 +471,125 @@ struct StoreReadInfo {
     kind: StoreReadKind,
 }
 
+/// Each observable realm is a group of logical stores sharing a physical clock.
+/// The binding graph gives both feedback edges and transitive reload dependencies.
+#[derive(Default)]
+struct ClockPlan<'a> {
+    realms: Vec<(&'a Type, Vec<&'a Expr>)>,
+    observed: Vec<Type>,
+    definitions: HashMap<Name, &'a Expr>,
+}
+impl<'a> ClockPlan<'a> {
+    fn collect(&mut self, e: &'a Expr) {
+        match &e.node {
+            TypedExprNode::Let {
+                binding,
+                bound_expr,
+                ..
+            } => {
+                self.definitions.insert(binding.name.clone(), bound_expr);
+            }
+            TypedExprNode::Transact {
+                domain,
+                parameter: None,
+                ..
+            } if domain.is_txn() => {
+                if let Some((_, stores)) = self.realms.iter_mut().find(|(d, _)| *d == domain) {
+                    stores.push(e);
+                } else {
+                    self.realms.push((domain, vec![e]));
+                }
+            }
+            TypedExprNode::Apply { argument, function }
+                if as_builtin(function) == Some(Builtin::HistoryRead) =>
+            {
+                let component = match &argument.node {
+                    TypedExprNode::Tuple(parts) => &parts[0],
+                    _ => argument,
+                };
+                self.observed.push(
+                    component
+                        .ty
+                        .domain()
+                        .expect("a history observes a transaction stream"),
+                );
+            }
+            _ => {}
+        }
+        e.walk_children(|child| self.collect(child));
+    }
+
+    fn of(expr: &'a Expr) -> Self {
+        let mut plan = Self::default();
+        plan.collect(expr);
+        plan
+    }
+
+    /// A position allocator has a single lifetime. Keep its owner only as a unit,
+    /// and only if the same writers still consume the same bindings. A fan shared
+    /// across old stores must not keep a removed writer alive.
+    fn retained(
+        &self,
+        predecessor: &OperatorMap,
+        correspondence: &Correspondence,
+    ) -> HashMap<NodeId, usize> {
+        let mut retained = HashMap::new();
+        if predecessor.entries.is_empty() {
+            return retained;
+        }
+        let mut sizes = HashMap::<usize, usize>::new();
+        for store in predecessor.stores() {
+            *sizes.entry(store.fan.id()).or_default() += 1;
+        }
+        for (domain, stores) in &self.realms {
+            let size = if self.observed.contains(domain) {
+                stores.len()
+            } else {
+                1
+            };
+            for group in stores.chunks(size) {
+                let mut owners = HashSet::new();
+                let mut inputs = HashSet::new();
+                if group.iter().all(|e| {
+                    let Some(entry) = correspondence
+                        .previous(e.node_id())
+                        .and_then(|id| predecessor.entries.get(&id))
+                    else {
+                        return false;
+                    };
+                    let Recorded::Store(store) = entry else {
+                        return false;
+                    };
+                    let id = store.fan.id();
+                    owners.insert(id);
+                    self.inputs(e, &mut inputs);
+                    owners.len() == 1 && sizes[&id] == size && !store.fan.released_in_full()
+                }) && inputs
+                    .into_iter()
+                    .all(|id| correspondence.previous(id).is_some())
+                {
+                    let owner = owners.into_iter().next().expect("nonempty clock");
+                    for store in group {
+                        retained.insert(store.node_id(), owner);
+                    }
+                }
+            }
+        }
+        retained
+    }
+    fn inputs(&self, e: &Expr, seen: &mut HashSet<NodeId>) {
+        if !seen.insert(e.node_id()) {
+            return;
+        }
+        if let TypedExprNode::Var(name) = &e.node
+            && let Some(bound) = self.definitions.get(name)
+        {
+            self.inputs(bound, seen);
+        }
+        e.walk_children(|child| self.inputs(child, seen));
+    }
+}
+
 /// Compilation context for tile compilation.
 ///
 /// Bundles the variable scope stack with the data-source registry needed to
@@ -476,6 +597,12 @@ struct StoreReadInfo {
 /// at compile time.
 #[derive(Default)]
 pub struct OpConversionContext {
+    /// Stores waiting to fill their seed and writer slots, in scope order.
+    clocks: HashMap<NodeId, (CommitClock, CommitLayout)>,
+    /// Physical owners whose whole input graph survives the handover.
+    kept_clocks: HashMap<NodeId, usize>,
+    /// A read on a path to its own owner needs a weak fan slot.
+    feedback: HashSet<(usize, NodeId)>,
     /// The level the node being converted sits at: how many levels of its input are the
     /// iteration it is lifted over, rather than part of the element it takes. The AST
     /// around the node sets it and no tiling is read for it
@@ -1144,6 +1271,48 @@ impl OpConversionContext {
         Ok(())
     }
 
+    /// When a realm exposes a history, every transaction in the realm contributes to its
+    /// positions. Allocate their common owner before binding the first logical store.
+    fn prepare_clocks(&mut self, expr: &Expr) -> Result<(), ConversionError> {
+        let plan = ClockPlan::of(expr);
+        self.kept_clocks = plan.retained(&self.offer.operators, &self.correspondence);
+        for (domain, stores) in &plan.realms {
+            if stores.len() < 2
+                || !plan.observed.contains(domain)
+                || self.kept_clocks.contains_key(&stores[0].node_id())
+            {
+                continue;
+            }
+            let _scope = crate::ccl::provenance::converting(stores[0].node_id());
+            let mut inputs = CommitInputs::default();
+            let mut layouts = Vec::new();
+            for store in stores {
+                let TypedExprNode::Transact { keys, writers, .. } = &store.node else {
+                    unreachable!()
+                };
+                layouts.push(reserve_store(
+                    &mut inputs,
+                    keys,
+                    writers,
+                    &key_value_types(store),
+                    &self.var_paths[&store.node_id()],
+                    self,
+                )?);
+            }
+            let clock = inputs.finish();
+            // A feedback slot must not retain its own owner. Trace through let bindings
+            // as well as direct calls, keeping the owner on external reads.
+            let mut inputs = HashSet::new();
+            for (store, layout) in stores.iter().zip(layouts) {
+                plan.inputs(store, &mut inputs);
+                self.clocks.insert(store.node_id(), (clock.clone(), layout));
+            }
+            self.feedback
+                .extend(inputs.into_iter().map(|node| (clock.fan.id(), node)));
+        }
+        Ok(())
+    }
+
     /// Build the store `bound_expr` describes, or keep the one the previous
     /// version built at the node it corresponds to, and register it under `name`.
     ///
@@ -1175,10 +1344,12 @@ impl OpConversionContext {
             "the identity walk and conversion disagree about how many variables this store declares"
         );
 
-        let correspondent = self
-            .reads_only_kept(bound_expr)
-            .then(|| self.correspondent(bound_expr))
-            .flatten();
+        let keep = if domain.is_txn() {
+            self.kept_clocks.contains_key(&node)
+        } else {
+            self.reads_only_kept(bound_expr)
+        };
+        let correspondent = keep.then(|| self.correspondent(bound_expr)).flatten();
         // A spent store answers its variable reads with nothing, so it is rebuilt
         // and reseeded from the value it is still holding — the handover carries
         // that value whatever the operator can produce
@@ -1187,36 +1358,41 @@ impl OpConversionContext {
         let spent = correspondent
             .as_ref()
             .is_some_and(|e| e.fan().released_in_full());
-        let info = match correspondent {
-            Some(Recorded::Store(info)) if !spent => {
-                self.reuse.kept += 1;
-                trace!("keeping store for binding {name}");
-                // The store's own iteration inputs stay in the running graph and
-                // this compilation does not walk to them, so they are re-recorded
-                // here rather than at `iteration_input`.
-                self.keep_region(bound_expr, &info.fan);
-                for output in info.keys.values().filter_map(|key| key.by_item.as_ref()) {
-                    output.readers.with_input(record_kept_operators);
+        let info = if let Some((clock, layout)) = self.clocks.remove(&node) {
+            self.rebuilt.insert(name.clone());
+            wire_store(clock, layout, keys, writers, &paths, self)?
+        } else {
+            match correspondent {
+                Some(Recorded::Store(info)) if !spent => {
+                    self.reuse.kept += 1;
+                    trace!("keeping store for binding {name}");
+                    // The store's own iteration inputs stay in the running graph and
+                    // this compilation does not walk to them, so they are re-recorded
+                    // here rather than at `iteration_input`.
+                    self.keep_region(bound_expr, &info.fan);
+                    for output in info.keys.values().filter_map(|key| key.by_item.as_ref()) {
+                        output.readers.with_input(record_kept_operators);
+                    }
+                    info
                 }
-                info
-            }
-            Some(Recorded::Operator(_)) => unreachable!(
-                "a `Transact` node's entry is a store: `bind_store` is the only site that \
+                Some(Recorded::Operator(_)) => unreachable!(
+                    "a `Transact` node's entry is a store: `bind_store` is the only site that \
 records one and the only site a `Transact` reaches"
-            ),
-            correspondent => {
-                trace!("building store for binding {name}");
-                if correspondent.is_none() {
-                    self.rebuilt.insert(name.clone());
+                ),
+                correspondent => {
+                    trace!("building store for binding {name}");
+                    if correspondent.is_none() {
+                        self.rebuilt.insert(name.clone());
+                    }
+                    build_transact_store(
+                        keys,
+                        writers,
+                        domain,
+                        &key_value_types(bound_expr),
+                        &paths,
+                        self,
+                    )?
                 }
-                build_transact_store(
-                    keys,
-                    writers,
-                    domain,
-                    &key_value_types(bound_expr),
-                    &paths,
-                    self,
-                )?
             }
         };
         let info = StoreReadInfo {
@@ -1585,11 +1761,34 @@ in it has a correspondent",
     ///
     /// `predecessor` is the operator map the reload would offer: the reloaded
     /// branch's own, or the parent's for branch-and-reload.
-    pub fn state_conflicts(&self, predecessor: &OperatorMap, planned: &Expr) -> Vec<StateConflict> {
+    pub fn state_conflicts(
+        &self,
+        predecessor: &OperatorMap,
+        previous: &Expr,
+        planned: &Expr,
+    ) -> Vec<StateConflict> {
         let identities = state_identities(planned);
         let declared = identities.declared();
         let held = predecessor.live_state();
         let mut out = Vec::new();
+
+        let mut pending = predecessor
+            .stores()
+            .filter(|store| store.kind == StoreReadKind::Commit && store.fan.holds_history())
+            .map(|store| store.fan.id())
+            .collect::<HashSet<_>>();
+        if !pending.is_empty() {
+            let correspondence = Correspondence::of(&crate::ccl::diff::diff(previous, planned));
+            for owner in ClockPlan::of(planned)
+                .retained(predecessor, &correspondence)
+                .values()
+            {
+                pending.remove(owner);
+            }
+            if !pending.is_empty() {
+                out.push(StateConflict::PendingHistory);
+            }
+        }
 
         // What `@LoadFrom(x)` reads, which decides two things: a site addressing a
         // variable no predecessor holds is refused here rather than at
@@ -4223,6 +4422,65 @@ fn build_commit_store(
     paths: &[VarPath],
     ctx: &mut OpConversionContext,
 ) -> Result<StoreReadInfo, ConversionError> {
+    let mut inputs = CommitInputs::default();
+    let layout = reserve_store(&mut inputs, keys, writers, value_tys, paths, ctx)?;
+    wire_store(inputs.finish(), layout, keys, writers, paths, ctx)
+}
+
+/// A logical store retains the extents of its own proposals and the numbering of its
+/// reply taps. Only writer slots and the position counter are numbered across the realm.
+struct CommitLayout {
+    offset: usize,
+    per_writer_taps: Vec<Vec<(Label, Type)>>,
+    key_extent: Extent,
+    value_extent: Extent,
+    keys_map: HashMap<Label, KeyReadInfo>,
+    seed_slots: Vec<CycleSlot<dyn TileOperator>>,
+    reply_taps: Vec<Arc<TransactionReplies>>,
+    fans: Vec<Arc<FanOut>>,
+    read_keys: Vec<Vec<Value>>,
+}
+
+#[derive(Default)]
+struct CommitInputs {
+    previous: u64,
+    seeds: Vec<super::commit_operator::CellSeed<CycleSlot<dyn TileOperator>>>,
+    values: HashMap<SmolStr, Tiling>,
+    reads: Vec<Vec<Value>>,
+    writes: Vec<Vec<Value>>,
+    completion: Vec<Vec<Value>>,
+    taps: Vec<Arc<TransactionReplies>>,
+    outputs: Vec<crate::interpreter::dispatcher::Output>,
+}
+
+#[derive(Clone)]
+struct CommitClock {
+    commit: Arc<CommitOperator>,
+    fan: Arc<FanOut>,
+}
+
+impl CommitInputs {
+    fn finish(self) -> CommitClock {
+        let commit = Arc::new(
+            CommitOperator::with_seed_slots(self.seeds, self.values, self.reads, self.writes)
+                .resume_after(self.previous)
+                .with_completion_keys(Some(self.completion))
+                .with_taps(self.taps, self.outputs),
+        );
+        let fan = Arc::new(FanOut::new_cyclic(commit.clone()));
+        CommitClock { commit, fan }
+    }
+}
+
+/// Reserve the keys and slots without converting any initializer or writer yet.
+fn reserve_store(
+    inputs: &mut CommitInputs,
+    keys: &[TransactKey],
+    writers: &[WriterSite],
+    value_tys: &HashMap<Label, Type>,
+    paths: &[VarPath],
+    ctx: &OpConversionContext,
+) -> Result<CommitLayout, ConversionError> {
     // Each variable becomes an arm of the store's key space, tagged by its
     // `field_key`; the store is one `CommitOperator` over them all (one commit
     // clock, so writes to different keys commit atomically and disjoint
@@ -4250,7 +4508,7 @@ fn build_commit_store(
     // literal init is a constant; a computed init streams to its value).
     let mut seed_ops = Vec::new();
     let mut cell_indices = HashMap::new();
-    let continues = ctx.store_continues(keys, paths);
+    let mut seed_slots = Vec::new();
 
     // The store-wide per-commit value extent types a *proposal's* write set
     // cell (`proposal_stream_tiling`). It can hold a replacement for any key, so
@@ -4268,28 +4526,8 @@ fn build_commit_store(
         if !value_extents.contains(&key_value_extent) {
             value_extents.push(key_value_extent.clone());
         }
-        // Seed the key from the value the retired version left this variable
-        // holding, or from the key's (literal or computed) init when this
-        // version introduces it. Rebuilding a commit store therefore changes how
-        // a transaction decides without discarding what it has committed — the
-        // same rule the induction path follows, and the reason state is keyed by
-        // variable rather than by store.
-        let carried = ctx.offer.mutable_state.get(&paths[i]).map(|value| {
-            let Some((_, component)) = k.name.cell_part() else {
-                return value;
-            };
-            let Value::Record(fields) = value else {
-                unreachable!("state takeover checks the cell's product extent");
-            };
-            &fields[&component.runtime_key()]
-        });
-        let seed_op: Arc<dyn TileOperator> = match carried {
-            Some(carried) => {
-                trace!("resuming transactional {field} from the retired version's value");
-                Arc::new(Constant::new(carried.clone(), key_value_extent.clone()))
-            }
-            None => convert_impl(&k.init, None, ctx)?,
-        };
+        let seed_op = CycleSlot::new();
+        seed_slots.push(seed_op.clone());
         // The identity used at handover also groups a split cell's initializers.
         let cell = *cell_indices.entry(&paths[i]).or_insert_with(|| {
             seed_ops.push(Vec::new());
@@ -4413,22 +4651,100 @@ fn build_commit_store(
         .iter()
         .map(|w| w.read_keys.iter().map(runtime_key).collect())
         .collect();
-    let commit = CommitOperator::with_seed_cells(
-        seed_ops,
-        store_values,
-        read_keys.clone(),
-        writer_write_keys,
-    )
-    .with_completion_keys(completion)
-    .with_taps(
-        reply_taps.clone(),
-        fans.iter().map(|fan| fan.output()).collect(),
-    );
-    let setters: Vec<_> = (0..writers.len())
-        .map(|k| commit.writer_input_setter(k))
-        .collect();
-    let store_fan = Arc::new(FanOut::new_cyclic(Arc::new(commit)));
+    // Read the accepted frontier off the same publication as the carried
+    // values. An input release says which item to drive, never which tick a
+    // successful decision may take. Several logical stores can share this fan.
+    for store in ctx.offer.operators.stores() {
+        if store.kind == StoreReadKind::Commit
+            && store.carried_keys().any(|(path, _)| paths.contains(path))
+            && let Some(tile) = store.fan.cached_tile()
+            && let Some(frontier) = store_frontier(&tile)
+        {
+            inputs.previous = inputs.previous.max(frontier.value().as_uint());
+        }
+    }
+    let offset = inputs.reads.len();
+    inputs.seeds.extend(seed_ops);
+    for (label, tiling) in store_values {
+        if inputs.values.insert(label.clone(), tiling).is_some() {
+            return Err(ConversionError::Unsupported(format!(
+                "two transaction stores share key {label} in one realm"
+            )));
+        }
+    }
+    inputs.reads.extend(read_keys.iter().cloned());
+    inputs
+        .completion
+        .extend(completion.unwrap_or_else(|| writer_write_keys.clone()));
+    inputs.writes.extend(writer_write_keys);
+    inputs.taps.extend(reply_taps.iter().cloned());
+    inputs.outputs.extend(fans.iter().map(|fan| fan.output()));
+    Ok(CommitLayout {
+        offset,
+        per_writer_taps,
+        key_extent,
+        value_extent,
+        keys_map,
+        seed_slots,
+        reply_taps,
+        fans,
+        read_keys,
+    })
+}
 
+/// Convert each input where its let bindings are in scope, in the original dependency order.
+fn wire_store(
+    clock: CommitClock,
+    layout: CommitLayout,
+    keys: &[TransactKey],
+    writers: &[WriterSite],
+    paths: &[VarPath],
+    ctx: &mut OpConversionContext,
+) -> Result<StoreReadInfo, ConversionError> {
+    let CommitLayout {
+        offset,
+        per_writer_taps,
+        key_extent,
+        value_extent,
+        mut keys_map,
+        seed_slots,
+        reply_taps,
+        fans,
+        read_keys,
+    } = layout;
+    let continues = ctx.store_continues(keys, paths);
+    let runtime_key = |n: &Name| store_key(&n.field_key());
+    let store_fan = clock.fan;
+    for (i, k) in keys.iter().enumerate() {
+        let field = k.name.field_key();
+        let key_value_extent = &keys_map[&field].value_extent;
+        // Seed the key from the value the retired version left this variable
+        // holding, or from the key's (literal or computed) init when this
+        // version introduces it. Rebuilding a commit store therefore changes how
+        // a transaction decides without discarding what it has committed — the
+        // same rule the induction path follows, and the reason state is keyed by
+        // variable rather than by store.
+        let carried = ctx.offer.mutable_state.get(&paths[i]).map(|value| {
+            let Some((_, component)) = k.name.cell_part() else {
+                return value;
+            };
+            let Value::Record(fields) = value else {
+                unreachable!("state takeover checks the cell's product extent");
+            };
+            &fields[&component.runtime_key()]
+        });
+        let seed_op: Arc<dyn TileOperator> = match carried {
+            Some(carried) => {
+                trace!("resuming transactional {field} from the retired version's value");
+                Arc::new(Constant::new(carried.clone(), key_value_extent.clone()))
+            }
+            None => convert_impl(&k.init, None, ctx)?,
+        };
+        seed_slots[i].setter()(seed_op);
+    }
+    let setters: Vec<_> = (0..writers.len())
+        .map(|k| clock.commit.writer_input_setter(offset + k))
+        .collect();
     for (writer, ((set_writer, w), taps)) in setters
         .into_iter()
         .zip(writers.iter())
@@ -4512,9 +4828,9 @@ fn build_commit_store(
             // The driver is placed inside this store by `set_writer` below, so
             // its read of the store is a recurrence rather than a reader.
             store_fan
-                .view(StoreOutput::Decisions(writer))
+                .view(StoreOutput::Decisions(offset + writer))
                 .current_recurrence_slot(),
-            writer,
+            offset + writer,
             source_op,
             read_keys[writer].clone(),
             &write_keys,
@@ -5266,6 +5582,8 @@ impl<'e> StateIdentities<'e> {
 /// was counted in.
 #[derive(Debug)]
 pub enum StateConflict {
+    /// A clock that the replacement would rebuild still holds an unconsumed write.
+    PendingHistory,
     /// The new version does not declare it, so its value has nowhere to be
     /// seeded and would be discarded.
     Dropped { path: VarPath },
@@ -5423,6 +5741,10 @@ fn positions_named(region: &Predicate) -> String {
 impl std::fmt::Display for StateConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            StateConflict::PendingHistory => write!(
+                f,
+                "a transaction store being replaced still holds unread cell history"
+            ),
             StateConflict::Dropped { path } => write!(f, "{path} is no longer declared"),
             StateConflict::ViewOverHeldState { view, source } => write!(
                 f,
@@ -6063,7 +6385,11 @@ fn convert_cell_history(
         })
         .collect();
     Ok(Arc::new(StoreDenseRead::committed(
-        ctx.slot_read_by(&fan, argument),
+        if ctx.feedback.contains(&(fan.id(), argument.node_id())) {
+            fan.recurrence_slot()
+        } else {
+            ctx.slot_read_by(&fan, argument)
+        },
         parts,
         carried_extent(&keys),
     )))
@@ -6097,6 +6423,12 @@ fn convert_store_settled_read(
         // publishes. A scalar read takes the store's current value once in each version, so its
         // slot replaces no reader; a read per row reads the rows its predecessor left.
         match levels_above {
+            0 if info.kind == StoreReadKind::Commit
+                && ctx.feedback.contains(&(fan.id(), reader.node_id())) =>
+            {
+                fan.view(StoreOutput::Final(runtime_key.clone()))
+                    .current_recurrence_slot()
+            }
             0 if info.kind == StoreReadKind::Commit => fan
                 .view(StoreOutput::Final(runtime_key.clone()))
                 .current_slot(),
@@ -6131,7 +6463,11 @@ fn convert_store_read(
                     "transaction cell {store_name}.{field} requires a snapshot or final read"
                 ))
             })?;
-            Ok(ctx.slot_read_by(&tap.readers, reader))
+            if ctx.feedback.contains(&(info.fan.id(), reader.node_id())) {
+                Ok(ctx.slot_read_by(&tap.readers.published_by(&info.fan, true), reader))
+            } else {
+                Ok(ctx.slot_read_by(&tap.readers, reader))
+            }
         }
         // Each enclosing row has its own history. An accumulator holds its value
         // between writes. A reply appears only at the positions where it fired.

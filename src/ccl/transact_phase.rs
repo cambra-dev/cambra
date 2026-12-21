@@ -417,7 +417,6 @@ fn compile_blocks(
     // A store's own bindings may not depend on the completion of that same store.
     // Checked here rather than before the phase because the rule is per store, and the
     // partition is what says which awaits a given writer or seed is forbidden.
-    check_history_clocks(&stripped, &groups, &key_init)?;
     check_store_acyclicity(&stripped, &sites, &key_init, &groups)?;
 
     // Fold induction loops whose accumulator a commit decision reads out of the
@@ -3860,46 +3859,6 @@ fn observed_keys(e: &Expr) -> Option<Vec<&Name>> {
         ),
         _ => unreachable!("a history names a cell"),
     }
-}
-
-/// The clocks of independent stores in one realm can both allocate position one.
-/// Until the realm orders these commits, a program cannot observe both clocks.
-fn check_history_clocks(
-    e: &Expr,
-    groups: &[Vec<Name>],
-    keys: &HashMap<Name, MutVarDecl>,
-) -> Result<(), Located<String>> {
-    fn visit(
-        e: &Expr,
-        groups: &[Vec<Name>],
-        keys: &HashMap<Name, MutVarDecl>,
-        observed: &mut Vec<usize>,
-    ) -> Result<(), Located<String>> {
-        if let Some(parts) = observed_keys(e) {
-            let key = parts[0];
-            let index = groups
-                .iter()
-                .position(|g| g.contains(key))
-                .expect("a written cell has a store");
-            if observed
-                .iter()
-                .any(|&j| j != index && keys[&groups[j][0]].domain == keys[key].domain)
-            {
-                return Err(Located::new("histories from independent transaction stores in one realm do not yet share a commit clock".into(), e.node_id()));
-            }
-            if !observed.contains(&index) {
-                observed.push(index);
-            }
-        }
-        let mut result = Ok(());
-        e.walk_children(|child| {
-            if result.is_ok() {
-                result = visit(child, groups, keys, observed);
-            }
-        });
-        result
-    }
-    visit(e, groups, keys, &mut Vec::new())
 }
 
 /// Resolve `await_final(x)` for a mutable variable **no writer site writes**: replace it

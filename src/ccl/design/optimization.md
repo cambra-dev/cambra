@@ -1015,6 +1015,14 @@ A-normalization binding used once into that use, exposing the chain to both pass
 
 ### Committed cell histories
 
+A realm with an observed commit position has one physical sequencer. Each logical
+`Transact` still checks its own dependencies. For example, a completed value in one
+group can seed another group, and a history of the first can supply the source of a
+writer in the second. Conversion reserves writer and seed inputs before wiring them in
+the scope that supplies each one. The resulting recurrence advances any writer whose
+own inputs are ready. Other realms share no positions. If a realm exposes no positions,
+independent groups can choose local orders because no program observes their interleaving.
+
 After inlining, a read through a reference dispatches on its address just as a dereference
 does. Each arm reads the history or final value of one root. This puts each use in the
 ordinary transaction analysis before the stores are partitioned.

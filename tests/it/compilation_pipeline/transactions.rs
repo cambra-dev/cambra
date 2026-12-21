@@ -13627,8 +13627,8 @@ fn cell_history_closes_without_its_live_store_mate() {
 }
 
 #[test]
-fn cell_history_refuses_unrelated_clocks_in_one_realm() {
-    check_compile_error(
+fn cell_history_unrelated_writers_never_share_a_position() {
+    check_sink(
         indoc! {r#"
         a: Cell(Int) := 0
         b: Cell(Int) := 0
@@ -13636,9 +13636,10 @@ fn cell_history_refuses_unrelated_clocks_in_one_realm() {
             a += 1
         with begin():
             b += 1
-        (history(a), history(b))
+        out = test_sink()
+        out << sum([1 if i == j else 0 for i in keys(history(a)) for j in keys(history(b))])
     "#},
-        "independent transaction stores",
+        "[(): 0]",
     );
 }
 
@@ -14041,13 +14042,12 @@ fn a_returned_map_keeps_a_declared_reference_read() {
     flag: Cell(Int) := 1
     for n in [1, 1, 1]:
         with begin():
+            flag += n
             b += n
             if b != 2:
                 a += n
                 a += n
-    with begin():
-        flag += 1
-    r = ref(a) if await_final(flag) == 2 else ref(b)
+    r = ref(a) if await_final(flag) == 4 else ref(b)
     out = test_sink()
     out << (history(r), await_final(r))
 "#}, "[(): (_0: [1: 7, 3: 9], _1: 9)]")]
@@ -14098,8 +14098,8 @@ fn ref_history_consumes_the_target_only_on_await() {
 }
 
 #[test]
-fn ref_history_refuses_unrelated_clocks() {
-    check_compile_error(
+fn ref_history_observes_each_store() {
+    check_sink(
         indoc! {r#"
         a: Cell(Int) := 1
         b: Cell(Int) := 2
@@ -14107,9 +14107,10 @@ fn ref_history_refuses_unrelated_clocks() {
             a += 1
         with begin():
             b += 1
-        [history(r) for r in [ref(a), ref(b)]]
+        out = test_sink()
+        out << [sum([x for x in history(r)]) for r in [ref(a), ref(b)]]
     "#},
-        "independent transaction stores",
+        "[(): [2, 3]]",
     );
 }
 
@@ -14348,4 +14349,244 @@ fn ref_history_an_unused_read_does_not_retain_versions() {
         64,
     );
     assert!(peak["Commit"] <= 7, "{peak:?}");
+}
+
+/// Distinct commits in either order, with a shared position for a multi-cell write.
+#[test]
+fn realm_clock_independent_writers_share_one_order() {
+    let tile = run_pipeline(indoc! {r#"
+        a: Cell(Int) := 0
+        b: Cell(Int) := 1
+        c: Cell(Int) := 2
+        with begin():
+            a += 1
+            c += 1
+        with begin():
+            b += 1
+        (history(a), history(b), history(c))
+    "#});
+    assert!(tile.is_terminal(), "{tile:?}");
+    let Tile::Record { fields, .. } = tile else {
+        panic!("three histories")
+    };
+    let position = |name: &str, value: i64| {
+        let Tile::DataFunction {
+            domain, codomain, ..
+        } = &fields[name]
+        else {
+            panic!("a history")
+        };
+        assert_eq!(domain.len(), 1);
+        assert_eq!(codomain.index_at(0), Value::int(value));
+        domain.index_at(0)
+    };
+    let a = position("_0", 1);
+    let b = position("_1", 2);
+    assert_eq!(a, position("_2", 3));
+    assert!(matches!(
+        (a, b),
+        (Value::UInt(1), Value::UInt(2)) | (Value::UInt(2), Value::UInt(1))
+    ));
+}
+
+#[test]
+fn realm_clock_a_final_value_can_seed_a_later_group() {
+    check_sink(
+        indoc! {r#"
+        a: Cell(Int) := 1
+        for n in [1, 1]:
+            with begin():
+                a += n
+        h = history(a)
+        b: Cell(Int) := await_final(a)
+        with begin():
+            b += 4
+        out = test_sink()
+        out << (h, history(b))
+    "#},
+        "[(): (_0: [1: 2, 2: 3], _1: [3: 7])]",
+    );
+}
+
+#[test]
+fn realm_clock_a_history_can_drive_another_writer() {
+    check_sink(
+        indoc! {r#"
+        a: Cell(Int) := 1
+        b: Cell(Int) := 5
+        with begin():
+            a += 2
+        for x in history(a):
+            with begin():
+                b += x
+        out = test_sink()
+        out << (history(a), history(b))
+    "#},
+        "[(): (_0: [1: 3], _1: [2: 8])]",
+    );
+}
+
+#[test]
+fn realm_clock_a_named_realm_keeps_its_own_sequence() {
+    check_sink(
+        indoc! {r#"
+        import std::txn
+        type Audit = {}
+        instance txn::Realm(Audit)
+        a: Cell(Int) := 0
+        b: Cell(Int, Audit) := 1
+        with begin():
+            a += 1
+        with begin(Audit):
+            b += 2
+        out = test_sink()
+        out << (history(a), history(b))
+    "#},
+        "[(): (_0: [1: 1], _1: [1: 3])]",
+    );
+}
+
+#[test]
+fn realm_clock_an_idle_writer_settles_gaps_without_closing() {
+    let code = indoc! {r#"
+        a: Cell(Int) := 1
+        b: Cell(Int) := 5
+        with begin():
+            a += 2
+        for x in source1():
+            with begin():
+                if x != 2:
+                    b += x
+        (history(a), history(b))
+    "#};
+    let mut ctx = GlobalContext::default();
+    let src = TestDataSource::new(
+        "source1",
+        Type::Base(BaseType::Int),
+        Extent::Base(BaseType::Int),
+    );
+    ctx.register_source(src.clone());
+    let loaded = LoadedProgram::test(code);
+    let mut runner = crate::it::serving::ProgramRunner::new(
+        compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded),
+    );
+    for i in 0..=3 {
+        if i > 0 {
+            let pos = Value::UInt(i - 1);
+            let mut input = src.write().unwrap_or_else(PoisonError::into_inner);
+            input.add_data(&[(pos.clone(), Value::int(i as i64))]);
+            input.set_yield_predicate(Predicate::at_or_below(pos));
+        }
+        let tile = runner.run();
+        let Tile::Record { fields, .. } = &tile else {
+            panic!("two histories")
+        };
+        assert!(fields["_0"].is_terminal(), "{tile:?}");
+        assert!(!fields["_1"].is_terminal(), "{tile:?}");
+        let Tile::DataFunction {
+            domain,
+            codomain,
+            domain_predicate,
+            ..
+        } = &fields["_1"]
+        else {
+            panic!("a history")
+        };
+        assert_eq!(domain.len(), [0, 1, 1, 2][i as usize], "{tile:?}");
+        assert!(domain_predicate.contains(&Value::UInt(i + 1)), "{tile:?}");
+        assert!(!domain_predicate.contains(&Value::UInt(i + 2)), "{tile:?}");
+        if i > 0 {
+            assert_eq!(domain.index_at(0), Value::UInt(2));
+            assert_eq!(codomain.index_at(0), Value::int(6));
+        }
+        if i == 3 {
+            assert_eq!(domain.index_at(1), Value::UInt(4));
+            assert_eq!(codomain.index_at(1), Value::int(9));
+        }
+    }
+    src.write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_yield_predicate(Predicate::True);
+    assert!(runner.run().is_terminal());
+}
+
+#[test]
+fn realm_clock_a_committed_exception_leaves_a_gap_for_a_later_store() {
+    check_sink(
+        indoc! {r#"
+        a: Cell(Int) := 1
+        for x in [1, 1, 1]:
+            try:
+                with begin():
+                    a += x
+                    if a == 3:
+                        raise x
+            except Int:
+                pass
+        b: Cell(Int) := await_final(a)
+        with begin():
+            b += 1
+        out = test_sink()
+        out << history(b)
+    "#},
+        "[(): [4: 3]]",
+    );
+}
+
+#[test]
+fn realm_clock_a_read_only_transaction_precedes_its_reply_consumer() {
+    check_sink(
+        indoc! {r#"
+        a: Cell(Int) := 7
+        b: Cell(Int) := 8
+        replies: Feed(_)
+        with begin():
+            replies << a
+        for n in replies:
+            with begin():
+                b += n
+        out = test_sink()
+        out << history(b)
+    "#},
+        "[(): [2: 15]]",
+    );
+}
+
+#[test]
+fn realm_clock_identically_named_cells_in_two_runs_are_distinct() {
+    let store = indoc! {"
+        stock: Cell(Int) := 4
+        pub address = ref(stock)
+        with begin():
+            stock += 2
+    "};
+    let root = indoc! {"
+        run east
+        run west
+        x = history(east::address)
+        y = history(west::address)
+        sum(x) + sum(y) + sum([1 if i == j else 0 for i in keys(x) for j in keys(y)])
+    "};
+    check_program_scalar(
+        &super::modules::program(root, &[("east", store), ("west", store)]),
+        Value::int(12),
+    );
+}
+
+#[test]
+fn realm_clock_a_writer_can_consume_earlier_positions_in_order() {
+    check_scalar(
+        indoc! {r#"
+        a: Cell(Int) := 0
+        copied: Cell(Int) := 0
+        for n in [1, 1, 1]:
+            with begin():
+                a += n
+        for x in history(a):
+            with begin():
+                copied := 10 * copied + x
+        await_final(copied)
+    "#},
+        Value::int(123),
+    );
 }

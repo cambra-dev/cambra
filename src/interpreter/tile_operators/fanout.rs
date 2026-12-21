@@ -973,6 +973,19 @@ impl FanOut {
             .id
     }
 
+    /// Whether a live history subscription still needs a published write.
+    pub(crate) fn holds_history(&self) -> bool {
+        let shared = self.shared.read().unwrap_or_else(PoisonError::into_inner);
+        let Some(re) = &shared.reentrancy else {
+            return false;
+        };
+        shared.slots.iter().any(|slot| {
+            slot.live()
+                && slot.port != 0
+                && re.views[slot.port - 1].holds_history(&re.cached_tile, &slot.release)
+        })
+    }
+
     /// A cyclic fan-out's store, which a test drives as a pipeline breaker. `None` for an
     /// ordinary fan-out, and before the store is subscribed.
     pub(crate) fn store(&self) -> Option<StoreCell> {

@@ -27,9 +27,20 @@ pub(super) struct Versions {
 }
 
 impl CommitLog {
-    pub(super) fn new() -> Self {
+    /// An already decided prefix contributes to the watermark, with no retained
+    /// positions. Only a fresh log publishes the initial snapshot at zero.
+    pub(super) fn new(previous: u64) -> Self {
+        if previous == 0 {
+            return Self {
+                commits: VecDeque::from([Vec::new()]),
+                ..Self::default()
+            };
+        }
         Self {
-            commits: VecDeque::from([Vec::new()]),
+            floor: previous,
+            first_tick: previous
+                .checked_add(1)
+                .expect("the next tick fits the commit clock"),
             ..Self::default()
         }
     }

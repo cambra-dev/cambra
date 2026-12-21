@@ -1289,8 +1289,14 @@ impl GlobalContext {
     ///
     /// `predecessor` is the operator map the reload would offer: the branch's
     /// own, or the parent's for branch-and-reload.
-    pub fn state_conflicts(&self, predecessor: &OperatorMap, planned: &Expr) -> Vec<StateConflict> {
-        self.conversion.state_conflicts(predecessor, planned)
+    pub fn state_conflicts(
+        &self,
+        predecessor: &OperatorMap,
+        previous: &Expr,
+        planned: &Expr,
+    ) -> Vec<StateConflict> {
+        self.conversion
+            .state_conflicts(predecessor, previous, planned)
     }
 
     /// Every variable `planned` declares whose loop begins above the beginning of
