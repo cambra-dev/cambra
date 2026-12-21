@@ -1475,8 +1475,9 @@ A writer input delivers a map as a shared root, rather than as a level of its bi
 decision reads the map's snapshot only by lookups. `WriterSite::point_reads` lists those maps, and
 the operator shares exactly them. A projected root is listed when its read plan lists every entry
 the decision observes, unless the block writes it whole or reads back one whose entries are
-collections. A root read back has its value built from the snapshot in the decision, and the edits
-apply to a shared level unless an entry is a collection. A root written whole has the whole value
+collections. For scalar entries, `Insert` and `Remove` build the edited value on a copy of the
+shared root. A subsequent lookup reads the edited root at one key. The proposal still carries
+the edits, and validation still reads the original snapshot. A root written whole has the whole value
 beside the built one, and a `Union` of a level with a value fails. A shared root costs one lookup
 per observed entry; a level costs work proportional to the map's size per attempt.
 

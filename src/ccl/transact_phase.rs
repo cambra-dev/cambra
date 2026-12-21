@@ -1298,8 +1298,18 @@ fn flatten_begin_bodies(mut expr: Expr) -> Expr {
         let _g = provenance::enter(begin_id, "transact.flatten", provenance::Nature::Machinery);
         let taken = std::mem::take(&mut **body);
         let before = taken.capabilities.set();
-        **body = flatten_block(taken);
-        dropped = Some(before.without(&mut Closed::default(), &body.capabilities.set()));
+        let mut original = HashMap::new();
+        **body = flatten_block(taken, &mut original);
+        // Moving a binding to the spine can rename the key of an entry read. Compare accesses
+        // under their original names so that the renamed read still counts.
+        let after = if original.is_empty() {
+            body.capabilities.set()
+        } else {
+            crate::ccl::capabilities::Capabilities::known(body.capabilities.set())
+                .map_known_names(|name| original.get(name).unwrap_or(name).clone())
+                .set()
+        };
+        dropped = Some(before.without(&mut Closed::default(), &after));
     }
     // What the body did that flattening dropped with the node doing it, a value evaluated for
     // nothing or an inlined call's clause beyond its body, the block still does.
@@ -1324,9 +1334,9 @@ fn flatten_begin_bodies(mut expr: Expr) -> Expr {
 /// the same names, so a binding moved out of a chain onto the spine takes a fresh binder
 /// ([`refresh_let_binder`]). The arms of a guard and of a `match` are spines of their own and
 /// are flattened alike.
-fn flatten_block(block: Expr) -> Expr {
+fn flatten_block(block: Expr, original: &mut HashMap<Name, Name>) -> Expr {
     let mut spine = Vec::new();
-    let tail = hoist_onto_spine(block, &mut spine, false);
+    let tail = hoist_onto_spine(block, &mut spine, false, original);
     spine.into_iter().rev().fold(tail, |rest, step| match step {
         SpineStep::Let(Some(id), binding, bound) => {
             Expr::let_in_preserving(id, *binding, bound, rest)
@@ -1355,7 +1365,26 @@ enum SpineStep {
 /// a chain that writes or feeds is walked ([`holds_a_chain`]), and each operand ahead of such a
 /// one has its value bound as it is reached, so it reads what the variables hold there and not
 /// what the later chain writes.
-fn hoist_onto_spine(e: Expr, spine: &mut Vec<SpineStep>, nested: bool) -> Expr {
+fn hoist_onto_spine(
+    e: Expr,
+    spine: &mut Vec<SpineStep>,
+    nested: bool,
+    original: &mut HashMap<Name, Name>,
+) -> Expr {
+    fn on_spine(
+        binding: &mut TypedBinding,
+        body: Expr,
+        nested: bool,
+        original: &mut HashMap<Name, Name>,
+    ) -> Expr {
+        if !nested {
+            return body;
+        }
+        let old = binding.name.clone();
+        let body = refresh_let_binder(binding, body);
+        original.insert(binding.name.clone(), old);
+        body
+    }
     let mut e = crate::ccl::ccl_utils::projected_element(e);
     if let TypedExprNode::Apply { function, .. } = &mut e.node {
         let taken = std::mem::take(&mut **function);
@@ -1368,23 +1397,19 @@ fn hoist_onto_spine(e: Expr, spine: &mut Vec<SpineStep>, nested: bool) -> Expr {
             bound_expr,
             body,
         } => {
-            let bound = hoist_onto_spine(*bound_expr, spine, true);
-            let body = if nested {
-                refresh_let_binder(&mut binding, *body)
-            } else {
-                *body
-            };
+            let bound = hoist_onto_spine(*bound_expr, spine, true, original);
+            let body = on_spine(&mut binding, *body, nested, original);
             spine.push(SpineStep::Let(Some(id), Box::new(binding), bound));
-            hoist_onto_spine(body, spine, nested)
+            hoist_onto_spine(body, spine, nested, original)
         }
         TypedExprNode::ExprStmt { expr: effect, body } => {
-            let effect = hoist_onto_spine(*effect, spine, true);
+            let effect = hoist_onto_spine(*effect, spine, true, original);
             // What is left of a call once its chain is on the spine is its value, evaluated
             // for nothing.
             if acts(&effect) {
                 spine.push(SpineStep::Statement(id, effect));
             }
-            hoist_onto_spine(*body, spine, nested)
+            hoist_onto_spine(*body, spine, nested, original)
         }
         // `a and b` evaluates `b` only where `a` holds, and `a or b` only where it fails: a
         // guard, whose branches are spines of their own.
@@ -1419,7 +1444,7 @@ fn hoist_onto_spine(e: Expr, spine: &mut Vec<SpineStep>, nested: bool) -> Expr {
                 },
             )
             .with_ty(e.ty);
-            hoist_onto_spine(case, spine, nested)
+            hoist_onto_spine(case, spine, nested, original)
         }
         TypedExprNode::Case {
             scrutinee,
@@ -1431,11 +1456,13 @@ fn hoist_onto_spine(e: Expr, spine: &mut Vec<SpineStep>, nested: bool) -> Expr {
             // where the arms before it fail or its pattern matches.
             let mut branches = branches;
             let scrutinee = match scrutinee {
-                Some(scrutinee) => Some(Box::new(hoist_onto_spine(*scrutinee, spine, true))),
+                Some(scrutinee) => Some(Box::new(hoist_onto_spine(
+                    *scrutinee, spine, true, original,
+                ))),
                 None => {
                     if let Some(first) = branches.first_mut() {
                         let guard = std::mem::take(&mut first.guard);
-                        first.guard = hoist_onto_spine(guard, spine, true);
+                        first.guard = hoist_onto_spine(guard, spine, true, original);
                     }
                     None
                 }
@@ -1444,7 +1471,7 @@ fn hoist_onto_spine(e: Expr, spine: &mut Vec<SpineStep>, nested: bool) -> Expr {
                 .into_iter()
                 .map(|mut branch| {
                     let taken = std::mem::take(&mut branch.body);
-                    branch.body = flatten_block(taken);
+                    branch.body = flatten_block(taken, original);
                     branch
                 })
                 .collect();
@@ -1470,7 +1497,7 @@ fn hoist_onto_spine(e: Expr, spine: &mut Vec<SpineStep>, nested: bool) -> Expr {
                 position,
                 target,
                 iter,
-                body: Box::new(flatten_block(*body)),
+                body: Box::new(flatten_block(*body, original)),
             },
             ..e
         }
@@ -1485,14 +1512,10 @@ fn hoist_onto_spine(e: Expr, spine: &mut Vec<SpineStep>, nested: bool) -> Expr {
                 unreachable!("guarded above")
             };
             let mut param = crate::ccl::into_one_param(params);
-            let argument = hoist_onto_spine(*argument, spine, true);
-            let body = if nested {
-                refresh_let_binder(&mut param, *body)
-            } else {
-                *body
-            };
+            let argument = hoist_onto_spine(*argument, spine, true, original);
+            let body = on_spine(&mut param, *body, nested, original);
             spine.push(SpineStep::Let(Some(lambda_id), Box::new(param), argument));
-            hoist_onto_spine(body, spine, nested)
+            hoist_onto_spine(body, spine, nested, original)
         }
         // With no chain on its right, the left operand is evaluated whenever the operator is.
         TypedExprNode::BinOp {
@@ -1501,7 +1524,7 @@ fn hoist_onto_spine(e: Expr, spine: &mut Vec<SpineStep>, nested: bool) -> Expr {
             right,
             obligation,
         } => {
-            let left = hoist_onto_spine(*left, spine, true);
+            let left = hoist_onto_spine(*left, spine, true, original);
             Expr {
                 node: TypedExprNode::BinOp {
                     left: Box::new(left),
@@ -1535,7 +1558,7 @@ fn hoist_onto_spine(e: Expr, spine: &mut Vec<SpineStep>, nested: bool) -> Expr {
                     let holds = chains[i];
                     i += 1;
                     let value = if holds {
-                        hoist_onto_spine(child, spine, true)
+                        hoist_onto_spine(child, spine, true, original)
                     } else {
                         child
                     };

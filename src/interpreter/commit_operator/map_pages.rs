@@ -96,6 +96,20 @@ impl MapRoot {
         let (i, j) = self.path(k);
         self.branches[i][j].get(k)
     }
+    /// The root after a point edit inside a decision. Later reads of this value see the
+    /// edit. Other uses of the snapshot keep the original pages.
+    pub(crate) fn edited(&self, key: Value, value: Option<Value>) -> Self {
+        let mut next = self.clone();
+        match value {
+            Some(value) => {
+                next.insert(key, value);
+            }
+            None => {
+                next.remove(&key);
+            }
+        }
+        next
+    }
     fn page_mut(&mut self, k: &Value) -> &mut Page {
         let (i, j) = self.path(k);
         let b = Arc::make_mut(&mut self.branches);

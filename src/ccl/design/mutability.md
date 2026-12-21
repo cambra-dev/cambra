@@ -2866,11 +2866,16 @@ A nested loop contributes a collection per outer position. The store decodes the
 in order at each level. A projected key from another map is a valid observation key when
 the witness kind states a lossless inclusion into the observed map's key type.
 
-The walk feeds a lookup's observation only where the block evaluates the lookup on every path
-through the statement it stands in: a `let` whose rest demands its binder, a write's or a feed's
-value, or a statement `if`'s first guard. A decision field evaluates its operands wherever the
-decision exists, so an observation fed anywhere else could evaluate a partial key (`10 // d`) the
-block does not. Each slot names the lookups and writes it must reach. A slot that misses one is
+The walk can feed an observation wherever the block evaluates its key on every path through
+that statement. The lookup itself can supply the key in a write, a feed, the first guard of a
+statement `if` or a `let` whose body demands the binding. A demanded `let` can also supply the
+key directly. In that case one observation per map covers every lookup by that immutable name
+in its scope, including a lookup used only in one arm. A read after an edit can return a
+different value but still depends on the same entry at the original snapshot.
+
+A decision field evaluates its operands wherever the decision exists. Feeding an observation
+outside the path that demands its key could evaluate a partial key (`10 // d`) where the block
+does not. Each slot names the lookups and writes it must reach. A slot that misses one is
 dropped, and its map keeps whole-map validation.
 
 Two kinds of lookup need no slot of their own (`WriterWalk::drop_lookups_in`,
@@ -2887,6 +2892,11 @@ The block's selections ([A read requires the parts its uses
 select](#a-read-requires-the-parts-its-uses-select)) name each lookup's key. Inference recorded the
 same selections on the read's mention, and planning refuses to name an entry where inference
 recorded the whole value.
+
+Moving a binding onto the statement spine can give it a fresh name. To find accesses that
+flattening dropped, the transaction phase compares the original capabilities with the flattened
+capabilities under the original names. A read at a renamed key survives this comparison. An
+additional access declared by a call beyond those in its body remains in the block's footprint.
 
 #### Validation is sound when every dependency is observed
 
@@ -2935,8 +2945,12 @@ A keyed lookup of a projected root after the block edits the root reads the snap
 looked-up key and the edits before the lookup, and no other entry. The writer walk applies this to
 a root whose entries are collections and whose every read is a keyed lookup `(𝑚, 𝑥) ▷ lookup?`, of
 the root or of a copy `let 𝑐 = 𝑚`, outside any loop, lambda, aggregate or cast in the block
-(`mut_elim::keyed_read_back`). Such a root holds no whole value inside the block. The writer
-delivers it as a shared root, and a lookup after edits `𝑒₁, …, 𝑒ₙ` reads
+(`mut_elim::keyed_read_back`). A copy must be bound on a statement spine the writer walks.
+A copy inside an operand of a write can read the edited map in an inlined helper. The walk
+does not record the preceding edits at such a binding, so the map keeps its whole value.
+
+A root eligible for keyed read-back holds no whole value inside the block. The writer delivers
+it as a shared root, and a lookup after edits `𝑒₁, …, 𝑒ₙ` reads
 
 ```
 let p₀ = (s, x) ▷ lookup?

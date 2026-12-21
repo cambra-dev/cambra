@@ -1330,9 +1330,6 @@ A loop over the keys of a cell's entry inside a transaction plans
   the grouped maximum still has a high compilation cost ([Re-entry](#re-entry)).
 - **Each write site holds its own copy of the maintenance.** A function that writes a cell cannot
   be bound inside a transaction (`pin_a_function_bound_in_a_transaction_writes_a_cell`).
-- **Entry validation covers only some hidden maps.** The group counts have plans, but the
-  grouped sum's result, the minimum's members and the lookup sum's index and its count lack them
-  ([Operational cost](#operational-cost)).
 
 ### Compiler defects in the way
 
@@ -1356,7 +1353,7 @@ Each pin is a test in `tests/it/compilation_pipeline/materialized_views.rs`.
 | `pin_a_comprehension_with_two_generators_and_an_equality_filter` | planning | an equi-join over a refined product domain |
 | `pin_a_filtered_outer_generator_with_an_inner_sum` | operator conversion | the domain of the inner map under a filter |
 | `pin_a_function_bound_in_a_transaction_writes_a_cell` | lowering | maintenance bound once per transaction |
-| `pin_a_maintenance_transaction_reads_each_hidden_map_by_entry` | entry-access planning | a read plan by entry for each hidden map ([Operational cost](#operational-cost)) |
+| `pin_a_grouped_view_read_with_a_default` | inference | feeding a grouped lookup through `unwrap_or` |
 | `pin_a_view_filtered_by_a_lookup_at_a_constant_key` | the run | a filter looking a cell up at a constant key, re-entered ([Re-entry](#re-entry)) |
 | `pin_a_cell_of_a_thousand_record_literals_compiles_quickly` | compile time, about 107 s | a cell initialised with 1,000 records |
 | `pin_a_map_literal_of_a_thousand_pairs_compiles_quickly` | compile time, about 23 s | a cell initialised with a map of 1,000 pairs |
@@ -1408,13 +1405,16 @@ and both plain lookup sums agreed with an independent calculation.
 | Minimum per SKU | 1,000 | 12 | 3.99 ms | 906.95 ms |
 | Minimum per SKU | 10,000 | 4 | 13.80 ms | 8503.70 ms |
 
-The grouped sum and minimum each observe the group count at the removal and insertion keys.
-The minimum writes its result without reading the old result. Its entry plan therefore records
-zero observed keys for that map (`a_grouped_write_plans_its_hidden_entries`). It reads the
-group's members after the edit (`derive::read_back`). Those members, the grouped sum's result
-and both hidden maps of the lookup sum still lack entry validation
-(`pin_a_maintenance_transaction_reads_each_hidden_map_by_entry`). Delivery of a shared root for
-point reads and validation of individual keys require separate proofs.
+For an overwrite of an order, the grouped sum observes the old sum and count for each
+qualifying group. The minimum observes the count and the members. It reads the members again
+after the edit (`derive::read_back`). Both reads depend on the same snapshot entry. A write to
+the minimum itself is blind and has an empty read plan. The lookup sum observes the index and
+its count at the old and new keys.
+
+The writer receives each of those maps as a shared root for point reads. The commit validates
+the entries the writer observed. The delivery and validation plans are checked separately in
+`a_maintenance_transaction_reads_each_hidden_map_by_entry` and
+`a_grouped_write_plans_its_hidden_entries`.
 
 In a CPU sample during inserts with one write site and a minimum per SKU, 63% of main-thread
 samples were in `MemoProducer::consume_input`. Of all main-thread samples, 40% were in
