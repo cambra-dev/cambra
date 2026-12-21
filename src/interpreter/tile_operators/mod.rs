@@ -30,7 +30,7 @@ use std::{
 use log::trace;
 
 use crate::interpreter::DataSourceDomainExtentImpl;
-use crate::interpreter::dispatcher::Pushes;
+use crate::interpreter::dispatcher::Deltas;
 use crate::interpreter::tiling::Restates;
 pub use crate::interpreter::tiling::{
     CurryLevel, FunctionGuard, NormalizedGuard, Predicate, Tile, TileGuard, Tiling,
@@ -1219,7 +1219,7 @@ pub(crate) use impl_producer_base;
 
 /// The debug build's checks on the pulls in progress on this thread: that a producer pulls each
 /// input no deeper than its `input_level` declares (`check_input_level`), and that a producer
-/// answering from the state `consume_impl` built pulls nothing
+/// answering from the state `consume` built pulls nothing
 /// (`check_not_answering_from_state`).
 #[cfg(debug_assertions)]
 mod pull_levels {
@@ -1237,7 +1237,7 @@ mod pull_levels {
     }
 
     /// One pull in progress. `levels` is `None` for a pull at no keys, which declares no input
-    /// level. `answering` names the producer when it answers from the state `consume_impl` built
+    /// level. `answering` names the producer when it answers from the state `consume` built
     /// ([`TileProducer::answers_from_state`]).
     pub(super) struct Pull {
         levels: Option<PullFrame>,
@@ -1366,14 +1366,14 @@ mod pull_levels {
     }
 
     /// Panic if a pull at `guard` starts while the innermost pull in progress is one of a producer
-    /// that answers from the state `consume_impl` built ([`TileProducer::answers_from_state`]),
+    /// that answers from the state `consume` built ([`TileProducer::answers_from_state`]),
     /// which pulls nothing. `name` names the pulled producer, and is formatted only for the panic.
     pub(super) fn check_not_answering_from_state(name: impl Fn() -> String, guard: &TileGuard) {
         let answering =
             PULLS.with_borrow(|pulls| pulls.last().and_then(|pull| pull.answering.clone()));
         if let Some(answering) = answering {
             panic!(
-                "{answering} answers from the state `consume_impl` built and pulls nothing, but \
+                "{answering} answers from the state `consume` built and pulls nothing, but \
                  pulled {} at {guard:?}",
                 name()
             );
@@ -1386,7 +1386,7 @@ mod pull_levels {
 /// difference, and so has a record of such guards, field by field, and a variant of them, arm by
 /// arm. Two guards of a collection's keys at any levels ([`Projection::of`]) differ as their
 /// projections do: a release up to the path `(𝑘, 𝑗)` leaves of the held row `𝑘` its paths past
-/// `𝑗`. [`for_delivery`] preserves this suffix as the row end even if the row has no more
+/// `𝑗`. Delivery preserves this suffix as the row end even if the row has no more
 /// positions. A release with an arm of cells
 /// beneath keys, rather than of keys, is taken out of held keys by [`minus_disjoint_arms`], which
 /// panics where the difference leaves cells beneath a held key: that difference is a record guard,
@@ -1665,26 +1665,6 @@ fn names_whole_keys(guard: &TileGuard) -> bool {
     Projection::of(guard).is_ok_and(|projection| !projection.names_part_of_values())
 }
 
-/// Keeps the still-held output of either a whole snapshot or one consume's contribution.
-pub(crate) fn for_delivery(held: TileGuard, obsolete: &TileGuard, tiling: &Tiling) -> TileGuard {
-    // A partial publication can lose its own field while its siblings remain live.
-    // Whole-key notifications still carry the row for every remaining field.
-    let left = match names_collection_keys(obsolete) {
-        true if !obsolete.is_empty()
-            && Projection::of(&held).is_ok_and(|part| part.names_part_of_values())
-            && Projection::of(obsolete).is_ok() =>
-        {
-            guard_minus(&held, obsolete)
-        }
-        true => match keys_released_whole(obsolete) {
-            Some(released) if !held.is_empty() => guard_minus(&held, &released),
-            _ => held,
-        },
-        false => guard_minus(&held, obsolete),
-    };
-    left.closed_keeping_row_ends(tiling)
-}
-
 /// Whether `guard` is spelled of a collection's keys: a domain or a codomain guard, or an `Or` of
 /// them. [`Projection::of`] reads any universal or empty guard as everything or nothing, whatever
 /// it is spelled of, and a difference of a collection's keys with a scalar's is a bug.
@@ -1868,14 +1848,14 @@ impl InputId {
 }
 
 /// The end of a pipeline, as the dispatcher drives it: it consumes the pipeline's morsels.
-/// [`consume_impl`] pulls the breaker's input at a guard, merges the answer, and releases the
+/// [`consume`] pulls the breaker's input at a guard, merges the answer, and releases the
 /// input at what the answer stated once it has taken delivery of it, so the driver handles no
 /// tile. A breaker that also answers pulls from that state is a [`BreakingProducer`], which pushes
 /// what it decided. When a pipeline may finish is the dispatcher's to decide
 /// (`crate::interpreter::dispatcher`). See `src/interpreter/design-operators.md`, "Pipeline
 /// breakers".
 ///
-/// [`consume_impl`]: Self::consume_impl
+/// [`consume`]: Self::consume
 pub trait Breaker {
     /// Whether morsels naming disjoint regions of the input may run this breaker's consume at
     /// once. The dispatcher runs a morsel beside others only where the input is also keyed by
@@ -1885,22 +1865,27 @@ pub trait Breaker {
         true
     }
 
-    /// Read the existing input, integrate into synchronized native state, and release
-    /// consumed input after dropping the output-state lock.
-    fn consume_impl(&self, input: InputId, guard: TileGuard);
+    /// Integrates the input and returns the exact changes decided by this transition.
+    fn consume(
+        &self,
+        input: InputId,
+        guard: TileGuard,
+        layout: crate::interpreter::dispatcher::OutputLayout,
+    ) -> Deltas;
 
-    /// Consume one morsel and buffer its incremental publications before acknowledgement.
-    /// A breaker with concurrent, incremental output records completion in its native state.
-    fn consume_for_dispatch(&self, input: InputId, guard: TileGuard, pushes: &mut Pushes<'_>) {
-        self.consume_impl(input, guard);
-        if let Some(producer) = self.as_producer().filter(|p| p.pushes_while_consuming()) {
-            producer.push_output(pushes);
-        }
+    #[cfg(test)]
+    fn consume_without_readers(&self, input: InputId, guard: TileGuard) {
+        let result = self.consume(
+            input,
+            guard,
+            crate::interpreter::dispatcher::OutputLayout::without_readers(),
+        );
+        assert!(!result.has_readers());
     }
 
     fn finish_parallel_input(&self) {}
 
-    /// The tiling of input `input`, which `consume_impl` pulls: what a morsel's guard is a guard of, and
+    /// The tiling of input `input`, which `consume` pulls: what a morsel's guard is a guard of, and
     /// what a source pipeline's first morsels cut.
     fn input_tiling(&self, input: InputId) -> Tiling;
 
@@ -1920,26 +1905,17 @@ pub trait Breaker {
     /// that answers `None` pushes nothing, after a consume or at a finish.
     fn as_producer(&self) -> Option<&dyn BreakingProducer>;
 
-    /// The pipeline finishes once it has consumed every morsel and can receive no more.
-    /// The default calls [`BreakingProducer::push_output`] to reserve any remaining completion.
-    /// Readers receive only the morsels they still hold.
-    ///
-    /// # Panics
-    ///
-    /// Panics if [`guard_minus`] cannot express the newly completed region.
-    fn finish(&self, _input: InputId, pushes: &mut Pushes<'_>) {
+    /// Finish publishes any new decisions caused by closing the input.
+    fn finish(&self, _input: InputId, pushes: &mut Deltas) {
         if let Some(producer) = self.as_producer() {
-            producer.push_output(pushes);
+            pushes.check_final(producer);
         }
     }
 }
 
-/// A pipeline breaker that consumes its input into state and answers reads from that state.
-/// `complete` states which output is immutable. After each consume, the driver publishes
-/// progress where [`pushes_while_consuming`](Self::pushes_while_consuming) permits it; otherwise
-/// it publishes in a later pass. The dispatcher calls [`Breaker::finish`] after the queue closes
-/// and every morsel is acknowledged.
-/// A placed producer's [`get_impl`](TileProducer::get_impl) reads state without pulling its input.
+/// A pipeline breaker that consumes input into state and answers reads from that state.
+/// The opening poll replays the producer's current completion. Each consume and finish
+/// buffers its own changes before the worker acknowledges the operation.
 pub trait BreakingProducer: TileProducer + Breaker {
     /// Each subscription domain in the order used by publication.
     fn outputs(&self) -> Vec<crate::interpreter::dispatcher::Output> {
@@ -1948,8 +1924,8 @@ pub trait BreakingProducer: TileProducer + Breaker {
             .collect()
     }
 
-    /// Announce readable output to the current plan, on subscription and as the output advances.
-    fn push_output(&self, pushes: &mut Pushes<'_>) {
+    /// Replays current completion when the plan installs its readers.
+    fn push_output(&self, pushes: &mut Deltas) {
         pushes.push_final(self);
     }
 
@@ -1965,14 +1941,23 @@ pub trait BreakingProducer: TileProducer + Breaker {
 
     #[cfg(test)]
     fn final_guard(&self) -> TileGuard {
-        for_delivery(self.complete(), &self.obsolete_guard(), self.tiling())
-    }
-
-    /// Whether a driver publishes this producer's output after each consume. The default
-    /// answers `true`. A producer whose publication waits for pipeline completion returns
-    /// `false`; its output is published through [`finish`](Breaker::finish).
-    fn pushes_while_consuming(&self) -> bool {
-        true
+        let held = self.complete();
+        let obsolete = &self.obsolete_guard();
+        let tiling = self.tiling();
+        let left = match names_collection_keys(obsolete) {
+            true if !obsolete.is_empty()
+                && Projection::of(&held).is_ok_and(|part| part.names_part_of_values())
+                && Projection::of(obsolete).is_ok() =>
+            {
+                guard_minus(&held, obsolete)
+            }
+            true => match keys_released_whole(obsolete) {
+                Some(released) if !held.is_empty() => guard_minus(&held, &released),
+                _ => held,
+            },
+            false => guard_minus(&held, obsolete),
+        };
+        left.closed_keeping_row_ends(tiling)
     }
 
     /// The placement of the entry at input `input`, which a planner sets to that input's
@@ -2533,7 +2518,7 @@ pub trait TileProducer: Send + Sync {
         Some(level)
     }
 
-    /// Whether a pull of this producer answers from the state `consume_impl` built: `true` at every
+    /// Whether a pull of this producer answers from the state `consume` built: `true` at every
     /// pull for a breaker, a store included, except a transaction's driver and writer
     /// (`TransactDriverProducer`, `TransactWriterProducer`); `false` for every other producer. Such
     /// a pull starts no pull of any producer, which the `get` wrapper checks in a debug build
@@ -2749,7 +2734,7 @@ pub(crate) mod test_helpers {
                 placement.set(Some(crate::interpreter::dispatcher::PipelineId(0)));
             }
             crate::interpreter::dispatcher::in_pipeline_for_test(|| {
-                self.consume_impl(input, guard)
+                self.consume_without_readers(input, guard)
             });
         }
     }
@@ -4525,12 +4510,12 @@ mod tests {
         (answer, tiling)
     }
 
-    /// A producer answering from the state `consume_impl` built that pulls its input fails the
+    /// A producer answering from the state `consume` built that pulls its input fails the
     /// `get` wrapper's check, which names both producers.
     #[test]
     #[cfg(debug_assertions)]
     #[should_panic(
-        expected = "answers from the state `consume_impl` built and pulls nothing, but \
+        expected = "answers from the state `consume` built and pulls nothing, but \
                                pulled ProjectionSpy"
     )]
     fn an_answer_from_state_that_pulls_its_input_panics() {
