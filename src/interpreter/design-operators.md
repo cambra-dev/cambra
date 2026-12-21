@@ -622,6 +622,10 @@ instead of extending one collection.
 already materialized as a map. `open_collections` opens materialized maps recursively;
 `materialize_collections` performs the reverse conversion where a complete value is required.
 
+A keyed edit has a collection level in its answer whenever any argument has one. For example,
+inserting a record with a list field into a map held as a column opens the map at its declared
+extent before writing the record. The result holds the map and the list as separate levels.
+
 A constant collection opens at its declared extent, just as a stored collection does. In
 `𝑀 : String ⤇ (Int ⤇ Int)`, each string key holds a group of integer keys. The empty map has
 zero such groups. Both levels are present, so `uncurry` still yields a collection keyed by

@@ -2310,6 +2310,13 @@ pub(super) fn projected_entry_type<C: Typing>(
             at,
         ));
     }
+    // Comparing a list index against the key type can construct the predicate
+    // describing all indices. Attribute it to the access that demands the comparison.
+    let _recording = crate::ccl::provenance::enter(
+        at,
+        "infer.projected_entry",
+        crate::ccl::provenance::Nature::Machinery,
+    );
     keyed_access_type(content, key_ty, root, access, ctx)
 }
 

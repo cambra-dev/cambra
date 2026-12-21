@@ -1339,10 +1339,10 @@ Each pin is a test in `tests/it/compilation_pipeline/materialized_views.rs`.
 |---|---|---|
 | `pin_a_group_by_over_a_generator_through_a_cell_lookup_in_a_function` | lambda elimination | the plain function of the inverted index |
 | `pin_a_group_by_over_a_generator_through_a_cell_lookup_in_a_transaction` | planning | the inverted index, written in a transaction |
+| `pin_a_loop_index_retrieves_its_own_item` | inference | a list field read at its own key |
 | `pin_a_generator_over_a_boxed_maps_lookup_at_its_keys` | an inference panic | a generator over a boxed map's lookup at each of its keys |
 | `pin_the_plain_storefront` | a wrong answer | both regions get the same maximum |
 | `pin_a_guarded_generator_over_a_cell_before_a_dependent_generator` | an inference scope violation | the composite's `lines` |
-| `pin_a_helper_summing_a_looked_up_records_list` | operator conversion | a helper summing a looked-up record's list |
 | `pin_a_group_by_over_a_filtered_cell_fed_to_a_sink` | scoping | a group-by over a filtered cell fed to a sink in a transaction |
 | `pin_a_lookup_sum_after_a_whole_write_of_an_empty_map` | operator conversion | a whole write of a cell that a lookup's sum reads |
 | `pin_a_map_literal_summed_through_a_map_parameter` | `post-lambda-elim` check | a whole write of a cell with a map literal |

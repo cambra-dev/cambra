@@ -6353,7 +6353,7 @@ fn copy_into_inner_writers(e: &mut Expr, scope: &mut Vec<Kept>, in_history: bool
             TypedExprNode::Cast { value, .. } => value,
             _ => unreachable!("has_own_domain matched a lambda, an aggregate or a cast"),
         };
-        copy_bindings_into(inner, scope);
+        copy_bindings_into(inner, scope, &e.ty);
         return;
     }
     if let TypedExprNode::Let {
@@ -6390,7 +6390,9 @@ fn copy_into_inner_writers(e: &mut Expr, scope: &mut Vec<Kept>, in_history: bool
 /// selects a binding to copy. A binding read only in a type, or only as a feed's or a write's
 /// target, is not copied, and `body` keeps reading it where the `let` stands. A type in `body` that
 /// reads a copied binding names the copy, as the term beneath it does.
-fn copy_bindings_into(body: &mut Expr, scope: &[Kept]) {
+/// A binding read by the surrounding node's type stays in place. Its uses in the
+/// body include the types of parameters that were bound outside the copy's scope.
+fn copy_bindings_into(body: &mut Expr, scope: &[Kept], boundary: &Type) {
     const TERM_READS: crate::ccl::free_names::Reads = crate::ccl::free_names::Reads {
         types: false,
         writes: false,
@@ -6401,10 +6403,12 @@ fn copy_bindings_into(body: &mut Expr, scope: &[Kept]) {
     if !needed.contains(&true) {
         return;
     }
+    let fixed = crate::ccl::subst::type_free_vars(boundary);
     let mut copies = crate::ccl::scope::Renames::new();
     let mut lets: Vec<Kept> = Vec::new();
     for (entry, _) in scope.iter().zip(&needed).filter(|(_, n)| **n) {
         match entry {
+            Kept::Let(_, b, _) if fixed.contains(&b.name) => continue,
             Kept::Let(_, b, value) => {
                 let mut value = placed_copy(value);
                 crate::ccl::scope::rename_names_in_term(
@@ -6717,7 +6721,7 @@ mod tests {
             ),
         ];
         let mut pair = Expr::tuple(vec![tvar(&y, row.clone()), tvar(&y, row)]);
-        copy_bindings_into(&mut pair, &scope);
+        copy_bindings_into(&mut pair, &scope, &Type::Base(BaseType::Unit));
         let TypedExprNode::Let {
             binding: first,
             body,
@@ -6739,6 +6743,28 @@ mod tests {
         assert_eq!(second.ty, row_above(&first.name));
         assert_eq!(crate::ccl::ccl_utils::count_free(&second.name, body), 2);
         assert!(!reads(&x, &pair) && !reads(&y, &pair));
+    }
+
+    /// The parameter and every copy of its type in the writer's body must
+    /// refer to the same bound, even when the writer also reads that bound.
+    #[test]
+    fn an_inner_writer_reads_its_domain_bound_where_it_was_defined() {
+        let x = Name::fresh("x");
+        let i = Name::fresh("i");
+        let row = row_above(&x);
+        let int = Type::Base(BaseType::Int);
+        let scope = [Kept::Let(
+            None,
+            binding(x.clone(), int.clone()),
+            typed_literal(1),
+        )];
+        let mut body = Expr::tuple(vec![tvar(&i, row.clone()), tvar(&x, int.clone())]);
+        copy_bindings_into(
+            &mut body,
+            &scope,
+            &Type::fun(row.clone(), Type::tuple(vec![row, int])),
+        );
+        assert!(matches!(body.node, TypedExprNode::Tuple(_)));
     }
 
     /// A writer copies the value whose refinement reads the earlier history. The refinement

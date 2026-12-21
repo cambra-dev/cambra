@@ -251,9 +251,8 @@ impl FunctionDef {
     /// `argument_extent` is the argument's extent, which types the written values.
     ///
     /// Only [`Self::Insert`] and [`Self::Remove`] have a level-shaped argument: a keyed
-    /// write's collection operand reaches them opened when the store read that produced it was.
-    /// The rest read columns, and a level arriving at one is a defect rather than a case to
-    /// cover.
+    /// write can receive its collection, key or value as a level. The result is a level
+    /// in all three cases, so open a collection held as a column before applying the edit.
     pub fn apply_tile(&self, input: Tile, argument_extent: &Extent) -> Tile {
         let inserts = match self {
             FunctionDef::Insert => true,
@@ -264,10 +263,12 @@ impl FunctionDef {
             panic!("{self} takes the tupled `(collection, key, …)`, got {input:?}")
         };
         crate::interpreter::tile_operators::assert_no_absent_cells(&absent);
-        let Some(Extent::Function {
-            codomain: value_extent,
-            ..
-        }) = argument_extent
+        let Some(
+            collection_extent @ Extent::Function {
+                codomain: value_extent,
+                ..
+            },
+        ) = argument_extent
             .record_fields()
             .and_then(|f| f.get(&tuple_field(0)))
         else {
@@ -276,6 +277,10 @@ impl FunctionDef {
         let collection = fields
             .remove(&tuple_field(0))
             .expect("insert: no collection");
+        let collection = match collection {
+            Tile::Scalar(_) => open_collections(&collection, collection_extent),
+            level => level,
+        };
         let Tile::DataFunction {
             domain,
             codomain,
