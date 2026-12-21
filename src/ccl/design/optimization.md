@@ -410,6 +410,10 @@ collection constant: planning rewrites its `curry(𝑔)` to `const(𝐾) ▷ str
 whose type is dependent stays one node, `(const(𝐾), 𝑔) ▷ curry_over`, since the chain has no
 spelling for a domain narrowed by its input (`src/ccl/ops.rs`, `Builtin::CurryOver`).
 
+A body that reads no inner element still ranges over the keys its inner domain states. For a
+projected domain `σ₁(𝑡)`, the keys are `𝑡 ▷ unbox ▷ map_domain`. The extent of the witness bounds
+the keys of every possible `𝑡` and can be infinite even when each `𝑡` is finite.
+
 #### A filtered generator over a group composes with the group
 
 A filtered generator over a group, `[𝑓(x) for x in g if 𝑝(x)]`, lowers to a lambda under a cast to

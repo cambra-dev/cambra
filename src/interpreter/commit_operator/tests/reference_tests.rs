@@ -433,10 +433,14 @@ fn grouped_entry_edits_do_not_materialize_the_map() {
     grouped_entry_edits("_ = sums()", "q");
 }
 
-// PIN: Inference specializes the view at the direct call and again inside the helper.
+// The two specializations read the same hidden map. As with a helper alone,
+// the lookup still requests the whole map when a call carries that capability.
 #[test]
-#[should_panic(expected = "each materialized view is bound at most once after inference")]
-fn pin_a_view_called_directly_and_through_a_helper() {
+#[cfg_attr(
+    not(debug_assertions),
+    should_panic(expected = "point reads never expand a map root")
+)]
+fn a_view_called_directly_and_through_a_helper() {
     grouped_entry_edits("_ = sums()", "qty_of(1)");
 }
 

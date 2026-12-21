@@ -1516,7 +1516,7 @@ const STOREFRONT_RESULT: &str = r#"[(active: ["eu": 2, "us": 1], top: ["eu": 14,
 
 /// The full report counts distinct customers beside the two successive groupings.
 #[test]
-#[ignore = "over 60 s and 15 GiB; see each_region_takes_the_maximum_of_its_own_category_totals"]
+#[ignore = "over 60 s; see each_region_takes_the_maximum_of_its_own_category_totals"]
 fn the_plain_storefront() {
     check_sink(STOREFRONT, STOREFRONT_RESULT);
 }
@@ -1964,6 +1964,20 @@ enum Slot<V> {
     Remove(i64),
 }
 
+impl<V> Slot<V> {
+    fn apply(self, entries: &mut std::collections::BTreeMap<i64, V>) {
+        match self {
+            Slot::Nothing => {}
+            Slot::Put(k, v) => {
+                entries.insert(k, v);
+            }
+            Slot::Remove(k) => {
+                entries.remove(&k);
+            }
+        }
+    }
+}
+
 /// One transaction: an order slot, a product slot and an order slot, in that order.
 struct Txn {
     o1: Slot<Order>,
@@ -2060,17 +2074,8 @@ impl Script {
             self.orders.iter().copied().collect();
         let mut out = Vec::new();
         for t in &self.txns {
-            for s in [&t.o1, &t.o2] {
-                match *s {
-                    Slot::Nothing => {}
-                    Slot::Put(k, v) => {
-                        orders.insert(k, v);
-                    }
-                    Slot::Remove(k) => {
-                        orders.remove(&k);
-                    }
-                }
-            }
+            t.o1.apply(&mut orders);
+            t.o2.apply(&mut orders);
             out.push(orders.clone());
         }
         out
@@ -2090,11 +2095,44 @@ fn render_maps(maps: &[std::collections::BTreeMap<i64, i64>]) -> String {
     let maps: Vec<String> = maps
         .iter()
         .map(|m| {
-            let entries: Vec<String> = m.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+            // The sink omits keys precisely when they form the range 0..n.
+            let entries: Vec<String> = if m.keys().copied().eq(0..m.len() as i64) {
+                m.values().map(ToString::to_string).collect()
+            } else {
+                m.iter().map(|(k, v)| format!("{k}: {v}")).collect()
+            };
             format!("[{}]", entries.join(", "))
         })
         .collect();
     format!("[{}]", maps.join(", "))
+}
+
+/// Only a map with keys 0..n omits them. Rendering keeps the values in key order.
+#[test]
+fn the_map_oracle_renders_empty_dense_and_sparse_maps_as_the_sink_does() {
+    use std::collections::BTreeMap;
+    let expected = render_maps(&[
+        BTreeMap::new(),
+        BTreeMap::from([(1, 1), (0, 4)]),
+        BTreeMap::from([(2, 1), (0, 4)]),
+    ]);
+    assert_eq!(expected, "[[], [4, 1], [0: 4, 2: 1]]");
+    check_sink(
+        indoc! {r#"
+            m: Cell(Map(Int, Int)) := empty_map()
+            out = test_sink()
+            for step in [0, 1, 2]:
+                with begin():
+                    if step == 1:
+                        m[1] := 1
+                        m[0] := 4
+                    if step == 2:
+                        m.remove(1)
+                        m[2] := 1
+                    out << m
+        "#},
+        &expected,
+    );
 }
 
 /// The harness program for the view `definition` of type `ty`, with the script of `seed`.
@@ -2690,7 +2728,7 @@ fn reentry_program(ty: &str, definition: &str) -> String {
 fn a_reentered_view_follows_its_writes(#[case] view: usize, #[case] expected: &str) {
     let _gate = cambra::ccl::materialize::lift_reentry_gate();
     let (ty, definition) = REENTERED_VIEWS[view];
-    check_sink(&reentry_program(ty, definition), expected);
+    check_view(&reentry_program(ty, definition), expected);
 }
 
 /// Lowering the price of the more expensive product leaves the other order's price as the
@@ -2718,7 +2756,7 @@ fn a_reentered_maximum_falls_to_the_next_price() {
             products[1] := 3
             out << view()
     "#};
-    check_sink(code, "[[2: 5]]");
+    check_view(code, "[[2: 5]]");
 }
 
 /// The maximum follows the price of an earlier order when the third write changes its product.
@@ -2738,7 +2776,7 @@ fn a_reentered_maximum_follows_its_writes() {
 #[test]
 fn a_reentered_sum_follows_lookups_at_two_keys() {
     let _gate = cambra::ccl::materialize::lift_reentry_gate();
-    check_sink(
+    check_view(
         &reentry_program(
             "Int",
             "sum([price_of(o.sku) + price_of(o.qty) for o in values(orders)])",
@@ -2747,13 +2785,12 @@ fn a_reentered_sum_follows_lookups_at_two_keys() {
     );
 }
 
-/// Pins a view whose filter looks a cell up at a constant key, with the gate lifted: the compiled
-/// program fails at run time on an iteration over an `Int` extent.
+/// A write at the constant lookup key re-enters every order. A write at another key
+/// re-enters none.
 #[test]
-#[should_panic(expected = "Unexpected extent: Int")]
-fn pin_a_view_filtered_by_a_lookup_at_a_constant_key() {
+fn a_view_filtered_by_a_lookup_at_a_constant_key() {
     let _gate = cambra::ccl::materialize::lift_reentry_gate();
-    check_sink(
+    check_view(
         &reentry_program(
             "Int",
             "sum([o.qty for o in values(orders) if o.qty > price_of(1)])",
@@ -2762,7 +2799,40 @@ fn pin_a_view_filtered_by_a_lookup_at_a_constant_key() {
     );
 }
 
-/// Each script compares all eight transactions with a fresh evaluation of the view.
+/// The corresponding answer for each definition in REENTERED_VIEWS, recomputed directly
+/// from the two maps after every transaction. A missing product has price and category zero.
+fn reentered_answers(script: &Script, view: usize) -> String {
+    use std::collections::BTreeMap;
+    let mut products: BTreeMap<_, _> = script.products.iter().copied().collect();
+    let mut answers = Vec::new();
+    for (orders, txn) in script.orders_after_each().into_iter().zip(&script.txns) {
+        txn.p.apply(&mut products);
+        let mut result = BTreeMap::<i64, i64>::new();
+        for (key, (sku, qty, _)) in orders {
+            let (price, category) = products.get(&sku).copied().unwrap_or_default();
+            match view {
+                0 => {
+                    let max = result.entry(qty).or_insert(price);
+                    *max = (*max).max(price);
+                }
+                1 => {
+                    if qty > 1 {
+                        *result.entry(category).or_default() += qty * price;
+                    }
+                }
+                2 => *result.entry(category).or_default() += qty,
+                3 => {
+                    result.insert(key, price);
+                }
+                _ => unreachable!(),
+            }
+        }
+        answers.push(result);
+    }
+    render_maps(&answers)
+}
+
+/// Both forms of the view must agree with all eight independent answers.
 /// Seeds 2 and 3 include a skipped write before a loop reads the same cell.
 #[rstest]
 #[case::groups_whose_members_look_up_a_written_cell(0)]
@@ -2773,7 +2843,11 @@ fn pin_a_view_filtered_by_a_lookup_at_a_constant_key() {
 fn reentered_harness(#[case] view: usize, #[values(1, 2, 3, 4)] seed: u64) {
     let _gate = cambra::ccl::materialize::lift_reentry_gate();
     let (ty, definition) = REENTERED_VIEWS[view];
-    check_harness(ty, definition, seed);
+    let script = harness_script(seed);
+    check_view(
+        &harness_program(ty, definition, &script),
+        &reentered_answers(&script, view),
+    );
 }
 
 /// A write of `products` inside the transaction is preceded by the loop that removes the orders
@@ -2946,4 +3020,367 @@ fn the_storefront_as_a_materialized_view_names_each_blocking_subterm() {
         "{refusal}"
     );
     assert_eq!(span, "[(top=0, active=n) for n in active]");
+}
+
+#[test]
+#[should_panic(expected = "MapDomain expected a function tiling")]
+fn pin_a_correlated_count_over_a_map_after_two_writes() {
+    check_sink(
+        indoc! {r#"
+        orders: Cell(Map(Int, Int)) := empty_map()
+        out = test_sink()
+        with begin():
+            orders[3] := 8
+            orders[7] := 9
+            out << sum([sum([1 for _ in values(orders) if k == 1]) for k in [1, 2]])
+    "#},
+        "[2]",
+    );
+}
+
+#[test]
+#[should_panic(expected = "Product's inner side holds one collection per row")]
+fn pin_a_correlated_sum_over_a_map_argument_in_a_transaction() {
+    check_sink(
+        indoc! {r#"
+        orders: Cell(Map(Int, Int)) := empty_map()
+        out = test_sink()
+        def groups(xs: Map(Int, Int)) => Int:
+            sum([sum([k for _ in values(xs)]) for k in [1, 2]])
+        for t in [3, 7]:
+            with begin():
+                orders[t] := t
+                out << groups(orders)
+    "#},
+        "[3, 6]",
+    );
+}
+
+#[test]
+#[ignore = "over 60 s in debug; see the_storefront_definition_derives"]
+fn the_materialized_storefront() {
+    let _gate = cambra::ccl::materialize::lift_reentry_gate();
+    let code = STOREFRONT.replace("def storefront()", "@Materialize\ndef storefront()");
+    check_sink(&code, STOREFRONT_RESULT);
+}
+
+#[test]
+fn two_grouped_maps_in_one_result() {
+    check_view(
+        indoc! {r#"
+        stock: Cell(Map(Int, Int)) := empty_map()
+        out = test_sink()
+        @Materialize
+        def report() => {totals: Map(Int, Int), counts: Map(Int, Int)} requires Transaction:
+            xs = values(stock)
+            totals = [sum([x for x in g]) for g in groupby(xs, \x -> x)]
+            counts = [sum([1 for _ in g]) for g in groupby(xs, \x -> x)]
+            (totals=box(totals), counts=box(counts))
+        for t in [(k=1, q=3), (k=2, q=3), (k=1, q=2)]:
+            with begin():
+                stock[t.k] := t.q
+                out << report()
+    "#},
+        "[(counts: [3: 1], totals: [3: 3]), (counts: [3: 2], totals: [3: 6]), (counts: [2: 1, 3: 1], totals: [2: 2, 3: 3])]",
+    );
+}
+
+#[test]
+fn moving_a_customer_reenters_their_distinct_count() {
+    let _gate = cambra::ccl::materialize::lift_reentry_gate();
+    check_view(
+        indoc! {r#"
+        orders: Cell(Map(Int, {customer: Int})) := empty_map()
+        customers: Cell(Map(Int, {region: Int})) := empty_map()
+        out = test_sink()
+        def region_of(customer: Int) => Int requires Transaction:
+            match customers[customer]:
+                case Option::some(c):
+                    c.region
+                case Option::none:
+                    0
+        @Materialize
+        def view() => Map(Int, Int) requires Transaction:
+            pairs = [(region_of(o.customer), o.customer) for o in values(orders)]
+            box([sum([1 for c in set([p.1 for p in g])]) for g in groupby(pairs, \p -> p.0)])
+        for t in [1, 2]:
+            with begin():
+                orders[t] := (customer=1)
+                customers[1] := (region=t)
+                out << view()
+    "#},
+        "[[1: 1], [2: 1]]",
+    );
+}
+
+const GROUPED_SUMS: &str = indoc! {r#"
+        orders: Cell(Map(Int, Int)) := empty_map()
+        out = test_sink()
+        @Materialize
+        def totals() => Map(Int, Int) requires Transaction:
+            rows = [sum([x for x in g]) for g in groupby(values(orders), \x -> x)]
+            box([sum([1 for _ in g]) for g in groupby(rows, \r -> r)])
+        for t in [(k=1, q=1), (k=2, q=1), (k=3, q=2), (k=1, q=3)]:
+            with begin():
+                orders[t.k] := t.q
+                out << totals()
+    "#};
+
+const GROUPED_COUNTS: &str = "[[1: 1], [2: 1], [2: 2], [1: 1, 2: 1, 3: 1]]";
+
+#[test]
+fn a_grouping_of_grouped_sums() {
+    check_view(GROUPED_SUMS, GROUPED_COUNTS);
+}
+
+#[test]
+fn the_folds_of_a_group_share_its_members() {
+    check_view(
+        indoc! {r#"
+        stock: Cell(Map(Int, Int)) := empty_map()
+        out = test_sink()
+        @Materialize
+        def report() => Map(Int, {Int, Int}) requires Transaction:
+            box([(max([x for x in g]), sum([x for x in g])) for g in groupby(values(stock), \x -> x)])
+        for t in [(k=1, q=3), (k=2, q=3), (k=1, q=2)]:
+            with begin():
+                stock[t.k] := t.q
+                out << report()
+    "#},
+        "[[3: (_0: 3, _1: 3)], [3: (_0: 3, _1: 6)], [2: (_0: 2, _1: 2), 3: (_0: 3, _1: 3)]]",
+    );
+}
+
+const MAXIMUM_OF_SUMS: &str = indoc! {r#"
+        orders: Cell(Map(Int, {Int, Int, Int})) := empty_map()
+        out = test_sink()
+        @Materialize
+        def report() => Map(Int, Int) requires Transaction:
+            lines = values(orders)
+            rows = [(max([l.0 for l in g]), sum([l.2 for l in g])) for g in groupby(lines, \l -> (l.0, l.1))]
+            box([max([r.1 for r in g]) for g in groupby(rows, \r -> r.0)])
+        with begin():
+            orders[1] := (1, 1, 3)
+            out << report()
+    "#};
+
+#[test]
+fn a_maximum_over_sums_by_pair() {
+    check_view(MAXIMUM_OF_SUMS, "[[1: 3]]");
+}
+
+#[test]
+fn a_nested_grouping_writes_both_layers() {
+    use cambra::ccl::TypedExprNode;
+    fn count(e: &cambra::ccl::Expr) -> usize {
+        let mut n = usize::from(matches!(e.node, TypedExprNode::MutDecl { .. }));
+        e.walk_children(|child| n += count(child));
+        n
+    }
+    let program = LoadedProgram::test(
+        MAXIMUM_OF_SUMS
+            .replace("out = test_sink()", "")
+            .replace("out <<", "_ ="),
+    );
+    let inlined = compile_to(&program, Phase::Inline).expect("the grouping derives");
+    // Besides the source, each level keeps members, a count, and its result.
+    assert_eq!(count(&inlined), 7);
+}
+#[test]
+fn a_removal_changes_each_fold_of_the_group() {
+    check_view(
+        indoc! {r#"
+        stock: Cell(Map(Int, Int)) := box(map([(1, 2), (2, 2)]))
+        out = test_sink()
+        @Materialize
+        def report() => Map(Int, {Int, Int}) requires Transaction:
+            box([(max([x for x in g]), sum([x for x in g])) for g in groupby(values(stock), \x -> x)])
+        with begin():
+            stock.remove(1)
+            out << report()
+    "#},
+        "[[2: (_0: 2, _1: 2)]]",
+    );
+}
+
+#[test]
+fn a_dependent_generator_computes_a_grouped_sum() {
+    let _gate = cambra::ccl::materialize::lift_reentry_gate();
+    let code = indoc! {r#"
+        orders: Cell(Map(Int, {customer: Int, items: List({sku: Int, qty: Int}), status: Int})) := empty_map()
+        products: Cell(Map(Int, Int)) := box(map([(2, 3)]))
+        out = test_sink()
+        def price(s: Int) => Int requires Transaction:
+            match products[s]:
+                case Option::some(n):
+                    n
+                case Option::none:
+                    0
+        @Materialize
+        def totals() => Map(Int, Int) requires Transaction:
+            live = [o for o in values(orders) if o.status != 0]
+            lines = [(o.customer, it.qty * price(it.sku)) for o in live for it in o.items]
+            box([sum([l.1 for l in g]) for g in groupby(lines, \l -> l.0)])
+        with begin():
+            orders[1] := (customer=1, items=box([(sku=2, qty=2), (sku=2, qty=3)]), status=1)
+            out << totals()
+    "#};
+    check_sink(code, "[[1: 15]]");
+}
+
+/// Each transaction changes a customer, a product and an order. The expected result
+/// groups the live orders from scratch.
+fn storefront_script(seed: u64) -> (String, String) {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut rng = Rng(seed);
+    let mut orders = BTreeMap::new();
+    let mut customers = BTreeMap::new();
+    let mut products = BTreeMap::new();
+    let (definition, _) = STOREFRONT.split_once("with begin():").unwrap();
+    let mut code = definition.replace("def storefront()", "@Materialize\ndef storefront()");
+    if seed.is_multiple_of(2) {
+        orders.insert(1, (1, 1, 2, "paid"));
+        products.insert(1, ("toys", 3));
+        customers.insert(1, "eu");
+        for value in [
+            r#"box(map([("o1", (customer="u1", items=box([(sku="p1", qty=2)]), status="paid"))]))"#,
+            r#"box(map([("p1", (price=3, category="toys"))]))"#,
+            r#"box(map([("u1", (region="eu", tier="a"))]))"#,
+        ] {
+            code = code.replacen("empty_map()", value, 1);
+        }
+    }
+    let mut steps = Vec::new();
+    let mut expected = Vec::new();
+    for step in 0..8 {
+        let customer = rng.range(1, 2);
+        let product = rng.range(1, 2);
+        let order = rng.range(1, 3);
+        let price = rng.range(1, 7);
+        let qty = rng.range(1, 4);
+        let category = if rng.range(0, 1) == 0 {
+            "toys"
+        } else {
+            "books"
+        };
+        let region = if rng.range(0, 1) == 0 { "eu" } else { "us" };
+        let status = if step == 4 { "cancelled" } else { "paid" };
+        let remove = step == 6;
+        customers.insert(customer, region);
+        products.insert(product, (category, price));
+        if remove {
+            orders.remove(&order);
+        } else {
+            orders.insert(order, (customer, product, qty, status));
+        }
+        steps.push(format!(r#"(o="o{order}", c="u{customer}", p="p{product}", price={price}, qty={qty}, category="{category}", region="{region}", status="{status}", op={})"#, i32::from(remove)));
+        let mut buyers = BTreeMap::new();
+        let mut sales = BTreeMap::new();
+        for &(c, p, q, s) in orders.values() {
+            if s == "cancelled" {
+                continue;
+            }
+            let r = customers[&c];
+            buyers.entry(r).or_insert_with(BTreeSet::new).insert(c);
+            let (cat, unit) = products[&p];
+            *sales.entry((r, cat)).or_insert(0) += unit * q;
+        }
+        let mut top = BTreeMap::new();
+        for ((r, _), amount) in sales {
+            let n = top.entry(r).or_insert(amount);
+            *n = amount.max(*n);
+        }
+        let active = buyers
+            .iter()
+            .map(|(r, cs)| format!("{r:?}: {}", cs.len()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let top = top
+            .iter()
+            .map(|(r, v)| format!("{r:?}: {v}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        expected.push(format!("(active: [{active}], top: [{top}])"));
+    }
+    let steps = steps.join(", ");
+    code.push_str(&formatdoc! {r#"
+        steps := 0
+        for t in [{steps}]:
+            steps += 1
+            with begin():
+                customers[t.c] := (region=t.region, tier="a")
+                products[t.p] := (price=t.price, category=t.category)
+                if t.op == 1:
+                    orders.remove(t.o)
+                else:
+                    orders[t.o] := (customer=t.c, items=box([(sku=t.p, qty=t.qty)]), status=t.status)
+                out << storefront()
+    "#});
+    (code, format!("[{}]", expected.join(", ")))
+}
+
+#[rstest]
+#[ignore = "over 60 s in debug; see storefront_script_typechecks"]
+fn storefront_harness(#[values(1, 2, 3, 4)] seed: u64) {
+    let _gate = cambra::ccl::materialize::lift_reentry_gate();
+    let (code, expected) = storefront_script(seed);
+    check_view(&code, &expected);
+}
+
+#[test]
+fn the_storefront_definition_derives() {
+    let (definition, _) = STOREFRONT.split_once("with begin():").unwrap();
+    let definition = definition
+        .replace("out = test_sink()", "")
+        .replace("def storefront()", "@Materialize\ndef storefront()");
+    let input = formatdoc! {r#"
+        {definition}
+        with begin():
+            customers["u1"] := (region="eu", tier="a")
+            _ = storefront()
+    "#};
+    let (reason, at) = program_refusal(&input);
+    assert!(
+        reason.contains("an index group") && !reason.contains("storefront'"),
+        "{reason}"
+    );
+    // The refused component is the outer grouping that would read the maintained rows.
+    assert_eq!(
+        at,
+        r"[max([r.1 for r in g]) for g in groupby(rows, \r -> r.0)]"
+    );
+    let _gate = cambra::ccl::materialize::lift_reentry_gate();
+    compile_to(&LoadedProgram::test(input), Phase::Inline).expect("the storefront derives");
+}
+
+#[test]
+fn two_specializations_read_one_view() {
+    check_view(
+        indoc! {r#"
+        out = test_sink()
+        orders: Cell(Map(Int, {sku: Int, qty: Int})) := empty_map()
+        @Materialize
+        def sums() => Map(Int, Int) requires Transaction:
+            box([sum([o.qty for o in g]) for g in groupby(values(orders), \o -> o.sku)])
+        def qty_of(k: Int) => Int requires Transaction:
+            match sums()[k]:
+                case Option::some(n): n
+                case Option::none: 0
+        for q in [2, 4, 1, 3]:
+            with begin():
+                orders[1] := (sku=1, qty=q)
+                _ = sums()
+                out << qty_of(1)
+    "#},
+        "[2, 4, 1, 3]",
+    );
+}
+
+#[rstest]
+fn storefront_script_typechecks(#[values(1, 2, 3, 4)] seed: u64) {
+    let (code, _) = storefront_script(seed);
+    let input = code
+        .replace("out = test_sink()", "")
+        .replace("out << storefront()", "_ = storefront()");
+    compile_to(&LoadedProgram::test(input), Phase::Infer).expect("the updates typecheck");
 }

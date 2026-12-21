@@ -32,9 +32,9 @@
 //!
 //! **A body that never applies the inner source leaves nothing to name.** `sum([r for v in
 //! xs])` under a correlated site reads the outer binder alone, so `𝑔` is `.0` and the source
-//! occurs nowhere in the term. `𝐾` is then `iterate` over the type's domain, which answers
-//! for a list literal. A map read that way is refused by name
-//! (`a_correlated_comprehension_over_an_unnamed_map_source_is_unsupported`).
+//! occurs nowhere in the term. The inner domain then supplies the keys. A membership
+//! supplies its image, a witness projection the keys of its sum, and a static range its
+//! extent.
 //!
 //! **A dependent site stays one node.** A correlated filter narrows the inner domain by the
 //! outer value, so `curry(𝑔)`'s type is `(𝑟 : 𝑋) ⇒ ({𝑣 : 𝐷 | 𝑣 > 𝑟} ⤇ 𝑊)`, and the chain has
@@ -245,6 +245,9 @@ fn through_strength(expr: &Expr, ctx: &mut PlanningCtx) -> Result<Option<Expr>, 
                  collection the enclosing value does not hold, is not supported yet: its \
                  domain is {inner_domain}, the enclosing value {enclosing}"
             ));
+        }
+        None if let Type::WitnessProjection(projection) = &inner_domain => {
+            iterate::keys_of(&projection.term, ctx)?
         }
         None => make_iterate(trivially_true_predicate(inner_domain.clone())),
     };
@@ -975,4 +978,32 @@ fn mentions_type(e: &Expr, old: &Type) -> bool {
     let mut found = false;
     e.walk_type_slots(|ty| found = found || in_type(ty, old));
     found || e.any_child(|c| mentions_type(c, old))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_helpers::*;
+    use super::*;
+
+    /// `λ 𝑘 → λ 𝑖 : σ₁(𝑚) → 𝑘` has one value per key of `𝑚`, even though the body
+    /// never applies `𝑚`.
+    #[test]
+    fn a_correlated_projection_ranges_over_the_keys_of_its_sum() {
+        let m = var("m").with_ty(Type::map_of(int_ty(), int_ty()));
+        let keys = crate::ccl::typed::unbox(m).ty.domain().unwrap();
+        let pair = tuple_ty(vec![int_ty(), keys.clone()]);
+        let projection =
+            Expr::new(TypedExprNode::Proj(ProjKey::Index(0))).with_ty(fun_ty(pair, int_ty()));
+        let site = apply_builtin(
+            projection.duplicate(),
+            Builtin::Curry,
+            projection.ty,
+            fun_ty(int_ty(), data_fun_ty(keys, int_ty())),
+        );
+        let planned = through_strength(&site, &mut PlanningCtx::of(std_checker()))
+            .unwrap()
+            .unwrap();
+        let plan = symbolic(&planned);
+        assert!(plan.contains("m ▷ unbox ▷ map_domain"), "{plan}");
+    }
 }

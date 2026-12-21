@@ -6853,14 +6853,16 @@ whose maintenance the system cannot make incremental is an error.
 - **A materialized view is declared at a module's top level, takes no parameters, writes its result
   type, and requires `Transaction`.** Lowering refuses any other declaration.
 - **Its value is an expression over sums, a map of groups, a map of a comprehension's elements, or
-  a set.** The materialized parts are:
+  a set. A record or tuple may combine these results.** The materialized parts are:
   - A sum over a comprehension with one `for` clause, whose source is `values(c)` or `keys(c)` of
     a `Map` cell `c`, or another such comprehension. A count is `sum([1 for k in keys(c)])`.
   - A sum over a comprehension with a second `for` clause over a list in the first's element,
     `sum([it.qty for o in values(c) for it in o.items])`.
   - A map of groups, `box([sum([o.qty for o in g]) for g in groupby(values(c), \o -> o.sku)])`,
-    whose groups aggregate with `sum`, `max` or `min`. The source of a group-by may be filtered.
-  - A map of a comprehension's elements over one cell, as the view's whole value:
+    whose groups aggregate with `sum`, `max` or `min`, or a tuple of these over the same members.
+    The source of a group-by may be filtered or itself a collection of group results.
+  - A map of a comprehension's elements over one cell, as the view's value or a component
+    of a result record or tuple:
     `box([o.qty * 2 for o in values(c) if o.qty > 1])`.
   - A set of a comprehension's elements, `box(set([o.sku for o in values(c)]))`.
   - A distinct count, `sum([1 for s in set([o.sku for o in values(c)])])`, also within each

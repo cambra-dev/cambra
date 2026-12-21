@@ -119,6 +119,8 @@ pub(super) enum Delta {
     Nil,
     /// A collection changes at one position.
     Entry(Box<EntryChange>),
+    /// A change at every position within a changed outer entry.
+    Expand(Box<EntryChange>, Box<Expr>, Box<Expr>),
     /// An `Int` changes by the term's value.
     Add(Expr),
     /// A collection changes inside the value at no more than one position.
@@ -149,8 +151,16 @@ pub(super) struct At {
 /// accumulator in a group (`Max`, `Min`): `members` is the entry change of the values `𝑥` holds
 /// at the written position, which the aggregate's state follows.
 pub(super) struct AggregateChange {
-    pub kind: AggregateKind,
+    pub kind: Reduction,
     pub members: EntryChange,
+}
+
+/// The fold read back from a member map. A tuple of folds shares the positions of its
+/// members and folds each column by its own operation.
+#[derive(Clone)]
+pub(super) enum Reduction {
+    One(AggregateKind),
+    Tuple(Vec<AggregateKind>),
 }
 
 /// The change of a collection at every position an index group holds. `position` is free in
@@ -496,9 +506,12 @@ pub(super) enum Cost {
 /// index group, `fan` of the index.
 pub(super) fn cost(delta: &Delta) -> Cost {
     match delta {
-        Delta::Nil | Delta::Entry(_) | Delta::Add(_) | Delta::Aggregate(_) | Delta::Each(_) => {
-            Cost::Finite
-        }
+        Delta::Nil
+        | Delta::Entry(_)
+        | Delta::Expand(..)
+        | Delta::Add(_)
+        | Delta::Aggregate(_)
+        | Delta::Each(_) => Cost::Finite,
         Delta::At(at) => cost(&at.inner),
         Delta::Recompute(r) => Cost::Infinite(r.clone()),
     }
@@ -521,6 +534,11 @@ impl Delta {
         match self {
             Delta::Nil => Delta::Nil,
             Delta::Entry(c) => Delta::Entry(Box::new(c.duplicate())),
+            Delta::Expand(c, items, map) => Delta::Expand(
+                Box::new(c.duplicate()),
+                Box::new(copy(items)),
+                Box::new(copy(map)),
+            ),
             Delta::Add(d) => Delta::Add(copy(d)),
             Delta::At(a) => Delta::At(Box::new(At {
                 position: copy(&a.position),
@@ -529,7 +547,7 @@ impl Delta {
                 after: copy(&a.after),
             })),
             Delta::Aggregate(a) => Delta::Aggregate(Box::new(AggregateChange {
-                kind: a.kind,
+                kind: a.kind.clone(),
                 members: a.members.duplicate(),
             })),
             Delta::Each(e) => Delta::Each(Box::new(Each {
@@ -1083,6 +1101,21 @@ impl<'a> Derive<'a> {
                 };
                 out
             }
+            TypedExprNode::Apply { function, .. }
+                if matches!(function.node, TypedExprNode::Builtin(Builtin::Uncurry(2)))
+                    && let Some(f) = flatten(e)
+                    && crate::ccl::ccl_utils::free_names(&f.map).is_empty() =>
+            {
+                match self.derive(&f.outer) {
+                    Delta::Entry(c)
+                        if !matches!(c.old, Side::Maybe(_)) && !matches!(c.new, Side::Maybe(_)) =>
+                    {
+                        Delta::Expand(c, Box::new(f.item_source), Box::new(f.map))
+                    }
+                    Delta::Nil => Delta::Nil,
+                    _ => self.recompute(e, "a dependent generator"),
+                }
+            }
             TypedExprNode::Apply { function, argument } => match &function.node {
                 TypedExprNode::Builtin(b) => match builtin_class(b) {
                     Class::Identity => self.derive(argument),
@@ -1203,7 +1236,7 @@ impl<'a> Derive<'a> {
                     Class::Aggregate(Completion::Members) => match self.derive(input) {
                         Delta::Nil => Delta::Nil,
                         Delta::Entry(members) => Delta::Aggregate(Box::new(AggregateChange {
-                            kind: *kind,
+                            kind: Reduction::One(*kind),
                             members: *members,
                         })),
                         Delta::Recompute(r) => Delta::Recompute(r),
@@ -1872,7 +1905,18 @@ impl<'a> Derive<'a> {
         }
         self.assumed.push(guard.duplicate());
         self.enclosing.push(position_name.clone());
-        let inner = self.derive(&body);
+        let inner = if let Some((kinds, input)) = tuple_members(&body) {
+            match self.derive(&input) {
+                Delta::Entry(members) => Delta::Aggregate(Box::new(AggregateChange {
+                    kind: Reduction::Tuple(kinds),
+                    members: *members,
+                })),
+                Delta::Recompute(r) => Delta::Recompute(r),
+                _ => self.recompute(at, "a tuple of aggregates"),
+            }
+        } else {
+            self.derive(&body)
+        };
         self.enclosing.pop();
         let after = match (&inner, predicate) {
             (Delta::Recompute(_), _) => Ok(typed::bool(true)),
@@ -2396,6 +2440,65 @@ fn key_image(predicate: &Expr) -> Option<&Expr> {
     .then_some(&**image)
 }
 
+/// `(𝐴₀(𝑓₀), …, 𝐴ₙ(𝑓ₙ))` over one domain as the folds and their common input
+/// `λ 𝑖 → (𝑓₀(𝑖), …, 𝑓ₙ(𝑖))`. Equality of the domains includes the group and all filters.
+fn tuple_members(e: &Expr) -> Option<(Vec<AggregateKind>, Expr)> {
+    if !matches!(e.ty.peel_refinements(), Type::Tuple(_)) {
+        return None;
+    }
+    let mut term = copy(e);
+    while let TypedExprNode::Let {
+        binding,
+        bound_expr,
+        body,
+    } = term.node
+    {
+        term = crate::ccl::subst::Subst::discharge_env_in_place(
+            *body,
+            &HashMap::from([(binding.name, *bound_expr)]),
+            Ids::Fresh,
+        );
+    }
+    let TypedExprNode::Tuple(fields) = term.node else {
+        return None;
+    };
+    let mut kinds = Vec::new();
+    let mut members = Vec::new();
+    let index = Name::fresh("__view_member");
+    let mut domain = None;
+    for field in fields {
+        let TypedExprNode::Aggregate { kind, input } = field.node else {
+            return None;
+        };
+        if !matches!(
+            kind,
+            AggregateKind::Max | AggregateKind::Min | AggregateKind::Sum
+        ) {
+            return None;
+        }
+        let TypedExprNode::Lambda { params, body } = &input.node else {
+            return None;
+        };
+        let [p] = params.as_slice() else { return None };
+        if domain.get_or_insert_with(|| p.ty.clone()) != &p.ty {
+            return None;
+        }
+        kinds.push(kind);
+        members.push(beta(crate::ccl::inline::substitute_argument(
+            (**body).duplicate(),
+            p.duplicate(),
+            typed::var(&index, p.ty.clone()),
+        )));
+    }
+    let domain = domain?;
+    let values = typed::tuple(members);
+    let ty = Type::data_fun(domain.clone(), values.ty.clone());
+    Some((
+        kinds,
+        typed::data_lambda_of(typed::binding(index, domain), values, ty),
+    ))
+}
+
 /// `𝑛` where `opt` is `some(𝑛)`, else `0`.
 /// The members of each group of `part`'s `Max` or `Min` over groups, by their positions: the
 /// view `groupby(𝑥, 𝑘, λ 𝑖 → 𝑏(𝑖))`, boxed at `ty`, where the aggregate is `Agg(λ 𝑖 → 𝑏(𝑖))`
@@ -2463,7 +2566,18 @@ pub(super) fn members_term(part: &Expr, ty: &Type) -> Option<Expr> {
     // The `let`s around the groups, which the members read as the part does.
     let mut lets = Vec::new();
     let (param, body) = keys_lambda(&part, &mut lets)?;
-    let (key, input) = extreme(body, &param.name)?;
+    let combined = tuple_members(body);
+    let (key, input) = if let Some((_, input)) = &combined {
+        let (_, predicates) = refined_domain(input)?;
+        (
+            predicates
+                .into_iter()
+                .find_map(|p| equated_with(p, &param.name))?,
+            input,
+        )
+    } else {
+        extreme(body, &param.name)?
+    };
     let (Some((base, _)), TypedExprNode::Lambda { params, body }) =
         (refined_domain(input), &input.node)
     else {
@@ -3303,6 +3417,186 @@ pub(super) fn construct_name(node: &TypedExprNode) -> &'static str {
         TypedExprNode::Aggregate { .. } => "an aggregate",
         _ => "an expression",
     }
+}
+
+/// Two generators whose inner collection is a field of the outer element. The
+/// collection of pairs is independent of any lookups in the element expression.
+pub(super) struct Flatten {
+    pub outer: Expr,
+    pub item_source: Expr,
+    pub pairs: Expr,
+    pub key_ty: Type,
+    pub map: Expr,
+}
+
+/// Separate the enumeration from the element function in
+/// `uncurry(λ 𝑖 → 𝑖 ▷ 𝑚 ▷ (λ 𝑥 → let 𝑡 = 𝑔(𝑥) in λ 𝑗 → 𝑗 ▷ unbox(𝑡) ▷ (λ 𝑦 → 𝑓(𝑥, 𝑦))))`.
+/// The item source depends only on the outer element. Each generator ranges over all
+/// positions of the collection it reads.
+pub(super) fn flatten(e: &Expr) -> Option<Flatten> {
+    fn bound(d: &Type) -> Option<Type> {
+        let Type::WitnessProjection(p) = d.peel_refinements() else {
+            return None;
+        };
+        match p.witness()?.type_kind() {
+            crate::ccl::TypeKind::LosslessSubtypesOf(t) => Some(*t),
+            crate::ccl::TypeKind::UIntRanges => Some(Type::Base(crate::ccl::BaseType::Int)),
+            _ => None,
+        }
+    }
+    let TypedExprNode::Apply { function, argument } = &e.node else {
+        return None;
+    };
+    if !matches!(function.node, TypedExprNode::Builtin(Builtin::Uncurry(2))) {
+        return None;
+    }
+    let domain = e.ty.domain()?;
+    let Type::DepTuple(levels) = &domain else {
+        return None;
+    };
+    let [(_, first), (_, second)] = levels.as_slice() else {
+        return None;
+    };
+    let key_ty = Type::tuple(vec![bound(first)?, bound(second)?]);
+    let TypedExprNode::Lambda { params, body } = &argument.node else {
+        return None;
+    };
+    let [i] = params.as_slice() else { return None };
+    // Naming the outer element before applying its mapper has no effect on its positions.
+    let outer_value_ty = body.ty.clone();
+    let mut call = (**body).duplicate();
+    while let TypedExprNode::Let {
+        binding,
+        bound_expr,
+        body,
+    } = call.node
+    {
+        call = crate::ccl::subst::Subst::discharge_env_in_place(
+            *body,
+            &HashMap::from([(binding.name, *bound_expr)]),
+            Ids::Fresh,
+        );
+    }
+    let TypedExprNode::Apply {
+        function: outer_map,
+        argument: element,
+    } = call.node
+    else {
+        return None;
+    };
+    let TypedExprNode::Apply {
+        function: outer,
+        argument: position,
+    } = &element.node
+    else {
+        return None;
+    };
+    if !matches!(&position.node,TypedExprNode::Var(n) if n==&i.name) || outer.ty.domain()? != i.ty {
+        return None;
+    }
+    let outer = (**outer).duplicate();
+    let TypedExprNode::Lambda { params, body } = &outer_map.node else {
+        return None;
+    };
+    let inner_ty = body.ty.clone();
+    let [x] = params.as_slice() else { return None };
+    let TypedExprNode::Let {
+        binding: items,
+        bound_expr: source,
+        body: inner,
+    } = &body.node
+    else {
+        return None;
+    };
+    if !is_total(source)
+        || crate::ccl::ccl_utils::free_names(source)
+            != std::collections::BTreeSet::from([x.name.clone()])
+    {
+        return None;
+    }
+    let TypedExprNode::Lambda { params, body } = &inner.node else {
+        return None;
+    };
+    let [j] = params.as_slice() else { return None };
+    let TypedExprNode::Apply {
+        function: inner_map,
+        argument: item,
+    } = &body.node
+    else {
+        return None;
+    };
+    let TypedExprNode::Lambda {
+        params,
+        body: value,
+    } = &inner_map.node
+    else {
+        return None;
+    };
+    let [y] = params.as_slice() else { return None };
+    // The value function receives only the elements. A reference to either
+    // position or the local collection would escape its binder on extraction.
+    if [&i.name, &items.name, &j.name]
+        .into_iter()
+        .any(|n| crate::ccl::ccl_utils::is_free(n, value))
+    {
+        return None;
+    }
+    let expected = typed::unbox(typed::var(&items.name, items.ty.clone()));
+    if j.ty != expected.ty.domain()?
+        || !crate::ccl::ty::eq_term_modulo_ty_slots(
+            item,
+            &typed::apply(typed::var(&j.name, j.ty.clone()), expected),
+        )
+    {
+        return None;
+    }
+    let pair = typed::tuple(vec![
+        typed::var(&x.name, x.ty.clone()),
+        typed::var(&y.name, y.ty.clone()),
+    ]);
+    let pair_ty = pair.ty.clone();
+    let row = Name::fresh("__view_pair");
+    let env = HashMap::from([
+        (x.name.clone(), Expr::projection(&row, &pair_ty, 0)),
+        (y.name.clone(), Expr::projection(&row, &pair_ty, 1)),
+    ]);
+    let element_fn =
+        crate::ccl::subst::Subst::discharge_env_in_place((**value).duplicate(), &env, Ids::Fresh);
+    let map = typed::lambda(vec![(row, pair_ty.clone())], element_fn);
+    let item_source = typed::lambda(vec![(x.name.clone(), x.ty.clone())], (**source).duplicate());
+    // Retain each dependent domain in the family. The new codomain is closed.
+    let inner_element = typed::apply(
+        (**item).duplicate(),
+        typed::lambda(vec![(y.name.clone(), y.ty.clone())], pair),
+    );
+    let inner_values = typed::data_lambda_of(
+        j.duplicate(),
+        inner_element,
+        Type::data_fun(j.ty.clone(), pair_ty.clone()),
+    );
+    let replace =
+        |ty: &Type| Type::fun_like(ty, ty.domain().expect("a collection"), pair_ty.clone());
+    let inner_values =
+        typed::let_(&items.name, (**source).duplicate(), inner_values).with_ty(replace(&inner_ty));
+    let element = typed::apply(
+        *element,
+        typed::dependent_lambda(x.duplicate(), inner_values),
+    );
+    let element = element.with_ty(replace(&outer_value_ty));
+    let family_ty = Type::fun_like(
+        &argument.ty,
+        i.ty.clone(),
+        replace(&argument.ty.codomain()?),
+    );
+    let family = typed::data_lambda_of(i.duplicate(), element, family_ty);
+    let pairs = typed::uncurry_pair(family, domain);
+    Some(Flatten {
+        outer,
+        item_source,
+        pairs,
+        key_ty,
+        map,
+    })
 }
 
 #[cfg(test)]

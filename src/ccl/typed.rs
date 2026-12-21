@@ -736,3 +736,22 @@ fn at_elem(term: &Expr, position: &Expr) -> Expr {
     crate::ccl::scope::freshen_bound_names(&mut out, crate::ccl::Ids::Fresh);
     out
 }
+
+/// A unary compute lambda whose result type reads the parameter.
+pub(crate) fn dependent_lambda(param: TypedBinding, body: Expr) -> Expr {
+    let ty = Type::pi(param.name.clone(), param.ty.clone(), body.ty.clone());
+    Expr::lambda_of(vec![param], body).with_ty(ty)
+}
+
+/// The two levels of `family` flattened over their original product domain. A change to
+/// the element expression preserves both domains.
+pub(crate) fn uncurry_pair(family: Expr, domain: Type) -> Expr {
+    let element = family
+        .ty
+        .codomain()
+        .and_then(|t| t.codomain())
+        .expect("uncurry(2) takes two levels of data functions");
+    let ty = Type::data_fun(domain, element);
+    let stamp = Type::fun(family.ty.clone(), ty);
+    apply(family, Expr::builtin(Builtin::Uncurry(2)).with_ty(stamp))
+}

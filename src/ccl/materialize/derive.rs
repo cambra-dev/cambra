@@ -67,8 +67,7 @@ pub(crate) struct Views {
 }
 
 impl Views {
-    /// The `let` of each view a program calls: its own binder, or the binder of its
-    /// specialization.
+    /// All bindings of each view a program calls, including every specialization.
     pub(crate) fn find(expr: &Expr, binders: &[ViewBinder]) -> Views {
         fn go(e: &Expr, binders: &[ViewBinder], found: &mut Vec<(Name, ViewDecl)>) {
             if let TypedExprNode::Let { binding, .. } = &e.node
@@ -84,11 +83,6 @@ impl Views {
         if !binders.is_empty() {
             go(expr, binders, &mut found);
         }
-        // Inference drops a view no program calls, which then has nothing to maintain.
-        assert!(
-            found.len() <= binders.len(),
-            "each materialized view is bound at most once after inference"
-        );
         Views { found }
     }
 
@@ -143,6 +137,17 @@ struct Reentry {
     cell: Name,
     /// Each index: the source cell whose positions it holds, its hidden cell and history type.
     indexes: Vec<(Name, Name, Type)>,
+}
+
+/// Each source and key supplies one index, however many times a part reads it.
+fn add_index(shared: &Shared, site: LookupSite, indexes: &mut Vec<(Name, Name, Type)>) {
+    let position_ty = shared
+        .position_ty(&site.source)
+        .expect("a lookup site's source is a map");
+    let (index, history) = shared.index(&site.source, &site.key, &position_ty);
+    if !indexes.iter().any(|(_, i, _)| *i == index) {
+        indexes.push((site.source, index, history));
+    }
 }
 
 impl Stored {
@@ -205,6 +210,7 @@ pub(crate) fn derive(
     let view_names: HashSet<Name> = views.found.iter().map(|(n, _)| n.clone()).collect();
     let mut insertions: Vec<(NodeId, Vec<Insertion>)> = Vec::new();
     let mut residuals: HashMap<NodeId, Expr> = HashMap::new();
+    let mut declarations = HashMap::<NodeId, NodeId>::new();
     for (name, view) in &views.found {
         let at = position(name).expect("a view is bound on the root chain");
         let TypedExprNode::Let { bound_expr, .. } = &chain[at].node else {
@@ -213,7 +219,14 @@ pub(crate) fn derive(
         let TypedExprNode::Lambda { body, .. } = &bound_expr.node else {
             unreachable!("a `def` binds a lambda")
         };
-        let shared = Shared {
+        // A view takes no parameters or type arguments. Inference can specialize it
+        // at several calls, but each binding reads the same maintained value.
+        if let Some(first) = declarations.get(&view.def) {
+            residuals.insert(chain[at].node_id(), residuals[first].duplicate());
+            continue;
+        }
+        declarations.insert(view.def, chain[at].node_id());
+        let mut shared = Shared {
             view: view.name.clone(),
             histories: cells
                 .iter()
@@ -224,13 +237,14 @@ pub(crate) fn derive(
             counts: Default::default(),
         };
         let mut selection = Selection {
-            shared: &shared,
-            cells: &cells,
+            shared: &mut shared,
+            cells: &mut cells,
             views: &view_names,
             option,
             view,
             view_node: chain[at].node_id(),
             stored: Vec::new(),
+            inputs: HashMap::new(),
             scope: Vec::new(),
             params: Vec::new(),
             parts: RefCell::default(),
@@ -238,13 +252,12 @@ pub(crate) fn derive(
             body,
         };
         let mut residual = (**body).duplicate();
-        selection.root = residual.node_id();
         let refusal = |error| super::Refusal {
             error,
             definition: view.def,
         };
-        selection.select(&mut residual, None).map_err(refusal)?;
-        let mut stored = selection.stored;
+        selection.result(&mut residual).map_err(refusal)?;
+        let mut stored = std::mem::take(&mut selection.stored);
         if stored.is_empty() {
             return Err(refusal(Located::new(
                 format!(
@@ -253,6 +266,40 @@ pub(crate) fn derive(
                 ),
                 chain[at].node_id(),
             )));
+        }
+        let mut image_counts = Vec::new();
+        // Each count of an image membership is a view of the cells its definition reads.
+        for count in selection.shared.counts.borrow().iter() {
+            let mut read: Vec<Name> = crate::ccl::ccl_utils::free_names(&count.definition)
+                .into_iter()
+                .filter(|n| selection.cells.contains_key(n))
+                .collect();
+            read.sort();
+            read.dedup();
+            let mut reentries = Vec::new();
+            for cell in &read {
+                if let Some(sites) = selection.reentry(&count.definition, cell, &read) {
+                    let mut indexes = Vec::new();
+                    for site in sites {
+                        add_index(selection.shared, site, &mut indexes);
+                    }
+                    reentries.push(Reentry {
+                        cell: cell.clone(),
+                        indexes,
+                    });
+                }
+            }
+            image_counts.push(Stored {
+                expr: count.definition.duplicate(),
+                scope: Vec::new(),
+                cells: read,
+                hidden: count.hidden.clone(),
+                history: count.history.clone(),
+                count: Some((count.hidden.clone(), count.history.clone())),
+                is_count: true,
+                members: None,
+                reentries,
+            });
         }
         // Each index, and the count of its keys, is a view of the cell whose positions it holds.
         for index in shared.indexes.borrow().iter() {
@@ -316,26 +363,7 @@ pub(crate) fn derive(
                 reentries: Vec::new(),
             });
         }
-        // Each count of an image membership is a view of the cells its definition reads.
-        for count in shared.counts.borrow().iter() {
-            let mut read: Vec<Name> = crate::ccl::ccl_utils::free_names(&count.definition)
-                .into_iter()
-                .filter(|n| cells.contains_key(n))
-                .collect();
-            read.sort();
-            read.dedup();
-            stored.push(Stored {
-                expr: count.definition.duplicate(),
-                scope: Vec::new(),
-                cells: read,
-                hidden: count.hidden.clone(),
-                history: count.history.clone(),
-                count: Some((count.hidden.clone(), count.history.clone())),
-                is_count: true,
-                members: None,
-                reentries: Vec::new(),
-            });
-        }
+        stored.extend(image_counts);
         let (seeds, after) = seeds(&stored, &cells, &chain);
         if after >= at {
             unreachable!("a view's seeds read only names bound above the view");
@@ -462,8 +490,8 @@ fn map_value_parts(map: &Type) -> Option<(Type, Type)> {
 /// entry write of the cell needs no stored state but its own, and otherwise its children are
 /// chosen among. What is not kept is the residual, which a call computes from the hidden cells.
 struct Selection<'a> {
-    shared: &'a Shared,
-    cells: &'a HashMap<Name, Cell>,
+    shared: &'a mut Shared,
+    cells: &'a mut HashMap<Name, Cell>,
     /// The binders of the program's views: a call of one reads state no derivative here
     /// follows, so a part that calls one is not kept.
     views: &'a HashSet<Name>,
@@ -471,6 +499,8 @@ struct Selection<'a> {
     view: &'a ViewDecl,
     view_node: NodeId,
     stored: Vec<Stored>,
+    /// The source-level bindings that give intermediate cells their diagnostic names.
+    inputs: HashMap<Name, Name>,
     scope: Vec<(TypedBinding, Expr)>,
     /// The parameters of the lambdas around the node selected: a part that reads one is not
     /// a value of the sources alone.
@@ -478,8 +508,8 @@ struct Selection<'a> {
     /// Each `let` of the view's body a derivative went through, and whether its change was a
     /// recompute under some write: a refusal names the bindings that derive.
     parts: RefCell<Vec<(Name, Name, bool)>>,
-    /// The view's body, which alone may be kept as a collection: the residual's types name a
-    /// collection's positions, which a hidden cell's read does not have
+    /// The current result component. Its type can hide the positions of a collection,
+    /// while an intermediate collection needs its consumers' types transported
     /// (`src/ccl/design/incremental.md`, "The state rule", rule 2).
     root: NodeId,
     /// The view's body as written, whose own bindings a refusal names.
@@ -557,6 +587,238 @@ impl Selection<'_> {
         out
     }
 
+    /// A closed product's components are results over the bindings they read. An inner
+    /// collection may still carry positions that its consumer's type reads.
+    fn result(&mut self, e: &mut Expr) -> Result<(), Located<String>> {
+        let mut tail = &*e;
+        let mut scope = Vec::new();
+        while let TypedExprNode::Let {
+            binding,
+            bound_expr,
+            body,
+        } = &tail.node
+        {
+            if matches!(&body.node, TypedExprNode::Var(v) if v == &binding.name) {
+                tail = bound_expr;
+            } else {
+                scope.push((binding, bound_expr));
+                tail = body;
+            }
+        }
+        if matches!(
+            tail.node,
+            TypedExprNode::Record(_) | TypedExprNode::Tuple(_)
+        ) && crate::ccl::subst::type_free_vars(&e.ty).is_empty()
+        {
+            let mut product = tail.duplicate().with_ty(e.ty.clone());
+            let scope: Vec<_> = scope
+                .into_iter()
+                .map(|(binding, bound)| (binding.duplicate(), (**bound).duplicate()))
+                .collect();
+            let mut component = |field: &mut Expr, ty: &Type| {
+                // The declared result hides a boxed collection's positions. Bind each
+                // component at that same type before closing it over its inputs.
+                let name = Name::fresh("__view_component");
+                let bound = typed::let_at(
+                    &name,
+                    ty.clone(),
+                    std::mem::take(field),
+                    typed::var(&name, ty.clone()),
+                );
+                *field = under_scope(&scope, bound, &|_, read| read.duplicate());
+                self.result(field)
+            };
+            match (&mut product.node, &product.ty) {
+                (TypedExprNode::Record(fields), Type::Record(types)) => {
+                    for field in fields {
+                        let (_, ty) = types
+                            .iter()
+                            .find(|(label, _)| label == field.label)
+                            .expect("a result record declares its fields");
+                        component(&mut field.value, ty)?;
+                    }
+                }
+                (TypedExprNode::Tuple(fields), Type::Tuple(types)) => {
+                    for (field, ty) in fields.iter_mut().zip(types) {
+                        component(field, ty)?;
+                    }
+                }
+                _ => unreachable!("a product result has a product type"),
+            }
+            *e = product.absorbing_children_capabilities();
+            return Ok(());
+        }
+        if let Some(next) = self.intermediate(e)? {
+            *e = next;
+            return self.result(e);
+        }
+        self.root = e.node_id();
+        self.select(e, None)
+    }
+
+    /// A group or dependent generator read by position inside a grouping can supply
+    /// its entries from a hidden map. Each write to it maintains its consumer in turn.
+    fn intermediate(&mut self, e: &Expr) -> Result<Option<Expr>, Located<String>> {
+        fn consumes(e: &Expr, name: &Name) -> bool {
+            matches!(&e.node, TypedExprNode::Lambda { params, .. }
+                if params.iter().any(|p| p.ty.refinements().iter().any(|r|
+                    r.membership_collection().is_some_and(|image| crate::ccl::ccl_utils::is_free(name, image)))))
+                || e.any_child(|c| consumes(c, name))
+        }
+        // Only a producer on the path to the result needs state. A later unused
+        // binding can also group the producer, without ever observing a change.
+        let mut chain = Vec::new();
+        let mut tail = e;
+        while let TypedExprNode::Let {
+            binding,
+            bound_expr,
+            body,
+        } = &tail.node
+        {
+            if matches!(&body.node, TypedExprNode::Var(v) if v == &binding.name) {
+                tail = bound_expr;
+            } else {
+                chain.push((&binding.name, bound_expr));
+                tail = body;
+            }
+        }
+        let mut needed = crate::ccl::ccl_utils::free_names(tail);
+        for (name, definition) in chain.into_iter().rev() {
+            if needed.contains(name) {
+                needed.extend(crate::ccl::ccl_utils::free_names(definition));
+            }
+        }
+        let mut tail = e;
+        let mut scope = Vec::new();
+        while let TypedExprNode::Let {
+            binding,
+            bound_expr,
+            body,
+        } = &tail.node
+        {
+            if matches!(&body.node, TypedExprNode::Var(v) if v == &binding.name) {
+                tail = bound_expr;
+                continue;
+            }
+            if let Type::Fun {
+                domain,
+                codomain,
+                fun_kind: FunKind::Data(None),
+                ..
+            } = binding.ty.peel_refinements()
+                && !crate::ccl::subst::is_dependent(&binding.ty)
+                && needed.contains(&binding.name)
+                && consumes(body, &binding.name)
+            {
+                let (definition, ty, projection) = if let [membership] = domain.refinements()
+                    && membership.is_collection_membership()
+                {
+                    (
+                        (**bound_expr).duplicate(),
+                        Type::map_of(domain.peel_refinements().clone(), (**codomain).clone()),
+                        None,
+                    )
+                } else if let Some(f) = derivative::flatten(bound_expr) {
+                    let value = f
+                        .pairs
+                        .ty
+                        .codomain()
+                        .expect("the pairs have an element type");
+                    (f.pairs, Type::map_of(f.key_ty, value), Some(f.map))
+                } else {
+                    scope.push((binding.duplicate(), (**bound_expr).duplicate()));
+                    tail = body;
+                    continue;
+                };
+                if !crate::ccl::subst::type_free_vars(&ty).is_empty() {
+                    return Ok(None);
+                }
+                let mut grouped =
+                    under_scope(&scope, typed::boxed(definition, ty.clone()), &|_, r| {
+                        r.duplicate()
+                    });
+                // A family of groups may have its own binding. Applying it at the
+                // consumer's key exposes the same member predicate as a literal family.
+                expose_families(&mut grouped);
+                let cells = self.cells_read(&grouped);
+                if cells.is_empty() || !cells.iter().all(|n| self.cells.contains_key(n)) {
+                    return Ok(None);
+                }
+                let Ok(state) = self.maintainable(&grouped, &cells) else {
+                    return Ok(None);
+                };
+                self.store(&mut grouped, &cells, state)?;
+                let held = self
+                    .stored
+                    .last()
+                    .expect("the intermediate is a stored result");
+                let hidden = held.hidden.clone();
+                let history = held.history.clone();
+                self.inputs.insert(hidden.clone(), binding.name.clone());
+                let (mut seeds, _) = seeds(std::slice::from_ref(held), self.cells, &[]);
+                let init = seeds.pop().expect("one intermediate seed");
+                let site = self.cells[&cells[0]].site.clone();
+                self.cells.insert(
+                    hidden.clone(),
+                    Cell {
+                        history: history.clone(),
+                        init,
+                        site,
+                    },
+                );
+                self.shared
+                    .histories
+                    .insert(hidden.clone(), history.clone());
+                let read = Name::fresh("__view_input");
+                let values = typed::unbox(typed::var(&read, ty));
+                let positions = values.ty.domain().expect("a collection has a domain");
+                let mut consumer = (**body).duplicate();
+                transport(
+                    &mut consumer,
+                    domain,
+                    &positions,
+                    &crate::ccl::ccl_utils::PredMemo::new(),
+                );
+                let consumer = if let Some(map) = projection {
+                    let mapped = typed::data_lambda(&values, |p| {
+                        typed::apply(typed::apply(p, values.duplicate()), map)
+                    });
+                    typed::let_(&binding.name, mapped, consumer)
+                } else {
+                    let env = HashMap::from([(binding.name.clone(), values)]);
+                    crate::ccl::subst::Subst::discharge_env_in_place(
+                        consumer,
+                        &env,
+                        crate::ccl::Ids::Fresh,
+                    )
+                };
+                let value = Name::fresh("__view_result");
+                let result = typed::let_at(
+                    &value,
+                    e.ty.clone(),
+                    consumer,
+                    typed::var(&value, e.ty.clone()),
+                );
+                let result = typed::read_root_cell(&read, &hidden, &history, result);
+                return Ok(Some(under_scope(&scope, result, &|_, r| r.duplicate())));
+            }
+            scope.push((binding.duplicate(), (**bound_expr).duplicate()));
+            tail = body;
+        }
+        Ok(None)
+    }
+
+    /// The store identifies a hidden cell by its name. A second aggregate needs a fresh
+    /// name for each of its attached cells.
+    fn attached(&self, role: &str) -> Name {
+        let base = format!("{}'{role}", self.view.name);
+        if self.stored.iter().any(|s| s.hidden.base() == base) {
+            Name::fresh(format!("{base}{}", self.stored.len()))
+        } else {
+            Name::fresh(base)
+        }
+    }
+
     /// Whether a hidden cell holding `e`, which reads the source cells `cells`, can follow every
     /// entry write of each: its history type, the group count and the members its changes read,
     /// and the cells whose writes re-enter its maintenance. `Err` names the node that cannot.
@@ -570,7 +832,7 @@ impl Selection<'_> {
         // A count has the part's type where the part's values are `Int`s, as a group's
         // aggregate is; otherwise the count's type is `Map(K, Int)` beside the part's.
         let count = map_value_parts(&value).map(|(key, _)| {
-            let name = Name::fresh(format!("{}'count", self.view.name));
+            let name = self.attached("count");
             (
                 name,
                 Type::mutable(domain.clone(), Type::map_of(key, int.clone())),
@@ -667,8 +929,9 @@ impl Selection<'_> {
                     Some(sites) => {
                         let mut sources: Vec<&str> = Vec::new();
                         for site in &sites {
-                            if !sources.contains(&site.source.base()) {
-                                sources.push(site.source.base());
+                            let source = self.inputs.get(&site.source).unwrap_or(&site.source);
+                            if !sources.contains(&source.base()) {
+                                sources.push(source.base());
                             }
                         }
                         let sources = sources
@@ -692,6 +955,7 @@ impl Selection<'_> {
         }
         let count = count.filter(|_| count_used);
         if count.is_some()
+            && members.is_none()
             && !map_value_parts(&value).is_some_and(|(_, v)| {
                 matches!(
                     v.peel_refinements(),
@@ -732,7 +996,7 @@ impl Selection<'_> {
             }
             match change {
                 Delta::Nil | Delta::Add(_) => {}
-                Delta::Entry(_) if count.is_some() => {}
+                Delta::Entry(_) | Delta::Expand(..) if count.is_some() => {}
                 Delta::At(at) if count.is_some() => match at.inner {
                     Delta::Nil | Delta::Add(_) => {}
                     // The members are kept per group, by the written cell's positions.
@@ -743,7 +1007,7 @@ impl Selection<'_> {
                         let kept = Type::map_of(group_key, Type::map_of(member_key, member_value));
                         if members.is_none() {
                             *members = Some((
-                                Name::fresh(format!("{}'members", self.view.name)),
+                                self.attached("members"),
                                 Type::mutable(domain.clone(), kept),
                             ));
                         }
@@ -755,12 +1019,16 @@ impl Selection<'_> {
                         at: derivative::anchor(e),
                         what: format!(
                             "{} over one group, which a removal of the extreme value reads whole",
-                            derivative::aggregate_name(a.kind)
+                            match a.kind {
+                                derivative::Reduction::One(kind) =>
+                                    derivative::aggregate_name(kind),
+                                derivative::Reduction::Tuple(_) => "a tuple of aggregates",
+                            }
                         ),
                         reads: Some(Reads::Every(cell.clone())),
                     });
                 }
-                Delta::Entry(_) | Delta::At(_) => {
+                Delta::Entry(_) | Delta::At(_) | Delta::Expand(..) => {
                     return Err(collection("whose type names values of the view's body"));
                 }
                 Delta::Each(_) => {
@@ -790,6 +1058,121 @@ impl Selection<'_> {
         .then_some(sites)
     }
 
+    /// Keep the chosen part and its attached counts and members. Each of its
+    /// indexes serves the entire family when the indexed key changes.
+    fn store(
+        &mut self,
+        e: &mut Expr,
+        cells: &[Name],
+        state: Maintainable,
+    ) -> Result<(), Located<String>> {
+        let Maintainable {
+            history,
+            count,
+            members,
+            reentries,
+        } = state;
+        let hidden = Name::fresh(format!("{}'{}", self.view.name, self.stored.len()));
+        let read = Name::fresh("__view_read");
+        let value = history.read_value_type().clone();
+        let read = typed::read_root_cell(&read, &hidden, &history, typed::var(&read, value));
+        let expr = std::mem::replace(e, read);
+        let scope: Vec<_> = self
+            .scope
+            .iter()
+            .map(|(b, e)| (b.duplicate(), e.duplicate()))
+            .collect();
+        let at = derivative::anchor(&expr);
+        let copy_scope = || {
+            scope
+                .iter()
+                .map(|(b, e)| (b.duplicate(), e.duplicate()))
+                .collect::<Vec<_>>()
+        };
+        let mut family = Vec::new();
+        if let Some((counter, counted)) = &count {
+            let Some(term) = count_view(&expr, counted.read_value_type()) else {
+                return Err(self.refuse(
+                    derivative::anchor(&expr),
+                    "keeps whether a group is present with no aggregate to count it",
+                ));
+            };
+            family.push(Stored {
+                expr: term,
+                scope: copy_scope(),
+                cells: cells.to_vec(),
+                hidden: counter.clone(),
+                history: counted.clone(),
+                count: count.clone(),
+                is_count: true,
+                members: None,
+                reentries: Vec::new(),
+            });
+        }
+        // The members are written before the aggregate reads them back.
+        if let Some((kept, kept_history)) = &members {
+            let Some(term) = derivative::members_term(&expr, kept_history.read_value_type()) else {
+                return Err(self.refuse(
+                    derivative::anchor(&expr),
+                    "keeps the members of a group whose values read the group's key",
+                ));
+            };
+            family.push(Stored {
+                expr: term,
+                scope: copy_scope(),
+                cells: cells.to_vec(),
+                hidden: kept.clone(),
+                history: kept_history.clone(),
+                count: count.clone(),
+                is_count: false,
+                members: None,
+                reentries: Vec::new(),
+            });
+        }
+        family.push(Stored {
+            expr,
+            scope,
+            cells: cells.to_vec(),
+            hidden,
+            history,
+            count,
+            is_count: false,
+            members,
+            reentries: Vec::new(),
+        });
+        // A write that re-enters the part re-enters its count and members with it,
+        // which the part reads in the same phase.
+        for (cell, _) in &reentries {
+            let mut indexes: Vec<(Name, Name, Type)> = Vec::new();
+            for kept in &family {
+                let Some(sites) = lookup_sites(&kept.expr, &kept.scope, cell, self.shared) else {
+                    return Err(self.refuse(
+                        at,
+                        &format!(
+                            "keeps state that reads `{}` other than by lookups at \
+                             keys its source's positions compute",
+                            cell.base()
+                        ),
+                    ));
+                };
+                for site in sites {
+                    add_index(self.shared, site, &mut indexes);
+                }
+            }
+            for kept in &mut family {
+                kept.reentries.push(Reentry {
+                    cell: cell.clone(),
+                    indexes: indexes
+                        .iter()
+                        .map(|(s, i, h)| (s.clone(), i.clone(), h.clone()))
+                        .collect(),
+                });
+            }
+        }
+        self.stored.extend(family);
+        Ok(())
+    }
+
     /// Keep `e` in a hidden cell where it can be maintained, else choose among its children.
     /// `outer` is the nearest enclosing node that could not be kept, which a refusal names.
     fn select(&mut self, e: &mut Expr, outer: Option<Recompute>) -> Result<(), Located<String>> {
@@ -811,125 +1194,7 @@ impl Selection<'_> {
                 && crate::ccl::subst::type_free_vars(&e.ty).is_empty()))
         {
             match self.maintainable(e, &cells) {
-                Ok(Maintainable {
-                    history,
-                    count,
-                    members,
-                    reentries,
-                }) => {
-                    let hidden = Name::fresh(format!("{}'{}", self.view.name, self.stored.len()));
-                    let read = Name::fresh("__view_read");
-                    let value = history.read_value_type().clone();
-                    let read =
-                        typed::read_root_cell(&read, &hidden, &history, typed::var(&read, value));
-                    let expr = std::mem::replace(e, read);
-                    let scope: Vec<_> = self
-                        .scope
-                        .iter()
-                        .map(|(b, e)| (b.duplicate(), e.duplicate()))
-                        .collect();
-                    let at = derivative::anchor(&expr);
-                    let copy_scope = || {
-                        scope
-                            .iter()
-                            .map(|(b, e)| (b.duplicate(), e.duplicate()))
-                            .collect::<Vec<_>>()
-                    };
-                    let mut family = Vec::new();
-                    if let Some((counter, counted)) = &count {
-                        let Some(term) = count_view(&expr, counted.read_value_type()) else {
-                            return Err(self.refuse(
-                                derivative::anchor(&expr),
-                                "keeps whether a group is present with no aggregate to count it",
-                            ));
-                        };
-                        family.push(Stored {
-                            expr: term,
-                            scope: copy_scope(),
-                            cells: cells.clone(),
-                            hidden: counter.clone(),
-                            history: counted.clone(),
-                            count: count.clone(),
-                            is_count: true,
-                            members: None,
-                            reentries: Vec::new(),
-                        });
-                    }
-                    // The members are written before the aggregate reads them back.
-                    if let Some((kept, kept_history)) = &members {
-                        let Some(term) =
-                            derivative::members_term(&expr, kept_history.read_value_type())
-                        else {
-                            return Err(self.refuse(
-                                derivative::anchor(&expr),
-                                "keeps the members of a group whose values read the group's key",
-                            ));
-                        };
-                        family.push(Stored {
-                            expr: term,
-                            scope: copy_scope(),
-                            cells: cells.clone(),
-                            hidden: kept.clone(),
-                            history: kept_history.clone(),
-                            count: count.clone(),
-                            is_count: false,
-                            members: None,
-                            reentries: Vec::new(),
-                        });
-                    }
-                    family.push(Stored {
-                        expr,
-                        scope,
-                        cells: cells.clone(),
-                        hidden,
-                        history,
-                        count,
-                        is_count: false,
-                        members,
-                        reentries: Vec::new(),
-                    });
-                    // A write that re-enters the part re-enters its count and members with it,
-                    // which the part reads in the same phase.
-                    for (cell, _) in &reentries {
-                        let mut indexes: Vec<(Name, Name, Type)> = Vec::new();
-                        for kept in &family {
-                            let Some(sites) =
-                                lookup_sites(&kept.expr, &kept.scope, cell, self.shared)
-                            else {
-                                return Err(self.refuse(
-                                    at,
-                                    &format!(
-                                        "keeps state that reads `{}` other than by lookups at \
-                                         keys its source's positions compute",
-                                        cell.base()
-                                    ),
-                                ));
-                            };
-                            for site in sites {
-                                let Some(position_ty) = self.shared.position_ty(&site.source)
-                                else {
-                                    unreachable!("a lookup site's source is a map cell")
-                                };
-                                let (index, index_history) =
-                                    self.shared.index(&site.source, &site.key, &position_ty);
-                                if !indexes.iter().any(|(_, i, _)| *i == index) {
-                                    indexes.push((site.source, index, index_history));
-                                }
-                            }
-                        }
-                        for kept in &mut family {
-                            kept.reentries.push(Reentry {
-                                cell: cell.clone(),
-                                indexes: indexes
-                                    .iter()
-                                    .map(|(s, i, h)| (s.clone(), i.clone(), h.clone()))
-                                    .collect(),
-                            });
-                        }
-                    }
-                    self.stored.extend(family);
-                    return Ok(());
-                }
+                Ok(state) => return self.store(e, &cells, state),
                 Err(recompute) => why = Some(recompute),
             }
         } else if closed
@@ -1009,6 +1274,92 @@ impl Selection<'_> {
     }
 }
 
+/// Inline a let-bound family of groups in its consumers. The derivative reads the
+/// equality relating the family's key to each member from the applied lambda.
+fn expose_families(e: &mut Expr) {
+    if let TypedExprNode::Let {
+        binding,
+        bound_expr,
+        body,
+    } = &mut e.node
+    {
+        if crate::ccl::subst::is_dependent(&binding.ty)
+            && matches!(&bound_expr.node, TypedExprNode::Lambda { .. })
+            && let Type::Fun {
+                fun_kind: FunKind::Data(_),
+                codomain,
+                ..
+            } = &binding.ty
+            && matches!(
+                codomain.as_ref(),
+                Type::Fun {
+                    fun_kind: FunKind::Data(_),
+                    ..
+                }
+            )
+        {
+            expose_families(body);
+            *e = crate::ccl::inline::substitute_argument(
+                std::mem::take(body.as_mut()),
+                binding.duplicate(),
+                std::mem::take(bound_expr.as_mut()),
+            );
+        } else {
+            expose_families(body);
+        }
+    }
+}
+
+/// Under a read `𝑦` of a stored grouping over `keys`, its positions are `σ₁(𝑦)`.
+/// A refinement of the positions keeps the predicates besides the membership in `keys`.
+fn transport(e: &mut Expr, keys: &Type, positions: &Type, memo: &crate::ccl::ccl_utils::PredMemo) {
+    fn go(ty: &mut Type, keys: &Type, positions: &Type, memo: &crate::ccl::ccl_utils::PredMemo) {
+        if ty.peel_refinements() == keys.peel_refinements()
+            && keys
+                .refinements()
+                .iter()
+                .all(|r| ty.refinements().contains(r))
+        {
+            let mut kept = crate::ccl::ty::RefinementSet::new();
+            kept.extend(
+                ty.refinements()
+                    .iter()
+                    .filter(|r| !keys.refinements().contains(r))
+                    .cloned(),
+            );
+            *ty = Type::refined(positions.clone(), kept);
+        }
+        if let Type::Refinement(_, refinements) = ty {
+            refinements.rewrite_each(|_, r| {
+                memo.rebuild(r, &(), |p| {
+                    transport(p, keys, positions, memo);
+                    true
+                });
+            });
+        }
+        ty.walk_children_mut(|child| go(child, keys, positions, memo));
+    }
+    e.walk_type_slots_mut(|ty| go(ty, keys, positions, memo));
+    e.walk_children_mut(|child| transport(child, keys, positions, memo));
+    // A cast can state just its additional predicate over the bare key. It narrows
+    // the lambda's transported domain, so that predicate now ranges over positions.
+    if let TypedExprNode::Cast { value, target } = &mut e.node
+        && matches!(value.node, TypedExprNode::Lambda { .. })
+        && value
+            .ty
+            .domain()
+            .is_some_and(|d| d.peel_refinements() == positions)
+        && let Type::Fun { domain, .. } = target
+        && domain.peel_refinements() == keys.peel_refinements()
+    {
+        **domain = Type::refined(
+            positions.clone(),
+            domain.refinements().iter().cloned().collect(),
+        );
+        e.ty = target.clone();
+    }
+}
+
 /// The names the view's statements bind, in order: the `let`s reached from `body` through `let`s
 /// alone, leaving out the names the compiler mints. A `let` inside a comprehension or an inlined
 /// helper's body is not a statement of the view.
@@ -1056,7 +1407,7 @@ fn scans_in_change(
     fn terms<'e>(change: &'e Delta, out: &mut Vec<&'e Expr>) {
         match change {
             Delta::Nil | Delta::Recompute(_) => {}
-            Delta::Entry(entry) => entry_terms(entry, out),
+            Delta::Entry(entry) | Delta::Expand(entry, ..) => entry_terms(entry, out),
             Delta::Add(term) => out.push(term),
             Delta::At(at) => {
                 out.extend([&at.position, &at.guard, &at.after]);
@@ -1299,6 +1650,7 @@ fn phase(
     inserted: Option<&Name>,
     option: &Rc<NominalDecl>,
     shared: &Shared,
+    site: &dyn Fn() -> Rc<Site>,
 ) -> Expr {
     let (key_ty, value_ty) = map_parts(&source.history).expect("the selection kept a map's parts");
     // The members of an aggregate are written before the aggregate reads them back, and a
@@ -1323,7 +1675,7 @@ fn phase(
             derive.bind(binding, bound);
         }
         let change = derive.derive(&part.expr);
-        follow(part, change, option, derive.bindings());
+        follow(part, change, option, derive.bindings(), site);
     }
     copy(&derive.into_bindings().assemble())
 }
@@ -1416,7 +1768,7 @@ fn reentry(
                         (None, Some(&entry))
                     };
                     let moved = phase(
-                        source, held, &family, &at, removed, inserted, option, shared,
+                        source, held, &family, &at, removed, inserted, option, shared, site,
                     );
                     let read = typed::lookup_cell_entry(
                         &Name::fresh("__view_source"),
@@ -1530,6 +1882,7 @@ fn maintenance(
             None,
             option,
             shared,
+            site,
         );
         let lookup = typed::lookup_cell_entry(
             &Name::fresh("__view_source"),
@@ -1542,7 +1895,17 @@ fn maintenance(
         let mut body = match value {
             Some(v) => typed::then(
                 removal,
-                phase(cell, source, &direct, &key, None, Some(v), option, shared),
+                phase(
+                    cell,
+                    source,
+                    &direct,
+                    &key,
+                    None,
+                    Some(v),
+                    option,
+                    shared,
+                    site,
+                ),
             ),
             None => removal,
         };
@@ -1656,7 +2019,13 @@ fn entry_writes(
 }
 
 /// Place the writes that move `part`'s hidden cell by `change` in `bindings`.
-fn follow(part: &Stored, change: Delta, option: &Rc<NominalDecl>, bindings: &mut Bindings) {
+fn follow(
+    part: &Stored,
+    change: Delta,
+    option: &Rc<NominalDecl>,
+    bindings: &mut Bindings,
+    site: &dyn Fn() -> Rc<Site>,
+) {
     let hidden = &part.hidden;
     let history = &part.history;
     match change {
@@ -1675,6 +2044,32 @@ fn follow(part: &Stored, change: Delta, option: &Rc<NominalDecl>, bindings: &mut
                 typed::bool(true),
                 statement(typed::write_whole(hidden, history, moved)),
             );
+        }
+        Delta::Expand(change, items, map) => {
+            for (side, removes) in [(change.old, true), (change.new, false)] {
+                let Side::Present { guard, value } = side else {
+                    continue;
+                };
+                let collection = typed::apply(copy(&value), copy(&items));
+                let held = Name::fresh("__view_items");
+                let source = || typed::var(&held, collection.ty.clone());
+                let visit = typed::for_loop(
+                    &Name::fresh("__view_item"),
+                    typed::keys(source()),
+                    Some(site()),
+                    |j| {
+                        let key = typed::tuple(vec![copy(&change.key), j.duplicate()]);
+                        if removes {
+                            statement(typed::remove_entry(hidden, key))
+                        } else {
+                            let item = typed::apply(j, typed::unbox(source()));
+                            let row = typed::apply(typed::tuple(vec![*value, item]), copy(&map));
+                            statement(typed::write_entry(hidden, history, key, row))
+                        }
+                    },
+                );
+                bindings.write(*guard, typed::let_(&held, collection, visit));
+            }
         }
         // `match 𝑛 { some(𝑣) → h[𝑘] := 𝑣; none → h.remove(𝑘) }`.
         Delta::Entry(change) => {
@@ -1822,7 +2217,7 @@ fn follow_group(
 fn read_back(
     part: &Stored,
     position: &Expr,
-    kind: crate::ccl::AggregateKind,
+    kind: derivative::Reduction,
     after: Expr,
     option: &Rc<NominalDecl>,
 ) -> Expr {
@@ -1833,7 +2228,22 @@ fn read_back(
     let (hidden, history) = (&part.hidden, &part.history);
     let at = || position.duplicate();
     let kept = Name::fresh("__view_group");
-    let value = typed::aggregate_values(kind, typed::var(&kept, group_ty_of(&members_history)));
+    let group = || typed::var(&kept, group_ty_of(&members_history));
+    let value = match kind {
+        derivative::Reduction::One(kind) => typed::aggregate_values(kind, group()),
+        derivative::Reduction::Tuple(kinds) => typed::tuple(
+            kinds
+                .into_iter()
+                .enumerate()
+                .map(|(i, kind)| {
+                    typed::aggregate_over(kind, group(), |p| {
+                        let row = typed::apply(p, typed::unbox(group()));
+                        Expr::projection_of(&row, i)
+                    })
+                })
+                .collect(),
+        ),
+    };
     let read_back = typed::match_option(
         typed::lookup_cell_entry(
             &Name::fresh("__view_members"),

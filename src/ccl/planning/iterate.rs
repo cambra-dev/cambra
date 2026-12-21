@@ -831,7 +831,7 @@ pub(super) fn membership_keys(
 }
 
 /// `unbox(𝑡) ▷ map_domain`, the keys of the sum `𝑡`, over its projected domain.
-fn keys_of(term: &Expr, ctx: &mut PlanningCtx) -> Result<Expr, String> {
+pub(super) fn keys_of(term: &Expr, ctx: &mut PlanningCtx) -> Result<Expr, String> {
     let stamp = crate::ccl::ty::unbox_type(&term.ty)
         .ok_or_else(|| format!("a projected value has a sum type, got {}", term.ty))?;
     let (copy, held) = {
