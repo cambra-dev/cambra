@@ -1514,11 +1514,10 @@ const STOREFRONT: &str = indoc! {r#"
 /// The European toy sales total 6 + 8, above the 5 for books. The US sale is 15 for books.
 const STOREFRONT_RESULT: &str = r#"[(active: ["eu": 2, "us": 1], top: ["eu": 14, "us": 15])]"#;
 
-// PIN: the full report returns 15 for both regions. The European maximum is 14.
-// The two successive groupings alone are pinned in `joins_aggregates_groupby`.
+/// The full report counts distinct customers beside the two successive groupings.
 #[test]
-#[ignore = "over 60 s and 15 GiB; see a_tuple_group_over_filtered_orders_and_items"]
-fn pin_the_plain_storefront() {
+#[ignore = "over 60 s and 15 GiB; see each_region_takes_the_maximum_of_its_own_category_totals"]
+fn the_plain_storefront() {
     check_sink(STOREFRONT, STOREFRONT_RESULT);
 }
 

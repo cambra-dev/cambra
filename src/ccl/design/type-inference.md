@@ -4962,7 +4962,13 @@ applies it as `filter_values` over the pair of `𝑎` and the keys (`planning/co
 tuple `(𝑎 : 𝐴) × 𝐾(𝑎)`.
 
 Where the pair is iterated, planning applies the lifted filter (`emit_pair_filter` in
-`src/ccl/planning/correlated.rs`). Where it is built by applying the curried lambda, the zip
+`src/ccl/planning/correlated.rs`). The pair can itself be dependent. In
+`{(𝑎 : 𝐴) × keys(𝑀(𝑎)) | 𝑝}`, each row supplies the keys of its own collection and
+`𝑝 ▷ filter_values` keeps the pairs satisfying the predicate. A group over a collection
+of groups reads this way. Membership in the inner collection gives the candidate groups,
+and the outer grouping's equality selects among them.
+
+Where the pair is built by applying the curried lambda, the zip
 states it: exponential beta rewrites `⟨𝑔, curry(ℎ)⟩ ≫ apply` to `⟨id, 𝑔⟩ ≫ ℎ` and refines the
 zip's pairs with `ℎ`'s domain refinements (`simplify::stating_domain_of`), since every pair it
 gives, `(𝑥, 𝑔(𝑥))`, is one `ℎ` was applied to.

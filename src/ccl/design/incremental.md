@@ -1341,7 +1341,6 @@ Each pin is a test in `tests/it/compilation_pipeline/materialized_views.rs`.
 | `pin_a_group_by_over_a_generator_through_a_cell_lookup_in_a_transaction` | planning | the inverted index, written in a transaction |
 | `pin_a_loop_index_retrieves_its_own_item` | inference | a list field read at its own key |
 | `pin_a_generator_over_a_boxed_maps_lookup_at_its_keys` | an inference panic | a generator over a boxed map's lookup at each of its keys |
-| `pin_the_plain_storefront` | a wrong answer | both regions get the same maximum |
 | `pin_a_guarded_generator_over_a_cell_before_a_dependent_generator` | an inference scope violation | the composite's `lines` |
 | `pin_a_group_by_over_a_filtered_cell_fed_to_a_sink` | scoping | a group-by over a filtered cell fed to a sink in a transaction |
 | `pin_a_lookup_sum_after_a_whole_write_of_an_empty_map` | operator conversion | a whole write of a cell that a lookup's sum reads |
@@ -1357,11 +1356,15 @@ Each pin is a test in `tests/it/compilation_pipeline/materialized_views.rs`.
 | `pin_a_cell_of_a_thousand_record_literals_compiles_quickly` | compile time, about 107 s | a cell initialised with 1,000 records |
 | `pin_a_map_literal_of_a_thousand_pairs_compiles_quickly` | compile time, about 23 s | a cell initialised with a map of 1,000 pairs |
 
-The two compile-time pins use release builds. They and the plain storefront are
+The two compile-time pins use release builds. They and `the_plain_storefront` are
 `#[ignore]`d. The storefront takes over 60 seconds and 15 GiB. Its two successive groupings
 alone take over 10 GiB in debug (`pin_a_second_group_over_filtered_orders_and_items` in
 `tests/it/compilation_pipeline/joins_aggregates_groupby.rs`). The first grouping runs
 in the ordinary suite, including a filter on the orders and a tuple key over their items.
+`each_region_takes_the_maximum_of_its_own_category_totals` checks both groupings on a flat
+source. On the full report the first grouping's keys depend on the row. Planning
+[applies the second grouping's filter to the pair](type-inference.md#lifting-a-filter-onto-the-pair)
+so each region sees its own category totals.
 
 Lambda elimination turns a data lambda whose own parameter is refined by an enclosing lambda's
 parameter, and whose body does not read that parameter, into one `const` collection, and drops the

@@ -2277,17 +2277,124 @@ fn a_tuple_group_over_filtered_orders_and_items() {
         indoc! {r#"
             orders: Cell(Map(Int, {items: List(Int), status: Int})) := empty_map()
             out = test_sink()
-            def report() => Int requires Transaction:
+            def report() => {totals: Map({Int, Int}, Int), status: Int} requires Transaction:
                 live = [o for o in values(orders) if o.status > 0]
                 lines = [(o.status, it) for o in live for it in o.items]
                 rows = [sum([l.1 for l in g]) for g in groupby(lines, \l -> (l.0, l.1))]
-                sum(rows) + sum([o.status for o in live])
+                (totals=box(rows), status=sum([o.status for o in live]))
             with begin():
                 orders[1] := (items=box([2, 3]),status=1)
                 orders[2] := (items=box([2]),status=0)
                 out << report()
         "#},
-        "[6]",
+        "[(status: 1, totals: [(_0: 1, _1: 2): 2, (_0: 1, _1: 3): 3])]",
+    );
+}
+
+/// The two toy sales in Europe add to 14, above the 5 for books. The US books
+/// total 15. Comparing the maps catches both missing and exchanged groups.
+#[test]
+fn each_region_takes_the_maximum_of_its_own_category_totals() {
+    check_sink(
+        indoc! {r#"
+            orders: Cell(Map(Int, {region: String, category: String, qty: Int})) := empty_map()
+            out = test_sink()
+            def report() => Map(String, Int) requires Transaction:
+                lines = [(o.region, o.category, o.qty) for o in values(orders)]
+                rows = [(max([l.0 for l in g]), sum([l.2 for l in g])) for g in groupby(lines, \l -> (l.0, l.1))]
+                top = [max([r.1 for r in g]) for g in groupby(rows, \r -> r.0)]
+                box(top)
+            with begin():
+                orders[1] := (region="eu", category="toys", qty=6)
+                orders[2] := (region="eu", category="toys", qty=8)
+                orders[3] := (region="eu", category="books", qty=5)
+                orders[4] := (region="us", category="books", qty=15)
+                out << report()
+        "#},
+        r#"[["eu": 14, "us": 15]]"#,
+    );
+}
+
+// PIN: the sum's type reads the source of the filtered groups outside its scope.
+#[should_panic(expected = "reads a binder no term binder around it binds")]
+#[test]
+fn pin_filter_groups_by_their_sum() {
+    check_sink(
+        indoc! {r#"
+            orders: Cell(Map(Int, Int)) := empty_map()
+            out = test_sink()
+            def totals() => Int requires Transaction:
+                live = [o for o in values(orders) if o > 0]
+                sum([sum(g) for g in groupby(live, \l -> l) if sum(g) > 1])
+            with begin():
+                orders[1] := 1
+                orders[2] := 2
+                orders[3] := 3
+                out << totals()
+        "#},
+        "[5]",
+    );
+}
+
+// PIN: keeping the source beside the groups leaves the group's domain too wide.
+#[should_panic(expected = "post-lambda-elim produced an invalid tree")]
+#[test]
+fn pin_filter_groups_by_their_sum_beside_the_source() {
+    check_sink(
+        indoc! {r#"
+            orders: Cell(Map(Int, Int)) := empty_map()
+            out = test_sink()
+            def totals() => Int requires Transaction:
+                live = [o for o in values(orders) if o > 0]
+                sum([sum(g) for g in groupby(live, \l -> l) if sum(g) > 1]) + sum(live)
+            with begin():
+                orders[1] := 1
+                orders[2] := 2
+                orders[3] := 3
+                out << totals()
+        "#},
+        "[11]",
+    );
+}
+
+// PIN: the shared literal reaches conversion without an iteration source.
+#[should_panic(expected = "list literal reached op-conversion without an input")]
+#[test]
+fn pin_group_a_literal_twice_beside_the_literal() {
+    check_sink(
+        indoc! {r#"
+            out = test_sink()
+            def totals() => Int:
+                live = [1, 2, 3]
+                rows = [sum(g) for g in groupby(live, \l -> l)]
+                top = [max(g) for g in groupby(rows, \r -> r)]
+                sum(top) + sum(live)
+            out << totals()
+        "#},
+        "[(): 12]",
+    );
+}
+
+// PIN: the domain on unbox reads a pair outside its scope.
+#[should_panic(expected = "reads a binder no term binder around it binds")]
+#[test]
+fn pin_regroup_boxed_totals_beside_the_source() {
+    check_sink(
+        indoc! {r#"
+            orders: Cell(Map(Int, Int)) := empty_map()
+            out = test_sink()
+            def totals() => Int requires Transaction:
+                live = [o for o in values(orders) if o > 0]
+                rows = box([sum(g) for g in groupby(live, \l -> l)])
+                top = [max(g) for g in groupby(values(rows), \r -> r)]
+                sum(top) + sum(live)
+            with begin():
+                orders[1] := 1
+                orders[2] := 2
+                orders[3] := 3
+                out << totals()
+        "#},
+        "[12]",
     );
 }
 
