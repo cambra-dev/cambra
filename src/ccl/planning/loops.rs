@@ -631,9 +631,9 @@ enum TxnBinding {
     History,
     /// `commits_j : 𝐼 ⇒ {time, write_targets, decision} = let __t = begin in ⟨record⟩`.
     Commit,
-    /// ``__to_<defer> : 𝐼 ⤇ {`fired{V} | `idle} = commits_j ≫ .decision ≫ .field``, keyed by
-    /// item ([`tap_field`]).
-    Tap,
+    /// The reply at each item where the writer fired this tap.
+    /// ``commits_j ≫ .decision ≫ .field ≫ variant_project(`fired)``.
+    Tap { field: Label, commits: Name },
 }
 
 /// Classify a transaction `LetRec` binding by its post-elim body shape.
@@ -641,7 +641,22 @@ fn classify_txn_binding(def: &Expr) -> TxnBinding {
     match &def.node {
         TypedExprNode::Compose(elts) => match elts.last().map(|e| &e.node) {
             Some(TypedExprNode::Builtin(Builtin::GetPrevTxn)) => TxnBinding::History,
-            Some(TypedExprNode::Proj(_)) => TxnBinding::Tap,
+            Some(TypedExprNode::Builtin(Builtin::VariantProject(crate::ccl::FieldKey::Name(
+                tag,
+            )))) if tag == crate::ccl::V_FIRED => {
+                let [head, .., field, _] = elts.as_slice() else {
+                    panic!("a transaction tap reads a commit field and selects fired")
+                };
+                let (TypedExprNode::Var(commits), TypedExprNode::Proj(ProjKey::Field(field))) =
+                    (&head.node, &field.node)
+                else {
+                    panic!("a transaction tap projects its writer's decision field")
+                };
+                TxnBinding::Tap {
+                    field: field.clone(),
+                    commits: commits.clone(),
+                }
+            }
             _ => panic!(
                 "letrec recognition: unexpected transaction compose binding: {}",
                 symbolic(def)
@@ -997,27 +1012,6 @@ fn recover_writer(site_dom: &Type, def: Expr, group_bindings: &HashSet<Name>) ->
     }
 }
 
-/// The history-record tap field a tap binding projects — its trailing field projection — and
-/// the commit-record binding it reads.
-///
-/// A tap reads its site's commit records `commits_j ≫ .decision ≫ .field`, keyed by the item
-/// each was committed for, as `commits_j` is.
-fn tap_field(def: &Expr) -> (Label, Name) {
-    let TypedExprNode::Compose(elts) = &def.node else {
-        panic!("letrec recognition: tap binding is not a composition");
-    };
-    let Some(TypedExprNode::Var(commits)) = elts.first().map(|e| &e.node) else {
-        panic!(
-            "letrec recognition: a tap reads its site's commit records: {}",
-            symbolic(def)
-        );
-    };
-    match elts.last().map(|e| &e.node) {
-        Some(TypedExprNode::Proj(ProjKey::Field(f))) => (f.clone(), commits.clone()),
-        _ => panic!("letrec recognition: tap binding does not end in a field projection"),
-    }
-}
-
 /// The history record type a [`TypedExprNode::Transact`] node denotes: one field
 /// per store key, then the virtual keys its writers tap.
 ///
@@ -1111,11 +1105,7 @@ fn recognize_txn_group(bindings: Vec<(TypedBinding, Expr)>, body: Expr) -> Expr 
                 writer_of.insert(b.name.clone(), writers.len());
                 writers.push(recover_writer(&site_dom, def, &binding_names));
             }
-            TxnBinding::Tap => {
-                // The tap's store field keeps the binding's own type, ``𝐼 ⤇ {`fired{𝑉} |
-                // `idle}`` keyed by item: the channel union channelize already assembled
-                // references the taps at that type.
-                let (field, commits) = tap_field(&def);
+            TxnBinding::Tap { field, commits } => {
                 taps.push((b.name.clone(), field, b.ty.clone(), commits));
             }
         }

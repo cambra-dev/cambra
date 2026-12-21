@@ -10025,3 +10025,37 @@ fn direct_path_idle_assignment_leaves_the_map_unchanged() {
         Value::int(8),
     );
 }
+
+#[test]
+fn transaction_recognition_consumes_the_reply_projection() {
+    use cambra::ccl::{
+        Builtin, Expr, TypedExprNode,
+        context::{Phase, compile_to},
+    };
+
+    fn projects_variant(expr: &Expr) -> bool {
+        matches!(
+            expr.node,
+            TypedExprNode::Builtin(Builtin::VariantProject(_))
+        ) || expr.any_child(projects_variant)
+    }
+
+    let code = indoc! {"
+        replies: Feed(_)
+        pool: Cell(Int) := 0
+        for x in [1, 2, 3]:
+            y = with begin():
+                pool += x
+                replies << x
+                x
+            with begin():
+                pool += y
+        sum(replies) + await_final(pool)
+    "};
+    let plan = compile_to(&LoadedProgram::test(code), Phase::Planning).expect("plan transactions");
+    assert!(
+        !projects_variant(&plan),
+        "both feedback and external readers receive the payload directly"
+    );
+    check_scalar(code, Value::int(18));
+}

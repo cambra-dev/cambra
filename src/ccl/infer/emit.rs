@@ -5661,9 +5661,8 @@ fn transaction_body_domain(slots: impl IntoIterator<Item = Type>, item: Type) ->
 }
 
 /// The history of each `__to_<defer>` tap a writer's decision carries: the tap's value at each
-/// position of `domain`, in the order the decision lists them. A
-/// transaction's tap is read keyed by the item it was committed for, so with `domain` the
-/// commit clock `Txn` its positions are the domain of the writer's `source` instead
+/// position of `domain`, in decision order. A transaction exposes the fired payload at
+/// the source item's position. An induction exposes the tagged decision at the loop position
 /// (`src/ccl/design/mutability.md`, "Replies ride their transaction").
 ///
 /// The body is `(𝑝 : (slot₀, …, item)) ⇒ decision`, its codomain stored closed over `𝑝`; a
@@ -5711,14 +5710,21 @@ pub(super) fn writer_tap_histories(
         .filter(|(f, _)| crate::ccl::ccl_utils::is_decision_tap(f))
         .map(|(f, t)| {
             let item_domain;
-            let domain = if domain.is_txn() {
+            let (domain, t) = if domain.is_txn() {
+                let Type::Variant(arms, _) = t.peel_refinements() else {
+                    unreachable!("a transaction tap carries an idle or fired decision")
+                };
+                let (_, payload) = arms
+                    .iter()
+                    .find(|(tag, _)| tag == &FieldKey::Name(crate::ccl::V_FIRED))
+                    .expect("a transaction reply has a fired arm");
                 item_domain = source
                     .ty
                     .domain()
                     .expect("a writer's source is a collection");
-                &item_domain
+                (&item_domain, payload)
             } else {
-                domain
+                (domain, t)
             };
             let Some(p) = binder
                 .whole()
