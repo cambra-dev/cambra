@@ -798,11 +798,14 @@ fn unreadable_names_do_not_escape_their_block() {
             1
         1
     "};
-    let reports = underlined_by_phase(code);
+    // The intact parameter might be a Ref, so its type decides whether
+    // awaiting it is valid. The broken declaration belongs to another scope.
     assert_eq!(
-        reports.iter().map(|(phase, _)| *phase).collect::<Vec<_>>(),
-        ["parse", "lower"],
-        "{reports:?}"
+        underlined_by_phase(code),
+        [
+            ("parse", "//".to_owned()),
+            ("infer", "await_final(x)".to_owned())
+        ]
     );
 }
 

@@ -1768,3 +1768,20 @@ fn a_cell_history_with_no_unique_commit_order_is_not_judgeable() {
         );
     }
 }
+
+#[test]
+fn ref_history_selects_committed_entries_and_the_terminal_value() {
+    agree(indoc! {r#"
+        a: Cell(Int) := 5
+        b: Cell(Int) := 0
+        for n in [1, 1, 1]:
+            with begin():
+                b += n
+                if b != 2:
+                    a += n
+                    a += n
+        out = test_sink()
+        r = ref(a) if True else ref(b)
+        out << (history(r), await_final(r))
+    "#});
+}

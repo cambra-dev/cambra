@@ -6415,8 +6415,7 @@ Consequences a program may rely on:
 
 ### 8.6 `await_final`
 
-`await_final(x)` is a builtin call on a directly named root cell
-`x: Cell(V)`. It is an
+`await_final(x)` takes a root cell `x: Cell(V)` or a reference to one. It is an
 expression of type `V`: the cell's **final
 committed value**, once every writer of `x` has finished, or the
 initializer if it was never committed. It is the commit-domain counterpart of
@@ -6491,14 +6490,19 @@ or every transaction its writers run denies, the await is `x`'s initializer.
 `x: Cell(V, R)` is a collection keyed by commit position, with one element per commit that writes
 `x`. The element at a commit's position in `R`'s commit order is the content `x` holds after that
 commit. Its elements are delivered as the commits happen, and it is complete once no transaction can
-write `x` again. `await_final(x)` is its
-last element. Both take a root cell named directly or a `Ref`, and a loop that reads either keeps
+write `x` again. The initializer has no commit position. If the history is empty,
+`await_final(x)` returns the initializer. Otherwise it returns the last element.
+Both take a root cell named directly or a `Ref`. A reference selects the whole history of its
+target, including commits before the reference was chosen. A loop that reads either keeps
 the cell allocated. A deferred collection has no `history`: its contributions have no order.
 
-**Current limits.** Both operations require a directly named root cell. The histories a program
-reads in one realm must share a transaction store. A transaction that mentions two cells
+**Current limits.** The compiler checks later uses after an await against every root the
+reference can select. The histories a program reads in one realm, including possible
+targets of a reference, must share a transaction store. A transaction that mentions two cells
 puts them in the same store. Positions compare for equality and order within one realm.
-A position cannot be compared with an integer or a position of another realm.
+A position cannot be compared with an integer or a position of another realm. A function
+that reads a parameter's history needs the realm at that point. Write the parameter's
+`Ref` type when inference cannot determine it.
 
 ### 8.7 Transactions as contextual parameters
 

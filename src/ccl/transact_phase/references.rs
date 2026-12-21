@@ -14,8 +14,12 @@ use crate::ccl::{
 pub(crate) fn materialize_ref_accesses(mut expr: Expr) -> Result<Expr, Located<String>> {
     fn has_access(expr: &Expr) -> bool {
         stacker::maybe_grow(512 * 1024, 1024 * 1024, || {
-            if matches!(expr.node, Node::Builtin(Builtin::CellDeref(_)))
-                || matches!(&expr.node, Node::MutWrite {place, ..} | Node::Borrow(place) if place.binding().is_none())
+            if matches!(
+                expr.node,
+                Node::Builtin(
+                    Builtin::CellDeref(_) | Builtin::RefHistory(_) | Builtin::RefFinal(_)
+                )
+            ) || matches!(&expr.node, Node::MutWrite {place, ..} | Node::Borrow(place) if place.binding().is_none())
             {
                 return true;
             }
@@ -75,7 +79,10 @@ pub(crate) fn materialize_ref_accesses(mut expr: Expr) -> Result<Expr, Located<S
         let id = term.node_id();
         let (operand, decl, addresses) = match &term.node {
             Node::Apply { function, argument } => {
-                let Node::Builtin(Builtin::CellDeref(decl)) = &function.node else {
+                let Node::Builtin(
+                    Builtin::CellDeref(decl) | Builtin::RefHistory(decl) | Builtin::RefFinal(decl),
+                ) = &function.node
+                else {
                     return changed;
                 };
                 let (_, _, addresses) = argument
@@ -138,9 +145,33 @@ pub(crate) fn materialize_ref_accesses(mut expr: Expr) -> Result<Expr, Located<S
                         .with_own_capabilities(own);
                         Expr::expr_stmt(write, crate::ccl::ccl_utils::unit_expr())
                     }
-                    _ => Expr::var(name)
-                        .with_ty(ty.clone())
-                        .with_own_capabilities(own),
+                    Node::Apply { function, .. } => {
+                        let cell = Expr::var(name).with_ty(ty.clone());
+                        let operation = match function.node {
+                            Node::Builtin(Builtin::RefHistory(_)) => {
+                                // The arm binds its own subset of the clock. Realizing
+                                // the case instantiates the choice's witness and must
+                                // leave the selected root's witness in scope.
+                                let (clock, value, _) = ty.history_parts().expect("a root cell");
+                                Some((Builtin::History, Type::map_of(clock.clone(), value.clone())))
+                            }
+                            Node::Builtin(Builtin::RefFinal(_)) => {
+                                Some((Builtin::AwaitFinal, ty.read_value_type().clone()))
+                            }
+                            Node::Builtin(Builtin::CellDeref(_)) => None,
+                            _ => unreachable!("reference access"),
+                        };
+                        if let Some((op, result)) = operation {
+                            let read =
+                                Expr::builtin(op).with_ty(Type::fun(ty.clone(), result.clone()));
+                            Expr::apply(cell, read)
+                                .with_ty(result)
+                                .with_own_capabilities(own)
+                        } else {
+                            cell.with_own_capabilities(own)
+                        }
+                    }
+                    _ => unreachable!("reference access"),
                 };
                 Branch {
                     pattern: Some(Pattern {

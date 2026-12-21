@@ -251,10 +251,18 @@ fn spine(expr: Expr, muts: &Muts, open: &mut Open) -> Expr {
                     } else {
                         operand(*bound_expr, muts, open, &mut minted)
                     };
-                // A result obtained through a loan denotes the value this call returned.
-                // Keep that name in a lifted type. The call still closes the segments it writes.
-                if let TypedExprNode::Apply { argument, .. } = &bound_expr.node
-                    && lends_place(argument)
+                // Keep a loan's result in a lifted type, and likewise a committed
+                // read through an address. Resolving the latter introduces the root
+                // names. Its reference operand takes the ordinary value path above.
+                if let TypedExprNode::Apply { argument, function } = &bound_expr.node
+                    && (lends_place(argument)
+                        || matches!(
+                            function.node,
+                            TypedExprNode::Builtin(
+                                crate::ccl::Builtin::RefHistory(_)
+                                    | crate::ccl::Builtin::RefFinal(_)
+                            )
+                        ))
                 {
                     binding.transparency = BindingTransparency::Opaque;
                 }

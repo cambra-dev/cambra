@@ -2007,6 +2007,12 @@ fn read_back_application(vars: &mut dyn Vars, input: &Expr, f: &Expr, ty: &Type)
 /// [`discharge_transparent_lets`] on a bare term, bottom-up so a chain of
 /// bindings collapses in one pass.
 fn discharge_transparent_lets_in_term(vars: &mut dyn Vars, e: &Expr) -> Expr {
+    // A predicate reads the conditional, not its execution plan. Expose it
+    // before discharging an enclosing let: term substitution visits the legs,
+    // whereas the staged conditional is a held term and keeps its own guards.
+    if let TypedExprNode::Realized { staged, .. } = &e.node {
+        return discharge_transparent_lets_in_term(vars, staged);
+    }
     let mut out = e.duplicate();
     out.map_children(|c| discharge_transparent_lets_in_term(vars, &c));
     if let TypedExprNode::Let {
