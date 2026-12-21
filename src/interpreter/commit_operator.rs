@@ -5600,7 +5600,6 @@ impl TileOperator for InductionDriver {
                         Predicate::at_or_below_in(position.value().clone(), &self.positions)
                     })
                     .collect(),
-                source_absent: Predicate::False,
                 rendered,
             }),
         })
@@ -5741,8 +5740,6 @@ struct InductionDriverState {
     /// has released it, and the store can fold that row's last position after the
     /// release: the row's completeness is read here, not off the source's latest tile.
     source_complete: Vec<Predicate>,
-    /// Positions of a flat source proven absent, independent of the emission cursor.
-    source_absent: Predicate,
     /// What the last consume rendered.
     rendered: Tile,
 }
@@ -5984,8 +5981,8 @@ impl InductionDriverProducer {
         if state.source_fully_released {
             return self.render(state, true, &[], &Predicate::False);
         }
-        let mut gaps = Predicate::False;
         let levels_above = state.window.levels_above();
+        let mut gaps = Predicate::False;
         if let Some(src) = state.source.read_new(
             &*state.source_producer,
             levels_above,
@@ -5999,7 +5996,6 @@ impl InductionDriverProducer {
                 gaps = src
                     .level_statement()
                     .minus(&Predicate::from_column_value(domain));
-                state.source_absent = state.source_absent.union(&gaps);
             }
             // The rows of one level the source will gain no more items beneath — one of the
             // two halves of a row being answerable as a whole, `rows_without_pending_positions` below being
@@ -6165,7 +6161,7 @@ impl InductionDriverProducer {
         let read_past = match levels_above {
             0 => {
                 let complete = source_complete_at(CurryLevel::OUTERMOST);
-                match &pending {
+                let prefix = match &pending {
                     Some(next) => complete.intersect(&Predicate::below_in(
                         next[0].clone(),
                         &state
@@ -6175,11 +6171,13 @@ impl InductionDriverProducer {
                             .expect("a drive's source is a collection"),
                     )),
                     None => complete,
-                }
+                };
+                // The previous output still states gaps beyond the prefix even after
+                // the source has reclaimed them. Only new gaps need a release.
+                prefix.union(&state.rendered.level_statement()).union(&gaps)
             }
             _ => Predicate::False,
         };
-        let read_past = read_past.union(&state.source_absent);
         // The filtered rows this drive has read past, at every depth: the highest path the
         // source holds, deleted rows included, below the next one to run, where the source
         // calls it complete along with every path before it (the source states
