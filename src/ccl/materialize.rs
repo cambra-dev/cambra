@@ -187,8 +187,6 @@ pub(crate) fn check_requires_transaction(
     ))
 }
 
-#[cfg(test)]
-pub(crate) use derivative::lift_reentry_gate;
 pub(crate) use derive::{ViewBinder, Views, derive};
 pub(crate) use splice::splice;
 

@@ -2554,32 +2554,8 @@ fn program_refusal(code: &str) -> (String, String) {
     (message.clone(), code[span.start..span.end].to_string())
 }
 
-/// A view whose derivative costs `∞`, or needs a loop over an index group, is refused at the
-/// program's subterm that reads, and the refusal names the read.
+/// A refusal for a whole-cell scan names the read and points to the subterm that reads.
 #[rstest]
-#[case::groups_whose_members_look_up_a_written_cell(
-    "Map(Int, Int)",
-    "box([max([price_of(o.sku) for o in g]) for g in groupby(values(orders), \\o -> o.qty)])",
-    "computes a value that looks `products` up at keys the entries of `orders` compute, at every \
-     position an index on a lookup of `products` holds for the written key, which needs a loop \
-     over an index group. This maintenance is disabled because some views require too much \
-     memory",
-    "[max([price_of(o.sku) for o in g]) for g in groupby(values(orders), \\o -> o.qty)]"
-)]
-#[case::a_filtered_join_grouped_by_a_looked_up_field(
-    "Map(Int, Int)",
-    "box([sum([o.qty * price_of(o.sku) for o in g]) for g in groupby([o for o in values(orders) if o.qty > 1], \\o -> category_of(o.sku))])",
-    "computes a value that looks `products` up at keys the entries of `orders` compute, at every \
-     position an index on a lookup of `products` holds for the written key",
-    "[sum([o.qty * price_of(o.sku) for o in g]) for g in groupby([o for o in values(orders) if o.qty > 1], \\o -> category_of(o.sku))]"
-)]
-#[case::groups_keyed_through_a_lookup(
-    "Map(Int, Int)",
-    "box([sum([o.qty for o in g]) for g in groupby(values(orders), \\o -> category_of(o.sku))])",
-    "computes a value that looks `products` up at keys the entries of `orders` compute, at every \
-     position an index on a lookup of `products` holds for the written key",
-    "[sum([o.qty for o in g]) for g in groupby(values(orders), \\o -> category_of(o.sku))]"
-)]
 #[case::max_over_a_whole_cell(
     "Int",
     "max([o.qty for o in values(orders)])",
@@ -2594,26 +2570,11 @@ fn program_refusal(code: &str) -> (String, String) {
      every entry of `products` at each write",
     "[o.qty * p.price for o in values(orders) for p in values(products)]"
 )]
-#[case::lookups_at_two_keys_reentered(
-    "Int",
-    "sum([price_of(o.sku) + price_of(o.qty) for o in values(orders)])",
-    "computes a value that looks `products` up at keys the entries of `orders` compute, at every \
-     position an index on a lookup of `products` holds for the written key",
-    "[price_of(o.sku) + price_of(o.qty) for o in values(orders)]"
-)]
-#[case::a_stored_collection_of_lookups(
+#[case::a_partial_key_behind_a_filter(
     "Map(Int, Int)",
-    "box([price_of(o.sku) for o in values(orders)])",
-    "computes a value that looks `products` up at keys the entries of `orders` compute, at every \
-     position an index on a lookup of `products` holds for the written key",
-    "[price_of(o.sku) for o in values(orders)]"
-)]
-#[case::a_guard_looking_up_a_constant_key(
-    "Int",
-    "sum([o.qty for o in values(orders) if o.qty > price_of(1)])",
-    "computes a value that looks `products` up at keys the entries of `orders` compute, at every \
-     position an index on a lookup of `products` holds for the written key",
-    "[o.qty for o in values(orders) if o.qty > price_of(1)]"
+    "box([price_of(10 // o.qty) for o in values(orders) if o.qty > 0])",
+    "a comprehension whose reads of `products` are not covered by indexes on total keys",
+    "[price_of(10 // o.qty) for o in values(orders) if o.qty > 0]"
 )]
 fn a_refusal_names_the_subterm_and_its_read(
     #[case] ty: &str,
@@ -2719,14 +2680,48 @@ fn reentry_program(ty: &str, definition: &str) -> String {
     "#}
 }
 
-/// With the gate lifted, a view whose maintenance re-enters the orders of a written product
+/// The third product write updates the prices of the first and third orders.
+/// The three sums of prices are 1, 3 and 8.
+#[test]
+fn cambra_check_and_run_accept_a_map_of_lookups() {
+    let (ty, definition) = REENTERED_VIEWS[3];
+    let source = reentry_program(ty, definition)
+        .replace("out = test_sink()", "out: Feed(Int)")
+        .replace("out << view()", "out << sum(values(view()))");
+    let program = formatdoc! {r#"
+        import std::io::stdout
+        import std::string
+        {source}
+        stdout::writeln(string::from_int(sum(out)))
+    "#};
+    let dir = std::env::temp_dir().join(format!("cambra-check-reentry-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("creating the directory");
+    let file = dir.join("prices.cambra");
+    std::fs::write(&file, program).expect("writing the program");
+    for subcommand in [Some("check"), None] {
+        let result = crate::it::cli::command()
+            .args(subcommand)
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{subcommand:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        if subcommand.is_none() {
+            assert_eq!(String::from_utf8_lossy(&result.stdout), "12\n");
+        }
+    }
+}
+
+/// A view whose maintenance re-enters the orders of a written product
 /// follows each transaction. The expected values are computed by hand.
 #[rstest]
 #[case::a_filtered_join_grouped_by_a_looked_up_field(1, "[[], [2: 4], [2: 4, 3: 9]]")]
 #[case::groups_keyed_through_a_lookup(2, "[[1: 1], [1: 1, 2: 2], [2: 2, 3: 4]]")]
 #[case::a_stored_collection_of_lookups(3, "[[1: 1], [1: 1, 2: 2], [1: 3, 2: 2, 3: 3]]")]
 fn a_reentered_view_follows_its_writes(#[case] view: usize, #[case] expected: &str) {
-    let _gate = cambra::ccl::materialize::lift_reentry_gate();
     let (ty, definition) = REENTERED_VIEWS[view];
     check_view(&reentry_program(ty, definition), expected);
 }
@@ -2735,7 +2730,6 @@ fn a_reentered_view_follows_its_writes(#[case] view: usize, #[case] expected: &s
 /// maximum. Only the product changes, so the write reaches the order through the index.
 #[test]
 fn a_reentered_maximum_falls_to_the_next_price() {
-    let _gate = cambra::ccl::materialize::lift_reentry_gate();
     let code = indoc! {r#"
         orders: Cell(Map(Int, {sku: Int, qty: Int})) := box(map([(1, (sku=1, qty=2)), (2, (sku=2, qty=2))]))
         products: Cell(Map(Int, Int)) := box(map([(1, 9), (2, 5)]))
@@ -2763,9 +2757,8 @@ fn a_reentered_maximum_falls_to_the_next_price() {
 #[test]
 #[ignore = "the grouped maximum takes over 60 s in a debug build"]
 fn a_reentered_maximum_follows_its_writes() {
-    let _gate = cambra::ccl::materialize::lift_reentry_gate();
     let (ty, definition) = REENTERED_VIEWS[0];
-    check_sink(
+    check_view(
         &reentry_program(ty, definition),
         "[[1: 1], [1: 1, 2: 2], [1: 3, 2: 2, 3: 3]]",
     );
@@ -2775,7 +2768,6 @@ fn a_reentered_maximum_follows_its_writes() {
 /// order through both indexes and the third through its SKU alone.
 #[test]
 fn a_reentered_sum_follows_lookups_at_two_keys() {
-    let _gate = cambra::ccl::materialize::lift_reentry_gate();
     check_view(
         &reentry_program(
             "Int",
@@ -2789,7 +2781,6 @@ fn a_reentered_sum_follows_lookups_at_two_keys() {
 /// re-enters none.
 #[test]
 fn a_view_filtered_by_a_lookup_at_a_constant_key() {
-    let _gate = cambra::ccl::materialize::lift_reentry_gate();
     check_view(
         &reentry_program(
             "Int",
@@ -2841,7 +2832,6 @@ fn reentered_answers(script: &Script, view: usize) -> String {
 #[case::a_stored_collection_of_lookups(3)]
 #[ignore = "debug runs can exceed 60 s and 4 GB"]
 fn reentered_harness(#[case] view: usize, #[values(1, 2, 3, 4)] seed: u64) {
-    let _gate = cambra::ccl::materialize::lift_reentry_gate();
     let (ty, definition) = REENTERED_VIEWS[view];
     let script = harness_script(seed);
     check_view(
@@ -2856,7 +2846,6 @@ fn reentered_harness(#[case] view: usize, #[values(1, 2, 3, 4)] seed: u64) {
 fn a_reentered_write_sits_between_its_removal_and_insertion_loops() {
     use cambra::ccl::TypedExprNode;
     use cambra::ccl::place::PlaceRoot;
-    let _gate = cambra::ccl::materialize::lift_reentry_gate();
     let (ty, definition) = REENTERED_VIEWS[3];
     let expr = compile_to(
         &LoadedProgram::test(view_program(ty, definition)),
@@ -2949,14 +2938,10 @@ fn a_view_read_at_a_key_in_a_function() {
     );
 }
 
-/// The storefront rollup of `the_storefront_as_a_plain_function` as a materialized view is
-/// refused at the deepest subterm whose change does not derive, and the refusal names the
-/// bindings that derive under the write it is about. With re-entry gated, the first is `pairs`,
-/// which looks `customers` up at keys the orders compute. With the gate lifted, the distinct
-/// count per region derives, and the view's value, a comprehension over the groups of `active`,
-/// is refused: only the view's value is kept, so nothing holds the old entries of `active`.
+/// The distinct count per region derives. Its consumer needs the old entries of `active`,
+/// which the view does not store. The refusal points to that consumer.
 #[test]
-fn the_storefront_as_a_materialized_view_names_each_blocking_subterm() {
+fn the_storefront_names_the_consumer_of_an_unstored_group() {
     let code = indoc! {r#"
         orders: Cell(Map(String, {customer: String, items: List({sku: String, qty: Int}), status: String})) := empty_map()
         products: Cell(Map(String, {price: Int, category: String})) := empty_map()
@@ -2999,18 +2984,6 @@ fn the_storefront_as_a_materialized_view_names_each_blocking_subterm() {
             orders["o1"] := (customer="u1", items=box([(sku="p", qty=2)]), status="paid")
             _ = storefront()
     "#};
-    let (refusal, span) = program_refusal(code);
-    assert!(
-        refusal.contains(
-            "computes a value that looks `customers` up at keys the entries of `orders` compute"
-        ) && refusal.contains(
-            "under a write of `customers`, of the view's bindings `live` derives and `lines`, \
-             `rev`, `top`, `pairs` and `active` do not"
-        ),
-        "{refusal}"
-    );
-    assert_eq!(span, "[(region_of(o.customer), o.customer) for o in live]");
-    let _gate = cambra::ccl::materialize::lift_reentry_gate();
     let (refusal, span) = program_refusal(code);
     assert!(
         refusal.contains(
@@ -3059,7 +3032,6 @@ fn pin_a_correlated_sum_over_a_map_argument_in_a_transaction() {
 #[test]
 #[ignore = "over 60 s in debug; see the_storefront_definition_derives"]
 fn the_materialized_storefront() {
-    let _gate = cambra::ccl::materialize::lift_reentry_gate();
     let code = STOREFRONT.replace("def storefront()", "@Materialize\ndef storefront()");
     check_sink(&code, STOREFRONT_RESULT);
 }
@@ -3087,7 +3059,6 @@ fn two_grouped_maps_in_one_result() {
 
 #[test]
 fn moving_a_customer_reenters_their_distinct_count() {
-    let _gate = cambra::ccl::materialize::lift_reentry_gate();
     check_view(
         indoc! {r#"
         orders: Cell(Map(Int, {customer: Int})) := empty_map()
@@ -3205,7 +3176,6 @@ fn a_removal_changes_each_fold_of_the_group() {
 
 #[test]
 fn a_dependent_generator_computes_a_grouped_sum() {
-    let _gate = cambra::ccl::materialize::lift_reentry_gate();
     let code = indoc! {r#"
         orders: Cell(Map(Int, {customer: Int, items: List({sku: Int, qty: Int}), status: Int})) := empty_map()
         products: Cell(Map(Int, Int)) := box(map([(2, 3)]))
@@ -3322,7 +3292,6 @@ fn storefront_script(seed: u64) -> (String, String) {
 #[rstest]
 #[ignore = "over 60 s in debug; see storefront_script_typechecks"]
 fn storefront_harness(#[values(1, 2, 3, 4)] seed: u64) {
-    let _gate = cambra::ccl::materialize::lift_reentry_gate();
     let (code, expected) = storefront_script(seed);
     check_view(&code, &expected);
 }
@@ -3339,17 +3308,6 @@ fn the_storefront_definition_derives() {
             customers["u1"] := (region="eu", tier="a")
             _ = storefront()
     "#};
-    let (reason, at) = program_refusal(&input);
-    assert!(
-        reason.contains("an index group") && !reason.contains("storefront'"),
-        "{reason}"
-    );
-    // The refused component is the outer grouping that would read the maintained rows.
-    assert_eq!(
-        at,
-        r"[max([r.1 for r in g]) for g in groupby(rows, \r -> r.0)]"
-    );
-    let _gate = cambra::ccl::materialize::lift_reentry_gate();
     compile_to(&LoadedProgram::test(input), Phase::Inline).expect("the storefront derives");
 }
 

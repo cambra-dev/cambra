@@ -382,45 +382,6 @@ impl Shared {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Whether this thread's compilations maintain a part by re-entry ([`reentry_allowed`]).
-    static REENTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Whether a part that a write reaches through lookups is maintained by re-entry: a loop in the
-/// writing transaction over the positions an index group holds.
-/// The grouped maximum in `reentered_harness` can exceed 16 GB. Selection refuses the part
-/// at its lookups except in tests that lift the refusal (`lift_reentry_gate`).
-pub(crate) fn reentry_allowed() -> bool {
-    #[cfg(test)]
-    {
-        REENTRY.with(std::cell::Cell::get)
-    }
-    #[cfg(not(test))]
-    {
-        false
-    }
-}
-
-/// While held, this thread's compilations maintain parts by re-entry.
-#[cfg(test)]
-pub(crate) struct LiftedReentryGate(());
-
-#[cfg(test)]
-impl Drop for LiftedReentryGate {
-    fn drop(&mut self) {
-        REENTRY.with(|r| r.set(false));
-    }
-}
-
-/// Lift the refusal of re-entry on this thread until the guard drops.
-#[cfg(test)]
-pub(crate) fn lift_reentry_gate() -> LiftedReentryGate {
-    REENTRY.with(|r| r.set(true));
-    LiftedReentryGate(())
-}
-
 /// A node the derivative would compute again over stored state: the subterm, what it computes,
 /// and the read that makes its cost `∞`.
 #[derive(Clone, Debug)]
@@ -438,9 +399,8 @@ pub(super) struct Recompute {
 pub(super) enum Reads {
     /// Every entry of the cell: a scan, cost `∞`.
     Every(Name),
-    /// Every position an index on a lookup of the cell holds for the written key, each changed in
-    /// turn: cost `fan` of the index, but the maintenance needs a loop over the index group,
-    /// which requires re-entry ([`reentry_allowed`]).
+    /// A write reaches an index group, but the selected part lacks a complete
+    /// set of lookup sites for re-entry.
     IndexGroup(Name),
 }
 
@@ -455,9 +415,8 @@ impl Recompute {
                 cell.base()
             ),
             Some(Reads::IndexGroup(cell)) => format!(
-                "computes {}, at every position an index on a lookup of `{}` holds for the written \
-                 key, which needs a loop over an index group. This maintenance is disabled because \
-                 some views require too much memory",
+                "computes {}, which needs an index on `{}` that accounts for every affected \
+                 position, but the lookups do not determine all those positions",
                 self.what,
                 cell.base()
             ),
@@ -1680,8 +1639,7 @@ impl<'a> Derive<'a> {
             this.recompute(
                 at,
                 &format!(
-                    "a comprehension that reads `{}` other than by lookups at one key its \
-                     elements compute",
+                    "a comprehension whose reads of `{}` are not covered by indexes on total keys",
                     this.cell.base()
                 ),
             )

@@ -54,15 +54,19 @@ implemented, or syntax copied from a program that does not compile.
   view is a top-level `def v() => T requires Transaction:` with no parameters. Its value is an
   expression over sums of comprehensions of `values(c)` or `keys(c)` of a `Map` cell, or a map of
   groups, `box([sum([o.qty for o in g]) for g in groupby(values(c), \o -> o.sku)])`, aggregated
-  with `sum`, `max` or `min`, or a set, `box(set([o.sku for o in values(c)]))`. An element that
-  `sum` adds up may read another cell through a helper that matches on `d[k]` at one key it
-  computes. Count distinct values with `sum([1 for s in set([o.sku for o in values(c)])])`,
+  with `sum`, `max` or `min`, or a set, `box(set([o.sku for o in values(c)]))`. A
+  group key, guard, aggregate input or map element may use a helper such as `price_of(o.sku)`
+  that matches on another cell's `prices[sku]`, including the missing case. Use total keys
+  computed from each source entry.
+  Count distinct values with `sum([1 for s in set([o.sku for o in values(c)])])`,
   also within a group. Sum matching pairs from two map cells with
   `sum([sum([o.qty * p.price for p in values(d) if p.cat == o.sku]) for o in values(c)])`.
   A record or tuple may combine these results. Entry writes, removals and whole-cell writes
-  maintain the view. Groups may aggregate the results of other groups. A whole-cell maximum,
-  a group keyed by a lookup into another cell and a write to part of an entry are refused. For a root
-  without parameters, `cambra check` checks the view definition
+  maintain the view. Groups may aggregate the results of other groups. A change to one
+  price visits all orders indexed by that price key. A grouped maximum with two conditional
+  product writes has taken over 9 GiB to compile and run. A whole-cell maximum and a write
+  to part of an entry are refused. For a root without parameters, `cambra check` checks the
+  view definition
   ([8.11 Views](../../../docs/chl-spec.md#811-views)).
 - **`ref(x)` is a value that names the root cell `x`.** It can be stored, passed and compared.
   Inside a transaction in the cell's realm, `*r` is the whole cell `r` names and `r->field` is a
