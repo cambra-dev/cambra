@@ -1317,8 +1317,18 @@ records one and the only site a `Transact` reaches"
         // A definiens is a chain, so it fuses as a chain's prefix does: a conditional the body
         // matches on is computed in one program even where the arms reading the variable do not
         // fuse with it.
-        let bound_op = convert_as_chain(bound_expr, bound_input, self)?;
-        let fan = Arc::new(FanOut::new(Arc::new(Memo::new(bound_op))));
+        let fan = if kind == BindingKind::Free
+            && let Some((store, field)) = as_store_read(bound_expr, self)
+            && let Some(tap) = self
+                .lookup_store(&store)
+                .and_then(|store| store.keys.get(&field))
+                .and_then(|key| key.by_item.as_ref())
+        {
+            tap.readers.clone()
+        } else {
+            let bound_op = convert_as_chain(bound_expr, bound_input, self)?;
+            Arc::new(FanOut::new(Arc::new(Memo::new(bound_op))))
+        };
         // An `Aligned` operator is offered to the next version even though it
         // will not be kept: the offer is keyed by the node, and declining is the
         // reader's decision, made where the operator would be taken.
@@ -4076,17 +4086,9 @@ fn build_transact_store(
     build_commit_store(keys, writers, value_tys, paths, ctx)
 }
 
-/// The reply taps on a writer body's decision record `{writes, __to_<defer>*}`
-/// are the fields other than `writes`. A transaction writer includes fired taps
-/// in its proposal. The store separates the replies from the writes before
-/// validation and publishes them at the original source item on acceptance.
-///
-/// The type is the tap's `` {`fired{𝑉} | `idle} ``
-/// ([`tap_variant_ty`](crate::ccl::ccl_utils::tap_variant_ty)) as the decision
-/// carries it. A store holds the tag alongside the value, and the IR's
-/// ``variant_project(`fired)`` on the read eliminates it — so the *stream's*
-/// restriction to fired positions is a typed step rather than a decode the type
-/// cannot see.
+/// A writer decision carries each reply as ``{`fired{𝑉} | `idle}``. A transaction
+/// proposal carries only fired replies. On acceptance the store publishes each
+/// payload at its source item. An induction history keeps the tagged decision.
 fn body_tap_fields(body_ty: &Type) -> Vec<(Label, Type)> {
     let Some(codom) = body_ty.codomain() else {
         return Vec::new();
@@ -4337,7 +4339,13 @@ fn build_commit_store(
             let domain = w.source.ty.domain().ok_or_else(|| {
                 ConversionError::TypeError("a transaction writer has an item domain".into())
             })?;
-            let payload = ctx.extent_of(tap_ty)?;
+            let decision = ctx.extent_of(tap_ty)?;
+            let Extent::Union(arms) = &decision else {
+                unreachable!("a transaction tap carries an idle or fired decision")
+            };
+            let payload = arms
+                .get(&FieldKey::Name(crate::ccl::V_FIRED))
+                .expect("a transaction tap has a fired arm");
             // The item domain's positions are keys: a list's are its indices.
             reply_taps.push(TransactionReplies::new(
                 store_key(field),
@@ -4345,7 +4353,7 @@ fn build_commit_store(
                 payload.clone(),
                 progress.clone(),
             ));
-            store_values.insert(field.runtime_key(), Tiling::cells(payload));
+            store_values.insert(field.runtime_key(), Tiling::cells(decision));
         }
     }
 

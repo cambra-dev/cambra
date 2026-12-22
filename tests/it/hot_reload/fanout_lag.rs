@@ -941,3 +941,58 @@ fn a_reply_reader_rebuilt_over_a_kept_store_resumes_after_its_own_release() {
         "rebuilding the expression preserves the committed state and suppresses earlier delivery"
     );
 }
+
+#[test]
+fn two_rebuilt_readers_of_one_transaction_reply_resume_at_different_positions() {
+    let code = |factor: i64| {
+        formatdoc! {"
+        a = test_sink()
+        b = test_sink()
+        replies: Feed(_)
+        pool: Cell(Int) := 0
+        for x in nums():
+            with begin():
+                pool := pool + x
+                replies << pool
+        for v in replies:
+            a << v * {factor}
+        for v in replies:
+            b << v * {factor} + sum(hold_b())
+    "}
+    };
+    let mut ctx = GlobalContext::default();
+    let nums = int_source(&mut ctx, "nums");
+    let hold = int_source(&mut ctx, "hold_b");
+    let a = ctx.register_test_sink("a");
+    let b = ctx.register_test_sink("b");
+    let mut live = LiveProgram::start_text(&mut ctx, &code(1)).unwrap();
+    add_nums(&nums, 0, 1);
+    run_to_drained(&mut live);
+    for factor in [2, 3] {
+        live.reload_text(&mut ctx, MAIN_BRANCH, &code(factor))
+            .unwrap();
+        add_nums(&nums, factor as u64, factor as u64);
+        run_to_drained(&mut live);
+    }
+    nums.write().unwrap().set_yield_predicate(Predicate::True);
+    {
+        let mut hold = hold.write().unwrap();
+        hold.add_data(&[(Value::UInt(0), Value::int(0))]);
+        hold.set_yield_predicate(Predicate::True);
+    }
+    run_to_drained(&mut live);
+    assert!(
+        live.poll_finished(),
+        "both reply readers finish after the hold closes"
+    );
+    assert_eq!(
+        by_position(&a),
+        [(0, 1), (1, 3), (2, 12), (3, 30)],
+        "the fast reader resumes after its own release"
+    );
+    assert_eq!(
+        by_position(&b),
+        [(0, 3), (1, 9), (2, 18), (3, 30)],
+        "the lagging reader retains every reply through both reloads"
+    );
+}
