@@ -8436,13 +8436,8 @@ mod locally_nameless_tests {
 /// bounds name entry keys by it, which a substitution entry for `k` restates.
 fn named_by_a_capability_variable(ty: &Type, k: &Binder) -> bool {
     use crate::ccl::capabilities::Repr;
-    if let Type::Fun { capabilities, .. } = ty
-        && let Repr::Var(v) = capabilities.repr()
-        && v.binds_key(k)
-    {
-        return true;
-    }
-    let mut found = false;
-    ty.walk_children(|c| found |= !found && named_by_a_capability_variable(c, k));
-    found
+    ty.holds_type(&|t| {
+        matches!(t, Type::Fun { capabilities, .. }
+            if matches!(capabilities.repr(), Repr::Var(v) if v.binds_key(k)))
+    })
 }

@@ -467,14 +467,7 @@ pub(crate) fn opened(ty: &Type) -> &Type {
 
 /// Whether `ty` holds a generalized `Poly` anywhere in its structure.
 pub(crate) fn holds_generalized_type(ty: &Type) -> bool {
-    if let Type::Poly(poly) = ty
-        && poly.is_generalized()
-    {
-        return true;
-    }
-    let mut found = false;
-    ty.walk_children(|c| found |= holds_generalized_type(c));
-    found
+    ty.holds_type(&|t| matches!(t, Type::Poly(poly) if poly.is_generalized()))
 }
 
 /// Bind each parameter of `params` that `pattern` holds where `actual` has a type, outermost

@@ -1030,11 +1030,7 @@ fn box_at(value: &mut Expr, target: Type) {
 
 /// Whether `ty` is or contains a sum.
 fn holds_sum(ty: &Type) -> bool {
-    ty.peel_refinements().sum().is_some() || {
-        let mut found = false;
-        ty.walk_children(|c| found |= holds_sum(c));
-        found
-    }
+    ty.holds_type(&|t| t.sum().is_some())
 }
 
 /// `ty` as a value of it is seen outside the scope of the binders `out_of_scope` reports: a
