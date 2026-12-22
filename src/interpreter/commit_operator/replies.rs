@@ -1,5 +1,7 @@
 use super::*;
+#[cfg(test)]
 use crate::interpreter::tile_operators::FanOut;
+use crate::interpreter::tile_operators::OutputPort;
 use std::sync::{Arc, Mutex, Weak};
 
 /// All taps of one writer decide the same source positions, even if none fire.
@@ -127,40 +129,34 @@ impl TransactionReplies {
             crate::interpreter::tile_operators::cut_at_keys(region, keys, rows, tiling)
         });
     }
-    pub(crate) fn fan(self: &Arc<Self>) -> Arc<FanOut> {
-        Arc::new(FanOut::new(Arc::new(ReplyRead {
-            base: OperatorBase::new(read_tiling(self.positions.clone(), &self.values)),
-            tap: self.clone(),
-        })))
+    pub(crate) fn port(self: &Arc<Self>) -> Arc<OutputPort> {
+        let tap = self.clone();
+        let tiling = read_tiling(self.positions.clone(), &self.values);
+        OutputPort::new(tiling.clone(), move || {
+            let buffer = Arc::new(Mutex::new(Replies {
+                rows: HashMap::new(),
+                released: tiling.empty_guard(),
+            }));
+            *tap.buffer.lock().unwrap() = Arc::downgrade(&buffer);
+            Box::new(ReplyReader {
+                buffer,
+                base: ProducerBase::unowned(ReplyReader::alloc_id(), &tiling),
+                tap: tap.clone(),
+            })
+        })
+    }
+
+    #[cfg(test)]
+    fn fan(self: &Arc<Self>) -> FanOut {
+        FanOut::new(Arc::new(crate::interpreter::tile_operators::Constant::new(
+            Value::UInt(0),
+            Extent::UInt,
+        )))
+        .port(&self.port())
     }
     pub(super) fn held(&self) -> usize {
         self.buffer()
             .map_or(0, |buffer| buffer.lock().unwrap().rows.len())
-    }
-}
-struct ReplyRead {
-    base: OperatorBase,
-    tap: Arc<TransactionReplies>,
-}
-impl TileOperator for ReplyRead {
-    impl_operator_base!();
-    fn visit_inputs(&self, _: &mut dyn FnMut(InputEdgeSpec<'_>)) {}
-    fn subscribe(
-        self: Arc<Self>,
-        _: TileGuard,
-        _: Box<dyn Consumer>,
-        cx: &mut SubscribeContext,
-    ) -> Box<dyn TileProducer> {
-        let buffer = Arc::new(Mutex::new(Replies {
-            rows: HashMap::new(),
-            released: self.tiling().empty_guard(),
-        }));
-        *self.tap.buffer.lock().unwrap() = Arc::downgrade(&buffer);
-        Box::new(ReplyReader {
-            buffer,
-            base: ProducerBase::new(ReplyReader::alloc_id(), self.tiling(), self.clone(), cx),
-            tap: self.tap.clone(),
-        })
     }
 }
 struct ReplyReader {
@@ -380,7 +376,7 @@ mod tests {
         let tap = tap();
         let fan = tap.fan();
         let fast = subscribe(&fan);
-        let slow = subscribe(&fan.published_by(&fan, true));
+        let slow = subscribe(&fan.feedback());
         tap.stage(&Position::new(Value::UInt(2)), Value::UInt(9));
         tap.publish(false);
         fast.release(item(2));
@@ -397,7 +393,7 @@ mod tests {
     fn a_reader_after_a_gap_gets_only_future_replies(#[values(false, true)] released_all: bool) {
         let tap = tap();
         let base = tap.fan();
-        let fan = base.published_by(&base, true);
+        let fan = base.feedback();
         let stage = |n| {
             let item = Position::new(Value::UInt(n));
             tap.stage(&item, Value::UInt(n));
@@ -525,9 +521,8 @@ mod tests {
             Extent::UInt,
         ))));
         let tap = tap();
-        let base = tap.fan();
-        let external = base.published_by(&owner, false);
-        let feedback = base.published_by(&owner, true);
+        let external = owner.port(&tap.port());
+        let feedback = external.feedback();
         let v1 = Version::default();
         let v2 = Version::default();
         let first = SlotReader::new(NodeId::fresh());

@@ -1192,9 +1192,6 @@ impl OpConversionContext {
                 // this compilation does not walk to them, so they are re-recorded
                 // here rather than at `iteration_input`.
                 self.keep_region(bound_expr, &info.fan);
-                for output in info.keys.values().filter_map(|key| key.by_item.as_ref()) {
-                    output.readers.with_input(record_kept_operators);
-                }
                 info
             }
             Some(Recorded::Operator(_)) => unreachable!(
@@ -4382,7 +4379,7 @@ fn build_commit_store(
             })
             .collect()
     });
-    let fans: Vec<_> = reply_taps.iter().map(TransactionReplies::fan).collect();
+    let ports: Vec<_> = reply_taps.iter().map(TransactionReplies::port).collect();
     let read_keys: Vec<Vec<Value>> = writers
         .iter()
         .map(|w| w.read_keys.iter().map(runtime_key).collect())
@@ -4396,7 +4393,7 @@ fn build_commit_store(
     .with_completion_keys(completion)
     .with_taps(
         reply_taps.clone(),
-        fans.iter().map(|fan| fan.output()).collect(),
+        ports.iter().map(|port| port.output()).collect(),
     );
     let setters: Vec<_> = (0..writers.len())
         .map(|k| commit.writer_input_setter(k))
@@ -4424,7 +4421,7 @@ fn build_commit_store(
         // A transaction drive attempts the source items still offered, acknowledges each key
         // separately, and resumes with its predecessor's released prefix where one is supplied.
         // A fed-back reply shares the external fan's rows and intersection.
-        // Its store dependency uses only the enclosing store's identity.
+        // The feedback reader holds the store weakly to avoid a cycle.
         let mut scope = ctx.enter_scope();
         for (fed, field) in &w.fed_back {
             let info = keys_map.get(field).ok_or_else(|| {
@@ -4436,7 +4433,7 @@ fn build_commit_store(
                 .by_item
                 .as_ref()
                 .expect("a fed-back tap is keyed by item");
-            let fan = Arc::new(tap.readers.published_by(&store_fan, true));
+            let fan = Arc::new(tap.readers.feedback());
             scope.rebuilt.insert(fed.name.clone());
             let binding = LetBinding {
                 fan,
@@ -4538,7 +4535,7 @@ fn build_commit_store(
                 field.clone(),
                 KeyReadInfo {
                     by_item: Some(ReplyOutput {
-                        readers: Arc::new(fans[index].published_by(&store_fan, false)),
+                        readers: Arc::new(store_fan.port(&ports[index])),
                     }),
                     carry_forward: false,
                     carried: None,

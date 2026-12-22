@@ -1180,7 +1180,7 @@ pulls.
 | `ExtractFinal` | the input | widens | Read whole; the keys are the last position. |
 | `PermuteRecordDomain`, `FlattenTupleDomain` | the input | restates | The keys are the input's with their fields renamed or spliced, so a region of the input's keys is the same keys renamed or spliced. |
 | `Aggregate`, `ExtractAggregate` | the input | widens | The accumulator has no keys. |
-| `ReplyRead` | the reply output | keeps | The store publishes exact item positions separately for each tap. |
+| `CommitOperator` | reply port | keeps | Each feed names its own source positions. |
 | `MapAggregate`, `MapExtractAggregate` | the input | keeps | The groups keep the input's outermost keys. |
 | Stores, recurrences and the commit operators (`commit_operator.rs`) | every input | widens | A recurrence re-keys its inputs by its own positions. |
 
@@ -1979,11 +1979,11 @@ its keys. The operator validates proposals and serializes commits on the store's
   through the body. The driver advances the source item on a committed outcome.
 
 - **`StoreFinalRead` / `StoreFinalReadProducer`** — the **settled read** of a store key: the key's carried value at the position its own writers finish, or the store's seed if nothing wrote it, in the tiling of `V` (`Tiling::from_extent`), so a collection-valued key arrives as a level, as every store read hands it out. Two terms reduce to it, differing in what mints them rather than in what they sample: a surface `await_final` on a `Txn` key, and `final_read`, an induction accumulator's trailing read. It samples through `store_current` at the store's closure, so it is neither a reduction nor a projection of the history, and needs no seed operand. Empty (and so non-terminal) until the store reports the key settled — `closed_keys.contains(key) || terminal`, so it settles once every writer that can write the key has drained rather than waiting on a store-mate's. It reads the store whole and cuts the settled value and its completeness to the requested output keys. Without enclosing rows, a partial output release hides those keys while retaining the store slot. A universal release retires it and releases the store slot; other readers hold their own guards through the fan, which the fan intersects, so the store still reclaims a version only once all of them have released it.
-- **`TransactionReplies` / `ReplyRead`** (`commit_operator/replies.rs`)
+- **`TransactionReplies`** (`commit_operator/replies.rs`)
   `CommitProducer` publishes each reply collection by source item. Commit ticks belong to the
-  clock output. A tap reader keeps the publisher reachable without reading or releasing ticks.
-  Feedback identifies the enclosing store by its fan-out ID, avoiding an ownership cycle.
-  External and feedback reads share one ordinary fan-out per tap.
+  clock output. Each reply slot reads a port on the store without subscribing to its clock.
+  The port opens one buffer for its readers. External readers keep the store alive. A reader
+  inside the store uses the same port through the store’s weak recurrence handle.
 - Each writer has one completion predicate across its taps. A committed proposal decides its
   exact item even if no tap fires. A stale proposal decides nothing. For a filtered position,
   the driver states every step and snapshot tick at that position complete. The writer forwards
