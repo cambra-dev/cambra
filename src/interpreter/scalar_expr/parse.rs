@@ -705,6 +705,94 @@ fn fuse(
     })
 }
 
+pub(crate) struct Tree<'a> {
+    pub inputs: Vec<&'a Expr>,
+    pub program: ScalarProgram,
+    pub codomain: Extent,
+}
+pub(crate) fn fuse_tree<'a>(
+    expr: &'a Expr,
+    binding: Option<(&'a Name, &'a Expr)>,
+    extent_of: &dyn Fn(&Type) -> Option<Extent>,
+) -> Option<Tree<'a>> {
+    fn walk<'a>(
+        p: &mut Parser<'_>,
+        e: &'a Expr,
+        inputs: &mut Vec<&'a Expr>,
+        binding: Option<(&'a Name, &'a Expr)>,
+        used: &mut bool,
+    ) -> Option<Val> {
+        crate::util::ensure_sufficient_stack(|| match &e.node {
+            TypedExprNode::Lit(_) => {
+                let v = expr_to_value(e).ok()?;
+                let t = value_extent(&v)?;
+                Parser::constant(v, t)
+            }
+            TypedExprNode::Var(name) if binding.is_some_and(|(b, _)| b == name) => {
+                if *used {
+                    return None;
+                }
+                *used = true;
+                walk(p, binding?.1, inputs, None, used)
+            }
+            TypedExprNode::Tuple(fields) => fields
+                .iter()
+                .map(|field| walk(p, field, inputs, binding, used))
+                .collect::<Option<Vec<_>>>()
+                .map(Val::Tuple),
+            TypedExprNode::Apply { argument, function }
+                if matches!(
+                    &function.node,
+                    TypedExprNode::Builtin(
+                        Builtin::BinOp(_) | Builtin::Primitive(_) | Builtin::Neg | Builtin::NotFn
+                    )
+                ) =>
+            {
+                let cur = walk(p, argument, inputs, binding, used)?;
+                p.step(function, cur)
+            }
+            _ => {
+                let t = (p.extent_of)(&e.ty)?;
+                if !has_view(&t)
+                    || binding
+                        .is_some_and(|(b, _)| crate::ccl::ccl_utils::free_names(e).contains(b))
+                {
+                    return None;
+                }
+                let path = vec![tuple_field(inputs.len())];
+                inputs.push(e);
+                Some(Val::Read(path, t))
+            }
+        })
+    }
+    let mut p = Parser::new(extent_of);
+    let mut inputs = vec![];
+    let mut used = false;
+    let v = walk(&mut p, expr, &mut inputs, binding, &mut used)?;
+    if inputs.is_empty() || p.ops < 2 || binding.is_some() != used {
+        return None;
+    }
+    let (_, codomain) = p.root_of(&v)?;
+    if !has_view(&codomain) {
+        return None;
+    }
+    if inputs.len() == 1 {
+        for op in &mut p.instrs {
+            if let Instr::Input { path } = op {
+                path.clear();
+            }
+        }
+    }
+    let program = ScalarProgram { instrs: p.instrs };
+    program
+        .constructors_build_only_the_result()
+        .then_some(Tree {
+            inputs,
+            program,
+            codomain,
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

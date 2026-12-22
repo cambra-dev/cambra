@@ -2295,6 +2295,29 @@ fn convert_as_chain(
     }
 }
 
+fn tree_map(
+    tree: scalar_expr::Tree<'_>,
+    ctx: &mut OpConversionContext,
+) -> Result<Arc<dyn TileOperator>, ConversionError> {
+    let mut inputs = tree
+        .inputs
+        .into_iter()
+        .map(|leaf| convert_impl(leaf, None, ctx))
+        .collect::<Result<Vec<_>, _>>()?;
+    let input = if inputs.len() == 1 {
+        inputs.pop().unwrap()
+    } else {
+        Arc::new(MakeRecord::new(inputs))
+    };
+    debug_assert!(tree.program.operands_have_views(&input.tiling().extent()));
+    Ok(map_function(
+        input,
+        FunctionDef::Scalar(tree.program),
+        tree.codomain,
+        CurryLevel::OUTERMOST,
+    ))
+}
+
 fn convert_impl_inner(
     expr: &Expr,
     input: Option<Arc<dyn TileOperator>>,
@@ -2306,6 +2329,45 @@ fn convert_impl_inner(
     // `provenance::converting`.
     let _scope = crate::ccl::provenance::converting(expr.node_id());
     trace!("Converting {}", symbolic(expr));
+    if input.is_none() {
+        let extent = |ty: &Type| ctx.extent_of(ty).ok();
+        if let TypedExprNode::Apply { function, .. } = &expr.node
+            && matches!(
+                function.node,
+                TypedExprNode::Builtin(
+                    Builtin::BinOp(_) | Builtin::Primitive(_) | Builtin::Neg | Builtin::NotFn
+                )
+            )
+            && let Some(tree) = scalar_expr::fuse_tree(expr, None, &extent)
+        {
+            return tree_map(tree, ctx);
+        }
+        if let TypedExprNode::Let {
+            binding,
+            bound_expr,
+            body,
+        } = &expr.node
+            // A source may release rows. Keep the binding for reuse across reloads.
+            && !ctx.reading_a_source.contains(&bound_expr.node_id())
+            && let TypedExprNode::Compose(steps) = &body.node
+            && let [source, step] = steps.as_slice()
+            && let TypedExprNode::Apply { argument, function } = &step.node
+            && as_builtin(function) == Some(Builtin::Const)
+            && !free_names(source).contains(&binding.name)
+            && let Some(tree) =
+                scalar_expr::fuse_tree(argument, Some((&binding.name, bound_expr)), &extent)
+        {
+            let source = convert_impl(source, None, ctx)?;
+            let scalar = tree_map(tree, ctx)?;
+            return Ok(Arc::new(MapResultToConst::new_at(
+                source,
+                scalar,
+                MapResultToConstMode::Replace,
+                ctx.level(),
+            )));
+        }
+    }
+
     // A nested store's read, `__hist ≫ .k`: a morphism of the enclosing position, one inner
     // history per row, which is the shape the store's read produces. Its steps take that
     // history's values, as the steps after a top-level store's read do.
