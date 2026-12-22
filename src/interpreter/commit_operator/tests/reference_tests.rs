@@ -579,3 +579,47 @@ fn check_fused_writer(mut store: DispatchedStore, expected: i64) {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].output, int(expected));
 }
+
+#[test]
+fn one_map_computes_the_accumulator_write_and_the_feed() {
+    use crate::interpreter::operator_graph::{EdgeRole, GraphNode};
+
+    let mut store = DispatchedStore::new(indoc::indoc! {"
+        out = test_sink()
+        x := 0
+        o: Feed(_)
+        for i in [1, 2, 3]:
+            x := x + i
+            o << x
+        out << x * 100 + sum(o)
+    "});
+    let graph = &store.program.operator_graph;
+    let operator = |name| {
+        graph
+            .nodes()
+            .iter()
+            .find_map(|node| match node {
+                GraphNode::Operator { id, kind, .. } if *kind == name => Some(*id),
+                _ => None,
+            })
+            .expect("the loop has a driver and a store")
+    };
+    let driver = operator("InductionDriver");
+    let induction = operator("InductionStore");
+    let body = graph
+        .edges()
+        .find(|(id, edge)| *id == induction && matches!(edge.role, EdgeRole::Named("body")))
+        .unwrap()
+        .1
+        .subscribed;
+    assert!(graph.nodes().iter().any(|node| matches!(node,
+        GraphNode::Operator { id, kind: "MapResult", inputs, .. }
+            if *id == body && inputs.iter().any(|edge| edge.subscribed == driver)
+    )));
+    store.run();
+    let Value::Function(rows) = store.out.value().unwrap() else {
+        panic!("expected one value")
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].output, int(610));
+}

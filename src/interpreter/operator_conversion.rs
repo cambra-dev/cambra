@@ -5890,7 +5890,7 @@ resolves to the other's value",
         resumed_after,
     );
     // The body runs over the store's own domain, whatever the `Transact` sits in.
-    set_body(convert_at(
+    set_body(convert_chain_at(
         &w.body,
         Some(Arc::new(driver)),
         CurryLevel::new(1),
