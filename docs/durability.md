@@ -1760,3 +1760,76 @@ before unlocking. A release of complementary fields uses the accumulated
 guard to determine when the whole row disappears. Storage can remove a closed interval of
 whole stream positions or list indices in one operation. Other releases
 identify affected outermost keys before compaction.
+
+### Transaction and induction stores
+
+The store reserves its group before detaching changes. Each engine records its decided frontier
+and first live position. A live position has a record even when it wrote nothing. Recovery orders
+positions by their Cambra values. Live transaction ticks are consecutive. Induction positions
+can have gaps.
+
+Each initialized transaction variable has one base record keyed by the variable. Its first value
+comes from the initializer. The store advances these bases through the prefix every reader
+has released, up to the oldest snapshot a driver needs to reconstruct a shared map. Each base
+records its own last write tick so a proposal that read an older version can still fail
+validation. A late initializer adds a base without advancing the clock. The header counts the
+initialized variables.
+
+The same checkpoint updates the changed bases and deletes the ticks they absorb. Each tick
+retains only its writes, including the path and replacement of a nested assignment. Recovery
+reads a snapshot by applying the retained changes through its tick to the base. The last
+decision remains the frontier even when no ticks remain.
+
+A map's base record holds its entry count. An initialized empty map has a record with count
+zero. A map awaiting its initializer has no record. Each entry has a separate record keyed by
+variable and input. It holds the output and the write tick used for validation. Recovery checks the
+entry count and the uniqueness of the inputs.
+
+Reclamation applies changes in commit order. A checkpoint writes each affected entry once.
+Changing a field in one entry writes that entry's entire output. Deletion removes its record.
+Reinsertion writes to the same address. A whole-map replacement removes omitted keys.
+
+The checkpoint keeps deletion ticks above the validation floor in records spanning at most
+256 ticks each. Each record names the previous end tick. The header names the newest end tick.
+Recovery follows these links to the floor and rejects a missing record above it. For each
+entry it takes the latest write after the floor and the last whole-map replacement.
+Reinsertion leaves the earlier deletion in place. Advancing the floor removes records ending
+at or below it in one range. Recovery ignores expired ticks in the first surviving record.
+
+The store materializes the base in deterministic order for a whole-map read. A binding vector
+compares and hashes in sequence, so the hash table's iteration order must not affect the recovered
+value. An ordered CHL loop follows the order of its keys.
+
+A flat store keeps its frontier in the header. A nested induction store keeps the root child
+count in the header. Each row has a record keyed by its enclosing path and its
+own key. A branch records its child count, including zero when the last child leaves. A leaf
+records the engine frontier. Recovery checks the counts and orders siblings by their Cambra keys.
+
+An induction frontier records the last decided position and the first retained position.
+A decision can leave the accumulator unchanged. Reclamation can drop every position while
+keeping an earlier write for its carried value. Only a transaction frontier needs the
+validation floor, deletion history and map replacement ticks.
+
+The store captures its body release with the engines. Recovery reads whole rows and the
+consumed prefix of the current row from that release. A nested body can already have stated
+that later positions are empty. It restates those gaps on replay because the store has yet
+to release them. The store always renders its restored engines for the driver. Before the
+seed arrives the rendering offers no value and decides no position.
+
+The first capture writes the tree. Later captures follow the paths of rows that opened, advanced
+or lost positions. Removing an enclosing row deletes its descendants' records, seeds and
+positions, including positions already pending deletion. A surviving row keeps its initializer.
+A write below its first live position can still supply a value carried into a later read.
+
+Each outstanding reply uses a separate key containing the tap index and
+the original source item. The store captures these records together with
+its writer outcomes and engine changes. Independent readers release a
+whole reply through their shared fan-out. A later capture deletes that
+part. On restart the saved downstream releases also reclaim any reply
+whose deletion was pending. The writer saves the attempt keys its body has
+decided. A proposal settles its entire step, so the writer recognizes a repeated delivery
+even after validation releases the proposal. A retry has a fresh step. The writer may have
+advanced since the store last pulled its proposals.
+The store therefore saves the source positions it has decided once per
+writer with replies. All taps of that writer recover the same positions,
+including items for which no tap fired.
