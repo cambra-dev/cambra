@@ -505,3 +505,56 @@ fn conditional_entry_reads_and_replacements_keep_the_original_snapshot() {
         }
     }
 }
+
+#[test]
+fn one_scalar_write_and_reply_share_a_single_map_over_the_attempt() {
+    use crate::interpreter::operator_graph::GraphNode;
+
+    let mut store = DispatchedStore::new(indoc::indoc! {"
+        out = test_sink()
+        pool: Cell(Int) := 10
+        reply: Feed(_)
+        for x in [1, 2, 4]:
+            with begin():
+                pool := pool + x
+                reply << x
+        out << await_final(pool) * 100 + sum(reply)
+    "});
+    let nodes = store.program.operator_graph.nodes();
+    let writer_input = nodes
+        .iter()
+        .find_map(|node| match node {
+            GraphNode::Operator {
+                kind: "TransactWriter",
+                inputs,
+                ..
+            } => Some(inputs[0].subscribed),
+            _ => None,
+        })
+        .expect("one transaction writer");
+    let driver = nodes
+        .iter()
+        .find_map(|node| match node {
+            GraphNode::Operator {
+                kind: "TransactDriver",
+                id,
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+        .expect("one transaction driver");
+    assert!(
+        nodes.iter().any(|node| matches!(node,
+            GraphNode::Operator { id, kind: "MapResult", inputs, .. }
+                if *id == writer_input && inputs.iter().any(|edge| edge.subscribed == driver)
+        )),
+        "one map computes both fields directly from the attempt"
+    );
+
+    store.run();
+    let Value::Function(rows) = store.out.value().unwrap() else {
+        panic!("the sink receives the final value and reply sum")
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].output, int(1707));
+}
