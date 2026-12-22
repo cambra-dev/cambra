@@ -33,6 +33,7 @@ use crate::interpreter::{
 };
 
 mod plan;
+pub(crate) use plan::run_durable_cli;
 mod workers;
 
 pub(crate) use plan::run_program_sinks;
@@ -465,6 +466,8 @@ pub struct Dispatcher {
     // shared-state-ok: the first failed input reports the reason the run stopped.
     subscription_failure: OnceLock<String>,
     subscriptions: Vec<Arc<AtomicBool>>,
+    /// A pending checkpoint write can wake the run after its last live source closes.
+    pending_write: AtomicBool,
     /// The held rows a producer targets per morsel, where its shape supports cutting.
     morsel_rows: usize,
     /// What each pipeline is, fixed before the dispatcher is shared.
@@ -602,6 +605,7 @@ impl Dispatcher {
             checkpoints: None,
             subscription_failure: OnceLock::new(),
             subscriptions: Vec::new(),
+            pending_write: AtomicBool::new(false),
             run_state: AtomicU8::new(RunState::Running as u8),
             signal: DispatchSignal::default(),
             #[cfg(test)]
@@ -1110,6 +1114,8 @@ impl Dispatcher {
             return;
         }
         let p = morsel.pipeline.0;
+        #[cfg(debug_assertions)]
+        crate::interpreter::durability::abort_point::pass();
         let state = self.state(morsel.pipeline);
         let mut acknowledged = 0;
         let freed_head = state.queue.acknowledge(&morsel, || {
@@ -1254,6 +1260,8 @@ impl Dispatcher {
         self.states[p].progress().finish(self);
         self.unfinished.fetch_sub(1, Ordering::AcqRel);
         self.advance();
+        #[cfg(debug_assertions)]
+        crate::interpreter::durability::abort_point::pass();
     }
 
     /// Every pipeline with a claim in flight, and what the claim took: a morsel no acknowledgement

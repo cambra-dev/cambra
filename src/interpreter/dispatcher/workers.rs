@@ -195,7 +195,12 @@ impl WorkerPool {
         generation: &Generation,
         threaded: bool,
     ) -> bool {
-        (!threaded || !self.may_progress(dispatcher)) && !dispatcher.changed_since(generation)
+        // The last input can retire after a claimant saw Wait but before
+        // it advances the generation. Its wake must lead to Done, never a
+        // quiescent pass over a finite graph with no remaining work.
+        (!threaded || !self.may_progress(dispatcher))
+            && dispatcher.unfinished.load(Ordering::Acquire) != 0
+            && !dispatcher.changed_since(generation)
     }
 
     /// [`consume`](Self::consume) on the coordinator, which claims as worker 0.
@@ -332,6 +337,28 @@ mod tests {
     use crate::interpreter::tile_operators::{ProducerBase, TileProducer};
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
+
+    #[test]
+    fn last_input_retiring_before_its_wake_is_not_a_stall() {
+        use super::{Dispatcher, Next, Ordering, WorkerPool};
+        let run = Dispatcher::new(Vec::new(), 1);
+        let workers = WorkerPool::new(1, Vec::new());
+        run.unfinished.fetch_add(1, Ordering::AcqRel);
+        let Next::Wait(generation) = run.try_claim(None) else {
+            panic!("an open input keeps the run unfinished")
+        };
+        run.unfinished.fetch_sub(1, Ordering::AcqRel);
+        assert!(
+            !workers.drained(&run, &generation, true),
+            "a retired last input cannot leave a stalled pipeline"
+        );
+        run.advance();
+        run.wait(generation);
+        assert!(
+            matches!(run.try_claim(None), Next::Done),
+            "a wake after the last input observes completion"
+        );
+    }
 
     #[test]
     fn the_last_busy_worker_wakes_the_coordinator_among_idle_workers() {
