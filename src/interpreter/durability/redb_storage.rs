@@ -1,6 +1,7 @@
 //! One redb transaction covers every batch dequeued together. All logical
 //! groups use the same physical lane. Record keys start with the immutable
 //! graph entity ID, followed by a field and the source offset when present.
+pub(crate) mod directory;
 use std::collections::HashMap;
 use std::path::Path;
 
