@@ -220,6 +220,16 @@ fn a_breaker_can_have_a_reader_of_only_its_additional_output(#[case] primary: bo
     }
 }
 
+impl Checkpointed for Scripted {
+    fn checkpoint(&self) -> Vec<u8> {
+        unreachable!("no durable run copies a test breaker")
+    }
+
+    fn restore(&self, _state: &[u8]) {
+        unreachable!("no durable run restores a test breaker")
+    }
+}
+
 /// One pipeline consumes its input whole, then finishes, and pushes to no one.
 #[test]
 fn one_pipeline_consumes_everything_then_finishes() {
