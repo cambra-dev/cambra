@@ -10361,9 +10361,9 @@ mod tests {
         );
     }
 
-    fn capture_drive(drive: &dyn BreakingProducer) -> (Vec<u8>, Vec<u8>) {
+    fn capture_drive(drive: &dyn BreakingProducer) -> checkpoint::Snapshot {
         let detached = {
-            let reserve = drive
+            let mut reserve = drive
                 .reserve_checkpoint(checkpoint::Reservation::Independent)
                 .unwrap();
             reserve()
@@ -10396,7 +10396,7 @@ mod tests {
         );
         let before = drive.get_impl(drive.tiling().universal_guard());
         let checkpoint = capture_drive(&*drive);
-        let guards: Vec<TileGuard> = checkpoint::decode("input guards", &checkpoint.1);
+        let guards: Vec<TileGuard> = checkpoint::decode("input guards", &checkpoint.guards);
         assert!(
             guards[1].covers_path(&[Value::UInt(0)]) && !guards[1].covers_path(&[Value::UInt(2)]),
             "the driver releases the emitted item and keeps the pending source item"
@@ -10406,7 +10406,7 @@ mod tests {
         let (fresh, _restored_reader) = filtered_induction(offline);
         step_induction(&fresh, &Extent::UInt, 0..0);
         let target = drive_of(&fresh);
-        target.restore(&checkpoint.0, &guards);
+        target.restore(&checkpoint.state, &guards);
         let after = target.get_impl(target.tiling().universal_guard());
         assert_eq!(
             before, after,
@@ -12602,12 +12602,12 @@ mod tests {
         let mut detached = None;
         reader.visit_chain_inputs(&mut |_, p| {
             let b = p.as_breaking().unwrap();
-            let reserve = b
+            let mut reserve = b
                 .reserve_checkpoint(checkpoint::Reservation::Independent)
                 .unwrap();
             detached = Some(reserve());
         });
-        let (bytes, guards) = detached.unwrap()();
+        let (bytes, guards) = detached.unwrap()().whole();
         let restored = subscribe();
         restored.visit_chain_inputs(&mut |_, p| {
             let b = p.as_breaking().unwrap();
