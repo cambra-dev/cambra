@@ -870,6 +870,21 @@ to the `try` around it.
   one is not, a lambda's type stating the domain in terms of its parameter, the filter's pure form
   replaces it instead: the filter with each exception read as `false`, which agrees with it
   wherever nothing raised, and which the cast evaluates a second time.
+- An element or a filter may raise where its capabilities hold a `Raise`: inference has already
+  removed from them each exception that a `try` in them catches. A node that holds a `raise` or a
+  `try` is still walked, to find those to replace. A comprehension whose element and filter hold
+  only `try`s that no exception escapes is eliminated in place, with no outcomes, no scan and no
+  `__filter`. A filter's capabilities stay on its predicate, in the `cast`'s type, so they are
+  read there. Elimination answers an outcome only where the input's capabilities hold a `Raise`,
+  which a debug assertion checks at each `elim` that does not return a collection.
+- A refinement predicate can hold a copy of a term that holds a `raise` or a `try`. Elimination
+  replaces each such predicate with its pure form: the predicate with every `try` in it
+  eliminated in place and each exception that escapes it read as `false`. The types inside a
+  predicate's terms, such as a lambda parameter's type, take their pure form too. A predicate is
+  an expression and cannot hold a statement. A predicate is read only where the program reached
+  the value it describes, so nothing in its copy raised there. The pure form of a comprehension
+  in a predicate whose elements may raise is therefore its collection of outcomes read at each
+  position's `` `__ok ``, without the scan.
 - A function an inlined call passes on stands in the tuple of the call's arguments,
   `(𝑓, 𝑥) ▷ .0`, and is applied where it stands (`ccl_utils::projected_element`).
 - A match on an outcome whose producer ends in an `if` or a `match` with each branch ending in a
