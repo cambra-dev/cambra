@@ -21,9 +21,24 @@ impl Default for Progress {
     }
 }
 impl WriterProgress {
-    pub(super) fn include(&self, items: &Predicate) {
+    pub(super) fn include(&self, keys: &Predicate) -> bool {
         let mut state = self.state.lock().unwrap();
-        state.complete = state.complete.union(items);
+        if keys.minus(&state.complete).is_false() {
+            return false;
+        }
+        state.complete = state.complete.union(keys);
+        true
+    }
+    pub(super) fn staged(&self) -> Predicate {
+        self.state.lock().unwrap().complete.clone()
+    }
+    pub(super) fn expose(&self, covered: Predicate) {
+        let mut state = self.state.lock().unwrap();
+        debug_assert!(
+            state.visible.minus(&covered).is_false(),
+            "published reply completeness never retreats"
+        );
+        state.visible = covered;
     }
     pub(super) fn decide(&self, item: &Position) {
         let mut state = self.state.lock().unwrap();
@@ -238,11 +253,6 @@ impl TransactionReplies {
                 "an unreleased reply has a subscribed tap after recompilation"
             );
         }
-    }
-}
-impl WriterProgress {
-    pub(super) fn staged(&self) -> Predicate {
-        self.state.lock().unwrap().complete.clone()
     }
 }
 

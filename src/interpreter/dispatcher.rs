@@ -16,10 +16,9 @@
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-#[cfg(test)]
 use std::sync::OnceLock;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
@@ -462,6 +461,9 @@ type StoreConsumeProbe = Arc<dyn Fn(PipelineId) + Sync + Send>;
 
 /// The graph of pipelines, the morsels queued for each pipeline, and what each has consumed.
 pub struct Dispatcher {
+    // shared-state-ok: the first failed input reports the reason the run stopped.
+    subscription_failure: OnceLock<String>,
+    subscriptions: Vec<Arc<AtomicBool>>,
     /// The held rows a producer targets per morsel, where its shape supports cutting.
     morsel_rows: usize,
     /// What each pipeline is, fixed before the dispatcher is shared.
@@ -596,6 +598,8 @@ impl Dispatcher {
             infos,
             states,
 
+            subscription_failure: OnceLock::new(),
+            subscriptions: Vec::new(),
             run_state: AtomicU8::new(RunState::Running as u8),
             signal: DispatchSignal::default(),
             #[cfg(test)]
@@ -1807,8 +1811,7 @@ impl Placement {
 
 impl Entry {
     /// The entry of `pipeline`, whose breaker reads `input`.
-    #[cfg(test)]
-    pub fn new(pipeline: PipelineId, input: Tiling) -> Self {
+    pub(crate) fn new(pipeline: PipelineId, input: Tiling) -> Self {
         let placement = Placement::default();
         placement.set(Some(pipeline));
         Entry {
