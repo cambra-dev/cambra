@@ -167,7 +167,9 @@ pub(crate) fn repeat_tile(tile: Tile, len: usize) -> Tile {
 /// A column reader takes a record's fields one value per row, which a field holding no cell
 /// at some rows does not give; reaching one is a reader this representation has not been
 /// taught.
-pub(crate) fn assert_no_absent_cells(absent: &HashMap<SmolStr, bit_set::BitSet>) {
+pub(crate) fn assert_no_absent_cells(
+    absent: &HashMap<SmolStr, crate::interpreter::tiling::MissingRows>,
+) {
     assert!(
         absent.is_empty(),
         "a record holding no cell of a field at some rows reached a reader taking one value \

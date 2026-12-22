@@ -11,6 +11,7 @@ use std::borrow::Cow;
 
 use super::curry_level::CurryLevel;
 use super::guard::domain_prefix;
+use super::missing_rows::{MissingRows, field_positions, field_record_rows, pack};
 use crate::{
     ccl::{AggregateKind, TagMap},
     interpreter::{
@@ -179,13 +180,14 @@ pub enum Tile {
     Scalar(ColumnValue),
     /// A record of tiles, one per field, standing over the same rows.
     ///
-    /// `absent` records absent scalar, accumulator, store, and tagged fields by row; each affected column
-    /// holds the remaining cells in row order. Sibling collections may keep those rows open.
+    /// `absent` records absent scalar, accumulator, store, and tagged fields by row
+    /// ([`MissingRows`]); each affected column holds the remaining cells in row order. Sibling
+    /// collections may keep those rows open.
     /// A field without an `absent` entry has a cell at every row, or at none before arrival.
     /// See `src/interpreter/design-operators.md`, "The release contract".
     Record {
         fields: HashMap<SmolStr, Tile>,
-        absent: HashMap<SmolStr, BitSet>,
+        absent: HashMap<SmolStr, MissingRows>,
     },
     /// A variant whose payload holds a collection: the rows it stands over partitioned among
     /// its tags, and each arm's payloads a tile over that arm's rows, so a collection payload
@@ -962,18 +964,13 @@ impl Tile {
                                 continue;
                             }
                             let missing = absent.entry(name.clone()).or_default();
-                            let mut i = 0;
                             let keep: Vec<_> = paths
                                 .iter()
-                                .enumerate()
-                                .map(|(r, path)| {
-                                    if missing.contains(r) {
-                                        return false;
-                                    }
-                                    let ready =
-                                        field.finished_field_at(i) || closed.contains_path(path);
-                                    i += 1;
-                                    ready
+                                .zip(missing.positions(paths.len()))
+                                .map(|(path, slot)| {
+                                    slot.is_some_and(|i| {
+                                        field.finished_field_at(i) || closed.contains_path(path)
+                                    })
                                 })
                                 .collect();
                             field.retain_field_rows(missing, &keep);
@@ -1006,7 +1003,7 @@ impl Tile {
     /// gathers, releases, and merges. An unfilled column still carries no physical rows.
     pub(super) fn retain_field_rows(
         &mut self,
-        missing: &mut BitSet,
+        missing: &mut MissingRows,
         selected: &[bool],
     ) -> Vec<bool> {
         let present = self.rows() != 0;
@@ -1031,6 +1028,29 @@ impl Tile {
             self.retain_rows(&keep);
         }
         held
+    }
+
+    /// Release this packed record field, `name`, at the record rows whose paths `named` holds,
+    /// recording those rows in the record's `absent`. The field's entry there is created only
+    /// when a row is released. The record stands over `rows` rows; `row_paths` holds their
+    /// paths, and is read only where `named` is neither empty nor every row.
+    fn release_field_rows(
+        &mut self,
+        absent: &mut HashMap<SmolStr, MissingRows>,
+        name: &SmolStr,
+        named: &Predicate,
+        rows: usize,
+        row_paths: &[Vec<Value>],
+    ) {
+        if named.is_false() {
+            return;
+        }
+        let keep: Vec<_> = (0..rows)
+            .map(|row| !named.is_true() && !named.contains_path(&row_paths[row]))
+            .collect();
+        if keep.contains(&false) {
+            self.retain_field_rows(absent.entry(name.clone()).or_default(), &keep);
+        }
     }
 
     /// Complementary fragments of a record can grow under the same key.
@@ -1371,16 +1391,15 @@ impl Tile {
                         // A single record check after a field release only needs the
                         // number of missing cells before this row, not a full offset table.
                         if let &[row] = rows {
-                            if missing.contains(row) {
-                                out_absent.insert(name.clone(), BitSet::from_iter([0]));
+                            let Some(at) = missing.slot(row) else {
+                                out_absent.insert(name.clone(), MissingRows::from_iter([0]));
                                 return (name.clone(), field.select_rows(&[]));
-                            }
-                            let at = row - missing.iter().take_while(|&r| r < row).count();
+                            };
                             return (name.clone(), field.select_rows(&[at]));
                         }
-                        let at = cell_positions(total, missing);
+                        let at = missing.positions(total);
                         let picked: Vec<usize> = rows.iter().filter_map(|&r| at[r]).collect();
-                        let gone: BitSet =
+                        let gone: MissingRows =
                             (0..rows.len()).filter(|&i| at[rows[i]].is_none()).collect();
                         if !gone.is_empty() {
                             out_absent.insert(name.clone(), gone);
@@ -1803,15 +1822,8 @@ impl Tile {
                         && t.is_row_field()
                         && let Some(named) = g.field_rows()
                     {
-                        if !named.is_false() && t.rows() > 0 {
-                            let keep: Vec<_> = (0..total)
-                                .map(|row| {
-                                    !named.is_true() && !named.contains_path(&row_paths[row])
-                                })
-                                .collect();
-                            if keep.contains(&false) {
-                                t.retain_field_rows(absent.entry(k.clone()).or_default(), &keep);
-                            }
+                        if t.rows() > 0 {
+                            t.release_field_rows(absent, k, named, total, row_paths);
                         }
                         continue;
                     }
@@ -1819,14 +1831,9 @@ impl Tile {
                         // An entire tagged field can be given back while its sibling still
                         // holds this row. Preserve the physical-to-logical mapping for
                         // any narrower arm releases that follow.
-                        let named = super::guard::whole_rows(&g);
-                        if !named.is_false() && t.rows() != 0 {
-                            let keep = (0..total)
-                                .map(|r| !named.is_true() && !named.contains_path(&row_paths[r]))
-                                .collect::<Vec<_>>();
-                            if keep.contains(&false) {
-                                t.retain_field_rows(absent.entry(k.clone()).or_default(), &keep);
-                            }
+                        if t.rows() != 0 {
+                            let named = super::guard::whole_rows(&g);
+                            t.release_field_rows(absent, k, &named, total, row_paths);
                         }
                         let paths = pack(row_paths, absent.get(k));
                         t.remove_guarded_under(g, &paths, under_a_level);
@@ -2995,7 +3002,7 @@ impl Tile {
         match self {
             cv @ Tile::Scalar(_) => rows == 0 || !cv.is_empty(),
             Tile::Record { fields, absent } => fields.iter().all(|(name, field)| {
-                let released = absent.get(name).map_or(0, BitSet::len);
+                let released = absent.get(name).map_or(0, MissingRows::len);
                 field.holds_plain_values(rows.saturating_sub(released))
             }),
             Tile::DataFunction { .. }
@@ -3277,10 +3284,7 @@ impl Tile {
                             _ if field.holds_a_level() => field.held_guard(row_paths),
                             Tile::Record { .. } => field.held_guard(row_paths),
                             _ if field.is_row_field() && field.rows() != 0 => {
-                                let at = cell_positions(
-                                    row_paths.len(),
-                                    &absent.get(name).cloned().unwrap_or_default(),
-                                );
+                                let at = field_positions(absent.get(name), row_paths.len());
                                 let paths = Predicate::union_all(
                                     at.iter()
                                         .enumerate()
@@ -4176,59 +4180,28 @@ enum RowSource {
 
 /// The rows a record stands over: each field's own, counting the rows a scalar field holds
 /// no cell at.
-fn record_rows(fields: &HashMap<SmolStr, Tile>, absent: &HashMap<SmolStr, BitSet>) -> usize {
+fn record_rows(fields: &HashMap<SmolStr, Tile>, absent: &HashMap<SmolStr, MissingRows>) -> usize {
     fields
         .iter()
-        .map(|(name, field)| field.rows() + absent.get(name).map_or(0, BitSet::len))
+        .map(|(name, field)| field_record_rows(absent.get(name), field.rows()))
         .max()
         .unwrap_or(0)
-}
-
-/// What a packed field holds at each of its own rows, taken from `per_row`, which holds it at
-/// each record row: a field holding no cell at the record rows in `missing` keeps its cells in
-/// record-row order with those rows skipped, so its own row `𝑖` is the `𝑖`-th record row outside
-/// `missing`. With no `missing`, every record row holds a cell.
-pub(crate) fn pack<'p, T: Clone>(per_row: &'p [T], missing: Option<&BitSet>) -> Cow<'p, [T]> {
-    match missing {
-        None => Cow::Borrowed(per_row),
-        Some(missing) => Cow::Owned(
-            per_row
-                .iter()
-                .enumerate()
-                .filter(|(row, _)| !missing.contains(*row))
-                .map(|(_, held)| held.clone())
-                .collect(),
-        ),
-    }
-}
-
-/// For each of `rows` rows, the position of its cell in a column holding none at `missing`.
-fn cell_positions(rows: usize, missing: &BitSet) -> Vec<Option<usize>> {
-    let mut next = 0;
-    (0..rows)
-        .map(|row| {
-            (!missing.contains(row)).then(|| {
-                next += 1;
-                next - 1
-            })
-        })
-        .collect()
 }
 
 /// The rows a field holds no cell at once a second run of rows is appended to a first, each
 /// side given as its field, the rows it holds none at, and its row count. A column that has
 /// not arrived beside one that holds cells or lacks some holds none at any of its rows.
 fn appended_absence(
-    (s_field, s_missing, s_rows): (&Tile, Option<&BitSet>, usize),
-    (o_field, o_missing, o_rows): (&Tile, Option<&BitSet>, usize),
-) -> Option<BitSet> {
-    let not_arrived = |field: &Tile, missing: Option<&BitSet>| {
+    (s_field, s_missing, s_rows): (&Tile, Option<&MissingRows>, usize),
+    (o_field, o_missing, o_rows): (&Tile, Option<&MissingRows>, usize),
+) -> Option<MissingRows> {
+    let not_arrived = |field: &Tile, missing: Option<&MissingRows>| {
         missing.is_none() && field.is_row_field() && field.rows() == 0
     };
     if s_missing.is_none() && o_missing.is_none() {
         return None;
     }
-    let side = |field: &Tile, missing: Option<&BitSet>, rows: usize| -> BitSet {
+    let side = |field: &Tile, missing: Option<&MissingRows>, rows: usize| -> MissingRows {
         match not_arrived(field, missing) {
             true => (0..rows).collect(),
             false => missing.cloned().unwrap_or_default(),
@@ -4350,11 +4323,11 @@ fn merged_rows(
                             merged_rows(tile, other, order, settled, row_paths),
                         );
                     }
-                    let physical = |value: &Tile, missing: Option<&BitSet>, rows| {
+                    let physical = |value: &Tile, missing: Option<&MissingRows>, rows| {
                         if value.rows() == 0 {
                             vec![None; rows]
                         } else {
-                            cell_positions(rows, &missing.cloned().unwrap_or_default())
+                            field_positions(missing, rows)
                         }
                     };
                     let l = physical(tile, l_missing, l_rows);
@@ -4362,7 +4335,7 @@ fn merged_rows(
                     let mut sparse_order = Vec::new();
                     let mut sparse_settled = Vec::new();
                     let mut sparse_paths = Vec::new();
-                    let mut missing = BitSet::new();
+                    let mut missing = MissingRows::new();
                     for (i, source) in order.iter().enumerate() {
                         let slots = match *source {
                             RowSource::Left(x) => (l[x], None),
@@ -5211,7 +5184,7 @@ mod tests {
             ]),
             absent: released
                 .iter()
-                .map(|&row| ("y".into(), BitSet::from_iter([row])))
+                .map(|&row| ("y".into(), MissingRows::from_iter([row])))
                 .collect(),
         };
         let mut tile = Tile::data_function(
@@ -5306,7 +5279,7 @@ mod tests {
     #[test]
     fn deleted_keys_guard_names_a_deleted_variant_item_under_its_logical_record_row() {
         use crate::{ccl::TagMap, interpreter::UnionArm};
-        let mut missing = BitSet::new();
+        let mut missing = MissingRows::new();
         missing.insert(0);
         let mut deleted = BitSet::new();
         deleted.insert(0);
@@ -6379,7 +6352,7 @@ mod tests {
             panic!("expected a record, got {gathered:?}");
         };
         assert_eq!(fields["n"], Tile::Scalar(ColumnValue::ints(vec![2])));
-        assert_eq!(absent.get("n"), Some(&BitSet::from_iter([1, 2])));
+        assert_eq!(absent.get("n"), Some(&MissingRows::from_iter([1, 2])));
         assert_eq!(gathered.rows(), 3);
 
         let mut kept = (**codomain).clone();
@@ -6388,7 +6361,7 @@ mod tests {
             panic!("expected a record, got {kept:?}");
         };
         assert_eq!(fields["n"], Tile::Scalar(ColumnValue::ints(vec![])));
-        assert_eq!(absent.get("n"), Some(&BitSet::from_iter([0])));
+        assert_eq!(absent.get("n"), Some(&MissingRows::from_iter([0])));
     }
 
     /// A row may hold no cell of a field once released, settled or not; the cells it holds
@@ -6416,7 +6389,7 @@ mod tests {
                     ("n".into(), Tile::Scalar(ColumnValue::ints(vec![1, 2]))),
                     ("xs".into(), fields["xs"].clone()),
                 ]),
-                absent: HashMap::from([("n".into(), BitSet::from_iter([0]))]),
+                absent: HashMap::from([("n".into(), MissingRows::from_iter([0]))]),
             }),
             domain_predicate: Predicate::False,
             deleted: BitSet::new(),
@@ -6460,7 +6433,7 @@ mod tests {
         let Tile::Record { absent, .. } = codomain.as_ref() else {
             panic!("expected a record codomain, got {codomain:?}");
         };
-        assert_eq!(absent.get("n"), Some(&BitSet::from_iter([0])));
+        assert_eq!(absent.get("n"), Some(&MissingRows::from_iter([0])));
 
         let xs_too = TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
             HashMap::from([
@@ -9412,7 +9385,7 @@ mod tests {
         };
         let absent = match with_k {
             true => HashMap::new(),
-            false => [("k".into(), BitSet::from_iter([0]))].into(),
+            false => [("k".into(), MissingRows::from_iter([0]))].into(),
         };
         Tile::data_function(
             row,

@@ -12329,7 +12329,10 @@ mod tests {
         ));
         let released = Tile::Record {
             fields: HashMap::from([(SmolStr::new("n"), Tile::from_ints(vec![]))]),
-            absent: HashMap::from([(SmolStr::new("n"), BitSet::from_iter([0]))]),
+            absent: HashMap::from([(
+                SmolStr::new("n"),
+                crate::interpreter::tiling::MissingRows::from_iter([0]),
+            )]),
         };
         assert!(seed_value(&released).is_none());
     }

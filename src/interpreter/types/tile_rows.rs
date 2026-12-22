@@ -203,7 +203,10 @@ impl Tile {
         }
     }
 
-    fn record_field(&self, name: &SmolStr) -> Option<(&Tile, Option<&bit_set::BitSet>)> {
+    fn record_field(
+        &self,
+        name: &SmolStr,
+    ) -> Option<(&Tile, Option<&crate::interpreter::tiling::MissingRows>)> {
         let Tile::Record { fields, absent } = self else {
             return None;
         };
@@ -213,7 +216,7 @@ impl Tile {
     /// The same record field map as a projected column, for a single point read.
     pub(crate) fn field_row(&self, row: usize, name: &SmolStr) -> Option<(&Tile, usize)> {
         let (column, missing) = self.record_field(name)?;
-        let slot = super::field_slot(missing, row)?;
+        let slot = crate::interpreter::tiling::field_slot(missing, row)?;
         (slot < column.rows()).then_some((column, slot))
     }
 }

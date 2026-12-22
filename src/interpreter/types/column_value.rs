@@ -232,14 +232,6 @@ impl ColumnValue {
     }
 }
 
-pub(super) fn field_slot(missing: Option<&bit_set::BitSet>, row: usize) -> Option<usize> {
-    match missing {
-        Some(mask) if mask.contains(row) => None,
-        Some(mask) => Some(row - mask.iter().take_while(|&i| i < row).count()),
-        None => Some(row),
-    }
-}
-
 pub(super) fn union_row(arms: &TagMap<UnionArm>, row: usize) -> Option<(&FieldKey, &Tile, usize)> {
     arms.iter()
         .find_map(|(tag, arm)| arm.slot_of(row).map(|slot| (tag, &arm.tile, slot)))
