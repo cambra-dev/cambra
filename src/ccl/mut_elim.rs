@@ -3445,6 +3445,20 @@ fn close_in_place<T: Closable>(e: &mut T, kept: &[Kept]) {
     }
 }
 
+/// Whether a guard of a `Case` in `e`, other than its last branch's, reads `name`. Such a read
+/// counts once in the term and more than once in the decision: `lambda_elim` compiles a
+/// first-match `Case` to restricts whose every later branch reads the negation of each guard
+/// before it, so substituting the definition there evaluates it once per later branch.
+fn read_by_a_guard_before_the_last(name: &Name, e: &Expr) -> bool {
+    if let TypedExprNode::Case { branches, .. } = &e.node
+        && let Some((_, earlier)) = branches.split_last()
+        && earlier.iter().any(|br| reads(name, &br.guard))
+    {
+        return true;
+    }
+    e.any_child(|child| read_by_a_guard_before_the_last(name, child))
+}
+
 /// [`close_in_place`] for a term.
 fn close_over(mut e: Expr, kept: &[Kept]) -> Expr {
     close_in_place(&mut e, kept);
@@ -3472,7 +3486,9 @@ impl Closable for Expr {
     fn substitutable(&self, name: &Name) -> bool {
         use crate::ccl::free_names::{EVERY_READ, VALUE_READS, count};
         let in_term = count(name, self, VALUE_READS);
-        in_term <= 1 && count(name, self, EVERY_READ) == in_term
+        in_term <= 1
+            && count(name, self, EVERY_READ) == in_term
+            && !read_by_a_guard_before_the_last(name, self)
     }
 
     fn discharge(&mut self, name: &Name, definition: &Expr) {
@@ -3603,6 +3619,40 @@ pub(crate) fn keeps(value: &Expr) -> bool {
         )
 }
 
+/// `guard`, a branch guard of a writing `Case` the walk merges, bound once in `kept` where it
+/// is more than a read of a bound value, and the read of its binder. Every merge of the `Case`
+/// reads the guard: each variable's merge, each written path and each slot of a merged tuple
+/// holds a copy, and a nested `Case` copies the outer guards into each of its own. Bound,
+/// those copies are reads of one value, so the decision grows with the variables a `Case`
+/// changes rather than with their product with the guards' size. Every guard is evaluated
+/// wherever the `Case` is reached already: `lambda_elim` compiles each merge to a union of
+/// restricts over the arm predicates, each of which reads every guard before it.
+///
+/// A guard that tests a tag stays in place: an arm's checked read of a map entry is typed by
+/// the `variant_is` test of the guard above it, which proves the key present. So does a guard
+/// that binds a name, whose copies each take their own binder.
+fn bind_guard(guard: Expr, kept: &mut Vec<Kept>) -> Expr {
+    fn tests_a_tag_or_binds(e: &Expr) -> bool {
+        matches!(
+            e.node,
+            TypedExprNode::Builtin(Builtin::VariantIs(_))
+                | TypedExprNode::Let { .. }
+                | TypedExprNode::Lambda { .. }
+        ) || e.any_child(tests_a_tag_or_binds)
+    }
+    if matches!(guard.node, TypedExprNode::Lit(_))
+        || is_projection_path(&guard)
+        || !keeps(&guard)
+        || tests_a_tag_or_binds(&guard)
+    {
+        return guard;
+    }
+    let ty = guard.ty.clone();
+    let name = Name::fresh("__guard");
+    kept.push(Kept::Let(None, binding(name.clone(), ty.clone()), guard));
+    tvar(&name, ty)
+}
+
 /// Whether `value` is a variable or a chain of projections out of one, `__p.2.0`: a read of a
 /// part of a value already bound, which costs nothing to repeat.
 fn is_projection_path(value: &Expr) -> bool {
@@ -3723,6 +3773,120 @@ pub(crate) struct WriterWalk<'a> {
     entry_slots: HashSet<Name>,
     /// The slots with a key the walk could not observe.
     entry_missed: HashSet<Name>,
+    /// The projected roots the block reads back only by keyed lookups ([`keyed_read_back`]).
+    /// Each such lookup resolves through the edits that precede it ([`Self::resolve_keyed`]),
+    /// so the root holds no whole value inside the block.
+    keyed: HashSet<Name>,
+    /// For each root in [`Self::keyed`], the tap fields of its edits that precede the walk's
+    /// position on its path, in walk order.
+    overlay: HashMap<Name, Vec<Label>>,
+    /// Each copy of a root in [`Self::keyed`] (`let 𝑐 = 𝑟`, the read segment's snapshot), with
+    /// the root and the edits that preceded the copy.
+    copies: HashMap<Name, (Name, Vec<Label>)>,
+    /// The path and kind of each edit of a root in [`Self::keyed`], by its tap field. The path's
+    /// operands are those the walk bound, which a lookup outside the edit's branch does not
+    /// read: it reads them off the edit's tap ([`Self::overlay_lookup`]).
+    edit_paths: HashMap<Label, (Vec<crate::ccl::place::Projection>, WriteKind)>,
+    /// The binding of each lookup [`Self::resolve_keyed`] resolved where the walk stands, by the
+    /// copy it reads and the edits before it, with its key. A later lookup of the same entry
+    /// through the same copy reads the binding: a `match`'s arm reads its scrutinee where its
+    /// guard tested it, and the arm's types state the guard's test of that one binding.
+    resolved: std::cell::RefCell<ResolvedLookups>,
+}
+
+/// The memo and, in order, the key of each binding it holds, so a branch can drop its own.
+type ResolvedLookups = (
+    HashMap<(Name, Vec<Label>), Vec<(Expr, Name, Type)>>,
+    Vec<(Name, Vec<Label>)>,
+);
+
+/// The projected roots in `candidates` whose every read in `block` is a keyed lookup
+/// `(𝑟, 𝑘) ▷ lookup?` of the root or of a copy of it (`let 𝑐 = 𝑟`), outside any loop and any
+/// lambda, aggregate or cast in the block. A read in a loop is discharged by the loop's fold, which
+/// does not resolve lookups through the block's edits. A binding read under a lambda, an aggregate
+/// or a cast is copied into its terms and not its types where the decision is assembled
+/// (`copy_into_inner_writers`), so a resolved lookup bound there leaves the types stating a
+/// binding the terms no longer read. A read in a type is not a read: a type is not evaluated.
+fn keyed_read_back(block: &Expr, candidates: &HashSet<Name>) -> HashSet<Name> {
+    fn visit(
+        e: &Expr,
+        tracked: &mut HashMap<Name, Name>,
+        refused: &mut HashSet<Name>,
+        nested: bool,
+    ) {
+        match &e.node {
+            TypedExprNode::Apply { argument, function }
+                if matches!(
+                    function.node,
+                    TypedExprNode::Builtin(Builtin::LookupChecked)
+                ) =>
+            {
+                if let TypedExprNode::Tuple(pair) = &argument.node
+                    && let [collection, key] = pair.as_slice()
+                    && let TypedExprNode::Var(name) = &collection.node
+                    && let Some(root) = tracked.get(name)
+                {
+                    if nested {
+                        refused.insert(root.clone());
+                    }
+                    visit(key, tracked, refused, nested);
+                    return;
+                }
+            }
+            TypedExprNode::Var(name) => {
+                if let Some(root) = tracked.get(name) {
+                    refused.insert(root.clone());
+                }
+                return;
+            }
+            TypedExprNode::Let {
+                binding,
+                bound_expr,
+                body,
+            } => {
+                if let TypedExprNode::Var(name) = &bound_expr.node
+                    && let Some(root) = tracked.get(name).cloned()
+                {
+                    if nested {
+                        refused.insert(root.clone());
+                    }
+                    tracked.insert(binding.name.clone(), root);
+                    visit(body, tracked, refused, nested);
+                    return;
+                }
+            }
+            TypedExprNode::For { iter, body, .. } => {
+                visit(iter, tracked, refused, nested);
+                visit(body, tracked, refused, true);
+                return;
+            }
+            TypedExprNode::ExprStmt { expr, body }
+                if crate::ccl::ccl_utils::loop_parts(expr).is_some()
+                    || matches!(expr.node, TypedExprNode::Compose(_)) =>
+            {
+                visit(expr, tracked, refused, true);
+                visit(body, tracked, refused, nested);
+                return;
+            }
+            _ if has_own_domain(e) => {
+                e.walk_children(&mut |c| visit(c, tracked, refused, true));
+                return;
+            }
+            _ => {}
+        }
+        e.walk_children(&mut |c| visit(c, tracked, refused, nested));
+    }
+    let mut tracked: HashMap<Name, Name> = candidates
+        .iter()
+        .map(|root| (root.clone(), root.clone()))
+        .collect();
+    let mut refused = HashSet::new();
+    visit(block, &mut tracked, &mut refused, false);
+    candidates
+        .iter()
+        .filter(|root| !refused.contains(*root))
+        .cloned()
+        .collect()
 }
 
 /// The variables a transaction's block writes only by projected assignments, which the
@@ -3810,13 +3974,33 @@ fn box_over_source(view: &mut FeedValue, iter: &Expr) {
 }
 
 /// The variables a statement of `block` reads after a statement before it writes them, in
-/// walk order. A projected write to one also gives it a value inside the block.
+/// walk order. A projected write to one also gives it a value inside the block. A write in
+/// one branch of a `Case` precedes the statements after the `Case` and none in another
+/// branch.
 fn read_back(block: &Expr) -> HashSet<Name> {
     fn visit(e: &Expr, written: &mut HashSet<Name>, roots: &mut HashSet<Name>) {
         if let TypedExprNode::Var(name) = &e.node
             && written.contains(name)
         {
             roots.insert(name.clone());
+        }
+        if let TypedExprNode::Case {
+            scrutinee,
+            branches,
+            ..
+        } = &e.node
+        {
+            if let Some(scrutinee) = scrutinee {
+                visit(scrutinee, written, roots);
+            }
+            let before = written.clone();
+            for branch in branches {
+                let mut in_branch = before.clone();
+                visit(&branch.guard, &mut in_branch, roots);
+                visit(&branch.body, &mut in_branch, roots);
+                written.extend(in_branch);
+            }
+            return;
         }
         e.walk_children(&mut |c| visit(c, written, roots));
         if let TypedExprNode::MutWrite { place, .. } = &e.node {
@@ -3920,6 +4104,82 @@ fn edit_path(path: &[crate::ccl::place::Projection], value: Expr, kind: WriteKin
     edit
 }
 
+/// The operands of the edit `edit`, a record [`edit_path`] built for `path` and `kind`, read
+/// off the record: the index of the entry it edits, the rest of the path with each index read
+/// off the record, and the value it writes (`unit` for a removal).
+fn edit_operands(
+    edit: Expr,
+    path: &[crate::ccl::place::Projection],
+    kind: WriteKind,
+) -> (Expr, Vec<crate::ccl::place::Projection>, Expr) {
+    use crate::ccl::place::{Projection, select_field};
+    let field = |e: Expr, label: &'static str| select_field(e, ProjKey::Field(Label::fixed(label)));
+    let mut cursor = edit;
+    let mut steps = Vec::with_capacity(path.len());
+    for step in path {
+        match step {
+            Projection::Index(_) => {
+                steps.push(Projection::Index(Box::new(field(
+                    cursor.duplicate(),
+                    "index",
+                ))));
+                cursor = field(cursor, "edit");
+            }
+            Projection::Field { key, .. } => {
+                let label = match key {
+                    ProjKey::Field(label) => label.clone(),
+                    ProjKey::Index(i) => Label::new(format!("_{i}")),
+                };
+                cursor = select_field(field(cursor, "field"), ProjKey::Field(label));
+                steps.push(Projection::Field {
+                    key: key.clone(),
+                    occurrence: Occurrence::mint(),
+                });
+            }
+        }
+    }
+    let leaf = match kind {
+        WriteKind::Replace => field(cursor, "replace"),
+        WriteKind::Remove => unit_expr(),
+    };
+    // Each operand is a copy of the edit's record, which may bind names of its own: a written
+    // collection built by a comprehension, say.
+    let fresh = |mut e: Expr| {
+        crate::ccl::scope::freshen_bound_names(&mut e, crate::ccl::Ids::Fresh);
+        e
+    };
+    let leaf = fresh(leaf);
+    let mut steps = steps.into_iter().map(|step| match step {
+        Projection::Index(index) => Projection::Index(Box::new(fresh(*index))),
+        field => field,
+    });
+    let Some(Projection::Index(index)) = steps.next() else {
+        unreachable!("an edit of a looked-up root starts at an entry")
+    };
+    (*index, steps.collect(), leaf)
+}
+
+/// `Case[guard → then; true → otherwise]` at `ty`.
+fn guard_case(guard: Expr, then: Expr, otherwise: Expr, ty: Type) -> Expr {
+    Expr::new(TypedExprNode::Case {
+        scrutinee: None,
+        branches: vec![
+            Branch {
+                pattern: None,
+                guard,
+                body: then,
+            },
+            Branch {
+                pattern: None,
+                guard: bool_lit(true),
+                body: otherwise,
+            },
+        ],
+        refuted: Default::default(),
+    })
+    .with_ty(ty)
+}
+
 impl<'a> WriterWalk<'a> {
     pub(crate) fn transaction(
         &mut self,
@@ -3932,6 +4192,20 @@ impl<'a> WriterWalk<'a> {
         // The proposal still carries only the assignments that fired.
         let (roots, looped, whole) = projected_roots(&block);
         self.read_back = read_back(&block);
+        // A root read back only by keyed lookups resolves each through the edits before it,
+        // so it needs no value inside the block: it is delivered as a root with no read back.
+        let candidates = self
+            .read_back
+            .iter()
+            .filter(|r| roots.contains(*r) && !looped.contains(*r) && !whole.contains(*r))
+            .filter(|r| self.collection_entries(r))
+            .cloned()
+            .collect();
+        self.keyed = keyed_read_back(&block, &candidates);
+        self.read_back.retain(|r| !self.keyed.contains(r));
+        for root in &self.keyed {
+            self.overlay.insert(root.clone(), Vec::new());
+        }
         let loop_edits = loop_edit_roots(&block);
         for root in self
             .writes
@@ -3951,17 +4225,7 @@ impl<'a> WriterWalk<'a> {
             if read_back || whole.contains(&root) {
                 self.point_reads.retain(|label| *label != root.field_key());
             }
-            let collection_entries = self
-                .writes
-                .iter()
-                .find(|(name, _)| *name == root)
-                .is_some_and(|(_, declared)| {
-                    declared
-                        .read_value_type()
-                        .peel_refinements()
-                        .codomain()
-                        .is_some_and(|entry| entry.peel_refinements().codomain().is_some())
-                });
+            let collection_entries = self.collection_entries(&root);
             if !whole.contains(&root) && !(read_back && collection_entries) {
                 self.shareable.insert(root.clone());
             }
@@ -3970,6 +4234,20 @@ impl<'a> WriterWalk<'a> {
         }
         self.walk(block, kept);
         std::mem::take(&mut self.point_reads)
+    }
+
+    /// Whether the entries of `root`, a variable the writer writes, are collections.
+    fn collection_entries(&self, root: &Name) -> bool {
+        self.writes
+            .iter()
+            .find(|(name, _)| name == root)
+            .is_some_and(|(_, declared)| {
+                declared
+                    .read_value_type()
+                    .peel_refinements()
+                    .codomain()
+                    .is_some_and(|entry| entry.peel_refinements().codomain().is_some())
+            })
     }
 
     /// Binds the operands of one guarded edit without reading the whole root.
@@ -4019,12 +4297,21 @@ impl<'a> WriterWalk<'a> {
                     }
                     ty = child.clone();
                 }
-                Projection::Index(_) if i + 1 < depth => {
-                    ty = base
-                        .codomain()
-                        .expect("a nonterminal entry has a known codomain");
+                Projection::Index(index) => {
+                    // The edit names the entry by a value of the map's key type. An index of a
+                    // narrower type, a key of another collection a loop runs over, types its
+                    // edit by a witness the writer's history does not bind.
+                    if let Some(key) = entry_accesses::map_key_type(base)
+                        && index.ty != key
+                    {
+                        index.ty = key;
+                    }
+                    if i + 1 < depth {
+                        ty = base
+                            .codomain()
+                            .expect("a nonterminal entry has a known codomain");
+                    }
                 }
-                Projection::Index(_) => {}
             }
         }
         let edit = edit_path(&place.path, value.duplicate(), kind);
@@ -4058,7 +4345,251 @@ impl<'a> WriterWalk<'a> {
             entry_lookups: HashMap::new(),
             entry_slots: HashSet::new(),
             entry_missed: HashSet::new(),
+            keyed: HashSet::new(),
+            overlay: HashMap::new(),
+            copies: HashMap::new(),
+            edit_paths: HashMap::new(),
+            resolved: Default::default(),
         }
+    }
+
+    /// `place` with each lookup in its index operands resolved ([`Self::resolve_keyed`]).
+    fn resolve_keyed_in_place(
+        &self,
+        mut place: Place,
+        env: &HashMap<Name, Expr>,
+        kept: &mut Vec<Kept>,
+    ) -> Place {
+        for index in place.indices_mut() {
+            *index = self.resolve_keyed(std::mem::take(index), env, kept);
+        }
+        place
+    }
+
+    /// `term` with each keyed lookup of a root in [`Self::keyed`] resolved through the edits
+    /// that precede it ([`Self::overlay_lookup`]). A lookup of a copy of the root resolves
+    /// through the edits that preceded the copy. The result reads the root's snapshot only at
+    /// the looked-up key. See `src/ccl/design/mutability.md`, "A keyed read after an edit".
+    ///
+    /// A resolved lookup whose key reads no name `term` binds is bound in `kept`, resolved in
+    /// `env`, and `term` reads the binding. Every copy of `term` then reads one binding: a guard
+    /// that tests a tag stays in place, and each later branch's predicate copies it.
+    fn resolve_keyed(
+        &self,
+        mut term: Expr,
+        env: &HashMap<Name, Expr>,
+        kept: &mut Vec<Kept>,
+    ) -> Expr {
+        if self.keyed.is_empty() {
+            return term;
+        }
+        let overlaid = self.overlaid();
+        if !overlaid.is_empty() {
+            crate::ccl::subst::forget_reads_in_types(&mut term, &overlaid);
+        }
+        let mut bound = HashSet::new();
+        names_scoped_by(&term, &mut bound);
+        let mut hoisted = Vec::new();
+        let term = self.resolve_keyed_under(term, &bound, &mut hoisted);
+        for (name, lookup) in hoisted {
+            let lookup = Subst::discharge_env_in_place(lookup, env, crate::ccl::Ids::Fresh);
+            kept.push(Kept::Let(None, binding(name, lookup.ty.clone()), lookup));
+        }
+        term
+    }
+
+    /// The keyed roots and copies of them that some edit precedes: names whose value inside the
+    /// block is not the snapshot they are discharged to. A refinement reading one would state a
+    /// fact of the snapshot about the edited value, so the walk drops it
+    /// (`subst::forget_reads_in_types`), as a discharge drops a refinement stating a term a type may not
+    /// state.
+    fn overlaid(&self) -> HashSet<Name> {
+        self.overlay
+            .iter()
+            .filter(|(_, edits)| !edits.is_empty())
+            .map(|(root, _)| root.clone())
+            .chain(
+                self.copies
+                    .iter()
+                    .filter(|(_, (_, edits))| !edits.is_empty())
+                    .map(|(copy, _)| copy.clone()),
+            )
+            .collect()
+    }
+
+    fn resolve_keyed_under(
+        &self,
+        mut term: Expr,
+        bound: &HashSet<Name>,
+        hoisted: &mut Vec<(Name, Expr)>,
+    ) -> Expr {
+        term.walk_children_mut(|c| {
+            *c = self.resolve_keyed_under(std::mem::take(c), bound, hoisted);
+        });
+        let TypedExprNode::Apply { argument, function } = &term.node else {
+            return term;
+        };
+        if !matches!(
+            function.node,
+            TypedExprNode::Builtin(Builtin::LookupChecked)
+        ) {
+            return term;
+        }
+        let TypedExprNode::Tuple(pair) = &argument.node else {
+            return term;
+        };
+        let [collection, key] = pair.as_slice() else {
+            return term;
+        };
+        let TypedExprNode::Var(read) = &collection.node else {
+            return term;
+        };
+        let edits = if self.keyed.contains(read) {
+            self.overlay[read].clone()
+        } else if let Some((_, edits)) = self.copies.get(read) {
+            edits.clone()
+        } else {
+            return term;
+        };
+        if edits.is_empty() {
+            return term;
+        }
+        let local = crate::ccl::ccl_utils::free_names(key)
+            .iter()
+            .any(|name| bound.contains(name));
+        let memo_key = (read.clone(), edits.clone());
+        if !local
+            && let Some((name, ty)) = self.resolved.borrow().0.get(&memo_key).and_then(|bound| {
+                bound
+                    .iter()
+                    .find(|(k, _, _)| k == key)
+                    .map(|(_, name, ty)| (name.clone(), ty.clone()))
+            })
+        {
+            return tvar(&name, ty);
+        }
+        let key = key.duplicate();
+        let resolved = self.overlay_lookup(term, &edits);
+        if local {
+            return resolved;
+        }
+        let name = Name::fresh("__lookup");
+        let ty = resolved.ty.clone();
+        {
+            let (memo, log) = &mut *self.resolved.borrow_mut();
+            memo.entry(memo_key.clone())
+                .or_default()
+                .push((key, name.clone(), ty.clone()));
+            log.push(memo_key);
+        }
+        hoisted.push((name.clone(), resolved));
+        tvar(&name, ty)
+    }
+
+    /// The lookup `(𝑐, 𝑥) ▷ lookup?` of a copy `𝑐` of a root after its edits `edits`, resolved
+    /// through them, last first:
+    ///
+    /// ```text
+    /// let 𝑝₀ = (𝑐, 𝑥) ▷ lookup?
+    /// in let 𝑝₁ = Case[{𝑓₁ → 𝑒₁.index == 𝑥; true → false} → 𝑎₁(𝑝₀); true → 𝑝₀]
+    /// in …
+    /// ```
+    ///
+    /// `𝑓ᵢ` is the path edit `𝑖` fires on and `𝑒ᵢ` its edit record, both as its tap holds them
+    /// where the walk stands. `𝑎ᵢ` applies the edit to the entry: `some(𝑣)` for a replacement,
+    /// `none` for a removal, and `some` of the entry with the rest of the edit's path updated
+    /// for an edit into the entry. The guard reads the edit's index only where the edit fires,
+    /// and `𝑎ᵢ` reads the entry only where the edit hits it.
+    fn overlay_lookup(&self, mut lookup: Expr, edits: &[Label]) -> Expr {
+        let option = self
+            .declared
+            .option()
+            .expect("a block that looks up a map entry links `std`'s `Option`");
+        let answer = lookup.ty.peel_refinements().clone();
+        lookup.ty = answer.clone();
+        let mut bindings: Vec<(TypedBinding, Expr)> = Vec::new();
+        let (key, entry_ty) = {
+            let TypedExprNode::Apply { argument, .. } = &mut lookup.node else {
+                unreachable!("a lookup is an application")
+            };
+            let TypedExprNode::Tuple(pair) = &mut argument.node else {
+                unreachable!("a lookup's argument is a pair")
+            };
+            let entry_ty = pair[0]
+                .ty
+                .read_value_type()
+                .peel_refinements()
+                .codomain()
+                .expect("a looked-up map has an entry type");
+            let key = &mut pair[1];
+            if !crate::ccl::anf::is_atomic_term(key) {
+                let name = Name::fresh("__lookup_key");
+                let ty = key.ty.clone();
+                let bound = std::mem::replace(key, tvar(&name, ty.clone()));
+                bindings.push((binding(name, ty), bound));
+            }
+            (key.duplicate(), entry_ty)
+        };
+        let some_tag = crate::ccl::FieldKey::Name(option.tag(crate::ccl::V_SOME.name()));
+        let none_tag = crate::ccl::FieldKey::Name(option.tag(crate::ccl::V_NONE.name()));
+        let some = |v: Expr| {
+            let wrap = Expr::builtin(Builtin::VariantWrap(some_tag.clone()))
+                .with_ty(Type::fun(entry_ty.clone(), answer.clone()));
+            Expr::apply(v, wrap).with_ty(answer.clone())
+        };
+        let none = || {
+            let wrap = Expr::builtin(Builtin::VariantWrap(none_tag.clone()))
+                .with_ty(Type::fun(Type::Base(BaseType::Unit), answer.clone()));
+            Expr::apply(unit_expr(), wrap).with_ty(answer.clone())
+        };
+        let mut current = lookup;
+        for label in edits {
+            let site = self
+                .feeds
+                .iter()
+                .find(|f| f.field == *label)
+                .expect("an edit before a lookup is fed");
+            let (path, kind) = &self.edit_paths[label];
+            let (index, rest, leaf) = edit_operands(site.value.value.duplicate(), path, *kind);
+            let prev = Name::fresh("__entry");
+            bindings.push((binding(prev.clone(), answer.clone()), current));
+            let prev_read = || tvar(&prev, answer.clone());
+            let equal = Expr::binop(
+                index,
+                crate::ccl::BinOpKind::Compare(crate::ccl::CompareKind::Equals),
+                key.duplicate(),
+            )
+            .with_ty(Type::Base(BaseType::Bool));
+            let hit = if is_true_lit(&site.fire) {
+                equal
+            } else {
+                let mut fire = site.fire.duplicate();
+                crate::ccl::scope::freshen_bound_names(&mut fire, crate::ccl::Ids::Fresh);
+                guard_case(fire, equal, bool_lit(false), Type::Base(BaseType::Bool))
+            };
+            let applied = match (rest.is_empty(), kind) {
+                (true, WriteKind::Replace) => some(leaf),
+                (true, WriteKind::Remove) => none(),
+                (false, _) => {
+                    let project = Expr::builtin(Builtin::VariantProject(some_tag.clone()))
+                        .with_ty(Type::fun(answer.clone(), entry_ty.clone()));
+                    let entry = Expr::apply(prev_read(), project).with_ty(entry_ty.clone());
+                    some(update_at_path(
+                        entry,
+                        rest.into_iter(),
+                        leaf,
+                        Some(option),
+                        *kind,
+                    ))
+                }
+            };
+            current = guard_case(hit, applied, prev_read(), answer.clone());
+        }
+        for (b, bound) in bindings.into_iter().rev() {
+            let ty = current.ty.clone();
+            current = Expr::let_in(b, bound, current).with_ty(ty);
+        }
+        current
     }
 
     /// Feed the observations `plan` leaves to the walk.
@@ -4071,16 +4602,19 @@ impl<'a> WriterWalk<'a> {
     /// walk stands ([`entry_accesses::evaluated_occurrences`]). The decision evaluates an
     /// observation wherever the walk stands, so a lookup `term` evaluates on some paths only, or
     /// one whose key reads a binding inside `term`, is not fed, and its slot misses it.
-    fn observe_lookups(&mut self, term: &Expr, site: StmtSite) {
+    ///
+    /// Returns the slot and the key term of each observation it fed.
+    fn observe_lookups(&mut self, term: &Expr, site: StmtSite) -> Vec<(Name, Expr)> {
+        let mut observed = Vec::new();
         if self.entry_lookups.is_empty() {
-            return;
+            return observed;
         }
         let mut contains = false;
         entry_accesses::visit_all(term, &mut |t| {
             contains |= self.entry_lookups.contains_key(&t.node_id());
         });
         if !contains {
-            return;
+            return observed;
         }
         let found: Vec<(NodeId, Option<Expr>)> =
             entry_accesses::evaluated_occurrences(term, &|id| self.entry_lookups.contains_key(&id))
@@ -4093,6 +4627,7 @@ impl<'a> WriterWalk<'a> {
             };
             match key {
                 Some(key) => {
+                    observed.push((observer.slot.clone(), key.duplicate()));
                     let key = Subst::discharge_env_in_place(key, &self.env, crate::ccl::Ids::Fresh);
                     self.feed_observation(&observer, key, site);
                 }
@@ -4101,6 +4636,36 @@ impl<'a> WriterWalk<'a> {
                 }
             }
         }
+        observed
+    }
+
+    /// Drop the planned lookups in `later`, a guard of a statement `Case` after its first,
+    /// whose slot and key term are those of an observation `first` fed. The guards are
+    /// evaluated in one environment, so the same key term names the same entry, which the
+    /// first guard's observation already covers: the guards of a `match` each test the
+    /// scrutinee's tag.
+    fn drop_lookups_observed(&mut self, later: &Expr, first: &[(Name, Expr)]) {
+        entry_accesses::visit_all(later, &mut |t| {
+            let covered = self
+                .entry_lookups
+                .get(&t.node_id())
+                .is_some_and(|observer| {
+                    first
+                        .iter()
+                        .any(|(slot, key)| *slot == observer.slot && key == t)
+                });
+            if covered {
+                self.entry_lookups.remove(&t.node_id());
+            }
+        });
+    }
+
+    /// Drop the planned lookups `dead` holds, a term whose value the decision never reads, from
+    /// those the walk must reach.
+    fn drop_lookups_in(&mut self, dead: &Expr) {
+        entry_accesses::visit_all(dead, &mut |t| {
+            self.entry_lookups.remove(&t.node_id());
+        });
     }
 
     /// Feed the observation of `key` into `observer`'s slot where the walk stands.
@@ -4154,17 +4719,39 @@ impl<'a> WriterWalk<'a> {
                 bound_expr,
                 body,
             } => {
-                // The rest of the chain decides whether the block evaluates the binding.
-                if !self.entry_lookups.is_empty()
-                    && entry_accesses::demanded(&body).contains(&binding.name)
-                {
-                    self.observe_lookups(&bound_expr, StmtSite::new(stmt_id, stmt_id));
+                // The rest of the chain decides whether the block evaluates the binding. A
+                // binding no term of the rest reads contributes nothing to the decision, so its
+                // lookups need no observation: the checked read lowering binds beside a write
+                // through an entry is read by the write's types alone.
+                if !self.entry_lookups.is_empty() {
+                    if crate::ccl::ccl_utils::count_free_in_value(&binding.name, &body) == 0 {
+                        self.drop_lookups_in(&bound_expr);
+                    } else if entry_accesses::demanded(&body).contains(&binding.name) {
+                        self.observe_lookups(&bound_expr, StmtSite::new(stmt_id, stmt_id));
+                    }
+                }
+                if let TypedExprNode::Var(read) = &bound_expr.node {
+                    let copied = if self.keyed.contains(read) {
+                        Some((read.clone(), self.overlay[read].clone()))
+                    } else {
+                        self.copies.get(read).cloned()
+                    };
+                    if let Some(copied) = copied {
+                        self.copies.insert(binding.name.clone(), copied);
+                    }
                 }
                 let bound = if is_writing_case(&bound_expr) {
                     self.walk_value_case(*bound_expr, kept)
                 } else {
-                    Subst::discharge_env_in_place(*bound_expr, &self.env, crate::ccl::Ids::Fresh)
+                    let bound_expr = self.resolve_keyed(*bound_expr, &self.env, kept);
+                    Subst::discharge_env_in_place(bound_expr, &self.env, crate::ccl::Ids::Fresh)
                 };
+                if !self.keyed.is_empty() {
+                    let overlaid = self.overlaid();
+                    if !overlaid.is_empty() {
+                        crate::ccl::subst::forget_reads_in_binder(&mut binding, &overlaid);
+                    }
+                }
                 if binding.transparency == BindingTransparency::Transparent && keeps(&bound) {
                     // The binder's type too: a filter reading a snapshot puts the
                     // snapshot's binder in the type of the collection it filters.
@@ -4186,7 +4773,8 @@ impl<'a> WriterWalk<'a> {
                 body,
                 ..
             } => {
-                let seed = Subst::discharge_env_in_place(*init, &self.env, crate::ccl::Ids::Fresh);
+                let init = self.resolve_keyed(*init, &self.env, kept);
+                let seed = Subst::discharge_env_in_place(init, &self.env, crate::ccl::Ids::Fresh);
                 self.named_at.insert(b.name.clone(), b.occurrence.id());
                 let seed = bind_value(kept, &b.name, b.occurrence, seed);
                 self.env.insert(b.name, seed);
@@ -4230,8 +4818,11 @@ impl<'a> WriterWalk<'a> {
                         ..
                     } => {
                         // The first guard is evaluated wherever the statement is reached.
-                        if let Some(first) = branches.first() {
-                            self.observe_lookups(&first.guard, site);
+                        if let Some((first, later)) = branches.split_first() {
+                            let observed = self.observe_lookups(&first.guard, site);
+                            for branch in later {
+                                self.drop_lookups_observed(&branch.guard, &observed);
+                            }
                         }
                         self.walk_case(branches, kept, None);
                         self.walk_chain(*body, kept)
@@ -4248,18 +4839,36 @@ impl<'a> WriterWalk<'a> {
                             "writer walk: a write to `{name}`, which the writer's write set \
                              does not hold, would be dropped from the decision"
                         );
-                        let (place, value) = if let Some((slot, _)) =
-                            self.edit_slots.get(name).cloned()
-                        {
-                            let read_back = self.read_back.contains(name);
-                            let operands = self.feed_edit(slot, place, *value, kind, site, kept);
-                            if !read_back {
-                                return self.walk_chain(*body, kept);
-                            }
-                            operands
-                        } else {
-                            (place, *value)
-                        };
+                        let root = name.clone();
+                        let place = self.resolve_keyed_in_place(place, &self.env, kept);
+                        let value = Box::new(self.resolve_keyed(*value, &self.env, kept));
+                        let (place, value) =
+                            if let Some((slot, _)) = self.edit_slots.get(&root).cloned() {
+                                let read_back = self.read_back.contains(&root);
+                                let value = *value;
+                                let operands = self.feed_edit(slot, place, value, kind, site, kept);
+                                if self.keyed.contains(&root) {
+                                    let field = self
+                                        .feeds
+                                        .last()
+                                        .expect("feed_edit feeds the edit")
+                                        .field
+                                        .clone();
+                                    let path =
+                                        operands.0.path.iter().map(Duplicate::duplicate).collect();
+                                    self.edit_paths.insert(field.clone(), (path, kind));
+                                    self.overlay
+                                        .get_mut(&root)
+                                        .expect("a keyed root has an overlay")
+                                        .push(field);
+                                }
+                                if !read_back {
+                                    return self.walk_chain(*body, kept);
+                                }
+                                operands
+                            } else {
+                                (place, *value)
+                            };
                         let (name, name_occurrence, value) = resolve_write(
                             place,
                             value,
@@ -4289,7 +4898,8 @@ impl<'a> WriterWalk<'a> {
                         site: fed_at,
                     } => {
                         self.observe_lookups(&value, site);
-                        let value = FeedValue::new(*value, row).discharge_env(&self.env);
+                        let value = self.resolve_keyed(*value, &self.env, kept);
+                        let value = FeedValue::new(value, row).discharge_env(&self.env);
                         self.feed(name, value, site, 0, fed_at);
                         self.walk_chain(*body, kept)
                     }
@@ -4656,8 +5266,16 @@ impl<'a> WriterWalk<'a> {
         let taps_before = self.held_as_taps.clone();
         let mut arms: Vec<Arm> = Vec::with_capacity(branches.len());
         let mut priors: Vec<Expr> = Vec::new();
+        // Each branch's edits precede the statements after the `Case` and none in another
+        // branch, as its writes do.
+        let overlay_before = self.overlay.clone();
+        let mut overlay_after = overlay_before.clone();
         for br in branches {
-            let guard = Subst::discharge_env_in_place(br.guard, &before, crate::ccl::Ids::Fresh);
+            self.overlay = overlay_before.clone();
+            let guard = self.resolve_keyed(br.guard, &before, kept);
+            let resolved_before = self.resolved.borrow().1.len();
+            let guard = Subst::discharge_env_in_place(guard, &before, crate::ccl::Ids::Fresh);
+            let guard = bind_guard(guard, kept);
             let pi = synthesize_arm_predicate(&guard, &priors);
             priors.push(guard.duplicate());
             self.env = before.duplicate();
@@ -4682,7 +5300,24 @@ impl<'a> WriterWalk<'a> {
                 end: value_ty.is_some().then_some(end),
                 feeds: feeds_before..self.feeds.len(),
             });
+            // A binding the branch resolved stays in the branch.
+            {
+                let (memo, log) = &mut *self.resolved.borrow_mut();
+                for key in log.drain(resolved_before..).rev() {
+                    memo.get_mut(&key)
+                        .expect("a logged binding is memoized")
+                        .pop();
+                }
+            }
+            for (root, edits) in &self.overlay {
+                let at = overlay_before[root].len();
+                overlay_after
+                    .get_mut(root)
+                    .expect("a keyed root has an overlay")
+                    .extend(edits[at..].iter().cloned());
+            }
         }
+        self.overlay = overlay_after;
         self.env = before.duplicate();
         self.held_as_taps = taps_before;
         // Sorted, so the binders the merge mints come out in one order on every run. A

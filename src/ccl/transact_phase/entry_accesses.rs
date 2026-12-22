@@ -20,7 +20,7 @@ use crate::ccl::{
 };
 
 /// The key type of a materialized map whose entries a writer can observe one at a time.
-fn map_key_type(ty: &Type) -> Option<Type> {
+pub(crate) fn map_key_type(ty: &Type) -> Option<Type> {
     let Some([witness]) = ty.sum() else {
         return None;
     };

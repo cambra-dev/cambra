@@ -1905,6 +1905,12 @@ the parts the program then looks at. A read's region is the union of what its us
 - A type that names a copy only in the domain of a membership proposition `(𝑘 : 𝐷)` selects
   nothing of it. Only a checked lookup states that proposition, of its own key and collection
   operand, and the lookup selects the entry at `𝑘` or more of that operand.
+- A type that names a copy `𝑐` only as the operand of a checked lookup `(𝑐, 𝑘) ▷ lookup?` selects
+  nothing of it either (`type_mentions` in `src/ccl/mut_read/selections.rs`). The checked read
+  that lowering binds beside a write through `m[𝑘]!` has such a type, with the facts
+  `ctor_is(some)` and `ctor_payload(some)`. The term that the type stands on holds the same lookup,
+  and that term selects the entry at `𝑘`. Selection is sound because a type fact is read only where
+  its term is evaluated.
 
 Inference applies these rules as it emits each node. The mention begins a selection, each node
 selecting from an operand extends the operand's selection by its step, and a use taking it whole
@@ -2723,6 +2729,16 @@ decision exists, so an observation fed anywhere else could evaluate a partial ke
 block does not. Each slot names the lookups and writes it must reach. A slot that misses one is
 dropped, and its map keeps whole-map validation.
 
+Two kinds of lookup need no slot of their own (`WriterWalk::drop_lookups_in`,
+`WriterWalk::drop_lookups_observed`):
+
+- A lookup in a `let` binding that no term of the rest reads. The decision does not depend on
+  its result. The checked read that lowering binds beside a write through `m[𝑘]!` is such a
+  binding: the write's types read it, and no term does.
+- A lookup in a later guard of a statement `Case` whose observer slot and key term equal those of
+  a lookup the first guard observes. `match m[𝑘]` tests each arm against one scrutinee, so the
+  later guards read the binding the first guard's observation records.
+
 The block's selections ([A read requires the parts its uses
 select](#a-read-requires-the-parts-its-uses-select)) name each lookup's key. Inference recorded the
 same selections on the read's mention, and planning refuses to name an entry where inference
@@ -2753,14 +2769,66 @@ no read plan and keeps whole-cell validation.
 skips each `` `idle `` tap. `EntryAccesses::project` adds the candidates of each fired map, and
 `CommitEngine::attempt_static` checks the observed entries of each map changed since the snapshot.
 
-Validation and delivery are separate. A read plan validates a map by its observed entries
-whatever else the block does to it. The writer delivers the snapshot of a projected root as a
-shared root unless the block writes the root whole, or reads it back and its entries are
-collections. A root written whole has its whole value inside the decision beside the value built
-from the snapshot, which a shared root cannot meet
+Validation and delivery are separate. A read plan validates a map by its observed entries whatever
+else the block does to it. The writer delivers the snapshot of a projected root as a shared root
+unless the block writes the root whole, or reads it back and its entries are collections. The block
+reads a root back where a read follows a write on some path through the block
+(`mut_elim::read_back`). A write in one branch of a `Case` precedes the statements after the `Case`,
+and no statement in another branch. A root written whole has its whole value inside the decision
+beside the value built from the snapshot, which a shared root cannot meet
 ([design-operators.md](../../interpreter/design-operators.md#ready-transaction-decisions)).
 `a_whole_write_in_one_branch_beside_entry_accesses_in_the_other` and
-`unwrap_or_on_an_entry_of_a_map_of_maps` check the two cases.
+`unwrap_or_on_an_entry_of_a_map_of_maps` check the two cases. A root with collection entries that
+the block reads back only by keyed lookups is not read back: each lookup resolves through the edits
+([A keyed read after an edit](#a-keyed-read-after-an-edit)).
+
+#### A keyed read after an edit
+
+A keyed lookup of a projected root after the block edits the root reads the snapshot's entry at the
+looked-up key and the edits before the lookup, and no other entry. The writer walk applies this to
+a root whose entries are collections and whose every read is a keyed lookup `(𝑚, 𝑥) ▷ lookup?`, of
+the root or of a copy `let 𝑐 = 𝑚`, outside any loop, lambda, aggregate or cast in the block
+(`mut_elim::keyed_read_back`). Such a root holds no whole value inside the block. The writer
+delivers it as a shared root, and a lookup after edits `𝑒₁, …, 𝑒ₙ` reads
+
+```
+let p₀ = (s, x) ▷ lookup?
+in let p₁ = Case[{f₁ → e₁.index == x; true → false} → a₁(p₀); true → p₀]
+in …
+```
+
+`𝑠` is the snapshot, `𝑓ᵢ` the path edit `𝑖` fires on and `𝑒ᵢ` its edit record, as its tap holds
+them where the lookup stands (`WriterWalk::overlay_lookup`). `𝑎ᵢ` applies the edit to the entry:
+`some(𝑣)` for a replacement, `none` for a removal, and `some` of the entry with the edit's remaining
+path applied for an edit into the entry. An edit into an entry rebuilds that entry, so the work is
+proportional to the entries the block touches. A lookup of a copy resolves through the edits that
+preceded the copy. An edit in one branch of a `Case` precedes the lookups after the `Case`, and none
+in another branch. The walk binds each resolved lookup once, and a later lookup of the same entry
+through the same copy reads that binding, so a `match` arm reads the value its guard tested.
+
+The decision depends on the snapshot only at the looked-up key, and on the edits' operands, which
+depend only on the decision's other reads. The block observes each looked-up key at the snapshot
+like any other lookup ([Map entry commits](#map-entry-commits)). Where the key equals a written key,
+the result does not depend on the snapshot's entry, and the observation over-approximates. Where it
+differs from every written key, the result is the snapshot's entry, which the observation covers.
+So validation stays sound: a concurrent commit that changes a looked-up entry makes the attempt
+stale, and write skew through a lookup after an edit is refused
+(`entry_commits_refuse_write_skew_through_a_lookup_after_an_edit`).
+
+A refinement that reads the root or a copy of it after an edit states a fact of the snapshot about
+a value the block no longer holds. The walk drops every such refinement from the statement's types
+(`subst::forget_reads_in_types`).
+
+The resolution reads the edits' taps, which already leave every branch, rather than binding each
+written entry as a local for later lookups to read. A local per written entry would still need the
+comparison of each lookup's key with each written key, since a lookup's key is known only where the
+lookup stands.
+
+A root with scalar entries keeps the path above it. Its shared root takes the edits as a level and
+answers a lookup at a point, so resolving the lookup would only add a `Case` per edit to the
+decision. A lookup after a loop's edits is not resolved this way
+([Entry reads in a loop](#entry-reads-in-a-loop-planned)).
+`a_keyed_lookup_after_an_edit_resolves_through_the_edit` checks the results and the plans.
 
 For a write such as `m[i].count := n`, the transaction walk keeps the typed place
 and emits the evaluated index, the field name and the new count. Each assignment
@@ -2837,6 +2905,16 @@ A feed in the loop rides the decision as a tap holding one collection per transa
 collection level per loop around the feed. The channel uncurries those levels into its key beside
 the transaction's item (`HoistedFeed::levels`), as a feed under nested loops outside a transaction
 is keyed by the tuple of the loops' positions.
+
+A loop's source may read the block's snapshot: the keys or values of a map cell, or of an entry
+of one (`for k in keys(g)` in the `some(g)` arm of `match groups[7]`). The nested writer's item
+type then states its keys as a witness of the source, `σ₁(𝑝.0.0)`, where `𝑝` pairs the
+enclosing writer's parameter with the loop's position. Loop planning curries the source into one
+collection per enclosing value and rewrites each projection of `𝑝` in every term the item type
+holds, the witness's sum included (`subst::rewrite_pairing_projections`). An edit names its entry
+by a value of the map's key type, so an index of a narrower type, such as the loop's key, is typed
+at the key type in the edit (`WriterWalk::feed_edit`).
+`a_loop_in_a_block_over_the_members_of_a_cell` checks the shapes.
 
 **Footprint and commit.** The slot of a cell a loop assigns holds the spine's edits and each loop's
 edit collection in source order. `Change::from_edits` decodes a collection in position order, a
@@ -3061,6 +3139,22 @@ before the `if`. A branch's own bindings stay apart from the block's, because bi
 the decision would evaluate them on rows that never take the branch. Each value leaving the branch
 takes the ones it reads with it (`close_over`): a written value the merge reads, a feed, and a
 commit path. A binding the value reads once is substituted for the read.
+
+Every merge of an `if` reads its guards: each variable's `Case`, each commit path and each slot of
+`__merge` holds them, and an `if` inside a branch holds the outer branch's arm predicate in each of
+its own merges. The walk binds each guard once before the branches (`bind_guard`), so those copies
+are reads of one binder and the decision grows with the variables a branch changes rather than with
+their product with the guards' size. Binding evaluates the guard wherever the `if` is reached, as
+the merges' union of restricts already does. A guard that tests a tag (`variant_is`) stays in
+place, because a checked read in the arm is typed by that test, which proves the key present. A
+guard that binds a name stays in place too.
+
+A guard bound inside a branch leaves the branch with the values that read it. A value that reads
+the binder once is not substituted for it where that read is a guard before a `Case`'s last
+branch (`read_by_a_guard_before_the_last`), because `lambda_elim` reads such a guard again in each
+later branch's restrict. `a_nested_guarded_write_evaluates_each_guard_once` in
+`tests/it/compilation_pipeline/nested_loops.rs` checks that a write under `𝑑` nested `if`s
+evaluates `𝑑` comparisons.
 
 Where two values leaving one branch read the same binding, each would take its own copy: an inner
 loop in a branch would run once per variable it writes, and a value written and fed would be

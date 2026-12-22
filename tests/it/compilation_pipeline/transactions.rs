@@ -9640,6 +9640,32 @@ fn planned_entry_accesses(code: &str) -> Vec<Option<Type>> {
     plans
 }
 
+/// The roots each writer of `code` delivers as shared roots read at points (`point_reads`), as
+/// runtime keys, in writer order.
+fn planned_point_reads(code: &str) -> Vec<Vec<String>> {
+    use cambra::ccl::{
+        Expr, TypedExprNode,
+        context::{Phase, compile_to},
+    };
+    fn collect(expr: &Expr, reads: &mut Vec<Vec<String>>) {
+        if let TypedExprNode::Transact { writers, .. } = &expr.node {
+            reads.extend(writers.iter().map(|writer| {
+                writer
+                    .point_reads
+                    .iter()
+                    .map(|label| label.runtime_key().to_string())
+                    .collect()
+            }));
+        }
+        expr.walk_children(|child| collect(child, reads));
+    }
+    let planned =
+        compile_to(&LoadedProgram::test(code), Phase::Planning).expect("plan transactions");
+    let mut reads = Vec::new();
+    collect(&planned, &mut reads);
+    reads
+}
+
 /// The observations of `map` on the `access` side of a plan: the number the decision evaluates
 /// and the number fed where the block evaluates their keys, each a `fired`/`idle` tap.
 fn planned_observations(plan: Option<&Type>, access: &str, map: &str) -> Option<(usize, usize)> {
@@ -10296,17 +10322,15 @@ fn a_composite_entry_key_plans_entry_accesses(
     check_scalar(&code, Value::int(30));
 }
 
-/// Pins the whole-cell read plan of a block that writes through `m[k]!`. The checked read that
-/// lowering binds beside such a write (`lower_place_write`) types its result
-/// `{𝑉 | (snapshot, 𝑘) ▷ lookup? ▷ ctor_is(Option::some) and __elem ≡ …}`. That type names the
-/// snapshot outside a membership proposition, so the selection walk takes the snapshot whole
-/// (`Selecting::enter_selecting` in `src/ccl/mut_read/selections.rs`). Inference records the
-/// read whole and the decision validates the whole map. Selecting the entry at `𝑘` for a checked
-/// lookup held in a type would plan one observation, the `match`'s, for each case.
+/// A block that writes through `m[k]!` plans one observation of the entry at `𝑘`, the `match`'s.
+/// The checked read that lowering binds beside such a write (`lower_place_write`) types its result
+/// `{𝑉 | (snapshot, 𝑘) ▷ lookup? ▷ ctor_is(Option::some) and __elem ≡ …}`. The selection walk reads
+/// that lookup like a membership proposition and selects no snapshot for it
+/// (`type_mentions` in `src/ccl/mut_read/selections.rs`).
 #[rstest]
 #[case::bound_key("k")]
 #[case::computed_key("k + 1")]
-fn pin_a_write_through_an_entry_reads_the_whole_map(#[case] key: &str) {
+fn a_write_through_an_entry_plans_its_entry(#[case] key: &str) {
     let code = formatdoc! {r#"
         orders: Cell(Map(Int, Set(Int))) := empty_map()
         for e in [(1, 10), (2, 20), (1, 30)]:
@@ -10323,7 +10347,7 @@ fn pin_a_write_through_an_entry_reads_the_whole_map(#[case] key: &str) {
     assert_eq!(plans.len(), 1);
     assert_eq!(
         planned_observations(plans[0].as_ref(), "reads", "orders"),
-        None
+        Some((1, 0))
     );
     check_scalar(&code, Value::int(3));
 }
@@ -12200,4 +12224,369 @@ fn a_whole_write_in_one_branch_beside_entry_accesses_in_the_other(
         reads
     );
     check_scalar(&code, Value::int(expected));
+}
+
+/// A write in one branch of an `if` precedes the statements after the `if` and none in the other
+/// branch (`read_back` in `src/ccl/mut_elim.rs`). The removal phase writes `members` in the first
+/// branch and reads it in the second, so the block does not read `members` back, and the writer
+/// delivers it as a shared root read at points, with a read plan of the entry at `k`.
+#[test]
+fn a_read_in_a_sibling_branch_of_a_write_is_not_read_back() {
+    let code = indoc! {r#"
+        members: Cell(Map(Int, Map(Int, Int))) := empty_map()
+        for e in [(1, 10), (2, 20), (1, 30), (1, 40)]:
+            k = e.0
+            with begin():
+                if e.1 == 30:
+                    members.remove(k)
+                else:
+                    match members[k]:
+                        case Option::some(m):
+                            members[k]![e.1] := e.1
+                        case Option::none:
+                            members[k] := box(map([(e.1, e.1) for u in [()]]))
+        sum([v for m in values(await_final(members)) for v in values(m)])
+    "#};
+    assert_eq!(planned_point_reads(code), vec![vec!["members".to_string()]]);
+    let plans = planned_entry_accesses(code);
+    assert_eq!(
+        planned_observations(plans[0].as_ref(), "reads", "members"),
+        Some((1, 0))
+    );
+    check_scalar(code, Value::int(60));
+}
+
+/// A keyed lookup of a map whose entries are collections, after the block edits the map,
+/// resolves through the edits to the snapshot's entry at the key (`WriterWalk::resolve_keyed` in
+/// `src/ccl/mut_elim.rs`). The block holds no whole value of the map, so the writer delivers it
+/// as a shared root read at points, and its read plan observes the looked-up entries.
+#[rstest]
+#[case::inner_edit_then_outer_lookup(
+    indoc! {r#"
+        match members[k]:
+            case Option::some(g):
+                members[k]![e.1] := e.1
+            case Option::none:
+                members[k] := box(map([(e.1, e.1) for u in [()]]))
+        out << size_of(members[k])
+    "#},
+    "[1, 1, 2, 3]"
+)]
+#[case::inner_edit_then_inner_lookup(
+    indoc! {r#"
+        match members[k]:
+            case Option::some(g):
+                members[k]![e.1] := e.1
+            case Option::none:
+                members[k] := box(map([(e.1, e.1) for u in [()]]))
+        match members[k]:
+            case Option::some(g):
+                out << g[e.1].unwrap_or(0)
+            case Option::none:
+                out << 0
+    "#},
+    "[`out<<(0): 10, `out<<(1): 20, `out<<(2): 30, `out<<(3): 40]"
+)]
+#[case::removal_then_lookup(
+    indoc! {r#"
+        if e.1 == 30:
+            members.remove(k)
+        else:
+            members[k] := box(map([(e.1, e.1) for u in [()]]))
+        out << size_of(members[k]) + size_of(members[2])
+    "#},
+    "[1, 2, 1, 2]"
+)]
+#[case::lookup_of_another_key_after_a_write(
+    indoc! {r#"
+        members[k] := box(map([(e.1, e.1) for u in [()]]))
+        out << size_of(members[3 - k]) * 10 + size_of(members[k])
+    "#},
+    "[1, 11, 11, 11]"
+)]
+fn a_keyed_lookup_after_an_edit_resolves_through_the_edit(
+    #[case] block: &str,
+    #[case] expected: &str,
+) {
+    let mut code = String::from(indoc! {r#"
+        def size_of(s: Option(Map(Int, Int))) => Int:
+            match s:
+                case Option::some(m):
+                    sum([1 for x in values(m)])
+                case Option::none:
+                    0
+        members: Cell(Map(Int, Map(Int, Int))) := empty_map()
+        out = test_sink()
+        for e in [(1, 10), (2, 20), (1, 30), (1, 40)]:
+            k = e.0
+            with begin():
+    "#});
+    for line in block.lines() {
+        code.push_str("        ");
+        code.push_str(line);
+        code.push('\n');
+    }
+    let planned = with_feed_sink(&code);
+    assert_eq!(
+        planned_point_reads(&planned),
+        vec![vec!["members".to_string()]]
+    );
+    let plans = planned_entry_accesses(&planned);
+    assert!(planned_observations(plans[0].as_ref(), "reads", "members").is_some());
+    check_sink(&code, expected);
+}
+
+/// `code` with its test sink `out` replaced by a feed the program sums, which planning accepts.
+fn with_feed_sink(code: &str) -> String {
+    format!(
+        "{}sum(out)\n",
+        code.replace("out = test_sink()", "out: Feed(Int)")
+    )
+}
+
+/// A lookup after a loop that writes the map is not resolved through the loop's edits
+/// (`keyed_read_back` in `src/ccl/mut_elim.rs`): the loop folds the map as an accumulator, and the
+/// lookup reads its final value.
+#[test]
+fn a_keyed_lookup_after_a_loop_of_edits_reads_the_loops_final_value() {
+    let code = indoc! {r#"
+        def size_of(s: Option(Map(Int, Int))) => Int:
+            match s:
+                case Option::some(m):
+                    sum([1 for x in values(m)])
+                case Option::none:
+                    0
+        members: Cell(Map(Int, Map(Int, Int))) := empty_map()
+        out = test_sink()
+        for e in [1, 2]:
+            with begin():
+                for p in [1, 2]:
+                    members[p] := box(map([(e, e) for u in [()]]))
+                out << size_of(members[2])
+    "#};
+    check_sink(code, "[1, 1]");
+}
+
+/// Two loops of transactions in a write skew through a keyed lookup after an edit. Each pair of
+/// entries `2𝑖` and `2𝑖 + 1` has one writer per loop. Each writer first edits its own entry, then
+/// writes `0` into it where the other entry, looked up after the edit, holds nothing at `0`.
+/// Serially exactly one of the two writes `0`. The lookup resolves to the snapshot's entry of the
+/// other key, which the read plan observes, so the second commit of each pair is refused.
+#[test]
+fn entry_commits_refuse_write_skew_through_a_lookup_after_an_edit() {
+    let code = indoc! {r#"
+        def at_zero(o: Option(Map(Int, Int))) => Int:
+            match o:
+                case Option::some(m): m[0].unwrap_or(0)
+                case Option::none: 0
+        stock: Cell(Map(Int, Map(Int, Int))) := box(map([(k, box(map([(9, 9)]))) for k in [2, 3, 4, 5, 6, 7]]))
+        for x in [1, 2, 3]:
+            k = x * 2
+            with begin():
+                stock[k] := box(map([(9, 9), (1, 1)]))
+                if at_zero(stock[k + 1]) == 0:
+                    stock[k] := box(map([(9, 9), (1, 1), (0, 1)]))
+        for y in [1, 2, 3]:
+            k = y * 2 + 1
+            with begin():
+                stock[k] := box(map([(9, 9), (1, 1)]))
+                if at_zero(stock[k - 1]) == 0:
+                    stock[k] := box(map([(9, 9), (1, 1), (0, 1)]))
+        sum([v for m in values(await_final(stock)) for v in values(m)])
+    "#};
+    assert_eq!(
+        planned_point_reads(code),
+        vec![vec!["stock".to_string()], vec!["stock".to_string()]]
+    );
+    let plans = planned_entry_accesses(code);
+    for plan in plans.iter().map(Option::as_ref) {
+        assert!(planned_observations(plan, "reads", "stock").is_some());
+    }
+    check_scalar(code, Value::int(6 * 9 + 6 + 3));
+}
+
+/// A loop in a block over the members of a map read from a cell: the keys or values of the whole
+/// map, of an entry, or the elements of a set-valued entry. Each iteration looks up an entry of a
+/// second cell and writes an entry of a third under a condition. The loop's source reads the
+/// writer's snapshot, which its item's type states as a witness of the source
+/// (`rewrite_pairing_projections` in `src/ccl/subst.rs`).
+#[rstest]
+#[case::keys_of_a_cell(
+    indoc! {r#"
+        for k in keys(keyed):
+            if price(k) > 0:
+                lines[k] := price(k) * 2
+    "#},
+    None,
+    60
+)]
+#[case::values_of_a_cell(
+    indoc! {r#"
+        for k in values(keyed):
+            if price(k) > 0:
+                lines[k] := price(k) * 2
+    "#},
+    None,
+    60
+)]
+#[case::keys_of_an_entry(
+    indoc! {r#"
+        match groups[7]:
+            case Option::some(g):
+                for k in keys(g):
+                    if price(k) > 0:
+                        lines[k] := price(k) * 2
+            case Option::none:
+                _ = ()
+    "#},
+    Some("groups"),
+    20
+)]
+#[case::values_of_an_entry(
+    indoc! {r#"
+        match groups[7]:
+            case Option::some(g):
+                for k in values(g):
+                    if price(k) > 0:
+                        lines[k] := price(k) * 2
+            case Option::none:
+                _ = ()
+    "#},
+    Some("groups"),
+    20
+)]
+#[case::unguarded_writes_over_a_set_entry(
+    indoc! {r#"
+        match members[7]:
+            case Option::some(s):
+                for k in keys(s):
+                    lines[k] := price(k) * 2
+            case Option::none:
+                _ = ()
+    "#},
+    Some("members"),
+    40
+)]
+#[case::elements_of_a_set_entry(
+    indoc! {r#"
+        match members[7]:
+            case Option::some(s):
+                for k in keys(s):
+                    if price(k) > 0:
+                        lines[k] := price(k) * 2
+            case Option::none:
+                _ = ()
+    "#},
+    Some("members"),
+    40
+)]
+fn a_loop_in_a_block_over_the_members_of_a_cell(
+    #[case] block: &str,
+    #[case] entry: Option<&str>,
+    #[case] expected: i64,
+) {
+    let mut code = String::from(indoc! {r#"
+        keyed: Cell(Map(Int, Int)) := box(map([(1, 1), (2, 2)]))
+        groups: Cell(Map(Int, Map(Int, Int))) := empty_map()
+        members: Cell(Map(Int, Set(Int))) := empty_map()
+        prices: Cell(Map(Int, Int)) := box(map([(1, 10), (2, 20), (3, 30)]))
+        lines: Cell(Map(Int, Int)) := empty_map()
+        def price(k: Int) => Int requires Transaction:
+            prices[k].unwrap_or(0)
+        for x in [1]:
+            with begin():
+                groups[7] := box(map([(x, x) for u in [()]]))
+                members[7] := box(set([x + 1 for u in [()]]))
+        with begin():
+    "#});
+    for line in block.lines() {
+        code.push_str("    ");
+        code.push_str(line);
+        code.push('\n');
+    }
+    code.push_str("sum(values(await_final(lines)))\n");
+    // The loop's lookups read `prices` at points, and an iterated entry is read at its key.
+    let point_reads = planned_point_reads(&code);
+    let in_loop = point_reads
+        .iter()
+        .find(|reads| reads.contains(&"prices".to_string()))
+        .expect("the loop's writer reads `prices` at points");
+    if let Some(cell) = entry {
+        assert!(in_loop.contains(&cell.to_string()));
+        let plans = planned_entry_accesses(&code);
+        assert!(
+            plans
+                .iter()
+                .any(|plan| planned_map_entries(plan.as_ref(), "reads", cell) == Some(1))
+        );
+    }
+    check_scalar(&code, Value::int(expected));
+}
+
+/// Two loops of transactions in a write skew through writes into entries. Each pair of entries
+/// `2𝑖` and `2𝑖 + 1` has one writer per loop, which writes `0` into its own entry through `m[𝑘]!`
+/// where the other entry holds nothing at `0`. Serially exactly one of the two writes. The write
+/// through an entry plans a read of the map rather than validating it whole, and the guard's
+/// lookup of the other entry is observed, so the second commit of each pair is refused.
+#[test]
+fn entry_commits_refuse_write_skew_through_writes_into_entries() {
+    let code = indoc! {r#"
+        def at_zero(o: Option(Map(Int, Int))) => Int:
+            match o:
+                case Option::some(m): m[0].unwrap_or(0)
+                case Option::none: 0
+        stock: Cell(Map(Int, Map(Int, Int))) := box(map([(k, box(map([(9, 9)]))) for k in [2, 3, 4, 5, 6, 7]]))
+        for x in [1, 2, 3]:
+            k = x * 2
+            with begin():
+                if at_zero(stock[k + 1]) == 0:
+                    match stock[k]:
+                        case Option::some(s):
+                            stock[k]![0] := 1
+                        case Option::none:
+                            _ = ()
+        for y in [1, 2, 3]:
+            k = y * 2 + 1
+            with begin():
+                if at_zero(stock[k - 1]) == 0:
+                    match stock[k]:
+                        case Option::some(s):
+                            stock[k]![0] := 1
+                        case Option::none:
+                            _ = ()
+        sum([v for m in values(await_final(stock)) for v in values(m)])
+    "#};
+    let plans = planned_entry_accesses(code);
+    assert_eq!(plans.len(), 2);
+    for plan in plans.iter().map(Option::as_ref) {
+        assert!(planned_observations(plan, "reads", "stock").is_some());
+    }
+    check_scalar(code, Value::int(6 * 9 + 3));
+}
+
+/// Pins the refusal of a write through `m[𝑘]!` under an `if` inside the `match` arm that proves
+/// `𝑘` present, where the `if`'s guard reads `m` again. The arm's fact `𝑘 ∈ keys(m)` does not reach
+/// the write's checked read past that read, so inference asks for a case for `Option::none`. A
+/// guard that does not read `m`, or the `if` around the `match`, is accepted
+/// (`entry_commits_refuse_write_skew_through_writes_into_entries`).
+#[test]
+#[should_panic(expected = "a value read with no case for `Option::none`")]
+fn pin_a_write_through_an_entry_under_an_if_in_the_proving_arm_is_refused() {
+    let code = indoc! {r#"
+        stock: Cell(Map(Int, Map(Int, Int))) := box(map([(k, box(map([(9, 9)]))) for k in [2, 3]]))
+        def at_zero(o: Option(Map(Int, Int))) => Int:
+            match o:
+                case Option::some(m): m[0].unwrap_or(0)
+                case Option::none: 0
+        for k in [2, 3]:
+            with begin():
+                match stock[k]:
+                    case Option::some(s):
+                        if at_zero(stock[5 - k]) == 0:
+                            stock[k]![0] := 1
+                    case Option::none:
+                        _ = ()
+        sum([v for m in values(await_final(stock)) for v in values(m)])
+    "#};
+    check_scalar(code, Value::int(19));
 }
