@@ -88,11 +88,27 @@ computation, read more than once in the body, is bound instead, `let 𝑥′ = a
 𝑥′]` for a fresh `𝑥′` (`is_shared_computation`): a copy at each read computes it at each read,
 and the copies compound across nested inlined calls, a function reading its parameter twice
 inlined `𝑛` deep computing `2ⁿ` paths. A variable, a literal, a product former and a compute
-function are still substituted, the former because its projections fold only where they meet it
-and the compute function because it is inlined at its uses. If the substituted function is not
+function are normally substituted. A product's projections fold where they meet its constructor and a
+compute function is inlined at its uses. If the substituted function is not
 a lambda, the application remains. Substitution respects binders that shadow the function
 name and also visits refinement predicates stored in type slots, where a use may otherwise be
 missed by the ordinary expression walk.
+
+A parameter can read a narrower record than its argument supplies. Before substituting, the
+inliner compares their resolved types. If a field would become visible, it keeps the parameter
+as a fresh `let`. The same rule then applies to this binding and to a local `let` before alias
+collapse. For example, a binding `x: {p: Int} = a` where `a` also has `q` reads as
+`let wide = a in (p: wide.p)`. The initializer is evaluated once. Other readers of `a` keep
+both fields. A bounded binding `x <: {p: Int} = a` retains both fields when its inferred type
+includes both. In a compiler-built product a component's expression can itself be wider than
+the position declared by the product. The inliner applies the same rule to each such position.
+
+This view is an ordinary typed term (`inline/record_view.rs`). It projects fields inside
+products, matches tags to rebuild their payloads and maps over collection values at the
+original keys. The view has to survive even when no enclosing type names the fields. For
+example, if two parameters each expose only `p`, equality must compare their `p` fields even
+when both arguments also have `q`. After substitution of both wider values, the comparison
+alone could no longer recover that information.
 
 An anonymous application is left for later passes: lambda elimination's rules read its shape,
 and a group-by's partition applied to its key is recognized as a lambda of its own.

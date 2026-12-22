@@ -42,6 +42,166 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
 
+// A wider value can be read through a type naming just p. Both controls return
+// 2, whether the nested record is built in place or passed to a function.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::literal("r: {cost: {p: Int}} = (cost=(p=2, q=3))\nr.cost.p")]
+#[case::argument(
+    indoc! {"
+        def read(r: {cost: {p: Int}}) => Int:
+            r.cost.p
+        read((cost=(p=2, q=3)))
+    "}
+)]
+fn nested_record_width(#[case] code: &str) {
+    check_scalar(code, Value::int(2));
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::binding(
+    indoc! {"
+        s: {p: Int} = (p=2, q=3)
+        r: {cost: {p: Int}} = (cost=s)
+        r.cost.p
+    "}
+)]
+#[case::parameter(
+    indoc! {"
+        def wrap(x: {p: Int}) => {cost: {p: Int}}:
+            (cost=x)
+        wrap((p=2, q=3)).cost.p
+    "}
+)]
+#[case::tuple(
+    indoc! {"
+        def stamped(a: {p: Int}) => {Int, {p: Int}}:
+            (a.p, a)
+        stamped((p=2, q=3)).1.p
+    "}
+)]
+#[case::nested(
+    indoc! {"
+        s: {item: {p: Int, t: Int}} = (item=(p=2, q=3, t=4))
+        r = (cost=s)
+        r.cost.item.t - r.cost.item.p
+    "}
+)]
+fn nested_record_width_through_a_narrower_binding(#[case] code: &str) {
+    check_scalar(code, Value::int(2));
+}
+
+#[test]
+fn nested_record_width_exact_binding_hides_extra_fields() {
+    check_compile_error(
+        "s: {p: Int} = (p=2, q=3)\nr = (cost=s)\nr.cost.q",
+        "has no such field",
+    );
+}
+
+#[test]
+fn nested_record_width_bounded_binding_keeps_extra_fields() {
+    check_scalar(
+        "s <: {p: Int} = (p=2, q=3)\nr = (cost=s)\nr.cost.q",
+        Value::int(3),
+    );
+}
+
+#[test]
+fn nested_record_width_tuple_comparison() {
+    check_scalar(
+        indoc! {"
+            def same(x: {p: Int}) => Bool:
+                (x, x) == ((p=2), (p=2))
+            same((p=2, q=3))
+        "},
+        Value::Bool(true),
+    );
+}
+
+/// Only p is visible to the comparison. The arguments disagree on q.
+#[test]
+fn exact_record_view_in_parameter_equality() {
+    check_scalar(
+        indoc! {"
+            def same(a: {p: Int}, b: {p: Int}) => Bool:
+                a == b
+            same((p=2, q=3), (p=2, q=4))
+        "},
+        Value::Bool(true),
+    );
+}
+
+/// The fused map must build cost at the same width as a standalone call.
+#[test]
+fn exact_record_view_in_a_fused_map() {
+    check_scalar(
+        indoc! {"
+            def wrap(x: {p: Int}) => {cost: {p: Int}}:
+                (cost=x)
+            sum([wrap(a).cost.p for a in [(p=2, q=3), (p=3, q=4)]])
+        "},
+        Value::int(5),
+    );
+}
+
+/// Both reads should return 2. The surplus field is inside the component's payload.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::variant(indoc! {"
+    s: {`some{p: Int}} = `some((p=2, q=3))
+    r = (cost=s)
+    match r.cost:
+        case `some(v):
+            v.p
+"})]
+#[case::list(indoc! {"
+    s: List({p: Int}) = box([(p=2, q=3)])
+    r = (cost=s)
+    sum([x.p for x in r.cost])
+"})]
+fn exact_record_view_in_a_payload(#[case] code: &str) {
+    check_scalar(code, Value::int(2));
+}
+
+#[test]
+fn exact_record_view_shares_a_producer_with_a_wider_read() {
+    check_scalar(
+        indoc! {"
+            a = (p=2, q=3)
+            s: {p: Int} = a
+            r = (cost=s, full=a)
+            r.cost.p + r.full.q
+        "},
+        Value::int(5),
+    );
+}
+
+#[test]
+fn exact_record_view_in_tuple_components() {
+    check_scalar(
+        indoc! {"
+            def same(x: {{p: Int}, Int}, y: {{p: Int}, Int}) => Bool:
+                x == y
+            same(((p=2, q=3), 1), ((p=2, q=4), 1))
+        "},
+        Value::Bool(true),
+    );
+}
+
+#[test]
+fn bounded_record_parameters_keep_their_inferred_fields() {
+    check_scalar(
+        indoc! {"
+            def stamped(T <: {p: Int}, a: T) => {Int, T}:
+                (a.p, a)
+            stamped((p=2, q=3)).1.q
+        "},
+        Value::int(3),
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Records — calling a function held in a field
 // ---------------------------------------------------------------------------

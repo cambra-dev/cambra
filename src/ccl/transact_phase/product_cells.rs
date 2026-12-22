@@ -7,7 +7,7 @@ use crate::ccl::{
     BaseType, Builtin, Expr, Name, Occurrence, ProjKey, RecordEntry, Type, TypedBinding,
     TypedExprNode as Node,
     capabilities::{Capabilities, CapabilitySet, Effect},
-    ccl_utils::{free_reads, unit_expr},
+    ccl_utils::{free_reads, project_component, unit_expr},
     mut_elim::{binding, tvar},
     mut_read::selections::copies,
     place::{Footprint, FootprintStep, PlaceRoot, Projection, same_field},
@@ -136,16 +136,6 @@ pub(crate) fn split(expr: Expr, cells: &HashSet<Name>) -> (Expr, HashSet<Name>) 
     (rewrite(expr, &products, &mut HashMap::new()), keys)
 }
 
-fn project(value: &TypedBinding, component: &ProjKey) -> Expr {
-    let (_, ty) = value
-        .ty
-        .product_field(component)
-        .expect("a product value has every component of its cell's declared type");
-    let projection =
-        Expr::new(Node::Proj(component.clone())).with_ty(Type::fun(value.ty.clone(), ty.clone()));
-    Expr::apply(tvar(&value.name, value.ty.clone()), projection).with_ty(ty.clone())
-}
-
 /// A snapshot of a product cell, or a copy of one: the cell, and the binder that reads each of
 /// its parts, in the order of [`Product::parts`].
 #[derive(Clone)]
@@ -233,7 +223,7 @@ fn rewrite(
                         part.key.clone(),
                         Occurrence::copied_from(root.occurrence.id()),
                         Type::mutable(product.domain.clone(), part.ty.clone()),
-                        project(&seed, &part.component),
+                        project_component(&seed, &part.component),
                         next,
                     )
                     .with_ty(expr.ty.clone());
@@ -272,7 +262,7 @@ fn rewrite(
                     let write = Expr::mut_write(
                         part.key.clone(),
                         Occurrence::copied_from(place.occurrence.id()),
-                        project(&input, &part.component),
+                        project_component(&input, &part.component),
                     )
                     .with_ty(Type::Base(BaseType::Unit))
                     .with_own_capabilities(Capabilities::known(set));

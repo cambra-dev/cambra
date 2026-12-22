@@ -1,9 +1,9 @@
 //! Miscellaneous utilities for working with CCL.
 
-use crate::ccl::Label;
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::infer::solver::Solver;
 use crate::ccl::infer::solver::Vars;
+use crate::ccl::{Label, mut_elim::tvar};
 use crate::ccl::{Occurrence, RecordEntry};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -17,6 +17,43 @@ use crate::ccl::{
     Type, TypedBinding, TypedExprNode, UnaryOpKind, V_FIRED, V_IDLE,
 };
 use crate::ccl::{Duplicate, Ids};
+
+/// A typed projection from a binding of a plain tuple or named record.
+pub(crate) fn project_component(value: &TypedBinding, component: &ProjKey) -> Expr {
+    let (_, ty) = value
+        .ty
+        .product_field(component)
+        .expect("a product value has every component of its declared type");
+    let projection = Expr::new(TypedExprNode::Proj(component.clone()))
+        .with_ty(Type::fun(value.ty.clone(), ty.clone()));
+    Expr::apply(tvar(&value.name, value.ty.clone()), projection).with_ty(ty.clone())
+}
+
+/// A `match` on the sum bound as `o`, one arm per `(tag, binder, body)`, typed `result`.
+pub(crate) fn value_match(
+    o: &TypedBinding,
+    arms: Vec<(Label, TypedBinding, Expr)>,
+    result: &Type,
+) -> Expr {
+    Expr::new(TypedExprNode::Case {
+        scrutinee: Some(Box::new(tvar(&o.name, o.ty.clone()))),
+        branches: arms
+            .into_iter()
+            .map(|(tag, binder, body)| Branch {
+                pattern: Some(crate::ccl::Pattern {
+                    head: crate::ccl::PatternHead::Tag(tag),
+                    head_occurrence: Occurrence::mint(),
+                    binding: binder,
+                    empty_payload: false,
+                }),
+                guard: Expr::lit(Lit::Bool(true)).with_ty(Type::Base(BaseType::Bool)),
+                body,
+            })
+            .collect(),
+        refuted: Default::default(),
+    })
+    .with_ty(result.clone())
+}
 
 /// Disjoin control-flow `paths` into one boolean gate: where a write or a feed fires, true
 /// exactly where some path reaches it. Short-circuits a literal `true` path and skips a

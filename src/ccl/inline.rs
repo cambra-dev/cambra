@@ -74,6 +74,8 @@
 //! [`Feed`]: crate::ccl::TypedExprNode::Feed
 //! [`Define`]: crate::ccl::TypedExprNode::Define
 
+mod record_view;
+
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::infer::solver::Solver;
 use crate::ccl::place::{Place, PlaceRoot};
@@ -1266,6 +1268,7 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                 return inline_impl(body, scope);
             }
             let bound_expr = inline_impl(*bound_expr, scope);
+            let bound_expr = record_view::at_type(bound_expr, &binding.ty);
             let body = scope.under_let(&binding, &bound_expr, |scope| inline_impl(*body, scope));
 
             // Alias: `let y = x` is pure α-renaming — substitute y → x in body
@@ -1568,6 +1571,7 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                 own_capabilities,
             };
             inline_children(&mut expr, scope, inline_impl);
+            record_view::project_components(&mut expr);
             let expr = expr.absorbing_children_capabilities();
             // A lambda of a parameter list called where it stands is a compiler instance's
             // function (`InstanceBody::build`); it is reduced at its call as a `def` is, since
@@ -2246,7 +2250,9 @@ fn substitute_one(body: Expr, param: TypedBinding, value: Expr, scope: &mut Bind
         bind_argument(param, value, body)
     } else if is_lambda {
         inline_and_beta_reduce(body, &param.name, &value, scope, &PredMemo::new())
-    } else if is_shared_computation(&value, &param.name, &body) {
+    } else if record_view::needs_view(&value.ty, &param.ty)
+        || is_shared_computation(&value, &param.name, &body)
+    {
         bind_argument(param, value, body)
     } else {
         substitute(body, &param.name, &value)
